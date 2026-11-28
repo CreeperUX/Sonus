@@ -478,7 +478,10 @@ impl Worker {
 
         let input = ffmpeg_input(&input_path).ok_or("source path cannot be passed to ffmpeg")?;
         let args = encode_args(tier, &input, want.dsd, use_dsd_opus_filter, raw_part)?;
-        run_ffmpeg(&self.ffmpeg, &args, Some(raw_part)).await?;
+        let encode_stderr = run_ffmpeg(&self.ffmpeg, &args, Some(raw_part)).await?;
+        if !encode_stderr.trim().is_empty() {
+            return Err(format!("source decode reported errors: {}", truncate_health(&encode_stderr)));
+        }
 
         match tier {
             Tier::Lossless => {
