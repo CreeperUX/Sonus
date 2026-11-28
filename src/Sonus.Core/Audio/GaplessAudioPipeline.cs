@@ -13,15 +13,18 @@ public sealed class DecodedTrack : IDisposable
     /// <summary>Optional tag/object carried with the track (e.g. EngineItem for SMTC display on gapless switch).</summary>
     public object? Tag { get; }
 
+    /// <summary>Cached track duration in seconds (captured on the decode/preload thread so ring-buffer handoff never does I/O under lock).</summary>
+    public double DurationSeconds { get; }
+
     public DecodedTrack(string id, IAudioDecoder decoder, StreamMetadata? metadata = null, object? tag = null)
     {
         Id = id;
         Decoder = decoder;
         Metadata = metadata;
         Tag = tag;
+        DurationSeconds = decoder.DurationSeconds;
     }
 
-    public double DurationSeconds => Decoder.DurationSeconds;
     public void Dispose() => Decoder.Dispose();
 }
 
