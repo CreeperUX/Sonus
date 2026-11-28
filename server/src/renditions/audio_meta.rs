@@ -655,9 +655,13 @@ pub fn parse_ebur128(stderr: &str) -> Option<Loudness> {
         }
         if in_peak {
             if let Some(rest) = trimmed.strip_prefix("Peak:") {
-                if let Some(val) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
-                    if val.is_finite() {
-                        peak_dbfs = Some(val);
+                if let Some(token) = rest.split_whitespace().next() {
+                    if token.eq_ignore_ascii_case("-inf") || token.eq_ignore_ascii_case("-infinity") {
+                        peak_dbfs = Some(f64::NEG_INFINITY);
+                    } else if let Ok(val) = token.parse::<f64>() {
+                        if val.is_finite() || val == f64::NEG_INFINITY {
+                            peak_dbfs = Some(val);
+                        }
                     }
                 }
             }
@@ -665,6 +669,7 @@ pub fn parse_ebur128(stderr: &str) -> Option<Loudness> {
     }
     let lufs = lufs?;
     let peak = match peak_dbfs {
+        Some(db) if db == f64::NEG_INFINITY => 0.0,
         Some(db) if db.is_finite() => 10f64.powf(db / 20.0),
         _ => 1.0,
     };
@@ -745,6 +750,23 @@ mod tests {
         assert_eq!(out[4 + 4 + 34], 0x83, "SEEKTABLE is type 3 and last");
         let st_len = ((out[4 + 4 + 35] as usize) << 16) | ((out[4 + 4 + 36] as usize) << 8) | (out[4 + 4 + 37] as usize);
         assert_eq!(st_len, 4 * 18);
+        // Verify every SEEKTABLE entry's stream_offset lands directly on a valid FLAC frame sync header whose decoded
+        // sample_number matches the seekpoint's sample_number (review 4).
+        let audio_start = 4 + 4 + 34 + 4 + st_len;
+        let info = StreamInfo::parse(out[8..42].try_into().unwrap()).unwrap();
+        let st_body = &out[4 + 4 + 34 + 4..audio_start];
+        for idx in 0..4 {
+            let entry = &st_body[idx * 18..(idx + 1) * 18];
+            let sample_num = u64::from_be_bytes(entry[0..8].try_into().unwrap());
+            let stream_offset = u64::from_be_bytes(entry[8..16].try_into().unwrap()) as usize;
+            let frame_samples = u16::from_be_bytes(entry[16..18].try_into().unwrap());
+            let pos = audio_start + stream_offset;
+            assert_eq!(out[pos], 0xFF, "seekpoint {idx} must point to FLAC frame sync");
+            assert_eq!(out[pos + 1] & 0xFE, 0xF8);
+            let hdr = parse_frame_header(&out[pos..], &info).expect("valid FLAC frame header at seekpoint");
+            assert_eq!(hdr.sample_number, sample_num);
+            assert_eq!(hdr.block_size, frame_samples);
+        }
         // Re-running on output replaces SEEKTABLE identically (idempotent)
         let dst2 = dir.join("out2.flac");
         let meta2 = write_flac_with_seektable(&dst, &dst2).unwrap();
@@ -820,5 +842,16 @@ mod tests {
         let m = parse_ebur128(stderr).unwrap();
         assert!((m.lufs - (-10.8)).abs() < 1e-6);
         assert!((m.peak - 10f64.powf(-6.0 / 20.0)).abs() < 1e-6);
+
+        let silent = "\
+Summary:
+  Integrated loudness:
+    I:         -70.0 LUFS
+  True peak:
+    Peak:       -inf dBFS
+";
+        let s = parse_ebur128(silent).unwrap();
+        assert!((s.lufs - (-70.0)).abs() < 1e-6);
+        assert_eq!(s.peak, 0.0, "digital silence must report peak 0.0, not 1.0");
     }
 }
