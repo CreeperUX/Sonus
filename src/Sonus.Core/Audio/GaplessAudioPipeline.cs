@@ -181,7 +181,9 @@ public sealed class GaplessAudioPipeline : IDisposable
         float target = muted ? 0.0f : Math.Max(0.0f, volume * gainMultiplier);
         int frames = samples.Length / Math.Max(1, channels);
         float step = frames > 0 ? (target - smoothedGain) / Math.Max(frames, Math.Max(1, sampleRate / 200)) : 0;
-        bool needLimiter = target > 0.98f || smoothedGain > 0.98f;
+        // Engage soft peak limiting only when loudness gain actually boosts above unity (volume * gainMultiplier > 1.0).
+        // At unity gain (Volume = 1.0, GainMultiplier = 1.0), lossless audio passes through bit-transparent.
+        bool needLimiter = target > 1.0001f || smoothedGain > 1.0001f;
 
         if (Math.Abs(target - smoothedGain) < 1e-5f)
         {
