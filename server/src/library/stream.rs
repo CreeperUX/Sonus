@@ -133,12 +133,13 @@ fn stream_with_quality(
     player: &super::player::Player,
     scope: &Scope,
 ) -> Result<Reply, QueryError> {
+    let has_origin = scope.headers.get(header::ORIGIN).is_some_and(|v| !v.is_empty());
     let source_headers = || {
         let fmt = song.suffix.to_ascii_lowercase();
         let sr = (song.sample_rate > 0).then_some(song.sample_rate as u32);
         let bd = song.bit_depth.filter(|&b| b > 0).map(|b| b as u8);
         let br = (song.bit_rate > 0).then_some(song.bit_rate as u32);
-        quality_headers("original", &fmt, sr, bd, br)
+        quality_headers("original", &fmt, sr, bd, br, has_origin)
     };
     let explicit_format = !format.is_empty() && !format.eq_ignore_ascii_case("raw");
     let version = source_version(song);
@@ -163,6 +164,7 @@ fn stream_with_quality(
                         (request.sample_rate > 0).then_some(request.sample_rate as u32),
                         (request.bit_depth > 0).then_some(request.bit_depth as u8),
                         (request.bit_rate > 0).then_some(request.bit_rate as u32),
+                        has_origin,
                     );
                     let etag = strong_etag(&version, "transcode");
                     return Ok(transcoded(song, &request, offset, scope, &find, extra, Some(&etag), true));
@@ -211,6 +213,7 @@ fn stream_with_quality(
                                         (row.sample_rate > 0).then_some(row.sample_rate),
                                         (row.bit_depth > 0).then_some(row.bit_depth),
                                         (br > 0).then_some(br),
+                                        has_origin,
                                     );
                                     let etag = strong_etag(&ver, row.tier.as_str());
                                     return Ok(serve_file(
@@ -303,13 +306,23 @@ fn stream_with_quality(
         (request.sample_rate > 0).then_some(request.sample_rate as u32),
         (request.bit_depth > 0).then_some(request.bit_depth as u8),
         (request.bit_rate > 0).then_some(request.bit_rate as u32),
+        has_origin,
     );
     let etag = strong_etag(&version, "transcode");
     Ok(transcoded(song, &request, offset, scope, &find, extra, Some(&etag), true))
 }
 
 /// Builds `X-Sonus-*` response headers describing the audio stream delivered for a `sonusQuality` request.
-fn quality_headers(quality: &str, format: &str, sample_rate: Option<u32>, bit_depth: Option<u8>, bit_rate: Option<u32>) -> Vec<(HeaderName, HeaderValue)> {
+/// Only adds `Access-Control-Expose-Headers` when the request carries an `Origin` header (merged with Navidrome's
+/// exposed headers in `library::mod`).
+fn quality_headers(
+    quality: &str,
+    format: &str,
+    sample_rate: Option<u32>,
+    bit_depth: Option<u8>,
+    bit_rate: Option<u32>,
+    has_origin: bool,
+) -> Vec<(HeaderName, HeaderValue)> {
     let mut out = Vec::with_capacity(6);
     if let Ok(v) = HeaderValue::from_str(quality) {
         out.push((HeaderName::from_static("x-sonus-quality"), v));
@@ -328,10 +341,12 @@ fn quality_headers(quality: &str, format: &str, sample_rate: Option<u32>, bit_de
     if let Some(br) = bit_rate {
         out.push((HeaderName::from_static("x-sonus-bit-rate"), HeaderValue::from(br)));
     }
-    out.push((
-        header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("X-Sonus-Quality, X-Sonus-Format, X-Sonus-Sample-Rate, X-Sonus-Bit-Depth, X-Sonus-Bit-Rate"),
-    ));
+    if has_origin {
+        out.push((
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("X-Sonus-Quality, X-Sonus-Format, X-Sonus-Sample-Rate, X-Sonus-Bit-Depth, X-Sonus-Bit-Rate"),
+        ));
+    }
     out
 }
 
