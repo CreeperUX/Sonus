@@ -125,9 +125,31 @@ fn stream_with_quality(
         let br = (song.bit_rate > 0).then_some(song.bit_rate as u32);
         quality_headers("original", &fmt, sr, bd, br)
     };
+    let explicit_format = !format.is_empty() && !format.eq_ignore_ascii_case("raw");
 
-    match quality {
+    let lookup_tier = match quality {
         Quality::Original => {
+            if explicit_format {
+                // Client explicitly requested a fallback transcode format alongside sonusQuality=original.
+                let find = |f: &str| transcoding(scope.conn, "target_format", f).ok().flatten();
+                let cx = transcode::Context {
+                    player_max_bit_rate: 0,
+                    player_transcoding: None,
+                    default_downsampling_format: &scope.options.default_downsampling_format,
+                    find: &find,
+                };
+                let request = transcode::resolve_request(song, format, max_bit_rate, &cx);
+                if !request.is_raw() {
+                    let extra = quality_headers(
+                        "transcode",
+                        &request.format,
+                        (request.sample_rate > 0).then_some(request.sample_rate as u32),
+                        (request.bit_depth > 0).then_some(request.bit_depth as u8),
+                        (request.bit_rate > 0).then_some(request.bit_rate as u32),
+                    );
+                    return Ok(transcoded(song, &request, offset, scope, &find, extra));
+                }
+            }
             if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
                 return Ok(Reply::Redirect(link));
             }
@@ -135,44 +157,55 @@ fn stream_with_quality(
         }
         Quality::Tier(tier) => {
             let lossless_src = renditions::is_lossless_source(&song.suffix, &song.codec, song.bit_depth);
-            // Lossy original (e.g. MP3) asked at lossless or veryHigh: serve original directly without re-encoding.
-            if !lossless_src && matches!(tier, Tier::Lossless | Tier::VeryHigh) {
-                if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
-                    return Ok(Reply::Redirect(link));
+            let unplayable_lossy = !lossless_src && renditions::is_unplayable_lossy_source(&song.suffix, &song.codec);
+            // Playable lossy original (e.g. MP3, AAC, Ogg, Opus) asked at lossless or veryHigh: serve original
+            // directly unless the client explicitly asked for a different transcode format.
+            if !lossless_src && !unplayable_lossy && matches!(tier, Tier::Lossless | Tier::VeryHigh) {
+                if !(explicit_format && !format.eq_ignore_ascii_case(&song.suffix)) {
+                    if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
+                        return Ok(Reply::Redirect(link));
+                    }
+                    return Ok(serve_raw(song, scope.http_method, scope.headers, source_headers()));
                 }
-                return Ok(serve_raw(song, scope.http_method, scope.headers, source_headers()));
-            }
-            if let Some(renditions) = scope.renditions {
-                if inside_library(&song.path) {
-                    if let Ok(stamp) = crate::mirror::s3::Stamp::of(&file_of(song)) {
-                        if let Some((row, path)) = renditions.ready_file(&song.id, &stamp.version(), tier) {
-                            if let Ok(file) = std::fs::File::open(&path) {
-                                let stored = song_time(song).ok().flatten();
-                                let duration = if song.duration > 0.0 {
-                                    song.duration
-                                } else if row.sample_rate > 0 {
-                                    row.total_samples as f64 / row.sample_rate as f64
-                                } else {
-                                    0.0
-                                };
-                                let br = renditions::api::rendition_bitrate_kbps(row.tier, row.file_size, row.total_samples, row.sample_rate);
-                                let extra = quality_headers(
-                                    row.tier.as_str(),
-                                    &row.format,
-                                    (row.sample_rate > 0).then_some(row.sample_rate),
-                                    (row.bit_depth > 0).then_some(row.bit_depth),
-                                    (br > 0).then_some(br),
-                                );
-                                return Ok(serve_file(file, tier.content_type(), duration, stored, scope.http_method, scope.headers, extra));
+                // Client explicitly requested transcoding to another format; fall through to transcode fallback.
+                None
+            } else {
+                // Unplayable lossy originals (WMA/MPC) have no lossless/veryHigh rendition; serve `high` Opus instead.
+                let target_tier = if unplayable_lossy && matches!(tier, Tier::Lossless | Tier::VeryHigh) { Tier::High } else { tier };
+                if let Some(renditions) = scope.renditions {
+                    if inside_library(&song.path) {
+                        if let Ok(stamp) = crate::mirror::s3::Stamp::of(&file_of(song)) {
+                            if let Some((row, path)) = renditions.ready_file(&song.id, &stamp.version(), target_tier) {
+                                if let Ok(file) = std::fs::File::open(&path) {
+                                    let stored = song_time(song).ok().flatten();
+                                    let duration = if song.duration > 0.0 {
+                                        song.duration
+                                    } else if row.sample_rate > 0 {
+                                        row.total_samples as f64 / row.sample_rate as f64
+                                    } else {
+                                        0.0
+                                    };
+                                    let br = renditions::api::rendition_bitrate_kbps(row.tier, row.file_size, row.total_samples, row.sample_rate);
+                                    let extra = quality_headers(
+                                        row.tier.as_str(),
+                                        &row.format,
+                                        (row.sample_rate > 0).then_some(row.sample_rate),
+                                        (row.bit_depth > 0).then_some(row.bit_depth),
+                                        (br > 0).then_some(br),
+                                    );
+                                    return Ok(serve_file(file, target_tier.content_type(), duration, stored, scope.http_method, scope.headers, extra));
+                                }
                             }
                         }
                     }
                 }
+                Some(target_tier)
             }
         }
-    }
+    };
 
-    // Requested rendition is not ready (or playback library disabled): fall back to existing raw / on-demand transcode.
+    // Requested rendition is not ready (or playback library disabled): honour client format=/maxBitRate=, and for
+    // pending lossy tiers or unplayable source formats transcode on-the-fly instead of sending raw/unplayable files.
     let forced = if player.transcoding_id.is_empty() {
         None
     } else {
@@ -188,7 +221,46 @@ fn stream_with_quality(
         default_downsampling_format: &scope.options.default_downsampling_format,
         find: &find,
     };
-    let request = transcode::resolve_request(song, format, max_bit_rate, &cx);
+
+    let lossless_src = renditions::is_lossless_source(&song.suffix, &song.codec, song.bit_depth);
+    let unplayable_lossy = !lossless_src && renditions::is_unplayable_lossy_source(&song.suffix, &song.codec);
+    let unplayable_lossless = lossless_src && renditions::is_unplayable_lossless_source(&song.suffix, &song.codec);
+
+    let (eff_format, eff_max_bit_rate) = if explicit_format {
+        let cap = match lookup_tier.and_then(Tier::target_bitrate_kbps) {
+            Some(tier_kbps) => {
+                let tier_kbps = i64::from(tier_kbps);
+                if max_bit_rate > 0 { max_bit_rate.min(tier_kbps) } else { tier_kbps }
+            }
+            None => max_bit_rate,
+        };
+        (format, cap)
+    } else if scope.transcoder.available() {
+        if let Some(tier_kbps) = lookup_tier.and_then(Tier::target_bitrate_kbps) {
+            let tier_kbps = i64::from(tier_kbps);
+            // Avoid re-encoding playable lossy sources that are already at or below the requested tier bitrate.
+            if lossless_src || unplayable_lossy || song.bit_rate <= 0 || song.bit_rate > tier_kbps {
+                let cap = if max_bit_rate > 0 { max_bit_rate.min(tier_kbps) } else { tier_kbps };
+                ("opus", cap)
+            } else {
+                (format, max_bit_rate)
+            }
+        } else if unplayable_lossless {
+            // Unplayable lossless source (DSF/APE/WV/TTA/TAK) with no client format= hint: transcode on-the-fly
+            // so even a client without format= still gets playable audio while the rendition is pending.
+            if renditions::is_dsd_source(&song.suffix, &song.codec) {
+                ("opus", 256)
+            } else {
+                ("flac", 0)
+            }
+        } else {
+            (format, max_bit_rate)
+        }
+    } else {
+        (format, max_bit_rate)
+    };
+
+    let request = transcode::resolve_request(song, eff_format, eff_max_bit_rate, &cx);
     if request.is_raw() {
         if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
             return Ok(Reply::Redirect(link));
