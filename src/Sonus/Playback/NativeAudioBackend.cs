@@ -37,6 +37,8 @@ internal sealed class NativeAudioBackend : IAudioBackend
     private readonly object _outputLock = new();
     private volatile WasapiPlayer? _wasapi;
     private int _expectedIntentionalStops;
+    private volatile bool _outputStarted;
+    private int _outputStopEpoch;
     private PcmRingBuffer? _ring;
     private RenderWaveProvider? _renderProvider;
     private int _outRate = 48000;
@@ -191,6 +193,8 @@ internal sealed class NativeAudioBackend : IAudioBackend
         _duration = null;
         _activeStream = null;
         _wantPlay = autoplay;
+        _outputStarted = false;
+        Interlocked.Increment(ref _outputStopEpoch);
         _audioStartedForGen = false;
         _endedSignaledForGen = false;
         _buffering = false;
@@ -265,6 +269,8 @@ internal sealed class NativeAudioBackend : IAudioBackend
     {
         if (_usingFallback && _fallback is not null) { _fallback.Pause(); return; }
         _wantPlay = false;
+        _outputStarted = false;
+        Interlocked.Increment(ref _outputStopEpoch);
         if (_state is EngineState.Playing or EngineState.Loading) SetState(EngineState.Paused);
         Do(() =>
         {
@@ -424,7 +430,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
             float[] chunk = new float[2048 * outCh];
             var transitions = new List<TrackTransition>(2);
             int seenNextVersion = -1;
-            bool outputStarted = false;
+            int startQueuedEpoch = -1;
             int minStartFrames = Math.Max(1024, outRate / 20); // ~50 ms before unpausing WASAPI
 
             while (!ct.IsCancellationRequested && gen == Volatile.Read(ref _generation))
@@ -537,14 +543,19 @@ internal sealed class NativeAudioBackend : IAudioBackend
                         }
 
                         // Start WASAPI output as soon as ~50 ms is buffered and playback is wanted
-                        if (_wantPlay && !outputStarted && ring.AvailableFrames >= minStartFrames)
+                        // (covers initial load as well as resuming after Pause + Seek cleared the ring)
+                        if (_wantPlay && !_outputStarted && ring.AvailableFrames >= minStartFrames)
                         {
-                            outputStarted = true;
-                            Do(() =>
+                            int epoch = Volatile.Read(ref _outputStopEpoch);
+                            if (startQueuedEpoch != epoch)
                             {
-                                if (gen != Volatile.Read(ref _generation) || !_wantPlay) return;
-                                StartOutputLocked();
-                            });
+                                startQueuedEpoch = epoch;
+                                Do(() =>
+                                {
+                                    if (gen != Volatile.Read(ref _generation) || !_wantPlay || _outputStarted) return;
+                                    StartOutputLocked();
+                                });
+                            }
                         }
                         else if (_buffering && _wantPlay && ring.AvailableFrames >= minStartFrames)
                         {
@@ -562,19 +573,36 @@ internal sealed class NativeAudioBackend : IAudioBackend
                     {
                         ring.MarkEof();
                         // Very short track (< 50 ms) that already hit EOF: still start WASAPI so it plays & fires Ended
-                        if (_wantPlay && !outputStarted)
+                        if (_wantPlay && !_outputStarted)
                         {
-                            outputStarted = true;
-                            Do(() =>
+                            int epoch = Volatile.Read(ref _outputStopEpoch);
+                            if (startQueuedEpoch != epoch)
                             {
-                                if (gen != Volatile.Read(ref _generation) || !_wantPlay) return;
-                                StartOutputLocked();
-                            });
+                                startQueuedEpoch = epoch;
+                                Do(() =>
+                                {
+                                    if (gen != Volatile.Read(ref _generation) || !_wantPlay || _outputStarted) return;
+                                    StartOutputLocked();
+                                });
+                            }
                         }
                     }
                 }
 
-                // 4. Ring is full or at EOF: sleep until consumer frees space or Seek/SetNext/Stop wakes us
+                // 4. Ring is full or at EOF: ensure output is running if playback was requested, then sleep
+                if (_wantPlay && !_outputStarted && (ring.AvailableFrames >= minStartFrames || ring.ProducerEof))
+                {
+                    int epoch = Volatile.Read(ref _outputStopEpoch);
+                    if (startQueuedEpoch != epoch)
+                    {
+                        startQueuedEpoch = epoch;
+                        Do(() =>
+                        {
+                            if (gen != Volatile.Read(ref _generation) || !_wantPlay || _outputStarted) return;
+                            StartOutputLocked();
+                        });
+                    }
+                }
                 _wakeDecode.Reset();
                 if (Interlocked.Read(ref _pendingSeekBits) != NoPendingSeek) continue;
                 try { _wakeDecode.Wait(25, ct); }
@@ -913,11 +941,13 @@ internal sealed class NativeAudioBackend : IAudioBackend
             if (_headlessMode)
             {
                 _headlessClock ??= new Timer(_ => PumpHeadless(), null, 20, 20);
+                _outputStarted = true;
                 return;
             }
             if (_wasapi is null) CreateOutputLocked();
             if (_wasapi is not null && _wasapi.PlaybackState != PlaybackState.Playing)
                 _wasapi.Play();
+            _outputStarted = true;
         }
     }
 
@@ -925,6 +955,8 @@ internal sealed class NativeAudioBackend : IAudioBackend
     {
         lock (_outputLock)
         {
+            _outputStarted = false;
+            Interlocked.Increment(ref _outputStopEpoch);
             _headlessClock?.Dispose();
             _headlessClock = null;
             if (_wasapi is not null && _wasapi.PlaybackState == PlaybackState.Playing)
@@ -936,6 +968,8 @@ internal sealed class NativeAudioBackend : IAudioBackend
     {
         lock (_outputLock)
         {
+            _outputStarted = false;
+            Interlocked.Increment(ref _outputStopEpoch);
             _headlessClock?.Dispose();
             _headlessClock = null;
             if (_wasapi is not null && _wasapi.PlaybackState != PlaybackState.Stopped)
@@ -948,6 +982,8 @@ internal sealed class NativeAudioBackend : IAudioBackend
 
     private void DisposeOutputLocked()
     {
+        _outputStarted = false;
+        Interlocked.Increment(ref _outputStopEpoch);
         _headlessClock?.Dispose();
         _headlessClock = null;
         var old = _wasapi;
