@@ -21,7 +21,7 @@ class Settings(private val prefs: SharedPreferences) {
         set(v) = prefs.edit { putString("order", v.name) }
 
     var replayGain: ReplayGainMode
-        get() = enumOr(prefs.getString("replayGain", null), ReplayGainMode.Off)
+        get() = enumOr(prefs.getString("replayGain", null), ReplayGainMode.Album)
         set(v) = prefs.edit { putString("replayGain", v.name) }
 
     var wifiQuality: AudioQuality

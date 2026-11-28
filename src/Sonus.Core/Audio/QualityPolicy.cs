@@ -145,6 +145,7 @@ public static class QualityPolicy
     /// Computes the linear amplitude multiplier for loudness normalization.
     /// Uses server-measured EBU R128 loudness when available (with true-peak protection so positive boost cannot clip),
     /// falling back to ReplayGain tags (referenced to -18 LUFS) when EBU R128 metadata is unavailable.
+    /// Whenever no valid peak value is available, positive boost is capped at 1.0 (attenuation-only) to prevent clipping.
     /// </summary>
     public static double ComputeLoudnessGain(
         LoudnessLevel level,
@@ -152,7 +153,9 @@ public static class QualityPolicy
         LoudnessInfo? loudness,
         double? rgAlbum,
         double? rgTrack,
-        bool allowBoost = true)
+        bool allowBoost = true,
+        double? rgAlbumPeak = null,
+        double? rgTrackPeak = null)
     {
         if (TargetLufs(level) is not { } target) return 1.0;
 
@@ -168,20 +171,27 @@ public static class QualityPolicy
             if (measured is { } m && double.IsFinite(m))
             {
                 double linear = Math.Pow(10.0, (target - m) / 20.0);
-                // True-peak ceiling keeps positive loudness boost from clipping digital full scale
-                if (peak is { } p && double.IsFinite(p) && p > 0.0001 && linear * p > 1.0)
-                    linear = 1.0 / p;
-                return Math.Clamp(linear, 0.05, allowBoost ? 4.0 : 1.0);
+                bool hasPeak = peak is { } p && double.IsFinite(p) && p > 0.0001;
+                if (hasPeak && linear * peak!.Value > 1.0)
+                    linear = 1.0 / peak.Value;
+                // Without peak information, never boost above 1.0 (attenuate-only)
+                double maxGain = allowBoost && hasPeak ? 4.0 : 1.0;
+                return Math.Clamp(linear, 0.05, maxGain);
             }
         }
 
         double? rg = mode == LoudnessMode.Album ? rgAlbum ?? rgTrack : rgTrack ?? rgAlbum;
         if (rg is { } g && double.IsFinite(g))
         {
+            double? rgPeak = mode == LoudnessMode.Album ? rgAlbumPeak ?? rgTrackPeak : rgTrackPeak ?? rgAlbumPeak;
             // ReplayGain tags target -18 LUFS; shift relative to the selected target level
             double db = g + (target - (-18.0));
             double linear = Math.Pow(10.0, db / 20.0);
-            return Math.Clamp(linear, 0.05, allowBoost ? 4.0 : 1.0);
+            bool hasPeak = rgPeak is { } p && double.IsFinite(p) && p > 0.0001;
+            if (hasPeak && linear * rgPeak!.Value > 1.0)
+                linear = 1.0 / rgPeak.Value;
+            double maxGain = allowBoost && hasPeak ? 4.0 : 1.0;
+            return Math.Clamp(linear, 0.05, maxGain);
         }
 
         return 1.0;

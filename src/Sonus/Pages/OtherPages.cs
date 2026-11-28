@@ -425,7 +425,23 @@ public sealed class SettingsPage : View
         AutomationProperties.SetName(loudModeBox, "均衡方式");
         loudModeBox.Visibility = music.LoudnessLevel == Core.Audio.LoudnessLevel.Off ? Visibility.Collapsed : Visibility.Visible;
         quality.Children.Add(loudModeBox);
-        var loudNote = Ui.Text("按曲库响度统一不同专辑的音量（安静 −18 / 正常 −14 / 大声 −11 LUFS），带防削波峰值保护；服务器无响度数据时回退到回放增益标签。", "MutedTextStyle");
+
+        var rgButtons = new Dictionary<ReplayGainMode, RadioButton>();
+        var rgRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 20 };
+        foreach (var (mode, label) in new[] { (ReplayGainMode.Album, "按专辑"), (ReplayGainMode.Track, "按音轨"), (ReplayGainMode.Off, "不使用") })
+        {
+            var rb = new RadioButton { Content = label, GroupName = "ReplayGain", MinWidth = 0, IsChecked = mode == music.ReplayGain };
+            AutomationProperties.SetName(rb, $"回放增益：{label}");
+            rb.Checked += (_, _) => { if (!syncingQuality && mode != music.ReplayGain) music.SetReplayGain(mode); };
+            rgRow.Children.Add(rb);
+            rgButtons[mode] = rb;
+        }
+        var rgBox = Ui.Column(6, Ui.Text("回放增益", size: 14, foreground: Ui.Brush("TextPrimaryBrush")), rgRow);
+        AutomationProperties.SetName(rgBox, "回放增益");
+        rgBox.Visibility = music.LoudnessLevel == Core.Audio.LoudnessLevel.Off ? Visibility.Visible : Visibility.Collapsed;
+        quality.Children.Add(rgBox);
+
+        var loudNote = Ui.Text("按曲库响度统一不同专辑的音量（安静 −18 / 正常 −14 / 大声 −11 LUFS），带防削波峰值保护；开启音量均衡后接管回放增益，关闭时恢复使用上方的回放增益设置。", "MutedTextStyle");
         loudNote.TextWrapping = TextWrapping.Wrap;
         quality.Children.Add(loudNote);
 
@@ -436,7 +452,10 @@ public sealed class SettingsPage : View
             if (cellButtons.TryGetValue(music.CellularQuality, out var cb)) cb.IsChecked = true;
             if (loudLevelButtons.TryGetValue(music.LoudnessLevel, out var lb)) lb.IsChecked = true;
             if (loudModeButtons.TryGetValue(music.LoudnessMode, out var mb)) mb.IsChecked = true;
-            loudModeBox.Visibility = music.LoudnessLevel == Core.Audio.LoudnessLevel.Off ? Visibility.Collapsed : Visibility.Visible;
+            if (rgButtons.TryGetValue(music.ReplayGain, out var rgb)) rgb.IsChecked = true;
+            bool loudOff = music.LoudnessLevel == Core.Audio.LoudnessLevel.Off;
+            loudModeBox.Visibility = loudOff ? Visibility.Collapsed : Visibility.Visible;
+            rgBox.Visibility = loudOff ? Visibility.Visible : Visibility.Collapsed;
             syncingQuality = false;
         }
         On(() => music.PlayerChanged += SyncQuality, () => music.PlayerChanged -= SyncQuality);

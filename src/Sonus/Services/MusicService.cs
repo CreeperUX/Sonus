@@ -572,7 +572,6 @@ public sealed class MusicService : IDisposable
     {
         if (LoudnessLevel == level) return;
         LoudnessLevel = level; _settings.LoudnessLevel = level;
-        if (level != LoudnessLevel.Off && ReplayGain != ReplayGainMode.Off) { ReplayGain = ReplayGainMode.Off; _settings.ReplayGain = ReplayGainMode.Off; }
         _settings.Save();
         ApplyVolume();
         PlayerChanged?.Invoke();
@@ -672,7 +671,8 @@ public sealed class MusicService : IDisposable
             Engine.Volume = Volume;
             Engine.GainMultiplier = QualityPolicy.ComputeLoudnessGain(
                 LoudnessLevel, LoudnessMode, loudness, track?.AlbumGain, track?.TrackGain,
-                allowBoost: Engine.Core == AudioCore.Native);
+                allowBoost: Engine.Core == AudioCore.Native,
+                rgAlbumPeak: track?.AlbumPeak, rgTrackPeak: track?.TrackPeak);
         }
         else
         {

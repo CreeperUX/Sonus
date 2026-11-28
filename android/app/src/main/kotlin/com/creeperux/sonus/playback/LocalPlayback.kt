@@ -175,9 +175,6 @@ class LocalPlayback(
             if (field == v) return
             field = v
             settings.loudnessLevel = v
-            if (v != LoudnessLevel.Off && replayGain != ReplayGainMode.Off) {
-                replayGain = ReplayGainMode.Off
-            }
             applyVolume(current)
         }
 
@@ -1030,6 +1027,8 @@ class LocalPlayback(
                 rgAlbum = t?.albumGain,
                 rgTrack = t?.trackGain,
                 allowBoost = true,
+                rgAlbumPeak = t?.albumPeak,
+                rgTrackPeak = t?.trackPeak,
             )
             if (linear <= 1.0) {
                 exo.volume = linear.toFloat().coerceIn(0f, 1f)

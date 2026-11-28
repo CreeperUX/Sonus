@@ -36,6 +36,11 @@ export function settingsView(holder, route, ctx) {
     options: Object.entries(t.loudnessModes).map(([value, label]) => ({ value, label })),
     onChange: e => ctx.run(a.setLoudnessMode(e.value)) }, ctx.S));
   loudModeRow.hidden = (ctx.player.loudnessLevel ?? 'off') === 'off';
+  const rgRow = row(qual);
+  const rg = bag.add(UI.createRadioGroup(rgRow, { label: t.replayGainMode, value: ctx.player.replayGain ?? 'album', orientation: 'horizontal',
+    options: ['album', 'track', 'off'].map(value => ({ value, label: t.rgModes[value] })),
+    onChange: e => ctx.run(a.setReplayGain(e.value)) }, ctx.S));
+  rgRow.hidden = (ctx.player.loudnessLevel ?? 'off') !== 'off';
   const lNote = row(qual, 'cm-set-note'); lNote.append(ic('info'), h('span', {}, s.loudnessNote));
 
   bag.add(ctx.on('player', ({ player, prev }) => {
@@ -45,9 +50,12 @@ export function settingsView(holder, route, ctx) {
     if (player.cellularQuality !== prev?.cellularQuality) cellQ.update({ value: player.cellularQuality ?? 'auto' });
     if (player.loudnessLevel !== prev?.loudnessLevel) {
       loudLvl.update({ value: player.loudnessLevel ?? 'off' });
-      loudModeRow.hidden = (player.loudnessLevel ?? 'off') === 'off';
+      const loudOff = (player.loudnessLevel ?? 'off') === 'off';
+      loudModeRow.hidden = loudOff;
+      rgRow.hidden = !loudOff;
     }
     if (player.loudnessMode !== prev?.loudnessMode) loudMode.update({ value: player.loudnessMode ?? 'album' });
+    if (player.replayGain !== prev?.replayGain) rg.update({ value: player.replayGain ?? 'album' });
   }));
 
   // ------------------------------------------------ output device

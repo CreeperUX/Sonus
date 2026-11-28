@@ -148,6 +148,7 @@ object QualityPolicy {
     /**
      * Computes the linear amplitude multiplier for loudness normalization using server EBU R128 loudness (with
      * true-peak clipping protection), falling back to ReplayGain tags referenced to -18 LUFS.
+     * Whenever no valid peak value is available, positive boost is capped at 1.0 (attenuation-only) to prevent clipping.
      */
     fun computeLoudnessGain(
         level: LoudnessLevel,
@@ -156,6 +157,8 @@ object QualityPolicy {
         rgAlbum: Double?,
         rgTrack: Double?,
         allowBoost: Boolean = true,
+        rgAlbumPeak: Double? = null,
+        rgTrackPeak: Double? = null,
     ): Double {
         val target = targetLufs(level) ?: return 1.0
 
@@ -164,18 +167,26 @@ object QualityPolicy {
             val peak = if (mode == LoudnessMode.Album) loudness.albumPeak ?: loudness.trackPeak else loudness.trackPeak ?: loudness.albumPeak
             if (measured != null && measured.isFinite()) {
                 var linear = 10.0.pow((target - measured) / 20.0)
-                if (peak != null && peak.isFinite() && peak > 0.0001 && linear * peak > 1.0) {
+                val hasPeak = peak != null && peak.isFinite() && peak > 0.0001
+                if (hasPeak && linear * peak!! > 1.0) {
                     linear = 1.0 / peak
                 }
-                return linear.coerceIn(0.05, if (allowBoost) 4.0 else 1.0)
+                val maxGain = if (allowBoost && hasPeak) 4.0 else 1.0
+                return linear.coerceIn(0.05, maxGain)
             }
         }
 
         val rg = if (mode == LoudnessMode.Album) rgAlbum ?: rgTrack else rgTrack ?: rgAlbum
         if (rg != null && rg.isFinite()) {
+            val rgPeak = if (mode == LoudnessMode.Album) rgAlbumPeak ?: rgTrackPeak else rgTrackPeak ?: rgAlbumPeak
             val db = rg + (target - (-18.0))
-            val linear = 10.0.pow(db / 20.0)
-            return linear.coerceIn(0.05, if (allowBoost) 4.0 else 1.0)
+            var linear = 10.0.pow(db / 20.0)
+            val hasPeak = rgPeak != null && rgPeak.isFinite() && rgPeak > 0.0001
+            if (hasPeak && linear * rgPeak!! > 1.0) {
+                linear = 1.0 / rgPeak
+            }
+            val maxGain = if (allowBoost && hasPeak) 4.0 else 1.0
+            return linear.coerceIn(0.05, maxGain)
         }
 
         return 1.0

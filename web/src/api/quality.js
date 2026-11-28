@@ -74,8 +74,18 @@ export function buildStreamParams({
  * Computes the linear amplitude multiplier for loudness normalization.
  * Uses server-measured EBU R128 loudness when available (with true-peak clipping protection), falling back to
  * ReplayGain tags referenced to -18 LUFS when EBU R128 metadata is unavailable.
+ * Whenever no valid peak value is available, positive boost is capped at 1.0 (attenuation-only) to prevent clipping.
  */
-export function computeLoudnessGain({ level = 'off', mode = 'album', loudness = null, rgAlbum = null, rgTrack = null, allowBoost = true }) {
+export function computeLoudnessGain({
+  level = 'off',
+  mode = 'album',
+  loudness = null,
+  rgAlbum = null,
+  rgTrack = null,
+  rgAlbumPeak = null,
+  rgTrackPeak = null,
+  allowBoost = true,
+}) {
   const target = TARGET_LUFS[level];
   if (target == null) return 1;
 
@@ -84,18 +94,26 @@ export function computeLoudnessGain({ level = 'off', mode = 'album', loudness = 
     const peak = mode === 'album' ? (loudness.albumPeak ?? loudness.trackPeak) : (loudness.trackPeak ?? loudness.albumPeak);
     if (typeof measured === 'number' && Number.isFinite(measured)) {
       let linear = 10 ** ((target - measured) / 20);
-      if (typeof peak === 'number' && Number.isFinite(peak) && peak > 0.0001 && linear * peak > 1) {
+      const hasPeak = typeof peak === 'number' && Number.isFinite(peak) && peak > 0.0001;
+      if (hasPeak && linear * peak > 1) {
         linear = 1 / peak;
       }
-      return Math.max(0.05, Math.min(allowBoost ? 4.0 : 1.0, linear));
+      const maxGain = allowBoost && hasPeak ? 4.0 : 1.0;
+      return Math.max(0.05, Math.min(maxGain, linear));
     }
   }
 
   const rg = mode === 'album' ? (rgAlbum ?? rgTrack) : (rgTrack ?? rgAlbum);
   if (typeof rg === 'number' && Number.isFinite(rg)) {
+    const rgPeak = mode === 'album' ? (rgAlbumPeak ?? rgTrackPeak) : (rgTrackPeak ?? rgAlbumPeak);
     const db = rg + (target - (-18));
-    const linear = 10 ** (db / 20);
-    return Math.max(0.05, Math.min(allowBoost ? 4.0 : 1.0, linear));
+    let linear = 10 ** (db / 20);
+    const hasPeak = typeof rgPeak === 'number' && Number.isFinite(rgPeak) && rgPeak > 0.0001;
+    if (hasPeak && linear * rgPeak > 1) {
+      linear = 1 / rgPeak;
+    }
+    const maxGain = allowBoost && hasPeak ? 4.0 : 1.0;
+    return Math.max(0.05, Math.min(maxGain, linear));
   }
 
   return 1;

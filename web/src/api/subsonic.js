@@ -214,7 +214,12 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       codec, bitrate: s.bitRate || 0, sampleRate: s.samplingRate || 0, bitDepth: lossy || codec.startsWith('DSD') ? (codec.startsWith('DSD') ? 1 : 0) : (s.bitDepth || 0), channels: s.channelCount || 2,
       path: s.path || '', size: s.size || 0, added: Date.parse(s.created) || 0, playCount: s.playCount || 0, lastPlayed: s.played ? Date.parse(s.played) || null : null,
       liked: !!s.starred, starredAt: s.starred ? Date.parse(s.starred) || 0 : 0,
-      replayGain: { track: s.replayGain?.trackGain ?? null, album: s.replayGain?.albumGain ?? null }, label: al?.label ?? '', instrumental: false,
+      replayGain: {
+        track: s.replayGain?.trackGain ?? null,
+        album: s.replayGain?.albumGain ?? null,
+        trackPeak: s.replayGain?.trackPeak ?? null,
+        albumPeak: s.replayGain?.albumPeak ?? null,
+      }, label: al?.label ?? '', instrumental: false,
       suffix: lower(s.suffix), contentType: s.contentType || '', coverArt: s.coverArt || al?.coverArt || null,
     };
   }
@@ -301,7 +306,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   const player = {
     trackId: null, state: 'stopped', error: null, position: 0, duration: null,
     volume: storage.get('sonus.volume') ?? 0.8, muted: false, order: 'default', stopAfterCurrent: false,
-    replayGain: storage.get('sonus.replaygain') ?? 'off',
+    replayGain: storage.get('sonus.replaygain') ?? 'album',
     wifiQuality: storage.get('sonus.quality.wifi') ?? 'auto',
     cellularQuality: storage.get('sonus.quality.cellular') ?? 'auto',
     loudnessLevel: storage.get('sonus.loudness.level') ?? 'off',
@@ -420,6 +425,8 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
         loudness,
         rgAlbum: t?.replayGain?.album ?? null,
         rgTrack: t?.replayGain?.track ?? null,
+        rgAlbumPeak: t?.replayGain?.albumPeak ?? null,
+        rgTrackPeak: t?.replayGain?.trackPeak ?? null,
         allowBoost: true,
       });
       const scaled = player.volume * g;
@@ -907,7 +914,6 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     },
     async setLoudnessLevel(level) {
       player.loudnessLevel = level; storage.set('sonus.loudness.level', level);
-      if (level !== 'off' && player.replayGain !== 'off') { player.replayGain = 'off'; storage.set('sonus.replaygain', 'off'); }
       applyVolume(); pushPlayer();
     },
     async setLoudnessMode(mode) { player.loudnessMode = mode; storage.set('sonus.loudness.mode', mode); applyVolume(); pushPlayer(); },

@@ -37,6 +37,7 @@ import com.creeperux.sonus.core.Formats
 import com.creeperux.sonus.core.LoudnessLevel
 import com.creeperux.sonus.core.LoudnessMode
 import com.creeperux.sonus.core.PlaybackOrder
+import com.creeperux.sonus.core.ReplayGainMode
 import com.creeperux.sonus.data.ThemeMode
 import com.creeperux.sonus.ui.LocalGraph
 import com.creeperux.sonus.ui.LocalPlayer
@@ -62,6 +63,7 @@ fun SettingsScreen() {
     var cellularQuality by remember { mutableStateOf(player.cellularQuality) }
     var loudnessLevel by remember { mutableStateOf(player.loudnessLevel) }
     var loudnessMode by remember { mutableStateOf(player.loudnessMode) }
+    var replayGain by remember { mutableStateOf(player.replayGain) }
     var alwaysOriginal by remember { mutableStateOf(player.alwaysOriginal) }
     val context = LocalContext.current
     Column(Modifier.fillMaxSize().pageTop().verticalScroll(rememberScrollState()).padding(16.dp).testTag("settings"), verticalArrangement = Arrangement.spacedBy(20.dp)) {
@@ -122,9 +124,20 @@ fun SettingsScreen() {
                         Chip(label, loudnessMode == m, { loudnessMode = m; player.loudnessMode = m }, Modifier.testTag("loudness-mode-${m.name}"))
                     }
                 }
+            } else {
+                Label("回放增益")
+                Wrap {
+                    listOf(
+                        ReplayGainMode.Album to "按专辑",
+                        ReplayGainMode.Track to "按音轨",
+                        ReplayGainMode.Off to "不使用",
+                    ).forEach { (m, label) ->
+                        Chip(label, replayGain == m, { replayGain = m; player.replayGain = m }, Modifier.testTag("replay-gain-${m.name}"))
+                    }
+                }
             }
             Text(
-                "按曲库响度统一不同专辑的音量（安静 −18 / 正常 −14 / 大声 −11 LUFS），带防削波峰值保护；无响度数据时回退到回放增益标签。",
+                "按曲库响度统一不同专辑的音量（安静 −18 / 正常 −14 / 大声 −11 LUFS），带防削波峰值保护；开启音量均衡后接管回放增益，关闭时恢复使用回放增益设置。",
                 style = Sonus.type.bodySmall,
                 color = c.textMuted,
             )
