@@ -409,6 +409,11 @@ impl Worker {
     }
 
     async fn generate_one(&self, row: &Row, want: &WantedSong) {
+        // Check source stamp BEFORE spawning ffmpeg so modified files never re-encode in a loop.
+        if Stamp::of(&want.path).ok().as_ref() != Some(&want.stamp) {
+            self.defer_stale_rendition(row);
+            return;
+        }
         let Some(final_path) = rendition_path(&self.dir, &row.song_id, &row.version, row.tier) else {
             return;
         };
@@ -431,10 +436,9 @@ impl Worker {
         let _ = tokio::fs::remove_file(&ready_part).await;
 
         // Verify source file did not change mid-encode
-        if result.is_ok() && Stamp::of(&want.path).ok().as_ref() != Some(&want.stamp) {
+        if Stamp::of(&want.path).ok().as_ref() != Some(&want.stamp) {
             let _ = tokio::fs::remove_file(&final_path).await;
-            let now = (self.clock)().timestamp();
-            let _ = self.ledger.mark_attempt_failed(&row.song_id, &row.version, row.tier, row.failures, now + 60, false, "source changed");
+            self.defer_stale_rendition(row);
             return;
         }
 
@@ -521,6 +525,11 @@ impl Worker {
     }
 
     async fn measure_loudness_one(&self, item: &TrackLoudness, want: &WantedSong) {
+        // Check source stamp BEFORE spawning ffmpeg so modified files never loop until the next reconcile.
+        if Stamp::of(&want.path).ok().as_ref() != Some(&want.stamp) {
+            self.defer_stale_loudness(item);
+            return;
+        }
         // Measure loudness from the clean lossless FLAC if DSD and ready, else source file
         let src_path = if want.dsd {
             rendition_path(&self.dir, &want.song_id, &want.version, Tier::Lossless).filter(|p| p.is_file()).unwrap_or_else(|| want.path.clone())
@@ -533,22 +542,49 @@ impl Worker {
         };
         let args = loudness_args(&input);
         match run_ffmpeg(&self.ffmpeg, &args, None).await {
-            Ok(stderr) => match audio_meta::parse_ebur128(&stderr) {
-                Some(Loudness { lufs, peak }) => {
-                    if Stamp::of(&want.path).ok().as_ref() != Some(&want.stamp) {
-                        return;
-                    }
-                    let now = (self.clock)().timestamp();
-                    if let Err(e) = self.ledger.record_track_loudness(&item.song_id, &item.version, &want.album_id, lufs, peak, now) {
-                        warn!(song_id = %item.song_id, "playback library: cannot save loudness: {e}");
-                    } else {
-                        debug!(song_id = %item.song_id, lufs, peak, "playback library: measured EBU R128 loudness");
-                    }
+            Ok(stderr) => {
+                if Stamp::of(&want.path).ok().as_ref() != Some(&want.stamp) {
+                    self.defer_stale_loudness(item);
+                    return;
                 }
-                None => self.record_loudness_error(item, "ebur128 produced no loudness summary"),
-            },
-            Err(why) => self.record_loudness_error(item, &why),
+                match audio_meta::parse_ebur128(&stderr) {
+                    Some(Loudness { lufs, peak }) => {
+                        let now = (self.clock)().timestamp();
+                        if let Err(e) = self.ledger.record_track_loudness(&item.song_id, &item.version, &want.album_id, lufs, peak, now) {
+                            warn!(song_id = %item.song_id, "playback library: cannot save loudness: {e}");
+                        } else {
+                            debug!(song_id = %item.song_id, lufs, peak, "playback library: measured EBU R128 loudness");
+                        }
+                    }
+                    None => self.record_loudness_error(item, "ebur128 produced no loudness summary"),
+                }
+            }
+            Err(why) => {
+                if Stamp::of(&want.path).ok().as_ref() != Some(&want.stamp) {
+                    self.defer_stale_loudness(item);
+                    return;
+                }
+                self.record_loudness_error(item, &why);
+            }
         }
+    }
+
+    fn defer_stale_rendition(&self, row: &Row) {
+        self.known.lock().expect("known songs lock").remove(&(row.song_id.clone(), row.version.clone()));
+        self.said.lock().expect("said lock").reconcile_needed = true;
+        let now = (self.clock)().timestamp();
+        let defer_until = now + RECONCILE_EVERY.as_secs() as i64;
+        let _ = self.ledger.mark_attempt_failed(&row.song_id, &row.version, row.tier, row.failures, defer_until, false, "source changed; awaiting reconcile");
+        debug!(song_id = %row.song_id, tier = row.tier.as_str(), "playback library: source changed, deferring rendition until reconcile");
+    }
+
+    fn defer_stale_loudness(&self, item: &TrackLoudness) {
+        self.known.lock().expect("known songs lock").remove(&(item.song_id.clone(), item.version.clone()));
+        self.said.lock().expect("said lock").reconcile_needed = true;
+        let now = (self.clock)().timestamp();
+        let defer_until = now + RECONCILE_EVERY.as_secs() as i64;
+        let _ = self.ledger.mark_loudness_failed(&item.song_id, &item.version, item.failures, defer_until, false, "source changed; awaiting reconcile");
+        debug!(song_id = %item.song_id, "playback library: source changed, deferring loudness until reconcile");
     }
 
     fn record_rendition_error(&self, row: &Row, why: &str) {
