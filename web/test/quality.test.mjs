@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   resolveTier,
   browserCanPlayTier,
+  buildStreamParams,
   computeLoudnessGain,
   formatSampleRate,
   formatQualityBadge,
@@ -60,6 +61,36 @@ test('computeLoudnessGain handles EBU R128, peak protection, and ReplayGain fall
   // ReplayGain fallback relative to -18 LUFS
   assert.ok(Math.abs(computeLoudnessGain({ level: 'quiet', mode: 'track', rgTrack: -6 }) - 10 ** (-6 / 20)) < 0.005);
   assert.ok(Math.abs(computeLoudnessGain({ level: 'normal', mode: 'track', rgTrack: -6 }) - 10 ** (-2 / 20)) < 0.005);
+
+  // Missing peak must cap positive boost at 1.0 (attenuation-only)
+  const noPeak = { trackLufs: -24, trackPeak: null, albumLufs: -24, albumPeak: null };
+  assert.equal(computeLoudnessGain({ level: 'loud', mode: 'track', loudness: noPeak, allowBoost: true }), 1.0);
+  assert.equal(computeLoudnessGain({ level: 'loud', mode: 'track', rgTrack: 0, allowBoost: true }), 1.0);
+
+  // With ReplayGain peak provided (0.5), safe boost up to 2.0x is permitted
+  assert.ok(Math.abs(computeLoudnessGain({ level: 'loud', mode: 'track', rgTrack: 0, rgTrackPeak: 0.5, allowBoost: true }) - 2.0) < 0.001);
+});
+
+test('buildStreamParams sends fallback format=opus on unplayable files and falls back under alwaysOriginal', () => {
+  const audioEl = { canPlayType: m => (m === 'audio/flac' || m === 'audio/ogg; codecs=opus' ? 'probably' : '') };
+  const wv = { id: 'wv1', suffix: 'wv' };
+  const flac = { id: 'f1', suffix: 'flac' };
+
+  const pendingWv = buildStreamParams({ track: wv, setting: 'auto', metered: false, alwaysOriginal: false, serverHasRenditions: true, canPlayTrack: false, audioEl });
+  assert.deepEqual(pendingWv.params, { id: 'wv1', sonusQuality: 'lossless', format: 'opus', maxBitRate: 320 });
+  assert.equal(pendingWv.requestedTier, 'lossless');
+
+  const origWv = buildStreamParams({ track: wv, setting: 'auto', metered: false, alwaysOriginal: true, serverHasRenditions: true, canPlayTrack: false, audioEl });
+  assert.deepEqual(origWv.params, { id: 'wv1', format: 'opus', maxBitRate: 320 });
+  assert.equal(origWv.requestedTier, null);
+
+  const origFlac = buildStreamParams({ track: flac, setting: 'auto', metered: false, alwaysOriginal: true, serverHasRenditions: true, canPlayTrack: true, audioEl });
+  assert.deepEqual(origFlac.params, { id: 'f1', sonusQuality: 'original' });
+  assert.equal(origFlac.requestedTier, 'original');
+
+  const plainWv = buildStreamParams({ track: wv, setting: 'auto', metered: false, alwaysOriginal: false, serverHasRenditions: false, canPlayTrack: false, audioEl });
+  assert.deepEqual(plainWv.params, { id: 'wv1', format: 'opus', maxBitRate: 320 });
+  assert.equal(plainWv.requestedTier, null);
 });
 
 test('formatQualityBadge formats zh-CN and en badges from renditions and track metadata', () => {

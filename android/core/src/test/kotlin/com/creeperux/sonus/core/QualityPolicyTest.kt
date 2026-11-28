@@ -45,6 +45,31 @@ class QualityPolicyTest {
         // ReplayGain fallback relative to -18 LUFS
         assertThat(QualityPolicy.computeLoudnessGain(LoudnessLevel.Quiet, LoudnessMode.Track, null, -8.0, -6.0)).isWithin(0.01).of(0.501)
         assertThat(QualityPolicy.computeLoudnessGain(LoudnessLevel.Normal, LoudnessMode.Track, null, -8.0, -6.0)).isWithin(0.01).of(0.794)
+
+        // Missing peak must cap boost at 1.0 (attenuation-only)
+        val noPeak = LoudnessInfo(trackLufs = -24.0, trackPeak = null, albumLufs = -24.0, albumPeak = null)
+        assertThat(QualityPolicy.computeLoudnessGain(LoudnessLevel.Loud, LoudnessMode.Track, noPeak, null, null, allowBoost = true)).isWithin(0.001).of(1.0)
+        assertThat(QualityPolicy.computeLoudnessGain(LoudnessLevel.Loud, LoudnessMode.Track, null, 0.0, 0.0, allowBoost = true)).isWithin(0.001).of(1.0)
+
+        // With ReplayGain peak provided (0.5), safe boost up to 2.0x is permitted
+        assertThat(QualityPolicy.computeLoudnessGain(LoudnessLevel.Loud, LoudnessMode.Track, null, 0.0, 0.0, allowBoost = true, rgTrackPeak = 0.5)).isWithin(0.001).of(2.0)
+    }
+
+    @Test
+    fun resolveStreamRequestHandlesUnplayableFormatsAndAlwaysOriginal() {
+        for (ext in listOf("wv", "wma", "dsf", "ape")) {
+            val r = QualityPolicy.resolveStreamRequest(ext, AudioQuality.Auto, metered = false, alwaysOriginal = false, autoDowngradeSteps = 0, serverHasRenditions = true)
+            assertThat(r.sonusQuality).isEqualTo("lossless")
+            assertThat(r.transcodeTo).isEqualTo("mp3")
+
+            val orig = QualityPolicy.resolveStreamRequest(ext, AudioQuality.Auto, metered = false, alwaysOriginal = true, autoDowngradeSteps = 0, serverHasRenditions = true)
+            assertThat(orig.sonusQuality).isNull()
+            assertThat(orig.transcodeTo).isEqualTo("mp3")
+        }
+
+        val flacOrig = QualityPolicy.resolveStreamRequest("flac", AudioQuality.Auto, metered = false, alwaysOriginal = true, autoDowngradeSteps = 0, serverHasRenditions = true)
+        assertThat(flacOrig.sonusQuality).isEqualTo("original")
+        assertThat(flacOrig.transcodeTo).isNull()
     }
 
     @Test
@@ -123,6 +148,11 @@ class QualityPolicyTest {
         val streamUrl = client.streamUrl("s1", sonusQuality = "high")
         assertThat(streamUrl).contains("sonusQuality=high")
         assertThat(streamUrl).doesNotContain("maxBitRate")
+
+        val fallbackUrl = client.streamUrl("s1", transcodeTo = "mp3", sonusQuality = "lossless")
+        assertThat(fallbackUrl).contains("sonusQuality=lossless")
+        assertThat(fallbackUrl).contains("format=mp3")
+        assertThat(fallbackUrl).contains("maxBitRate=320")
 
         val map = client.getSonusRenditions(listOf("s1"))
         assertThat(seenUrl).contains("getSonusRenditions.view")

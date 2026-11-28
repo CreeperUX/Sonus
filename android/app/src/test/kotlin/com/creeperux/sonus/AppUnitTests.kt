@@ -102,6 +102,7 @@ class LoginStoreTest {
         val prefs = context.getSharedPreferences("test-quality-settings", Context.MODE_PRIVATE)
         prefs.edit().clear().commit()
         val s1 = com.creeperux.sonus.data.Settings(prefs)
+        assertThat(s1.replayGain).isEqualTo(com.creeperux.sonus.core.ReplayGainMode.Album)
         assertThat(s1.wifiQuality).isEqualTo(com.creeperux.sonus.core.AudioQuality.Auto)
         assertThat(s1.cellularQuality).isEqualTo(com.creeperux.sonus.core.AudioQuality.Auto)
         assertThat(s1.loudnessLevel).isEqualTo(com.creeperux.sonus.core.LoudnessLevel.Off)

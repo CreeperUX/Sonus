@@ -80,6 +80,42 @@ public sealed class QualityPolicyTests
         // ReplayGain -6 dB at Normal (-14 LUFS) => -6 + 4 = -2 dB (~0.794)
         double normal = QualityPolicy.ComputeLoudnessGain(LoudnessLevel.Normal, LoudnessMode.Track, null, rgAlbum: -8.0, rgTrack: -6.0);
         Assert.InRange(normal, 0.79, 0.80);
+
+        // Missing peak must cap positive boost at 1.0 (attenuation-only) so tracks never clip blindly
+        var noPeakLoud = new LoudnessInfo(TrackLufs: -24.0, TrackPeak: null, AlbumLufs: -24.0, AlbumPeak: null);
+        Assert.Equal(1.0, QualityPolicy.ComputeLoudnessGain(LoudnessLevel.Loud, LoudnessMode.Track, noPeakLoud, null, null, allowBoost: true), 4);
+        Assert.Equal(1.0, QualityPolicy.ComputeLoudnessGain(LoudnessLevel.Loud, LoudnessMode.Track, null, rgAlbum: 0.0, rgTrack: 0.0, allowBoost: true), 4);
+
+        // With ReplayGain peak provided (0.5), safe boost up to 1/0.5 = 2.0 is permitted
+        double rgWithPeak = QualityPolicy.ComputeLoudnessGain(LoudnessLevel.Loud, LoudnessMode.Track, null, rgAlbum: 0.0, rgTrack: 0.0, allowBoost: true, rgTrackPeak: 0.5);
+        Assert.Equal(2.0, rgWithPeak, 3); // +7 dB = 2.238x clamped to 1/0.5 = 2.0x
+    }
+
+    [Fact]
+    public void ResolveStreamRequest_HandlesUnplayableFormatsAndAlwaysOriginal()
+    {
+        // Unplayable format (wv/wma/dsf) with rendition tier sends BOTH sonusQuality and fallback format=mp3
+        foreach (string ext in new[] { "wv", "wma", "dsf", "ape" })
+        {
+            var r = QualityPolicy.ResolveStreamRequest(ext, AudioQuality.Auto, metered: false, alwaysOriginal: false, autoDowngradeSteps: 0, serverHasRenditions: true);
+            Assert.Equal("lossless", r.SonusQuality);
+            Assert.Equal("mp3", r.TranscodeTo);
+
+            // AlwaysOriginal on unplayable format omits sonusQuality=original and falls back to legacy format=mp3
+            var orig = QualityPolicy.ResolveStreamRequest(ext, AudioQuality.Auto, metered: false, alwaysOriginal: true, autoDowngradeSteps: 0, serverHasRenditions: true);
+            Assert.Null(orig.SonusQuality);
+            Assert.Equal("mp3", orig.TranscodeTo);
+        }
+
+        // Playable format (flac/mp3) sends sonusQuality alone (including original)
+        var flacOrig = QualityPolicy.ResolveStreamRequest("flac", AudioQuality.Auto, metered: false, alwaysOriginal: true, autoDowngradeSteps: 0, serverHasRenditions: true);
+        Assert.Equal("original", flacOrig.SonusQuality);
+        Assert.Null(flacOrig.TranscodeTo);
+
+        // Plain server without sonusRenditions
+        var plainWv = QualityPolicy.ResolveStreamRequest("wv", AudioQuality.Auto, metered: false, alwaysOriginal: false, autoDowngradeSteps: 0, serverHasRenditions: false);
+        Assert.Null(plainWv.SonusQuality);
+        Assert.Equal("mp3", plainWv.TranscodeTo);
     }
 
     [Fact]
@@ -165,6 +201,11 @@ public sealed class QualityPolicyTests
         string url = client.StreamUrl("s1", sonusQuality: "lossless");
         Assert.Contains("sonusQuality=lossless", url);
         Assert.DoesNotContain("maxBitRate", url);
+
+        string fallbackUrl = client.StreamUrl("s1", transcodeTo: "mp3", sonusQuality: "lossless");
+        Assert.Contains("sonusQuality=lossless", fallbackUrl);
+        Assert.Contains("format=mp3", fallbackUrl);
+        Assert.Contains("maxBitRate=320", fallbackUrl);
 
         var map = await client.GetSonusRenditionsAsync(["s1"]);
         Assert.Contains("id=s1", seenQuery);
