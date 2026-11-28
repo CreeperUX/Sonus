@@ -303,6 +303,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
     {
         if (_usingFallback && _fallback is not null) { _fallback.Seek(seconds); return; }
         double target = Math.Max(0, seconds);
+        _seekInFlight = true;
         Volatile.Write(ref _position, target);
         Interlocked.Exchange(ref _pendingSeekBits, BitConverter.DoubleToInt64Bits(target));
         // If we are already past header parsing, abort any blocked sequential HTTP read so seek runs at once
@@ -434,11 +435,52 @@ internal sealed class NativeAudioBackend : IAudioBackend
                     double targetSec = BitConverter.Int64BitsToDouble(seekBits);
                     try
                     {
-                        double landed = pipeline.SeekCurrent(targetSec);
+                        double landed;
+                        string? audibleId = _currentId;
+                        EngineItem? audible = _audibleItem;
+                        if (pipeline.Current?.Id != audibleId && audible is not null)
+                        {
+                            // Producer already decoded past track A's EOF into track B while speakers are still playing
+                            // the last ~1-2 s of track A: re-open track A at targetSec and re-preload track B cleanly.
+                            var reopenedHttp = await HttpAudioStream.OpenAsync(
+                                HttpAudioStream.SharedClient, new Uri(audible.Url), initialProbeOnly: targetSec > 0.25, ct: ct)
+                                .ConfigureAwait(false);
+                            reopenedHttp.OnDiagnostic = msg => Log.Write($"[engine] {audible.Id}: {msg}");
+                            try
+                            {
+                                var reopenedMeta = reopenedHttp.Metadata;
+                                var reopenedDec = AudioDecoderFactory.Open(reopenedHttp, reopenedMeta.ContentType, ownsStream: true,
+                                    onDiagnostic: msg => Log.Write($"[engine] {audible.Id}: {msg}"));
+                                _activeHttp = reopenedHttp;
+                                var reopenedTrack = new DecodedTrack(audible.Id, reopenedDec, reopenedMeta, audible);
+                                landed = 0;
+                                if (targetSec > 0 && reopenedDec.CanSeek)
+                                {
+                                    long sample = (long)Math.Round(targetSec * reopenedDec.SampleRate);
+                                    reopenedDec.SeekSample(sample);
+                                    landed = reopenedDec.SampleRate > 0 ? reopenedDec.CurrentSample / (double)reopenedDec.SampleRate : targetSec;
+                                }
+                                pipeline.SetCurrent(reopenedTrack, landed);
+                                pipeline.SetNext(null);
+                                _duration = reopenedTrack.DurationSeconds > 0 ? reopenedTrack.DurationSeconds : null;
+                                _activeStream = reopenedMeta;
+                                var queuedNext = _queuedNextItem;
+                                if (queuedNext is not null && queuedNext.Id != audible.Id)
+                                    Do(() => { if (gen == Volatile.Read(ref _generation)) StartPreload(gen, queuedNext); });
+                            }
+                            catch
+                            {
+                                reopenedHttp.Dispose();
+                                throw;
+                            }
+                        }
+                        else
+                        {
+                            landed = pipeline.SeekCurrent(targetSec);
+                        }
+
                         lock (_outputLock)
                         {
-                            if (_wasapi is not null && _wasapi.PlaybackState == PlaybackState.Playing)
-                                _wasapi.Stop();
                             _ring?.Clear();
                         }
                         Volatile.Write(ref _trackOriginFrame, 0);
@@ -446,11 +488,14 @@ internal sealed class NativeAudioBackend : IAudioBackend
                         Volatile.Write(ref _position, landed);
                         _buffering = false;
                         _endedSignaledForGen = false;
-                        outputStarted = false;
+                        if (Interlocked.Read(ref _pendingSeekBits) == NoPendingSeek)
+                            _seekInFlight = false;
                     }
                     catch (OperationCanceledException) { break; }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
+                        if (Interlocked.Read(ref _pendingSeekBits) == NoPendingSeek)
+                            _seekInFlight = false;
                         Log.Write($"[engine] seek to {targetSec:0.0}s failed on {_currentId}: {ex.Message}");
                     }
                 }
@@ -910,7 +955,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
         var ring = _ring;
         int gen = Volatile.Read(ref _generation);
 
-        if (ring is null || !_wantPlay || gen != Volatile.Read(ref _ringGeneration))
+        if (ring is null || !_wantPlay || _seekInFlight || gen != Volatile.Read(ref _ringGeneration))
         {
             destFloats.Clear();
             return destBytes.Length;
@@ -977,7 +1022,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
         }
 
         // Update audible playback position unless a seek is currently in flight (avoids 1-frame snap-back)
-        if (Interlocked.Read(ref _pendingSeekBits) == NoPendingSeek)
+        if (!_seekInFlight && Interlocked.Read(ref _pendingSeekBits) == NoPendingSeek)
         {
             double latencySec = 0;
             try { if (_wasapi is { } w) latencySec = Math.Clamp(w.CurrentLatency.TotalSeconds, 0, 0.25); } catch { }
@@ -1053,6 +1098,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
         {
             if (gen != Volatile.Read(ref _generation)) return;
             StopOutputLocked();
+            _smtc.Clear();
             if (_fallback is null)
             {
                 var fb = new LegacyAudioBackend(_ui)
