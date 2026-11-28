@@ -168,7 +168,7 @@ object QualityPolicy {
             if (measured != null && measured.isFinite()) {
                 var linear = 10.0.pow((target - measured) / 20.0)
                 val hasPeak = peak != null && peak.isFinite() && peak > 0.0001
-                if (hasPeak && linear * peak!! > 1.0) {
+                if (hasPeak && linear * peak > 1.0) {
                     linear = 1.0 / peak
                 }
                 val maxGain = if (allowBoost && hasPeak) 4.0 else 1.0
@@ -182,7 +182,7 @@ object QualityPolicy {
             val db = rg + (target - (-18.0))
             var linear = 10.0.pow(db / 20.0)
             val hasPeak = rgPeak != null && rgPeak.isFinite() && rgPeak > 0.0001
-            if (hasPeak && linear * rgPeak!! > 1.0) {
+            if (hasPeak && linear * rgPeak > 1.0) {
                 linear = 1.0 / rgPeak
             }
             val maxGain = if (allowBoost && hasPeak) 4.0 else 1.0

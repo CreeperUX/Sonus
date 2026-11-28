@@ -632,8 +632,9 @@ class LocalPlayback(
             autoDowngradeSteps = autoDowngradeSteps,
             serverHasRenditions = s.client.supportsRenditions,
         )
-        if (req.sonusQuality != null) requestedTiers[t.id] = req.sonusQuality else requestedTiers.remove(t.id)
-        val streamUrl = s.client.streamUrl(t.id, transcodeTo = req.transcodeTo, sonusQuality = req.sonusQuality)
+        val tier = req.sonusQuality
+        if (tier != null) requestedTiers[t.id] = tier else requestedTiers.remove(t.id)
+        val streamUrl = s.client.streamUrl(t.id, transcodeTo = req.transcodeTo, sonusQuality = tier)
         return MediaItem.Builder()
             .setMediaId(t.id)
             .setUri(streamUrl)
