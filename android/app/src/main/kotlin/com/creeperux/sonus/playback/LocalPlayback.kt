@@ -626,23 +626,16 @@ class LocalPlayback(
 
     private fun itemFor(t: Track): MediaItem {
         val s = session!!
-        meteredNetwork = detectMeteredNetwork()
-        val tier = QualityPolicy.resolveTier(
+        val req = QualityPolicy.resolveStreamRequest(
+            suffix = t.suffix,
             setting = activeNetworkQuality,
             metered = meteredNetwork,
             alwaysOriginal = alwaysOriginal,
             autoDowngradeSteps = autoDowngradeSteps,
             serverHasRenditions = s.client.supportsRenditions,
         )
-        if (tier != null) requestedTiers[t.id] = tier else requestedTiers.remove(t.id)
-        val streamUrl = if (tier != null) {
-            s.client.streamUrl(t.id, sonusQuality = tier)
-        } else {
-            // ExoPlayer plays FLAC, ALAC, AAC, MP3, WAV, Opus and Vorbis; the rest is asked for as MP3, which every server
-            // can transcode to (the same list as the Windows app)
-            val transcode = if (t.suffix in TRANSCODED) "mp3" else null
-            s.client.streamUrl(t.id, transcode)
-        }
+        if (req.sonusQuality != null) requestedTiers[t.id] = req.sonusQuality else requestedTiers.remove(t.id)
+        val streamUrl = s.client.streamUrl(t.id, transcodeTo = req.transcodeTo, sonusQuality = req.sonusQuality)
         return MediaItem.Builder()
             .setMediaId(t.id)
             .setUri(streamUrl)
@@ -1112,6 +1105,5 @@ class LocalPlayback(
     private companion object {
         const val TAG = "Sonus"
         const val RESUME_WAIT_MS = 1_000L // how long a reconnect's hello waits for the main thread to read the player
-        val TRANSCODED = setOf("dsf", "dff", "ape", "wv", "tta", "tak", "mpc", "wma")
     }
 }

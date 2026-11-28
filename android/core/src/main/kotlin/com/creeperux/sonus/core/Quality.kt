@@ -79,6 +79,9 @@ data class QualityBadgeInfo(val text: String, val isLossless: Boolean, val isHiR
     }
 }
 
+/** Resolved stream request parameters: optional `sonusQuality` tier and optional fallback transcode target. */
+data class StreamRequest(val sonusQuality: String?, val transcodeTo: String?)
+
 /**
  * Pure streaming-quality, auto-downgrade, EBU R128 loudness-gain, and playback-bar badge policy matching
  * the Windows and Web clients.
@@ -87,6 +90,27 @@ object QualityPolicy {
     private val tierLadder = listOf("lossless", "veryHigh", "high", "normal")
     private val losslessFormats = setOf("flac", "wav", "alac", "aiff", "ape", "wv", "dsf", "dff")
     private val legacyTranscoded = setOf("dsf", "dff", "ape", "wv", "tta", "tak", "mpc", "wma")
+
+    /**
+     * Resolves both `sonusQuality` and fallback `format` for a track:
+     * - Unplayable source formats with [alwaysOriginal] fall back to legacy `format=mp3` (omitting `sonusQuality=original`).
+     * - Unplayable source formats with a rendition tier send BOTH `sonusQuality` and `format=mp3` so the server serves
+     *   the ready rendition when available or transcodes on the fly while pending.
+     */
+    fun resolveStreamRequest(
+        suffix: String,
+        setting: AudioQuality,
+        metered: Boolean,
+        alwaysOriginal: Boolean,
+        autoDowngradeSteps: Int,
+        serverHasRenditions: Boolean,
+    ): StreamRequest {
+        val unplayable = suffix.trim().lowercase() in legacyTranscoded
+        val transcode = if (unplayable) "mp3" else null
+        val tier = resolveTier(setting, metered, alwaysOriginal, autoDowngradeSteps, serverHasRenditions)
+        if (tier == "original" && unplayable) return StreamRequest(sonusQuality = null, transcodeTo = transcode)
+        return StreamRequest(sonusQuality = tier, transcodeTo = transcode)
+    }
 
     fun targetLufs(level: LoudnessLevel): Double? = when (level) {
         LoudnessLevel.Off -> null

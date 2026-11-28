@@ -75,6 +75,38 @@ public sealed record QualityBadgeInfo(string Text, bool IsLossless, bool IsHiRes
 public static class QualityPolicy
 {
     private static readonly string[] TierLadder = ["lossless", "veryHigh", "high", "normal"];
+    private static readonly HashSet<string> UnplayableFormats = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "dsf", "dff", "ape", "wv", "tta", "tak", "mpc", "wma",
+    };
+
+    /// <summary>Resolved stream URL parameters: optional <c>sonusQuality</c> tier and optional fallback transcode target.</summary>
+    public readonly record struct StreamRequest(string? SonusQuality, string? TranscodeTo);
+
+    /// <summary>
+    /// Resolves both <c>sonusQuality</c> and fallback <c>format</c> for a track:
+    /// - For formats the client cannot decode directly (DSD, APE, WavPack, WMA, MPC…):
+    ///   - When <paramref name="alwaysOriginal"/> is on, omits <c>sonusQuality=original</c> and sends legacy
+    ///     <c>format=mp3</c> so playback never breaks (per docs/streaming-renditions.md §5).
+    ///   - When a rendition tier is requested, sends BOTH <c>sonusQuality</c> and <c>format=mp3</c> so the server
+    ///     serves the ready rendition if generated or falls back to MP3 transcoding while pending.
+    /// - For natively playable formats, sends <c>sonusQuality</c> alone (or raw stream when renditions are unsupported).
+    /// </summary>
+    public static StreamRequest ResolveStreamRequest(
+        string? suffix,
+        AudioQuality setting,
+        bool metered,
+        bool alwaysOriginal,
+        int autoDowngradeSteps,
+        bool serverHasRenditions)
+    {
+        bool unplayable = !string.IsNullOrWhiteSpace(suffix) && UnplayableFormats.Contains(suffix.Trim());
+        string? transcode = unplayable ? "mp3" : null;
+        string? tier = ResolveTier(setting, metered, alwaysOriginal, autoDowngradeSteps, serverHasRenditions);
+        if (tier == "original" && unplayable)
+            return new StreamRequest(SonusQuality: null, TranscodeTo: transcode);
+        return new StreamRequest(SonusQuality: tier, TranscodeTo: transcode);
+    }
 
     /// <summary>Target integrated loudness in LUFS, or null when loudness normalization is off.</summary>
     public static double? TargetLufs(LoudnessLevel level) => level switch

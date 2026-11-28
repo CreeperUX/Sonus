@@ -29,7 +29,7 @@
 import { orderToBar, barToOrder } from './contract.js';
 import { lower, parseLyrics } from './lyrics.js';
 import { md5 } from './md5.js';
-import { resolveTier, browserCanPlayTier, computeLoudnessGain, isMeteredConnection } from './quality.js';
+import { buildStreamParams, computeLoudnessGain, isMeteredConnection } from './quality.js';
 import { createAuthApi } from './sonus.js';
 import { command, report, follow, modeOf, orderOf, windowOf, pickerDevices, newDeviceId, validDeviceId, QUIET_ERRORS } from './connect.js';
 import { openSession } from './session.js';
@@ -367,23 +367,18 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     return !t.contentType || el().canPlayType(t.contentType) !== '';
   };
   const streamUrl = t => {
-    const tier = resolveTier({
+    const { params, requestedTier } = buildStreamParams({
+      track: t,
       setting: activeQuality(),
       metered: isMeteredConnection(),
       alwaysOriginal: player.alwaysOriginal,
       autoDowngradeSteps,
       serverHasRenditions: extensions.has('sonusRenditions'),
+      canPlayTrack: canPlay(t),
+      audioEl: el(),
     });
-    if (tier && tier !== 'original' && browserCanPlayTier(tier, el())) {
-      requestedTiers.set(t.id, tier);
-      return url('stream', { id: t.id, sonusQuality: tier });
-    }
-    if (tier === 'original' && canPlay(t)) {
-      requestedTiers.set(t.id, 'original');
-      return url('stream', { id: t.id, sonusQuality: 'original' });
-    }
-    requestedTiers.set(t.id, null);
-    return url('stream', canPlay(t) ? { id: t.id } : { id: t.id, format: 'opus', maxBitRate: 320 });
+    requestedTiers.set(t.id, requestedTier);
+    return url('stream', params);
   };
   function ensureRenditions(...ids) {
     if (!extensions.has('sonusRenditions')) return;

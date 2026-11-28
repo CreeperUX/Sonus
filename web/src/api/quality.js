@@ -39,6 +39,38 @@ export function browserCanPlayTier(tier, audioEl) {
 }
 
 /**
+ * Builds the `stream` query parameters and tracked `requestedTier` for a track:
+ * - Playable tier on a rendition server: includes `sonusQuality`, plus `format=opus&maxBitRate=320` when the
+ *   source container itself is not directly playable by the browser (so pending fallback transcodes cleanly).
+ * - `alwaysOriginal` on an unplayable source: falls back to legacy `format=opus&maxBitRate=320` (omits `sonusQuality=original`).
+ */
+export function buildStreamParams({
+  track,
+  setting = 'auto',
+  metered = false,
+  alwaysOriginal = false,
+  autoDowngradeSteps = 0,
+  serverHasRenditions = false,
+  canPlayTrack = true,
+  audioEl = null,
+}) {
+  const tier = resolveTier({ setting, metered, alwaysOriginal, autoDowngradeSteps, serverHasRenditions });
+  if (tier && tier !== 'original' && browserCanPlayTier(tier, audioEl)) {
+    const params = canPlayTrack
+      ? { id: track.id, sonusQuality: tier }
+      : { id: track.id, sonusQuality: tier, format: 'opus', maxBitRate: 320 };
+    return { params, requestedTier: tier };
+  }
+  if (tier === 'original' && canPlayTrack) {
+    return { params: { id: track.id, sonusQuality: 'original' }, requestedTier: 'original' };
+  }
+  return {
+    params: canPlayTrack ? { id: track.id } : { id: track.id, format: 'opus', maxBitRate: 320 },
+    requestedTier: null,
+  };
+}
+
+/**
  * Computes the linear amplitude multiplier for loudness normalization.
  * Uses server-measured EBU R128 loudness when available (with true-peak clipping protection), falling back to
  * ReplayGain tags referenced to -18 LUFS when EBU R128 metadata is unavailable.

@@ -323,12 +323,17 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
     /** The cover at a size: the URL is the same every time (a fixed salt), so caches keep it. */
     fun coverUrl(coverArt: String, size: Int = 600): String = url("getCoverArt", "id" to coverArt, "size" to size)
 
-    /** The song's audio; [sonusQuality] requests a playback-library tier when supported, while [transcodeTo] asks a
-     *  plain Subsonic server to convert it (e.g. "mp3"). */
-    fun streamUrl(songId: String, transcodeTo: String? = null, sonusQuality: String? = null): String = when {
-        !sonusQuality.isNullOrEmpty() -> url("stream", "id" to songId, "sonusQuality" to sonusQuality)
-        transcodeTo == null -> url("stream", "id" to songId)
-        else -> url("stream", "id" to songId, "format" to transcodeTo, "maxBitRate" to 320)
+    /** The song's audio; [sonusQuality] requests a playback-library tier when supported, while [transcodeTo] supplies a
+     *  fallback transcode target (e.g. "mp3") for formats the device cannot decode directly (honoured on plain servers
+     *  and while a playback-library rendition is pending). */
+    fun streamUrl(songId: String, transcodeTo: String? = null, sonusQuality: String? = null): String {
+        val args = mutableListOf<Pair<String, Any?>>("id" to songId)
+        if (!sonusQuality.isNullOrEmpty()) args += "sonusQuality" to sonusQuality
+        if (!transcodeTo.isNullOrEmpty()) {
+            args += "format" to transcodeTo
+            args += "maxBitRate" to 320
+        }
+        return url("stream", *args.toTypedArray())
     }
 
     /** Queries ready renditions and EBU R128 loudness measurements for a batch of songs (`sonusRenditions` v1). */

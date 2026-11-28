@@ -471,13 +471,20 @@ public sealed class SubsonicClient
     public string CoverUrl(string coverArt, int size = 600) => Url("getCoverArt", ("id", coverArt), ("size", size));
 
     /// <summary>The song's audio; <paramref name="sonusQuality"/> requests a playback-library tier when supported,
-    /// while <paramref name="transcodeTo"/> asks a plain Subsonic server to convert it (e.g. "mp3").</summary>
-    public string StreamUrl(string songId, string? transcodeTo = null, string? sonusQuality = null) =>
-        !string.IsNullOrEmpty(sonusQuality)
-            ? Url("stream", ("id", songId), ("sonusQuality", sonusQuality))
-            : transcodeTo is null
-                ? Url("stream", ("id", songId))
-                : Url("stream", ("id", songId), ("format", transcodeTo), ("maxBitRate", 320));
+    /// while <paramref name="transcodeTo"/> supplies a fallback transcode target (e.g. "mp3") for formats the
+    /// client cannot decode directly (honoured on plain servers and while a playback-library rendition is pending).</summary>
+    public string StreamUrl(string songId, string? transcodeTo = null, string? sonusQuality = null)
+    {
+        var args = new List<(string, object?)> { ("id", songId) };
+        if (!string.IsNullOrEmpty(sonusQuality))
+            args.Add(("sonusQuality", sonusQuality));
+        if (!string.IsNullOrEmpty(transcodeTo))
+        {
+            args.Add(("format", transcodeTo));
+            args.Add(("maxBitRate", 320));
+        }
+        return Url("stream", [.. args]);
+    }
 
     /// <summary>Queries ready renditions and EBU R128 loudness measurements for a batch of songs (sonusRenditions v1).</summary>
     public async Task<Dictionary<string, Audio.SongRenditions>> GetSonusRenditionsAsync(IEnumerable<string> songIds, CancellationToken cancel = default)

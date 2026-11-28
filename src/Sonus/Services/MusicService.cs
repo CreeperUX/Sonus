@@ -282,20 +282,10 @@ public sealed class MusicService : IDisposable
 
     private EngineItem ItemFor(Track t, double startAt = 0)
     {
-        string? tier = QualityPolicy.ResolveTier(ActiveNetworkQuality, IsMeteredNetwork, AlwaysOriginal, _autoDowngradeSteps, Client.SupportsRenditions);
-        _requestedTier[t.Id] = tier;
-        string url;
-        if (tier is not null)
-        {
-            url = Client.StreamUrl(t.Id, sonusQuality: tier);
-        }
-        else
-        {
-            // Media Foundation decodes FLAC, ALAC, AAC, MP3, WAV, Opus/Vorbis (Windows' web media extensions); the rest is
-            // asked for as MP3, which every server can transcode to (Navidrome's default transcodings include it)
-            string? transcode = t.Suffix is "dsf" or "dff" or "ape" or "wv" or "tta" or "tak" or "mpc" or "wma" ? "mp3" : null;
-            url = Client.StreamUrl(t.Id, transcode);
-        }
+        var req = QualityPolicy.ResolveStreamRequest(
+            t.Suffix, ActiveNetworkQuality, IsMeteredNetwork, AlwaysOriginal, _autoDowngradeSteps, Client.SupportsRenditions);
+        _requestedTier[t.Id] = req.SonusQuality;
+        string url = Client.StreamUrl(t.Id, transcodeTo: req.TranscodeTo, sonusQuality: req.SonusQuality);
         string? cover = (Library.Album(t.AlbumId)?.CoverArt ?? t.CoverArt) is { } art ? Client.CoverUrl(art, 512) : null;
         return new EngineItem(t.Id, url, t.Title, t.Artist, t.Album, cover, startAt);
     }
