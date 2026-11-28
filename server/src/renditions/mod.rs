@@ -278,14 +278,16 @@ impl Renditions {
         Renditions { ledger, dir }
     }
 
-    /// Looks up a ready rendition for `(song_id, version, tier)` and verifies the file exists on disk.
+    /// Looks up a ready rendition for `(song_id, version, tier)` and verifies the file exists on disk with its
+    /// recorded non-zero byte length (guarding against truncated files after power loss).
     pub fn ready_file(&self, song_id: &str, version: &str, tier: Tier) -> Option<(Row, PathBuf)> {
         let row = self.ledger.get(song_id, version, tier).ok()??;
-        if row.state != State::Ready {
+        if row.state != State::Ready || row.file_size == 0 {
             return None;
         }
         let path = rendition_path(&self.dir, song_id, version, tier)?;
-        if !path.is_file() {
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() != row.file_size {
             return None;
         }
         Some((row, path))
@@ -294,7 +296,12 @@ impl Renditions {
     /// Ready renditions and EBU R128 track/album loudness for one song at its current on-disk `version`.
     pub fn song_info(&self, song_id: &str, version: &str, album_id: &str) -> (Vec<Row>, Option<TrackLoudness>, Option<AlbumLoudness>) {
         let mut rows = self.ledger.ready_for_song(song_id, version).unwrap_or_default();
-        rows.retain(|r| rendition_path(&self.dir, &r.song_id, &r.version, r.tier).is_some_and(|p| p.is_file()));
+        rows.retain(|r| {
+            r.file_size > 0
+                && rendition_path(&self.dir, &r.song_id, &r.version, r.tier)
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .is_some_and(|m| m.is_file() && m.len() == r.file_size)
+        });
         rows.sort_by_key(|r| match r.tier {
             Tier::Lossless => 0,
             Tier::VeryHigh => 1,

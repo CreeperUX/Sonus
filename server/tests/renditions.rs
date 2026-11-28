@@ -405,15 +405,15 @@ async fn reconcile_grace_period_self_heal_and_deletion_brake() {
     let _ = GRACE;
 }
 
-/// Finds ffmpeg on PATH or in this repository's local fixture folder.
+/// Finds ffmpeg via `SONUS_TEST_FFMPEG` or `PATH`.
 fn local_ffmpeg() -> Option<PathBuf> {
-    if let Some(p) = find_program("ffmpeg") {
-        return Some(p);
+    if let Ok(explicit) = std::env::var("SONUS_TEST_FFMPEG") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
     }
-    let fixture = Path::new(
-        r"C:\Users\Creep\Documents\Claude Workspace\creeperux-music\.claude\worktrees\server-library\tools\fixtures\.work\ffmpeg\unpacked\ffmpeg-n7.1.5-1-g7d0e842004-winarm64-gpl-7.1\bin\ffmpeg.exe",
-    );
-    fixture.is_file().then(|| fixture.to_path_buf())
+    find_program("ffmpeg")
 }
 
 /// Writes a valid 2-second stereo 44.1 kHz / 16-bit PCM WAV file (440 Hz sine wave).

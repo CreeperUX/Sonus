@@ -96,7 +96,8 @@ pub struct Worker {
 
 impl Worker {
     pub async fn run(self: Arc<Self>) {
-        cleanup_part_files(&self.dir);
+        let dir = self.dir.clone();
+        let _ = tokio::task::spawn_blocking(move || cleanup_part_files(&dir)).await;
         let mut last_fingerprint: Option<(i64, String)> = None;
         loop {
             self.said.lock().expect("said lock").reconcile_needed = false;
@@ -147,99 +148,122 @@ impl Worker {
         let wanted_list = tokio::task::spawn_blocking(move || scan_library(&db)).await.map_err(|_| "library scan did not finish".to_string())??;
         let now = (self.clock)().timestamp();
 
-        let mut wanted_songs: HashMap<(String, String), WantedSong> = HashMap::with_capacity(wanted_list.len());
-        let mut wanted_renditions: HashMap<(String, String, Tier), &WantedSong> = HashMap::new();
-        for song in wanted_list {
-            wanted_songs.insert((song.song_id.clone(), song.version.clone()), song);
-        }
-        for song in wanted_songs.values() {
-            for &tier in tiers_for_source(song.lossless) {
-                wanted_renditions.insert((song.song_id.clone(), song.version.clone(), tier), song);
+        // Reconcile ledger and clean up untracked orphan files on a blocking thread so tokio workers stay responsive.
+        let ledger = self.ledger.clone();
+        let dir = self.dir.clone();
+        let (counts, wanted_songs) = tokio::task::spawn_blocking(move || -> Result<(Counts, HashMap<(String, String), WantedSong>), String> {
+            let mut wanted_songs: HashMap<(String, String), WantedSong> = HashMap::with_capacity(wanted_list.len());
+            let mut wanted_renditions: HashMap<(String, String, Tier), &WantedSong> = HashMap::new();
+            for song in wanted_list {
+                wanted_songs.insert((song.song_id.clone(), song.version.clone()), song);
             }
-        }
-
-        let existing = self.ledger.all_renditions()?;
-        let existing_map: HashMap<(String, String, Tier), Row> = existing.into_iter().map(|r| ((r.song_id.clone(), r.version.clone(), r.tier), r)).collect();
-
-        let mut changes = Vec::new();
-        let mut counts = Counts::default();
-        for ((song_id, version, tier), song) in &wanted_renditions {
-            let file_exists = rendition_path(&self.dir, song_id, version, *tier).is_some_and(|p| p.is_file());
-            match existing_map.get(&(song_id.clone(), version.clone(), *tier)) {
-                None => {
-                    changes.push(Change::Add { song_id: song_id.clone(), version: version.clone(), tier: *tier, album_id: song.album_id.clone() });
-                    counts.added += 1;
+            for song in wanted_songs.values() {
+                for &tier in tiers_for_source(song.lossless) {
+                    wanted_renditions.insert((song.song_id.clone(), song.version.clone(), tier), song);
                 }
-                Some(row) if row.state == State::Deleting => {
-                    if file_exists && row.generated_at.is_some() {
-                        changes.push(Change::KeepReady { song_id: song_id.clone(), version: version.clone(), tier: *tier });
-                    } else {
+            }
+
+            let existing = ledger.all_renditions()?;
+            let existing_map: HashMap<(String, String, Tier), Row> = existing.into_iter().map(|r| ((r.song_id.clone(), r.version.clone(), r.tier), r)).collect();
+
+            let mut changes = Vec::new();
+            let mut counts = Counts::default();
+            for ((song_id, version, tier), song) in &wanted_renditions {
+                let file_meta = rendition_path(&dir, song_id, version, *tier).and_then(|p| std::fs::metadata(p).ok());
+                let file_ok = |expected_size: u64| {
+                    expected_size > 0 && file_meta.as_ref().is_some_and(|m| m.is_file() && m.len() == expected_size)
+                };
+                match existing_map.get(&(song_id.clone(), version.clone(), *tier)) {
+                    None => {
+                        changes.push(Change::Add { song_id: song_id.clone(), version: version.clone(), tier: *tier, album_id: song.album_id.clone() });
+                        counts.added += 1;
+                    }
+                    Some(row) if row.state == State::Deleting => {
+                        if file_ok(row.file_size) && row.generated_at.is_some() {
+                            changes.push(Change::KeepReady { song_id: song_id.clone(), version: version.clone(), tier: *tier });
+                        } else {
+                            changes.push(Change::KeepPending { song_id: song_id.clone(), version: version.clone(), tier: *tier });
+                        }
+                        counts.kept += 1;
+                    }
+                    Some(row) if row.state == State::Ready && !file_ok(row.file_size) => {
+                        // Self-heal if rendition file was deleted or truncated
                         changes.push(Change::KeepPending { song_id: song_id.clone(), version: version.clone(), tier: *tier });
+                        counts.added += 1;
                     }
-                    counts.kept += 1;
+                    Some(_) => {}
                 }
-                Some(row) if row.state == State::Ready && !file_exists => {
-                    // Self-heal if rendition folder was emptied/deleted
-                    changes.push(Change::KeepPending { song_id: song_id.clone(), version: version.clone(), tier: *tier });
-                    counts.added += 1;
+            }
+            for ((song_id, version, tier), row) in &existing_map {
+                if wanted_renditions.contains_key(&(song_id.clone(), version.clone(), *tier)) {
+                    continue;
                 }
-                Some(_) => {}
-            }
-        }
-        for ((song_id, version, tier), row) in &existing_map {
-            if wanted_renditions.contains_key(&(song_id.clone(), version.clone(), *tier)) {
-                continue;
-            }
-            match row.state {
-                State::Pending | State::Failed if row.generated_at.is_none() => {
-                    if let Some(p) = rendition_path(&self.dir, song_id, version, *tier) {
-                        let _ = std::fs::remove_file(p);
+                match row.state {
+                    State::Pending | State::Failed if row.generated_at.is_none() => {
+                        if let Some(p) = rendition_path(&dir, song_id, version, *tier) {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        changes.push(Change::Forget { song_id: song_id.clone(), version: version.clone(), tier: *tier });
                     }
-                    changes.push(Change::Forget { song_id: song_id.clone(), version: version.clone(), tier: *tier });
+                    State::Pending | State::Ready | State::Failed => {
+                        changes.push(Change::Gone { song_id: song_id.clone(), version: version.clone(), tier: *tier, since: now });
+                        counts.gone += 1;
+                    }
+                    State::Deleting => {}
                 }
-                State::Pending | State::Ready | State::Failed => {
-                    changes.push(Change::Gone { song_id: song_id.clone(), version: version.clone(), tier: *tier, since: now });
-                    counts.gone += 1;
-                }
-                State::Deleting => {}
             }
-        }
-        self.ledger.apply(&changes)?;
+            ledger.apply(&changes)?;
 
-        // Reconcile track loudness rows (one per song + version)
-        let existing_loudness: HashMap<(String, String), TrackLoudness> =
-            self.ledger.all_loudness()?.into_iter().map(|r| ((r.song_id.clone(), r.version.clone()), r)).collect();
-        let mut l_changes = Vec::new();
-        for ((song_id, version), song) in &wanted_songs {
-            match existing_loudness.get(&(song_id.clone(), version.clone())) {
-                None => l_changes.push(LoudnessChange::Add {
-                    song_id: song_id.clone(),
-                    version: version.clone(),
-                    album_id: song.album_id.clone(),
-                    duration: song.duration,
-                }),
-                Some(row) if row.state == State::Deleting => {
-                    let restore = if row.lufs.is_some() { State::Ready } else { State::Pending };
-                    l_changes.push(LoudnessChange::Keep { song_id: song_id.clone(), version: version.clone(), state: restore });
-                }
-                Some(_) => {}
+            // Remove orphan non-.part files in the renditions directory not tracked by any ledger row
+            let tracked: HashSet<PathBuf> = ledger
+                .all_renditions()?
+                .into_iter()
+                .filter_map(|r| rendition_path(&dir, &r.song_id, &r.version, r.tier))
+                .collect();
+            let orphans = cleanup_orphan_files(&dir, &tracked);
+            if orphans > 0 {
+                info!(removed = orphans, "playback library: cleaned up untracked orphan rendition files");
             }
-        }
-        for ((song_id, version), row) in &existing_loudness {
-            if wanted_songs.contains_key(&(song_id.clone(), version.clone())) {
-                continue;
-            }
-            match row.state {
-                State::Pending | State::Failed if row.measured_at.is_none() => {
-                    l_changes.push(LoudnessChange::Forget { song_id: song_id.clone(), version: version.clone() });
+
+            // Reconcile track loudness rows (one per song + version)
+            let existing_loudness: HashMap<(String, String), TrackLoudness> =
+                ledger.all_loudness()?.into_iter().map(|r| ((r.song_id.clone(), r.version.clone()), r)).collect();
+            let mut l_changes = Vec::new();
+            for ((song_id, version), song) in &wanted_songs {
+                match existing_loudness.get(&(song_id.clone(), version.clone())) {
+                    None => l_changes.push(LoudnessChange::Add {
+                        song_id: song_id.clone(),
+                        version: version.clone(),
+                        album_id: song.album_id.clone(),
+                        duration: song.duration,
+                    }),
+                    Some(row) if row.state == State::Deleting => {
+                        let restore = if row.lufs.is_some() { State::Ready } else { State::Pending };
+                        l_changes.push(LoudnessChange::Keep { song_id: song_id.clone(), version: version.clone(), state: restore });
+                    }
+                    Some(_) => {}
                 }
-                State::Pending | State::Ready | State::Failed => {
-                    l_changes.push(LoudnessChange::Gone { song_id: song_id.clone(), version: version.clone(), since: now });
-                }
-                State::Deleting => {}
             }
-        }
-        self.ledger.apply_loudness(&l_changes)?;
+            for ((song_id, version), row) in &existing_loudness {
+                if wanted_songs.contains_key(&(song_id.clone(), version.clone())) {
+                    continue;
+                }
+                match row.state {
+                    State::Pending | State::Failed if row.measured_at.is_none() => {
+                        l_changes.push(LoudnessChange::Forget { song_id: song_id.clone(), version: version.clone() });
+                    }
+                    State::Pending | State::Ready | State::Failed => {
+                        l_changes.push(LoudnessChange::Gone { song_id: song_id.clone(), version: version.clone(), since: now });
+                    }
+                    State::Deleting => {}
+                }
+            }
+            ledger.apply_loudness(&l_changes)?;
+
+            Ok((counts, wanted_songs))
+        })
+        .await
+        .map_err(|_| "reconcile task did not finish".to_string())??;
 
         *self.known.lock().expect("known songs lock") = wanted_songs;
         Ok(counts)
@@ -518,8 +542,16 @@ impl Worker {
                 let flac: FlacMeta = tokio::task::spawn_blocking(move || audio_meta::write_flac_with_seektable(&src, &dst))
                     .await
                     .map_err(|_| "SEEKTABLE task did not finish".to_string())??;
+                if flac.file_size == 0 {
+                    return Err("FLAC rendition is empty".into());
+                }
                 verify_duration(flac.duration_secs(), want.duration)?;
                 health_decode(&self.ffmpeg, ready_part).await?;
+                let check_path = ready_part.to_path_buf();
+                let expected_size = flac.file_size;
+                tokio::task::spawn_blocking(move || sync_and_verify_len(&check_path, expected_size))
+                    .await
+                    .map_err(|_| "sync task did not finish".to_string())??;
                 tokio::fs::rename(ready_part, final_path).await.map_err(|e| format!("cannot move rendition into place: {e}"))?;
                 Ok(BuiltMeta {
                     sample_rate: flac.sample_rate,
@@ -534,8 +566,16 @@ impl Worker {
                 let opus: OpusMeta = tokio::task::spawn_blocking(move || audio_meta::inspect_ogg_opus(&src))
                     .await
                     .map_err(|_| "Opus inspect task did not finish".to_string())??;
+                if opus.file_size == 0 {
+                    return Err("Opus rendition is empty".into());
+                }
                 verify_duration(opus.duration_secs(), want.duration)?;
                 health_decode(&self.ffmpeg, raw_part).await?;
+                let check_path = raw_part.to_path_buf();
+                let expected_size = opus.file_size;
+                tokio::task::spawn_blocking(move || sync_and_verify_len(&check_path, expected_size))
+                    .await
+                    .map_err(|_| "sync task did not finish".to_string())??;
                 tokio::fs::rename(raw_part, final_path).await.map_err(|e| format!("cannot move rendition into place: {e}"))?;
                 Ok(BuiltMeta {
                     sample_rate: opus.sample_rate,
@@ -893,14 +933,29 @@ fn build_low_priority_command(ffmpeg: &Path, args: &[String]) -> tokio::process:
     }
     #[cfg(unix)]
     {
-        if let Some(nice) = crate::library::transcoder::find_program("nice") {
-            let mut cmd = tokio::process::Command::new(nice);
-            cmd.arg("-n").arg("10").arg(ffmpeg).args(args);
-            cmd
-        } else {
-            let mut cmd = tokio::process::Command::new(ffmpeg);
-            cmd.args(args);
-            cmd
+        let ionice = crate::library::transcoder::find_program("ionice");
+        let nice = crate::library::transcoder::find_program("nice");
+        match (ionice, nice) {
+            (Some(io), Some(n)) => {
+                let mut cmd = tokio::process::Command::new(io);
+                cmd.args(["-c", "3"]).arg(n).args(["-n", "10"]).arg(ffmpeg).args(args);
+                cmd
+            }
+            (Some(io), None) => {
+                let mut cmd = tokio::process::Command::new(io);
+                cmd.args(["-c", "3"]).arg(ffmpeg).args(args);
+                cmd
+            }
+            (None, Some(n)) => {
+                let mut cmd = tokio::process::Command::new(n);
+                cmd.args(["-n", "10"]).arg(ffmpeg).args(args);
+                cmd
+            }
+            (None, None) => {
+                let mut cmd = tokio::process::Command::new(ffmpeg);
+                cmd.args(args);
+                cmd
+            }
         }
     }
     #[cfg(not(any(windows, unix)))]
@@ -999,6 +1054,37 @@ pub fn available_disk_bytes(path: &Path) -> Option<u64> {
         let _ = path;
         None
     }
+}
+
+/// Flushes file data to disk and verifies its exact non-zero length before atomically renaming it into place.
+fn sync_and_verify_len(path: &Path, expected_len: u64) -> Result<(), String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot open rendition for sync: {e}"))?;
+    file.sync_all().map_err(|e| format!("cannot fsync rendition: {e}"))?;
+    let actual = file.metadata().map_err(|e| format!("cannot stat rendition: {e}"))?.len();
+    if actual == 0 || actual != expected_len {
+        return Err(format!("rendition length mismatch before rename: actual={actual} expected={expected_len}"));
+    }
+    Ok(())
+}
+
+/// Removes regular non-`.part` files inside `root` that are not tracked by any row in `sonus-renditions.db`.
+fn cleanup_orphan_files(root: &Path, tracked: &HashSet<PathBuf>) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else { return 0 };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            removed += cleanup_orphan_files(&path, tracked);
+        } else if path.is_file() {
+            if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".part")) {
+                continue;
+            }
+            if !tracked.contains(&path) && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 /// Removes leftover `*.part` files from interrupted runs on startup.

@@ -655,9 +655,13 @@ pub fn parse_ebur128(stderr: &str) -> Option<Loudness> {
         }
         if in_peak {
             if let Some(rest) = trimmed.strip_prefix("Peak:") {
-                if let Some(val) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
-                    if val.is_finite() {
-                        peak_dbfs = Some(val);
+                if let Some(token) = rest.split_whitespace().next() {
+                    if token.eq_ignore_ascii_case("-inf") || token.eq_ignore_ascii_case("-infinity") {
+                        peak_dbfs = Some(f64::NEG_INFINITY);
+                    } else if let Ok(val) = token.parse::<f64>() {
+                        if val.is_finite() || val == f64::NEG_INFINITY {
+                            peak_dbfs = Some(val);
+                        }
                     }
                 }
             }
@@ -665,6 +669,7 @@ pub fn parse_ebur128(stderr: &str) -> Option<Loudness> {
     }
     let lufs = lufs?;
     let peak = match peak_dbfs {
+        Some(db) if db == f64::NEG_INFINITY => 0.0,
         Some(db) if db.is_finite() => 10f64.powf(db / 20.0),
         _ => 1.0,
     };
