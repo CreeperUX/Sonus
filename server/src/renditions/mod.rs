@@ -109,20 +109,56 @@ impl Quality {
     }
 }
 
-/// Whether a source song is lossless (FLAC, WAV, AIFF, APE, WavPack, TTA, TAK, Shorten, ALAC, DSD).
-pub fn is_lossless_source(suffix: &str, codec: &str, bit_depth: Option<i64>) -> bool {
+/// Whether a source song is lossless (FLAC, WAV, AIFF, APE, WavPack, TTA, TAK, Shorten, ALAC, DSD, WMA Lossless).
+/// Known lossy codecs (e.g. AAC in `.m4a`, where Navidrome may still report `bit_depth = 16`) are always lossy, and
+/// `.m4a`/`.mp4` is treated as lossless only when the codec is explicitly ALAC.
+pub fn is_lossless_source(suffix: &str, codec: &str, _bit_depth: Option<i64>) -> bool {
     let c = codec.trim().to_ascii_lowercase();
-    if matches!(c.as_str(), "flac" | "pcm" | "alac" | "ape" | "wv" | "wavpack" | "tta" | "tak" | "shn" | "dsd")
-        || c.starts_with("pcm_")
+    if !c.is_empty() {
+        if matches!(c.as_str(), "flac" | "pcm" | "alac" | "ape" | "wv" | "wavpack" | "tta" | "tak" | "shn" | "dsd" | "wmalossless" | "wma9lossless")
+            || c.starts_with("pcm_")
+            || c.starts_with("dsd_")
+        {
+            return true;
+        }
+        if matches!(
+            c.as_str(),
+            "aac" | "mp3" | "mp2" | "mp1" | "opus" | "vorbis" | "wma" | "wmav1" | "wmav2" | "wmapro" | "wma9pro" | "mpc" | "mpc7" | "mpc8" | "ac3" | "eac3" | "dts"
+        ) || c.starts_with("aac_")
+            || c.starts_with("mp3")
+            || c.starts_with("wmav")
+            || c.starts_with("wma")
+            || c.starts_with("mpc")
+        {
+            return false;
+        }
+    }
+    matches!(
+        suffix.trim().to_ascii_lowercase().as_str(),
+        "flac" | "wav" | "aif" | "aiff" | "aifc" | "ape" | "wv" | "wvp" | "tta" | "tak" | "shn" | "dsf" | "dff"
+    )
+}
+
+/// Lossy formats that modern Sonus clients (Windows native core, ExoPlayer, browsers) cannot decode directly.
+pub fn is_unplayable_lossy_source(suffix: &str, codec: &str) -> bool {
+    let s = suffix.trim().to_ascii_lowercase();
+    let c = codec.trim().to_ascii_lowercase();
+    if matches!(c.as_str(), "wmalossless" | "wma9lossless") {
+        return false;
+    }
+    matches!(s.as_str(), "wma" | "mpc" | "mpp" | "asf")
+        || matches!(c.as_str(), "wma" | "wmav1" | "wmav2" | "wmapro" | "wma9pro" | "mpc" | "mpc7" | "mpc8")
+        || c.starts_with("wmav")
+        || c.starts_with("mpc")
+}
+
+/// Lossless formats that clients cannot decode directly without a rendition or transcoding.
+pub fn is_unplayable_lossless_source(suffix: &str, codec: &str) -> bool {
+    let s = suffix.trim().to_ascii_lowercase();
+    let c = codec.trim().to_ascii_lowercase();
+    matches!(s.as_str(), "dsf" | "dff" | "ape" | "wv" | "wvp" | "tta" | "tak" | "shn")
+        || matches!(c.as_str(), "dsd" | "ape" | "wv" | "wavpack" | "tta" | "tak" | "shn" | "wmalossless" | "wma9lossless")
         || c.starts_with("dsd_")
-    {
-        return true;
-    }
-    match suffix.trim().to_ascii_lowercase().as_str() {
-        "flac" | "wav" | "aif" | "aiff" | "aifc" | "ape" | "wv" | "wvp" | "tta" | "tak" | "shn" | "dsf" | "dff" => true,
-        "m4a" => bit_depth.unwrap_or(0) > 0,
-        _ => false,
-    }
 }
 
 /// Whether a source song is DSD (DSF / DFF), which requires 88.2 kHz / 24-bit FIR filtering before FLAC encoding.
@@ -370,6 +406,18 @@ mod tests {
         assert!(is_lossless_source("m4a", "alac", Some(16)));
         assert!(!is_lossless_source("mp3", "mp3", None));
         assert!(!is_lossless_source("m4a", "aac", None));
+        assert!(!is_lossless_source("m4a", "aac", Some(16)), "AAC m4a reporting bit_depth=16 is still lossy");
+        assert!(!is_lossless_source("m4a", "", Some(16)), "m4a without explicit alac codec is not assumed lossless");
+        assert!(!is_lossless_source("wma", "wmav2", Some(16)));
+        assert!(is_lossless_source("wma", "wmalossless", Some(16)));
+        assert!(is_unplayable_lossy_source("wma", "wmav2"));
+        assert!(is_unplayable_lossy_source("mpc", "mpc8"));
+        assert!(!is_unplayable_lossy_source("mp3", "mp3"));
+        assert!(!is_unplayable_lossy_source("wma", "wmalossless"));
+        assert!(is_unplayable_lossless_source("ape", ""));
+        assert!(is_unplayable_lossless_source("dsf", "dsd_lsbf_planar"));
+        assert!(is_unplayable_lossless_source("wv", "wavpack"));
+        assert!(!is_unplayable_lossless_source("flac", "flac"));
         assert!(is_dsd_source("dsf", ""));
         assert!(is_dsd_source("dff", ""));
         assert!(is_dsd_source("", "dsd_msbf"));
