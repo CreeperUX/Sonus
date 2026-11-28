@@ -29,7 +29,10 @@ use crate::mirror::s3::Stamp;
 use crate::mirror::throttle::Hours;
 
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(15 * 60);
-pub const IDLE_SLEEP: Duration = Duration::from_secs(60);
+/// Poll interval while the library is still empty (waiting for Navidrome's initial scan to populate `media_file`).
+pub const EMPTY_LIBRARY_POLL: Duration = Duration::from_secs(5);
+/// Poll interval while idle to detect newly scanned songs promptly instead of waiting the full 15-minute cycle.
+pub const IDLE_SLEEP: Duration = Duration::from_secs(15);
 /// How long renditions for a deleted song stay on disk before removal.
 pub const GRACE: i64 = 7 * 24 * 3600;
 /// Consecutive attempts before marking a rendition/loudness item permanently `failed` (visible in health report).
@@ -71,6 +74,7 @@ pub struct Counts {
 #[derive(Default)]
 pub struct Said {
     braked_day: Option<String>,
+    reconcile_needed: bool,
 }
 
 pub struct Worker {
@@ -90,7 +94,9 @@ pub struct Worker {
 impl Worker {
     pub async fn run(self: Arc<Self>) {
         cleanup_part_files(&self.dir);
+        let mut last_fingerprint: Option<(i64, String)> = None;
         loop {
+            self.said.lock().expect("said lock").reconcile_needed = false;
             let next = tokio::time::Instant::now() + RECONCILE_EVERY;
             match self.reconcile().await {
                 Ok(counts) if counts != Counts::default() => {
@@ -99,13 +105,34 @@ impl Worker {
                 Ok(_) => {}
                 Err(e) => warn!("playback library: cannot reconcile: {e}"),
             }
+            let db = self.db.clone();
+            if let Ok(Ok(fp)) = tokio::task::spawn_blocking(move || library_fingerprint(&db)).await {
+                last_fingerprint = Some(fp);
+            }
             self.delete_due().await;
             while tokio::time::Instant::now() < next {
                 let worked = self.process_round(next).await;
-                if tokio::time::Instant::now() >= next {
+                if self.said.lock().expect("said lock").reconcile_needed || tokio::time::Instant::now() >= next {
                     break;
                 }
-                let wait = next.saturating_duration_since(tokio::time::Instant::now()).min(if worked { Duration::from_secs(2) } else { IDLE_SLEEP });
+                // Check if Navidrome finished scanning initial/new songs so generation starts within seconds rather
+                // than waiting up to 15 minutes for the periodic reconcile.
+                let db = self.db.clone();
+                if let Ok(Ok(fp)) = tokio::task::spawn_blocking(move || library_fingerprint(&db)).await {
+                    if last_fingerprint.as_ref() != Some(&fp) {
+                        last_fingerprint = Some(fp);
+                        break;
+                    }
+                }
+                let library_empty = last_fingerprint.as_ref().is_none_or(|(count, _)| *count == 0);
+                let pause = if worked {
+                    Duration::from_secs(2)
+                } else if library_empty {
+                    EMPTY_LIBRARY_POLL
+                } else {
+                    IDLE_SLEEP
+                };
+                let wait = next.saturating_duration_since(tokio::time::Instant::now()).min(pause);
                 tokio::time::sleep(wait).await;
             }
         }
@@ -775,6 +802,15 @@ fn build_low_priority_command(ffmpeg: &Path, args: &[String]) -> tokio::process:
         cmd.args(args);
         cmd
     }
+}
+
+/// Fast library change fingerprint (`(count, max(updated_at))`) so startup scans and newly added songs trigger an
+/// immediate reconcile without waiting for the 15-minute timer.
+pub fn library_fingerprint(db: &Db) -> Result<(i64, String), String> {
+    db.read_blocking(|conn| {
+        conn.query_row("SELECT count(*), coalesce(max(updated_at), '') FROM media_file WHERE missing = 0", [], |r| Ok((r.get(0)?, r.get(1)?)))
+    })
+    .map_err(|e| format!("cannot read Navidrome's library fingerprint: {e}"))
 }
 
 /// Scans Navidrome's `media_file` table for non-missing songs whose paths stay inside their library folder.
