@@ -337,6 +337,7 @@ class LocalPlayback(
         val start = queue.start(context, ids, startId, shuffle) ?: return
         settings.order = queue.order
         failures = 0
+        ensureRenditions(*ids.take(20).toTypedArray())
         load(start, autoplay = true)
     }
 
@@ -778,14 +779,14 @@ class LocalPlayback(
             }
             val i = exo.currentMediaItemIndex
             if (i > 0) exo.removeMediaItems(0, i)
-            refreshPreload()
-            counted = false
-            nowPlayingSent = false
             if (autoDowngradeSteps > 0 && !downgradedThisStall && ++smoothTracksSinceDowngrade >= 2) {
                 autoDowngradeSteps--
                 smoothTracksSinceDowngrade = 0
                 Log.i(TAG, "recovered one quality step -> downgrade=$autoDowngradeSteps")
             }
+            refreshPreload()
+            counted = false
+            nowPlayingSent = false
             bufferingSinceMs = 0L
             downgradedThisStall = false
             startedAt = System.currentTimeMillis()
@@ -965,7 +966,7 @@ class LocalPlayback(
                         if (bufferingSinceMs == 0L) bufferingSinceMs = now
                         else if (!downgradedThisStall && now - bufferingSinceMs >= 4_500 &&
                             session?.client?.supportsRenditions == true && !alwaysOriginal &&
-                            activeNetworkQuality == AudioQuality.Auto && autoDowngradeSteps < 3
+                            activeNetworkQuality == AudioQuality.Auto && autoDowngradeSteps < (if (meteredNetwork) 1 else 3)
                         ) {
                             downgradedThisStall = true
                             autoDowngradeSteps++

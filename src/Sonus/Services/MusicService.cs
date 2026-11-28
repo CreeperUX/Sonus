@@ -263,6 +263,7 @@ public sealed class MusicService : IDisposable
         if (Queue.Start(context, ids, trackId, shuffle) is { } start)
         {
             SaveOrder();
+            EnsureRenditions([start, .. ids.Take(20)]);
             Load(start, autoplay: true);
         }
     }
@@ -444,7 +445,7 @@ public sealed class MusicService : IDisposable
         {
             long now = Environment.TickCount64;
             if (_bufferingSinceTick == 0) _bufferingSinceTick = now;
-            else if (!_downgradedThisStall && now - _bufferingSinceTick >= 4500 && Client.SupportsRenditions && !AlwaysOriginal && ActiveNetworkQuality == AudioQuality.Auto && _autoDowngradeSteps < 3)
+            else if (!_downgradedThisStall && now - _bufferingSinceTick >= 4500 && Client.SupportsRenditions && !AlwaysOriginal && ActiveNetworkQuality == AudioQuality.Auto && _autoDowngradeSteps < (IsMeteredNetwork ? 1 : 3))
             {
                 _downgradedThisStall = true;
                 _autoDowngradeSteps++;
@@ -601,6 +602,7 @@ public sealed class MusicService : IDisposable
             _autoDowngradeSteps--;
             _smoothTracksSinceDowngrade = 0;
             Log.Write($"[quality] recovered one quality step -> downgrade={_autoDowngradeSteps}");
+            RefreshPreload();
         }
     }
 
