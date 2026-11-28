@@ -35,7 +35,8 @@ internal sealed class NativeAudioBackend : IAudioBackend
 
     // WASAPI output (created lazily on engine thread, reused across tracks until output device changes)
     private readonly object _outputLock = new();
-    private WasapiPlayer? _wasapi;
+    private volatile WasapiPlayer? _wasapi;
+    private int _expectedIntentionalStops;
     private PcmRingBuffer? _ring;
     private RenderWaveProvider? _renderProvider;
     private int _outRate = 48000;
@@ -802,6 +803,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
             player.Init(_renderProvider);
             var subscribedPlayer = player;
             player.PlaybackStopped += (_, e) => OnWasapiPlaybackStopped(subscribedPlayer, e);
+            Volatile.Write(ref _expectedIntentionalStops, 0);
             _wasapi = player;
             _headlessMode = false;
         }
@@ -826,9 +828,20 @@ internal sealed class NativeAudioBackend : IAudioBackend
 
     private void OnWasapiPlaybackStopped(WasapiPlayer stoppedPlayer, StoppedEventArgs e)
     {
-        if (_disposed) return;
-        // Ignore normal intentional pause/stop; only recover on unexpected errors or mid-playback device removal
-        if (e.Exception is null && (!_wantPlay || _seekInFlight)) return;
+        if (_disposed || !ReferenceEquals(_wasapi, stoppedPlayer)) return;
+        // Ignore normal intentional stops (e.g. Load flushing the hardware buffer before starting a new track)
+        // and paused/seeking states; only recover on unexpected errors or mid-playback device removal.
+        if (e.Exception is null)
+        {
+            int prev = Volatile.Read(ref _expectedIntentionalStops);
+            while (prev > 0)
+            {
+                if (Interlocked.CompareExchange(ref _expectedIntentionalStops, prev - 1, prev) == prev)
+                    return;
+                prev = Volatile.Read(ref _expectedIntentionalStops);
+            }
+            if (!_wantPlay || _seekInFlight) return;
+        }
         Do(() => HandleUnexpectedOutputStop(stoppedPlayer, e.Exception));
     }
 
@@ -838,6 +851,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
         lock (_outputLock)
         {
             if (!ReferenceEquals(_wasapi, deadPlayer)) return;
+            if (ex is null && deadPlayer.PlaybackState == PlaybackState.Playing) return;
         }
 
         string reason = ex?.Message ?? "设备已断开";
@@ -925,7 +939,10 @@ internal sealed class NativeAudioBackend : IAudioBackend
             _headlessClock?.Dispose();
             _headlessClock = null;
             if (_wasapi is not null && _wasapi.PlaybackState != PlaybackState.Stopped)
+            {
+                Interlocked.Increment(ref _expectedIntentionalStops);
                 _wasapi.Stop();
+            }
         }
     }
 
@@ -933,11 +950,12 @@ internal sealed class NativeAudioBackend : IAudioBackend
     {
         _headlessClock?.Dispose();
         _headlessClock = null;
-        if (_wasapi is not null)
+        var old = _wasapi;
+        _wasapi = null;
+        if (old is not null)
         {
-            try { _wasapi.Stop(); } catch { }
-            try { _wasapi.Dispose(); } catch { }
-            _wasapi = null;
+            try { old.Stop(); } catch { }
+            try { old.Dispose(); } catch { }
         }
     }
 
