@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -351,6 +352,236 @@ public sealed class AudioDecoderTests
     }
 
     [Fact]
+    public void GaplessPipeline_UnityGainIsBitTransparent_AndBoostEngagesLimiter()
+    {
+        float[] unitySamples = [0.999f, -0.999f, 0.97f, -0.97f, 0.5f, -0.5f, 1.0f, -1.0f];
+        float[] copy = (float[])unitySamples.Clone();
+        float smoothed = 1.0f;
+        GaplessAudioPipeline.ApplyGainBuffer(copy, 2, 48000, volume: 1.0f, muted: false, gainMultiplier: 1.0f, silentMode: false, ref smoothed);
+        // Bit-identical passthrough at unity gain (peaks up to 0 dBFS must NOT be touched by soft limiter)
+        Assert.Equal(unitySamples, copy);
+
+        // When loudness gain boosts above 1.0, soft peak limiter prevents clipping
+        float[] boosted = [0.7f, -0.7f, 0.9f, -0.9f];
+        smoothed = 1.5f;
+        GaplessAudioPipeline.ApplyGainBuffer(boosted, 2, 48000, volume: 1.0f, muted: false, gainMultiplier: 1.5f, silentMode: false, ref smoothed);
+        Assert.All(boosted, s => Assert.InRange(s, -1.0f, 1.0f));
+        Assert.True(boosted[0] > 0.95f && boosted[0] < 1.0f);
+        Assert.True(boosted[2] >= 0.99f && boosted[2] <= 1.0f);
+    }
+
+    [Fact]
+    public void WavDecoder_RejectsOversizedFmtChunkAndUnsupportedBitDepth()
+    {
+        // 1. Oversized fmt chunk (> 64 KB) rejected immediately without huge allocation
+        byte[] hugeFmt = new byte[44];
+        "RIFF"u8.CopyTo(hugeFmt);
+        BinaryPrimitives.WriteUInt32LittleEndian(hugeFmt.AsSpan(4), 100);
+        "WAVEfmt "u8.CopyTo(hugeFmt.AsSpan(8));
+        BinaryPrimitives.WriteUInt32LittleEndian(hugeFmt.AsSpan(16), 10_000_000);
+        Assert.Throws<InvalidDataException>(() => { using var _ = new WavDecoder(new MemoryStream(hugeFmt)); });
+
+        // 2. Unsupported bit depths (12-bit PCM, 20-bit PCM, 64-bit IEEE float) rejected in constructor
+        foreach (var (fmt, bps) in new[] { (1, 12), (1, 20), (3, 64) })
+        {
+            byte[] bad = BuildWav(48000, 2, 16, false, 64, (_, _) => 0.1f);
+            BinaryPrimitives.WriteUInt16LittleEndian(bad.AsSpan(20), (ushort)fmt);
+            BinaryPrimitives.WriteUInt16LittleEndian(bad.AsSpan(34), (ushort)bps);
+            Assert.Throws<InvalidDataException>(() => { using var _ = new WavDecoder(new MemoryStream(bad)); });
+        }
+    }
+
+    [Fact]
+    public void OggOpusDecoder_SeekLandsOnAccurateRegion_AndNonSeekableThrows()
+    {
+        // First 1.5 s = 440 Hz, second 1.5 s = 1760 Hz: verify seeking to 2.0 s lands firmly in the 1760 Hz region
+        int preSkip = 312;
+        int totalSamples = 48000 * 3;
+        byte[] ogg = BuildOggOpusFn(totalSamples, preSkip, channels: 2,
+            idx => MathF.Sin(2 * MathF.PI * (idx < 48000 * 3 / 2 ? 440f : 1760f) * idx / 48000f) * 0.5f);
+
+        using (var ms = new MemoryStream(ogg))
+        using (var dec = new OggOpusDecoder(ms))
+        {
+            dec.SeekSample(48000 * 2); // 2.0 s -> should be 1760 Hz (~70 zero-crossings per 20 ms = 960 samples)
+            Assert.Equal(48000 * 2, dec.CurrentSample);
+            float[] buf = new float[2400 * 2]; // 50 ms
+            Assert.Equal(buf.Length, dec.ReadFloats(buf));
+            int crossings = 0;
+            for (int f = 1; f < 2400; f++)
+                if ((buf[(f - 1) * 2] <= 0 && buf[f * 2] > 0) || (buf[(f - 1) * 2] >= 0 && buf[f * 2] < 0))
+                    crossings++;
+            // 1760 Hz * 0.05 s * 2 crossings/cycle = 176 crossings (440 Hz would be 44)
+            Assert.InRange(crossings, 140, 210);
+        }
+
+        // Non-seekable stream must throw NotSupportedException on SeekSample(> 0)
+        using (var ns = new NonSeekableStream(ogg))
+        using (var dec = new OggOpusDecoder(ns))
+        {
+            Assert.False(dec.CanSeek);
+            Assert.Throws<NotSupportedException>(() => dec.SeekSample(48000));
+        }
+    }
+
+    [Fact]
+    public void FlacDecoder_DecodesRealFfmpegSamples_BitExactMd5_24BitAndCompressionLevel8()
+    {
+        string? ffmpeg = FindFfmpeg();
+        if (ffmpeg is null) return; // skip cleanly on machines without ffmpeg; exercised locally & in rework runs
+
+        // Test 1: 44.1 kHz 16-bit stereo compressed with level 8 (exercises LPC, mid-side/left-side stereo, Rice partitions)
+        // Test 2: 96 kHz 24-bit stereo compressed with level 5 (exercises 24-bit & 25-bit side-channel LPC accumulators)
+        // Test 3: 48 kHz 16-bit mono compressed with level 0 (exercises FIXED predictors)
+        var cases = new[]
+        {
+            (Rate: 44100, Bits: 16, Ch: 2, Args: "-c:a flac -compression_level 8 -sample_fmt s16"),
+            (Rate: 96000, Bits: 24, Ch: 2, Args: "-c:a flac -compression_level 5 -sample_fmt s32 -bits_per_raw_sample 24"),
+            (Rate: 48000, Bits: 16, Ch: 1, Args: "-c:a flac -compression_level 0 -sample_fmt s16"),
+        };
+
+        foreach (var c in cases)
+        {
+            byte[] srcWav = BuildWav(c.Rate, c.Ch, c.Bits, false, c.Rate / 2, (f, ch) =>
+                0.45f * MathF.Sin(2 * MathF.PI * (ch == 0 ? 440f : 660f) * f / c.Rate) +
+                0.20f * MathF.Sin(2 * MathF.PI * 3300f * f / c.Rate));
+            // Encode to a temp file so ffmpeg can seek back and populate STREAMINFO TotalSamples and MD5
+            byte[] flac = RunFfmpegToFile(ffmpeg, srcWav, "wav", c.Args, ".flac");
+
+            using var dec = new FlacDecoder(new MemoryStream(flac), ownsStream: true);
+            Assert.Equal(c.Rate, dec.SampleRate);
+            Assert.Equal(c.Bits, dec.BitsPerSample);
+            Assert.Equal(c.Ch, dec.Channels);
+            Assert.Equal(c.Rate / 2, dec.TotalSamples);
+
+            using var md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
+            int bytesPerSample = c.Bits / 8;
+            long total = 0;
+            while (true)
+            {
+                int n = dec.DecodeNextFrameRaw(out int[][] raw);
+                if (n == 0) break;
+                byte[] pcm = new byte[n * c.Ch * bytesPerSample];
+                int o = 0;
+                for (int i = 0; i < n; i++)
+                    for (int ch = 0; ch < c.Ch; ch++)
+                    {
+                        int v = raw[ch][i];
+                        pcm[o++] = (byte)(v & 0xFF);
+                        pcm[o++] = (byte)((v >> 8) & 0xFF);
+                        if (bytesPerSample == 3) pcm[o++] = (byte)((v >> 16) & 0xFF);
+                    }
+                md5.AppendData(pcm);
+                total += n;
+            }
+            Assert.Equal(c.Rate / 2, total);
+            Assert.Equal(dec.StreamInfoMd5.ToArray(), md5.GetHashAndReset());
+
+            // Verify seeking works cleanly on real ffmpeg-encoded FLAC
+            long target = c.Rate / 4 + 123;
+            dec.SeekSample(target);
+            Assert.Equal(target, dec.CurrentSample);
+            float[] after = new float[256 * c.Ch];
+            Assert.Equal(after.Length, dec.ReadFloats(after));
+            Assert.Contains(after, x => MathF.Abs(x) > 0.05f);
+        }
+    }
+
+    [Fact]
+    public async Task Mp3Decoder_CbrWithoutXing_AvoidsFullFileScan_SeeksAndRecoversBadFrame()
+    {
+        string? ffmpeg = FindFfmpeg();
+        if (ffmpeg is null) return;
+
+        // Generate a 12-second 128 kbps CBR MP3 (~192 KB) explicitly WITHOUT a Xing/Info header
+        byte[] wav = BuildWav(44100, 2, 16, false, 44100 * 12,
+            (f, _) => 0.4f * MathF.Sin(2 * MathF.PI * 440f * f / 44100f));
+        byte[] mp3 = RunFfmpegToFile(ffmpeg, wav, "wav", "-c:a libmp3lame -b:a 128k -write_xing 0", ".mp3");
+        Assert.True(mp3.Length > 150 * 1024, $"Expected > 150 KB CBR MP3, got {mp3.Length}");
+
+        // 1. Open over HttpAudioStream and prove we do NOT download the full file to get DurationSeconds / start playing
+        using var server = new LoopbackAudioServer(mp3, () => false);
+        using var http = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.None });
+        using (var stream = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/range")))
+        using (var dec = new Mp3Decoder(stream))
+        {
+            Assert.Equal(44100, dec.SampleRate);
+            Assert.Equal(2, dec.Channels);
+            Assert.InRange(dec.DurationSeconds, 11.5, 12.5);
+
+            float[] first = new float[2048 * 2];
+            Assert.Equal(first.Length, dec.ReadFloats(first));
+            // Must NOT have scanned the whole 192 KB file! (Only initial 64 KB prefill, zero tail scan)
+            Assert.True(stream.TotalBytesFetched < mp3.Length / 2,
+                $"CBR MP3 without Xing fetched {stream.TotalBytesFetched}/{mp3.Length} bytes on open — full-file scan regression!");
+
+            // Seeking to 6.0 s jumps via byte offset without scanning from start
+            dec.SeekSample(44100 * 6);
+            Assert.Equal(44100 * 6, dec.CurrentSample);
+            float[] mid = new float[2048 * 2];
+            Assert.Equal(mid.Length, dec.ReadFloats(mid));
+            Assert.Contains(mid, x => MathF.Abs(x) > 0.05f);
+        }
+
+        // 2. Corrupting a slice in the middle must not truncate playback
+        byte[] damaged = (byte[])mp3.Clone();
+        int badAt = damaged.Length / 3;
+        for (int i = 0; i < 512; i++) damaged[badAt + i] = 0xAA;
+        using (var ms = new MemoryStream(damaged))
+        using (var dec = new Mp3Decoder(ms))
+        {
+            float[] buf = new float[4096];
+            long totalFloats = 0;
+            while (true)
+            {
+                int n = dec.ReadFloats(buf);
+                if (n == 0) break;
+                totalFloats += n;
+            }
+            // Must decode well past the 1/3 damage point (at least 80% of 12 s stereo)
+            Assert.True(totalFloats > 44100L * 12 * 2 * 8 / 10,
+                $"Damaged CBR MP3 truncated early: decoded {totalFloats} floats");
+        }
+    }
+
+    [Fact]
+    public async Task HttpAudioStream_RejectsRangeIgnored200OkAndTimesOutOnStalledRead()
+    {
+        byte[] payload = new byte[512 * 1024];
+        for (int i = 0; i < payload.Length; i++) payload[i] = (byte)(i & 0xFF);
+
+        using var server = new LoopbackAudioServer(payload, () => false);
+        using var http = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.None });
+
+        // 1. Server claims Accept-Ranges: bytes on initial response, then ignores Range and returns 200 OK from byte 0
+        using (var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/ignore-range")))
+        {
+            Assert.True(s.CanSeek);
+            // ProbeMode read at offset > 0 must NOT cache byte 0 at a non-zero block
+            s.ProbeMode = true;
+            s.Seek(256 * 1024, SeekOrigin.Begin);
+            Assert.Throws<NotSupportedException>(() => s.Read(new byte[64]));
+
+            // Sequential seek past MaxDiscardSkipBytes (256 KB) must fail cleanly rather than discarding megabytes
+            s.ProbeMode = false;
+            s.Seek(400 * 1024, SeekOrigin.Begin);
+            Assert.Throws<NotSupportedException>(() => s.Read(new byte[64]));
+        }
+
+        // 2. Stalled connection must time out promptly via ReadTimeout rather than hanging forever
+        using (var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/hang"),
+            readTimeout: TimeSpan.FromMilliseconds(200)))
+        {
+            // Drain initial 64 KB prefill, then next read hits the silent stall
+            byte[] drain = new byte[64 * 1024];
+            Assert.Equal(drain.Length, s.Read(drain));
+            var sw = Stopwatch.StartNew();
+            Assert.Throws<IOException>(() => s.Read(new byte[1024]));
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"Stalled read took too long: {sw.Elapsed}");
+        }
+    }
+
+    [Fact]
     public void PcmRingBuffer_WrapAroundAndExactBoundaryDelivery()
     {
         var ring = new PcmRingBuffer(capacityFrames: 1024, channels: 2);
@@ -574,8 +805,12 @@ public sealed class AudioDecoderTests
         return outMs.ToArray();
     }
 
-    private static byte[] BuildOggOpus(int totalSamples, int preSkip, int channels)
+    private static byte[] BuildOggOpus(int totalSamples, int preSkip, int channels) =>
+        BuildOggOpusFn(totalSamples, preSkip, channels, idx => MathF.Sin(2 * MathF.PI * 440f * idx / 48000f) * 0.5f);
+
+    private static byte[] BuildOggOpusFn(int totalSamples, int preSkip, int channels, Func<int, float> sampleFn)
     {
+        OpusCodecFactory.AttemptToUseNativeLibrary = false;
         var enc = OpusCodecFactory.CreateEncoder(48000, channels, OpusApplication.OPUS_APPLICATION_AUDIO);
         enc.Bitrate = 128000;
         using var ms = new MemoryStream();
@@ -608,7 +843,7 @@ public sealed class AudioDecoderTests
             for (int i = 0; i < frameSamples; i++)
             {
                 int idx = produced + i;
-                float s = idx < preSkip ? 0f : MathF.Sin(2 * MathF.PI * 440f * (idx - preSkip) / 48000f) * 0.5f;
+                float s = idx < preSkip ? 0f : sampleFn(idx - preSkip);
                 for (int c = 0; c < channels; c++) pcm[i * channels + c] = s;
             }
             int len = enc.Encode(pcm.AsSpan(), frameSamples, pktOut.AsSpan(), pktOut.Length);
@@ -624,6 +859,46 @@ public sealed class AudioDecoderTests
             }
         }
         return ms.ToArray();
+    }
+
+    private static string? FindFfmpeg()
+    {
+        string? env = Environment.GetEnvironmentVariable("SONUS_TEST_FFMPEG");
+        if (!string.IsNullOrWhiteSpace(env) && File.Exists(env)) return env;
+        foreach (string dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+        {
+            if (string.IsNullOrWhiteSpace(dir)) continue;
+            string cand = Path.Combine(dir, OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg");
+            if (File.Exists(cand)) return cand;
+        }
+        return null;
+    }
+
+    private static byte[] RunFfmpegToFile(string ffmpegPath, byte[] input, string inputFormat, string outputArgs, string ext)
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"sonus-test-{Guid.NewGuid():N}{ext}");
+        try
+        {
+            var psi = new ProcessStartInfo(ffmpegPath, $"-y -v error -f {inputFormat} -i pipe:0 {outputArgs} \"{tmp}\"")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using var proc = Process.Start(psi)!;
+            var errTask = proc.StandardError.ReadToEndAsync();
+            proc.StandardInput.BaseStream.Write(input);
+            proc.StandardInput.BaseStream.Close();
+            string err = errTask.GetAwaiter().GetResult();
+            proc.WaitForExit();
+            Assert.True(proc.ExitCode == 0, $"ffmpeg failed (exit {proc.ExitCode}): {err}");
+            return File.ReadAllBytes(tmp);
+        }
+        finally
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        }
     }
 
     private static void WriteOggPage(Stream s, byte hdrType, long granule, uint serial, uint seq, List<byte[]> packets)
@@ -750,6 +1025,25 @@ public sealed class AudioDecoderTests
                         string hdr = "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n";
                         await ns.WriteAsync(Encoding.ASCII.GetBytes(hdr), _cts.Token).ConfigureAwait(false);
                         await ns.WriteAsync(_data, _cts.Token).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (path == "/ignore-range")
+                    {
+                        // Misbehaving server: advertises Accept-Ranges: bytes but always replies 200 OK from byte 0
+                        string hdr = $"HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nAccept-Ranges: bytes\r\nContent-Length: {_data.Length}\r\nConnection: close\r\n\r\n";
+                        await ns.WriteAsync(Encoding.ASCII.GetBytes(hdr), _cts.Token).ConfigureAwait(false);
+                        await ns.WriteAsync(_data, _cts.Token).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (path == "/hang")
+                    {
+                        string hdr = $"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {_data.Length}\r\nConnection: close\r\n\r\n";
+                        await ns.WriteAsync(Encoding.ASCII.GetBytes(hdr), _cts.Token).ConfigureAwait(false);
+                        await ns.WriteAsync(_data.AsMemory(0, Math.Min(64 * 1024, _data.Length)), _cts.Token).ConfigureAwait(false);
+                        await ns.FlushAsync(_cts.Token).ConfigureAwait(false);
+                        await Task.Delay(TimeSpan.FromSeconds(15), _cts.Token).ConfigureAwait(false);
                         return;
                     }
 
