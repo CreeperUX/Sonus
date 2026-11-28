@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -612,6 +613,8 @@ pub fn encode_args(tier: Tier, input: &str, is_dsd: bool, dsd_opus_filter: bool,
         "file".into(),
         "-v".into(),
         "error".into(),
+        "-progress".into(),
+        "pipe:1".into(),
         "-i".into(),
         input.to_string(),
         "-map".into(),
@@ -664,6 +667,8 @@ pub fn loudness_args(input: &str) -> Vec<String> {
         "-protocol_whitelist".into(),
         "file".into(),
         "-nostats".into(),
+        "-progress".into(),
+        "pipe:1".into(),
         "-i".into(),
         input.to_string(),
         "-map".into(),
@@ -686,6 +691,8 @@ async fn health_decode(ffmpeg: &Path, file: &Path) -> Result<(), String> {
         "file".into(),
         "-v".into(),
         "error".into(),
+        "-progress".into(),
+        "pipe:1".into(),
         "-i".into(),
         input,
         "-map".into(),
@@ -704,12 +711,40 @@ async fn health_decode(ffmpeg: &Path, file: &Path) -> Result<(), String> {
 /// Runs `ffmpeg` at low OS priority (no shell, no `unsafe`), enforcing output size <= 4 GiB and stall timeout.
 /// Returns captured stderr (capped at 64 KiB, keeping the tail where `ebur128` prints `Summary:`).
 async fn run_ffmpeg(ffmpeg: &Path, args: &[String], output_file: Option<&Path>) -> Result<String, String> {
+    run_ffmpeg_with_timeout(ffmpeg, args, output_file, STALL_TIMEOUT).await
+}
+
+/// Runs `ffmpeg` (or any child command) with an explicit stall timeout. Progress on stdout (`-progress pipe:1`),
+/// stderr, or `output_file` growth refreshes the stall timer so legitimate long tracks never time out while hung
+/// processes are still killed after `stall_timeout` of silence.
+pub async fn run_ffmpeg_with_timeout(
+    ffmpeg: &Path,
+    args: &[String],
+    output_file: Option<&Path>,
+    stall_timeout: Duration,
+) -> Result<String, String> {
     let mut command = build_low_priority_command(ffmpeg, args);
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = command.spawn().map_err(|e| format!("ffmpeg did not start: {e}"))?;
+    let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
+    let activity = Arc::new(AtomicU64::new(0));
+
+    let out_activity = activity.clone();
+    let stdout_task = tokio::spawn(async move {
+        if let Some(ref mut out) = stdout {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = out.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                out_activity.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
 
     // Keep the last 64 KiB of stderr so ebur128's final Summary is never truncated on long tracks
+    let err_activity = activity.clone();
     let stderr_task = tokio::spawn(async move {
         const CAP: usize = 64 << 10;
         let mut buf_all = Vec::new();
@@ -719,6 +754,7 @@ async fn run_ffmpeg(ffmpeg: &Path, args: &[String], output_file: Option<&Path>) 
                 if n == 0 {
                     break;
                 }
+                err_activity.fetch_add(1, Ordering::Relaxed);
                 buf_all.extend_from_slice(&chunk[..n]);
                 if buf_all.len() > CAP * 2 {
                     let drop_n = buf_all.len() - CAP;
@@ -729,16 +765,23 @@ async fn run_ffmpeg(ffmpeg: &Path, args: &[String], output_file: Option<&Path>) 
         String::from_utf8_lossy(&buf_all).into_owned()
     });
 
+    let poll_step = stall_timeout.min(Duration::from_millis(250)).max(Duration::from_millis(20));
     let mut last_progress = tokio::time::Instant::now();
     let mut last_size = 0u64;
+    let mut last_activity = 0u64;
     let status = loop {
-        match tokio::time::timeout(Duration::from_secs(1), child.wait()).await {
+        match tokio::time::timeout(poll_step, child.wait()).await {
             Ok(Ok(status)) => break status,
             Ok(Err(e)) => {
                 let _ = child.kill().await;
                 return Err(format!("ffmpeg wait failed: {e}"));
             }
             Err(_) => {
+                let cur_activity = activity.load(Ordering::Relaxed);
+                if cur_activity != last_activity {
+                    last_activity = cur_activity;
+                    last_progress = tokio::time::Instant::now();
+                }
                 if let Some(path) = output_file {
                     if let Ok(meta) = std::fs::metadata(path) {
                         let size = meta.len();
@@ -752,7 +795,7 @@ async fn run_ffmpeg(ffmpeg: &Path, args: &[String], output_file: Option<&Path>) 
                         }
                     }
                 }
-                if last_progress.elapsed() >= STALL_TIMEOUT {
+                if last_progress.elapsed() >= stall_timeout {
                     let _ = child.kill().await;
                     return Err("ffmpeg stalled".into());
                 }
@@ -760,6 +803,7 @@ async fn run_ffmpeg(ffmpeg: &Path, args: &[String], output_file: Option<&Path>) 
         }
     };
 
+    let _ = stdout_task.await;
     let err_text = stderr_task.await.unwrap_or_default();
     if !status.success() {
         let reason = if err_text.trim().is_empty() { format!("ffmpeg exited with {status}") } else { truncate_health(&err_text) };
