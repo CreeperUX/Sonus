@@ -393,38 +393,26 @@ public sealed class Mp3Decoder : IAudioDecoder
     }
 
     /// <summary>
-    /// Lightweight view over an underlying stream starting at <paramref name="origin"/>, presenting
-    /// <see cref="Position"/> 0 at <paramref name="origin"/> so NLayer can be re-anchored at any MPEG frame
-    /// boundary without scanning from the start of the file.
+    /// Sequential read-only view over an underlying stream starting at <paramref name="origin"/>.
+    /// Deliberately reports <see cref="CanSeek"/> as <c>false</c> to NLayer so <see cref="MpegFile"/> never
+    /// performs tail probes or full-file CBR frame scans; <see cref="Mp3Decoder"/> owns all seeking and
+    /// duration calculation directly on the underlying stream.
     /// </summary>
     private sealed class OffsetStream(Stream inner, long origin) : Stream
     {
         public override bool CanRead => inner.CanRead;
-        public override bool CanSeek => inner.CanSeek;
+        public override bool CanSeek => false;
         public override bool CanWrite => false;
-        public override long Length => Math.Max(0, inner.Length - origin);
+        public override long Length => throw new NotSupportedException();
         public override long Position
         {
             get => Math.Max(0, inner.Position - origin);
-            set => Seek(value, SeekOrigin.Begin);
+            set => throw new NotSupportedException();
         }
 
         public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
         public override int Read(Span<byte> buffer) => inner.Read(buffer);
-
-        public override long Seek(long offset, SeekOrigin seekOrigin)
-        {
-            long target = seekOrigin switch
-            {
-                SeekOrigin.Begin => origin + offset,
-                SeekOrigin.Current => inner.Position + offset,
-                SeekOrigin.End => inner.Length + offset,
-                _ => throw new ArgumentOutOfRangeException(nameof(seekOrigin)),
-            };
-            target = Math.Max(origin, target);
-            return Math.Max(0, inner.Seek(target, SeekOrigin.Begin) - origin);
-        }
-
+        public override long Seek(long offset, SeekOrigin seekOrigin) => throw new NotSupportedException();
         public override void Flush() { }
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
