@@ -1119,6 +1119,26 @@ mod tests {
         assert_eq!(check("GET", &[(header::RANGE, "bytes=0-1"), (header::IF_RANGE, earlier)]), Precondition::Go(String::new()));
         assert_eq!(check("GET", &[(header::RANGE, "bytes=0-1"), (header::IF_RANGE, "\"abc\"")]), Precondition::Go(String::new()));
         assert_eq!(check("POST", &[(header::RANGE, "bytes=0-1"), (header::IF_RANGE, "\"abc\"")]), Precondition::Go("bytes=0-1".into()));
+
+        // Strong ETag preconditions (used on sonusQuality rendition responses)
+        let check_etag = |method: &str, pairs: &[(HeaderName, &str)], tag: &str| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.insert(name.clone(), HeaderValue::from_str(value).unwrap());
+            }
+            preconditions(method, &headers, Some(&modtime), Some(&modtime), Some(tag), true).unwrap()
+        };
+        let tag = "\"0123456789abcdef-lossless\"";
+        let old = "\"0123456789abcdef-original\"";
+        assert_eq!(check_etag("GET", &[(header::IF_MATCH, tag)], tag), Precondition::Go(String::new()));
+        assert_eq!(check_etag("GET", &[(header::IF_MATCH, old)], tag), Precondition::Failed);
+        assert_eq!(check_etag("GET", &[(header::IF_MATCH, "W/\"0123456789abcdef-lossless\"")], tag), Precondition::Failed, "If-Match uses strong comparison");
+        assert_eq!(check_etag("GET", &[(header::IF_NONE_MATCH, tag)], tag), Precondition::NotModified);
+        assert_eq!(check_etag("GET", &[(header::IF_NONE_MATCH, "W/\"0123456789abcdef-lossless\"")], tag), Precondition::NotModified, "If-None-Match uses weak comparison");
+        assert_eq!(check_etag("GET", &[(header::IF_NONE_MATCH, old)], tag), Precondition::Go(String::new()));
+        assert_eq!(check_etag("GET", &[(header::RANGE, "bytes=10-20"), (header::IF_RANGE, tag)], tag), Precondition::Go("bytes=10-20".into()));
+        assert_eq!(check_etag("GET", &[(header::RANGE, "bytes=10-20"), (header::IF_RANGE, old)], tag), Precondition::Go(String::new()), "mismatched If-Range serves whole file");
+        assert_eq!(check_etag("GET", &[(header::RANGE, "bytes=10-20"), (header::IF_RANGE, "W/\"0123456789abcdef-lossless\"")], tag), Precondition::Go(String::new()), "weak ETag never matches If-Range");
     }
 
     #[test]

@@ -149,10 +149,11 @@ impl Worker {
         let now = (self.clock)().timestamp();
 
         // Reconcile ledger and clean up untracked orphan files on a blocking thread so tokio workers stay responsive.
+        type WantedSongs = HashMap<(String, String), WantedSong>;
         let ledger = self.ledger.clone();
         let dir = self.dir.clone();
-        let (counts, wanted_songs) = tokio::task::spawn_blocking(move || -> Result<(Counts, HashMap<(String, String), WantedSong>), String> {
-            let mut wanted_songs: HashMap<(String, String), WantedSong> = HashMap::with_capacity(wanted_list.len());
+        let (counts, wanted_songs) = tokio::task::spawn_blocking(move || -> Result<(Counts, WantedSongs), String> {
+            let mut wanted_songs: WantedSongs = HashMap::with_capacity(wanted_list.len());
             let mut wanted_renditions: HashMap<(String, String, Tier), &WantedSong> = HashMap::new();
             for song in wanted_list {
                 wanted_songs.insert((song.song_id.clone(), song.version.clone()), song);
@@ -1058,7 +1059,12 @@ pub fn available_disk_bytes(path: &Path) -> Option<u64> {
 
 /// Flushes file data to disk and verifies its exact non-zero length before atomically renaming it into place.
 fn sync_and_verify_len(path: &Path, expected_len: u64) -> Result<(), String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("cannot open rendition for sync: {e}"))?;
+    // Open with write access (without truncating) because Windows FlushFileBuffers requires GENERIC_WRITE.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("cannot open rendition for sync: {e}"))?;
     file.sync_all().map_err(|e| format!("cannot fsync rendition: {e}"))?;
     let actual = file.metadata().map_err(|e| format!("cannot stat rendition: {e}"))?.len();
     if actual == 0 || actual != expected_len {
@@ -1114,11 +1120,43 @@ mod tests {
         let dsd = encode_args(Tier::Lossless, "file:/music/a.dsf", true, false, Path::new("/tmp/x.part")).unwrap();
         assert!(dsd.contains(&"aresample=88200:filter_size=128:cutoff=0.60".to_string()));
         assert!(dsd.contains(&"24".to_string()));
+        assert!(dsd.windows(2).any(|w| w == ["-progress", "pipe:1"]));
+
+        let dsd_opus = encode_args(Tier::High, "file:/music/a.dsf", true, true, Path::new("/tmp/x.part")).unwrap();
+        assert!(dsd_opus.contains(&"aresample=48000:filter_size=128:cutoff=0.85".to_string()));
+        assert!(dsd_opus.contains(&"libopus".to_string()));
 
         let opus = encode_args(Tier::High, "file:/music/a.flac", false, false, Path::new("/tmp/x.part")).unwrap();
         assert!(opus.contains(&"libopus".to_string()));
         assert!(opus.contains(&"160k".to_string()));
         assert!(opus.contains(&"ogg".to_string()));
+
+        let loud = loudness_args("file:/music/a.flac");
+        assert!(loud.windows(2).any(|w| w == ["-progress", "pipe:1"]));
+        assert!(loud.contains(&"ebur128=peak=true".to_string()));
+    }
+
+    #[tokio::test]
+    async fn stall_timeout_kills_silent_process_and_keeps_active_progress_alive() {
+        #[cfg(windows)]
+        let (prog, hang_args, active_args) = (
+            PathBuf::from("powershell"),
+            vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep -Milliseconds 1500".into()],
+            vec!["-NoProfile".into(), "-Command".into(), "1..6 | ForEach-Object { Write-Output \"out_time_us=$($_ * 100000)\"; Start-Sleep -Milliseconds 90 }".into()],
+        );
+        #[cfg(unix)]
+        let (prog, hang_args, active_args) = (
+            PathBuf::from("sh"),
+            vec!["-c".into(), "sleep 1.5".into()],
+            vec!["-c".into(), "for i in 1 2 3 4 5 6; do echo out_time_us=${i}00000; sleep 0.09; done".into()],
+        );
+
+        let err = run_ffmpeg_with_timeout(&prog, &hang_args, None, Duration::from_millis(250)).await.unwrap_err();
+        assert!(err.contains("stalled"), "expected stalled error, got: {err}");
+
+        // Active process runs ~540 ms total (> 300 ms timeout) while emitting stdout progress every ~90 ms: must succeed!
+        let ok = run_ffmpeg_with_timeout(&prog, &active_args, None, Duration::from_millis(350)).await;
+        assert!(ok.is_ok(), "active progress should reset stall timeout: {ok:?}");
     }
 
     #[test]

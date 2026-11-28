@@ -65,6 +65,10 @@ impl Drop for World {
 
 impl World {
     async fn new(enable_renditions: bool) -> World {
+        World::new_with_ffmpeg(enable_renditions, None).await
+    }
+
+    async fn new_with_ffmpeg(enable_renditions: bool, ffmpeg: Option<PathBuf>) -> World {
         let dir = std::env::temp_dir().join(format!("sonus-renditions-test-{}-{}", std::process::id(), WORLDS.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
         let music = dir.join("music");
@@ -113,9 +117,10 @@ impl World {
             envelope: envelope.clone(),
             frame_options: "DENY".into(),
         });
+        let ffmpeg_path = ffmpeg.map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "nonexistent-sonus-test-ffmpeg".into());
         let library = Library::new(library::Setup {
             db: db.clone(),
-            options: LibraryOptions { data_folder: data.to_string_lossy().into_owned(), ..LibraryOptions::default() },
+            options: LibraryOptions { data_folder: data.to_string_lossy().into_owned(), ffmpeg_path, ..LibraryOptions::default() },
             envelope,
             frame_options: "DENY".into(),
             base_path: String::new(),
@@ -182,6 +187,18 @@ impl World {
 
     async fn get(&self, target: &str, headers: &[(&str, &str)]) -> (StatusCode, HeaderMap, Vec<u8>) {
         let mut req = Request::get(target);
+        for &(k, v) in headers {
+            req = req.header(k, v);
+        }
+        let resp = send(self.gateway, req.body(empty()).unwrap()).await;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = body_bytes(resp.into_body()).await.to_vec();
+        (status, headers, body)
+    }
+
+    async fn head(&self, target: &str, headers: &[(&str, &str)]) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut req = Request::head(target);
         for &(k, v) in headers {
             req = req.header(k, v);
         }
@@ -492,4 +509,276 @@ async fn real_ffmpeg_generates_seekable_flac_opus_loudness_and_catches_corrupt_f
     assert!(report.issues.iter().any(|i| i.song_id == "s-bad"));
     assert_eq!(std::fs::read(w.music.join("a/corrupt.flac")).unwrap(), b"NOT A REAL FLAC FILE", "original untouched");
     let _ = bad_stamp;
+}
+
+#[tokio::test]
+async fn renditions_disabled_handles_sonus_quality_safely() {
+    let w = World::new(false).await;
+    let flac_orig = b"ORIGINAL-FLAC-DISABLED-MODE";
+    w.add_song("s-off", "a/off.flac", "flac", "flac", 44100, 16, 1000, 10.0, flac_orig);
+
+    for q in ["lossless", "high", "original"] {
+        let (status, headers, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-off&sonusQuality={q}"), &[]).await;
+        assert_eq!((status, body.as_slice()), (StatusCode::OK, flac_orig.as_slice()), "{q}");
+        assert_eq!(headers["x-sonus-quality"], "original");
+    }
+    let (status, _, body) = w.get(&format!("/rest/getSonusRenditions?{ALICE}&id=s-off"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["subsonic-response"]["sonusRenditions"]["enabled"], false);
+    assert_eq!(json["subsonic-response"]["sonusRenditions"]["songs"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn rendition_etag_head_preconditions_range_and_cors() {
+    let w = World::new(true).await;
+    let orig = b"ORIGINAL-FLAC-BYTES-0123456789";
+    let stamp = w.add_song("s-et", "a/et.flac", "flac", "flac", 44100, 16, 1000, 10.0, orig);
+    let rendition = b"fLaC-RENDITION-PAYLOAD-FOR-ETAG-AND-RANGE-TESTS-0123456789";
+    w.seed_ready_rendition("s-et", &stamp.version(), Tier::Lossless, 44100, 16, 441_000, rendition);
+    let url = format!("/rest/stream?{ALICE}&id=s-et&sonusQuality=lossless");
+    let expected_etag = format!("\"{}-lossless\"", stamp.version());
+    let stale_orig_etag = format!("\"{}-original\"", stamp.version());
+
+    // 1. HEAD returns metadata + strong ETag and empty body; without Origin, no Access-Control-Expose-Headers
+    let (status, headers, body) = w.head(&url, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_empty());
+    assert_eq!(headers[header::ETAG], expected_etag.as_str());
+    assert_eq!(headers[header::CONTENT_LENGTH], rendition.len().to_string().as_str());
+    assert!(headers.get(header::ACCESS_CONTROL_EXPOSE_HEADERS).is_none(), "no Origin -> no CORS expose header");
+
+    // 2. With Origin, Access-Control-Expose-Headers merges Navidrome's headers and X-Sonus-* headers
+    let (status, headers, _) = w.head(&url, &[("Origin", "https://app.example")]).await;
+    assert_eq!(status, StatusCode::OK);
+    let exposed = headers[header::ACCESS_CONTROL_EXPOSE_HEADERS].to_str().unwrap();
+    for needed in ["X-Content-Duration", "X-Total-Count", "X-Nd-Authorization", "X-Sonus-Quality", "X-Sonus-Format", "X-Sonus-Bit-Rate"] {
+        assert!(exposed.contains(needed), "missing {needed} in {exposed}");
+    }
+
+    // 3. If-Range matching strong ETag -> 206 Partial Content
+    let (status, headers, body) = w.get(&url, &[("Range", "bytes=5-14"), ("If-Range", &expected_etag)]).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body.as_slice(), &rendition[5..15]);
+    assert_eq!(headers[header::ETAG], expected_etag.as_str());
+
+    // 4. If-Range carrying stale original ETag -> 200 OK full rendition (never splices original + rendition!)
+    let (status, headers, body) = w.get(&url, &[("Range", "bytes=5-14"), ("If-Range", &stale_orig_etag)]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_slice(), rendition.as_slice());
+    assert_eq!(headers[header::ETAG], expected_etag.as_str());
+
+    // 5. If-Match mismatch -> 412; match -> 200
+    let (status, _, _) = w.get(&url, &[("If-Match", &stale_orig_etag)]).await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    let (status, _, body) = w.get(&url, &[("If-Match", &expected_etag)]).await;
+    assert_eq!((status, body.as_slice()), (StatusCode::OK, rendition.as_slice()));
+
+    // 6. If-None-Match match -> 304 Not Modified with empty body
+    let (status, headers, body) = w.get(&url, &[("If-None-Match", &expected_etag)]).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty());
+    assert_eq!(headers[header::ETAG], expected_etag.as_str());
+
+    // 7. Out-of-bounds Range -> 416 Range Not Satisfiable
+    let (status, headers, _) = w.get(&url, &[("Range", "bytes=99999-")]).await;
+    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(headers[header::CONTENT_RANGE], format!("bytes */{}", rendition.len()).as_str());
+
+    // 8. Multi-range on rendition is answered self-contained (200 full rendition, NEVER delegated to Navidrome!)
+    let (status, headers, body) = w.get(&url, &[("Range", "bytes=0-3, 10-13")]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_slice(), rendition.as_slice());
+    assert_eq!(headers["x-sonus-quality"], "lossless");
+}
+
+#[tokio::test]
+async fn modified_source_never_serves_stale_rendition_and_defers_until_reconcile() {
+    let w = World::new(true).await;
+    let orig_v1 = b"VERSION-ONE-FLAC-BYTES";
+    let stamp_v1 = w.add_song("s-mod", "a/mod.flac", "flac", "flac", 44100, 16, 1000, 10.0, orig_v1);
+    let rend_v1 = b"fLaC-VERSION-ONE-RENDITION";
+    w.seed_ready_rendition("s-mod", &stamp_v1.version(), Tier::Lossless, 44100, 16, 441_000, rend_v1);
+    let worker = w.worker(PathBuf::from("nonexistent-ffmpeg"));
+    worker.reconcile().await.unwrap();
+
+    // Plant an untracked orphan file inside the renditions directory
+    let orphan = w.renditions_dir.join("zz").join("orphan_0000000000000000_high.ogg");
+    std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+    std::fs::write(&orphan, b"stale-orphan").unwrap();
+
+    // Modify the source file on disk -> version changes from v1 to v2
+    let orig_v2 = b"VERSION-TWO-DIFFERENT-SIZE-FLAC-BYTES-LONGER";
+    std::fs::write(w.music.join("a/mod.flac"), orig_v2).unwrap();
+    let stamp_v2 = Stamp::of(&w.music.join("a/mod.flac")).unwrap();
+    assert_ne!(stamp_v1.version(), stamp_v2.version());
+
+    // Immediate stream MUST NOT serve stale v1 rendition; serves v2 original with v2 ETag
+    let (status, headers, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-mod&sonusQuality=lossless"), &[]).await;
+    assert_eq!((status, body.as_slice()), (StatusCode::OK, orig_v2.as_slice()));
+    assert_eq!(headers["x-sonus-quality"], "original");
+    assert_eq!(headers[header::ETAG], format!("\"{}-original\"", stamp_v2.version()).as_str());
+
+    // Worker process_round before reconcile sees version mismatch BEFORE spawning ffmpeg, defers stale v1 rows
+    // with failures=0 (no re-encode loop!)
+    worker.process_round(tokio::time::Instant::now() + Duration::from_secs(10)).await;
+    let v1_high = w.ledger.get("s-mod", &stamp_v1.version(), Tier::High).unwrap().unwrap();
+    assert_eq!(v1_high.failures, 0, "stale version mismatch should defer without counting failures");
+    assert!(v1_high.next_try > w.clock.lock().unwrap().timestamp(), "stale row should be deferred until reconcile");
+
+    // Reconcile adds v2 pending, marks v1 lossless deleting, and cleans up the orphan file
+    let counts = worker.reconcile().await.unwrap();
+    assert!(counts.added >= 4);
+    assert!(!orphan.exists(), "reconcile should remove untracked orphan files");
+    assert_eq!(w.ledger.get("s-mod", &stamp_v1.version(), Tier::Lossless).unwrap().unwrap().state, State::Deleting);
+    assert_eq!(w.ledger.get("s-mod", &stamp_v2.version(), Tier::Lossless).unwrap().unwrap().state, State::Pending);
+
+    // Even past the 7-day grace window, v1 is NOT deleted while replacement v2 is still pending!
+    *w.clock.lock().unwrap() += chrono::Duration::seconds(10 * DAY);
+    worker.delete_due().await;
+    let p_v1 = rendition_path(&w.renditions_dir, "s-mod", &stamp_v1.version(), Tier::Lossless).unwrap();
+    assert!(p_v1.is_file(), "old version stays on disk while new version is pending");
+}
+
+#[tokio::test]
+async fn wma_serves_high_opus_and_aac_m4a_generates_lossy_tiers_only() {
+    let w = World::new(true).await;
+    let wma_orig = b"RAW-WMA-UNPLAYABLE-BYTES";
+    let wma_stamp = w.add_song("s-wma", "a/old.wma", "wma", "wmav2", 44100, 16, 128, 10.0, wma_orig);
+    let aac_stamp = w.add_song("s-aac", "a/pop.m4a", "m4a", "aac", 44100, 16, 128, 10.0, b"AAC-M4A-BYTES");
+    let alac_stamp = w.add_song("s-alac", "a/hi.m4a", "m4a", "alac", 44100, 16, 950, 10.0, b"ALAC-M4A-BYTES");
+
+    let worker = w.worker(PathBuf::from("nonexistent-ffmpeg"));
+    worker.reconcile().await.unwrap();
+
+    // AAC m4a (even with bit_depth=16!) must ONLY get High + Normal (never lossless FLAC)
+    assert!(w.ledger.get("s-aac", &aac_stamp.version(), Tier::Lossless).unwrap().is_none());
+    assert!(w.ledger.get("s-aac", &aac_stamp.version(), Tier::VeryHigh).unwrap().is_none());
+    assert!(w.ledger.get("s-aac", &aac_stamp.version(), Tier::High).unwrap().is_some());
+    assert!(w.ledger.get("s-aac", &aac_stamp.version(), Tier::Normal).unwrap().is_some());
+
+    // ALAC m4a gets all 4 tiers
+    assert!(w.ledger.get("s-alac", &alac_stamp.version(), Tier::Lossless).unwrap().is_some());
+
+    // WMA with ready `high` Opus serves `high` Opus when asked for `lossless` or `veryHigh` (never raw WMA!)
+    let wma_opus = b"OggS-WMA-HIGH-OPUS-160";
+    w.seed_ready_rendition("s-wma", &wma_stamp.version(), Tier::High, 48000, 0, 480_000, wma_opus);
+    for q in ["lossless", "veryHigh", "high"] {
+        let (status, headers, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-wma&sonusQuality={q}"), &[]).await;
+        assert_eq!((status, body.as_slice()), (StatusCode::OK, wma_opus.as_slice()), "{q}");
+        assert_eq!(headers[header::CONTENT_TYPE], "audio/ogg");
+        assert_eq!(headers["x-sonus-quality"], "high");
+        assert_eq!(headers["x-sonus-format"], "opus");
+    }
+}
+
+#[tokio::test]
+async fn low_disk_space_pauses_generation_and_album_loudness_recomputes() {
+    let w = World::new(true).await;
+    let stamp1 = w.add_song("s-d1", "a/d1.flac", "flac", "flac", 44100, 16, 1000, 100.0, b"flac1");
+    let stamp2 = w.add_song("s-d2", "a/d2.flac", "flac", "flac", 44100, 16, 1000, 300.0, b"flac2");
+
+    let mut worker = Arc::try_unwrap(w.worker(PathBuf::from("nonexistent-ffmpeg"))).ok().unwrap();
+    worker.min_free_bytes = u64::MAX; // guaranteed above available disk space
+    let worker = Arc::new(worker);
+    worker.reconcile().await.unwrap();
+    let worked = worker.process_round(tokio::time::Instant::now() + Duration::from_secs(10)).await;
+    assert!(!worked, "low disk space must pause generation");
+    let row = w.ledger.get("s-d1", &stamp1.version(), Tier::Lossless).unwrap().unwrap();
+    assert_eq!((row.state, row.failures), (State::Pending, 0), "pausing must not mark rows failed");
+
+    // Album loudness recomputes as tracks are measured and updated
+    w.ledger.record_track_loudness("s-d1", &stamp1.version(), "al-1", -10.0, 0.90, 1_700_000_000).unwrap();
+    let a1 = w.ledger.get_album_loudness("al-1").unwrap().unwrap();
+    assert!((a1.lufs - (-10.0)).abs() < 1e-6 && a1.track_count == 1);
+
+    w.ledger.record_track_loudness("s-d2", &stamp2.version(), "al-1", -16.0, 0.96, 1_700_000_001).unwrap();
+    let a2 = w.ledger.get_album_loudness("al-1").unwrap().unwrap();
+    assert_eq!(a2.track_count, 2);
+    assert!((a2.peak - 0.96).abs() < 1e-6);
+    assert!(a2.lufs < -12.0 && a2.lufs > -15.0, "weighted mean lufs={}", a2.lufs);
+
+    // Re-measuring track 1 updates album loudness cleanly
+    w.ledger.record_track_loudness("s-d1", &stamp1.version(), "al-1", -14.0, 0.85, 1_700_000_002).unwrap();
+    let a3 = w.ledger.get_album_loudness("al-1").unwrap().unwrap();
+    assert!(a3.lufs < a2.lufs, "quieter track 1 lowers album loudness: {} vs {}", a3.lufs, a2.lufs);
+}
+
+#[tokio::test]
+async fn real_ffmpeg_pending_fallback_honours_format_and_transcodes_lossy_tiers() {
+    let Some(ffmpeg) = local_ffmpeg() else {
+        eprintln!("skipping real_ffmpeg fallback test: ffmpeg binary not found");
+        return;
+    };
+    let w = World::new_with_ffmpeg(true, Some(ffmpeg.clone())).await;
+    let wav_path = w.music.join("a/src.wav");
+    write_test_wav(&wav_path);
+
+    // Create a real FLAC and a real WMA from the test WAV using ffmpeg
+    let flac_path = w.music.join("a/hi.flac");
+    let wma_path = w.music.join("a/old.wma");
+    let wv_path = w.music.join("a/pack.wv");
+    let run = |args: &[&str]| {
+        let st = std::process::Command::new(&ffmpeg).args(args).status().unwrap();
+        assert!(st.success(), "ffmpeg helper failed: {args:?}");
+    };
+    run(&["-v", "error", "-y", "-i", wav_path.to_str().unwrap(), "-c:a", "flac", flac_path.to_str().unwrap()]);
+    run(&["-v", "error", "-y", "-i", wav_path.to_str().unwrap(), "-c:a", "wmav2", "-b:a", "128k", wma_path.to_str().unwrap()]);
+    run(&["-v", "error", "-y", "-i", wav_path.to_str().unwrap(), "-c:a", "wavpack", wv_path.to_str().unwrap()]);
+
+    let flac_bytes = std::fs::read(&flac_path).unwrap();
+    let wma_bytes = std::fs::read(&wma_path).unwrap();
+    let wv_bytes = std::fs::read(&wv_path).unwrap();
+    w.add_song("s-f", "a/hi.flac", "flac", "flac", 44100, 16, 1000, 2.0, &flac_bytes);
+    w.add_song("s-wma", "a/old.wma", "wma", "wmav2", 44100, 16, 128, 2.0, &wma_bytes);
+    w.add_song("s-wv", "a/pack.wv", "wv", "wavpack", 44100, 16, 900, 2.0, &wv_bytes);
+
+    // 1. Pending WV with sonusQuality=lossless&format=mp3&maxBitRate=320 -> returns real MP3 (review 1.1)
+    let (status, headers, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-wv&sonusQuality=lossless&format=mp3&maxBitRate=320"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "audio/mpeg");
+    assert_eq!(headers["x-sonus-quality"], "transcode");
+    assert_eq!(headers["x-sonus-format"], "mp3");
+    assert!(body.len() > 1000, "non-empty MP3 transcode");
+
+    // 2. Pending WMA with sonusQuality=lossless&format=mp3&maxBitRate=320 -> returns real MP3 (never raw WMA!)
+    let (status, headers, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-wma&sonusQuality=lossless&format=mp3&maxBitRate=320"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "audio/mpeg");
+    assert_eq!(headers["x-sonus-quality"], "transcode");
+    assert!(body.len() > 1000);
+
+    // 3. Pending WMA with sonusQuality=lossless (NO format=) -> transcodes on-the-fly to Opus (audio/ogg)
+    let (status, headers, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-wma&sonusQuality=lossless"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "audio/ogg");
+    assert_eq!(headers["x-sonus-quality"], "transcode");
+    assert_eq!(&body[..4], b"OggS");
+
+    // 4. Pending FLAC at `high` and `normal` -> transcodes on-the-fly to Opus 160 / 96 kbps (never full raw FLAC!)
+    for (tier, kbps) in [("high", "160"), ("normal", "96")] {
+        let (status, headers, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality={tier}"), &[]).await;
+        assert_eq!(status, StatusCode::OK, "{tier}");
+        assert_eq!(headers[header::CONTENT_TYPE], "audio/ogg", "{tier}");
+        assert_eq!(headers["x-sonus-quality"], "transcode", "{tier}");
+        assert_eq!(headers["x-sonus-format"], "opus", "{tier}");
+        assert_eq!(headers["x-sonus-bit-rate"], kbps, "{tier}");
+        assert_eq!(&body[..4], b"OggS", "{tier}");
+    }
+
+    // 5. Corrupted FLAC frame (damaged byte inside audio frames where ffmpeg skips and exits 0) is caught by stderr check
+    let mut damaged_flac = flac_bytes.clone();
+    let mid = damaged_flac.len() / 2;
+    for b in &mut damaged_flac[mid..mid + 32] {
+        *b ^= 0xFF;
+    }
+    w.add_song("s-dmg", "a/damaged.flac", "flac", "flac", 44100, 16, 1000, 2.0, &damaged_flac);
+    let worker = w.worker(ffmpeg);
+    worker.reconcile().await.unwrap();
+    for _ in 0..4 {
+        worker.process_round(tokio::time::Instant::now() + Duration::from_secs(60)).await;
+        *w.clock.lock().unwrap() += chrono::Duration::seconds(3600);
+    }
+    let report = w.renditions.health_report(50, 0).unwrap();
+    assert!(report.issues.iter().any(|i| i.song_id == "s-dmg"), "corrupted FLAC frame must appear in health report: {report:?}");
 }
