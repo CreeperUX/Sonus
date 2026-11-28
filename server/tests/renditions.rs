@@ -202,6 +202,7 @@ impl World {
             concurrency: 2,
             hours: None,
             delete_brake: Some(0.10),
+            min_free_bytes: 0,
             live_transcodes: Arc::new(Transcoder::new(Default::default())),
             clock: Arc::new(move || *clock.lock().unwrap()),
             known: Default::default(),

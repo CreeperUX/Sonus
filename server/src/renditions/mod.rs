@@ -25,6 +25,7 @@ use ledger::{AlbumLoudness, HealthReport, Ledger, Row, State, TrackLoudness};
 pub const DEFAULT_CONCURRENCY: usize = 8;
 pub const MAX_CONCURRENCY: usize = 32;
 pub const DEFAULT_DELETE_BRAKE: f64 = 0.10;
+pub const DEFAULT_MIN_FREE_BYTES: u64 = 5_000_000_000;
 pub const DEFAULT_DIR_NAME: &str = "sonus-renditions";
 pub const ALLOW_DELETIONS_CMD: &str = "renditions-allow-deletions";
 
@@ -198,6 +199,8 @@ pub struct Settings {
     pub hours: Option<Hours>,
     /// Share of library songs gone at once that holds deletions (`SONUS_RENDITIONS_DELETE_BRAKE`, default `10%`).
     pub delete_brake: Option<f64>,
+    /// Minimum free bytes required on the renditions volume to keep generating (`SONUS_RENDITIONS_MIN_FREE`, default `5GB`; `0`/`off` disables).
+    pub min_free_bytes: u64,
 }
 
 impl Settings {
@@ -231,7 +234,13 @@ impl Settings {
             Some(text) => parse_share(&text).ok_or_else(|| format!("SONUS_RENDITIONS_DELETE_BRAKE={text} is not a share like 10%, or off"))?,
             None => Some(DEFAULT_DELETE_BRAKE),
         };
-        Ok(Some(Settings { dir, concurrency, hours, delete_brake }))
+        let min_free_bytes = match get("SONUS_RENDITIONS_MIN_FREE") {
+            Some(text) if text.eq_ignore_ascii_case("off") => 0,
+            Some(text) => crate::library::transcoder::parse_bytes(&text)
+                .ok_or_else(|| format!("SONUS_RENDITIONS_MIN_FREE={text} is not a size like 5GB, or off"))?,
+            None => DEFAULT_MIN_FREE_BYTES,
+        };
+        Ok(Some(Settings { dir, concurrency, hours, delete_brake, min_free_bytes }))
     }
 }
 
@@ -319,6 +328,7 @@ pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, transcoder: 
         concurrency: settings.concurrency,
         hours: settings.hours,
         delete_brake: settings.delete_brake,
+        min_free_bytes: settings.min_free_bytes,
         live_transcodes: transcoder,
         clock,
         known: Default::default(),
@@ -329,6 +339,7 @@ pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, transcoder: 
         concurrency = settings.concurrency,
         hours = %settings.hours.map(|h| format!("{}-{}", h.start.format("%H:%M"), h.end.format("%H:%M"))).unwrap_or_else(|| "all".into()),
         delete_brake = %settings.delete_brake.map(|s| format!("{}%", s * 100.0)).unwrap_or_else(|| "off".into()),
+        min_free_bytes = settings.min_free_bytes,
         "playback library on: background generation and sonusQuality streaming active"
     );
     tokio::spawn(worker.run());
@@ -378,13 +389,14 @@ mod tests {
         assert_eq!(load(&[]).unwrap(), None);
         assert_eq!(load(&[("SONUS_RENDITIONS_ENABLED", "false")]).unwrap(), None);
         let on = load(&[("SONUS_RENDITIONS_ENABLED", "true")]).unwrap().unwrap();
-        assert_eq!((on.concurrency, on.hours, on.delete_brake), (8, None, Some(0.10)));
+        assert_eq!((on.concurrency, on.hours, on.delete_brake, on.min_free_bytes), (8, None, Some(0.10), DEFAULT_MIN_FREE_BYTES));
         let custom = load(&[
             ("SONUS_RENDITIONS_ENABLED", "1"),
             ("SONUS_RENDITIONS_DIR", "/data/lib"),
             ("SONUS_RENDITIONS_CONCURRENCY", "4"),
             ("SONUS_RENDITIONS_HOURS", "01:00-06:00"),
             ("SONUS_RENDITIONS_DELETE_BRAKE", "off"),
+            ("SONUS_RENDITIONS_MIN_FREE", "2GB"),
         ])
         .unwrap()
         .unwrap();
@@ -392,6 +404,9 @@ mod tests {
         assert_eq!(custom.concurrency, 4);
         assert!(custom.hours.is_some());
         assert_eq!(custom.delete_brake, None);
+        assert_eq!(custom.min_free_bytes, 2_000_000_000);
+        assert_eq!(load(&[("SONUS_RENDITIONS_ENABLED", "1"), ("SONUS_RENDITIONS_MIN_FREE", "off")]).unwrap().unwrap().min_free_bytes, 0);
+        assert!(load(&[("SONUS_RENDITIONS_ENABLED", "1"), ("SONUS_RENDITIONS_MIN_FREE", "huge")]).is_err());
         assert!(load(&[("SONUS_RENDITIONS_ENABLED", "1"), ("SONUS_RENDITIONS_CONCURRENCY", "0")]).is_err());
         assert!(load(&[("SONUS_RENDITIONS_ENABLED", "1"), ("SONUS_RENDITIONS_CONCURRENCY", "99")]).is_err());
         assert!(load(&[("SONUS_RENDITIONS_ENABLED", "1"), ("SONUS_RENDITIONS_HOURS", "night")]).is_err());

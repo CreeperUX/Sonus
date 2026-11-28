@@ -75,6 +75,7 @@ pub struct Counts {
 #[derive(Default)]
 pub struct Said {
     braked_day: Option<String>,
+    low_disk_day: Option<String>,
     reconcile_needed: bool,
 }
 
@@ -86,6 +87,7 @@ pub struct Worker {
     pub concurrency: usize,
     pub hours: Option<Hours>,
     pub delete_brake: Option<f64>,
+    pub min_free_bytes: u64,
     pub live_transcodes: Arc<Transcoder>,
     pub clock: Arc<dyn Fn() -> DateTime<FixedOffset> + Send + Sync>,
     pub known: Mutex<HashMap<(String, String), WantedSong>>,
@@ -346,6 +348,28 @@ impl Worker {
         if self.live_transcodes.active_count() > 0 {
             tokio::time::sleep(Duration::from_millis(500)).await;
             return true;
+        }
+        // Pause generation before filling a volume shared with navidrome.db
+        if self.min_free_bytes > 0 {
+            let dir = self.dir.clone();
+            let avail = tokio::task::spawn_blocking(move || available_disk_bytes(&dir)).await.ok().flatten();
+            if let Some(avail) = avail {
+                if avail < self.min_free_bytes {
+                    let today = now.date_naive().to_string();
+                    let mut said = self.said.lock().expect("said lock");
+                    if said.low_disk_day.as_deref() != Some(today.as_str()) {
+                        warn!(
+                            free_bytes = avail,
+                            min_free_bytes = self.min_free_bytes,
+                            dir = %self.dir.display(),
+                            "playback library: low free disk space, pausing generation until space is freed (SONUS_RENDITIONS_MIN_FREE)"
+                        );
+                        said.low_disk_day = Some(today);
+                    }
+                    return false;
+                }
+            }
+            self.said.lock().expect("said lock").low_disk_day = None;
         }
 
         let batch_size = (self.concurrency * 4).max(8);
@@ -926,6 +950,55 @@ pub fn scan_library(db: &Db) -> Result<Vec<WantedSong>, String> {
         out.push(WantedSong { song_id, version, album_id, path, suffix, codec, bit_depth, duration, lossless, dsd, stamp });
     }
     Ok(out)
+}
+
+/// Available free bytes for unprivileged callers on the filesystem holding `path`.
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `c_path` is NUL-terminated and `stat` is a valid writable `libc::statvfs`.
+        #[allow(unsafe_code)]
+        let stat = unsafe {
+            let mut stat: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(c_path.as_ptr(), &mut stat) != 0 {
+                return None;
+            }
+            stat
+        };
+        let block = if stat.f_frsize > 0 { stat.f_frsize as u64 } else { stat.f_bsize as u64 };
+        Some((stat.f_bavail as u64).saturating_mul(block))
+    }
+    #[cfg(windows)]
+    {
+        use std::iter::once;
+        use std::os::windows::ffi::OsStrExt;
+        #[allow(unsafe_code)]
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(once(0)).collect();
+        let mut avail = 0u64;
+        let mut total = 0u64;
+        let mut free = 0u64;
+        // SAFETY: `wide` is NUL-terminated UTF-16 and all three out-pointers reference valid local `u64` variables.
+        #[allow(unsafe_code)]
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+        (ok != 0).then_some(avail)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Removes leftover `*.part` files from interrupted runs on startup.
