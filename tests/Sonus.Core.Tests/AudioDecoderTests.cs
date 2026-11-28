@@ -269,6 +269,87 @@ public sealed class AudioDecoderTests
         Assert.InRange(GaplessAudioPipeline.SoftLimit(-3.0f), -1.0f, -0.95f);
     }
 
+    [Theory]
+    [InlineData(44100, 48000)]
+    [InlineData(96000, 48000)]
+    public void SincResampler_FrequencyResponseIsFlatWithinHalfDbAcross20HzTo20kHz(int inRate, int outRate)
+    {
+        double[] freqs = [20, 100, 1000, 5000, 10000, 15000, 18000, 19000, 20000];
+        var report = new List<string>();
+        double refDb = 0;
+
+        foreach (double freq in freqs)
+        {
+            // 0.35 s pure sine at 0.5 amplitude (trim edges to measure steady-state magnitude)
+            int inFrames = (int)(inRate * 0.35);
+            byte[] wav = BuildWav(inRate, 2, 32, ieeeFloat: true, inFrames,
+                (f, _) => (float)(0.5 * Math.Sin(2.0 * Math.PI * freq * f / inRate)));
+            using var dec = new WavDecoder(new MemoryStream(wav), ownsStream: true);
+            using var pipe = new GaplessAudioPipeline(outRate, 2);
+            pipe.SetCurrent(new DecodedTrack("tone", dec));
+
+            var samples = new List<float>((int)(outRate * 0.4) * 2);
+            float[] chunk = new float[2048 * 2];
+            while (true)
+            {
+                int n = pipe.Read(chunk);
+                if (n == 0) break;
+                for (int i = 0; i < n; i++) samples.Add(chunk[i]);
+            }
+
+            int totalOutFrames = samples.Count / 2;
+            int trim = outRate / 20; // discard 50 ms head/tail filter transient
+            int count = totalOutFrames - 2 * trim;
+            Assert.True(count > outRate / 10, $"Not enough steady-state frames for {freq} Hz");
+
+            // Measure RMS of left channel in steady state (0.5 amplitude sine => expected RMS = 0.5 / sqrt(2))
+            double sumSq = 0;
+            for (int f = trim; f < totalOutFrames - trim; f++)
+            {
+                double s = samples[f * 2];
+                sumSq += s * s;
+            }
+            double rms = Math.Sqrt(sumSq / count);
+            double expectedRms = 0.5 / Math.Sqrt(2.0);
+            double db = 20.0 * Math.Log10(rms / expectedRms);
+            if (freq == 1000) refDb = db;
+            report.Add($"{freq:0}Hz={db:+0.000;-0.000;0.000}dB");
+            Assert.InRange(db, -0.5, 0.5);
+        }
+
+        // Also verify stopband anti-aliasing rejection when downsampling 96 -> 48 kHz (30 kHz tone > 24 kHz Nyquist)
+        if (inRate == 96000 && outRate == 48000)
+        {
+            int inFrames = (int)(inRate * 0.35);
+            byte[] wav = BuildWav(inRate, 2, 32, ieeeFloat: true, inFrames,
+                (f, _) => (float)(0.5 * Math.Sin(2.0 * Math.PI * 30000.0 * f / inRate)));
+            using var dec = new WavDecoder(new MemoryStream(wav), ownsStream: true);
+            using var pipe = new GaplessAudioPipeline(outRate, 2);
+            pipe.SetCurrent(new DecodedTrack("alias", dec));
+
+            var samples = new List<float>((int)(outRate * 0.4) * 2);
+            float[] chunk = new float[2048 * 2];
+            while (true)
+            {
+                int n = pipe.Read(chunk);
+                if (n == 0) break;
+                for (int i = 0; i < n; i++) samples.Add(chunk[i]);
+            }
+            int totalOutFrames = samples.Count / 2;
+            int trim = outRate / 20;
+            double sumSq = 0;
+            for (int f = trim; f < totalOutFrames - trim; f++) sumSq += samples[f * 2] * (double)samples[f * 2];
+            double rms = Math.Sqrt(sumSq / (totalOutFrames - 2 * trim));
+            double aliasDb = 20.0 * Math.Log10(Math.Max(rms, 1e-12) / (0.5 / Math.Sqrt(2.0)));
+            report.Add($"30000Hz(stopband)={aliasDb:+0.0;-0.0;0.0}dB");
+            Assert.True(aliasDb < -60.0, $"Expected > 60 dB anti-aliasing attenuation at 30 kHz, got {aliasDb:0.0} dB");
+        }
+
+        // Confirm passband flatness relative to 1 kHz as well
+        Assert.InRange(refDb, -0.05, 0.05);
+        Console.WriteLine($"[RESAMPLER {inRate}->{outRate}] " + string.Join(", ", report));
+    }
+
     [Fact]
     public void PcmRingBuffer_WrapAroundAndExactBoundaryDelivery()
     {

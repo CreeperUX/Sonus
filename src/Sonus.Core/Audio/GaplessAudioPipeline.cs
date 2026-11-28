@@ -1,3 +1,4 @@
+using NAudio.Dsp;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 
@@ -230,7 +231,7 @@ public sealed class GaplessAudioPipeline : IDisposable
             src = new ChannelRemixProvider(src, _outChannels);
 
         if (decoder.SampleRate != _outRate)
-            src = new WdlResamplingSampleProvider(src, _outRate);
+            src = new SincResamplingSampleProvider(src, _outRate);
         return src;
     }
 
@@ -290,5 +291,58 @@ public sealed class GaplessAudioPipeline : IDisposable
             }
             return frames * outChannels;
         }
+    }
+}
+
+/// <summary>
+/// Windowed-sinc FIR resampler backed by NAudio's <see cref="WdlResampler"/> in sinc mode (128-tap windowed sinc,
+/// 32-phase polyphase interpolation). Replaces NAudio's default <see cref="WdlResamplingSampleProvider"/>, which leaves
+/// <c>sinc = false</c> and falls back to linear interpolation + 2-pole IIR (causing steep high-frequency roll-off).
+/// </summary>
+public sealed class SincResamplingSampleProvider : ISampleProvider
+{
+    private readonly ISampleProvider _source;
+    private readonly WdlResampler _resampler;
+    private readonly int _channels;
+    private bool _sourceEof;
+
+    public WaveFormat WaveFormat { get; }
+
+    public SincResamplingSampleProvider(ISampleProvider source, int newSampleRate, int sincSize = 128, int sincInterpSize = 32)
+    {
+        _source = source;
+        _channels = source.WaveFormat.Channels;
+        WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(newSampleRate, _channels);
+        _resampler = new WdlResampler();
+        _resampler.SetMode(interp: true, filtercnt: 0, sinc: true, sinc_size: sincSize, sinc_interpsize: sincInterpSize);
+        _resampler.SetFeedMode(false); // output-driven
+        _resampler.SetRates(source.WaveFormat.SampleRate, newSampleRate);
+    }
+
+    public int Read(float[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+    public int Read(Span<float> buffer)
+    {
+        int outFramesRequested = buffer.Length / _channels;
+        if (outFramesRequested <= 0) return 0;
+
+        int inFramesNeeded = _resampler.ResamplePrepare(outFramesRequested, _channels, out Span<float> inBuf);
+        int inFloatsRead = 0;
+        if (!_sourceEof && inFramesNeeded > 0)
+        {
+            int wantFloats = inFramesNeeded * _channels;
+            // Loop until all requested input frames are supplied or source truly hits EOF;
+            // passing fewer frames than ResamplePrepare requested triggers WdlResampler's flush mode.
+            while (inFloatsRead < wantFloats)
+            {
+                int n = _source.Read(inBuf.Slice(inFloatsRead, wantFloats - inFloatsRead));
+                if (n == 0) { _sourceEof = true; break; }
+                inFloatsRead += n;
+            }
+        }
+
+        int inFramesProvided = inFloatsRead / _channels;
+        int outFramesProduced = _resampler.ResampleOut(buffer, inFramesProvided, outFramesRequested, _channels);
+        return outFramesProduced * _channels;
     }
 }
