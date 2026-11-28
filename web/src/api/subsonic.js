@@ -300,7 +300,8 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
 
   // ---------------------------------------------------------------- playback: two <audio> elements, the second loads what comes next
   const audio = [new Audio(), new Audio()];
-  for (const a of audio) a.crossOrigin = 'anonymous';
+  const isSameOrigin = (() => { try { return new URL(base, location.href).origin === location.origin; } catch { return false; } })();
+  const canUseWebAudio = () => isSameOrigin || extensions.has('sonusRenditions');
   let cur = 0, preloadId = null, ticket = 0, started = 0, counted = false;
   const el = () => audio[cur];
   const player = {
@@ -317,32 +318,77 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   let contextIds = [], pointer = -1, queue = [], qid = 0;
   const renditionsCache = new Map(), renditionsLoading = new Set(), requestedTiers = new Map();
   let autoDowngradeSteps = 0, smoothTracksSinceDowngrade = 0, waitingSince = 0, downgradedThisStall = false;
-  let audioCtx = null, boostGainNode = null;
+  let audioCtx = null, boostGainNode = null, boostLimiter = null, audioWired = false, boostThroughLimiter = false;
 
-  function setBoostGain(linear) {
-    if (linear <= 1.001) {
-      if (boostGainNode) boostGainNode.gain.value = 1;
-      return;
-    }
+  /** Creates or resumes AudioContext strictly from a user gesture so we never attach a suspended context that mutes <audio>. */
+  function unlockAudioContext() {
+    if (!canUseWebAudio()) return;
+    if (player.loudnessLevel === 'off' && !audioCtx) return;
     try {
       if (!audioCtx) {
         const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
         if (!Ctx) return;
         audioCtx = new Ctx();
-        boostGainNode = audioCtx.createGain();
-        const limiter = audioCtx.createDynamicsCompressor();
-        limiter.threshold.value = -1;
-        limiter.knee.value = 6;
-        limiter.ratio.value = 12;
-        limiter.attack.value = 0.003;
-        limiter.release.value = 0.05;
-        boostGainNode.connect(limiter);
-        limiter.connect(audioCtx.destination);
-        for (const a of audio) audioCtx.createMediaElementSource(a).connect(boostGainNode);
+        if (player.output !== 'default' && typeof audioCtx.setSinkId === 'function') {
+          audioCtx.setSinkId(player.output).catch(() => {});
+        }
       }
-      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
-      boostGainNode.gain.value = Math.min(4, linear);
-    } catch { /* fallback: keep <audio>.volume at 1 */ }
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().then(() => applyVolume()).catch(() => {});
+      }
+    } catch { /* fallback: keep <audio>.volume <= 1 */ }
+  }
+
+  function wireBoostGraph() {
+    if (audioWired || !audioCtx || audioCtx.state !== 'running') return false;
+    if (!canUseWebAudio()) return false;
+    if (player.output !== 'default' && typeof audioCtx.setSinkId !== 'function') return false;
+    try {
+      boostGainNode = audioCtx.createGain();
+      boostLimiter = audioCtx.createDynamicsCompressor();
+      boostLimiter.threshold.value = -1;
+      boostLimiter.knee.value = 6;
+      boostLimiter.ratio.value = 12;
+      boostLimiter.attack.value = 0.003;
+      boostLimiter.release.value = 0.05;
+      boostGainNode.connect(audioCtx.destination);
+      boostThroughLimiter = false;
+      for (const a of audio) audioCtx.createMediaElementSource(a).connect(boostGainNode);
+      audioWired = true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function setBoostGain(linear, { fromGesture = false } = {}) {
+    if (linear <= 1.001) {
+      if (audioWired && boostGainNode && audioCtx) {
+        boostGainNode.gain.value = 1;
+        // Bypass the -1 dB DynamicsCompressor completely when not boosting so lossless peaks stay untouched
+        if (boostThroughLimiter) {
+          try {
+            boostGainNode.disconnect();
+            boostLimiter.disconnect();
+            boostGainNode.connect(audioCtx.destination);
+            boostThroughLimiter = false;
+          } catch { /* ignore */ }
+        }
+      }
+      return;
+    }
+    if (fromGesture) unlockAudioContext();
+    if (!audioWired && !wireBoostGraph()) return;
+    if (!audioWired || !boostGainNode || !boostLimiter || !audioCtx) return;
+    if (!boostThroughLimiter) {
+      try {
+        boostGainNode.disconnect();
+        boostGainNode.connect(boostLimiter);
+        boostLimiter.connect(audioCtx.destination);
+        boostThroughLimiter = true;
+      } catch { /* ignore */ }
+    }
+    boostGainNode.gain.value = Math.min(4, linear);
   }
 
   const activeQuality = () => (isMeteredConnection() ? player.cellularQuality : player.wifiQuality);
@@ -410,7 +456,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     const g = player.replayGain === 'album' ? t.replayGain.album ?? t.replayGain.track : t.replayGain.track ?? t.replayGain.album;
     return g == null ? 1 : Math.min(1, 10 ** (g / 20)); // an <audio> element cannot go above full volume
   };
-  const applyVolume = () => {
+  const applyVolume = ({ fromGesture = false } = {}) => {
     const t = T.get(player.trackId);
     if (player.muted) {
       for (const a of audio) a.volume = 0;
@@ -435,7 +481,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
         setBoostGain(1);
       } else {
         for (const a of audio) a.volume = 1;
-        setBoostGain(scaled);
+        setBoostGain(scaled, { fromGesture });
       }
       return;
     }
@@ -446,7 +492,11 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   const unload = a => { a.pause(); a.removeAttribute('src'); a.load(); };
   const MEDIA_ERRORS = { 1: '播放被中止', 2: '网络错误', 3: '解码失败', 4: '格式不受支持或文件无法读取' };
 
+  let lastMetered = isMeteredConnection();
   globalThis.navigator?.connection?.addEventListener?.('change', () => {
+    const metered = isMeteredConnection();
+    if (metered === lastMetered) return;
+    lastMetered = metered;
     autoDowngradeSteps = 0;
     smoothTracksSinceDowngrade = 0;
     if (preloadId) { unload(audio[1 - cur]); preloadId = null; }
@@ -508,6 +558,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       if (autoDowngradeSteps > 0 && !downgradedThisStall && ++smoothTracksSinceDowngrade >= 2) {
         autoDowngradeSteps -= 1;
         smoothTracksSinceDowngrade = 0;
+        if (preloadId) { unload(audio[1 - cur]); preloadId = null; }
       }
       waitingSince = 0; downgradedThisStall = false;
       if (sess) { say('ended'); return; } // the session says what follows
@@ -534,7 +585,8 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     }
     if (sess && sayPositionAt && Date.now() >= sayPositionAt) { sayPositionAt = 0; say('position'); } // a seek done
     if (waitingSince && !downgradedThisStall && Date.now() - waitingSince >= 4500 &&
-        extensions.has('sonusRenditions') && !player.alwaysOriginal && activeQuality() === 'auto' && autoDowngradeSteps < 3) {
+        extensions.has('sonusRenditions') && !player.alwaysOriginal && activeQuality() === 'auto' &&
+        autoDowngradeSteps < (isMeteredConnection() ? 1 : 3)) {
       downgradedThisStall = true;
       autoDowngradeSteps += 1;
       smoothTracksSinceDowngrade = 0;
@@ -814,6 +866,10 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     async connect() {
       const r = await call('ping');
       try { for (const x of (await call('getOpenSubsonicExtensions')).openSubsonicExtensions ?? []) { extensions.add(x.name); versions.set(x.name, x.versions ?? []); } } catch { /* plain Subsonic */ }
+      // Only request CORS mode on cross-origin Sonus rendition servers (never break non-CORS third-party Subsonic servers)
+      if (!isSameOrigin && extensions.has('sonusRenditions')) {
+        for (const a of audio) if (!a.getAttribute('src')) a.crossOrigin = 'anonymous';
+      }
       const name = r.type === 'navidrome' ? 'Navidrome' : r.type ? r.type[0].toUpperCase() + r.type.slice(1) : 'Subsonic';
       server = { name, version: `${name} ${r.serverVersion ?? ''}`.trim(), api: r.version };
       return { ...server };
@@ -835,9 +891,11 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     mediaElement: () => el(),
 
     async play({ context, trackId, shuffle }) {
+      unlockAudioContext();
       if (sess) {
         const ids = windowOf(context.trackIds.filter(id => T.has(id)), trackId ?? null);
         if (!ids.length) return;
+        ensureRenditions(...ids.slice(0, 20));
         const order = shuffle && !ORDERS_SHUFFLE(player.order) ? 'shuffle-tracks' : player.order;
         const start = trackId ?? (arranged(ids, order) ? ids[Math.floor(Math.random() * ids.length)] : undefined);
         const order2 = arranged(ids, order, start);
@@ -850,10 +908,12 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       const start = trackId ?? (ORDERS_SHUFFLE(player.order) || player.order === 'random' ? ids[Math.floor(Math.random() * ids.length)] : ids[0]);
       contextIds = ordered(ids, player.order, start); pointer = Math.max(0, contextIds.indexOf(start));
       player.context = { kind: context.kind, id: context.id, label: context.label };
+      ensureRenditions(...contextIds.slice(pointer, pointer + 20));
       pushQueue(); load(contextIds[pointer]);
     },
     async pause() { if (sess && !offlineHere()) { await cmd('pause'); return; } if (player.state === 'playing' || player.state === 'loading') { el().pause(); player.state = 'paused'; player.position = el().currentTime || player.position; pushPlayer(); saveQueue({ soon: true }); } },
     async resume() {
+      unlockAudioContext();
       if (sess) {
         if (sess.replaced) sess.reconnect(); // this tab takes the device back
         // a song that failed here: tried again here
@@ -878,7 +938,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       const away = sess?.state.activeElsewhere;
       if (away) { remoteVolume(away, v); return; } // rule 8: the device that plays
       if (sess) { setVolumeHere(v); return; }
-      player.volume = Math.max(0, Math.min(1, v)); if (v > 0) player.muted = false; storage.set('sonus.volume', player.volume); applyVolume(); pushPlayer(); },
+      player.volume = Math.max(0, Math.min(1, v)); if (v > 0) player.muted = false; storage.set('sonus.volume', player.volume); applyVolume({ fromGesture: true }); pushPlayer(); },
     async setMuted(m) {
       const away = sess?.state.activeElsewhere;
       if (away) { await cmd('volume', { device: away.id, muted: m }); return; }
@@ -914,9 +974,9 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     },
     async setLoudnessLevel(level) {
       player.loudnessLevel = level; storage.set('sonus.loudness.level', level);
-      applyVolume(); pushPlayer();
+      applyVolume({ fromGesture: true }); pushPlayer();
     },
-    async setLoudnessMode(mode) { player.loudnessMode = mode; storage.set('sonus.loudness.mode', mode); applyVolume(); pushPlayer(); },
+    async setLoudnessMode(mode) { player.loudnessMode = mode; storage.set('sonus.loudness.mode', mode); applyVolume({ fromGesture: true }); pushPlayer(); },
     async setAlwaysOriginal(on) {
       player.alwaysOriginal = !!on; storage.set('sonus.quality.original', player.alwaysOriginal);
       autoDowngradeSteps = 0; smoothTracksSinceDowngrade = 0;
@@ -943,7 +1003,11 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       if (!el().setSinkId) throw new Error('这个浏览器不能切换输出设备。');
       const o = outputs.find(x => x.id === id); if (!o) return;
       outputs = outputs.map(x => (x.id === id ? { ...x, state: 'connecting' } : x)); emit({ type: 'outputs', outputs: outputs.map(x => ({ ...x })) });
-      try { await Promise.all(audio.map(a => a.setSinkId(id === 'default' ? '' : id))); }
+      try {
+        const sink = id === 'default' ? '' : id;
+        await Promise.all(audio.map(a => a.setSinkId(sink)));
+        if (audioCtx && typeof audioCtx.setSinkId === 'function') await audioCtx.setSinkId(sink);
+      }
       catch (err) { outputs = outputs.map(x => (x.id === id ? { ...x, state: 'error', detail: err?.message || '无法使用' } : x)); emit({ type: 'outputs', outputs: outputs.map(x => ({ ...x })) }); throw new Error(`无法切换到 ${o.name}：${err?.message || '设备不可用'}`); }
       player.output = id;
       outputs = outputs.map(x => ({ ...x, state: x.id === id ? 'connected' : x.state === 'unavailable' ? x.state : 'available', detail: x.id === id ? o.detail : x.detail }));
