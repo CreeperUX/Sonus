@@ -68,6 +68,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
     // Playback state read from UI thread, updated from engine / audio threads
     private volatile EngineState _state = EngineState.Stopped;
     private volatile string? _currentId, _nextId, _error;
+    private volatile EngineItem? _audibleItem, _queuedNextItem;
     private volatile StreamMetadata? _activeStream;
     private double _position;
     private double _volume = 1.0;
@@ -78,6 +79,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
     private volatile bool _audioStartedForGen;
     private volatile bool _endedSignaledForGen;
     private volatile bool _buffering;
+    private volatile bool _seekInFlight;
     private long _trackOriginFrame;
     private double _trackOriginSeconds;
     private float _smoothedGain = 1.0f;
@@ -183,12 +185,15 @@ internal sealed class NativeAudioBackend : IAudioBackend
         _error = null;
         _currentId = item.Id;
         _nextId = next?.Id;
+        _audibleItem = item;
+        _queuedNextItem = next;
         _duration = null;
         _activeStream = null;
         _wantPlay = autoplay;
         _audioStartedForGen = false;
         _endedSignaledForGen = false;
         _buffering = false;
+        _seekInFlight = false;
         _initialHeaderDone = false;
         Interlocked.Exchange(ref _pendingSeekBits, NoPendingSeek);
         Volatile.Write(ref _position, Math.Max(0, item.StartAt));
@@ -221,6 +226,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
         if (_usingFallback && _fallback is not null) { _fallback.SetNext(next); return; }
         if (next?.Id == _nextId) return;
         _nextId = next?.Id;
+        _queuedNextItem = next;
         int gen = Volatile.Read(ref _generation);
         Do(() =>
         {
@@ -275,9 +281,12 @@ internal sealed class NativeAudioBackend : IAudioBackend
         _wantPlay = false;
         _currentId = null;
         _nextId = null;
+        _audibleItem = null;
+        _queuedNextItem = null;
         _duration = null;
         _activeStream = null;
         _error = null;
+        _seekInFlight = false;
         CancelCurrentWorkers();
         SetState(EngineState.Stopped);
         Do(() =>
@@ -294,6 +303,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
     {
         if (_usingFallback && _fallback is not null) { _fallback.Seek(seconds); return; }
         double target = Math.Max(0, seconds);
+        _seekInFlight = true;
         Volatile.Write(ref _position, target);
         Interlocked.Exchange(ref _pendingSeekBits, BitConverter.DoubleToInt64Bits(target));
         // If we are already past header parsing, abort any blocked sequential HTTP read so seek runs at once
@@ -312,8 +322,23 @@ internal sealed class NativeAudioBackend : IAudioBackend
             try
             {
                 _outputDeviceId = string.IsNullOrEmpty(deviceId) ? null : deviceId;
-                bool wasPlaying = _wantPlay && _state == EngineState.Playing;
-                RecreateOutputLocked(wasPlaying);
+                bool hadActiveTrack = !_usingFallback && _audibleItem is not null &&
+                                      _state is EngineState.Playing or EngineState.Paused or EngineState.Loading;
+                var resumeItem = _audibleItem;
+                var resumeNext = _queuedNextItem;
+                double resumePos = Volatile.Read(ref _position);
+                bool wasPlaying = _wantPlay;
+
+                // Recreate WASAPI output on the new device; when playing/paused mid-song, rebuild the decode
+                // pipeline from the current position so the new device's sample rate and channel count always match
+                // (preventing pitch/speed shift, dropped audio, or lost gapless boundaries).
+                RecreateOutputLocked(restartPlaying: false);
+
+                if (hadActiveTrack && resumeItem is not null)
+                {
+                    Log.Write($"[engine] output switched to '{_outputDeviceId ?? "default"}' ({_outRate} Hz {_outChannels} ch); resuming {resumeItem.Id} at {resumePos:0.0} s");
+                    Load(resumeItem with { StartAt = resumePos }, resumeNext, autoplay: wasPlaying);
+                }
                 done.SetResult();
             }
             catch (Exception ex) { done.SetException(ex); }
@@ -410,11 +435,52 @@ internal sealed class NativeAudioBackend : IAudioBackend
                     double targetSec = BitConverter.Int64BitsToDouble(seekBits);
                     try
                     {
-                        double landed = pipeline.SeekCurrent(targetSec);
+                        double landed;
+                        string? audibleId = _currentId;
+                        EngineItem? audible = _audibleItem;
+                        if (pipeline.Current?.Id != audibleId && audible is not null)
+                        {
+                            // Producer already decoded past track A's EOF into track B while speakers are still playing
+                            // the last ~1-2 s of track A: re-open track A at targetSec and re-preload track B cleanly.
+                            var reopenedHttp = await HttpAudioStream.OpenAsync(
+                                HttpAudioStream.SharedClient, new Uri(audible.Url), initialProbeOnly: targetSec > 0.25, ct: ct)
+                                .ConfigureAwait(false);
+                            reopenedHttp.OnDiagnostic = msg => Log.Write($"[engine] {audible.Id}: {msg}");
+                            try
+                            {
+                                var reopenedMeta = reopenedHttp.Metadata;
+                                var reopenedDec = AudioDecoderFactory.Open(reopenedHttp, reopenedMeta.ContentType, ownsStream: true,
+                                    onDiagnostic: msg => Log.Write($"[engine] {audible.Id}: {msg}"));
+                                _activeHttp = reopenedHttp;
+                                var reopenedTrack = new DecodedTrack(audible.Id, reopenedDec, reopenedMeta, audible);
+                                landed = 0;
+                                if (targetSec > 0 && reopenedDec.CanSeek)
+                                {
+                                    long sample = (long)Math.Round(targetSec * reopenedDec.SampleRate);
+                                    reopenedDec.SeekSample(sample);
+                                    landed = reopenedDec.SampleRate > 0 ? reopenedDec.CurrentSample / (double)reopenedDec.SampleRate : targetSec;
+                                }
+                                pipeline.SetCurrent(reopenedTrack, landed);
+                                pipeline.SetNext(null);
+                                _duration = reopenedTrack.DurationSeconds > 0 ? reopenedTrack.DurationSeconds : null;
+                                _activeStream = reopenedMeta;
+                                var queuedNext = _queuedNextItem;
+                                if (queuedNext is not null && queuedNext.Id != audible.Id)
+                                    Do(() => { if (gen == Volatile.Read(ref _generation)) StartPreload(gen, queuedNext); });
+                            }
+                            catch
+                            {
+                                reopenedHttp.Dispose();
+                                throw;
+                            }
+                        }
+                        else
+                        {
+                            landed = pipeline.SeekCurrent(targetSec);
+                        }
+
                         lock (_outputLock)
                         {
-                            if (_wasapi is not null && _wasapi.PlaybackState == PlaybackState.Playing)
-                                _wasapi.Stop();
                             _ring?.Clear();
                         }
                         Volatile.Write(ref _trackOriginFrame, 0);
@@ -422,11 +488,14 @@ internal sealed class NativeAudioBackend : IAudioBackend
                         Volatile.Write(ref _position, landed);
                         _buffering = false;
                         _endedSignaledForGen = false;
-                        outputStarted = false;
+                        if (Interlocked.Read(ref _pendingSeekBits) == NoPendingSeek)
+                            _seekInFlight = false;
                     }
                     catch (OperationCanceledException) { break; }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
+                        if (Interlocked.Read(ref _pendingSeekBits) == NoPendingSeek)
+                            _seekInFlight = false;
                         Log.Write($"[engine] seek to {targetSec:0.0}s failed on {_currentId}: {ex.Message}");
                     }
                 }
@@ -641,7 +710,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
     {
         lock (_outputLock)
         {
-            if (_wasapi is not null || _headlessMode) return;
+            if (_wasapi is not null || (_headlessMode && Silent)) return;
             CreateOutputLocked();
         }
     }
@@ -656,6 +725,17 @@ internal sealed class NativeAudioBackend : IAudioBackend
         }
     }
 
+    private WasapiPlayer BuildDefaultWasapiPlayer() =>
+        new WasapiPlayerBuilder()
+            .WithDefaultDeviceStreamRouting()
+            .WithSharedMode()
+            .WithEventSync()
+            .WithLatency(60)
+            .WithCategory(AudioStreamCategory.Media)
+            .WithMmcssThreadPriority("Audio")
+            .BuildAsync()
+            .ConfigureAwait(false).GetAwaiter().GetResult();
+
     private void CreateOutputLocked()
     {
         try
@@ -663,42 +743,36 @@ internal sealed class NativeAudioBackend : IAudioBackend
             WasapiPlayer player;
             if (string.IsNullOrEmpty(_outputDeviceId))
             {
-                player = new WasapiPlayerBuilder()
-                    .WithDefaultDeviceStreamRouting()
-                    .WithSharedMode()
-                    .WithEventSync()
-                    .WithLatency(60)
-                    .WithCategory(AudioStreamCategory.Media)
-                    .WithMmcssThreadPriority("Audio")
-                    .BuildAsync()
-                    .ConfigureAwait(false).GetAwaiter().GetResult();
+                player = BuildDefaultWasapiPlayer();
             }
             else
             {
                 using var mm = FindMmDevice(_outputDeviceId);
                 if (mm is not null)
                 {
-                    player = new WasapiPlayerBuilder()
-                        .WithDevice(mm)
-                        .WithSharedMode()
-                        .WithEventSync()
-                        .WithLatency(60)
-                        .WithCategory(AudioStreamCategory.Media)
-                        .WithMmcssThreadPriority("Audio")
-                        .Build();
+                    try
+                    {
+                        player = new WasapiPlayerBuilder()
+                            .WithDevice(mm)
+                            .WithSharedMode()
+                            .WithEventSync()
+                            .WithLatency(60)
+                            .WithCategory(AudioStreamCategory.Media)
+                            .WithMmcssThreadPriority("Audio")
+                            .Build();
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Write($"[engine] output device '{_outputDeviceId}' failed ({ex.Message}), falling back to system default");
+                        _outputDeviceId = null;
+                        player = BuildDefaultWasapiPlayer();
+                    }
                 }
                 else
                 {
                     Log.Write($"[engine] output device '{_outputDeviceId}' not found, using system default");
-                    player = new WasapiPlayerBuilder()
-                        .WithDefaultDeviceStreamRouting()
-                        .WithSharedMode()
-                        .WithEventSync()
-                        .WithLatency(60)
-                        .WithCategory(AudioStreamCategory.Media)
-                        .WithMmcssThreadPriority("Audio")
-                        .BuildAsync()
-                        .ConfigureAwait(false).GetAwaiter().GetResult();
+                    _outputDeviceId = null;
+                    player = BuildDefaultWasapiPlayer();
                 }
             }
 
@@ -721,21 +795,80 @@ internal sealed class NativeAudioBackend : IAudioBackend
 
             _outRate = rate;
             _outChannels = ch;
-            // 1.0 s ring buffer (~384 KB at 48 kHz stereo): smooth jitter absorption & prompt streaming on gapless promotion
-            _ring = new PcmRingBuffer(rate, ch);
+            // 2.0 s ring buffer (~768 KB at 48 kHz stereo): paired with HttpAudioStream's 256 KB read-ahead buffer
+            // to absorb brief Wi-Fi hiccups without starving WASAPI.
+            _ring = new PcmRingBuffer(rate * 2, ch);
             _renderProvider = new RenderWaveProvider(this, rate, ch);
             player.Init(_renderProvider);
+            var subscribedPlayer = player;
+            player.PlaybackStopped += (_, e) => OnWasapiPlaybackStopped(subscribedPlayer, e);
             _wasapi = player;
             _headlessMode = false;
         }
         catch (Exception ex)
         {
-            Log.Write($"[engine] WASAPI init unavailable ({ex.Message}); falling back to silent clock");
-            _outRate = 48000;
-            _outChannels = 2;
-            _ring = new PcmRingBuffer((int)(48000 * 0.6), 2);
-            _renderProvider = new RenderWaveProvider(this, 48000, 2);
-            _headlessMode = true;
+            if (Silent)
+            {
+                // Headless CI / silent E2E environment without an audio endpoint: run silent clock
+                Log.Write($"[engine] WASAPI init unavailable in silent test mode ({ex.Message}); using silent clock");
+                _outRate = 48000;
+                _outChannels = 2;
+                _ring = new PcmRingBuffer(48000 * 2, 2);
+                _renderProvider = new RenderWaveProvider(this, 48000, 2);
+                _headlessMode = true;
+                return;
+            }
+            _headlessMode = false;
+            Log.Write($"[engine] WASAPI init failed ({ex.Message})");
+            throw new InvalidOperationException($"无法打开音频输出设备：{ex.Message}", ex);
+        }
+    }
+
+    private void OnWasapiPlaybackStopped(WasapiPlayer stoppedPlayer, StoppedEventArgs e)
+    {
+        if (_disposed) return;
+        // Ignore normal intentional pause/stop; only recover on unexpected errors or mid-playback device removal
+        if (e.Exception is null && (!_wantPlay || _seekInFlight)) return;
+        Do(() => HandleUnexpectedOutputStop(stoppedPlayer, e.Exception));
+    }
+
+    private void HandleUnexpectedOutputStop(WasapiPlayer deadPlayer, Exception? ex)
+    {
+        if (_disposed || _usingFallback || !_wantPlay || _seekInFlight) return;
+        lock (_outputLock)
+        {
+            if (!ReferenceEquals(_wasapi, deadPlayer)) return;
+        }
+
+        string reason = ex?.Message ?? "设备已断开";
+        Log.Write($"[engine] WASAPI playback stopped unexpectedly ({reason}); attempting recovery on system default output");
+
+        var resumeItem = _audibleItem;
+        var resumeNext = _queuedNextItem;
+        double resumePos = Volatile.Read(ref _position);
+
+        try
+        {
+            lock (_outputLock)
+            {
+                DisposeOutputLocked();
+                _outputDeviceId = null; // pinned device may have been unplugged; recover on Windows default
+                CreateOutputLocked();
+            }
+            if (resumeItem is not null)
+            {
+                Log.Write($"[engine] recovered WASAPI output ({_outRate} Hz {_outChannels} ch); resuming {resumeItem.Id} at {resumePos:0.0} s");
+                Load(resumeItem with { StartAt = resumePos }, resumeNext, autoplay: true);
+            }
+        }
+        catch (Exception recEx)
+        {
+            Log.Write($"[engine] WASAPI recovery failed ({recEx.Message})");
+            CancelCurrentWorkers();
+            _error = "音频输出设备已断开，未找到可用的输出设备";
+            _wantPlay = false;
+            SetState(EngineState.Error);
+            _smtc.UpdateStatus(EngineState.Stopped);
         }
     }
 
@@ -822,7 +955,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
         var ring = _ring;
         int gen = Volatile.Read(ref _generation);
 
-        if (ring is null || !_wantPlay || gen != Volatile.Read(ref _ringGeneration))
+        if (ring is null || !_wantPlay || _seekInFlight || gen != Volatile.Read(ref _ringGeneration))
         {
             destFloats.Clear();
             return destBytes.Length;
@@ -875,6 +1008,11 @@ internal sealed class NativeAudioBackend : IAudioBackend
             var b = crossedScratch[i];
             _currentId = b.TrackId;
             _nextId = null;
+            if (b.Tag is EngineItem nextItem)
+            {
+                _audibleItem = nextItem;
+                if (_queuedNextItem?.Id == nextItem.Id) _queuedNextItem = null;
+            }
             _duration = b.DurationSeconds > 0 ? b.DurationSeconds : null;
             _activeStream = b.Metadata;
             Volatile.Write(ref _trackOriginFrame, b.FrameIndex);
@@ -884,7 +1022,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
         }
 
         // Update audible playback position unless a seek is currently in flight (avoids 1-frame snap-back)
-        if (Interlocked.Read(ref _pendingSeekBits) == NoPendingSeek)
+        if (!_seekInFlight && Interlocked.Read(ref _pendingSeekBits) == NoPendingSeek)
         {
             double latencySec = 0;
             try { if (_wasapi is { } w) latencySec = Math.Clamp(w.CurrentLatency.TotalSeconds, 0, 0.25); } catch { }
@@ -960,6 +1098,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
         {
             if (gen != Volatile.Read(ref _generation)) return;
             StopOutputLocked();
+            _smtc.Clear();
             if (_fallback is null)
             {
                 var fb = new LegacyAudioBackend(_ui)

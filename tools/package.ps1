@@ -67,7 +67,7 @@ foreach ($a in $Arch) {
         -p:PublishTrimmed=false "-p:PublishDir=$publish/" -nologo -v:q 2>&1
     if ($LASTEXITCODE -ne 0) { throw "发布 $a 失败：`n$(($log | Select-Object -Last 20) -join "`n")" }
     # the app's resource index (its compiled XAML) above all: without it the window cannot start
-    foreach ($needed in 'Sonus.exe', 'Sonus.pri', 'Microsoft.UI.Xaml.dll','Assets\AppIcon.ico', 'Assets\Fonts\ChakraPetch-SemiBold.ttf', 'Assets\Fonts\OFL-Chakra-Petch.txt') {
+    foreach ($needed in 'Sonus.exe', 'Sonus.pri', 'Microsoft.UI.Xaml.dll','Assets\AppIcon.ico', 'Assets\Fonts\ChakraPetch-SemiBold.ttf', 'Assets\Fonts\OFL-Chakra-Petch.txt', 'THIRD-PARTY-NOTICES.txt') {
         if (-not (Test-Path "$publish\$needed")) { throw "$publish 里没有 $needed" }
     }
     "PUBLISH $a ok：$((Get-ChildItem $publish -Recurse -File).Count) 个文件，$([math]::Round(((Get-ChildItem $publish -Recurse -File | Measure-Object Length -Sum).Sum) / 1MB)) MB"

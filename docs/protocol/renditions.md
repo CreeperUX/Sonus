@@ -28,8 +28,9 @@ When the playback library is disabled (default), `sonusRenditions` is not advert
 
 - When `sonusQuality` is omitted, the request executes the existing Subsonic `stream` behavior unchanged.
 - When `sonusQuality` names an invalid value, the server responds with Subsonic error `0` (`invalid parameter 'sonusQuality'`).
-- When the requested rendition is not ready yet (still generating, failed health check, or feature disabled), the server transparently falls back to the existing raw/on-demand transcoding path.
-- All served renditions support HTTP `Range`, `HEAD`, and `If-*` conditional headers (`Accept-Ranges: bytes`).
+- When the requested rendition is not ready yet (still generating, failed health check, or feature disabled), the server transparently falls back to the existing raw/on-demand transcoding path: it honours any client-supplied `format`/`maxBitRate`, transcodes pending lossy tiers (`veryHigh`/`high`/`normal`) on the fly to that tier's bit rate, and serves/transcodes client-unplayable lossy sources (e.g. WMA/MPC) via `high` Opus or on-the-fly transcoding instead of returning an unplayable raw file.
+- All served renditions emit a strong `ETag` (`"<source-version>-<tier|original|transcode>"`) and support HTTP `Range`, `HEAD`, `If-Range`, `If-Match`, `If-None-Match`, and date preconditions (`Accept-Ranges: bytes`).
+- `timeOffset` is ignored when serving pre-generated renditions (clients seek with HTTP `Range` requests instead); `timeOffset` continues to apply when falling back to on-demand transcoding.
 - Opus renditions are always served with `Content-Type: audio/ogg` (not `audio/opus`) so browsers (`HTMLAudioElement`), ExoPlayer, and native clients all accept them uniformly.
 
 ### Response Headers

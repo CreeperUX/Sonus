@@ -24,22 +24,27 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     private MediaPlaybackList _list = null!;
     private Timer? _poll;
     private bool _wantPlay;
-    private double _pendingSeek;
-    private double _startAt;
+    private double _pendingSeek; // where a loaded song starts, applied once Media Foundation has opened it
+    private double _startAt; // where the song being loaded starts (the watchdog in Poll)
     // A song loaded to play from a position plays once it is open and there (SeekCompleted), as a song loaded paused and
     // played later does. Played at once, Media Foundation's FLAC decoder starts from the beginning, and the seek once open
     // fails it (DecodeError): a song taken over from another device mid-song was skipped (the owner's FLACs, 0.7.0).
     private bool _playWhenOpen;
-    private DateTime _loadingSince = DateTime.MaxValue;
+    private DateTime _loadingSince = DateTime.MaxValue; // a play that has not started yet (the watchdog in Poll)
     private int _nudges;
 
+    // read by the UI thread, written by the engine thread
     private volatile EngineState _state = EngineState.Stopped;
     private volatile string? _currentId, _nextId, _error;
     private double _position, _volume = 1, _gainMultiplier = 1;
     private double? _duration;
-    private double? _staleDuration;
+    private double? _staleDuration; // the song before a gapless change: the session can report its length for a while
     private volatile bool _muted;
+    /// <summary>A test instance that must not be heard (SONUS_E2E_SILENT=1, set by tools/e2e): its player stays muted, whatever
+    /// the app's own volume and mute say (the tests read those, and set them).</summary>
     private static readonly bool Silent = Environment.GetEnvironmentVariable("SONUS_E2E_SILENT") == "1";
+    /// <summary>Counts loads (written on the UI thread). An event raised for an earlier load is dropped, so a late "ended" or
+    /// "failed" of the previous song never acts on the one just chosen.</summary>
     private int _generation;
 
     private System.Diagnostics.Stopwatch? _loadClock;
@@ -97,8 +102,9 @@ internal sealed class LegacyAudioBackend : IAudioBackend
             if (_loadClock is { } c && _openedAt < 0) _openedAt = c.ElapsedMilliseconds;
             bool moving = _pendingSeek > 0;
             ApplyPendingSeek();
-            if (!moving) PlayWhenOpen();
+            if (!moving) PlayWhenOpen(); // nowhere to move to: now
         });
+        // the move to a loaded song's start position is done: it plays now
         _player.PlaybackSession.SeekCompleted += (_, _) => Do(PlayWhenOpen);
         _player.MediaEnded += (_, _) =>
         {
@@ -113,6 +119,8 @@ internal sealed class LegacyAudioBackend : IAudioBackend
             Do(() =>
             {
                 if (g != Volatile.Read(ref _generation)) return;
+                // The player's failure names no song. While the current one plays on, it is not that song's: a list just
+                // replaced (its sources are released) or the preloaded next one can raise it. A song that really fails stops.
                 if (_player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing && _state == EngineState.Playing)
                 {
                     Log.Write($"[engine] a failure ({error}) while {_currentId} plays on: not this song's, ignored");
@@ -158,6 +166,9 @@ internal sealed class LegacyAudioBackend : IAudioBackend
         if (_wantPlay && _state == EngineState.Loading && session.PlaybackState is MediaPlaybackState.Paused or MediaPlaybackState.None)
         {
             double waited = (DateTime.UtcNow - _loadingSince).TotalSeconds;
+            // A song loaded from a position, open and moved there, waits for its stream to get that far (Media Foundation reads a
+            // FLAC from the start: seconds for a song taken over late in it): asked again, never attached again (a list
+            // attached again after that move fails the song, DecodeError). One not yet open is not played before it is.
             bool moved = _startAt > 0 && !_playWhenOpen;
             if (waited > 6 && _nudges < 2 && moved) { _nudges = 2; Log.Write($"[engine] play did not start in 6 s from {_startAt:0} s: asking again, the stream is still on its way ({_currentId})"); _player.Play(); }
             else if (waited > 6 && _nudges < 2) { _nudges = 2; Log.Write($"[engine] play did not start in 6 s: attaching the list again ({_currentId})"); _player.Source = null; _player.Source = _list; if (!_playWhenOpen) _player.Play(); }
@@ -165,6 +176,8 @@ internal sealed class LegacyAudioBackend : IAudioBackend
         }
     }
 
+    /// <summary>The current song's length: its own source's when known; else the session's, unless that is still the length
+    /// of the song before a gapless change (Media Foundation can keep reporting it for a while after the switch).</summary>
     private double? CurrentDuration(MediaPlaybackSession session)
     {
         var item = _list.CurrentItem ?? (_list.Items.Count > 0 ? _list.Items[0] : null);
@@ -175,6 +188,8 @@ internal sealed class LegacyAudioBackend : IAudioBackend
         return natural.TotalSeconds;
     }
 
+    /// <summary>Lets go of a song's stream at once: an HTTP connection left open per song (a MediaSource is only closed when
+    /// disposed) piles up until Windows' connections to the server run out and the next song waits for one.</summary>
     private static void Release(MediaPlaybackItem? item)
     {
         try { item?.Source?.Dispose(); } catch (Exception ex) { Log.Write($"[engine] release: {ex.Message}"); }
@@ -200,6 +215,8 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     {
         var source = MediaSource.CreateFromUri(new Uri(e.Url));
         source.CustomProperties["id"] = e.Id;
+        // no start time on the item: the position it starts from is set once it is open (ApplyPendingSeek). Both together
+        // added up (a song taken over 172 s in started at 344 s, past its end, and the next one played at once).
         var item = new MediaPlaybackItem(source);
         var props = item.GetDisplayProperties();
         props.Type = MediaPlaybackType.Music;

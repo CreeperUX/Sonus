@@ -16,7 +16,7 @@ public sealed class FlacDecoder : IAudioDecoder
     private readonly bool _ownsStream;
     private readonly List<SeekPoint> _seekTable = [];
     private readonly byte[] _streamInfoMd5 = new byte[16];
-    private readonly byte[] _buf = new byte[256 * 1024]; // covers even 192 kHz/24-bit verbatim frames
+    private readonly byte[] _buf = new byte[512 * 1024]; // covers even 192 kHz/24-bit verbatim frames when MaxFrameSize is omitted
     private int _bufPos;
     private int _bufLen;
     private long _bufStreamStart;
@@ -237,6 +237,8 @@ public sealed class FlacDecoder : IAudioDecoder
 
         if (!gotStreamInfo || SampleRate <= 0 || Channels <= 0 || BitsPerSample is < 4 or > 32)
             throw new InvalidDataException("FLAC stream missing valid STREAMINFO.");
+        if (BitsPerSample > 24)
+            throw new UnsupportedAudioFormatException($"Built-in FLAC decoder supports 4-24 bit PCM (got {BitsPerSample}-bit).");
         FirstFrameOffset = CurrentStreamPos;
     }
 
@@ -509,6 +511,15 @@ public sealed class FlacDecoder : IAudioDecoder
                         return blockSize;
                     }
                 }
+            }
+
+            // If MaxFrameSize was unspecified (0) and the frame simply exceeded our initial 64 KB window
+            // (e.g. a large hi-res verbatim frame), pull more bytes up to _buf.Length and retry before marking corrupt.
+            if (MaxFrameSize == 0 && span.Length < _buf.Length && _bufLen - frameStart < _buf.Length)
+            {
+                int prevLen = _bufLen - frameStart;
+                if (EnsureBuffered(_buf.Length) || (_bufLen - _bufPos) > prevLen)
+                    continue;
             }
 
             // Frame failed decode or CRC-16: skip 1 byte and resync to the next valid frame

@@ -520,8 +520,49 @@ public sealed class SettingsPage : View
         about.Children.Add(Fact("服务器", music.Server.Version));
         about.Children.Add(Fact("协议", $"Subsonic API {music.Server.ApiVersion}{(music.Server.OpenSubsonic ? " + OpenSubsonic" : "")}"));
         about.Children.Add(Fact("数据目录", AppPaths.DataDirectory));
+        var noticesBtn = new Button { Content = "第三方开源许可", Style = Ui.Style("PillButtonStyle") };
+        AutomationProperties.SetName(noticesBtn, "第三方开源许可");
+        noticesBtn.Click += async (_, _) => await ShowThirdPartyNoticesAsync();
+        about.Children.Add(noticesBtn);
         var note = Ui.Text("媒体库文件夹、转码、用户和 Last.fm 在 Navidrome 自己的网页里设置。", "MutedTextStyle"); note.TextWrapping = TextWrapping.Wrap;
         about.Children.Add(note);
+    }
+
+    private async Task ShowThirdPartyNoticesAsync()
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "THIRD-PARTY-NOTICES.txt");
+        string text;
+        try
+        {
+            text = File.Exists(path)
+                ? await File.ReadAllTextAsync(path)
+                : "未找到 THIRD-PARTY-NOTICES.txt。";
+        }
+        catch (Exception ex)
+        {
+            text = $"无法读取 THIRD-PARTY-NOTICES.txt：{ex.Message}";
+        }
+        var body = new TextBlock
+        {
+            Text = text,
+            TextWrapping = TextWrapping.Wrap,
+            IsTextSelectionEnabled = true,
+            FontFamily = new FontFamily("Consolas"),
+            FontSize = 12,
+        };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = "第三方开源许可",
+            CloseButtonText = "关闭",
+            Content = new ScrollViewer
+            {
+                MaxHeight = 460,
+                MinWidth = 540,
+                Content = body,
+            },
+        };
+        await dialog.ShowAsync();
     }
 
     /// <summary>

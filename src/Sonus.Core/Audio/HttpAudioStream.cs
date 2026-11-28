@@ -8,11 +8,12 @@ namespace Sonus.Core.Audio;
 /// HTTP Range seeking:
 /// - Keeps the first 128 KB pinned in memory so magic-byte sniffing, FLAC STREAMINFO/SEEKTABLE reads, and Ogg
 ///   header reads never re-hit the network (and even work on non-seekable chunked live transcodes).
-/// - Serves sequential playback over an open-ended <c>Range: bytes=pos-</c> streaming response pulled on demand,
-///   avoiding per-block RTT stalls and keeping TCP backpressure active.
+/// - Serves sequential playback over an open-ended <c>Range: bytes=pos-</c> streaming response buffered in a
+///   256 KB read-ahead window, avoiding per-block RTT stalls and absorbing short Wi-Fi hiccups.
 /// - Uses bounded Range blocks (64 KB lossy / 128 KB lossless) cached in a small LRU when <see cref="ProbeMode"/>
-///   is active or when peeking near EOF (Ogg last-page granule, ID3v1 tail tags, bisection seeks).
-/// - Automatically reconnects from the exact byte offset on mid-stream network drops (up to 4 attempts).
+///   is active or when peeking near EOF (Ogg last-page granule, bisection seeks).
+/// - Enforces a per-read I/O timeout so half-open TCP drops never hang in Loading, and automatically reconnects
+///   from the exact byte offset on mid-stream drops (up to 5 attempts across ~10 s).
 /// </summary>
 public sealed class HttpAudioStream : Stream
 {
@@ -25,12 +26,18 @@ public sealed class HttpAudioStream : Stream
         MaxConnectionsPerServer = 16,
     })
     {
-        Timeout = Timeout.InfiniteTimeSpan, // controlled per-request via CancellationToken
+        Timeout = Timeout.InfiniteTimeSpan, // controlled per-operation via linked timeout CancellationToken
     };
 
     private const int HeaderCacheCapacity = 128 * 1024;
     private const int InitialProbeBytes = 64 * 1024;
+    private const int SequentialBufferCapacity = 256 * 1024;
     private const int MaxProbeCachedBlocks = 16;
+    private const int MaxDiscardSkipBytes = 256 * 1024;
+    private const int MaxRetryAttempts = 5;
+
+    /// <summary>Default per-request / per-read I/O timeout (prevents infinite hangs on silent half-open TCP drops).</summary>
+    public static readonly TimeSpan DefaultReadTimeout = TimeSpan.FromSeconds(15);
 
     private readonly HttpClient _http;
     private readonly Uri _uri;
@@ -39,6 +46,11 @@ public sealed class HttpAudioStream : Stream
 
     private readonly byte[] _headerPrefix;
     private int _headerPrefixLen;
+
+    // 256 KB sequential read-ahead buffer over the active streaming response
+    private readonly byte[] _seqBuf = new byte[SequentialBufferCapacity];
+    private long _seqBufOrigin;
+    private int _seqBufLen;
 
     // Small LRU cache for bounded probe reads (bisection & tail scans)
     private readonly Dictionary<long, byte[]> _probeCache = new();
@@ -64,6 +76,9 @@ public sealed class HttpAudioStream : Stream
     public int ReconnectCount { get; private set; }
     public Action<string>? OnDiagnostic { get; set; }
 
+    /// <summary>Per-request / per-read I/O timeout (defaults to <see cref="DefaultReadTimeout"/>).</summary>
+    public TimeSpan IoTimeout { get; set; } = DefaultReadTimeout;
+
     /// <summary>
     /// When true, reads outside the header cache fetch bounded blocks (<see cref="ProbeBlockSize"/>) into an LRU
     /// cache instead of opening a streaming open-ended response. Used by decoders during bisection and tail scans.
@@ -86,7 +101,8 @@ public sealed class HttpAudioStream : Stream
         HttpResponseMessage? liveResponse,
         Stream? liveStream,
         long liveStreamPos,
-        int probeBlockSize)
+        int probeBlockSize,
+        TimeSpan readTimeout)
     {
         _http = http;
         _uri = uri;
@@ -99,13 +115,14 @@ public sealed class HttpAudioStream : Stream
         _activeStream = liveStream;
         _activeStreamPos = liveStreamPos;
         _probeBlockSize = probeBlockSize;
+        IoTimeout = readTimeout;
         TotalHttpRequests = 1;
         TotalBytesFetched = headerPrefixLen;
     }
 
     /// <summary>
     /// Opens the audio stream in a single round-trip. When <paramref name="initialProbeOnly"/> is true (used when
-    /// starting mid-song, e.g. takeover), requests only the first 128 KB so we parse headers/SEEKTABLE without
+    /// starting mid-song, e.g. takeover), requests only the first 64 KB so we parse headers/SEEKTABLE without
     /// downloading audio before the target seek offset.
     /// </summary>
     public static async Task<HttpAudioStream> OpenAsync(
@@ -113,21 +130,43 @@ public sealed class HttpAudioStream : Stream
         Uri uri,
         bool initialProbeOnly = false,
         int probeBlockSize = 128 * 1024,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        TimeSpan? readTimeout = null)
     {
+        TimeSpan ioTimeout = readTimeout ?? DefaultReadTimeout;
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
         req.Headers.Range = initialProbeOnly
             ? new RangeHeaderValue(0, InitialProbeBytes - 1)
             : new RangeHeaderValue(0, null);
 
-        var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        HttpResponseMessage resp;
+        using (var sendCts = CreateLinkedTimeout(ct, ioTimeout))
+        {
+            try
+            {
+                resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, sendCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new IOException($"HTTP audio open timed out after {ioTimeout.TotalSeconds:0.0} s.");
+            }
+        }
+
         try
         {
             if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && initialProbeOnly)
             {
                 resp.Dispose();
                 using var retryReq = new HttpRequestMessage(HttpMethod.Get, uri);
-                resp = await http.SendAsync(retryReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                using var retryCts = CreateLinkedTimeout(ct, ioTimeout);
+                try
+                {
+                    resp = await http.SendAsync(retryReq, HttpCompletionOption.ResponseHeadersRead, retryCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    throw new IOException($"HTTP audio open timed out after {ioTimeout.TotalSeconds:0.0} s.");
+                }
             }
             resp.EnsureSuccessStatusCode();
 
@@ -138,7 +177,8 @@ public sealed class HttpAudioStream : Stream
                  contentType.Contains("xml", StringComparison.OrdinalIgnoreCase) ||
                  contentType.StartsWith("text/", StringComparison.OrdinalIgnoreCase)))
             {
-                string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                using var bodyCts = CreateLinkedTimeout(ct, ioTimeout);
+                string body = await resp.Content.ReadAsStringAsync(bodyCts.Token).ConfigureAwait(false);
                 throw new HttpRequestException($"Server returned {contentType} instead of audio: {Truncate(body, 160)}");
             }
 
@@ -147,13 +187,9 @@ public sealed class HttpAudioStream : Stream
 
             long totalLength;
             if (resp.StatusCode == HttpStatusCode.PartialContent)
-            {
                 totalLength = resp.Content.Headers.ContentRange?.Length ?? -1;
-            }
             else
-            {
                 totalLength = resp.Content.Headers.ContentLength ?? -1;
-            }
 
             var meta = new StreamMetadata(
                 ContentType: contentType,
@@ -165,8 +201,6 @@ public sealed class HttpAudioStream : Stream
                 BitDepth: IntHeader(resp, "X-Sonus-Bit-Depth"),
                 BitRate: IntHeader(resp, "X-Sonus-Bit-Rate"));
 
-            // If this is a bounded header probe (or the server returned 206 for a bounded range), read the header
-            // chunk completely and release the response; otherwise keep the streaming response open on demand!
             byte[] headerBuf = new byte[HeaderCacheCapacity];
             int headerLen = 0;
 
@@ -175,14 +209,23 @@ public sealed class HttpAudioStream : Stream
                 await using var s = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
                 while (headerLen < headerBuf.Length)
                 {
-                    int n = await s.ReadAsync(headerBuf.AsMemory(headerLen, headerBuf.Length - headerLen), ct).ConfigureAwait(false);
+                    using var readCts = CreateLinkedTimeout(ct, ioTimeout);
+                    int n;
+                    try
+                    {
+                        n = await s.ReadAsync(headerBuf.AsMemory(headerLen, headerBuf.Length - headerLen), readCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        throw new IOException($"HTTP audio header probe timed out after {ioTimeout.TotalSeconds:0.0} s.");
+                    }
                     if (n == 0) break;
                     headerLen += n;
                 }
                 resp.Dispose();
                 if (totalLength < 0) totalLength = headerLen;
                 meta = meta with { TotalBytes = totalLength };
-                return new HttpAudioStream(http, uri, meta, headerBuf, headerLen, null, null, 0, probeBlockSize);
+                return new HttpAudioStream(http, uri, meta, headerBuf, headerLen, null, null, 0, probeBlockSize, ioTimeout);
             }
             else
             {
@@ -193,19 +236,28 @@ public sealed class HttpAudioStream : Stream
                 if (totalLength >= 0 && totalLength < targetPrefill) targetPrefill = (int)totalLength;
                 while (headerLen < targetPrefill)
                 {
-                    int n = await liveStream.ReadAsync(headerBuf.AsMemory(headerLen, targetPrefill - headerLen), ct).ConfigureAwait(false);
+                    using var readCts = CreateLinkedTimeout(ct, ioTimeout);
+                    int n;
+                    try
+                    {
+                        n = await liveStream.ReadAsync(headerBuf.AsMemory(headerLen, targetPrefill - headerLen), readCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        await liveStream.DisposeAsync().ConfigureAwait(false);
+                        throw new IOException($"HTTP audio initial read timed out after {ioTimeout.TotalSeconds:0.0} s.");
+                    }
                     if (n == 0)
                     {
-                        // Small file finished inside the first 64 KB
                         if (totalLength < 0) totalLength = headerLen;
                         await liveStream.DisposeAsync().ConfigureAwait(false);
                         resp.Dispose();
                         meta = meta with { TotalBytes = totalLength };
-                        return new HttpAudioStream(http, uri, meta, headerBuf, headerLen, null, null, 0, probeBlockSize);
+                        return new HttpAudioStream(http, uri, meta, headerBuf, headerLen, null, null, 0, probeBlockSize, ioTimeout);
                     }
                     headerLen += n;
                 }
-                return new HttpAudioStream(http, uri, meta, headerBuf, headerLen, resp, liveStream, headerLen, probeBlockSize);
+                return new HttpAudioStream(http, uri, meta, headerBuf, headerLen, resp, liveStream, headerLen, probeBlockSize, ioTimeout);
             }
         }
         catch
@@ -214,6 +266,16 @@ public sealed class HttpAudioStream : Stream
             throw;
         }
     }
+
+    private static CancellationTokenSource CreateLinkedTimeout(CancellationToken outer, TimeSpan timeout)
+    {
+        var linked = CancellationTokenSource.CreateLinkedTokenSource(outer);
+        if (timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
+            linked.CancelAfter(timeout);
+        return linked;
+    }
+
+    private CancellationTokenSource CreateIoTimeout() => CreateLinkedTimeout(_cts.Token, IoTimeout);
 
     private static string? Header(HttpResponseMessage resp, string name) =>
         resp.Headers.TryGetValues(name, out var vals) ? vals.FirstOrDefault() : null;
@@ -309,7 +371,17 @@ public sealed class HttpAudioStream : Stream
             return take;
         }
 
-        // 2. Bounded probe mode (bisection, Ogg tail granule scan, MP3 ID3v1 tail peek)
+        // 2. Serve from sequential read-ahead buffer if it already contains _position
+        if (!ProbeMode && _seqBufLen > 0 && _position >= _seqBufOrigin && _position < _seqBufOrigin + _seqBufLen)
+        {
+            int off = (int)(_position - _seqBufOrigin);
+            int take = Math.Min(buffer.Length, _seqBufLen - off);
+            _seqBuf.AsSpan(off, take).CopyTo(buffer[..take]);
+            _position += take;
+            return take;
+        }
+
+        // 3. Bounded probe mode (bisection, Ogg tail granule scan, MP3 frame resync)
         bool isTailPeek = _acceptsRanges && _length > 256 * 1024 && _position >= _length - 65536 &&
                           (_activeStream is null || _position != _activeStreamPos);
         if ((ProbeMode || isTailPeek) && _acceptsRanges)
@@ -317,7 +389,7 @@ public sealed class HttpAudioStream : Stream
             return ReadFromProbeCache(buffer);
         }
 
-        // 3. Sequential streaming mode: keep pulling from the active stream, opening/reconnecting as needed
+        // 4. Sequential streaming mode: keep pulling from the active stream, opening/reconnecting as needed
         return ReadFromStreamingResponse(buffer);
     }
 
@@ -350,41 +422,78 @@ public sealed class HttpAudioStream : Stream
         long end = _length >= 0 ? Math.Min(_length - 1, start + bs - 1) : start + bs - 1;
 
         Exception? lastErr = null;
-        for (int attempt = 0; attempt < 4; attempt++)
+        for (int attempt = 0; attempt < MaxRetryAttempts; attempt++)
         {
             _cts.Token.ThrowIfCancellationRequested();
             try
             {
                 using var req = new HttpRequestMessage(HttpMethod.Get, _uri);
                 req.Headers.Range = new RangeHeaderValue(start, end);
-                using var resp = _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, _cts.Token)
-                    .ConfigureAwait(false).GetAwaiter().GetResult();
-                if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable) return [];
-                resp.EnsureSuccessStatusCode();
-
-                using var s = resp.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false).GetAwaiter().GetResult();
-                int expected = (int)(end - start + 1);
-                byte[] data = new byte[expected];
-                int got = 0;
-                while (got < expected)
+                HttpResponseMessage resp;
+                using (var sendCts = CreateIoTimeout())
                 {
-                    int n = s.ReadAsync(data.AsMemory(got, expected - got), _cts.Token).AsTask()
-                        .ConfigureAwait(false).GetAwaiter().GetResult();
-                    if (n == 0) break;
-                    got += n;
+                    try
+                    {
+                        resp = _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, sendCts.Token)
+                            .ConfigureAwait(false).GetAwaiter().GetResult();
+                    }
+                    catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
+                    {
+                        throw new IOException($"HTTP range probe timed out at {start}-{end}.");
+                    }
                 }
-                if (got < expected) Array.Resize(ref data, got);
 
-                lock (_stateLock)
+                using (resp)
                 {
-                    TotalHttpRequests++;
-                    TotalBytesFetched += data.Length;
-                    PutProbeBlockLocked(blockIndex, data);
+                    if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable) return [];
+                    resp.EnsureSuccessStatusCode();
+
+                    // Validate that the server actually honoured our Range header (never cache byte 0 at a non-zero block!)
+                    if (resp.StatusCode == HttpStatusCode.PartialContent)
+                    {
+                        long? from = resp.Content.Headers.ContentRange?.From;
+                        if (from is not null && from.Value != start)
+                            throw new IOException($"Server returned Content-Range starting at {from.Value} instead of {start}.");
+                    }
+                    else if (start > 0)
+                    {
+                        throw new NotSupportedException($"Server ignored Range header on probe {start}-{end} (returned {(int)resp.StatusCode}).");
+                    }
+
+                    using var s = resp.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false).GetAwaiter().GetResult();
+                    int expected = (int)(end - start + 1);
+                    byte[] data = new byte[expected];
+                    int got = 0;
+                    while (got < expected)
+                    {
+                        using var readCts = CreateIoTimeout();
+                        int n;
+                        try
+                        {
+                            n = s.ReadAsync(data.AsMemory(got, expected - got), readCts.Token).AsTask()
+                                .ConfigureAwait(false).GetAwaiter().GetResult();
+                        }
+                        catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
+                        {
+                            throw new IOException($"HTTP range probe read timed out at {start + got}.");
+                        }
+                        if (n == 0) break;
+                        got += n;
+                    }
+                    if (got < expected) Array.Resize(ref data, got);
+
+                    lock (_stateLock)
+                    {
+                        TotalHttpRequests++;
+                        TotalBytesFetched += data.Length;
+                        PutProbeBlockLocked(blockIndex, data);
+                    }
+                    return data;
                 }
-                return data;
             }
-            catch (OperationCanceledException) { throw; }
-            catch (Exception ex) when (attempt < 3)
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested) { throw; }
+            catch (NotSupportedException) { throw; }
+            catch (Exception ex) when (attempt < MaxRetryAttempts - 1)
             {
                 lastErr = ex;
                 ReconnectCount++;
@@ -397,71 +506,82 @@ public sealed class HttpAudioStream : Stream
 
     private int ReadFromStreamingResponse(Span<byte> buffer)
     {
-        byte[] tmp = System.Buffers.ArrayPool<byte>.Shared.Rent(Math.Min(buffer.Length, 64 * 1024));
-        try
-        {
-            int want = Math.Min(buffer.Length, tmp.Length);
-            Exception? lastErr = null;
+        Exception? lastErr = null;
 
-            for (int attempt = 0; attempt < 4; attempt++)
+        for (int attempt = 0; attempt < MaxRetryAttempts; attempt++)
+        {
+            _cts.Token.ThrowIfCancellationRequested();
+            try
             {
-                _cts.Token.ThrowIfCancellationRequested();
-                try
-                {
-                    EnsureActiveStreamAtPosition();
-                    if (_activeStream is null) return 0; // true EOF
+                EnsureActiveStreamAtPosition();
+                if (_activeStream is null) return 0; // true EOF
 
-                    int n = _activeStream.ReadAsync(tmp.AsMemory(0, want), _cts.Token).AsTask()
-                        .ConfigureAwait(false).GetAwaiter().GetResult();
-                    if (n > 0)
+                int n;
+                using (var readCts = CreateIoTimeout())
+                {
+                    try
                     {
-                        tmp.AsSpan(0, n).CopyTo(buffer[..n]);
-                        // Extend pinned header prefix if still inside first 128 KB
-                        if (_position < HeaderCacheCapacity && _position == _headerPrefixLen)
+                        // Pull up to SequentialBufferCapacity (256 KB) in one read; returns immediately with whatever
+                        // the socket has buffered, giving zero added latency plus automatic read-ahead caching.
+                        n = _activeStream.ReadAsync(_seqBuf.AsMemory(0, _seqBuf.Length), readCts.Token).AsTask()
+                            .ConfigureAwait(false).GetAwaiter().GetResult();
+                    }
+                    catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
+                    {
+                        throw new IOException($"HTTP stream read timed out at {_position} after {IoTimeout.TotalSeconds:0.0} s.");
+                    }
+                }
+
+                if (n > 0)
+                {
+                    // Extend pinned header prefix if still inside first 128 KB
+                    if (_position < HeaderCacheCapacity && _position == _headerPrefixLen)
+                    {
+                        int copyHdr = Math.Min(n, HeaderCacheCapacity - _headerPrefixLen);
+                        if (copyHdr > 0)
                         {
-                            int copyHdr = Math.Min(n, HeaderCacheCapacity - _headerPrefixLen);
-                            if (copyHdr > 0)
-                            {
-                                Buffer.BlockCopy(tmp, 0, _headerPrefix, _headerPrefixLen, copyHdr);
-                                _headerPrefixLen += copyHdr;
-                            }
+                            Buffer.BlockCopy(_seqBuf, 0, _headerPrefix, _headerPrefixLen, copyHdr);
+                            _headerPrefixLen += copyHdr;
                         }
-                        _position += n;
-                        _activeStreamPos += n;
-                        TotalBytesFetched += n;
-                        return n;
                     }
 
-                    // Stream returned 0 bytes: either true EOF or premature drop before _length
-                    lock (_stateLock)
-                    {
-                        CloseActiveStreamLocked();
-                        _activeStreamEnded = true;
-                    }
-                    if (_length < 0 || _position >= _length) return 0; // true EOF
+                    _seqBufOrigin = _position;
+                    _seqBufLen = n;
+                    _activeStreamPos += n;
+                    TotalBytesFetched += n;
 
-                    // Premature EOF on a known-length Range-capable stream -> reconnect!
-                    if (!_acceptsRanges) return 0;
-                    ReconnectCount++;
-                    OnDiagnostic?.Invoke($"HTTP stream ended early at {_position}/{_length}, reconnecting (attempt {attempt + 1})");
-                    WaitRetryDelay(attempt);
+                    int take = Math.Min(buffer.Length, n);
+                    _seqBuf.AsSpan(0, take).CopyTo(buffer[..take]);
+                    _position += take;
+                    return take;
                 }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception ex) when (attempt < 3 && _acceptsRanges)
+
+                // Stream returned 0 bytes: either true EOF or premature drop before _length
+                lock (_stateLock)
                 {
-                    lastErr = ex;
-                    lock (_stateLock) CloseActiveStreamLocked();
-                    ReconnectCount++;
-                    OnDiagnostic?.Invoke($"HTTP stream interrupted at {_position} ({ex.Message}), reconnecting (attempt {attempt + 1})");
-                    WaitRetryDelay(attempt);
+                    CloseActiveStreamLocked();
+                    _activeStreamEnded = true;
                 }
+                if (_length < 0 || _position >= _length) return 0; // true EOF
+
+                // Premature EOF on a known-length Range-capable stream -> reconnect!
+                if (!_acceptsRanges) return 0;
+                ReconnectCount++;
+                OnDiagnostic?.Invoke($"HTTP stream ended early at {_position}/{_length}, reconnecting (attempt {attempt + 1})");
+                WaitRetryDelay(attempt);
             }
-            throw new IOException($"HTTP audio stream failed at {_position}: {lastErr?.Message}", lastErr);
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested) { throw; }
+            catch (NotSupportedException) { throw; }
+            catch (Exception ex) when (attempt < MaxRetryAttempts - 1 && _acceptsRanges)
+            {
+                lastErr = ex;
+                lock (_stateLock) CloseActiveStreamLocked();
+                ReconnectCount++;
+                OnDiagnostic?.Invoke($"HTTP stream interrupted at {_position} ({ex.Message}), reconnecting (attempt {attempt + 1})");
+                WaitRetryDelay(attempt);
+            }
         }
-        finally
-        {
-            System.Buffers.ArrayPool<byte>.Shared.Return(tmp);
-        }
+        throw new IOException($"HTTP audio stream failed at {_position}: {lastErr?.Message}", lastErr);
     }
 
     private void EnsureActiveStreamAtPosition()
@@ -476,8 +596,17 @@ public sealed class HttpAudioStream : Stream
             while (_activeStreamPos < _position)
             {
                 int want = (int)Math.Min(skip.Length, _position - _activeStreamPos);
-                int n = _activeStream.ReadAsync(skip.AsMemory(0, want), _cts.Token).AsTask()
-                    .ConfigureAwait(false).GetAwaiter().GetResult();
+                using var readCts = CreateIoTimeout();
+                int n;
+                try
+                {
+                    n = _activeStream.ReadAsync(skip.AsMemory(0, want), readCts.Token).AsTask()
+                        .ConfigureAwait(false).GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
+                {
+                    throw new IOException($"HTTP stream skip timed out at {_activeStreamPos}.");
+                }
                 if (n == 0) break;
                 if (_activeStreamPos < HeaderCacheCapacity && _activeStreamPos == _headerPrefixLen)
                 {
@@ -511,8 +640,20 @@ public sealed class HttpAudioStream : Stream
 
         using var req = new HttpRequestMessage(HttpMethod.Get, _uri);
         req.Headers.Range = new RangeHeaderValue(_position, null);
-        var resp = _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, _cts.Token)
-            .ConfigureAwait(false).GetAwaiter().GetResult();
+        HttpResponseMessage resp;
+        using (var sendCts = CreateIoTimeout())
+        {
+            try
+            {
+                resp = _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, sendCts.Token)
+                    .ConfigureAwait(false).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
+            {
+                throw new IOException($"HTTP reconnect timed out at {_position}.");
+            }
+        }
+
         try
         {
             if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
@@ -523,19 +664,42 @@ public sealed class HttpAudioStream : Stream
             resp.EnsureSuccessStatusCode();
             var stream = resp.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false).GetAwaiter().GetResult();
 
-            // If server ignored Range and answered 200 OK from byte 0, skip forward only if small; otherwise fail
             long startOffset = resp.StatusCode == HttpStatusCode.PartialContent
                 ? resp.Content.Headers.ContentRange?.From ?? _position
                 : 0;
 
+            if (startOffset > _position)
+            {
+                stream.Dispose();
+                throw new IOException($"Server returned Content-Range starting at {startOffset} past requested {_position}.");
+            }
+
             if (startOffset < _position)
             {
                 long skipRemaining = _position - startOffset;
+                // Cap discard on 200 OK fallback so a Range-ignoring server never causes gigabytes of wasted download
+                if (skipRemaining > MaxDiscardSkipBytes)
+                {
+                    stream.Dispose();
+                    throw new NotSupportedException(
+                        $"Server ignored Range header at offset {_position} (returned offset {startOffset}; discard limit is {MaxDiscardSkipBytes} bytes).");
+                }
+
                 byte[] discard = new byte[16384];
                 while (skipRemaining > 0)
                 {
-                    int n = stream.ReadAsync(discard.AsMemory(0, (int)Math.Min(discard.Length, skipRemaining)), _cts.Token)
-                        .AsTask().ConfigureAwait(false).GetAwaiter().GetResult();
+                    using var readCts = CreateIoTimeout();
+                    int n;
+                    try
+                    {
+                        n = stream.ReadAsync(discard.AsMemory(0, (int)Math.Min(discard.Length, skipRemaining)), readCts.Token)
+                            .AsTask().ConfigureAwait(false).GetAwaiter().GetResult();
+                    }
+                    catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
+                    {
+                        stream.Dispose();
+                        throw new IOException($"HTTP stream skip timed out at {startOffset}.");
+                    }
                     if (n == 0) break;
                     skipRemaining -= n;
                 }
@@ -553,6 +717,7 @@ public sealed class HttpAudioStream : Stream
                 _activeStream = stream;
                 _activeStreamPos = _position;
                 _activeStreamEnded = false;
+                _seqBufLen = 0;
                 TotalHttpRequests++;
             }
         }
@@ -565,7 +730,8 @@ public sealed class HttpAudioStream : Stream
 
     private void WaitRetryDelay(int attempt)
     {
-        int ms = attempt switch { 0 => 100, 1 => 300, 2 => 800, _ => 1500 };
+        // ~10.2 s total backoff window across 5 attempts to ride out brief Wi-Fi roaming / AP handoffs
+        int ms = attempt switch { 0 => 200, 1 => 500, 2 => 1500, 3 => 3000, _ => 5000 };
         _cts.Token.WaitHandle.WaitOne(ms);
         _cts.Token.ThrowIfCancellationRequested();
     }
@@ -607,6 +773,7 @@ public sealed class HttpAudioStream : Stream
         try { _activeResponse?.Dispose(); } catch { }
         _activeStream = null;
         _activeResponse = null;
+        _seqBufLen = 0;
     }
 
     public override void Flush() { }

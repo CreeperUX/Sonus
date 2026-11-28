@@ -505,13 +505,33 @@ impl Library {
             h.insert(header::SET_COOKIE, player.cookie.clone());
         }
         for (name, value) in extra {
-            h.insert(name, value);
+            insert_or_merge_header(h, name, value);
         }
         if cfg!(debug_assertions) {
             h.insert(ANSWERED_HEADER, HeaderValue::from_static("rust"));
         }
         response
     }
+}
+
+/// Inserts a response header, merging comma-separated `Access-Control-Expose-Headers` lists without duplicates so
+/// extra `X-Sonus-*` headers never overwrite Navidrome's own exposed headers.
+fn insert_or_merge_header(headers: &mut HeaderMap, name: HeaderName, value: HeaderValue) {
+    if name == header::ACCESS_CONTROL_EXPOSE_HEADERS {
+        if let (Some(existing), Ok(add)) = (headers.get(&name).and_then(|v| v.to_str().ok()), value.to_str()) {
+            let mut merged: Vec<String> = existing.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            for item in add.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !merged.iter().any(|m| m.eq_ignore_ascii_case(item)) {
+                    merged.push(item.to_string());
+                }
+            }
+            if let Ok(combined) = HeaderValue::from_str(&merged.join(", ")) {
+                headers.insert(name, combined);
+                return;
+            }
+        }
+    }
+    headers.insert(name, value);
 }
 
 /// Go's `bufferBeforeChunkingSize`: an answer that ends within it goes out with its length.
@@ -705,7 +725,7 @@ impl Library {
             h.insert(header::SET_COOKIE, player.cookie.clone());
         }
         for (name, value) in media.headers {
-            h.insert(name, value);
+            insert_or_merge_header(h, name, value);
         }
         if cfg!(debug_assertions) {
             h.insert(ANSWERED_HEADER, HeaderValue::from_static("rust"));
@@ -741,7 +761,7 @@ impl Library {
         }
         respond::navidrome_headers(h, request, &self.frame_options);
         for (name, value) in extra {
-            h.insert(name, value);
+            insert_or_merge_header(h, name, value);
         }
         if cfg!(debug_assertions) {
             h.insert(ANSWERED_HEADER, HeaderValue::from_static("rust"));

@@ -25,6 +25,7 @@ use ledger::{AlbumLoudness, HealthReport, Ledger, Row, State, TrackLoudness};
 pub const DEFAULT_CONCURRENCY: usize = 8;
 pub const MAX_CONCURRENCY: usize = 32;
 pub const DEFAULT_DELETE_BRAKE: f64 = 0.10;
+pub const DEFAULT_MIN_FREE_BYTES: u64 = 5_000_000_000;
 pub const DEFAULT_DIR_NAME: &str = "sonus-renditions";
 pub const ALLOW_DELETIONS_CMD: &str = "renditions-allow-deletions";
 
@@ -109,20 +110,56 @@ impl Quality {
     }
 }
 
-/// Whether a source song is lossless (FLAC, WAV, AIFF, APE, WavPack, TTA, TAK, Shorten, ALAC, DSD).
-pub fn is_lossless_source(suffix: &str, codec: &str, bit_depth: Option<i64>) -> bool {
+/// Whether a source song is lossless (FLAC, WAV, AIFF, APE, WavPack, TTA, TAK, Shorten, ALAC, DSD, WMA Lossless).
+/// Known lossy codecs (e.g. AAC in `.m4a`, where Navidrome may still report `bit_depth = 16`) are always lossy, and
+/// `.m4a`/`.mp4` is treated as lossless only when the codec is explicitly ALAC.
+pub fn is_lossless_source(suffix: &str, codec: &str, _bit_depth: Option<i64>) -> bool {
     let c = codec.trim().to_ascii_lowercase();
-    if matches!(c.as_str(), "flac" | "pcm" | "alac" | "ape" | "wv" | "wavpack" | "tta" | "tak" | "shn" | "dsd")
-        || c.starts_with("pcm_")
+    if !c.is_empty() {
+        if matches!(c.as_str(), "flac" | "pcm" | "alac" | "ape" | "wv" | "wavpack" | "tta" | "tak" | "shn" | "dsd" | "wmalossless" | "wma9lossless")
+            || c.starts_with("pcm_")
+            || c.starts_with("dsd_")
+        {
+            return true;
+        }
+        if matches!(
+            c.as_str(),
+            "aac" | "mp3" | "mp2" | "mp1" | "opus" | "vorbis" | "wma" | "wmav1" | "wmav2" | "wmapro" | "wma9pro" | "mpc" | "mpc7" | "mpc8" | "ac3" | "eac3" | "dts"
+        ) || c.starts_with("aac_")
+            || c.starts_with("mp3")
+            || c.starts_with("wmav")
+            || c.starts_with("wma")
+            || c.starts_with("mpc")
+        {
+            return false;
+        }
+    }
+    matches!(
+        suffix.trim().to_ascii_lowercase().as_str(),
+        "flac" | "wav" | "aif" | "aiff" | "aifc" | "ape" | "wv" | "wvp" | "tta" | "tak" | "shn" | "dsf" | "dff"
+    )
+}
+
+/// Lossy formats that modern Sonus clients (Windows native core, ExoPlayer, browsers) cannot decode directly.
+pub fn is_unplayable_lossy_source(suffix: &str, codec: &str) -> bool {
+    let s = suffix.trim().to_ascii_lowercase();
+    let c = codec.trim().to_ascii_lowercase();
+    if matches!(c.as_str(), "wmalossless" | "wma9lossless") {
+        return false;
+    }
+    matches!(s.as_str(), "wma" | "mpc" | "mpp" | "asf")
+        || matches!(c.as_str(), "wma" | "wmav1" | "wmav2" | "wmapro" | "wma9pro" | "mpc" | "mpc7" | "mpc8")
+        || c.starts_with("wmav")
+        || c.starts_with("mpc")
+}
+
+/// Lossless formats that clients cannot decode directly without a rendition or transcoding.
+pub fn is_unplayable_lossless_source(suffix: &str, codec: &str) -> bool {
+    let s = suffix.trim().to_ascii_lowercase();
+    let c = codec.trim().to_ascii_lowercase();
+    matches!(s.as_str(), "dsf" | "dff" | "ape" | "wv" | "wvp" | "tta" | "tak" | "shn")
+        || matches!(c.as_str(), "dsd" | "ape" | "wv" | "wavpack" | "tta" | "tak" | "shn" | "wmalossless" | "wma9lossless")
         || c.starts_with("dsd_")
-    {
-        return true;
-    }
-    match suffix.trim().to_ascii_lowercase().as_str() {
-        "flac" | "wav" | "aif" | "aiff" | "aifc" | "ape" | "wv" | "wvp" | "tta" | "tak" | "shn" | "dsf" | "dff" => true,
-        "m4a" => bit_depth.unwrap_or(0) > 0,
-        _ => false,
-    }
 }
 
 /// Whether a source song is DSD (DSF / DFF), which requires 88.2 kHz / 24-bit FIR filtering before FLAC encoding.
@@ -162,6 +199,8 @@ pub struct Settings {
     pub hours: Option<Hours>,
     /// Share of library songs gone at once that holds deletions (`SONUS_RENDITIONS_DELETE_BRAKE`, default `10%`).
     pub delete_brake: Option<f64>,
+    /// Minimum free bytes required on the renditions volume to keep generating (`SONUS_RENDITIONS_MIN_FREE`, default `5GB`; `0`/`off` disables).
+    pub min_free_bytes: u64,
 }
 
 impl Settings {
@@ -195,7 +234,13 @@ impl Settings {
             Some(text) => parse_share(&text).ok_or_else(|| format!("SONUS_RENDITIONS_DELETE_BRAKE={text} is not a share like 10%, or off"))?,
             None => Some(DEFAULT_DELETE_BRAKE),
         };
-        Ok(Some(Settings { dir, concurrency, hours, delete_brake }))
+        let min_free_bytes = match get("SONUS_RENDITIONS_MIN_FREE") {
+            Some(text) if text.eq_ignore_ascii_case("off") => 0,
+            Some(text) => crate::library::transcoder::parse_bytes(&text)
+                .ok_or_else(|| format!("SONUS_RENDITIONS_MIN_FREE={text} is not a size like 5GB, or off"))?,
+            None => DEFAULT_MIN_FREE_BYTES,
+        };
+        Ok(Some(Settings { dir, concurrency, hours, delete_brake, min_free_bytes }))
     }
 }
 
@@ -233,14 +278,16 @@ impl Renditions {
         Renditions { ledger, dir }
     }
 
-    /// Looks up a ready rendition for `(song_id, version, tier)` and verifies the file exists on disk.
+    /// Looks up a ready rendition for `(song_id, version, tier)` and verifies the file exists on disk with its
+    /// recorded non-zero byte length (guarding against truncated files after power loss).
     pub fn ready_file(&self, song_id: &str, version: &str, tier: Tier) -> Option<(Row, PathBuf)> {
         let row = self.ledger.get(song_id, version, tier).ok()??;
-        if row.state != State::Ready {
+        if row.state != State::Ready || row.file_size == 0 {
             return None;
         }
         let path = rendition_path(&self.dir, song_id, version, tier)?;
-        if !path.is_file() {
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() != row.file_size {
             return None;
         }
         Some((row, path))
@@ -249,7 +296,12 @@ impl Renditions {
     /// Ready renditions and EBU R128 track/album loudness for one song at its current on-disk `version`.
     pub fn song_info(&self, song_id: &str, version: &str, album_id: &str) -> (Vec<Row>, Option<TrackLoudness>, Option<AlbumLoudness>) {
         let mut rows = self.ledger.ready_for_song(song_id, version).unwrap_or_default();
-        rows.retain(|r| rendition_path(&self.dir, &r.song_id, &r.version, r.tier).is_some_and(|p| p.is_file()));
+        rows.retain(|r| {
+            r.file_size > 0
+                && rendition_path(&self.dir, &r.song_id, &r.version, r.tier)
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .is_some_and(|m| m.is_file() && m.len() == r.file_size)
+        });
         rows.sort_by_key(|r| match r.tier {
             Tier::Lossless => 0,
             Tier::VeryHigh => 1,
@@ -283,6 +335,7 @@ pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, transcoder: 
         concurrency: settings.concurrency,
         hours: settings.hours,
         delete_brake: settings.delete_brake,
+        min_free_bytes: settings.min_free_bytes,
         live_transcodes: transcoder,
         clock,
         known: Default::default(),
@@ -293,6 +346,7 @@ pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, transcoder: 
         concurrency = settings.concurrency,
         hours = %settings.hours.map(|h| format!("{}-{}", h.start.format("%H:%M"), h.end.format("%H:%M"))).unwrap_or_else(|| "all".into()),
         delete_brake = %settings.delete_brake.map(|s| format!("{}%", s * 100.0)).unwrap_or_else(|| "off".into()),
+        min_free_bytes = settings.min_free_bytes,
         "playback library on: background generation and sonusQuality streaming active"
     );
     tokio::spawn(worker.run());
@@ -342,13 +396,14 @@ mod tests {
         assert_eq!(load(&[]).unwrap(), None);
         assert_eq!(load(&[("SONUS_RENDITIONS_ENABLED", "false")]).unwrap(), None);
         let on = load(&[("SONUS_RENDITIONS_ENABLED", "true")]).unwrap().unwrap();
-        assert_eq!((on.concurrency, on.hours, on.delete_brake), (8, None, Some(0.10)));
+        assert_eq!((on.concurrency, on.hours, on.delete_brake, on.min_free_bytes), (8, None, Some(0.10), DEFAULT_MIN_FREE_BYTES));
         let custom = load(&[
             ("SONUS_RENDITIONS_ENABLED", "1"),
             ("SONUS_RENDITIONS_DIR", "/data/lib"),
             ("SONUS_RENDITIONS_CONCURRENCY", "4"),
             ("SONUS_RENDITIONS_HOURS", "01:00-06:00"),
             ("SONUS_RENDITIONS_DELETE_BRAKE", "off"),
+            ("SONUS_RENDITIONS_MIN_FREE", "2GB"),
         ])
         .unwrap()
         .unwrap();
@@ -356,6 +411,9 @@ mod tests {
         assert_eq!(custom.concurrency, 4);
         assert!(custom.hours.is_some());
         assert_eq!(custom.delete_brake, None);
+        assert_eq!(custom.min_free_bytes, 2_000_000_000);
+        assert_eq!(load(&[("SONUS_RENDITIONS_ENABLED", "1"), ("SONUS_RENDITIONS_MIN_FREE", "off")]).unwrap().unwrap().min_free_bytes, 0);
+        assert!(load(&[("SONUS_RENDITIONS_ENABLED", "1"), ("SONUS_RENDITIONS_MIN_FREE", "huge")]).is_err());
         assert!(load(&[("SONUS_RENDITIONS_ENABLED", "1"), ("SONUS_RENDITIONS_CONCURRENCY", "0")]).is_err());
         assert!(load(&[("SONUS_RENDITIONS_ENABLED", "1"), ("SONUS_RENDITIONS_CONCURRENCY", "99")]).is_err());
         assert!(load(&[("SONUS_RENDITIONS_ENABLED", "1"), ("SONUS_RENDITIONS_HOURS", "night")]).is_err());
@@ -370,6 +428,18 @@ mod tests {
         assert!(is_lossless_source("m4a", "alac", Some(16)));
         assert!(!is_lossless_source("mp3", "mp3", None));
         assert!(!is_lossless_source("m4a", "aac", None));
+        assert!(!is_lossless_source("m4a", "aac", Some(16)), "AAC m4a reporting bit_depth=16 is still lossy");
+        assert!(!is_lossless_source("m4a", "", Some(16)), "m4a without explicit alac codec is not assumed lossless");
+        assert!(!is_lossless_source("wma", "wmav2", Some(16)));
+        assert!(is_lossless_source("wma", "wmalossless", Some(16)));
+        assert!(is_unplayable_lossy_source("wma", "wmav2"));
+        assert!(is_unplayable_lossy_source("mpc", "mpc8"));
+        assert!(!is_unplayable_lossy_source("mp3", "mp3"));
+        assert!(!is_unplayable_lossy_source("wma", "wmalossless"));
+        assert!(is_unplayable_lossless_source("ape", ""));
+        assert!(is_unplayable_lossless_source("dsf", "dsd_lsbf_planar"));
+        assert!(is_unplayable_lossless_source("wv", "wavpack"));
+        assert!(!is_unplayable_lossless_source("flac", "flac"));
         assert!(is_dsd_source("dsf", ""));
         assert!(is_dsd_source("dff", ""));
         assert!(is_dsd_source("", "dsd_msbf"));

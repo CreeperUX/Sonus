@@ -641,17 +641,31 @@ ledger (`sonus-renditions.db`), without touching original files or Navidrome's d
 advertised in `getOpenSubsonicExtensions`, and requests without `sonusQuality` execute the exact unchanged path.
 
 **What runs.** Only the same ffmpeg binary resolved for on-demand transcoding (`FFmpegPath`, else `ffmpeg` on `PATH`),
-started directly (never through a shell; on Unix wrapped with `nice -n 10` when present, on Windows created with
-`BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW`). Arguments are completely fixed constants per tier; no client input
-ever reaches ffmpeg. Source paths come from Navidrome's `media_file` + `library` rows, checked with `inside_library`,
-and passed as `file:<absolute path>` with `-nostdin -protocol_whitelist file`. Every background ffmpeg process is
-bounded by `SONUS_RENDITIONS_CONCURRENCY` (default 8, max 32), a 120 s stall timeout, a 4 GiB output cap, and
-`kill_on_drop`, and yields before starting new work whenever live on-demand transcodes are active.
+started directly (never through a shell; on Unix wrapped with `ionice -c 3` / `nice -n 10` when present, on Windows
+created with `BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW`). Arguments are completely fixed constants per tier; no
+client input ever reaches ffmpeg. Source paths come from Navidrome's `media_file` + `library` rows, checked with
+`inside_library`, and passed as `file:<absolute path>` with `-nostdin -protocol_whitelist file`.
+
+**Expanded parser attack surface.** Unlike on-demand transcoding (which only invokes ffmpeg when a client requests a
+transcoded stream), turning on `SONUS_RENDITIONS_ENABLED` causes background ffmpeg workers to automatically parse and
+decode **every** file in the music library (including newly added or damaged files that no client has played). To bound
+the blast radius of malformed library files: ffmpeg runs with fixed arguments, no shell, `-protocol_whitelist file` (so
+no network URLs or playlist indirections can be opened), `-nostdin`, low CPU and I/O priority, bounded concurrency
+(`SONUS_RENDITIONS_CONCURRENCY`, default 8, max 32), a 4 GiB per-output cap, a minimum free disk space guard
+(`SONUS_RENDITIONS_MIN_FREE`, default 5 GB, pausing generation before the shared volume can fill and disrupt
+`navidrome.db`), and `kill_on_drop`. Workers also yield before starting new jobs whenever live on-demand transcodes are
+active.
+
+**Stall timeout semantics.** Each background ffmpeg invocation (encoding, EBU R128 loudness measurement, and end-to-end
+decode verification) emits `-progress pipe:1`. The 120 s `STALL_TIMEOUT` resets whenever ffmpeg reports progress on
+stdout/stderr or grows its output file, so legitimate long tracks (concerts, classical works, DSD) run to completion
+while genuinely hung processes with 120 s of zero activity are killed.
 
 **Files and names.** Rendition filenames are built strictly from validated `song_id` (ASCII letters, digits, `-`, `_`),
 the 16-hex-digit file stamp version, and the fixed tier name (`<root>/<2-char shard>/<id>_<version>_<tier>.<ext>`): no
 song title, original path, or client string ever enters a filename. Files are written to random `.part` paths,
-verified end-to-end (full decode + duration diff <= 0.1 s + source stamp unchanged), and atomically renamed into place.
+fsynced, verified end-to-end (source decode errors flagged, full rendition decode check, duration diff <= 0.1 s,
+non-zero verified length, and source stamp unchanged), and atomically renamed into place.
 
 **Deletions.** Same 7-day grace period and deletion brake (`SONUS_RENDITIONS_DELETE_BRAKE`, default `10%`, minimum 20
 songs) as the R2 mirror: if a disk unmounts, renditions stay until the owner runs `sonus-server

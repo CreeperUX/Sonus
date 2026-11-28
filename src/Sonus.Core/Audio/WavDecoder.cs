@@ -48,7 +48,7 @@ public sealed class WavDecoder : IAudioDecoder
             uint len = BinaryPrimitives.ReadUInt32LittleEndian(chunkHdr.Slice(4, 4));
             if (chunkHdr.Slice(0, 4).SequenceEqual("fmt "u8))
             {
-                if (len < 16) throw new InvalidDataException("Short WAV fmt chunk.");
+                if (len < 16 || len > 65536) throw new InvalidDataException($"Invalid WAV fmt chunk length ({len}).");
                 byte[] fmtBuf = new byte[len];
                 ReadExact(fmtBuf);
                 bytesRead += len;
@@ -75,8 +75,9 @@ public sealed class WavDecoder : IAudioDecoder
             }
         }
 
-        if (dataOff < 0 || ch <= 0 || sr <= 0 || ba <= 0 || fmt is not (1 or 3))
-            throw new InvalidDataException($"Unsupported WAV format (fmt={fmt}, ch={ch}, sr={sr}, bps={bps}).");
+        bool supportedFormat = (fmt == 1 && bps is 8 or 16 or 24 or 32) || (fmt == 3 && bps == 32);
+        if (dataOff < 0 || ch <= 0 || sr <= 0 || ba <= 0 || !supportedFormat || ba < ch * (bps / 8))
+            throw new InvalidDataException($"Unsupported WAV format (fmt={fmt}, ch={ch}, sr={sr}, bps={bps}, blockAlign={ba}).");
 
         _audioFormat = fmt;
         Channels = ch;
