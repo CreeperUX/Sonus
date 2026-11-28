@@ -47,6 +47,8 @@ public sealed class OggOpusDecoder : IAudioDecoder
 
     public OggOpusDecoder(Stream stream, bool ownsStream = false)
     {
+        // Keep Concentus 100% pure managed C# so it never probes for an external native opus.dll
+        OpusCodecFactory.AttemptToUseNativeLibrary = false;
         _stream = stream;
         _ownsStream = ownsStream;
         ResetStreamTo(0);
@@ -168,9 +170,20 @@ public sealed class OggOpusDecoder : IAudioDecoder
         _eof = false;
         _decoder.ResetState();
 
-        if (targetSample == 0 || !_stream.CanSeek || _totalGranule <= 0)
+        if (!_stream.CanSeek || _totalGranule <= 0)
         {
+            if (targetSample > 0)
+                throw new NotSupportedException("Underlying Ogg/Opus stream is not seekable.");
             if (_stream.CanSeek) ResetStreamTo(_firstAudioPageOffset);
+            _decodedGranule = 0;
+            _skipRemaining = _preSkip;
+            CurrentSample = 0;
+            return;
+        }
+
+        if (targetSample == 0)
+        {
+            ResetStreamTo(_firstAudioPageOffset);
             _decodedGranule = 0;
             _skipRemaining = _preSkip;
             CurrentSample = 0;
