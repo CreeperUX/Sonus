@@ -7,6 +7,10 @@ namespace Sonus.Core.Audio;
 /// <summary>A decoded track ready to be rendered through <see cref="GaplessAudioPipeline"/>.</summary>
 public sealed class DecodedTrack : IDisposable
 {
+    private static long _nextInstanceId;
+
+    /// <summary>Unique per-instance token distinguishing consecutive plays of the same song ID (e.g. RepeatTrack).</summary>
+    public long InstanceId { get; } = Interlocked.Increment(ref _nextInstanceId);
     public string Id { get; }
     public IAudioDecoder Decoder { get; }
     public StreamMetadata? Metadata { get; }
@@ -42,9 +46,15 @@ public sealed class GaplessAudioPipeline : IDisposable
     private readonly int _outRate;
     private readonly int _outChannels;
     private DecodedTrack? _current;
-    private ISampleProvider? _currentProvider;
+    private ISampleProvider? _currentChannelProvider;
     private DecodedTrack? _next;
-    private ISampleProvider? _nextProvider;
+    private ISampleProvider? _nextChannelProvider;
+    // Single continuous sinc resampler placed AFTER the same-rate track splice so WDL's 128-tap FIR kernel
+    // convolves seamlessly across track A -> track B without zero-padding or a ~3 ms seam dip.
+    private SameRateSpliceProvider? _splicer;
+    private SincResamplingSampleProvider? _resampler;
+    private long _resamplerOutFrames;
+    private readonly Queue<(long TargetOutFrame, DecodedTrack NewTrack)> _pendingResampledTransitions = new();
     private long _currentOutputFrames;
     private double _currentBaseSeconds;
     private float _smoothedGain = 1.0f;
@@ -87,7 +97,8 @@ public sealed class GaplessAudioPipeline : IDisposable
     {
         _current?.Dispose();
         _current = track;
-        _currentProvider = track is not null ? BuildProvider(track.Decoder) : null;
+        _currentChannelProvider = track is not null ? BuildChannelProvider(track.Decoder) : null;
+        ResetResamplerForCurrent();
         _currentBaseSeconds = Math.Max(0, startSeconds);
         _currentOutputFrames = 0;
     }
@@ -98,7 +109,7 @@ public sealed class GaplessAudioPipeline : IDisposable
         if (ReferenceEquals(_next, next)) return;
         _next?.Dispose();
         _next = next;
-        _nextProvider = next is not null ? BuildProvider(next.Decoder) : null;
+        _nextChannelProvider = next is not null ? BuildChannelProvider(next.Decoder) : null;
     }
 
     /// <summary>Seeks the current track to <paramref name="seconds"/> and resets the resampler cleanly.</summary>
@@ -108,8 +119,9 @@ public sealed class GaplessAudioPipeline : IDisposable
         long sample = Math.Max(0, (long)Math.Round(seconds * _current.Decoder.SampleRate));
         _current.Decoder.SeekSample(sample);
         double actual = _current.Decoder.SampleRate > 0 ? _current.Decoder.CurrentSample / (double)_current.Decoder.SampleRate : seconds;
-        // Rebuild resampler so no pre-seek FIR history bleeds into the post-seek audio
-        _currentProvider = BuildProvider(_current.Decoder);
+        // Rebuild channel provider + resampler so no pre-seek FIR history bleeds into the post-seek audio
+        _currentChannelProvider = BuildChannelProvider(_current.Decoder);
+        ResetResamplerForCurrent();
         _currentBaseSeconds = actual;
         _currentOutputFrames = 0;
         return actual;
@@ -118,47 +130,119 @@ public sealed class GaplessAudioPipeline : IDisposable
     /// <summary>
     /// Reads interleaved float32 samples in output format into <paramref name="dest"/>.
     /// If the current track hits EOF and a preloaded next track is present, splices seamlessly inside the
-    /// same buffer with zero gap and records the exact output frame offset in <paramref name="transitions"/>.
+    /// same buffer with zero gap (continuously through the same sinc resampler when sample rates match) and
+    /// records the exact output frame offset in <paramref name="transitions"/>.
     /// Returns number of float values produced (less than <paramref name="dest"/>.Length only on final EOF).
     /// </summary>
     public int Read(Span<float> dest, List<TrackTransition>? transitions = null)
     {
         int written = 0;
-        while (written < dest.Length && _currentProvider is not null)
+        while (written < dest.Length && _currentChannelProvider is not null)
         {
-            int got = _currentProvider.Read(dest[written..]);
-            if (got > 0)
+            if (_resampler is not null)
             {
-                written += got;
-                _currentOutputFrames += got / _outChannels;
-                continue;
-            }
+                long outBefore = _resamplerOutFrames;
+                int got = _resampler.Read(dest[written..]);
+                if (got > 0)
+                {
+                    int gotFrames = got / _outChannels;
+                    long outAfter = outBefore + gotFrames;
+                    _resamplerOutFrames = outAfter;
+                    bool transitioned = false;
+                    while (_pendingResampledTransitions.Count > 0 && _pendingResampledTransitions.Peek().TargetOutFrame <= outAfter)
+                    {
+                        var (targetOut, newTrack) = _pendingResampledTransitions.Dequeue();
+                        int localFrame = (int)Math.Clamp(targetOut - outBefore, 0, gotFrames);
+                        transitions?.Add(new TrackTransition((written / _outChannels) + localFrame, newTrack));
+                        _currentBaseSeconds = 0;
+                        _currentOutputFrames = Math.Max(0, outAfter - targetOut);
+                        transitioned = true;
+                    }
+                    if (!transitioned)
+                        _currentOutputFrames += gotFrames;
+                    written += got;
+                    continue;
+                }
 
-            // Current track hit EOF: seamlessly promote preloaded Next inside the SAME buffer!
-            if (_next is not null && _nextProvider is not null)
+                // Continuous resampled stream reached EOF: flush any remaining queued transitions
+                while (_pendingResampledTransitions.Count > 0)
+                {
+                    var (_, newTrack) = _pendingResampledTransitions.Dequeue();
+                    transitions?.Add(new TrackTransition(written / _outChannels, newTrack));
+                    _currentBaseSeconds = 0;
+                    _currentOutputFrames = 0;
+                }
+
+                // Mixed-rate next track (splicer stopped so the previous rate could flush cleanly)
+                if (_next is not null && _nextChannelProvider is not null)
+                {
+                    PromoteNextTrack();
+                    transitions?.Add(new TrackTransition(written / _outChannels, _current!));
+                    continue;
+                }
+
+                _current?.Dispose();
+                _current = null;
+                _currentChannelProvider = null;
+                ResetResamplerForCurrent();
+                break;
+            }
+            else
             {
-                var finished = _current;
-                _current = _next;
-                _currentProvider = _nextProvider;
-                _next = null;
-                _nextProvider = null;
-                _currentBaseSeconds = 0;
-                _currentOutputFrames = 0;
-                finished?.Dispose();
-                transitions?.Add(new TrackTransition(written / _outChannels, _current));
-                continue;
-            }
+                int got = _currentChannelProvider.Read(dest[written..]);
+                if (got > 0)
+                {
+                    written += got;
+                    _currentOutputFrames += got / _outChannels;
+                    continue;
+                }
 
-            // No next track: playback ended
-            _current?.Dispose();
-            _current = null;
-            _currentProvider = null;
-            break;
+                if (_next is not null && _nextChannelProvider is not null)
+                {
+                    PromoteNextTrack();
+                    transitions?.Add(new TrackTransition(written / _outChannels, _current!));
+                    continue;
+                }
+
+                _current?.Dispose();
+                _current = null;
+                _currentChannelProvider = null;
+                break;
+            }
         }
 
         if (written > 0 && ApplyGainInPipeline)
             ApplyGainBuffer(dest[..written], _outChannels, _outRate, Volume, Muted, GainMultiplier, SilentMode, ref _smoothedGain);
         return written;
+    }
+
+    private void PromoteNextTrack()
+    {
+        var finished = _current;
+        _current = _next;
+        _currentChannelProvider = _nextChannelProvider;
+        _next = null;
+        _nextChannelProvider = null;
+        _currentBaseSeconds = 0;
+        _currentOutputFrames = 0;
+        ResetResamplerForCurrent();
+        finished?.Dispose();
+    }
+
+    private void ResetResamplerForCurrent()
+    {
+        _pendingResampledTransitions.Clear();
+        _resamplerOutFrames = 0;
+        if (_current is not null && _current.Decoder.SampleRate != _outRate)
+        {
+            _splicer = new SameRateSpliceProvider(this, _current.Decoder.SampleRate, _outChannels);
+            _resampler = new SincResamplingSampleProvider(_splicer, _outRate);
+        }
+        else
+        {
+            _splicer = null;
+            _resampler = null;
+        }
     }
 
     /// <summary>
@@ -227,16 +311,13 @@ public sealed class GaplessAudioPipeline : IDisposable
         return x >= 0 ? limited : -limited;
     }
 
-    private ISampleProvider BuildProvider(IAudioDecoder decoder)
+    private ISampleProvider BuildChannelProvider(IAudioDecoder decoder)
     {
         ISampleProvider src = new DecoderSampleAdapter(decoder);
         if (decoder.Channels == 1 && _outChannels == 2)
             src = new MonoToStereoSampleProvider(src);
         else if (decoder.Channels != _outChannels)
             src = new ChannelRemixProvider(src, _outChannels);
-
-        if (decoder.SampleRate != _outRate)
-            src = new SincResamplingSampleProvider(src, _outRate);
         return src;
     }
 
@@ -246,8 +327,58 @@ public sealed class GaplessAudioPipeline : IDisposable
         _next?.Dispose();
         _current = null;
         _next = null;
-        _currentProvider = null;
-        _nextProvider = null;
+        _currentChannelProvider = null;
+        _nextChannelProvider = null;
+        _splicer = null;
+        _resampler = null;
+        _pendingResampledTransitions.Clear();
+    }
+
+    /// <summary>
+    /// Feeds consecutive same-sample-rate tracks continuously into a single <see cref="SincResamplingSampleProvider"/>
+    /// so the 128-tap FIR filter never zero-pads or dips across gapless track boundaries. When the next track has a
+    /// different sample rate (or no next track is queued), returns EOF so the resampler flushes cleanly first.
+    /// </summary>
+    private sealed class SameRateSpliceProvider(GaplessAudioPipeline owner, int inputSampleRate, int channels) : ISampleProvider
+    {
+        private long _totalInputFrames;
+        public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(inputSampleRate, channels);
+
+        public int Read(float[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public int Read(Span<float> buffer)
+        {
+            int written = 0;
+            while (written < buffer.Length && owner._currentChannelProvider is not null)
+            {
+                int got = owner._currentChannelProvider.Read(buffer[written..]);
+                if (got > 0)
+                {
+                    written += got;
+                    _totalInputFrames += got / channels;
+                    continue;
+                }
+
+                // Same input sample rate on Next -> splice continuously without flushing WDL!
+                if (owner._next is not null && owner._nextChannelProvider is not null && owner._next.Decoder.SampleRate == inputSampleRate)
+                {
+                    var finished = owner._current;
+                    var promoted = owner._next;
+                    owner._current = promoted;
+                    owner._currentChannelProvider = owner._nextChannelProvider;
+                    owner._next = null;
+                    owner._nextChannelProvider = null;
+                    finished?.Dispose();
+                    long targetOutFrame = (long)Math.Round(_totalInputFrames * (double)owner._outRate / inputSampleRate);
+                    owner._pendingResampledTransitions.Enqueue((targetOutFrame, promoted));
+                    continue;
+                }
+
+                // End of playback or mixed sample rate: let SincResamplingSampleProvider flush cleanly
+                break;
+            }
+            return written;
+        }
     }
 
     private sealed class DecoderSampleAdapter(IAudioDecoder decoder) : ISampleProvider

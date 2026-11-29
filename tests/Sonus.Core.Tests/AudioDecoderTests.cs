@@ -273,6 +273,7 @@ public sealed class AudioDecoderTests
     [Theory]
     [InlineData(44100, 48000)]
     [InlineData(96000, 48000)]
+    [InlineData(192000, 48000)]
     public void SincResampler_FrequencyResponseIsFlatWithinHalfDbAcross20HzTo20kHz(int inRate, int outRate)
     {
         double[] freqs = [20, 100, 1000, 5000, 10000, 15000, 18000, 19000, 20000];
@@ -318,8 +319,8 @@ public sealed class AudioDecoderTests
             Assert.InRange(db, -0.5, 0.5);
         }
 
-        // Also verify stopband anti-aliasing rejection when downsampling 96 -> 48 kHz (30 kHz tone > 24 kHz Nyquist)
-        if (inRate == 96000 && outRate == 48000)
+        // Also verify stopband anti-aliasing rejection when downsampling hi-res -> 48 kHz (30 kHz tone > 24 kHz Nyquist)
+        if (inRate >= 96000 && outRate == 48000)
         {
             int inFrames = (int)(inRate * 0.35);
             byte[] wav = BuildWav(inRate, 2, 32, ieeeFloat: true, inFrames,
@@ -349,6 +350,101 @@ public sealed class AudioDecoderTests
         // Confirm passband flatness relative to 1 kHz as well
         Assert.InRange(refDb, -0.05, 0.05);
         Console.WriteLine($"[RESAMPLER {inRate}->{outRate}] " + string.Join(", ", report));
+    }
+
+    [Fact]
+    public void GaplessPipeline_ResampledSameRateSeam_HasNoAmplitudeDip()
+    {
+        // Two consecutive 44.1 kHz tracks carrying a phase-continuous 1000 Hz sine wave, resampled to 48 kHz.
+        // With the single continuous SincResamplingSampleProvider placed after the splice, there must be NO
+        // zero-padded FIR dip (~3 ms / -6 dB) across the track A -> track B seam!
+        const int inRate = 44100;
+        const int outRate = 48000;
+        const int framesA = 22050; // 0.5 s
+        const int framesB = 22050; // 0.5 s
+        const double freq = 1000.0;
+        const double amp = 0.5;
+
+        byte[] wavA = BuildWav(inRate, 2, 32, ieeeFloat: true, framesA,
+            (f, _) => (float)(amp * Math.Sin(2.0 * Math.PI * freq * f / inRate)));
+        byte[] wavB = BuildWav(inRate, 2, 32, ieeeFloat: true, framesB,
+            (f, _) => (float)(amp * Math.Sin(2.0 * Math.PI * freq * (framesA + f) / inRate)));
+
+        using var decA = new WavDecoder(new MemoryStream(wavA), ownsStream: true);
+        using var decB = new WavDecoder(new MemoryStream(wavB), ownsStream: true);
+        using var pipe = new GaplessAudioPipeline(outRate, 2);
+        pipe.SetCurrent(new DecodedTrack("track-A", decA));
+        pipe.SetNext(new DecodedTrack("track-B", decB));
+
+        var allSamples = new List<float>(outRate * 2 + 4096);
+        var recordedTransitions = new List<(int GlobalFrame, string Id)>();
+        float[] chunk = new float[1024 * 2];
+        var chunkTr = new List<TrackTransition>();
+        while (true)
+        {
+            chunkTr.Clear();
+            int baseOutFrame = allSamples.Count / 2;
+            int n = pipe.Read(chunk, chunkTr);
+            if (n == 0) break;
+            for (int i = 0; i < n; i++) allSamples.Add(chunk[i]);
+            foreach (var tr in chunkTr)
+                recordedTransitions.Add((baseOutFrame + tr.OutputFrameOffset, tr.NewTrack.Id));
+        }
+
+        // Transition must fire once right around frame 24000 (0.5 s at 48 kHz)
+        Assert.Single(recordedTransitions);
+        Assert.Equal("track-B", recordedTransitions[0].Id);
+        Assert.InRange(recordedTransitions[0].GlobalFrame, 23980, 24020);
+
+        // Measure 1 ms (48-frame = exactly 1 full 1000 Hz cycle!) sliding RMS across +/-20 ms around the seam
+        double expectedRms = amp / Math.Sqrt(2.0);
+        double minDb = double.PositiveInfinity;
+        double maxDb = double.NegativeInfinity;
+        const int win = 48;
+        for (int start = 24000 - 960; start <= 24000 + 960 - win; start += 12)
+        {
+            double sumSq = 0;
+            for (int f = start; f < start + win; f++)
+            {
+                double s = allSamples[f * 2];
+                sumSq += s * s;
+            }
+            double rms = Math.Sqrt(sumSq / win);
+            double db = 20.0 * Math.Log10(rms / expectedRms);
+            if (db < minDb) minDb = db;
+            if (db > maxDb) maxDb = db;
+        }
+        Console.WriteLine($"[GAPLESS SEAM 44.1k->48k] min={minDb:+0.000;-0.000;0.000}dB, max={maxDb:+0.000;-0.000;0.000}dB, transitionFrame={recordedTransitions[0].GlobalFrame}");
+        Assert.InRange(minDb, -0.05, 0.05);
+        Assert.InRange(maxDb, -0.05, 0.05);
+    }
+
+    [Fact]
+    public void GaplessPipeline_MixedSampleRates_TransitionsCleanly()
+    {
+        // Mixed-rate transition: 44.1 kHz -> 96 kHz into 48 kHz output must still splice and emit transition cleanly
+        byte[] wavA = BuildWav(44100, 2, 16, false, 4410, (f, _) => 0.4f * MathF.Sin(2 * MathF.PI * 440f * f / 44100f));
+        byte[] wavB = BuildWav(96000, 2, 16, false, 9600, (f, _) => 0.4f * MathF.Sin(2 * MathF.PI * 880f * f / 96000f));
+        using var decA = new WavDecoder(new MemoryStream(wavA), ownsStream: true);
+        using var decB = new WavDecoder(new MemoryStream(wavB), ownsStream: true);
+        using var pipe = new GaplessAudioPipeline(48000, 2);
+        pipe.SetCurrent(new DecodedTrack("a-44k", decA));
+        pipe.SetNext(new DecodedTrack("b-96k", decB));
+
+        int totalFrames = 0;
+        var seen = new List<string>();
+        float[] chunk = new float[1024 * 2];
+        var tr = new List<TrackTransition>();
+        while (true)
+        {
+            tr.Clear();
+            int n = pipe.Read(chunk, tr);
+            if (n == 0) break;
+            totalFrames += n / 2;
+            foreach (var t in tr) seen.Add(t.NewTrack.Id);
+        }
+        Assert.Single(seen, "b-96k");
+        Assert.InRange(totalFrames, 9400, 9800); // ~0.2 s at 48 kHz = 9600 frames
     }
 
     [Fact]
