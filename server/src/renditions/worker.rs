@@ -1614,7 +1614,7 @@ mod tests {
         assert!(loud.contains(&"ebur128=peak=true".to_string()));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn watchdog_kills_stuck_heartbeats_keeps_advancing_progress_and_enforces_wall_clock_ceiling() {
         use tokio::io::AsyncWriteExt;
 

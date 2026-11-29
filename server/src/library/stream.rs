@@ -588,24 +588,26 @@ fn transcoded(
             return serve_file(file, content_type, song.duration, stored, scope.http_method, scope.headers, extra, etag, self_contained);
         }
     }
+    let Some(input) = transcoder::ffmpeg_input(&path) else { return Reply::Navidrome("a path ffmpeg cannot be given") };
+    let Some(ffmpeg_args) = transcode::ffmpeg_args(request, &input, offset) else { return Reply::Navidrome("a format only Navidrome transcodes") };
     let estimate =
         std::str::from_utf8(scope.params.get("estimateContentLength")).map(|v| ["true", "on", "1"].contains(&v.to_lowercase().as_str())).unwrap_or(false);
+    if let Some(tag) = etag {
+        if let Ok(v) = HeaderValue::from_str(tag) {
+            extra.push((header::ETAG, v));
+        }
+    }
     if self_contained {
-        // Evaluate ETag preconditions and answer HEAD directly without spawning ffmpeg on sonusQuality live transcodes.
+        // Evaluate ETag preconditions and answer HEAD directly without spawning ffmpeg on sonusQuality live transcodes
+        // (after validating ffmpeg input & format so HEAD never succeeds where GET would fall back to Navidrome).
         let get_or_head = scope.http_method == "GET" || scope.http_method == "HEAD";
         let text = |name: &HeaderName| scope.headers.get(name).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).unwrap_or_default();
-        let mut etag_header = Vec::new();
-        if let Some(tag) = etag {
-            if let Ok(v) = HeaderValue::from_str(tag) {
-                etag_header.push((header::ETAG, v));
-            }
-        }
         if check_if_match(&text(&header::IF_MATCH), etag) == Check::False {
-            return Reply::Media(Media { status: StatusCode::PRECONDITION_FAILED, headers: etag_header, body: MediaBody::Empty });
+            return Reply::Media(Media { status: StatusCode::PRECONDITION_FAILED, headers: extra, body: MediaBody::Empty });
         }
         if check_if_none_match(&text(&header::IF_NONE_MATCH), etag) == Check::False {
             let status = if get_or_head { StatusCode::NOT_MODIFIED } else { StatusCode::PRECONDITION_FAILED };
-            return Reply::Media(Media { status, headers: etag_header, body: MediaBody::Empty });
+            return Reply::Media(Media { status, headers: extra, body: MediaBody::Empty });
         }
         if scope.http_method == "HEAD" {
             let mut headers = vec![
@@ -614,20 +616,12 @@ fn transcoded(
                 (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
             ];
             headers.extend(extra);
-            headers.extend(etag_header);
             if estimate {
                 headers.push((header::CONTENT_LENGTH, HeaderValue::from(transcode::estimated_length(song.duration, request.bit_rate))));
             }
             return Reply::Media(Media { status: StatusCode::OK, headers, body: MediaBody::Empty });
         }
     }
-    if let Some(tag) = etag {
-        if let Ok(v) = HeaderValue::from_str(tag) {
-            extra.push((header::ETAG, v));
-        }
-    }
-    let Some(input) = transcoder::ffmpeg_input(&path) else { return Reply::Navidrome("a path ffmpeg cannot be given") };
-    let Some(ffmpeg_args) = transcode::ffmpeg_args(request, &input, offset) else { return Reply::Navidrome("a format only Navidrome transcodes") };
     // ffmpeg reads no keyboard and opens nothing but files
     let mut args: Vec<String> = ["-nostdin", "-protocol_whitelist", "file"].map(String::from).to_vec();
     args.extend(ffmpeg_args);

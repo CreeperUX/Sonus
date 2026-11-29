@@ -951,11 +951,18 @@ async fn real_ffmpeg_pending_fallback_honours_format_and_transcodes_lossy_tiers(
     let etag_norm_t2 = hdr_norm[header::ETAG].to_str().unwrap().to_string();
     assert_ne!(etag_high_t2, etag_norm_t2, "different transcode bitrates must have distinct ETags");
 
-    let (st_412, _, _) = w.get(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality=high&timeOffset=2"), &[("If-Match", &etag_norm_t2)]).await;
+    let (st_412, hdr_412, _) =
+        w.get(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality=high&timeOffset=2"), &[("If-Match", &etag_norm_t2), ("Origin", "https://app.example")]).await;
     assert_eq!(st_412, StatusCode::PRECONDITION_FAILED);
-    let (st_304, _, body_304) = w.get(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality=high&timeOffset=2"), &[("If-None-Match", &etag_high_t2)]).await;
+    assert_eq!(hdr_412["x-sonus-quality"], "transcode");
+    assert!(hdr_412[header::ACCESS_CONTROL_EXPOSE_HEADERS].to_str().unwrap().contains("X-Sonus-Quality"));
+    let (st_304, hdr_304, body_304) = w
+        .get(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality=high&timeOffset=2"), &[("If-None-Match", &etag_high_t2), ("Origin", "https://app.example")])
+        .await;
     assert_eq!(st_304, StatusCode::NOT_MODIFIED);
     assert!(body_304.is_empty());
+    assert_eq!(hdr_304["x-sonus-quality"], "transcode");
+    assert!(hdr_304[header::ACCESS_CONTROL_EXPOSE_HEADERS].to_str().unwrap().contains("X-Sonus-Quality"));
 
     // 5. Corrupted FLAC frame (damaged byte inside audio frames where ffmpeg skips and exits 0) still appears in
     // the health report (as a warning if duration holds, or failed if frames were truncated), while a playable MP3
