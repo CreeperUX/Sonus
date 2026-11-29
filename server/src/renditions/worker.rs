@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,8 +23,8 @@ use tracing::{debug, info, warn};
 use super::audio_meta::{self, FlacMeta, Loudness, OpusMeta};
 use super::ledger::{Change, Ledger, LoudnessChange, Row, State, TrackLoudness};
 use super::{
-    FS_CASE_INSENSITIVE, Tier, is_dsd_source, is_lossless_source, is_rendition_part_filename, orphan_norm_key, parse_rendition_filename, rendition_path,
-    rendition_rel_parts, tiers_for_source,
+    FS_CASE_INSENSITIVE, PriorityQueue, Tier, is_dsd_source, is_lossless_song, is_rendition_part_filename, orphan_norm_key, parse_rendition_filename,
+    rendition_path, rendition_rel_parts, tiers_for_source,
 };
 use crate::db::Db;
 use crate::library::stream::inside_library;
@@ -92,6 +92,7 @@ pub struct Worker {
     pub delete_brake: Option<f64>,
     pub min_free_bytes: u64,
     pub live_transcodes: Arc<Transcoder>,
+    pub priority: Arc<PriorityQueue>,
     pub clock: Arc<dyn Fn() -> DateTime<FixedOffset> + Send + Sync>,
     pub known: Mutex<HashMap<(String, String), WantedSong>>,
     pub said: Mutex<Said>,
@@ -140,7 +141,10 @@ impl Worker {
                     IDLE_SLEEP
                 };
                 let wait = next.saturating_duration_since(tokio::time::Instant::now()).min(pause);
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = self.priority.notified() => {}
+                }
             }
         }
     }
@@ -407,19 +411,23 @@ impl Worker {
     }
 
     /// Processes pending renditions and loudness jobs concurrently up to `self.concurrency` until `until`, the
-    /// configured hours end, or the queue drains. Returns `true` if any work ran.
+    /// configured hours end, or the queue drains. When live on-demand transcodes are active, throttles background
+    /// concurrency to 1 instead of stopping completely so prioritized/requested songs finish quickly without starving
+    /// live playback. Returns `true` if any work ran.
     pub async fn process_round(self: &Arc<Self>, until: tokio::time::Instant) -> bool {
+        struct ActiveGuard(Arc<AtomicUsize>);
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+
         let now = (self.clock)();
         if self.hours.is_some_and(|h| !h.contains(now.time())) {
             return false;
         }
         if tokio::time::Instant::now() >= until {
             return false;
-        }
-        // Live playback / on-demand transcodes always take priority over background generation
-        if self.live_transcodes.active_count() > 0 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            return true;
         }
         // Pause generation before filling a volume shared with navidrome.db
         if self.min_free_bytes > 0 {
@@ -445,7 +453,8 @@ impl Worker {
         }
 
         let batch_size = (self.concurrency * 4).max(8);
-        let pending_rows = self.ledger.pending_renditions(now.timestamp(), batch_size).unwrap_or_default();
+        let priority_ids = self.priority.snapshot();
+        let pending_rows = self.ledger.pending_renditions_prioritized(now.timestamp(), batch_size, &priority_ids).unwrap_or_default();
         let pending_loudness = if pending_rows.len() < batch_size {
             self.ledger.pending_loudness(now.timestamp(), batch_size - pending_rows.len()).unwrap_or_default()
         } else {
@@ -457,6 +466,7 @@ impl Worker {
         }
 
         let sem = Arc::new(Semaphore::new(self.concurrency.max(1)));
+        let active_bg = Arc::new(AtomicUsize::new(0));
         let mut set = JoinSet::new();
 
         for row in pending_rows {
@@ -466,16 +476,23 @@ impl Worker {
             if self.hours.is_some_and(|h| !h.contains((self.clock)().time())) {
                 break;
             }
-            // Wait if live on-demand transcodes are active before dispatching a new background ffmpeg
-            while self.live_transcodes.active_count() > 0 && tokio::time::Instant::now() < until {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+            // While live on-demand transcodes are running, throttle background generation to concurrency 1 instead
+            // of halting completely so the song being played finishes generating promptly.
+            while self.live_transcodes.active_count() > 0 && active_bg.load(Ordering::Relaxed) >= 1 && tokio::time::Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if tokio::time::Instant::now() >= until {
+                break;
             }
             let want = { self.known.lock().expect("known songs lock").get(&(row.song_id.clone(), row.version.clone())).cloned() };
             let Some(want) = want else { continue };
             let Ok(permit) = sem.clone().acquire_owned().await else { break };
+            active_bg.fetch_add(1, Ordering::Relaxed);
+            let guard = ActiveGuard(active_bg.clone());
             let worker = self.clone();
             set.spawn(async move {
                 let _permit = permit;
+                let _guard = guard;
                 worker.generate_one(&row, &want).await;
             });
         }
@@ -487,15 +504,21 @@ impl Worker {
             if self.hours.is_some_and(|h| !h.contains((self.clock)().time())) {
                 break;
             }
-            while self.live_transcodes.active_count() > 0 && tokio::time::Instant::now() < until {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+            while self.live_transcodes.active_count() > 0 && active_bg.load(Ordering::Relaxed) >= 1 && tokio::time::Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if tokio::time::Instant::now() >= until {
+                break;
             }
             let want = { self.known.lock().expect("known songs lock").get(&(item.song_id.clone(), item.version.clone())).cloned() };
             let Some(want) = want else { continue };
             let Ok(permit) = sem.clone().acquire_owned().await else { break };
+            active_bg.fetch_add(1, Ordering::Relaxed);
+            let guard = ActiveGuard(active_bg.clone());
             let worker = self.clone();
             set.spawn(async move {
                 let _permit = permit;
+                let _guard = guard;
                 worker.measure_loudness_one(&item, &want).await;
             });
         }
@@ -1145,30 +1168,32 @@ pub fn library_fingerprint(db: &Db) -> Result<(i64, String), String> {
 
 /// Scans Navidrome's `media_file` table for non-missing songs whose paths stay inside their library folder.
 pub fn scan_library(db: &Db) -> Result<Vec<WantedSong>, String> {
-    type DbRow = (String, String, String, String, Option<i64>, f64, String, String);
+    type DbRow = (String, String, String, String, Option<i64>, i64, String, f64, String, String);
     let rows: Vec<DbRow> = db
         .read_blocking(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.path, coalesce(m.suffix, ''), coalesce(m.codec, ''), m.bit_depth,
+                        coalesce(m.bit_rate, 0), coalesce(m.probe_data, ''),
                         coalesce(m.duration, 0), coalesce(m.album_id, ''), l.path
                  FROM media_file m
                  JOIN library l ON l.id = m.library_id
                  WHERE m.missing = 0",
             )?;
-            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?;
+            let mapped =
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?;
             mapped.collect()
         })
         .map_err(|e| format!("cannot read Navidrome's library: {e}"))?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for (song_id, rel_path, suffix, codec, bit_depth, duration, album_id, lib_path) in rows {
+    for (song_id, rel_path, suffix, codec, bit_depth, bit_rate, probe_data, duration, album_id, lib_path) in rows {
         if song_id.is_empty() || !song_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') || !inside_library(&rel_path) {
             continue;
         }
         let path = Path::new(&lib_path).join(&rel_path);
         let Ok(stamp) = Stamp::of(&path) else { continue };
         let version = stamp.version();
-        let lossless = is_lossless_source(&suffix, &codec, bit_depth);
+        let lossless = is_lossless_song(&suffix, &codec, bit_depth, bit_rate, &probe_data);
         let dsd = is_dsd_source(&suffix, &codec);
         out.push(WantedSong { song_id, version, album_id, path, suffix, codec, bit_depth, duration, lossless, dsd, stamp });
     }

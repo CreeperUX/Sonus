@@ -176,7 +176,7 @@ fn stream_with_quality(
             return Ok(serve_raw(song, scope.http_method, scope.headers, source_headers(), Some(&orig_etag), true));
         }
         Quality::Tier(tier) => {
-            let lossless_src = renditions::is_lossless_source(&song.suffix, &song.codec, song.bit_depth);
+            let lossless_src = renditions::is_lossless_song(&song.suffix, &song.codec, song.bit_depth, song.bit_rate, &song.probe_data);
             let unplayable_lossy = !lossless_src && renditions::is_unplayable_lossy_source(&song.suffix, &song.codec);
             // Playable lossy original (e.g. MP3, AAC, Ogg, Opus) asked at lossless or veryHigh: serve original
             // directly unless the client explicitly asked for a different transcode format.
@@ -229,6 +229,8 @@ fn stream_with_quality(
                                     ));
                                 }
                             }
+                            // Requested rendition is not ready yet: bump this song to the front of the background queue.
+                            renditions.prioritize(&song.id);
                         }
                     }
                 }
@@ -255,7 +257,7 @@ fn stream_with_quality(
         find: &find,
     };
 
-    let lossless_src = renditions::is_lossless_source(&song.suffix, &song.codec, song.bit_depth);
+    let lossless_src = renditions::is_lossless_song(&song.suffix, &song.codec, song.bit_depth, song.bit_rate, &song.probe_data);
     let unplayable_lossy = !lossless_src && renditions::is_unplayable_lossy_source(&song.suffix, &song.codec);
     let unplayable_lossless = lossless_src && renditions::is_unplayable_lossless_source(&song.suffix, &song.codec);
 
@@ -281,11 +283,7 @@ fn stream_with_quality(
         } else if unplayable_lossless {
             // Unplayable lossless source (DSF/APE/WV/TTA/TAK) with no client format= hint: transcode on-the-fly
             // so even a client without format= still gets playable audio while the rendition is pending.
-            if renditions::is_dsd_source(&song.suffix, &song.codec) {
-                ("opus", 256)
-            } else {
-                ("flac", 0)
-            }
+            if renditions::is_dsd_source(&song.suffix, &song.codec) { ("opus", 256) } else { ("flac", 0) }
         } else {
             (format, max_bit_rate)
         }
@@ -1134,11 +1132,23 @@ mod tests {
         assert_eq!(check_etag("GET", &[(header::IF_MATCH, old)], tag), Precondition::Failed);
         assert_eq!(check_etag("GET", &[(header::IF_MATCH, "W/\"0123456789abcdef-lossless\"")], tag), Precondition::Failed, "If-Match uses strong comparison");
         assert_eq!(check_etag("GET", &[(header::IF_NONE_MATCH, tag)], tag), Precondition::NotModified);
-        assert_eq!(check_etag("GET", &[(header::IF_NONE_MATCH, "W/\"0123456789abcdef-lossless\"")], tag), Precondition::NotModified, "If-None-Match uses weak comparison");
+        assert_eq!(
+            check_etag("GET", &[(header::IF_NONE_MATCH, "W/\"0123456789abcdef-lossless\"")], tag),
+            Precondition::NotModified,
+            "If-None-Match uses weak comparison"
+        );
         assert_eq!(check_etag("GET", &[(header::IF_NONE_MATCH, old)], tag), Precondition::Go(String::new()));
         assert_eq!(check_etag("GET", &[(header::RANGE, "bytes=10-20"), (header::IF_RANGE, tag)], tag), Precondition::Go("bytes=10-20".into()));
-        assert_eq!(check_etag("GET", &[(header::RANGE, "bytes=10-20"), (header::IF_RANGE, old)], tag), Precondition::Go(String::new()), "mismatched If-Range serves whole file");
-        assert_eq!(check_etag("GET", &[(header::RANGE, "bytes=10-20"), (header::IF_RANGE, "W/\"0123456789abcdef-lossless\"")], tag), Precondition::Go(String::new()), "weak ETag never matches If-Range");
+        assert_eq!(
+            check_etag("GET", &[(header::RANGE, "bytes=10-20"), (header::IF_RANGE, old)], tag),
+            Precondition::Go(String::new()),
+            "mismatched If-Range serves whole file"
+        );
+        assert_eq!(
+            check_etag("GET", &[(header::RANGE, "bytes=10-20"), (header::IF_RANGE, "W/\"0123456789abcdef-lossless\"")], tag),
+            Precondition::Go(String::new()),
+            "weak ETag never matches If-Range"
+        );
     }
 
     #[test]

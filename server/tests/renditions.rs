@@ -221,6 +221,7 @@ impl World {
             delete_brake: Some(0.10),
             min_free_bytes: 0,
             live_transcodes: Arc::new(Transcoder::new(Default::default())),
+            priority: self.renditions.priority.clone(),
             clock: Arc::new(move || *clock.lock().unwrap()),
             known: Default::default(),
             said: Default::default(),
@@ -779,6 +780,22 @@ async fn wma_serves_high_opus_and_aac_m4a_generates_lossy_tiers_only() {
     // ALAC m4a gets all 4 tiers
     assert!(w.ledger.get("s-alac", &alac_stamp.version(), Tier::Lossless).unwrap().is_some());
 
+    // Legacy Navidrome DB rows where codec is empty on .m4a: high bitrate (>=400 kbps) -> ALAC (4 tiers), low -> AAC (2 tiers)
+    let legacy_alac = w.add_song("s-alac-legacy", "a/legacy-alac.m4a", "m4a", "", 44100, 16, 920, 10.0, b"LEGACY-ALAC");
+    let legacy_aac = w.add_song("s-aac-legacy", "a/legacy-aac.m4a", "m4a", "", 44100, 16, 256, 10.0, b"LEGACY-AAC");
+    worker.reconcile().await.unwrap();
+    assert!(w.ledger.get("s-alac-legacy", &legacy_alac.version(), Tier::Lossless).unwrap().is_some());
+    assert!(w.ledger.get("s-aac-legacy", &legacy_aac.version(), Tier::Lossless).unwrap().is_none());
+    assert!(w.ledger.get("s-aac-legacy", &legacy_aac.version(), Tier::High).unwrap().is_some());
+
+    // Requesting a pending song bumps it ahead of lexicographically earlier songs in the worker's queue
+    let urgent_stamp = w.add_song("zz-urgent", "a/urgent.flac", "flac", "flac", 44100, 16, 1000, 10.0, b"URGENT-FLAC");
+    worker.reconcile().await.unwrap();
+    let _ = w.get(&format!("/rest/stream?{ALICE}&id=zz-urgent&sonusQuality=high"), &[]).await;
+    let picked = w.ledger.pending_renditions_prioritized(i64::MAX, 4, &w.renditions.priority.snapshot()).unwrap();
+    assert_eq!(picked[0].song_id, "zz-urgent", "requested pending song must jump to front of worker queue");
+    let _ = urgent_stamp;
+
     // WMA with ready `high` Opus serves `high` Opus when asked for `lossless` or `veryHigh` (never raw WMA!)
     let wma_opus = b"OggS-WMA-HIGH-OPUS-160";
     w.seed_ready_rendition("s-wma", &wma_stamp.version(), Tier::High, 48000, 0, 480_000, wma_opus);
@@ -874,7 +891,9 @@ async fn real_ffmpeg_pending_fallback_honours_format_and_transcodes_lossy_tiers(
     assert_eq!(headers["x-sonus-quality"], "transcode");
     assert_eq!(&body[..4], b"OggS");
 
-    // 4. Pending FLAC at `high` and `normal` -> transcodes on-the-fly to Opus 160 / 96 kbps (never full raw FLAC!)
+    // 4. Pending FLAC at `high` and `normal` -> transcodes on-the-fly to Opus 160 / 96 kbps (never full raw FLAC!),
+    // and timeOffset=1 seeks the live transcode cleanly.
+    let mut high_full_len = 0usize;
     for (tier, kbps) in [("high", "160"), ("normal", "96")] {
         let (status, headers, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality={tier}"), &[]).await;
         assert_eq!(status, StatusCode::OK, "{tier}");
@@ -883,7 +902,15 @@ async fn real_ffmpeg_pending_fallback_honours_format_and_transcodes_lossy_tiers(
         assert_eq!(headers["x-sonus-format"], "opus", "{tier}");
         assert_eq!(headers["x-sonus-bit-rate"], kbps, "{tier}");
         assert_eq!(&body[..4], b"OggS", "{tier}");
+        if tier == "high" {
+            high_full_len = body.len();
+        }
     }
+    let (status, headers, seek_body) = w.get(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality=high&timeOffset=1"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-sonus-quality"], "transcode");
+    assert_eq!(&seek_body[..4], b"OggS");
+    assert!(seek_body.len() < high_full_len, "timeOffset=1 should produce shorter Opus stream ({} < {})", seek_body.len(), high_full_len);
 
     // 5. Corrupted FLAC frame (damaged byte inside audio frames where ffmpeg skips and exits 0) still appears in
     // the health report (as a warning if duration holds, or failed if frames were truncated), while a playable MP3

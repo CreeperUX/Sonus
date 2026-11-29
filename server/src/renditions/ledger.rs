@@ -265,18 +265,59 @@ impl Ledger {
     }
 
     pub fn pending_renditions(&self, now: i64, limit: usize) -> Result<Vec<Row>, String> {
+        self.pending_renditions_prioritized(now, limit, &[])
+    }
+
+    /// Picks pending renditions ready to run, putting songs in `priority_song_ids` first (in list order, lossless
+    /// before Opus tiers) before falling back to normal library order.
+    pub fn pending_renditions_prioritized(&self, now: i64, limit: usize, priority_song_ids: &[String]) -> Result<Vec<Row>, String> {
         self.with(|conn| {
-            // Lossless first (so DSD Opus tiers can read from the cleaned lossless FLAC), then by song_id
-            let mut stmt = conn.prepare(
-                "SELECT song_id, version, tier, album_id, format, sample_rate, bit_depth, channels, total_samples,
-                        file_size, lufs, peak, state, health, generated_at, gone_since, failures, next_try
-                 FROM sonus_rendition
-                 WHERE state = 'pending' AND next_try <= ?1
-                 ORDER BY CASE tier WHEN 'lossless' THEN 0 WHEN 'veryHigh' THEN 1 WHEN 'high' THEN 2 ELSE 3 END, song_id
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![now, limit as i64], read_row)?.collect::<rusqlite::Result<Vec<Option<Row>>>>()?;
-            Ok(rows.into_iter().flatten().collect())
+            let mut out = Vec::with_capacity(limit.min(64));
+            let mut picked = std::collections::HashSet::new();
+            if !priority_song_ids.is_empty() && limit > 0 {
+                let mut stmt = conn.prepare(
+                    "SELECT song_id, version, tier, album_id, format, sample_rate, bit_depth, channels, total_samples,
+                            file_size, lufs, peak, state, health, generated_at, gone_since, failures, next_try
+                     FROM sonus_rendition
+                     WHERE state = 'pending' AND next_try <= ?1 AND song_id = ?2
+                     ORDER BY CASE tier WHEN 'lossless' THEN 0 WHEN 'veryHigh' THEN 1 WHEN 'high' THEN 2 ELSE 3 END",
+                )?;
+                for song_id in priority_song_ids {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    let rows = stmt.query_map(params![now, song_id], read_row)?.collect::<rusqlite::Result<Vec<Option<Row>>>>()?;
+                    for row in rows.into_iter().flatten() {
+                        if out.len() >= limit {
+                            break;
+                        }
+                        if picked.insert((row.song_id.clone(), row.version.clone(), row.tier)) {
+                            out.push(row);
+                        }
+                    }
+                }
+            }
+            if out.len() < limit {
+                let want = (limit - out.len()) + picked.len();
+                let mut stmt = conn.prepare(
+                    "SELECT song_id, version, tier, album_id, format, sample_rate, bit_depth, channels, total_samples,
+                            file_size, lufs, peak, state, health, generated_at, gone_since, failures, next_try
+                     FROM sonus_rendition
+                     WHERE state = 'pending' AND next_try <= ?1
+                     ORDER BY CASE tier WHEN 'lossless' THEN 0 WHEN 'veryHigh' THEN 1 WHEN 'high' THEN 2 ELSE 3 END, song_id
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![now, want as i64], read_row)?.collect::<rusqlite::Result<Vec<Option<Row>>>>()?;
+                for row in rows.into_iter().flatten() {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    if picked.insert((row.song_id.clone(), row.version.clone(), row.tier)) {
+                        out.push(row);
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 

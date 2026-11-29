@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::types::Value;
 
-use super::{Tier, is_lossless_source};
+use super::{Tier, is_lossless_song};
 use crate::library::browse::int_or;
 use crate::library::json::Json;
 use crate::library::query::{self, Cond, ListOptions, QueryError, Song};
@@ -66,7 +66,7 @@ pub fn get_renditions(scope: &Scope) -> Result<Reply, QueryError> {
 }
 
 fn write_song_renditions(j: &mut Json, song: &Song, renditions: &super::Renditions) {
-    let lossless = is_lossless_source(&song.suffix, &song.codec, song.bit_depth);
+    let lossless = is_lossless_song(&song.suffix, &song.codec, song.bit_depth, song.bit_rate, &song.probe_data);
     let version = if inside_library(&song.path) { Stamp::of(&file_of(song)).ok().map(|s| s.version()) } else { None };
     let (rows, track_loudness, album_loudness) = match version.as_deref() {
         Some(ver) => renditions.song_info(&song.id, ver, &song.album_id),
