@@ -1039,6 +1039,20 @@ async fn real_ffmpeg_time_offset_honored_after_rendition_becomes_ready_and_legac
     assert_eq!(hdr["x-sonus-quality"], "transcode");
     let dur = inspect_ogg_secs("pending-high-t2.ogg", &body);
     assert!((dur - 3.0).abs() < 0.35, "pending high timeOffset=2 should yield ~3.0s audio, got {dur:.3}s");
+    // the same request again (review 4 §2.1): never answered from the transcoding cache as a seekable file, and the
+    // same bytes under the same strong ETag (ffmpeg runs bit-exact: no random Ogg serial)
+    let first = (hdr[header::ETAG].clone(), body);
+    let (st, hdr, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-seek&sonusQuality=high&timeOffset=2"), &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdr["x-sonus-quality"], "transcode");
+    assert_eq!(hdr[header::ACCEPT_RANGES], "none", "a timeOffset stream again: still not offered as a seekable file");
+    assert_eq!(hdr[header::ETAG], first.0);
+    assert!(body == first.1, "the same strong ETag promises the same bytes");
+    // and what seeks to 3 s get while the renditions are pending, all transcoded from the original
+    let (_, hdr, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-seek&sonusQuality=high&timeOffset=3"), &[]).await;
+    let high_t3_pending = (hdr[header::ETAG].clone(), body);
+    let (_, hdr, _) = w.get(&format!("/rest/stream?{ALICE}&id=s-seek&sonusQuality=lossless&timeOffset=3"), &[]).await;
+    let lossless_t3_etag_from_original = hdr[header::ETAG].clone();
 
     let (st, hdr, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-seek&sonusQuality=lossless&timeOffset=2"), &[]).await;
     assert_eq!(st, StatusCode::OK);
@@ -1064,6 +1078,9 @@ async fn real_ffmpeg_time_offset_honored_after_rendition_becomes_ready_and_legac
     assert_eq!(hdr[header::ACCEPT_RANGES], "none");
     let dur = inspect_ogg_secs("ready-high-t3.ogg", &body);
     assert!((dur - 2.0).abs() < 0.35, "ready high timeOffset=3 must yield ~2.0s audio, got {dur:.3}s");
+    // still transcoded from the original (only lossless and DSD seek from a rendition): the same ETag and the same bytes
+    assert_eq!(hdr[header::ETAG], high_t3_pending.0);
+    assert!(body == high_t3_pending.1, "same source, same request: the same bytes under the same ETag");
 
     let (st, hdr, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-seek&sonusQuality=lossless&timeOffset=3"), &[]).await;
     assert_eq!(st, StatusCode::OK);
@@ -1071,6 +1088,12 @@ async fn real_ffmpeg_time_offset_honored_after_rendition_becomes_ready_and_legac
     assert_eq!(hdr["x-sonus-format"], "flac");
     let dur = inspect_flac_secs("ready-lossless-t3", &body);
     assert!((dur - 2.0).abs() < 0.35, "ready lossless timeOffset=3 must yield ~2.0s audio, got {dur:.3}s");
+    assert_eq!(hdr[header::ACCEPT_RANGES], "none");
+    assert_ne!(
+        hdr[header::ETAG],
+        lossless_t3_etag_from_original,
+        "the same request, now transcoded from the ready FLAC rendition: another source, another ETag (review 4 §2.1)"
+    );
 
     let (st, hdr, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-mp3seek&sonusQuality=veryHigh&timeOffset=3"), &[]).await;
     assert_eq!(st, StatusCode::OK);

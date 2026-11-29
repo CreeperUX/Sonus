@@ -130,10 +130,18 @@ fn rendition_etag(source_ver: &str, tier: Tier, path: &Path, fallback_size: u64)
     format!("\"{source_ver}-{}-{rend_ver}\"", tier.as_str())
 }
 
-/// Strong HTTP ETag for a live transcode, hashing all transcode parameters and `timeOffset` so different formats,
-/// bit rates, or seek offsets never share an ETag.
-fn transcode_etag(source_ver: &str, request: &transcode::Request, offset: i64) -> String {
-    let spec = format!("{}|{}|{}|{}|{}|{}", request.format, request.bit_rate, request.sample_rate, request.bit_depth, request.channels, offset);
+/// Strong HTTP ETag for a live transcode, hashing all transcode parameters, `timeOffset` and what it is transcoded
+/// from, so different formats, bit rates, seek offsets or sources never share an ETag. The same request can be
+/// transcoded from the original or from a ready rendition (a DSD source: from the DSF, or from the filtered FLAC),
+/// which gives different bytes; under one ETag a client's `If-Range` retry would splice them (review 4 §2.1).
+/// `rendition`: the rendition file it is made from, if any. The bytes themselves are the same on every run
+/// (`transcoded` runs ffmpeg bit-exact for these).
+fn transcode_etag(source_ver: &str, request: &transcode::Request, offset: i64, rendition: Option<&Path>) -> String {
+    let from = match rendition {
+        Some(path) => crate::mirror::s3::Stamp::of(path).map(|s| format!("r{}", s.version())).unwrap_or_else(|_| "r?".into()),
+        None => "o".into(),
+    };
+    let spec = format!("{}|{}|{}|{}|{}|{}|{from}", request.format, request.bit_rate, request.sample_rate, request.bit_depth, request.channels, offset);
     let hash = &crate::mirror::sigv4::sha256_hex(spec.as_bytes())[..12];
     format!("\"{source_ver}-tx-{hash}\"")
 }
@@ -275,7 +283,7 @@ fn stream_with_quality(
                         (request.bit_rate > 0).then_some(request.bit_rate as u32),
                         has_origin,
                     );
-                    let etag = transcode_etag(&version, &request, offset);
+                    let etag = transcode_etag(&version, &request, offset, None);
                     return Ok(transcoded(song, &request, offset, scope, &find, extra, Some(&etag), true, None));
                 }
             }
@@ -435,8 +443,9 @@ fn stream_with_quality(
         (request.bit_rate > 0).then_some(request.bit_rate as u32),
         has_origin,
     );
-    let etag = transcode_etag(&version, &request, offset);
-    Ok(transcoded(song, &request, offset, scope, &find, extra, Some(&etag), true, ready_source.as_ref().map(|(_, p)| p.as_path())))
+    let rendition = ready_source.as_ref().map(|(_, p)| p.as_path());
+    let etag = transcode_etag(&version, &request, offset, rendition);
+    Ok(transcoded(song, &request, offset, scope, &find, extra, Some(&etag), true, rendition))
 }
 
 /// Builds `X-Sonus-*` response headers describing the audio stream delivered for a `sonusQuality` request.
@@ -582,14 +591,28 @@ fn transcoded(
     if source_override.is_some() {
         key.push_str(".r");
     }
-    if let Some(cached) = scope.transcoder.cached(&key) {
+    if self_contained {
+        // sonusQuality transcodes run bit-exact (below): entries of their own, never handed to an old client
+        key.push_str(".x");
+    }
+    // A sonusQuality stream that starts at timeOffset is never answered from the cache: a cached copy is a file, sent
+    // with ranges, and the clients took it for the whole song and seeked it in the wrong timeline (it starts at the
+    // offset). They seek such a stream by asking again with another offset, as the protocol says (review 4 §2.1).
+    let cacheable = !(self_contained && offset > 0);
+    if let Some(cached) = scope.transcoder.cached(&key).filter(|_| cacheable) {
         // a finished transcode is a file: ranges and conditions as for the song's own
         if let Ok(file) = std::fs::File::open(&cached) {
             return serve_file(file, content_type, song.duration, stored, scope.http_method, scope.headers, extra, etag, self_contained);
         }
     }
     let Some(input) = transcoder::ffmpeg_input(&path) else { return Reply::Navidrome("a path ffmpeg cannot be given") };
-    let Some(ffmpeg_args) = transcode::ffmpeg_args(request, &input, offset) else { return Reply::Navidrome("a format only Navidrome transcodes") };
+    let Some(mut ffmpeg_args) = transcode::ffmpeg_args(request, &input, offset) else { return Reply::Navidrome("a format only Navidrome transcodes") };
+    if self_contained {
+        // The same bytes on every run, as the strong ETag promises: otherwise the Ogg muxer draws a random stream
+        // serial per run, and a client's Range retry of a live Opus transcode would splice two different streams
+        // (review 4 §2.1). Old clients' transcodes stay exactly Navidrome's.
+        transcode::make_bitexact(&mut ffmpeg_args);
+    }
     let estimate =
         std::str::from_utf8(scope.params.get("estimateContentLength")).map(|v| ["true", "on", "1"].contains(&v.to_lowercase().as_str())).unwrap_or(false);
     if let Some(tag) = etag {
