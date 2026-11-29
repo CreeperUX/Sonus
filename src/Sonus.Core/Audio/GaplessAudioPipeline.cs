@@ -123,18 +123,40 @@ public sealed class GaplessAudioPipeline : IDisposable
     /// <summary>
     /// Carries the current track on from <paramref name="replacement"/>, a fresh decoder of the same play (made with
     /// <see cref="DecodedTrack(DecodedTrack, IAudioDecoder, StreamMetadata?)"/>, so it keeps the track's InstanceId)
-    /// whose stream changed representation mid-play: seeks it to where the current track's decoding has got to, so
-    /// what it produces joins what was already produced. The old decoder is disposed. Returns the position it carries
-    /// on from, in seconds. Used when a preloaded next song's rendition got ready right as it was promoted: nothing of
-    /// it has been heard yet, and the change stays gapless.
+    /// whose stream changed representation mid-play, from the very input sample the current decoder had got to, so
+    /// what it produces joins what was already produced. With the same sample rate and channel count (a lossless
+    /// rendition of the original; Opus after a live Opus transcode) only the decoder is swapped: the resampler keeps
+    /// its history and nothing is skipped or doubled. Otherwise it is a seek on the new decoder (a fresh resampler).
+    /// The new decoder is positioned before anything changes, so if that throws the pipeline is as it was (the caller
+    /// disposes <paramref name="replacement"/>); then the old decoder is disposed. Returns the position it carries on
+    /// from, in seconds. Used when a preloaded next song's rendition got ready right as it was promoted: nothing of it
+    /// has been heard yet, and the change stays gapless.
     /// </summary>
     public double ContinueCurrentWith(DecodedTrack replacement)
     {
-        double at = DecodedPositionSeconds;
         var old = _current;
+        if (old is null || ReferenceEquals(old, replacement))
+        {
+            SetCurrent(replacement);
+            return 0;
+        }
+        var from = old.Decoder;
+        var to = replacement.Decoder;
+        if (to.SampleRate == from.SampleRate && to.Channels == from.Channels)
+        {
+            to.SeekSample(from.CurrentSample);
+            // the splicer (when resampling) reads _currentChannelProvider through the pipeline: its count, the
+            // resampler's history and the output frame count all carry on
+            _current = replacement;
+            _currentChannelProvider = BuildChannelProvider(to);
+            old.Dispose();
+            return to.SampleRate > 0 ? to.CurrentSample / (double)to.SampleRate : DecodedPositionSeconds;
+        }
+        double seconds = from.SampleRate > 0 ? from.CurrentSample / (double)from.SampleRate : DecodedPositionSeconds;
+        to.SeekSample(Math.Max(0, (long)Math.Round(seconds * to.SampleRate)));
         _current = replacement;
-        if (!ReferenceEquals(old, replacement)) old?.Dispose();
-        return SeekCurrent(at);
+        old.Dispose();
+        return SeekCurrent(seconds);
     }
 
     /// <summary>Seeks the current track to <paramref name="seconds"/> and resets the resampler cleanly.</summary>
