@@ -64,6 +64,118 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Load amd64 image for smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: server
+          file: server/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          pull: false
+          tags: sonus-server:ci-smoke
+          build-args: |
+            SONUS_GIT_SHA=${{ github.event.pull_request.head.sha }}
+          cache-from: type=gha
+
+      - name: Smoke test Alpine image renditions generation
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/sonus-smoke"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/music" "$WORK/data"
+          chmod 777 "$WORK/music" "$WORK/data"
+
+          # Generate a real 2-second 44.1 kHz / 16-bit FLAC using the image's own ffmpeg
+          docker run --rm --entrypoint ffmpeg \
+            -v "$WORK/music:/music" \
+            sonus-server:ci-smoke \
+            -y -f lavfi -i sine=frequency=440:sample_rate=44100:duration=2 \
+            -metadata title="CI Smoke" -metadata artist="CI" -metadata album="Smoke" \
+            -c:a flac -sample_fmt s16 /music/01-smoke.flac
+
+          CID=$(docker run -d --rm \
+            -p 14533:4533 \
+            -v "$WORK/music:/music:ro" \
+            -v "$WORK/data:/data" \
+            -e SONUS_RENDITIONS_ENABLED=true \
+            -e SONUS_RENDITIONS_CONCURRENCY=4 \
+            -e SONUS_RENDITIONS_MIN_FREE=100MB \
+            -e SONUS_LOG=info,sonus_server::renditions=debug \
+            -e ND_DATAFOLDER=/data \
+            -e ND_MUSICFOLDER=/music \
+            -e ND_SONUS_TWOFACTOR=off \
+            -e ND_ENABLEINSIGHTSCOLLECTOR=false \
+            -e ND_SCANNER_WATCHERWAIT=0 \
+            -e ND_LASTFM_ENABLED=false \
+            -e ND_LISTENBRAINZ_ENABLED=false \
+            -e ND_DEEZER_ENABLED=false \
+            sonus-server:ci-smoke)
+          cleanup() {
+            echo "=== Container logs ==="
+            docker logs "$CID" || true
+            docker rm -f "$CID" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          for i in $(seq 1 60); do
+            if [ "$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:14533/ping')" = "200" ]; then
+              break
+            fi
+            sleep 1
+          done
+
+          PASS="ciSmokePass12345"
+          curl -sf -X POST 'http://127.0.0.1:14533/auth/createAdmin' \
+            -H 'Content-Type: application/json' \
+            -d "{\"username\":\"ciadmin\",\"password\":\"$PASS\"}" >/dev/null
+
+          SALT="smoke123"
+          TOK=$(printf '%s%s' "$PASS" "$SALT" | md5sum | awk '{print $1}')
+          AUTH="u=ciadmin&t=$TOK&s=$SALT&v=1.16.1&c=ci&f=json"
+
+          curl -sf "http://127.0.0.1:14533/rest/startScan.view?$AUTH" >/dev/null
+          for i in $(seq 1 60); do
+            CNT=$(curl -sf "http://127.0.0.1:14533/rest/getScanStatus.view?$AUTH" | jq -r '.["subsonic-response"].scanStatus.count // 0')
+            if [ "$CNT" -ge 1 ]; then
+              echo "Scanned count=$CNT"
+              break
+            fi
+            sleep 1
+          done
+
+          READY=0
+          FAILED=0
+          for i in $(seq 1 90); do
+            HEALTH=$(curl -sf "http://127.0.0.1:14533/rest/getSonusLibraryHealth.view?$AUTH")
+            READY=$(echo "$HEALTH" | jq -r '.["subsonic-response"].sonusLibraryHealth.counts.ready // 0')
+            FAILED=$(echo "$HEALTH" | jq -r '.["subsonic-response"].sonusLibraryHealth.counts.failed // 0')
+            PENDING=$(echo "$HEALTH" | jq -r '.["subsonic-response"].sonusLibraryHealth.counts.pending // 0')
+            if [ "$FAILED" -gt 0 ]; then
+              echo "ERROR: rendition failed inside Alpine container: $HEALTH" >&2
+              exit 1
+            fi
+            if [ "$READY" -ge 4 ] && [ "$PENDING" -eq 0 ]; then
+              echo "Alpine container renditions ready: $HEALTH"
+              break
+            fi
+            sleep 1
+          done
+
+          test "$READY" -eq 4
+          test "$FAILED" -eq 0
+          SONG_ID=$(curl -sf "http://127.0.0.1:14533/rest/search3.view?$AUTH&query=&songCount=10&albumCount=0&artistCount=0" | jq -r '.["subsonic-response"].searchResult3.song[0].id')
+          for i in $(seq 1 30); do
+            INFO=$(curl -sf "http://127.0.0.1:14533/rest/getSonusRenditions.view?$AUTH&id=$SONG_ID")
+            HAS_LOUD=$(echo "$INFO" | jq -r '.["subsonic-response"].sonusRenditions.songs[0].loudness.trackLufs // empty')
+            if [ -n "$HAS_LOUD" ]; then
+              echo "Alpine container loudness measured: $INFO"
+              break
+            fi
+            sleep 1
+          done
+          test -n "$HAS_LOUD"
+
   image:
     name: Image
     needs: test

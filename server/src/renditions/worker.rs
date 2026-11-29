@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
@@ -153,6 +153,9 @@ pub struct Worker {
 
 impl Worker {
     pub async fn run(self: Arc<Self>) {
+        // Probe low-priority wrappers (ionice -t / ionice / nice) once at startup so BusyBox or restricted containers
+        // fall back cleanly before any rendition job runs.
+        let _ = low_priority_config();
         let dir = self.dir.clone();
         let _ = tokio::task::spawn_blocking(move || cleanup_part_files(&dir)).await;
         let mut debounce = ReconcileDebounce::default();
@@ -1192,6 +1195,121 @@ pub async fn run_ffmpeg_with_limits(
     Ok(err_text)
 }
 
+/// Probed Unix I/O priority wrapper for background ffmpeg jobs.
+/// Alpine / BusyBox `ionice` does not accept util-linux's `-t`, and some containers disallow `ioprio_set` altogether.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IoPriorityMode {
+    /// `ionice -t -c 2 -n 7` (util-linux; `-t` ignores EPERM in restricted containers).
+    IoniceIgnoreErrors(PathBuf),
+    /// `ionice -c 2 -n 7` (BusyBox / Alpine `ionice`, which rejects `-t`).
+    IoniceBasic(PathBuf),
+    /// No working `ionice`; rely on `nice` alone (if available) or invoke ffmpeg directly.
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LowPriorityConfig {
+    pub io: IoPriorityMode,
+    pub nice: Option<PathBuf>,
+}
+
+/// Probes `ionice -t`, then `ionice` without `-t`, then `nice`, falling back cleanly whenever a wrapper rejects flags
+/// or is blocked by container capabilities.
+pub fn probe_low_priority_with(ionice: Option<PathBuf>, nice: Option<PathBuf>, mut try_run: impl FnMut(&Path, &[&str]) -> bool) -> LowPriorityConfig {
+    let io = match ionice {
+        Some(io_path) => {
+            if try_run(&io_path, &["-t", "-c", "2", "-n", "7", "true"]) {
+                IoPriorityMode::IoniceIgnoreErrors(io_path)
+            } else if try_run(&io_path, &["-c", "2", "-n", "7", "true"]) {
+                IoPriorityMode::IoniceBasic(io_path)
+            } else {
+                IoPriorityMode::None
+            }
+        }
+        None => IoPriorityMode::None,
+    };
+    let nice = nice.filter(|n| try_run(n, &["-n", "10", "true"]));
+    LowPriorityConfig { io, nice }
+}
+
+/// Resolves the `(program, argv)` invocation for Unix low-priority ffmpeg execution.
+pub fn build_unix_wrapper_invocation(cfg: &LowPriorityConfig, ffmpeg: &Path, args: &[String]) -> (PathBuf, Vec<String>) {
+    let mut argv = Vec::with_capacity(args.len() + 9);
+    let ffmpeg_s = ffmpeg.to_string_lossy().into_owned();
+    match (&cfg.io, &cfg.nice) {
+        (IoPriorityMode::IoniceIgnoreErrors(io), Some(n)) => {
+            argv.extend(["-t", "-c", "2", "-n", "7"].into_iter().map(String::from));
+            argv.push(n.to_string_lossy().into_owned());
+            argv.extend(["-n", "10"].into_iter().map(String::from));
+            argv.push(ffmpeg_s);
+            argv.extend(args.iter().cloned());
+            (io.clone(), argv)
+        }
+        (IoPriorityMode::IoniceIgnoreErrors(io), None) => {
+            argv.extend(["-t", "-c", "2", "-n", "7"].into_iter().map(String::from));
+            argv.push(ffmpeg_s);
+            argv.extend(args.iter().cloned());
+            (io.clone(), argv)
+        }
+        (IoPriorityMode::IoniceBasic(io), Some(n)) => {
+            argv.extend(["-c", "2", "-n", "7"].into_iter().map(String::from));
+            argv.push(n.to_string_lossy().into_owned());
+            argv.extend(["-n", "10"].into_iter().map(String::from));
+            argv.push(ffmpeg_s);
+            argv.extend(args.iter().cloned());
+            (io.clone(), argv)
+        }
+        (IoPriorityMode::IoniceBasic(io), None) => {
+            argv.extend(["-c", "2", "-n", "7"].into_iter().map(String::from));
+            argv.push(ffmpeg_s);
+            argv.extend(args.iter().cloned());
+            (io.clone(), argv)
+        }
+        (IoPriorityMode::None, Some(n)) => {
+            argv.extend(["-n", "10"].into_iter().map(String::from));
+            argv.push(ffmpeg_s);
+            argv.extend(args.iter().cloned());
+            (n.clone(), argv)
+        }
+        (IoPriorityMode::None, None) => {
+            argv.extend(args.iter().cloned());
+            (ffmpeg.to_path_buf(), argv)
+        }
+    }
+}
+
+static LOW_PRIORITY_CONFIG: OnceLock<LowPriorityConfig> = OnceLock::new();
+
+/// Probes the host's low-priority wrappers once at startup and caches the result.
+pub fn low_priority_config() -> &'static LowPriorityConfig {
+    LOW_PRIORITY_CONFIG.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            let ionice = crate::library::transcoder::find_program("ionice");
+            let nice = crate::library::transcoder::find_program("nice");
+            let cfg = probe_low_priority_with(ionice, nice, |prog, test_args| {
+                std::process::Command::new(prog)
+                    .args(test_args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            });
+            info!(
+                io_priority = ?cfg.io,
+                nice = cfg.nice.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()),
+                "playback library: resolved Unix background process priority"
+            );
+            cfg
+        }
+        #[cfg(not(unix))]
+        {
+            LowPriorityConfig { io: IoPriorityMode::None, nice: None }
+        }
+    })
+}
+
 fn build_low_priority_command(ffmpeg: &Path, args: &[String]) -> tokio::process::Command {
     #[cfg(windows)]
     {
@@ -1203,30 +1321,10 @@ fn build_low_priority_command(ffmpeg: &Path, args: &[String]) -> tokio::process:
     }
     #[cfg(unix)]
     {
-        let ionice = crate::library::transcoder::find_program("ionice");
-        let nice = crate::library::transcoder::find_program("nice");
-        match (ionice, nice) {
-            (Some(io), Some(n)) => {
-                let mut cmd = tokio::process::Command::new(io);
-                cmd.args(["-t", "-c", "2", "-n", "7"]).arg(n).args(["-n", "10"]).arg(ffmpeg).args(args);
-                cmd
-            }
-            (Some(io), None) => {
-                let mut cmd = tokio::process::Command::new(io);
-                cmd.args(["-t", "-c", "2", "-n", "7"]).arg(ffmpeg).args(args);
-                cmd
-            }
-            (None, Some(n)) => {
-                let mut cmd = tokio::process::Command::new(n);
-                cmd.args(["-n", "10"]).arg(ffmpeg).args(args);
-                cmd
-            }
-            (None, None) => {
-                let mut cmd = tokio::process::Command::new(ffmpeg);
-                cmd.args(args);
-                cmd
-            }
-        }
+        let (prog, argv) = build_unix_wrapper_invocation(low_priority_config(), ffmpeg, args);
+        let mut cmd = tokio::process::Command::new(prog);
+        cmd.args(argv);
+        cmd
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -1589,5 +1687,41 @@ mod tests {
         assert!(!d.observe((12, "t12".into()), t1 + Duration::from_secs(20)), "changing fingerprint resets debounce");
         assert!(!d.observe((12, "t12".into()), t1 + Duration::from_secs(45)), "only 25s stable so far (< 30s)");
         assert!(d.observe((12, "t12".into()), t1 + Duration::from_secs(51)), "stable >=30s and >=30s since last reconcile");
+    }
+
+    #[test]
+    fn low_priority_probe_falls_back_from_ionice_t_to_busybox_ionice_to_nice_to_direct() {
+        let io = PathBuf::from("/usr/bin/ionice");
+        let nice = PathBuf::from("/usr/bin/nice");
+        let ffmpeg = PathBuf::from("/usr/bin/ffmpeg");
+        let args = vec!["-version".to_string()];
+
+        // 1. util-linux: `ionice -t -c 2 -n 7 true` succeeds
+        let cfg = probe_low_priority_with(Some(io.clone()), Some(nice.clone()), |_, _| true);
+        assert_eq!(cfg, LowPriorityConfig { io: IoPriorityMode::IoniceIgnoreErrors(io.clone()), nice: Some(nice.clone()) });
+        let (prog, argv) = build_unix_wrapper_invocation(&cfg, &ffmpeg, &args);
+        assert_eq!(prog, io);
+        assert_eq!(argv, vec!["-t", "-c", "2", "-n", "7", "/usr/bin/nice", "-n", "10", "/usr/bin/ffmpeg", "-version"]);
+
+        // 2. Alpine / BusyBox: `-t` rejected (exit 1), plain `ionice -c 2 -n 7 true` succeeds
+        let cfg = probe_low_priority_with(Some(io.clone()), Some(nice.clone()), |p, a| !(p == io && a.first() == Some(&"-t")));
+        assert_eq!(cfg, LowPriorityConfig { io: IoPriorityMode::IoniceBasic(io.clone()), nice: Some(nice.clone()) });
+        let (prog, argv) = build_unix_wrapper_invocation(&cfg, &ffmpeg, &args);
+        assert_eq!(prog, io);
+        assert_eq!(argv, vec!["-c", "2", "-n", "7", "/usr/bin/nice", "-n", "10", "/usr/bin/ffmpeg", "-version"]);
+
+        // 3. Container blocks ioprio_set: both ionice probes fail, falls back to `nice -n 10`
+        let cfg = probe_low_priority_with(Some(io.clone()), Some(nice.clone()), |p, _| p == nice);
+        assert_eq!(cfg, LowPriorityConfig { io: IoPriorityMode::None, nice: Some(nice.clone()) });
+        let (prog, argv) = build_unix_wrapper_invocation(&cfg, &ffmpeg, &args);
+        assert_eq!(prog, nice);
+        assert_eq!(argv, vec!["-n", "10", "/usr/bin/ffmpeg", "-version"]);
+
+        // 4. Both wrappers fail or absent: runs ffmpeg directly
+        let cfg = probe_low_priority_with(Some(io), Some(nice), |_, _| false);
+        assert_eq!(cfg, LowPriorityConfig { io: IoPriorityMode::None, nice: None });
+        let (prog, argv) = build_unix_wrapper_invocation(&cfg, &ffmpeg, &args);
+        assert_eq!(prog, ffmpeg);
+        assert_eq!(argv, vec!["-version"]);
     }
 }
