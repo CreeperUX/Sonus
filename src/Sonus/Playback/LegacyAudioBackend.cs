@@ -36,6 +36,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     // read by the UI thread, written by the engine thread
     private volatile EngineState _state = EngineState.Stopped;
     private volatile string? _currentId, _nextId, _error;
+    private volatile bool _errorIsNetwork;
     private double _position, _volume = 1, _gainMultiplier = 1;
     private double? _duration;
     private double? _staleDuration; // the song before a gapless change: the session can report its length for a while
@@ -66,6 +67,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     public double? Duration => _duration;
     public string? Error => _error;
     public bool ErrorIsOutputDevice => false;
+    public bool ErrorIsNetwork => _errorIsNetwork;
     public StreamMetadata? ActiveStream => null;
 
     public event Action? StateChanged;
@@ -129,7 +131,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
                     return;
                 }
                 Log.Write($"[engine] {_currentId} failed ({error})");
-                Fail(_currentId, message);
+                Fail(_currentId, message, isNetwork: error == MediaPlayerError.NetworkError);
             });
         };
         _player.PlaybackSession.PlaybackStateChanged += (s, _) => { var st = s.PlaybackState; Do(() => OnSessionState(st)); };
@@ -154,7 +156,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
             {
                 if (!ReferenceEquals(list, _list)) { Log.Write($"[engine] {id} failed in a list no longer playing ({error.ErrorCode}): ignored"); return; }
                 Log.Write($"[engine] {id} failed ({error.ErrorCode}){(id != _currentId ? ", the preloaded next song" : "")}");
-                Fail(id, Describe(error));
+                Fail(id, Describe(error), isNetwork: error.ErrorCode == MediaPlaybackItemErrorCode.NetworkError);
             });
         };
         return list;
@@ -234,6 +236,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     {
         Interlocked.Increment(ref _generation);
         _error = null;
+        _errorIsNetwork = false;
         _currentId = item.Id; _nextId = next?.Id;
         Volatile.Write(ref _position, item.StartAt);
         _duration = null; _staleDuration = null;
@@ -368,7 +371,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
         Post(generation, () => Advanced?.Invoke(id));
     }
 
-    private void Fail(string? id, string message)
+    private void Fail(string? id, string message, bool isNetwork = false)
     {
         if (id is not null && id != _currentId)
         {
@@ -378,6 +381,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
             return;
         }
         _error = message;
+        _errorIsNetwork = isNetwork;
         _wantPlay = false;
         _player.Pause();
         SetState(EngineState.Error);

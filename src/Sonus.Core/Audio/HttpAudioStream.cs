@@ -36,10 +36,10 @@ public sealed class HttpAudioStream : Stream
 
     private const int HeaderCacheCapacity = 128 * 1024;
     private const int InitialProbeBytes = 64 * 1024;
-    private const int PrefetchBufferCapacity = 1024 * 1024; // 1 MB compressed read-ahead
+    private const int PrefetchBufferCapacity = 4 * 1024 * 1024; // 4 MB compressed read-ahead (~8.5 s at 24/96, ~4.3 s at 24/192)
     private const int MaxProbeCachedBlocks = 16;
     private const int MaxDiscardSkipBytes = 256 * 1024;
-    private const int MaxOpenAttempts = 3;
+    private const int MaxOpenAttempts = 4; // 3 retries: 500 + 1500 + 3000 ms = 5.0 s total backoff
     private const int MaxRetryAttempts = 6; // 5 retries: 200 + 500 + 1500 + 3000 + 5000 ms = 10.2 s total backoff
 
     /// <summary>Default per-request / per-read I/O timeout (prevents infinite hangs on silent half-open TCP drops).</summary>
@@ -176,7 +176,7 @@ public sealed class HttpAudioStream : Stream
             catch (Exception ex) when (attempt < MaxOpenAttempts - 1 && (ex is IOException or HttpRequestException))
             {
                 lastErr = ex;
-                int delayMs = attempt == 0 ? 300 : 1000;
+                int delayMs = attempt switch { 0 => 500, 1 => 1500, _ => 3000 };
                 await Task.Delay(delayMs, ct).ConfigureAwait(false);
             }
         }

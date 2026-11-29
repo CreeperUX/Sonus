@@ -740,6 +740,14 @@ public sealed class AudioDecoderTests
             Assert.Equal("\"v1-orig\"", server.LastIfRange);
         }
 
+        // 3b. Preloaded (initialProbeOnly) stream whose ETag changes before PromoteToStreaming throws StreamRepresentationChangedException
+        using (var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/etag-switch"), initialProbeOnly: true))
+        {
+            Assert.Equal("\"v1-orig\"", s.Metadata.ETag);
+            Assert.Throws<StreamRepresentationChangedException>(() => s.PromoteToStreaming());
+            Assert.Equal("\"v1-orig\"", server.LastIfRange);
+        }
+
         // 4. AbortActiveStream unwinds a blocked read immediately (< 250 ms) with 0 reconnects (no 200 ms delay or old-offset retry)
         using (var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/hang-range"),
             readTimeout: TimeSpan.FromSeconds(10)))
@@ -1324,7 +1332,7 @@ public sealed class AudioDecoderTests
                     if (path == "/etag-switch")
                     {
                         int n = Interlocked.Increment(ref _etagRequests);
-                        if (n == 1)
+                        if (n % 2 == 1)
                         {
                             int l1 = (int)(end - start + 1);
                             string hdr1 = $"HTTP/1.1 206 Partial Content\r\nContent-Type: audio/flac\r\nAccept-Ranges: bytes\r\n" +
