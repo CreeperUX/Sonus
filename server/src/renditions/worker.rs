@@ -37,6 +37,12 @@ pub const RECONCILE_EVERY: Duration = Duration::from_secs(15 * 60);
 pub const EMPTY_LIBRARY_POLL: Duration = Duration::from_secs(5);
 /// Poll interval while idle to detect newly scanned songs promptly instead of waiting the full 15-minute cycle.
 pub const IDLE_SLEEP: Duration = Duration::from_secs(15);
+/// How long a changed library fingerprint must stay stable before triggering a mid-cycle reconcile on a populated library.
+pub const RECONCILE_DEBOUNCE: Duration = Duration::from_secs(30);
+/// Shorter stability window when transitioning from an empty library so initial scans begin generating promptly.
+pub const EMPTY_LIBRARY_DEBOUNCE: Duration = Duration::from_secs(5);
+/// Minimum interval between fingerprint-triggered reconciles on a populated library.
+pub const MIN_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 /// How long renditions for a deleted song stay on disk before removal.
 pub const GRACE: i64 = 7 * 24 * 3600;
 /// Consecutive attempts before marking a rendition/loudness item permanently `failed` (visible in health report).
@@ -79,7 +85,54 @@ pub struct Counts {
 pub struct Said {
     braked_day: Option<String>,
     low_disk_day: Option<String>,
+    disk_check_warn_day: Option<String>,
     reconcile_needed: bool,
+}
+
+/// Debounces mid-cycle library fingerprint changes so ongoing scans do not interrupt generation on every poll,
+/// while recording the fingerprint BEFORE reconcile so songs imported mid-reconcile are never missed.
+#[derive(Debug, Default)]
+struct ReconcileDebounce {
+    reconciled_fp: Option<(i64, String)>,
+    last_reconcile_at: Option<tokio::time::Instant>,
+    pending_fp: Option<((i64, String), tokio::time::Instant)>,
+}
+
+impl ReconcileDebounce {
+    fn record_reconciled(&mut self, fp_before: Option<(i64, String)>, now: tokio::time::Instant) {
+        self.reconciled_fp = fp_before;
+        self.last_reconcile_at = Some(now);
+        self.pending_fp = None;
+    }
+
+    fn observe(&mut self, fp: (i64, String), now: tokio::time::Instant) -> bool {
+        if self.reconciled_fp.as_ref() == Some(&fp) {
+            self.pending_fp = None;
+            return false;
+        }
+        let from_empty = self.reconciled_fp.as_ref().is_none_or(|(count, _)| *count == 0);
+        let debounce = if from_empty { EMPTY_LIBRARY_DEBOUNCE } else { RECONCILE_DEBOUNCE };
+        let min_interval = if from_empty { EMPTY_LIBRARY_DEBOUNCE } else { MIN_RECONCILE_INTERVAL };
+        match &self.pending_fp {
+            Some((seen, since)) if *seen == fp => {
+                let stable = now.saturating_duration_since(*since) >= debounce;
+                let cooled = self.last_reconcile_at.is_none_or(|t| now.saturating_duration_since(t) >= min_interval);
+                stable && cooled
+            }
+            _ => {
+                self.pending_fp = Some((fp, now));
+                false
+            }
+        }
+    }
+
+    fn is_library_empty(&self) -> bool {
+        self.reconciled_fp.as_ref().is_none_or(|(count, _)| *count == 0)
+    }
+
+    fn has_pending_change(&self) -> bool {
+        self.pending_fp.is_some()
+    }
 }
 
 pub struct Worker {
@@ -102,10 +155,14 @@ impl Worker {
     pub async fn run(self: Arc<Self>) {
         let dir = self.dir.clone();
         let _ = tokio::task::spawn_blocking(move || cleanup_part_files(&dir)).await;
-        let mut last_fingerprint: Option<(i64, String)> = None;
+        let mut debounce = ReconcileDebounce::default();
         loop {
             self.said.lock().expect("said lock").reconcile_needed = false;
             let next = tokio::time::Instant::now() + RECONCILE_EVERY;
+            // Capture library fingerprint BEFORE reconcile so songs added while reconcile is running still differ on
+            // the next poll and are never missed until the 15-minute timer.
+            let db = self.db.clone();
+            let fp_before = tokio::task::spawn_blocking(move || library_fingerprint(&db)).await.ok().and_then(Result::ok);
             match self.reconcile().await {
                 Ok(counts) if counts != Counts::default() => {
                     info!(added = counts.added, back = counts.kept, gone = counts.gone, "playback library: reconciled with library");
@@ -113,29 +170,24 @@ impl Worker {
                 Ok(_) => {}
                 Err(e) => warn!("playback library: cannot reconcile: {e}"),
             }
-            let db = self.db.clone();
-            if let Ok(Ok(fp)) = tokio::task::spawn_blocking(move || library_fingerprint(&db)).await {
-                last_fingerprint = Some(fp);
-            }
+            debounce.record_reconciled(fp_before, tokio::time::Instant::now());
             self.delete_due().await;
             while tokio::time::Instant::now() < next {
                 let worked = self.process_round(next).await;
                 if self.said.lock().expect("said lock").reconcile_needed || tokio::time::Instant::now() >= next {
                     break;
                 }
-                // Check if Navidrome finished scanning initial/new songs so generation starts within seconds rather
-                // than waiting up to 15 minutes for the periodic reconcile.
+                // Check if Navidrome finished scanning initial/new songs; debounce ongoing changes until the
+                // fingerprint stabilizes so long scans do not interrupt generation on every poll.
                 let db = self.db.clone();
                 if let Ok(Ok(fp)) = tokio::task::spawn_blocking(move || library_fingerprint(&db)).await {
-                    if last_fingerprint.as_ref() != Some(&fp) {
-                        last_fingerprint = Some(fp);
+                    if debounce.observe(fp, tokio::time::Instant::now()) {
                         break;
                     }
                 }
-                let library_empty = last_fingerprint.as_ref().is_none_or(|(count, _)| *count == 0);
                 let pause = if worked {
                     Duration::from_secs(2)
-                } else if library_empty {
+                } else if debounce.is_library_empty() || debounce.has_pending_change() {
                     EMPTY_LIBRARY_POLL
                 } else {
                     IDLE_SLEEP
@@ -410,6 +462,47 @@ impl Worker {
         }
     }
 
+    /// Checks available free disk space on `self.dir`; logs a warning once per day when space is below
+    /// `self.min_free_bytes` (returning `false` to pause) or when disk space cannot be queried.
+    async fn has_enough_disk_space(&self, now: DateTime<FixedOffset>) -> bool {
+        if self.min_free_bytes == 0 {
+            return true;
+        }
+        let dir = self.dir.clone();
+        let avail = tokio::task::spawn_blocking(move || available_disk_bytes(&dir)).await.ok().flatten();
+        match avail {
+            Some(avail) if avail < self.min_free_bytes => {
+                let today = now.date_naive().to_string();
+                let mut said = self.said.lock().expect("said lock");
+                if said.low_disk_day.as_deref() != Some(today.as_str()) {
+                    warn!(
+                        free_bytes = avail,
+                        min_free_bytes = self.min_free_bytes,
+                        dir = %self.dir.display(),
+                        "playback library: low free disk space, pausing generation until space is freed (SONUS_RENDITIONS_MIN_FREE)"
+                    );
+                    said.low_disk_day = Some(today);
+                }
+                false
+            }
+            Some(_) => {
+                let mut said = self.said.lock().expect("said lock");
+                said.low_disk_day = None;
+                said.disk_check_warn_day = None;
+                true
+            }
+            None => {
+                let today = now.date_naive().to_string();
+                let mut said = self.said.lock().expect("said lock");
+                if said.disk_check_warn_day.as_deref() != Some(today.as_str()) {
+                    warn!(dir = %self.dir.display(), "playback library: could not determine free disk space for SONUS_RENDITIONS_MIN_FREE");
+                    said.disk_check_warn_day = Some(today);
+                }
+                true
+            }
+        }
+    }
+
     /// Processes pending renditions and loudness jobs concurrently up to `self.concurrency` until `until`, the
     /// configured hours end, or the queue drains. When live on-demand transcodes are active, throttles background
     /// concurrency to 1 instead of stopping completely so prioritized/requested songs finish quickly without starving
@@ -430,26 +523,8 @@ impl Worker {
             return false;
         }
         // Pause generation before filling a volume shared with navidrome.db
-        if self.min_free_bytes > 0 {
-            let dir = self.dir.clone();
-            let avail = tokio::task::spawn_blocking(move || available_disk_bytes(&dir)).await.ok().flatten();
-            if let Some(avail) = avail {
-                if avail < self.min_free_bytes {
-                    let today = now.date_naive().to_string();
-                    let mut said = self.said.lock().expect("said lock");
-                    if said.low_disk_day.as_deref() != Some(today.as_str()) {
-                        warn!(
-                            free_bytes = avail,
-                            min_free_bytes = self.min_free_bytes,
-                            dir = %self.dir.display(),
-                            "playback library: low free disk space, pausing generation until space is freed (SONUS_RENDITIONS_MIN_FREE)"
-                        );
-                        said.low_disk_day = Some(today);
-                    }
-                    return false;
-                }
-            }
-            self.said.lock().expect("said lock").low_disk_day = None;
+        if !self.has_enough_disk_space(now).await {
+            return false;
         }
 
         let batch_size = (self.concurrency * 4).max(8);
@@ -469,11 +544,15 @@ impl Worker {
         let active_bg = Arc::new(AtomicUsize::new(0));
         let mut set = JoinSet::new();
 
-        for row in pending_rows {
+        for (idx, row) in pending_rows.into_iter().enumerate() {
             if tokio::time::Instant::now() >= until {
                 break;
             }
             if self.hours.is_some_and(|h| !h.contains((self.clock)().time())) {
+                break;
+            }
+            // Re-check free disk space periodically during large batches so concurrent outputs cannot blow past the guard
+            if idx > 0 && idx % 4 == 0 && !self.has_enough_disk_space((self.clock)()).await {
                 break;
             }
             // While live on-demand transcodes are running, throttle background generation to concurrency 1 instead
@@ -1129,12 +1208,12 @@ fn build_low_priority_command(ffmpeg: &Path, args: &[String]) -> tokio::process:
         match (ionice, nice) {
             (Some(io), Some(n)) => {
                 let mut cmd = tokio::process::Command::new(io);
-                cmd.args(["-c", "3"]).arg(n).args(["-n", "10"]).arg(ffmpeg).args(args);
+                cmd.args(["-t", "-c", "2", "-n", "7"]).arg(n).args(["-n", "10"]).arg(ffmpeg).args(args);
                 cmd
             }
             (Some(io), None) => {
                 let mut cmd = tokio::process::Command::new(io);
-                cmd.args(["-c", "3"]).arg(ffmpeg).args(args);
+                cmd.args(["-t", "-c", "2", "-n", "7"]).arg(ffmpeg).args(args);
                 cmd
             }
             (None, Some(n)) => {
@@ -1491,5 +1570,24 @@ mod tests {
         assert!(found_cs.is_empty(), "mismatched shard case is ignored in case-sensitive mode: {found_cs:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_debounce_catches_mid_reconcile_changes_and_waits_for_stability() {
+        let mut d = ReconcileDebounce::default();
+        let t0 = tokio::time::Instant::now();
+        // Library initially empty; reconcile started when count=0, song arrived during reconcile -> count=1 right after
+        d.record_reconciled(Some((0, "".into())), t0);
+        assert!(!d.observe((1, "t1".into()), t0 + Duration::from_secs(1)), "first observation starts empty-library debounce");
+        assert!(!d.observe((1, "t1".into()), t0 + Duration::from_secs(4)), "not yet stable for 5s");
+        assert!(d.observe((1, "t1".into()), t0 + Duration::from_secs(7)), "stable for >5s from empty -> triggers reconcile");
+
+        // Now library is populated (count=10). Ongoing scan changes fingerprint every 10s -> must NOT trigger early!
+        let t1 = t0 + Duration::from_secs(10);
+        d.record_reconciled(Some((10, "t10".into())), t1);
+        assert!(!d.observe((11, "t11".into()), t1 + Duration::from_secs(10)));
+        assert!(!d.observe((12, "t12".into()), t1 + Duration::from_secs(20)), "changing fingerprint resets debounce");
+        assert!(!d.observe((12, "t12".into()), t1 + Duration::from_secs(45)), "only 25s stable so far (< 30s)");
+        assert!(d.observe((12, "t12".into()), t1 + Duration::from_secs(51)), "stable >=30s and >=30s since last reconcile");
     }
 }

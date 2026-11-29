@@ -123,6 +123,21 @@ fn strong_etag(version: &str, kind: &str) -> String {
     format!("\"{version}-{kind}\"")
 }
 
+/// Strong HTTP ETag for a ready rendition, combining source version, tier, and the rendition file's own stamp so
+/// regenerated renditions for the same source version never reuse a stale ETag.
+fn rendition_etag(source_ver: &str, tier: Tier, path: &Path, fallback_size: u64) -> String {
+    let rend_ver = crate::mirror::s3::Stamp::of(path).map(|s| s.version()).unwrap_or_else(|_| format!("{fallback_size:x}"));
+    format!("\"{source_ver}-{}-{rend_ver}\"", tier.as_str())
+}
+
+/// Strong HTTP ETag for a live transcode, hashing all transcode parameters and `timeOffset` so different formats,
+/// bit rates, or seek offsets never share an ETag.
+fn transcode_etag(source_ver: &str, request: &transcode::Request, offset: i64) -> String {
+    let spec = format!("{}|{}|{}|{}|{}|{}", request.format, request.bit_rate, request.sample_rate, request.bit_depth, request.channels, offset);
+    let hash = &crate::mirror::sigv4::sha256_hex(spec.as_bytes())[..12];
+    format!("\"{source_ver}-tx-{hash}\"")
+}
+
 /// Serves a `stream` request that carries `sonusQuality=...` (`docs/protocol/renditions.md`).
 fn stream_with_quality(
     song: &Song,
@@ -166,7 +181,7 @@ fn stream_with_quality(
                         (request.bit_rate > 0).then_some(request.bit_rate as u32),
                         has_origin,
                     );
-                    let etag = strong_etag(&version, "transcode");
+                    let etag = transcode_etag(&version, &request, offset);
                     return Ok(transcoded(song, &request, offset, scope, &find, extra, Some(&etag), true));
                 }
             }
@@ -215,7 +230,7 @@ fn stream_with_quality(
                                         (br > 0).then_some(br),
                                         has_origin,
                                     );
-                                    let etag = strong_etag(&ver, row.tier.as_str());
+                                    let etag = rendition_etag(&ver, row.tier, &path, row.file_size);
                                     return Ok(serve_file(
                                         file,
                                         target_tier.content_type(),
@@ -306,7 +321,7 @@ fn stream_with_quality(
         (request.bit_rate > 0).then_some(request.bit_rate as u32),
         has_origin,
     );
-    let etag = strong_etag(&version, "transcode");
+    let etag = transcode_etag(&version, &request, offset);
     Ok(transcoded(song, &request, offset, scope, &find, extra, Some(&etag), true))
 }
 
@@ -450,6 +465,39 @@ fn transcoded(
             return serve_file(file, content_type, song.duration, stored, scope.http_method, scope.headers, extra, etag, self_contained);
         }
     }
+    let estimate =
+        std::str::from_utf8(scope.params.get("estimateContentLength")).map(|v| ["true", "on", "1"].contains(&v.to_lowercase().as_str())).unwrap_or(false);
+    if self_contained {
+        // Evaluate ETag preconditions and answer HEAD directly without spawning ffmpeg on sonusQuality live transcodes.
+        let get_or_head = scope.http_method == "GET" || scope.http_method == "HEAD";
+        let text = |name: &HeaderName| scope.headers.get(name).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).unwrap_or_default();
+        let mut etag_header = Vec::new();
+        if let Some(tag) = etag {
+            if let Ok(v) = HeaderValue::from_str(tag) {
+                etag_header.push((header::ETAG, v));
+            }
+        }
+        if check_if_match(&text(&header::IF_MATCH), etag) == Check::False {
+            return Reply::Media(Media { status: StatusCode::PRECONDITION_FAILED, headers: etag_header, body: MediaBody::Empty });
+        }
+        if check_if_none_match(&text(&header::IF_NONE_MATCH), etag) == Check::False {
+            let status = if get_or_head { StatusCode::NOT_MODIFIED } else { StatusCode::PRECONDITION_FAILED };
+            return Reply::Media(Media { status, headers: etag_header, body: MediaBody::Empty });
+        }
+        if scope.http_method == "HEAD" {
+            let mut headers = vec![
+                (HeaderName::from_static("x-content-duration"), HeaderValue::from_str(&go_float32(song.duration as f32)).expect("digits")),
+                (header::ACCEPT_RANGES, HeaderValue::from_static("none")),
+                (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            ];
+            headers.extend(extra);
+            headers.extend(etag_header);
+            if estimate {
+                headers.push((header::CONTENT_LENGTH, HeaderValue::from(transcode::estimated_length(song.duration, request.bit_rate))));
+            }
+            return Reply::Media(Media { status: StatusCode::OK, headers, body: MediaBody::Empty });
+        }
+    }
     if let Some(tag) = etag {
         if let Ok(v) = HeaderValue::from_str(tag) {
             extra.push((header::ETAG, v));
@@ -460,8 +508,6 @@ fn transcoded(
     // ffmpeg reads no keyboard and opens nothing but files
     let mut args: Vec<String> = ["-nostdin", "-protocol_whitelist", "file"].map(String::from).to_vec();
     args.extend(ffmpeg_args);
-    let estimate =
-        std::str::from_utf8(scope.params.get("estimateContentLength")).map(|v| ["true", "on", "1"].contains(&v.to_lowercase().as_str())).unwrap_or(false);
     let job = transcoder::Job { key, args, flac_duration: song.duration as f32 - offset as f32, user: scope.viewer.id.clone() };
     Reply::Transcode(Box::new(Pending {
         job,
@@ -754,12 +800,17 @@ fn check_since(value: &str, modtime: Option<&DateTime<Utc>>, unmodified: bool, s
 }
 
 /// `checkIfRange`: strong-matches `etag` when given an entity tag; else matches the file's time to the second.
+/// On `self_contained` (`sonusQuality`) URLs, date-based `If-Range` is treated as a mismatch because original,
+/// rendition, and transcoded representations share the song's `updated_at` timestamp.
 fn check_if_range(value: &str, modtime: Option<&DateTime<Utc>>, etag: Option<&str>, self_contained: bool) -> Result<Check, &'static str> {
     if value.is_empty() {
         return Ok(Check::None);
     }
     if let Some((tag, after)) = scan_etag(value) {
         return Ok(if trim(after).is_empty() && etag.is_some_and(|ours| etag_strong_match(tag, ours)) { Check::True } else { Check::False });
+    }
+    if self_contained {
+        return Ok(Check::False);
     }
     let Some(modtime) = modtime else { return Ok(Check::False) };
     Ok(match parse_http_time(value) {

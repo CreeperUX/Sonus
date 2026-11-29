@@ -641,7 +641,7 @@ ledger (`sonus-renditions.db`), without touching original files or Navidrome's d
 advertised in `getOpenSubsonicExtensions`, and requests without `sonusQuality` execute the exact unchanged path.
 
 **What runs.** Only the same ffmpeg binary resolved for on-demand transcoding (`FFmpegPath`, else `ffmpeg` on `PATH`),
-started directly (never through a shell; on Unix wrapped with `ionice -c 3` / `nice -n 10` when present, on Windows
+started directly (never through a shell; on Unix wrapped with `ionice -t -c 2 -n 7` / `nice -n 10` when present, on Windows
 created with `BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW`). Arguments are completely fixed constants per tier; no
 client input ever reaches ffmpeg. Source paths come from Navidrome's `media_file` + `library` rows, checked with
 `inside_library`, and passed as `file:<absolute path>` with `-nostdin -protocol_whitelist file`.
@@ -653,8 +653,8 @@ the blast radius of malformed library files: ffmpeg runs with fixed arguments, n
 no network URLs or playlist indirections can be opened), `-nostdin`, low CPU and I/O priority, bounded concurrency
 (`SONUS_RENDITIONS_CONCURRENCY`, default 8, max 32), a 4 GiB per-output cap, a minimum free disk space guard
 (`SONUS_RENDITIONS_MIN_FREE`, default 5 GB, pausing generation before the shared volume can fill and disrupt
-`navidrome.db`), and `kill_on_drop`. Workers also yield before starting new jobs whenever live on-demand transcodes are
-active.
+`navidrome.db`), and `kill_on_drop`. While live on-demand transcodes are active, background concurrency throttles to 1
+and currently requested pending songs jump to the front of the queue.
 
 **Stall timeout and runtime ceiling.** Each background ffmpeg invocation (encoding, EBU R128 loudness measurement, and
 end-to-end decode verification) emits `-progress pipe:1`. The 120 s `STALL_TIMEOUT` resets only when parsed progress

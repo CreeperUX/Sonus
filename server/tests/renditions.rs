@@ -536,11 +536,13 @@ async fn rendition_etag_head_preconditions_range_and_cors() {
     let stamp = w.add_song("s-et", "a/et.flac", "flac", "flac", 44100, 16, 1000, 10.0, orig);
     let rendition = b"fLaC-RENDITION-PAYLOAD-FOR-ETAG-AND-RANGE-TESTS-0123456789";
     w.seed_ready_rendition("s-et", &stamp.version(), Tier::Lossless, 44100, 16, 441_000, rendition);
+    let rend_path = rendition_path(&w.renditions_dir, "s-et", &stamp.version(), Tier::Lossless).unwrap();
+    let rend_stamp = Stamp::of(&rend_path).unwrap();
     let url = format!("/rest/stream?{ALICE}&id=s-et&sonusQuality=lossless");
-    let expected_etag = format!("\"{}-lossless\"", stamp.version());
+    let expected_etag = format!("\"{}-lossless-{}\"", stamp.version(), rend_stamp.version());
     let stale_orig_etag = format!("\"{}-original\"", stamp.version());
 
-    // 1. HEAD returns metadata + strong ETag and empty body; without Origin, no Access-Control-Expose-Headers
+    // 1. HEAD returns metadata + strong ETag (including rendition file stamp) and empty body
     let (status, headers, body) = w.head(&url, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.is_empty());
@@ -567,6 +569,24 @@ async fn rendition_etag_head_preconditions_range_and_cors() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body.as_slice(), rendition.as_slice());
     assert_eq!(headers[header::ETAG], expected_etag.as_str());
+
+    // 4b. Date-based If-Range on sonusQuality URL is rejected as mismatch -> 200 OK full rendition (review2 2.4)
+    let last_mod = headers[header::LAST_MODIFIED].to_str().unwrap().to_string();
+    let (status, _, body) = w.get(&url, &[("Range", "bytes=5-14"), ("If-Range", &last_mod)]).await;
+    assert_eq!(status, StatusCode::OK, "date-based If-Range must never splice representations on sonusQuality URLs");
+    assert_eq!(body.as_slice(), rendition.as_slice());
+
+    // 4c. Regenerating the rendition file for the same source version produces a NEW ETag
+    let rendition_v2 = b"fLaC-REGENERATED-RENDITION-WITH-DIFFERENT-SIZE-0123456789ABCDEF";
+    w.seed_ready_rendition("s-et", &stamp.version(), Tier::Lossless, 44100, 16, 441_000, rendition_v2);
+    let (status, headers_v2, _) = w.head(&url, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let etag_v2 = headers_v2[header::ETAG].to_str().unwrap().to_string();
+    assert_ne!(etag_v2, expected_etag, "regenerated rendition must not reuse old ETag");
+    // Restore v1 for remaining assertions
+    w.seed_ready_rendition("s-et", &stamp.version(), Tier::Lossless, 44100, 16, 441_000, rendition);
+    let rend_stamp = Stamp::of(&rend_path).unwrap();
+    let expected_etag = format!("\"{}-lossless-{}\"", stamp.version(), rend_stamp.version());
 
     // 5. If-Match mismatch -> 412; match -> 200
     let (status, _, _) = w.get(&url, &[("If-Match", &stale_orig_etag)]).await;
@@ -911,6 +931,26 @@ async fn real_ffmpeg_pending_fallback_honours_format_and_transcodes_lossy_tiers(
     assert_eq!(headers["x-sonus-quality"], "transcode");
     assert_eq!(&seek_body[..4], b"OggS");
     assert!(seek_body.len() < high_full_len, "timeOffset=1 should produce shorter Opus stream ({} < {})", seek_body.len(), high_full_len);
+
+    // 4b. Live transcode HEAD answers directly (empty body, strong param-hashed ETag) and honors If-Match / If-None-Match;
+    // different bitrates and timeOffsets receive distinct ETags (review2 2.4 & §3).
+    let (st_h, hdr_high, body_h) = w.head(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality=high&timeOffset=2"), &[]).await;
+    assert_eq!(st_h, StatusCode::OK);
+    assert!(body_h.is_empty());
+    assert_eq!(hdr_high["x-sonus-quality"], "transcode");
+    assert_eq!(hdr_high[header::ACCEPT_RANGES], "none");
+    let etag_high_t2 = hdr_high[header::ETAG].to_str().unwrap().to_string();
+
+    let (st_n, hdr_norm, _) = w.head(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality=normal&timeOffset=2"), &[]).await;
+    assert_eq!(st_n, StatusCode::OK);
+    let etag_norm_t2 = hdr_norm[header::ETAG].to_str().unwrap().to_string();
+    assert_ne!(etag_high_t2, etag_norm_t2, "different transcode bitrates must have distinct ETags");
+
+    let (st_412, _, _) = w.get(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality=high&timeOffset=2"), &[("If-Match", &etag_norm_t2)]).await;
+    assert_eq!(st_412, StatusCode::PRECONDITION_FAILED);
+    let (st_304, _, body_304) = w.get(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality=high&timeOffset=2"), &[("If-None-Match", &etag_high_t2)]).await;
+    assert_eq!(st_304, StatusCode::NOT_MODIFIED);
+    assert!(body_304.is_empty());
 
     // 5. Corrupted FLAC frame (damaged byte inside audio frames where ffmpeg skips and exits 0) still appears in
     // the health report (as a warning if duration holds, or failed if frames were truncated), while a playable MP3
