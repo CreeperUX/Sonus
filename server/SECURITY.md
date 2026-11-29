@@ -641,7 +641,7 @@ ledger (`sonus-renditions.db`), without touching original files or Navidrome's d
 advertised in `getOpenSubsonicExtensions`, and requests without `sonusQuality` execute the exact unchanged path.
 
 **What runs.** Only the same ffmpeg binary resolved for on-demand transcoding (`FFmpegPath`, else `ffmpeg` on `PATH`),
-started directly (never through a shell; on Unix wrapped with `ionice -c 3` / `nice -n 10` when present, on Windows
+started directly (never through a shell; on Unix wrapped with `ionice -t -c 2 -n 7` / `nice -n 10` when present, on Windows
 created with `BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW`). Arguments are completely fixed constants per tier; no
 client input ever reaches ffmpeg. Source paths come from Navidrome's `media_file` + `library` rows, checked with
 `inside_library`, and passed as `file:<absolute path>` with `-nostdin -protocol_whitelist file`.
@@ -653,13 +653,19 @@ the blast radius of malformed library files: ffmpeg runs with fixed arguments, n
 no network URLs or playlist indirections can be opened), `-nostdin`, low CPU and I/O priority, bounded concurrency
 (`SONUS_RENDITIONS_CONCURRENCY`, default 8, max 32), a 4 GiB per-output cap, a minimum free disk space guard
 (`SONUS_RENDITIONS_MIN_FREE`, default 5 GB, pausing generation before the shared volume can fill and disrupt
-`navidrome.db`), and `kill_on_drop`. Workers also yield before starting new jobs whenever live on-demand transcodes are
-active.
+`navidrome.db`), and `kill_on_drop`. While live on-demand transcodes are active, background concurrency throttles to 1
+and currently requested pending songs jump to the front of the queue.
 
-**Stall timeout semantics.** Each background ffmpeg invocation (encoding, EBU R128 loudness measurement, and end-to-end
-decode verification) emits `-progress pipe:1`. The 120 s `STALL_TIMEOUT` resets whenever ffmpeg reports progress on
-stdout/stderr or grows its output file, so legitimate long tracks (concerts, classical works, DSD) run to completion
-while genuinely hung processes with 120 s of zero activity are killed.
+**Stall timeout and runtime ceiling.** Each background ffmpeg invocation (encoding, EBU R128 loudness measurement, and
+end-to-end decode verification) emits `-progress pipe:1`. The 120 s `STALL_TIMEOUT` resets only when parsed progress
+strictly advances (`out_time_us`/`out_time_ms` or `total_size` increases, or `progress=end` arrives) or when the output
+file grows on disk—stderr output and repeated unchanged heartbeats (emitted every 0.5 s by ffmpeg 7) do not refresh the
+timer. Every job also has an absolute wall-clock ceiling (`max(3 × track duration + 5 min, 10 min)`, or 30 min when
+duration is unknown). Legitimate long tracks run to completion while hung or runaway processes are killed.
+
+**Disk free-space FFI.** `available_disk_bytes` uses two narrow `#[allow(unsafe_code)]` platform FFI calls (`libc::statvfs`
+on Unix and `GetDiskFreeSpaceExW` on Windows, with no pointer arithmetic beyond NUL-terminated paths and stack-allocated
+out-parameters) so `SONUS_RENDITIONS_MIN_FREE` can pause generation before a shared volume fills.
 
 **Files and names.** Rendition filenames are built strictly from validated `song_id` (ASCII letters, digits, `-`, `_`),
 the 16-hex-digit file stamp version, and the fixed tier name (`<root>/<2-char shard>/<id>_<version>_<tier>.<ext>`): no
@@ -669,7 +675,10 @@ non-zero verified length, and source stamp unchanged), and atomically renamed in
 
 **Deletions.** Same 7-day grace period and deletion brake (`SONUS_RENDITIONS_DELETE_BRAKE`, default `10%`, minimum 20
 songs) as the R2 mirror: if a disk unmounts, renditions stay until the owner runs `sonus-server
-renditions-allow-deletions`. Original files are never written or deleted.
+renditions-allow-deletions`. Untracked orphan cleanup only touches regular (non-symlink) files at exact depth 2 whose
+names strictly match `<song_id>_<16 lower hex>_<tier>.<ext>` in their expected shard directory, compared using the
+platform's filesystem case rules, and obeys the same 7-day grace period and deletion brake. Startup `.part` cleanup
+likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Original files are never written or deleted.
 
 **Endpoints and authorization.**
 - `stream?sonusQuality=...`: runs after Subsonic authentication and `Viewer` library filtering, identical to `stream`.

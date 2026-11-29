@@ -221,6 +221,7 @@ impl World {
             delete_brake: Some(0.10),
             min_free_bytes: 0,
             live_transcodes: Arc::new(Transcoder::new(Default::default())),
+            priority: self.renditions.priority.clone(),
             clock: Arc::new(move || *clock.lock().unwrap()),
             known: Default::default(),
             said: Default::default(),
@@ -478,12 +479,10 @@ async fn real_ffmpeg_generates_seekable_flac_opus_loudness_and_catches_corrupt_f
 
     let worker = w.worker(ffmpeg);
     worker.reconcile().await.unwrap();
-    // Run enough rounds to finish good song (4 tiers + loudness) and fail bad song 3 times
-    for _ in 0..5 {
-        worker.process_round(tokio::time::Instant::now() + Duration::from_secs(60)).await;
-        // Advance clock past backoff so s-bad hits MAX_FAILURES=3
-        *w.clock.lock().unwrap() += chrono::Duration::seconds(3600);
-    }
+    // Run a single round: good song finishes all 4 tiers + loudness, and corrupt s-bad fails permanently on attempt 1
+    // (no pointless 3x retry on deterministic source decode errors).
+    worker.process_round(tokio::time::Instant::now() + Duration::from_secs(60)).await;
+    worker.process_round(tokio::time::Instant::now() + Duration::from_secs(60)).await;
 
     // Verify all 4 tiers for s-good are ready and valid
     let (rows, track_l, album_l) = w.renditions.song_info("s-good", &good_stamp.version(), "al-1");
@@ -503,10 +502,11 @@ async fn real_ffmpeg_generates_seekable_flac_opus_loudness_and_catches_corrupt_f
     assert!(tl.peak.unwrap() > 0.1 && tl.peak.unwrap() <= 1.0, "peak={:?}", tl.peak);
     assert!(album_l.is_some());
 
-    // Verify s-bad failed into the health report while original file remains untouched
+    // Verify s-bad failed permanently on its first attempt (failures=1) while original file remains untouched
     let report = w.renditions.health_report(50, 0).unwrap();
     assert!(report.failed >= 1, "corrupt file should be flagged: {report:?}");
-    assert!(report.issues.iter().any(|i| i.song_id == "s-bad"));
+    let bad_issue = report.issues.iter().find(|i| i.song_id == "s-bad").expect("s-bad in health issues");
+    assert_eq!(bad_issue.failures, 1, "deterministic corrupt source must fail immediately without 3x retries");
     assert_eq!(std::fs::read(w.music.join("a/corrupt.flac")).unwrap(), b"NOT A REAL FLAC FILE", "original untouched");
     let _ = bad_stamp;
 }
@@ -536,11 +536,13 @@ async fn rendition_etag_head_preconditions_range_and_cors() {
     let stamp = w.add_song("s-et", "a/et.flac", "flac", "flac", 44100, 16, 1000, 10.0, orig);
     let rendition = b"fLaC-RENDITION-PAYLOAD-FOR-ETAG-AND-RANGE-TESTS-0123456789";
     w.seed_ready_rendition("s-et", &stamp.version(), Tier::Lossless, 44100, 16, 441_000, rendition);
+    let rend_path = rendition_path(&w.renditions_dir, "s-et", &stamp.version(), Tier::Lossless).unwrap();
+    let rend_stamp = Stamp::of(&rend_path).unwrap();
     let url = format!("/rest/stream?{ALICE}&id=s-et&sonusQuality=lossless");
-    let expected_etag = format!("\"{}-lossless\"", stamp.version());
+    let expected_etag = format!("\"{}-lossless-{}\"", stamp.version(), rend_stamp.version());
     let stale_orig_etag = format!("\"{}-original\"", stamp.version());
 
-    // 1. HEAD returns metadata + strong ETag and empty body; without Origin, no Access-Control-Expose-Headers
+    // 1. HEAD returns metadata + strong ETag (including rendition file stamp) and empty body
     let (status, headers, body) = w.head(&url, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.is_empty());
@@ -567,6 +569,24 @@ async fn rendition_etag_head_preconditions_range_and_cors() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body.as_slice(), rendition.as_slice());
     assert_eq!(headers[header::ETAG], expected_etag.as_str());
+
+    // 4b. Date-based If-Range on sonusQuality URL is rejected as mismatch -> 200 OK full rendition (review2 2.4)
+    let last_mod = headers[header::LAST_MODIFIED].to_str().unwrap().to_string();
+    let (status, _, body) = w.get(&url, &[("Range", "bytes=5-14"), ("If-Range", &last_mod)]).await;
+    assert_eq!(status, StatusCode::OK, "date-based If-Range must never splice representations on sonusQuality URLs");
+    assert_eq!(body.as_slice(), rendition.as_slice());
+
+    // 4c. Regenerating the rendition file for the same source version produces a NEW ETag
+    let rendition_v2 = b"fLaC-REGENERATED-RENDITION-WITH-DIFFERENT-SIZE-0123456789ABCDEF";
+    w.seed_ready_rendition("s-et", &stamp.version(), Tier::Lossless, 44100, 16, 441_000, rendition_v2);
+    let (status, headers_v2, _) = w.head(&url, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let etag_v2 = headers_v2[header::ETAG].to_str().unwrap().to_string();
+    assert_ne!(etag_v2, expected_etag, "regenerated rendition must not reuse old ETag");
+    // Restore v1 for remaining assertions
+    w.seed_ready_rendition("s-et", &stamp.version(), Tier::Lossless, 44100, 16, 441_000, rendition);
+    let rend_stamp = Stamp::of(&rend_path).unwrap();
+    let expected_etag = format!("\"{}-lossless-{}\"", stamp.version(), rend_stamp.version());
 
     // 5. If-Match mismatch -> 412; match -> 200
     let (status, _, _) = w.get(&url, &[("If-Match", &stale_orig_etag)]).await;
@@ -602,10 +622,12 @@ async fn modified_source_never_serves_stale_rendition_and_defers_until_reconcile
     let worker = w.worker(PathBuf::from("nonexistent-ffmpeg"));
     worker.reconcile().await.unwrap();
 
-    // Plant an untracked orphan file inside the renditions directory
-    let orphan = w.renditions_dir.join("zz").join("orphan_0000000000000000_high.ogg");
+    // Plant a genuine orphan rendition file (matching shard + filename format) and a foreign file
+    let orphan = w.renditions_dir.join("zz").join("zz-orphan_0000000000000000_high.ogg");
+    let foreign = w.renditions_dir.join("zz").join("orphan_0000000000000000_high.ogg");
     std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
     std::fs::write(&orphan, b"stale-orphan").unwrap();
+    std::fs::write(&foreign, b"foreign-wrong-shard").unwrap();
 
     // Modify the source file on disk -> version changes from v1 to v2
     let orig_v2 = b"VERSION-TWO-DIFFERENT-SIZE-FLAC-BYTES-LONGER";
@@ -626,18 +648,136 @@ async fn modified_source_never_serves_stale_rendition_and_defers_until_reconcile
     assert_eq!(v1_high.failures, 0, "stale version mismatch should defer without counting failures");
     assert!(v1_high.next_try > w.clock.lock().unwrap().timestamp(), "stale row should be deferred until reconcile");
 
-    // Reconcile adds v2 pending, marks v1 lossless deleting, and cleans up the orphan file
+    // Reconcile adds v2 pending, marks v1 lossless deleting, and records (does NOT immediately delete) the orphan
     let counts = worker.reconcile().await.unwrap();
     assert!(counts.added >= 4);
-    assert!(!orphan.exists(), "reconcile should remove untracked orphan files");
+    assert!(orphan.is_file(), "reconcile must hold orphan for the 7-day grace window");
+    assert!(foreign.is_file(), "foreign file with mismatched shard must never be touched");
     assert_eq!(w.ledger.get("s-mod", &stamp_v1.version(), Tier::Lossless).unwrap().unwrap().state, State::Deleting);
     assert_eq!(w.ledger.get("s-mod", &stamp_v2.version(), Tier::Lossless).unwrap().unwrap().state, State::Pending);
 
-    // Even past the 7-day grace window, v1 is NOT deleted while replacement v2 is still pending!
+    // Past the 7-day grace window: the real orphan is deleted, the foreign file stays untouched, and v1 stays while
+    // replacement v2 is still pending!
     *w.clock.lock().unwrap() += chrono::Duration::seconds(10 * DAY);
     worker.delete_due().await;
+    assert!(!orphan.exists(), "genuine orphan rendition is removed after 7-day grace");
+    assert!(foreign.is_file(), "foreign file must remain untouched even past grace");
     let p_v1 = rendition_path(&w.renditions_dir, "s-mod", &stamp_v1.version(), Tier::Lossless).unwrap();
     assert!(p_v1.is_file(), "old version stays on disk while new version is pending");
+}
+
+#[tokio::test]
+async fn orphan_cleanup_preserves_foreign_files_symlinks_case_shards_and_honors_grace_and_brake() {
+    let w = World::new(true).await;
+    let worker = w.worker(PathBuf::from("nonexistent-ffmpeg"));
+
+    // Two songs whose shard prefixes differ only in ASCII case ("aB" vs "AB"): must NEVER orphan each other
+    let s1 = w.add_song("aB1", "a/ab1.flac", "flac", "flac", 44100, 16, 1000, 10.0, b"flac-ab1");
+    let s2 = w.add_song("AB2", "a/ab2.flac", "flac", "flac", 44100, 16, 1000, 10.0, b"flac-ab2");
+    w.seed_ready_rendition("aB1", &s1.version(), Tier::Lossless, 44100, 16, 441_000, b"fLaC-ab1");
+    w.seed_ready_rendition("AB2", &s2.version(), Tier::Lossless, 44100, 16, 441_000, b"fLaC-ab2");
+    let p_s1 = rendition_path(&w.renditions_dir, "aB1", &s1.version(), Tier::Lossless).unwrap();
+    let p_s2 = rendition_path(&w.renditions_dir, "AB2", &s2.version(), Tier::Lossless).unwrap();
+
+    // Foreign files at depth 1, depth 2 (wrong names/exts/versions/shards), depth 3, and foreign .part files
+    let foreign_paths = [
+        w.renditions_dir.join("navidrome.db"),
+        w.renditions_dir.join("ab1_0123456789abcdef_high.ogg"), // depth 1, not depth 2
+        w.renditions_dir.join("aB").join("cover.jpg"),
+        w.renditions_dir.join("aB").join("original.flac"),
+        w.renditions_dir.join("aB").join("aB9_nothex16_high.ogg"),
+        w.renditions_dir.join("aB").join("aB9_0123456789abcdef_lossless.ogg"), // wrong extension for lossless
+        w.renditions_dir.join("aB").join("aB9_0123456789ABCDEF_high.ogg"),     // uppercase hex rejected
+        w.renditions_dir.join("aB").join("zz9_0123456789abcdef_high.ogg"),     // wrong shard
+        w.renditions_dir.join("aB").join("sub").join("aB9_0123456789abcdef_high.ogg"), // depth 3
+        w.renditions_dir.join("aB").join("user-download.part"),
+        w.renditions_dir.join("foreign.part"),
+    ];
+    for p in &foreign_paths {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"keep-me").unwrap();
+    }
+
+    // Genuine leftover worker .part file at depth 2 SHOULD be removed by cleanup_part_files
+    let worker_part = w.renditions_dir.join("aB").join("aB9_0123456789abcdef_high.ogg.0123456789abcdef.part");
+    std::fs::write(&worker_part, b"tmp-part").unwrap();
+
+    // Outside directory containing a file matching the exact rendition pattern, linked into renditions_dir via symlink
+    let outside = w.dir.join("outside-music");
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside_dir_target = outside.join("ln1_0123456789abcdef_high.ogg");
+    let outside_dir_part = outside.join("ln1_0123456789abcdef_high.ogg.0123456789abcdef.part");
+    let outside_file_target = outside.join("real-song.flac");
+    std::fs::write(&outside_dir_target, b"do-not-delete-via-dir-link").unwrap();
+    std::fs::write(&outside_dir_part, b"do-not-delete-part-via-dir-link").unwrap();
+    std::fs::write(&outside_file_target, b"do-not-delete-via-file-link").unwrap();
+
+    let dir_link = w.renditions_dir.join("ln");
+    let file_link_dir = w.renditions_dir.join("fl");
+    std::fs::create_dir_all(&file_link_dir).unwrap();
+    let file_link = file_link_dir.join("fl1_0123456789abcdef_lossless.flac");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, &dir_link).unwrap();
+        std::os::unix::fs::symlink(&outside_file_target, &file_link).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let dir_linked = std::os::windows::fs::symlink_dir(&outside, &dir_link).is_ok();
+        if !dir_linked {
+            // Directory junctions work without admin/Developer Mode and report is_symlink() via symlink_metadata
+            let _ = std::process::Command::new("cmd").args(["/C", "mklink", "/J", dir_link.to_str().unwrap(), outside.to_str().unwrap()]).output();
+        }
+        let _ = std::os::windows::fs::symlink_file(&outside_file_target, &file_link);
+    }
+
+    // Startup .part cleanup removes only exact worker .part files, never foreign .part or symlinked dirs
+    sonus_server::renditions::worker::cleanup_part_files(&w.renditions_dir);
+    assert!(!worker_part.exists(), "worker .part file at depth 2 is cleaned up");
+    assert!(outside_dir_part.is_file(), "part file behind symlinked directory must stay untouched");
+
+    // Plant 25 genuine orphan rendition files (>20 songs and >10%) to test both grace period and deletion brake
+    let mut orphan_files = Vec::new();
+    for i in 0..25 {
+        let id = format!("or{i:02}");
+        let p = rendition_path(&w.renditions_dir, &id, "0123456789abcdef", Tier::High).unwrap();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"orphan-rendition").unwrap();
+        orphan_files.push(p);
+    }
+
+    // Reconcile records orphans without deleting them; case-different shards are NOT orphaned
+    worker.reconcile().await.unwrap();
+    assert_eq!(w.ledger.all_orphans().unwrap().len(), 25);
+    assert!(p_s1.is_file() && p_s2.is_file(), "case-different shard renditions must remain intact");
+
+    // 6 days later (within 7-day grace): nothing deleted
+    *w.clock.lock().unwrap() += chrono::Duration::seconds(6 * DAY);
+    worker.delete_due().await;
+    assert!(orphan_files.iter().all(|p| p.is_file()), "orphans stay during 7-day grace");
+
+    // 10 days later (past grace): deletion brake holds all 25 orphans (>20 songs & >10%)!
+    *w.clock.lock().unwrap() += chrono::Duration::seconds(4 * DAY);
+    worker.delete_due().await;
+    assert!(orphan_files.iter().all(|p| p.is_file()), "deletion brake holds >20 orphan songs");
+
+    // Release deletion brake -> all 25 genuine orphans removed, while EVERY foreign file, symlink target, and
+    // case-different shard rendition remains intact!
+    let now = w.clock.lock().unwrap().timestamp();
+    w.ledger.set_note(RELEASED_NOTE, &now.to_string()).unwrap();
+    worker.delete_due().await;
+    assert!(orphan_files.iter().all(|p| !p.exists()), "genuine orphans removed after grace + brake release");
+    assert_eq!(w.ledger.all_orphans().unwrap().len(), 0);
+    assert!(p_s1.is_file() && p_s2.is_file(), "tracked case-different shard renditions untouched");
+    for p in &foreign_paths {
+        assert!(p.is_file(), "foreign file must never be deleted: {}", p.display());
+    }
+    assert!(outside_dir_target.is_file(), "target behind symlinked dir must never be deleted");
+    assert!(outside_file_target.is_file(), "target behind symlinked file must never be deleted");
+    if std::fs::symlink_metadata(&file_link).is_ok() {
+        assert!(std::fs::symlink_metadata(&file_link).unwrap().file_type().is_symlink(), "file symlink itself must stay");
+    }
 }
 
 #[tokio::test]
@@ -659,6 +799,22 @@ async fn wma_serves_high_opus_and_aac_m4a_generates_lossy_tiers_only() {
 
     // ALAC m4a gets all 4 tiers
     assert!(w.ledger.get("s-alac", &alac_stamp.version(), Tier::Lossless).unwrap().is_some());
+
+    // Legacy Navidrome DB rows where codec is empty on .m4a: high bitrate (>=400 kbps) -> ALAC (4 tiers), low -> AAC (2 tiers)
+    let legacy_alac = w.add_song("s-alac-legacy", "a/legacy-alac.m4a", "m4a", "", 44100, 16, 920, 10.0, b"LEGACY-ALAC");
+    let legacy_aac = w.add_song("s-aac-legacy", "a/legacy-aac.m4a", "m4a", "", 44100, 16, 256, 10.0, b"LEGACY-AAC");
+    worker.reconcile().await.unwrap();
+    assert!(w.ledger.get("s-alac-legacy", &legacy_alac.version(), Tier::Lossless).unwrap().is_some());
+    assert!(w.ledger.get("s-aac-legacy", &legacy_aac.version(), Tier::Lossless).unwrap().is_none());
+    assert!(w.ledger.get("s-aac-legacy", &legacy_aac.version(), Tier::High).unwrap().is_some());
+
+    // Requesting a pending song bumps it ahead of lexicographically earlier songs in the worker's queue
+    let urgent_stamp = w.add_song("zz-urgent", "a/urgent.flac", "flac", "flac", 44100, 16, 1000, 10.0, b"URGENT-FLAC");
+    worker.reconcile().await.unwrap();
+    let _ = w.get(&format!("/rest/stream?{ALICE}&id=zz-urgent&sonusQuality=high"), &[]).await;
+    let picked = w.ledger.pending_renditions_prioritized(i64::MAX, 4, &w.renditions.priority.snapshot()).unwrap();
+    assert_eq!(picked[0].song_id, "zz-urgent", "requested pending song must jump to front of worker queue");
+    let _ = urgent_stamp;
 
     // WMA with ready `high` Opus serves `high` Opus when asked for `lossless` or `veryHigh` (never raw WMA!)
     let wma_opus = b"OggS-WMA-HIGH-OPUS-160";
@@ -755,7 +911,9 @@ async fn real_ffmpeg_pending_fallback_honours_format_and_transcodes_lossy_tiers(
     assert_eq!(headers["x-sonus-quality"], "transcode");
     assert_eq!(&body[..4], b"OggS");
 
-    // 4. Pending FLAC at `high` and `normal` -> transcodes on-the-fly to Opus 160 / 96 kbps (never full raw FLAC!)
+    // 4. Pending FLAC at `high` and `normal` -> transcodes on-the-fly to Opus 160 / 96 kbps (never full raw FLAC!),
+    // and timeOffset=1 seeks the live transcode cleanly.
+    let mut high_full_len = 0usize;
     for (tier, kbps) in [("high", "160"), ("normal", "96")] {
         let (status, headers, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality={tier}"), &[]).await;
         assert_eq!(status, StatusCode::OK, "{tier}");
@@ -764,21 +922,67 @@ async fn real_ffmpeg_pending_fallback_honours_format_and_transcodes_lossy_tiers(
         assert_eq!(headers["x-sonus-format"], "opus", "{tier}");
         assert_eq!(headers["x-sonus-bit-rate"], kbps, "{tier}");
         assert_eq!(&body[..4], b"OggS", "{tier}");
+        if tier == "high" {
+            high_full_len = body.len();
+        }
     }
+    let (status, headers, seek_body) = w.get(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality=high&timeOffset=1"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-sonus-quality"], "transcode");
+    assert_eq!(&seek_body[..4], b"OggS");
+    assert!(seek_body.len() < high_full_len, "timeOffset=1 should produce shorter Opus stream ({} < {})", seek_body.len(), high_full_len);
 
-    // 5. Corrupted FLAC frame (damaged byte inside audio frames where ffmpeg skips and exits 0) is caught by stderr check
+    // 4b. Live transcode HEAD answers directly (empty body, strong param-hashed ETag) and honors If-Match / If-None-Match;
+    // different bitrates and timeOffsets receive distinct ETags (review2 2.4 & §3).
+    let (st_h, hdr_high, body_h) = w.head(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality=high&timeOffset=2"), &[]).await;
+    assert_eq!(st_h, StatusCode::OK);
+    assert!(body_h.is_empty());
+    assert_eq!(hdr_high["x-sonus-quality"], "transcode");
+    assert_eq!(hdr_high[header::ACCEPT_RANGES], "none");
+    let etag_high_t2 = hdr_high[header::ETAG].to_str().unwrap().to_string();
+
+    let (st_n, hdr_norm, _) = w.head(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality=normal&timeOffset=2"), &[]).await;
+    assert_eq!(st_n, StatusCode::OK);
+    let etag_norm_t2 = hdr_norm[header::ETAG].to_str().unwrap().to_string();
+    assert_ne!(etag_high_t2, etag_norm_t2, "different transcode bitrates must have distinct ETags");
+
+    let (st_412, _, _) = w.get(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality=high&timeOffset=2"), &[("If-Match", &etag_norm_t2)]).await;
+    assert_eq!(st_412, StatusCode::PRECONDITION_FAILED);
+    let (st_304, _, body_304) = w.get(&format!("/rest/stream?{ALICE}&id=s-f&sonusQuality=high&timeOffset=2"), &[("If-None-Match", &etag_high_t2)]).await;
+    assert_eq!(st_304, StatusCode::NOT_MODIFIED);
+    assert!(body_304.is_empty());
+
+    // 5. Corrupted FLAC frame (damaged byte inside audio frames where ffmpeg skips and exits 0) still appears in
+    // the health report (as a warning if duration holds, or failed if frames were truncated), while a playable MP3
+    // with trailing garbage still produces Ready renditions flagged as `warning` (review2 2.2).
     let mut damaged_flac = flac_bytes.clone();
     let mid = damaged_flac.len() / 2;
     for b in &mut damaged_flac[mid..mid + 32] {
         *b ^= 0xFF;
     }
     w.add_song("s-dmg", "a/damaged.flac", "flac", "flac", 44100, 16, 1000, 2.0, &damaged_flac);
+
+    let mp3_path = w.music.join("a/trailing.mp3");
+    run(&["-v", "error", "-y", "-i", wav_path.to_str().unwrap(), "-c:a", "libmp3lame", "-b:a", "192k", mp3_path.to_str().unwrap()]);
+    let mut mp3_garbage = std::fs::read(&mp3_path).unwrap();
+    // Append a malformed fake MP3 sync header + garbage bytes at EOF (similar to trailing Lyrics3/corrupt tail)
+    mp3_garbage.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x64, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0xFF, 0xFB, 0x90]);
+    let mp3_stamp = w.add_song("s-mp3warn", "a/trailing.mp3", "mp3", "mp3", 44100, 0, 192, 2.0, &mp3_garbage);
+
     let worker = w.worker(ffmpeg);
     worker.reconcile().await.unwrap();
-    for _ in 0..4 {
+    for _ in 0..3 {
         worker.process_round(tokio::time::Instant::now() + Duration::from_secs(60)).await;
-        *w.clock.lock().unwrap() += chrono::Duration::seconds(3600);
     }
     let report = w.renditions.health_report(50, 0).unwrap();
     assert!(report.issues.iter().any(|i| i.song_id == "s-dmg"), "corrupted FLAC frame must appear in health report: {report:?}");
+
+    // Playable MP3 with trailing garbage MUST still produce Ready renditions (not permanently failed!)
+    let (mp3_rows, _, _) = w.renditions.song_info("s-mp3warn", &mp3_stamp.version(), "al-1");
+    assert_eq!(mp3_rows.len(), 2, "MP3 with trailing garbage must still generate both lossy tiers: {mp3_rows:?}");
+    let mp3_high = w.ledger.get("s-mp3warn", &mp3_stamp.version(), Tier::High).unwrap().unwrap();
+    assert_eq!(mp3_high.state, State::Ready);
+    if mp3_high.health.starts_with("warning:") {
+        assert!(report.issues.iter().any(|i| i.song_id == "s-mp3warn" && i.state == "warning"));
+    }
 }
