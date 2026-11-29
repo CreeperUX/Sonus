@@ -10,9 +10,10 @@ pub mod audio_meta;
 pub mod ledger;
 pub mod worker;
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tracing::info;
 
@@ -110,34 +111,66 @@ impl Quality {
     }
 }
 
-/// Whether a source song is lossless (FLAC, WAV, AIFF, APE, WavPack, TTA, TAK, Shorten, ALAC, DSD, WMA Lossless).
-/// Known lossy codecs (e.g. AAC in `.m4a`, where Navidrome may still report `bit_depth = 16`) are always lossy, and
-/// `.m4a`/`.mp4` is treated as lossless only when the codec is explicitly ALAC.
-pub fn is_lossless_source(suffix: &str, codec: &str, _bit_depth: Option<i64>) -> bool {
+/// Extracts a non-empty `"codec"` string from Navidrome's `probe_data` JSON column, if present.
+pub fn probe_codec(probe_data: &str) -> Option<String> {
+    let trimmed = probe_data.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let codec = json.as_object()?.get("codec")?.as_str()?.trim();
+    (!codec.is_empty()).then(|| codec.to_string())
+}
+
+/// Classifies an explicit codec string as lossless (`Some(true)`), lossy (`Some(false)`), or unknown (`None`).
+fn classify_codec(codec: &str) -> Option<bool> {
     let c = codec.trim().to_ascii_lowercase();
-    if !c.is_empty() {
-        if matches!(c.as_str(), "flac" | "pcm" | "alac" | "ape" | "wv" | "wavpack" | "tta" | "tak" | "shn" | "dsd" | "wmalossless" | "wma9lossless")
-            || c.starts_with("pcm_")
-            || c.starts_with("dsd_")
-        {
-            return true;
-        }
-        if matches!(
-            c.as_str(),
-            "aac" | "mp3" | "mp2" | "mp1" | "opus" | "vorbis" | "wma" | "wmav1" | "wmav2" | "wmapro" | "wma9pro" | "mpc" | "mpc7" | "mpc8" | "ac3" | "eac3" | "dts"
-        ) || c.starts_with("aac_")
-            || c.starts_with("mp3")
-            || c.starts_with("wmav")
-            || c.starts_with("wma")
-            || c.starts_with("mpc")
-        {
-            return false;
+    if c.is_empty() {
+        return None;
+    }
+    if matches!(c.as_str(), "flac" | "pcm" | "alac" | "ape" | "wv" | "wavpack" | "tta" | "tak" | "shn" | "dsd" | "wmalossless" | "wma9lossless")
+        || c.starts_with("pcm_")
+        || c.starts_with("dsd_")
+    {
+        return Some(true);
+    }
+    if matches!(
+        c.as_str(),
+        "aac" | "mp3" | "mp2" | "mp1" | "opus" | "vorbis" | "wma" | "wmav1" | "wmav2" | "wmapro" | "wma9pro" | "mpc" | "mpc7" | "mpc8" | "ac3" | "eac3" | "dts"
+    ) || c.starts_with("aac_")
+        || c.starts_with("mp3")
+        || c.starts_with("wmav")
+        || c.starts_with("wma")
+        || c.starts_with("mpc")
+    {
+        return Some(false);
+    }
+    None
+}
+
+/// Whether a source song is lossless (FLAC, WAV, AIFF, APE, WavPack, TTA, TAK, Shorten, ALAC, DSD, WMA Lossless).
+/// Known lossy codecs (e.g. AAC in `.m4a`, where Navidrome may still report `bit_depth = 16`) are always lossy.
+/// For legacy Navidrome rows where `codec` is empty on `.m4a`/`.mp4`, inspects `probe_data` JSON `"codec"` first and
+/// falls back to `bit_rate >= 400` kbps to distinguish ALAC from AAC.
+pub fn is_lossless_song(suffix: &str, codec: &str, _bit_depth: Option<i64>, bit_rate: i64, probe_data: &str) -> bool {
+    if let Some(lossless) = classify_codec(codec) {
+        return lossless;
+    }
+    if let Some(probed) = probe_codec(probe_data) {
+        if let Some(lossless) = classify_codec(&probed) {
+            return lossless;
         }
     }
-    matches!(
-        suffix.trim().to_ascii_lowercase().as_str(),
-        "flac" | "wav" | "aif" | "aiff" | "aifc" | "ape" | "wv" | "wvp" | "tta" | "tak" | "shn" | "dsf" | "dff"
-    )
+    let s = suffix.trim().to_ascii_lowercase();
+    if matches!(s.as_str(), "m4a" | "mp4" | "m4b" | "m4p" | "m4r") {
+        return bit_rate >= 400;
+    }
+    matches!(s.as_str(), "flac" | "wav" | "aif" | "aiff" | "aifc" | "ape" | "wv" | "wvp" | "tta" | "tak" | "shn" | "dsf" | "dff")
+}
+
+/// Convenience wrapper for callers without `bit_rate` / `probe_data`.
+pub fn is_lossless_source(suffix: &str, codec: &str, bit_depth: Option<i64>) -> bool {
+    is_lossless_song(suffix, codec, bit_depth, 0, "")
 }
 
 /// Lossy formats that modern Sonus clients (Windows native core, ExoPlayer, browsers) cannot decode directly.
@@ -173,9 +206,12 @@ pub fn tiers_for_source(lossless: bool) -> &'static [Tier] {
     if lossless { &Tier::ALL } else { &Tier::LOSSY_SOURCE }
 }
 
-/// Safe rendition path under `root`: `<root>/<first 2 chars of song_id>/<song_id>_<version>_<tier>.<ext>`.
+/// Whether this platform's default filesystem compares filenames case-insensitively (Windows NTFS, macOS APFS).
+pub const FS_CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Safe relative shard + filename for a rendition: `(<first 2 chars of song_id>, "<song_id>_<version>_<tier>.<ext>")`.
 /// Contains no song title or original library path; rejects unexpected characters in `song_id` or `version`.
-pub fn rendition_path(root: &Path, song_id: &str, version: &str, tier: Tier) -> Option<PathBuf> {
+pub fn rendition_rel_parts(song_id: &str, version: &str, tier: Tier) -> Option<(String, String)> {
     if song_id.is_empty()
         || !song_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         || version.is_empty()
@@ -185,7 +221,61 @@ pub fn rendition_path(root: &Path, song_id: &str, version: &str, tier: Tier) -> 
     }
     let shard: String = song_id.chars().take(2).collect();
     let file = format!("{song_id}_{version}_{}.{}", tier.as_str(), tier.extension());
+    Some((shard, file))
+}
+
+/// Safe rendition path under `root`: `<root>/<first 2 chars of song_id>/<song_id>_<version>_<tier>.<ext>`.
+/// Contains no song title or original library path; rejects unexpected characters in `song_id` or `version`.
+pub fn rendition_path(root: &Path, song_id: &str, version: &str, tier: Tier) -> Option<PathBuf> {
+    let (shard, file) = rendition_rel_parts(song_id, version, tier)?;
     Some(root.join(shard).join(file))
+}
+
+/// Strictly parses a rendition filename `<song_id>_<16 lower hex>_<tier>.<ext>` inside its expected shard directory.
+/// Rejects foreign filenames, wrong extensions, non-16-hex versions, and mismatched shards.
+pub fn parse_rendition_filename(shard: &str, file: &str, case_insensitive: bool) -> Option<(String, String, Tier)> {
+    let (stem, ext) = file.split_once('.')?;
+    if ext.contains('.') {
+        return None;
+    }
+    let (before_tier, tier_str) = stem.rsplit_once('_')?;
+    let tier = Tier::parse(tier_str)?;
+    if ext != tier.extension() {
+        return None;
+    }
+    let (song_id, version) = before_tier.rsplit_once('_')?;
+    if song_id.is_empty()
+        || !song_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || version.len() != 16
+        || !version.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let expected_shard: String = song_id.chars().take(2).collect();
+    let shard_matches = if case_insensitive { shard.eq_ignore_ascii_case(&expected_shard) } else { shard == expected_shard };
+    if !shard_matches {
+        return None;
+    }
+    Some((song_id.to_string(), version.to_string(), tier))
+}
+
+/// Whether `file` inside `shard` matches one of this worker's temporary `.part` / `.raw.part` filenames.
+pub fn is_rendition_part_filename(shard: &str, file: &str, case_insensitive: bool) -> bool {
+    let Some(without_part) = file.strip_suffix(".raw.part").or_else(|| file.strip_suffix(".part")) else {
+        return false;
+    };
+    let Some((base, nonce)) = without_part.rsplit_once('.') else {
+        return false;
+    };
+    if nonce.len() != 16 || !nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    parse_rendition_filename(shard, base, case_insensitive).is_some()
+}
+
+/// Normalized `<shard>/<file>` comparison key honoring filesystem case rules.
+pub fn orphan_norm_key(shard: &str, file: &str, case_insensitive: bool) -> String {
+    if case_insensitive { format!("{}/{}", shard.to_ascii_lowercase(), file.to_ascii_lowercase()) } else { format!("{shard}/{file}") }
 }
 
 /// Settings read from `SONUS_RENDITIONS_*` environment variables.
@@ -236,8 +326,9 @@ impl Settings {
         };
         let min_free_bytes = match get("SONUS_RENDITIONS_MIN_FREE") {
             Some(text) if text.eq_ignore_ascii_case("off") => 0,
-            Some(text) => crate::library::transcoder::parse_bytes(&text)
-                .ok_or_else(|| format!("SONUS_RENDITIONS_MIN_FREE={text} is not a size like 5GB, or off"))?,
+            Some(text) => {
+                crate::library::transcoder::parse_bytes(&text).ok_or_else(|| format!("SONUS_RENDITIONS_MIN_FREE={text} is not a size like 5GB, or off"))?
+            }
             None => DEFAULT_MIN_FREE_BYTES,
         };
         Ok(Some(Settings { dir, concurrency, hours, delete_brake, min_free_bytes }))
@@ -267,15 +358,60 @@ fn parse_share(text: &str) -> Option<Option<f64>> {
     Some((share > 0.0).then_some(share))
 }
 
+/// Shared priority queue of recently requested song IDs whose renditions are not ready yet.
+#[derive(Default)]
+pub struct PriorityQueue {
+    songs: Mutex<VecDeque<String>>,
+    notify: tokio::sync::Notify,
+}
+
+impl PriorityQueue {
+    const MAX_ENTRIES: usize = 64;
+
+    pub fn push(&self, song_id: &str) {
+        if song_id.is_empty() {
+            return;
+        }
+        let mut q = self.songs.lock().expect("priority queue lock");
+        if let Some(pos) = q.iter().position(|id| id == song_id) {
+            q.remove(pos);
+        }
+        q.push_front(song_id.to_string());
+        while q.len() > Self::MAX_ENTRIES {
+            q.pop_back();
+        }
+        drop(q);
+        self.notify.notify_one();
+    }
+
+    pub fn snapshot(&self) -> Vec<String> {
+        self.songs.lock().expect("priority queue lock").iter().cloned().collect()
+    }
+
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+}
+
 /// Live handle held by `Library` when the playback library is enabled.
 pub struct Renditions {
     pub ledger: Arc<Ledger>,
     pub dir: PathBuf,
+    pub priority: Arc<PriorityQueue>,
 }
 
 impl Renditions {
     pub fn new(ledger: Arc<Ledger>, dir: PathBuf) -> Renditions {
-        Renditions { ledger, dir }
+        Renditions { ledger, dir, priority: Arc::new(PriorityQueue::default()) }
+    }
+
+    pub fn with_priority(ledger: Arc<Ledger>, dir: PathBuf, priority: Arc<PriorityQueue>) -> Renditions {
+        Renditions { ledger, dir, priority }
+    }
+
+    /// Moves `song_id` to the front of the background worker's queue so a currently played pending song is generated first.
+    pub fn prioritize(&self, song_id: &str) {
+        self.priority.push(song_id);
     }
 
     /// Looks up a ready rendition for `(song_id, version, tier)` and verifies the file exists on disk with its
@@ -327,6 +463,7 @@ pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, transcoder: 
         return Err("no ffmpeg found: playback library requires ffmpeg".into());
     };
     let clock: Arc<dyn Fn() -> chrono::DateTime<chrono::FixedOffset> + Send + Sync> = Arc::new(|| chrono::Local::now().fixed_offset());
+    let priority = Arc::new(PriorityQueue::default());
     let worker = Arc::new(worker::Worker {
         ledger: ledger.clone(),
         db,
@@ -337,6 +474,7 @@ pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, transcoder: 
         delete_brake: settings.delete_brake,
         min_free_bytes: settings.min_free_bytes,
         live_transcodes: transcoder,
+        priority: priority.clone(),
         clock,
         known: Default::default(),
         said: Default::default(),
@@ -350,7 +488,7 @@ pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, transcoder: 
         "playback library on: background generation and sonusQuality streaming active"
     );
     tokio::spawn(worker.run());
-    Ok(Arc::new(Renditions::new(ledger, dir)))
+    Ok(Arc::new(Renditions::with_priority(ledger, dir, priority)))
 }
 
 /// CLI command `sonus-server renditions-allow-deletions`: releases deletions held by `SONUS_RENDITIONS_DELETE_BRAKE`.
@@ -373,7 +511,9 @@ pub fn run_cli(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Res
     let ledger = Ledger::open(&folder)?;
     let now = chrono::Utc::now().timestamp();
     ledger.set_note(worker::RELEASED_NOTE, &now.to_string())?;
-    let gone = ledger.all_renditions()?.into_iter().filter(|r| r.state == State::Deleting).count();
+    let gone_renditions = ledger.all_renditions()?.into_iter().filter(|r| r.state == State::Deleting).count();
+    let gone_orphans = ledger.all_orphans()?.len();
+    let gone = gone_renditions + gone_orphans;
     Ok(format!(
         "{gone} renditions for songs gone from the library may now be deleted, each {} days after the song went. \
          Songs that return before then are kept.",
@@ -429,7 +569,11 @@ mod tests {
         assert!(!is_lossless_source("mp3", "mp3", None));
         assert!(!is_lossless_source("m4a", "aac", None));
         assert!(!is_lossless_source("m4a", "aac", Some(16)), "AAC m4a reporting bit_depth=16 is still lossy");
-        assert!(!is_lossless_source("m4a", "", Some(16)), "m4a without explicit alac codec is not assumed lossless");
+        assert!(!is_lossless_source("m4a", "", Some(16)), "m4a without codec/probe/high-bitrate is not assumed lossless");
+        assert!(is_lossless_song("m4a", "", Some(16), 300, r#"{"codec":"alac"}"#), "probe_data alac classifies empty-codec m4a as lossless");
+        assert!(!is_lossless_song("m4a", "", Some(16), 500, r#"{"codec":"aac"}"#), "probe_data aac keeps m4a lossy");
+        assert!(is_lossless_song("m4a", "", Some(16), 850, ""), "empty-codec m4a with >=400 kbps classifies as ALAC lossless");
+        assert!(!is_lossless_song("m4a", "", Some(16), 256, ""), "empty-codec m4a at 256 kbps classifies as AAC lossy");
         assert!(!is_lossless_source("wma", "wmav2", Some(16)));
         assert!(is_lossless_source("wma", "wmalossless", Some(16)));
         assert!(is_unplayable_lossy_source("wma", "wmav2"));

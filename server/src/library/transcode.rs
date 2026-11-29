@@ -257,7 +257,10 @@ fn normalize_probe_codec(codec: &str) -> String {
 
 /// `isLosslessFormat`.
 fn is_lossless(format: &str) -> bool {
-    matches!(format.to_lowercase().as_str(), "flac" | "alac" | "wav" | "aiff" | "ape" | "wv" | "wavpack" | "tta" | "tak" | "shn" | "dsd" | "pcm")
+    matches!(
+        format.to_lowercase().as_str(),
+        "flac" | "alac" | "wav" | "aiff" | "ape" | "wv" | "wavpack" | "tta" | "tak" | "shn" | "dsd" | "pcm" | "wmalossless" | "wma9lossless"
+    )
 }
 
 /// `buildSourceStream`, without probing (`SkipProbe`): stored probe data, else the scanner's values.
@@ -632,6 +635,14 @@ mod tests {
         assert_eq!((r.sample_rate, r.bit_depth), (352_800, 24));
         let r = resolve_request(&dsd, "mp3", 320, &cx);
         assert_eq!((r.format.as_str(), r.bit_rate, r.sample_rate), ("mp3", 320, 48000));
+        // WMA Lossless 96 kHz / 24-bit: recognized as lossless for FLAC and capped to 48 kHz + target bitrate for Opus
+        let wmal = Song { sample_rate: 96_000, bit_depth: Some(24), ..song("wma", "wmalossless", 2400, Some(24)) };
+        let r = resolve_request(&wmal, "flac", 0, &cx);
+        assert_eq!((r.format.as_str(), r.sample_rate, r.bit_depth, r.bit_rate), ("flac", 96_000, 24, 0));
+        let r = resolve_request(&wmal, "opus", 160, &cx);
+        assert_eq!((r.format.as_str(), r.sample_rate, r.bit_depth, r.bit_rate), ("opus", 48_000, 0, 160));
+        let wma9l = Song { sample_rate: 96_000, bit_depth: Some(24), ..song("wma", "wma9lossless", 2400, Some(24)) };
+        assert_eq!(resolve_request(&wma9l, "flac", 0, &cx).format, "flac");
     }
 
     #[test]

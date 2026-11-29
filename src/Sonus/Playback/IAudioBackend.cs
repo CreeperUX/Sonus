@@ -15,6 +15,8 @@ internal interface IAudioBackend : IDisposable
     double Position { get; }
     double? Duration { get; }
     string? Error { get; }
+    /// <summary>True when <see cref="Error"/> came from the audio output device (not an unplayable track).</summary>
+    bool ErrorIsOutputDevice { get; }
     StreamMetadata? ActiveStream { get; }
     double Volume { get; set; }
     bool Muted { get; set; }
@@ -25,6 +27,8 @@ internal interface IAudioBackend : IDisposable
     event Action? Ended;
     event Action? NextRequested;
     event Action? PreviousRequested;
+    /// <summary>Raised when a pinned output device failed and playback fell back to the system default device (null).</summary>
+    event Action<string?>? OutputDeviceFallback;
 
     void Load(EngineItem item, EngineItem? next, bool autoplay);
     void SetNext(EngineItem? next);

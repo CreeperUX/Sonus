@@ -65,12 +65,14 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     public double Position => Volatile.Read(ref _position);
     public double? Duration => _duration;
     public string? Error => _error;
+    public bool ErrorIsOutputDevice => false;
     public StreamMetadata? ActiveStream => null;
 
     public event Action? StateChanged;
     public event Action<string>? Advanced;
     public event Action? Ended;
     public event Action? NextRequested, PreviousRequested;
+    public event Action<string?>? OutputDeviceFallback { add { } remove { } }
 
     private void Run()
     {

@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,7 +22,10 @@ use tracing::{debug, info, warn};
 
 use super::audio_meta::{self, FlacMeta, Loudness, OpusMeta};
 use super::ledger::{Change, Ledger, LoudnessChange, Row, State, TrackLoudness};
-use super::{Tier, is_dsd_source, is_lossless_source, rendition_path, tiers_for_source};
+use super::{
+    FS_CASE_INSENSITIVE, PriorityQueue, Tier, is_dsd_source, is_lossless_song, is_rendition_part_filename, orphan_norm_key, parse_rendition_filename,
+    rendition_path, rendition_rel_parts, tiers_for_source,
+};
 use crate::db::Db;
 use crate::library::stream::inside_library;
 use crate::library::transcoder::{Transcoder, ffmpeg_input};
@@ -34,6 +37,12 @@ pub const RECONCILE_EVERY: Duration = Duration::from_secs(15 * 60);
 pub const EMPTY_LIBRARY_POLL: Duration = Duration::from_secs(5);
 /// Poll interval while idle to detect newly scanned songs promptly instead of waiting the full 15-minute cycle.
 pub const IDLE_SLEEP: Duration = Duration::from_secs(15);
+/// How long a changed library fingerprint must stay stable before triggering a mid-cycle reconcile on a populated library.
+pub const RECONCILE_DEBOUNCE: Duration = Duration::from_secs(30);
+/// Shorter stability window when transitioning from an empty library so initial scans begin generating promptly.
+pub const EMPTY_LIBRARY_DEBOUNCE: Duration = Duration::from_secs(5);
+/// Minimum interval between fingerprint-triggered reconciles on a populated library.
+pub const MIN_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 /// How long renditions for a deleted song stay on disk before removal.
 pub const GRACE: i64 = 7 * 24 * 3600;
 /// Consecutive attempts before marking a rendition/loudness item permanently `failed` (visible in health report).
@@ -76,7 +85,54 @@ pub struct Counts {
 pub struct Said {
     braked_day: Option<String>,
     low_disk_day: Option<String>,
+    disk_check_warn_day: Option<String>,
     reconcile_needed: bool,
+}
+
+/// Debounces mid-cycle library fingerprint changes so ongoing scans do not interrupt generation on every poll,
+/// while recording the fingerprint BEFORE reconcile so songs imported mid-reconcile are never missed.
+#[derive(Debug, Default)]
+struct ReconcileDebounce {
+    reconciled_fp: Option<(i64, String)>,
+    last_reconcile_at: Option<tokio::time::Instant>,
+    pending_fp: Option<((i64, String), tokio::time::Instant)>,
+}
+
+impl ReconcileDebounce {
+    fn record_reconciled(&mut self, fp_before: Option<(i64, String)>, now: tokio::time::Instant) {
+        self.reconciled_fp = fp_before;
+        self.last_reconcile_at = Some(now);
+        self.pending_fp = None;
+    }
+
+    fn observe(&mut self, fp: (i64, String), now: tokio::time::Instant) -> bool {
+        if self.reconciled_fp.as_ref() == Some(&fp) {
+            self.pending_fp = None;
+            return false;
+        }
+        let from_empty = self.reconciled_fp.as_ref().is_none_or(|(count, _)| *count == 0);
+        let debounce = if from_empty { EMPTY_LIBRARY_DEBOUNCE } else { RECONCILE_DEBOUNCE };
+        let min_interval = if from_empty { EMPTY_LIBRARY_DEBOUNCE } else { MIN_RECONCILE_INTERVAL };
+        match &self.pending_fp {
+            Some((seen, since)) if *seen == fp => {
+                let stable = now.saturating_duration_since(*since) >= debounce;
+                let cooled = self.last_reconcile_at.is_none_or(|t| now.saturating_duration_since(t) >= min_interval);
+                stable && cooled
+            }
+            _ => {
+                self.pending_fp = Some((fp, now));
+                false
+            }
+        }
+    }
+
+    fn is_library_empty(&self) -> bool {
+        self.reconciled_fp.as_ref().is_none_or(|(count, _)| *count == 0)
+    }
+
+    fn has_pending_change(&self) -> bool {
+        self.pending_fp.is_some()
+    }
 }
 
 pub struct Worker {
@@ -89,6 +145,7 @@ pub struct Worker {
     pub delete_brake: Option<f64>,
     pub min_free_bytes: u64,
     pub live_transcodes: Arc<Transcoder>,
+    pub priority: Arc<PriorityQueue>,
     pub clock: Arc<dyn Fn() -> DateTime<FixedOffset> + Send + Sync>,
     pub known: Mutex<HashMap<(String, String), WantedSong>>,
     pub said: Mutex<Said>,
@@ -98,10 +155,14 @@ impl Worker {
     pub async fn run(self: Arc<Self>) {
         let dir = self.dir.clone();
         let _ = tokio::task::spawn_blocking(move || cleanup_part_files(&dir)).await;
-        let mut last_fingerprint: Option<(i64, String)> = None;
+        let mut debounce = ReconcileDebounce::default();
         loop {
             self.said.lock().expect("said lock").reconcile_needed = false;
             let next = tokio::time::Instant::now() + RECONCILE_EVERY;
+            // Capture library fingerprint BEFORE reconcile so songs added while reconcile is running still differ on
+            // the next poll and are never missed until the 15-minute timer.
+            let db = self.db.clone();
+            let fp_before = tokio::task::spawn_blocking(move || library_fingerprint(&db)).await.ok().and_then(Result::ok);
             match self.reconcile().await {
                 Ok(counts) if counts != Counts::default() => {
                     info!(added = counts.added, back = counts.kept, gone = counts.gone, "playback library: reconciled with library");
@@ -109,35 +170,33 @@ impl Worker {
                 Ok(_) => {}
                 Err(e) => warn!("playback library: cannot reconcile: {e}"),
             }
-            let db = self.db.clone();
-            if let Ok(Ok(fp)) = tokio::task::spawn_blocking(move || library_fingerprint(&db)).await {
-                last_fingerprint = Some(fp);
-            }
+            debounce.record_reconciled(fp_before, tokio::time::Instant::now());
             self.delete_due().await;
             while tokio::time::Instant::now() < next {
                 let worked = self.process_round(next).await;
                 if self.said.lock().expect("said lock").reconcile_needed || tokio::time::Instant::now() >= next {
                     break;
                 }
-                // Check if Navidrome finished scanning initial/new songs so generation starts within seconds rather
-                // than waiting up to 15 minutes for the periodic reconcile.
+                // Check if Navidrome finished scanning initial/new songs; debounce ongoing changes until the
+                // fingerprint stabilizes so long scans do not interrupt generation on every poll.
                 let db = self.db.clone();
                 if let Ok(Ok(fp)) = tokio::task::spawn_blocking(move || library_fingerprint(&db)).await {
-                    if last_fingerprint.as_ref() != Some(&fp) {
-                        last_fingerprint = Some(fp);
+                    if debounce.observe(fp, tokio::time::Instant::now()) {
                         break;
                     }
                 }
-                let library_empty = last_fingerprint.as_ref().is_none_or(|(count, _)| *count == 0);
                 let pause = if worked {
                     Duration::from_secs(2)
-                } else if library_empty {
+                } else if debounce.is_library_empty() || debounce.has_pending_change() {
                     EMPTY_LIBRARY_POLL
                 } else {
                     IDLE_SLEEP
                 };
                 let wait = next.saturating_duration_since(tokio::time::Instant::now()).min(pause);
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = self.priority.notified() => {}
+                }
             }
         }
     }
@@ -165,15 +224,14 @@ impl Worker {
             }
 
             let existing = ledger.all_renditions()?;
-            let existing_map: HashMap<(String, String, Tier), Row> = existing.into_iter().map(|r| ((r.song_id.clone(), r.version.clone(), r.tier), r)).collect();
+            let existing_map: HashMap<(String, String, Tier), Row> =
+                existing.into_iter().map(|r| ((r.song_id.clone(), r.version.clone(), r.tier), r)).collect();
 
             let mut changes = Vec::new();
             let mut counts = Counts::default();
             for ((song_id, version, tier), song) in &wanted_renditions {
                 let file_meta = rendition_path(&dir, song_id, version, *tier).and_then(|p| std::fs::metadata(p).ok());
-                let file_ok = |expected_size: u64| {
-                    expected_size > 0 && file_meta.as_ref().is_some_and(|m| m.is_file() && m.len() == expected_size)
-                };
+                let file_ok = |expected_size: u64| expected_size > 0 && file_meta.as_ref().is_some_and(|m| m.is_file() && m.len() == expected_size);
                 match existing_map.get(&(song_id.clone(), version.clone(), *tier)) {
                     None => {
                         changes.push(Change::Add { song_id: song_id.clone(), version: version.clone(), tier: *tier, album_id: song.album_id.clone() });
@@ -215,15 +273,18 @@ impl Worker {
             }
             ledger.apply(&changes)?;
 
-            // Remove orphan non-.part files in the renditions directory not tracked by any ledger row
-            let tracked: HashSet<PathBuf> = ledger
+            // Record untracked rendition-shaped files at exact depth 2 in the orphan ledger so they wait out the
+            // 7-day grace window and respect the deletion brake instead of being removed immediately.
+            let tracked_keys: HashSet<String> = ledger
                 .all_renditions()?
                 .into_iter()
-                .filter_map(|r| rendition_path(&dir, &r.song_id, &r.version, r.tier))
+                .filter_map(|r| rendition_rel_parts(&r.song_id, &r.version, r.tier))
+                .map(|(shard, file)| orphan_norm_key(&shard, &file, FS_CASE_INSENSITIVE))
                 .collect();
-            let orphans = cleanup_orphan_files(&dir, &tracked);
-            if orphans > 0 {
-                info!(removed = orphans, "playback library: cleaned up untracked orphan rendition files");
+            let found_orphans = find_orphan_renditions(&dir, &tracked_keys, FS_CASE_INSENSITIVE);
+            let newly_recorded = ledger.sync_orphans(&found_orphans, now)?;
+            if newly_recorded > 0 {
+                info!(orphans = newly_recorded, "playback library: recorded untracked orphan rendition files for grace-period cleanup");
             }
 
             // Reconcile track loudness rows (one per song + version)
@@ -275,9 +336,15 @@ impl Worker {
     fn brake(&self) -> Result<Option<i64>, String> {
         let Some(share) = self.delete_brake else { return Ok(None) };
         let rows = self.ledger.all_renditions()?;
+        let orphans = self.ledger.all_orphans()?;
         let live_songs: HashSet<&str> = rows.iter().filter(|r| r.state != State::Deleting).map(|r| r.song_id.as_str()).collect();
-        let gone_songs: HashSet<&str> =
+        let mut gone_songs: HashSet<&str> =
             rows.iter().filter(|r| r.state == State::Deleting && !live_songs.contains(r.song_id.as_str())).map(|r| r.song_id.as_str()).collect();
+        for orphan in &orphans {
+            if !live_songs.contains(orphan.song_id.as_str()) {
+                gone_songs.insert(orphan.song_id.as_str());
+            }
+        }
         let all = live_songs.len() + gone_songs.len();
         let gone = gone_songs.len();
         let held = gone > BRAKE_MIN_SONGS && gone as f64 > share * all as f64;
@@ -340,6 +407,42 @@ impl Worker {
             }
         }
 
+        // Also expire untracked orphan rendition files past grace, honoring the deletion brake and re-verifying safety.
+        if let Ok(orphans) = self.ledger.all_orphans() {
+            let tracked_keys: HashSet<String> = rows
+                .iter()
+                .filter_map(|r| rendition_rel_parts(&r.song_id, &r.version, r.tier))
+                .map(|(shard, file)| orphan_norm_key(&shard, &file, FS_CASE_INSENSITIVE))
+                .collect();
+            let mut forget_keys = Vec::new();
+            let mut removed = 0usize;
+            for orphan in orphans {
+                if tracked_keys.contains(&orphan.norm_key) {
+                    forget_keys.push(orphan.norm_key);
+                    continue;
+                }
+                if now - orphan.first_seen_at < GRACE || pending_songs.contains(orphan.song_id.as_str()) {
+                    continue;
+                }
+                if let Some(released) = released {
+                    let replaced = live_songs.contains(orphan.song_id.as_str());
+                    if !replaced && orphan.first_seen_at > released {
+                        continue;
+                    }
+                }
+                if remove_safe_orphan(&self.dir, &orphan.rel_path, FS_CASE_INSENSITIVE) {
+                    removed += 1;
+                }
+                forget_keys.push(orphan.norm_key);
+            }
+            if !forget_keys.is_empty() {
+                let _ = self.ledger.forget_orphans(&forget_keys);
+            }
+            if removed > 0 {
+                info!(deleted = removed, "playback library: removed expired orphan rendition files");
+            }
+        }
+
         // Also expire old loudness rows past grace
         if let Ok(l_rows) = self.ledger.all_loudness() {
             let mut l_forget = Vec::new();
@@ -359,9 +462,59 @@ impl Worker {
         }
     }
 
+    /// Checks available free disk space on `self.dir`; logs a warning once per day when space is below
+    /// `self.min_free_bytes` (returning `false` to pause) or when disk space cannot be queried.
+    async fn has_enough_disk_space(&self, now: DateTime<FixedOffset>) -> bool {
+        if self.min_free_bytes == 0 {
+            return true;
+        }
+        let dir = self.dir.clone();
+        let avail = tokio::task::spawn_blocking(move || available_disk_bytes(&dir)).await.ok().flatten();
+        match avail {
+            Some(avail) if avail < self.min_free_bytes => {
+                let today = now.date_naive().to_string();
+                let mut said = self.said.lock().expect("said lock");
+                if said.low_disk_day.as_deref() != Some(today.as_str()) {
+                    warn!(
+                        free_bytes = avail,
+                        min_free_bytes = self.min_free_bytes,
+                        dir = %self.dir.display(),
+                        "playback library: low free disk space, pausing generation until space is freed (SONUS_RENDITIONS_MIN_FREE)"
+                    );
+                    said.low_disk_day = Some(today);
+                }
+                false
+            }
+            Some(_) => {
+                let mut said = self.said.lock().expect("said lock");
+                said.low_disk_day = None;
+                said.disk_check_warn_day = None;
+                true
+            }
+            None => {
+                let today = now.date_naive().to_string();
+                let mut said = self.said.lock().expect("said lock");
+                if said.disk_check_warn_day.as_deref() != Some(today.as_str()) {
+                    warn!(dir = %self.dir.display(), "playback library: could not determine free disk space for SONUS_RENDITIONS_MIN_FREE");
+                    said.disk_check_warn_day = Some(today);
+                }
+                true
+            }
+        }
+    }
+
     /// Processes pending renditions and loudness jobs concurrently up to `self.concurrency` until `until`, the
-    /// configured hours end, or the queue drains. Returns `true` if any work ran.
+    /// configured hours end, or the queue drains. When live on-demand transcodes are active, throttles background
+    /// concurrency to 1 instead of stopping completely so prioritized/requested songs finish quickly without starving
+    /// live playback. Returns `true` if any work ran.
     pub async fn process_round(self: &Arc<Self>, until: tokio::time::Instant) -> bool {
+        struct ActiveGuard(Arc<AtomicUsize>);
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+
         let now = (self.clock)();
         if self.hours.is_some_and(|h| !h.contains(now.time())) {
             return false;
@@ -369,36 +522,14 @@ impl Worker {
         if tokio::time::Instant::now() >= until {
             return false;
         }
-        // Live playback / on-demand transcodes always take priority over background generation
-        if self.live_transcodes.active_count() > 0 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            return true;
-        }
         // Pause generation before filling a volume shared with navidrome.db
-        if self.min_free_bytes > 0 {
-            let dir = self.dir.clone();
-            let avail = tokio::task::spawn_blocking(move || available_disk_bytes(&dir)).await.ok().flatten();
-            if let Some(avail) = avail {
-                if avail < self.min_free_bytes {
-                    let today = now.date_naive().to_string();
-                    let mut said = self.said.lock().expect("said lock");
-                    if said.low_disk_day.as_deref() != Some(today.as_str()) {
-                        warn!(
-                            free_bytes = avail,
-                            min_free_bytes = self.min_free_bytes,
-                            dir = %self.dir.display(),
-                            "playback library: low free disk space, pausing generation until space is freed (SONUS_RENDITIONS_MIN_FREE)"
-                        );
-                        said.low_disk_day = Some(today);
-                    }
-                    return false;
-                }
-            }
-            self.said.lock().expect("said lock").low_disk_day = None;
+        if !self.has_enough_disk_space(now).await {
+            return false;
         }
 
         let batch_size = (self.concurrency * 4).max(8);
-        let pending_rows = self.ledger.pending_renditions(now.timestamp(), batch_size).unwrap_or_default();
+        let priority_ids = self.priority.snapshot();
+        let pending_rows = self.ledger.pending_renditions_prioritized(now.timestamp(), batch_size, &priority_ids).unwrap_or_default();
         let pending_loudness = if pending_rows.len() < batch_size {
             self.ledger.pending_loudness(now.timestamp(), batch_size - pending_rows.len()).unwrap_or_default()
         } else {
@@ -410,25 +541,37 @@ impl Worker {
         }
 
         let sem = Arc::new(Semaphore::new(self.concurrency.max(1)));
+        let active_bg = Arc::new(AtomicUsize::new(0));
         let mut set = JoinSet::new();
 
-        for row in pending_rows {
+        for (idx, row) in pending_rows.into_iter().enumerate() {
             if tokio::time::Instant::now() >= until {
                 break;
             }
             if self.hours.is_some_and(|h| !h.contains((self.clock)().time())) {
                 break;
             }
-            // Wait if live on-demand transcodes are active before dispatching a new background ffmpeg
-            while self.live_transcodes.active_count() > 0 && tokio::time::Instant::now() < until {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+            // Re-check free disk space periodically during large batches so concurrent outputs cannot blow past the guard
+            if idx > 0 && idx % 4 == 0 && !self.has_enough_disk_space((self.clock)()).await {
+                break;
+            }
+            // While live on-demand transcodes are running, throttle background generation to concurrency 1 instead
+            // of halting completely so the song being played finishes generating promptly.
+            while self.live_transcodes.active_count() > 0 && active_bg.load(Ordering::Relaxed) >= 1 && tokio::time::Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if tokio::time::Instant::now() >= until {
+                break;
             }
             let want = { self.known.lock().expect("known songs lock").get(&(row.song_id.clone(), row.version.clone())).cloned() };
             let Some(want) = want else { continue };
             let Ok(permit) = sem.clone().acquire_owned().await else { break };
+            active_bg.fetch_add(1, Ordering::Relaxed);
+            let guard = ActiveGuard(active_bg.clone());
             let worker = self.clone();
             set.spawn(async move {
                 let _permit = permit;
+                let _guard = guard;
                 worker.generate_one(&row, &want).await;
             });
         }
@@ -440,15 +583,21 @@ impl Worker {
             if self.hours.is_some_and(|h| !h.contains((self.clock)().time())) {
                 break;
             }
-            while self.live_transcodes.active_count() > 0 && tokio::time::Instant::now() < until {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+            while self.live_transcodes.active_count() > 0 && active_bg.load(Ordering::Relaxed) >= 1 && tokio::time::Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if tokio::time::Instant::now() >= until {
+                break;
             }
             let want = { self.known.lock().expect("known songs lock").get(&(item.song_id.clone(), item.version.clone())).cloned() };
             let Some(want) = want else { continue };
             let Ok(permit) = sem.clone().acquire_owned().await else { break };
+            active_bg.fetch_add(1, Ordering::Relaxed);
+            let guard = ActiveGuard(active_bg.clone());
             let worker = self.clone();
             set.spawn(async move {
                 let _permit = permit;
+                let _guard = guard;
                 worker.measure_loudness_one(&item, &want).await;
             });
         }
@@ -494,7 +643,8 @@ impl Worker {
         match result {
             Ok(meta) => {
                 let now = (self.clock)().timestamp();
-                if let Err(e) = self.ledger.mark_ready(
+                let health = meta.warning.as_deref().unwrap_or("ok");
+                if let Err(e) = self.ledger.mark_ready_with_health(
                     &row.song_id,
                     &row.version,
                     row.tier,
@@ -503,9 +653,12 @@ impl Worker {
                     meta.channels,
                     meta.total_samples,
                     meta.file_size,
+                    health,
                     now,
                 ) {
                     warn!(song_id = %row.song_id, tier = row.tier.as_str(), "playback library: {e}");
+                } else if let Some(warning) = &meta.warning {
+                    warn!(song_id = %row.song_id, tier = row.tier.as_str(), health = %warning, "playback library: generated rendition with source warning");
                 } else {
                     debug!(song_id = %row.song_id, tier = row.tier.as_str(), bytes = meta.file_size, "playback library: generated rendition");
                 }
@@ -530,11 +683,12 @@ impl Worker {
         };
 
         let input = ffmpeg_input(&input_path).ok_or("source path cannot be passed to ffmpeg")?;
+        let max_dur = max_job_duration(want.duration);
         let args = encode_args(tier, &input, want.dsd, use_dsd_opus_filter, raw_part)?;
-        let encode_stderr = run_ffmpeg(&self.ffmpeg, &args, Some(raw_part)).await?;
-        if !encode_stderr.trim().is_empty() {
-            return Err(format!("source decode reported errors: {}", truncate_health(&encode_stderr)));
-        }
+        let encode_stderr = run_ffmpeg(&self.ffmpeg, &args, Some(raw_part), max_dur).await?;
+        // Non-fatal source warnings (e.g., MP3 trailing Lyrics3/garbage or single bad frame skipped cleanly) still
+        // yield a verified playable rendition, recorded as a `warning:` in the health report instead of failing.
+        let warning = (!encode_stderr.trim().is_empty()).then(|| truncate_health(&format!("warning: {}", encode_stderr.trim())));
 
         match tier {
             Tier::Lossless => {
@@ -547,7 +701,7 @@ impl Worker {
                     return Err("FLAC rendition is empty".into());
                 }
                 verify_duration(flac.duration_secs(), want.duration)?;
-                health_decode(&self.ffmpeg, ready_part).await?;
+                health_decode(&self.ffmpeg, ready_part, max_dur).await?;
                 let check_path = ready_part.to_path_buf();
                 let expected_size = flac.file_size;
                 tokio::task::spawn_blocking(move || sync_and_verify_len(&check_path, expected_size))
@@ -560,6 +714,7 @@ impl Worker {
                     channels: flac.channels,
                     total_samples: flac.total_samples,
                     file_size: flac.file_size,
+                    warning,
                 })
             }
             Tier::VeryHigh | Tier::High | Tier::Normal => {
@@ -571,7 +726,7 @@ impl Worker {
                     return Err("Opus rendition is empty".into());
                 }
                 verify_duration(opus.duration_secs(), want.duration)?;
-                health_decode(&self.ffmpeg, raw_part).await?;
+                health_decode(&self.ffmpeg, raw_part, max_dur).await?;
                 let check_path = raw_part.to_path_buf();
                 let expected_size = opus.file_size;
                 tokio::task::spawn_blocking(move || sync_and_verify_len(&check_path, expected_size))
@@ -584,6 +739,7 @@ impl Worker {
                     channels: opus.channels,
                     total_samples: opus.total_samples,
                     file_size: opus.file_size,
+                    warning,
                 })
             }
         }
@@ -606,7 +762,7 @@ impl Worker {
             return;
         };
         let args = loudness_args(&input);
-        match run_ffmpeg(&self.ffmpeg, &args, None).await {
+        match run_ffmpeg(&self.ffmpeg, &args, None, max_job_duration(want.duration)).await {
             Ok(stderr) => {
                 if Stamp::of(&want.path).ok().as_ref() != Some(&want.stamp) {
                     self.defer_stale_loudness(item);
@@ -654,7 +810,7 @@ impl Worker {
 
     fn record_rendition_error(&self, row: &Row, why: &str) {
         let failures = row.failures + 1;
-        let permanent = failures >= MAX_FAILURES;
+        let permanent = !is_transient_error(why) || failures >= MAX_FAILURES;
         let now = (self.clock)().timestamp();
         let wait = 60i64 << failures.min(8);
         let msg = truncate_health(why);
@@ -668,7 +824,7 @@ impl Worker {
 
     fn record_loudness_error(&self, item: &TrackLoudness, why: &str) {
         let failures = item.failures + 1;
-        let permanent = failures >= MAX_FAILURES;
+        let permanent = !is_transient_error(why) || failures >= MAX_FAILURES;
         let now = (self.clock)().timestamp();
         let wait = 60i64 << failures.min(8);
         let msg = truncate_health(why);
@@ -681,12 +837,32 @@ impl Worker {
     }
 }
 
+/// Distinguishes transient process/I/O failures (worth retrying with backoff) from deterministic source/format
+/// errors that would fail identically on every retry.
+fn is_transient_error(why: &str) -> bool {
+    [
+        "ffmpeg did not start",
+        "ffmpeg wait failed",
+        "ffmpeg stalled",
+        "ffmpeg exceeded maximum runtime",
+        "cannot create folder",
+        "cannot open rendition for sync",
+        "cannot fsync rendition",
+        "cannot stat rendition",
+        "cannot move rendition into place",
+        "did not finish",
+    ]
+    .iter()
+    .any(|needle| why.contains(needle))
+}
+
 struct BuiltMeta {
     sample_rate: u32,
     bit_depth: u8,
     channels: u8,
     total_samples: u64,
     file_size: u64,
+    warning: Option<String>,
 }
 
 fn verify_duration(actual: f64, expected: f64) -> Result<(), String> {
@@ -787,7 +963,7 @@ pub fn loudness_args(input: &str) -> Vec<String> {
 }
 
 /// Decodes a generated rendition end-to-end (`-v error -f null -`) to verify there are no decode errors.
-async fn health_decode(ffmpeg: &Path, file: &Path) -> Result<(), String> {
+async fn health_decode(ffmpeg: &Path, file: &Path, max_duration: Duration) -> Result<(), String> {
     let input = ffmpeg_input(file).ok_or("rendition path cannot be passed to ffmpeg")?;
     let args = vec![
         "-nostdin".into(),
@@ -805,50 +981,162 @@ async fn health_decode(ffmpeg: &Path, file: &Path) -> Result<(), String> {
         "null".into(),
         "-".into(),
     ];
-    let stderr = run_ffmpeg(ffmpeg, &args, None).await.map_err(|e| format!("decode check failed: {e}"))?;
+    let stderr = run_ffmpeg(ffmpeg, &args, None, max_duration).await.map_err(|e| format!("decode check failed: {e}"))?;
     if !stderr.trim().is_empty() {
         return Err(format!("decode check reported errors: {}", truncate_health(&stderr)));
     }
     Ok(())
 }
 
-/// Runs `ffmpeg` at low OS priority (no shell, no `unsafe`), enforcing output size <= 4 GiB and stall timeout.
-/// Returns captured stderr (capped at 64 KiB, keeping the tail where `ebur128` prints `Summary:`).
-async fn run_ffmpeg(ffmpeg: &Path, args: &[String], output_file: Option<&Path>) -> Result<String, String> {
-    run_ffmpeg_with_timeout(ffmpeg, args, output_file, STALL_TIMEOUT).await
+/// Absolute wall-clock ceiling for one background ffmpeg job: `max(3 * duration + 5 min, 10 min)`, or 30 min when
+/// the track duration is unknown.
+pub fn max_job_duration(source_duration_secs: f64) -> Duration {
+    if source_duration_secs.is_finite() && source_duration_secs > 0.0 {
+        Duration::from_secs_f64((source_duration_secs * 3.0 + 300.0).max(600.0))
+    } else {
+        Duration::from_secs(1800)
+    }
 }
 
-/// Runs `ffmpeg` (or any child command) with an explicit stall timeout. Progress on stdout (`-progress pipe:1`),
-/// stderr, or `output_file` growth refreshes the stall timer so legitimate long tracks never time out while hung
-/// processes are still killed after `stall_timeout` of silence.
-pub async fn run_ffmpeg_with_timeout(
+/// Tracks strictly advancing progress from ffmpeg's `-progress pipe:1` output.
+/// Repeated heartbeats with unchanged `out_time_us`/`out_time_ms`/`total_size` (emitted every 0.5 s by ffmpeg 7
+/// even when decoding is stuck) do NOT refresh the stall timer.
+#[derive(Default)]
+struct ProgressTracker {
+    max_time_us: i64,
+    has_time: bool,
+    max_total_size: u64,
+}
+
+impl ProgressTracker {
+    fn feed_line(&mut self, line: &str) -> bool {
+        let Some((key, raw)) = line.trim().split_once('=') else { return false };
+        let val = raw.trim();
+        match key.trim() {
+            "out_time_us" | "out_time_ms" => {
+                if let Ok(us) = val.parse::<i64>() {
+                    if us > 0 && (!self.has_time || us > self.max_time_us) {
+                        self.has_time = true;
+                        self.max_time_us = us;
+                        return true;
+                    }
+                }
+                false
+            }
+            "total_size" => {
+                if let Ok(bytes) = val.parse::<u64>() {
+                    if bytes > self.max_total_size {
+                        self.max_total_size = bytes;
+                        return true;
+                    }
+                }
+                false
+            }
+            "progress" => val == "end",
+            _ => false,
+        }
+    }
+}
+
+async fn pump_progress<R: tokio::io::AsyncRead + Unpin>(reader: R, progress_ticks: Arc<AtomicU64>) {
+    use tokio::io::AsyncBufReadExt;
+    let mut lines = tokio::io::BufReader::new(reader).lines();
+    let mut tracker = ProgressTracker::default();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if tracker.feed_line(&line) {
+            progress_ticks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WatchdogStop {
+    Stalled,
+    MaxDuration,
+    OutputTooLarge,
+}
+
+async fn watch_future<F, T>(
+    wait_fut: F,
+    progress_ticks: &AtomicU64,
+    output_file: Option<&Path>,
+    stall_timeout: Duration,
+    max_duration: Duration,
+) -> Result<T, WatchdogStop>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(wait_fut);
+    let poll_step = stall_timeout.min(max_duration).min(Duration::from_millis(250)).max(Duration::from_millis(20));
+    let started = tokio::time::Instant::now();
+    let mut last_progress = started;
+    let mut last_size = 0u64;
+    let mut last_ticks = progress_ticks.load(Ordering::Relaxed);
+    loop {
+        match tokio::time::timeout(poll_step, &mut wait_fut).await {
+            Ok(done) => return Ok(done),
+            Err(_) => {
+                let cur_ticks = progress_ticks.load(Ordering::Relaxed);
+                if cur_ticks != last_ticks {
+                    last_ticks = cur_ticks;
+                    last_progress = tokio::time::Instant::now();
+                }
+                if let Some(path) = output_file {
+                    if let Ok(meta) = std::fs::metadata(path) {
+                        let size = meta.len();
+                        if size > MAX_OUTPUT_BYTES {
+                            return Err(WatchdogStop::OutputTooLarge);
+                        }
+                        if size > last_size {
+                            last_size = size;
+                            last_progress = tokio::time::Instant::now();
+                        }
+                    }
+                }
+                if started.elapsed() >= max_duration {
+                    return Err(WatchdogStop::MaxDuration);
+                }
+                if last_progress.elapsed() >= stall_timeout {
+                    return Err(WatchdogStop::Stalled);
+                }
+            }
+        }
+    }
+}
+
+/// Runs `ffmpeg` at low OS priority (no shell), enforcing output size <= 4 GiB, stall timeout on real progress, and
+/// absolute wall-clock ceiling. Returns captured stderr (capped at 64 KiB, keeping the tail where `ebur128` prints
+/// `Summary:`).
+async fn run_ffmpeg(ffmpeg: &Path, args: &[String], output_file: Option<&Path>, max_duration: Duration) -> Result<String, String> {
+    run_ffmpeg_with_limits(ffmpeg, args, output_file, STALL_TIMEOUT, max_duration).await
+}
+
+/// Runs `ffmpeg` (or any child command) with explicit stall timeout and absolute wall-clock ceiling. Only strictly
+/// advancing `-progress pipe:1` metrics (`out_time_us`, `out_time_ms`, `total_size`, or `progress=end`) or on-disk
+/// `output_file` growth refresh the stall timer; stderr output and repeated stuck heartbeats do not.
+pub async fn run_ffmpeg_with_limits(
     ffmpeg: &Path,
     args: &[String],
     output_file: Option<&Path>,
     stall_timeout: Duration,
+    max_duration: Duration,
 ) -> Result<String, String> {
     let mut command = build_low_priority_command(ffmpeg, args);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = command.spawn().map_err(|e| format!("ffmpeg did not start: {e}"))?;
-    let mut stdout = child.stdout.take();
+    let stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
-    let activity = Arc::new(AtomicU64::new(0));
+    let progress_ticks = Arc::new(AtomicU64::new(0));
 
-    let out_activity = activity.clone();
+    let out_ticks = progress_ticks.clone();
     let stdout_task = tokio::spawn(async move {
-        if let Some(ref mut out) = stdout {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n) = out.read(&mut chunk).await {
-                if n == 0 {
-                    break;
-                }
-                out_activity.fetch_add(1, Ordering::Relaxed);
-            }
+        if let Some(out) = stdout {
+            pump_progress(out, out_ticks).await;
         }
     });
 
-    // Keep the last 64 KiB of stderr so ebur128's final Summary is never truncated on long tracks
-    let err_activity = activity.clone();
+    // Keep the last 64 KiB of stderr so ebur128's final Summary is never truncated on long tracks.
+    // Stderr bytes never refresh the stall timer.
     let stderr_task = tokio::spawn(async move {
         const CAP: usize = 64 << 10;
         let mut buf_all = Vec::new();
@@ -858,7 +1146,6 @@ pub async fn run_ffmpeg_with_timeout(
                 if n == 0 {
                     break;
                 }
-                err_activity.fetch_add(1, Ordering::Relaxed);
                 buf_all.extend_from_slice(&chunk[..n]);
                 if buf_all.len() > CAP * 2 {
                     let drop_n = buf_all.len() - CAP;
@@ -869,41 +1156,23 @@ pub async fn run_ffmpeg_with_timeout(
         String::from_utf8_lossy(&buf_all).into_owned()
     });
 
-    let poll_step = stall_timeout.min(Duration::from_millis(250)).max(Duration::from_millis(20));
-    let mut last_progress = tokio::time::Instant::now();
-    let mut last_size = 0u64;
-    let mut last_activity = 0u64;
-    let status = loop {
-        match tokio::time::timeout(poll_step, child.wait()).await {
-            Ok(Ok(status)) => break status,
-            Ok(Err(e)) => {
-                let _ = child.kill().await;
-                return Err(format!("ffmpeg wait failed: {e}"));
-            }
-            Err(_) => {
-                let cur_activity = activity.load(Ordering::Relaxed);
-                if cur_activity != last_activity {
-                    last_activity = cur_activity;
-                    last_progress = tokio::time::Instant::now();
-                }
-                if let Some(path) = output_file {
-                    if let Ok(meta) = std::fs::metadata(path) {
-                        let size = meta.len();
-                        if size > MAX_OUTPUT_BYTES {
-                            let _ = child.kill().await;
-                            return Err("ffmpeg output exceeded 4 GiB limit".into());
-                        }
-                        if size != last_size {
-                            last_size = size;
-                            last_progress = tokio::time::Instant::now();
-                        }
-                    }
-                }
-                if last_progress.elapsed() >= stall_timeout {
-                    let _ = child.kill().await;
-                    return Err("ffmpeg stalled".into());
-                }
-            }
+    let status = match watch_future(child.wait(), &progress_ticks, output_file, stall_timeout, max_duration).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            return Err(format!("ffmpeg wait failed: {e}"));
+        }
+        Err(WatchdogStop::OutputTooLarge) => {
+            let _ = child.kill().await;
+            return Err("ffmpeg output exceeded 4 GiB limit".into());
+        }
+        Err(WatchdogStop::MaxDuration) => {
+            let _ = child.kill().await;
+            return Err("ffmpeg exceeded maximum runtime".into());
+        }
+        Err(WatchdogStop::Stalled) => {
+            let _ = child.kill().await;
+            return Err("ffmpeg stalled".into());
         }
     };
 
@@ -939,12 +1208,12 @@ fn build_low_priority_command(ffmpeg: &Path, args: &[String]) -> tokio::process:
         match (ionice, nice) {
             (Some(io), Some(n)) => {
                 let mut cmd = tokio::process::Command::new(io);
-                cmd.args(["-c", "3"]).arg(n).args(["-n", "10"]).arg(ffmpeg).args(args);
+                cmd.args(["-t", "-c", "2", "-n", "7"]).arg(n).args(["-n", "10"]).arg(ffmpeg).args(args);
                 cmd
             }
             (Some(io), None) => {
                 let mut cmd = tokio::process::Command::new(io);
-                cmd.args(["-c", "3"]).arg(ffmpeg).args(args);
+                cmd.args(["-t", "-c", "2", "-n", "7"]).arg(ffmpeg).args(args);
                 cmd
             }
             (None, Some(n)) => {
@@ -978,30 +1247,32 @@ pub fn library_fingerprint(db: &Db) -> Result<(i64, String), String> {
 
 /// Scans Navidrome's `media_file` table for non-missing songs whose paths stay inside their library folder.
 pub fn scan_library(db: &Db) -> Result<Vec<WantedSong>, String> {
-    type DbRow = (String, String, String, String, Option<i64>, f64, String, String);
+    type DbRow = (String, String, String, String, Option<i64>, i64, String, f64, String, String);
     let rows: Vec<DbRow> = db
         .read_blocking(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.path, coalesce(m.suffix, ''), coalesce(m.codec, ''), m.bit_depth,
+                        coalesce(m.bit_rate, 0), coalesce(m.probe_data, ''),
                         coalesce(m.duration, 0), coalesce(m.album_id, ''), l.path
                  FROM media_file m
                  JOIN library l ON l.id = m.library_id
                  WHERE m.missing = 0",
             )?;
-            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?;
+            let mapped =
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?;
             mapped.collect()
         })
         .map_err(|e| format!("cannot read Navidrome's library: {e}"))?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for (song_id, rel_path, suffix, codec, bit_depth, duration, album_id, lib_path) in rows {
+    for (song_id, rel_path, suffix, codec, bit_depth, bit_rate, probe_data, duration, album_id, lib_path) in rows {
         if song_id.is_empty() || !song_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') || !inside_library(&rel_path) {
             continue;
         }
         let path = Path::new(&lib_path).join(&rel_path);
         let Ok(stamp) = Stamp::of(&path) else { continue };
         let version = stamp.version();
-        let lossless = is_lossless_source(&suffix, &codec, bit_depth);
+        let lossless = is_lossless_song(&suffix, &codec, bit_depth, bit_rate, &probe_data);
         let dsd = is_dsd_source(&suffix, &codec);
         out.push(WantedSong { song_id, version, album_id, path, suffix, codec, bit_depth, duration, lossless, dsd, stamp });
     }
@@ -1060,11 +1331,7 @@ pub fn available_disk_bytes(path: &Path) -> Option<u64> {
 /// Flushes file data to disk and verifies its exact non-zero length before atomically renaming it into place.
 fn sync_and_verify_len(path: &Path, expected_len: u64) -> Result<(), String> {
     // Open with write access (without truncating) because Windows FlushFileBuffers requires GENERIC_WRITE.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|e| format!("cannot open rendition for sync: {e}"))?;
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(path).map_err(|e| format!("cannot open rendition for sync: {e}"))?;
     file.sync_all().map_err(|e| format!("cannot fsync rendition: {e}"))?;
     let actual = file.metadata().map_err(|e| format!("cannot stat rendition: {e}"))?.len();
     if actual == 0 || actual != expected_len {
@@ -1073,35 +1340,91 @@ fn sync_and_verify_len(path: &Path, expected_len: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes regular non-`.part` files inside `root` that are not tracked by any row in `sonus-renditions.db`.
-fn cleanup_orphan_files(root: &Path, tracked: &HashSet<PathBuf>) -> usize {
-    let Ok(entries) = std::fs::read_dir(root) else { return 0 };
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            removed += cleanup_orphan_files(&path, tracked);
-        } else if path.is_file() {
-            if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".part")) {
+/// Scans exact depth-2 `<root>/<shard>/<file>` entries without following symlinks and returns untracked files whose
+/// names strictly match `<song_id>_<16 lower hex>_<tier>.<ext>` as `(norm_key, rel_path, song_id)`.
+pub fn find_orphan_renditions(root: &Path, tracked_keys: &HashSet<String>, case_insensitive: bool) -> Vec<(String, String, String)> {
+    let Ok(shards) = std::fs::read_dir(root) else { return Vec::new() };
+    let mut found = Vec::new();
+    for shard_entry in shards.flatten() {
+        let shard_path = shard_entry.path();
+        let Ok(shard_meta) = std::fs::symlink_metadata(&shard_path) else { continue };
+        let shard_ft = shard_meta.file_type();
+        if shard_ft.is_symlink() || !shard_ft.is_dir() {
+            continue;
+        }
+        let Some(shard_name) = shard_entry.file_name().to_str().map(str::to_string) else { continue };
+        let Ok(files) = std::fs::read_dir(&shard_path) else { continue };
+        for file_entry in files.flatten() {
+            let file_path = file_entry.path();
+            let Ok(file_meta) = std::fs::symlink_metadata(&file_path) else { continue };
+            let file_ft = file_meta.file_type();
+            if file_ft.is_symlink() || !file_ft.is_file() {
                 continue;
             }
-            if !tracked.contains(&path) && std::fs::remove_file(&path).is_ok() {
-                removed += 1;
+            let Some(file_name) = file_entry.file_name().to_str().map(str::to_string) else { continue };
+            let Some((song_id, _, _)) = parse_rendition_filename(&shard_name, &file_name, case_insensitive) else {
+                continue;
+            };
+            let norm = orphan_norm_key(&shard_name, &file_name, case_insensitive);
+            if !tracked_keys.contains(&norm) {
+                found.push((norm, format!("{shard_name}/{file_name}"), song_id));
             }
         }
     }
-    removed
+    found
 }
 
-/// Removes leftover `*.part` files from interrupted runs on startup.
-fn cleanup_part_files(root: &Path) {
-    let Ok(entries) = std::fs::read_dir(root) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            cleanup_part_files(&path);
-        } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".part")) {
-            let _ = std::fs::remove_file(&path);
+/// Unlinks one verified depth-2 orphan rendition file without following symlinks on either the shard or the file.
+fn remove_safe_orphan(root: &Path, rel_path: &str, case_insensitive: bool) -> bool {
+    let Some((shard, file)) = rel_path.split_once('/') else { return false };
+    if file.contains('/') || file.contains('\\') || shard.contains('\\') {
+        return false;
+    }
+    if parse_rendition_filename(shard, file, case_insensitive).is_none() {
+        return false;
+    }
+    let shard_path = root.join(shard);
+    let Ok(shard_meta) = std::fs::symlink_metadata(&shard_path) else { return false };
+    if shard_meta.file_type().is_symlink() || !shard_meta.file_type().is_dir() {
+        return false;
+    }
+    let file_path = shard_path.join(file);
+    let Ok(file_meta) = std::fs::symlink_metadata(&file_path) else { return false };
+    if file_meta.file_type().is_symlink() || !file_meta.file_type().is_file() {
+        return false;
+    }
+    std::fs::remove_file(&file_path).is_ok()
+}
+
+/// Removes leftover rendition `*.part` files from interrupted runs on startup (exact depth 2, strict filename match,
+/// never following symlinks).
+pub fn cleanup_part_files(root: &Path) {
+    cleanup_part_files_with_case(root, FS_CASE_INSENSITIVE);
+}
+
+fn cleanup_part_files_with_case(root: &Path, case_insensitive: bool) {
+    let Ok(shards) = std::fs::read_dir(root) else { return };
+    for shard_entry in shards.flatten() {
+        let shard_path = shard_entry.path();
+        let Ok(shard_meta) = std::fs::symlink_metadata(&shard_path) else { continue };
+        let shard_ft = shard_meta.file_type();
+        if shard_ft.is_symlink() || !shard_ft.is_dir() {
+            continue;
+        }
+        let Some(shard_name) = shard_entry.file_name().to_str().map(str::to_string) else { continue };
+        let Ok(files) = std::fs::read_dir(&shard_path) else { continue };
+        for file_entry in files.flatten() {
+            let file_path = file_entry.path();
+            let Ok(file_meta) = std::fs::symlink_metadata(&file_path) else { continue };
+            let file_ft = file_meta.file_type();
+            if file_ft.is_symlink() || !file_ft.is_file() {
+                continue;
+            }
+            let os_name = file_entry.file_name();
+            let Some(file_name) = os_name.to_str() else { continue };
+            if is_rendition_part_filename(&shard_name, file_name, case_insensitive) {
+                let _ = std::fs::remove_file(&file_path);
+            }
         }
     }
 }
@@ -1137,26 +1460,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stall_timeout_kills_silent_process_and_keeps_active_progress_alive() {
+    async fn watchdog_kills_stuck_heartbeats_keeps_advancing_progress_and_enforces_wall_clock_ceiling() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Repeated stuck heartbeats (identical out_time_us / total_size like hung ffmpeg 7) MUST still stall!
+        let (mut tx, rx) = tokio::io::duplex(1024);
+        let ticks = Arc::new(AtomicU64::new(0));
+        let pump = tokio::spawn(pump_progress(rx, ticks.clone()));
+        let writer = tokio::spawn(async move {
+            let _ = tx.write_all(b"out_time_us=100000\ntotal_size=4096\nprogress=continue\n").await;
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let _ = tx.write_all(b"out_time_us=100000\nout_time_ms=100000\ntotal_size=4096\nprogress=continue\n").await;
+            }
+        });
+        let stuck = watch_future(std::future::pending::<()>(), &ticks, None, Duration::from_millis(120), Duration::from_secs(5)).await;
+        assert_eq!(stuck, Err(WatchdogStop::Stalled), "repeated identical progress heartbeats must still trip stall timeout");
+        writer.abort();
+        pump.abort();
+
+        // 2. Strictly advancing out_time_us keeps the job alive past stall_timeout and completes cleanly!
+        let (mut tx, rx) = tokio::io::duplex(1024);
+        let ticks = Arc::new(AtomicU64::new(0));
+        let pump = tokio::spawn(pump_progress(rx, ticks.clone()));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            for i in 1..=8 {
+                let line = format!("out_time_us={}\nprogress=continue\n", i * 100_000);
+                let _ = tx.write_all(line.as_bytes()).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            let _ = tx.write_all(b"progress=end\n").await;
+            let _ = done_tx.send(());
+        });
+        let active = watch_future(done_rx, &ticks, None, Duration::from_millis(150), Duration::from_secs(5)).await;
+        assert!(active.is_ok(), "strictly advancing out_time_us must keep job alive: {active:?}");
+        let _ = pump.await;
+
+        // 3. Even if progress keeps advancing, absolute max_duration wall-clock ceiling kills the job!
+        let (mut tx, rx) = tokio::io::duplex(1024);
+        let ticks = Arc::new(AtomicU64::new(0));
+        let pump = tokio::spawn(pump_progress(rx, ticks.clone()));
+        let writer = tokio::spawn(async move {
+            for i in 1..=50 {
+                let line = format!("out_time_us={}\nprogress=continue\n", i * 100_000);
+                let _ = tx.write_all(line.as_bytes()).await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        let ceiling = watch_future(std::future::pending::<()>(), &ticks, None, Duration::from_secs(5), Duration::from_millis(160)).await;
+        assert_eq!(ceiling, Err(WatchdogStop::MaxDuration), "absolute wall-clock ceiling must fire even with active progress");
+        writer.abort();
+        pump.abort();
+    }
+
+    #[tokio::test]
+    async fn stall_timeout_kills_hung_child_process() {
         #[cfg(windows)]
-        let (prog, hang_args, active_args) = (
-            PathBuf::from("powershell"),
-            vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep -Milliseconds 1500".into()],
-            vec!["-NoProfile".into(), "-Command".into(), "1..6 | ForEach-Object { Write-Output \"out_time_us=$($_ * 100000)\"; Start-Sleep -Milliseconds 90 }".into()],
-        );
+        let (prog, hang_args) = (PathBuf::from("powershell"), vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep -Seconds 10".into()]);
         #[cfg(unix)]
-        let (prog, hang_args, active_args) = (
-            PathBuf::from("sh"),
-            vec!["-c".into(), "sleep 1.5".into()],
-            vec!["-c".into(), "for i in 1 2 3 4 5 6; do echo out_time_us=${i}00000; sleep 0.09; done".into()],
-        );
+        let (prog, hang_args) = (PathBuf::from("sh"), vec!["-c".into(), "sleep 10".into()]);
 
-        let err = run_ffmpeg_with_timeout(&prog, &hang_args, None, Duration::from_millis(250)).await.unwrap_err();
+        let err = run_ffmpeg_with_limits(&prog, &hang_args, None, Duration::from_millis(250), Duration::from_secs(5)).await.unwrap_err();
         assert!(err.contains("stalled"), "expected stalled error, got: {err}");
+    }
 
-        // Active process runs ~540 ms total (> 300 ms timeout) while emitting stdout progress every ~90 ms: must succeed!
-        let ok = run_ffmpeg_with_timeout(&prog, &active_args, None, Duration::from_millis(350)).await;
-        assert!(ok.is_ok(), "active progress should reset stall timeout: {ok:?}");
+    #[test]
+    fn max_job_duration_scales_with_track_length_and_handles_unknown() {
+        assert_eq!(max_job_duration(0.0), Duration::from_secs(1800));
+        assert_eq!(max_job_duration(60.0), Duration::from_secs(600));
+        assert_eq!(max_job_duration(300.0), Duration::from_secs(1200));
+        assert_eq!(max_job_duration(3600.0), Duration::from_secs(11_100));
     }
 
     #[test]
@@ -1166,5 +1540,54 @@ mod tests {
         assert!(verify_duration(179.85, 180.00).is_err());
         assert!(verify_duration(0.0, 180.00).is_err());
         assert!(verify_duration(12.5, 0.0).is_ok(), "unscanned source duration=0 skips diff check");
+    }
+
+    #[test]
+    fn orphan_scan_honors_exact_grammar_and_case_rules() {
+        let dir = std::env::temp_dir().join(format!("sonus-orphan-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shard = dir.join("aB");
+        std::fs::create_dir_all(&shard).unwrap();
+        // Both aB1 and AB2 stored inside directory "aB" (as happens on Windows/macOS when aB is created first)
+        std::fs::write(shard.join("aB1_0123456789abcdef_lossless.flac"), b"ok").unwrap();
+        std::fs::write(shard.join("AB2_0123456789abcdef_lossless.flac"), b"ok").unwrap();
+        // Genuine orphan in "aB"
+        std::fs::write(shard.join("AB3_0123456789abcdef_high.ogg"), b"orphan").unwrap();
+        // Foreign file
+        std::fs::write(shard.join("cover.jpg"), b"img").unwrap();
+
+        let tracked_ci: HashSet<String> =
+            [orphan_norm_key("aB", "aB1_0123456789abcdef_lossless.flac", true), orphan_norm_key("AB", "AB2_0123456789abcdef_lossless.flac", true)]
+                .into_iter()
+                .collect();
+        let found_ci = find_orphan_renditions(&dir, &tracked_ci, true);
+        assert_eq!(found_ci.len(), 1, "only AB3 should be orphaned in case-insensitive mode: {found_ci:?}");
+        assert_eq!(found_ci[0].2, "AB3");
+
+        // In case-sensitive mode, AB2/AB3 inside shard "aB" do not match expected shard "AB", so neither is touched
+        let tracked_cs: HashSet<String> = [orphan_norm_key("aB", "aB1_0123456789abcdef_lossless.flac", false)].into_iter().collect();
+        let found_cs = find_orphan_renditions(&dir, &tracked_cs, false);
+        assert!(found_cs.is_empty(), "mismatched shard case is ignored in case-sensitive mode: {found_cs:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_debounce_catches_mid_reconcile_changes_and_waits_for_stability() {
+        let mut d = ReconcileDebounce::default();
+        let t0 = tokio::time::Instant::now();
+        // Library initially empty; reconcile started when count=0, song arrived during reconcile -> count=1 right after
+        d.record_reconciled(Some((0, "".into())), t0);
+        assert!(!d.observe((1, "t1".into()), t0 + Duration::from_secs(1)), "first observation starts empty-library debounce");
+        assert!(!d.observe((1, "t1".into()), t0 + Duration::from_secs(4)), "not yet stable for 5s");
+        assert!(d.observe((1, "t1".into()), t0 + Duration::from_secs(7)), "stable for >5s from empty -> triggers reconcile");
+
+        // Now library is populated (count=10). Ongoing scan changes fingerprint every 10s -> must NOT trigger early!
+        let t1 = t0 + Duration::from_secs(10);
+        d.record_reconciled(Some((10, "t10".into())), t1);
+        assert!(!d.observe((11, "t11".into()), t1 + Duration::from_secs(10)));
+        assert!(!d.observe((12, "t12".into()), t1 + Duration::from_secs(20)), "changing fingerprint resets debounce");
+        assert!(!d.observe((12, "t12".into()), t1 + Duration::from_secs(45)), "only 25s stable so far (< 30s)");
+        assert!(d.observe((12, "t12".into()), t1 + Duration::from_secs(51)), "stable >=30s and >=30s since last reconcile");
     }
 }

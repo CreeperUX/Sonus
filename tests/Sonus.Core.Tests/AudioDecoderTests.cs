@@ -273,6 +273,7 @@ public sealed class AudioDecoderTests
     [Theory]
     [InlineData(44100, 48000)]
     [InlineData(96000, 48000)]
+    [InlineData(192000, 48000)]
     public void SincResampler_FrequencyResponseIsFlatWithinHalfDbAcross20HzTo20kHz(int inRate, int outRate)
     {
         double[] freqs = [20, 100, 1000, 5000, 10000, 15000, 18000, 19000, 20000];
@@ -318,8 +319,8 @@ public sealed class AudioDecoderTests
             Assert.InRange(db, -0.5, 0.5);
         }
 
-        // Also verify stopband anti-aliasing rejection when downsampling 96 -> 48 kHz (30 kHz tone > 24 kHz Nyquist)
-        if (inRate == 96000 && outRate == 48000)
+        // Also verify stopband anti-aliasing rejection when downsampling hi-res -> 48 kHz (30 kHz tone > 24 kHz Nyquist)
+        if (inRate >= 96000 && outRate == 48000)
         {
             int inFrames = (int)(inRate * 0.35);
             byte[] wav = BuildWav(inRate, 2, 32, ieeeFloat: true, inFrames,
@@ -349,6 +350,101 @@ public sealed class AudioDecoderTests
         // Confirm passband flatness relative to 1 kHz as well
         Assert.InRange(refDb, -0.05, 0.05);
         Console.WriteLine($"[RESAMPLER {inRate}->{outRate}] " + string.Join(", ", report));
+    }
+
+    [Fact]
+    public void GaplessPipeline_ResampledSameRateSeam_HasNoAmplitudeDip()
+    {
+        // Two consecutive 44.1 kHz tracks carrying a phase-continuous 1000 Hz sine wave, resampled to 48 kHz.
+        // With the single continuous SincResamplingSampleProvider placed after the splice, there must be NO
+        // zero-padded FIR dip (~3 ms / -6 dB) across the track A -> track B seam!
+        const int inRate = 44100;
+        const int outRate = 48000;
+        const int framesA = 22050; // 0.5 s
+        const int framesB = 22050; // 0.5 s
+        const double freq = 1000.0;
+        const double amp = 0.5;
+
+        byte[] wavA = BuildWav(inRate, 2, 32, ieeeFloat: true, framesA,
+            (f, _) => (float)(amp * Math.Sin(2.0 * Math.PI * freq * f / inRate)));
+        byte[] wavB = BuildWav(inRate, 2, 32, ieeeFloat: true, framesB,
+            (f, _) => (float)(amp * Math.Sin(2.0 * Math.PI * freq * (framesA + f) / inRate)));
+
+        using var decA = new WavDecoder(new MemoryStream(wavA), ownsStream: true);
+        using var decB = new WavDecoder(new MemoryStream(wavB), ownsStream: true);
+        using var pipe = new GaplessAudioPipeline(outRate, 2);
+        pipe.SetCurrent(new DecodedTrack("track-A", decA));
+        pipe.SetNext(new DecodedTrack("track-B", decB));
+
+        var allSamples = new List<float>(outRate * 2 + 4096);
+        var recordedTransitions = new List<(int GlobalFrame, string Id)>();
+        float[] chunk = new float[1024 * 2];
+        var chunkTr = new List<TrackTransition>();
+        while (true)
+        {
+            chunkTr.Clear();
+            int baseOutFrame = allSamples.Count / 2;
+            int n = pipe.Read(chunk, chunkTr);
+            if (n == 0) break;
+            for (int i = 0; i < n; i++) allSamples.Add(chunk[i]);
+            foreach (var tr in chunkTr)
+                recordedTransitions.Add((baseOutFrame + tr.OutputFrameOffset, tr.NewTrack.Id));
+        }
+
+        // Transition must fire once right around frame 24000 (0.5 s at 48 kHz)
+        Assert.Single(recordedTransitions);
+        Assert.Equal("track-B", recordedTransitions[0].Id);
+        Assert.InRange(recordedTransitions[0].GlobalFrame, 23980, 24020);
+
+        // Measure 1 ms (48-frame = exactly 1 full 1000 Hz cycle!) sliding RMS across +/-20 ms around the seam
+        double expectedRms = amp / Math.Sqrt(2.0);
+        double minDb = double.PositiveInfinity;
+        double maxDb = double.NegativeInfinity;
+        const int win = 48;
+        for (int start = 24000 - 960; start <= 24000 + 960 - win; start += 12)
+        {
+            double sumSq = 0;
+            for (int f = start; f < start + win; f++)
+            {
+                double s = allSamples[f * 2];
+                sumSq += s * s;
+            }
+            double rms = Math.Sqrt(sumSq / win);
+            double db = 20.0 * Math.Log10(rms / expectedRms);
+            if (db < minDb) minDb = db;
+            if (db > maxDb) maxDb = db;
+        }
+        Console.WriteLine($"[GAPLESS SEAM 44.1k->48k] min={minDb:+0.000;-0.000;0.000}dB, max={maxDb:+0.000;-0.000;0.000}dB, transitionFrame={recordedTransitions[0].GlobalFrame}");
+        Assert.InRange(minDb, -0.05, 0.05);
+        Assert.InRange(maxDb, -0.05, 0.05);
+    }
+
+    [Fact]
+    public void GaplessPipeline_MixedSampleRates_TransitionsCleanly()
+    {
+        // Mixed-rate transition: 44.1 kHz -> 96 kHz into 48 kHz output must still splice and emit transition cleanly
+        byte[] wavA = BuildWav(44100, 2, 16, false, 4410, (f, _) => 0.4f * MathF.Sin(2 * MathF.PI * 440f * f / 44100f));
+        byte[] wavB = BuildWav(96000, 2, 16, false, 9600, (f, _) => 0.4f * MathF.Sin(2 * MathF.PI * 880f * f / 96000f));
+        using var decA = new WavDecoder(new MemoryStream(wavA), ownsStream: true);
+        using var decB = new WavDecoder(new MemoryStream(wavB), ownsStream: true);
+        using var pipe = new GaplessAudioPipeline(48000, 2);
+        pipe.SetCurrent(new DecodedTrack("a-44k", decA));
+        pipe.SetNext(new DecodedTrack("b-96k", decB));
+
+        int totalFrames = 0;
+        var seen = new List<string>();
+        float[] chunk = new float[1024 * 2];
+        var tr = new List<TrackTransition>();
+        while (true)
+        {
+            tr.Clear();
+            int n = pipe.Read(chunk, tr);
+            if (n == 0) break;
+            totalFrames += n / 2;
+            foreach (var t in tr) seen.Add(t.NewTrack.Id);
+        }
+        Assert.Single(seen, "b-96k");
+        Assert.InRange(totalFrames, 9400, 9800); // ~0.2 s at 48 kHz = 9600 frames
     }
 
     [Fact]
@@ -515,12 +611,35 @@ public sealed class AudioDecoderTests
             Assert.True(stream.TotalBytesFetched < mp3.Length / 2,
                 $"CBR MP3 without Xing fetched {stream.TotalBytesFetched}/{mp3.Length} bytes on open — full-file scan regression!");
 
-            // Seeking to 6.0 s jumps via byte offset without scanning from start
+            // Seeking to 6.0 s jumps via byte offset without scanning from start, reporting the actual landed frame
             dec.SeekSample(44100 * 6);
-            Assert.Equal(44100 * 6, dec.CurrentSample);
+            Assert.InRange(dec.CurrentSample, 44100 * 6 - 2304, 44100 * 6 + 2304);
             float[] mid = new float[2048 * 2];
             Assert.Equal(mid.Length, dec.ReadFloats(mid));
             Assert.Contains(mid, x => MathF.Abs(x) > 0.05f);
+        }
+
+        // 1b. Large embedded ID3v2 artwork (400 KB) is skipped via Range seek on open rather than downloaded
+        int id3PayloadLen = 400 * 1024;
+        byte[] id3Tag = new byte[10 + id3PayloadLen];
+        "ID3"u8.CopyTo(id3Tag);
+        id3Tag[3] = 3; // ID3v2.3
+        id3Tag[6] = (byte)((id3PayloadLen >> 21) & 0x7F);
+        id3Tag[7] = (byte)((id3PayloadLen >> 14) & 0x7F);
+        id3Tag[8] = (byte)((id3PayloadLen >> 7) & 0x7F);
+        id3Tag[9] = (byte)(id3PayloadLen & 0x7F);
+        byte[] mp3WithCover = [.. id3Tag, .. mp3];
+        using (var coverServer = new LoopbackAudioServer(mp3WithCover, () => false))
+        using (var stream = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{coverServer.Port}/range"), initialProbeOnly: true))
+        using (var dec = new Mp3Decoder(stream))
+        {
+            Assert.Equal(44100, dec.SampleRate);
+            float[] first = new float[2048 * 2];
+            Assert.Equal(first.Length, dec.ReadFloats(first));
+            Assert.Contains(first, x => MathF.Abs(x) > 0.05f);
+            // Skipped the middle ~336 KB of ID3v2 artwork via Range seek (only initial 64 KB + probe + post-ID3 audio)
+            Assert.True(stream.TotalBytesFetched < mp3WithCover.Length - 200 * 1024,
+                $"Large ID3v2 artwork was not skipped via Range seek: fetched {stream.TotalBytesFetched}/{mp3WithCover.Length}");
         }
 
         // 2. Corrupting a slice in the middle must not truncate playback
@@ -557,15 +676,15 @@ public sealed class AudioDecoderTests
         using (var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/ignore-range")))
         {
             Assert.True(s.CanSeek);
-            // ProbeMode read at offset > 0 must NOT cache byte 0 at a non-zero block
+            // ProbeMode read at offset > 0 must NOT cache byte 0 at a non-zero block (throws IOException subclass, not "unsupported format")
             s.ProbeMode = true;
             s.Seek(256 * 1024, SeekOrigin.Begin);
-            Assert.Throws<NotSupportedException>(() => s.Read(new byte[64]));
+            Assert.Throws<HttpRangeNotHonoredException>(() => s.Read(new byte[64]));
 
-            // Sequential seek past MaxDiscardSkipBytes (256 KB) must fail cleanly rather than discarding megabytes
+            // Sequential seek past MaxDiscardSkipBytes (256 KB) must fail cleanly as HttpRangeNotHonoredException
             s.ProbeMode = false;
             s.Seek(400 * 1024, SeekOrigin.Begin);
-            Assert.Throws<NotSupportedException>(() => s.Read(new byte[64]));
+            Assert.Throws<HttpRangeNotHonoredException>(() => s.Read(new byte[64]));
         }
 
         // 2. Stalled connection must time out promptly via ReadTimeout rather than hanging forever
@@ -578,6 +697,69 @@ public sealed class AudioDecoderTests
             var sw = Stopwatch.StartNew();
             Assert.Throws<IOException>(() => s.Read(new byte[1024]));
             Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"Stalled read took too long: {sw.Elapsed}");
+        }
+    }
+
+    [Fact]
+    public async Task HttpAudioStream_OpenRetriesTransientErrors_SendsIfRangeEtag_PrefetchesAhead_AndFastAbortsOnSeek()
+    {
+        byte[] payload = new byte[512 * 1024];
+        for (int i = 0; i < payload.Length; i++) payload[i] = (byte)((i * 17 + 3) & 0xFF);
+
+        using var server = new LoopbackAudioServer(payload, () => false);
+        using var http = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.None });
+
+        // 1. OpenAsync retries transient 503 errors (2 failures -> 3rd attempt succeeds)
+        using (var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/flaky-open")))
+        {
+            Assert.Equal(payload.Length, s.Length);
+            Assert.Equal("\"v1-lossless\"", s.Metadata.ETag);
+        }
+
+        // 2. Background 1 MB compressed read-ahead prefetches ahead once sequential reading passes the 64 KB prefix
+        using (var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/range")))
+        {
+            byte[] buf = new byte[64 * 1024];
+            Assert.Equal(buf.Length, s.Read(buf)); // drains 64 KB header prefix
+            byte[] firstSeq = new byte[1024];
+            Assert.Equal(firstSeq.Length, s.Read(firstSeq)); // starts PrefetchSession background pump
+            // Wait briefly without calling Read(): background pump must proactively fetch ahead into the 1 MB ring
+            var sw = Stopwatch.StartNew();
+            while (s.BufferedAheadBytes < 128 * 1024 && sw.Elapsed < TimeSpan.FromSeconds(3))
+                await Task.Delay(20);
+            Assert.True(s.BufferedAheadBytes >= 128 * 1024,
+                $"Expected background read-ahead >= 128 KB while idle, got {s.BufferedAheadBytes}");
+        }
+
+        // 3. Range requests carry If-Range: <etag>, and an ETag change returning 200 OK raises StreamRepresentationChangedException
+        using (var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/etag-switch")))
+        {
+            Assert.Equal("\"v1-orig\"", s.Metadata.ETag);
+            s.Seek(256 * 1024, SeekOrigin.Begin);
+            Assert.Throws<StreamRepresentationChangedException>(() => s.Read(new byte[64]));
+            Assert.Equal("\"v1-orig\"", server.LastIfRange);
+        }
+
+        // 4. AbortActiveStream unwinds a blocked read immediately (< 250 ms) with 0 reconnects (no 200 ms delay or old-offset retry)
+        using (var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/hang-range"),
+            readTimeout: TimeSpan.FromSeconds(10)))
+        {
+            byte[] drain = new byte[64 * 1024];
+            Assert.Equal(drain.Length, s.Read(drain));
+            var readTask = Task.Run(() =>
+            {
+                try { _ = s.Read(new byte[1024]); return (Exception?)null; }
+                catch (Exception ex) { return ex; }
+            });
+            await Task.Delay(60); // let Read block on hung socket
+            var sw = Stopwatch.StartNew();
+            s.AbortActiveStream();
+            var ex = await readTask;
+            sw.Stop();
+            Assert.IsType<IOException>(ex);
+            Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(250), $"AbortActiveStream took too long: {sw.Elapsed}");
+            Assert.Equal(0, s.ReconnectCount);
+            s.ClearSeekAbort();
         }
     }
 
@@ -980,6 +1162,9 @@ public sealed class AudioDecoderTests
         private readonly CancellationTokenSource _cts = new();
         private readonly byte[] _data;
         private readonly Func<bool> _shouldDropOnce;
+        private int _flakyRemaining = 2;
+        private int _etagRequests;
+        public string? LastIfRange { get; private set; }
 
         public int Port { get; }
 
@@ -1037,13 +1222,22 @@ public sealed class AudioDecoderTests
                         return;
                     }
 
-                    if (path == "/hang")
+                    if (path == "/hang" || path == "/hang-range")
                     {
-                        string hdr = $"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {_data.Length}\r\nConnection: close\r\n\r\n";
+                        string hdr = $"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n" +
+                            (path == "/hang-range" ? "Accept-Ranges: bytes\r\n" : "") +
+                            $"Content-Length: {_data.Length}\r\nConnection: close\r\n\r\n";
                         await ns.WriteAsync(Encoding.ASCII.GetBytes(hdr), _cts.Token).ConfigureAwait(false);
                         await ns.WriteAsync(_data.AsMemory(0, Math.Min(64 * 1024, _data.Length)), _cts.Token).ConfigureAwait(false);
                         await ns.FlushAsync(_cts.Token).ConfigureAwait(false);
                         await Task.Delay(TimeSpan.FromSeconds(15), _cts.Token).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (path == "/flaky-open" && Interlocked.Decrement(ref _flakyRemaining) >= 0)
+                    {
+                        string hdr = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        await ns.WriteAsync(Encoding.ASCII.GetBytes(hdr), _cts.Token).ConfigureAwait(false);
                         return;
                     }
 
@@ -1058,12 +1252,39 @@ public sealed class AudioDecoderTests
                             start = long.Parse(parts[0]);
                             end = parts.Length > 1 && parts[1].Length > 0 ? Math.Min(_data.Length - 1, long.Parse(parts[1])) : _data.Length - 1;
                         }
+                        else if (line.StartsWith("If-Range:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            LastIfRange = line["If-Range:".Length..].Trim();
+                        }
+                    }
+
+                    if (path == "/etag-switch")
+                    {
+                        int n = Interlocked.Increment(ref _etagRequests);
+                        if (n == 1)
+                        {
+                            int l1 = (int)(end - start + 1);
+                            string hdr1 = $"HTTP/1.1 206 Partial Content\r\nContent-Type: audio/flac\r\nAccept-Ranges: bytes\r\n" +
+                                $"Content-Range: bytes {start}-{end}/{_data.Length}\r\nContent-Length: {l1}\r\nETag: \"v1-orig\"\r\nConnection: close\r\n\r\n";
+                            await ns.WriteAsync(Encoding.ASCII.GetBytes(hdr1), _cts.Token).ConfigureAwait(false);
+                            await ns.WriteAsync(_data.AsMemory((int)start, l1), _cts.Token).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            // Representation changed on server: If-Range mismatched -> 200 OK with new ETag
+                            string hdr2 = $"HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nAccept-Ranges: bytes\r\n" +
+                                $"Content-Length: {_data.Length}\r\nETag: \"v2-lossless\"\r\nConnection: close\r\n\r\n";
+                            await ns.WriteAsync(Encoding.ASCII.GetBytes(hdr2), _cts.Token).ConfigureAwait(false);
+                            await ns.WriteAsync(_data, _cts.Token).ConfigureAwait(false);
+                        }
+                        return;
                     }
 
                     int len = (int)(end - start + 1);
                     string respHdr = (isRange ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n") +
                         $"Content-Type: audio/flac\r\nAccept-Ranges: bytes\r\nContent-Length: {len}\r\n" +
                         (isRange ? $"Content-Range: bytes {start}-{end}/{_data.Length}\r\n" : "") +
+                        "ETag: \"v1-lossless\"\r\n" +
                         "X-Sonus-Quality: lossless\r\nX-Sonus-Format: flac\r\nX-Sonus-Sample-Rate: 96000\r\nX-Sonus-Bit-Depth: 24\r\n" +
                         "Connection: close\r\n\r\n";
                     await ns.WriteAsync(Encoding.ASCII.GetBytes(respHdr), _cts.Token).ConfigureAwait(false);

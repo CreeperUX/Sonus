@@ -4,16 +4,21 @@ using System.Net.Http.Headers;
 namespace Sonus.Core.Audio;
 
 /// <summary>
-/// Read-only stream over an HTTP audio endpoint designed for both low-overhead sequential playback and fast
+/// Read-only stream over an HTTP audio endpoint designed for both resilient sequential playback and fast
 /// HTTP Range seeking:
-/// - Keeps the first 128 KB pinned in memory so magic-byte sniffing, FLAC STREAMINFO/SEEKTABLE reads, and Ogg
-///   header reads never re-hit the network (and even work on non-seekable chunked live transcodes).
-/// - Serves sequential playback over an open-ended <c>Range: bytes=pos-</c> streaming response buffered in a
-///   256 KB read-ahead window, avoiding per-block RTT stalls and absorbing short Wi-Fi hiccups.
-/// - Uses bounded Range blocks (64 KB lossy / 128 KB lossless) cached in a small LRU when <see cref="ProbeMode"/>
-///   is active or when peeking near EOF (Ogg last-page granule, bisection seeks).
-/// - Enforces a per-read I/O timeout so half-open TCP drops never hang in Loading, and automatically reconnects
-///   from the exact byte offset on mid-stream drops (up to 5 attempts across ~10 s).
+/// - Retries initial <see cref="OpenAsync"/> on transient network/5xx errors (up to 3 attempts) so brief Wi-Fi
+///   roaming blips do not immediately fail and skip tracks.
+/// - Captures strong <c>ETag</c> headers and sends <c>If-Range</c> on every subsequent Range request so the server
+///   never splices bytes across different representations (e.g. original file -> newly generated rendition).
+/// - Keeps the first 128 KB pinned in memory for zero-RTT magic-byte sniffing, FLAC STREAMINFO/SEEKTABLE reads,
+///   and Ogg header reads (including non-seekable chunked live transcodes).
+/// - Once sequential reading crosses past the initial prefix (or after a seek/promotion), runs a background
+///   1 MB compressed read-ahead ring buffer so brief Wi-Fi drops are absorbed far beyond the 2 s PCM ring.
+/// - Uses bounded Range blocks (64 KB lossy / 128 KB lossless) cached in an LRU during <see cref="ProbeMode"/>
+///   and tail granule peeks.
+/// - Enforces per-read I/O timeouts and reconnects across 6 attempts (~10.2 s total backoff) on mid-stream drops,
+///   while <see cref="AbortActiveStream"/> cancels an in-flight read immediately (0 ms delay, 0 old-offset retries)
+///   for snappy seeking.
 /// </summary>
 public sealed class HttpAudioStream : Stream
 {
@@ -31,49 +36,54 @@ public sealed class HttpAudioStream : Stream
 
     private const int HeaderCacheCapacity = 128 * 1024;
     private const int InitialProbeBytes = 64 * 1024;
-    private const int SequentialBufferCapacity = 256 * 1024;
+    private const int PrefetchBufferCapacity = 1024 * 1024; // 1 MB compressed read-ahead
     private const int MaxProbeCachedBlocks = 16;
     private const int MaxDiscardSkipBytes = 256 * 1024;
-    private const int MaxRetryAttempts = 5;
+    private const int MaxOpenAttempts = 3;
+    private const int MaxRetryAttempts = 6; // 5 retries: 200 + 500 + 1500 + 3000 + 5000 ms = 10.2 s total backoff
 
     /// <summary>Default per-request / per-read I/O timeout (prevents infinite hangs on silent half-open TCP drops).</summary>
     public static readonly TimeSpan DefaultReadTimeout = TimeSpan.FromSeconds(15);
 
     private readonly HttpClient _http;
     private readonly Uri _uri;
+    private readonly EntityTagHeaderValue? _etag;
     private readonly CancellationTokenSource _cts = new();
+    private CancellationTokenSource _abortCts = new();
     private readonly object _stateLock = new();
 
     private readonly byte[] _headerPrefix;
     private int _headerPrefixLen;
-
-    // 256 KB sequential read-ahead buffer over the active streaming response
-    private readonly byte[] _seqBuf = new byte[SequentialBufferCapacity];
-    private long _seqBufOrigin;
-    private int _seqBufLen;
 
     // Small LRU cache for bounded probe reads (bisection & tail scans)
     private readonly Dictionary<long, byte[]> _probeCache = new();
     private readonly LinkedList<long> _probeLru = new();
     private readonly Dictionary<long, LinkedListNode<long>> _probeLruNodes = new();
 
-    // Active sequential streaming HTTP response (open-ended GET or Range: bytes=start-)
-    private HttpResponseMessage? _activeResponse;
-    private Stream? _activeStream;
-    private long _activeStreamPos;
+    // Pending initial live response (kept idle until sequential reads move past the pinned prefix)
+    private HttpResponseMessage? _pendingResponse;
+    private Stream? _pendingStream;
+    private long _pendingStreamPos;
+
+    // Active background 1 MB compressed read-ahead session
+    private PrefetchSession? _activeSession;
     private bool _activeStreamEnded;
 
     private long _length;
     private long _position;
     private readonly bool _acceptsRanges;
     private int _probeBlockSize;
+    private long _totalHttpRequests;
+    private long _totalBytesFetched;
+    private int _reconnectCount;
+    private volatile bool _seekAbortRequested;
     private bool _disposed;
 
     public StreamMetadata Metadata { get; }
     public bool AcceptsRanges => _acceptsRanges;
-    public long TotalHttpRequests { get; private set; }
-    public long TotalBytesFetched { get; private set; }
-    public int ReconnectCount { get; private set; }
+    public long TotalHttpRequests => Interlocked.Read(ref _totalHttpRequests);
+    public long TotalBytesFetched => Interlocked.Read(ref _totalBytesFetched);
+    public int ReconnectCount => Volatile.Read(ref _reconnectCount);
     public Action<string>? OnDiagnostic { get; set; }
 
     /// <summary>Per-request / per-read I/O timeout (defaults to <see cref="DefaultReadTimeout"/>).</summary>
@@ -92,10 +102,20 @@ public sealed class HttpAudioStream : Stream
         set => _probeBlockSize = Math.Clamp(value, 16 * 1024, 256 * 1024);
     }
 
+    /// <summary>Bytes currently buffered ahead in the background compressed read-ahead ring (diagnostic/test helper).</summary>
+    public int BufferedAheadBytes
+    {
+        get
+        {
+            lock (_stateLock) return _activeSession?.BufferedBytes ?? 0;
+        }
+    }
+
     private HttpAudioStream(
         HttpClient http,
         Uri uri,
         StreamMetadata metadata,
+        EntityTagHeaderValue? strongEtag,
         byte[] headerPrefix,
         int headerPrefixLen,
         HttpResponseMessage? liveResponse,
@@ -107,23 +127,25 @@ public sealed class HttpAudioStream : Stream
         _http = http;
         _uri = uri;
         Metadata = metadata;
+        _etag = strongEtag;
         _length = metadata.TotalBytes;
         _acceptsRanges = metadata.AcceptsRanges;
         _headerPrefix = headerPrefix;
         _headerPrefixLen = headerPrefixLen;
-        _activeResponse = liveResponse;
-        _activeStream = liveStream;
-        _activeStreamPos = liveStreamPos;
+        _pendingResponse = liveResponse;
+        _pendingStream = liveStream;
+        _pendingStreamPos = liveStreamPos;
         _probeBlockSize = probeBlockSize;
         IoTimeout = readTimeout;
-        TotalHttpRequests = 1;
-        TotalBytesFetched = headerPrefixLen;
+        _totalHttpRequests = 1;
+        _totalBytesFetched = headerPrefixLen;
     }
 
     /// <summary>
-    /// Opens the audio stream in a single round-trip. When <paramref name="initialProbeOnly"/> is true (used when
-    /// starting mid-song, e.g. takeover), requests only the first 64 KB so we parse headers/SEEKTABLE without
-    /// downloading audio before the target seek offset.
+    /// Opens the audio stream in a single round-trip, retrying up to 3 times on transient network or 5xx errors.
+    /// When <paramref name="initialProbeOnly"/> is true (used when starting mid-song, e.g. takeover, or preloading
+    /// the next song), requests only the first 64 KB so we parse headers/SEEKTABLE without downloading audio before
+    /// the target seek offset or holding an extra idle TCP socket.
     /// </summary>
     public static async Task<HttpAudioStream> OpenAsync(
         HttpClient http,
@@ -134,6 +156,43 @@ public sealed class HttpAudioStream : Stream
         TimeSpan? readTimeout = null)
     {
         TimeSpan ioTimeout = readTimeout ?? DefaultReadTimeout;
+        Exception? lastErr = null;
+
+        for (int attempt = 0; attempt < MaxOpenAttempts; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                return await OpenOnceAsync(http, uri, initialProbeOnly, probeBlockSize, ct, ioTimeout).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (NonRetryableOpenException ex)
+            {
+                throw ex.InnerException!;
+            }
+            catch (Exception ex) when (attempt < MaxOpenAttempts - 1 && (ex is IOException or HttpRequestException))
+            {
+                lastErr = ex;
+                int delayMs = attempt == 0 ? 300 : 1000;
+                await Task.Delay(delayMs, ct).ConfigureAwait(false);
+            }
+        }
+        throw lastErr ?? new IOException("HTTP audio open failed.");
+    }
+
+    private sealed class NonRetryableOpenException(Exception inner) : Exception(inner.Message, inner);
+
+    private static async Task<HttpAudioStream> OpenOnceAsync(
+        HttpClient http,
+        Uri uri,
+        bool initialProbeOnly,
+        int probeBlockSize,
+        CancellationToken ct,
+        TimeSpan ioTimeout)
+    {
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
         req.Headers.Range = initialProbeOnly
             ? new RangeHeaderValue(0, InitialProbeBytes - 1)
@@ -168,7 +227,15 @@ public sealed class HttpAudioStream : Stream
                     throw new IOException($"HTTP audio open timed out after {ioTimeout.TotalSeconds:0.0} s.");
                 }
             }
-            resp.EnsureSuccessStatusCode();
+
+            if (!resp.IsSuccessStatusCode)
+            {
+                int code = (int)resp.StatusCode;
+                var httpEx = new HttpRequestException($"Response status code does not indicate success: {code} ({resp.ReasonPhrase}).", null, resp.StatusCode);
+                if (code is >= 400 and < 500 && code != 408 && code != 429)
+                    throw new NonRetryableOpenException(httpEx);
+                throw httpEx;
+            }
 
             string? contentType = resp.Content.Headers.ContentType?.MediaType;
             // Subsonic servers sometimes return HTTP 200 with application/json or text/xml on stream errors
@@ -179,7 +246,8 @@ public sealed class HttpAudioStream : Stream
             {
                 using var bodyCts = CreateLinkedTimeout(ct, ioTimeout);
                 string body = await resp.Content.ReadAsStringAsync(bodyCts.Token).ConfigureAwait(false);
-                throw new HttpRequestException($"Server returned {contentType} instead of audio: {Truncate(body, 160)}");
+                throw new NonRetryableOpenException(
+                    new HttpRequestException($"Server returned {contentType} instead of audio: {Truncate(body, 160)}"));
             }
 
             bool acceptsRanges = resp.StatusCode == HttpStatusCode.PartialContent ||
@@ -191,6 +259,9 @@ public sealed class HttpAudioStream : Stream
             else
                 totalLength = resp.Content.Headers.ContentLength ?? -1;
 
+            EntityTagHeaderValue? rawEtag = resp.Headers.ETag;
+            EntityTagHeaderValue? strongEtag = rawEtag is { IsWeak: false } ? rawEtag : null;
+
             var meta = new StreamMetadata(
                 ContentType: contentType,
                 TotalBytes: totalLength,
@@ -199,7 +270,8 @@ public sealed class HttpAudioStream : Stream
                 Format: Header(resp, "X-Sonus-Format"),
                 SampleRate: IntHeader(resp, "X-Sonus-Sample-Rate"),
                 BitDepth: IntHeader(resp, "X-Sonus-Bit-Depth"),
-                BitRate: IntHeader(resp, "X-Sonus-Bit-Rate"));
+                BitRate: IntHeader(resp, "X-Sonus-Bit-Rate"),
+                ETag: rawEtag?.ToString());
 
             byte[] headerBuf = new byte[HeaderCacheCapacity];
             int headerLen = 0;
@@ -225,14 +297,14 @@ public sealed class HttpAudioStream : Stream
                 resp.Dispose();
                 if (totalLength < 0) totalLength = headerLen;
                 meta = meta with { TotalBytes = totalLength };
-                return new HttpAudioStream(http, uri, meta, headerBuf, headerLen, null, null, 0, probeBlockSize, ioTimeout);
+                return new HttpAudioStream(http, uri, meta, strongEtag, headerBuf, headerLen, null, null, 0, probeBlockSize, ioTimeout);
             }
             else
             {
-                // Keep the streaming response open, but pre-fill an initial sniff slice (up to 64 KB or whatever
-                // is immediately available) so format detection + header parsing never need a second request.
+                // Keep the streaming response open, pre-filling only the initial 64 KB sniff slice so format detection
+                // and header parsing need zero extra requests and quick skips / immediate seeks waste no bandwidth.
                 var liveStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                int targetPrefill = Math.Min(64 * 1024, headerBuf.Length);
+                int targetPrefill = Math.Min(InitialProbeBytes, headerBuf.Length);
                 if (totalLength >= 0 && totalLength < targetPrefill) targetPrefill = (int)totalLength;
                 while (headerLen < targetPrefill)
                 {
@@ -253,11 +325,11 @@ public sealed class HttpAudioStream : Stream
                         await liveStream.DisposeAsync().ConfigureAwait(false);
                         resp.Dispose();
                         meta = meta with { TotalBytes = totalLength };
-                        return new HttpAudioStream(http, uri, meta, headerBuf, headerLen, null, null, 0, probeBlockSize, ioTimeout);
+                        return new HttpAudioStream(http, uri, meta, strongEtag, headerBuf, headerLen, null, null, 0, probeBlockSize, ioTimeout);
                     }
                     headerLen += n;
                 }
-                return new HttpAudioStream(http, uri, meta, headerBuf, headerLen, resp, liveStream, headerLen, probeBlockSize, ioTimeout);
+                return new HttpAudioStream(http, uri, meta, strongEtag, headerBuf, headerLen, resp, liveStream, headerLen, probeBlockSize, ioTimeout);
             }
         }
         catch
@@ -275,7 +347,15 @@ public sealed class HttpAudioStream : Stream
         return linked;
     }
 
-    private CancellationTokenSource CreateIoTimeout() => CreateLinkedTimeout(_cts.Token, IoTimeout);
+    private CancellationTokenSource CreateIoTimeout()
+    {
+        CancellationToken abortToken;
+        lock (_stateLock) abortToken = _abortCts.Token;
+        var linked = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, abortToken);
+        if (IoTimeout > TimeSpan.Zero && IoTimeout != Timeout.InfiniteTimeSpan)
+            linked.CancelAfter(IoTimeout);
+        return linked;
+    }
 
     private static string? Header(HttpResponseMessage resp, string name) =>
         resp.Headers.TryGetValues(name, out var vals) ? vals.FirstOrDefault() : null;
@@ -284,6 +364,24 @@ public sealed class HttpAudioStream : Stream
         int.TryParse(Header(resp, name), System.Globalization.CultureInfo.InvariantCulture, out int v) ? v : null;
 
     private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "...";
+
+    private void AddFetchedBytes(long count) => Interlocked.Add(ref _totalBytesFetched, count);
+
+    private void ExtendHeaderPrefix(long streamOffset, ReadOnlySpan<byte> data)
+    {
+        lock (_stateLock)
+        {
+            if (streamOffset < HeaderCacheCapacity && streamOffset == _headerPrefixLen)
+            {
+                int copyHdr = Math.Min(data.Length, HeaderCacheCapacity - _headerPrefixLen);
+                if (copyHdr > 0)
+                {
+                    data[..copyHdr].CopyTo(_headerPrefix.AsSpan(_headerPrefixLen, copyHdr));
+                    _headerPrefixLen += copyHdr;
+                }
+            }
+        }
+    }
 
     public override bool CanRead => true;
     public override bool CanSeek => _acceptsRanges && _length >= 0;
@@ -296,26 +394,52 @@ public sealed class HttpAudioStream : Stream
         set => Seek(value, SeekOrigin.Begin);
     }
 
-    /// <summary>Aborts any in-flight HTTP transfer without disposing the stream permanently (used before an urgent seek).</summary>
+    /// <summary>
+    /// Immediately aborts any in-flight HTTP transfer or read-ahead pump without disposing the stream permanently
+    /// (used before an urgent seek so blocked reads unwind in &lt;1 ms with zero retry backoff or old-offset reconnect).
+    /// Call <see cref="ClearSeekAbort"/> right before executing the seek.
+    /// </summary>
     public void AbortActiveStream()
     {
-        lock (_stateLock) CloseActiveStreamLocked();
+        lock (_stateLock)
+        {
+            _seekAbortRequested = true;
+            try { _abortCts.Cancel(); } catch (ObjectDisposedException) { }
+            CloseActiveStreamLocked();
+        }
+    }
+
+    /// <summary>Re-arms I/O after a seek abort so the seek and subsequent reads proceed normally.</summary>
+    public void ClearSeekAbort()
+    {
+        lock (_stateLock)
+        {
+            _seekAbortRequested = false;
+            if (_abortCts.IsCancellationRequested && !_disposed)
+            {
+                _abortCts.Dispose();
+                _abortCts = new CancellationTokenSource();
+            }
+        }
     }
 
     /// <summary>
-    /// Opens the sequential streaming connection right after the cached prefix when a preloaded track
-    /// (opened with <c>initialProbeOnly: true</c>) is promoted to active playback.
+    /// Opens the sequential streaming connection + 1 MB background read-ahead right after the cached prefix when a
+    /// preloaded track (opened with <c>initialProbeOnly: true</c>) is promoted to active playback.
     /// </summary>
     public void PromoteToStreaming()
     {
         if (_disposed || _cts.IsCancellationRequested || !_acceptsRanges) return;
-        if (_activeStream is not null) return;
+        lock (_stateLock)
+        {
+            if (_activeSession is not null || _pendingStream is not null) return;
+        }
         if (_length >= 0 && _headerPrefixLen >= _length) return;
         long savedPos = _position;
         try
         {
             _position = _headerPrefixLen;
-            EnsureActiveStreamAtPosition();
+            EnsureActiveSessionAtPosition();
         }
         finally
         {
@@ -358,38 +482,36 @@ public sealed class HttpAudioStream : Stream
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         _cts.Token.ThrowIfCancellationRequested();
+        if (_seekAbortRequested) throw new IOException("HTTP read aborted for seek.");
         if (buffer.IsEmpty) return 0;
         if (_length >= 0 && _position >= _length) return 0;
 
         // 1. Serve from pinned header prefix cache whenever possible
-        if (_position < _headerPrefixLen)
+        int hdrLen;
+        lock (_stateLock) hdrLen = _headerPrefixLen;
+        if (_position < hdrLen)
         {
-            int avail = _headerPrefixLen - (int)_position;
+            int avail = hdrLen - (int)_position;
             int take = Math.Min(buffer.Length, avail);
             _headerPrefix.AsSpan((int)_position, take).CopyTo(buffer[..take]);
             _position += take;
             return take;
         }
 
-        // 2. Serve from sequential read-ahead buffer if it already contains _position
-        if (!ProbeMode && _seqBufLen > 0 && _position >= _seqBufOrigin && _position < _seqBufOrigin + _seqBufLen)
+        // 2. Bounded probe mode (bisection, Ogg tail granule scan, MP3 frame resync)
+        bool hasActiveAtPos;
+        lock (_stateLock)
         {
-            int off = (int)(_position - _seqBufOrigin);
-            int take = Math.Min(buffer.Length, _seqBufLen - off);
-            _seqBuf.AsSpan(off, take).CopyTo(buffer[..take]);
-            _position += take;
-            return take;
+            hasActiveAtPos = (_activeSession is not null && _activeSession.CoversOrMatches(_position)) ||
+                             (_pendingStream is not null && _pendingStreamPos == _position);
         }
-
-        // 3. Bounded probe mode (bisection, Ogg tail granule scan, MP3 frame resync)
-        bool isTailPeek = _acceptsRanges && _length > 256 * 1024 && _position >= _length - 65536 &&
-                          (_activeStream is null || _position != _activeStreamPos);
+        bool isTailPeek = _acceptsRanges && _length > 256 * 1024 && _position >= _length - 65536 && !hasActiveAtPos;
         if ((ProbeMode || isTailPeek) && _acceptsRanges)
         {
             return ReadFromProbeCache(buffer);
         }
 
-        // 4. Sequential streaming mode: keep pulling from the active stream, opening/reconnecting as needed
+        // 3. Sequential streaming mode backed by the 1 MB background compressed read-ahead ring
         return ReadFromStreamingResponse(buffer);
     }
 
@@ -425,10 +547,13 @@ public sealed class HttpAudioStream : Stream
         for (int attempt = 0; attempt < MaxRetryAttempts; attempt++)
         {
             _cts.Token.ThrowIfCancellationRequested();
+            if (_seekAbortRequested) throw new IOException("HTTP range probe aborted for seek.");
             try
             {
                 using var req = new HttpRequestMessage(HttpMethod.Get, _uri);
                 req.Headers.Range = new RangeHeaderValue(start, end);
+                if (_etag is not null) req.Headers.IfRange = new RangeConditionHeaderValue(_etag);
+
                 HttpResponseMessage resp;
                 using (var sendCts = CreateIoTimeout())
                 {
@@ -439,6 +564,7 @@ public sealed class HttpAudioStream : Stream
                     }
                     catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
                     {
+                        if (_seekAbortRequested) throw new IOException("HTTP range probe aborted for seek.");
                         throw new IOException($"HTTP range probe timed out at {start}-{end}.");
                     }
                 }
@@ -448,7 +574,7 @@ public sealed class HttpAudioStream : Stream
                     if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable) return [];
                     resp.EnsureSuccessStatusCode();
 
-                    // Validate that the server actually honoured our Range header (never cache byte 0 at a non-zero block!)
+                    // Validate that the server actually honoured our Range + If-Range headers
                     if (resp.StatusCode == HttpStatusCode.PartialContent)
                     {
                         long? from = resp.Content.Headers.ContentRange?.From;
@@ -457,7 +583,8 @@ public sealed class HttpAudioStream : Stream
                     }
                     else if (start > 0)
                     {
-                        throw new NotSupportedException($"Server ignored Range header on probe {start}-{end} (returned {(int)resp.StatusCode}).");
+                        CheckRepresentationChanged(resp);
+                        throw new HttpRangeNotHonoredException($"Server ignored Range header on probe {start}-{end} (returned {(int)resp.StatusCode}).");
                     }
 
                     using var s = resp.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false).GetAwaiter().GetResult();
@@ -475,6 +602,7 @@ public sealed class HttpAudioStream : Stream
                         }
                         catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
                         {
+                            if (_seekAbortRequested) throw new IOException("HTTP range probe aborted for seek.");
                             throw new IOException($"HTTP range probe read timed out at {start + got}.");
                         }
                         if (n == 0) break;
@@ -484,19 +612,22 @@ public sealed class HttpAudioStream : Stream
 
                     lock (_stateLock)
                     {
-                        TotalHttpRequests++;
-                        TotalBytesFetched += data.Length;
+                        Interlocked.Increment(ref _totalHttpRequests);
+                        AddFetchedBytes(data.Length);
                         PutProbeBlockLocked(blockIndex, data);
                     }
                     return data;
                 }
             }
             catch (OperationCanceledException) when (_cts.IsCancellationRequested) { throw; }
+            catch (StreamRepresentationChangedException) { throw; }
+            catch (HttpRangeNotHonoredException) { throw; }
             catch (NotSupportedException) { throw; }
+            catch (IOException) when (_seekAbortRequested) { throw; }
             catch (Exception ex) when (attempt < MaxRetryAttempts - 1)
             {
                 lastErr = ex;
-                ReconnectCount++;
+                Interlocked.Increment(ref _reconnectCount);
                 OnDiagnostic?.Invoke($"HTTP range probe retry {attempt + 1} at {start}-{end}: {ex.Message}");
                 WaitRetryDelay(attempt);
             }
@@ -511,72 +642,48 @@ public sealed class HttpAudioStream : Stream
         for (int attempt = 0; attempt < MaxRetryAttempts; attempt++)
         {
             _cts.Token.ThrowIfCancellationRequested();
+            if (_seekAbortRequested) throw new IOException("HTTP stream read aborted for seek.");
             try
             {
-                EnsureActiveStreamAtPosition();
-                if (_activeStream is null) return 0; // true EOF
+                var session = EnsureActiveSessionAtPosition();
+                if (session is null) return 0; // true EOF
 
-                int n;
-                using (var readCts = CreateIoTimeout())
-                {
-                    try
-                    {
-                        // Pull up to SequentialBufferCapacity (256 KB) in one read; returns immediately with whatever
-                        // the socket has buffered, giving zero added latency plus automatic read-ahead caching.
-                        n = _activeStream.ReadAsync(_seqBuf.AsMemory(0, _seqBuf.Length), readCts.Token).AsTask()
-                            .ConfigureAwait(false).GetAwaiter().GetResult();
-                    }
-                    catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
-                    {
-                        throw new IOException($"HTTP stream read timed out at {_position} after {IoTimeout.TotalSeconds:0.0} s.");
-                    }
-                }
-
+                int n = session.Read(buffer, _position);
                 if (n > 0)
                 {
-                    // Extend pinned header prefix if still inside first 128 KB
-                    if (_position < HeaderCacheCapacity && _position == _headerPrefixLen)
-                    {
-                        int copyHdr = Math.Min(n, HeaderCacheCapacity - _headerPrefixLen);
-                        if (copyHdr > 0)
-                        {
-                            Buffer.BlockCopy(_seqBuf, 0, _headerPrefix, _headerPrefixLen, copyHdr);
-                            _headerPrefixLen += copyHdr;
-                        }
-                    }
-
-                    _seqBufOrigin = _position;
-                    _seqBufLen = n;
-                    _activeStreamPos += n;
-                    TotalBytesFetched += n;
-
-                    int take = Math.Min(buffer.Length, n);
-                    _seqBuf.AsSpan(0, take).CopyTo(buffer[..take]);
-                    _position += take;
-                    return take;
+                    _position += n;
+                    return n;
                 }
 
-                // Stream returned 0 bytes: either true EOF or premature drop before _length
+                // Session hit EOF: close it and verify whether we truly reached _length
                 lock (_stateLock)
                 {
-                    CloseActiveStreamLocked();
-                    _activeStreamEnded = true;
+                    if (ReferenceEquals(_activeSession, session))
+                    {
+                        CloseActiveStreamLocked();
+                        _activeStreamEnded = true;
+                    }
                 }
                 if (_length < 0 || _position >= _length) return 0; // true EOF
 
                 // Premature EOF on a known-length Range-capable stream -> reconnect!
                 if (!_acceptsRanges) return 0;
-                ReconnectCount++;
+                if (_seekAbortRequested) throw new IOException("HTTP stream read aborted for seek.");
+                Interlocked.Increment(ref _reconnectCount);
                 OnDiagnostic?.Invoke($"HTTP stream ended early at {_position}/{_length}, reconnecting (attempt {attempt + 1})");
                 WaitRetryDelay(attempt);
             }
             catch (OperationCanceledException) when (_cts.IsCancellationRequested) { throw; }
+            catch (StreamRepresentationChangedException) { throw; }
+            catch (HttpRangeNotHonoredException) { throw; }
             catch (NotSupportedException) { throw; }
+            catch (IOException) when (_seekAbortRequested) { throw; }
             catch (Exception ex) when (attempt < MaxRetryAttempts - 1 && _acceptsRanges)
             {
+                if (_seekAbortRequested) throw new IOException("HTTP stream read aborted for seek.");
                 lastErr = ex;
                 lock (_stateLock) CloseActiveStreamLocked();
-                ReconnectCount++;
+                Interlocked.Increment(ref _reconnectCount);
                 OnDiagnostic?.Invoke($"HTTP stream interrupted at {_position} ({ex.Message}), reconnecting (attempt {attempt + 1})");
                 WaitRetryDelay(attempt);
             }
@@ -584,62 +691,78 @@ public sealed class HttpAudioStream : Stream
         throw new IOException($"HTTP audio stream failed at {_position}: {lastErr?.Message}", lastErr);
     }
 
-    private void EnsureActiveStreamAtPosition()
+    private PrefetchSession? EnsureActiveSessionAtPosition()
     {
-        if (_activeStream is not null && _activeStreamPos == _position) return;
-
-        // If we are just a small distance ahead on the active stream (<= 32 KB forward skip, e.g. skipping a
-        // FLAC PADDING metadata block or WAV metadata chunk), drain it rather than opening a new HTTP request!
-        if (_activeStream is not null && _position > _activeStreamPos && _position - _activeStreamPos <= 32 * 1024)
+        // 1. Check if an active background prefetch session already matches _position (or can skip forward <= 32 KB)
+        PrefetchSession? current;
+        HttpResponseMessage? pendingResp = null;
+        Stream? pendingStream = null;
+        long pendingPos = 0;
+        CancellationToken abortToken;
+        lock (_stateLock)
         {
-            byte[] skip = new byte[8192];
-            while (_activeStreamPos < _position)
+            current = _activeSession;
+            abortToken = _abortCts.Token;
+            if (current is null && _pendingStream is not null &&
+                (_pendingStreamPos == _position || (_position > _pendingStreamPos && _position - _pendingStreamPos <= 32 * 1024)))
             {
-                int want = (int)Math.Min(skip.Length, _position - _activeStreamPos);
-                using var readCts = CreateIoTimeout();
-                int n;
-                try
-                {
-                    n = _activeStream.ReadAsync(skip.AsMemory(0, want), readCts.Token).AsTask()
-                        .ConfigureAwait(false).GetAwaiter().GetResult();
-                }
-                catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
-                {
-                    throw new IOException($"HTTP stream skip timed out at {_activeStreamPos}.");
-                }
-                if (n == 0) break;
-                if (_activeStreamPos < HeaderCacheCapacity && _activeStreamPos == _headerPrefixLen)
-                {
-                    int copyHdr = Math.Min(n, HeaderCacheCapacity - _headerPrefixLen);
-                    if (copyHdr > 0)
-                    {
-                        Buffer.BlockCopy(skip, 0, _headerPrefix, _headerPrefixLen, copyHdr);
-                        _headerPrefixLen += copyHdr;
-                    }
-                }
-                _activeStreamPos += n;
-                TotalBytesFetched += n;
+                pendingResp = _pendingResponse;
+                pendingStream = _pendingStream;
+                pendingPos = _pendingStreamPos;
+                _pendingResponse = null;
+                _pendingStream = null;
             }
-            if (_activeStreamPos == _position) return;
+        }
+
+        if (pendingResp is not null && pendingStream is not null)
+        {
+            // Promote the idle initial HTTP response into an active 1 MB background prefetch session
+            var promoted = new PrefetchSession(this, pendingResp, pendingStream, pendingPos, _cts.Token, abortToken);
+            lock (_stateLock)
+            {
+                if (_disposed || _cts.IsCancellationRequested || _seekAbortRequested)
+                {
+                    promoted.Dispose();
+                    _cts.Token.ThrowIfCancellationRequested();
+                    throw new IOException("HTTP stream read aborted for seek.");
+                }
+                _activeSession = promoted;
+                _activeStreamEnded = false;
+            }
+            if (promoted.TryAdvanceTo(_position, maxSkipBytes: 32 * 1024))
+                return promoted;
+            current = promoted;
+        }
+
+        if (current is not null)
+        {
+            if (current.TryAdvanceTo(_position, maxSkipBytes: 32 * 1024))
+                return current;
         }
 
         if (!_acceptsRanges)
         {
-            if (_activeStreamEnded) return; // sequential stream already reached EOF
-            if (_activeStream is null) return;
+            if (_activeStreamEnded) return null;
+            if (current is null) return null;
             throw new NotSupportedException("Cannot reposition a non-Range HTTP stream.");
         }
 
         if (_length >= 0 && _position >= _length)
         {
             lock (_stateLock) CloseActiveStreamLocked();
-            return;
+            return null;
         }
 
-        lock (_stateLock) CloseActiveStreamLocked();
+        lock (_stateLock)
+        {
+            CloseActiveStreamLocked();
+            abortToken = _abortCts.Token;
+        }
 
         using var req = new HttpRequestMessage(HttpMethod.Get, _uri);
         req.Headers.Range = new RangeHeaderValue(_position, null);
+        if (_etag is not null) req.Headers.IfRange = new RangeConditionHeaderValue(_etag);
+
         HttpResponseMessage resp;
         using (var sendCts = CreateIoTimeout())
         {
@@ -650,6 +773,7 @@ public sealed class HttpAudioStream : Stream
             }
             catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
             {
+                if (_seekAbortRequested) throw new IOException("HTTP reconnect aborted for seek.");
                 throw new IOException($"HTTP reconnect timed out at {_position}.");
             }
         }
@@ -659,14 +783,18 @@ public sealed class HttpAudioStream : Stream
             if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
             {
                 resp.Dispose();
-                return;
+                return null;
             }
             resp.EnsureSuccessStatusCode();
-            var stream = resp.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false).GetAwaiter().GetResult();
 
             long startOffset = resp.StatusCode == HttpStatusCode.PartialContent
                 ? resp.Content.Headers.ContentRange?.From ?? _position
                 : 0;
+
+            if (resp.StatusCode != HttpStatusCode.PartialContent && _position > 0)
+                CheckRepresentationChanged(resp);
+
+            var stream = resp.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false).GetAwaiter().GetResult();
 
             if (startOffset > _position)
             {
@@ -677,11 +805,10 @@ public sealed class HttpAudioStream : Stream
             if (startOffset < _position)
             {
                 long skipRemaining = _position - startOffset;
-                // Cap discard on 200 OK fallback so a Range-ignoring server never causes gigabytes of wasted download
                 if (skipRemaining > MaxDiscardSkipBytes)
                 {
                     stream.Dispose();
-                    throw new NotSupportedException(
+                    throw new HttpRangeNotHonoredException(
                         $"Server ignored Range header at offset {_position} (returned offset {startOffset}; discard limit is {MaxDiscardSkipBytes} bytes).");
                 }
 
@@ -698,6 +825,7 @@ public sealed class HttpAudioStream : Stream
                     catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
                     {
                         stream.Dispose();
+                        if (_seekAbortRequested) throw new IOException("HTTP stream skip aborted for seek.");
                         throw new IOException($"HTTP stream skip timed out at {startOffset}.");
                     }
                     if (n == 0) break;
@@ -705,21 +833,20 @@ public sealed class HttpAudioStream : Stream
                 }
             }
 
+            var session = new PrefetchSession(this, resp, stream, _position, _cts.Token, abortToken);
             lock (_stateLock)
             {
-                if (_disposed || _cts.IsCancellationRequested)
+                if (_disposed || _cts.IsCancellationRequested || _seekAbortRequested)
                 {
-                    stream.Dispose();
-                    resp.Dispose();
+                    session.Dispose();
                     _cts.Token.ThrowIfCancellationRequested();
+                    throw new IOException("HTTP reconnect aborted for seek.");
                 }
-                _activeResponse = resp;
-                _activeStream = stream;
-                _activeStreamPos = _position;
+                _activeSession = session;
                 _activeStreamEnded = false;
-                _seqBufLen = 0;
-                TotalHttpRequests++;
+                Interlocked.Increment(ref _totalHttpRequests);
             }
+            return session;
         }
         catch
         {
@@ -728,12 +855,24 @@ public sealed class HttpAudioStream : Stream
         }
     }
 
+    private void CheckRepresentationChanged(HttpResponseMessage resp)
+    {
+        if (_etag is null) return;
+        var newEtag = resp.Headers.ETag;
+        if (newEtag is not null && !string.Equals(newEtag.ToString(), _etag.ToString(), StringComparison.Ordinal))
+            throw new StreamRepresentationChangedException($"Stream representation changed on server ({_etag} -> {newEtag}).");
+    }
+
     private void WaitRetryDelay(int attempt)
     {
-        // ~10.2 s total backoff window across 5 attempts to ride out brief Wi-Fi roaming / AP handoffs
+        // 5 retries across 10.2 s total backoff (200 + 500 + 1500 + 3000 + 5000 ms) to ride out Wi-Fi roaming
         int ms = attempt switch { 0 => 200, 1 => 500, 2 => 1500, 3 => 3000, _ => 5000 };
-        _cts.Token.WaitHandle.WaitOne(ms);
+        CancellationToken abortToken;
+        lock (_stateLock) abortToken = _abortCts.Token;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, abortToken);
+        linked.Token.WaitHandle.WaitOne(ms);
         _cts.Token.ThrowIfCancellationRequested();
+        if (_seekAbortRequested) throw new IOException("HTTP retry aborted for seek.");
     }
 
     private void PutProbeBlockLocked(long blockIndex, byte[] data)
@@ -769,11 +908,12 @@ public sealed class HttpAudioStream : Stream
 
     private void CloseActiveStreamLocked()
     {
-        try { _activeStream?.Dispose(); } catch { }
-        try { _activeResponse?.Dispose(); } catch { }
-        _activeStream = null;
-        _activeResponse = null;
-        _seqBufLen = 0;
+        try { _activeSession?.Dispose(); } catch { }
+        _activeSession = null;
+        try { _pendingStream?.Dispose(); } catch { }
+        try { _pendingResponse?.Dispose(); } catch { }
+        _pendingStream = null;
+        _pendingResponse = null;
     }
 
     public override void Flush() { }
@@ -787,9 +927,211 @@ public sealed class HttpAudioStream : Stream
         if (disposing)
         {
             try { _cts.Cancel(); } catch { }
-            lock (_stateLock) CloseActiveStreamLocked();
+            lock (_stateLock)
+            {
+                try { _abortCts.Cancel(); } catch { }
+                CloseActiveStreamLocked();
+                _abortCts.Dispose();
+            }
             _cts.Dispose();
         }
         base.Dispose(disposing);
+    }
+
+    /// <summary>
+    /// Background 1 MB compressed read-ahead ring buffer over one open sequential HTTP response.
+    /// Continuously pulls compressed bytes off the socket whenever ring space is free so brief Wi-Fi drops
+    /// are absorbed far beyond the downstream 2 s PCM ring buffer.
+    /// </summary>
+    private sealed class PrefetchSession : IDisposable
+    {
+        private readonly HttpAudioStream _owner;
+        private readonly HttpResponseMessage _response;
+        private readonly Stream _stream;
+        private readonly CancellationTokenSource _sessionCts;
+        private readonly object _lock = new();
+        private readonly byte[] _ring = new byte[PrefetchBufferCapacity];
+
+        private int _head;
+        private int _tail;
+        private int _count;
+        private long _readOffset;
+        private long _writeOffset;
+        private bool _eof;
+        private Exception? _error;
+        private bool _disposed;
+
+        public PrefetchSession(
+            HttpAudioStream owner,
+            HttpResponseMessage response,
+            Stream stream,
+            long startOffset,
+            CancellationToken streamCt,
+            CancellationToken abortCt)
+        {
+            _owner = owner;
+            _response = response;
+            _stream = stream;
+            _readOffset = startOffset;
+            _writeOffset = startOffset;
+            _sessionCts = CancellationTokenSource.CreateLinkedTokenSource(streamCt, abortCt);
+            _ = Task.Run(PumpAsync);
+        }
+
+        public int BufferedBytes { get { lock (_lock) return _count; } }
+
+        public bool CoversOrMatches(long pos)
+        {
+            lock (_lock) return pos >= _readOffset && pos <= _readOffset + _count;
+        }
+
+        /// <summary>
+        /// Checks whether this session is already at <paramref name="targetPos"/> or can advance forward by up to
+        /// <paramref name="maxSkipBytes"/> (consuming buffered or incoming bytes) without opening a new HTTP request.
+        /// </summary>
+        public bool TryAdvanceTo(long targetPos, int maxSkipBytes)
+        {
+            lock (_lock)
+            {
+                if (targetPos == _readOffset) return true;
+                if (targetPos < _readOffset || targetPos - _readOffset > maxSkipBytes) return false;
+
+                long skip = targetPos - _readOffset;
+                while (skip > 0)
+                {
+                    if (_count > 0)
+                    {
+                        int drop = (int)Math.Min(skip, _count);
+                        _head = (_head + drop) % _ring.Length;
+                        _count -= drop;
+                        _readOffset += drop;
+                        skip -= drop;
+                        Monitor.PulseAll(_lock);
+                        continue;
+                    }
+                    if (_error is not null || _eof || _disposed || _sessionCts.IsCancellationRequested)
+                        return false;
+                    Monitor.Wait(_lock, 25);
+                }
+                return true;
+            }
+        }
+
+        public int Read(Span<byte> dest, long expectedPos)
+        {
+            lock (_lock)
+            {
+                while (_count == 0 && !_eof && _error is null && !_disposed)
+                {
+                    if (_owner._cts.IsCancellationRequested) _owner._cts.Token.ThrowIfCancellationRequested();
+                    if (_owner._seekAbortRequested) throw new IOException("HTTP stream read aborted for seek.");
+                    Monitor.Wait(_lock, 25);
+                }
+
+                if (_count > 0)
+                {
+                    int take = Math.Min(dest.Length, _count);
+                    int first = Math.Min(take, _ring.Length - _head);
+                    _ring.AsSpan(_head, first).CopyTo(dest[..first]);
+                    int second = take - first;
+                    if (second > 0)
+                        _ring.AsSpan(0, second).CopyTo(dest.Slice(first, second));
+
+                    _head = (_head + take) % _ring.Length;
+                    _count -= take;
+                    _readOffset += take;
+                    Monitor.PulseAll(_lock);
+                    return take;
+                }
+
+                if (_owner._cts.IsCancellationRequested) _owner._cts.Token.ThrowIfCancellationRequested();
+                if (_owner._seekAbortRequested) throw new IOException("HTTP stream read aborted for seek.");
+                if (_error is not null) throw _error;
+                return 0;
+            }
+        }
+
+        private async Task PumpAsync()
+        {
+            byte[] tmp = new byte[64 * 1024];
+            var ct = _sessionCts.Token;
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    int free;
+                    lock (_lock)
+                    {
+                        while (_count >= _ring.Length && !_disposed && !ct.IsCancellationRequested)
+                            Monitor.Wait(_lock, 50);
+                        if (_disposed || ct.IsCancellationRequested) return;
+                        free = _ring.Length - _count;
+                    }
+
+                    int want = Math.Min(tmp.Length, free);
+                    int n;
+                    using (var readCts = CreateLinkedTimeout(ct, _owner.IoTimeout))
+                    {
+                        try
+                        {
+                            n = await _stream.ReadAsync(tmp.AsMemory(0, want), readCts.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                        {
+                            throw new IOException($"HTTP stream read timed out at {_writeOffset} after {_owner.IoTimeout.TotalSeconds:0.0} s.");
+                        }
+                    }
+
+                    if (n == 0)
+                    {
+                        lock (_lock) { _eof = true; Monitor.PulseAll(_lock); }
+                        return;
+                    }
+
+                    long offsetBefore = _writeOffset;
+                    _owner.ExtendHeaderPrefix(offsetBefore, tmp.AsSpan(0, n));
+                    _owner.AddFetchedBytes(n);
+
+                    lock (_lock)
+                    {
+                        if (_disposed) return;
+                        int first = Math.Min(n, _ring.Length - _tail);
+                        Buffer.BlockCopy(tmp, 0, _ring, _tail, first);
+                        int second = n - first;
+                        if (second > 0)
+                            Buffer.BlockCopy(tmp, first, _ring, 0, second);
+                        _tail = (_tail + n) % _ring.Length;
+                        _count += n;
+                        _writeOffset += n;
+                        Monitor.PulseAll(_lock);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_lock)
+                {
+                    if (!_disposed)
+                    {
+                        _error = ex;
+                        Monitor.PulseAll(_lock);
+                    }
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_lock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                Monitor.PulseAll(_lock);
+            }
+            try { _sessionCts.Cancel(); } catch { }
+            try { _stream.Dispose(); } catch { }
+            try { _response.Dispose(); } catch { }
+            try { _sessionCts.Dispose(); } catch { }
+        }
     }
 }

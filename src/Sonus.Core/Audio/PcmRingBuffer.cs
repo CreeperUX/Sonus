@@ -6,7 +6,8 @@ public readonly record struct RingTrackBoundary(
     string TrackId,
     double DurationSeconds,
     StreamMetadata? Metadata,
-    object? Tag);
+    object? Tag,
+    long TrackInstanceId = 0);
 
 /// <summary>
 /// Thread-safe circular float32 PCM buffer bridging the background decode thread (producer) and the
@@ -104,7 +105,8 @@ public sealed class PcmRingBuffer
                             t.NewTrack.Id,
                             t.NewTrack.DurationSeconds,
                             t.NewTrack.Metadata,
-                            t.NewTrack.Tag));
+                            t.NewTrack.Tag,
+                            t.NewTrack.InstanceId));
                     }
                 }
             }
