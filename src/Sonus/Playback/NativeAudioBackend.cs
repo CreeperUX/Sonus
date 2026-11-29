@@ -225,6 +225,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
         _reloadNextOnAdvanceItem = null;
         _duration = item.DurationHint is { } hint && hint > 0 ? hint : null;
         _activeStream = null;
+        _promotedMeta = null;
         _activeTimeOffsetSeconds = Math.Max(0, item.TimeOffsetSeconds);
         _wantPlay = autoplay;
         _outputStarted = false;
@@ -334,6 +335,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
         _queuedNextItem = null;
         _duration = null;
         _activeStream = null;
+        _promotedMeta = null;
         _activeTimeOffsetSeconds = 0;
         _error = null;
         _errorIsOutputDevice = false;
@@ -756,19 +758,27 @@ internal sealed class NativeAudioBackend : IAudioBackend
                                     if (nextItem is not null && ReferenceEquals(pipeline.Current, promotedTrack))
                                     {
                                         HttpAudioStream? freshHttp = null;
+                                        // only while what is left of A in the ring plays: past B's boundary the old
+                                        // deferral (reload B on the advance) would no longer fire
+                                        double ringLeft = ring.AvailableFrames / (double)Math.Max(1, pipeline.OutputSampleRate);
+                                        using var inTime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                                        inTime.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(ringLeft - 0.3, 0.2, 1.5)));
                                         try
                                         {
-                                            freshHttp = await HttpAudioStream.OpenAsync(HttpAudioStream.SharedClient, new Uri(nextItem.Url), initialProbeOnly: false, ct: ct)
+                                            freshHttp = await HttpAudioStream.OpenAsync(HttpAudioStream.SharedClient, new Uri(nextItem.Url), initialProbeOnly: false, ct: inTime.Token)
                                                 .ConfigureAwait(false);
                                             freshHttp.OnDiagnostic = msg => Log.Write($"[engine] {nextItem.Id}: {msg}");
                                             var freshMeta = freshHttp.Metadata;
                                             var freshDec = AudioDecoderFactory.Open(freshHttp, freshMeta.ContentType, ownsStream: true,
                                                 onDiagnostic: msg => Log.Write($"[engine] {nextItem.Id}: {msg}"));
+                                            var openedHttp = freshHttp;
+                                            freshHttp = null; // the decoder owns it now
                                             if (freshDec.CanSeek)
                                             {
-                                                var openedHttp = freshHttp;
-                                                freshHttp = null; // the decoder owns it now
-                                                double at = pipeline.ContinueCurrentWith(new DecodedTrack(promotedTrack, freshDec, freshMeta));
+                                                var carried = new DecodedTrack(promotedTrack, freshDec, freshMeta);
+                                                double at;
+                                                try { at = pipeline.ContinueCurrentWith(carried); }
+                                                catch { carried.Dispose(); throw; } // the pipeline is as it was
                                                 _activeHttp = openedHttp;
                                                 // B is not audible yet: its boundary in the ring carries the old
                                                 // representation's metadata, so the new one waits for that boundary
@@ -778,11 +788,11 @@ internal sealed class NativeAudioBackend : IAudioBackend
                                                 continue;
                                             }
                                             freshDec.Dispose();
-                                            freshHttp = null;
                                         }
-                                        catch (OperationCanceledException) { freshHttp?.Dispose(); break; }
+                                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { freshHttp?.Dispose(); break; }
                                         catch (Exception reopenEx)
                                         {
+                                            // (a reopen that did not make it in time lands here too)
                                             freshHttp?.Dispose();
                                             Log.Write($"[engine] promote {nextItem.Id}: reopening on the new representation failed ({reopenEx.Message})");
                                         }

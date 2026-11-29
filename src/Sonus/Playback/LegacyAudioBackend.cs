@@ -227,13 +227,24 @@ internal sealed class LegacyAudioBackend : IAudioBackend
         });
     }
 
-    /// <summary>True when a HEAD request to the song cannot reach the server (no route, DNS, refused, timed out, or a
+    /// <summary>The same server and sign-in as a stream URL, asking <c>ping</c> (the song's id and other parameters
+    /// stay in the query; ping ignores them).</summary>
+    internal static string PingUrl(string streamUrl)
+    {
+        var u = new UriBuilder(streamUrl);
+        int at = u.Path.LastIndexOf('/');
+        u.Path = (at >= 0 ? u.Path[..(at + 1)] : "/") + (u.Path.EndsWith(".view", StringComparison.OrdinalIgnoreCase) ? "ping.view" : "ping");
+        return u.Uri.ToString();
+    }
+
+    /// <summary>True when a <c>ping</c> to the song's server cannot reach it (no route, DNS, refused, timed out, or a
     /// gateway saying it is down); false when the server answers anything else.</summary>
     internal static async Task<bool> IsServerUnreachableAsync(string url)
     {
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Head, url);
+            // the server, not the song: a request for a transcoding URL would start a transcode on the server
+            using var request = new HttpRequestMessage(HttpMethod.Get, PingUrl(url));
             using var response = await Probe.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
             return response.StatusCode is System.Net.HttpStatusCode.RequestTimeout or System.Net.HttpStatusCode.BadGateway
                 or System.Net.HttpStatusCode.ServiceUnavailable or System.Net.HttpStatusCode.GatewayTimeout;
@@ -243,6 +254,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
             return ex is TaskCanceledException || HttpAudioStream.IsNetworkTransportError(ex);
         }
     }
+
     private int CurrentIndex => _list.CurrentItem is { } item ? _list.Items.IndexOf(item) : 0;
 
     private void Remember()
@@ -278,6 +290,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
         _currentId = item.Id; _nextId = next?.Id;
         int timeOffset = Math.Max(0, item.TimeOffsetSeconds);
         double seekAt = timeOffset > 0 ? 0 : Math.Max(0, item.StartAt);
+        Volatile.Write(ref _timeOffsetSec, timeOffset); // read at once by ActiveTimeOffsetSeconds (set again in the queued work)
         Volatile.Write(ref _position, timeOffset > 0 ? timeOffset : seekAt);
         _duration = item.DurationHint; _staleDuration = null;
         SetState(autoplay ? EngineState.Loading : EngineState.Paused);

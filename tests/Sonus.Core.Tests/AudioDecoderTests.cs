@@ -249,58 +249,55 @@ public sealed class AudioDecoderTests
         Assert.True(maxZeroRun <= 16, $"Gapless splice had {maxZeroRun} silent frames around boundary");
     }
 
-    [Fact]
-    public void GaplessPipeline_ContinueCurrentWith_CarriesThePromotedSongOnFromAFreshDecoderWithoutAGap()
+    [Theory]
+    [InlineData(48000)] // the device rate: no resampler
+    [InlineData(44100)] // 44.1 kHz on a 48 kHz device: through the windowed-sinc resampler
+    public void GaplessPipeline_ContinueCurrentWith_CarriesThePromotedSongOnExactlyAsIfNothingChanged(int songRate)
     {
-        // Review 4 §2.5: B (preloaded from its original) is promoted, then its rendition is the one the server sends.
-        // B carries on from a fresh decoder at the very sample it had got to: the ramp B plays never jumps back to 0,
-        // never skips, keeps B's InstanceId, and nothing of A is touched.
-        const int rate = 48000;
-        byte[] wavA = BuildWav(rate, 2, 16, false, 2400, (_, _) => 0.25f);
-        Func<int, int, float> ramp = (f, _) => f / 48000f; // B: a slow ramp (0 to 0.5), so a jump shows
-        byte[] wavB = BuildWav(rate, 2, 24, false, 24000, ramp);
-        using var pipe = new GaplessAudioPipeline(rate, 2);
-        pipe.SetCurrent(new DecodedTrack("a", new WavDecoder(new MemoryStream(wavA), ownsStream: true)));
-        var b = new DecodedTrack("b", new WavDecoder(new MemoryStream(wavB), ownsStream: true));
-        pipe.SetNext(b);
+        // Review 4 §2.5: B (preloaded from its original) is promoted, then the server sends its rendition. B carries on
+        // from a fresh decoder at the very input sample it had got to: the output is the same, sample for sample, as
+        // the same songs played through without the change (no skip, no doubling, no resampler restart), B keeps its
+        // InstanceId, and A is untouched.
+        byte[] wavA = BuildWav(songRate, 2, 16, false, songRate / 20, (f, _) => MathF.Sin(2 * MathF.PI * 440f * f / songRate) * 0.4f);
+        byte[] wavB = BuildWav(songRate, 2, 24, false, songRate / 2, (f, c) => MathF.Sin(2 * MathF.PI * (c == 0 ? 523f : 659f) * f / songRate) * 0.4f);
 
-        var transitions = new List<TrackTransition>();
-        var output = new List<float>();
-        float[] chunk = new float[2048 * 2];
-        int bStart = -1;
-        while (bStart < 0)
+        List<float> Play(bool change, out long instanceSeen)
         {
-            transitions.Clear();
-            int baseFrame = output.Count / 2;
-            int n = pipe.Read(chunk, transitions);
-            for (int i = 0; i < n; i++) output.Add(chunk[i]);
-            if (transitions.Count > 0) bStart = baseFrame + transitions[0].OutputFrameOffset;
-            Assert.True(n > 0);
+            instanceSeen = 0;
+            using var pipe = new GaplessAudioPipeline(48000, 2);
+            pipe.SetCurrent(new DecodedTrack("a", new WavDecoder(new MemoryStream(wavA), ownsStream: true)));
+            var b = new DecodedTrack("b", new WavDecoder(new MemoryStream(wavB), ownsStream: true));
+            pipe.SetNext(b);
+            var transitions = new List<TrackTransition>();
+            var output = new List<float>();
+            float[] chunk = new float[1024 * 2];
+            bool changed = false;
+            for (int k = 0; k < 24; k++)
+            {
+                transitions.Clear();
+                int n = pipe.Read(chunk, transitions);
+                for (int i = 0; i < n; i++) output.Add(chunk[i]);
+                if (change && !changed && transitions.Count > 0)
+                {
+                    // right after the chunk that promoted B, as the engine does
+                    Assert.Same(b, pipe.Current);
+                    var fresh = new DecodedTrack(b, new WavDecoder(new MemoryStream(wavB), ownsStream: true), metadata: null);
+                    pipe.ContinueCurrentWith(fresh);
+                    Assert.Same(fresh, pipe.Current);
+                    instanceSeen = pipe.Current!.InstanceId;
+                    Assert.Equal(b.InstanceId, instanceSeen);
+                    changed = true;
+                }
+            }
+            Assert.True(!change || changed, "B was promoted in the frames read");
+            return output;
         }
-        Assert.Same(b, pipe.Current);
-        long bFramesProduced = output.Count / 2 - bStart;
-        Assert.True(bFramesProduced > 0);
 
-        // the representation changed: a fresh decoder of the same song (the "rendition", here the same samples)
-        var fresh = new DecodedTrack(b, new WavDecoder(new MemoryStream(wavB), ownsStream: true), metadata: null);
-        Assert.Equal(b.InstanceId, fresh.InstanceId);
-        double at = pipe.ContinueCurrentWith(fresh);
-        Assert.Same(fresh, pipe.Current);
-        Assert.Equal(bFramesProduced / (double)rate, at, 3);
-
-        for (int k = 0; k < 4; k++)
-        {
-            transitions.Clear();
-            int n = pipe.Read(chunk, transitions);
-            for (int i = 0; i < n; i++) output.Add(chunk[i]);
-        }
-        // B's ramp, frame by frame from its start: continuous across the change (24-bit steps, no jump back or ahead)
-        for (int f = bStart + 1; f < output.Count / 2; f++)
-        {
-            float want = ramp(f - bStart, 0), got = output[f * 2];
-            Assert.True(MathF.Abs(got - want) < 0.002f, $"B at its frame {f - bStart}: {got}, want {want}");
-        }
-        Assert.All(Enumerable.Range(0, bStart - 1), f => Assert.Equal(0.25f, output[f * 2], 3)); // A untouched
+        var reference = Play(change: false, out _);
+        var carried = Play(change: true, out _);
+        Assert.Equal(reference.Count, carried.Count);
+        for (int i = 0; i < reference.Count; i++)
+            Assert.True(reference[i] == carried[i], $"sample {i} (frame {i / 2}): {carried[i]}, want {reference[i]}");
     }
 
     [Fact]
