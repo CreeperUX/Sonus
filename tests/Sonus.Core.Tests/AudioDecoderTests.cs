@@ -989,6 +989,28 @@ public sealed class AudioDecoderTests
         Assert.InRange(crossings, 140, 210); // 1760 Hz * 0.05 s * 2 = 176 crossings
     }
 
+    [Fact]
+    public void HttpAudioStream_IsNetworkTransportError_DistinguishesOutagesFromHttpTrackRefusals()
+    {
+        // Real outages / transport mismatches MUST NOT skip tracks
+        Assert.True(HttpAudioStream.IsNetworkTransportError(new HttpRequestException("offline")));
+        Assert.True(HttpAudioStream.IsNetworkTransportError(new HttpRequestException("502", null, HttpStatusCode.BadGateway)));
+        Assert.True(HttpAudioStream.IsNetworkTransportError(new HttpRequestException("503", null, HttpStatusCode.ServiceUnavailable)));
+        Assert.True(HttpAudioStream.IsNetworkTransportError(new HttpRequestException("504", null, HttpStatusCode.GatewayTimeout)));
+        Assert.True(HttpAudioStream.IsNetworkTransportError(new TimeoutException("read timed out")));
+        Assert.True(HttpAudioStream.IsNetworkTransportError(new IOException("connection reset")));
+        Assert.True(HttpAudioStream.IsNetworkTransportError(new HttpRangeNotHonoredException("range ignored")));
+
+        // Track-specific server refusals & corrupt payloads MUST still skip like Spotify
+        Assert.False(HttpAudioStream.IsNetworkTransportError(new HttpRequestException("404", null, HttpStatusCode.NotFound)));
+        Assert.False(HttpAudioStream.IsNetworkTransportError(new HttpRequestException("410", null, HttpStatusCode.Gone)));
+        Assert.False(HttpAudioStream.IsNetworkTransportError(new HttpRequestException("403", null, HttpStatusCode.Forbidden)));
+        Assert.False(HttpAudioStream.IsNetworkTransportError(new HttpRequestException("500", null, HttpStatusCode.InternalServerError)));
+        Assert.False(HttpAudioStream.IsNetworkTransportError(new InvalidDataException("corrupt header")));
+        Assert.False(HttpAudioStream.IsNetworkTransportError(new EndOfStreamException("truncated")));
+        Assert.False(HttpAudioStream.IsNetworkTransportError(new NotSupportedException("bad codec")));
+    }
+
     private static byte[] BuildTwoToneFlac(int sr, int secondsPerTone)
     {
         int blockSize = 512;
