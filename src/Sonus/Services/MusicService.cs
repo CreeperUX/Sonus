@@ -39,7 +39,8 @@ public sealed class MusicService : IDisposable
     private readonly Dictionary<string, CachedRenditions> _renditions = [];
     private readonly HashSet<string> _renditionsLoading = [];
     private readonly Dictionary<string, string?> _requestedTier = [];
-    private double _transcodeOffsetSec;
+    private bool _suppressNextNowPlaying;
+    private bool _fallbackOutputToasted;
     private int _autoDowngradeSteps;
     private int _smoothTracksSinceDowngrade;
     private long _bufferingSinceTick;
@@ -129,7 +130,7 @@ public sealed class MusicService : IDisposable
             _requestedTier.GetValueOrDefault(t.Id))
         : QualityBadgeInfo.Empty;
     public AudioCore PlaybackCore => Engine.Core;
-    public string OutputId => _settings.OutputDeviceId ?? "";
+    public string OutputId => Engine.UsingFallbackOutputDevice ? "" : (_settings.OutputDeviceId ?? "");
     public bool IsActive => State is PlayerState.Playing or PlayerState.Loading;
 
     public event Action? LibraryChanged, PlaylistsChanged, PlayerChanged, QueueChanged, ConnectionChanged;
@@ -159,7 +160,9 @@ public sealed class MusicService : IDisposable
         ApplyVolume();
         if (!string.IsNullOrEmpty(_settings.OutputDeviceId))
         {
-            try { await Engine.SetOutputAsync(_settings.OutputDeviceId); } catch (Exception ex) { Log.Write($"output device gone: {ex.Message}"); _settings.OutputDeviceId = null; }
+            // Keep _settings.OutputDeviceId intact even if the device is powered off/unplugged right now so Sonus
+            // automatically reconnects to it on a future launch once available again (review3 2 win 3).
+            try { await Engine.SetOutputAsync(_settings.OutputDeviceId); } catch (Exception ex) { Log.Write($"output device unavailable at startup: {ex.Message}"); }
         }
     }
 
@@ -288,10 +291,24 @@ public sealed class MusicService : IDisposable
         if (IsActive) Pause(); else Resume();
     }
 
-    private double EnginePosition => _transcodeOffsetSec + Engine.Position;
+    private double EnginePosition => Engine.Position;
 
     private bool IsLiveTranscodeUnseekable =>
-        _transcodeOffsetSec > 0 || Engine.ActiveStream is { Quality: "transcode", AcceptsRanges: false };
+        Client.SupportsRenditions && Engine.ActiveStream is { Quality: "transcode", AcceptsRanges: false };
+
+    private bool IsRequestedTierReady(Track t)
+    {
+        if (!Client.SupportsRenditions) return false;
+        if (!_renditions.TryGetValue(t.Id, out var cached)) return false;
+        string? reqTier = _requestedTier.GetValueOrDefault(t.Id);
+        if (string.IsNullOrEmpty(reqTier) || reqTier == "original") return true;
+        string srcFmt = (!string.IsNullOrEmpty(cached.Data.SourceFormat) ? cached.Data.SourceFormat : t.Suffix ?? "").Trim().ToLowerInvariant();
+        bool isUnplayableLossy = srcFmt is "wma" or "mpc";
+        if (!cached.Data.SourceLossless && !isUnplayableLossy && (reqTier == "lossless" || reqTier == "veryHigh"))
+            return true; // playable lossy served directly as original
+        string lookup = isUnplayableLossy && (reqTier == "lossless" || reqTier == "veryHigh") ? "high" : reqTier;
+        return cached.Data.Renditions.Any(r => string.Equals(r.Tier, lookup, StringComparison.OrdinalIgnoreCase));
+    }
 
     private EngineItem ItemFor(Track t, double startAt = 0, int timeOffset = 0)
     {
@@ -300,7 +317,7 @@ public sealed class MusicService : IDisposable
         _requestedTier[t.Id] = req.SonusQuality;
         string url = Client.StreamUrl(t.Id, transcodeTo: req.TranscodeTo, sonusQuality: req.SonusQuality, timeOffset: timeOffset);
         string? cover = (Library.Album(t.AlbumId)?.CoverArt ?? t.CoverArt) is { } art ? Client.CoverUrl(art, 512) : null;
-        return new EngineItem(t.Id, url, t.Title, t.Artist, t.Album, cover, startAt);
+        return new EngineItem(t.Id, url, t.Title, t.Artist, t.Album, cover, startAt, timeOffset, t.Duration > 0 ? t.Duration : null);
     }
 
     private static bool IsRenditionsFresh(CachedRenditions entry)
@@ -344,15 +361,22 @@ public sealed class MusicService : IDisposable
         }
     }
 
-    private void Load(string trackId, bool autoplay, double at = 0, bool useTimeOffset = false)
+    private void Load(string trackId, bool autoplay, double at = 0, bool useTimeOffset = false, bool preservePlaybackStats = false)
     {
         if (Library.Track(trackId) is not { } t) { SetState(PlayerState.Error, "这首歌已不在媒体库中。"); return; }
-        _counted = false;
-        _started = DateTimeOffset.Now;
+        if (!preservePlaybackStats)
+        {
+            _counted = false;
+            _started = DateTimeOffset.Now;
+            _suppressNextNowPlaying = false;
+        }
+        else
+        {
+            _suppressNextNowPlaying = true;
+        }
         _bufferingSinceTick = 0;
         _downgradedThisStall = false;
         int timeOffset = useTimeOffset && at >= 1 ? (int)Math.Floor(at) : 0;
-        _transcodeOffsetSec = timeOffset;
         Position = timeOffset > 0 ? timeOffset : at;
         Error = null;
         ApplyVolume(t);
@@ -361,6 +385,16 @@ public sealed class MusicService : IDisposable
         Engine.Load(ItemFor(t, startAt: timeOffset > 0 ? 0 : at, timeOffset: timeOffset), next, autoplay);
         SetState(autoplay ? PlayerState.Loading : PlayerState.Paused);
         PositionChanged?.Invoke(Position);
+    }
+
+    /// <summary>Seeks on a currently playing unseekable live transcode without resetting play-count/scrobble state:
+    /// if the requested rendition has finished generating, switches directly to the seekable rendition without timeOffset.</summary>
+    private void SeekLiveTranscode(Track cur, double targetSeconds, bool autoplay)
+    {
+        bool readyNow = IsRequestedTierReady(cur);
+        if (!readyNow && Client.SupportsRenditions && _renditionsLoading.Add(cur.Id))
+            _ = FetchRenditionsAsync([cur.Id]);
+        Load(cur.Id, autoplay: autoplay, at: targetSeconds, useTimeOffset: !readyNow, preservePlaybackStats: true);
     }
 
     /// <summary>What to load after <paramref name="current"/>: what the queue (or the session) says follows.</summary>
@@ -389,7 +423,6 @@ public sealed class MusicService : IDisposable
             _advancedTo = id;
             if (!s.IsConnected && Queue.Peek() == id) Queue.Next(ended: true); // shown at once while the server can't be told
             _counted = false;
-            _transcodeOffsetSec = 0;
             _started = DateTimeOffset.Now;
             NoteSmoothTrackAdvance();
             EnsureRenditions(id, _session?.Next);
@@ -402,7 +435,6 @@ public sealed class MusicService : IDisposable
         if (Queue.Peek() == id) Queue.Next(ended: true);
         else if (Queue.Current != id) { Load(Queue.Next(ended: true) ?? id, autoplay: true); return; }
         _counted = false;
-        _transcodeOffsetSec = 0;
         _started = DateTimeOffset.Now;
         NoteSmoothTrackAdvance();
         EnsureRenditions(id, Queue.Peek());
@@ -414,12 +446,12 @@ public sealed class MusicService : IDisposable
     private void OnOutputDeviceFallback(string? deviceId)
     {
         if (_disposed) return;
-        string next = deviceId ?? "";
-        if (string.Equals(_settings.OutputDeviceId ?? "", next, StringComparison.Ordinal)) return;
-        _settings.OutputDeviceId = string.IsNullOrEmpty(next) ? null : next;
-        _settings.Save();
-        if (string.IsNullOrEmpty(next))
-            Toast?.Invoke(new("原音频输出设备不可用，已切换回系统默认输出设备。"));
+        // Preserve the user's saved _settings.OutputDeviceId so Sonus reconnects to their DAC when it returns (review3 2 win 3).
+        if (string.IsNullOrEmpty(deviceId) && !_fallbackOutputToasted)
+        {
+            _fallbackOutputToasted = true;
+            Toast?.Invoke(new("原音频输出设备不可用，已临时切换回系统默认输出设备。"));
+        }
         PlayerChanged?.Invoke();
     }
 
@@ -431,7 +463,8 @@ public sealed class MusicService : IDisposable
                 _failures = 0;
                 bool started = State is PlayerState.Loading;
                 SetState(PlayerState.Playing);
-                if (started) NowPlaying();
+                if (started && !_suppressNextNowPlaying) NowPlaying();
+                _suppressNextNowPlaying = false;
                 SayHere("playing");
                 break;
             case EngineState.Paused: SetState(PlayerState.Paused); ScheduleSave(soon: true); SayHere("paused"); break;
@@ -439,10 +472,21 @@ public sealed class MusicService : IDisposable
             case EngineState.Error:
                 if (Engine.ErrorIsOutputDevice)
                 {
-                    // Output device failures are hardware/system issues, not bad tracks: keep track & position intact.
+                    // Output device failures are hardware/system issues, not bad tracks: keep track & position intact
+                    // and report paused (not failed) to any Connect session so the server does not skip the track.
                     string msg = Engine.Error ?? "音频输出设备不可用";
                     SetState(PlayerState.Error, msg);
                     Toast?.Invoke(new(msg, true));
+                    SayHere("paused");
+                    break;
+                }
+                if (Engine.ErrorIsNetwork)
+                {
+                    // Network/transport failures are not unplayable tracks: stop with retry instead of cascade-skipping.
+                    string msg = $"无法播放“{Current?.Title}”：{Engine.Error}";
+                    SetState(PlayerState.Error, msg);
+                    Toast?.Invoke(new(Engine.Error ?? "网络连接中断，已停止播放", true));
+                    SayHere("paused");
                     break;
                 }
                 if (Session is null && SkipUnplayable()) break;
@@ -571,7 +615,6 @@ public sealed class MusicService : IDisposable
     public void Stop()
     {
         Engine.Stop();
-        _transcodeOffsetSec = 0;
         Position = 0;
         SetState(PlayerState.Stopped);
         PositionChanged?.Invoke(0);
@@ -583,7 +626,7 @@ public sealed class MusicService : IDisposable
         Position = Math.Clamp(seconds, 0, Duration > 0 ? Duration : seconds);
         if (Current is { } cur && Engine.CurrentId == cur.Id && IsLiveTranscodeUnseekable)
         {
-            Load(cur.Id, autoplay: State is PlayerState.Playing or PlayerState.Loading, at: Position, useTimeOffset: true);
+            SeekLiveTranscode(cur, Position, autoplay: State is PlayerState.Playing or PlayerState.Loading);
             ScheduleSave();
             return;
         }
@@ -755,8 +798,9 @@ public sealed class MusicService : IDisposable
 
     public async Task SetOutputAsync(string deviceId)
     {
+        _fallbackOutputToasted = false;
         await Engine.SetOutputAsync(deviceId);
-        _settings.OutputDeviceId = deviceId; _settings.Save();
+        _settings.OutputDeviceId = string.IsNullOrEmpty(deviceId) ? null : deviceId; _settings.Save();
         PlayerChanged?.Invoke();
     }
 
@@ -888,7 +932,7 @@ public sealed class MusicService : IDisposable
     private void ShowElsewhere(PlaybackSession s)
     {
         if (_engineKey is not null || Engine.CurrentId is not null) Engine.Stop(); // the device playback left stops at once
-        _engineKey = null; _advancedTo = null; _transcodeOffsetSec = 0;
+        _engineKey = null; _advancedTo = null;
         State = s.Current is null ? PlayerState.Stopped : s.Playing ? PlayerState.Playing : PlayerState.Paused;
         Error = null;
         Position = s.PositionAt(Session!.ServerNow) / 1000.0;
@@ -936,9 +980,9 @@ public sealed class MusicService : IDisposable
         }
         if (Engine.State != EngineState.Loading && Math.Abs(EnginePosition - want) > 1.5)
         {
-            if (IsLiveTranscodeUnseekable)
+            if (IsLiveTranscodeUnseekable && Library.Track(cur.TrackId) is { } liveTrack)
             {
-                Load(cur.TrackId, autoplay: s.Playing, at: want, useTimeOffset: true);
+                SeekLiveTranscode(liveTrack, want, autoplay: s.Playing);
                 _sayPositionAt = Environment.TickCount64 + 500;
                 return;
             }

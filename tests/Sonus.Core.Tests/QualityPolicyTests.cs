@@ -158,6 +158,45 @@ public sealed class QualityPolicyTests
     }
 
     [Fact]
+    public void FormatBadge_PendingRenditions_MatchServerFallbackFormats()
+    {
+        // Pending WMA/MPC on Windows: client sends format=mp3 alongside sonusQuality -> pre-header badge is MP3 160 (review3 3)
+        var pendingWma = new SongRenditions("w1", "wma", false, 44100, 0, 128, null, []);
+        Assert.Equal("MP3 160", QualityPolicy.FormatBadge(null, pendingWma, null, "lossless").Text);
+        Assert.Equal("MP3 160", QualityPolicy.FormatBadge(null, pendingWma, null, "veryHigh").Text);
+        Assert.Equal("MP3 160", QualityPolicy.FormatBadge(null, pendingWma, null, "high").Text);
+        Assert.Equal("MP3 96", QualityPolicy.FormatBadge(null, pendingWma, null, "normal").Text);
+
+        // Ready WMA high Opus rendition -> Opus 160 even when lossless requested
+        var readyWma = new SongRenditions("w2", "wma", false, 44100, 0, 128, null, [
+            new RenditionInfo("high", "opus", 48000, 0, 2, 480000, 160, 100000),
+        ]);
+        Assert.Equal("Opus 160", QualityPolicy.FormatBadge(null, readyWma, null, "lossless").Text);
+
+        // Pending WavPack/APE/DSD -> MP3 320 on lossless, MP3 160 on high
+        var pendingWv = new SongRenditions("wv1", "wv", true, 96000, 24, 2400, null, []);
+        Assert.Equal("MP3 320", QualityPolicy.FormatBadge(null, pendingWv, null, "lossless").Text);
+        Assert.Equal("MP3 160", QualityPolicy.FormatBadge(null, pendingWv, null, "high").Text);
+
+        // Pending FLAC on high / normal -> Opus 160 / Opus 96; on lossless -> falls back to original lossless track info
+        var flacTrack = new Track
+        {
+            Id = "f1", Title = "FLAC", Artist = "A", ArtistId = "a1", Album = "Al", AlbumId = "al1", AlbumArtist = "A",
+            Codec = "FLAC", Suffix = "flac", BitDepth = 24, SampleRate = 96000, Bitrate = 2900,
+        };
+        var pendingFlac = new SongRenditions("f1", "flac", true, 96000, 24, 2900, null, []);
+        Assert.Equal("Opus 160", QualityPolicy.FormatBadge(null, pendingFlac, flacTrack, "high").Text);
+        Assert.Equal("Opus 96", QualityPolicy.FormatBadge(null, pendingFlac, flacTrack, "normal").Text);
+        Assert.Equal("无损 · 96 kHz/24 位", QualityPolicy.FormatBadge(null, pendingFlac, flacTrack, "lossless").Text);
+
+        // Playable lossy MP3 320 on veryHigh / lossless -> MP3 320 original; on high (pending) -> Opus 160
+        var pendingMp3 = new SongRenditions("m1", "mp3", false, 44100, 0, 320, null, []);
+        Assert.Equal("MP3 320", QualityPolicy.FormatBadge(null, pendingMp3, null, "veryHigh").Text);
+        Assert.Equal("MP3 320", QualityPolicy.FormatBadge(null, pendingMp3, null, "lossless").Text);
+        Assert.Equal("Opus 160", QualityPolicy.FormatBadge(null, pendingMp3, null, "high").Text);
+    }
+
+    [Fact]
     public async Task SubsonicClient_StreamUrlAndGetSonusRenditions()
     {
         string json = """

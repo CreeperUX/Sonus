@@ -251,10 +251,22 @@ public static class QualityPolicy
                 return BuildBadge(r.Format.ToLowerInvariant(), r.Tier, r.SampleRate, r.BitDepth, r.BitRate);
             if (UnplayableFormats.Contains(srcFmt))
             {
+                // Windows always sends format=mp3 fallback for unplayable formats (including WMA/MPC), so while
+                // pending the server transcodes them to MP3 at the tier bitrate cap (review3 3).
                 int kbps = lookupTier.ToLowerInvariant() switch { "veryhigh" => 256, "high" => 160, "normal" => 96, _ => 320 };
-                return BuildBadge(isUnplayableLossy ? "opus" : "mp3", "transcode", 48000, 0, kbps);
+                return BuildBadge("mp3", "transcode", 48000, 0, kbps);
             }
-            // Lossy source (e.g. MP3) served as original when lossless/veryHigh requested
+            // Playable lossy source (e.g. MP3/AAC) served as original when lossless/veryHigh requested
+            if (!renditions.SourceLossless &&
+                (lookupTier.Equals("lossless", StringComparison.OrdinalIgnoreCase) || lookupTier.Equals("veryHigh", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (!string.IsNullOrEmpty(renditions.SourceFormat))
+                    return BuildBadge(renditions.SourceFormat.ToLowerInvariant(), "original", renditions.SourceSampleRate, renditions.SourceBitDepth, renditions.SourceBitRate);
+            }
+            // Pending lossy tier (veryHigh/high/normal) on a lossless or higher-bitrate source: server transcodes to Opus
+            int? tierKbps = lookupTier.ToLowerInvariant() switch { "veryhigh" => 256, "high" => 160, "normal" => 96, _ => null };
+            if (tierKbps is { } tk && (renditions.SourceLossless || renditions.SourceBitRate <= 0 || renditions.SourceBitRate > tk))
+                return BuildBadge("opus", "transcode", 48000, 0, tk);
             if (!renditions.SourceLossless && !string.IsNullOrEmpty(renditions.SourceFormat))
                 return BuildBadge(renditions.SourceFormat.ToLowerInvariant(), "original", renditions.SourceSampleRate, renditions.SourceBitDepth, renditions.SourceBitRate);
         }
