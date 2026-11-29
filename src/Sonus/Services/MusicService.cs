@@ -293,15 +293,22 @@ public sealed class MusicService : IDisposable
 
     private double EnginePosition => Engine.Position;
 
+    // A stream that starts at a server-side offset counts too, whatever it says about ranges: seeking it in place lands
+    // off by the offset (a cached copy of an offset transcode used to come with ranges, review 4 §2.1)
     private bool IsLiveTranscodeUnseekable =>
-        Client.SupportsRenditions && Engine.ActiveStream is { Quality: "transcode", AcceptsRanges: false };
+        Client.SupportsRenditions
+        && (Engine.ActiveStream is { Quality: "transcode", AcceptsRanges: false } || Engine.ActiveTimeOffsetSeconds > 0);
 
     private bool IsRequestedTierReady(Track t)
     {
         if (!Client.SupportsRenditions) return false;
+        // the tier this song would be asked for now, not the one remembered from its last load (a network or setting
+        // change since makes that stale; a song never loaded here has none)
+        string? reqTier = QualityPolicy.ResolveStreamRequest(
+            t.Suffix, ActiveNetworkQuality, IsMeteredNetwork, AlwaysOriginal, _autoDowngradeSteps, Client.SupportsRenditions).SonusQuality;
+        if (reqTier == "original") return true; // the original file itself: seekable
+        if (string.IsNullOrEmpty(reqTier)) return false; // a plain transcode (always-original, a format this app cannot decode): never seekable
         if (!_renditions.TryGetValue(t.Id, out var cached)) return false;
-        string? reqTier = _requestedTier.GetValueOrDefault(t.Id);
-        if (string.IsNullOrEmpty(reqTier) || reqTier == "original") return true;
         string srcFmt = (!string.IsNullOrEmpty(cached.Data.SourceFormat) ? cached.Data.SourceFormat : t.Suffix ?? "").Trim().ToLowerInvariant();
         bool isUnplayableLossy = srcFmt is "wma" or "mpc";
         if (!cached.Data.SourceLossless && !isUnplayableLossy && (reqTier == "lossless" || reqTier == "veryHigh"))
@@ -385,6 +392,17 @@ public sealed class MusicService : IDisposable
         Engine.Load(ItemFor(t, startAt: timeOffset > 0 ? 0 : at, timeOffset: timeOffset), next, autoplay);
         SetState(autoplay ? PlayerState.Loading : PlayerState.Paused);
         PositionChanged?.Invoke(Position);
+    }
+
+    /// <summary>Loads a song to start at <paramref name="at"/> seconds. On a playback-library server a song whose requested
+    /// tier is not known to be ready may come as a live transcode, which cannot be seeked in: it is asked for at the offset
+    /// (the engine drops the offset again when the reply turns out seekable). Resuming after a network stop, a Connect
+    /// takeover, the queue continued or restored, the core switched: they all used to start such a song at 0:00 (review 4
+    /// §2.6). <paramref name="samePlay"/>: the same play goes on, so it is not counted or scrobbled again.</summary>
+    private void LoadAt(string trackId, bool autoplay, double at, bool samePlay = false)
+    {
+        bool offset = at >= 1 && Client.SupportsRenditions && Library.Track(trackId) is { } t && !IsRequestedTierReady(t);
+        Load(trackId, autoplay, at, useTimeOffset: offset, preservePlaybackStats: samePlay);
     }
 
     /// <summary>Seeks on a currently playing unseekable live transcode without resetting play-count/scrobble state:
@@ -587,12 +605,12 @@ public sealed class MusicService : IDisposable
         if (Session is { } s)
         {
             // a song that failed here: tried again here
-            if (s.IsActiveHere && State == PlayerState.Error && Queue.Current is { } again) { Load(again, autoplay: true, at: Position); return; }
+            if (s.IsActiveHere && State == PlayerState.Error && Queue.Current is { } again) { LoadAt(again, autoplay: true, at: Position, samePlay: true); return; }
             if (Command("play", engineOffline: true)) return;
         }
         if (Queue.Current is not { } id) return;
         _failures = 0;
-        if (State is PlayerState.Error or PlayerState.Stopped || Engine.CurrentId != id) { Load(id, autoplay: true, at: State == PlayerState.Stopped ? 0 : Position); return; }
+        if (State is PlayerState.Error or PlayerState.Stopped || Engine.CurrentId != id) { LoadAt(id, autoplay: true, at: State == PlayerState.Stopped ? 0 : Position, samePlay: State == PlayerState.Error && Engine.CurrentId == id); return; }
         Engine.Play();
         SetState(PlayerState.Loading);
     }
@@ -749,7 +767,7 @@ public sealed class MusicService : IDisposable
         Engine.SetCore(core);
         ApplyVolume();
         if (trackId is not null && State != PlayerState.Stopped)
-            Load(trackId, autoplay: wasPlaying, at: at);
+            LoadAt(trackId, autoplay: wasPlaying, at: at, samePlay: true);
         PlayerChanged?.Invoke();
     }
 
@@ -873,7 +891,7 @@ public sealed class MusicService : IDisposable
     /// <summary>Takes over a saved queue: its song at its position, paused.</summary>
     public void ContinueQueue(RemoteQueue q, string label)
     {
-        if (Queue.Adopt(new PlayContext("queue", "continue", label), q.TrackIds, q.Current) is { } id) Load(id, autoplay: false, at: q.Position);
+        if (Queue.Adopt(new PlayContext("queue", "continue", label), q.TrackIds, q.Current) is { } id) LoadAt(id, autoplay: false, at: q.Position);
     }
 
     /// <summary>Takes over another device's playback (a Sonus Connect transfer): its queue, at its song and position,
@@ -882,7 +900,7 @@ public sealed class MusicService : IDisposable
     {
         string? current = index >= 0 && index < ids.Count ? ids[index] : null;
         if (current is null || Queue.Adopt(context, ids, current) is not { } id) return false;
-        Load(id, autoplay: play, at: Math.Max(0, position));
+        LoadAt(id, autoplay: play, at: Math.Max(0, position));
         return true;
     }
 
@@ -962,7 +980,7 @@ public sealed class MusicService : IDisposable
             else
             {
                 _engineKey = cur.Key; _advancedTo = null; _loadedSaid = false;
-                Load(cur.TrackId, autoplay: s.Playing, at: want);
+                LoadAt(cur.TrackId, autoplay: s.Playing, at: want);
                 if (State == PlayerState.Error) SayHere("failed"); // not in this library
                 return;
             }
@@ -974,7 +992,7 @@ public sealed class MusicService : IDisposable
             case EngineState.Stopped:
                 // the song ended here: played again from the session's position when the session plays on (repeat one,
                 // play after the end); near its end the session has not yet heard of it
-                if (s.Playing && (Duration <= 0 || want < Duration - 2)) { Load(cur.TrackId, autoplay: true, at: want); return; }
+                if (s.Playing && (Duration <= 0 || want < Duration - 2)) { LoadAt(cur.TrackId, autoplay: true, at: want); return; }
                 if (!s.Playing) { Position = want; SetState(PlayerState.Paused); PositionChanged?.Invoke(want); }
                 return;
         }
