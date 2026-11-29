@@ -299,22 +299,35 @@ public sealed class MusicService : IDisposable
         Client.SupportsRenditions
         && (Engine.ActiveStream is { Quality: "transcode", AcceptsRanges: false } || Engine.ActiveTimeOffsetSeconds > 0);
 
-    private bool IsRequestedTierReady(Track t)
+    /// <summary>
+    /// Whether this song, asked for now, would come as a live transcode that only <c>timeOffset</c> can start midway:
+    /// asked for by tier, and that tier's rendition not known to be ready. Never for the original file (seekable), and
+    /// never for a plain transcode URL without <c>sonusQuality</c> (always-original on a format this app cannot decode):
+    /// its reply carries no <c>X-Sonus-*</c>, and a cached copy of it at an offset comes with ranges, so it cannot be told
+    /// from a file starting at 0:00 and would be seeked to twice the offset. Such a song starts at 0:00, as before.
+    /// The tier is worked out now, not remembered from the song's last load (a network or setting change since makes
+    /// that stale; a song never loaded here has none).
+    /// </summary>
+    private bool NeedsTimeOffset(Track t)
     {
         if (!Client.SupportsRenditions) return false;
-        // the tier this song would be asked for now, not the one remembered from its last load (a network or setting
-        // change since makes that stale; a song never loaded here has none)
         string? reqTier = QualityPolicy.ResolveStreamRequest(
             t.Suffix, ActiveNetworkQuality, IsMeteredNetwork, AlwaysOriginal, _autoDowngradeSteps, Client.SupportsRenditions).SonusQuality;
-        if (reqTier == "original") return true; // the original file itself: seekable
-        if (string.IsNullOrEmpty(reqTier)) return false; // a plain transcode (always-original, a format this app cannot decode): never seekable
-        if (!_renditions.TryGetValue(t.Id, out var cached)) return false;
+        if (string.IsNullOrEmpty(reqTier) || reqTier == "original") return false;
+        bool top = reqTier is "lossless" or "veryHigh";
+        if (!_renditions.TryGetValue(t.Id, out var cached))
+        {
+            // not known yet (just started, a takeover): a playable lossy original at lossless or very high is sent as it
+            // is, seekable; asking it for an offset would get an Opus re-encode instead
+            string suffix = (t.Suffix ?? "").Trim().ToLowerInvariant();
+            return !(top && t.BitDepth == 0 && suffix is not ("wma" or "mpc"));
+        }
         string srcFmt = (!string.IsNullOrEmpty(cached.Data.SourceFormat) ? cached.Data.SourceFormat : t.Suffix ?? "").Trim().ToLowerInvariant();
         bool isUnplayableLossy = srcFmt is "wma" or "mpc";
-        if (!cached.Data.SourceLossless && !isUnplayableLossy && (reqTier == "lossless" || reqTier == "veryHigh"))
-            return true; // playable lossy served directly as original
-        string lookup = isUnplayableLossy && (reqTier == "lossless" || reqTier == "veryHigh") ? "high" : reqTier;
-        return cached.Data.Renditions.Any(r => string.Equals(r.Tier, lookup, StringComparison.OrdinalIgnoreCase));
+        if (!cached.Data.SourceLossless && !isUnplayableLossy && top)
+            return false; // playable lossy served directly as original
+        string lookup = isUnplayableLossy && top ? "high" : reqTier;
+        return !cached.Data.Renditions.Any(r => string.Equals(r.Tier, lookup, StringComparison.OrdinalIgnoreCase));
     }
 
     private EngineItem ItemFor(Track t, double startAt = 0, int timeOffset = 0)
@@ -401,7 +414,7 @@ public sealed class MusicService : IDisposable
     /// §2.6). <paramref name="samePlay"/>: the same play goes on, so it is not counted or scrobbled again.</summary>
     private void LoadAt(string trackId, bool autoplay, double at, bool samePlay = false)
     {
-        bool offset = at >= 1 && Client.SupportsRenditions && Library.Track(trackId) is { } t && !IsRequestedTierReady(t);
+        bool offset = at >= 1 && Library.Track(trackId) is { } t && NeedsTimeOffset(t);
         Load(trackId, autoplay, at, useTimeOffset: offset, preservePlaybackStats: samePlay);
     }
 
@@ -409,10 +422,10 @@ public sealed class MusicService : IDisposable
     /// if the requested rendition has finished generating, switches directly to the seekable rendition without timeOffset.</summary>
     private void SeekLiveTranscode(Track cur, double targetSeconds, bool autoplay)
     {
-        bool readyNow = IsRequestedTierReady(cur);
-        if (!readyNow && Client.SupportsRenditions && _renditionsLoading.Add(cur.Id))
+        bool offset = NeedsTimeOffset(cur);
+        if (offset && _renditionsLoading.Add(cur.Id))
             _ = FetchRenditionsAsync([cur.Id]);
-        Load(cur.Id, autoplay: autoplay, at: targetSeconds, useTimeOffset: !readyNow, preservePlaybackStats: true);
+        Load(cur.Id, autoplay: autoplay, at: targetSeconds, useTimeOffset: offset, preservePlaybackStats: true);
     }
 
     /// <summary>What to load after <paramref name="current"/>: what the queue (or the session) says follows.</summary>
@@ -605,7 +618,7 @@ public sealed class MusicService : IDisposable
         if (Session is { } s)
         {
             // a song that failed here: tried again here
-            if (s.IsActiveHere && State == PlayerState.Error && Queue.Current is { } again) { LoadAt(again, autoplay: true, at: Position, samePlay: true); return; }
+            if (s.IsActiveHere && State == PlayerState.Error && Queue.Current is { } again) { LoadAt(again, autoplay: true, at: Position, samePlay: Engine.CurrentId == again); return; }
             if (Command("play", engineOffline: true)) return;
         }
         if (Queue.Current is not { } id) return;
