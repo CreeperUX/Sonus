@@ -250,6 +250,60 @@ public sealed class AudioDecoderTests
     }
 
     [Fact]
+    public void GaplessPipeline_ContinueCurrentWith_CarriesThePromotedSongOnFromAFreshDecoderWithoutAGap()
+    {
+        // Review 4 §2.5: B (preloaded from its original) is promoted, then its rendition is the one the server sends.
+        // B carries on from a fresh decoder at the very sample it had got to: the ramp B plays never jumps back to 0,
+        // never skips, keeps B's InstanceId, and nothing of A is touched.
+        const int rate = 48000;
+        byte[] wavA = BuildWav(rate, 2, 16, false, 2400, (_, _) => 0.25f);
+        Func<int, int, float> ramp = (f, _) => f / 48000f; // B: a slow ramp (0 to 0.5), so a jump shows
+        byte[] wavB = BuildWav(rate, 2, 24, false, 24000, ramp);
+        using var pipe = new GaplessAudioPipeline(rate, 2);
+        pipe.SetCurrent(new DecodedTrack("a", new WavDecoder(new MemoryStream(wavA), ownsStream: true)));
+        var b = new DecodedTrack("b", new WavDecoder(new MemoryStream(wavB), ownsStream: true));
+        pipe.SetNext(b);
+
+        var transitions = new List<TrackTransition>();
+        var output = new List<float>();
+        float[] chunk = new float[2048 * 2];
+        int bStart = -1;
+        while (bStart < 0)
+        {
+            transitions.Clear();
+            int baseFrame = output.Count / 2;
+            int n = pipe.Read(chunk, transitions);
+            for (int i = 0; i < n; i++) output.Add(chunk[i]);
+            if (transitions.Count > 0) bStart = baseFrame + transitions[0].OutputFrameOffset;
+            Assert.True(n > 0);
+        }
+        Assert.Same(b, pipe.Current);
+        long bFramesProduced = output.Count / 2 - bStart;
+        Assert.True(bFramesProduced > 0);
+
+        // the representation changed: a fresh decoder of the same song (the "rendition", here the same samples)
+        var fresh = new DecodedTrack(b, new WavDecoder(new MemoryStream(wavB), ownsStream: true), metadata: null);
+        Assert.Equal(b.InstanceId, fresh.InstanceId);
+        double at = pipe.ContinueCurrentWith(fresh);
+        Assert.Same(fresh, pipe.Current);
+        Assert.Equal(bFramesProduced / (double)rate, at, 3);
+
+        for (int k = 0; k < 4; k++)
+        {
+            transitions.Clear();
+            int n = pipe.Read(chunk, transitions);
+            for (int i = 0; i < n; i++) output.Add(chunk[i]);
+        }
+        // B's ramp, frame by frame from its start: continuous across the change (24-bit steps, no jump back or ahead)
+        for (int f = bStart + 1; f < output.Count / 2; f++)
+        {
+            float want = ramp(f - bStart, 0), got = output[f * 2];
+            Assert.True(MathF.Abs(got - want) < 0.002f, $"B at its frame {f - bStart}: {got}, want {want}");
+        }
+        Assert.All(Enumerable.Range(0, bStart - 1), f => Assert.Equal(0.25f, output[f * 2], 3)); // A untouched
+    }
+
+    [Fact]
     public void GaplessPipeline_SilentModeZeroesOutput_AndSoftLimiterPreventsClipping()
     {
         byte[] wav = BuildWav(48000, 2, 16, false, 4800, (f, _) => 0.8f);
