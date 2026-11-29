@@ -112,7 +112,6 @@ class LocalPlayback(
     private val noPreload = mutableSetOf<String>() // songs whose early load failed: loaded only when they come up
     private var positionHeldUntil = 0L // a seek sent for another device: the session's position is not shown until it says so
     private data class CachedRenditions(val data: SongRenditions, val fetchedAtMs: Long)
-    private class StreamRepresentationChangedIOException(val songId: String?) : IOException("stream representation changed")
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val renditionsCache = ConcurrentHashMap<String, CachedRenditions>()
@@ -207,49 +206,16 @@ class LocalPlayback(
     /** OkHttp derivative for ExoPlayer that captures X-Sonus-* rendition headers and guards Range requests with If-Range ETag. */
     private val streamHttp: OkHttpClient by lazy {
         http.newBuilder()
-            .addNetworkInterceptor { chain ->
-                val origReq = chain.request()
-                val reqUrl = origReq.url
-                var req = origReq
-                var sentIfRange: String? = null
-                if (reqUrl.encodedPath.endsWith("/stream.view") && req.header("Range") != null && req.header("If-Range") == null) {
-                    val cached = streamEtags[reqUrl.toString()]
-                    if (!cached.isNullOrEmpty() && cached.startsWith("\"")) {
-                        sentIfRange = cached
-                        req = req.newBuilder().header("If-Range", cached).build()
-                    }
-                }
-                val res = chain.proceed(req)
-                val url = res.request.url
-                if (url.encodedPath.endsWith("/stream.view")) {
-                    val songId = url.queryParameter("id")
-                    val etag = res.header("ETag")?.trim()
-                    val urlKey = url.toString()
-                    if (!etag.isNullOrEmpty() && etag.startsWith("\"")) {
-                        if (streamEtags.size > 256) streamEtags.clear()
-                        streamEtags[urlKey] = etag
-                    }
-                    val q = res.header("X-Sonus-Quality")
-                    val fmt = res.header("X-Sonus-Format")
-                    if (!songId.isNullOrEmpty() && (!q.isNullOrEmpty() || !fmt.isNullOrEmpty())) {
-                        streamHeaders[songId] = StreamHeaderInfo(
-                            quality = q,
-                            format = fmt,
-                            sampleRate = res.header("X-Sonus-Sample-Rate")?.toIntOrNull(),
-                            bitDepth = res.header("X-Sonus-Bit-Depth")?.toIntOrNull(),
-                            bitRate = res.header("X-Sonus-Bit-Rate")?.toIntOrNull(),
-                        )
+            .addNetworkInterceptor(
+                StreamIfRangeInterceptor(
+                    streamEtags = streamEtags,
+                    shouldGuard = { session?.client?.supportsRenditions == true },
+                    onStreamHeaders = { songId, info ->
+                        streamHeaders[songId] = info
                         mainHandler.post { if (current?.id == songId) updateBadge(current) }
-                    }
-                    // If-Range did not match (e.g. a pending rendition became ready mid-stream): refuse splicing the
-                    // new file at an old byte offset and tell LocalPlayback to reload cleanly at the current timestamp.
-                    if (sentIfRange != null && res.code == 200 && (etag == null || etag != sentIfRange)) {
-                        res.close()
-                        throw StreamRepresentationChangedIOException(songId)
-                    }
-                }
-                res
-            }
+                    },
+                ),
+            )
             .build()
     }
 
@@ -274,7 +240,10 @@ class LocalPlayback(
     val exo: ExoPlayer by lazy {
         ensureNetworkObserver()
         ExoPlayer.Builder(context)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(OkHttpDataSource.Factory(streamHttp)))
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(OkHttpDataSource.Factory(streamHttp))
+                    .setLoadErrorHandlingPolicy(StreamLoadErrorHandlingPolicy()),
+            )
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -924,8 +893,21 @@ class LocalPlayback(
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            if (isRepresentationChanged(error)) {
-                val curId = currentPlayerId() ?: queue.current
+            val changed = findRepresentationChangedError(error)
+            if (changed != null) {
+                streamEtags.remove(changed.urlKey)
+                val playing = currentPlayerId()
+                if (changed.songId != null && playing != null && changed.songId != playing) {
+                    // Preloaded next track changed representation while current track is still audible: drop the stale
+                    // preloaded item so the current track plays uninterrupted and next loads fresh on transition.
+                    Log.i(TAG, "preloaded ${changed.songId} changed representation; keeping $playing playing")
+                    for (i in exo.mediaItemCount - 1 downTo 0) {
+                        if (i != exo.currentMediaItemIndex && exo.getMediaItemAt(i).mediaId == changed.songId) exo.removeMediaItem(i)
+                    }
+                    exo.prepare()
+                    return
+                }
+                val curId = playing ?: queue.current
                 if (curId != null) {
                     val resumeAt = currentPositionSec()
                     Log.i(TAG, "stream representation changed for $curId at ${"%.1f".format(resumeAt)}s; reloading cleanly")
@@ -983,15 +965,6 @@ class LocalPlayback(
             }
             session?.say(Toast(message, isError = true))
         }
-    }
-
-    private fun isRepresentationChanged(error: Throwable?): Boolean {
-        var cur = error
-        while (cur != null) {
-            if (cur is StreamRepresentationChangedIOException) return true
-            cur = cur.cause
-        }
-        return false
     }
 
     /** Which song a failure is from: the one whose stream (its address) could not be opened or read, or the one being
