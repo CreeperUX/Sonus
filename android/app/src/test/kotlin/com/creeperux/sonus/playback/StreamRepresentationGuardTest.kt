@@ -127,4 +127,23 @@ class StreamRepresentationGuardTest {
             thread.join(2000)
         }
     }
+
+    @Test
+    fun etagStoreDropsTheLeastRecentlyUsedNotThePlayingSong() {
+        // Review 4 §1.1: the store used to be cleared whole once it held 256 URLs, taking the playing song's guard
+        // with it. Now only the least recently used entry goes, and every guarded request reads (so refreshes) its own.
+        val store = newStreamEtagStore(max = 3)
+        store["playing"] = "\"p\""
+        store["a"] = "\"a\""
+        store["b"] = "\"b\""
+        assertThat(store["playing"]).isEqualTo("\"p\"") // a Range request on the playing song reads its entry
+        store["c"] = "\"c\""
+        assertThat(store.keys).containsExactly("b", "playing", "c") // "a", least recently used, went
+        repeat(10) { i ->
+            assertThat(store["playing"]).isEqualTo("\"p\"")
+            store["other$i"] = "\"o$i\""
+        }
+        assertThat(store["playing"]).isEqualTo("\"p\"")
+        assertThat(store.size).isEqualTo(3)
+    }
 }

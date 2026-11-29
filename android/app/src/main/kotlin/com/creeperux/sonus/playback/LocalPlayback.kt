@@ -118,7 +118,7 @@ class LocalPlayback(
     private val renditionsCache = ConcurrentHashMap<String, CachedRenditions>()
     private val renditionsLoading = mutableSetOf<String>()
     private val streamHeaders = ConcurrentHashMap<String, StreamHeaderInfo>()
-    private val streamEtags = ConcurrentHashMap<String, String>()
+    private val streamEtags = newStreamEtagStore()
     private val requestedTiers = ConcurrentHashMap<String, String>()
     private var transcodeOffsetSec: Double = 0.0
     private var pendingMidStartTrackId: String? = null
@@ -320,8 +320,10 @@ class LocalPlayback(
         if (s != null) {
             libraryWatcherJob = scope.launch {
                 s.libraryState.drop(1).collect {
+                    // Only what the server said about renditions goes stale with the library. The If-Range ETags stay:
+                    // they are what keeps a Range request on the playing song from splicing a new representation onto
+                    // the old one (a refresh after a rescan must not reopen that, review 4 §1.1).
                     renditionsCache.clear()
-                    streamEtags.clear()
                 }
             }
         }

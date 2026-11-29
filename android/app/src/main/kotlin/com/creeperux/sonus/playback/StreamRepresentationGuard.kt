@@ -9,7 +9,6 @@ import com.creeperux.sonus.core.StreamHeaderInfo
 import okhttp3.Interceptor
 import okhttp3.Response
 import java.io.IOException
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Thrown by [StreamIfRangeInterceptor] when a Range request guarded with `If-Range` returns `200 OK` with a different
@@ -32,6 +31,17 @@ internal fun findRepresentationChangedError(error: Throwable?): StreamRepresenta
 internal fun isRepresentationChangedError(error: Throwable?): Boolean = findRepresentationChangedError(error) != null
 
 /**
+ * The ETags [StreamIfRangeInterceptor] guards Range requests with, per stream URL: at most [max], the least recently
+ * used dropped first. Every guarded request reads its URL's entry, so the playing song and the preloaded next one stay
+ * in it; clearing it whole (as when it filled up) would drop their guard and let a Range request splice a new
+ * representation onto the old one (review 4 §1.1).
+ */
+internal fun newStreamEtagStore(max: Int = 256): MutableMap<String, String> =
+    java.util.Collections.synchronizedMap(object : LinkedHashMap<String, String>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > max
+    })
+
+/**
  * OkHttp network interceptor that captures `X-Sonus-*` headers and guards `Range` requests on `sonusRenditions`
  * servers with `If-Range: <strong-etag>`.
  *
@@ -41,7 +51,7 @@ internal fun isRepresentationChangedError(error: Throwable?): Boolean = findRepr
  * `onPlayerError` perform a clean reload from the current timestamp after clearing the stale ETag.
  */
 internal class StreamIfRangeInterceptor(
-    private val streamEtags: ConcurrentHashMap<String, String>,
+    private val streamEtags: MutableMap<String, String>,
     private val shouldGuard: () -> Boolean,
     private val onStreamHeaders: (songId: String, info: StreamHeaderInfo) -> Unit = { _, _ -> },
 ) : Interceptor {
@@ -73,7 +83,6 @@ internal class StreamIfRangeInterceptor(
             }
 
             if (guard && !etag.isNullOrEmpty() && etag.startsWith("\"")) {
-                if (streamEtags.size > 256) streamEtags.clear()
                 streamEtags[urlKey] = etag
             }
             val q = res.header("X-Sonus-Quality")
