@@ -651,7 +651,9 @@ public sealed class HttpAudioStream : Stream
                 int n = session.Read(buffer, _position);
                 if (n > 0)
                 {
+                    long posBefore = _position;
                     _position += n;
+                    ExtendHeaderPrefix(posBefore, buffer[..n]);
                     return n;
                 }
 
@@ -1088,8 +1090,6 @@ public sealed class HttpAudioStream : Stream
                         return;
                     }
 
-                    long offsetBefore = _writeOffset;
-                    _owner.ExtendHeaderPrefix(offsetBefore, tmp.AsSpan(0, n));
                     _owner.AddFetchedBytes(n);
 
                     lock (_lock)

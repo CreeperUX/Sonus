@@ -872,6 +872,69 @@ public sealed class AudioDecoderTests
         }
     }
 
+    [Fact]
+    public async Task HttpAudioStream_SmallChunkSequentialReads_KeepPrefetchSessionInSyncWithHeaderPrefix()
+    {
+        byte[] payload = new byte[600 * 1024];
+        for (int i = 0; i < payload.Length; i++) payload[i] = (byte)((i * 37 + 11) & 0xFF);
+
+        using var server = new LoopbackAudioServer(payload, () => false);
+        using var http = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.None });
+
+        // 1. /norangestream read in 1 KB and 4 KB chunks across 600 KB (well past the 128 KB header prefix)
+        foreach (int chunkSize in new[] { 1024, 4096 })
+        {
+            using var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/norangestream"));
+            Assert.False(s.CanSeek);
+            byte[] got = new byte[payload.Length];
+            int pos = 0;
+            while (pos < got.Length)
+            {
+                int n = s.Read(got, pos, Math.Min(chunkSize, got.Length - pos));
+                if (n == 0) break;
+                pos += n;
+            }
+            Assert.Equal(payload.Length, pos);
+            Assert.Equal(payload, got);
+            Assert.Equal(1, s.TotalHttpRequests);
+        }
+
+        // 2. /range read in 1 KB chunks across 600 KB -> completes in exactly 1 HTTP request (no spurious reconnect at 128 KB!)
+        using (var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/range")))
+        {
+            Assert.True(s.CanSeek);
+            byte[] got = new byte[payload.Length];
+            int pos = 0;
+            while (pos < got.Length)
+            {
+                int n = s.Read(got, pos, Math.Min(1024, got.Length - pos));
+                if (n == 0) break;
+                pos += n;
+            }
+            Assert.Equal(payload.Length, pos);
+            Assert.Equal(payload, got);
+            Assert.Equal(1, s.TotalHttpRequests);
+        }
+
+        // 3. Preloaded (initialProbeOnly) promoted via PromoteToStreaming() read in 1 KB chunks -> 2 HTTP requests total (probe + stream)
+        using (var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/range"), initialProbeOnly: true))
+        {
+            s.PromoteToStreaming();
+            await Task.Delay(50); // let background pump run well ahead of reader before reading
+            byte[] got = new byte[payload.Length];
+            int pos = 0;
+            while (pos < got.Length)
+            {
+                int n = s.Read(got, pos, Math.Min(1024, got.Length - pos));
+                if (n == 0) break;
+                pos += n;
+            }
+            Assert.Equal(payload.Length, pos);
+            Assert.Equal(payload, got);
+            Assert.Equal(2, s.TotalHttpRequests);
+        }
+    }
+
     // ---------------------------------------------------------------- Synthetic audio builders
     private static byte[] BuildWav(int sr, int ch, int bps, bool ieeeFloat, int frames, Func<int, int, float> sampleFn)
     {
