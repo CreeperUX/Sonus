@@ -101,6 +101,29 @@ class QualityPolicyTest {
             renditions = listOf(RenditionInfo("veryHigh", "opus", 48000, 0, 2, 8640000L, 256, 5_700_000L)),
         )
         assertThat(QualityPolicy.formatBadge(null, rend, null, "veryHigh").text).isEqualTo("Opus 256")
+
+        // Pending WMA/MPC uses format=mp3 fallback on Android -> MP3 160 (high/veryHigh/lossless) or MP3 96 (normal)
+        val pendingWma = SongRenditions("w1", "wma", false, 44100, 0, 192, null, emptyList())
+        assertThat(QualityPolicy.formatBadge(null, pendingWma, null, "lossless").text).isEqualTo("MP3 160")
+        assertThat(QualityPolicy.formatBadge(null, pendingWma, null, "normal").text).isEqualTo("MP3 96")
+
+        // Pending WavPack lossless uses format=mp3 -> MP3 320
+        val pendingWv = SongRenditions("wv1", "wv", true, 96000, 24, 2400, null, emptyList())
+        assertThat(QualityPolicy.formatBadge(null, pendingWv, null, "lossless").text).isEqualTo("MP3 320")
+
+        // Pending FLAC on lossy tiers transcodes to Opus
+        val pendingFlac = SongRenditions("f1", "flac", true, 44100, 16, 900, null, emptyList())
+        assertThat(QualityPolicy.formatBadge(null, pendingFlac, null, "high").text).isEqualTo("Opus 160")
+        assertThat(QualityPolicy.formatBadge(null, pendingFlac, null, "normal").text).isEqualTo("Opus 96")
+
+        // Playable lossy MP3 320 at veryHigh serves original MP3 320; at high transcodes to Opus 160
+        val pendingMp3 = SongRenditions("m1", "mp3", false, 44100, 0, 320, null, emptyList())
+        assertThat(QualityPolicy.formatBadge(null, pendingMp3, null, "veryHigh").text).isEqualTo("MP3 320")
+        assertThat(QualityPolicy.formatBadge(null, pendingMp3, null, "high").text).isEqualTo("Opus 160")
+
+        // Low-bitrate MP3 128 at high does not up-transcode
+        val lowMp3 = SongRenditions("m2", "mp3", false, 44100, 0, 128, null, emptyList())
+        assertThat(QualityPolicy.formatBadge(null, lowMp3, null, "high").text).isEqualTo("MP3 128")
     }
 
     @Test

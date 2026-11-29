@@ -273,6 +273,129 @@ class StreamRepresentationChangeTest {
         ).isNotEqualTo(C.TIME_UNSET)
     }
 
+    /**
+     * Proves review3 §1.2 on real [ExoPlayer]: when a request with `timeOffset` receives a seekable non-`transcode`
+     * full-file response (e.g. a rendition finished generating), clearing `transcodeOffsetSec` and seeking via Range
+     * lands at the requested timestamp instead of playing from 0:00 with a bogus displayed offset.
+     */
+    @Test
+    fun timeOffsetOnReadySeekableResponseClearsOffsetAndSeeksToTarget() {
+        val fullWav = buildPcmWav(seconds = 12, freqHz = 523.25)
+        ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { server ->
+            val serverThread = Thread {
+                while (!server.isClosed) {
+                    val sock = try { server.accept() } catch (_: IOException) { break }
+                    Thread {
+                        sock.use { s ->
+                            try {
+                                val reader = s.getInputStream().bufferedReader()
+                                val reqLine = reader.readLine() ?: return@Thread
+                                if (!reqLine.startsWith("GET ")) return@Thread
+                                var rangeHeader: String? = null
+                                while (true) {
+                                    val line = reader.readLine() ?: break
+                                    if (line.isEmpty()) break
+                                    if (line.startsWith("Range:", ignoreCase = true)) {
+                                        rangeHeader = line.substringAfter(':').trim()
+                                    }
+                                }
+                                var start = 0
+                                var end = fullWav.size - 1
+                                val partial = rangeHeader != null && rangeHeader.startsWith("bytes=")
+                                if (partial) {
+                                    val parts = rangeHeader.removePrefix("bytes=").split("-")
+                                    start = parts[0].toIntOrNull() ?: 0
+                                    if (parts.size > 1 && parts[1].isNotEmpty()) {
+                                        end = minOf(fullWav.size - 1, parts[1].toInt())
+                                    }
+                                }
+                                val status = if (partial) 206 else 200
+                                val sliceLen = end - start + 1
+                                val headers = buildString {
+                                    append(if (status == 206) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
+                                    append("Content-Type: audio/wav\r\n")
+                                    append("Accept-Ranges: bytes\r\n")
+                                    append("ETag: \"ready-rendition-v2\"\r\n")
+                                    append("X-Sonus-Quality: high\r\n")
+                                    append("X-Sonus-Format: wav\r\n")
+                                    if (status == 206) append("Content-Range: bytes $start-$end/${fullWav.size}\r\n")
+                                    append("Content-Length: $sliceLen\r\n")
+                                    append("Connection: close\r\n\r\n")
+                                }
+                                val out = s.getOutputStream()
+                                out.write(headers.toByteArray())
+                                out.write(fullWav, start, sliceLen)
+                                out.flush()
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }.apply { isDaemon = true; start() }
+                }
+            }.apply { isDaemon = true; start() }
+
+            val etags = ConcurrentHashMap<String, String>()
+            val headersMap = ConcurrentHashMap<String, StreamHeaderInfo>()
+            val http = OkHttpClient.Builder()
+                .addNetworkInterceptor(
+                    StreamIfRangeInterceptor(
+                        streamEtags = etags,
+                        shouldGuard = { true },
+                        onStreamHeaders = { id, info -> headersMap[id] = info },
+                    ),
+                )
+                .build()
+
+            val url = "http://127.0.0.1:${server.localPort}/rest/stream.view?id=s2&sonusQuality=high&timeOffset=7"
+            var transcodeOffsetSec = 7.0
+            val soughtReady = CountDownLatch(1)
+            val finalPosMs = AtomicReference(0L)
+            val finalOffset = AtomicReference(-1.0)
+            val playerRef = AtomicReference<ExoPlayer?>(null)
+            val soughtOnce = AtomicBoolean(false)
+
+            try {
+                instrumentation.runOnMainSync {
+                    val exo = ExoPlayer.Builder(context)
+                        .setMediaSourceFactory(
+                            DefaultMediaSourceFactory(OkHttpDataSource.Factory(http))
+                                .setLoadErrorHandlingPolicy(StreamLoadErrorHandlingPolicy()),
+                        )
+                        .build()
+                    exo.volume = 0f
+                    exo.addListener(object : Player.Listener {
+                        override fun onPlaybackStateChanged(playbackState: Int) {
+                            if (playbackState == Player.STATE_READY) {
+                                val q = headersMap["s2"]?.quality
+                                if (transcodeOffsetSec > 0.0 && q != null && q != "transcode" && exo.isCurrentMediaItemSeekable && soughtOnce.compareAndSet(false, true)) {
+                                    val want = transcodeOffsetSec
+                                    transcodeOffsetSec = 0.0
+                                    exo.seekTo((want * 1000).toLong())
+                                } else if (soughtOnce.get()) {
+                                    finalPosMs.set(exo.currentPosition)
+                                    finalOffset.set(transcodeOffsetSec)
+                                    soughtReady.countDown()
+                                }
+                            }
+                        }
+                    })
+                    playerRef.set(exo)
+                    exo.setMediaItem(MediaItem.Builder().setMediaId("s2").setUri(url).build())
+                    exo.prepare()
+                    exo.playWhenReady = false
+                }
+
+                assertThat(soughtReady.await(15, TimeUnit.SECONDS)).isTrue()
+                assertThat(finalOffset.get()).isEqualTo(0.0)
+                assertThat(finalPosMs.get()).isAtLeast(6_500L)
+                assertThat(finalPosMs.get()).isAtMost(7_500L)
+            } finally {
+                instrumentation.runOnMainSync { playerRef.get()?.release() }
+                server.close()
+                serverThread.join(2000)
+            }
+        }
+    }
+
     private fun buildPcmWav(seconds: Int, freqHz: Double): ByteArray {
         val sampleRate = 44_100
         val channels = 2

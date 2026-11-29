@@ -240,7 +240,19 @@ object QualityPolicy {
                     "normal" -> 96
                     else -> 320
                 }
-                return buildBadge(if (isUnplayableLossy) "opus" else "mp3", "transcode", 48000, 0, kbps)
+                return buildBadge("mp3", "transcode", 48000, 0, kbps)
+            }
+            if (!renditions.sourceLossless && (lookupTier.equals("lossless", true) || lookupTier.equals("veryHigh", true)) && renditions.sourceFormat.isNotEmpty()) {
+                return buildBadge(renditions.sourceFormat.lowercase(), "original", renditions.sourceSampleRate, renditions.sourceBitDepth, renditions.sourceBitRate)
+            }
+            val lookupKbps = when (lookupTier.lowercase()) {
+                "veryhigh" -> 256
+                "high" -> 160
+                "normal" -> 96
+                else -> 0
+            }
+            if (lookupKbps > 0 && (renditions.sourceLossless || renditions.sourceBitRate <= 0 || renditions.sourceBitRate > lookupKbps)) {
+                return buildBadge("opus", "transcode", 48000, 0, lookupKbps)
             }
             if (!renditions.sourceLossless && renditions.sourceFormat.isNotEmpty()) {
                 return buildBadge(renditions.sourceFormat.lowercase(), "original", renditions.sourceSampleRate, renditions.sourceBitDepth, renditions.sourceBitRate)
