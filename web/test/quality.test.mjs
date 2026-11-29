@@ -4,6 +4,7 @@ import {
   resolveTier,
   browserCanPlayTier,
   buildStreamParams,
+  isPendingLiveTranscodeState,
   computeLoudnessGain,
   formatSampleRate,
   formatQualityBadge,
@@ -93,6 +94,62 @@ test('buildStreamParams sends fallback format=opus on unplayable files and falls
   const plainWv = buildStreamParams({ track: wv, setting: 'auto', metered: false, alwaysOriginal: false, serverHasRenditions: false, canPlayTrack: false, audioEl });
   assert.deepEqual(plainWv.params, { id: 'wv1', format: 'opus', maxBitRate: 320 });
   assert.equal(plainWv.requestedTier, null);
+
+  // timeOffset is ONLY emitted when serverHasRenditions=true and a non-original sonusQuality tier is used (review3 §2 web #1)
+  const legacySeek = buildStreamParams({ track: wv, setting: 'high', serverHasRenditions: false, canPlayTrack: false, audioEl, timeOffset: 45 });
+  assert.deepEqual(legacySeek.params, { id: 'wv1', format: 'opus', maxBitRate: 320 });
+  assert.equal('timeOffset' in legacySeek.params, false);
+
+  const renditionSeek = buildStreamParams({ track: flac, setting: 'high', serverHasRenditions: true, canPlayTrack: true, audioEl, timeOffset: 45.9 });
+  assert.deepEqual(renditionSeek.params, { id: 'f1', sonusQuality: 'high', timeOffset: 45 });
+
+  const originalSeek = buildStreamParams({ track: flac, setting: 'auto', alwaysOriginal: true, serverHasRenditions: true, canPlayTrack: true, audioEl, timeOffset: 45 });
+  assert.deepEqual(originalSeek.params, { id: 'f1', sonusQuality: 'original' });
+  assert.equal('timeOffset' in originalSeek.params, false);
+});
+
+test('isPendingLiveTranscodeState gates legacy servers, cache misses, ready renditions, and playable lossy originals (review3 §1.2, §2 web #1)', () => {
+  const flac = { id: 'f1', suffix: 'flac', bitrate: 900 };
+  const mp3_320 = { id: 'm1', suffix: 'mp3', bitrate: 320 };
+  const mp3_128 = { id: 'm2', suffix: 'mp3', bitrate: 128 };
+  const wv = { id: 'wv1', suffix: 'wv', bitrate: 2400 };
+  const wma = { id: 'w1', suffix: 'wma', bitrate: 192 };
+
+  const pendingFlac = { sourceFormat: 'flac', sourceLossless: true, sourceBitRate: 900, renditions: [] };
+  const readyFlacHigh = { ...pendingFlac, renditions: [{ tier: 'high', format: 'opus', bitRate: 160 }] };
+  const pendingMp3_320 = { sourceFormat: 'mp3', sourceLossless: false, sourceBitRate: 320, renditions: [] };
+  const pendingMp3_128 = { sourceFormat: 'mp3', sourceLossless: false, sourceBitRate: 128, renditions: [] };
+  const pendingWv = { sourceFormat: 'wv', sourceLossless: true, sourceBitRate: 2400, renditions: [] };
+  const readyWv = { ...pendingWv, renditions: [{ tier: 'lossless', format: 'flac', bitRate: 2400 }] };
+  const pendingWma = { sourceFormat: 'wma', sourceLossless: false, sourceBitRate: 192, renditions: [] };
+  const readyWma = { ...pendingWma, renditions: [{ tier: 'high', format: 'opus', bitRate: 160 }] };
+
+  // Legacy server (no sonusRenditions) MUST NEVER be treated as pending live transcode
+  assert.equal(isPendingLiveTranscodeState({ track: wv, requestedTier: null, renditions: pendingWv, serverHasRenditions: false, canPlayTrack: false }), false);
+  assert.equal(isPendingLiveTranscodeState({ track: flac, requestedTier: 'high', renditions: pendingFlac, serverHasRenditions: false, canPlayTrack: true }), false);
+
+  // Cache miss (renditions == null) MUST NOT assume pending (avoids false timeOffset after refresh / Connect takeover)
+  assert.equal(isPendingLiveTranscodeState({ track: flac, requestedTier: 'high', renditions: null, serverHasRenditions: true, canPlayTrack: true }), false);
+  assert.equal(isPendingLiveTranscodeState({ track: wv, requestedTier: 'lossless', renditions: null, serverHasRenditions: true, canPlayTrack: false }), false);
+
+  // Pending FLAC on high -> true; once ready -> false; lossless on playable FLAC -> false
+  assert.equal(isPendingLiveTranscodeState({ track: flac, requestedTier: 'high', renditions: pendingFlac, serverHasRenditions: true, canPlayTrack: true }), true);
+  assert.equal(isPendingLiveTranscodeState({ track: flac, requestedTier: 'high', renditions: readyFlacHigh, serverHasRenditions: true, canPlayTrack: true }), false);
+  assert.equal(isPendingLiveTranscodeState({ track: flac, requestedTier: 'lossless', renditions: pendingFlac, serverHasRenditions: true, canPlayTrack: true }), false);
+
+  // Playable lossy MP3 320 at veryHigh/lossless is served original -> NOT pending; at high -> pending until ready
+  assert.equal(isPendingLiveTranscodeState({ track: mp3_320, requestedTier: 'veryHigh', renditions: pendingMp3_320, serverHasRenditions: true, canPlayTrack: true }), false);
+  assert.equal(isPendingLiveTranscodeState({ track: mp3_320, requestedTier: 'lossless', renditions: pendingMp3_320, serverHasRenditions: true, canPlayTrack: true }), false);
+  assert.equal(isPendingLiveTranscodeState({ track: mp3_320, requestedTier: 'high', renditions: pendingMp3_320, serverHasRenditions: true, canPlayTrack: true }), true);
+
+  // Low-bitrate MP3 128 at high does not up-transcode -> served original -> NOT pending
+  assert.equal(isPendingLiveTranscodeState({ track: mp3_128, requestedTier: 'high', renditions: pendingMp3_128, serverHasRenditions: true, canPlayTrack: true }), false);
+
+  // Unplayable WavPack & WMA pending -> true, ready -> false
+  assert.equal(isPendingLiveTranscodeState({ track: wv, requestedTier: 'lossless', renditions: pendingWv, serverHasRenditions: true, canPlayTrack: false }), true);
+  assert.equal(isPendingLiveTranscodeState({ track: wv, requestedTier: 'lossless', renditions: readyWv, serverHasRenditions: true, canPlayTrack: false }), false);
+  assert.equal(isPendingLiveTranscodeState({ track: wma, requestedTier: 'lossless', renditions: pendingWma, serverHasRenditions: true, canPlayTrack: false }), true);
+  assert.equal(isPendingLiveTranscodeState({ track: wma, requestedTier: 'lossless', renditions: readyWma, serverHasRenditions: true, canPlayTrack: false }), false);
 });
 
 test('formatQualityBadge formats zh-CN and en badges from renditions and track metadata', () => {
@@ -143,6 +200,13 @@ test('formatQualityBadge formats zh-CN and en badges from renditions and track m
   const flacTrack = { suffix: 'flac', codec: 'FLAC', bitDepth: 16, sampleRate: 44100, bitrate: 900 };
   assert.equal(formatQualityBadge({ renditions: pendingFlac, track: flacTrack, requestedTier: 'high' }).text, 'Opus 160');
   assert.equal(formatQualityBadge({ renditions: pendingFlac, track: flacTrack, requestedTier: 'lossless' }).text, '无损 · 44.1 kHz/16 位');
+
+  // Playable lossy MP3 320 at veryHigh/lossless serves original MP3 320 (NOT Opus 256, review3 §3); at high transcodes to Opus 160
+  const pendingMp3 = { sourceFormat: 'mp3', sourceLossless: false, sourceSampleRate: 44100, sourceBitDepth: 0, sourceBitRate: 320, renditions: [] };
+  const mp3Track = { suffix: 'mp3', codec: 'MP3', bitDepth: 0, sampleRate: 44100, bitrate: 320 };
+  assert.equal(formatQualityBadge({ renditions: pendingMp3, track: mp3Track, requestedTier: 'veryHigh' }).text, 'MP3 320');
+  assert.equal(formatQualityBadge({ renditions: pendingMp3, track: mp3Track, requestedTier: 'lossless' }).text, 'MP3 320');
+  assert.equal(formatQualityBadge({ renditions: pendingMp3, track: mp3Track, requestedTier: 'high' }).text, 'Opus 160');
 });
 
 test('isMeteredConnection detects cellular and saveData', () => {

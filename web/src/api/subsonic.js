@@ -29,7 +29,7 @@
 import { orderToBar, barToOrder } from './contract.js';
 import { lower, parseLyrics } from './lyrics.js';
 import { md5 } from './md5.js';
-import { buildStreamParams, computeLoudnessGain, isMeteredConnection } from './quality.js';
+import { buildStreamParams, computeLoudnessGain, isMeteredConnection, isPendingLiveTranscodeState } from './quality.js';
 import { createAuthApi } from './sonus.js';
 import { command, report, follow, modeOf, orderOf, windowOf, pickerDevices, newDeviceId, validDeviceId, QUIET_ERRORS } from './connect.js';
 import { openSession } from './session.js';
@@ -320,8 +320,8 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   const RENDITIONS_TTL_INCOMPLETE_MS = 30_000, RENDITIONS_TTL_COMPLETE_MS = 10 * 60_000;
   const renditionsCache = new Map(), renditionsLoading = new Set(), requestedTiers = new Map();
   let autoDowngradeSteps = 0, smoothTracksSinceDowngrade = 0, waitingSince = 0, downgradedThisStall = false;
-  let audioCtx = null, boostGainNode = null, boostLimiter = null, audioWired = false, boostThroughLimiter = false;
-  let audioCtxSinkId = 'default', audioCtxSinkReady = true, limiterBypassTimer = 0;
+  let audioCtx = null, dryGainNode = null, wetGainNode = null, boostLimiter = null, audioWired = false;
+  let audioCtxSinkId = 'default', audioCtxSinkReady = true;
 
   const isRenditionsComplete = s => !!s && s.loudness != null && (s.renditions?.length ?? 0) >= (s.sourceLossless ? 4 : 2);
   const getCachedRenditions = id => renditionsCache.get(id)?.data ?? null;
@@ -392,16 +392,26 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     if (!audioCtxSinkReady || audioCtxSinkId !== player.output) return false;
     if (player.output !== 'default' && typeof audioCtx.setSinkId !== 'function') return false;
     try {
-      boostGainNode = audioCtx.createGain();
+      // Permanent dual-bus graph: dryGain bypasses the compressor completely (lossless untouched when linear <= 1),
+      // while wetGain routes positive boosts through boostLimiter. Crossfading gains avoids any topology switch click.
+      dryGainNode = audioCtx.createGain();
+      wetGainNode = audioCtx.createGain();
       boostLimiter = audioCtx.createDynamicsCompressor();
       boostLimiter.threshold.value = -1;
       boostLimiter.knee.value = 6;
       boostLimiter.ratio.value = 12;
       boostLimiter.attack.value = 0.003;
       boostLimiter.release.value = 0.05;
-      boostGainNode.connect(audioCtx.destination);
-      boostThroughLimiter = false;
-      for (const a of audio) audioCtx.createMediaElementSource(a).connect(boostGainNode);
+      dryGainNode.gain.value = 1;
+      wetGainNode.gain.value = 0;
+      dryGainNode.connect(audioCtx.destination);
+      wetGainNode.connect(boostLimiter);
+      boostLimiter.connect(audioCtx.destination);
+      for (const a of audio) {
+        const src = audioCtx.createMediaElementSource(a);
+        src.connect(dryGainNode);
+        src.connect(wetGainNode);
+      }
       audioWired = true;
       return true;
     } catch {
@@ -409,50 +419,33 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     }
   }
 
-  function rampGain(target) {
-    if (!boostGainNode || !audioCtx) return;
+  function rampNode(node, target) {
+    if (!node || !audioCtx) return;
     const now = audioCtx.currentTime;
     try {
-      boostGainNode.gain.cancelScheduledValues(now);
-      boostGainNode.gain.setTargetAtTime(target, now, 0.015);
+      node.gain.cancelScheduledValues(now);
+      node.gain.setTargetAtTime(target, now, 0.015);
     } catch {
-      boostGainNode.gain.value = target;
+      node.gain.value = target;
     }
   }
 
   function setBoostGain(linear, { fromGesture = false } = {}) {
-    if (linear <= 1.001) {
-      if (audioWired && boostGainNode && audioCtx) {
-        rampGain(1);
-        // Bypass the -1 dB DynamicsCompressor after the smooth ramp settles so lossless peaks stay untouched
-        if (boostThroughLimiter && !limiterBypassTimer) {
-          limiterBypassTimer = setTimeout(() => {
-            limiterBypassTimer = 0;
-            if (!boostThroughLimiter || !boostGainNode || !boostLimiter || !audioCtx) return;
-            try {
-              boostGainNode.disconnect();
-              boostLimiter.disconnect();
-              boostGainNode.connect(audioCtx.destination);
-              boostThroughLimiter = false;
-            } catch { /* ignore */ }
-          }, 80);
-        }
-      }
-      return;
+    const clamped = Math.max(0, Math.min(4, linear));
+    if (fromGesture && audioCtx) resumeAudioContextIfNeeded();
+    if (clamped > 1.001) {
+      if (fromGesture) unlockAudioContext();
+      if (!audioWired && !wireBoostGraph()) return false;
     }
-    if (limiterBypassTimer) { clearTimeout(limiterBypassTimer); limiterBypassTimer = 0; }
-    if (fromGesture) unlockAudioContext();
-    if (!audioWired && !wireBoostGraph()) return;
-    if (!audioWired || !boostGainNode || !boostLimiter || !audioCtx) return;
-    if (!boostThroughLimiter) {
-      try {
-        boostGainNode.disconnect();
-        boostGainNode.connect(boostLimiter);
-        boostLimiter.connect(audioCtx.destination);
-        boostThroughLimiter = true;
-      } catch { /* ignore */ }
+    if (!audioWired || !dryGainNode || !wetGainNode || !audioCtx) return false;
+    if (clamped <= 1.001) {
+      rampNode(dryGainNode, Math.min(1, clamped));
+      rampNode(wetGainNode, 0);
+    } else {
+      rampNode(dryGainNode, 0);
+      rampNode(wetGainNode, clamped);
     }
-    rampGain(Math.min(4, linear));
+    return true;
   }
 
   const activeQuality = () => (isMeteredConnection() ? player.cellularQuality : player.wifiQuality);
@@ -491,24 +484,22 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       serverHasRenditions: extensions.has('sonusRenditions'),
       canPlayTrack: canPlay(t),
       audioEl: el(),
+      timeOffset,
     });
     requestedTiers.set(t.id, requestedTier);
-    const out = timeOffset >= 1 ? { ...params, timeOffset: Math.floor(timeOffset) } : params;
-    return url('stream', out);
+    return url('stream', params);
   };
   function isPendingLiveTranscode(t) {
-    if (!t) return false;
-    const req = requestedTiers.get(t.id);
-    if (!req) return !canPlay(t);
-    if (req === 'original') return false;
-    const rend = getCachedRenditions(t.id);
-    const isUnplayableLossy = t.suffix === 'wma' || t.suffix === 'mpc';
-    const lookupTier = isUnplayableLossy && (req === 'lossless' || req === 'veryHigh') ? 'high' : req;
-    const ready = (rend?.renditions ?? []).some(x => String(x.tier).toLowerCase() === lookupTier.toLowerCase());
-    if (ready) return false;
-    return !canPlay(t) || lookupTier !== 'lossless';
+    return isPendingLiveTranscodeState({
+      track: t,
+      requestedTier: t ? requestedTiers.get(t.id) ?? null : null,
+      renditions: t ? getCachedRenditions(t.id) : null,
+      serverHasRenditions: extensions.has('sonusRenditions'),
+      canPlayTrack: t ? canPlay(t) : true,
+    });
   }
   function isNonSeekableElement(a, t, targetSec) {
+    if (!extensions.has('sonusRenditions')) return false;
     if (transcodeOffsetSec > 0) return true;
     if (a.readyState < 1) return false;
     if (!Number.isFinite(a.duration) || a.duration <= 0) return true;
@@ -519,22 +510,67 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     }
     return false;
   }
-  function seekLiveTranscode(t, to, { autoplay } = {}) {
+  function refreshRenditionNow(id) {
+    if (!extensions.has('sonusRenditions') || !id || renditionsLoading.has(id)) return;
+    renditionsLoading.add(id);
+    call('getSonusRenditions', { id: [id] }).then(r => {
+      renditionsLoading.delete(id);
+      const root = r.sonusRenditions;
+      if (!root?.enabled) return;
+      const now = Date.now();
+      for (const s of root.songs ?? []) {
+        if (!s?.id) continue;
+        renditionsCache.set(s.id, { data: s, fetchedAt: now });
+        if (s.id === player.trackId) { applyVolume(); pushPlayer(); }
+      }
+    }).catch(() => { renditionsLoading.delete(id); });
+  }
+  function seekLiveTranscode(t, to, { autoplay, onPlayStarted } = {}) {
     const a = el();
     const shouldPlay = autoplay ?? (player.state === 'playing' || player.state === 'loading');
-    const offset = Math.max(0, Math.floor(to));
-    transcodeOffsetSec = offset;
+    const target = Math.max(0, to);
     const my = ++ticket;
-    a.src = streamUrl(t, offset);
-    player.position = offset;
-    emit({ type: 'position', position: offset });
-    mediaPosition();
+    const rend = getCachedRenditions(t.id);
+    const knownReady = rend != null && !isPendingLiveTranscode(t);
+    if (target < 1 || knownReady) {
+      // Rendition is ready (or seeking to 0:00): reload cleanly without timeOffset so normal Range seeking takes over.
+      transcodeOffsetSec = 0;
+      a.src = streamUrl(t, 0);
+      player.position = target;
+      emit({ type: 'position', position: target });
+      mediaPosition();
+      if (target >= 1) {
+        a.addEventListener('loadedmetadata', () => {
+          if (a !== el() || my !== ticket) return;
+          try { a.currentTime = target; } catch { /* ignore */ }
+        }, { once: true });
+      }
+    } else {
+      refreshRenditionNow(t.id);
+      const offset = Math.floor(target);
+      transcodeOffsetSec = offset;
+      a.src = streamUrl(t, offset);
+      player.position = offset;
+      emit({ type: 'position', position: offset });
+      mediaPosition();
+      // Safeguard: if the server served a full seekable rendition from 0:00 ignoring timeOffset, drop the offset and seek.
+      a.addEventListener('loadedmetadata', () => {
+        if (a !== el() || my !== ticket || transcodeOffsetSec <= 0) return;
+        const fullDur = t.duration || player.duration || 0;
+        if (fullDur > 0 && Number.isFinite(a.duration) && Math.abs(a.duration - fullDur) < 2 &&
+            a.seekable?.length > 0 && a.seekable.end(a.seekable.length - 1) > offset + 0.5) {
+          transcodeOffsetSec = 0;
+          try { a.currentTime = target; } catch { /* ignore */ }
+        }
+      }, { once: true });
+    }
     if (!shouldPlay) return;
     player.state = 'loading'; pushPlayer();
     a.play().then(() => {
       if (my !== ticket || a !== el()) return;
       resumeAudioContextIfNeeded();
       player.state = 'playing'; pushPlayer(); say('playing');
+      onPlayStarted?.();
     }).catch(err => {
       if (my !== ticket || err?.name === 'AbortError') return;
       if (err?.name === 'NotAllowedError') { player.state = 'paused'; pushPlayer(); say('paused'); return; }
@@ -569,12 +605,10 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   };
   const applyVolume = ({ fromGesture = false } = {}) => {
     const t = T.get(player.trackId);
+    let targetScaled;
     if (player.muted) {
-      for (const a of audio) a.volume = 0;
-      setBoostGain(1);
-      return;
-    }
-    if (player.loudnessLevel !== 'off') {
+      targetScaled = 0;
+    } else if (player.loudnessLevel !== 'off') {
       const loudness = t ? getCachedRenditions(t.id)?.loudness ?? null : null;
       const g = computeLoudnessGain({
         level: player.loudnessLevel,
@@ -586,18 +620,17 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
         rgTrackPeak: t?.replayGain?.trackPeak ?? null,
         allowBoost: true,
       });
-      const scaled = player.volume * g;
-      if (scaled <= 1) {
-        for (const a of audio) a.volume = Math.max(0, Math.min(1, scaled));
-        setBoostGain(1);
-      } else {
-        for (const a of audio) a.volume = 1;
-        setBoostGain(scaled, { fromGesture });
-      }
-      return;
+      targetScaled = player.volume * g;
+    } else {
+      targetScaled = player.volume * gain(t);
     }
-    setBoostGain(1);
-    const v = Math.max(0, Math.min(1, player.volume * gain(t)));
+    if (audioWired || targetScaled > 1.001) {
+      if (setBoostGain(targetScaled, { fromGesture })) {
+        for (const a of audio) a.volume = 1;
+        return;
+      }
+    }
+    const v = Math.max(0, Math.min(1, targetScaled));
     for (const a of audio) a.volume = v;
   };
   const unload = a => { a.pause(); a.removeAttribute('src'); a.load(); };
@@ -636,7 +669,16 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       const a = el();
       a.addEventListener('loadedmetadata', () => {
         if (a !== el() || my !== ticket) return;
-        if (isNonSeekableElement(a, t, at)) { seekLiveTranscode(t, at, { autoplay }); return; }
+        if (isNonSeekableElement(a, t, at)) {
+          seekLiveTranscode(t, at, {
+            autoplay,
+            onPlayStarted: () => {
+              saveQueue({ soon: true });
+              if (scrobble) call('scrobble', { id: trackId, submission: false }).catch(() => {});
+            },
+          });
+          return;
+        }
         a.currentTime = at;
       }, { once: true });
     }
@@ -917,19 +959,21 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       pushPlayer(); return;
     }
     const a = el();
+    let liveSought = false;
     if (plan.seek !== undefined) {
       const to = plan.seek / 1000;
       const curTrack = T.get(player.trackId);
       if (curTrack && isNonSeekableElement(a, curTrack, to)) {
         seekLiveTranscode(curTrack, to, { autoplay: plan.play ? true : plan.pause ? false : undefined });
+        liveSought = true;
         sayPositionAt = Date.now() + 500;
-        return;
+      } else {
+        try { a.currentTime = to; } catch { /* not loaded yet */ }
+        player.position = to; emit({ type: 'position', position: player.position }); sayPositionAt = Date.now() + 500;
       }
-      try { a.currentTime = to; } catch { /* not loaded yet */ }
-      player.position = to; emit({ type: 'position', position: player.position }); sayPositionAt = Date.now() + 500;
     }
-    if (plan.play) { resumeAudioContextIfNeeded(); player.state = 'loading'; a.play().then(() => { if (a === el() && engKey) { resumeAudioContextIfNeeded(); player.state = 'playing'; pushPlayer(); say('playing'); } }).catch(err => { if (err?.name === 'NotAllowedError') { player.state = 'paused'; pushPlayer(); say('paused'); emit({ type: 'notice', kind: 'warn', message: '浏览器没有允许自动播放：点一下播放键，就在这里接着放。' }); } }); }
-    if (plan.pause) { a.pause(); player.state = 'paused'; player.position = currentPos(a) || player.position; say('paused'); }
+    if (plan.play && !liveSought) { resumeAudioContextIfNeeded(); player.state = 'loading'; a.play().then(() => { if (a === el() && engKey) { resumeAudioContextIfNeeded(); player.state = 'playing'; pushPlayer(); say('playing'); } }).catch(err => { if (err?.name === 'NotAllowedError') { player.state = 'paused'; pushPlayer(); say('paused'); emit({ type: 'notice', kind: 'warn', message: '浏览器没有允许自动播放：点一下播放键，就在这里接着放。' }); } }); }
+    if (plan.pause) { a.pause(); player.state = 'paused'; player.position = liveSought ? player.position : (currentPos(a) || player.position); say('paused'); }
     if (plan.preload && plan.preload !== preloadId && T.has(plan.preload)) { preloadId = plan.preload; audio[1 - cur].src = streamUrl(T.get(plan.preload)); applyVolume(); }
     else if (!plan.preload && preloadId) { unload(audio[1 - cur]); preloadId = null; }
     pushPlayer();
@@ -1044,9 +1088,16 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
         const order = shuffle && !ORDERS_SHUFFLE(player.order) ? 'shuffle-tracks' : player.order;
         const start = trackId ?? (arranged(ids, order) ? ids[Math.floor(Math.random() * ids.length)] : undefined);
         const order2 = arranged(ids, order, start);
-        const orderedList = order2 ?? ids;
-        const startIdx = start ? Math.max(0, orderedList.indexOf(start)) : 0;
-        ensureRenditions(...orderedList.slice(startIdx, startIdx + 20));
+        if (order2) {
+          const startIdx = start ? Math.max(0, order2.indexOf(start)) : 0;
+          ensureRenditions(...order2.slice(startIdx, startIdx + 20));
+        } else if (ORDERS_SHUFFLE(order)) {
+          // Server will shuffle the order: prefetch only the known starting track now and let applySession prefetch the rest.
+          if (start) ensureRenditions(start);
+        } else {
+          const startIdx = start ? Math.max(0, ids.indexOf(start)) : 0;
+          ensureRenditions(...ids.slice(startIdx, startIdx + 20));
+        }
         await cmd('playContext', { context: { kind: context.kind, id: context.id, label: context.label }, ids, startId: start, shuffle: shuffle ? true : undefined, order: order2 });
         return;
       }
@@ -1165,7 +1216,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       try {
         const sink = id === 'default' ? '' : id;
         if (audioWired && audioCtx && typeof audioCtx.setSinkId !== 'function' && id !== 'default') {
-          throw new Error('已启用音量均衡正向提升，当前浏览器不支持切换 Web Audio 输出设备');
+          throw new Error('已启用音量均衡正向提升，当前浏览器无法在运行时切换 Web Audio 输出设备；请刷新页面后再切换输出设备。');
         }
         await Promise.all(audio.map(a => a.setSinkId(sink)));
         if (audioCtx) {

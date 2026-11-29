@@ -55,12 +55,16 @@ export function buildStreamParams({
   serverHasRenditions = false,
   canPlayTrack = true,
   audioEl = null,
+  timeOffset = 0,
 }) {
   const tier = resolveTier({ setting, metered, alwaysOriginal, autoDowngradeSteps, serverHasRenditions });
   if (tier && tier !== 'original' && browserCanPlayTier(tier, audioEl)) {
     const params = canPlayTrack
       ? { id: track.id, sonusQuality: tier }
       : { id: track.id, sonusQuality: tier, format: 'opus', maxBitRate: 320 };
+    if (serverHasRenditions && timeOffset >= 1) {
+      params.timeOffset = Math.floor(timeOffset);
+    }
     return { params, requestedTier: tier };
   }
   if (tier === 'original' && canPlayTrack) {
@@ -70,6 +74,37 @@ export function buildStreamParams({
     params: canPlayTrack ? { id: track.id } : { id: track.id, format: 'opus', maxBitRate: 320 },
     requestedTier: null,
   };
+}
+
+/**
+ * Returns true only when a track on a `sonusRenditions` server is KNOWN (from cached `getSonusRenditions` metadata)
+ * to require a pending live transcode for `requestedTier`. Never returns true on legacy servers, on cache miss (to
+ * avoid false-positive `timeOffset` before rendition metadata loads), on `original`, or on playable lossy originals
+ * served directly (e.g. MP3 320 at `veryHigh`).
+ */
+export function isPendingLiveTranscodeState({
+  track,
+  requestedTier,
+  renditions = null,
+  serverHasRenditions = false,
+  canPlayTrack = true,
+}) {
+  if (!track || !serverHasRenditions || !requestedTier || requestedTier === 'original') return false;
+  if (!renditions) return false;
+  const srcFmt = String(renditions.sourceFormat || track.suffix || '').trim().toLowerCase();
+  const isUnplayableLossy = UNPLAYABLE_LOSSY.has(srcFmt);
+  const reqLower = String(requestedTier).toLowerCase();
+  const lookupTier = isUnplayableLossy && (reqLower === 'lossless' || reqLower === 'veryhigh') ? 'high' : requestedTier;
+  const ready = (renditions.renditions ?? []).some(x => String(x.tier).toLowerCase() === lookupTier.toLowerCase());
+  if (ready) return false;
+  if (!renditions.sourceLossless && !isUnplayableLossy) {
+    if (reqLower === 'lossless' || reqLower === 'veryhigh') return false;
+    const targetKbps = TIER_KBPS[lookupTier] ?? 0;
+    const srcBitRate = renditions.sourceBitRate || track.bitrate || 0;
+    if (targetKbps > 0 && srcBitRate > 0 && srcBitRate <= targetKbps) return false;
+  }
+  if (canPlayTrack && reqLower === 'lossless') return false;
+  return true;
 }
 
 /**
@@ -176,6 +211,14 @@ export function formatQualityBadge({ renditions = null, track = null, requestedT
     }
     const srcLossless = renditions ? !!renditions.sourceLossless : (track ? (track.bitDepth > 0 || LOSSLESS_FORMATS.has(srcFmt)) : false);
     const srcBitRate = renditions?.sourceBitRate || track?.bitrate || 0;
+    const lookupLower = lookupTier.toLowerCase();
+    // Playable lossy originals (e.g. MP3 320, AAC 256) are served directly at lossless and veryHigh (stream.rs:198-203).
+    if (!srcLossless && !isUnplayableLossy && (lookupLower === 'lossless' || lookupLower === 'veryhigh')) {
+      const fmt = renditions?.sourceFormat || track?.suffix || track?.codec || '';
+      const sr = renditions?.sourceSampleRate || track?.sampleRate || 0;
+      const bd = renditions?.sourceBitDepth || track?.bitDepth || 0;
+      return build(fmt, 'original', sr, bd, srcBitRate, track?.codec);
+    }
     if (lookupKbps > 0 && (srcLossless || srcBitRate <= 0 || srcBitRate > lookupKbps)) {
       return build('opus', 'transcode', 48000, 0, lookupKbps);
     }
