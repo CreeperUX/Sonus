@@ -46,6 +46,10 @@ public sealed class AudioEngine : IDisposable
     public double Position => _backend.Position;
     public double? Duration => _backend.Duration;
     public string? Error => _backend.Error;
+    /// <summary>True when the current <see cref="Error"/> is an audio output device failure (do not skip tracks).</summary>
+    public bool ErrorIsOutputDevice => _backend.ErrorIsOutputDevice;
+    /// <summary>Currently active output device ID (null or empty = system default).</summary>
+    public string? OutputDeviceId => _outputDeviceId;
     /// <summary>Stream headers captured by the active backend (X-Sonus-* rendition info when available).</summary>
     public StreamMetadata? ActiveStream => _backend.ActiveStream;
 
@@ -74,6 +78,8 @@ public sealed class AudioEngine : IDisposable
     /// <summary>The last loaded song ended and nothing followed.</summary>
     public event Action? Ended;
     public event Action? NextRequested, PreviousRequested;
+    /// <summary>Raised when a pinned output device became unavailable and playback fell back to the default device.</summary>
+    public event Action<string?>? OutputDeviceFallback;
 
     /// <summary>Switches between the native and legacy playback cores, stopping any current stream first.</summary>
     public void SetCore(AudioCore core)
@@ -100,6 +106,7 @@ public sealed class AudioEngine : IDisposable
         b.Ended += () => { if (ReferenceEquals(_backend, b)) Ended?.Invoke(); };
         b.NextRequested += () => { if (ReferenceEquals(_backend, b)) NextRequested?.Invoke(); };
         b.PreviousRequested += () => { if (ReferenceEquals(_backend, b)) PreviousRequested?.Invoke(); };
+        b.OutputDeviceFallback += dev => { if (ReferenceEquals(_backend, b)) { _outputDeviceId = dev; OutputDeviceFallback?.Invoke(dev); } };
         return b;
     }
 
