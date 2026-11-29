@@ -494,6 +494,14 @@ pub fn ffmpeg_args(request: &Request, input: &str, offset: i64) -> Option<Vec<St
     Some(args)
 }
 
+/// Makes [`ffmpeg_args`]' output the same bytes on every run (`-fflags +bitexact` before the output): no random Ogg
+/// stream serial, no encoder version tag. Only for `sonusQuality` transcodes, whose ETag promises exactly that;
+/// old clients get Navidrome's arguments unchanged.
+pub fn make_bitexact(args: &mut Vec<String>) {
+    let at = args.iter().rposition(|a| a == "-f").unwrap_or(args.len());
+    args.splice(at..at, ["-fflags", "+bitexact"].map(String::from));
+}
+
 /// `Stream.EstimatedContentLength`, in Go's `float32` arithmetic.
 pub fn estimated_length(duration: f64, bit_rate: i64) -> i64 {
     (duration as f32 * bit_rate as f32 / 8.0 * 1024.0) as i64
@@ -699,6 +707,14 @@ mod tests {
         );
         let r = Request { format: "aac".into(), bit_rate: 256, ..Request::default() };
         assert!(ffmpeg_args(&r, "x", 0).unwrap().join(" ").ends_with("-c:a aac -b:a 256k -v 0 -f adts -"));
+        // sonusQuality transcodes only: the same bytes on every run (review 4 §2.1)
+        let r = Request { format: "opus".into(), bit_rate: 160, sample_rate: 48000, channels: 2, ..Request::default() };
+        let mut args = ffmpeg_args(&r, "x", 0).unwrap();
+        make_bitexact(&mut args);
+        assert_eq!(
+            args.join(" "),
+            "-i x -map 0:a:0 -map_metadata 0 -map_metadata 0:s:a:0 -c:a libopus -b:a 160k -ar 48000 -ac 2 -v 0 -fflags +bitexact -f opus -"
+        );
         assert!(ffmpeg_args(&Request { format: "wav".into(), ..Request::default() }, "x", 0).is_none());
         assert!(is_default_command("opus", DEFAULT_TRANSCODINGS[1].2));
         assert!(!is_default_command("mp3", "ffmpeg -i %s -ss %t -map 0:a:0 -b:a %bk -v 0 -f mp3 -"), "an older default is a command of its own");
