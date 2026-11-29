@@ -65,6 +65,8 @@ public sealed class AudioEngine : IDisposable
     public bool UsingFallbackOutputDevice { get; private set; }
     /// <summary>Stream headers captured by the active backend (X-Sonus-* rendition info when available).</summary>
     public StreamMetadata? ActiveStream => _backend.ActiveStream;
+    /// <summary>See <see cref="IAudioBackend.ActiveTimeOffsetSeconds"/>.</summary>
+    public int ActiveTimeOffsetSeconds => _backend.ActiveTimeOffsetSeconds;
 
     public double Volume
     {
