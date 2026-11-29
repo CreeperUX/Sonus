@@ -660,8 +660,10 @@ and currently requested pending songs jump to the front of the queue.
 end-to-end decode verification) emits `-progress pipe:1`. The 120 s `STALL_TIMEOUT` resets only when parsed progress
 strictly advances (`out_time_us`/`out_time_ms` or `total_size` increases, or `progress=end` arrives) or when the output
 file grows on disk—stderr output and repeated unchanged heartbeats (emitted every 0.5 s by ffmpeg 7) do not refresh the
-timer. Every job also has an absolute wall-clock ceiling (`max(3 × track duration + 5 min, 10 min)`, or 30 min when
-duration is unknown). Legitimate long tracks run to completion while hung or runaway processes are killed.
+timer. Every job also has an absolute wall-clock ceiling (`max(3 × track duration + 5 min, 10 min)`, or 60 min when
+duration is unknown). Legitimate long tracks run to completion while hung or runaway processes are killed. Non-deterministic
+failures (process/wrapper errors, OOM kills, disk-full or I/O errors) retry with backoff up to 3 attempts instead of failing
+permanently on attempt 1; permanently failed entries can be requeued with `sonus-server renditions-retry-failed`.
 
 **Disk free-space FFI.** `available_disk_bytes` uses two narrow `#[allow(unsafe_code)]` platform FFI calls (`libc::statvfs`
 on Unix and `GetDiskFreeSpaceExW` on Windows, with no pointer arithmetic beyond NUL-terminated paths and stack-allocated

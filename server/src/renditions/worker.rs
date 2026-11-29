@@ -840,23 +840,53 @@ impl Worker {
     }
 }
 
-/// Distinguishes transient process/I/O failures (worth retrying with backoff) from deterministic source/format
-/// errors that would fail identically on every retry.
-fn is_transient_error(why: &str) -> bool {
+/// Returns `true` only for deterministic source, container, or format errors that would fail identically on every retry.
+/// Unknown failures, process/wrapper errors (e.g. BusyBox `ionice` flag rejection, OOM `signal: 9`, Ctrl-C exit 255),
+/// and filesystem I/O errors (`ENOSPC`, `EIO`) are treated as transient so they back off and retry up to `MAX_FAILURES`.
+fn is_permanent_error(why: &str) -> bool {
+    let lower = why.to_ascii_lowercase();
     [
-        "ffmpeg did not start",
-        "ffmpeg wait failed",
-        "ffmpeg stalled",
-        "ffmpeg exceeded maximum runtime",
-        "cannot create folder",
-        "cannot open rendition for sync",
-        "cannot fsync rendition",
-        "cannot stat rendition",
-        "cannot move rendition into place",
-        "did not finish",
+        "duration mismatch:",
+        "rendition has zero duration",
+        "decode check reported errors:",
+        "flac rendition is empty",
+        "opus rendition is empty",
+        "source path cannot be passed to ffmpeg",
+        "rendition path cannot be passed to ffmpeg",
+        "rendition output path is not valid utf-8",
+        "ffmpeg output exceeded 4 gib limit",
+        "ebur128 produced no loudness summary",
+        "invalid data found when processing input",
+        "moov atom not found",
+        "could not find codec parameters",
+        "unsupported codec",
+        "decoder (codec",
+        "error while decoding stream",
+        "matches no streams",
+        "does not contain any stream",
+        "could not open codec",
+        "not a flac file",
+        "invalid flac streaminfo",
+        "flac has no streaminfo block",
+        "flac has no audio frames",
+        "flac decoded zero samples",
+        "flac sample count mismatch",
+        "first flac frame header is invalid",
+        "final flac frame crc-16 mismatch",
+        "not an ogg stream",
+        "first ogg packet is not opushead",
+        "unsupported opushead version",
+        "opushead reports 0 channels",
+        "ogg opus contains zero samples",
     ]
     .iter()
-    .any(|needle| why.contains(needle))
+    .any(|needle| lower.contains(needle))
+}
+
+/// Distinguishes transient process/wrapper/I/O failures (worth retrying with backoff) from deterministic source/format
+/// errors that would fail identically on every retry.
+pub fn is_transient_error(why: &str) -> bool {
+    !is_permanent_error(why)
 }
 
 struct BuiltMeta {
@@ -991,13 +1021,13 @@ async fn health_decode(ffmpeg: &Path, file: &Path, max_duration: Duration) -> Re
     Ok(())
 }
 
-/// Absolute wall-clock ceiling for one background ffmpeg job: `max(3 * duration + 5 min, 10 min)`, or 30 min when
-/// the track duration is unknown.
+/// Absolute wall-clock ceiling for one background ffmpeg job: `max(3 * duration + 5 min, 10 min)`, or 60 min when
+/// the track duration is unknown (e.g. long unscanned DSD tracks).
 pub fn max_job_duration(source_duration_secs: f64) -> Duration {
     if source_duration_secs.is_finite() && source_duration_secs > 0.0 {
         Duration::from_secs_f64((source_duration_secs * 3.0 + 300.0).max(600.0))
     } else {
-        Duration::from_secs(1800)
+        Duration::from_secs(3600)
     }
 }
 
@@ -1625,10 +1655,50 @@ mod tests {
 
     #[test]
     fn max_job_duration_scales_with_track_length_and_handles_unknown() {
-        assert_eq!(max_job_duration(0.0), Duration::from_secs(1800));
+        assert_eq!(max_job_duration(0.0), Duration::from_secs(3600));
         assert_eq!(max_job_duration(60.0), Duration::from_secs(600));
         assert_eq!(max_job_duration(300.0), Duration::from_secs(1200));
         assert_eq!(max_job_duration(3600.0), Duration::from_secs(11_100));
+    }
+
+    #[test]
+    fn transient_error_classification_retries_wrapper_and_io_errors_but_fails_deterministic_decode_errors() {
+        // Wrapper / OS / I/O / resource failures MUST be transient (retry up to MAX_FAILURES)
+        for transient in [
+            "ionice: unrecognized option: t\nBusyBox v1.36.1 multi-call binary.\nUsage: ionice [-c 1-3] [-n 0-7] [-p PID] [PROG]",
+            "ffmpeg exited with signal: 9 (SIGKILL)",
+            "ffmpeg exited with exit status: 255",
+            "cannot copy FLAC audio frames: No space left on device (os error 28)",
+            "cannot sync FLAC output: Input/output error (os error 5)",
+            "Error muxing a packet: No space left on device",
+            "av_interleaved_write_frame(): Input/output error",
+            "ffmpeg stalled",
+            "ffmpeg exceeded maximum runtime",
+            "ffmpeg did not start: Resource temporarily unavailable",
+            "decode check failed: ffmpeg exited with signal: 9",
+        ] {
+            assert!(is_transient_error(transient), "expected transient error, got permanent: {transient}");
+        }
+
+        // Deterministic source/container/format failures fail immediately without pointless retries
+        for permanent in [
+            "duration mismatch: actual=178.000s expected=180.000s diff=2.000s",
+            "rendition has zero duration",
+            "decode check reported errors: [flac @ 0x1] CRC mismatch",
+            "FLAC rendition is empty",
+            "Opus rendition is empty",
+            "file:/music/bad.flac: Invalid data found when processing input",
+            "[mov,mp4,m4a] moov atom not found",
+            "Could not find codec parameters for stream 0",
+            "Stream map '0:a:0' matches no streams",
+            "ebur128 produced no loudness summary",
+            "not a FLAC file",
+            "final FLAC frame CRC-16 mismatch",
+            "first Ogg packet is not OpusHead",
+            "ffmpeg output exceeded 4 GiB limit",
+        ] {
+            assert!(!is_transient_error(permanent), "expected permanent error, got transient: {permanent}");
+        }
     }
 
     #[test]
