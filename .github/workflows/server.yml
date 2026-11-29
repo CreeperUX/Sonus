@@ -118,21 +118,37 @@ jobs:
           }
           trap cleanup EXIT
 
+          PASS="ciSmokePass12345"
+          CREATED=0
           for i in $(seq 1 60); do
             if [ "$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:14533/ping')" = "200" ]; then
-              break
+              CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST 'http://127.0.0.1:14533/auth/createAdmin' \
+                -H 'Content-Type: application/json' \
+                -d "{\"username\":\"ciadmin\",\"password\":\"$PASS\"}")
+              if [ "$CODE" = "200" ] || [ "$CODE" = "201" ]; then
+                CREATED=1
+                break
+              fi
+              echo "Waiting for createAdmin readiness (http=$CODE)..."
             fi
             sleep 1
           done
-
-          PASS="ciSmokePass12345"
-          curl -sf -X POST 'http://127.0.0.1:14533/auth/createAdmin' \
-            -H 'Content-Type: application/json' \
-            -d "{\"username\":\"ciadmin\",\"password\":\"$PASS\"}" >/dev/null
+          test "$CREATED" -eq 1
 
           SALT="smoke123"
           TOK=$(printf '%s%s' "$PASS" "$SALT" | md5sum | awk '{print $1}')
           AUTH="u=ciadmin&t=$TOK&s=$SALT&v=1.16.1&c=ci&f=json"
+
+          # Wait until Sonus gateway has opened Navidrome's DB and activated sonusRenditions
+          EXT_READY=0
+          for i in $(seq 1 60); do
+            if curl -sf "http://127.0.0.1:14533/rest/getOpenSubsonicExtensions.view?$AUTH" | jq -e '.["subsonic-response"].openSubsonicExtensions[] | select(.name == "sonusRenditions")' >/dev/null 2>&1; then
+              EXT_READY=1
+              break
+            fi
+            sleep 1
+          done
+          test "$EXT_READY" -eq 1
 
           curl -sf "http://127.0.0.1:14533/rest/startScan.view?$AUTH" >/dev/null
           for i in $(seq 1 60); do
