@@ -32,9 +32,13 @@ public sealed class QualityPolicyTests
         Assert.Equal("normal", QualityPolicy.ResolveTier(AudioQuality.Auto, metered: false, alwaysOriginal: false, autoDowngradeSteps: 3, serverHasRenditions: true));
         Assert.Equal("normal", QualityPolicy.ResolveTier(AudioQuality.Auto, metered: false, alwaysOriginal: false, autoDowngradeSteps: 9, serverHasRenditions: true));
 
-        // Cellular/metered Auto defaults to high (Opus 160) and steps down to normal (Opus 96)
+        // Cellular/metered Auto defaults to high (Opus 160), caps auto-downgrade to 1 step, and stays at normal (Opus 96)
+        Assert.Equal(3, QualityPolicy.MaxAutoDowngradeSteps(metered: false));
+        Assert.Equal(1, QualityPolicy.MaxAutoDowngradeSteps(metered: true));
         Assert.Equal("high", QualityPolicy.ResolveTier(AudioQuality.Auto, metered: true, alwaysOriginal: false, autoDowngradeSteps: 0, serverHasRenditions: true));
         Assert.Equal("normal", QualityPolicy.ResolveTier(AudioQuality.Auto, metered: true, alwaysOriginal: false, autoDowngradeSteps: 1, serverHasRenditions: true));
+        Assert.Equal("normal", QualityPolicy.ResolveTier(AudioQuality.Auto, metered: true, alwaysOriginal: false, autoDowngradeSteps: 2, serverHasRenditions: true));
+        Assert.Equal("normal", QualityPolicy.ResolveTier(AudioQuality.Auto, metered: true, alwaysOriginal: false, autoDowngradeSteps: 3, serverHasRenditions: true));
 
         // Manual forced tiers NEVER auto-downgrade
         Assert.Equal("lossless", QualityPolicy.ResolveTier(AudioQuality.Lossless, metered: true, alwaysOriginal: false, autoDowngradeSteps: 3, serverHasRenditions: true));
@@ -206,6 +210,11 @@ public sealed class QualityPolicyTests
         Assert.Contains("sonusQuality=lossless", fallbackUrl);
         Assert.Contains("format=mp3", fallbackUrl);
         Assert.Contains("maxBitRate=320", fallbackUrl);
+        Assert.DoesNotContain("timeOffset", fallbackUrl);
+
+        string seekUrl = client.StreamUrl("s1", sonusQuality: "high", timeOffset: 45);
+        Assert.Contains("sonusQuality=high", seekUrl);
+        Assert.Contains("timeOffset=45", seekUrl);
 
         var map = await client.GetSonusRenditionsAsync(["s1"]);
         Assert.Contains("id=s1", seenQuery);

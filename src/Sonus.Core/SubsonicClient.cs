@@ -473,7 +473,7 @@ public sealed class SubsonicClient
     /// <summary>The song's audio; <paramref name="sonusQuality"/> requests a playback-library tier when supported,
     /// while <paramref name="transcodeTo"/> supplies a fallback transcode target (e.g. "mp3") for formats the
     /// client cannot decode directly (honoured on plain servers and while a playback-library rendition is pending).</summary>
-    public string StreamUrl(string songId, string? transcodeTo = null, string? sonusQuality = null)
+    public string StreamUrl(string songId, string? transcodeTo = null, string? sonusQuality = null, int timeOffset = 0)
     {
         var args = new List<(string, object?)> { ("id", songId) };
         if (!string.IsNullOrEmpty(sonusQuality))
@@ -483,6 +483,8 @@ public sealed class SubsonicClient
             args.Add(("format", transcodeTo));
             args.Add(("maxBitRate", 320));
         }
+        if (timeOffset > 0)
+            args.Add(("timeOffset", timeOffset));
         return Url("stream", [.. args]);
     }
 

@@ -476,7 +476,21 @@ public sealed class SettingsPage : View
         var output = Section("输出设备", "这台电脑上的音频输出设备。选“系统默认设备”时跟随 Windows 的设置。");
         var devices = new ComboBox { Header = "输出设备", MinWidth = 360 };
         output.Children.Add(devices);
-        _ = FillDevices(devices);
+        bool syncingDevices = false;
+        void SyncDeviceSelection()
+        {
+            if (devices.Items.Count == 0) return;
+            syncingDevices = true;
+            int idx = 0;
+            for (int i = 0; i < devices.Items.Count; i++)
+            {
+                if (devices.Items[i] is ComboBoxItem { Tag: string id } && id == music.OutputId) { idx = i; break; }
+            }
+            if (devices.SelectedIndex != idx) devices.SelectedIndex = idx;
+            syncingDevices = false;
+        }
+        On(() => music.PlayerChanged += SyncDeviceSelection, () => music.PlayerChanged -= SyncDeviceSelection);
+        _ = FillDevices(devices, () => syncingDevices);
 
         var acc = Section("账号", "歌单、喜欢、播放次数和“接着听”的队列都保存在这个服务器上，所有设备共用。");
         acc.Children.Add(Fact("服务器", music.Client.Login.Server));
@@ -522,7 +536,7 @@ public sealed class SettingsPage : View
         AutomationProperties.SetName(alwaysOriginal, "始终用原文件");
         alwaysOriginal.Toggled += (_, _) => { if (!syncingCore && alwaysOriginal.IsOn != music.AlwaysOriginal) music.SetAlwaysOriginal(alwaysOriginal.IsOn); };
         advanced.Children.Add(alwaysOriginal);
-        var originalNote = Ui.Text("开启后始终请求服务器原始文件，音质设置不生效（用于排查问题或对比音质）。", "MutedTextStyle");
+        var originalNote = Ui.Text("开启后对本机可直接解码的格式始终请求服务器原始文件（音质设置不生效）；无法直解的格式（如 DSF/APE/WMA）仍请服务器转码以便正常播放。", "MutedTextStyle");
         originalNote.TextWrapping = TextWrapping.Wrap;
         advanced.Children.Add(originalNote);
         void SyncCore()
@@ -654,14 +668,14 @@ public sealed class SettingsPage : View
         return g;
     }
 
-    private async Task FillDevices(ComboBox box)
+    private async Task FillDevices(ComboBox box, Func<bool> isSyncing)
     {
         try
         {
             var list = await AudioEngine.OutputDevicesAsync();
             foreach (var d in list) box.Items.Add(new ComboBoxItem { Content = d.IsDefault && d.Id.Length > 0 ? $"{d.Name}（当前默认）" : d.Name, Tag = d.Id });
             box.SelectedIndex = Math.Max(0, list.FindIndex(d => d.Id == Music.OutputId));
-            box.SelectionChanged += (_, _) => { if (box.SelectedItem is ComboBoxItem { Tag: string id }) _ = Shell.Run(() => Music.SetOutputAsync(id)); };
+            box.SelectionChanged += (_, _) => { if (!isSyncing() && box.SelectedItem is ComboBoxItem { Tag: string id } && id != Music.OutputId) _ = Shell.Run(() => Music.SetOutputAsync(id)); };
         }
         catch (Exception ex) { box.Items.Add(new ComboBoxItem { Content = "无法列出输出设备：" + ex.Message }); }
     }

@@ -79,6 +79,13 @@ public static class QualityPolicy
     {
         "dsf", "dff", "ape", "wv", "tta", "tak", "mpc", "wma",
     };
+    private static readonly HashSet<string> UnplayableLossyFormats = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "wma", "mpc",
+    };
+
+    /// <summary>Maximum number of automatic quality downgrade steps allowed on slow buffering for the active network.</summary>
+    public static int MaxAutoDowngradeSteps(bool metered) => metered ? 1 : 3;
 
     /// <summary>Resolved stream URL parameters: optional <c>sonusQuality</c> tier and optional fallback transcode target.</summary>
     public readonly record struct StreamRequest(string? SonusQuality, string? TranscodeTo);
@@ -234,9 +241,19 @@ public static class QualityPolicy
         // 2. Rendition catalog for the requested tier (used on legacy backend or before headers arrive)
         if (!string.IsNullOrEmpty(requestedTier) && requestedTier != "original" && renditions is not null)
         {
-            var r = renditions.Renditions.FirstOrDefault(x => string.Equals(x.Tier, requestedTier, StringComparison.OrdinalIgnoreCase));
+            string srcFmt = (!string.IsNullOrEmpty(renditions.SourceFormat) ? renditions.SourceFormat : track?.Suffix ?? "").Trim().ToLowerInvariant();
+            bool isUnplayableLossy = UnplayableLossyFormats.Contains(srcFmt);
+            string lookupTier = isUnplayableLossy && (requestedTier.Equals("lossless", StringComparison.OrdinalIgnoreCase) || requestedTier.Equals("veryHigh", StringComparison.OrdinalIgnoreCase))
+                ? "high"
+                : requestedTier;
+            var r = renditions.Renditions.FirstOrDefault(x => string.Equals(x.Tier, lookupTier, StringComparison.OrdinalIgnoreCase));
             if (r is not null)
                 return BuildBadge(r.Format.ToLowerInvariant(), r.Tier, r.SampleRate, r.BitDepth, r.BitRate);
+            if (UnplayableFormats.Contains(srcFmt))
+            {
+                int kbps = lookupTier.ToLowerInvariant() switch { "veryhigh" => 256, "high" => 160, "normal" => 96, _ => 320 };
+                return BuildBadge(isUnplayableLossy ? "opus" : "mp3", "transcode", 48000, 0, kbps);
+            }
             // Lossy source (e.g. MP3) served as original when lossless/veryHigh requested
             if (!renditions.SourceLossless && !string.IsNullOrEmpty(renditions.SourceFormat))
                 return BuildBadge(renditions.SourceFormat.ToLowerInvariant(), "original", renditions.SourceSampleRate, renditions.SourceBitDepth, renditions.SourceBitRate);
