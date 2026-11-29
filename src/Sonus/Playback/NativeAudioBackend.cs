@@ -100,6 +100,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
     private long _seekStartedTick;
     private long _trackOriginFrame;
     private double _trackOriginSeconds;
+    private int _activeTimeOffsetSeconds;
     private float _smoothedGain = 1.0f;
 
     // Fallback legacy backend for formats outside the built-in decoders (e.g. M4A/AAC/ALAC/Vorbis)
@@ -217,8 +218,9 @@ internal sealed class NativeAudioBackend : IAudioBackend
         _queuedNextItem = next;
         Volatile.Write(ref _reloadNextOnAdvanceInstanceId, 0);
         _reloadNextOnAdvanceItem = null;
-        _duration = null;
+        _duration = item.DurationHint is { } hint && hint > 0 ? hint : null;
         _activeStream = null;
+        _activeTimeOffsetSeconds = Math.Max(0, item.TimeOffsetSeconds);
         _wantPlay = autoplay;
         _outputStarted = false;
         Interlocked.Increment(ref _outputStopEpoch);
@@ -229,9 +231,10 @@ internal sealed class NativeAudioBackend : IAudioBackend
         _initialHeaderDone = false;
         Volatile.Write(ref _playbackHealthySinceTick, 0);
         Interlocked.Exchange(ref _pendingSeekBits, NoPendingSeek);
-        Volatile.Write(ref _position, Math.Max(0, item.StartAt));
+        double initialPos = item.TimeOffsetSeconds > 0 ? item.TimeOffsetSeconds : Math.Max(0, item.StartAt);
+        Volatile.Write(ref _position, initialPos);
         Volatile.Write(ref _trackOriginFrame, 0);
-        Volatile.Write(ref _trackOriginSeconds, Math.Max(0, item.StartAt));
+        Volatile.Write(ref _trackOriginSeconds, initialPos);
 
         CancelCurrentWorkers();
         SetState(autoplay ? EngineState.Loading : EngineState.Paused);
@@ -326,6 +329,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
         _queuedNextItem = null;
         _duration = null;
         _activeStream = null;
+        _activeTimeOffsetSeconds = 0;
         _error = null;
         _errorIsOutputDevice = false;
         _errorIsNetwork = false;
@@ -386,7 +390,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
                 if (hadActiveTrack && resumeItem is not null)
                 {
                     Log.Write($"[engine] output switched to '{_preferredDeviceId ?? "default"}' ({_outRate} Hz {_outChannels} ch); resuming {resumeItem.Id} at {resumePos:0.0} s");
-                    LoadInternal(resumeItem with { StartAt = resumePos }, resumeNext, autoplay: wasPlaying, isRecoveryReload: false);
+                    LoadInternal(BuildReloadItem(resumeItem, resumePos, representationChanged: false), resumeNext, autoplay: wasPlaying, isRecoveryReload: false);
                 }
                 done.SetResult();
             }
@@ -412,8 +416,8 @@ internal sealed class NativeAudioBackend : IAudioBackend
             _pipelineOutRate = outRate;
             _pipelineOutChannels = outCh;
 
-            // Open HTTP stream: use header-only probe when starting mid-song so we never download audio before StartAt
-            bool midStart = item.StartAt > 0.25;
+            // Open HTTP stream: use header-only probe when starting mid-song via Range (not when using timeOffset)
+            bool midStart = item.StartAt > 0.25 && item.TimeOffsetSeconds <= 0;
             http = await HttpAudioStream.OpenAsync(HttpAudioStream.SharedClient, new Uri(item.Url), initialProbeOnly: midStart, ct: ct)
                 .ConfigureAwait(false);
             http.OnDiagnostic = msg => Log.Write($"[engine] {item.Id}: {msg}");
@@ -443,23 +447,51 @@ internal sealed class NativeAudioBackend : IAudioBackend
                 return;
             }
 
-            var currentTrack = new DecodedTrack(item.Id, decoder, meta, item);
-            pipeline = new GaplessAudioPipeline(outRate, outCh) { ApplyGainInPipeline = false };
-
+            EngineItem effectiveItem = item;
             double actualStart = 0;
-            if (item.StartAt > 0 && decoder.CanSeek)
+            int effectiveOffset = 0;
+            if (item.TimeOffsetSeconds > 0)
+            {
+                if (StreamUrlHelper.IsServerAppliedTimeOffset(meta, item.TimeOffsetSeconds))
+                {
+                    effectiveOffset = item.TimeOffsetSeconds;
+                    actualStart = item.TimeOffsetSeconds;
+                }
+                else
+                {
+                    // Server returned a ready seekable rendition or original starting at 0:00 despite timeOffset=:
+                    // clear offset to 0, strip timeOffset from URL, and seek cleanly via HTTP Range! (review3 1.2)
+                    Log.Write($"[engine] {item.Id}: server returned seekable {meta.Quality ?? "stream"} from 0:00 despite timeOffset={item.TimeOffsetSeconds}; clearing offset and seeking via Range");
+                    effectiveItem = item with { Url = StreamUrlHelper.WithTimeOffset(item.Url, 0), TimeOffsetSeconds = 0, StartAt = item.TimeOffsetSeconds };
+                    _audibleItem = effectiveItem;
+                    if (decoder.CanSeek)
+                    {
+                        long targetSample = (long)item.TimeOffsetSeconds * decoder.SampleRate;
+                        decoder.SeekSample(targetSample);
+                        actualStart = decoder.SampleRate > 0 ? decoder.CurrentSample / (double)decoder.SampleRate : item.TimeOffsetSeconds;
+                    }
+                }
+            }
+            else if (item.StartAt > 0 && decoder.CanSeek)
             {
                 long targetSample = (long)Math.Round(item.StartAt * decoder.SampleRate);
                 decoder.SeekSample(targetSample);
                 actualStart = decoder.SampleRate > 0 ? decoder.CurrentSample / (double)decoder.SampleRate : item.StartAt;
             }
+
+            var currentTrack = new DecodedTrack(effectiveItem.Id, decoder, meta, effectiveItem);
+            pipeline = new GaplessAudioPipeline(outRate, outCh) { ApplyGainInPipeline = false };
             pipeline.SetCurrent(currentTrack, actualStart);
             Volatile.Write(ref _audibleTrackInstanceId, currentTrack.InstanceId);
+            _activeTimeOffsetSeconds = effectiveOffset;
             _initialHeaderDone = true;
 
             if (ct.IsCancellationRequested || gen != Volatile.Read(ref _generation)) return;
 
-            _duration = decoder.DurationSeconds > 0 ? decoder.DurationSeconds : null;
+            double? decodedDur = decoder.DurationSeconds > 0
+                ? (effectiveOffset > 0 ? decoder.DurationSeconds + effectiveOffset : decoder.DurationSeconds)
+                : null;
+            _duration = effectiveItem.DurationHint is { } durHint && durHint > 0 ? durHint : decodedDur;
             _activeStream = currentTrack.Metadata;
             Volatile.Write(ref _trackOriginFrame, 0);
             Volatile.Write(ref _trackOriginSeconds, actualStart);
@@ -568,7 +600,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
                         Do(() =>
                         {
                             if (gen == Volatile.Read(ref _generation))
-                                LoadInternal(reloadItem with { StartAt = targetSec }, reloadNext, autoplay: wasPlaying, isRecoveryReload: false);
+                                LoadInternal(BuildReloadItem(reloadItem, targetSec, representationChanged: true), reloadNext, autoplay: wasPlaying, isRecoveryReload: false);
                         });
                         return;
                     }
@@ -665,7 +697,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
                         Do(() =>
                         {
                             if (gen == Volatile.Read(ref _generation))
-                                LoadInternal(reloadItem with { StartAt = reloadPos }, reloadNext, autoplay: wasPlaying, isRecoveryReload: false);
+                                LoadInternal(BuildReloadItem(reloadItem, reloadPos, representationChanged: true), reloadNext, autoplay: wasPlaying, isRecoveryReload: false);
                         });
                         return;
                     }
@@ -1119,7 +1151,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
             if (resumeItem is not null)
             {
                 Log.Write($"[engine] {context} recovery #{attempt} succeeded ({_outRate} Hz {_outChannels} ch); reloading {resumeItem.Id} at {resumePos:0.0} s");
-                LoadInternal(resumeItem with { StartAt = resumePos }, resumeNext, autoplay: true, isRecoveryReload: true);
+                LoadInternal(BuildReloadItem(resumeItem, resumePos, representationChanged: false), resumeNext, autoplay: true, isRecoveryReload: true);
             }
         }
         catch (Exception recEx)
@@ -1348,8 +1380,9 @@ internal sealed class NativeAudioBackend : IAudioBackend
                 _audibleItem = nextItem;
                 if (_queuedNextItem?.Id == nextItem.Id) _queuedNextItem = null;
             }
-            _duration = b.DurationSeconds > 0 ? b.DurationSeconds : null;
+            _duration = b.DurationSeconds > 0 ? b.DurationSeconds : (b.Tag is EngineItem ni ? ni.DurationHint : null);
             _activeStream = b.Metadata;
+            _activeTimeOffsetSeconds = 0;
             Volatile.Write(ref _trackOriginFrame, b.FrameIndex);
             Volatile.Write(ref _trackOriginSeconds, 0.0);
             var boundaryCopy = b;
@@ -1498,6 +1531,34 @@ internal sealed class NativeAudioBackend : IAudioBackend
             try { oldPreload.Cancel(); } catch { }
             try { oldPreload.Dispose(); } catch { }
         }
+    }
+
+    private EngineItem BuildReloadItem(EngineItem item, double resumePos, bool representationChanged)
+    {
+        double clamped = Math.Max(0, resumePos);
+        // When reloading because the representation changed (e.g. a ready rendition appeared), strip timeOffset
+        // so the new seekable rendition opens cleanly at 0 and seeks via HTTP Range.
+        // When reloading an active non-Range sonusQuality live transcode (device switch or WASAPI recovery),
+        // rewrite timeOffset= so the transcode resumes near resumePos instead of restarting at 0:00.
+        bool isNonSeekableTranscode = !representationChanged &&
+                                      (_activeStream is { AcceptsRanges: false } || _activeTimeOffsetSeconds > 0) &&
+                                      StreamUrlHelper.HasSonusQuality(item.Url);
+        if (isNonSeekableTranscode)
+        {
+            int off = (int)Math.Floor(clamped);
+            return item with
+            {
+                Url = StreamUrlHelper.WithTimeOffset(item.Url, off),
+                StartAt = 0,
+                TimeOffsetSeconds = off,
+            };
+        }
+        return item with
+        {
+            Url = StreamUrlHelper.WithTimeOffset(item.Url, 0),
+            StartAt = clamped,
+            TimeOffsetSeconds = 0,
+        };
     }
 
     private void SetState(EngineState s)

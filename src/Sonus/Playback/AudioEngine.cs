@@ -9,7 +9,16 @@ namespace Sonus.Playback;
 public enum EngineState { Stopped, Loading, Playing, Paused, Error }
 
 /// <summary>A song for the engine: its stream and what the system media controls show.</summary>
-public sealed record EngineItem(string Id, string Url, string Title, string Artist, string Album, string? CoverUrl, double StartAt = 0);
+public sealed record EngineItem(
+    string Id,
+    string Url,
+    string Title,
+    string Artist,
+    string Album,
+    string? CoverUrl,
+    double StartAt = 0,
+    int TimeOffsetSeconds = 0,
+    double? DurationHint = null);
 
 /// <summary>An audio output the computer has.</summary>
 public sealed record OutputDevice(string Id, string Name, bool IsDefault);
