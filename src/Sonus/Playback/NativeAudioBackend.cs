@@ -842,7 +842,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
             if (!ct.IsCancellationRequested && gen == Volatile.Read(ref _generation))
             {
                 bool isDeviceErr = ex is AudioOutputDeviceException;
-                bool isNetworkErr = !isDeviceErr && (ex is HttpRequestException or IOException or TimeoutException);
+                bool isNetworkErr = !isDeviceErr && HttpAudioStream.IsNetworkTransportError(ex);
                 string msg = DescribeException(ex);
                 Log.Write($"[engine] {item.Id} failed ({ex.GetType().Name}, device={isDeviceErr}, network={isNetworkErr}): {ex.Message}");
                 Do(() =>
@@ -1570,6 +1570,8 @@ internal sealed class NativeAudioBackend : IAudioBackend
 
     private static string DescribeException(Exception ex) => ex switch
     {
+        HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Gone } => "服务器上找不到这个文件",
+        HttpRequestException { StatusCode: not null } hre when !HttpAudioStream.IsNetworkTransportError(hre) => "服务器没有给出音频",
         HttpRequestException => "网络错误，服务器没有给出音频",
         IOException => "网络错误，音频流中断",
         InvalidDataException => "解码失败，文件格式受损或无法读取",

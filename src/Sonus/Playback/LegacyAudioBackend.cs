@@ -132,7 +132,8 @@ internal sealed class LegacyAudioBackend : IAudioBackend
                     return;
                 }
                 Log.Write($"[engine] {_currentId} failed ({error})");
-                Fail(_currentId, message, isNetwork: error == MediaPlayerError.NetworkError);
+                // WMF reports NetworkError for HTTP 404/500 missing files too; keep Legacy skipping missing tracks as before.
+                Fail(_currentId, message, isNetwork: false);
             });
         };
         _player.PlaybackSession.PlaybackStateChanged += (s, _) => { var st = s.PlaybackState; Do(() => OnSessionState(st)); };
@@ -157,7 +158,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
             {
                 if (!ReferenceEquals(list, _list)) { Log.Write($"[engine] {id} failed in a list no longer playing ({error.ErrorCode}): ignored"); return; }
                 Log.Write($"[engine] {id} failed ({error.ErrorCode}){(id != _currentId ? ", the preloaded next song" : "")}");
-                Fail(id, Describe(error), isNetwork: error.ErrorCode == MediaPlaybackItemErrorCode.NetworkError);
+                Fail(id, Describe(error), isNetwork: false);
             });
         };
         return list;

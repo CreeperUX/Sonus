@@ -45,6 +45,24 @@ public sealed class HttpAudioStream : Stream
     /// <summary>Default per-request / per-read I/O timeout (prevents infinite hangs on silent half-open TCP drops).</summary>
     public static readonly TimeSpan DefaultReadTimeout = TimeSpan.FromSeconds(15);
 
+    /// <summary>
+    /// Returns true when <paramref name="ex"/> represents a network/transport outage (offline, DNS/connect failure,
+    /// read timeout, broken socket, 502/503/504 gateway outage, or Range transport mismatch) rather than a
+    /// track-specific HTTP refusal (404 Not Found, 410 Gone, 403 Forbidden, 500 Internal Server Error) or corrupt data.
+    /// </summary>
+    public static bool IsNetworkTransportError(Exception ex) => ex switch
+    {
+        TimeoutException => true,
+        HttpRangeNotHonoredException => true,
+        HttpRequestException hre => hre.StatusCode is null
+            or HttpStatusCode.RequestTimeout
+            or HttpStatusCode.BadGateway
+            or HttpStatusCode.ServiceUnavailable
+            or HttpStatusCode.GatewayTimeout,
+        IOException and not EndOfStreamException => true,
+        _ => false,
+    };
+
     private readonly HttpClient _http;
     private readonly Uri _uri;
     private readonly EntityTagHeaderValue? _etag;
