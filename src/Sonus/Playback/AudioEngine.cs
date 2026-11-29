@@ -9,7 +9,16 @@ namespace Sonus.Playback;
 public enum EngineState { Stopped, Loading, Playing, Paused, Error }
 
 /// <summary>A song for the engine: its stream and what the system media controls show.</summary>
-public sealed record EngineItem(string Id, string Url, string Title, string Artist, string Album, string? CoverUrl, double StartAt = 0);
+public sealed record EngineItem(
+    string Id,
+    string Url,
+    string Title,
+    string Artist,
+    string Album,
+    string? CoverUrl,
+    double StartAt = 0,
+    int TimeOffsetSeconds = 0,
+    double? DurationHint = null);
 
 /// <summary>An audio output the computer has.</summary>
 public sealed record OutputDevice(string Id, string Name, bool IsDefault);
@@ -48,8 +57,12 @@ public sealed class AudioEngine : IDisposable
     public string? Error => _backend.Error;
     /// <summary>True when the current <see cref="Error"/> is an audio output device failure (do not skip tracks).</summary>
     public bool ErrorIsOutputDevice => _backend.ErrorIsOutputDevice;
-    /// <summary>Currently active output device ID (null or empty = system default).</summary>
+    /// <summary>True when the current <see cref="Error"/> is a network/transport failure (do not cascade-skip tracks).</summary>
+    public bool ErrorIsNetwork => _backend.ErrorIsNetwork;
+    /// <summary>Currently configured output device ID (null or empty = system default).</summary>
     public string? OutputDeviceId => _outputDeviceId;
+    /// <summary>True when the configured output device was unavailable and playback temporarily fell back to Windows default.</summary>
+    public bool UsingFallbackOutputDevice { get; private set; }
     /// <summary>Stream headers captured by the active backend (X-Sonus-* rendition info when available).</summary>
     public StreamMetadata? ActiveStream => _backend.ActiveStream;
 
@@ -106,7 +119,7 @@ public sealed class AudioEngine : IDisposable
         b.Ended += () => { if (ReferenceEquals(_backend, b)) Ended?.Invoke(); };
         b.NextRequested += () => { if (ReferenceEquals(_backend, b)) NextRequested?.Invoke(); };
         b.PreviousRequested += () => { if (ReferenceEquals(_backend, b)) PreviousRequested?.Invoke(); };
-        b.OutputDeviceFallback += dev => { if (ReferenceEquals(_backend, b)) { _outputDeviceId = dev; OutputDeviceFallback?.Invoke(dev); } };
+        b.OutputDeviceFallback += dev => { if (ReferenceEquals(_backend, b)) { UsingFallbackOutputDevice = dev is null && !string.IsNullOrEmpty(_outputDeviceId); OutputDeviceFallback?.Invoke(dev); } };
         return b;
     }
 
@@ -129,6 +142,7 @@ public sealed class AudioEngine : IDisposable
     public Task SetOutputAsync(string? deviceId)
     {
         _outputDeviceId = deviceId;
+        UsingFallbackOutputDevice = false;
         return _backend.SetOutputAsync(deviceId);
     }
 

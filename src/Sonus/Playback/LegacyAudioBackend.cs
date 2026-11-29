@@ -26,6 +26,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     private bool _wantPlay;
     private double _pendingSeek; // where a loaded song starts, applied once Media Foundation has opened it
     private double _startAt; // where the song being loaded starts (the watchdog in Poll)
+    private int _timeOffsetSec; // server-side timeOffset applied to a live-transcode URL
     // A song loaded to play from a position plays once it is open and there (SeekCompleted), as a song loaded paused and
     // played later does. Played at once, Media Foundation's FLAC decoder starts from the beginning, and the seek once open
     // fails it (DecodeError): a song taken over from another device mid-song was skipped (the owner's FLACs, 0.7.0).
@@ -36,6 +37,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     // read by the UI thread, written by the engine thread
     private volatile EngineState _state = EngineState.Stopped;
     private volatile string? _currentId, _nextId, _error;
+    private volatile bool _errorIsNetwork;
     private double _position, _volume = 1, _gainMultiplier = 1;
     private double? _duration;
     private double? _staleDuration; // the song before a gapless change: the session can report its length for a while
@@ -66,6 +68,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     public double? Duration => _duration;
     public string? Error => _error;
     public bool ErrorIsOutputDevice => false;
+    public bool ErrorIsNetwork => _errorIsNetwork;
     public StreamMetadata? ActiveStream => null;
 
     public event Action? StateChanged;
@@ -129,7 +132,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
                     return;
                 }
                 Log.Write($"[engine] {_currentId} failed ({error})");
-                Fail(_currentId, message);
+                Fail(_currentId, message, isNetwork: error == MediaPlayerError.NetworkError);
             });
         };
         _player.PlaybackSession.PlaybackStateChanged += (s, _) => { var st = s.PlaybackState; Do(() => OnSessionState(st)); };
@@ -154,7 +157,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
             {
                 if (!ReferenceEquals(list, _list)) { Log.Write($"[engine] {id} failed in a list no longer playing ({error.ErrorCode}): ignored"); return; }
                 Log.Write($"[engine] {id} failed ({error.ErrorCode}){(id != _currentId ? ", the preloaded next song" : "")}");
-                Fail(id, Describe(error));
+                Fail(id, Describe(error), isNetwork: error.ErrorCode == MediaPlaybackItemErrorCode.NetworkError);
             });
         };
         return list;
@@ -163,7 +166,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     private void Poll()
     {
         var session = _player.PlaybackSession;
-        Volatile.Write(ref _position, session.Position.TotalSeconds);
+        Volatile.Write(ref _position, _timeOffsetSec + session.Position.TotalSeconds);
         _duration = CurrentDuration(session);
         if (_wantPlay && _state == EngineState.Loading && session.PlaybackState is MediaPlaybackState.Paused or MediaPlaybackState.None)
         {
@@ -234,14 +237,18 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     {
         Interlocked.Increment(ref _generation);
         _error = null;
+        _errorIsNetwork = false;
         _currentId = item.Id; _nextId = next?.Id;
-        Volatile.Write(ref _position, item.StartAt);
-        _duration = null; _staleDuration = null;
+        int timeOffset = Math.Max(0, item.TimeOffsetSeconds);
+        double seekAt = timeOffset > 0 ? 0 : Math.Max(0, item.StartAt);
+        Volatile.Write(ref _position, timeOffset > 0 ? timeOffset : seekAt);
+        _duration = item.DurationHint; _staleDuration = null;
         SetState(autoplay ? EngineState.Loading : EngineState.Paused);
         Do(() =>
         {
             _wantPlay = autoplay;
-            _pendingSeek = item.StartAt;
+            _timeOffsetSec = timeOffset;
+            _pendingSeek = seekAt;
             _player.Pause();
             var list = NewList();
             list.Items.Add(Item(item));
@@ -254,8 +261,8 @@ internal sealed class LegacyAudioBackend : IAudioBackend
             _nudges = 0;
             _loadingSince = autoplay ? DateTime.UtcNow : DateTime.MaxValue;
             _loadClock = autoplay ? System.Diagnostics.Stopwatch.StartNew() : null; _openedAt = -1;
-            _startAt = item.StartAt;
-            _playWhenOpen = autoplay && item.StartAt > 0;
+            _startAt = seekAt;
+            _playWhenOpen = autoplay && seekAt > 0;
             if (autoplay && !_playWhenOpen) _player.Play();
         });
     }
@@ -298,7 +305,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
         Interlocked.Increment(ref _generation);
         SetState(EngineState.Stopped);
         _currentId = null; _nextId = null;
-        Do(() => { _wantPlay = false; _playWhenOpen = false; _startAt = 0; _player.Pause(); var old = _list; _list = NewList(); _player.Source = _list; Release(old); });
+        Do(() => { _wantPlay = false; _playWhenOpen = false; _startAt = 0; _timeOffsetSec = 0; _player.Pause(); var old = _list; _list = NewList(); _player.Source = _list; Release(old); });
     }
 
     public void Seek(double seconds)
@@ -362,13 +369,14 @@ internal sealed class LegacyAudioBackend : IAudioBackend
         if (e.NewItem is null || _list.Items.IndexOf(e.NewItem) < 0) return;
         while (_list.Items.Count > 0 && _list.Items[0] != e.NewItem) { Release(_list.Items[0]); _list.Items.RemoveAt(0); }
         Remember();
+        _timeOffsetSec = 0;
         Volatile.Write(ref _position, 0);
         _staleDuration = _duration;
         _duration = null;
         Post(generation, () => Advanced?.Invoke(id));
     }
 
-    private void Fail(string? id, string message)
+    private void Fail(string? id, string message, bool isNetwork = false)
     {
         if (id is not null && id != _currentId)
         {
@@ -378,6 +386,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
             return;
         }
         _error = message;
+        _errorIsNetwork = isNetwork;
         _wantPlay = false;
         _player.Pause();
         SetState(EngineState.Error);

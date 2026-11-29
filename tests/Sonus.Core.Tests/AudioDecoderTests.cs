@@ -740,6 +740,14 @@ public sealed class AudioDecoderTests
             Assert.Equal("\"v1-orig\"", server.LastIfRange);
         }
 
+        // 3b. Preloaded (initialProbeOnly) stream whose ETag changes before PromoteToStreaming throws StreamRepresentationChangedException
+        using (var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/etag-switch"), initialProbeOnly: true))
+        {
+            Assert.Equal("\"v1-orig\"", s.Metadata.ETag);
+            Assert.Throws<StreamRepresentationChangedException>(() => s.PromoteToStreaming());
+            Assert.Equal("\"v1-orig\"", server.LastIfRange);
+        }
+
         // 4. AbortActiveStream unwinds a blocked read immediately (< 250 ms) with 0 reconnects (no 200 ms delay or old-offset retry)
         using (var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/hang-range"),
             readTimeout: TimeSpan.FromSeconds(10)))
@@ -870,6 +878,165 @@ public sealed class AudioDecoderTests
             Assert.Equal(payload.Length, pos);
             Assert.Equal(payload, all);
         }
+    }
+
+    [Fact]
+    public async Task HttpAudioStream_SmallChunkSequentialReads_KeepPrefetchSessionInSyncWithHeaderPrefix()
+    {
+        byte[] payload = new byte[600 * 1024];
+        for (int i = 0; i < payload.Length; i++) payload[i] = (byte)((i * 37 + 11) & 0xFF);
+
+        using var server = new LoopbackAudioServer(payload, () => false);
+        using var http = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.None });
+
+        // 1. /norangestream read in 1 KB and 4 KB chunks across 600 KB (well past the 128 KB header prefix)
+        foreach (int chunkSize in new[] { 1024, 4096 })
+        {
+            using var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/norangestream"));
+            Assert.False(s.CanSeek);
+            byte[] got = new byte[payload.Length];
+            int pos = 0;
+            while (pos < got.Length)
+            {
+                int n = s.Read(got, pos, Math.Min(chunkSize, got.Length - pos));
+                if (n == 0) break;
+                pos += n;
+            }
+            Assert.Equal(payload.Length, pos);
+            Assert.Equal(payload, got);
+            Assert.Equal(1, s.TotalHttpRequests);
+        }
+
+        // 2. /range read in 1 KB chunks across 600 KB -> completes in exactly 1 HTTP request (no spurious reconnect at 128 KB!)
+        using (var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/range")))
+        {
+            Assert.True(s.CanSeek);
+            byte[] got = new byte[payload.Length];
+            int pos = 0;
+            while (pos < got.Length)
+            {
+                int n = s.Read(got, pos, Math.Min(1024, got.Length - pos));
+                if (n == 0) break;
+                pos += n;
+            }
+            Assert.Equal(payload.Length, pos);
+            Assert.Equal(payload, got);
+            Assert.Equal(1, s.TotalHttpRequests);
+        }
+
+        // 3. Preloaded (initialProbeOnly) promoted via PromoteToStreaming() read in 1 KB chunks -> 2 HTTP requests total (probe + stream)
+        using (var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/range"), initialProbeOnly: true))
+        {
+            s.PromoteToStreaming();
+            await Task.Delay(50); // let background pump run well ahead of reader before reading
+            byte[] got = new byte[payload.Length];
+            int pos = 0;
+            while (pos < got.Length)
+            {
+                int n = s.Read(got, pos, Math.Min(1024, got.Length - pos));
+                if (n == 0) break;
+                pos += n;
+            }
+            Assert.Equal(payload.Length, pos);
+            Assert.Equal(payload, got);
+            Assert.Equal(2, s.TotalHttpRequests);
+        }
+    }
+
+    [Fact]
+    public async Task StreamUrlHelper_RewritesTimeOffset_AndDetectsNonTranscodeReadyRenditionFallback()
+    {
+        // 1. URL timeOffset rewriting preserves all other Subsonic parameters cleanly
+        string baseUrl = "https://music.example/rest/stream?id=s1&sonusQuality=high&u=alice&t=abc&s=salt";
+        string with30 = StreamUrlHelper.WithTimeOffset(baseUrl, 30);
+        Assert.Equal($"{baseUrl}&timeOffset=30", with30);
+        Assert.Equal($"{baseUrl}&timeOffset=95", StreamUrlHelper.WithTimeOffset(with30, 95));
+        Assert.Equal(baseUrl, StreamUrlHelper.WithTimeOffset(with30, 0));
+        Assert.True(StreamUrlHelper.HasSonusQuality(baseUrl));
+        Assert.False(StreamUrlHelper.HasSonusQuality("https://music.example/rest/stream?id=s1&format=raw"));
+
+        // 2. Server-applied offset detection: true for transcode or non-Range; false for ready seekable rendition/original
+        Assert.True(StreamUrlHelper.IsServerAppliedTimeOffset(
+            new StreamMetadata("audio/ogg", -1, false, "transcode", "opus", 48000, null, 160, null), 30));
+        Assert.True(StreamUrlHelper.IsServerAppliedTimeOffset(
+            new StreamMetadata("audio/ogg", 50000, true, "transcode", "opus", 48000, null, 160, null), 30));
+        Assert.True(StreamUrlHelper.IsServerAppliedTimeOffset(
+            new StreamMetadata("audio/mpeg", -1, false, null, null, null, null, null, null), 30));
+        Assert.False(StreamUrlHelper.IsServerAppliedTimeOffset(
+            new StreamMetadata("audio/ogg", 50000, true, "high", "opus", 48000, null, 160, "\"v1-high-r1\""), 30));
+        Assert.False(StreamUrlHelper.IsServerAppliedTimeOffset(
+            new StreamMetadata("audio/flac", 50000, true, "lossless", "flac", 96000, 24, 3000, "\"v1-lossless-r1\""), 30));
+        Assert.False(StreamUrlHelper.IsServerAppliedTimeOffset(
+            new StreamMetadata("audio/mpeg", 50000, true, "original", "mp3", 44100, null, 320, "\"v1-original\""), 30));
+
+        // 3. End-to-end decoder check: client requests timeOffset=2, server replies with a ready seekable FLAC
+        // (X-Sonus-Quality: lossless, Accept-Ranges: bytes) starting at 0:00 -> client detects non-transcode,
+        // clears offset, and seeks via Range to 2.0 s instead of playing 0:00 while displaying 2.0 s!
+        byte[] flac = BuildTwoToneFlac(48000, secondsPerTone: 3);
+        using var server = new LoopbackAudioServer(flac, () => false);
+        using var http = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.None });
+        using var s = await HttpAudioStream.OpenAsync(http, new Uri($"http://127.0.0.1:{server.Port}/range"));
+        Assert.False(StreamUrlHelper.IsServerAppliedTimeOffset(s.Metadata, 3));
+        using var dec = new FlacDecoder(s, ownsStream: false);
+        dec.SeekSample(48000 * 3); // 3.0 s -> second half (1760 Hz tone, not first half 440 Hz!)
+        Assert.Equal(48000 * 3, dec.CurrentSample);
+        float[] pcm = new float[2400 * 2]; // 50 ms
+        Assert.Equal(pcm.Length, dec.ReadFloats(pcm));
+        int crossings = 0;
+        for (int f = 1; f < 2400; f++)
+            if ((pcm[(f - 1) * 2] <= 0 && pcm[f * 2] > 0) || (pcm[(f - 1) * 2] >= 0 && pcm[f * 2] < 0))
+                crossings++;
+        Assert.InRange(crossings, 140, 210); // 1760 Hz * 0.05 s * 2 = 176 crossings
+    }
+
+    private static byte[] BuildTwoToneFlac(int sr, int secondsPerTone)
+    {
+        int blockSize = 512;
+        int totalFrames = (sr * secondsPerTone * 2) / blockSize;
+        int switchFrame = totalFrames / 2;
+        var frames = new List<(long Sample, long Offset, byte[] Bytes)>();
+        long runningOffset = 0;
+        for (int fi = 0; fi < totalFrames; fi++)
+        {
+            double freq = fi < switchFrame ? 440.0 : 1760.0;
+            using var frameMs = new MemoryStream();
+            frameMs.WriteByte(0xFF);
+            frameMs.WriteByte(0xF8);
+            frameMs.WriteByte((9 << 4) | 10); // 512 samples, 48 kHz
+            frameMs.WriteByte((1 << 4) | (4 << 1)); // 2ch, 16-bit
+            WriteUtf8Number(frameMs, fi);
+            frameMs.WriteByte(FlacCrc8(frameMs.ToArray()));
+            for (int c = 0; c < 2; c++)
+            {
+                frameMs.WriteByte(0x02); // VERBATIM
+                for (int i = 0; i < blockSize; i++)
+                {
+                    long globalSample = (long)fi * blockSize + i;
+                    short val = (short)(Math.Sin(2 * Math.PI * freq * globalSample / sr) * 16000);
+                    frameMs.WriteByte((byte)(val >> 8));
+                    frameMs.WriteByte((byte)(val & 0xFF));
+                }
+            }
+            ushort crc16 = FlacCrc16(frameMs.ToArray());
+            frameMs.WriteByte((byte)(crc16 >> 8));
+            frameMs.WriteByte((byte)(crc16 & 0xFF));
+            byte[] full = frameMs.ToArray();
+            frames.Add(((long)fi * blockSize, runningOffset, full));
+            runningOffset += full.Length;
+        }
+        using var outMs = new MemoryStream();
+        outMs.Write("fLaC"u8);
+        outMs.WriteByte(0x80); // last = STREAMINFO
+        outMs.Write([0, 0, 34]);
+        byte[] si = new byte[34];
+        BinaryPrimitives.WriteUInt16BigEndian(si.AsSpan(0), (ushort)blockSize);
+        BinaryPrimitives.WriteUInt16BigEndian(si.AsSpan(2), (ushort)blockSize);
+        ulong totalSamples = (ulong)(blockSize * totalFrames);
+        ulong packed = ((ulong)sr << 44) | ((ulong)1 << 41) | ((ulong)15 << 36) | totalSamples;
+        BinaryPrimitives.WriteUInt64BigEndian(si.AsSpan(10), packed);
+        outMs.Write(si);
+        foreach (var f in frames) outMs.Write(f.Bytes);
+        return outMs.ToArray();
     }
 
     // ---------------------------------------------------------------- Synthetic audio builders
@@ -1261,7 +1428,7 @@ public sealed class AudioDecoderTests
                     if (path == "/etag-switch")
                     {
                         int n = Interlocked.Increment(ref _etagRequests);
-                        if (n == 1)
+                        if (n % 2 == 1)
                         {
                             int l1 = (int)(end - start + 1);
                             string hdr1 = $"HTTP/1.1 206 Partial Content\r\nContent-Type: audio/flac\r\nAccept-Ranges: bytes\r\n" +

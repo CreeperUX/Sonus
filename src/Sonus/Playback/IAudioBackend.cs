@@ -17,6 +17,8 @@ internal interface IAudioBackend : IDisposable
     string? Error { get; }
     /// <summary>True when <see cref="Error"/> came from the audio output device (not an unplayable track).</summary>
     bool ErrorIsOutputDevice { get; }
+    /// <summary>True when <see cref="Error"/> came from a network/transport failure (do not cascade-skip tracks).</summary>
+    bool ErrorIsNetwork { get; }
     StreamMetadata? ActiveStream { get; }
     double Volume { get; set; }
     bool Muted { get; set; }
