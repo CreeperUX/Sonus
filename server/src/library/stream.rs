@@ -648,7 +648,14 @@ fn transcoded(
     // ffmpeg reads no keyboard and opens nothing but files
     let mut args: Vec<String> = ["-nostdin", "-protocol_whitelist", "file"].map(String::from).to_vec();
     args.extend(ffmpeg_args);
-    let job = transcoder::Job { key, args, flac_duration: (song.duration as f32 - offset as f32).max(0.0), user: scope.viewer.id.clone() };
+    // a stream nobody will read from the cache is not written to it either (nor run to its end once the client has
+    // gone): every seek on a live transcode would leave a dead entry pushing useful ones out
+    let job = transcoder::Job {
+        key: if cacheable { key } else { String::new() },
+        args,
+        flac_duration: (song.duration as f32 - offset as f32).max(0.0),
+        user: scope.viewer.id.clone(),
+    };
     Reply::Transcode(Box::new(Pending {
         job,
         content_type,
