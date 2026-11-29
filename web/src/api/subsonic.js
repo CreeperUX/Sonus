@@ -303,8 +303,11 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   const isSameOrigin = (() => { try { return new URL(base, location.href).origin === location.origin; } catch { return false; } })();
   const canUseWebAudio = () => isSameOrigin || extensions.has('sonusRenditions');
   let cur = 0, preloadId = null, ticket = 0, started = 0, counted = false, transcodeOffsetSec = 0;
+  // A reload that seeks once its metadata is in (seekLiveTranscode): where it is going, which is the position until
+  // then (the element says 0 meanwhile, and the session would take a 0 from this device, review 4 §2.9).
+  let pendingSeekSec = null;
   const el = () => audio[cur];
-  const currentPos = (a = el()) => transcodeOffsetSec + (a.currentTime || 0);
+  const currentPos = (a = el()) => (pendingSeekSec != null && a === el() ? pendingSeekSec : transcodeOffsetSec + (a.currentTime || 0));
   const player = {
     trackId: null, state: 'stopped', error: null, position: 0, duration: null,
     volume: storage.get('sonus.volume') ?? 0.8, muted: false, order: 'default', stopAfterCurrent: false,
@@ -530,26 +533,34 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     const shouldPlay = autoplay ?? (player.state === 'playing' || player.state === 'loading');
     const target = Math.max(0, to);
     const my = ++ticket;
+    pendingSeekSec = null;
     const rend = getCachedRenditions(t.id);
-    const knownReady = rend != null && !isPendingLiveTranscode(t);
-    if (target < 1 || knownReady) {
+    // "Ready" means a tier's rendition, asked for by tier: a plain transcode URL (no tier: always-original on a format
+    // the browser cannot play) never becomes seekable, whatever the cache says (review 4 §2.8)
+    const tier = requestedTiers.get(t.id) ?? null;
+    const knownReady = tier != null && tier !== 'original' && rend != null && !isPendingLiveTranscode(t);
+    // the URL a seek would ask for; only a URL that carries timeOffset starts there (buildStreamParams decides)
+    const offset = Math.floor(target);
+    const offsetSrc = target >= 1 && !knownReady ? streamUrl(t, offset) : null;
+    if (target < 1 || knownReady || !offsetSrc.includes('timeOffset=')) {
       // Rendition is ready (or seeking to 0:00): reload cleanly without timeOffset so normal Range seeking takes over.
       transcodeOffsetSec = 0;
-      a.src = streamUrl(t, 0);
+      a.src = offsetSrc ?? streamUrl(t, 0);
       player.position = target;
       emit({ type: 'position', position: target });
       mediaPosition();
       if (target >= 1) {
+        pendingSeekSec = target;
         a.addEventListener('loadedmetadata', () => {
           if (a !== el() || my !== ticket) return;
+          pendingSeekSec = null;
           try { a.currentTime = target; } catch { /* ignore */ }
         }, { once: true });
       }
     } else {
       refreshRenditionNow(t.id);
-      const offset = Math.floor(target);
       transcodeOffsetSec = offset;
-      a.src = streamUrl(t, offset);
+      a.src = offsetSrc;
       player.position = offset;
       emit({ type: 'position', position: offset });
       mediaPosition();
@@ -648,7 +659,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
 
   function load(trackId, { autoplay = true, at = 0 } = {}) {
     const my = ++ticket, t = T.get(trackId);
-    waitingSince = 0; downgradedThisStall = false; transcodeOffsetSec = 0;
+    waitingSince = 0; downgradedThisStall = false; transcodeOffsetSec = 0; pendingSeekSec = null;
     Object.assign(player, { trackId, state: autoplay ? 'loading' : 'paused', error: null, position: at, duration: t?.duration || null });
     if (!t) { Object.assign(player, { state: 'error', error: '这首歌已不在媒体库中。' }); pushPlayer(); return; }
     resumeAudioContextIfNeeded();
@@ -704,7 +715,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     pushPlayer();
     say('failed'); // with a session: the server skips it and says so
   }
-  function stop() { transcodeOffsetSec = 0; el().pause(); Object.assign(player, { state: 'stopped', position: 0 }); try { el().currentTime = 0; } catch { /* nothing loaded */ } pushPlayer(); }
+  function stop() { transcodeOffsetSec = 0; pendingSeekSec = null; el().pause(); Object.assign(player, { state: 'stopped', position: 0 }); try { el().currentTime = 0; } catch { /* nothing loaded */ } pushPlayer(); }
   /** What plays after the current song, without moving there (for loading it early). */
   function peekNext() {
     if (queue.length) return queue[0].trackId;
@@ -925,7 +936,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   }
   function silence() {
     if (engKey || el().getAttribute('src')) { ++ticket; unload(audio[0]); unload(audio[1]); }
-    engKey = null; preloadId = null; transcodeOffsetSec = 0;
+    engKey = null; preloadId = null; transcodeOffsetSec = 0; pendingSeekSec = null;
   }
   function showElsewhere(s) {
     silence();

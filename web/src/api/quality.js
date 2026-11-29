@@ -70,10 +70,13 @@ export function buildStreamParams({
   if (tier === 'original' && canPlayTrack) {
     return { params: { id: track.id, sonusQuality: 'original' }, requestedTier: 'original' };
   }
-  return {
-    params: canPlayTrack ? { id: track.id } : { id: track.id, format: 'opus', maxBitRate: 320 },
-    requestedTier: null,
-  };
+  if (canPlayTrack) return { params: { id: track.id }, requestedTier: null };
+  // A plain transcode (no tier: always-original on a format the browser cannot play, or a tier the browser cannot
+  // play): never seekable, so a seek asks for it again at the offset. Only on a Sonus server with the playback library,
+  // which honours timeOffset on these: an old server gets exactly what it got before (review 4 §2.8).
+  const params = { id: track.id, format: 'opus', maxBitRate: 320 };
+  if (serverHasRenditions && timeOffset >= 1) params.timeOffset = Math.floor(timeOffset);
+  return { params, requestedTier: null };
 }
 
 /**

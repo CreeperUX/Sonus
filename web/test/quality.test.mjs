@@ -106,6 +106,15 @@ test('buildStreamParams sends fallback format=opus on unplayable files and falls
   const originalSeek = buildStreamParams({ track: flac, setting: 'auto', alwaysOriginal: true, serverHasRenditions: true, canPlayTrack: true, audioEl, timeOffset: 45 });
   assert.deepEqual(originalSeek.params, { id: 'f1', sonusQuality: 'original' });
   assert.equal('timeOffset' in originalSeek.params, false);
+
+  // A plain transcode on a playback-library server (always-original on a format the browser cannot play): never
+  // seekable, so a seek asks for it at the offset; it used to drop timeOffset, and the song restarted at 0:00 while the
+  // bar showed the seek (review 4 §2.8). An old server still gets exactly what it got before (legacySeek above).
+  const originalWvSeek = buildStreamParams({ track: wv, setting: 'auto', alwaysOriginal: true, serverHasRenditions: true, canPlayTrack: false, audioEl, timeOffset: 45.9 });
+  assert.deepEqual(originalWvSeek.params, { id: 'wv1', format: 'opus', maxBitRate: 320, timeOffset: 45 });
+  assert.equal(originalWvSeek.requestedTier, null);
+  const originalWvStart = buildStreamParams({ track: wv, setting: 'auto', alwaysOriginal: true, serverHasRenditions: true, canPlayTrack: false, audioEl, timeOffset: 0.5 });
+  assert.deepEqual(originalWvStart.params, { id: 'wv1', format: 'opus', maxBitRate: 320 }, 'under a second: from the start, no timeOffset');
 });
 
 test('isPendingLiveTranscodeState gates legacy servers, cache misses, ready renditions, and playable lossy originals (review3 §1.2, §2 web #1)', () => {
