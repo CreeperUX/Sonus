@@ -478,12 +478,10 @@ async fn real_ffmpeg_generates_seekable_flac_opus_loudness_and_catches_corrupt_f
 
     let worker = w.worker(ffmpeg);
     worker.reconcile().await.unwrap();
-    // Run enough rounds to finish good song (4 tiers + loudness) and fail bad song 3 times
-    for _ in 0..5 {
-        worker.process_round(tokio::time::Instant::now() + Duration::from_secs(60)).await;
-        // Advance clock past backoff so s-bad hits MAX_FAILURES=3
-        *w.clock.lock().unwrap() += chrono::Duration::seconds(3600);
-    }
+    // Run a single round: good song finishes all 4 tiers + loudness, and corrupt s-bad fails permanently on attempt 1
+    // (no pointless 3x retry on deterministic source decode errors).
+    worker.process_round(tokio::time::Instant::now() + Duration::from_secs(60)).await;
+    worker.process_round(tokio::time::Instant::now() + Duration::from_secs(60)).await;
 
     // Verify all 4 tiers for s-good are ready and valid
     let (rows, track_l, album_l) = w.renditions.song_info("s-good", &good_stamp.version(), "al-1");
@@ -503,10 +501,11 @@ async fn real_ffmpeg_generates_seekable_flac_opus_loudness_and_catches_corrupt_f
     assert!(tl.peak.unwrap() > 0.1 && tl.peak.unwrap() <= 1.0, "peak={:?}", tl.peak);
     assert!(album_l.is_some());
 
-    // Verify s-bad failed into the health report while original file remains untouched
+    // Verify s-bad failed permanently on its first attempt (failures=1) while original file remains untouched
     let report = w.renditions.health_report(50, 0).unwrap();
     assert!(report.failed >= 1, "corrupt file should be flagged: {report:?}");
-    assert!(report.issues.iter().any(|i| i.song_id == "s-bad"));
+    let bad_issue = report.issues.iter().find(|i| i.song_id == "s-bad").expect("s-bad in health issues");
+    assert_eq!(bad_issue.failures, 1, "deterministic corrupt source must fail immediately without 3x retries");
     assert_eq!(std::fs::read(w.music.join("a/corrupt.flac")).unwrap(), b"NOT A REAL FLAC FILE", "original untouched");
     let _ = bad_stamp;
 }
@@ -886,19 +885,37 @@ async fn real_ffmpeg_pending_fallback_honours_format_and_transcodes_lossy_tiers(
         assert_eq!(&body[..4], b"OggS", "{tier}");
     }
 
-    // 5. Corrupted FLAC frame (damaged byte inside audio frames where ffmpeg skips and exits 0) is caught by stderr check
+    // 5. Corrupted FLAC frame (damaged byte inside audio frames where ffmpeg skips and exits 0) still appears in
+    // the health report (as a warning if duration holds, or failed if frames were truncated), while a playable MP3
+    // with trailing garbage still produces Ready renditions flagged as `warning` (review2 2.2).
     let mut damaged_flac = flac_bytes.clone();
     let mid = damaged_flac.len() / 2;
     for b in &mut damaged_flac[mid..mid + 32] {
         *b ^= 0xFF;
     }
     w.add_song("s-dmg", "a/damaged.flac", "flac", "flac", 44100, 16, 1000, 2.0, &damaged_flac);
+
+    let mp3_path = w.music.join("a/trailing.mp3");
+    run(&["-v", "error", "-y", "-i", wav_path.to_str().unwrap(), "-c:a", "libmp3lame", "-b:a", "192k", mp3_path.to_str().unwrap()]);
+    let mut mp3_garbage = std::fs::read(&mp3_path).unwrap();
+    // Append a malformed fake MP3 sync header + garbage bytes at EOF (similar to trailing Lyrics3/corrupt tail)
+    mp3_garbage.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x64, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0xFF, 0xFB, 0x90]);
+    let mp3_stamp = w.add_song("s-mp3warn", "a/trailing.mp3", "mp3", "mp3", 44100, 0, 192, 2.0, &mp3_garbage);
+
     let worker = w.worker(ffmpeg);
     worker.reconcile().await.unwrap();
-    for _ in 0..4 {
+    for _ in 0..3 {
         worker.process_round(tokio::time::Instant::now() + Duration::from_secs(60)).await;
-        *w.clock.lock().unwrap() += chrono::Duration::seconds(3600);
     }
     let report = w.renditions.health_report(50, 0).unwrap();
     assert!(report.issues.iter().any(|i| i.song_id == "s-dmg"), "corrupted FLAC frame must appear in health report: {report:?}");
+
+    // Playable MP3 with trailing garbage MUST still produce Ready renditions (not permanently failed!)
+    let (mp3_rows, _, _) = w.renditions.song_info("s-mp3warn", &mp3_stamp.version(), "al-1");
+    assert_eq!(mp3_rows.len(), 2, "MP3 with trailing garbage must still generate both lossy tiers: {mp3_rows:?}");
+    let mp3_high = w.ledger.get("s-mp3warn", &mp3_stamp.version(), Tier::High).unwrap().unwrap();
+    assert_eq!(mp3_high.state, State::Ready);
+    if mp3_high.health.starts_with("warning:") {
+        assert!(report.issues.iter().any(|i| i.song_id == "s-mp3warn" && i.state == "warning"));
+    }
 }

@@ -340,6 +340,23 @@ impl Ledger {
         file_size: u64,
         now: i64,
     ) -> Result<(), String> {
+        self.mark_ready_with_health(song_id, version, tier, sample_rate, bit_depth, channels, total_samples, file_size, "ok", now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_ready_with_health(
+        &self,
+        song_id: &str,
+        version: &str,
+        tier: Tier,
+        sample_rate: u32,
+        bit_depth: u8,
+        channels: u8,
+        total_samples: u64,
+        file_size: u64,
+        health: &str,
+        now: i64,
+    ) -> Result<(), String> {
         self.with(|conn| {
             // Pull track loudness if already measured for this (song_id, version)
             let loudness: Option<(Option<f64>, Option<f64>)> = conn
@@ -354,7 +371,7 @@ impl Ledger {
                 "UPDATE sonus_rendition
                  SET sample_rate = ?4, bit_depth = ?5, channels = ?6, total_samples = ?7, file_size = ?8,
                      lufs = coalesce(?9, lufs), peak = coalesce(?10, peak),
-                     state = 'ready', health = 'ok', generated_at = ?11, gone_since = NULL, failures = 0, next_try = 0
+                     state = 'ready', health = ?11, generated_at = ?12, gone_since = NULL, failures = 0, next_try = 0
                  WHERE song_id = ?1 AND version = ?2 AND tier = ?3 AND state != 'deleting'",
                 params![
                     song_id,
@@ -367,6 +384,7 @@ impl Ledger {
                     file_size as i64,
                     lufs,
                     peak,
+                    health,
                     now,
                 ],
             )?;
@@ -545,7 +563,7 @@ impl Ledger {
                 }
             }
             report.total_issues = conn.query_row(
-                "SELECT (SELECT count(*) FROM sonus_rendition WHERE state = 'failed')
+                "SELECT (SELECT count(*) FROM sonus_rendition WHERE state = 'failed' OR (state = 'ready' AND health LIKE 'warning:%'))
                       + (SELECT count(*) FROM sonus_track_loudness WHERE state = 'failed')",
                 [],
                 |r| r.get::<_, i64>(0),
@@ -553,7 +571,11 @@ impl Ledger {
 
             let mut stmt = conn.prepare(
                 "SELECT song_id, tier, state, health, failures FROM (
-                     SELECT song_id, tier, state, health, failures FROM sonus_rendition WHERE state = 'failed'
+                     SELECT song_id, tier,
+                            CASE WHEN state = 'ready' THEN 'warning' ELSE state END AS state,
+                            health, failures
+                     FROM sonus_rendition
+                     WHERE state = 'failed' OR (state = 'ready' AND health LIKE 'warning:%')
                      UNION ALL
                      SELECT song_id, 'loudness' AS tier, state, health, failures FROM sonus_track_loudness WHERE state = 'failed'
                  )
@@ -769,11 +791,16 @@ mod tests {
             .unwrap();
         ledger.mark_ready("a", "v1", Tier::Lossless, 44100, 16, 2, 441000, 1000, 100).unwrap();
         ledger.mark_attempt_failed("b", "v1", Tier::High, 3, 0, true, "decode error").unwrap();
+        ledger.mark_ready_with_health("c", "v1", Tier::Normal, 48000, 0, 2, 480000, 500, "warning: trailing garbage", 101).unwrap();
 
         let report = ledger.health_report(10, 0).unwrap();
-        assert_eq!((report.ready, report.pending, report.failed, report.deleting), (1, 1, 1, 0));
-        assert_eq!(report.total_issues, 1);
+        assert_eq!((report.ready, report.pending, report.failed, report.deleting), (2, 0, 1, 0));
+        assert_eq!(report.total_issues, 2);
         assert_eq!(report.issues[0].song_id, "b");
+        assert_eq!(report.issues[0].state, "failed");
         assert_eq!(report.issues[0].health, "decode error");
+        assert_eq!(report.issues[1].song_id, "c");
+        assert_eq!(report.issues[1].state, "warning");
+        assert_eq!(report.issues[1].health, "warning: trailing garbage");
     }
 }

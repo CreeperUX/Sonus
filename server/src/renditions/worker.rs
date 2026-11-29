@@ -541,7 +541,8 @@ impl Worker {
         match result {
             Ok(meta) => {
                 let now = (self.clock)().timestamp();
-                if let Err(e) = self.ledger.mark_ready(
+                let health = meta.warning.as_deref().unwrap_or("ok");
+                if let Err(e) = self.ledger.mark_ready_with_health(
                     &row.song_id,
                     &row.version,
                     row.tier,
@@ -550,9 +551,12 @@ impl Worker {
                     meta.channels,
                     meta.total_samples,
                     meta.file_size,
+                    health,
                     now,
                 ) {
                     warn!(song_id = %row.song_id, tier = row.tier.as_str(), "playback library: {e}");
+                } else if let Some(warning) = &meta.warning {
+                    warn!(song_id = %row.song_id, tier = row.tier.as_str(), health = %warning, "playback library: generated rendition with source warning");
                 } else {
                     debug!(song_id = %row.song_id, tier = row.tier.as_str(), bytes = meta.file_size, "playback library: generated rendition");
                 }
@@ -580,9 +584,9 @@ impl Worker {
         let max_dur = max_job_duration(want.duration);
         let args = encode_args(tier, &input, want.dsd, use_dsd_opus_filter, raw_part)?;
         let encode_stderr = run_ffmpeg(&self.ffmpeg, &args, Some(raw_part), max_dur).await?;
-        if !encode_stderr.trim().is_empty() {
-            return Err(format!("source decode reported errors: {}", truncate_health(&encode_stderr)));
-        }
+        // Non-fatal source warnings (e.g., MP3 trailing Lyrics3/garbage or single bad frame skipped cleanly) still
+        // yield a verified playable rendition, recorded as a `warning:` in the health report instead of failing.
+        let warning = (!encode_stderr.trim().is_empty()).then(|| truncate_health(&format!("warning: {}", encode_stderr.trim())));
 
         match tier {
             Tier::Lossless => {
@@ -608,6 +612,7 @@ impl Worker {
                     channels: flac.channels,
                     total_samples: flac.total_samples,
                     file_size: flac.file_size,
+                    warning,
                 })
             }
             Tier::VeryHigh | Tier::High | Tier::Normal => {
@@ -632,6 +637,7 @@ impl Worker {
                     channels: opus.channels,
                     total_samples: opus.total_samples,
                     file_size: opus.file_size,
+                    warning,
                 })
             }
         }
@@ -702,7 +708,7 @@ impl Worker {
 
     fn record_rendition_error(&self, row: &Row, why: &str) {
         let failures = row.failures + 1;
-        let permanent = failures >= MAX_FAILURES;
+        let permanent = !is_transient_error(why) || failures >= MAX_FAILURES;
         let now = (self.clock)().timestamp();
         let wait = 60i64 << failures.min(8);
         let msg = truncate_health(why);
@@ -716,7 +722,7 @@ impl Worker {
 
     fn record_loudness_error(&self, item: &TrackLoudness, why: &str) {
         let failures = item.failures + 1;
-        let permanent = failures >= MAX_FAILURES;
+        let permanent = !is_transient_error(why) || failures >= MAX_FAILURES;
         let now = (self.clock)().timestamp();
         let wait = 60i64 << failures.min(8);
         let msg = truncate_health(why);
@@ -729,12 +735,32 @@ impl Worker {
     }
 }
 
+/// Distinguishes transient process/I/O failures (worth retrying with backoff) from deterministic source/format
+/// errors that would fail identically on every retry.
+fn is_transient_error(why: &str) -> bool {
+    [
+        "ffmpeg did not start",
+        "ffmpeg wait failed",
+        "ffmpeg stalled",
+        "ffmpeg exceeded maximum runtime",
+        "cannot create folder",
+        "cannot open rendition for sync",
+        "cannot fsync rendition",
+        "cannot stat rendition",
+        "cannot move rendition into place",
+        "did not finish",
+    ]
+    .iter()
+    .any(|needle| why.contains(needle))
+}
+
 struct BuiltMeta {
     sample_rate: u32,
     bit_depth: u8,
     channels: u8,
     total_samples: u64,
     file_size: u64,
+    warning: Option<String>,
 }
 
 fn verify_duration(actual: f64, expected: f64) -> Result<(), String> {
