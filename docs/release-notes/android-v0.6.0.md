@@ -15,21 +15,22 @@
   - 有损三档对应服务器播放库的极高 Opus 256、高 Opus 160、普通 Opus 96；在开启播放库的服务器上，DSF、APE、WV、TTA、TAK、DFF 等格式在播放版生成完成后以无损 FLAC 播放，生成完成前自动附带兼容转码参数由服务器实时转码兜底。
 - **音量均衡与回放增益**（设置 › 音质与音量）：
   - **音量均衡**默认「关」，可选安静（−18 LUFS）/ 正常（−14 LUFS）/ 大声（−11 LUFS），开启时默认「按专辑」（可切「按歌曲」）。优先使用服务器播放库测得的 EBU R128 响度与真峰值数据（低于目标响度时用 `LoudnessEnhancer` 提升并按真峰值防削波；高于目标响度时平滑衰减）；连接未开启播放库的服务器时回退到曲目回放增益标签，缺少峰值数据时正向提升上限锁定为 1.0×。
-  - **回放增益**保持原有「按专辑」默认行为：音量均衡关闭时照常生效并可在设置中按「按专辑 / 按音轨 / 关」调整；开启音量均衡后由音量均衡接管，关闭即恢复。
+  - **回放增益**入口从「播放」移至「音质与音量」，保持「按专辑」默认行为：音量均衡关闭时照常生效并可在设置中按「按专辑 / 按音轨 / 不使用」调整；开启音量均衡后自动隐藏并由音量均衡接管，关闭即恢复。
+- **流式保护与实时转码跳转**：所有 Range 请求自动附带 `If-Range: ETag`（若服务端版本更新自动在当前进度无缝重载，避免拼接字节），播放未生成完的实时转码流时拖进度自动用 `timeOffset` 请求跳转。
 - **始终用原文件**（设置 › 高级）：默认关闭；开启后对设备可直解的格式始终直接请求服务器原始文件（音质设置不生效），对设备无法直解的格式（如 DSF/APE/WMA）仍照旧请求服务器转码以便正常播放。
 - **播放栏与全屏播放器音质徽标**：显示当前歌曲实际播放的格式与规格（例如 `无损 · 96 kHz/24 位`、`无损 · 44.1 kHz/16 位`、`Opus 160`），实时读取服务器返回的 `X-Sonus-*` 响应头。
 
 ## 测试情况
 
 - 电脑端单元测试：
-  - `:core:test`：**85 项通过**（0 失败，1 项仅真机/特定环境跳过），含 `QualityPolicyTest`（档位解析、兼容格式回退与「始终用原文件」、仅自动降档与计费网络步数上限、EBU R128 峰值保护与无峰值上限、徽标格式、`getSonusRenditions` 协议解析）。
-  - `:app:testDebugUnitTest`：**23 项通过**（0 失败），含 `Settings` 音质/响度/回放增益（默认「按专辑」）与原文件持久化测试。
+  - `:core:test`：**85 / 86 通过**（0 失败，1 项跳过：`RealGitHubTest`），含 `QualityPolicyTest`（档位解析、兼容格式回退与「始终用原文件」、仅自动降档与 `maxAutoDowngradeSteps` 计费网络步数上限、`timeOffset` 流地址、EBU R128 峰值保护与无峰值上限、徽标格式、`getSonusRenditions` 协议解析）。
+  - `:app:testDebugUnitTest`：**23 / 23 通过**（0 失败，0 跳过），含 `Settings` 音质/响度/回放增益（默认「按专辑」）与原文件持久化测试。
   - `:app:assembleDebug` 与 `:app:assemblePreview`（含 R8 压缩混淆）均构建通过。
-- 模拟器完整设备测试（后台无窗口静音运行）：
-  - **演示服务器**：`sonus-phone`（API 37）**12 / 12 执行项通过**（1 项两步验证跳过），`sonus-tablet`（API 37）**12 / 12 执行项通过**（1 项跳过），含 `qualitySettingsLoudnessAndBadgeWork`。
-  - **开启播放库的本地 Rust 服务器**（`SONUS_RENDITIONS_ENABLED=true`，55 首曲库扫库后自动触发对账、无需重启，97 秒生成完 216/216 份播放版，0 失败 0 问题）：
-    - `sonus-phone`（API 37）：**13 / 13 全部通过**（0 失败 0 跳过，含两步验证、`PlaybackFixesTest`、`ConnectDeviceTest` 与 `qualitySettingsLoudnessAndBadgeWork`）。
-    - `sonus-tablet`（API 37）：**12 / 12 执行项通过**（1 项手机专属项跳过，0 失败）。
+- 模拟器完整设备测试（后台无窗口静音运行，显式指定 `ANDROID_SERIAL`）：
+  - **演示服务器**：`sonus-phone`（`emulator-5554`，API 37）与 `sonus-tablet`（`emulator-5556`，API 37）两轮退出码均为 0（0 失败，含 `qualitySettingsLoudnessAndBadgeWork`）。
+  - **开启播放库的本地 Rust 服务器**（`SONUS_RENDITIONS_ENABLED=true`，55 首曲库，未重启）：
+    - `sonus-phone`（`emulator-5554`，API 37）：**13 / 13 全部通过**（0 失败，0 跳过，含两步验证、`PlaybackFixesTest`、`ConnectDeviceTest` 与 `qualitySettingsLoudnessAndBadgeWork`）。
+    - `sonus-tablet`（`emulator-5556`，API 37）：**12 / 12 执行项通过**（共 13 项，1 项手机专属项跳过，0 失败）。
 - **还没有验证的**：
   - 真手机上的真实蜂窝网络切换与物理蓝牙/有线耳机 `LoudnessEnhancer` 听感尚未实测。
 
