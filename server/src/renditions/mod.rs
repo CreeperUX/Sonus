@@ -124,7 +124,23 @@ pub fn is_lossless_source(suffix: &str, codec: &str, _bit_depth: Option<i64>) ->
         }
         if matches!(
             c.as_str(),
-            "aac" | "mp3" | "mp2" | "mp1" | "opus" | "vorbis" | "wma" | "wmav1" | "wmav2" | "wmapro" | "wma9pro" | "mpc" | "mpc7" | "mpc8" | "ac3" | "eac3" | "dts"
+            "aac"
+                | "mp3"
+                | "mp2"
+                | "mp1"
+                | "opus"
+                | "vorbis"
+                | "wma"
+                | "wmav1"
+                | "wmav2"
+                | "wmapro"
+                | "wma9pro"
+                | "mpc"
+                | "mpc7"
+                | "mpc8"
+                | "ac3"
+                | "eac3"
+                | "dts"
         ) || c.starts_with("aac_")
             || c.starts_with("mp3")
             || c.starts_with("wmav")
@@ -173,9 +189,12 @@ pub fn tiers_for_source(lossless: bool) -> &'static [Tier] {
     if lossless { &Tier::ALL } else { &Tier::LOSSY_SOURCE }
 }
 
-/// Safe rendition path under `root`: `<root>/<first 2 chars of song_id>/<song_id>_<version>_<tier>.<ext>`.
+/// Whether this platform's default filesystem compares filenames case-insensitively (Windows NTFS, macOS APFS).
+pub const FS_CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Safe relative shard + filename for a rendition: `(<first 2 chars of song_id>, "<song_id>_<version>_<tier>.<ext>")`.
 /// Contains no song title or original library path; rejects unexpected characters in `song_id` or `version`.
-pub fn rendition_path(root: &Path, song_id: &str, version: &str, tier: Tier) -> Option<PathBuf> {
+pub fn rendition_rel_parts(song_id: &str, version: &str, tier: Tier) -> Option<(String, String)> {
     if song_id.is_empty()
         || !song_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         || version.is_empty()
@@ -185,7 +204,61 @@ pub fn rendition_path(root: &Path, song_id: &str, version: &str, tier: Tier) -> 
     }
     let shard: String = song_id.chars().take(2).collect();
     let file = format!("{song_id}_{version}_{}.{}", tier.as_str(), tier.extension());
+    Some((shard, file))
+}
+
+/// Safe rendition path under `root`: `<root>/<first 2 chars of song_id>/<song_id>_<version>_<tier>.<ext>`.
+/// Contains no song title or original library path; rejects unexpected characters in `song_id` or `version`.
+pub fn rendition_path(root: &Path, song_id: &str, version: &str, tier: Tier) -> Option<PathBuf> {
+    let (shard, file) = rendition_rel_parts(song_id, version, tier)?;
     Some(root.join(shard).join(file))
+}
+
+/// Strictly parses a rendition filename `<song_id>_<16 lower hex>_<tier>.<ext>` inside its expected shard directory.
+/// Rejects foreign filenames, wrong extensions, non-16-hex versions, and mismatched shards.
+pub fn parse_rendition_filename(shard: &str, file: &str, case_insensitive: bool) -> Option<(String, String, Tier)> {
+    let (stem, ext) = file.split_once('.')?;
+    if ext.contains('.') {
+        return None;
+    }
+    let (before_tier, tier_str) = stem.rsplit_once('_')?;
+    let tier = Tier::parse(tier_str)?;
+    if ext != tier.extension() {
+        return None;
+    }
+    let (song_id, version) = before_tier.rsplit_once('_')?;
+    if song_id.is_empty()
+        || !song_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || version.len() != 16
+        || !version.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let expected_shard: String = song_id.chars().take(2).collect();
+    let shard_matches = if case_insensitive { shard.eq_ignore_ascii_case(&expected_shard) } else { shard == expected_shard };
+    if !shard_matches {
+        return None;
+    }
+    Some((song_id.to_string(), version.to_string(), tier))
+}
+
+/// Whether `file` inside `shard` matches one of this worker's temporary `.part` / `.raw.part` filenames.
+pub fn is_rendition_part_filename(shard: &str, file: &str, case_insensitive: bool) -> bool {
+    let Some(without_part) = file.strip_suffix(".raw.part").or_else(|| file.strip_suffix(".part")) else {
+        return false;
+    };
+    let Some((base, nonce)) = without_part.rsplit_once('.') else {
+        return false;
+    };
+    if nonce.len() != 16 || !nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    parse_rendition_filename(shard, base, case_insensitive).is_some()
+}
+
+/// Normalized `<shard>/<file>` comparison key honoring filesystem case rules.
+pub fn orphan_norm_key(shard: &str, file: &str, case_insensitive: bool) -> String {
+    if case_insensitive { format!("{}/{}", shard.to_ascii_lowercase(), file.to_ascii_lowercase()) } else { format!("{shard}/{file}") }
 }
 
 /// Settings read from `SONUS_RENDITIONS_*` environment variables.
@@ -236,8 +309,9 @@ impl Settings {
         };
         let min_free_bytes = match get("SONUS_RENDITIONS_MIN_FREE") {
             Some(text) if text.eq_ignore_ascii_case("off") => 0,
-            Some(text) => crate::library::transcoder::parse_bytes(&text)
-                .ok_or_else(|| format!("SONUS_RENDITIONS_MIN_FREE={text} is not a size like 5GB, or off"))?,
+            Some(text) => {
+                crate::library::transcoder::parse_bytes(&text).ok_or_else(|| format!("SONUS_RENDITIONS_MIN_FREE={text} is not a size like 5GB, or off"))?
+            }
             None => DEFAULT_MIN_FREE_BYTES,
         };
         Ok(Some(Settings { dir, concurrency, hours, delete_brake, min_free_bytes }))
@@ -373,7 +447,9 @@ pub fn run_cli(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Res
     let ledger = Ledger::open(&folder)?;
     let now = chrono::Utc::now().timestamp();
     ledger.set_note(worker::RELEASED_NOTE, &now.to_string())?;
-    let gone = ledger.all_renditions()?.into_iter().filter(|r| r.state == State::Deleting).count();
+    let gone_renditions = ledger.all_renditions()?.into_iter().filter(|r| r.state == State::Deleting).count();
+    let gone_orphans = ledger.all_orphans()?.len();
+    let gone = gone_renditions + gone_orphans;
     Ok(format!(
         "{gone} renditions for songs gone from the library may now be deleted, each {} days after the song went. \
          Songs that return before then are kept.",

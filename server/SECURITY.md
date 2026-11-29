@@ -669,7 +669,10 @@ non-zero verified length, and source stamp unchanged), and atomically renamed in
 
 **Deletions.** Same 7-day grace period and deletion brake (`SONUS_RENDITIONS_DELETE_BRAKE`, default `10%`, minimum 20
 songs) as the R2 mirror: if a disk unmounts, renditions stay until the owner runs `sonus-server
-renditions-allow-deletions`. Original files are never written or deleted.
+renditions-allow-deletions`. Untracked orphan cleanup only touches regular (non-symlink) files at exact depth 2 whose
+names strictly match `<song_id>_<16 lower hex>_<tier>.<ext>` in their expected shard directory, compared using the
+platform's filesystem case rules, and obeys the same 7-day grace period and deletion brake. Startup `.part` cleanup
+likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Original files are never written or deleted.
 
 **Endpoints and authorization.**
 - `stream?sonusQuality=...`: runs after Subsonic authentication and `Viewer` library filtering, identical to `stream`.

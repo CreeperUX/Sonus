@@ -22,7 +22,10 @@ use tracing::{debug, info, warn};
 
 use super::audio_meta::{self, FlacMeta, Loudness, OpusMeta};
 use super::ledger::{Change, Ledger, LoudnessChange, Row, State, TrackLoudness};
-use super::{Tier, is_dsd_source, is_lossless_source, rendition_path, tiers_for_source};
+use super::{
+    FS_CASE_INSENSITIVE, Tier, is_dsd_source, is_lossless_source, is_rendition_part_filename, orphan_norm_key, parse_rendition_filename, rendition_path,
+    rendition_rel_parts, tiers_for_source,
+};
 use crate::db::Db;
 use crate::library::stream::inside_library;
 use crate::library::transcoder::{Transcoder, ffmpeg_input};
@@ -165,15 +168,14 @@ impl Worker {
             }
 
             let existing = ledger.all_renditions()?;
-            let existing_map: HashMap<(String, String, Tier), Row> = existing.into_iter().map(|r| ((r.song_id.clone(), r.version.clone(), r.tier), r)).collect();
+            let existing_map: HashMap<(String, String, Tier), Row> =
+                existing.into_iter().map(|r| ((r.song_id.clone(), r.version.clone(), r.tier), r)).collect();
 
             let mut changes = Vec::new();
             let mut counts = Counts::default();
             for ((song_id, version, tier), song) in &wanted_renditions {
                 let file_meta = rendition_path(&dir, song_id, version, *tier).and_then(|p| std::fs::metadata(p).ok());
-                let file_ok = |expected_size: u64| {
-                    expected_size > 0 && file_meta.as_ref().is_some_and(|m| m.is_file() && m.len() == expected_size)
-                };
+                let file_ok = |expected_size: u64| expected_size > 0 && file_meta.as_ref().is_some_and(|m| m.is_file() && m.len() == expected_size);
                 match existing_map.get(&(song_id.clone(), version.clone(), *tier)) {
                     None => {
                         changes.push(Change::Add { song_id: song_id.clone(), version: version.clone(), tier: *tier, album_id: song.album_id.clone() });
@@ -215,15 +217,18 @@ impl Worker {
             }
             ledger.apply(&changes)?;
 
-            // Remove orphan non-.part files in the renditions directory not tracked by any ledger row
-            let tracked: HashSet<PathBuf> = ledger
+            // Record untracked rendition-shaped files at exact depth 2 in the orphan ledger so they wait out the
+            // 7-day grace window and respect the deletion brake instead of being removed immediately.
+            let tracked_keys: HashSet<String> = ledger
                 .all_renditions()?
                 .into_iter()
-                .filter_map(|r| rendition_path(&dir, &r.song_id, &r.version, r.tier))
+                .filter_map(|r| rendition_rel_parts(&r.song_id, &r.version, r.tier))
+                .map(|(shard, file)| orphan_norm_key(&shard, &file, FS_CASE_INSENSITIVE))
                 .collect();
-            let orphans = cleanup_orphan_files(&dir, &tracked);
-            if orphans > 0 {
-                info!(removed = orphans, "playback library: cleaned up untracked orphan rendition files");
+            let found_orphans = find_orphan_renditions(&dir, &tracked_keys, FS_CASE_INSENSITIVE);
+            let newly_recorded = ledger.sync_orphans(&found_orphans, now)?;
+            if newly_recorded > 0 {
+                info!(orphans = newly_recorded, "playback library: recorded untracked orphan rendition files for grace-period cleanup");
             }
 
             // Reconcile track loudness rows (one per song + version)
@@ -275,9 +280,15 @@ impl Worker {
     fn brake(&self) -> Result<Option<i64>, String> {
         let Some(share) = self.delete_brake else { return Ok(None) };
         let rows = self.ledger.all_renditions()?;
+        let orphans = self.ledger.all_orphans()?;
         let live_songs: HashSet<&str> = rows.iter().filter(|r| r.state != State::Deleting).map(|r| r.song_id.as_str()).collect();
-        let gone_songs: HashSet<&str> =
+        let mut gone_songs: HashSet<&str> =
             rows.iter().filter(|r| r.state == State::Deleting && !live_songs.contains(r.song_id.as_str())).map(|r| r.song_id.as_str()).collect();
+        for orphan in &orphans {
+            if !live_songs.contains(orphan.song_id.as_str()) {
+                gone_songs.insert(orphan.song_id.as_str());
+            }
+        }
         let all = live_songs.len() + gone_songs.len();
         let gone = gone_songs.len();
         let held = gone > BRAKE_MIN_SONGS && gone as f64 > share * all as f64;
@@ -337,6 +348,42 @@ impl Worker {
                 warn!("playback library: could not forget deleted renditions: {e}");
             } else {
                 info!(deleted = count, "playback library: removed expired renditions");
+            }
+        }
+
+        // Also expire untracked orphan rendition files past grace, honoring the deletion brake and re-verifying safety.
+        if let Ok(orphans) = self.ledger.all_orphans() {
+            let tracked_keys: HashSet<String> = rows
+                .iter()
+                .filter_map(|r| rendition_rel_parts(&r.song_id, &r.version, r.tier))
+                .map(|(shard, file)| orphan_norm_key(&shard, &file, FS_CASE_INSENSITIVE))
+                .collect();
+            let mut forget_keys = Vec::new();
+            let mut removed = 0usize;
+            for orphan in orphans {
+                if tracked_keys.contains(&orphan.norm_key) {
+                    forget_keys.push(orphan.norm_key);
+                    continue;
+                }
+                if now - orphan.first_seen_at < GRACE || pending_songs.contains(orphan.song_id.as_str()) {
+                    continue;
+                }
+                if let Some(released) = released {
+                    let replaced = live_songs.contains(orphan.song_id.as_str());
+                    if !replaced && orphan.first_seen_at > released {
+                        continue;
+                    }
+                }
+                if remove_safe_orphan(&self.dir, &orphan.rel_path, FS_CASE_INSENSITIVE) {
+                    removed += 1;
+                }
+                forget_keys.push(orphan.norm_key);
+            }
+            if !forget_keys.is_empty() {
+                let _ = self.ledger.forget_orphans(&forget_keys);
+            }
+            if removed > 0 {
+                info!(deleted = removed, "playback library: removed expired orphan rendition files");
             }
         }
 
@@ -821,12 +868,7 @@ async fn run_ffmpeg(ffmpeg: &Path, args: &[String], output_file: Option<&Path>) 
 /// Runs `ffmpeg` (or any child command) with an explicit stall timeout. Progress on stdout (`-progress pipe:1`),
 /// stderr, or `output_file` growth refreshes the stall timer so legitimate long tracks never time out while hung
 /// processes are still killed after `stall_timeout` of silence.
-pub async fn run_ffmpeg_with_timeout(
-    ffmpeg: &Path,
-    args: &[String],
-    output_file: Option<&Path>,
-    stall_timeout: Duration,
-) -> Result<String, String> {
+pub async fn run_ffmpeg_with_timeout(ffmpeg: &Path, args: &[String], output_file: Option<&Path>, stall_timeout: Duration) -> Result<String, String> {
     let mut command = build_low_priority_command(ffmpeg, args);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = command.spawn().map_err(|e| format!("ffmpeg did not start: {e}"))?;
@@ -1060,11 +1102,7 @@ pub fn available_disk_bytes(path: &Path) -> Option<u64> {
 /// Flushes file data to disk and verifies its exact non-zero length before atomically renaming it into place.
 fn sync_and_verify_len(path: &Path, expected_len: u64) -> Result<(), String> {
     // Open with write access (without truncating) because Windows FlushFileBuffers requires GENERIC_WRITE.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|e| format!("cannot open rendition for sync: {e}"))?;
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(path).map_err(|e| format!("cannot open rendition for sync: {e}"))?;
     file.sync_all().map_err(|e| format!("cannot fsync rendition: {e}"))?;
     let actual = file.metadata().map_err(|e| format!("cannot stat rendition: {e}"))?.len();
     if actual == 0 || actual != expected_len {
@@ -1073,35 +1111,91 @@ fn sync_and_verify_len(path: &Path, expected_len: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes regular non-`.part` files inside `root` that are not tracked by any row in `sonus-renditions.db`.
-fn cleanup_orphan_files(root: &Path, tracked: &HashSet<PathBuf>) -> usize {
-    let Ok(entries) = std::fs::read_dir(root) else { return 0 };
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            removed += cleanup_orphan_files(&path, tracked);
-        } else if path.is_file() {
-            if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".part")) {
+/// Scans exact depth-2 `<root>/<shard>/<file>` entries without following symlinks and returns untracked files whose
+/// names strictly match `<song_id>_<16 lower hex>_<tier>.<ext>` as `(norm_key, rel_path, song_id)`.
+pub fn find_orphan_renditions(root: &Path, tracked_keys: &HashSet<String>, case_insensitive: bool) -> Vec<(String, String, String)> {
+    let Ok(shards) = std::fs::read_dir(root) else { return Vec::new() };
+    let mut found = Vec::new();
+    for shard_entry in shards.flatten() {
+        let shard_path = shard_entry.path();
+        let Ok(shard_meta) = std::fs::symlink_metadata(&shard_path) else { continue };
+        let shard_ft = shard_meta.file_type();
+        if shard_ft.is_symlink() || !shard_ft.is_dir() {
+            continue;
+        }
+        let Some(shard_name) = shard_entry.file_name().to_str().map(str::to_string) else { continue };
+        let Ok(files) = std::fs::read_dir(&shard_path) else { continue };
+        for file_entry in files.flatten() {
+            let file_path = file_entry.path();
+            let Ok(file_meta) = std::fs::symlink_metadata(&file_path) else { continue };
+            let file_ft = file_meta.file_type();
+            if file_ft.is_symlink() || !file_ft.is_file() {
                 continue;
             }
-            if !tracked.contains(&path) && std::fs::remove_file(&path).is_ok() {
-                removed += 1;
+            let Some(file_name) = file_entry.file_name().to_str().map(str::to_string) else { continue };
+            let Some((song_id, _, _)) = parse_rendition_filename(&shard_name, &file_name, case_insensitive) else {
+                continue;
+            };
+            let norm = orphan_norm_key(&shard_name, &file_name, case_insensitive);
+            if !tracked_keys.contains(&norm) {
+                found.push((norm, format!("{shard_name}/{file_name}"), song_id));
             }
         }
     }
-    removed
+    found
 }
 
-/// Removes leftover `*.part` files from interrupted runs on startup.
-fn cleanup_part_files(root: &Path) {
-    let Ok(entries) = std::fs::read_dir(root) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            cleanup_part_files(&path);
-        } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".part")) {
-            let _ = std::fs::remove_file(&path);
+/// Unlinks one verified depth-2 orphan rendition file without following symlinks on either the shard or the file.
+fn remove_safe_orphan(root: &Path, rel_path: &str, case_insensitive: bool) -> bool {
+    let Some((shard, file)) = rel_path.split_once('/') else { return false };
+    if file.contains('/') || file.contains('\\') || shard.contains('\\') {
+        return false;
+    }
+    if parse_rendition_filename(shard, file, case_insensitive).is_none() {
+        return false;
+    }
+    let shard_path = root.join(shard);
+    let Ok(shard_meta) = std::fs::symlink_metadata(&shard_path) else { return false };
+    if shard_meta.file_type().is_symlink() || !shard_meta.file_type().is_dir() {
+        return false;
+    }
+    let file_path = shard_path.join(file);
+    let Ok(file_meta) = std::fs::symlink_metadata(&file_path) else { return false };
+    if file_meta.file_type().is_symlink() || !file_meta.file_type().is_file() {
+        return false;
+    }
+    std::fs::remove_file(&file_path).is_ok()
+}
+
+/// Removes leftover rendition `*.part` files from interrupted runs on startup (exact depth 2, strict filename match,
+/// never following symlinks).
+pub fn cleanup_part_files(root: &Path) {
+    cleanup_part_files_with_case(root, FS_CASE_INSENSITIVE);
+}
+
+fn cleanup_part_files_with_case(root: &Path, case_insensitive: bool) {
+    let Ok(shards) = std::fs::read_dir(root) else { return };
+    for shard_entry in shards.flatten() {
+        let shard_path = shard_entry.path();
+        let Ok(shard_meta) = std::fs::symlink_metadata(&shard_path) else { continue };
+        let shard_ft = shard_meta.file_type();
+        if shard_ft.is_symlink() || !shard_ft.is_dir() {
+            continue;
+        }
+        let Some(shard_name) = shard_entry.file_name().to_str().map(str::to_string) else { continue };
+        let Ok(files) = std::fs::read_dir(&shard_path) else { continue };
+        for file_entry in files.flatten() {
+            let file_path = file_entry.path();
+            let Ok(file_meta) = std::fs::symlink_metadata(&file_path) else { continue };
+            let file_ft = file_meta.file_type();
+            if file_ft.is_symlink() || !file_ft.is_file() {
+                continue;
+            }
+            let os_name = file_entry.file_name();
+            let Some(file_name) = os_name.to_str() else { continue };
+            if is_rendition_part_filename(&shard_name, file_name, case_insensitive) {
+                let _ = std::fs::remove_file(&file_path);
+            }
         }
     }
 }
@@ -1142,7 +1236,11 @@ mod tests {
         let (prog, hang_args, active_args) = (
             PathBuf::from("powershell"),
             vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep -Milliseconds 1500".into()],
-            vec!["-NoProfile".into(), "-Command".into(), "1..6 | ForEach-Object { Write-Output \"out_time_us=$($_ * 100000)\"; Start-Sleep -Milliseconds 90 }".into()],
+            vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                "1..6 | ForEach-Object { Write-Output \"out_time_us=$($_ * 100000)\"; Start-Sleep -Milliseconds 90 }".into(),
+            ],
         );
         #[cfg(unix)]
         let (prog, hang_args, active_args) = (
@@ -1166,5 +1264,35 @@ mod tests {
         assert!(verify_duration(179.85, 180.00).is_err());
         assert!(verify_duration(0.0, 180.00).is_err());
         assert!(verify_duration(12.5, 0.0).is_ok(), "unscanned source duration=0 skips diff check");
+    }
+
+    #[test]
+    fn orphan_scan_honors_exact_grammar_and_case_rules() {
+        let dir = std::env::temp_dir().join(format!("sonus-orphan-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shard = dir.join("aB");
+        std::fs::create_dir_all(&shard).unwrap();
+        // Both aB1 and AB2 stored inside directory "aB" (as happens on Windows/macOS when aB is created first)
+        std::fs::write(shard.join("aB1_0123456789abcdef_lossless.flac"), b"ok").unwrap();
+        std::fs::write(shard.join("AB2_0123456789abcdef_lossless.flac"), b"ok").unwrap();
+        // Genuine orphan in "aB"
+        std::fs::write(shard.join("AB3_0123456789abcdef_high.ogg"), b"orphan").unwrap();
+        // Foreign file
+        std::fs::write(shard.join("cover.jpg"), b"img").unwrap();
+
+        let tracked_ci: HashSet<String> =
+            [orphan_norm_key("aB", "aB1_0123456789abcdef_lossless.flac", true), orphan_norm_key("AB", "AB2_0123456789abcdef_lossless.flac", true)]
+                .into_iter()
+                .collect();
+        let found_ci = find_orphan_renditions(&dir, &tracked_ci, true);
+        assert_eq!(found_ci.len(), 1, "only AB3 should be orphaned in case-insensitive mode: {found_ci:?}");
+        assert_eq!(found_ci[0].2, "AB3");
+
+        // In case-sensitive mode, AB2/AB3 inside shard "aB" do not match expected shard "AB", so neither is touched
+        let tracked_cs: HashSet<String> = [orphan_norm_key("aB", "aB1_0123456789abcdef_lossless.flac", false)].into_iter().collect();
+        let found_cs = find_orphan_renditions(&dir, &tracked_cs, false);
+        assert!(found_cs.is_empty(), "mismatched shard case is ignored in case-sensitive mode: {found_cs:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -602,10 +602,12 @@ async fn modified_source_never_serves_stale_rendition_and_defers_until_reconcile
     let worker = w.worker(PathBuf::from("nonexistent-ffmpeg"));
     worker.reconcile().await.unwrap();
 
-    // Plant an untracked orphan file inside the renditions directory
-    let orphan = w.renditions_dir.join("zz").join("orphan_0000000000000000_high.ogg");
+    // Plant a genuine orphan rendition file (matching shard + filename format) and a foreign file
+    let orphan = w.renditions_dir.join("zz").join("zz-orphan_0000000000000000_high.ogg");
+    let foreign = w.renditions_dir.join("zz").join("orphan_0000000000000000_high.ogg");
     std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
     std::fs::write(&orphan, b"stale-orphan").unwrap();
+    std::fs::write(&foreign, b"foreign-wrong-shard").unwrap();
 
     // Modify the source file on disk -> version changes from v1 to v2
     let orig_v2 = b"VERSION-TWO-DIFFERENT-SIZE-FLAC-BYTES-LONGER";
@@ -626,18 +628,136 @@ async fn modified_source_never_serves_stale_rendition_and_defers_until_reconcile
     assert_eq!(v1_high.failures, 0, "stale version mismatch should defer without counting failures");
     assert!(v1_high.next_try > w.clock.lock().unwrap().timestamp(), "stale row should be deferred until reconcile");
 
-    // Reconcile adds v2 pending, marks v1 lossless deleting, and cleans up the orphan file
+    // Reconcile adds v2 pending, marks v1 lossless deleting, and records (does NOT immediately delete) the orphan
     let counts = worker.reconcile().await.unwrap();
     assert!(counts.added >= 4);
-    assert!(!orphan.exists(), "reconcile should remove untracked orphan files");
+    assert!(orphan.is_file(), "reconcile must hold orphan for the 7-day grace window");
+    assert!(foreign.is_file(), "foreign file with mismatched shard must never be touched");
     assert_eq!(w.ledger.get("s-mod", &stamp_v1.version(), Tier::Lossless).unwrap().unwrap().state, State::Deleting);
     assert_eq!(w.ledger.get("s-mod", &stamp_v2.version(), Tier::Lossless).unwrap().unwrap().state, State::Pending);
 
-    // Even past the 7-day grace window, v1 is NOT deleted while replacement v2 is still pending!
+    // Past the 7-day grace window: the real orphan is deleted, the foreign file stays untouched, and v1 stays while
+    // replacement v2 is still pending!
     *w.clock.lock().unwrap() += chrono::Duration::seconds(10 * DAY);
     worker.delete_due().await;
+    assert!(!orphan.exists(), "genuine orphan rendition is removed after 7-day grace");
+    assert!(foreign.is_file(), "foreign file must remain untouched even past grace");
     let p_v1 = rendition_path(&w.renditions_dir, "s-mod", &stamp_v1.version(), Tier::Lossless).unwrap();
     assert!(p_v1.is_file(), "old version stays on disk while new version is pending");
+}
+
+#[tokio::test]
+async fn orphan_cleanup_preserves_foreign_files_symlinks_case_shards_and_honors_grace_and_brake() {
+    let w = World::new(true).await;
+    let worker = w.worker(PathBuf::from("nonexistent-ffmpeg"));
+
+    // Two songs whose shard prefixes differ only in ASCII case ("aB" vs "AB"): must NEVER orphan each other
+    let s1 = w.add_song("aB1", "a/ab1.flac", "flac", "flac", 44100, 16, 1000, 10.0, b"flac-ab1");
+    let s2 = w.add_song("AB2", "a/ab2.flac", "flac", "flac", 44100, 16, 1000, 10.0, b"flac-ab2");
+    w.seed_ready_rendition("aB1", &s1.version(), Tier::Lossless, 44100, 16, 441_000, b"fLaC-ab1");
+    w.seed_ready_rendition("AB2", &s2.version(), Tier::Lossless, 44100, 16, 441_000, b"fLaC-ab2");
+    let p_s1 = rendition_path(&w.renditions_dir, "aB1", &s1.version(), Tier::Lossless).unwrap();
+    let p_s2 = rendition_path(&w.renditions_dir, "AB2", &s2.version(), Tier::Lossless).unwrap();
+
+    // Foreign files at depth 1, depth 2 (wrong names/exts/versions/shards), depth 3, and foreign .part files
+    let foreign_paths = [
+        w.renditions_dir.join("navidrome.db"),
+        w.renditions_dir.join("ab1_0123456789abcdef_high.ogg"), // depth 1, not depth 2
+        w.renditions_dir.join("aB").join("cover.jpg"),
+        w.renditions_dir.join("aB").join("original.flac"),
+        w.renditions_dir.join("aB").join("aB9_nothex16_high.ogg"),
+        w.renditions_dir.join("aB").join("aB9_0123456789abcdef_lossless.ogg"), // wrong extension for lossless
+        w.renditions_dir.join("aB").join("aB9_0123456789ABCDEF_high.ogg"),     // uppercase hex rejected
+        w.renditions_dir.join("aB").join("zz9_0123456789abcdef_high.ogg"),     // wrong shard
+        w.renditions_dir.join("aB").join("sub").join("aB9_0123456789abcdef_high.ogg"), // depth 3
+        w.renditions_dir.join("aB").join("user-download.part"),
+        w.renditions_dir.join("foreign.part"),
+    ];
+    for p in &foreign_paths {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"keep-me").unwrap();
+    }
+
+    // Genuine leftover worker .part file at depth 2 SHOULD be removed by cleanup_part_files
+    let worker_part = w.renditions_dir.join("aB").join("aB9_0123456789abcdef_high.ogg.0123456789abcdef.part");
+    std::fs::write(&worker_part, b"tmp-part").unwrap();
+
+    // Outside directory containing a file matching the exact rendition pattern, linked into renditions_dir via symlink
+    let outside = w.dir.join("outside-music");
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside_dir_target = outside.join("ln1_0123456789abcdef_high.ogg");
+    let outside_dir_part = outside.join("ln1_0123456789abcdef_high.ogg.0123456789abcdef.part");
+    let outside_file_target = outside.join("real-song.flac");
+    std::fs::write(&outside_dir_target, b"do-not-delete-via-dir-link").unwrap();
+    std::fs::write(&outside_dir_part, b"do-not-delete-part-via-dir-link").unwrap();
+    std::fs::write(&outside_file_target, b"do-not-delete-via-file-link").unwrap();
+
+    let dir_link = w.renditions_dir.join("ln");
+    let file_link_dir = w.renditions_dir.join("fl");
+    std::fs::create_dir_all(&file_link_dir).unwrap();
+    let file_link = file_link_dir.join("fl1_0123456789abcdef_lossless.flac");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, &dir_link).unwrap();
+        std::os::unix::fs::symlink(&outside_file_target, &file_link).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let dir_linked = std::os::windows::fs::symlink_dir(&outside, &dir_link).is_ok();
+        if !dir_linked {
+            // Directory junctions work without admin/Developer Mode and report is_symlink() via symlink_metadata
+            let _ = std::process::Command::new("cmd").args(["/C", "mklink", "/J", dir_link.to_str().unwrap(), outside.to_str().unwrap()]).output();
+        }
+        let _ = std::os::windows::fs::symlink_file(&outside_file_target, &file_link);
+    }
+
+    // Startup .part cleanup removes only exact worker .part files, never foreign .part or symlinked dirs
+    sonus_server::renditions::worker::cleanup_part_files(&w.renditions_dir);
+    assert!(!worker_part.exists(), "worker .part file at depth 2 is cleaned up");
+    assert!(outside_dir_part.is_file(), "part file behind symlinked directory must stay untouched");
+
+    // Plant 25 genuine orphan rendition files (>20 songs and >10%) to test both grace period and deletion brake
+    let mut orphan_files = Vec::new();
+    for i in 0..25 {
+        let id = format!("or{i:02}");
+        let p = rendition_path(&w.renditions_dir, &id, "0123456789abcdef", Tier::High).unwrap();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"orphan-rendition").unwrap();
+        orphan_files.push(p);
+    }
+
+    // Reconcile records orphans without deleting them; case-different shards are NOT orphaned
+    worker.reconcile().await.unwrap();
+    assert_eq!(w.ledger.all_orphans().unwrap().len(), 25);
+    assert!(p_s1.is_file() && p_s2.is_file(), "case-different shard renditions must remain intact");
+
+    // 6 days later (within 7-day grace): nothing deleted
+    *w.clock.lock().unwrap() += chrono::Duration::seconds(6 * DAY);
+    worker.delete_due().await;
+    assert!(orphan_files.iter().all(|p| p.is_file()), "orphans stay during 7-day grace");
+
+    // 10 days later (past grace): deletion brake holds all 25 orphans (>20 songs & >10%)!
+    *w.clock.lock().unwrap() += chrono::Duration::seconds(4 * DAY);
+    worker.delete_due().await;
+    assert!(orphan_files.iter().all(|p| p.is_file()), "deletion brake holds >20 orphan songs");
+
+    // Release deletion brake -> all 25 genuine orphans removed, while EVERY foreign file, symlink target, and
+    // case-different shard rendition remains intact!
+    let now = w.clock.lock().unwrap().timestamp();
+    w.ledger.set_note(RELEASED_NOTE, &now.to_string()).unwrap();
+    worker.delete_due().await;
+    assert!(orphan_files.iter().all(|p| !p.exists()), "genuine orphans removed after grace + brake release");
+    assert_eq!(w.ledger.all_orphans().unwrap().len(), 0);
+    assert!(p_s1.is_file() && p_s2.is_file(), "tracked case-different shard renditions untouched");
+    for p in &foreign_paths {
+        assert!(p.is_file(), "foreign file must never be deleted: {}", p.display());
+    }
+    assert!(outside_dir_target.is_file(), "target behind symlinked dir must never be deleted");
+    assert!(outside_file_target.is_file(), "target behind symlinked file must never be deleted");
+    if std::fs::symlink_metadata(&file_link).is_ok() {
+        assert!(std::fs::symlink_metadata(&file_link).unwrap().file_type().is_symlink(), "file symlink itself must stay");
+    }
 }
 
 #[tokio::test]

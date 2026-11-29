@@ -109,6 +109,15 @@ pub enum LoudnessChange {
     Forget { song_id: String, version: String },
 }
 
+/// An untracked rendition-shaped file on disk waiting out the 7-day grace window before deletion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrphanFile {
+    pub norm_key: String,
+    pub rel_path: String,
+    pub song_id: String,
+    pub first_seen_at: i64,
+}
+
 /// Summary counts and failed entries for `getSonusLibraryHealth`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HealthReport {
@@ -186,6 +195,13 @@ CREATE TABLE IF NOT EXISTS sonus_album_loudness (
 CREATE TABLE IF NOT EXISTS sonus_rendition_note (
     name TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sonus_orphan_file (
+    norm_key TEXT PRIMARY KEY,
+    rel_path TEXT NOT NULL,
+    song_id TEXT NOT NULL,
+    first_seen_at INTEGER NOT NULL
 );
 ";
 
@@ -551,6 +567,64 @@ impl Ledger {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             report.issues = issues;
             Ok(report)
+        })
+    }
+
+    // ---------------------------------------------------------------- orphan files
+
+    pub fn all_orphans(&self) -> Result<Vec<OrphanFile>, String> {
+        self.with(|conn| {
+            let mut stmt = conn.prepare("SELECT norm_key, rel_path, song_id, first_seen_at FROM sonus_orphan_file")?;
+            let rows = stmt
+                .query_map([], |r| Ok(OrphanFile { norm_key: r.get(0)?, rel_path: r.get(1)?, song_id: r.get(2)?, first_seen_at: r.get(3)? }))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Synchronizes `sonus_orphan_file` with the currently observed untracked rendition files.
+    /// Existing rows preserve their original `first_seen_at`; entries no longer present on disk (or now tracked) are
+    /// forgotten. Returns how many new orphans were recorded.
+    pub fn sync_orphans(&self, found: &[(String, String, String)], now: i64) -> Result<usize, String> {
+        self.with(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let existing: std::collections::HashSet<String> = {
+                let mut stmt = tx.prepare("SELECT norm_key FROM sonus_orphan_file")?;
+                stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<_>>()?
+            };
+            let current: std::collections::HashSet<&str> = found.iter().map(|(k, _, _)| k.as_str()).collect();
+            let mut newly_recorded = 0usize;
+            for (norm_key, rel_path, song_id) in found {
+                if !existing.contains(norm_key) {
+                    newly_recorded += 1;
+                }
+                tx.execute(
+                    "INSERT INTO sonus_orphan_file (norm_key, rel_path, song_id, first_seen_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(norm_key) DO UPDATE SET rel_path = excluded.rel_path, song_id = excluded.song_id",
+                    params![norm_key, rel_path, song_id, now],
+                )?;
+            }
+            for old_key in existing {
+                if !current.contains(old_key.as_str()) {
+                    tx.execute("DELETE FROM sonus_orphan_file WHERE norm_key = ?1", [old_key])?;
+                }
+            }
+            tx.commit()?;
+            Ok(newly_recorded)
+        })
+    }
+
+    pub fn forget_orphans(&self, norm_keys: &[String]) -> Result<(), String> {
+        if norm_keys.is_empty() {
+            return Ok(());
+        }
+        self.with(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for key in norm_keys {
+                tx.execute("DELETE FROM sonus_orphan_file WHERE norm_key = ?1", [key])?;
+            }
+            tx.commit()
         })
     }
 
