@@ -577,8 +577,9 @@ impl Worker {
         };
 
         let input = ffmpeg_input(&input_path).ok_or("source path cannot be passed to ffmpeg")?;
+        let max_dur = max_job_duration(want.duration);
         let args = encode_args(tier, &input, want.dsd, use_dsd_opus_filter, raw_part)?;
-        let encode_stderr = run_ffmpeg(&self.ffmpeg, &args, Some(raw_part)).await?;
+        let encode_stderr = run_ffmpeg(&self.ffmpeg, &args, Some(raw_part), max_dur).await?;
         if !encode_stderr.trim().is_empty() {
             return Err(format!("source decode reported errors: {}", truncate_health(&encode_stderr)));
         }
@@ -594,7 +595,7 @@ impl Worker {
                     return Err("FLAC rendition is empty".into());
                 }
                 verify_duration(flac.duration_secs(), want.duration)?;
-                health_decode(&self.ffmpeg, ready_part).await?;
+                health_decode(&self.ffmpeg, ready_part, max_dur).await?;
                 let check_path = ready_part.to_path_buf();
                 let expected_size = flac.file_size;
                 tokio::task::spawn_blocking(move || sync_and_verify_len(&check_path, expected_size))
@@ -618,7 +619,7 @@ impl Worker {
                     return Err("Opus rendition is empty".into());
                 }
                 verify_duration(opus.duration_secs(), want.duration)?;
-                health_decode(&self.ffmpeg, raw_part).await?;
+                health_decode(&self.ffmpeg, raw_part, max_dur).await?;
                 let check_path = raw_part.to_path_buf();
                 let expected_size = opus.file_size;
                 tokio::task::spawn_blocking(move || sync_and_verify_len(&check_path, expected_size))
@@ -653,7 +654,7 @@ impl Worker {
             return;
         };
         let args = loudness_args(&input);
-        match run_ffmpeg(&self.ffmpeg, &args, None).await {
+        match run_ffmpeg(&self.ffmpeg, &args, None, max_job_duration(want.duration)).await {
             Ok(stderr) => {
                 if Stamp::of(&want.path).ok().as_ref() != Some(&want.stamp) {
                     self.defer_stale_loudness(item);
@@ -834,7 +835,7 @@ pub fn loudness_args(input: &str) -> Vec<String> {
 }
 
 /// Decodes a generated rendition end-to-end (`-v error -f null -`) to verify there are no decode errors.
-async fn health_decode(ffmpeg: &Path, file: &Path) -> Result<(), String> {
+async fn health_decode(ffmpeg: &Path, file: &Path, max_duration: Duration) -> Result<(), String> {
     let input = ffmpeg_input(file).ok_or("rendition path cannot be passed to ffmpeg")?;
     let args = vec![
         "-nostdin".into(),
@@ -852,45 +853,162 @@ async fn health_decode(ffmpeg: &Path, file: &Path) -> Result<(), String> {
         "null".into(),
         "-".into(),
     ];
-    let stderr = run_ffmpeg(ffmpeg, &args, None).await.map_err(|e| format!("decode check failed: {e}"))?;
+    let stderr = run_ffmpeg(ffmpeg, &args, None, max_duration).await.map_err(|e| format!("decode check failed: {e}"))?;
     if !stderr.trim().is_empty() {
         return Err(format!("decode check reported errors: {}", truncate_health(&stderr)));
     }
     Ok(())
 }
 
-/// Runs `ffmpeg` at low OS priority (no shell, no `unsafe`), enforcing output size <= 4 GiB and stall timeout.
-/// Returns captured stderr (capped at 64 KiB, keeping the tail where `ebur128` prints `Summary:`).
-async fn run_ffmpeg(ffmpeg: &Path, args: &[String], output_file: Option<&Path>) -> Result<String, String> {
-    run_ffmpeg_with_timeout(ffmpeg, args, output_file, STALL_TIMEOUT).await
+/// Absolute wall-clock ceiling for one background ffmpeg job: `max(3 * duration + 5 min, 10 min)`, or 30 min when
+/// the track duration is unknown.
+pub fn max_job_duration(source_duration_secs: f64) -> Duration {
+    if source_duration_secs.is_finite() && source_duration_secs > 0.0 {
+        Duration::from_secs_f64((source_duration_secs * 3.0 + 300.0).max(600.0))
+    } else {
+        Duration::from_secs(1800)
+    }
 }
 
-/// Runs `ffmpeg` (or any child command) with an explicit stall timeout. Progress on stdout (`-progress pipe:1`),
-/// stderr, or `output_file` growth refreshes the stall timer so legitimate long tracks never time out while hung
-/// processes are still killed after `stall_timeout` of silence.
-pub async fn run_ffmpeg_with_timeout(ffmpeg: &Path, args: &[String], output_file: Option<&Path>, stall_timeout: Duration) -> Result<String, String> {
+/// Tracks strictly advancing progress from ffmpeg's `-progress pipe:1` output.
+/// Repeated heartbeats with unchanged `out_time_us`/`out_time_ms`/`total_size` (emitted every 0.5 s by ffmpeg 7
+/// even when decoding is stuck) do NOT refresh the stall timer.
+#[derive(Default)]
+struct ProgressTracker {
+    max_time_us: i64,
+    has_time: bool,
+    max_total_size: u64,
+}
+
+impl ProgressTracker {
+    fn feed_line(&mut self, line: &str) -> bool {
+        let Some((key, raw)) = line.trim().split_once('=') else { return false };
+        let val = raw.trim();
+        match key.trim() {
+            "out_time_us" | "out_time_ms" => {
+                if let Ok(us) = val.parse::<i64>() {
+                    if us > 0 && (!self.has_time || us > self.max_time_us) {
+                        self.has_time = true;
+                        self.max_time_us = us;
+                        return true;
+                    }
+                }
+                false
+            }
+            "total_size" => {
+                if let Ok(bytes) = val.parse::<u64>() {
+                    if bytes > self.max_total_size {
+                        self.max_total_size = bytes;
+                        return true;
+                    }
+                }
+                false
+            }
+            "progress" => val == "end",
+            _ => false,
+        }
+    }
+}
+
+async fn pump_progress<R: tokio::io::AsyncRead + Unpin>(reader: R, progress_ticks: Arc<AtomicU64>) {
+    use tokio::io::AsyncBufReadExt;
+    let mut lines = tokio::io::BufReader::new(reader).lines();
+    let mut tracker = ProgressTracker::default();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if tracker.feed_line(&line) {
+            progress_ticks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WatchdogStop {
+    Stalled,
+    MaxDuration,
+    OutputTooLarge,
+}
+
+async fn watch_future<F, T>(
+    wait_fut: F,
+    progress_ticks: &AtomicU64,
+    output_file: Option<&Path>,
+    stall_timeout: Duration,
+    max_duration: Duration,
+) -> Result<T, WatchdogStop>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(wait_fut);
+    let poll_step = stall_timeout.min(max_duration).min(Duration::from_millis(250)).max(Duration::from_millis(20));
+    let started = tokio::time::Instant::now();
+    let mut last_progress = started;
+    let mut last_size = 0u64;
+    let mut last_ticks = progress_ticks.load(Ordering::Relaxed);
+    loop {
+        match tokio::time::timeout(poll_step, &mut wait_fut).await {
+            Ok(done) => return Ok(done),
+            Err(_) => {
+                let cur_ticks = progress_ticks.load(Ordering::Relaxed);
+                if cur_ticks != last_ticks {
+                    last_ticks = cur_ticks;
+                    last_progress = tokio::time::Instant::now();
+                }
+                if let Some(path) = output_file {
+                    if let Ok(meta) = std::fs::metadata(path) {
+                        let size = meta.len();
+                        if size > MAX_OUTPUT_BYTES {
+                            return Err(WatchdogStop::OutputTooLarge);
+                        }
+                        if size > last_size {
+                            last_size = size;
+                            last_progress = tokio::time::Instant::now();
+                        }
+                    }
+                }
+                if started.elapsed() >= max_duration {
+                    return Err(WatchdogStop::MaxDuration);
+                }
+                if last_progress.elapsed() >= stall_timeout {
+                    return Err(WatchdogStop::Stalled);
+                }
+            }
+        }
+    }
+}
+
+/// Runs `ffmpeg` at low OS priority (no shell), enforcing output size <= 4 GiB, stall timeout on real progress, and
+/// absolute wall-clock ceiling. Returns captured stderr (capped at 64 KiB, keeping the tail where `ebur128` prints
+/// `Summary:`).
+async fn run_ffmpeg(ffmpeg: &Path, args: &[String], output_file: Option<&Path>, max_duration: Duration) -> Result<String, String> {
+    run_ffmpeg_with_limits(ffmpeg, args, output_file, STALL_TIMEOUT, max_duration).await
+}
+
+/// Runs `ffmpeg` (or any child command) with explicit stall timeout and absolute wall-clock ceiling. Only strictly
+/// advancing `-progress pipe:1` metrics (`out_time_us`, `out_time_ms`, `total_size`, or `progress=end`) or on-disk
+/// `output_file` growth refresh the stall timer; stderr output and repeated stuck heartbeats do not.
+pub async fn run_ffmpeg_with_limits(
+    ffmpeg: &Path,
+    args: &[String],
+    output_file: Option<&Path>,
+    stall_timeout: Duration,
+    max_duration: Duration,
+) -> Result<String, String> {
     let mut command = build_low_priority_command(ffmpeg, args);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = command.spawn().map_err(|e| format!("ffmpeg did not start: {e}"))?;
-    let mut stdout = child.stdout.take();
+    let stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
-    let activity = Arc::new(AtomicU64::new(0));
+    let progress_ticks = Arc::new(AtomicU64::new(0));
 
-    let out_activity = activity.clone();
+    let out_ticks = progress_ticks.clone();
     let stdout_task = tokio::spawn(async move {
-        if let Some(ref mut out) = stdout {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n) = out.read(&mut chunk).await {
-                if n == 0 {
-                    break;
-                }
-                out_activity.fetch_add(1, Ordering::Relaxed);
-            }
+        if let Some(out) = stdout {
+            pump_progress(out, out_ticks).await;
         }
     });
 
-    // Keep the last 64 KiB of stderr so ebur128's final Summary is never truncated on long tracks
-    let err_activity = activity.clone();
+    // Keep the last 64 KiB of stderr so ebur128's final Summary is never truncated on long tracks.
+    // Stderr bytes never refresh the stall timer.
     let stderr_task = tokio::spawn(async move {
         const CAP: usize = 64 << 10;
         let mut buf_all = Vec::new();
@@ -900,7 +1018,6 @@ pub async fn run_ffmpeg_with_timeout(ffmpeg: &Path, args: &[String], output_file
                 if n == 0 {
                     break;
                 }
-                err_activity.fetch_add(1, Ordering::Relaxed);
                 buf_all.extend_from_slice(&chunk[..n]);
                 if buf_all.len() > CAP * 2 {
                     let drop_n = buf_all.len() - CAP;
@@ -911,41 +1028,23 @@ pub async fn run_ffmpeg_with_timeout(ffmpeg: &Path, args: &[String], output_file
         String::from_utf8_lossy(&buf_all).into_owned()
     });
 
-    let poll_step = stall_timeout.min(Duration::from_millis(250)).max(Duration::from_millis(20));
-    let mut last_progress = tokio::time::Instant::now();
-    let mut last_size = 0u64;
-    let mut last_activity = 0u64;
-    let status = loop {
-        match tokio::time::timeout(poll_step, child.wait()).await {
-            Ok(Ok(status)) => break status,
-            Ok(Err(e)) => {
-                let _ = child.kill().await;
-                return Err(format!("ffmpeg wait failed: {e}"));
-            }
-            Err(_) => {
-                let cur_activity = activity.load(Ordering::Relaxed);
-                if cur_activity != last_activity {
-                    last_activity = cur_activity;
-                    last_progress = tokio::time::Instant::now();
-                }
-                if let Some(path) = output_file {
-                    if let Ok(meta) = std::fs::metadata(path) {
-                        let size = meta.len();
-                        if size > MAX_OUTPUT_BYTES {
-                            let _ = child.kill().await;
-                            return Err("ffmpeg output exceeded 4 GiB limit".into());
-                        }
-                        if size != last_size {
-                            last_size = size;
-                            last_progress = tokio::time::Instant::now();
-                        }
-                    }
-                }
-                if last_progress.elapsed() >= stall_timeout {
-                    let _ = child.kill().await;
-                    return Err("ffmpeg stalled".into());
-                }
-            }
+    let status = match watch_future(child.wait(), &progress_ticks, output_file, stall_timeout, max_duration).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            return Err(format!("ffmpeg wait failed: {e}"));
+        }
+        Err(WatchdogStop::OutputTooLarge) => {
+            let _ = child.kill().await;
+            return Err("ffmpeg output exceeded 4 GiB limit".into());
+        }
+        Err(WatchdogStop::MaxDuration) => {
+            let _ = child.kill().await;
+            return Err("ffmpeg exceeded maximum runtime".into());
+        }
+        Err(WatchdogStop::Stalled) => {
+            let _ = child.kill().await;
+            return Err("ffmpeg stalled".into());
         }
     };
 
@@ -1231,30 +1330,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stall_timeout_kills_silent_process_and_keeps_active_progress_alive() {
+    async fn watchdog_kills_stuck_heartbeats_keeps_advancing_progress_and_enforces_wall_clock_ceiling() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Repeated stuck heartbeats (identical out_time_us / total_size like hung ffmpeg 7) MUST still stall!
+        let (mut tx, rx) = tokio::io::duplex(1024);
+        let ticks = Arc::new(AtomicU64::new(0));
+        let pump = tokio::spawn(pump_progress(rx, ticks.clone()));
+        let writer = tokio::spawn(async move {
+            let _ = tx.write_all(b"out_time_us=100000\ntotal_size=4096\nprogress=continue\n").await;
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let _ = tx.write_all(b"out_time_us=100000\nout_time_ms=100000\ntotal_size=4096\nprogress=continue\n").await;
+            }
+        });
+        let stuck = watch_future(std::future::pending::<()>(), &ticks, None, Duration::from_millis(120), Duration::from_secs(5)).await;
+        assert_eq!(stuck, Err(WatchdogStop::Stalled), "repeated identical progress heartbeats must still trip stall timeout");
+        writer.abort();
+        pump.abort();
+
+        // 2. Strictly advancing out_time_us keeps the job alive past stall_timeout and completes cleanly!
+        let (mut tx, rx) = tokio::io::duplex(1024);
+        let ticks = Arc::new(AtomicU64::new(0));
+        let pump = tokio::spawn(pump_progress(rx, ticks.clone()));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            for i in 1..=8 {
+                let line = format!("out_time_us={}\nprogress=continue\n", i * 100_000);
+                let _ = tx.write_all(line.as_bytes()).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            let _ = tx.write_all(b"progress=end\n").await;
+            let _ = done_tx.send(());
+        });
+        let active = watch_future(done_rx, &ticks, None, Duration::from_millis(150), Duration::from_secs(5)).await;
+        assert!(active.is_ok(), "strictly advancing out_time_us must keep job alive: {active:?}");
+        let _ = pump.await;
+
+        // 3. Even if progress keeps advancing, absolute max_duration wall-clock ceiling kills the job!
+        let (mut tx, rx) = tokio::io::duplex(1024);
+        let ticks = Arc::new(AtomicU64::new(0));
+        let pump = tokio::spawn(pump_progress(rx, ticks.clone()));
+        let writer = tokio::spawn(async move {
+            for i in 1..=50 {
+                let line = format!("out_time_us={}\nprogress=continue\n", i * 100_000);
+                let _ = tx.write_all(line.as_bytes()).await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        let ceiling = watch_future(std::future::pending::<()>(), &ticks, None, Duration::from_secs(5), Duration::from_millis(160)).await;
+        assert_eq!(ceiling, Err(WatchdogStop::MaxDuration), "absolute wall-clock ceiling must fire even with active progress");
+        writer.abort();
+        pump.abort();
+    }
+
+    #[tokio::test]
+    async fn stall_timeout_kills_hung_child_process() {
         #[cfg(windows)]
-        let (prog, hang_args, active_args) = (
-            PathBuf::from("powershell"),
-            vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep -Milliseconds 1500".into()],
-            vec![
-                "-NoProfile".into(),
-                "-Command".into(),
-                "1..6 | ForEach-Object { Write-Output \"out_time_us=$($_ * 100000)\"; Start-Sleep -Milliseconds 90 }".into(),
-            ],
-        );
+        let (prog, hang_args) = (PathBuf::from("powershell"), vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep -Seconds 10".into()]);
         #[cfg(unix)]
-        let (prog, hang_args, active_args) = (
-            PathBuf::from("sh"),
-            vec!["-c".into(), "sleep 1.5".into()],
-            vec!["-c".into(), "for i in 1 2 3 4 5 6; do echo out_time_us=${i}00000; sleep 0.09; done".into()],
-        );
+        let (prog, hang_args) = (PathBuf::from("sh"), vec!["-c".into(), "sleep 10".into()]);
 
-        let err = run_ffmpeg_with_timeout(&prog, &hang_args, None, Duration::from_millis(250)).await.unwrap_err();
+        let err = run_ffmpeg_with_limits(&prog, &hang_args, None, Duration::from_millis(250), Duration::from_secs(5)).await.unwrap_err();
         assert!(err.contains("stalled"), "expected stalled error, got: {err}");
+    }
 
-        // Active process runs ~540 ms total (> 300 ms timeout) while emitting stdout progress every ~90 ms: must succeed!
-        let ok = run_ffmpeg_with_timeout(&prog, &active_args, None, Duration::from_millis(350)).await;
-        assert!(ok.is_ok(), "active progress should reset stall timeout: {ok:?}");
+    #[test]
+    fn max_job_duration_scales_with_track_length_and_handles_unknown() {
+        assert_eq!(max_job_duration(0.0), Duration::from_secs(1800));
+        assert_eq!(max_job_duration(60.0), Duration::from_secs(600));
+        assert_eq!(max_job_duration(300.0), Duration::from_secs(1200));
+        assert_eq!(max_job_duration(3600.0), Duration::from_secs(11_100));
     }
 
     #[test]

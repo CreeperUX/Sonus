@@ -656,10 +656,16 @@ no network URLs or playlist indirections can be opened), `-nostdin`, low CPU and
 `navidrome.db`), and `kill_on_drop`. Workers also yield before starting new jobs whenever live on-demand transcodes are
 active.
 
-**Stall timeout semantics.** Each background ffmpeg invocation (encoding, EBU R128 loudness measurement, and end-to-end
-decode verification) emits `-progress pipe:1`. The 120 s `STALL_TIMEOUT` resets whenever ffmpeg reports progress on
-stdout/stderr or grows its output file, so legitimate long tracks (concerts, classical works, DSD) run to completion
-while genuinely hung processes with 120 s of zero activity are killed.
+**Stall timeout and runtime ceiling.** Each background ffmpeg invocation (encoding, EBU R128 loudness measurement, and
+end-to-end decode verification) emits `-progress pipe:1`. The 120 s `STALL_TIMEOUT` resets only when parsed progress
+strictly advances (`out_time_us`/`out_time_ms` or `total_size` increases, or `progress=end` arrives) or when the output
+file grows on disk—stderr output and repeated unchanged heartbeats (emitted every 0.5 s by ffmpeg 7) do not refresh the
+timer. Every job also has an absolute wall-clock ceiling (`max(3 × track duration + 5 min, 10 min)`, or 30 min when
+duration is unknown). Legitimate long tracks run to completion while hung or runaway processes are killed.
+
+**Disk free-space FFI.** `available_disk_bytes` uses two narrow `#[allow(unsafe_code)]` platform FFI calls (`libc::statvfs`
+on Unix and `GetDiskFreeSpaceExW` on Windows, with no pointer arithmetic beyond NUL-terminated paths and stack-allocated
+out-parameters) so `SONUS_RENDITIONS_MIN_FREE` can pause generation before a shared volume fills.
 
 **Files and names.** Rendition filenames are built strictly from validated `song_id` (ASCII letters, digits, `-`, `_`),
 the 16-hex-digit file stamp version, and the fixed tier name (`<root>/<2-char shard>/<id>_<version>_<tier>.<ext>`): no
