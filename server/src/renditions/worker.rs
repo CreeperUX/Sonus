@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
@@ -153,6 +153,9 @@ pub struct Worker {
 
 impl Worker {
     pub async fn run(self: Arc<Self>) {
+        // Probe low-priority wrappers (ionice -t / ionice / nice) once at startup so BusyBox or restricted containers
+        // fall back cleanly before any rendition job runs.
+        let _ = low_priority_config();
         let dir = self.dir.clone();
         let _ = tokio::task::spawn_blocking(move || cleanup_part_files(&dir)).await;
         let mut debounce = ReconcileDebounce::default();
@@ -171,18 +174,28 @@ impl Worker {
                 Err(e) => warn!("playback library: cannot reconcile: {e}"),
             }
             debounce.record_reconciled(fp_before, tokio::time::Instant::now());
+            let mut last_fp_check = tokio::time::Instant::now();
             self.delete_due().await;
             while tokio::time::Instant::now() < next {
+                let gen_before = self.priority.generation();
                 let worked = self.process_round(next).await;
                 if self.said.lock().expect("said lock").reconcile_needed || tokio::time::Instant::now() >= next {
                     break;
                 }
-                // Check if Navidrome finished scanning initial/new songs; debounce ongoing changes until the
-                // fingerprint stabilizes so long scans do not interrupt generation on every poll.
-                let db = self.db.clone();
-                if let Ok(Ok(fp)) = tokio::task::spawn_blocking(move || library_fingerprint(&db)).await {
-                    if debounce.observe(fp, tokio::time::Instant::now()) {
-                        break;
+                if worked && self.priority.generation() != gen_before {
+                    // A newly requested pending song preempted the batch: start the next round immediately.
+                    continue;
+                }
+                // Check if Navidrome finished scanning initial/new songs; rate-limit fingerprint queries to at most
+                // once per EMPTY_LIBRARY_POLL so priority wakeups outside hours or on failed songs cannot amplify DB scans.
+                let now_inst = tokio::time::Instant::now();
+                if now_inst.saturating_duration_since(last_fp_check) >= EMPTY_LIBRARY_POLL {
+                    last_fp_check = now_inst;
+                    let db = self.db.clone();
+                    if let Ok(Ok(fp)) = tokio::task::spawn_blocking(move || library_fingerprint(&db)).await {
+                        if debounce.observe(fp, tokio::time::Instant::now()) {
+                            break;
+                        }
                     }
                 }
                 let pause = if worked {
@@ -528,6 +541,7 @@ impl Worker {
         }
 
         let batch_size = (self.concurrency * 4).max(8);
+        let start_gen = self.priority.generation();
         let priority_ids = self.priority.snapshot();
         let pending_rows = self.ledger.pending_renditions_prioritized(now.timestamp(), batch_size, &priority_ids).unwrap_or_default();
         let pending_loudness = if pending_rows.len() < batch_size {
@@ -545,7 +559,7 @@ impl Worker {
         let mut set = JoinSet::new();
 
         for (idx, row) in pending_rows.into_iter().enumerate() {
-            if tokio::time::Instant::now() >= until {
+            if tokio::time::Instant::now() >= until || self.priority.generation() != start_gen {
                 break;
             }
             if self.hours.is_some_and(|h| !h.contains((self.clock)().time())) {
@@ -557,15 +571,23 @@ impl Worker {
             }
             // While live on-demand transcodes are running, throttle background generation to concurrency 1 instead
             // of halting completely so the song being played finishes generating promptly.
-            while self.live_transcodes.active_count() > 0 && active_bg.load(Ordering::Relaxed) >= 1 && tokio::time::Instant::now() < until {
+            while self.live_transcodes.active_count() > 0
+                && active_bg.load(Ordering::Relaxed) >= 1
+                && tokio::time::Instant::now() < until
+                && self.priority.generation() == start_gen
+            {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            if tokio::time::Instant::now() >= until {
+            if tokio::time::Instant::now() >= until || self.priority.generation() != start_gen {
                 break;
             }
             let want = { self.known.lock().expect("known songs lock").get(&(row.song_id.clone(), row.version.clone())).cloned() };
             let Some(want) = want else { continue };
             let Ok(permit) = sem.clone().acquire_owned().await else { break };
+            if self.priority.generation() != start_gen {
+                drop(permit);
+                break;
+            }
             active_bg.fetch_add(1, Ordering::Relaxed);
             let guard = ActiveGuard(active_bg.clone());
             let worker = self.clone();
@@ -577,21 +599,29 @@ impl Worker {
         }
 
         for item in pending_loudness {
-            if tokio::time::Instant::now() >= until {
+            if tokio::time::Instant::now() >= until || self.priority.generation() != start_gen {
                 break;
             }
             if self.hours.is_some_and(|h| !h.contains((self.clock)().time())) {
                 break;
             }
-            while self.live_transcodes.active_count() > 0 && active_bg.load(Ordering::Relaxed) >= 1 && tokio::time::Instant::now() < until {
+            while self.live_transcodes.active_count() > 0
+                && active_bg.load(Ordering::Relaxed) >= 1
+                && tokio::time::Instant::now() < until
+                && self.priority.generation() == start_gen
+            {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            if tokio::time::Instant::now() >= until {
+            if tokio::time::Instant::now() >= until || self.priority.generation() != start_gen {
                 break;
             }
             let want = { self.known.lock().expect("known songs lock").get(&(item.song_id.clone(), item.version.clone())).cloned() };
             let Some(want) = want else { continue };
             let Ok(permit) = sem.clone().acquire_owned().await else { break };
+            if self.priority.generation() != start_gen {
+                drop(permit);
+                break;
+            }
             active_bg.fetch_add(1, Ordering::Relaxed);
             let guard = ActiveGuard(active_bg.clone());
             let worker = self.clone();
@@ -837,23 +867,53 @@ impl Worker {
     }
 }
 
-/// Distinguishes transient process/I/O failures (worth retrying with backoff) from deterministic source/format
-/// errors that would fail identically on every retry.
-fn is_transient_error(why: &str) -> bool {
+/// Returns `true` only for deterministic source, container, or format errors that would fail identically on every retry.
+/// Unknown failures, process/wrapper errors (e.g. BusyBox `ionice` flag rejection, OOM `signal: 9`, Ctrl-C exit 255),
+/// and filesystem I/O errors (`ENOSPC`, `EIO`) are treated as transient so they back off and retry up to `MAX_FAILURES`.
+fn is_permanent_error(why: &str) -> bool {
+    let lower = why.to_ascii_lowercase();
     [
-        "ffmpeg did not start",
-        "ffmpeg wait failed",
-        "ffmpeg stalled",
-        "ffmpeg exceeded maximum runtime",
-        "cannot create folder",
-        "cannot open rendition for sync",
-        "cannot fsync rendition",
-        "cannot stat rendition",
-        "cannot move rendition into place",
-        "did not finish",
+        "duration mismatch:",
+        "rendition has zero duration",
+        "decode check reported errors:",
+        "flac rendition is empty",
+        "opus rendition is empty",
+        "source path cannot be passed to ffmpeg",
+        "rendition path cannot be passed to ffmpeg",
+        "rendition output path is not valid utf-8",
+        "ffmpeg output exceeded 4 gib limit",
+        "ebur128 produced no loudness summary",
+        "invalid data found when processing input",
+        "moov atom not found",
+        "could not find codec parameters",
+        "unsupported codec",
+        "decoder (codec",
+        "error while decoding stream",
+        "matches no streams",
+        "does not contain any stream",
+        "could not open codec",
+        "not a flac file",
+        "invalid flac streaminfo",
+        "flac has no streaminfo block",
+        "flac has no audio frames",
+        "flac decoded zero samples",
+        "flac sample count mismatch",
+        "first flac frame header is invalid",
+        "final flac frame crc-16 mismatch",
+        "not an ogg stream",
+        "first ogg packet is not opushead",
+        "unsupported opushead version",
+        "opushead reports 0 channels",
+        "ogg opus contains zero samples",
     ]
     .iter()
-    .any(|needle| why.contains(needle))
+    .any(|needle| lower.contains(needle))
+}
+
+/// Distinguishes transient process/wrapper/I/O failures (worth retrying with backoff) from deterministic source/format
+/// errors that would fail identically on every retry.
+pub fn is_transient_error(why: &str) -> bool {
+    !is_permanent_error(why)
 }
 
 struct BuiltMeta {
@@ -988,13 +1048,13 @@ async fn health_decode(ffmpeg: &Path, file: &Path, max_duration: Duration) -> Re
     Ok(())
 }
 
-/// Absolute wall-clock ceiling for one background ffmpeg job: `max(3 * duration + 5 min, 10 min)`, or 30 min when
-/// the track duration is unknown.
+/// Absolute wall-clock ceiling for one background ffmpeg job: `max(3 * duration + 5 min, 10 min)`, or 60 min when
+/// the track duration is unknown (e.g. long unscanned DSD tracks).
 pub fn max_job_duration(source_duration_secs: f64) -> Duration {
     if source_duration_secs.is_finite() && source_duration_secs > 0.0 {
         Duration::from_secs_f64((source_duration_secs * 3.0 + 300.0).max(600.0))
     } else {
-        Duration::from_secs(1800)
+        Duration::from_secs(3600)
     }
 }
 
@@ -1192,6 +1252,121 @@ pub async fn run_ffmpeg_with_limits(
     Ok(err_text)
 }
 
+/// Probed Unix I/O priority wrapper for background ffmpeg jobs.
+/// Alpine / BusyBox `ionice` does not accept util-linux's `-t`, and some containers disallow `ioprio_set` altogether.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IoPriorityMode {
+    /// `ionice -t -c 2 -n 7` (util-linux; `-t` ignores EPERM in restricted containers).
+    IoniceIgnoreErrors(PathBuf),
+    /// `ionice -c 2 -n 7` (BusyBox / Alpine `ionice`, which rejects `-t`).
+    IoniceBasic(PathBuf),
+    /// No working `ionice`; rely on `nice` alone (if available) or invoke ffmpeg directly.
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LowPriorityConfig {
+    pub io: IoPriorityMode,
+    pub nice: Option<PathBuf>,
+}
+
+/// Probes `ionice -t`, then `ionice` without `-t`, then `nice`, falling back cleanly whenever a wrapper rejects flags
+/// or is blocked by container capabilities.
+pub fn probe_low_priority_with(ionice: Option<PathBuf>, nice: Option<PathBuf>, mut try_run: impl FnMut(&Path, &[&str]) -> bool) -> LowPriorityConfig {
+    let io = match ionice {
+        Some(io_path) => {
+            if try_run(&io_path, &["-t", "-c", "2", "-n", "7", "true"]) {
+                IoPriorityMode::IoniceIgnoreErrors(io_path)
+            } else if try_run(&io_path, &["-c", "2", "-n", "7", "true"]) {
+                IoPriorityMode::IoniceBasic(io_path)
+            } else {
+                IoPriorityMode::None
+            }
+        }
+        None => IoPriorityMode::None,
+    };
+    let nice = nice.filter(|n| try_run(n, &["-n", "10", "true"]));
+    LowPriorityConfig { io, nice }
+}
+
+/// Resolves the `(program, argv)` invocation for Unix low-priority ffmpeg execution.
+pub fn build_unix_wrapper_invocation(cfg: &LowPriorityConfig, ffmpeg: &Path, args: &[String]) -> (PathBuf, Vec<String>) {
+    let mut argv = Vec::with_capacity(args.len() + 9);
+    let ffmpeg_s = ffmpeg.to_string_lossy().into_owned();
+    match (&cfg.io, &cfg.nice) {
+        (IoPriorityMode::IoniceIgnoreErrors(io), Some(n)) => {
+            argv.extend(["-t", "-c", "2", "-n", "7"].into_iter().map(String::from));
+            argv.push(n.to_string_lossy().into_owned());
+            argv.extend(["-n", "10"].into_iter().map(String::from));
+            argv.push(ffmpeg_s);
+            argv.extend(args.iter().cloned());
+            (io.clone(), argv)
+        }
+        (IoPriorityMode::IoniceIgnoreErrors(io), None) => {
+            argv.extend(["-t", "-c", "2", "-n", "7"].into_iter().map(String::from));
+            argv.push(ffmpeg_s);
+            argv.extend(args.iter().cloned());
+            (io.clone(), argv)
+        }
+        (IoPriorityMode::IoniceBasic(io), Some(n)) => {
+            argv.extend(["-c", "2", "-n", "7"].into_iter().map(String::from));
+            argv.push(n.to_string_lossy().into_owned());
+            argv.extend(["-n", "10"].into_iter().map(String::from));
+            argv.push(ffmpeg_s);
+            argv.extend(args.iter().cloned());
+            (io.clone(), argv)
+        }
+        (IoPriorityMode::IoniceBasic(io), None) => {
+            argv.extend(["-c", "2", "-n", "7"].into_iter().map(String::from));
+            argv.push(ffmpeg_s);
+            argv.extend(args.iter().cloned());
+            (io.clone(), argv)
+        }
+        (IoPriorityMode::None, Some(n)) => {
+            argv.extend(["-n", "10"].into_iter().map(String::from));
+            argv.push(ffmpeg_s);
+            argv.extend(args.iter().cloned());
+            (n.clone(), argv)
+        }
+        (IoPriorityMode::None, None) => {
+            argv.extend(args.iter().cloned());
+            (ffmpeg.to_path_buf(), argv)
+        }
+    }
+}
+
+static LOW_PRIORITY_CONFIG: OnceLock<LowPriorityConfig> = OnceLock::new();
+
+/// Probes the host's low-priority wrappers once at startup and caches the result.
+pub fn low_priority_config() -> &'static LowPriorityConfig {
+    LOW_PRIORITY_CONFIG.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            let ionice = crate::library::transcoder::find_program("ionice");
+            let nice = crate::library::transcoder::find_program("nice");
+            let cfg = probe_low_priority_with(ionice, nice, |prog, test_args| {
+                std::process::Command::new(prog)
+                    .args(test_args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            });
+            info!(
+                io_priority = ?cfg.io,
+                nice = cfg.nice.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()),
+                "playback library: resolved Unix background process priority"
+            );
+            cfg
+        }
+        #[cfg(not(unix))]
+        {
+            LowPriorityConfig { io: IoPriorityMode::None, nice: None }
+        }
+    })
+}
+
 fn build_low_priority_command(ffmpeg: &Path, args: &[String]) -> tokio::process::Command {
     #[cfg(windows)]
     {
@@ -1203,30 +1378,10 @@ fn build_low_priority_command(ffmpeg: &Path, args: &[String]) -> tokio::process:
     }
     #[cfg(unix)]
     {
-        let ionice = crate::library::transcoder::find_program("ionice");
-        let nice = crate::library::transcoder::find_program("nice");
-        match (ionice, nice) {
-            (Some(io), Some(n)) => {
-                let mut cmd = tokio::process::Command::new(io);
-                cmd.args(["-t", "-c", "2", "-n", "7"]).arg(n).args(["-n", "10"]).arg(ffmpeg).args(args);
-                cmd
-            }
-            (Some(io), None) => {
-                let mut cmd = tokio::process::Command::new(io);
-                cmd.args(["-t", "-c", "2", "-n", "7"]).arg(ffmpeg).args(args);
-                cmd
-            }
-            (None, Some(n)) => {
-                let mut cmd = tokio::process::Command::new(n);
-                cmd.args(["-n", "10"]).arg(ffmpeg).args(args);
-                cmd
-            }
-            (None, None) => {
-                let mut cmd = tokio::process::Command::new(ffmpeg);
-                cmd.args(args);
-                cmd
-            }
-        }
+        let (prog, argv) = build_unix_wrapper_invocation(low_priority_config(), ffmpeg, args);
+        let mut cmd = tokio::process::Command::new(prog);
+        cmd.args(argv);
+        cmd
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -1459,7 +1614,7 @@ mod tests {
         assert!(loud.contains(&"ebur128=peak=true".to_string()));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn watchdog_kills_stuck_heartbeats_keeps_advancing_progress_and_enforces_wall_clock_ceiling() {
         use tokio::io::AsyncWriteExt;
 
@@ -1527,10 +1682,50 @@ mod tests {
 
     #[test]
     fn max_job_duration_scales_with_track_length_and_handles_unknown() {
-        assert_eq!(max_job_duration(0.0), Duration::from_secs(1800));
+        assert_eq!(max_job_duration(0.0), Duration::from_secs(3600));
         assert_eq!(max_job_duration(60.0), Duration::from_secs(600));
         assert_eq!(max_job_duration(300.0), Duration::from_secs(1200));
         assert_eq!(max_job_duration(3600.0), Duration::from_secs(11_100));
+    }
+
+    #[test]
+    fn transient_error_classification_retries_wrapper_and_io_errors_but_fails_deterministic_decode_errors() {
+        // Wrapper / OS / I/O / resource failures MUST be transient (retry up to MAX_FAILURES)
+        for transient in [
+            "ionice: unrecognized option: t\nBusyBox v1.36.1 multi-call binary.\nUsage: ionice [-c 1-3] [-n 0-7] [-p PID] [PROG]",
+            "ffmpeg exited with signal: 9 (SIGKILL)",
+            "ffmpeg exited with exit status: 255",
+            "cannot copy FLAC audio frames: No space left on device (os error 28)",
+            "cannot sync FLAC output: Input/output error (os error 5)",
+            "Error muxing a packet: No space left on device",
+            "av_interleaved_write_frame(): Input/output error",
+            "ffmpeg stalled",
+            "ffmpeg exceeded maximum runtime",
+            "ffmpeg did not start: Resource temporarily unavailable",
+            "decode check failed: ffmpeg exited with signal: 9",
+        ] {
+            assert!(is_transient_error(transient), "expected transient error, got permanent: {transient}");
+        }
+
+        // Deterministic source/container/format failures fail immediately without pointless retries
+        for permanent in [
+            "duration mismatch: actual=178.000s expected=180.000s diff=2.000s",
+            "rendition has zero duration",
+            "decode check reported errors: [flac @ 0x1] CRC mismatch",
+            "FLAC rendition is empty",
+            "Opus rendition is empty",
+            "file:/music/bad.flac: Invalid data found when processing input",
+            "[mov,mp4,m4a] moov atom not found",
+            "Could not find codec parameters for stream 0",
+            "Stream map '0:a:0' matches no streams",
+            "ebur128 produced no loudness summary",
+            "not a FLAC file",
+            "final FLAC frame CRC-16 mismatch",
+            "first Ogg packet is not OpusHead",
+            "ffmpeg output exceeded 4 GiB limit",
+        ] {
+            assert!(!is_transient_error(permanent), "expected permanent error, got transient: {permanent}");
+        }
     }
 
     #[test]
@@ -1589,5 +1784,41 @@ mod tests {
         assert!(!d.observe((12, "t12".into()), t1 + Duration::from_secs(20)), "changing fingerprint resets debounce");
         assert!(!d.observe((12, "t12".into()), t1 + Duration::from_secs(45)), "only 25s stable so far (< 30s)");
         assert!(d.observe((12, "t12".into()), t1 + Duration::from_secs(51)), "stable >=30s and >=30s since last reconcile");
+    }
+
+    #[test]
+    fn low_priority_probe_falls_back_from_ionice_t_to_busybox_ionice_to_nice_to_direct() {
+        let io = PathBuf::from("/usr/bin/ionice");
+        let nice = PathBuf::from("/usr/bin/nice");
+        let ffmpeg = PathBuf::from("/usr/bin/ffmpeg");
+        let args = vec!["-version".to_string()];
+
+        // 1. util-linux: `ionice -t -c 2 -n 7 true` succeeds
+        let cfg = probe_low_priority_with(Some(io.clone()), Some(nice.clone()), |_, _| true);
+        assert_eq!(cfg, LowPriorityConfig { io: IoPriorityMode::IoniceIgnoreErrors(io.clone()), nice: Some(nice.clone()) });
+        let (prog, argv) = build_unix_wrapper_invocation(&cfg, &ffmpeg, &args);
+        assert_eq!(prog, io);
+        assert_eq!(argv, vec!["-t", "-c", "2", "-n", "7", "/usr/bin/nice", "-n", "10", "/usr/bin/ffmpeg", "-version"]);
+
+        // 2. Alpine / BusyBox: `-t` rejected (exit 1), plain `ionice -c 2 -n 7 true` succeeds
+        let cfg = probe_low_priority_with(Some(io.clone()), Some(nice.clone()), |p, a| !(p == io && a.first() == Some(&"-t")));
+        assert_eq!(cfg, LowPriorityConfig { io: IoPriorityMode::IoniceBasic(io.clone()), nice: Some(nice.clone()) });
+        let (prog, argv) = build_unix_wrapper_invocation(&cfg, &ffmpeg, &args);
+        assert_eq!(prog, io);
+        assert_eq!(argv, vec!["-c", "2", "-n", "7", "/usr/bin/nice", "-n", "10", "/usr/bin/ffmpeg", "-version"]);
+
+        // 3. Container blocks ioprio_set: both ionice probes fail, falls back to `nice -n 10`
+        let cfg = probe_low_priority_with(Some(io.clone()), Some(nice.clone()), |p, _| p == nice);
+        assert_eq!(cfg, LowPriorityConfig { io: IoPriorityMode::None, nice: Some(nice.clone()) });
+        let (prog, argv) = build_unix_wrapper_invocation(&cfg, &ffmpeg, &args);
+        assert_eq!(prog, nice);
+        assert_eq!(argv, vec!["-n", "10", "/usr/bin/ffmpeg", "-version"]);
+
+        // 4. Both wrappers fail or absent: runs ffmpeg directly
+        let cfg = probe_low_priority_with(Some(io), Some(nice), |_, _| false);
+        assert_eq!(cfg, LowPriorityConfig { io: IoPriorityMode::None, nice: None });
+        let (prog, argv) = build_unix_wrapper_invocation(&cfg, &ffmpeg, &args);
+        assert_eq!(prog, ffmpeg);
+        assert_eq!(argv, vec!["-version"]);
     }
 }

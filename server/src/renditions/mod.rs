@@ -29,6 +29,7 @@ pub const DEFAULT_DELETE_BRAKE: f64 = 0.10;
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 5_000_000_000;
 pub const DEFAULT_DIR_NAME: &str = "sonus-renditions";
 pub const ALLOW_DELETIONS_CMD: &str = "renditions-allow-deletions";
+pub const RETRY_FAILED_CMD: &str = "renditions-retry-failed";
 
 /// One generated playback tier stored in the playback library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -358,34 +359,61 @@ fn parse_share(text: &str) -> Option<Option<f64>> {
     Some((share > 0.0).then_some(share))
 }
 
+#[derive(Default)]
+struct PriorityState {
+    songs: VecDeque<String>,
+    last_notify: Option<std::time::Instant>,
+}
+
 /// Shared priority queue of recently requested song IDs whose renditions are not ready yet.
 #[derive(Default)]
 pub struct PriorityQueue {
-    songs: Mutex<VecDeque<String>>,
+    state: Mutex<PriorityState>,
+    generation: std::sync::atomic::AtomicU64,
     notify: tokio::sync::Notify,
 }
 
 impl PriorityQueue {
     const MAX_ENTRIES: usize = 64;
+    const MIN_WAKEUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
     pub fn push(&self, song_id: &str) {
+        self.push_with_wakeup_interval(song_id, Self::MIN_WAKEUP_INTERVAL);
+    }
+
+    pub(crate) fn push_with_wakeup_interval(&self, song_id: &str, min_wakeup: std::time::Duration) -> bool {
         if song_id.is_empty() {
-            return;
+            return false;
         }
-        let mut q = self.songs.lock().expect("priority queue lock");
-        if let Some(pos) = q.iter().position(|id| id == song_id) {
-            q.remove(pos);
+        let mut state = self.state.lock().expect("priority queue lock");
+        let already_front = state.songs.front().map(String::as_str) == Some(song_id);
+        if !already_front {
+            if let Some(pos) = state.songs.iter().position(|id| id == song_id) {
+                state.songs.remove(pos);
+            }
+            state.songs.push_front(song_id.to_string());
+            while state.songs.len() > Self::MAX_ENTRIES {
+                state.songs.pop_back();
+            }
+            self.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
-        q.push_front(song_id.to_string());
-        while q.len() > Self::MAX_ENTRIES {
-            q.pop_back();
+        let should_notify = state.last_notify.is_none_or(|t| t.elapsed() >= min_wakeup);
+        if should_notify {
+            state.last_notify = Some(std::time::Instant::now());
         }
-        drop(q);
-        self.notify.notify_one();
+        drop(state);
+        if should_notify {
+            self.notify.notify_one();
+        }
+        should_notify
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn snapshot(&self) -> Vec<String> {
-        self.songs.lock().expect("priority queue lock").iter().cloned().collect()
+        self.state.lock().expect("priority queue lock").songs.iter().cloned().collect()
     }
 
     pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
@@ -491,12 +519,28 @@ pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, transcoder: 
     Ok(Arc::new(Renditions::with_priority(ledger, dir, priority)))
 }
 
-/// CLI command `sonus-server renditions-allow-deletions`: releases deletions held by `SONUS_RENDITIONS_DELETE_BRAKE`.
+/// CLI commands for the playback library (`renditions-allow-deletions`, `renditions-retry-failed`).
 pub fn is_cli_command(first: &OsString) -> bool {
-    first == ALLOW_DELETIONS_CMD
+    first == ALLOW_DELETIONS_CMD || first == RETRY_FAILED_CMD
 }
 
-pub fn run_cli(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+pub fn run_cli(command: &OsString, args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    if command == RETRY_FAILED_CMD {
+        const USAGE: &str = "usage: sonus-server renditions-retry-failed\n\
+            \x20 Requeues all failed playback library renditions and loudness measurements so the worker retries them.";
+        if args.iter().any(|a| a == "--help" || a == "-h") {
+            return Ok(USAGE.into());
+        }
+        let config = Config::load(Sources { var, args, files: &RealFiles })?;
+        let folder = PathBuf::from(&config.shared.data_folder);
+        if !folder.join(ledger::FILE_NAME).is_file() {
+            return Err(format!("no renditions ledger in {}: the playback library has not run here", folder.display()));
+        }
+        let ledger = Ledger::open(&folder)?;
+        let (renditions, loudness) = ledger.reset_failed()?;
+        return Ok(format!("{renditions} failed renditions and {loudness} failed loudness measurements queued for retry."));
+    }
+
     const USAGE: &str = "usage: sonus-server renditions-allow-deletions\n\
         \x20 The playback library holds deletions when much of the library disappears at once (SONUS_RENDITIONS_DELETE_BRAKE).\n\
         \x20 When the songs are gone for good, this lets their renditions be deleted after their 7-day grace time.";
@@ -513,12 +557,18 @@ pub fn run_cli(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Res
     ledger.set_note(worker::RELEASED_NOTE, &now.to_string())?;
     let gone_renditions = ledger.all_renditions()?.into_iter().filter(|r| r.state == State::Deleting).count();
     let gone_orphans = ledger.all_orphans()?.len();
-    let gone = gone_renditions + gone_orphans;
-    Ok(format!(
-        "{gone} renditions for songs gone from the library may now be deleted, each {} days after the song went. \
-         Songs that return before then are kept.",
-        worker::GRACE / 86400
-    ))
+    let days = worker::GRACE / 86400;
+    if gone_orphans > 0 {
+        Ok(format!(
+            "{gone_renditions} renditions and {gone_orphans} orphan files for songs gone from the library may now be deleted, \
+             each {days} days after they were marked gone. Songs that return before then are kept."
+        ))
+    } else {
+        Ok(format!(
+            "{gone_renditions} renditions for songs gone from the library may now be deleted, each {days} days after the song went. \
+             Songs that return before then are kept."
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -607,5 +657,66 @@ mod tests {
         for bad_ver in ["", "not-hex!", "../abc"] {
             assert!(rendition_path(root, "abc123", bad_ver, Tier::High).is_none(), "{bad_ver}");
         }
+    }
+
+    #[test]
+    fn cli_commands_retry_failed_and_report_orphans_separately() {
+        let dir = std::env::temp_dir().join(format!("sonus-renditions-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = Ledger::open(&dir).unwrap();
+        ledger
+            .apply(&[
+                ledger::Change::Add { song_id: "s1".into(), version: "0123456789abcdef".into(), tier: Tier::High, album_id: "a1".into() },
+                ledger::Change::Add { song_id: "s2".into(), version: "0123456789abcdef".into(), tier: Tier::Normal, album_id: "a1".into() },
+            ])
+            .unwrap();
+        ledger.mark_attempt_failed("s1", "0123456789abcdef", Tier::High, 3, 999, true, "broken").unwrap();
+        ledger.apply(&[ledger::Change::Gone { song_id: "s2".into(), version: "0123456789abcdef".into(), tier: Tier::Normal, since: 100 }]).unwrap();
+        ledger.sync_orphans(&[("zz/zz1_0123456789abcdef_high.ogg".into(), "zz/zz1_0123456789abcdef_high.ogg".into(), "zz1".into())], 100).unwrap();
+        ledger
+            .apply_loudness(&[ledger::LoudnessChange::Add { song_id: "s1".into(), version: "0123456789abcdef".into(), album_id: "a1".into(), duration: 10.0 }])
+            .unwrap();
+        ledger.mark_loudness_failed("s1", "0123456789abcdef", 3, 999, true, "broken").unwrap();
+        drop(ledger);
+
+        let dir_str = dir.to_string_lossy().into_owned();
+        let env = |k: &str| (k == "ND_DATAFOLDER").then(|| dir_str.clone());
+
+        assert!(is_cli_command(&OsString::from(ALLOW_DELETIONS_CMD)));
+        assert!(is_cli_command(&OsString::from(RETRY_FAILED_CMD)));
+
+        let allow_msg = run_cli(&OsString::from(ALLOW_DELETIONS_CMD), vec![], &env).unwrap();
+        assert!(allow_msg.contains("1 renditions and 1 orphan files"), "expected separate orphan count, got: {allow_msg}");
+
+        let retry_msg = run_cli(&OsString::from(RETRY_FAILED_CMD), vec![], &env).unwrap();
+        assert!(retry_msg.contains("1 failed renditions and 1 failed loudness"), "got: {retry_msg}");
+
+        let ledger = Ledger::open(&dir).unwrap();
+        assert_eq!(ledger.get("s1", "0123456789abcdef", Tier::High).unwrap().unwrap().state, State::Pending);
+        assert_eq!(ledger.all_loudness().unwrap()[0].state, State::Pending);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn priority_queue_bumps_generation_on_new_front_and_rate_limits_wakeups() {
+        let q = PriorityQueue::default();
+        assert_eq!(q.generation(), 0);
+        // First push bumps generation and wakes the worker
+        assert!(q.push_with_wakeup_interval("song-a", std::time::Duration::from_secs(60)));
+        assert_eq!(q.generation(), 1);
+        assert_eq!(q.snapshot(), vec!["song-a"]);
+        // Repeated push of the same front song does not bump generation and is rate-limited
+        assert!(!q.push_with_wakeup_interval("song-a", std::time::Duration::from_secs(60)));
+        assert_eq!(q.generation(), 1);
+        // Pushing a different song immediately bumps generation (so an active batch preempts) while still rate-limiting idle wakeups
+        assert!(!q.push_with_wakeup_interval("song-b", std::time::Duration::from_secs(60)));
+        assert_eq!(q.generation(), 2);
+        assert_eq!(q.snapshot(), vec!["song-b", "song-a"]);
+        // Once the wakeup interval elapses, notify fires again
+        assert!(q.push_with_wakeup_interval("song-c", std::time::Duration::ZERO));
+        assert_eq!(q.generation(), 3);
+        assert_eq!(q.snapshot(), vec!["song-c", "song-b", "song-a"]);
     }
 }

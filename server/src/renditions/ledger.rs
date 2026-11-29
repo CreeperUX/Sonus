@@ -633,6 +633,27 @@ impl Ledger {
         })
     }
 
+    /// Requeues all permanently failed renditions and loudness measurements so the worker retries them on its next round.
+    pub fn reset_failed(&self) -> Result<(usize, usize), String> {
+        self.with(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let renditions = tx.execute(
+                "UPDATE sonus_rendition
+                 SET state = 'pending', health = '', failures = 0, next_try = 0
+                 WHERE state = 'failed'",
+                [],
+            )?;
+            let loudness = tx.execute(
+                "UPDATE sonus_track_loudness
+                 SET state = 'pending', health = '', failures = 0, next_try = 0
+                 WHERE state = 'failed'",
+                [],
+            )?;
+            tx.commit()?;
+            Ok((renditions, loudness))
+        })
+    }
+
     // ---------------------------------------------------------------- orphan files
 
     pub fn all_orphans(&self) -> Result<Vec<OrphanFile>, String> {
@@ -843,5 +864,17 @@ mod tests {
         assert_eq!(report.issues[1].song_id, "c");
         assert_eq!(report.issues[1].state, "warning");
         assert_eq!(report.issues[1].health, "warning: trailing garbage");
+
+        // Requeue failed entries via reset_failed (leaving ready/warning rows untouched)
+        ledger.apply_loudness(&[LoudnessChange::Add { song_id: "b".into(), version: "v1".into(), album_id: "al".into(), duration: 60.0 }]).unwrap();
+        ledger.mark_loudness_failed("b", "v1", 3, 999999, true, "loudness error").unwrap();
+        let (r_reset, l_reset) = ledger.reset_failed().unwrap();
+        assert_eq!((r_reset, l_reset), (1, 1));
+        let b_row = ledger.get("b", "v1", Tier::High).unwrap().unwrap();
+        assert_eq!((b_row.state, b_row.failures, b_row.next_try, b_row.health.as_str()), (State::Pending, 0, 0, ""));
+        let c_row = ledger.get("c", "v1", Tier::Normal).unwrap().unwrap();
+        assert_eq!(c_row.state, State::Ready, "ready/warning rows are untouched by reset_failed");
+        let after = ledger.health_report(10, 0).unwrap();
+        assert_eq!((after.ready, after.pending, after.failed), (2, 1, 0));
     }
 }

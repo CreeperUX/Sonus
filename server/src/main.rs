@@ -18,7 +18,7 @@ use tracing_subscriber::EnvFilter;
 async fn main() -> ExitCode {
     // `sonus-server enrolment-code <user>`: not the server, a word to its database (enrol.rs)
     // `sonus-server r2-restore …`, `sonus-server r2-allow-deletions`: the R2 mirror's (mirror/cli.rs)
-    // `sonus-server renditions-allow-deletions`: the playback library's (renditions/mod.rs)
+    // `sonus-server renditions-allow-deletions`, `renditions-retry-failed`: the playback library's (renditions/mod.rs)
     let mut mirror_args = std::env::args_os().skip(1);
     if let Some(command) = mirror_args.next().filter(sonus_server::mirror::cli::is_command) {
         return match sonus_server::mirror::cli::run(&command, mirror_args.collect(), &|name| std::env::var(name).ok()).await {
@@ -33,8 +33,8 @@ async fn main() -> ExitCode {
         };
     }
     let mut renditions_args = std::env::args_os().skip(1);
-    if renditions_args.next().is_some_and(|first| sonus_server::renditions::is_cli_command(&first)) {
-        return match sonus_server::renditions::run_cli(renditions_args.collect(), &|name| std::env::var(name).ok()) {
+    if let Some(command) = renditions_args.next().filter(sonus_server::renditions::is_cli_command) {
+        return match sonus_server::renditions::run_cli(&command, renditions_args.collect(), &|name| std::env::var(name).ok()) {
             Ok(said) => {
                 println!("{said}");
                 ExitCode::SUCCESS

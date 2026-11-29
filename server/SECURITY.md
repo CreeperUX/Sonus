@@ -641,8 +641,8 @@ ledger (`sonus-renditions.db`), without touching original files or Navidrome's d
 advertised in `getOpenSubsonicExtensions`, and requests without `sonusQuality` execute the exact unchanged path.
 
 **What runs.** Only the same ffmpeg binary resolved for on-demand transcoding (`FFmpegPath`, else `ffmpeg` on `PATH`),
-started directly (never through a shell; on Unix wrapped with `ionice -t -c 2 -n 7` / `nice -n 10` when present, on Windows
-created with `BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW`). Arguments are completely fixed constants per tier; no
+started directly (never through a shell; on Unix probed at startup for `ionice -t -c 2 -n 7`, falling back to `ionice -c 2 -n 7`
+for BusyBox/Alpine, then `nice -n 10`, or direct ffmpeg; on Windows created with `BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW`). Arguments are completely fixed constants per tier; no
 client input ever reaches ffmpeg. Source paths come from Navidrome's `media_file` + `library` rows, checked with
 `inside_library`, and passed as `file:<absolute path>` with `-nostdin -protocol_whitelist file`.
 
@@ -653,15 +653,18 @@ the blast radius of malformed library files: ffmpeg runs with fixed arguments, n
 no network URLs or playlist indirections can be opened), `-nostdin`, low CPU and I/O priority, bounded concurrency
 (`SONUS_RENDITIONS_CONCURRENCY`, default 8, max 32), a 4 GiB per-output cap, a minimum free disk space guard
 (`SONUS_RENDITIONS_MIN_FREE`, default 5 GB, pausing generation before the shared volume can fill and disrupt
-`navidrome.db`), and `kill_on_drop`. While live on-demand transcodes are active, background concurrency throttles to 1
-and currently requested pending songs jump to the front of the queue.
+`navidrome.db`), and `kill_on_drop`. While live on-demand transcodes are active, background concurrency throttles to 1;
+when a client requests a pending song mid-batch, the worker stops dispatching the remainder of the current batch and puts
+that song first on the next round (after already-in-flight jobs finish), with wakeups rate-limited and HEAD probes excluded.
 
 **Stall timeout and runtime ceiling.** Each background ffmpeg invocation (encoding, EBU R128 loudness measurement, and
 end-to-end decode verification) emits `-progress pipe:1`. The 120 s `STALL_TIMEOUT` resets only when parsed progress
 strictly advances (`out_time_us`/`out_time_ms` or `total_size` increases, or `progress=end` arrives) or when the output
 file grows on disk—stderr output and repeated unchanged heartbeats (emitted every 0.5 s by ffmpeg 7) do not refresh the
-timer. Every job also has an absolute wall-clock ceiling (`max(3 × track duration + 5 min, 10 min)`, or 30 min when
-duration is unknown). Legitimate long tracks run to completion while hung or runaway processes are killed.
+timer. Every job also has an absolute wall-clock ceiling (`max(3 × track duration + 5 min, 10 min)`, or 60 min when
+duration is unknown). Legitimate long tracks run to completion while hung or runaway processes are killed. Non-deterministic
+failures (process/wrapper errors, OOM kills, disk-full or I/O errors) retry with backoff up to 3 attempts instead of failing
+permanently on attempt 1; permanently failed entries can be requeued with `sonus-server renditions-retry-failed`.
 
 **Disk free-space FFI.** `available_disk_bytes` uses two narrow `#[allow(unsafe_code)]` platform FFI calls (`libc::statvfs`
 on Unix and `GetDiskFreeSpaceExW` on Windows, with no pointer arithmetic beyond NUL-terminated paths and stack-allocated

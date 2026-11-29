@@ -29,8 +29,13 @@ When the playback library is disabled (default), `sonusRenditions` is not advert
 - When `sonusQuality` is omitted, the request executes the existing Subsonic `stream` behavior unchanged.
 - When `sonusQuality` names an invalid value, the server responds with Subsonic error `0` (`invalid parameter 'sonusQuality'`).
 - When the requested rendition is not ready yet (still generating, failed health check, or feature disabled), the server transparently falls back to the existing raw/on-demand transcoding path: it honours any client-supplied `format`/`maxBitRate`, transcodes pending lossy tiers (`veryHigh`/`high`/`normal`) on the fly to that tier's bit rate, and serves/transcodes client-unplayable lossy sources (e.g. WMA/MPC) via `high` Opus or on-the-fly transcoding instead of returning an unplayable raw file.
-- All served renditions emit a strong `ETag` (`"<source-version>-<tier|original|transcode>"`) and support HTTP `Range`, `HEAD`, `If-Range`, `If-Match`, `If-None-Match`, and date preconditions (`Accept-Ranges: bytes`).
-- `timeOffset` is ignored when serving pre-generated renditions (clients seek with HTTP `Range` requests instead); `timeOffset` continues to apply when falling back to on-demand transcoding.
+- All `sonusQuality` responses emit a strong `ETag` distinguishing each representation:
+  - ready rendition: `"<source-version>-<tier>-<rendition-version>"`
+  - original file: `"<source-version>-original"`
+  - live transcode: `"<source-version>-tx-<12-hex-param-hash>"` (hashes format, bit rate, sample rate, bit depth, channels, and `timeOffset`)
+  Ready renditions, original files, and completed cached transcodes support HTTP `Range` (`Accept-Ranges: bytes`), `HEAD`, `If-Range` (strong ETag only; HTTP-date `If-Range` is treated as mismatch on `sonusQuality` URLs so representations are never spliced), `If-Match`, `If-None-Match`, and date preconditions. Uncached live transcodes emit `Accept-Ranges: none`, answer `HEAD` directly without spawning ffmpeg, and honor `If-Match` / `If-None-Match`.
+- `timeOffset`: when `timeOffset > 0` is supplied on a `sonusQuality` request (and `ffmpeg` is available), the server always live-transcodes from `-ss <timeOffset>` and responds with `X-Sonus-Quality: transcode` (even if a pre-generated rendition is already ready), so a client that began playing a pending live transcode never restarts from `0:00` if the rendition finishes before a seek. Clients should omit `timeOffset` and seek with HTTP `Range` requests whenever a seekable rendition or original is available. Requests without `sonusQuality` keep the exact legacy behavior unchanged.
+- Lossless classification of `.m4a` / `.mp4` files: when Navidrome's `media_file.codec` is populated (e.g. `alac` vs `aac`) or `probe_data` contains a `"codec"` (requires `DevEnableMediaFileProbe` in Navidrome), that codec is authoritative. When both are empty, the server falls back to `bit_rate >= 400` kbps, which may classify high-bitrate multichannel AAC (`>= 400` kbps) as lossless or very quiet/mono ALAC (`< 400` kbps) as lossy.
 - Opus renditions are always served with `Content-Type: audio/ogg` (not `audio/opus`) so browsers (`HTMLAudioElement`), ExoPlayer, and native clients all accept them uniformly.
 
 ### Response Headers
@@ -115,7 +120,7 @@ Returns available ready renditions and EBU R128 loudness measurements for one or
 
 ### `getSonusLibraryHealth`
 
-Admin-only endpoint returning playback library progress counts and the health-check issue list (songs whose source failed decoding or whose rendition duration differed from the source by more than 0.1 s).
+Admin-only endpoint returning playback library progress counts and the health-check issue list: permanently failed items (`"state": "failed"`, e.g. songs whose source failed decoding or whose rendition duration differed from the source by more than 0.1 s) and playable renditions generated with non-fatal source warnings (`"state": "warning"`, e.g. trailing garbage in an MP3).
 
 **Authorization**
 - Requires an admin user. Non-admin users receive Subsonic error `50` (`User is not authorized for the given operation`).

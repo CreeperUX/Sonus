@@ -105,7 +105,7 @@ pub fn stream(scope: &Scope) -> Result<Reply, QueryError> {
         }
         return Ok(serve_raw(song, scope.http_method, scope.headers, Vec::new(), None, false));
     }
-    Ok(transcoded(song, &request, offset, scope, &find, Vec::new(), None, false))
+    Ok(transcoded(song, &request, offset, scope, &find, Vec::new(), None, false, None))
 }
 
 /// Computes a stable version identifier for a song's current on-disk file (used for strong ETags).
@@ -138,6 +138,98 @@ fn transcode_etag(source_ver: &str, request: &transcode::Request, offset: i64) -
     format!("\"{source_ver}-tx-{hash}\"")
 }
 
+/// Builds a non-raw transcode `Request` for a `sonusQuality` request with `timeOffset > 0` when `resolve_request`
+/// would otherwise direct-play from byte 0 (ignoring `timeOffset`).
+fn offset_transcode_request(
+    song: &Song,
+    explicit_format: bool,
+    format: &str,
+    max_bit_rate: i64,
+    lookup_tier: Option<Tier>,
+    lossless_src: bool,
+    ready_source: Option<&crate::renditions::ledger::Row>,
+) -> transcode::Request {
+    let channels = ready_source.map(|r| i64::from(r.channels)).filter(|&c| c > 0).unwrap_or(song.channels).max(0);
+    let sample_rate = ready_source.map(|r| i64::from(r.sample_rate)).filter(|&s| s > 0).unwrap_or(song.sample_rate).max(0);
+    let bit_depth = ready_source.map(|r| i64::from(r.bit_depth)).filter(|&b| b > 0).or(song.bit_depth).unwrap_or(0).max(0);
+
+    let req_fmt = if explicit_format {
+        match format.to_ascii_lowercase().as_str() {
+            "mp3" => "mp3",
+            "opus" => "opus",
+            "aac" => "aac",
+            "flac" if lossless_src => "flac",
+            _ => "opus",
+        }
+    } else if lookup_tier.and_then(Tier::target_bitrate_kbps).is_some() {
+        "opus"
+    } else if lossless_src {
+        if ready_source.is_none() && renditions::is_dsd_source(&song.suffix, &song.codec) { "opus" } else { "flac" }
+    } else {
+        "opus"
+    };
+
+    let tier_cap = lookup_tier.and_then(Tier::target_bitrate_kbps).map(i64::from).unwrap_or(0);
+    match req_fmt {
+        "flac" => transcode::Request { format: "flac".into(), bit_rate: 0, sample_rate, bit_depth: if bit_depth >= 16 { bit_depth } else { 16 }, channels },
+        "mp3" => {
+            let mut br = if max_bit_rate > 0 {
+                max_bit_rate
+            } else if tier_cap > 0 {
+                tier_cap
+            } else if song.bit_rate > 0 {
+                song.bit_rate.min(320)
+            } else {
+                192
+            };
+            if tier_cap > 0 {
+                br = br.min(tier_cap);
+            }
+            transcode::Request {
+                format: "mp3".into(),
+                bit_rate: br,
+                sample_rate: if sample_rate > 48_000 { 48_000 } else { sample_rate },
+                bit_depth: 0,
+                channels: if channels > 2 { 2 } else { channels },
+            }
+        }
+        "aac" => {
+            let mut br = if max_bit_rate > 0 {
+                max_bit_rate
+            } else if tier_cap > 0 {
+                tier_cap
+            } else if song.bit_rate > 0 {
+                song.bit_rate.min(256)
+            } else {
+                256
+            };
+            if tier_cap > 0 {
+                br = br.min(tier_cap);
+            }
+            transcode::Request {
+                format: "aac".into(),
+                bit_rate: br,
+                sample_rate: if sample_rate > 96_000 { 96_000 } else { sample_rate },
+                bit_depth: 0,
+                channels,
+            }
+        }
+        _ => {
+            let default_br = if tier_cap > 0 {
+                tier_cap
+            } else if lossless_src {
+                256
+            } else if song.bit_rate > 0 {
+                song.bit_rate.clamp(96, 256)
+            } else {
+                160
+            };
+            let br = if max_bit_rate > 0 { max_bit_rate.min(default_br) } else { default_br };
+            transcode::Request { format: "opus".into(), bit_rate: br, sample_rate: 48_000, bit_depth: 0, channels: if channels > 8 { 8 } else { channels } }
+        }
+    }
+}
+
 /// Serves a `stream` request that carries `sonusQuality=...` (`docs/protocol/renditions.md`).
 fn stream_with_quality(
     song: &Song,
@@ -159,6 +251,8 @@ fn stream_with_quality(
     let explicit_format = !format.is_empty() && !format.eq_ignore_ascii_case("raw");
     let version = source_version(song);
     let orig_etag = strong_etag(&version, "original");
+    let want_offset_transcode = offset > 0 && scope.transcoder.available();
+    let mut ready_source: Option<(crate::renditions::ledger::Row, PathBuf)> = None;
 
     let lookup_tier = match quality {
         Quality::Original => {
@@ -171,7 +265,7 @@ fn stream_with_quality(
                     default_downsampling_format: &scope.options.default_downsampling_format,
                     find: &find,
                 };
-                let request = transcode::resolve_request(song, format, max_bit_rate, &cx);
+                let request = transcode::resolve_request_for_quality(song, format, max_bit_rate, &cx);
                 if !request.is_raw() {
                     let extra = quality_headers(
                         "transcode",
@@ -182,27 +276,32 @@ fn stream_with_quality(
                         has_origin,
                     );
                     let etag = transcode_etag(&version, &request, offset);
-                    return Ok(transcoded(song, &request, offset, scope, &find, extra, Some(&etag), true));
+                    return Ok(transcoded(song, &request, offset, scope, &find, extra, Some(&etag), true, None));
                 }
             }
-            if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
-                return Ok(Reply::Redirect(link));
+            if want_offset_transcode {
+                // Honor timeOffset > 0 via live transcode instead of serving byte 0 (review3 1.2).
+                None
+            } else {
+                if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
+                    return Ok(Reply::Redirect(link));
+                }
+                return Ok(serve_raw(song, scope.http_method, scope.headers, source_headers(), Some(&orig_etag), true));
             }
-            return Ok(serve_raw(song, scope.http_method, scope.headers, source_headers(), Some(&orig_etag), true));
         }
         Quality::Tier(tier) => {
             let lossless_src = renditions::is_lossless_song(&song.suffix, &song.codec, song.bit_depth, song.bit_rate, &song.probe_data);
             let unplayable_lossy = !lossless_src && renditions::is_unplayable_lossy_source(&song.suffix, &song.codec);
             // Playable lossy original (e.g. MP3, AAC, Ogg, Opus) asked at lossless or veryHigh: serve original
-            // directly unless the client explicitly asked for a different transcode format.
+            // directly unless the client explicitly asked for a different transcode format or a non-zero timeOffset.
             if !lossless_src && !unplayable_lossy && matches!(tier, Tier::Lossless | Tier::VeryHigh) {
-                if !(explicit_format && !format.eq_ignore_ascii_case(&song.suffix)) {
+                if !want_offset_transcode && !(explicit_format && !format.eq_ignore_ascii_case(&song.suffix)) {
                     if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
                         return Ok(Reply::Redirect(link));
                     }
                     return Ok(serve_raw(song, scope.http_method, scope.headers, source_headers(), Some(&orig_etag), true));
                 }
-                // Client explicitly requested transcoding to another format; fall through to transcode fallback.
+                // Client explicitly requested transcoding to another format or timeOffset > 0; fall through.
                 None
             } else {
                 // Unplayable lossy originals (WMA/MPC) have no lossless/veryHigh rendition; serve `high` Opus instead.
@@ -212,40 +311,50 @@ fn stream_with_quality(
                         if let Ok(stamp) = crate::mirror::s3::Stamp::of(&file_of(song)) {
                             let ver = stamp.version();
                             if let Some((row, path)) = renditions.ready_file(&song.id, &ver, target_tier) {
-                                if let Ok(file) = std::fs::File::open(&path) {
-                                    let stored = song_time(song).ok().flatten();
-                                    let duration = if song.duration > 0.0 {
-                                        song.duration
-                                    } else if row.sample_rate > 0 {
-                                        row.total_samples as f64 / row.sample_rate as f64
-                                    } else {
-                                        0.0
-                                    };
-                                    let br = renditions::api::rendition_bitrate_kbps(row.tier, row.file_size, row.total_samples, row.sample_rate);
-                                    let extra = quality_headers(
-                                        row.tier.as_str(),
-                                        &row.format,
-                                        (row.sample_rate > 0).then_some(row.sample_rate),
-                                        (row.bit_depth > 0).then_some(row.bit_depth),
-                                        (br > 0).then_some(br),
-                                        has_origin,
-                                    );
-                                    let etag = rendition_etag(&ver, row.tier, &path, row.file_size);
-                                    return Ok(serve_file(
-                                        file,
-                                        target_tier.content_type(),
-                                        duration,
-                                        stored,
-                                        scope.http_method,
-                                        scope.headers,
-                                        extra,
-                                        Some(&etag),
-                                        true,
-                                    ));
+                                if !want_offset_transcode {
+                                    if let Ok(file) = std::fs::File::open(&path) {
+                                        let stored = song_time(song).ok().flatten();
+                                        let duration = if song.duration > 0.0 {
+                                            song.duration
+                                        } else if row.sample_rate > 0 {
+                                            row.total_samples as f64 / row.sample_rate as f64
+                                        } else {
+                                            0.0
+                                        };
+                                        let br = renditions::api::rendition_bitrate_kbps(row.tier, row.file_size, row.total_samples, row.sample_rate);
+                                        let extra = quality_headers(
+                                            row.tier.as_str(),
+                                            &row.format,
+                                            (row.sample_rate > 0).then_some(row.sample_rate),
+                                            (row.bit_depth > 0).then_some(row.bit_depth),
+                                            (br > 0).then_some(br),
+                                            has_origin,
+                                        );
+                                        let etag = rendition_etag(&ver, row.tier, &path, row.file_size);
+                                        return Ok(serve_file(
+                                            file,
+                                            target_tier.content_type(),
+                                            duration,
+                                            stored,
+                                            scope.http_method,
+                                            scope.headers,
+                                            extra,
+                                            Some(&etag),
+                                            true,
+                                        ));
+                                    }
+                                } else if target_tier == Tier::Lossless {
+                                    // Seeking a ready lossless rendition with timeOffset > 0: transcode from the
+                                    // clean seekable FLAC rendition (preserving DSD FIR filtering) at `-ss offset`.
+                                    ready_source = Some((row, path));
+                                } else if renditions::is_dsd_source(&song.suffix, &song.codec) {
+                                    ready_source = renditions.ready_file(&song.id, &ver, Tier::Lossless);
                                 }
+                            } else if scope.http_method != "HEAD" {
+                                // Requested rendition is not ready yet: bump this song to the front of the background queue
+                                // (skip HEAD probes so metadata checks never amplify worker wakeups).
+                                renditions.prioritize(&song.id);
                             }
-                            // Requested rendition is not ready yet: bump this song to the front of the background queue.
-                            renditions.prioritize(&song.id);
                         }
                     }
                 }
@@ -254,8 +363,9 @@ fn stream_with_quality(
         }
     };
 
-    // Requested rendition is not ready (or playback library disabled): honour client format=/maxBitRate=, and for
-    // pending lossy tiers or unplayable source formats transcode on-the-fly instead of sending raw/unplayable files.
+    // Requested rendition is not ready (or playback library disabled, or timeOffset > 0): honour client
+    // format=/maxBitRate=, and for pending lossy tiers, unplayable sources, or non-zero timeOffset transcode
+    // on-the-fly instead of sending raw/unplayable files or resetting playback to 0:00.
     let forced = if player.transcoding_id.is_empty() {
         None
     } else {
@@ -288,8 +398,9 @@ fn stream_with_quality(
     } else if scope.transcoder.available() {
         if let Some(tier_kbps) = lookup_tier.and_then(Tier::target_bitrate_kbps) {
             let tier_kbps = i64::from(tier_kbps);
-            // Avoid re-encoding playable lossy sources that are already at or below the requested tier bitrate.
-            if lossless_src || unplayable_lossy || song.bit_rate <= 0 || song.bit_rate > tier_kbps {
+            // Avoid re-encoding playable lossy sources that are already at or below the requested tier bitrate
+            // unless timeOffset > 0 requires starting at an offset.
+            if want_offset_transcode || lossless_src || unplayable_lossy || song.bit_rate <= 0 || song.bit_rate > tier_kbps {
                 let cap = if max_bit_rate > 0 { max_bit_rate.min(tier_kbps) } else { tier_kbps };
                 ("opus", cap)
             } else {
@@ -306,7 +417,10 @@ fn stream_with_quality(
         (format, max_bit_rate)
     };
 
-    let request = transcode::resolve_request(song, eff_format, eff_max_bit_rate, &cx);
+    let mut request = transcode::resolve_request_for_quality(song, eff_format, eff_max_bit_rate, &cx);
+    if want_offset_transcode && request.is_raw() {
+        request = offset_transcode_request(song, explicit_format, format, max_bit_rate, lookup_tier, lossless_src, ready_source.as_ref().map(|(r, _)| r));
+    }
     if request.is_raw() {
         if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
             return Ok(Reply::Redirect(link));
@@ -322,7 +436,7 @@ fn stream_with_quality(
         has_origin,
     );
     let etag = transcode_etag(&version, &request, offset);
-    Ok(transcoded(song, &request, offset, scope, &find, extra, Some(&etag), true))
+    Ok(transcoded(song, &request, offset, scope, &find, extra, Some(&etag), true, ready_source.as_ref().map(|(_, p)| p.as_path())))
 }
 
 /// Builds `X-Sonus-*` response headers describing the audio stream delivered for a `sonusQuality` request.
@@ -431,6 +545,7 @@ fn transcoded(
     mut extra: Vec<(HeaderName, HeaderValue)>,
     etag: Option<&str>,
     self_contained: bool,
+    source_override: Option<&Path>,
 ) -> Reply {
     if !transcode::is_default_command(&request.format, &transcode::command_for(&request.format, find)) {
         return Reply::Navidrome("a transcoding with a command of its own, which only Navidrome runs");
@@ -438,17 +553,22 @@ fn transcoded(
     if !scope.transcoder.available() {
         return Reply::Navidrome("no ffmpeg found: Navidrome's error");
     }
-    if !inside_library(&song.path) {
-        return Reply::Navidrome("a song whose stored path leaves its library's folder");
-    }
-    let path = file_of(song);
+    let path = match source_override {
+        Some(p) => p.to_path_buf(),
+        None => {
+            if !inside_library(&song.path) {
+                return Reply::Navidrome("a song whose stored path leaves its library's folder");
+            }
+            file_of(song)
+        }
+    };
     if !path.is_file() {
         return Reply::Navidrome("the song's file is not there: Navidrome's error");
     }
     let Some(content_type) = entities::content_type(&request.format) else { return Reply::Navidrome("a format without a content type") };
     let Ok(stored) = song_time(song) else { return Reply::Navidrome("a song's time this server does not read as Go does") };
     // streamJob.Key(): a new entry once the song's row changes
-    let key = format!(
+    let mut key = format!(
         "{}.{}.{}.{}.{}.{}.{}.{}",
         song.id,
         song.updated_at.as_deref().unwrap_or(""),
@@ -459,30 +579,35 @@ fn transcoded(
         request.format,
         offset
     );
+    if source_override.is_some() {
+        key.push_str(".r");
+    }
     if let Some(cached) = scope.transcoder.cached(&key) {
         // a finished transcode is a file: ranges and conditions as for the song's own
         if let Ok(file) = std::fs::File::open(&cached) {
             return serve_file(file, content_type, song.duration, stored, scope.http_method, scope.headers, extra, etag, self_contained);
         }
     }
+    let Some(input) = transcoder::ffmpeg_input(&path) else { return Reply::Navidrome("a path ffmpeg cannot be given") };
+    let Some(ffmpeg_args) = transcode::ffmpeg_args(request, &input, offset) else { return Reply::Navidrome("a format only Navidrome transcodes") };
     let estimate =
         std::str::from_utf8(scope.params.get("estimateContentLength")).map(|v| ["true", "on", "1"].contains(&v.to_lowercase().as_str())).unwrap_or(false);
+    if let Some(tag) = etag {
+        if let Ok(v) = HeaderValue::from_str(tag) {
+            extra.push((header::ETAG, v));
+        }
+    }
     if self_contained {
-        // Evaluate ETag preconditions and answer HEAD directly without spawning ffmpeg on sonusQuality live transcodes.
+        // Evaluate ETag preconditions and answer HEAD directly without spawning ffmpeg on sonusQuality live transcodes
+        // (after validating ffmpeg input & format so HEAD never succeeds where GET would fall back to Navidrome).
         let get_or_head = scope.http_method == "GET" || scope.http_method == "HEAD";
         let text = |name: &HeaderName| scope.headers.get(name).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).unwrap_or_default();
-        let mut etag_header = Vec::new();
-        if let Some(tag) = etag {
-            if let Ok(v) = HeaderValue::from_str(tag) {
-                etag_header.push((header::ETAG, v));
-            }
-        }
         if check_if_match(&text(&header::IF_MATCH), etag) == Check::False {
-            return Reply::Media(Media { status: StatusCode::PRECONDITION_FAILED, headers: etag_header, body: MediaBody::Empty });
+            return Reply::Media(Media { status: StatusCode::PRECONDITION_FAILED, headers: extra, body: MediaBody::Empty });
         }
         if check_if_none_match(&text(&header::IF_NONE_MATCH), etag) == Check::False {
             let status = if get_or_head { StatusCode::NOT_MODIFIED } else { StatusCode::PRECONDITION_FAILED };
-            return Reply::Media(Media { status, headers: etag_header, body: MediaBody::Empty });
+            return Reply::Media(Media { status, headers: extra, body: MediaBody::Empty });
         }
         if scope.http_method == "HEAD" {
             let mut headers = vec![
@@ -491,24 +616,16 @@ fn transcoded(
                 (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
             ];
             headers.extend(extra);
-            headers.extend(etag_header);
             if estimate {
                 headers.push((header::CONTENT_LENGTH, HeaderValue::from(transcode::estimated_length(song.duration, request.bit_rate))));
             }
             return Reply::Media(Media { status: StatusCode::OK, headers, body: MediaBody::Empty });
         }
     }
-    if let Some(tag) = etag {
-        if let Ok(v) = HeaderValue::from_str(tag) {
-            extra.push((header::ETAG, v));
-        }
-    }
-    let Some(input) = transcoder::ffmpeg_input(&path) else { return Reply::Navidrome("a path ffmpeg cannot be given") };
-    let Some(ffmpeg_args) = transcode::ffmpeg_args(request, &input, offset) else { return Reply::Navidrome("a format only Navidrome transcodes") };
     // ffmpeg reads no keyboard and opens nothing but files
     let mut args: Vec<String> = ["-nostdin", "-protocol_whitelist", "file"].map(String::from).to_vec();
     args.extend(ffmpeg_args);
-    let job = transcoder::Job { key, args, flac_duration: song.duration as f32 - offset as f32, user: scope.viewer.id.clone() };
+    let job = transcoder::Job { key, args, flac_duration: (song.duration as f32 - offset as f32).max(0.0), user: scope.viewer.id.clone() };
     Reply::Transcode(Box::new(Pending {
         job,
         content_type,

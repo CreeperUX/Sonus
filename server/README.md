@@ -784,9 +784,10 @@ database untouched.
   directly on `lossless` and `veryHigh`; unplayable lossy sources (e.g. WMA/MPC) serve `high` Opus or transcode;
   pending renditions honour client `format`/`maxBitRate` and transcode pending lossy tiers on the fly. Requests without
   `sonusQuality` are completely unchanged.
-- **Query endpoints**: `getSonusRenditions` (ready renditions and EBU R128 track/album loudness for visible songs) and
-  `getSonusLibraryHealth` (admin-only progress counts and failed health-check list). Advertised as `sonusRenditions`
-  version `1` in `getOpenSubsonicExtensions` when enabled.
+- **Query endpoints & CLI**: `getSonusRenditions` (ready renditions and EBU R128 track/album loudness for visible songs) and
+  `getSonusLibraryHealth` (admin-only progress counts and failed/warning health-check list). Advertised as `sonusRenditions`
+  version `1` in `getOpenSubsonicExtensions` when enabled. CLI commands: `sonus-server renditions-allow-deletions` (releases
+  held deletions) and `sonus-server renditions-retry-failed` (requeues permanently failed renditions and loudness jobs).
 
 ## Sonus Connect version 2
 
