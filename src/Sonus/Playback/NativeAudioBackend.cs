@@ -101,6 +101,10 @@ internal sealed class NativeAudioBackend : IAudioBackend
     private long _trackOriginFrame;
     private double _trackOriginSeconds;
     private int _activeTimeOffsetSeconds;
+    // The metadata of a promoted next song carried on from a new representation, for when its boundary is crossed
+    // (the boundary carries the old one): written by the decode loop, read by the render callback.
+    private volatile StreamMetadata? _promotedMeta;
+    private long _promotedMetaInstance;
     private float _smoothedGain = 1.0f;
 
     // Fallback legacy backend for formats outside the built-in decoders (e.g. M4A/AAC/ALAC/Vorbis)
@@ -139,6 +143,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
     public bool ErrorIsOutputDevice => !_usingFallback && _errorIsOutputDevice;
     public bool ErrorIsNetwork => _usingFallback && _fallback is not null ? _fallback.ErrorIsNetwork : _errorIsNetwork;
     public StreamMetadata? ActiveStream => _usingFallback ? null : _activeStream;
+    public int ActiveTimeOffsetSeconds => _usingFallback && _fallback is not null ? _fallback.ActiveTimeOffsetSeconds : Volatile.Read(ref _activeTimeOffsetSeconds);
 
     public double Volume
     {
@@ -740,10 +745,50 @@ internal sealed class NativeAudioBackend : IAudioBackend
                                 catch (OperationCanceledException) { break; }
                                 catch (StreamRepresentationChangedException ex)
                                 {
-                                    // Representation changed right when promoting B past its 64 KB prefix: let A play
-                                    // out its remaining ring buffer untouched, then reload B cleanly at 0.0 on advance.
                                     var promotedTrack = transitions[^1].NewTrack;
                                     var nextItem = promotedTrack.Tag as EngineItem ?? _queuedNextItem;
+                                    // B's representation changed right as it was promoted past its 64 KB prefix (its
+                                    // rendition got ready while A played: the usual case while the playback library is
+                                    // being made). Nothing of B has been heard, and what B produced so far sits in the
+                                    // ring right after A's end: reopen B on its new representation and carry on from
+                                    // exactly there, so the change stays gapless (review 4 §2.5). It used to let A finish
+                                    // and reload B from 0 on the advance: a gap at the start of B.
+                                    if (nextItem is not null && ReferenceEquals(pipeline.Current, promotedTrack))
+                                    {
+                                        HttpAudioStream? freshHttp = null;
+                                        try
+                                        {
+                                            freshHttp = await HttpAudioStream.OpenAsync(HttpAudioStream.SharedClient, new Uri(nextItem.Url), initialProbeOnly: false, ct: ct)
+                                                .ConfigureAwait(false);
+                                            freshHttp.OnDiagnostic = msg => Log.Write($"[engine] {nextItem.Id}: {msg}");
+                                            var freshMeta = freshHttp.Metadata;
+                                            var freshDec = AudioDecoderFactory.Open(freshHttp, freshMeta.ContentType, ownsStream: true,
+                                                onDiagnostic: msg => Log.Write($"[engine] {nextItem.Id}: {msg}"));
+                                            if (freshDec.CanSeek)
+                                            {
+                                                var openedHttp = freshHttp;
+                                                freshHttp = null; // the decoder owns it now
+                                                double at = pipeline.ContinueCurrentWith(new DecodedTrack(promotedTrack, freshDec, freshMeta));
+                                                _activeHttp = openedHttp;
+                                                // B is not audible yet: its boundary in the ring carries the old
+                                                // representation's metadata, so the new one waits for that boundary
+                                                Volatile.Write(ref _promotedMetaInstance, promotedTrack.InstanceId);
+                                                _promotedMeta = freshMeta;
+                                                Log.Write($"[engine] promote {nextItem.Id} hit representation change ({ex.Message}); carried on from the new one at {at:0.000} s");
+                                                continue;
+                                            }
+                                            freshDec.Dispose();
+                                            freshHttp = null;
+                                        }
+                                        catch (OperationCanceledException) { freshHttp?.Dispose(); break; }
+                                        catch (Exception reopenEx)
+                                        {
+                                            freshHttp?.Dispose();
+                                            Log.Write($"[engine] promote {nextItem.Id}: reopening on the new representation failed ({reopenEx.Message})");
+                                        }
+                                    }
+                                    // Could not carry on (the new one cannot seek, or did not open): let A play out its
+                                    // remaining ring buffer untouched, then reload B cleanly at 0.0 on advance.
                                     Log.Write($"[engine] promote {nextItem?.Id ?? promotedTrack.Id} hit representation change ({ex.Message}); deferring clean reload to track advance");
                                     if (nextItem is not null)
                                     {
@@ -1381,7 +1426,13 @@ internal sealed class NativeAudioBackend : IAudioBackend
                 if (_queuedNextItem?.Id == nextItem.Id) _queuedNextItem = null;
             }
             _duration = b.DurationSeconds > 0 ? b.DurationSeconds : (b.Tag is EngineItem ni ? ni.DurationHint : null);
-            _activeStream = b.Metadata;
+            var promoted = _promotedMeta;
+            if (promoted is not null && Volatile.Read(ref _promotedMetaInstance) == b.TrackInstanceId)
+            {
+                _activeStream = promoted; // B was carried on from a new representation (review 4 §2.5)
+                _promotedMeta = null;
+            }
+            else _activeStream = b.Metadata;
             _activeTimeOffsetSeconds = 0;
             Volatile.Write(ref _trackOriginFrame, b.FrameIndex);
             Volatile.Write(ref _trackOriginSeconds, 0.0);

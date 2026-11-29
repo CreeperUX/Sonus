@@ -155,7 +155,11 @@ impl Worker {
     pub async fn run(self: Arc<Self>) {
         // Probe low-priority wrappers (ionice -t / ionice / nice) once at startup so BusyBox or restricted containers
         // fall back cleanly before any rendition job runs.
-        let _ = low_priority_config();
+        // (it runs the wrappers and waits for them: off the async threads)
+        let _ = tokio::task::spawn_blocking(|| {
+            let _ = low_priority_config();
+        })
+        .await;
         let dir = self.dir.clone();
         let _ = tokio::task::spawn_blocking(move || cleanup_part_files(&dir)).await;
         let mut debounce = ReconcileDebounce::default();

@@ -70,6 +70,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     public bool ErrorIsOutputDevice => false;
     public bool ErrorIsNetwork => _errorIsNetwork;
     public StreamMetadata? ActiveStream => null;
+    public int ActiveTimeOffsetSeconds => Volatile.Read(ref _timeOffsetSec);
 
     public event Action? StateChanged;
     public event Action<string>? Advanced;
@@ -132,8 +133,8 @@ internal sealed class LegacyAudioBackend : IAudioBackend
                     return;
                 }
                 Log.Write($"[engine] {_currentId} failed ({error})");
-                // WMF reports NetworkError for HTTP 404/500 missing files too; keep Legacy skipping missing tracks as before.
-                Fail(_currentId, message, isNetwork: false);
+                // WMF reports NetworkError for HTTP 404/500 missing files too: ask the server whether it is there at all
+                FailAfterCheck(_currentId, message, Url(_list.CurrentItem), error == MediaPlayerError.NetworkError);
             });
         };
         _player.PlaybackSession.PlaybackStateChanged += (s, _) => { var st = s.PlaybackState; Do(() => OnSessionState(st)); };
@@ -158,7 +159,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
             {
                 if (!ReferenceEquals(list, _list)) { Log.Write($"[engine] {id} failed in a list no longer playing ({error.ErrorCode}): ignored"); return; }
                 Log.Write($"[engine] {id} failed ({error.ErrorCode}){(id != _currentId ? ", the preloaded next song" : "")}");
-                Fail(id, Describe(error), isNetwork: false);
+                FailAfterCheck(id, Describe(error), Url(e.Item), error.ErrorCode == MediaPlaybackItemErrorCode.NetworkError);
             });
         };
         return list;
@@ -208,6 +209,40 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     }
 
     private static string? Id(MediaPlaybackItem? item) => item?.Source?.CustomProperties.TryGetValue("id", out var id) == true ? id as string : null;
+    private static string? Url(MediaPlaybackItem? item) => item?.Source?.CustomProperties.TryGetValue("url", out var url) == true ? url as string : null;
+
+    private static readonly HttpClient Probe = new() { Timeout = TimeSpan.FromSeconds(5) };
+
+    /// <summary>A failure Media Foundation calls a network error is one only when the server cannot be reached at all:
+    /// it says NetworkError for a missing file (404, 500) too. A dead network stops playback, as on the new core; a song
+    /// the server refuses is skipped, as before (review 4 §2.7). Other failures fail at once.</summary>
+    private void FailAfterCheck(string? id, string message, string? url, bool mediaFoundationSaysNetwork)
+    {
+        if (!mediaFoundationSaysNetwork || string.IsNullOrEmpty(url)) { Fail(id, message, isNetwork: false); return; }
+        int g = Volatile.Read(ref _generation);
+        _ = Task.Run(async () =>
+        {
+            bool down = await IsServerUnreachableAsync(url);
+            Do(() => { if (g == Volatile.Read(ref _generation)) Fail(id, down ? "网络错误，连不上服务器" : message, isNetwork: down); });
+        });
+    }
+
+    /// <summary>True when a HEAD request to the song cannot reach the server (no route, DNS, refused, timed out, or a
+    /// gateway saying it is down); false when the server answers anything else.</summary>
+    internal static async Task<bool> IsServerUnreachableAsync(string url)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Head, url);
+            using var response = await Probe.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            return response.StatusCode is System.Net.HttpStatusCode.RequestTimeout or System.Net.HttpStatusCode.BadGateway
+                or System.Net.HttpStatusCode.ServiceUnavailable or System.Net.HttpStatusCode.GatewayTimeout;
+        }
+        catch (Exception ex)
+        {
+            return ex is TaskCanceledException || HttpAudioStream.IsNetworkTransportError(ex);
+        }
+    }
     private int CurrentIndex => _list.CurrentItem is { } item ? _list.Items.IndexOf(item) : 0;
 
     private void Remember()
@@ -221,6 +256,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     {
         var source = MediaSource.CreateFromUri(new Uri(e.Url));
         source.CustomProperties["id"] = e.Id;
+        source.CustomProperties["url"] = e.Url;
         // no start time on the item: the position it starts from is set once it is open (ApplyPendingSeek). Both together
         // added up (a song taken over 172 s in started at 344 s, past its end, and the next one played at once).
         var item = new MediaPlaybackItem(source);

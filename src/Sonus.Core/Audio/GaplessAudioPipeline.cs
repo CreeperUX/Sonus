@@ -10,7 +10,7 @@ public sealed class DecodedTrack : IDisposable
     private static long _nextInstanceId;
 
     /// <summary>Unique per-instance token distinguishing consecutive plays of the same song ID (e.g. RepeatTrack).</summary>
-    public long InstanceId { get; } = Interlocked.Increment(ref _nextInstanceId);
+    public long InstanceId { get; private init; } = Interlocked.Increment(ref _nextInstanceId);
     public string Id { get; }
     public IAudioDecoder Decoder { get; }
     public StreamMetadata? Metadata { get; }
@@ -27,6 +27,14 @@ public sealed class DecodedTrack : IDisposable
         Metadata = metadata;
         Tag = tag;
         DurationSeconds = decoder.DurationSeconds;
+    }
+
+    /// <summary>The same play of <paramref name="same"/> (its id, tag and <see cref="InstanceId"/>) carried on by another
+    /// decoder: its stream changed representation mid-play (<see cref="GaplessAudioPipeline.ContinueCurrentWith"/>).</summary>
+    public DecodedTrack(DecodedTrack same, IAudioDecoder decoder, StreamMetadata? metadata)
+        : this(same.Id, decoder, metadata, same.Tag)
+    {
+        InstanceId = same.InstanceId;
     }
 
     public void Dispose() => Decoder.Dispose();
@@ -110,6 +118,23 @@ public sealed class GaplessAudioPipeline : IDisposable
         _next?.Dispose();
         _next = next;
         _nextChannelProvider = next is not null ? BuildChannelProvider(next.Decoder) : null;
+    }
+
+    /// <summary>
+    /// Carries the current track on from <paramref name="replacement"/>, a fresh decoder of the same play (made with
+    /// <see cref="DecodedTrack(DecodedTrack, IAudioDecoder, StreamMetadata?)"/>, so it keeps the track's InstanceId)
+    /// whose stream changed representation mid-play: seeks it to where the current track's decoding has got to, so
+    /// what it produces joins what was already produced. The old decoder is disposed. Returns the position it carries
+    /// on from, in seconds. Used when a preloaded next song's rendition got ready right as it was promoted: nothing of
+    /// it has been heard yet, and the change stays gapless.
+    /// </summary>
+    public double ContinueCurrentWith(DecodedTrack replacement)
+    {
+        double at = DecodedPositionSeconds;
+        var old = _current;
+        _current = replacement;
+        if (!ReferenceEquals(old, replacement)) old?.Dispose();
+        return SeekCurrent(at);
     }
 
     /// <summary>Seeks the current track to <paramref name="seconds"/> and resets the resampler cleanly.</summary>

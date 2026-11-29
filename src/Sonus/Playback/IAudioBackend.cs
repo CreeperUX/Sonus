@@ -20,6 +20,9 @@ internal interface IAudioBackend : IDisposable
     /// <summary>True when <see cref="Error"/> came from a network/transport failure (do not cascade-skip tracks).</summary>
     bool ErrorIsNetwork { get; }
     StreamMetadata? ActiveStream { get; }
+    /// <summary>The server-side <c>timeOffset</c> the playing stream starts at (0: it starts at the song's start). Such a
+    /// stream is never seeked in place: it is asked for again at the new offset.</summary>
+    int ActiveTimeOffsetSeconds { get; }
     double Volume { get; set; }
     bool Muted { get; set; }
     double GainMultiplier { get; set; }
