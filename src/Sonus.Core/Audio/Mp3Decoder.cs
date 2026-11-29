@@ -63,8 +63,9 @@ public sealed class Mp3Decoder : IAudioDecoder
         _xingToc = info.XingToc;
         _xingAudioBytes = info.XingAudioBytes;
 
-        // Rewind to start (or first audio frame if stream is non-seekable and we only read inside header cache)
-        long openOffset = _stream.CanSeek ? 0 : 0;
+        // On seekable streams (e.g. HTTP Range), open directly at the first MPEG audio frame so large embedded
+        // ID3v2 artwork tags are skipped via Range seek instead of being re-downloaded.
+        long openOffset = _stream.CanSeek && _firstAudioOffset > 0 ? _firstAudioOffset : 0;
         if (_stream.Position != openOffset) _stream.Seek(openOffset, SeekOrigin.Begin);
         _mpeg = new MpegFile(new OffsetStream(_stream, openOffset));
 
@@ -99,7 +100,7 @@ public sealed class Mp3Decoder : IAudioDecoder
 
         if (targetSample == 0)
         {
-            ReopenAt(0);
+            ReopenAt(_firstAudioOffset > 0 ? _firstAudioOffset : 0);
             CurrentSample = 0;
             return;
         }
@@ -109,7 +110,7 @@ public sealed class Mp3Decoder : IAudioDecoder
         if (syncedOffset < 0) syncedOffset = estimatedByte;
 
         ReopenAt(syncedOffset);
-        CurrentSample = targetSample;
+        CurrentSample = EstimateSampleFromByteOffset(syncedOffset, targetSample);
     }
 
     public int ReadFloats(Span<float> dest)
@@ -152,7 +153,11 @@ public sealed class Mp3Decoder : IAudioDecoder
                 if (CorruptedFramesSkipped <= 5 || CorruptedFramesSkipped % 50 == 0)
                     OnDiagnostic?.Invoke($"MP3 bad frame skipped (#{CorruptedFramesSkipped} at sample {CurrentSample}): {ex.Message}");
 
-                if (!_stream.CanSeek) return 0;
+                if (!_stream.CanSeek)
+                {
+                    if (!TryResyncNonSeekableStream()) return 0;
+                    continue;
+                }
                 long resumeFrom = Math.Max(posBefore + 1, _stream.Position);
                 long nextFrame = FindNextValidFrameOffset(resumeFrom, maxScanBytes: 64 * 1024);
                 if (nextFrame < 0 || nextFrame <= posBefore) return 0;
@@ -191,6 +196,65 @@ public sealed class Mp3Decoder : IAudioDecoder
             return Math.Clamp(est, _firstAudioOffset, Math.Max(_firstAudioOffset, _stream.Length - 4));
         }
         return _firstAudioOffset;
+    }
+
+    private long EstimateSampleFromByteOffset(long byteOffset, long fallbackSample)
+    {
+        if (byteOffset <= _firstAudioOffset) return 0;
+        long totalBytes = Math.Max(0, _stream.Length - _firstAudioOffset);
+        if (totalBytes <= 0) return fallbackSample;
+        long audioOffset = byteOffset - _firstAudioOffset;
+
+        if (_xingToc is not null && _totalSamples > 0)
+        {
+            long audioSpan = _xingAudioBytes > 0 ? Math.Min(_xingAudioBytes, totalBytes) : totalBytes;
+            if (audioSpan <= 0) return fallbackSample;
+            double targetFx = Math.Clamp(audioOffset * 256.0 / audioSpan, 0.0, 256.0);
+            int idx = 0;
+            while (idx + 1 < 100 && _xingToc[idx + 1] <= targetFx) idx++;
+            double fa = _xingToc[idx];
+            double fb = idx + 1 < 100 ? _xingToc[idx + 1] : 256.0;
+            double frac = fb > fa ? Math.Clamp((targetFx - fa) / (fb - fa), 0.0, 1.0) : 0.0;
+            double pct = (idx + frac) / 100.0;
+            return Math.Clamp((long)Math.Round(pct * _totalSamples), 0, _totalSamples);
+        }
+
+        if (_firstBitrateBps > 0 && SampleRate > 0)
+        {
+            long est = (long)Math.Round(audioOffset * 8.0 / _firstBitrateBps * SampleRate);
+            return _totalSamples > 0 ? Math.Clamp(est, 0, _totalSamples) : Math.Max(0, est);
+        }
+
+        if (_totalSamples > 0)
+            return Math.Clamp((long)Math.Round((double)audioOffset / totalBytes * _totalSamples), 0, _totalSamples);
+        return fallbackSample;
+    }
+
+    private bool TryResyncNonSeekableStream()
+    {
+        // Scan forward sequentially up to 64 KB for two consecutive valid MPEG frames, then prepend the matched
+        // bytes back in front of the live stream so NLayer resumes decoding cleanly without truncating the track.
+        byte[] scan = new byte[64 * 1024];
+        int filled = 0;
+        while (filled < scan.Length)
+        {
+            int n = _stream.Read(scan, filled, Math.Min(4096, scan.Length - filled));
+            if (n == 0) break;
+            filled += n;
+            for (int i = 0; i + 4 <= filled; i++)
+            {
+                if (!TryParseFrameHeader(scan, i, out var hdr)) continue;
+                if (SampleRate > 0 && hdr.SampleRate != SampleRate) continue;
+                if (hdr.FrameLength < 4 || i + hdr.FrameLength + 4 > filled) continue;
+                if (!TryParseFrameHeader(scan, i + hdr.FrameLength, out var nextHdr) || nextHdr.SampleRate != hdr.SampleRate)
+                    continue;
+                byte[] remainder = scan.AsSpan(i, filled - i).ToArray();
+                _mpeg.Dispose();
+                _mpeg = new MpegFile(new PrependStream(remainder, _stream));
+                return true;
+            }
+        }
+        return false;
     }
 
     private void ReopenAt(long byteOffset)
@@ -258,75 +322,85 @@ public sealed class Mp3Decoder : IAudioDecoder
             scanStart = 10L + tagSize + (hasFooter ? 10 : 0);
         }
 
-        if (stream.CanSeek)
+        var http = stream as HttpAudioStream;
+        bool prevProbe = http?.ProbeMode ?? false;
+        if (http is not null && scanStart >= 64 * 1024) http.ProbeMode = true;
+        try
         {
-            if (scanStart < stream.Length) stream.Seek(scanStart, SeekOrigin.Begin);
-            else stream.Seek(0, SeekOrigin.Begin);
-        }
-        else if (scanStart == 0)
-        {
-            // Non-seekable stream: HttpAudioStream allows rewinding inside its 128 KB header prefix
-            stream.Seek(0, SeekOrigin.Begin);
-        }
-        else
-        {
-            // Non-seekable with ID3v2: only skip if inside the pinned prefix so rewind to 0 still works
-            if (scanStart <= 64 * 1024) stream.Seek(scanStart, SeekOrigin.Begin);
-            else { stream.Seek(0, SeekOrigin.Begin); scanStart = 0; }
-        }
-
-        byte[] buf = new byte[16 * 1024];
-        int got = ReadUpTo(stream, buf);
-        for (int i = 0; i + 4 <= got; i++)
-        {
-            if (!TryParseFrameHeader(buf, i, out var hdr)) continue;
-            // Confirm consecutive frame sync when inside buffer so random bytes don't fool us
-            if (hdr.FrameLength >= 4 && i + hdr.FrameLength + 4 <= got)
+            if (stream.CanSeek)
             {
-                if (!TryParseFrameHeader(buf, i + hdr.FrameLength, out var nextHdr) || nextHdr.SampleRate != hdr.SampleRate)
-                    continue;
+                if (scanStart < stream.Length) stream.Seek(scanStart, SeekOrigin.Begin);
+                else stream.Seek(0, SeekOrigin.Begin);
+            }
+            else if (scanStart == 0)
+            {
+                // Non-seekable stream: HttpAudioStream allows rewinding inside its 128 KB header prefix
+                stream.Seek(0, SeekOrigin.Begin);
+            }
+            else
+            {
+                // Non-seekable with ID3v2: only skip if inside the pinned prefix so rewind to 0 still works
+                if (scanStart <= 64 * 1024) stream.Seek(scanStart, SeekOrigin.Begin);
+                else { stream.Seek(0, SeekOrigin.Begin); scanStart = 0; }
             }
 
-            long firstOffset = scanStart + i;
-            long headerFrames = 0;
-            long xingBytes = 0;
-            byte[]? toc = null;
-
-            // Check Xing / Info header inside first Layer III frame
-            int sideInfoLen = hdr.MpegVersion == 1 ? (hdr.Channels == 1 ? 17 : 32) : (hdr.Channels == 1 ? 9 : 17);
-            int xingPos = i + 4 + sideInfoLen;
-            if (xingPos + 8 <= got &&
-                ((buf[xingPos] == (byte)'X' && buf[xingPos + 1] == (byte)'i' && buf[xingPos + 2] == (byte)'n' && buf[xingPos + 3] == (byte)'g') ||
-                 (buf[xingPos] == (byte)'I' && buf[xingPos + 1] == (byte)'n' && buf[xingPos + 2] == (byte)'f' && buf[xingPos + 3] == (byte)'o')))
+            byte[] buf = new byte[16 * 1024];
+            int got = ReadUpTo(stream, buf);
+            for (int i = 0; i + 4 <= got; i++)
             {
-                uint flags = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(xingPos + 4, 4));
-                int cursor = xingPos + 8;
-                if ((flags & 0x01) != 0 && cursor + 4 <= got)
+                if (!TryParseFrameHeader(buf, i, out var hdr)) continue;
+                // Confirm consecutive frame sync when inside buffer so random bytes don't fool us
+                if (hdr.FrameLength >= 4 && i + hdr.FrameLength + 4 <= got)
                 {
-                    headerFrames = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(cursor, 4));
-                    cursor += 4;
+                    if (!TryParseFrameHeader(buf, i + hdr.FrameLength, out var nextHdr) || nextHdr.SampleRate != hdr.SampleRate)
+                        continue;
                 }
-                if ((flags & 0x02) != 0 && cursor + 4 <= got)
+
+                long firstOffset = scanStart + i;
+                long headerFrames = 0;
+                long xingBytes = 0;
+                byte[]? toc = null;
+
+                // Check Xing / Info header inside first Layer III frame
+                int sideInfoLen = hdr.MpegVersion == 1 ? (hdr.Channels == 1 ? 17 : 32) : (hdr.Channels == 1 ? 9 : 17);
+                int xingPos = i + 4 + sideInfoLen;
+                if (xingPos + 8 <= got &&
+                    ((buf[xingPos] == (byte)'X' && buf[xingPos + 1] == (byte)'i' && buf[xingPos + 2] == (byte)'n' && buf[xingPos + 3] == (byte)'g') ||
+                     (buf[xingPos] == (byte)'I' && buf[xingPos + 1] == (byte)'n' && buf[xingPos + 2] == (byte)'f' && buf[xingPos + 3] == (byte)'o')))
                 {
-                    xingBytes = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(cursor, 4));
-                    cursor += 4;
+                    uint flags = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(xingPos + 4, 4));
+                    int cursor = xingPos + 8;
+                    if ((flags & 0x01) != 0 && cursor + 4 <= got)
+                    {
+                        headerFrames = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(cursor, 4));
+                        cursor += 4;
+                    }
+                    if ((flags & 0x02) != 0 && cursor + 4 <= got)
+                    {
+                        xingBytes = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(cursor, 4));
+                        cursor += 4;
+                    }
+                    if ((flags & 0x04) != 0 && cursor + 100 <= got)
+                    {
+                        toc = buf.AsSpan(cursor, 100).ToArray();
+                    }
                 }
-                if ((flags & 0x04) != 0 && cursor + 100 <= got)
+                else if (i + 36 + 18 <= got &&
+                         buf[i + 36] == (byte)'V' && buf[i + 37] == (byte)'B' && buf[i + 38] == (byte)'R' && buf[i + 39] == (byte)'I')
                 {
-                    toc = buf.AsSpan(cursor, 100).ToArray();
+                    xingBytes = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(i + 36 + 10, 4));
+                    headerFrames = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(i + 36 + 14, 4));
                 }
-            }
-            else if (i + 36 + 18 <= got &&
-                     buf[i + 36] == (byte)'V' && buf[i + 37] == (byte)'B' && buf[i + 38] == (byte)'R' && buf[i + 39] == (byte)'I')
-            {
-                xingBytes = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(i + 36 + 10, 4));
-                headerFrames = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(i + 36 + 14, 4));
+
+                return new HeaderProbeInfo(firstOffset, hdr.BitrateBps, hdr.SampleRate, hdr.Channels, hdr.SamplesPerFrame, headerFrames, xingBytes, toc);
             }
 
-            return new HeaderProbeInfo(firstOffset, hdr.BitrateBps, hdr.SampleRate, hdr.Channels, hdr.SamplesPerFrame, headerFrames, xingBytes, toc);
+            return new HeaderProbeInfo(0, 0, 0, 0, 1152, 0, 0, null);
         }
-
-        return new HeaderProbeInfo(0, 0, 0, 0, 1152, 0, 0, null);
+        finally
+        {
+            if (http is not null) http.ProbeMode = prevProbe;
+        }
     }
 
     private static bool TryParseFrameHeader(ReadOnlySpan<byte> buf, int offset, out MpegFrameHeader header)
@@ -413,6 +487,36 @@ public sealed class Mp3Decoder : IAudioDecoder
         public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
         public override int Read(Span<byte> buffer) => inner.Read(buffer);
         public override long Seek(long offset, SeekOrigin seekOrigin) => throw new NotSupportedException();
+        public override void Flush() { }
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    /// <summary>Feeds a resynced byte prefix before continuing sequentially from the underlying live stream.</summary>
+    private sealed class PrependStream(byte[] prefix, Stream tail) : Stream
+    {
+        private int _prefixPos;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => _prefixPos; set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (_prefixPos < prefix.Length)
+            {
+                int take = Math.Min(buffer.Length, prefix.Length - _prefixPos);
+                prefix.AsSpan(_prefixPos, take).CopyTo(buffer[..take]);
+                _prefixPos += take;
+                return take;
+            }
+            return tail.Read(buffer);
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void Flush() { }
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();

@@ -438,6 +438,7 @@ public sealed class FlacDecoder : IAudioDecoder
         frameFirstSample = CurrentSample;
         int resyncLimit = 256 * 1024;
         int minFrameBuf = MaxFrameSize > 0 ? Math.Min(MaxFrameSize, _buf.Length) : 65536;
+        long expandedAtStreamOffset = -1;
         while (true)
         {
             if (!EnsureBuffered(minFrameBuf))
@@ -513,12 +514,15 @@ public sealed class FlacDecoder : IAudioDecoder
                 }
             }
 
-            // If MaxFrameSize was unspecified (0) and the frame simply exceeded our initial 64 KB window
-            // (e.g. a large hi-res verbatim frame), pull more bytes up to _buf.Length and retry before marking corrupt.
-            if (MaxFrameSize == 0 && span.Length < _buf.Length && _bufLen - frameStart < _buf.Length)
+            // If MaxFrameSize was unspecified (0) and a legitimate large frame exceeded our initial window, pull at most
+            // one 64 KB increment at this offset (never filling all 512 KB on every corrupt resync byte).
+            long absFrameStart = _bufStreamStart + frameStart;
+            if (MaxFrameSize == 0 && absFrameStart != expandedAtStreamOffset && _bufLen - frameStart < _buf.Length)
             {
+                expandedAtStreamOffset = absFrameStart;
+                int targetWindow = Math.Min(_buf.Length, Math.Max(64 * 1024, (_bufLen - frameStart) + 64 * 1024));
                 int prevLen = _bufLen - frameStart;
-                if (EnsureBuffered(_buf.Length) || (_bufLen - _bufPos) > prevLen)
+                if (EnsureBuffered(targetWindow) || (_bufLen - _bufPos) > prevLen)
                     continue;
             }
 

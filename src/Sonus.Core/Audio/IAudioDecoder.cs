@@ -31,10 +31,21 @@ public sealed record StreamMetadata(
     string? Format = null,
     int? SampleRate = null,
     int? BitDepth = null,
-    int? BitRate = null);
+    int? BitRate = null,
+    string? ETag = null);
 
 /// <summary>Thrown when a stream's container or codec is outside the built-in decoders (e.g. M4A/AAC/Vorbis).</summary>
 public sealed class UnsupportedAudioFormatException(string message) : NotSupportedException(message);
+
+/// <summary>
+/// Thrown when an <c>If-Range</c> request returns HTTP 200 with a different <c>ETag</c> (for example, a pending
+/// rendition finished generating on the server while streaming the original), signalling the backend to reload
+/// cleanly from the current position instead of splicing incompatible byte streams.
+/// </summary>
+public sealed class StreamRepresentationChangedException(string message) : IOException(message);
+
+/// <summary>Thrown when a server ignores a Range header at a non-zero offset beyond the discard cap.</summary>
+public sealed class HttpRangeNotHonoredException(string message) : IOException(message);
 
 /// <summary>
 /// Common decoded PCM source implemented by the built-in FLAC, Ogg/Opus, WAV, and MP3 decoders.
