@@ -653,8 +653,9 @@ the blast radius of malformed library files: ffmpeg runs with fixed arguments, n
 no network URLs or playlist indirections can be opened), `-nostdin`, low CPU and I/O priority, bounded concurrency
 (`SONUS_RENDITIONS_CONCURRENCY`, default 8, max 32), a 4 GiB per-output cap, a minimum free disk space guard
 (`SONUS_RENDITIONS_MIN_FREE`, default 5 GB, pausing generation before the shared volume can fill and disrupt
-`navidrome.db`), and `kill_on_drop`. While live on-demand transcodes are active, background concurrency throttles to 1
-and currently requested pending songs jump to the front of the queue.
+`navidrome.db`), and `kill_on_drop`. While live on-demand transcodes are active, background concurrency throttles to 1;
+when a client requests a pending song mid-batch, the worker stops dispatching the remainder of the current batch and puts
+that song first on the next round (after already-in-flight jobs finish), with wakeups rate-limited and HEAD probes excluded.
 
 **Stall timeout and runtime ceiling.** Each background ffmpeg invocation (encoding, EBU R128 loudness measurement, and
 end-to-end decode verification) emits `-progress pipe:1`. The 120 s `STALL_TIMEOUT` resets only when parsed progress

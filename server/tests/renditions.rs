@@ -1085,3 +1085,49 @@ async fn real_ffmpeg_time_offset_honored_after_rendition_becomes_ready_and_legac
     assert!(hdr.get("x-sonus-quality").is_none(), "legacy path must never emit X-Sonus-Quality");
     assert_eq!(body, flac_bytes, "legacy non-sonusQuality raw stream must remain byte-for-byte unchanged");
 }
+
+#[tokio::test]
+async fn priority_request_preempts_in_progress_batch_and_head_does_not_prioritize() {
+    let Some(ffmpeg) = local_ffmpeg() else {
+        eprintln!("skipping priority preemption test: ffmpeg binary not found");
+        return;
+    };
+    let w = World::new_with_ffmpeg(true, Some(ffmpeg.clone())).await;
+    let wav_path = w.music.join("a/base.wav");
+    write_test_wav_secs(&wav_path, 2);
+    let wav_bytes = std::fs::read(&wav_path).unwrap();
+    for i in 0..6 {
+        w.add_song(&format!("a-{i:02}"), &format!("a/a-{i:02}.wav"), "wav", "pcm_s16le", 44100, 16, 1411, 2.0, &wav_bytes);
+    }
+    let urgent_stamp = w.add_song("zz-urgent", "a/urgent.wav", "wav", "pcm_s16le", 44100, 16, 1411, 2.0, &wav_bytes);
+
+    // HEAD request for a pending song must NOT bump the priority queue
+    let (st, _, _) = w.head(&format!("/rest/stream?{ALICE}&id=zz-urgent&sonusQuality=high"), &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(w.renditions.priority.snapshot().is_empty(), "HEAD probe must not prioritize song");
+
+    let mut worker = Arc::try_unwrap(w.worker(ffmpeg)).ok().unwrap();
+    worker.concurrency = 1; // batch_size = max(1*4, 8) = 8 jobs dispatched serially
+    let worker = Arc::new(worker);
+    worker.reconcile().await.unwrap();
+
+    // Start round 1; once the first job finishes, push zz-urgent so round 1 preempts instead of draining all 8 jobs
+    let w_task = worker.clone();
+    let round1 = tokio::spawn(async move { w_task.process_round(tokio::time::Instant::now() + Duration::from_secs(60)).await });
+    for _ in 0..200 {
+        if w.ledger.health_report(10, 0).unwrap().ready >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    w.renditions.prioritize("zz-urgent");
+    assert!(round1.await.unwrap());
+
+    let after_r1 = w.ledger.health_report(10, 0).unwrap();
+    assert!(after_r1.ready < 8, "round 1 should preempt mid-batch instead of running all 8 queued jobs (ready={})", after_r1.ready);
+
+    // Next round immediately picks zz-urgent first and generates all 4 of its tiers!
+    assert!(worker.process_round(tokio::time::Instant::now() + Duration::from_secs(60)).await);
+    let (urgent_rows, _, _) = w.renditions.song_info("zz-urgent", &urgent_stamp.version(), "al-1");
+    assert_eq!(urgent_rows.len(), 4, "zz-urgent must run first in the very next round: {urgent_rows:?}");
+}

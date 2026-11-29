@@ -350,8 +350,9 @@ fn stream_with_quality(
                                 } else if renditions::is_dsd_source(&song.suffix, &song.codec) {
                                     ready_source = renditions.ready_file(&song.id, &ver, Tier::Lossless);
                                 }
-                            } else {
-                                // Requested rendition is not ready yet: bump this song to the front of the background queue.
+                            } else if scope.http_method != "HEAD" {
+                                // Requested rendition is not ready yet: bump this song to the front of the background queue
+                                // (skip HEAD probes so metadata checks never amplify worker wakeups).
                                 renditions.prioritize(&song.id);
                             }
                         }

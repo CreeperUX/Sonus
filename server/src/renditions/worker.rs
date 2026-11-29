@@ -174,18 +174,28 @@ impl Worker {
                 Err(e) => warn!("playback library: cannot reconcile: {e}"),
             }
             debounce.record_reconciled(fp_before, tokio::time::Instant::now());
+            let mut last_fp_check = tokio::time::Instant::now();
             self.delete_due().await;
             while tokio::time::Instant::now() < next {
+                let gen_before = self.priority.generation();
                 let worked = self.process_round(next).await;
                 if self.said.lock().expect("said lock").reconcile_needed || tokio::time::Instant::now() >= next {
                     break;
                 }
-                // Check if Navidrome finished scanning initial/new songs; debounce ongoing changes until the
-                // fingerprint stabilizes so long scans do not interrupt generation on every poll.
-                let db = self.db.clone();
-                if let Ok(Ok(fp)) = tokio::task::spawn_blocking(move || library_fingerprint(&db)).await {
-                    if debounce.observe(fp, tokio::time::Instant::now()) {
-                        break;
+                if worked && self.priority.generation() != gen_before {
+                    // A newly requested pending song preempted the batch: start the next round immediately.
+                    continue;
+                }
+                // Check if Navidrome finished scanning initial/new songs; rate-limit fingerprint queries to at most
+                // once per EMPTY_LIBRARY_POLL so priority wakeups outside hours or on failed songs cannot amplify DB scans.
+                let now_inst = tokio::time::Instant::now();
+                if now_inst.saturating_duration_since(last_fp_check) >= EMPTY_LIBRARY_POLL {
+                    last_fp_check = now_inst;
+                    let db = self.db.clone();
+                    if let Ok(Ok(fp)) = tokio::task::spawn_blocking(move || library_fingerprint(&db)).await {
+                        if debounce.observe(fp, tokio::time::Instant::now()) {
+                            break;
+                        }
                     }
                 }
                 let pause = if worked {
@@ -531,6 +541,7 @@ impl Worker {
         }
 
         let batch_size = (self.concurrency * 4).max(8);
+        let start_gen = self.priority.generation();
         let priority_ids = self.priority.snapshot();
         let pending_rows = self.ledger.pending_renditions_prioritized(now.timestamp(), batch_size, &priority_ids).unwrap_or_default();
         let pending_loudness = if pending_rows.len() < batch_size {
@@ -548,7 +559,7 @@ impl Worker {
         let mut set = JoinSet::new();
 
         for (idx, row) in pending_rows.into_iter().enumerate() {
-            if tokio::time::Instant::now() >= until {
+            if tokio::time::Instant::now() >= until || self.priority.generation() != start_gen {
                 break;
             }
             if self.hours.is_some_and(|h| !h.contains((self.clock)().time())) {
@@ -560,15 +571,23 @@ impl Worker {
             }
             // While live on-demand transcodes are running, throttle background generation to concurrency 1 instead
             // of halting completely so the song being played finishes generating promptly.
-            while self.live_transcodes.active_count() > 0 && active_bg.load(Ordering::Relaxed) >= 1 && tokio::time::Instant::now() < until {
+            while self.live_transcodes.active_count() > 0
+                && active_bg.load(Ordering::Relaxed) >= 1
+                && tokio::time::Instant::now() < until
+                && self.priority.generation() == start_gen
+            {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            if tokio::time::Instant::now() >= until {
+            if tokio::time::Instant::now() >= until || self.priority.generation() != start_gen {
                 break;
             }
             let want = { self.known.lock().expect("known songs lock").get(&(row.song_id.clone(), row.version.clone())).cloned() };
             let Some(want) = want else { continue };
             let Ok(permit) = sem.clone().acquire_owned().await else { break };
+            if self.priority.generation() != start_gen {
+                drop(permit);
+                break;
+            }
             active_bg.fetch_add(1, Ordering::Relaxed);
             let guard = ActiveGuard(active_bg.clone());
             let worker = self.clone();
@@ -580,21 +599,29 @@ impl Worker {
         }
 
         for item in pending_loudness {
-            if tokio::time::Instant::now() >= until {
+            if tokio::time::Instant::now() >= until || self.priority.generation() != start_gen {
                 break;
             }
             if self.hours.is_some_and(|h| !h.contains((self.clock)().time())) {
                 break;
             }
-            while self.live_transcodes.active_count() > 0 && active_bg.load(Ordering::Relaxed) >= 1 && tokio::time::Instant::now() < until {
+            while self.live_transcodes.active_count() > 0
+                && active_bg.load(Ordering::Relaxed) >= 1
+                && tokio::time::Instant::now() < until
+                && self.priority.generation() == start_gen
+            {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            if tokio::time::Instant::now() >= until {
+            if tokio::time::Instant::now() >= until || self.priority.generation() != start_gen {
                 break;
             }
             let want = { self.known.lock().expect("known songs lock").get(&(item.song_id.clone(), item.version.clone())).cloned() };
             let Some(want) = want else { continue };
             let Ok(permit) = sem.clone().acquire_owned().await else { break };
+            if self.priority.generation() != start_gen {
+                drop(permit);
+                break;
+            }
             active_bg.fetch_add(1, Ordering::Relaxed);
             let guard = ActiveGuard(active_bg.clone());
             let worker = self.clone();
