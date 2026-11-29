@@ -154,30 +154,40 @@ fn legacy_client_info(song: &Song, format: &str, bit_rate: i64, player_max: i64,
     ci
 }
 
-/// `ResolveRequest`.
+/// `ResolveRequest`: exact legacy Navidrome decision (unchanged for requests without `sonusQuality`).
 pub fn resolve_request(song: &Song, format: &str, bit_rate: i64, cx: &Context) -> Request {
+    resolve_request_inner(song, format, bit_rate, cx, false)
+}
+
+/// `ResolveRequest` variant used only by `stream_with_quality` (`sonusQuality=...`), where WMA Lossless is also
+/// recognized as a lossless source for FLAC transcoding.
+pub fn resolve_request_for_quality(song: &Song, format: &str, bit_rate: i64, cx: &Context) -> Request {
+    resolve_request_inner(song, format, bit_rate, cx, true)
+}
+
+fn resolve_request_inner(song: &Song, format: &str, bit_rate: i64, cx: &Context, allow_wma_lossless: bool) -> Request {
     if format == "raw" {
         return Request::raw();
     }
     let ci = legacy_client_info(song, format, bit_rate, cx.player_max_bit_rate, cx.default_downsampling_format);
-    if let Some(request) = resolve(song, ci, cx) {
+    if let Some(request) = resolve(song, ci, cx, allow_wma_lossless) {
         return request;
     }
     // no profile for the format asked for: once more with the default downsampling format
     let fallback = cx.default_downsampling_format;
     if !format.is_empty() && !fallback.is_empty() && !format.eq_ignore_ascii_case(fallback) {
-        return resolve_request(song, fallback, bit_rate, cx);
+        return resolve_request_inner(song, fallback, bit_rate, cx, allow_wma_lossless);
     }
     Request::raw()
 }
 
 /// `resolve`: the player's overrides, then the decision. None: no profile fits.
-fn resolve(song: &Song, mut ci: ClientInfo, cx: &Context) -> Option<Request> {
+fn resolve(song: &Song, mut ci: ClientInfo, cx: &Context, allow_wma_lossless: bool) -> Option<Request> {
     match cx.player_transcoding.filter(|t| !t.target_format.is_empty()) {
         Some(forced) => ci = server_override(forced, cx.player_max_bit_rate),
         None => ci.cap_bitrate(cx.player_max_bit_rate),
     }
-    match make_decision(song, &ci, cx) {
+    match make_decision(song, &ci, cx, allow_wma_lossless) {
         Decision::DirectPlay => Some(Request::raw()),
         Decision::Transcode(request) => Some(request),
         Decision::Neither => None,
@@ -255,16 +265,13 @@ fn normalize_probe_codec(codec: &str) -> String {
     }
 }
 
-/// `isLosslessFormat`.
+/// `isLosslessFormat` (exact match to Navidrome's `core/stream/codec.go`).
 fn is_lossless(format: &str) -> bool {
-    matches!(
-        format.to_lowercase().as_str(),
-        "flac" | "alac" | "wav" | "aiff" | "ape" | "wv" | "wavpack" | "tta" | "tak" | "shn" | "dsd" | "pcm" | "wmalossless" | "wma9lossless"
-    )
+    matches!(format.to_lowercase().as_str(), "flac" | "alac" | "wav" | "aiff" | "ape" | "wv" | "wavpack" | "tta" | "tak" | "shn" | "dsd" | "pcm")
 }
 
 /// `buildSourceStream`, without probing (`SkipProbe`): stored probe data, else the scanner's values.
-fn source(song: &Song) -> Details {
+fn source(song: &Song, allow_wma_lossless: bool) -> Details {
     let mut details = match parse_probe(&song.probe_data) {
         Some(probe) => Details { codec: normalize_probe_codec(&probe.codec), ..probe },
         None => Details {
@@ -277,7 +284,7 @@ fn source(song: &Song) -> Details {
         },
     };
     details.container = song.suffix.clone();
-    details.lossless = is_lossless(&details.codec);
+    details.lossless = is_lossless(&details.codec) || (allow_wma_lossless && matches!(details.codec.to_lowercase().as_str(), "wmalossless" | "wma9lossless"));
     details
 }
 
@@ -347,8 +354,8 @@ fn default_bitrate(format: &str, find: &dyn Fn(&str) -> Option<Transcoding>) -> 
 }
 
 /// `MakeDecision` for the legacy client.
-fn make_decision(song: &Song, ci: &ClientInfo, cx: &Context) -> Decision {
-    let src = source(song);
+fn make_decision(song: &Song, ci: &ClientInfo, cx: &Context, allow_wma_lossless: bool) -> Decision {
+    let src = source(song, allow_wma_lossless);
     if !(ci.max_audio_bitrate > 0 && src.bitrate > ci.max_audio_bitrate) && ci.direct_play.iter().any(|profile| direct_play_fits(&src, profile)) {
         return Decision::DirectPlay;
     }
@@ -635,14 +642,18 @@ mod tests {
         assert_eq!((r.sample_rate, r.bit_depth), (352_800, 24));
         let r = resolve_request(&dsd, "mp3", 320, &cx);
         assert_eq!((r.format.as_str(), r.bit_rate, r.sample_rate), ("mp3", 320, 48000));
-        // WMA Lossless 96 kHz / 24-bit: recognized as lossless for FLAC and capped to 48 kHz + target bitrate for Opus
+        // WMA Lossless 96 kHz / 24-bit:
+        // - Legacy resolve_request matches Navidrome (not in Navidrome's isLosslessFormat -> refuses flac, falls back to opus)
+        // - sonusQuality path (resolve_request_for_quality) recognizes wmalossless/wma9lossless as lossless
         let wmal = Song { sample_rate: 96_000, bit_depth: Some(24), ..song("wma", "wmalossless", 2400, Some(24)) };
-        let r = resolve_request(&wmal, "flac", 0, &cx);
+        assert_eq!(resolve_request(&wmal, "flac", 0, &cx).format, "opus", "legacy path must match Navidrome");
+        let r = resolve_request_for_quality(&wmal, "flac", 0, &cx);
         assert_eq!((r.format.as_str(), r.sample_rate, r.bit_depth, r.bit_rate), ("flac", 96_000, 24, 0));
-        let r = resolve_request(&wmal, "opus", 160, &cx);
+        let r = resolve_request_for_quality(&wmal, "opus", 160, &cx);
         assert_eq!((r.format.as_str(), r.sample_rate, r.bit_depth, r.bit_rate), ("opus", 48_000, 0, 160));
         let wma9l = Song { sample_rate: 96_000, bit_depth: Some(24), ..song("wma", "wma9lossless", 2400, Some(24)) };
-        assert_eq!(resolve_request(&wma9l, "flac", 0, &cx).format, "flac");
+        assert_eq!(resolve_request(&wma9l, "flac", 0, &cx).format, "opus");
+        assert_eq!(resolve_request_for_quality(&wma9l, "flac", 0, &cx).format, "flac");
     }
 
     #[test]
@@ -651,11 +662,11 @@ mod tests {
             probe_data: r#"{"codec":"pcm_s24le","bitRate":2304,"sampleRate":48000,"bitDepth":24,"channels":2}"#.into(),
             ..song("wav", "", 1411, Some(16))
         };
-        let src = source(&probed);
+        let src = source(&probed, false);
         assert_eq!((src.codec.as_str(), src.bitrate, src.sample_rate, src.bit_depth, src.lossless), ("pcm", 2304, 48000, 24, true));
-        assert_eq!(source(&Song { probe_data: r#"{"codec":"DSD_LSBF_PLANAR"}"#.into(), ..flac() }).codec, "dsd");
-        assert_eq!(source(&Song { probe_data: r#"{"bitRate":"x"}"#.into(), ..flac() }).codec, "flac", "what Go cannot decode is ignored");
-        assert_eq!(source(&Song { probe_data: "null".into(), ..flac() }).codec, "", "null decodes to nothing");
+        assert_eq!(source(&Song { probe_data: r#"{"codec":"DSD_LSBF_PLANAR"}"#.into(), ..flac() }, false).codec, "dsd");
+        assert_eq!(source(&Song { probe_data: r#"{"bitRate":"x"}"#.into(), ..flac() }, false).codec, "flac", "what Go cannot decode is ignored");
+        assert_eq!(source(&Song { probe_data: "null".into(), ..flac() }, false).codec, "", "null decodes to nothing");
     }
 
     #[test]

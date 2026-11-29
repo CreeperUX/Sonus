@@ -265,7 +265,7 @@ fn stream_with_quality(
                     default_downsampling_format: &scope.options.default_downsampling_format,
                     find: &find,
                 };
-                let request = transcode::resolve_request(song, format, max_bit_rate, &cx);
+                let request = transcode::resolve_request_for_quality(song, format, max_bit_rate, &cx);
                 if !request.is_raw() {
                     let extra = quality_headers(
                         "transcode",
@@ -416,7 +416,7 @@ fn stream_with_quality(
         (format, max_bit_rate)
     };
 
-    let mut request = transcode::resolve_request(song, eff_format, eff_max_bit_rate, &cx);
+    let mut request = transcode::resolve_request_for_quality(song, eff_format, eff_max_bit_rate, &cx);
     if want_offset_transcode && request.is_raw() {
         request = offset_transcode_request(song, explicit_format, format, max_bit_rate, lookup_tier, lossless_src, ready_source.as_ref().map(|(r, _)| r));
     }
