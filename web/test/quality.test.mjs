@@ -23,6 +23,8 @@ test('resolveTier auto defaults and only auto-downgrades on Auto', () => {
 
   assert.equal(resolveTier({ setting: 'auto', metered: true, autoDowngradeSteps: 0, serverHasRenditions: true }), 'high');
   assert.equal(resolveTier({ setting: 'auto', metered: true, autoDowngradeSteps: 1, serverHasRenditions: true }), 'normal');
+  assert.equal(resolveTier({ setting: 'auto', metered: true, autoDowngradeSteps: 2, serverHasRenditions: true }), 'normal');
+  assert.equal(resolveTier({ setting: 'auto', metered: true, autoDowngradeSteps: 3, serverHasRenditions: true }), 'normal');
 
   // Forced manual tiers never downgrade
   assert.equal(resolveTier({ setting: 'lossless', metered: true, autoDowngradeSteps: 3, serverHasRenditions: true }), 'lossless');
@@ -118,6 +120,29 @@ test('formatQualityBadge formats zh-CN and en badges from renditions and track m
 
   const dsd = { suffix: 'dsf', codec: 'DSD64', bitDepth: 1, sampleRate: 2822400, bitrate: 5644 };
   assert.equal(formatQualityBadge({ track: dsd, requestedTier: null }).text, 'Opus 320');
+
+  // Pending renditions on unplayable lossless (APE/WV/DSF): browser requests format=opus&maxBitRate=320 fallback
+  const pendingWv = { sourceFormat: 'wv', sourceLossless: true, sourceSampleRate: 96000, sourceBitDepth: 24, sourceBitRate: 2400, renditions: [] };
+  const wvTrack = { suffix: 'wv', codec: 'WavPack', bitDepth: 24, sampleRate: 96000, bitrate: 2400 };
+  const pendingWvLossless = formatQualityBadge({ renditions: pendingWv, track: wvTrack, requestedTier: 'lossless' });
+  assert.equal(pendingWvLossless.text, 'Opus 320');
+  assert.equal(pendingWvLossless.isLossless, false);
+  assert.equal(formatQualityBadge({ renditions: pendingWv, track: wvTrack, requestedTier: 'high' }).text, 'Opus 160');
+
+  // Pending and ready unplayable lossy (WMA/MPC): lossless/veryHigh map to high Opus 160 on the server
+  const pendingWma = { sourceFormat: 'wma', sourceLossless: false, sourceSampleRate: 44100, sourceBitDepth: 0, sourceBitRate: 128, renditions: [] };
+  const wmaTrack = { suffix: 'wma', codec: 'WMA', bitDepth: 0, sampleRate: 44100, bitrate: 128 };
+  assert.equal(formatQualityBadge({ renditions: pendingWma, track: wmaTrack, requestedTier: 'lossless' }).text, 'Opus 160');
+  assert.equal(formatQualityBadge({ renditions: pendingWma, track: wmaTrack, requestedTier: 'veryHigh' }).text, 'Opus 160');
+  assert.equal(formatQualityBadge({ renditions: pendingWma, track: wmaTrack, requestedTier: 'normal' }).text, 'Opus 96');
+  const readyWma = { ...pendingWma, renditions: [{ tier: 'high', format: 'opus', sampleRate: 48000, bitDepth: 0, bitRate: 160 }] };
+  assert.equal(formatQualityBadge({ renditions: readyWma, track: wmaTrack, requestedTier: 'lossless' }).text, 'Opus 160');
+
+  // Pending lossy tier on playable lossless (FLAC) transcodes to Opus; pending lossless serves original FLAC
+  const pendingFlac = { sourceFormat: 'flac', sourceLossless: true, sourceSampleRate: 44100, sourceBitDepth: 16, sourceBitRate: 900, renditions: [] };
+  const flacTrack = { suffix: 'flac', codec: 'FLAC', bitDepth: 16, sampleRate: 44100, bitrate: 900 };
+  assert.equal(formatQualityBadge({ renditions: pendingFlac, track: flacTrack, requestedTier: 'high' }).text, 'Opus 160');
+  assert.equal(formatQualityBadge({ renditions: pendingFlac, track: flacTrack, requestedTier: 'lossless' }).text, '无损 · 44.1 kHz/16 位');
 });
 
 test('isMeteredConnection detects cellular and saveData', () => {

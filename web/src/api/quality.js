@@ -5,6 +5,8 @@ export const TIER_LADDER = ['lossless', 'veryHigh', 'high', 'normal'];
 export const TARGET_LUFS = { off: null, quiet: -18, normal: -14, loud: -11 };
 const LOSSLESS_FORMATS = new Set(['flac', 'wav', 'alac', 'aiff', 'ape', 'wv', 'dsf', 'dff']);
 const LEGACY_TRANSCODED = new Set(['dsf', 'dff', 'ape', 'wv', 'tta', 'tak', 'wma', 'mpc', 'aif', 'aiff']);
+const UNPLAYABLE_LOSSY = new Set(['wma', 'mpc']);
+const TIER_KBPS = { veryHigh: 256, high: 160, normal: 96 };
 
 /** Detects cellular or Save-Data connections when the Network Information API is available; defaults to Wi-Fi. */
 export function isMeteredConnection(nav = globalThis.navigator) {
@@ -154,16 +156,36 @@ export function formatQualityBadge({ renditions = null, track = null, requestedT
     return { text: br > 0 ? `${codec} ${br}` : codec, isLossless: false, isHiRes: false };
   };
 
-  if (requestedTier && requestedTier !== 'original' && renditions) {
-    const r = (renditions.renditions ?? []).find(x => String(x.tier).toLowerCase() === requestedTier.toLowerCase());
+  const srcFmt = String(renditions?.sourceFormat || track?.suffix || '').trim().toLowerCase();
+  const isUnplayable = LEGACY_TRANSCODED.has(srcFmt);
+  const isUnplayableLossy = UNPLAYABLE_LOSSY.has(srcFmt);
+
+  if (requestedTier && requestedTier !== 'original') {
+    const reqLower = requestedTier.toLowerCase();
+    // Unplayable lossy originals (WMA/MPC) map lossless/veryHigh requests to the `high` (Opus 160) tier on the server.
+    const lookupTier = isUnplayableLossy && (reqLower === 'lossless' || reqLower === 'veryhigh') ? 'high' : requestedTier;
+    const readyList = renditions?.renditions ?? [];
+    const r = readyList.find(x => String(x.tier).toLowerCase() === lookupTier.toLowerCase());
     if (r) return build(r.format, r.tier, r.sampleRate || 0, r.bitDepth || 0, r.bitRate || 0);
-    if (!renditions.sourceLossless && renditions.sourceFormat) {
+
+    // Rendition not ready yet (or catalog not fetched yet): mirror server pending-fallback behavior.
+    const lookupKbps = TIER_KBPS[lookupTier] ?? 0;
+    if (isUnplayable) {
+      const kbps = lookupKbps > 0 ? lookupKbps : 320;
+      return build('opus', 'transcode', 48000, 0, kbps);
+    }
+    const srcLossless = renditions ? !!renditions.sourceLossless : (track ? (track.bitDepth > 0 || LOSSLESS_FORMATS.has(srcFmt)) : false);
+    const srcBitRate = renditions?.sourceBitRate || track?.bitrate || 0;
+    if (lookupKbps > 0 && (srcLossless || srcBitRate <= 0 || srcBitRate > lookupKbps)) {
+      return build('opus', 'transcode', 48000, 0, lookupKbps);
+    }
+    if (!srcLossless && renditions?.sourceFormat) {
       return build(renditions.sourceFormat, 'original', renditions.sourceSampleRate || 0, renditions.sourceBitDepth || 0, renditions.sourceBitRate || 0);
     }
   }
 
   if (!track) return { text: '', isLossless: false, isHiRes: false };
-  if (!requestedTier && LEGACY_TRANSCODED.has(String(track.suffix ?? '').toLowerCase())) {
+  if (!requestedTier && isUnplayable) {
     return { text: 'Opus 320', isLossless: false, isHiRes: false };
   }
   const fmt = track.suffix || track.codec || '';
