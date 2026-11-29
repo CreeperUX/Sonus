@@ -1,0 +1,624 @@
+# 阶段 6 设计：`/sonus/v1` 管理接口与新网页管理界面
+
+2026-11-30 起草（路线图 `docs/server-roadmap.md` 阶段 6 第 0 步）。**先设计、后写代码**；第 10 节单列需要主人拍板的事项。第 0 步交回后，不受待定事项影响的部分（`/sonus/v1` 骨架、用户管理接口及网页「用户」页，见第 9 节 6a）可先行开工，其余等复审与主人定案后再做。
+
+文中引用的正式曲库基线来自 2026-11-29 对正式服务器的只读统计（1 个媒体库、2379 首歌曲、877 张专辑、610 位艺人、17 个歌单全部来自 `.m3u` 文件、`ND_SCANSCHEDULE=1m`）。
+
+---
+
+## 1. 目标与边界
+
+### 1.1 目标
+
+1. 在 Rust 服务器新增 Sonus 自己的管理接口 `/sonus/v1`（及管理员实时事件流 `/sonus/v1/events`），覆盖日常运维所需的管理能力。
+2. 在现有网页版 `web/` 中补齐管理页面，并由 Rust 服务器同源提供网页版，使 Sonus 网页版能完全替代 Navidrome 自带的 React 旧界面。
+3. 提供默认关闭的退役开关 `SONUS_RETIRE_LEGACY_UI`；待主人确认新界面足够好用且稳定后，再关闭 `/app/` 与 `/api` 转发给 Go。
+
+### 1.2 遵守的路线图原则
+
+- **按状态成组搬（原则 2）**：管理写操作在 Rust 内落库，不和 Go 对同一功能双轨分流。
+- **Go 退役前表结构归 Go 管（原则 3）**：不改 Navidrome 现有表结构；所有写入 Navidrome 表的 SQL 逐列对齐 Go 写法，确保 Go 的 `/api` 与旧界面在过渡期内读回来完全一致。
+- **兼容性靠测试（原则 4）**：每个管理写接口都有「Rust 写 → Go `/api` 读回对比」测试，以及「非管理员被拒绝」测试。
+- **复用已有、不重做**：
+  - `web/` 已实现的 **两步验证设置/恢复码/停用**、**应用专用密码**（`#/account`，`web/src/views/account.js`）、**在浏览器中登录批准页**（`#/device`，`web/src/views/device.js`）、**播放器外观与本地设置**（`#/settings`）、以及基于 Subsonic / Connect v2 的浏览与播放，全部保留，不重做。
+  - 管理员对他人账号的两步验证查询、签发首登绑定码、重置两步验证，Rust 服务器已在 `/auth/2fa/users/{id}*` 实现；本阶段直接在新的「用户」管理页复用这些接口，不在 `/sonus/v1` 重复造一套。
+  - 沿用 `web/vendor/creeperux-gui` 现有组件和样式体系，**不修改 `vendor/creeperux-gui`**。
+
+### 1.3 并行协作边界
+
+- **与 0.8.0 播放库（#59–#62）**：尽量不改动 `web/src/api/subsonic.js`、`web/src/api/quality.js`、`server/src/library/stream.rs`、`server/src/renditions/`。管理接口客户端全部放在 `web/src/api/sonus.js`（本就为 `/sonus/v1` 预留），页面放在 `web/src/views/admin/`。
+- **与阶段 7（Rust 扫描器）**：通过 `server/src/scan.rs` 中的 `ScanController` trait 解耦（第 4 节）。对双方都会碰到的 `server/src/main.rs`、`server/src/routes.rs`、`server/Cargo.toml`、`server/README.md` 只做最小追加。
+
+---
+
+## 2. Navidrome 旧界面管理功能逐项调研
+
+以下对照冻结版 Navidrome 0.64.2-sonus（`server/nativeapi/`、`server/events/`、`server/server.go`、`ui/src/`）逐项盘点旧界面可见的全部管理与账号操作，给出处置建议及路线图依据。
+
+| # | 旧界面页面 / 入口 | 旧接口（`/api` 等） | 涉及数据库表 / 状态 | 处置建议 | 依据与说明 |
+|---|---|---|---|---|---|
+| 1 | 首次开服创建管理员（`CreateAdmin`） | `POST /auth/createAdmin`；`serve_index.go` 注入 `firstTime` | `user`、`user_library` | **补全网页入口** | 后端 `/auth/createAdmin` 已在 Rust 实现；网页版 `#/login` 需在 `GET /sonus/v1/bootstrap` 返回 `firstTime: true` 时提供创建首个管理员表单，建完后直接进入已有 2FA 设置流程。 |
+| 2 | 用户管理列表与增删改（`#/user`） | `GET/POST/PUT/DELETE /api/user`、`GET /api/user/{id}` | `user`、`user_library`（及删除级联的 `annotation`、`player`、`playlist`、`playqueue`、`sonus_*` 等） | **搬** | 核心管理能力。落到 `/sonus/v1/users*`。并补上旧后端缺失的保护：禁止删自己、禁止删或降权最后一个管理员。 |
+| 3 | 管理员管理他人两步验证（用户详情页卡片） | `GET /auth/2fa/users/{id}`、`POST .../enrolment-code`、`POST .../reset` | `sonus_two_factor`、`sonus_enrolment_code`、`sonus_recovery_code` | **复用已有接口** | 后端已在 Rust `/auth` 实现；新网页版「用户详情」直接调用它们，不再在 `/sonus/v1` 重复定义接口。 |
+| 4 | 个人资料与修改自己的密码（`Personal` / `UserEdit`） | `PUT /api/user/{self}` | `user` | **改做法** | 拆分为 `GET/PATCH /sonus/v1/me` 与 `PUT /sonus/v1/me/password`，遵守 `EnableUserEditing`，改自己密码强制校验 `currentPassword` 并递增 `token_epoch`。界面并入已有 `#/account`。 |
+| 5 | 个人两步验证、恢复码、应用密码、设备登录批准 | `/auth/2fa/*`、`/auth/app-passwords*`、`/auth/device/*` | `sonus_*`、内存等待队列 | **已有，不重做** | 已在 `web/src/views/account.js`（`#/account`）和 `device.js`（`#/device`）完成。 |
+| 6 | 媒体库管理（`#/library`：增删改路径、改名、设默认库） | `GET/POST/PUT/DELETE /api/library` | `library`、`user_library` | **改做法（简化）** | 路线图**决定 4**：只管一个媒体库。砍掉新建、删除库、改路径和 `defaultNewUsers` 开关；仅保留 `GET/PATCH /sonus/v1/library` 查看单库统计与路径、修改库显示名称。 |
+| 7 | 用户-媒体库授权矩阵（`UserEdit` 内勾选库） | `GET/PUT /api/user/{id}/library` | `user_library` | **砍** | 路线图**决定 4**（单媒体库）。新建管理员与普通用户时自动写入唯一的 `user_library` 关联即可，无需界面矩阵。 |
+| 8 | 触发扫描与查看扫描进度（`LibraryScanButton`、`ActivityPanel`） | `POST /api/library/{id}/scan`、`/rest/startScan`、`/rest/getScanStatus`、SSE `scanStatus` | 扫描器内存状态 + `library` | **搬** | `GET/POST /sonus/v1/scan`（支持增量/全量）+ SSE `scanStatus`。经 `ScanController` trait 对接阶段 6 Go 代理与阶段 7 Rust 扫描器。 |
+| 9 | 缺失文件列表与清理（`#/missing`） | `GET /api/missing`、`DELETE /api/missing`（按 id 列表或全部） | `media_file` + `SQLStore.GC` 清理表（`album`、`artist`、`library_artist`、`folder`、`annotation`、`bookmark`、`tag`、`playlist_tracks`、`playlist`、`artwork_queue`） | **搬** | 落到 `GET /sonus/v1/missing`、`DELETE /sonus/v1/missing/{id}`、`POST /sonus/v1/missing/delete`，删除后在 Rust 执行与 Go `SQLStore.GC` 等价的清理和统计刷新；CSV 导出由浏览器直接生成，不需后端接口。Navidrome 的 `RemapMissingFile` 仅在 CLI、旧界面本就没有，首版不做。 |
+| 10 | 播放器列表、改名、删除与转码绑定（`#/player`） | `GET/PUT/DELETE /api/player` | `player` | **搬（细节待定）** | 落到 `/sonus/v1/players*`。管理员看全部、普通用户仅看/改/删自己的。0.8.0 有了 `sonusQuality` 后是否保留 `transcodingId`/`maxBitRate` 编辑，见第 10 节第 4 条。 |
+| 11 | 歌单管理（`#/playlist`：跨用户查看、改同步开关、改拥有者、导出 M3U、删除） | `GET/POST/PUT/DELETE /api/playlist`、`GET /api/playlist/{id}/tracks` | `playlist`、`playlist_tracks`、`artwork_queue` | **改做法** | 日常听歌与自建歌单已走 Subsonic；管理区提供管理员歌单视图（`/sonus/v1/playlists*`），可跨用户查看所有歌单（含 `.m3u` 来源路径与 `sync` 状态——正式库 17 个歌单全部来自 `.m3u`，很实用）、改名称/备注/`public`/`sync`/`ownerId`、导出 M3U8、删除。智能歌单规则编辑器与 `.m3u` 上传延后。 |
+| 12 | 正在播放监控（`NowPlayingPanel`） | Subsonic `getNowPlaying` + SSE `nowPlayingCount` | Rust 内存 `library/playing.rs` | **搬** | 状态本就在 Rust 内存中；新增 `GET /sonus/v1/now-playing` 并经 SSE 推变化，在管理「概览」页展示。 |
+| 13 | 关于 / 生效配置查看（`AboutDialog`、`/api/config`） | `GET /api/config`、`GET /api/keepalive` | 内存配置与表计数 | **搬（白名单只读）** | 拆为 `GET /sonus/v1/system`（版本、运行时长、计数、内置格式、开关状态）与 `GET /sonus/v1/config`（白名单生效配置与来源，严格脱敏）。设置页只读还是允许修改，见第 10 节第 3 条。 |
+| 14 | 自定义转码命令模板（`#/transcoding`） | `GET/POST/PUT/DELETE /api/transcoding` | `transcoding` | **砍** | 路线图**阶段 5**与**砍掉清单**：只留内置 4 种格式，不再允许通过网页配置 ffmpeg 命令模板，顺带消除命令模板滥用风险。仅在系统信息中只读列出内置格式。 |
+| 15 | 分享链接管理（`#/share`） | `GET/POST/PUT/DELETE /api/share` | `share` | **砍** | 路线图**决定 1**与**砍掉清单**：不搬分享链接。 |
+| 16 | 网络电台管理（`#/radio`） | `GET/POST/PUT/DELETE /api/radio` | `radio` | **砍** | 路线图**决定 1**与**砍掉清单**：不搬电台。 |
+| 17 | Last.fm / ListenBrainz 绑定与 `scrobbleFilter`（`Personal`） | `/api/lastfm/*`、`/api/listenbrainz/*`、`user.scrobble_filter` | `user_props`、`user` | **砍** | 路线图**决定 3**与**砍掉清单**：不做外发播放记录。写 `user` 表时保留既有 `scrobble_filter` 列值、新建写空字符串，保持 Go 兼容。 |
+| 18 | 插件管理（`#/plugin`） | `GET/PUT /api/plugin*` | `plugin` | **砍** | 路线图**决定 3**与**砍掉清单**：不搬插件系统。 |
+| 19 | Jellyfin QuickConnect 授权（`Personal`） | `/api/quickconnect/*` | 内存 | **砍** | 路线图**砍掉清单**：不搬 Jellyfin API。 |
+| 20 | 匿名统计 / Insights（`GET /api/insights`） | `GET /api/insights` | 无 | **砍** | 路线图**砍掉清单**：不发遥测。 |
+| 21 | 曲库浏览、播放队列、多语言包（`/api/song` 等） | `/api/song`, `/album`, `/artist`, `/genre`, `/tag`, `/scrobble`, `/queue`, `/translation` | 曲库各表 | **砍** | 已完全由 Subsonic API（阶段 3–5）与 Sonus 网页版自身多语言取代。 |
+| 22 | 歌曲原始标签查看（`SongInfo` Raw Tags） | `GET /api/inspect` | 读音频文件 | **延后至阶段 7** | 阶段 7 纯 Rust 标签读取完成后再以只读接口提供，阶段 6 不引入额外文件解析逻辑。 |
+| 23 | 手动上传艺人/歌单封面、触发外部元数据刷新 | `POST /api/artist/{id}/image`、`POST /api/playlist/{id}/image`、`/api/metadata/*` | 文件系统、外网元数据 | **延后（首版不做）** | 避免首版管理接口引入文件上传面与外部元数据依赖；路线图亦不强依赖外网刮削。 |
+
+---
+
+## 3. `/sonus/v1` 管理接口设计
+
+### 3.1 总体约定
+
+- **路径前缀**：`{base_path}/sonus/v1/...`（遵循 `BaseURL` 路径前缀，与 `/auth`、`/rest` 一致；严格字面大小写匹配，参考 `server/src/routes.rs`）。
+- **未知路径与方法**：`{base_path}/sonus/v1` 及其下任意路径（含未知子路径）全部由 Rust 网关在本地接管，绝不透传给 Go，返回标准 JSON `404` / `405`。
+- **能力声明**：在 `getOpenSubsonicExtensions` 中追加 `{ "name": "sonusAdmin", "versions": [1] }`（紧邻现有 `sonusConnect`），网页版借此判断当前连接的服务器是否支持 `/sonus/v1`（连到普通 Navidrome 或其他 Subsonic 服务器时不展示管理入口）。
+- **字段命名**：JSON 字段统一使用 `camelCase`，与 `/auth/*` 和 `web/` 现有约定一致；时间字段统一输出 RFC 3339（经 `gotime::stored_to_json` / `gotime::to_json` 转换，与 `server/src/auth/store.rs` 一致）。
+
+### 3.2 鉴权、会话续期与安全边界
+
+管理接口能建删用户、改权限、重设密码，是整个服务器安全风险最高的模块，遵循以下硬性规则：
+
+1. **复用现有网页会话 JWT**：
+   - 使用 `server/src/jwt.rs` 的 HS256 校验（只认 `HS256`，校验签名、`exp`、`iat`、`nbf`）。
+   - `aud` 必须允许 `native`（明确拒绝 `sonus-2fa-setup`、`sonus-2fa-first-admin` 等受限令牌）。
+2. **每请求实时查库，不信令牌里的旧权限**：
+   - 每次通过 JWT 签名检查后，立即查询数据库 `SELECT id, user_name, name, email, is_admin, token_epoch FROM user WHERE user_name = ?1 COLLATE NOCASE ORDER BY id LIMIT 1`（或优先按 `uid` 查并核对 `id == claims.user_id`）。
+   - 校验 `claims.user_id == row.id`（防同名新号继承旧令牌）与 `claims.epoch == row.token_epoch`（改密/开 2FA 立刻失效）。
+   - **以数据库实时 `row.is_admin` 决定权限**，不采信 JWT payload 中签发时的 `adm` 字段：管理员一旦被降权或删号，下一次请求立即 `403` / `401`。
+3. **防 CSRF：绝不读 Cookie、绝不读 `?jwt=`**：
+   - `/sonus/v1/*`（包括 SSE `/sonus/v1/events`）**只从请求头 `X-ND-Authorization: Bearer <token>` 读取令牌**，忽略 `Cookie: jwt=...` 和 URL 查询参数 `?jwt=...`。
+   - 不下发 `Access-Control-Allow-Credentials: true`。
+   - 浏览器跨站表单、图片、iframe 或 `EventSource` 均无法携带自定义头 `X-ND-Authorization`，从而天然阻断 CSRF；同时杜绝 JWT 出现在代理访问日志和 `Referer` 中。
+   - 跨域预检 `OPTIONS`（带 `Access-Control-Request-Method`）由 Rust 在 `/sonus/v1` 本地直接应答（允许 `GET, POST, PUT, PATCH, DELETE, OPTIONS` 与 `X-ND-Authorization, Content-Type, X-Sonus-OTP`，暴露 `X-ND-Authorization`），不依赖 Go 的 CORS 中间件，确保退役 `/api` 后照常工作。
+4. **滑动续期（替换 Go `/api` 的续期职责）**：
+   - 现有 `/auth` 路由不续期 JWT（`server/SECURITY.md` 记录此前依赖 Go `/api` 续期）。
+   - `/sonus/v1` 对每个成功鉴权的普通请求签发一个新的 session JWT（有效期从当前时刻顺延 `SessionTimeout`，默认 48 小时，沿用实时 `row.is_admin` 与 `row.token_epoch`），写入响应头 `X-ND-Authorization`，并在 `Access-Control-Expose-Headers: X-ND-Authorization` 中暴露。
+   - `web/src/api/sonus.js` 收到该响应头后自动更新内存里的会话 token。
+5. **`ExtAuth` 与 `DevAutoLoginUsername`**：
+   - 行为与 `/auth` 保持一致：仅在受信代理且显式配置 `ExtAuth.UserHeader` 时采信代理用户头（且绝不自动建用户）；`DevAutoLoginUsername` 仅作为开发设置保留并记入 `server/SECURITY.md`。
+6. **请求体上限与超时**：
+   - 所有 JSON 写入请求体硬性限制 **64 KiB**（`http_body_util::Limited`，超限返回 `413 Payload Too Large`），读取超时 **10 秒**（超时返回 `408 Request Timeout`），防止大包或慢速连接耗尽内存。
+7. **分层限流（基于 `trust.rs` 决定的客户端 IP，IPv6 按 `/64` 聚合）**：
+   - 常规 `/sonus/v1` 读请求：每 IP 240 次/分钟；
+   - 常规 `/sonus/v1` 写请求：每 IP 60 次/分钟；
+   - `PUT /sonus/v1/me/password`（验证旧密码）：复用 `AuthRequestLimit` / `AuthWindowLength`（默认 5 次/20 秒，与登录同档）；
+   - 要求管理员输入两步验证码的高危接口：共享 `Auth` 内全局「每账号每小时最多 10 次错误验证码」锁定窗口（`wrong_codes`），防止通过管理接口绕过爆破限制；
+   - SSE 连接：每用户最多 **8** 条、全局最多 **64** 条，超出返回 `429`。
+8. **高危用户管理操作的二次验证（方案建议，见第 10 节第 5 条）**：
+   - 建议对 **删除用户**、**重设他人密码**、**将普通用户提权为管理员** 三类操作，在操作管理员已开启两步验证时要求附带管理员本人的 6 位验证码 `code`（`PATCH`/`PUT` 放请求体，`DELETE` 经 `X-Sonus-OTP` 请求头传入并兼容请求体；与已有 `POST /auth/2fa/users/{id}/reset` 保持同一安全水位：防止被盗会话直接接管服务器）。
+9. **统一响应安全头**：
+   - 所有 `/sonus/v1` 响应固定带 `X-Content-Type-Options: nosniff`、`Cache-Control: no-store`、`X-Frame-Options`（遵循 `HTTPHeaders.FrameOptions`，默认 `DENY`）。
+
+### 3.3 分页、排序与筛选约定
+
+所有列表接口统一采用查询参数和包装体，不再使用 Navidrome 的 `X-Total-Count` 响应头（减少反向代理丢头风险，前端解析更直接）：
+
+- **查询参数**：
+  - `limit`：每页条数，默认 `50`，范围 `1..=200`（非法值或越界返回 `400`）。
+  - `offset`：偏移量，默认 `0`，要求 `>= 0`（负数返回 `400`）。
+  - `sort`：排序字段名，每个接口有**固定白名单**，映射到静态 SQL 列名常量（绝不将用户输入拼入 SQL）；未知值返回 `400`。
+  - `order`：`asc` 或 `desc`（大小写不敏感，默认各接口自定；未知值返回 `400`）。
+  - `q`：可选关键字筛选，一律作为绑定参数用于 `LIKE`（转义 `%`、`_`、`\`）。
+- **统一列表响应结构**：
+  ```json
+  {
+    "items": [],
+    "total": 42,
+    "limit": 50,
+    "offset": 0
+  }
+  ```
+
+### 3.4 统一错误格式
+
+沿用 `/auth` 现有的 `error` 字符串字段，并追加稳定的机器可读错误码 `code`（以及按需附带 `field` 或 `twoFactor`）：
+
+```json
+{
+  "error": "Admin privileges required",
+  "code": "forbidden"
+}
+```
+
+| HTTP 状态码 | `code` 示例 | 典型场景 |
+|---|---|---|
+| `400` | `invalid_request` / `validation_failed` | 非法 JSON、缺少必填字段、字段超长、非法分页/排序参数 |
+| `401` | `unauthenticated` / `session_revoked` | 缺少 `X-ND-Authorization`、JWT 过期/伪造/被 `token_epoch` 撤销、使用 setup token、只带了 Cookie 或 `?jwt=` |
+| `403` | `forbidden` / `user_editing_disabled` / `last_admin` / `cannot_delete_self` / `code_required` / `invalid_code` | 非管理员访问管理接口、`EnableUserEditing=false` 时普通用户改资料、删自己或降/删最后一个管理员、高危操作缺少或填错管理员 2FA 验证码（附 `"twoFactor": "code"`） |
+| `404` | `not_found` | 资源 ID 不存在，或路径不存在 |
+| `405` | `method_not_allowed` | 不支持的 HTTP 方法 |
+| `408` | `request_timeout` | 请求体读取超过 10 秒 |
+| `409` | `conflict` / `username_taken` / `scan_in_progress` | 用户名（忽略大小写）已存在、扫描正在进行时重复触发 |
+| `413` | `payload_too_large` | 请求体超过 64 KiB |
+| `429` | `rate_limited` / `too_many_codes` / `too_many_streams` | 触发 IP 限流、错码超限、SSE 连接数达上限 |
+| `500` / `503` | `internal_error` / `upstream_unavailable` | 数据库异常、阶段 6 转发扫描时 Go 进程暂不可达 |
+
+### 3.5 接口清单
+
+权限级别定义：**公开**（无需登录）、**已登录**（任意有效网页会话用户）、**管理员**（数据库实时 `is_admin = 1`）。
+
+#### A. 引导与个人账号
+
+| 方法与路径 | 权限 | 请求 | 成功回复 | 说明 |
+|---|---|---|---|---|
+| `GET /sonus/v1/bootstrap` | 公开 | 无 | `{ firstTime, version, twoFactorMode, allowUserEditing, legacyRetired }` | `firstTime` 仅在 `user` 表行数为 0 时为 `true`；绝不暴露用户名、路径、曲库统计等敏感信息。 |
+| `GET /sonus/v1/me` | 已登录 | 无 | `{ id, userName, name, email, isAdmin, lastLoginAt, lastAccessAt, createdAt, updatedAt, twoFactorEnabled, canEditProfile }` | 当前会话用户资料；`canEditProfile` 为 `isAdmin \|\| EnableUserEditing`。 |
+| `PATCH /sonus/v1/me` | 已登录 | `{ name?, email? }` | 同 `GET /me` | 普通用户受 `EnableUserEditing` 约束；不允许自改 `userName` 或 `isAdmin`。 |
+| `PUT /sonus/v1/me/password` | 已登录 | `{ currentPassword, newPassword }` | `{ token }`（同时在 `X-ND-Authorization` 响应头返回新 JWT） | 恒定时间核对 `currentPassword`，非空校验 `newPassword`，原子 `token_epoch + 1` 并立即续签当前会话。 |
+
+#### B. 用户管理（6a 先行范围）
+
+| 方法与路径 | 权限 | 请求 | 成功回复 | 说明 |
+|---|---|---|---|---|
+| `GET /sonus/v1/users` | 管理员 | `?limit&offset&sort(userName\|name\|isAdmin\|lastLoginAt\|lastAccessAt\|createdAt)&order&q` | 分页列表，每项 `{ id, userName, name, email, isAdmin, lastLoginAt, lastAccessAt, createdAt, updatedAt, twoFactorEnabled, hasPendingEnrolment, appPasswordCount, playerCount }` | 绝不返回 `password` 字段。 |
+| `GET /sonus/v1/users/{id}` | 管理员 | 无 | 单项（字段同上，另含 `twoFactorEnabledAt`、`recoveryCodesLeft`、`enrolmentExpiresAt`） | 与已有 `/auth/2fa/users/{id}*` 数据口径完全一致。 |
+| `POST /sonus/v1/users` | 管理员 | `{ userName, name?, email?, password, isAdmin?, issueEnrolmentCode? }` | `201` `{ user, enrolmentCode?, enrolmentExpiresAt? }` | `name` 缺省时按 Go `cases.Title` 规则生成（复用 `auth/store.rs` `title_case`）；`TwoFactor=required` 且 `issueEnrolmentCode=true` 时在同一操作后签发 7 天绑定码，仅返回这一次。 |
+| `PATCH /sonus/v1/users/{id}` | 管理员 | `{ userName?, name?, email?, isAdmin?, code? }` | 更新后的用户对象 | 禁止取消自己的管理员身份；禁止降权最后一个管理员；将普通用户提权为管理员时按第 10 节第 5 条决定是否要求 `code`。 |
+| `PUT /sonus/v1/users/{id}/password` | 管理员 | `{ newPassword, code? }` | `204 No Content`（响应头仍正常续期管理员自己的会话） | 更新目标用户密文密码并原子 `token_epoch + 1`，使对方全部旧会话立即失效；向 SSE 推送 `sessionRevoked`。 |
+| `DELETE /sonus/v1/users/{id}` | 管理员 | 无需请求体（需要管理员 2FA 码时经请求头 `X-Sonus-OTP` 传入，兼容 JSON 体 `{ code? }`） | `204 No Content` | 禁止自删；禁止删除最后一个管理员；同步断开该用户的 Connect 会话并推 `sessionRevoked`。用请求头传 `X-Sonus-OTP` 避免部分代理丢弃 `DELETE` 请求体。 |
+
+#### C. 媒体库与扫描
+
+| 方法与路径 | 权限 | 请求 | 成功回复 | 说明 |
+|---|---|---|---|---|
+| `GET /sonus/v1/library` | 管理员 | 无 | `{ id, name, path, totalSongs, totalAlbums, totalArtists, totalFolders, totalFiles, totalMissingFiles, totalSize, totalDuration, lastScanAt, lastScanStartedAt, fullScanInProgress, updatedAt }` | 单媒体库（路线图决定 4）；读取 `library` 表唯一行。 |
+| `PATCH /sonus/v1/library` | 管理员 | `{ name }` | 更新后的库对象 | 仅允许改显示名，不允许修改磁盘路径。 |
+| `GET /sonus/v1/scan` | 管理员 | 无 | `ScanStatus`（见第 4 节） | 返回当前扫描状态。 |
+| `POST /sonus/v1/scan` | 管理员 | `{ full?: bool }` | `202 Accepted` + `ScanStatus` | 默认 `full: false`（增量扫描）；正在扫描中返回 `409 scan_in_progress`。 |
+
+#### D. 缺失文件
+
+| 方法与路径 | 权限 | 请求 | 成功回复 | 说明 |
+|---|---|---|---|---|
+| `GET /sonus/v1/missing` | 管理员 | `?limit&offset&sort(path\|title\|album\|artist\|updatedAt\|size)&order&q` | 分页列表，每项 `{ id, path, title, album, artist, size, duration, suffix, bitRate, updatedAt }` | 仅查询 `media_file.missing = 1`。 |
+| `DELETE /sonus/v1/missing/{id}` | 管理员 | 无 | `204 No Content` | 删除单条缺失记录（仅当 `missing = 1`），并执行等价 `SQLStore.GC` 清理与统计刷新。 |
+| `POST /sonus/v1/missing/delete` | 管理员 | `{ all: true }` 或 `{ ids: string[] }`（上限 500 个/次） | `{ deleted: i64 }` | 批量或清空全部 `missing = 1` 记录（用 `POST` 避免代理丢弃 `DELETE` 请求体），随后执行等价 `SQLStore.GC` 清理与统计刷新；推 `resourceChanged("missing")` 与 `libraryUpdated`。 |
+
+#### E. 播放器管理
+
+| 方法与路径 | 权限 | 请求 | 成功回复 | 说明 |
+|---|---|---|---|---|
+| `GET /sonus/v1/players` | 已登录 | `?limit&offset&sort(name\|userName\|client\|lastSeen\|ip)&order&q&userId` | 分页列表，每项 `{ id, name, userId, userName, client, userAgent, ip, lastSeen, transcodingId, maxBitRate, reportRealPath, scrobbleEnabled }` | 管理员可见全部（可按 `userId` 筛选）；普通用户强制过滤 `user_id = 当前用户`，忽略或拒绝他人 `userId`。 |
+| `PATCH /sonus/v1/players/{id}` | 已登录 | `{ name?, clearTranscoding?: bool, transcodingId?, maxBitRate? }` | 更新后的播放器对象 | 普通用户仅可改自己的（存在但属他人返回 `403`，不存在返回 `404`）；`userId` 不可变；转码相关字段开放范围以第 10 节第 4 条决定为准。 |
+| `DELETE /sonus/v1/players/{id}` | 已登录 | 无 | `204 No Content` | 普通用户仅可删自己的，管理员可删全部。 |
+
+#### F. 歌单管理（管理员视图）
+
+| 方法与路径 | 权限 | 请求 | 成功回复 | 说明 |
+|---|---|---|---|---|
+| `GET /sonus/v1/playlists` | 管理员 | `?limit&offset&sort(name\|ownerName\|songCount\|duration\|updatedAt\|public\|sync)&order&q&ownerId&synced` | 分页列表，每项 `{ id, name, comment, ownerId, ownerName, public, songCount, duration, size, path, sync, isSmart, createdAt, updatedAt }` | 管理员跨用户视图，方便排查 `.m3u` 同步歌单与权限归属。 |
+| `PATCH /sonus/v1/playlists/{id}` | 管理员 | `{ name?, comment?, public?, sync?, ownerId? }` | 更新后的歌单对象 | `sync: true` 仅当 `path != ""` 允许；修改 `ownerId` 前校验目标用户存在。 |
+| `DELETE /sonus/v1/playlists/{id}` | 管理员 | 无 | `204 No Content` | 删除歌单记录（级联删 `playlist_tracks`）与相关 `annotation`、`artwork_queue`。 |
+| `GET /sonus/v1/playlists/{id}/export` | 管理员 | 无 | `200` `audio/x-mpegurl; charset=utf-8` | 生成 Extended M3U8（含 `#EXTM3U`、`#PLAYLIST:`、`#EXTINF:` 与媒体库相对/绝对路径，逻辑对齐 Go `core/playlists/playlists.go` `Export`）。 |
+
+#### G. 运行态、只读配置与事件流
+
+| 方法与路径 | 权限 | 请求 | 成功回复 | 说明 |
+|---|---|---|---|---|
+| `GET /sonus/v1/now-playing` | 管理员 | 无 | `{ items: [{ playerId, playerName, client, userId, userName, songId, title, artist, album, albumId, duration, minutesAgo, startedAt }] }` | 直接读 Rust 内存 `server/src/library/playing.rs`（`NowPlaying`）。 |
+| `GET /sonus/v1/system` | 管理员 | 无 | `{ version, uptimeSeconds, mode, legacyRetired, webServing, stats: { users, songs, albums, artists, playlists, missingFiles, players }, scan, transcodings, mirror: { enabled }, twoFactorMode }` | 系统概览；`transcodings` 仅列出内置 4 种格式（名称、目标格式、默认码率）。 |
+| `GET /sonus/v1/config` | 管理员 | 无 | `{ groups: [{ id, label, items: [{ key, value, source, sensitive }] }] }` | 仅输出显式白名单的生效配置项（扫描、认证策略、会话超时、缓存上限、基础路径、R2 开关等），**绝不输出任何密钥**（`PasswordEncryptionKey`、`JWTSecret`、`JWTPublicSecret`、`SONUS_R2_*` 密钥、`upstream_user_header` 仅显示是否已设置或完全省略）。 |
+| `GET /sonus/v1/events` | 管理员 | 无（头带 `X-ND-Authorization`） | `text/event-stream` | 实时事件通道，详见第 5 节。 |
+
+---
+
+### 3.6 写 Go 表的逐列一致性设计（原则 3）
+
+所有写库操作继续复用 `server/src/db.rs` 的单写连接 + `BEGIN IMMEDIATE` 短事务模型、时间格式 `gotime::now_local()`（本地时区，与 Go `time.Now()` 落库格式完全相同）以及 22 字符随机 ID（`server/src/id.rs` `new_random()`）。对照冻结版 Navidrome 代码逐表约定如下：
+
+1. **`user` 与 `user_library`（对照 `persistence/user_repository.go`）**：
+   - **唯一性校验**：写入/改名 `user_name` 前在同一 `BEGIN IMMEDIATE` 事务内执行 `SELECT id FROM user WHERE user_name = ?1 COLLATE NOCASE`（Go 层面不区分 ASCII 大小写），重名返回 `409 username_taken`。
+   - **密码加密**：复用 `server/src/secrets.rs` 的 `Keys::seal`（AES-256-GCM，密钥派生与 Go `initPasswordEncryptionKey` 及默认密钥完全一致，已在 `create_first_admin` 经真机验证）。
+   - **新建用户**：写入全部与 Go `Put` 一致的列：
+     `id, user_name, name, email, password, is_admin, last_login_at (NULL), last_access_at (NULL), created_at (now), updated_at (now), scrobble_filter (''), token_epoch (0)`。
+     同事务写入 `user_library`：
+     - 若 `is_admin = 1`：`INSERT OR IGNORE INTO user_library (user_id, library_id) SELECT ?1, id FROM library`；
+     - 若 `is_admin = 0`：`INSERT OR IGNORE INTO user_library (user_id, library_id) SELECT ?1, id FROM library WHERE default_new_users = 1`（单库下该行 `default_new_users = 1`，若历史库未勾选则退回关联唯一库，保证新普通用户可读曲库）。
+   - **更新用户资料/权限**：
+     - 仅 `UPDATE` 变更列与 `updated_at = now`，**绝不覆盖 `created_at`、`last_login_at`、`last_access_at`、`password`、`scrobble_filter`、`token_epoch`**。
+     - 当 `is_admin` 从 `0` 改为 `1` 时，补执行 `INSERT OR IGNORE INTO user_library (user_id, library_id) SELECT ?1, id FROM library`。
+     - 当 `is_admin` 从 `1` 改为 `0` 时，同事务校验 `SELECT count(*) FROM user WHERE is_admin = 1 AND id != ?1`，若为 `0` 则回滚并返回 `403 last_admin`。
+   - **改密码 / 重设密码**：
+     - 在**单条 SQL**中同时写密文密码与递增纪元（照搬 Go `user_repository.go:137` 的防竞态写法）：
+       `UPDATE user SET password = ?1, updated_at = ?2, token_epoch = token_epoch + 1 WHERE id = ?3 RETURNING token_epoch`。
+     - 这样并发改密不会互相覆盖旧纪元；若被改的是自己，用返回的最新 `token_epoch` 签发新 JWT 返回。
+   - **删除用户**：
+     - 同事务检查 `id != current_user.id`（否则 `403 cannot_delete_self`）以及若目标为管理员则检查剩余管理员数 `>= 1`（否则 `403 last_admin`）。
+     - 执行 `DELETE FROM user WHERE id = ?1`；因为开启了 `PRAGMA foreign_keys = ON`，`user_library`、`player`、`playqueue`、`annotation`、`bookmark`、`scrobbles`、`playlist`、`sonus_two_factor`、`sonus_recovery_code`、`sonus_enrolment_code`、`sonus_app_password`、`sonus_connect_session` 均按外键级联删除（测试中逐表核验是否有未设外键的表残留并显式清理）。
+     - 提交后通知内存里的 `Connect` 模块断开该用户全部 WebSocket 连接。
+
+2. **`library`（对照 `persistence/library_repository.go`）**：
+   - 仅支持改名：`UPDATE library SET name = ?1, updated_at = ?2 WHERE id = ?3`。
+   - 经核对 Go `core/library.go`，Go 进程内存里的 `libCache` 只缓存 `library.Path`，不缓存 `name`，因此 Rust 改名后 Go `/api/library` 立即读到新名字，无缓存漂移问题。
+
+3. **`media_file` 与缺失文件清理（对照 `core/maintenance.go` 与 `persistence/persistence.go` `GC`）**：
+   - 删除条件**严格限定 `missing = 1`**（`DELETE FROM media_file WHERE missing = 1` 或 `WHERE missing = 1 AND id IN (...)`），绝不误删正常曲目。
+   - 删除前先记录受影响的 `album_id` 列表。
+   - 随后移植 Go `SQLStore.GC` 的全部清理步骤（对应 Go `persistence.go` 的 11 个子步骤，均在 `BEGIN IMMEDIATE` 事务内分步完成，保留 GPL-3.0 版权注释）：
+     1. 清理无曲目的 `album`（`purgeEmpty`）；
+     2. 清理无关联的 `artist`（`purgeEmpty`）；
+     3. 标记只剩缺失曲目的 `artist`（`markMissing`）；
+     4. 清理空 `folder`（`purgeEmpty`）；
+     5. 分别清理指向已删 `album` / `artist` / `media_file` / `playlist` 的孤儿 `annotation`；
+     6. 清理指向已删 `media_file` 的 `bookmark`；
+     7. 清理未被引用的 `tag`；
+     8. 清理 `playlist_tracks` 中的孤儿引用，对受影响歌单重新编号 `id = 1..N`、更新 `playlist` 的 `song_count`/`duration`/`size`/`updated_at` 并按需向 `artwork_queue` 入队重绘封面。
+   - 刷新受影响 `album`、`library_artist` 和 `library` 的汇总统计（曲数、大小、时长、缺失文件数）；`album`/`artist` 的播放次数聚合沿用 Go `maintenance.go` 的做法，留待下次扫描重算。
+
+4. **`player`（对照 `persistence/player_repository.go`）**：
+   - 非管理员更新/删除使用原子条件 `WHERE id = ?1 AND user_id = ?2`；若影响 0 行，再查该 `id` 是否存在以区分 `403`（他人播放器）和 `404`（不存在）。
+   - 更新时**只改明确传入的列**（如 `name`，以及按第 10 节决定是否允许清空 `transcoding_id = ''`、`max_bit_rate = 0`），绝不覆写 `user_id`、`client`、`user_agent`、`ip`、`last_seen`、`report_real_path`、`scrobble_enabled`。
+
+5. **`playlist`（对照 `core/playlists/rest_adapter.go`、`server/src/library/writes.rs`）**：
+   - 仅切换 `public` 和/或 `sync` 且未改 `name`/`comment`/`owner_id` 时，严格遵循 Go `applyFlagsOnly` 行为：**不修改 `updated_at`**（避免让客户端封面缓存无谓失效）。
+   - 修改 `name`/`comment`/`owner_id` 时更新 `updated_at = gotime::now_local()`。
+   - 修改 `sync = 1` 前强制校验该歌单 `path != ''`（非文件导入歌单不能开 `sync`，返回 `400`）。
+   - 删除歌单时删除 `playlist`（级联删 `playlist_tracks`）以及 `annotation`（`item_type = 'playlist'`）与 `artwork_queue`；若该歌单有 `uploaded_image` 字段且文件存在，仅删除规范化后严格位于 `{DataFolder}/artwork/playlists/` 下的对应文件（否则报错不乱删）。
+
+---
+
+## 4. 扫描控制接口（与阶段 7 的约定）
+
+> 本节为阶段 6 与阶段 7（`HANDOVER-GEMINI-PHASE7-SCANNER.md` 第 5 节）的共享代码契约。
+
+### 4.1 位置与 trait 定义
+
+定义在 `server/src/scan.rs`（在 `main.rs` 中以 `mod scan;` 暴露）。接口使用标准库 `Pin<Box<dyn Future + Send + '_>>` 保持 **dyn-compatible（对象安全）**，不引入 `async-trait` 新 crate：
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// 扫描方式：增量（默认）或全量。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScanKind {
+    Quick,
+    Full,
+}
+
+/// 对外（/sonus/v1/scan、SSE scanStatus）与阶段 7 共享的扫描状态快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanStatus {
+    pub scanning: bool,
+    /// 本次（或上次完成）已扫描的曲目数。
+    pub count: u64,
+    /// 本次（或上次完成）已扫描的文件夹数。
+    pub folder_count: u64,
+    /// 最近一次扫描完成时间（RFC 3339），从未完成时为 None。
+    pub last_scan: Option<String>,
+    /// 当前或最近一次扫描的方式；Go 在外部触发时可能未知，允许 None。
+    pub scan_type: Option<ScanKind>,
+    /// 已耗时（毫秒）；空闲时为上次耗时或 0。
+    pub elapsed_ms: u64,
+    /// 阶段 7 可填更细的阶段名（如 "folders" / "missing" / "albums" / "playlists"），阶段 6 Go 实现填 None。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    /// 阶段 7 可报本次读标签失败/跳过文件数，阶段 6 固定为 0。
+    pub warnings: u64,
+    /// 最近一次扫描失败的简要原因，正常时为 None。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanError {
+    /// 已有扫描正在进行（对应 HTTP 409）。
+    AlreadyRunning,
+    /// 底层扫描器暂不可用（如阶段 6 时 Go 子进程未就绪，对应 HTTP 503）。
+    Unavailable(String),
+    /// 内部错误（对应 HTTP 500）。
+    Internal(String),
+}
+
+/// 扫描控制抽象：阶段 6 由 GoScanController 实现，阶段 7 由 RustScanner 实现。
+pub trait ScanController: Send + Sync {
+    /// 查询当前扫描状态。
+    fn status(&self) -> BoxFuture<'_, Result<ScanStatus, ScanError>>;
+
+    /// 触发一次增量或全量扫描，返回触发后的最新状态。
+    fn start(&self, kind: ScanKind) -> BoxFuture<'_, Result<ScanStatus, ScanError>>;
+
+    /// 订阅扫描状态变化（供 /sonus/v1/events SSE 转发）。
+    /// 只在状态变化或进度推进时发送，空闲期不刷屏。
+    fn subscribe(&self) -> broadcast::Receiver<ScanStatus>;
+}
+```
+
+### 4.2 阶段 6 实现：`GoScanController`
+
+- **调用通道**：直接通过本机 `http://127.0.0.1:<port>{base_path}/rest/startScan`（`fullScan=true|false&f=json&v=1.16.1&c=sonus-admin`）和 `/rest/getScanStatus`（`f=json&v=1.16.1&c=sonus-admin`）调用冻结版 Go。
+  - **为什么不走 `/api/library/{id}/scan` 和 `/api/events`？** 因为阶段 6 退役开关 `SONUS_RETIRE_LEGACY_UI=true` 会阻断 `/api`，而 `/rest/*` 在阶段 7 之前一直保留。这样即使在阶段 7 上线前就先退役旧界面和 `/api`，扫描按钮和进度显示依然完全可用。
+  - 认证方式：使用网关启动时已经配置好的秘密内部头 `upstream_user_header` 填上数据库中任意一名管理员的 `user_name`（仅网关进程在 `127.0.0.1` 回环上调用，绝不对外暴露）。
+  - 并发保护：`start()` 前先读状态，若 `scanning == true` 直接返回 `Err(ScanError::AlreadyRunning)`。
+- **进度驱动与防刷屏（适配正式服 `ND_SCANSCHEDULE=1m`）**：
+  - 维护一个内存 `broadcast::Sender<ScanStatus>`（容量 32）和最近一次 `ScanStatus` 快照。
+  - **按需轮询**：仅当存在至少 1 个活跃订阅者（有管理员打开管理页）或刚触发过 `start()` 且仍在扫描时，后台任务才轮询 `getScanStatus`：扫描进行中每 **1 秒** 查一次，空闲时每 **15 秒** 查一次；无人打开管理页且空闲时**零轮询**。
+  - **变化去抖**：仅在 `scanning` 切换，或扫描中 `count`/`folder_count` 发生变化时才向 `broadcast` 推送 `scanStatus`。每分钟自动增量扫描若无文件变化且瞬时结束，只在状态确实变动时才推送，不打扰界面。
+  - 当检测到 `scanning` 从 `true` 变为 `false` 且库 `updated_at` 或曲数发生变化时，额外发出一条 `libraryUpdated` 事件通知管理页刷新统计。
+
+### 4.3 阶段 7 替换方式
+
+阶段 7 的 Rust 扫描器只需实现 `ScanController`：
+- `start()` 唤醒 Rust 扫描器主循环（正在扫描则返回 `Err(ScanError::AlreadyRunning)`）；
+- 扫描器各阶段（扫文件夹、处理缺失、刷新专辑、导入 `.m3u` 歌单）直接往 `broadcast::Sender<ScanStatus>` 推送真实进度与 `phase`/`warnings`（零轮询）；
+- 网关启动时按阶段 7 的开关把 `Arc<dyn ScanController>` 替换为 Rust 实现，同时 Subsonic 的 `startScan`/`getScanStatus` 也可直接调用同一实例。`/sonus/v1/scan`、SSE 和网页管理页面**无需修改一行代码**。
+
+---
+
+## 5. 实时事件通道设计
+
+### 5.1 需要推送的事件
+
+所有事件均为 JSON 载荷，经 `GET /sonus/v1/events` 下发给已鉴权的管理员页面：
+
+| 事件名（SSE `event:`） | 触发时机 | 载荷示例 |
+|---|---|---|
+| `serverInfo` | 建连成功后立刻发送首帧 | `{ version, legacyRetired, scan: ScanStatus, nowPlayingCount }` |
+| `scanStatus` | 扫描开始、进度推进、结束或出错 | `ScanStatus` |
+| `libraryUpdated` | 扫描完成且曲库有变化、库改名、清理缺失文件 | `{ totalSongs, totalAlbums, totalArtists, totalMissingFiles, updatedAt }` |
+| `nowPlaying` | Rust `library/playing.rs` 活跃播放变化（节流合并，最多 1 次/秒） | `{ count }` |
+| `resourceChanged` | 任意管理写操作成功（用户、播放器、歌单、缺失文件、库） | `{ resource: "users"\|"players"\|"playlists"\|"missing"\|"library", action: "created"\|"updated"\|"deleted", id? }` |
+| `sessionRevoked` | 当前连接所属用户被删号、降权或重设密码 | `{ reason: "deleted"\|"demoted"\|"password_changed" }`（随后服务端主动关闭该流） |
+| `resync` | 慢客户端触发 `broadcast::RecvError::Lagged` 丢消息 | `{ reason: "lagged" }`（前端重新拉取当前页数据） |
+| 心跳注释 | 每 20 秒无事件时发送 `: keepalive\n\n` | 纯注释行，维持反向代理与浏览器连接存活 |
+
+### 5.2 选型：SSE（不选 WebSocket）
+
+选用 **SSE（`text/event-stream`）**，理由如下：
+
+1. **单向推送契合场景**：管理页只需接收服务器状态推送，所有控制操作走标准 HTTP REST，本身不需要全双工协议。
+2. **与 Sonus Connect v2 清晰隔离**：Connect v2 WebSocket 面向所有普通听歌设备、走 Subsonic 凭据且有独立心跳与房间状态；管理事件只面向打开管理区的管理员、走网页会话 JWT，拆开后安全边界最干净。
+3. **零新增依赖**：复用 `server/Cargo.toml` 已有的 `hyper` + `http_body_util::StreamBody` + `tokio::sync::broadcast`，不需要再引入额外通道框架。
+4. **反向代理友好**：纯 HTTP 流响应（附带 `Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-cache, no-transform`、`X-Accel-Buffering: no`），在 Nginx / OpenResty / Cloudflare 与 HTTP/2 下无需特殊 Upgrade 透传配置。
+5. **规避 `EventSource` 的 `?jwt=` 泄露缺陷**：浏览器的原生 `EventSource` 无法自定义请求头（Navidrome 旧界面因此被迫把 JWT 拼在 `/api/events?jwt=...` URL 里）。Sonus 网页版统一改用 **`fetch()` + `response.body.getReader()`** 解析 SSE 文本流（约 40 行纯 JS），将 JWT 放在 `X-ND-Authorization: Bearer <token>` 请求头中发送，彻底杜绝令牌泄露到 URL、代理日志与浏览器历史，并自带指数退避重连（1s → 2s → 4s → 最大 30s，收到 `401`/`403` 立即停连并提示重新解锁会话）。
+
+### 5.3 阶段 7 之前的扫描进度来源与资源上限
+
+- **阶段 7 之前**：由第 4.2 节的 `GoScanController` 经内部 `/rest/getScanStatus` 按需轮询驱动，写入同一个 `broadcast` 通道。
+- **阶段 7 之后**：无缝切换为 Rust 扫描器直接推送。
+- **连接和内存上限**：单用户最多 8 条并发 SSE 连接、全服最多 64 条；单条连接在发送端维护有界队列，客户端读取滞后时发 `resync` 而不堆积内存；每 60 秒复查一次该连接对应用户是否仍存在、仍为管理员且 `token_epoch` 未变，失效则推 `sessionRevoked` 后立刻断开。
+
+---
+
+## 6. 新网页界面管理页面设计
+
+### 6.1 设计原则
+
+- **复用现有版式与组件库**：全部沿用 `web/vendor/creeperux-gui`（`UI.createButton`、`createSwitch`、`createSelect`、`createSegmented`、`createSearchField`、`toast` 等）与现有 `.cm-settings` / `.cm-set` / `.cm-facts` / `.cm-login-form` 样式语言，**不修改 `vendor/creeperux-gui`**。
+- **遵循 `web/README.md` 分层**：页面只调用 `web/src/api/sonus.js` 暴露的契约函数，不直接拼 `fetch` URL；新增中英文文案统一放进 `web/src/strings.js`。
+- **不重做已有流程**：`#/account` 的两步验证与应用密码、`#/device` 的设备登录批准保持原样运行。
+
+### 6.2 现有页面的最小增量补齐
+
+1. **`#/login`（`web/src/views/login.js`）**：
+   - 在已确定服务器地址（含同源部署 `same-origin`）时调用 `GET /sonus/v1/bootstrap`（失败静默降级，兼容非 Sonus 服务器）。
+   - 若返回 `firstTime === true`，切换展示「初始化服务器：创建首个管理员」表单，提交 `POST /auth/createAdmin`，随后直接进入已有的首次管理员 2FA 绑定面板（使用返回的 `sonus-2fa-first-admin` setup token，无需绑定码）。
+2. **`#/account`（`web/src/views/account.js`）**：
+   - 保留已有的「两步验证」「应用专用密码」「在浏览器中登录」三个区块；
+   - 新增「个人资料与密码」区块（调 `GET/PATCH /sonus/v1/me`、`PUT /sonus/v1/me/password`；`canEditProfile === false` 时显示只读提示）；
+   - 新增「我的播放器」区块（调 `GET/PATCH/DELETE /sonus/v1/players`，让普通用户也能管理自己的设备）；
+   - 当 `auth.session?.isAdmin === true` 时，在页面顶部展示「进入服务器管理」直达按钮（`#/admin/overview`）。
+3. **`#/settings`（`web/src/views/settings.js`）**：
+   - 在「账号」区块的「账号与安全」旁，仅当确认当前服务器支持 `sonusAdmin` 且当前用户为管理员时，显示「服务器管理」入口链接（`#/admin/overview`）。普通用户完全看不到该入口。
+   - **如何获知当前用户是否为管理员**：已解锁网页会话时直接读 `auth.session.isAdmin`；页面刚刷新、尚未解锁网页会话时，通过只读 Subsonic `getUser`（当前用户的 `adminRole`）作为 UI 展示提示（零安全信任：即便普通用户手动输入 `#/admin/users`，解锁后会立即被 `/sonus/v1` 的 403 与前端守卫拦住，不展示任何管理内容）。
+
+### 6.3 新增管理区页面与路由
+
+在 `web/src/views/index.js` 注册 `admin` 路由，二级路径交给 `web/src/views/admin/shell.js` 分发（与 `#/album/:id` 现有 hash 路由机制完全兼容，无需改动主壳层）：
+
+| 路由 | 模块文件 | 页面职责 | 关键操作 |
+|---|---|---|---|
+| `#/admin` / `#/admin/overview` | `views/admin/overview.js` | 概览、媒体库与扫描 | 曲库/用户/播放器计数卡、媒体库路径展示与改名、增量扫描/全量扫描按钮与实时进度条、当前正在播放列表 |
+| `#/admin/users` | `views/admin/users.js` | 用户管理（**6a 先行**） | 搜索与分页列表；新建用户（可勾选同时生成 2FA 绑定码）；编辑用户名/显示名/邮箱/管理员开关；重设密码；删除用户；集成单用户 2FA 状态、签发绑定码与重置（调用 `/auth/2fa/users/{id}*`） |
+| `#/admin/missing` | `views/admin/missing.js` | 缺失文件 | 按路径/标题搜索分页列表；勾选批量删除；一键清空全部缺失记录（带二次确认）；前端导出 CSV |
+| `#/admin/players` | `views/admin/players.js` | 播放器管理 | 全站播放器列表（按用户/客户端筛选）；改名、删除；按第 10 节第 4 条决定展示或清除旧转码配置 |
+| `#/admin/playlists` | `views/admin/playlists.js` | 歌单管理 | 全站歌单列表（突出 `.m3u` 文件路径与 `sync` 标识）；编辑名称/备注/`public`/`sync`/转让拥有者；导出 M3U8；删除 |
+| `#/admin/settings` | `views/admin/settings.js` | 服务器设置 | 分组展示白名单生效配置与来源（默认 / 配置文件 / 环境变量），脱敏项只标「已配置」；是否允许修改见第 10 节第 3 条 |
+| 公共外壳 | `views/admin/shell.js` | 管理区布局与会话门禁 | 复用 `sessionGate` 解锁网页会话 + 校验 `isAdmin`；渲染管理子导航与顶部实时扫描状态条；统一管理 `/sonus/v1/events` SSE 生命周期（切出 `#/admin/*` 自动断开，不常驻浪费连接） |
+
+`web/src/api/sonus.js` 扩展 `createAdminApi(server)`，与 `createAuthApi(server)` 共享同一个内存 `sessions` Map：
+- 任何 `/sonus/v1` 响应带有 `X-ND-Authorization` 头时自动更新内存 token；
+- 收到 `401` 自动清空会话并通知外壳退回 `sessionGate`；
+- 内置 `connectAdminEvents(server, { onEvent, onAuthError })`（基于 `fetch` + `ReadableStream`）。
+
+### 6.4 手机宽度（`≤ 600px`）显示方案
+
+沿用 `web/src/styles.css` 现有的 `--cm-phone` 窄屏断点（`≤ 600px`）：
+
+- **子导航**：桌面端为管理页顶部标签栏（或左栏内联菜单）；手机宽度下变为顶部横向可滑动分段条（`overflow-x: auto; scrollbar-width: none; scroll-snap-type: x proximity`），不挤占内容宽度。
+- **表格转卡片**：用户、缺失文件、播放器、歌单在宽屏用紧凑表格展示；在 `≤ 600px` 下用纯 CSS（`@media (max-width: 600px)`）切换为单列堆叠卡片——首行展示主标题与关键状态徽章（如「管理员」「2FA 已开」「已同步」），次行展示紧凑元数据，底部放全宽或等宽操作按钮（最小触控尺寸 44×44 px），不出现横向滚动条。
+- **表单与确认区**：所有弹窗/内联编辑表单在窄屏下改为单列 100% 宽度，底部留足避开手机底栏（`cm-phone`）的安全边距。
+- **扫描进度条**：吸顶精简单行条，扫描中显示进度数字与动画条，空闲自动收起。
+
+---
+
+## 7. 网页版由 Rust 服务器同源提供
+
+### 7.1 打包与目录配置
+
+- **现状**：`server/Dockerfile` 当前仅构建 Rust 二进制和拷贝 Navidrome 二进制（`.github/workflows/server.yml` 里构建上下文为 `server`），镜像内尚未包含 `web/`。
+- **改造方案**：
+  - 将镜像构建上下文改为仓库根目录 `.`（`dockerfile: server/Dockerfile`，`.dockerignore` 排除 `desktop/`、`android/`、`tools/fixtures/.work/` 等无关目录），最终运行阶段 `COPY web /app/web`。
+  - 新增环境变量 `SONUS_WEB_DIR`（遵循网关自有配置 `SONUS_*` 约定）：
+    - 显式设置时从该目录提供静态文件；
+    - 未设置时自动检查 `/app/web` 是否存在 `index.html`，存在则启用，不存在则仅跑 API 网关（方便本地 `cargo test` 与开发期不带静态目录启动）。
+
+### 7.2 路径方案与 `/app/` 过渡期并存
+
+- **推荐方案（方案 A）：新界面直接挂在 `{base_path}/`（根路径），旧界面过渡期留在 `{base_path}/app/`**
+  - `{base_path}/`、`{base_path}/index.html`、`{base_path}/config.js`、`{base_path}/src/*`、`{base_path}/assets/*`、`{base_path}/vendor/*` 由 Rust 直接提供（精确前缀匹配，不干扰 `/rest/*`、`/auth/*`、`/api/*`、`/sonus/v1/*`、`/share/*`、`/app/*`）。
+  - 过渡期内（`SONUS_RETIRE_LEGACY_UI=false`），`{base_path}/app` 和 `{base_path}/app/*` 依然透传给 Go，主人可以随时打开 `/app/` 对照旧界面或应急操作；直接访问域名根路径则立刻打开新的 Sonus 网页版。
+  - **备选方案（方案 B）**：过渡期新界面先挂 `{base_path}/web/`，根路径 `/` 保持 Navidrome 原来的 302 跳转到 `/app/`，等退役开关打开时再把 `/` 切到新界面。两种方案利弊放入第 10 节第 2 条由主人定。
+
+### 7.3 动态 `config.js` 与 `verificationPath` 衔接
+
+- **动态 `config.js`**：
+  - `web/src/api/config.js` 已原生支持 `SONUS_CONFIG = { server: 'same-origin', base: '...' }`。
+  - Rust 拦截 `{web_mount}/config.js`，按当前生效的 `base_path` 动态返回：
+    ```js
+    window.SONUS_CONFIG = { server: 'same-origin', base: '<JSON-escaped base_path>' };
+    ```
+  - 这样镜像里的 `web/config.js` 无需修改，也完美适配非根路径 `ND_BASEURL=/music` 部署。
+- **`verificationPath` 衔接（重要细节）**：
+  - 目前 `server/src/auth/mod.rs` 的 `device_start` 硬编码返回 `"{base_path}/app/#/device?code=..."`，且旧界面检查 `tools/contract/web-ui.check.mjs` 也校验 `/app/#/device`。
+  - 过渡期（`SONUS_RETIRE_LEGACY_UI=false`）如采用方案 B，或需保持老契约测试通过，可维持 `verificationPath` 指向 `{base_path}/app/#/device?code=...`（新旧两套批准页调的是同一套 Rust `/auth/device/*` 接口，均可用）；一旦 `SONUS_RETIRE_LEGACY_UI=true`（或采用方案 A 且主人确认后），`verificationPath` 切换为 `{base_path}/#/device?code=...`，确保「在浏览器中登录」不指向已下线的 `/app/`。
+
+### 7.4 静态文件安全、缓存头与安全响应头
+
+- **路径安全**：
+  - 仅接受 `GET` 和 `HEAD`（其余返回 `405`）；
+  - 仅放行固定前缀和文件（`/`、`index.html`、`config.js`、`src/**`、`assets/**`、`vendor/**`），禁止列目录，未知文件返回 `404`（因为路由在 `#/...` hash，绝不做盲目回退 `index.html`）；
+  - 对 URL 路径先做字节级净化（拒绝 `..`、反斜杠 `\`、空字节 `\0`、控制字符、隐藏文件 `.` 开头），拼路径后再用 `std::fs::canonicalize` 校验结果严格位于规范化后的 `web_dir` 之下（阻断任何逃逸符号链接），且仅打开普通文件（`is_file()`）。
+- **缓存头**：
+  - `config.js`：`Cache-Control: no-store`（随环境变量变化）；
+  - `index.html` 与 `src/**/*.js`、`src/**/*.css`：`Cache-Control: no-cache` + 强 `ETag`（文件大小 + 修改时间哈希，支持 `If-None-Match` → `304 Not Modified`）。因为 `web/` 是无构建工具的原生 ESM，不带文件名 hash，用 `no-cache` + `ETag` 既省带宽又避免升级容器后浏览器混用新旧模块；
+  - `vendor/**`、`assets/**`：`Cache-Control: public, max-age=86400` + `ETag`。
+- **安全响应头**：
+  - `X-Content-Type-Options: nosniff`；
+  - `X-Frame-Options`（遵循 `HTTPHeaders.FrameOptions`，默认 `DENY`）；
+  - `Referrer-Policy: no-referrer`；
+  - `Content-Security-Policy`：`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: https:; connect-src 'self' ws: wss: https:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`（兼容 2FA 二维码 `data:image/png`、封面 `blob:`、R2 镜像外链音频与 Connect WebSocket）。
+
+---
+
+## 8. 退役旧界面的开关
+
+新增环境变量 **`SONUS_RETIRE_LEGACY_UI`**（布尔值，解析规则与 `server/src/config.rs` 的 `parse_bool` 一致，**默认 `false`**）。
+
+### 8.1 开关关闭与开启的行为对照
+
+| 路径 / 能力 | `SONUS_RETIRE_LEGACY_UI=false`（默认，过渡期） | `SONUS_RETIRE_LEGACY_UI=true`（退役旧界面） |
+|---|---|---|
+| `{base_path}/api` 与 `{base_path}/api/*` | 透传给 Go（旧界面与旧契约测试照常工作） | **网关直接拦截返回 `404` JSON**（`{"error":"Legacy API retired","code":"not_found"}`），请求绝不到达 Go |
+| `{base_path}/app` 与 `{base_path}/app/` | 透传给 Go（打开 React 旧界面） | 返回 `302 Found` 跳转到 `{base_path}/`（避免老书签失效） |
+| `{base_path}/app/*`（旧界面静态资源与子路径） | 透传给 Go | 网关直接拦截返回 `404`（不达 Go） |
+| `{base_path}/`（新网页版，方案 A） | 由 Rust 提供新网页版 | 由 Rust 提供新网页版 |
+| `{base_path}/sonus/v1/*` | 正常提供 | 正常提供 |
+| `{base_path}/auth/*` | 正常提供 | 正常提供 |
+| `POST /auth/device/start` 的 `verificationPath` | 过渡期保持 `{base_path}/app/#/device?code=…`（或按第 10 节第 2 条） | 指向 `{base_path}/#/device?code=…` |
+| `{base_path}/rest/*`（未搬完的 Subsonic 兜底与 Go 扫描器） | 照常工作 | **照常工作**（直到阶段 7、阶段 8 完成） |
+| 扫描控制（`GoScanController`） | 经内部 `/rest/startScan` 与 `/rest/getScanStatus` 工作 | **照常工作**（不依赖 `/api`） |
+| `GET /sonus/v1/bootstrap` / `system` | `legacyRetired: false` | `legacyRetired: true` |
+
+### 8.2 回退方法
+
+开关不修改任何数据库表结构或数据。如退役后发现任何遗漏，只需在容器配置中将 `SONUS_RETIRE_LEGACY_UI` 设为 `false`（或移除该环境变量）并重启容器，旧界面 `/app/` 和 `/api` 立即恢复。
+
+---
+
+## 9. 分步实施、安全与测试计划
+
+### 9.1 叠放 PR 拆分
+
+| 步骤 | 分支 | 范围 | 依赖 |
+|---|---|---|---|
+| **第 0 步（本 PR）** | `gemini/phase6-step0` | 本设计文档 `docs/sonus-admin.md`（无功能代码） | 无 |
+| **第 1 步（6a）** | `gemini/phase6-step1` | `/sonus/v1` 骨架（路由、JWT 鉴权与实时查库、滑动续期、防 CSRF、限流、64 KiB 上限、错误格式、分页）、`bootstrap`/`me`/`me/password`、用户管理全部 CRUD 接口、网页「用户」页与 `#/account` 改密补齐、集成与安全测试、`server/SECURITY.md` 更新 | **第 0 步交回后即可开工**（不受待定事项影响） |
+| **第 2 步（6b）** | `gemini/phase6-step2` | `server/src/scan.rs`（`ScanController` + `GoScanController`）、媒体库、扫描、缺失文件（含 `GC`）、播放器、歌单管理与导出、正在播放、系统概览、只读配置、SSE `/sonus/v1/events` | 等主人拍板第 10 节 |
+| **第 3 步（6c）** | `gemini/phase6-step3` | 网页其余管理页面（概览与扫描、缺失文件、播放器、歌单、设置）、管理外壳与 SSE 联动、`#/login` 首次建管理员、手机宽度样式与 `tools/check-web.mjs` 检查 | 依赖 6b |
+| **第 4 步（6d）** | `gemini/phase6-step4` | Rust 同源静态托管（`SONUS_WEB_DIR`、动态 `config.js`、安全头与缓存头）、Dockerfile 调整、`SONUS_RETIRE_LEGACY_UI` 开关与契约测试、`server/SECURITY.md` 终稿更新 | 依赖 6c |
+
+### 9.2 安全测试矩阵与 `server/SECURITY.md`
+
+每个新增的 `/sonus/v1` 接口必须在 `server/tests/` 具备以下自动化用例，并同步更新 `server/SECURITY.md` 新增「`/sonus/v1` 管理接口与同源网页托管」章节：
+
+- **认证拦截**：无令牌 `401`、伪造/过期/非 HS256 令牌 `401`、`sonus-2fa-setup` 与 `sonus-2fa-first-admin` setup token `401`、密码变更后旧 `token_epoch` `401`。
+- **防 CSRF 拦截**：仅带 `Cookie: jwt=...` 或 `?jwt=...`（不带 `X-ND-Authorization`）必须返回 `401`。
+- **非管理员拒绝（每管理接口必测）**：普通用户调任意管理员接口返回 `403`；原本是管理员但数据库中刚被降权（JWT 仍带旧 `adm: true`）立即返回 `403`；刚被删除的用户立即返回 `401`。
+- **防越权与防锁死**：普通用户改/删他人播放器返回 `403`；尝试自删或降/删最后一个管理员返回 `403`；高危操作缺少或填错管理员 2FA 验证码返回 `403` 且计入 `wrong_codes` 错码锁定。
+- **输入与资源边界**：超过 64 KiB 请求体返回 `413`；非法 `sort`/`order`/`limit`/`offset` 返回 `400`；静态托管路径穿越（`../`、`%2e%2e`、符号链接逃逸）返回 `404`/`400`；退役开关开启时 `/api/*` 与 `/app/*` 绝不到达 Go。
+
+### 9.3 兼容性与回归验证
+
+每个代码 PR 交回前执行（测试服务器仅使用 **4800–4849** 端口，静默运行，不碰模拟器与 Windows 验收）：
+
+- `cargo fmt --check`、`cargo clippy --no-default-features --all-targets -- -D warnings`、`cargo test --no-default-features --no-fail-fast`；
+- 真实 Go 对比测试：Rust 写 `user`、`library`、`media_file`（清理缺失）、`player`、`playlist` 后，用冻结版 Go Navidrome 的 `/api` 读回并逐字段核对一致；
+- 既有契约与安全测试零退步：`tools/contract/run.mjs --through-gateway`、`gateway.test.mjs`、`auth-routes.test.mjs`、`security/findings.test.mjs`、`security/hardening.test.mjs`、`web-ui.check.mjs`（退役开关关着时旧界面照常可用）；
+- 网页检查：`node --test web/test/*.test.mjs` 与 `node tools/check-web.mjs --only=edge`（新增管理页检查项）；
+- 许可证：凡参照 Navidrome 逻辑移植的 Rust 文件（如 `user`、`missing`/`GC`、`playlist`、`player`），文件头统一保留 Navidrome 的 GPL-3.0 版权说明。
+
+---
+
+## 10. 要主人定的事
+
+以下 6 项决定直接影响 6b–6d 的范围与交互，请主人逐条拍板（6a 的骨架与用户管理不受影响）：
+
+### 决定 1：第一版管理功能的「搬 / 砍 / 延后」清单
+
+- **背景**：第 2 节把旧界面 23 项功能分为了「搬/改做法」「已有不重做」「按路线图砍掉」和「延后（原始标签查看、手动上传封面、智能歌单规则编辑）」。其中特别值得注意的是**管理员歌单视图**（因为正式库 17 个歌单全部来自 `.m3u` 文件，能在管理页一眼看清路径、`sync` 开关、拥有者并导出 M3U8 很实用）。
+- **选项**：
+  - **A（建议）**：按第 2 节清单执行——首版包含：首次建管理员、个人资料与改密、用户管理（含集成 2FA）、单库信息与改名、扫描控制与实时进度、缺失文件清理、播放器管理、管理员歌单视图（含 M3U 导出与 `sync` 开关）、正在播放监控、系统概览与配置查看；砍掉多库矩阵、自定义转码命令、分享、电台、Last.fm/ListenBrainz、插件、QuickConnect、Insights；原始标签检查延后到阶段 7。
+  - **B**：更精简——首版不做管理员歌单视图（歌单全留在听歌界面的 Subsonic 歌单页），其余同 A。
+  - **C**：把某项被砍或延后的功能（如原始标签检查或上传歌单封面）提进阶段 6 首版。
+- **建议与理由**：选 **A**。既严格执行路线图已定决定（零死灰复燃的旧包袱），又覆盖了正式服全部高频运维动作（尤其 17 个 `.m3u` 歌单的可视化排查）。
+
+### 决定 2：新网页界面的挂载地址与过渡期方案
+
+- **背景**：Rust 服务器同源提供 `web/` 后，新网页版需要一个访问地址，同时过渡期内还要给主人留着旧界面 `/app/` 备用。
+- **选项**：
+  - **A（建议）**：新网页版直接挂在根路径 `{base_path}/`；过渡期（退役开关关）旧界面继续保留在 `{base_path}/app/`（直接访问 `/app/` 仍进旧界面）；退役开关打开后 `/app/` 302 跳回 `/`；`verificationPath` 过渡期默认仍指 `/app/#/device`（保老契约测试），开关打开后指 `/#/device`（或如主人愿意，阶段 6d 即可直接指 `/#/device`）。
+  - **B**：过渡期新网页版先挂在 `{base_path}/web/`，根路径 `/` 保持 Navidrome 原样 302 跳到 `/app/`；等以后打开退役开关时，再把 `/` 切到新网页版、`/web/` 跳 `/` 或保留。
+- **建议与理由**：选 **A**。根路径 `/` 本就是新网页版的最终归宿，不需要先让主人记一个临时的 `/web/` 再迁移一次书签和 `verificationPath`；同时 `/app/` 完整保留，随时能点回旧界面对照。
+
+### 决定 3：服务器「设置」页是只读展示，还是允许在网页修改？
+
+- **背景**：Navidrome 的核心配置本来就通过容器环境变量（`ND_*`、`SONUS_*`）和 `navidrome.toml` 提供，Go 旧界面的 `/api/config` 也是纯只读的；容器重启后环境变量会覆盖文件值，如果网页改完还要写文件或另存数据库，容易和 Docker/Unraid 模板里的环境变量打架。
+- **选项**：
+  - **A（建议）**：首版「设置」页为**纯只读展示**——分组列出白名单生效配置，并清楚标注每项的来源（默认值 / 配置文件 / 环境变量）和脱敏状态；要改服务器配置仍通过 Unraid 容器环境变量或 `navidrome.toml`（单一事实来源，不打架）。
+  - **B**：只读展示之外，允许在网页修改少数低风险、不需要重启的运行项（如界面默认选项或未来阶段 7 的扫描间隔），存入 `sonus_*` 独立配置表并声明覆盖环境变量。
+- **建议与理由**：选 **A**。与当前 Unraid Docker 部署习惯完全契合，避免「网页改了、容器一更新或重拉又被环境变量顶掉」的困惑，也能把首版安全面降到最小；等阶段 7/8 独立出 Sonus 自己的配置体系时，再视需要考虑网页可写项。
+
+### 决定 4：播放器页在 0.8.0 `sonusQuality` 之后，还要不要单播放器转码设置？
+
+- **背景**：0.8.0 播放库上线后，Sonus 三端客户端都会按用户的音质档位（`sonusQuality`）走预生成的 FLAC / Opus 播放版，不再依赖 Navidrome 的「按播放器绑定转码器」；但如果主人偶尔还用第三方 Subsonic 客户端（如 DSub、Symfonium 等），数据库 `player` 表里可能还留着旧的 `transcoding_id` 和 `max_bit_rate`。
+- **选项**：
+  - **A（建议）**：播放器页保留列表、改名和删除；对 `transcodingId` / `maxBitRate` **只读展示**，并只在某台播放器确实有旧转码设置时提供一个「清除旧转码限制」按钮（置空 `transcoding_id` 和 `max_bit_rate = 0`），不再提供下拉框给播放器新配转码器。
+  - **B**：保留「从内置 4 种格式里选转码格式 + 选码率上限」的下拉编辑框，方便单独约束某个老旧第三方客户端。
+  - **C**：网页上完全隐藏转码字段，只保留播放器名称、客户端、IP、最后活跃时间与删除按钮（写库时保持原列不动）。
+- **建议与理由**：选 **A**。既符合 0.8.0 之后由客户端控制音质的方向，不再诱导去配旧转码，又保留了排查和一键清理历史遗留转码限制的能力（防止某台设备被旧配置意外锁死在低码率）。
+
+### 决定 5：高危用户管理操作是否要求管理员输入自己的两步验证码？
+
+- **背景**：目前 Rust `/auth/2fa/users/{id}/reset` 在重置他人 2FA 时，要求已开 2FA 的管理员额外输入一次自己的 6 位验证码（防止被盗或忘锁的浏览器会话直接接管账号）。但删除用户、重设他人密码、把普通用户提权为管理员这三个操作风险不亚于重置 2FA。
+- **选项**：
+  - **A（建议）**：当操作管理员开启了 2FA 时，**删除用户**、**重设他人密码**、**将普通用户设为管理员** 这三项操作同样要求输入一次管理员的 6 位验证码（共用全局 10 次/小时错码锁定）；普通新建用户、改显示名/邮箱不需要验证码。
+  - **B**：仅凭已解锁的管理员网页会话即可执行所有用户管理操作（因为进入管理区时本身已经输过一次密码 + 2FA），只有重置 2FA 沿用原有验证码要求。
+- **建议与理由**：选 **A**。电脑离开座位忘锁会话或会话被窃时，能守住最高危的三道门，且这三类操作频率极低（一年也没几次），多输一次 6 位码几乎不影响体验，安全水位与 `/auth` 保持一致。
+
+### 决定 6：退役旧界面（开启 `SONUS_RETIRE_LEGACY_UI=true`）的时机与标准
+
+- **背景**：`SONUS_RETIRE_LEGACY_UI` 默认是关闭的（`false`），打开后 `/app/` 和 `/api` 不再转给 Go，但 `/rest/*` 和扫描器在阶段 7 之前仍可照常工作。
+- **选项**：
+  - **A（建议）**：按以下四条标准验收通过后，**阶段 6 结束即可由主人手动开启**（不必等到阶段 7/8）：
+    1. 全部自动化测试通过（Rust 单元与集成测试、Go `/api` 读回一致测试、非管理员拒绝与防 CSRF 安全测试、网页检查、独立安全审查无高危未修项）；
+    2. 正式服务器上新界面与旧界面并存试运行 **1–2 周**，主人日常用新界面完成所有管理动作（含查看曲库、手动触发扫描、检查播放器与歌单、测试建/改/删临时测试号）无卡壳；
+    3. 确认手机宽度与桌面浏览器均正常；
+    4. 演练过一次开启 `SONUS_RETIRE_LEGACY_UI=true` 后 `/api` 返回 404、`/app/` 跳转新界面、扫描仍正常，且确认关回 `false` 可秒级回退。
+  - **B**：即使阶段 6 全部验收完，仍一直保持 `SONUS_RETIRE_LEGACY_UI=false`，等到阶段 7（Rust 扫描器）也上线后，在阶段 8 退掉 Go 进程时一次性一起下线。
+- **建议与理由**：选 **A**。尽早把 `/api` 从公网攻击面里摘掉（少一整套 Go 的 REST 接口与 JWT 校验入口），且回退只需改一个环境变量重启容器，风险可控。
