@@ -2,7 +2,8 @@
 # The image's smoke test (.github/workflows/server.yml): the built image, started for real, makes the playback library
 # for one generated FLAC: all four renditions ready, none failed, loudness measured. It runs on pull requests and again
 # before every publish (the weekly rebuild takes a new Navidrome/Alpine base: an Alpine tool that changed would show
-# here before `latest` is pushed). The container listens on 127.0.0.1 only; the admin password is a throwaway.
+# here before `latest` is pushed). The container listens on 127.0.0.1 only; the admin password is a throwaway. A request
+# that fails inside a wait loop is simply tried again on the next round.
 # usage: server/ci/smoke.sh <image>
 set -euo pipefail
 IMAGE="${1:?usage: smoke.sh <image>}"
@@ -47,10 +48,10 @@ trap cleanup EXIT
 PASS="ciSmokePass12345"
 CREATED=0
 for i in $(seq 1 60); do
-  if [ "$($C -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:14533/ping')" = "200" ]; then
+  if [ "$($C -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:14533/ping' || true)" = "200" ]; then
     CODE=$($C -s -o /dev/null -w '%{http_code}' -X POST 'http://127.0.0.1:14533/auth/createAdmin' \
       -H 'Content-Type: application/json' \
-      -d "{\"username\":\"ciadmin\",\"password\":\"$PASS\"}")
+      -d "{\"username\":\"ciadmin\",\"password\":\"$PASS\"}" || true)
     if [ "$CODE" = "200" ] || [ "$CODE" = "201" ]; then
       CREATED=1
       break
@@ -78,7 +79,7 @@ test "$EXT_READY" -eq 1
 
 $C -sf "http://127.0.0.1:14533/rest/startScan.view?$AUTH" >/dev/null
 for i in $(seq 1 60); do
-  CNT=$($C -sf "http://127.0.0.1:14533/rest/getScanStatus.view?$AUTH" | jq -r '.["subsonic-response"].scanStatus.count // 0')
+  CNT=$($C -sf "http://127.0.0.1:14533/rest/getScanStatus.view?$AUTH" | jq -r '.["subsonic-response"].scanStatus.count // 0' || echo 0)
   if [ "$CNT" -ge 1 ]; then
     echo "Scanned count=$CNT"
     break
@@ -89,7 +90,7 @@ done
 READY=0
 FAILED=0
 for i in $(seq 1 90); do
-  HEALTH=$($C -sf "http://127.0.0.1:14533/rest/getSonusLibraryHealth.view?$AUTH")
+  HEALTH=$($C -sf "http://127.0.0.1:14533/rest/getSonusLibraryHealth.view?$AUTH" || echo '{}')
   READY=$(echo "$HEALTH" | jq -r '.["subsonic-response"].sonusLibraryHealth.counts.ready // 0')
   FAILED=$(echo "$HEALTH" | jq -r '.["subsonic-response"].sonusLibraryHealth.counts.failed // 0')
   PENDING=$(echo "$HEALTH" | jq -r '.["subsonic-response"].sonusLibraryHealth.counts.pending // 0')
@@ -109,7 +110,7 @@ test "$FAILED" -eq 0
 SONG_ID=$($C -sf "http://127.0.0.1:14533/rest/search3.view?$AUTH&query=&songCount=10&albumCount=0&artistCount=0" | jq -r '.["subsonic-response"].searchResult3.song[0].id')
 HAS_LOUD=""
 for i in $(seq 1 30); do
-  INFO=$($C -sf "http://127.0.0.1:14533/rest/getSonusRenditions.view?$AUTH&id=$SONG_ID")
+  INFO=$($C -sf "http://127.0.0.1:14533/rest/getSonusRenditions.view?$AUTH&id=$SONG_ID" || echo '{}')
   HAS_LOUD=$(echo "$INFO" | jq -r '.["subsonic-response"].sonusRenditions.songs[0].loudness.trackLufs // empty')
   if [ -n "$HAS_LOUD" ]; then
     echo "Loudness measured inside the image: $INFO"
