@@ -90,6 +90,10 @@ object QualityPolicy {
     private val tierLadder = listOf("lossless", "veryHigh", "high", "normal")
     private val losslessFormats = setOf("flac", "wav", "alac", "aiff", "ape", "wv", "dsf", "dff")
     private val legacyTranscoded = setOf("dsf", "dff", "ape", "wv", "tta", "tak", "mpc", "wma")
+    private val unplayableLossy = setOf("wma", "mpc")
+
+    /** Maximum number of automatic quality downgrade steps allowed on slow buffering for the active network. */
+    fun maxAutoDowngradeSteps(metered: Boolean): Int = if (metered) 1 else 3
 
     /**
      * Resolves both `sonusQuality` and fallback `format` for a track:
@@ -224,8 +228,20 @@ object QualityPolicy {
         }
 
         if (!requestedTier.isNullOrEmpty() && requestedTier != "original" && renditions != null) {
-            val r = renditions.renditions.firstOrNull { it.tier.equals(requestedTier, ignoreCase = true) }
+            val srcFmt = renditions.sourceFormat.ifEmpty { track?.suffix.orEmpty() }.trim().lowercase()
+            val isUnplayableLossy = srcFmt in unplayableLossy
+            val lookupTier = if (isUnplayableLossy && (requestedTier.equals("lossless", true) || requestedTier.equals("veryHigh", true))) "high" else requestedTier
+            val r = renditions.renditions.firstOrNull { it.tier.equals(lookupTier, ignoreCase = true) }
             if (r != null) return buildBadge(r.format.lowercase(), r.tier, r.sampleRate, r.bitDepth, r.bitRate)
+            if (srcFmt in legacyTranscoded) {
+                val kbps = when (lookupTier.lowercase()) {
+                    "veryhigh" -> 256
+                    "high" -> 160
+                    "normal" -> 96
+                    else -> 320
+                }
+                return buildBadge(if (isUnplayableLossy) "opus" else "mp3", "transcode", 48000, 0, kbps)
+            }
             if (!renditions.sourceLossless && renditions.sourceFormat.isNotEmpty()) {
                 return buildBadge(renditions.sourceFormat.lowercase(), "original", renditions.sourceSampleRate, renditions.sourceBitDepth, renditions.sourceBitRate)
             }

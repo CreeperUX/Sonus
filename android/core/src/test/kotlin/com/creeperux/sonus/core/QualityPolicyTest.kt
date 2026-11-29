@@ -22,8 +22,14 @@ class QualityPolicyTest {
         assertThat(QualityPolicy.resolveTier(AudioQuality.Auto, metered = false, alwaysOriginal = false, autoDowngradeSteps = 2, serverHasRenditions = true)).isEqualTo("high")
         assertThat(QualityPolicy.resolveTier(AudioQuality.Auto, metered = false, alwaysOriginal = false, autoDowngradeSteps = 3, serverHasRenditions = true)).isEqualTo("normal")
 
+        assertThat(QualityPolicy.maxAutoDowngradeSteps(metered = false)).isEqualTo(3)
+        assertThat(QualityPolicy.maxAutoDowngradeSteps(metered = true)).isEqualTo(1)
+
         assertThat(QualityPolicy.resolveTier(AudioQuality.Auto, metered = true, alwaysOriginal = false, autoDowngradeSteps = 0, serverHasRenditions = true)).isEqualTo("high")
         assertThat(QualityPolicy.resolveTier(AudioQuality.Auto, metered = true, alwaysOriginal = false, autoDowngradeSteps = 1, serverHasRenditions = true)).isEqualTo("normal")
+        // Additional steps beyond the metered cap (1) stay clamped at normal
+        assertThat(QualityPolicy.resolveTier(AudioQuality.Auto, metered = true, alwaysOriginal = false, autoDowngradeSteps = 2, serverHasRenditions = true)).isEqualTo("normal")
+        assertThat(QualityPolicy.resolveTier(AudioQuality.Auto, metered = true, alwaysOriginal = false, autoDowngradeSteps = 3, serverHasRenditions = true)).isEqualTo("normal")
 
         // Manual tiers never auto-downgrade
         assertThat(QualityPolicy.resolveTier(AudioQuality.Lossless, metered = true, alwaysOriginal = false, autoDowngradeSteps = 3, serverHasRenditions = true)).isEqualTo("lossless")
@@ -153,6 +159,11 @@ class QualityPolicyTest {
         assertThat(fallbackUrl).contains("sonusQuality=lossless")
         assertThat(fallbackUrl).contains("format=mp3")
         assertThat(fallbackUrl).contains("maxBitRate=320")
+        assertThat(fallbackUrl).doesNotContain("timeOffset")
+
+        val seekUrl = client.streamUrl("s1", sonusQuality = "high", timeOffset = 45)
+        assertThat(seekUrl).contains("sonusQuality=high")
+        assertThat(seekUrl).contains("timeOffset=45")
 
         val map = client.getSonusRenditions(listOf("s1"))
         assertThat(seenUrl).contains("getSonusRenditions.view")

@@ -178,7 +178,7 @@ fun SettingsScreen() {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("始终用原文件", style = Sonus.type.body, color = c.text)
-                    Text("开启后始终请求服务器原始文件，音质设置不生效（用于排查问题或对比音质）。", style = Sonus.type.bodySmall, color = c.textMuted)
+                    Text("开启后对本机可直接解码的格式始终请求服务器原始文件（音质设置不生效）；无法直解的格式（如 DSF/APE/WMA）仍请服务器转码以便正常播放。", style = Sonus.type.bodySmall, color = c.textMuted)
                 }
                 Spacer(Modifier.width(12.dp))
                 Switch(

@@ -326,13 +326,14 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
     /** The song's audio; [sonusQuality] requests a playback-library tier when supported, while [transcodeTo] supplies a
      *  fallback transcode target (e.g. "mp3") for formats the device cannot decode directly (honoured on plain servers
      *  and while a playback-library rendition is pending). */
-    fun streamUrl(songId: String, transcodeTo: String? = null, sonusQuality: String? = null): String {
+    fun streamUrl(songId: String, transcodeTo: String? = null, sonusQuality: String? = null, timeOffset: Int = 0): String {
         val args = mutableListOf<Pair<String, Any?>>("id" to songId)
         if (!sonusQuality.isNullOrEmpty()) args += "sonusQuality" to sonusQuality
         if (!transcodeTo.isNullOrEmpty()) {
             args += "format" to transcodeTo
             args += "maxBitRate" to 320
         }
+        if (timeOffset > 0) args += "timeOffset" to timeOffset
         return url("stream", *args.toTypedArray())
     }
 
