@@ -434,12 +434,12 @@ fn local_ffmpeg() -> Option<PathBuf> {
     find_program("ffmpeg")
 }
 
-/// Writes a valid 2-second stereo 44.1 kHz / 16-bit PCM WAV file (440 Hz sine wave).
-fn write_test_wav(path: &Path) {
+/// Writes a valid stereo 44.1 kHz / 16-bit PCM WAV file of `secs` seconds (440 Hz sine wave).
+fn write_test_wav_secs(path: &Path, secs: u32) {
     let sample_rate = 44_100u32;
     let channels = 2u16;
     let bits = 16u16;
-    let total_frames = sample_rate * 2;
+    let total_frames = sample_rate * secs;
     let data_bytes = total_frames * u32::from(channels) * u32::from(bits / 8);
     let mut wav = Vec::with_capacity(44 + data_bytes as usize);
     wav.extend_from_slice(b"RIFF");
@@ -462,6 +462,11 @@ fn write_test_wav(path: &Path) {
     }
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, wav).unwrap();
+}
+
+/// Writes a valid 2-second stereo 44.1 kHz / 16-bit PCM WAV file (440 Hz sine wave).
+fn write_test_wav(path: &Path) {
+    write_test_wav_secs(path, 2);
 }
 
 #[tokio::test]
@@ -985,4 +990,98 @@ async fn real_ffmpeg_pending_fallback_honours_format_and_transcodes_lossy_tiers(
     if mp3_high.health.starts_with("warning:") {
         assert!(report.issues.iter().any(|i| i.song_id == "s-mp3warn" && i.state == "warning"));
     }
+}
+
+#[tokio::test]
+async fn real_ffmpeg_time_offset_honored_after_rendition_becomes_ready_and_legacy_unchanged() {
+    let Some(ffmpeg) = local_ffmpeg() else {
+        eprintln!("skipping real_ffmpeg timeOffset test: ffmpeg binary not found");
+        return;
+    };
+    let w = World::new_with_ffmpeg(true, Some(ffmpeg.clone())).await;
+    let wav_path = w.music.join("a/five.wav");
+    write_test_wav_secs(&wav_path, 5);
+    let flac_path = w.music.join("a/five.flac");
+    let mp3_path = w.music.join("a/five.mp3");
+    let run = |args: &[&str]| {
+        let st = std::process::Command::new(&ffmpeg).args(args).status().unwrap();
+        assert!(st.success(), "ffmpeg helper failed: {args:?}");
+    };
+    run(&["-v", "error", "-y", "-i", wav_path.to_str().unwrap(), "-c:a", "flac", flac_path.to_str().unwrap()]);
+    run(&["-v", "error", "-y", "-i", wav_path.to_str().unwrap(), "-c:a", "libmp3lame", "-b:a", "320k", mp3_path.to_str().unwrap()]);
+    let flac_bytes = std::fs::read(&flac_path).unwrap();
+    let mp3_bytes = std::fs::read(&mp3_path).unwrap();
+    let flac_stamp = w.add_song("s-seek", "a/five.flac", "flac", "flac", 44100, 16, 1000, 5.0, &flac_bytes);
+    w.add_song("s-mp3seek", "a/five.mp3", "mp3", "mp3", 44100, 0, 320, 5.0, &mp3_bytes);
+
+    let inspect_ogg_secs = |name: &str, bytes: &[u8]| -> f64 {
+        let p = w.dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        sonus_server::renditions::audio_meta::inspect_ogg_opus(&p).unwrap().duration_secs()
+    };
+    let inspect_flac_secs = |name: &str, bytes: &[u8]| -> f64 {
+        let src = w.dir.join(format!("{name}.src.flac"));
+        let dst = w.dir.join(format!("{name}.dst.flac"));
+        std::fs::write(&src, bytes).unwrap();
+        sonus_server::renditions::audio_meta::write_flac_with_seektable(&src, &dst).unwrap().duration_secs()
+    };
+
+    // Phase 1: Song starts playing while renditions are still pending; timeOffset=2 live-transcodes from 2s (~3s audio)
+    let (st, hdr, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-seek&sonusQuality=high&timeOffset=2"), &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdr["x-sonus-quality"], "transcode");
+    let dur = inspect_ogg_secs("pending-high-t2.ogg", &body);
+    assert!((dur - 3.0).abs() < 0.35, "pending high timeOffset=2 should yield ~3.0s audio, got {dur:.3}s");
+
+    let (st, hdr, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-seek&sonusQuality=lossless&timeOffset=2"), &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdr["x-sonus-quality"], "transcode");
+    assert_eq!(hdr["x-sonus-format"], "flac");
+    let dur = inspect_flac_secs("pending-lossless-t2", &body);
+    assert!((dur - 3.0).abs() < 0.35, "pending lossless timeOffset=2 should yield ~3.0s audio, got {dur:.3}s");
+
+    // Phase 2: Renditions finish generating mid-song
+    let worker = w.worker(ffmpeg);
+    worker.reconcile().await.unwrap();
+    for _ in 0..3 {
+        worker.process_round(tokio::time::Instant::now() + Duration::from_secs(60)).await;
+    }
+    let (rows, _, _) = w.renditions.song_info("s-seek", &flac_stamp.version(), "al-1");
+    assert_eq!(rows.len(), 4, "all 4 renditions should now be ready");
+
+    // Phase 3: Client seeks using timeOffset=3 AFTER renditions became ready -> MUST still honor timeOffset=3
+    // with X-Sonus-Quality: transcode (~2.0s audio), NEVER restarting from 0:00!
+    let (st, hdr, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-seek&sonusQuality=high&timeOffset=3"), &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdr["x-sonus-quality"], "transcode");
+    assert_eq!(hdr[header::ACCEPT_RANGES], "none");
+    let dur = inspect_ogg_secs("ready-high-t3.ogg", &body);
+    assert!((dur - 2.0).abs() < 0.35, "ready high timeOffset=3 must yield ~2.0s audio, got {dur:.3}s");
+
+    let (st, hdr, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-seek&sonusQuality=lossless&timeOffset=3"), &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdr["x-sonus-quality"], "transcode");
+    assert_eq!(hdr["x-sonus-format"], "flac");
+    let dur = inspect_flac_secs("ready-lossless-t3", &body);
+    assert!((dur - 2.0).abs() < 0.35, "ready lossless timeOffset=3 must yield ~2.0s audio, got {dur:.3}s");
+
+    let (st, hdr, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-mp3seek&sonusQuality=veryHigh&timeOffset=3"), &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdr["x-sonus-quality"], "transcode");
+    let dur = inspect_ogg_secs("ready-mp3-vh-t3.ogg", &body);
+    assert!((dur - 2.0).abs() < 0.35, "playable lossy veryHigh timeOffset=3 must yield ~2.0s audio, got {dur:.3}s");
+
+    // Phase 4: Without timeOffset, ready rendition is served directly with Accept-Ranges: bytes and full 5.0s duration
+    let (st, hdr, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-seek&sonusQuality=high"), &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdr["x-sonus-quality"], "high");
+    assert_eq!(hdr[header::ACCEPT_RANGES], "bytes");
+    let dur = inspect_ogg_secs("ready-high-full.ogg", &body);
+    assert!((dur - 5.0).abs() < 0.25, "full ready rendition should be ~5.0s, got {dur:.3}s");
+
+    // Phase 5: Legacy request WITHOUT sonusQuality (even with timeOffset=3) stays byte-for-byte unchanged!
+    let (st, hdr, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-seek&timeOffset=3"), &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(hdr.get("x-sonus-quality").is_none(), "legacy path must never emit X-Sonus-Quality");
+    assert_eq!(body, flac_bytes, "legacy non-sonusQuality raw stream must remain byte-for-byte unchanged");
 }
