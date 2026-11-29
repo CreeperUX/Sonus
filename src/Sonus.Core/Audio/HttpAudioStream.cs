@@ -265,7 +265,7 @@ public sealed class HttpAudioStream : Stream
                 using var bodyCts = CreateLinkedTimeout(ct, ioTimeout);
                 string body = await resp.Content.ReadAsStringAsync(bodyCts.Token).ConfigureAwait(false);
                 throw new NonRetryableOpenException(
-                    new HttpRequestException($"Server returned {contentType} instead of audio: {Truncate(body, 160)}"));
+                    new HttpRequestException($"Server returned {contentType} instead of audio: {Truncate(body, 160)}", null, resp.StatusCode));
             }
 
             bool acceptsRanges = resp.StatusCode == HttpStatusCode.PartialContent ||

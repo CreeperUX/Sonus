@@ -1001,7 +1001,8 @@ public sealed class AudioDecoderTests
         Assert.True(HttpAudioStream.IsNetworkTransportError(new IOException("connection reset")));
         Assert.True(HttpAudioStream.IsNetworkTransportError(new HttpRangeNotHonoredException("range ignored")));
 
-        // Track-specific server refusals & corrupt payloads MUST still skip like Spotify
+        // Track-specific server refusals (including Subsonic 200 OK JSON errors) & corrupt payloads MUST still skip like Spotify
+        Assert.False(HttpAudioStream.IsNetworkTransportError(new HttpRequestException("Server returned application/json instead of audio", null, HttpStatusCode.OK)));
         Assert.False(HttpAudioStream.IsNetworkTransportError(new HttpRequestException("404", null, HttpStatusCode.NotFound)));
         Assert.False(HttpAudioStream.IsNetworkTransportError(new HttpRequestException("410", null, HttpStatusCode.Gone)));
         Assert.False(HttpAudioStream.IsNetworkTransportError(new HttpRequestException("403", null, HttpStatusCode.Forbidden)));
