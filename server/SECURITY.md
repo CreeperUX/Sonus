@@ -740,11 +740,11 @@ likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Origi
   for DFF, DSF, ASF/WMA, TAK, TTA, and trailing APEv2/ID3v1 enforce a 20 MiB per-allocation cap
   (`MAX_TAG_ALLOCATION`), a 4,096 chunk/object iteration cap (`MAX_CHUNKS`), checked offset arithmetic, and bounded
   reads, so malformed, truncated, 0-byte, or chunk-bomb files fail cleanly without panics or unbounded allocation.
-  An ID3v2 tag over the cap (a DSD or MP3 file with a huge cover), or one `lofty` refuses whole (a frame it cannot
-  decode), is walked frame by frame: pictures that do not fit are skipped by seeking, never read, and reported;
-  frames `lofty` cannot decode alone are left out and reported; the other frames are kept. For MP3 and ADTS,
-  `lofty` then reads only the stream after the tag. A FLAC whose leading ID3v2 tag is over the cap is refused (the
-  file fails cleanly; `docs/scanner.md` §2.7).
+  An ID3v2 tag over the cap (a DSD, MP3, FLAC, WAV or AIFF file with a huge cover), or one `lofty` refuses whole
+  (a frame it cannot decode), is walked frame by frame: pictures that do not fit are skipped by seeking, never
+  read, and reported; frames `lofty` cannot decode alone are left out and reported; the other frames are kept.
+  For MP3, ADTS and FLAC, `lofty` then reads only the stream after the leading tag (a bounded window of the same
+  file); for WAV and AIFF it reads the properties with its tag reading off.
 
 
 ## Secrets

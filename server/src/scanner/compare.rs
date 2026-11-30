@@ -205,6 +205,24 @@ pub fn stale_codec_applies(
         && [go_created_at, go_updated_at].iter().all(|t| crate::gotime::parse(t).is_some_and(|t| t < migrated))
 }
 
+/// Whether Go's last scan (`property` `LastScanType` and `LastScanStartTime`) was a full scan that began after the
+/// codec migration. A full scan re-reads every file whatever its time (`scanner/phase_1_folders.go`,
+/// `|| p.state.fullScan`), so an empty codec left after it is TagLib's own (`docs/scanner.md` §2.3, cause B). A full
+/// scan whose start does not parse counts too: nothing shows it came first.
+pub fn full_scan_since_migration(last_scan_type: Option<&str>, last_scan_start: Option<&str>, codec_migration: Option<&str>) -> bool {
+    let Some(migrated) = codec_migration.and_then(crate::gotime::parse) else { return false };
+    last_scan_type.is_some_and(|t| t.starts_with("full")) && last_scan_start.and_then(crate::gotime::parse).is_none_or(|started| started > migrated)
+}
+
+/// Go folders where an old track (inserted and last changed before the codec migration) has a codec anyway: Go
+/// re-read that folder after the migration, so an empty codec there is TagLib's own. `rows` are
+/// `(folder_id, codec, created_at, updated_at)`.
+pub fn folders_reread_since_migration<'a>(rows: impl IntoIterator<Item = (&'a str, &'a str, &'a str, &'a str)>, codec_migration: &str) -> BTreeSet<String> {
+    let Some(migrated) = crate::gotime::parse(codec_migration) else { return BTreeSet::new() };
+    let old = |t: &str| crate::gotime::parse(t).is_some_and(|t| t < migrated);
+    rows.into_iter().filter(|(_, codec, created, updated)| !codec.is_empty() && old(created) && old(updated)).map(|(folder, ..)| folder.to_string()).collect()
+}
+
 /// The cause of a `media_file.birth_time` difference, if one applies.
 /// - The file has no birth time on disk (`unknown_on_disk`): Go's value must be its scan time, so within
 ///   [`UNKNOWN_BIRTH_SLACK_SECONDS`] of Go's `created_at` → [`Cause::BirthTimeUnknown`].
@@ -308,6 +326,12 @@ impl CompareReport {
         self.stats.panicked_files == 0 && self.is_id_clean() && (policy == ExitPolicy::Lenient || self.total_column_diffs() == 0)
     }
 
+    /// How many track birth times were accepted as replaced since Go's import: a cause that excuses a newer birth
+    /// time, so a scanner that read birth times too new would show here first.
+    pub fn birth_times_replaced(&self) -> usize {
+        self.diffs.iter().filter(|d| d.table == "media_file" && d.cause == Some(Cause::ReplacedSinceImport)).count()
+    }
+
     /// Allow-list entries that matched, with counts.
     pub fn expected_by_rule(&self) -> BTreeMap<(String, String, Cause), usize> {
         let mut out = BTreeMap::new();
@@ -339,6 +363,7 @@ impl CompareReport {
                 "tracks_imported": self.stats.tracks_imported,
                 "tracks_failed": self.stats.tracks_failed,
                 "tracks_panicked": self.stats.panicked_files,
+                "birth_times_replaced_since_import": self.birth_times_replaced(),
                 "not_imported": self.stats.not_imported.len(),
                 "albums_created": self.stats.albums_created,
                 "artists_created": self.stats.artists_created,
@@ -451,8 +476,9 @@ impl CompareReport {
             self.total_column_diffs(),
             self.total_expected_diffs()
         ));
+        let replaced = self.birth_times_replaced();
         out.push_str(&format!(
-            "VERDICT ({}): {}\n",
+            "VERDICT ({}): {}{}\n",
             if policy == ExitPolicy::Strict { "strict" } else { "lenient" },
             if self.passes(policy) {
                 "PASS (no differences beyond the allow-list)"
@@ -462,7 +488,8 @@ impl CompareReport {
                 "FAIL (column differences)"
             } else {
                 "FAIL (ID or row differences)"
-            }
+            },
+            if replaced > 0 { format!("; {replaced} birth times accepted as replaced since import") } else { String::new() }
         ));
 
         let expected = self.expected_by_rule();
@@ -749,6 +776,11 @@ pub fn compare_databases(go_conn: &Connection, rust_conn: &Connection, stats: Sc
     Ok(CompareReport { stats, options, tables, diffs })
 }
 
+/// A value of Go's `property` table.
+fn go_property(go_conn: &Connection, id: &str) -> Option<String> {
+    go_conn.query_row("SELECT value FROM property WHERE id = ?1", [id], |r| r.get_ref(0).map(value_to_string)).ok()
+}
+
 /// When Go's database applied the codec migration (`goose_db_version.tstamp`), if it did.
 fn codec_migration_time(go_conn: &Connection) -> Option<String> {
     go_conn
@@ -909,6 +941,18 @@ fn compare_media_file(
     let key_fn = |r: &RowMap| r["path"].clone();
     let (go_rows, go_dups) = query_rows_by_key(go_conn, MEDIA_FILE_SQL, &[&lib_id], key_fn)?;
     let (rust_rows, rust_dups) = query_rows_by_key(rust_conn, MEDIA_FILE_SQL, &[&lib_id], key_fn)?;
+    // What refutes StaleCodec for a row (a later full scan, or a folder Go re-read).
+    let full_scan_since = full_scan_since_migration(
+        go_property(go_conn, "LastScanType").as_deref(),
+        go_property(go_conn, "LastScanStartTime").as_deref(),
+        codec_migration.as_deref(),
+    );
+    let reread_folders = codec_migration.as_deref().map_or_else(BTreeSet::new, |m| {
+        folders_reread_since_migration(
+            go_rows.values().map(|g| (g["folder_id"].as_str(), g["codec"].as_str(), g["created_at"].as_str(), g["updated_at"].as_str())),
+            m,
+        )
+    });
     let mut d = Diffs { out, table: "media_file" };
     d.duplicates("Go", &go_dups);
     d.duplicates("Rust", &rust_dups);
@@ -985,7 +1029,18 @@ fn compare_media_file(
                 }
                 if g["codec"] != r["codec"] {
                     let stale = stale_codec_applies(&g["codec"], &g["created_at"], &g["updated_at"], &r["suffix"], &r["codec"], codec_migration.as_deref());
-                    if stale && options.allow_stale_codec {
+                    let refuted = if !stale {
+                        None
+                    } else if full_scan_since {
+                        Some("Go's last scan was full and began after the codec migration: it re-read this file, so the empty codec is TagLib's")
+                    } else if reread_folders.contains(&g["folder_id"]) {
+                        Some("Go re-read this folder after the codec migration (an older track in it has a codec), so the empty codec is TagLib's")
+                    } else {
+                        None
+                    };
+                    if let Some(why) = refuted {
+                        d.push(Severity::ColumnDiff, path, "codec", &g["codec"], &r["codec"], why);
+                    } else if stale && options.allow_stale_codec {
                         d.expected(Cause::StaleCodec, path, "codec", &g["codec"], &r["codec"], "Go's row predates the codec column and was never rescanned");
                     } else if stale {
                         d.push(
@@ -1169,7 +1224,10 @@ fn compare_album(
             .prepare("SELECT path, album_id, folder_id, birth_time, created_at FROM media_file WHERE library_id = ?1 AND missing = 0")
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([lib_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get_ref(3).map(value_to_string)?, row.get_ref(4).map(value_to_string)?)))
+            .query_map([lib_id], |row| {
+                let text = |i: usize| row.get_ref(i).map(value_to_string);
+                Ok((text(0)?, text(1)?, text(2)?, text(3)?, text(4)?))
+            })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     };
@@ -1354,7 +1412,8 @@ fn artist_stats(conn: &Connection, lib_id: i32, exclude_suffixes: &str) -> Resul
         SELECT artist_id, json_group_object(role, json_object('a', album_count, 'm', count, 's', size)) FROM combined GROUP BY artist_id"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| format!("artist stats: {e}"))?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| format!("artist stats: {e}"))?;
+    let rows =
+        stmt.query_map([], |r| Ok((r.get_ref(0).map(value_to_string)?, r.get_ref(1).map(value_to_string)?))).map_err(|e| format!("artist stats: {e}"))?;
     let mut out = BTreeMap::new();
     for r in rows {
         let (k, v) = r.map_err(|e| e.to_string())?;
@@ -1428,7 +1487,7 @@ fn tag_counts(conn: &Connection, lib_id: i32, exclude_suffixes: &str) -> Result<
     );
     for (sql, is_album) in [(mf_sql, false), (al_sql, true)] {
         let mut stmt = conn.prepare(&sql).map_err(|e| format!("tag counts: {e}"))?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(|e| format!("tag counts: {e}"))?;
+        let rows = stmt.query_map([], |r| Ok((r.get_ref(0).map(value_to_string)?, r.get::<_, i64>(1)?))).map_err(|e| format!("tag counts: {e}"))?;
         for r in rows {
             let (id, n) = r.map_err(|e| e.to_string())?;
             let e = out.entry(id).or_insert((0, 0));
@@ -1585,7 +1644,8 @@ fn compare_set_table(
     let start = out.len();
     let fetch = |conn: &Connection| -> Result<(BTreeSet<String>, Vec<String>), String> {
         let mut stmt = conn.prepare(sql).map_err(|e| format!("prepare {table}: {e}"))?;
-        let rows = stmt.query_map([lib_id], |r| r.get::<_, String>(0)).map_err(|e| format!("query {table}: {e}"))?;
+        // Go stores Linux file names as their bytes, which need not be UTF-8: read them lossily, never fail.
+        let rows = stmt.query_map([lib_id], |r| r.get_ref(0).map(value_to_string)).map_err(|e| format!("query {table}: {e}"))?;
         let mut set = BTreeSet::new();
         let mut dups = Vec::new();
         for r in rows {
@@ -1919,6 +1979,32 @@ mod tests {
     }
 
     #[test]
+    fn a_full_scan_or_a_reread_folder_after_the_migration_refutes_stale_codec() {
+        let before = "2026-03-01T10:00:00+01:00";
+        let after = "2026-04-01T10:00:00+02:00";
+        assert!(full_scan_since_migration(Some("full"), Some(after), Some(MIGRATED)));
+        assert!(full_scan_since_migration(Some("full-selective"), Some(after), Some(MIGRATED)));
+        assert!(full_scan_since_migration(Some("full"), Some("not a time"), Some(MIGRATED)), "an unreadable start is no proof it came first");
+        assert!(!full_scan_since_migration(Some("full"), Some(before), Some(MIGRATED)));
+        assert!(!full_scan_since_migration(Some("quick"), Some(after), Some(MIGRATED)));
+        assert!(!full_scan_since_migration(None, None, Some(MIGRATED)));
+        assert!(!full_scan_since_migration(Some("full"), Some(after), None));
+
+        let old = "2026-01-02 10:00:00+01:00";
+        let new = "2026-03-11 10:00:00+01:00";
+        let rows = [
+            ("f1", "MP3", old, old), // an old row with a codec: f1 was re-read
+            ("f1", "", old, old),
+            ("f2", "", old, old),
+            ("f3", "MP3", new, new), // a new row with a codec says nothing
+            ("f4", "MP3", old, new), // nor one whose file changed since
+        ];
+        let got = folders_reread_since_migration(rows, MIGRATED);
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), vec!["f1".to_string()]);
+        assert!(folders_reread_since_migration(rows, "garbage").is_empty());
+    }
+
+    #[test]
     fn birth_time_causes_are_checked_per_row() {
         let created = "2026-05-01 12:00:00.123+02:00";
         // No birth time on disk: Go's must be its scan time, minutes from its created_at.
@@ -2018,6 +2104,31 @@ mod tests {
         assert!(!panicked.passes(ExitPolicy::Strict) && !panicked.passes(ExitPolicy::Lenient));
         assert!(panicked.format_text(10, ExitPolicy::Lenient).contains("FAIL (reading a file panicked)"));
         assert_eq!(panicked.to_json(ExitPolicy::Strict)["summary"]["tracks_panicked"], 1);
+
+        // Birth times accepted as replaced since Go's import are counted on the verdict line and in the summary.
+        let entry = |table: &str| DiffEntry {
+            severity: Severity::Expected,
+            cause: Some(Cause::ReplacedSinceImport),
+            table: table.into(),
+            row_key: "A/01.mp3".into(),
+            column: "birth_time".into(),
+            go_value: String::new(),
+            rust_value: String::new(),
+            reason: String::new(),
+        };
+        let replaced = CompareReport {
+            stats: stats(0),
+            options: CompareOptions::default(),
+            tables: Vec::new(),
+            diffs: vec![entry("media_file"), entry("media_file"), entry("album")],
+        };
+        assert_eq!(replaced.birth_times_replaced(), 2);
+        assert!(
+            replaced
+                .format_text(10, ExitPolicy::Strict)
+                .contains("PASS (no differences beyond the allow-list); 2 birth times accepted as replaced since import")
+        );
+        assert_eq!(replaced.to_json(ExitPolicy::Strict)["summary"]["birth_times_replaced_since_import"], 2);
     }
 
     #[test]

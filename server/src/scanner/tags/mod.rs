@@ -118,12 +118,25 @@ pub fn extract_from_reader<R: Read + Seek>(reader: &mut R, ext: &str, file_len: 
     let mut info = match primary {
         Ok(info) => info,
         Err(first_err) if lenient => {
-            // TagLib accepts the file anyway: whatever tags can be read, empty audio properties, no codec.
+            // TagLib accepts the file anyway: empty audio properties, no codec, and the tags its reader for the
+            // extension finds, the first that is not empty, never merged (measured).
             reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
             let mut info = ExtractedInfo::default();
-            let start = read_id3v2_at_current(reader, file_len, &mut info.tags, &mut info.has_picture).unwrap_or(0);
-            if info.tags.is_empty() {
-                read_trailing_ape_and_id3v1(reader, file_len.max(start), &mut info.tags, &mut info.has_picture);
+            match ext {
+                // MPEG: a leading ID3v2, else APE, else ID3v1.
+                "mp3" | "aac" => {
+                    let lyrics = lofty_reader::Id3Lyrics::RawFrames;
+                    if !read_id3v2_capped_as(reader, 0, file_len, &mut info.tags, &mut info.has_picture, &mut info.warnings, lyrics) {
+                        read_trailing_ape_and_id3v1(reader, file_len, &mut info.tags, &mut info.has_picture);
+                    }
+                }
+                // APE, WavPack: APE, else ID3v1.
+                "ape" | "wv" | "wvp" => {
+                    read_trailing_ape_and_id3v1(reader, file_len, &mut info.tags, &mut info.has_picture);
+                }
+                // WAV and AIFF: only a RIFF/FORM file has tags (its ID3 chunk, read by the WAV/AIFF parser); one
+                // that is not has none (measured: an APE and an ID3v1 at the end of a junk `.wav` are not read).
+                _ => {}
             }
             info.warnings.push(format!("audio not readable ({first_err}); imported with empty audio properties, as TagLib does"));
             info
@@ -512,8 +525,10 @@ pub fn read_id3v2_at_current<R: Read + Seek>(reader: &mut R, max_len: u64, tags:
     Ok(total_size)
 }
 
-/// Pure-Rust trailing APEv2 (+ optional ID3v1 fallback) reader for formats `lofty` does not own (TAK, TTA).
-/// Returns the byte offset where trailing tags begin (so callers know audio payload size).
+/// Pure-Rust trailing APEv2 (+ optional ID3v1 fallback) reader for formats `lofty` does not own (TAK, TTA) and
+/// for files no reader accepts. The ID3v1 tag is read only when there is no APE item: TagLib takes the first
+/// tag that is not empty and never merges them (measured). Returns the byte offset where trailing tags begin (so
+/// callers know audio payload size).
 pub fn read_trailing_ape_and_id3v1<R: Read + Seek>(reader: &mut R, file_len: u64, tags: &mut RawTags, has_picture: &mut bool) -> u64 {
     let mut audio_end = file_len;
 
@@ -528,6 +543,7 @@ pub fn read_trailing_ape_and_id3v1<R: Read + Seek>(reader: &mut R, file_len: u64
     }
 
     // 2. Check APEv2 footer immediately before `audio_end`
+    let mut ape_items = false;
     if audio_end >= 32 && reader.seek(SeekFrom::Start(audio_end - 32)).is_ok() {
         let mut footer = [0u8; 32];
         if reader.read_exact(&mut footer).is_ok() && &footer[0..8] == b"APETAGEX" {
@@ -548,6 +564,7 @@ pub fn read_trailing_ape_and_id3v1<R: Read + Seek>(reader: &mut R, file_len: u64
                 if reader.seek(SeekFrom::Start(items_start)).is_ok() {
                     let mut buf = vec![0u8; items_len];
                     if reader.read_exact(&mut buf).is_ok() {
+                        ape_items = item_count > 0;
                         parse_ape_items(&buf, item_count, tags, has_picture);
                     }
                 }
@@ -555,8 +572,8 @@ pub fn read_trailing_ape_and_id3v1<R: Read + Seek>(reader: &mut R, file_len: u64
         }
     }
 
-    // 3. Apply ID3v1 fallback only for missing standard fields
-    if let Some(buf) = id3v1_buf {
+    // 3. The ID3v1 tag only when the APE tag is absent or empty.
+    if let Some(buf) = id3v1_buf.filter(|_| !ape_items) {
         apply_raw_id3v1(&buf, tags);
     }
 

@@ -550,7 +550,12 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 fn copy_library_row(input_conn: &Connection, temp_conn: &Connection, library_id: i32, music_folder: &Path) -> Result<(), String> {
     let now = gotime::now_local();
     let name: String =
-        input_conn.query_row("SELECT name FROM library WHERE id = ?1", [library_id], |r| r.get(0)).unwrap_or_else(|_| "Music Library".to_string());
+        // Read lossily: Go may have stored bytes that are not UTF-8.
+        input_conn
+            .query_row("SELECT name FROM library WHERE id = ?1", [library_id], |r| {
+                r.get_ref(0).map(|v| v.as_bytes().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default())
+            })
+            .unwrap_or_else(|_| "Music Library".to_string());
     let path_str = music_folder.to_string_lossy().to_string();
     temp_conn
         .execute(

@@ -1661,3 +1661,247 @@ fn birth_times_go_never_updates_are_checked_row_by_row() {
     assert_eq!((code, diff(&r, "media_file", "birth_time")), (1, Some(("COLUMN_DIFF".into(), String::new()))), "{r}");
     let _ = fs::remove_dir_all(&root);
 }
+
+// ============================================================================
+// The third review: what lofty refuses but TagLib reads, the comparator's last guards
+// ============================================================================
+
+/// A TMCL frame whose UTF-16 fields have no byte-order mark: TagLib reads the field as empty, `lofty` refuses
+/// the whole tag.
+fn bom_less_tmcl() -> Vec<u8> {
+    text_raw(b"TMCL", 1, &[utf16("guitar", true, false), utf16("Gui None", true, false)])
+}
+
+/// A FLAC with STREAMINFO, an optional Vorbis comment block and 300 bytes of audio.
+fn flac_with(vorbis: Option<&[(&str, &str)]>) -> Vec<u8> {
+    let si = &flac_streaminfo(44_100 * 3, &[])[8..];
+    let mut out = b"fLaC".to_vec();
+    out.push(if vorbis.is_some() { 0x00 } else { 0x80 });
+    out.extend_from_slice(&[0, 0, 34]);
+    out.extend_from_slice(si);
+    if let Some(items) = vorbis {
+        let mut vc = Vec::new();
+        vc.extend_from_slice(&4u32.to_le_bytes());
+        vc.extend_from_slice(b"meas");
+        vc.extend_from_slice(&(items.len() as u32).to_le_bytes());
+        for (k, v) in items {
+            let item = format!("{k}={v}");
+            vc.extend_from_slice(&(item.len() as u32).to_le_bytes());
+            vc.extend_from_slice(item.as_bytes());
+        }
+        out.push(0x84);
+        out.extend_from_slice(&(vc.len() as u32).to_be_bytes()[1..]);
+        out.extend_from_slice(&vc);
+    }
+    out.extend_from_slice(&[0u8; 300]);
+    out
+}
+
+#[test]
+fn wav_and_aiff_whose_id3_chunk_lofty_refuses_are_read_as_taglib_reads_them() {
+    let pcm = |p: &AudioProperties| (p.sample_rate, p.channels, p.bit_depth, p.duration_ms);
+    // Measured: a BOM-less UTF-16 frame or a 21 MiB cover in the ID3 chunk; Go keeps the tags (not the TMCL), the
+    // cover and the audio properties.
+    for tag in [
+        id3(&[text(b"TIT2", &["Refused"]), text(b"TPE1", &["Meas Artist"]), bom_less_tmcl()]),
+        id3(&[text(b"TIT2", &["Refused"]), text(b"TPE1", &["Meas Artist"]), apic(21 * 1024 * 1024)]),
+    ] {
+        let big = tag.len() > 1024 * 1024;
+        for (ext, f) in [("wav", wav_with_id3(&tag)), ("aiff", aiff_with_id3(&tag))] {
+            let info = read(&f, ext);
+            assert_eq!(info.tags["tit2"], vec!["Refused"], ".{ext}");
+            assert_eq!(info.tags["tpe1"], vec!["Meas Artist"], ".{ext}");
+            assert!(!info.tags.keys().any(|k| k.starts_with("performer")), ".{ext}: {:?}", info.tags);
+            assert_eq!(pcm(&info.audio_properties), (44_100, 2, 16, 1000), ".{ext}");
+            assert_eq!(info.has_picture, big, ".{ext}");
+            assert!(info.warnings.iter().any(|w| w.contains("refused")), ".{ext}: {:?}", info.warnings);
+        }
+    }
+    // A RIFF/FORM file without its format chunk: the ID3 chunk's tags, no properties (measured).
+    let tag = id3(&[text(b"TIT2", &["No Format"])]);
+    let wav = {
+        let body = [b"WAVE".to_vec(), riff_chunk(b"id3 ", &tag), riff_chunk(b"data", &[0u8; 4000])].concat();
+        [b"RIFF".to_vec(), (body.len() as u32).to_le_bytes().to_vec(), body].concat()
+    };
+    let info = read(&wav, "wav");
+    assert_eq!((info.tags["tit2"].clone(), info.audio_properties.clone()), (vec!["No Format".to_string()], AudioProperties::default()));
+    // A `.wav` that is no RIFF file has no tags, whatever is at its end (measured).
+    let junk = [vec![0x11u8; 3000], ape_tag(&[("Title", "Tail APE")]), id3v1("Tail V1", 255)].concat();
+    assert!(read(&junk, "wav").tags.is_empty());
+    // A small cover in a WAV's ID3 chunk is its cover (measured).
+    let f = wav_with_id3(&id3(&[text(b"TIT2", &["Pic"]), apic(2000)]));
+    assert!(read(&f, "wav").has_picture);
+}
+
+#[test]
+fn a_flac_whose_leading_id3v2_lofty_refuses_is_read_as_taglib_reads_it() {
+    // Measured: Go reads the tags from the ID3v2 (no Vorbis comment), the audio properties, and no cover: a
+    // FLAC's cover is its PICTURE blocks, never an ID3v2 APIC (even a small one).
+    for (frames, why) in [
+        (vec![text(b"TIT2", &["FLAC Refused"]), text(b"TPE1", &["Meas Artist"]), bom_less_tmcl()], "a frame lofty cannot decode"),
+        (vec![text(b"TIT2", &["FLAC Refused"]), text(b"TPE1", &["Meas Artist"]), apic(21 * 1024 * 1024)], "a tag over the cap"),
+        (vec![text(b"TIT2", &["FLAC Refused"]), text(b"TPE1", &["Meas Artist"]), apic(2000)], "a small picture"),
+    ] {
+        let info = read(&[id3(&frames), flac_with(None)].concat(), "flac");
+        assert!(info.tags.values().flatten().any(|v| v == "FLAC Refused"), "{why}: {:?}", info.tags);
+        assert!(!info.tags.keys().any(|k| k.starts_with("performer")), "{why}");
+        assert_eq!((info.audio_properties.sample_rate, info.audio_properties.duration_ms), (44_100, 3000), "{why}");
+        assert!(!info.has_picture, "{why}");
+    }
+    // The Vorbis comment still comes first (measured).
+    let f = [id3(&[text(b"TIT2", &["Under VC"]), apic(21 * 1024 * 1024)]), flac_with(Some(&[("TITLE", "VC Wins")]))].concat();
+    assert_eq!(read(&f, "flac").tags["title"], vec!["VC Wins"]);
+}
+
+#[test]
+fn files_no_reader_accepts_keep_the_first_tag_taglib_reads() {
+    // An MP3 that is only a tag: with a 21 MiB cover it keeps its title and cover; with a frame lofty cannot
+    // decode, its other frames (measured).
+    let info = read(&id3(&[text(b"TIT2", &["Tag Only"]), apic(21 * 1024 * 1024)]), "mp3");
+    assert_eq!((info.tags["tit2"].clone(), info.has_picture, info.audio_properties.codec.as_str()), (vec!["Tag Only".to_string()], true, ""));
+    let info = read(&[id3(&[text(b"TIT2", &["Bad BOM"]), bom_less_tmcl()]), vec![0x11u8; 3000]].concat(), "mp3");
+    assert_eq!(info.tags["tit2"], vec!["Bad BOM"]);
+    // No reader accepts the audio: APE, else ID3v1, never merged (measured with .mp3, .ape and .wv).
+    let tail = [ape_tag(&[("Title", "Tail APE")]), id3v1("Tail V1", 255)].concat();
+    for ext in ["mp3", "ape", "wv"] {
+        let t = read(&[vec![0x11u8; 3000], tail.clone()].concat(), ext).tags;
+        assert_eq!(t["title"], vec!["Tail APE"], ".{ext}");
+        assert!(!t.contains_key("genre") && t.len() == 1, ".{ext}: {t:?}");
+    }
+    let t = read(&[vec![0x11u8; 3000], id3v1("Only V1", 255)].concat(), "ape").tags;
+    assert_eq!(t["title"], vec!["Only V1"]);
+}
+
+#[test]
+fn mpeg_frames_taglib_never_accepts_leave_no_audio_properties() {
+    // 44.1 kHz and 48 kHz frames alternating: no frame's successor matches it (measured: no properties).
+    let mut frames = Vec::new();
+    for i in 0..40 {
+        let mut f = vec![0u8; if i % 2 == 0 { 417 } else { 384 }];
+        f[..4].copy_from_slice(if i % 2 == 0 { &[0xFF, 0xFB, 0x90, 0x00] } else { &[0xFF, 0xFB, 0x94, 0x00] });
+        frames.extend(f);
+    }
+    let info = read(&[id3(&[text(b"TIT2", &["Alternating"])]), frames].concat(), "mp3");
+    assert_eq!(info.audio_properties, AudioProperties::default());
+    assert_eq!(info.tags["tit2"], vec!["Alternating"]);
+}
+
+#[test]
+fn other_sample_entries_in_mp4_are_taglibs() {
+    let mut e = vec![0u8; 28];
+    e[16..18].copy_from_slice(&2u16.to_be_bytes());
+    e[18..20].copy_from_slice(&16u16.to_be_bytes());
+    e[24..26].copy_from_slice(&48_000u16.to_be_bytes());
+    // Opus (or FLAC) in MP4: the AudioSampleEntry's fields and the mdat bit rate, no codec (measured).
+    let f = mp4_with_stsd(&atom(b"Opus", &e), 240_000);
+    let p = mp4_props(&mut Cursor::new(&f), f.len() as u64).unwrap();
+    assert_eq!((p.codec, p.channels, p.bits_per_sample, p.sample_rate, p.bit_rate), ("", Some(2), Some(16), Some(48_000), Some(1008 * 8 / 5442)));
+    // An `alac` entry TagLib does not read (its stsd is not 88 bytes): only the length (measured).
+    let f = mp4_with_stsd(&atom(b"alac", &[e.clone(), atom(b"alac", &[0u8; 36])].concat()), 240_000);
+    let p = mp4_props(&mut Cursor::new(&f), f.len() as u64).unwrap();
+    assert_eq!((p.codec, p.channels, p.bits_per_sample, p.sample_rate, p.bit_rate), ("", Some(0), Some(0), Some(0), Some(0)));
+    assert!(p.length_ms.is_some_and(|l| l > 0));
+}
+
+#[test]
+fn raw_involved_frames_lofty_never_yields_are_still_read() {
+    use sonus_server::scanner::tags::lofty_reader::{Id3Lyrics, InvolvedFrames, extract_id3v2_tag_checked};
+    // `lofty` dropped the TIPL frame (no KeyValue frame reaches the loop): the raw one is TagLib's all the same.
+    let tag = lofty::id3::v2::Id3v2Tag::new();
+    let involved = InvolvedFrames { read: true, tipl: vec![Some(vec!["producer".into(), "Prod X".into()])], tmcl: Vec::new() };
+    let mut tags = RawTags::new();
+    let mut pic = false;
+    extract_id3v2_tag_checked(&tag, &mut tags, &mut pic, Id3Lyrics::RawFrames, &involved);
+    assert_eq!(tags["producer"], vec!["Prod X"]);
+}
+
+#[test]
+fn a_walked_birth_time_is_the_files_own() {
+    // Pins the source of birth_time: a scanner that took ctime or the scan time would make every file look
+    // "replaced since import", which the comparison would accept.
+    let lib = tmp("birth");
+    let f = lib.join("01.dsf");
+    fs::write(&f, dsf(2_822_400, None)).unwrap();
+    let Ok(created) = fs::metadata(&f).unwrap().created() else {
+        eprintln!("SKIPPED: this filesystem reports no birth time; nothing to pin here");
+        let _ = fs::remove_dir_all(&lib);
+        return;
+    };
+    let walked = walk_library(&lib, 1, &ScannerConfig::default(), FolderIdStyle::Unix).unwrap();
+    let meta = &walked.folders.iter().find(|f| f.rel_path == ".").unwrap().audio_files[0].meta;
+    assert!(meta.birth_time_known);
+    assert_eq!(std::time::SystemTime::from(meta.birth_time), created);
+    let _ = fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn stale_codec_is_refuted_by_a_full_scan_or_a_reread_folder() {
+    let root = tmp("stale2");
+    let music = root.join("music");
+    fs::create_dir_all(music.join("Old")).unwrap();
+    for (n, title) in [("01", "One"), ("02", "Two")] {
+        fs::write(music.join(format!("Old/{n}.mp3")), [id3(&[text(b"TIT2", &[title]), text(b"TPE1", &["Old"])]), mpeg_frames(30)].concat()).unwrap();
+    }
+    let go = rust_db(&root, &music, "go", &["--go-formats-only"]);
+    let c = Connection::open(&go).unwrap();
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS goose_db_version (id INTEGER PRIMARY KEY AUTOINCREMENT, version_id INTEGER NOT NULL, is_applied INTEGER NOT NULL, tstamp TIMESTAMP DEFAULT (datetime('now')));
+         INSERT INTO goose_db_version (version_id, is_applied, tstamp) VALUES (20260307175815, 1, '2999-01-01 00:00:00');
+         CREATE TABLE IF NOT EXISTS property (id varchar(255) NOT NULL PRIMARY KEY, value varchar(255) DEFAULT '' NOT NULL);
+         UPDATE media_file SET codec = '' WHERE path = 'Old/01.mp3';",
+    )
+    .unwrap();
+    let codec_diffs = |r: &serde_json::Value| -> Vec<(String, String)> {
+        r["diffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["column"] == "codec")
+            .map(|d| (d["severity"].as_str().unwrap().to_string(), d["reason"].as_str().unwrap().to_string()))
+            .collect()
+    };
+    let flags = ["--go-formats-only", "--allow-stale-codec"];
+    // 02.mp3 is just as old and has its codec: Go re-read the folder, so 01's empty codec is TagLib's.
+    let (code, r) = compare(&go, &music, &flags);
+    let diffs = codec_diffs(&r);
+    assert_eq!(code, 1, "{r}");
+    assert!(diffs.len() == 1 && diffs[0].0 == "COLUMN_DIFF" && diffs[0].1.contains("re-read this folder"), "{diffs:?}");
+    // Both empty: nothing refutes the cause.
+    c.execute("UPDATE media_file SET codec = '' WHERE path = 'Old/02.mp3'", []).unwrap();
+    let (code, r) = compare(&go, &music, &flags);
+    assert_eq!((code, r["expected_by_rule"][0]["count"].as_u64()), (0, Some(2)), "{r}");
+    // Go's last scan was full and began after the migration: refuted.
+    c.execute_batch("INSERT INTO property (id, value) VALUES ('LastScanType', 'full'), ('LastScanStartTime', '3000-01-01T00:00:00+01:00');").unwrap();
+    let (code, r) = compare(&go, &music, &flags);
+    let diffs = codec_diffs(&r);
+    assert_eq!(code, 1, "{r}");
+    assert!(diffs.len() == 2 && diffs.iter().all(|(s, why)| s == "COLUMN_DIFF" && why.contains("last scan was full")), "{diffs:?}");
+    // A quick scan says nothing.
+    c.execute("UPDATE property SET value = 'quick' WHERE id = 'LastScanType'", []).unwrap();
+    let (code, _) = compare(&go, &music, &flags);
+    assert_eq!(code, 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_go_path_that_is_not_utf8_is_reported_not_fatal_to_the_run() {
+    let root = tmp("nonutf8db");
+    let music = library(&root, "Band");
+    let go = rust_db(&root, &music, "go", &["--go-formats-only"]);
+    let c = Connection::open(&go).unwrap();
+    // Go stores a Linux file name as its bytes: `Other/b\xff.mp3`.
+    c.execute_batch(
+        "CREATE TEMP TABLE t AS SELECT * FROM media_file WHERE path = 'Other/03.mp3';
+         UPDATE t SET id = 'not-utf8', path = CAST(x'4f746865722f62ff2e6d7033' AS TEXT);
+         INSERT INTO media_file SELECT * FROM t;
+         INSERT INTO media_file_artists (media_file_id, artist_id, role, sub_role)
+           SELECT 'not-utf8', artist_id, role, sub_role FROM media_file_artists
+           WHERE media_file_id = (SELECT id FROM media_file WHERE path = 'Other/03.mp3');",
+    )
+    .unwrap();
+    let (code, r) = compare(&go, &music, &["--go-formats-only"]);
+    assert_eq!(code, 1, "{r}");
+    let rows: Vec<&serde_json::Value> = r["diffs"].as_array().unwrap().iter().filter(|d| d["row"].as_str().unwrap_or("").contains('\u{FFFD}')).collect();
+    assert!(rows.iter().any(|d| d["table"] == "media_file" && d["severity"] == "FATAL"), "{r}");
+    let _ = fs::remove_dir_all(&root);
+}

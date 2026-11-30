@@ -875,10 +875,13 @@ sonus-server inspect-tags <audio-file> [--config <navidrome.toml>] [--rel-path <
     birth time the filesystem does not keep (Go's must be within minutes of its row's `created_at`) or a file
     replaced since Go stored it (Go never updates `birth_time`/`created_at`); an album's `created_at` that is the
     oldest birth time Go stored for one of its folders). An empty Go `codec` on a row older than Go's codec
-    migration (`goose_db_version`) is accepted only with `--allow-stale-codec`, until the owner decides the list.
-    `1` otherwise, and always when reading a file panicked; `2` when it could not compare. `--lenient` restores the
-    step-1 rule (only ID and row differences fail); `--strict` is accepted and changes nothing. The report counts
-    the audio files by extension and the other files (neither audio, image nor playlist) by extension.
+    migration (`goose_db_version`) is accepted only with `--allow-stale-codec`, until the owner decides the list,
+    and never when Go's last scan was a full one that began after the migration (`property`) or Go re-read the
+    file's folder since (an older track there has a codec). `1` otherwise, and always when reading a file
+    panicked; `2` when it could not compare. `--lenient` restores the step-1 rule (only ID and row differences
+    fail); `--strict` is accepted and changes nothing. The report counts the audio files by extension, the other
+    files (neither audio, image nor playlist) by extension, and the birth times accepted as replaced since import
+    (also on the verdict line). Text Go stored as bytes that are not UTF-8 (Linux file names) is read lossily.
   - **Formats**: Go's `mime_types.yaml` list plus `.dff` (`.tak` is counted in its folder but, as in Go, not
     imported). `--go-formats-only` walks exactly Go's list, so a run can require zero differences; `--with-tak-tta`
     imports `.tak` and walks `.tta` (not decided yet, off by default); `--go-reads-dff` compares with a Go that reads

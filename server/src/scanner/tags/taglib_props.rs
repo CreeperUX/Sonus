@@ -322,16 +322,32 @@ pub fn mp4_props<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<Mp4Props> {
                 });
             }
         }
-    } else if d.get(20..24) == Some(b"alac") && stsd.length == 88 && d.get(56..60) == Some(b"alac") {
-        props.codec = "ALAC";
-        props.bits_per_sample = Some(i32::from(at(69)));
-        props.channels = Some(i32::from(at(73)));
-        let mut br = round_half_up(f64::from(u32_at(80)) / 1000.0);
-        props.sample_rate = Some(u32_at(84) as i32);
-        if br == 0 && length_ms > 0 {
-            br = (mdat_bits() / length_ms).min(i32::MAX as u64) as i32;
+    } else if d.get(20..24) == Some(b"alac") {
+        if stsd.length == 88 && d.get(56..60) == Some(b"alac") {
+            props.codec = "ALAC";
+            props.bits_per_sample = Some(i32::from(at(69)));
+            props.channels = Some(i32::from(at(73)));
+            let mut br = round_half_up(f64::from(u32_at(80)) / 1000.0);
+            props.sample_rate = Some(u32_at(84) as i32);
+            if br == 0 && length_ms > 0 {
+                br = (mdat_bits() / length_ms).min(i32::MAX as u64) as i32;
+            }
+            props.bit_rate = Some(br);
+        } else {
+            // Any other `alac` entry (ffmpeg's `-f mp4` writes a 108-byte `stsd`): TagLib reports only the length
+            // (measured: no codec, bit rate, channels, sample rate or bit depth).
+            props.bits_per_sample = Some(0);
+            props.channels = Some(0);
+            props.sample_rate = Some(0);
+            props.bit_rate = Some(0);
         }
-        props.bit_rate = Some(br);
+    } else if d.len() >= 50 {
+        // Any other sample entry (FLAC, Opus in MP4): the AudioSampleEntry's channels, sample size and rate, and the
+        // bit rate from the `mdat` atoms; no codec (measured: Opus 2 channels, 16 bits, 48000 Hz, 108 kbps).
+        props.channels = Some(i32::from(u16_at(40)));
+        props.bits_per_sample = Some(i32::from(u16_at(42)));
+        props.sample_rate = Some(u32_at(46) as i32);
+        props.bit_rate = Some(mdat_bits().checked_div(length_ms).map_or(0, |b| b.min(i32::MAX as u64) as i32));
     }
     Some(props)
 }

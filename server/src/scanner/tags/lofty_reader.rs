@@ -121,7 +121,22 @@ fn read_mpeg<R: Read + Seek>(reader: &mut R, file_len: u64, read_audio: bool) ->
             let mut rest = OffsetReader::new(reader, len.min(file_len), file_len)?;
             match read(&mut rest) {
                 Ok(read_rest) => read_rest,
-                Err(e) => return Err(direct.and_then(Result::err).unwrap_or(e)),
+                Err(e) => {
+                    // Nothing `lofty` accepts after the tag (no audio, no APE or ID3v1 it reads): TagLib still
+                    // has the tag (measured: a tag-only MP3 with a 21 MiB cover keeps its title and cover), else
+                    // what is at the end of the file.
+                    let mut info = ExtractedInfo { warnings: walked.warnings, ..ExtractedInfo::default() };
+                    if walked_non_empty == Some(true) {
+                        info.tags = walked.tags;
+                        info.has_picture = walked.has_picture;
+                    } else {
+                        super::read_trailing_ape_and_id3v1(reader, file_len, &mut info.tags, &mut info.has_picture);
+                        if info.tags.is_empty() && !info.has_picture {
+                            return Err(direct.and_then(Result::err).unwrap_or(e));
+                        }
+                    }
+                    return Ok(info);
+                }
             }
         }
         (None, None) => unreachable!("an oversized tag has a length"),
@@ -145,6 +160,10 @@ fn read_mpeg<R: Read + Seek>(reader: &mut R, file_len: u64, read_audio: bool) ->
         } else if let Some(kbps) = mpeg_first_frame_kbps(reader, file_len) {
             // No VBR header: TagLib takes the first frame's bit rate.
             audio_properties.bit_rate = kbps;
+        } else {
+            // TagLib finds no frame whose successor matches it: no audio properties and no codec, whatever
+            // `lofty` accepted (measured: 44.1 and 48 kHz frames alternating).
+            audio_properties = AudioProperties::default();
         }
     }
 
@@ -224,8 +243,17 @@ fn leading_id3v2_len<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<u6
     Some((10 + size + if h[5] & 0x10 != 0 { 10 } else { 0 }).min(file_len))
 }
 
-/// The raw ID3v2 tag of a WAV (`id3 `/`ID3 ` chunk) or AIFF (`ID3 ` chunk) file, when it fits the cap.
-fn riff_id3_bytes<R: Read + Seek>(reader: &mut R, file_len: u64, big_endian: bool) -> Option<Vec<u8>> {
+/// Where the ID3v2 chunk of a WAV (`id3 `/`ID3 `, RIFF/WAVE) or AIFF (`ID3 `, FORM/AIFF or AIFC) file is:
+/// its body's offset and length (cut at the end of the file). `None` for a file that is not RIFF/FORM.
+fn riff_id3_chunk<R: Read + Seek>(reader: &mut R, file_len: u64, big_endian: bool) -> Option<(u64, u64)> {
+    let mut head = [0u8; 12];
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    reader.read_exact(&mut head).ok()?;
+    let container_ok =
+        if big_endian { &head[0..4] == b"FORM" && matches!(&head[8..12], b"AIFF" | b"AIFC") } else { &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" };
+    if !container_ok {
+        return None;
+    }
     let mut pos = 12u64;
     for _ in 0..super::MAX_CHUNKS {
         let mut h = [0u8; 8];
@@ -234,12 +262,7 @@ fn riff_id3_bytes<R: Read + Seek>(reader: &mut R, file_len: u64, big_endian: boo
         let size = u64::from(if big_endian { u32::from_be_bytes([h[4], h[5], h[6], h[7]]) } else { u32::from_le_bytes([h[4], h[5], h[6], h[7]]) });
         let body = pos + 8;
         if h[0..4].eq_ignore_ascii_case(b"id3 ") {
-            if size as usize > super::MAX_TAG_ALLOCATION || body + size > file_len {
-                return None;
-            }
-            let mut buf = vec![0u8; size as usize];
-            reader.read_exact(&mut buf).ok()?;
-            return Some(buf);
+            return Some((body, size.min(file_len.saturating_sub(body))));
         }
         pos = body.checked_add(size)?.checked_add(size & 1)?;
         if pos + 8 > file_len {
@@ -247,6 +270,48 @@ fn riff_id3_bytes<R: Read + Seek>(reader: &mut R, file_len: u64, big_endian: boo
         }
     }
     None
+}
+
+/// The raw ID3v2 tag of a WAV or AIFF file, when it fits the cap.
+fn riff_id3_bytes<R: Read + Seek>(reader: &mut R, file_len: u64, big_endian: bool) -> Option<Vec<u8>> {
+    let (body, size) = riff_id3_chunk(reader, file_len, big_endian)?;
+    if size as usize > super::MAX_TAG_ALLOCATION {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    reader.seek(SeekFrom::Start(body)).ok()?;
+    reader.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// A WAV or AIFF file `lofty` refuses (`err`): over its ID3 chunk (over the cap, or a frame it cannot decode),
+/// or over a missing format chunk. TagLib reads it anyway (measured): the properties `lofty` reads without the
+/// tags (`props`; none without a format chunk) and the ID3 chunk, walked frame by frame
+/// ([`super::read_id3v2_capped_as`]). An ID3 chunk with no frame leaves no tags: the RIFF INFO list behind it is
+/// not read here (`lofty` skips it with the tags).
+fn riff_without_lofty_tags<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    big_endian: bool,
+    err: String,
+    props: impl FnOnce(&mut R) -> Option<AudioProperties>,
+) -> Result<ExtractedInfo, String> {
+    let chunk = riff_id3_chunk(reader, file_len, big_endian);
+    reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let audio = props(reader);
+    if chunk.is_none() && audio.is_none() {
+        return Err(err);
+    }
+    let mut info = ExtractedInfo { audio_properties: audio.unwrap_or_default(), ..ExtractedInfo::default() };
+    if let Some((body, size)) = chunk {
+        let mut walked = ExtractedInfo::default();
+        if super::read_id3v2_capped_as(reader, body, body + size, &mut walked.tags, &mut walked.has_picture, &mut info.warnings, Id3Lyrics::RawFrames) {
+            info.tags = walked.tags;
+            info.has_picture = walked.has_picture;
+        }
+    }
+    info.warnings.push(format!("the tag reader refused the file ({err}); its audio and its ID3 chunk were read apart"));
+    Ok(info)
 }
 
 /// The raw ID3v2 tag at the start of a file, when it fits the allocation cap.
@@ -280,7 +345,21 @@ pub fn parse_flac<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extra
     let taglib = flac_props(reader, file_len);
     reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
 
-    let flac = FlacFile::read_from(reader, default_parse_options()).map_err(|e| e.to_string())?;
+    // `lofty` refuses the whole file when it refuses a leading ID3v2 tag (over the cap, or a frame it cannot
+    // decode); TagLib reads the file (measured). The tag is then walked frame by frame and `lofty` reads the FLAC
+    // stream after it.
+    let mut walked = ExtractedInfo::default();
+    let mut walked_non_empty = None;
+    let flac = match FlacFile::read_from(reader, default_parse_options()) {
+        Ok(f) => f,
+        Err(e) => {
+            let Some(len) = leading_id3v2_len(reader, file_len) else { return Err(e.to_string()) };
+            walked_non_empty =
+                Some(super::read_id3v2_capped_as(reader, 0, file_len, &mut walked.tags, &mut walked.has_picture, &mut walked.warnings, Id3Lyrics::PropertyMap));
+            let mut rest = OffsetReader::new(reader, len.min(file_len), file_len)?;
+            FlacFile::read_from(&mut rest, default_parse_options()).map_err(|_| e.to_string())?
+        }
+    };
     let mut audio_properties = props_from_lofty(&FileProperties::from(*flac.properties()), "");
     if let Some(p) = taglib {
         // TagLib's length (36-bit sample count) and bit rate (frames over length).
@@ -288,14 +367,19 @@ pub fn parse_flac<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extra
         audio_properties.bit_rate = p.bit_rate;
     }
 
+    // A FLAC's cover is its PICTURE blocks (TagLib's `FLAC::File::complexProperties("PICTURE")`): an APIC
+    // frame in its ID3v2 tag does not count (measured: a 21 MiB one leaves `has_cover_art` 0).
     let mut tags = RawTags::new();
     let mut has_picture = !flac.pictures().is_empty();
+    let mut id3_picture = false;
     let id3v1 = read_trailing_id3v1(reader, file_len);
     if let Some(vc) = flac.vorbis_comments().filter(|vc| vc.items().any(|(_, v)| !v.is_empty())) {
         extract_vorbis_comments(vc, &mut tags, &mut has_picture);
+    } else if walked_non_empty == Some(true) {
+        tags = std::mem::take(&mut walked.tags);
     } else if let Some(id3v2) = flac.id3v2().filter(|t| !t.is_empty()) {
         let checks = leading_id3v2_bytes(reader, file_len).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw));
-        extract_id3v2_tag_checked(id3v2, &mut tags, &mut has_picture, Id3Lyrics::PropertyMap, &checks);
+        extract_id3v2_tag_checked(id3v2, &mut tags, &mut id3_picture, Id3Lyrics::PropertyMap, &checks);
     } else if let Some(v1) = id3v1.as_ref().filter(|t| !id3v1_is_empty(t)) {
         extract_id3v1(v1, &mut tags);
     }
@@ -303,7 +387,7 @@ pub fn parse_flac<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extra
         has_picture |= !vc.pictures().is_empty();
     }
 
-    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
+    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: walked.warnings })
 }
 
 /// The ID3v1 tag in a file's last 128 bytes, if any (for formats whose `lofty` reader ignores it).
@@ -455,7 +539,14 @@ pub fn parse_speex<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, Stri
 }
 
 pub fn parse_wav<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
-    let wav = WavFile::read_from(reader, default_parse_options()).map_err(|e| e.to_string())?;
+    let wav = match WavFile::read_from(reader, default_parse_options()) {
+        Ok(wav) => wav,
+        Err(e) => {
+            return riff_without_lofty_tags(reader, file_len, false, e.to_string(), |r| {
+                WavFile::read_from(r, default_parse_options().read_tags(false)).ok().map(|w| props_from_lofty(&FileProperties::from(*w.properties()), ""))
+            });
+        }
+    };
     let audio_properties = props_from_lofty(&FileProperties::from(*wav.properties()), "");
     let mut tags = RawTags::new();
     let mut has_picture = false;
@@ -472,7 +563,16 @@ pub fn parse_wav<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extrac
 }
 
 pub fn parse_aiff<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
-    let aiff = AiffFile::read_from(reader, default_parse_options()).map_err(|e| e.to_string())?;
+    let aiff = match AiffFile::read_from(reader, default_parse_options()) {
+        Ok(aiff) => aiff,
+        Err(e) => {
+            return riff_without_lofty_tags(reader, file_len, true, e.to_string(), |r| {
+                AiffFile::read_from(r, default_parse_options().read_tags(false))
+                    .ok()
+                    .map(|a| props_from_lofty(&FileProperties::from(a.properties().clone()), ""))
+            });
+        }
+    };
     let audio_properties = props_from_lofty(&FileProperties::from(aiff.properties().clone()), "");
     let mut tags = RawTags::new();
     let mut has_picture = false;
@@ -744,6 +844,7 @@ pub fn extract_id3v2_tag(tag: &Id3v2Tag, tags: &mut RawTags, has_picture: &mut b
 pub fn extract_id3v2_tag_checked(tag: &Id3v2Tag, tags: &mut RawTags, has_picture: &mut bool, lyrics: Id3Lyrics, involved: &InvolvedFrames) {
     let raw_involved = involved.usable();
     let mut involved_done = false;
+    let involved_count = involved.tipl.len() + involved.tmcl.len();
     let mut tyer: Option<String> = None;
     let mut tdat: Option<String> = None;
     let mut empty_desc_comments: Vec<String> = Vec::new();
@@ -900,6 +1001,10 @@ pub fn extract_id3v2_tag_checked(tag: &Id3v2Tag, tags: &mut RawTags, has_picture
             }
             _ => {}
         }
+    }
+    // Involved-people frames `lofty` left out (refused alone, or dropped) are TagLib's all the same.
+    if raw_involved && !involved_done && involved_count > 0 {
+        push_involved(involved, tags);
     }
 
     for c in empty_desc_comments {

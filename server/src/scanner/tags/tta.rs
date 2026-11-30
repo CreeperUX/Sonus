@@ -36,11 +36,12 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
         return Err("tta: invalid sample rate or channel count".into());
     }
 
-    // 3. Optional trailing APEv2 / ID3v1 (fill only missing keys if ID3v2 already existed)
+    // 3. Optional trailing APEv2 / ID3v1, used only when there is no ID3v2 tag: the first tag that is not empty,
+    // never merged, as TagLib reads every format it reads.
     let mut tail_tags = RawTags::new();
     let audio_end = read_trailing_ape_and_id3v1(reader, file_len, &mut tail_tags, &mut has_picture);
-    for (k, v) in tail_tags {
-        tags.entry(k).or_insert(v);
+    if tags.is_empty() {
+        tags = tail_tags;
     }
 
     let raw_duration_ms = ((u128::from(total_samples) * 1000) / u128::from(sample_rate)) as u64;
