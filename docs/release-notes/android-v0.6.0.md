@@ -22,17 +22,18 @@
 
 ## 测试情况
 
+协调会话在本机后台静默实测（模拟器无窗口、静音），安卓代码版本 `452d313`（之后到 `889b220` 安卓没再改动），开播放库的服务器用的是 `889b220`：
+
 - 电脑端单元测试：
-  - `:core:test`：**85 / 86 通过**（0 失败，1 项跳过：`RealGitHubTest`），含 `QualityPolicyTest`（档位解析、兼容格式回退与「始终用原文件」、仅自动降档与 `maxAutoDowngradeSteps` 计费网络步数上限、`timeOffset` 流地址、EBU R128 峰值保护与无峰值上限、未生成与已生成徽标格式、`getSonusRenditions` 协议解析）。
-  - `:app:testDebugUnitTest`：**24 / 24 通过**（0 失败，0 跳过），含 `StreamRepresentationGuardTest`（`If-Range` 旧 ETag 保留、原因链识别与老服务器门控）与 `Settings` 持久化测试。
-  - `:app:assembleDebug` 与 `:app:assemblePreview`（含 R8 压缩混淆）均构建通过。
-- 模拟器完整设备测试（后台无窗口静音运行，显式指定 `ANDROID_SERIAL`，共 16 项，含 3 项真 ExoPlayer `StreamRepresentationChangeTest`）：
-  - **演示服务器**：`sonus-phone`（`emulator-5554`，API 37）与 `sonus-tablet`（`emulator-5556`，API 37）均 **15 / 16 通过**（1 项跳过：演示服务器无两步验证用户；0 失败，含 `qualitySettingsLoudnessAndBadgeWork` 与真 ExoPlayer 中途换 ETag 防拼接重载及 `timeOffset` 回退测试）。
-  - **开启播放库的本地 Rust 服务器**（`SONUS_RENDITIONS_ENABLED=true`，55 首曲库，未重启）：
-    - `sonus-phone`（`emulator-5554`，API 37）：**16 / 16 全部通过**（0 失败，0 跳过，含两步验证、`PlaybackFixesTest`、`ConnectDeviceTest`、`qualitySettingsLoudnessAndBadgeWork` 与 3 项真 ExoPlayer `StreamRepresentationChangeTest`）。
-    - `sonus-tablet`（`emulator-5556`，API 37）：**15 / 16 通过**（1 项手机专属两步验证跳过，0 失败）。
-- **还没有验证的**：
-  - 真手机上的真实蜂窝网络切换与物理蓝牙/有线耳机 `LoudnessEnhancer` 听感尚未实测。
+  - `:core:test`：**85 / 86 通过**（1 项跳过：`RealGitHubTest`），含 `QualityPolicyTest`（档位、兼容格式回退与「始终用原文件」、自动降档与计费网络的步数上限、`timeOffset` 地址、EBU R128 峰值保护、徽标、`getSonusRenditions` 解析）。
+  - `:app:testDebugUnitTest`：**25 / 25 通过**，含 `StreamRepresentationGuardTest`（`If-Range` 保留旧 ETag、原因链识别、老服务器不发；防护记录只淘汰最久没用的，不会整个清掉）。
+  - `:app:assembleDebug` 和 `:app:assemblePreview`（含 R8）都编得过。
+- 模拟器设备测试（`sonus-phone` 和 `sonus-tablet`，都是 API 37，每轮 16 项）：
+  - 演示服务器：两台都是 15 / 16（1 项跳过：演示服务器没有两步验证用户）；
+  - Rust 服务器：手机 16 / 16，平板 15 / 16（1 项手机专属的跳过）；
+  - 开播放库的 Rust 服务器（54 首，216 份播放版约 60 秒生成完）：手机 16 / 16，平板 15 / 16（同上）。
+  - 16 项里有 3 项 `StreamRepresentationChangeTest` 用真的 ExoPlayer 和防护拦截器，验证中途换了表示时不拼接、旧 ETag 保留、不重试。其中「在当前位置重新加载」和「`timeOffset` 回退」两项，测的是测试里照着 `LocalPlayback` 写的同一段逻辑，不是 `LocalPlayback` 本身。
+- **还没有验证的**：真手机上的蜂窝网络切换，以及蓝牙、有线耳机上 `LoudnessEnhancer` 的实际听感。
 
 ## 已知限制
 
