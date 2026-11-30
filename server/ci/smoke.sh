@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The image's smoke test (.github/workflows/server.yml): the built image, started for real, makes the playback library
 # for two generated FLACs, one stereo and one 5.1: all eight renditions ready, none failed, the 5.1 song's Opus tiers
-# stereo and its lossless tier six channels, loudness measured. It runs on pull requests and again
+# stereo (true peak held by the downmix's limiter) and its lossless tier six channels, loudness measured. It runs on
+# pull requests and again
 # before every publish (the weekly rebuild takes a new Navidrome/Alpine base: an Alpine tool that changed would show
 # here before `latest` is pushed). The container listens on 127.0.0.1 only; the admin password is a throwaway. A request
 # that fails inside a wait loop is simply tried again on the next round.
@@ -27,7 +28,7 @@ docker run --rm --entrypoint ffmpeg \
 docker run --rm --entrypoint ffmpeg \
   -v "$WORK/music:/music" \
   "$IMAGE" \
-  -y -f lavfi -i 'aevalsrc=0.4*sin(2*PI*440*t)|0.4*sin(2*PI*550*t)|0.4*sin(2*PI*660*t)|0.2*sin(2*PI*60*t)|0.4*sin(2*PI*770*t)|0.4*sin(2*PI*880*t):s=48000:d=2:c=5.1(side)' \
+  -y -f lavfi -i 'aevalsrc=0.45*sin(2*PI*440*t)|0.45*sin(2*PI*550*t)|0.45*sin(2*PI*660*t)|0.2*sin(2*PI*60*t)|0.45*sin(2*PI*770*t)|0.45*sin(2*PI*880*t):s=48000:d=2:c=5.1(side)' \
   -metadata title="CI Surround" -metadata artist="CI" -metadata album="Smoke" \
   -c:a flac -sample_fmt s16 /music/02-surround.flac
 
@@ -127,6 +128,12 @@ SURROUND=$($C -sf "http://127.0.0.1:14533/rest/getSonusRenditions.view?$AUTH&id=
 echo "5.1 song's renditions: $SURROUND"
 CHANNELS=$(echo "$SURROUND" | jq -r '[.["subsonic-response"].sonusRenditions.songs[0].renditions[] | "\(.tier)=\(.channels)"] | sort | join(" ")')
 test "$CHANNELS" = "high=2 lossless=6 normal=2 veryHigh=2"
+# ... and held under about -1 dBTP by the downmix's limiter: its unity-gain downmix peaks near +0.3 dBTP
+OPUS=$(docker run --rm --entrypoint sh -v "$WORK/data:/data:ro" "$IMAGE" -c "ls /data/sonus-renditions/*/${SURROUND_ID}_*_high.*" | head -1 || true)
+PEAK=$(docker run --rm --entrypoint ffmpeg -v "$WORK/data:/data:ro" "$IMAGE" -nostdin -nostats -i "$OPUS" -af ebur128=peak=true -f null - 2>&1 \
+  | grep -A2 "True peak" | awk '/Peak:/ {print $2}' || true)
+echo "5.1 song's high Opus ($OPUS): true peak $PEAK dBFS"
+awk -v p="$PEAK" 'BEGIN { exit !(p != "" && p + 0 <= -0.8) }'
 HAS_LOUD=""
 for i in $(seq 1 30); do
   INFO=$($C -sf "http://127.0.0.1:14533/rest/getSonusRenditions.view?$AUTH&id=$SONG_ID" || echo '{}')
