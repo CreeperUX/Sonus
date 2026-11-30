@@ -125,9 +125,10 @@ pub fn go_insert_only_times(input_conn: &Connection, library_id: i32) -> Result<
         rusqlite::types::ValueRef::Real(f) => f.to_string(),
         rusqlite::types::ValueRef::Null => String::new(),
     };
-    // A present row first, should a path occur twice (the comparison reports duplicate paths on its own).
+    // Should a path occur twice (the comparison reports duplicate paths on its own), the first row by rowid, as Go's
+    // unordered `SELECT id ... WHERE path = ? AND library_id = ?` returns it through the `media_file_path` index.
     let mut stmt = input_conn
-        .prepare("SELECT path, birth_time, created_at FROM media_file WHERE library_id = ?1 ORDER BY missing, rowid")
+        .prepare("SELECT path, birth_time, created_at FROM media_file WHERE library_id = ?1 ORDER BY rowid")
         .map_err(|e| format!("read Go's insert-only times: {e}"))?;
     let rows = stmt
         .query_map([library_id], |r| Ok((text(r.get_ref(0)?), text(r.get_ref(1)?), text(r.get_ref(2)?))))

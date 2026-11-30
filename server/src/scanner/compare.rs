@@ -220,7 +220,7 @@ impl CompareReport {
                 "tracks_failed": self.stats.tracks_failed,
                 "tracks_panicked": self.stats.panicked_files,
                 "times_carried_from_go": self.stats.times_carried,
-                "times_computed_new_to_go": self.stats.tracks_imported.saturating_sub(self.stats.times_carried),
+                "times_computed": self.stats.tracks_imported.saturating_sub(self.stats.times_carried),
                 "not_imported": self.stats.not_imported.len(),
                 "albums_created": self.stats.albums_created,
                 "artists_created": self.stats.artists_created,
@@ -299,7 +299,7 @@ impl CompareReport {
             out.push_str(&format!("PANICKED: reading {} file(s) panicked (listed below); the run fails\n", self.stats.panicked_files));
         }
         out.push_str(&format!(
-            "Insert-only times (birth_time, created_at): {} tracks carried from Go's database, {} computed (new to Go); {} files without a birth time on disk\n",
+            "Insert-only times (birth_time, created_at): {} tracks carried from Go's database, {} computed (new to Go, or Go's times did not parse: see the warnings); {} files without a birth time on disk\n",
             self.stats.times_carried,
             self.stats.tracks_imported.saturating_sub(self.stats.times_carried),
             self.stats.birth_time_unknown.len()
@@ -1721,10 +1721,10 @@ mod tests {
         s.birth_time_unknown.insert("A/01.mp3".into());
         let report = CompareReport { stats: s, tables: Vec::new(), diffs: Vec::new() };
         assert!(report.format_text(10, ExitPolicy::Strict).contains(
-            "Insert-only times (birth_time, created_at): 3 tracks carried from Go's database, 2 computed (new to Go); 1 files without a birth time on disk"
+            "Insert-only times (birth_time, created_at): 3 tracks carried from Go's database, 2 computed (new to Go, or Go's times did not parse: see the warnings); 1 files without a birth time on disk"
         ));
         let json = report.to_json(ExitPolicy::Strict);
-        assert_eq!((json["summary"]["times_carried_from_go"].as_u64(), json["summary"]["times_computed_new_to_go"].as_u64()), (Some(3), Some(2)));
+        assert_eq!((json["summary"]["times_carried_from_go"].as_u64(), json["summary"]["times_computed"].as_u64()), (Some(3), Some(2)));
         assert!(json["summary"].get("allow_stale_codec").is_none() && json["summary"].get("birth_times_replaced_since_import").is_none());
     }
 

@@ -1696,11 +1696,12 @@ fn a_track_new_to_go_gets_its_files_own_birth_time() {
     let keep = root.join("kept.db");
     let (code, r) = compare(&go, &music, &["--keep-temp-db", keep.to_str().unwrap()]);
     assert_eq!((code, r["summary"]["column_diffs"].as_u64()), (0, Some(0)), "{r}");
-    assert_eq!((r["summary"]["times_carried_from_go"].as_u64(), r["summary"]["times_computed_new_to_go"].as_u64()), (Some(2), Some(1)), "{r}");
+    assert_eq!((r["summary"]["times_carried_from_go"].as_u64(), r["summary"]["times_computed"].as_u64()), (Some(2), Some(1)), "{r}");
     // The tracks Go has keep Go's times...
     assert_eq!((track_text(&keep, "Album/01.dsf", "birth_time"), track_text(&keep, "Album/01.dsf", "created_at")), (b1.into(), c1.into()));
     assert_eq!(track_text(&keep, "Other/03.mp3", "birth_time"), track_text(&go, "Other/03.mp3", "birth_time"));
-    // ... the new one gets the time of this scan as created_at, and its file's own birth time, compared exactly.
+    // ... the new one gets the time of this scan as created_at, and its file's own birth time: checked exactly against the
+    // file (Go has no row to check it against; that a carried or computed value then compares exactly is the test above).
     let created = sonus_server::gotime::parse(&track_text(&keep, "Album/02.dff", "created_at")).unwrap();
     assert!(created.timestamp() >= started.timestamp() - 1, "{created} is before this scan ({started})");
     match fs::metadata(music.join("Album/02.dff")).unwrap().created() {
