@@ -58,6 +58,7 @@ public static class LibraryBuilder
             Codec = codec, Bitrate = Int(s, "bitRate"), SampleRate = sampleRate, BitDepth = dsd ? 1 : lossy ? 0 : bitDepth, Channels = Int(s, "channelCount") is > 0 and var ch ? ch : 2,
             Path = path, Size = (long)Num(s, "size"), Added = Date(s, "created"), PlayCount = Int(s, "playCount"), LastPlayed = Date(s, "played"),
             Liked = Str(s, "starred") is not null, StarredAt = Date(s, "starred"), TrackGain = NumOrNull(rg, "trackGain"), AlbumGain = NumOrNull(rg, "albumGain"),
+            TrackPeak = NumOrNull(rg, "trackPeak"), AlbumPeak = NumOrNull(rg, "albumPeak"),
             Suffix = suffix, ContentType = contentType, CoverArt = Str(s, "coverArt") ?? al?.CoverArt, Label = al?.Label ?? "",
         };
     }
