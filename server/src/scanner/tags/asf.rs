@@ -112,8 +112,11 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
                     // play_duration(8 at offset 40, 100ns units), send_duration(8), preroll(8 at offset 56, ms)
                     let play_100ns = u64_le(&buf[40..48]);
                     let preroll_ms = u64_le(&buf[56..64]);
-                    let play_ms = play_100ns / 10_000;
-                    duration_ms = play_ms.saturating_sub(preroll_ms);
+                    // TagLib: `static_cast<int>(duration / 10000.0 - preroll + 0.5)`, rounded half up, not
+                    // truncated. Measured with the frozen Navidrome: 6104.5 ms of play less a 3100 ms preroll is
+                    // 3005 ms (3.01 s after Navidrome's 10 ms rounding), 6104.4 ms is 3004 ms (3.00 s).
+                    let ms = play_100ns as f64 / 10_000.0 - preroll_ms as f64 + 0.5;
+                    duration_ms = if ms.is_finite() && ms > 0.0 { ms.min(f64::from(i32::MAX)) as u64 } else { 0 };
                 }
             } else if guid == STREAM_PROPS_GUID && body_len >= 54 {
                 let mut buf = vec![0u8; body_len];

@@ -856,7 +856,7 @@ image):
 
 ```sh
 sonus-server scan-compare --db <copy-of-navidrome.db> --music <music-dir> [--config <navidrome.toml>] [--json]
-    [--go-formats-only | --with-tak-tta] [--go-reads-dff] [--lenient] [--keep-temp-db <new-file>]
+    [--go-formats-only | --with-tak-tta] [--go-reads-dff] [--allow-stale-codec] [--lenient] [--keep-temp-db <new-file>]
 sonus-server inspect-tags <audio-file> [--config <navidrome.toml>] [--rel-path <relative/path>]
 ```
 
@@ -869,16 +869,21 @@ sonus-server inspect-tags <audio-file> [--config <navidrome.toml>] [--rel-path <
   directory). No tolerances: durations, bit rates, bit depths, folder hashes and file timestamps must be what the
   frozen Go wrote.
   - **Strict by default**: exits `0` only when every difference is on the allow-list (`compare.rs::ALLOW_LIST`: a
-    table, a column and a cause, checked per row: rows and aggregates that only files Go never imports (DFF) add;
-    `codec` on rows written before Go had the column; birth times a filesystem does not keep; an album's
-    `created_at` when Go stored another of its folders first). `1` otherwise; `2` when it could not compare.
-    `--lenient` restores the step-1 rule (only ID and row differences fail); `--strict` is accepted and changes nothing.
+    table, a column and a cause, checked per row: rows and aggregates that only files Go never imports (DFF) add; a
+    birth time the filesystem does not keep (Go's must be within minutes of its row's `created_at`) or a file
+    replaced since Go stored it (Go never updates `birth_time`/`created_at`); an album's `created_at` that is the
+    oldest birth time Go stored for one of its folders). An empty Go `codec` on a row older than Go's codec
+    migration (`goose_db_version`) is accepted only with `--allow-stale-codec`, until the owner decides the list.
+    `1` otherwise, and always when reading a file panicked; `2` when it could not compare. `--lenient` restores the
+    step-1 rule (only ID and row differences fail); `--strict` is accepted and changes nothing. The report counts
+    the audio files by extension and the other files (neither audio, image nor playlist) by extension.
   - **Formats**: Go's `mime_types.yaml` list plus `.dff` (`.tak` is counted in its folder but, as in Go, not
     imported). `--go-formats-only` walks exactly Go's list, so a run can require zero differences; `--with-tak-tta`
     imports `.tak` and walks `.tta` (not decided yet, off by default); `--go-reads-dff` compares with a Go that reads
     `.dff` (its `resources/mime_types.yaml` overlaid with `.dff: audio/x-dff`), holding DFF to Go's values.
   - **`--keep-temp-db <new-file>`** keeps the Rust result: the file must not exist, and must not be the input
-    database, its sidecars, or anything inside the input database's folder or `--music`.
+    database, its sidecars, or anything inside the input database's folder or `--music`; on Windows its name must
+    not contain `:` (an alternate data stream of an existing file).
 - **`inspect-tags`**: prints JSON with extracted raw tags, audio properties, mapped `media_file` columns, and
   deterministic Option A IDs for a single audio file.
 

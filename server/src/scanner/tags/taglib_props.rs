@@ -197,6 +197,9 @@ pub struct Mp4Props {
     pub bit_rate: Option<i32>,
     pub channels: Option<i32>,
     pub sample_rate: Option<i32>,
+    /// go-taglib's codec: `AAC` for any `mp4a` sample entry (even MP3 inside, measured), `ALAC` for an `alac`
+    /// entry TagLib reads (an 88-byte `stsd`), `""` for anything else (a FLAC entry, measured).
+    pub codec: &'static str,
 }
 
 struct Atom {
@@ -288,9 +291,13 @@ pub fn mp4_props<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<Mp4Props> {
     let u16_at = |i: usize| u16::from_be_bytes([at(i), at(i + 1)]);
     let u32_at = |i: usize| u32::from_be_bytes([at(i), at(i + 1), at(i + 2), at(i + 3)]);
     let length_ms = props.length_ms.unwrap_or(0);
-    let mdat_bits = || -> u64 { top.iter().filter(|a| &a.name == b"mdat").map(|a| a.length.saturating_sub(8)).sum::<u64>() * 8 };
+    // TagLib's `calculateMdatLength`, then `* 8 / length` in integers: whole `mdat` atoms, header included
+    // (measured: a 48387-byte mdat over 10 ms is 38709 kbps, not 38703), and an invalid atom after them does
+    // not zero it (measured: a trailing 3-byte `free` atom leaves 128 kbps).
+    let mdat_bits = || -> u64 { top.iter().filter(|a| &a.name == b"mdat").map(|a| a.length).sum::<u64>() * 8 };
 
     if d.get(20..24) == Some(b"mp4a") {
+        props.codec = "AAC";
         props.channels = Some(i32::from(u16_at(40)));
         props.bits_per_sample = Some(i32::from(u16_at(42)));
         props.sample_rate = Some(u32_at(46) as i32);
@@ -316,6 +323,7 @@ pub fn mp4_props<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<Mp4Props> {
             }
         }
     } else if d.get(20..24) == Some(b"alac") && stsd.length == 88 && d.get(56..60) == Some(b"alac") {
+        props.codec = "ALAC";
         props.bits_per_sample = Some(i32::from(at(69)));
         props.channels = Some(i32::from(at(73)));
         let mut br = round_half_up(f64::from(u32_at(80)) / 1000.0);
@@ -426,9 +434,12 @@ fn first_frame<R: Read + Seek>(r: &mut R, start: u64, file_len: u64) -> Option<(
             }
             let Some(h) = MpegHeader::parse([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) else { continue };
             let at = pos + i as u64;
+            // TagLib's `checkLength`: the next frame's header must be readable and consistent; a frame whose
+            // successor would lie past the end of the file is not a first frame (a one-frame MP3 has no audio
+            // properties in Navidrome, measured).
             let next = at + h.frame_length();
             if next + 4 > file_len {
-                return Some((at, h));
+                continue;
             }
             let mut nb = [0u8; 4];
             if read_at(r, next, &mut nb) {
@@ -453,6 +464,64 @@ fn mpeg_first_frame<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<(u64, Mp
         start = 10 + size + if h[5] & 0x10 != 0 { 10 } else { 0 };
     }
     first_frame(r, start, file_len)
+}
+
+/// What TagLib 2's MPEG reader, which also reads ADTS (`.aac`), reports for an ADTS stream: the first frame's
+/// sample rate and channel configuration, and neither a bit rate nor a length (an ADTS header has no bit rate
+/// and there is no Xing header). Measured with the frozen Navidrome: 44.1 kHz mono, stereo and 5.1 streams
+/// give 1, 2 and 6 channels, 0 kbps, 0 s, codec `AAC`, no bit depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdtsProps {
+    pub sample_rate: i32,
+    pub channels: i32,
+}
+
+const ADTS_SAMPLE_RATES: [i32; 13] = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350];
+
+/// An ADTS header: (sample-rate index, channel configuration, frame length).
+fn adts_header(b: [u8; 7]) -> Option<(usize, u8, u64)> {
+    // 12-bit sync, then the MPEG ID bit, and a layer of 0.
+    if b[0] != 0xFF || b[1] & 0xF6 != 0xF0 {
+        return None;
+    }
+    let sfi = usize::from((b[2] >> 2) & 0x0F);
+    let channels = ((b[2] & 0x01) << 2) | (b[3] >> 6);
+    let frame_length = (u64::from(b[3] & 0x03) << 11) | (u64::from(b[4]) << 3) | u64::from(b[5] >> 5);
+    (sfi < ADTS_SAMPLE_RATES.len() && frame_length >= 7).then_some((sfi, channels, frame_length))
+}
+
+/// [`AdtsProps`] of the first ADTS frame after a leading ID3v2 tag whose successor is a matching ADTS header
+/// (TagLib's `checkLength`), within the first 16 MiB.
+pub fn adts_props<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<AdtsProps> {
+    const CHUNK: usize = 64 * 1024;
+    let mut start = 0u64;
+    let mut h = [0u8; 10];
+    if read_at(r, 0, &mut h) && &h[0..3] == b"ID3" && h[6..10].iter().all(|&b| b < 0x80) {
+        let size = (u64::from(h[6]) << 21) | (u64::from(h[7]) << 14) | (u64::from(h[8]) << 7) | u64::from(h[9]);
+        start = 10 + size + if h[5] & 0x10 != 0 { 10 } else { 0 };
+    }
+    let limit = file_len.min(start.saturating_add(16 * 1024 * 1024));
+    let mut pos = start;
+    while pos + 7 <= limit {
+        let n = ((limit - pos) as usize).min(CHUNK + 6);
+        let mut buf = vec![0u8; n];
+        if !read_at(r, pos, &mut buf) {
+            return None;
+        }
+        for i in 0..n.saturating_sub(6) {
+            if buf[i] != 0xFF {
+                continue;
+            }
+            let Some((sfi, channels, len)) = adts_header(buf[i..i + 7].try_into().unwrap_or([0; 7])) else { continue };
+            let next = pos + i as u64 + len;
+            let mut nb = [0u8; 7];
+            if next + 7 <= file_len && read_at(r, next, &mut nb) && adts_header(nb).is_some_and(|(s, c, _)| s == sfi && c == channels) {
+                return Some(AdtsProps { sample_rate: ADTS_SAMPLE_RATES[sfi], channels: i32::from(channels) });
+            }
+        }
+        pos += CHUNK as u64;
+    }
+    None
 }
 
 /// The first frame's bit rate: TagLib's MPEG bit rate when there is no Xing/Info/VBRI header (it assumes a

@@ -29,13 +29,19 @@ pub const MAX_SYMLINK_HOPS: usize = 40;
 const IGNORED_DIRS: &[&str] = &["$RECYCLE.BIN", "#snapshot", "@Recycle", "@eaDir", "@Recently-Snapshot", ".git", ".streams", "lost+found"];
 
 /// The `audio/*` extensions of the frozen Navidrome's `resources/mime_types.yaml`, without the playlist types
-/// it excludes (`.m3u` is `audio/x-mpegurl`, `.pls` is `audio/x-scpls`). Go also consults the system's MIME
-/// table (`mime.TypeByExtension`); this list does not (see `docs/scanner.md` §1.2).
-pub const GO_AUDIO_EXTENSIONS: &[&str] =
-    &["mp3", "ogg", "oga", "opus", "aac", "alac", "m4a", "m4b", "flac", "wav", "wma", "ape", "mpc", "shn", "aif", "aiff", "dsf", "wv", "wvp", "tak", "mka"];
+/// it excludes (`.m3u` is `audio/x-mpegurl`, `.pls` is `audio/x-scpls`), plus the `audio/*` entries of Go's
+/// built-in MIME table (`mime/type.go`, `builtinTypesLower`, Go 1.27) that the yaml lacks: `.weba`. Go's
+/// `mime.TypeByExtension` also reads the operating system's tables (`/etc/mime.types` and the like on Linux,
+/// the registry on Windows); this list does not (see `docs/scanner.md` §1.2).
+pub const GO_AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "ogg", "oga", "opus", "aac", "alac", "m4a", "m4b", "flac", "wav", "wma", "ape", "mpc", "shn", "aif", "aiff", "dsf", "wv", "wvp", "tak", "mka",
+    "weba",
+];
 
-/// The `image/*` extensions of the same file.
-pub const GO_IMAGE_EXTENSIONS: &[&str] = &["gif", "jpg", "jpeg", "webp", "png", "bmp", "jxl", "heic", "heif"];
+/// The `image/*` extensions of the same yaml, plus those of Go's built-in MIME table (measured: the frozen Go
+/// lists `cover.svg`, `folder.avif`, `back.tif`, `fav.ico`, `art.apng` and `scan.jfif` as images).
+pub const GO_IMAGE_EXTENSIONS: &[&str] =
+    &["gif", "jpg", "jpeg", "webp", "png", "bmp", "jxl", "heic", "heif", "apng", "avif", "ico", "jfif", "pjp", "pjpeg", "svg", "tif", "tiff", "xbm"];
 
 /// Which audio formats a scan walks and imports.
 ///
@@ -174,6 +180,11 @@ pub struct WalkResult {
     pub non_utf8_names: usize,
     /// Folders the frozen Go's garbage collector would delete after its full scan.
     pub purged_empty_folders: usize,
+    /// Audio files found, by lowercase extension.
+    pub audio_by_ext: BTreeMap<String, usize>,
+    /// Files that are neither audio, image nor playlist (and not hidden), by lowercase extension (`""` when
+    /// there is none): what is in the library folder but never imported (`.ncm`, `.cue`, `.iso`, ...).
+    pub other_by_ext: BTreeMap<String, usize>,
 }
 
 // ---------------------------------------------------------------- .ndignore (go-gitignore)
@@ -323,18 +334,26 @@ pub fn walk_library_with(library_root: &Path, library_id: i32, cfg: &ScannerConf
     walk_dir(&ctx, library_root, ".", &mut visited_dirs, &mut ignore, &mut result);
 
     let before = result.folders.len();
-    result.folders = purge_empty_folders(std::mem::take(&mut result.folders));
+    // A fresh scan: no `media_file` row points at a folder without audio files yet.
+    result.folders = purge_empty_folders(std::mem::take(&mut result.folders), &HashSet::new());
     result.purged_empty_folders = before - result.folders.len();
     Ok(result)
 }
 
 /// One pass of Go's `folderRepository.purgeEmpty` over a fresh full scan: drops folders with no audio,
-/// playlist or image files that are nobody's parent. The parent set is taken before anything is dropped,
-/// as SQLite evaluates the statement's `id not in (select parent_id from folder)` once, so a chain of empty
-/// folders loses only its last link.
-pub fn purge_empty_folders(folders: Vec<WalkedFolder>) -> Vec<WalkedFolder> {
+/// playlist or image files that are nobody's parent and that no track row points at
+/// (`folder_ids_with_tracks`: always empty after a fresh scan; in a database that has been scanned before,
+/// missing tracks keep their folder, which step 2 must pass in). The parent set is taken before anything is
+/// dropped, as SQLite evaluates the statement's `id not in (select parent_id from folder)` once, so a chain of
+/// empty folders loses only its last link.
+pub fn purge_empty_folders(folders: Vec<WalkedFolder>, folder_ids_with_tracks: &HashSet<String>) -> Vec<WalkedFolder> {
     let parents: HashSet<String> = folders.iter().map(|f| f.parent_id.clone()).collect();
-    folders.into_iter().filter(|f| f.num_audio_files != 0 || f.num_playlists != 0 || !f.image_files.is_empty() || parents.contains(&f.id)).collect()
+    folders
+        .into_iter()
+        .filter(|f| {
+            f.num_audio_files != 0 || f.num_playlists != 0 || !f.image_files.is_empty() || parents.contains(&f.id) || folder_ids_with_tracks.contains(&f.id)
+        })
+        .collect()
 }
 
 struct WalkCtx<'a> {
@@ -450,10 +469,21 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
                 children.push((entry_rel, resolved_path));
             }
         } else {
+            // The track itself (size, mtime, birth time in media_file) is the link's target: Go reads it with
+            // `fs.Stat`. The folder's modification time and hash use the directory entry's own `Info()`, which
+            // for a symbolic link is the link (lstat), not its target.
             let mod_t = sys_to_local(target_meta.modified().ok());
             let birth_t = target_meta.created().ok().map(|t| sys_to_local(Some(t)));
-            if mod_t > folder_mod_time {
-                folder_mod_time = mod_t;
+            let (entry_sz, entry_mod_t) = if is_symlink {
+                match fs::symlink_metadata(&full_path) {
+                    Ok(l) => (l.len(), sys_to_local(l.modified().ok())),
+                    Err(_) => (target_meta.len(), mod_t),
+                }
+            } else {
+                (target_meta.len(), mod_t)
+            };
+            if entry_mod_t > folder_mod_time {
+                folder_mod_time = entry_mod_t;
             }
             // Classify by target filename if symlink (matches Go resolveEntryName)
             let classify_name = if is_symlink { resolved_path.file_name().and_then(|s| s.to_str()).unwrap_or(&name).to_string() } else { name.clone() };
@@ -461,9 +491,10 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
 
             let sz = target_meta.len();
             if ctx.policy.is_audio_ext(&ext) {
-                audio_hash_entries.insert(name.clone(), (sz, mod_t));
+                *result.audio_by_ext.entry(ext.clone()).or_default() += 1;
+                audio_hash_entries.insert(name.clone(), (entry_sz, entry_mod_t));
                 if ctx.policy.go_counts_ext(&ext) {
-                    go_audio_hash_entries.insert(name.clone(), (sz, mod_t));
+                    go_audio_hash_entries.insert(name.clone(), (entry_sz, entry_mod_t));
                 }
                 audio_files.push(WalkedAudioFile {
                     rel_path: entry_rel,
@@ -473,14 +504,16 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
                     import: ctx.policy.imports_ext(&ext),
                 });
             } else if is_valid_playlist(&classify_name) {
-                playlist_entries.insert(name, (sz, mod_t));
+                playlist_entries.insert(name, (entry_sz, entry_mod_t));
             } else if GO_IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-                image_entries.insert(name, (sz, mod_t));
-                let candidate = if mod_t > folder_mod_time { mod_t } else { folder_mod_time };
+                image_entries.insert(name, (entry_sz, entry_mod_t));
+                let candidate = if entry_mod_t > folder_mod_time { entry_mod_t } else { folder_mod_time };
                 images_updated_at = Some(match images_updated_at {
                     Some(prev) if prev > candidate => prev,
                     _ => candidate,
                 });
+            } else {
+                *result.other_by_ext.entry(ext).or_default() += 1;
             }
         }
     }

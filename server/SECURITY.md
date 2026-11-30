@@ -703,20 +703,27 @@ likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Origi
   directory. When no `-wal` sidecar exists beside the input database, it opens the file via SQLite URI
   `mode=ro&immutable=1` with `PRAGMA query_only = ON`, so SQLite never creates `-shm`/`-wal` sidecars or touches file
   timestamps (safe on `:ro` container mounts). When a `-wal` sidecar exists, it copies the database and its `-wal`
-  (never the live `-shm`) into a private temporary directory, checking both files' size and modification time before
-  and after the copy (retried, then refused, if Navidrome wrote meanwhile), and opens that private copy with
+  (never the live `-shm`) into a private temporary directory, checking both files' size and modification time, the
+  database's change counter and the `-wal` header's checkpoint sequence and salts (bytes 12-24, which change when
+  SQLite restarts the log even if size and time do not) before and after the copy (retried, then refused, if
+  Navidrome wrote meanwhile), and opens that private copy with
   `query_only`, closing the handle before removing the directory. Either way the database must pass
   `PRAGMA quick_check` before it is compared. Safest is still to stop Navidrome or copy the database with
-  `sqlite3 navidrome.db ".backup copy.db"` first.
+  `sqlite3 navidrome.db ".backup copy.db"` first. A symbolically linked or relative `--db` is resolved first, so the
+  `-wal` beside the real file is the one found.
 - **The temporary directory** must not be inside the input database's folder or the music folder (refused
   otherwise; point `TMPDIR`/`TEMP` elsewhere). The Rust scan result is written only there.
 - **`--keep-temp-db`** is the only path the user names for writing: it is created with `create_new` (an existing
   file is an error, never deleted or overwritten) and refused when it is the input database or its
-  `-wal`/`-shm`/`-journal`, or lies inside the input database's folder or the music folder.
+  `-wal`/`-shm`/`-journal`, or lies inside the input database's folder or the music folder, and on Windows when its
+  name holds a `:` (`file.db:stream` would write an alternate data stream of an existing file). Its folder is
+  resolved (junctions and symbolic links followed) before these checks, so they apply to where it leads.
 - **A malformed file affects only itself.** Each file's tag reading runs under `catch_unwind` (the release profile
   keeps `panic = "unwind"`): a panic is recorded as that file's failure, by name, and a dead worker thread marks
-  every file of its share failed instead of dropping them. The ASF parser adds every untrusted length with
-  `checked_add` and compares it with the bytes present before slicing.
+  every file of its share failed instead of dropping them. A panic is counted apart from read errors and fails the
+  run under both exit policies, even for a file Go has no row for; the warnings list the reading threads share is
+  still read if a panic poisoned its lock. The ASF parser adds every untrusted length with `checked_add` and
+  compares it with the bytes present before slicing.
 - **Filesystem traversal boundary** (`src/scanner/walk.rs`). The walker canonicalizes the library root and skips any
   symbolic link whose resolved target escapes the library root, or whose canonical directory was already visited
   (preventing symlink loops). `.ndignore` markers and Navidrome's hidden/special-directory rules are honoured.
@@ -725,8 +732,11 @@ likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Origi
   for DFF, DSF, ASF/WMA, TAK, TTA, and trailing APEv2/ID3v1 enforce a 20 MiB per-allocation cap
   (`MAX_TAG_ALLOCATION`), a 4,096 chunk/object iteration cap (`MAX_CHUNKS`), checked offset arithmetic, and bounded
   reads, so malformed, truncated, 0-byte, or chunk-bomb files fail cleanly without panics or unbounded allocation.
-  An ID3v2 tag over the cap (a DSD file with a huge cover) is walked frame by frame: pictures that do not fit are
-  skipped by seeking, never read, and reported; the other frames are kept.
+  An ID3v2 tag over the cap (a DSD or MP3 file with a huge cover), or one `lofty` refuses whole (a frame it cannot
+  decode), is walked frame by frame: pictures that do not fit are skipped by seeking, never read, and reported;
+  frames `lofty` cannot decode alone are left out and reported; the other frames are kept. For MP3 and ADTS,
+  `lofty` then reads only the stream after the tag. A FLAC whose leading ID3v2 tag is over the cap is refused (the
+  file fails cleanly; `docs/scanner.md` §2.7).
 
 
 ## Secrets

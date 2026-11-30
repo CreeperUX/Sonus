@@ -17,7 +17,6 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use lofty::aac::AacFile;
 use lofty::ape::{ApeFile, ApeTag};
 use lofty::config::ParseOptions;
 use lofty::file::AudioFile;
@@ -34,7 +33,7 @@ use lofty::properties::FileProperties;
 use lofty::tag::{ItemValue, TagExt};
 use lofty::wavpack::WavPackFile;
 
-use super::taglib_props::{flac_props, mp4_props, mpeg_first_frame_kbps, mpeg_xing_props, ogg_props};
+use super::taglib_props::{adts_props, flac_props, mp4_props, mpeg_first_frame_kbps, mpeg_xing_props, ogg_props};
 use super::{AudioProperties, ExtractedInfo, RawTags, default_parse_options, emit_ape_key_value, expand_id3_genre, id3v1_genre, push_tag, round_10ms};
 
 /// How lyrics frames of an ID3v2 tag reach Navidrome: go-taglib reads the raw `USLT`/`SYLT` frames (with
@@ -75,14 +74,57 @@ fn tags_only_options() -> ParseOptions {
 }
 
 pub fn parse_mpeg<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
-    let (mpeg, have_audio) = match MpegFile::read_from(reader, default_parse_options()) {
-        Ok(f) => (f, true),
-        Err(first_err) => {
-            // No MPEG frame (a tag-only, truncated or junk file): TagLib still reads the tags, with empty audio
-            // properties and no codec (its layer is 0).
-            reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-            (MpegFile::read_from(reader, tags_only_options()).map_err(|_| first_err.to_string())?, false)
+    read_mpeg(reader, file_len, true)
+}
+
+/// An ADTS (`.aac`) file as TagLib 2 reads it: with its MPEG reader, so its tags are an MPEG file's (ID3v2, else
+/// APE, else ID3v1) and its properties the first ADTS header's ([`adts_props`]). `lofty`'s own AAC
+/// reader is not used: it refuses streams ffmpeg writes ("invalid sample frequency index").
+pub fn parse_aac<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
+    let adts = adts_props(reader, file_len);
+    let mut info = read_mpeg(reader, file_len, false)?;
+    if let Some(p) = adts {
+        info.audio_properties = AudioProperties { codec: "AAC".to_string(), sample_rate: p.sample_rate, channels: p.channels, ..AudioProperties::default() };
+    }
+    Ok(info)
+}
+
+/// An MPEG file's tags (and, with `read_audio`, its audio properties) as TagLib's MPEG reader has them.
+fn read_mpeg<R: Read + Seek>(reader: &mut R, file_len: u64, read_audio: bool) -> Result<ExtractedInfo, String> {
+    let first_options = || if read_audio { default_parse_options() } else { tags_only_options() };
+    // `lofty` on a whole stream: with audio when asked, else (no MPEG frame: a tag-only, truncated or junk file)
+    // the tags alone, as TagLib reads them with empty audio properties and no codec (its layer is 0).
+    let read = |mut r: &mut dyn ReadSeek| -> Result<(MpegFile, bool), String> {
+        r.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        match MpegFile::read_from(&mut r, first_options()) {
+            Ok(f) => Ok((f, read_audio)),
+            Err(first_err) => {
+                r.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+                MpegFile::read_from(&mut r, tags_only_options()).map(|f| (f, false)).map_err(|_| first_err.to_string())
+            }
         }
+    };
+    // A leading ID3v2 tag over the allocation cap (a huge cover), or one `lofty` refuses (a frame it cannot
+    // decode), is read frame by frame ([`super::read_id3v2_capped_as`]) and `lofty` reads only what follows it:
+    // the tag never has to fit in memory, and one bad frame does not cost the file its tags and audio.
+    let leading = leading_id3v2_len(reader, file_len);
+    let oversized = leading.is_some_and(|n| n > super::MAX_TAG_ALLOCATION as u64);
+    let direct = if oversized { None } else { Some(read(reader)) };
+    let mut walked = ExtractedInfo::default();
+    let mut walked_non_empty = None;
+    let (mpeg, have_audio) = match (direct, leading) {
+        (Some(Ok(read_whole)), _) => read_whole,
+        (Some(Err(e)), None) => return Err(e),
+        (direct, Some(len)) => {
+            walked_non_empty =
+                Some(super::read_id3v2_capped_as(reader, 0, file_len, &mut walked.tags, &mut walked.has_picture, &mut walked.warnings, Id3Lyrics::RawFrames));
+            let mut rest = OffsetReader::new(reader, len.min(file_len), file_len)?;
+            match read(&mut rest) {
+                Ok(read_rest) => read_rest,
+                Err(e) => return Err(direct.and_then(Result::err).unwrap_or(e)),
+            }
+        }
+        (None, None) => unreachable!("an oversized tag has a length"),
     };
 
     let mut audio_properties = if have_audio {
@@ -106,21 +148,105 @@ pub fn parse_mpeg<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extra
         }
     }
 
+    // The first tag that is not empty, never merged: ID3v2, then APE, then ID3v1. A walked ID3v2 tag holding only
+    // a skipped picture is not empty either.
     let mut tags = RawTags::new();
     let mut has_picture = false;
-    if let Some(id3v2) = mpeg.id3v2().filter(|t| !t.is_empty()) {
-        let tipl_even = leading_id3v2_bytes(reader, file_len).is_none_or(|raw| tipl_frames_even(&raw));
-        extract_id3v2_tag_checked(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames, tipl_even);
+    if walked_non_empty == Some(true) {
+        tags = std::mem::take(&mut walked.tags);
+        has_picture = walked.has_picture;
+    } else if let Some(id3v2) = mpeg.id3v2().filter(|t| !t.is_empty()) {
+        let checks = leading_id3v2_bytes(reader, file_len).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw));
+        extract_id3v2_tag_checked(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames, &checks);
     } else if let Some(ape) = mpeg.ape().filter(|t| !t.is_empty()) {
         extract_ape_tag(ape, &mut tags, &mut has_picture);
     } else if let Some(id3v1) = mpeg.id3v1().filter(|t| !id3v1_is_empty(t)) {
         extract_id3v1(id3v1, &mut tags);
     }
     if !has_picture {
-        has_picture = mpeg.id3v2().is_some_and(id3v2_has_picture) || mpeg.ape().is_some_and(ape_has_picture);
+        has_picture = walked.has_picture || mpeg.id3v2().is_some_and(id3v2_has_picture) || mpeg.ape().is_some_and(ape_has_picture);
     }
 
-    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
+    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: walked.warnings })
+}
+
+/// `Read + Seek` as one object type, so one reading closure serves the file and a window of it.
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek + ?Sized> ReadSeek for T {}
+
+/// A window `start..end` of a reader, seen as a whole stream (so `lofty` can read the audio after a tag it
+/// should not load).
+struct OffsetReader<'a, R> {
+    inner: &'a mut R,
+    start: u64,
+    end: u64,
+}
+
+impl<'a, R: Read + Seek> OffsetReader<'a, R> {
+    fn new(inner: &'a mut R, start: u64, end: u64) -> Result<Self, String> {
+        inner.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+        Ok(Self { inner, start, end: end.max(start) })
+    }
+}
+
+impl<R: Read + Seek> Read for OffsetReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let pos = self.inner.stream_position()?;
+        let left = self.end.saturating_sub(pos);
+        let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        self.inner.read(&mut buf[..n])
+    }
+}
+
+impl<R: Read + Seek> Seek for OffsetReader<'_, R> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let target = match to {
+            SeekFrom::Start(n) => self.start.checked_add(n),
+            SeekFrom::End(d) => self.end.checked_add_signed(d),
+            SeekFrom::Current(d) => self.inner.stream_position()?.checked_add_signed(d),
+        };
+        match target {
+            Some(t) if t >= self.start => Ok(self.inner.seek(SeekFrom::Start(t))? - self.start),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before the start of the window")),
+        }
+    }
+}
+
+/// The length of the ID3v2 tag at the start of a file (header, body and footer), without reading it.
+fn leading_id3v2_len<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<u64> {
+    let mut h = [0u8; 10];
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    reader.read_exact(&mut h).ok()?;
+    if &h[0..3] != b"ID3" || h[6..10].iter().any(|&b| b >= 0x80) {
+        return None;
+    }
+    let size = (u64::from(h[6]) << 21) | (u64::from(h[7]) << 14) | (u64::from(h[8]) << 7) | u64::from(h[9]);
+    Some((10 + size + if h[5] & 0x10 != 0 { 10 } else { 0 }).min(file_len))
+}
+
+/// The raw ID3v2 tag of a WAV (`id3 `/`ID3 ` chunk) or AIFF (`ID3 ` chunk) file, when it fits the cap.
+fn riff_id3_bytes<R: Read + Seek>(reader: &mut R, file_len: u64, big_endian: bool) -> Option<Vec<u8>> {
+    let mut pos = 12u64;
+    for _ in 0..super::MAX_CHUNKS {
+        let mut h = [0u8; 8];
+        reader.seek(SeekFrom::Start(pos)).ok()?;
+        reader.read_exact(&mut h).ok()?;
+        let size = u64::from(if big_endian { u32::from_be_bytes([h[4], h[5], h[6], h[7]]) } else { u32::from_le_bytes([h[4], h[5], h[6], h[7]]) });
+        let body = pos + 8;
+        if h[0..4].eq_ignore_ascii_case(b"id3 ") {
+            if size as usize > super::MAX_TAG_ALLOCATION || body + size > file_len {
+                return None;
+            }
+            let mut buf = vec![0u8; size as usize];
+            reader.read_exact(&mut buf).ok()?;
+            return Some(buf);
+        }
+        pos = body.checked_add(size)?.checked_add(size & 1)?;
+        if pos + 8 > file_len {
+            return None;
+        }
+    }
+    None
 }
 
 /// The raw ID3v2 tag at the start of a file, when it fits the allocation cap.
@@ -168,7 +294,8 @@ pub fn parse_flac<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extra
     if let Some(vc) = flac.vorbis_comments().filter(|vc| vc.items().any(|(_, v)| !v.is_empty())) {
         extract_vorbis_comments(vc, &mut tags, &mut has_picture);
     } else if let Some(id3v2) = flac.id3v2().filter(|t| !t.is_empty()) {
-        extract_id3v2_tag(id3v2, &mut tags, &mut has_picture, Id3Lyrics::PropertyMap);
+        let checks = leading_id3v2_bytes(reader, file_len).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw));
+        extract_id3v2_tag_checked(id3v2, &mut tags, &mut has_picture, Id3Lyrics::PropertyMap, &checks);
     } else if let Some(v1) = id3v1.as_ref().filter(|t| !id3v1_is_empty(t)) {
         extract_id3v1(v1, &mut tags);
     }
@@ -214,14 +341,12 @@ pub fn parse_mp4<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extrac
     let codec = match mp4.properties().codec() {
         Mp4Codec::AAC => "AAC",
         Mp4Codec::ALAC => "ALAC",
-        Mp4Codec::MP3 => "MP3",
-        Mp4Codec::FLAC => "FLAC",
         _ => "",
     };
-    // TagLib names only AAC and ALAC (go-taglib's `extract_codec`).
-    let codec = if matches!(codec, "AAC" | "ALAC") { codec } else { "" };
     let mut audio_properties = props_from_lofty(&FileProperties::from(mp4.properties().clone()), codec);
     if let Some(p) = taglib {
+        // TagLib names the codec by the sample entry: `AAC` for any `mp4a` (MP3 inside too), `ALAC`, else "".
+        audio_properties.codec = p.codec.to_string();
         if let Some(ms) = p.length_ms {
             audio_properties.duration_ms = round_10ms(ms);
         }
@@ -329,7 +454,7 @@ pub fn parse_speex<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, Stri
     Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
 }
 
-pub fn parse_wav<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
+pub fn parse_wav<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
     let wav = WavFile::read_from(reader, default_parse_options()).map_err(|e| e.to_string())?;
     let audio_properties = props_from_lofty(&FileProperties::from(*wav.properties()), "");
     let mut tags = RawTags::new();
@@ -337,7 +462,8 @@ pub fn parse_wav<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String
 
     // TagLib RIFF::WAV::File: ID3v2 if it is not empty, else RIFF INFO.
     if let Some(id3v2) = wav.id3v2().filter(|t| !t.is_empty()) {
-        extract_id3v2_tag(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames);
+        let checks = riff_id3_bytes(reader, file_len, false).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw));
+        extract_id3v2_tag_checked(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames, &checks);
     } else if let Some(info) = wav.riff_info() {
         extract_riff_info(info, &mut tags);
     }
@@ -345,7 +471,7 @@ pub fn parse_wav<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String
     Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
 }
 
-pub fn parse_aiff<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
+pub fn parse_aiff<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
     let aiff = AiffFile::read_from(reader, default_parse_options()).map_err(|e| e.to_string())?;
     let audio_properties = props_from_lofty(&FileProperties::from(aiff.properties().clone()), "");
     let mut tags = RawTags::new();
@@ -353,7 +479,8 @@ pub fn parse_aiff<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, Strin
 
     // Match TagLib RIFF::AIFF::File: reads ID3v2 chunk only (AIFF NAME/AUTH text chunks are ignored by TagLib).
     if let Some(id3v2) = aiff.id3v2() {
-        extract_id3v2_tag(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames);
+        let checks = riff_id3_bytes(reader, file_len, true).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw));
+        extract_id3v2_tag_checked(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames, &checks);
     }
 
     Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
@@ -408,94 +535,215 @@ pub fn parse_mpc<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String
     Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
 }
 
-pub fn parse_aac<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
-    let aac = AacFile::read_from(reader, default_parse_options()).map_err(|e| e.to_string())?;
-    let audio_properties = props_from_lofty(&FileProperties::from(*aac.properties()), "AAC");
-    let mut tags = RawTags::new();
-    let mut has_picture = false;
-
-    if let Some(id3v2) = aac.id3v2().filter(|t| !t.is_empty()) {
-        extract_id3v2_tag(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames);
-    } else if let Some(id3v1) = aac.id3v1().filter(|t| !id3v1_is_empty(t)) {
-        extract_id3v1(id3v1, &mut tags);
-    }
-
-    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
+/// Whether every `TIPL`/`IPLS` frame of a raw ID3v2 tag has an even number of fields, counted as TagLib counts
+/// them (trailing terminators dropped, empty fields skipped). TagLib drops a frame with an odd count whole.
+pub fn tipl_frames_even(raw: &[u8]) -> bool {
+    involved_frames(raw).tipl.iter().all(|f| f.as_ref().is_none_or(|fields| fields.len() % 2 == 0))
 }
 
-/// Extracts all ID3v2 frames directly from `Id3v2Tag` without going through `lofty::SplitTag`.
-/// Whether every `TIPL`/`IPLS` frame of a raw ID3v2 tag has an even number of fields, counted as TagLib counts
-/// them (trailing terminators dropped, empty fields skipped). TagLib drops a frame with an odd count whole;
-/// `lofty` keeps its complete pairs, so the raw bytes decide. Tags it cannot walk (tag-level unsynchronisation,
-/// a frame-level transformation) count as even.
-pub fn tipl_frames_even(raw: &[u8]) -> bool {
+/// The involved-people frames of a raw ID3v2 tag as TagLib's field lists: each frame's fields decoded, the
+/// empty ones dropped (`TextIdentificationFrame::parseFields`), so an empty role or person shifts the pairs
+/// after it and an odd count drops the frame (all measured). `lofty` pairs the fields itself and loses both.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InvolvedFrames {
+    /// Whether the tag could be walked; when not, `lofty`'s frames are used instead.
+    pub read: bool,
+    /// `TIPL` (`IPLS`, `IPL`) frames in file order; `None` for one this reader cannot decode (compressed,
+    /// encrypted, grouped or unsynchronised).
+    pub tipl: Vec<Option<Vec<String>>>,
+    /// `TMCL` frames in file order, likewise.
+    pub tmcl: Vec<Option<Vec<String>>>,
+}
+
+impl InvolvedFrames {
+    /// Whether every frame could be decoded, so the raw frames replace `lofty`'s.
+    fn usable(&self) -> bool {
+        self.read && self.tipl.iter().chain(&self.tmcl).all(Option::is_some)
+    }
+}
+
+/// A `TIPL`/`IPLS`/`TMCL` frame's pairs from `lofty`'s pairs, when the raw frame is not available: the fields in
+/// order without the empty ones, paired again; `None` for an odd count (TagLib drops the frame).
+pub fn taglib_field_pairs(pairs: &[(String, String)]) -> Option<Vec<(&str, &str)>> {
+    let fields: Vec<&str> = pairs.iter().flat_map(|(k, v)| [k.as_str(), v.as_str()]).filter(|f| !f.is_empty()).collect();
+    (fields.len() % 2 == 0).then(|| fields.chunks(2).map(|c| (c[0], c[1])).collect())
+}
+
+/// A text frame's fields as TagLib 2 decodes them: Latin-1 byte for byte, UTF-8 (invalid bytes replaced),
+/// UTF-16 by each field's byte-order mark, or UTF-16BE. A UTF-16 field without a byte-order mark takes the
+/// first field's; when the first field has none either it decodes to an empty string, which drops a `TMCL`
+/// or `TIPL` frame (all measured with the frozen Navidrome). Trailing terminators are dropped first; empty
+/// fields are skipped before decoding.
+fn taglib_text_fields(body: &[u8]) -> Vec<String> {
+    let Some((&encoding, text)) = body.split_first() else { return Vec::new() };
+    let wide = matches!(encoding, 1 | 2);
+    let mut len = text.len();
+    while len > 0 && text[len - 1] == 0 {
+        len -= 1;
+    }
+    if wide && len % 2 == 1 {
+        len += 1;
+    }
+    let text = &text[..len.min(text.len())];
+    let pieces: Vec<Vec<u8>> = if wide {
+        text.chunks(2).collect::<Vec<_>>().split(|c| *c == [0, 0]).map(<[&[u8]]>::concat).filter(|f| !f.is_empty()).collect()
+    } else {
+        text.split(|&b| b == 0).filter(|f| !f.is_empty()).map(<[u8]>::to_vec).collect()
+    };
+    let mut first_le: Option<bool> = None;
+    let mut out = Vec::with_capacity(pieces.len());
+    for (i, piece) in pieces.iter().enumerate() {
+        let decoded = match encoding {
+            0 => piece.iter().map(|&b| char::from(b)).collect(),
+            1 | 2 => {
+                let (le, units) = match (encoding, piece.get(..2)) {
+                    (1, Some([0xFF, 0xFE])) => (true, &piece[2..]),
+                    (1, Some([0xFE, 0xFF])) => (false, &piece[2..]),
+                    (1, _) => match first_le {
+                        Some(le) if i > 0 => (le, &piece[..]),
+                        _ => {
+                            out.push(String::new());
+                            continue;
+                        }
+                    },
+                    _ => (false, &piece[..]),
+                };
+                if i == 0 && encoding == 1 {
+                    first_le = Some(le);
+                }
+                let units: Vec<u16> =
+                    units.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+                String::from_utf16_lossy(&units)
+            }
+            _ => String::from_utf8_lossy(piece).into_owned(),
+        };
+        out.push(decoded);
+    }
+    out
+}
+
+/// [`InvolvedFrames`] of a raw ID3v2 tag (`read` is false for a tag it cannot walk: an unsupported version or
+/// ID3v2.2/2.3 tag-level unsynchronisation).
+pub fn involved_frames(raw: &[u8]) -> InvolvedFrames {
+    let mut out = InvolvedFrames::default();
     if raw.len() < 10 || &raw[0..3] != b"ID3" || raw[6..10].iter().any(|&b| b >= 0x80) {
-        return true;
+        return out;
     }
     let version = raw[3];
     let flags = raw[5];
     if !(2..=4).contains(&version) || (flags & 0x80 != 0 && version < 4) {
-        return true;
+        return out;
     }
     let size = (usize::from(raw[6]) << 21) | (usize::from(raw[7]) << 14) | (usize::from(raw[8]) << 7) | usize::from(raw[9]);
     let end = size.saturating_add(10).min(raw.len());
     let mut pos = 10usize;
     if flags & 0x40 != 0 && version >= 3 {
-        let Some(e) = raw.get(pos..pos + 4) else { return true };
+        let Some(e) = raw.get(pos..pos + 4) else { return out };
         pos += if version == 3 {
             4 + u32::from_be_bytes([e[0], e[1], e[2], e[3]]) as usize
         } else {
             (usize::from(e[0] & 0x7f) << 21) | (usize::from(e[1] & 0x7f) << 14) | (usize::from(e[2] & 0x7f) << 7) | usize::from(e[3] & 0x7f)
         };
     }
+    out.read = true;
     let hdr = if version == 2 { 6 } else { 10 };
     for _ in 0..super::MAX_CHUNKS {
         let Some(h) = raw.get(pos..pos + hdr).filter(|_| pos + hdr <= end) else { break };
         if h[0] == 0 {
             break;
         }
-        let (id, fsize, fflags) = match version {
-            2 => (&h[0..3], (usize::from(h[3]) << 16) | (usize::from(h[4]) << 8) | usize::from(h[5]), 0u8),
-            3 => (&h[0..4], u32::from_be_bytes([h[4], h[5], h[6], h[7]]) as usize, h[9]),
+        let (id, fsize, transformed) = match version {
+            2 => (&h[0..3], (usize::from(h[3]) << 16) | (usize::from(h[4]) << 8) | usize::from(h[5]), false),
+            // ID3v2.3 format flags: compression, encryption, grouping.
+            3 => (&h[0..4], u32::from_be_bytes([h[4], h[5], h[6], h[7]]) as usize, h[9] & 0xE0 != 0),
+            // ID3v2.4: grouping, compression, encryption, unsynchronisation, data length indicator.
             _ => (
                 &h[0..4],
                 (usize::from(h[4] & 0x7f) << 21) | (usize::from(h[5] & 0x7f) << 14) | (usize::from(h[6] & 0x7f) << 7) | usize::from(h[7] & 0x7f),
-                h[9],
+                h[9] & 0x4F != 0,
             ),
         };
         let Some(body) = raw.get(pos + hdr..pos + hdr + fsize).filter(|_| pos + hdr + fsize <= end) else { break };
-        if matches!(id, b"TIPL" | b"IPLS" | b"IPL") && fflags & 0x0f == 0 && !body.is_empty() {
-            let wide = matches!(body[0], 1 | 2);
-            let mut text = &body[1..];
-            // Drop the trailing terminators (keeping UTF-16's two-byte alignment).
-            let mut len = text.len();
-            while len > 0 && text[len - 1] == 0 {
-                len -= 1;
-            }
-            if wide && len % 2 == 1 {
-                len += 1;
-            }
-            text = &text[..len.min(text.len())];
-            let fields = if wide {
-                text.chunks(2).collect::<Vec<_>>().split(|c| *c == [0, 0]).filter(|f| !f.is_empty()).count()
-            } else {
-                text.split(|&b| b == 0).filter(|f| !f.is_empty()).count()
-            };
-            if fields % 2 != 0 {
-                return false;
-            }
+        let list = if matches!(id, b"TIPL" | b"IPLS" | b"IPL") {
+            Some(&mut out.tipl)
+        } else if id == b"TMCL" {
+            Some(&mut out.tmcl)
+        } else {
+            None
+        };
+        if let Some(list) = list {
+            list.push((!transformed).then(|| taglib_text_fields(body)));
         }
         pos += hdr + fsize;
     }
-    true
+    out
 }
 
+/// Tags from the raw involved-people frames; a frame with an odd field count is dropped whole.
+fn push_involved(involved: &InvolvedFrames, tags: &mut RawTags) {
+    fn pairs(fields: &[String]) -> Option<Vec<(&str, &str)>> {
+        (fields.len() % 2 == 0).then(|| fields.chunks(2).map(|c| (c[0].as_str(), c[1].as_str())).collect())
+    }
+    for fields in involved.tipl.iter().flatten() {
+        if let Some(p) = pairs(fields) {
+            push_tipl(&p, tags);
+        }
+    }
+    for fields in involved.tmcl.iter().flatten() {
+        if let Some(p) = pairs(fields) {
+            push_tmcl(&p, tags);
+        }
+    }
+}
+
+/// TagLib's `makeTIPLProperties`: every role must be one it knows (ASCII, any case), or the whole frame is
+/// dropped. Names are split on commas, untrimmed. Measured with the frozen Navidrome (`mastering` drops the
+/// frame; `Producer` is a producer).
+fn push_tipl(pairs: &[(&str, &str)], tags: &mut RawTags) {
+    let mapped: Option<Vec<(&str, &str)>> = pairs
+        .iter()
+        .map(|&(k, v)| {
+            let role = match k.to_ascii_uppercase().as_str() {
+                "ARRANGER" => "arranger",
+                "ENGINEER" => "engineer",
+                "PRODUCER" => "producer",
+                "DJ-MIX" => "djmixer",
+                "MIX" => "mixer",
+                _ => return None,
+            };
+            Some((role, v))
+        })
+        .collect();
+    for (role, names) in mapped.unwrap_or_default() {
+        for name in names.split(',') {
+            push_tag(tags, role, name.to_string());
+        }
+    }
+}
+
+/// TagLib's `makeTMCLProperties`: `PERFORMER:<INSTRUMENT>`, names split on commas, untrimmed; an empty
+/// instrument (a UTF-16 field TagLib cannot decode) drops the frame.
+fn push_tmcl(pairs: &[(&str, &str)], tags: &mut RawTags) {
+    if pairs.iter().any(|(inst, _)| inst.is_empty()) {
+        return;
+    }
+    for (inst, person) in pairs {
+        let perf_key = format!("performer:{}", inst.to_lowercase());
+        for p in person.split(',') {
+            push_tag(tags, &perf_key, p.to_string());
+        }
+    }
+}
+
+/// Extracts all ID3v2 frames directly from `Id3v2Tag` without going through `lofty::SplitTag`.
 pub fn extract_id3v2_tag(tag: &Id3v2Tag, tags: &mut RawTags, has_picture: &mut bool, lyrics: Id3Lyrics) {
-    extract_id3v2_tag_checked(tag, tags, has_picture, lyrics, true);
+    extract_id3v2_tag_checked(tag, tags, has_picture, lyrics, &InvolvedFrames::default());
 }
 
-/// [`extract_id3v2_tag`], with `tipl_even` from [`tipl_frames_even`] on the tag's raw bytes.
-pub fn extract_id3v2_tag_checked(tag: &Id3v2Tag, tags: &mut RawTags, has_picture: &mut bool, lyrics: Id3Lyrics, tipl_even: bool) {
+/// [`extract_id3v2_tag`], with the involved-people frames from [`involved_frames`] on the tag's raw bytes.
+pub fn extract_id3v2_tag_checked(tag: &Id3v2Tag, tags: &mut RawTags, has_picture: &mut bool, lyrics: Id3Lyrics, involved: &InvolvedFrames) {
+    let raw_involved = involved.usable();
+    let mut involved_done = false;
     let mut tyer: Option<String> = None;
     let mut tdat: Option<String> = None;
     let mut empty_desc_comments: Vec<String> = Vec::new();
@@ -585,44 +833,19 @@ pub fn extract_id3v2_tag_checked(tag: &Id3v2Tag, tags: &mut RawTags, has_picture
                 }
             }
             Frame::KeyValue(f) => {
-                if (id == "tipl" || id == "ipls") && !tipl_even {
+                if raw_involved {
+                    // The raw frames replace lofty's, all at the first one's place.
+                    if !involved_done {
+                        push_involved(involved, tags);
+                        involved_done = true;
+                    }
                     continue;
                 }
+                let Some(pairs) = taglib_field_pairs(&f.key_value_pairs) else { continue };
                 if id == "tipl" || id == "ipls" {
-                    // TagLib's `makeTIPLProperties`: every role must be one it knows (any case), or the whole
-                    // frame is dropped; a role without a person (an odd field count) drops it too. Names are
-                    // split on commas. Measured with the frozen Navidrome (`mastering` drops the frame).
-                    let mapped: Option<Vec<(&str, &str)>> = f
-                        .key_value_pairs
-                        .iter()
-                        .map(|(k, v)| {
-                            let role = match k.to_uppercase().as_str() {
-                                "ARRANGER" => "arranger",
-                                "ENGINEER" => "engineer",
-                                "PRODUCER" => "producer",
-                                "DJ-MIX" => "djmixer",
-                                "MIX" => "mixer",
-                                _ => return None,
-                            };
-                            (!v.is_empty()).then_some((role, v.as_str()))
-                        })
-                        .collect();
-                    for (role, names) in mapped.unwrap_or_default() {
-                        for name in names.split(',') {
-                            push_tag(tags, role, name.to_string());
-                        }
-                    }
+                    push_tipl(&pairs, tags);
                 } else if id == "tmcl" {
-                    // TagLib's `makeTMCLProperties`: `PERFORMER:<INSTRUMENT>`, names split on commas.
-                    if f.key_value_pairs.iter().any(|(_, v)| v.is_empty()) {
-                        continue;
-                    }
-                    for (inst, person) in &f.key_value_pairs {
-                        let perf_key = format!("performer:{}", inst.to_lowercase());
-                        for p in person.split(',') {
-                            push_tag(tags, &perf_key, p.to_string());
-                        }
-                    }
+                    push_tmcl(&pairs, tags);
                 }
             }
             Frame::Comment(f) => {

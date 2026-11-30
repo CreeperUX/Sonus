@@ -136,7 +136,8 @@ pub fn serialize_lyrics_json(list: &[Lyrics]) -> String {
 
 const TIME_RX_STR: &str = r"\[([0-9]{1,2}:)?([0-9]{1,2}):([0-9]{1,2})(\.[0-9]{1,3})?\]";
 
-static SYNC_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(^|\n)\s*{TIME_RX_STR}")).expect("regex"));
+// Go's RE2 `\s` is `[\t\n\f\r ]`: ASCII only, and without the vertical tab the regex crate's ASCII `\s` has.
+static SYNC_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(^|\n)[\t\n\f\r ]*{TIME_RX_STR}")).expect("regex"));
 static TIME_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(TIME_RX_STR).expect("regex"));
 static LRC_ID_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[(ar|ti|offset|lang):([^\]]+)\]").expect("regex"));
 static BG_TAG_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[bg:(.*)\]$").expect("regex"));

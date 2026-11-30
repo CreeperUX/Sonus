@@ -160,12 +160,12 @@ fn dispatch_by_ext<R: Read + Seek>(reader: &mut R, ext: &str, file_len: u64) -> 
         "ogg" | "oga" => lofty_reader::parse_ogg(reader, file_len),
         "opus" => lofty_reader::parse_opus(reader, file_len),
         "spx" => lofty_reader::parse_speex(reader),
-        "wav" => lofty_reader::parse_wav(reader),
-        "aiff" | "aif" | "aifc" => lofty_reader::parse_aiff(reader),
+        "wav" => lofty_reader::parse_wav(reader, file_len),
+        "aiff" | "aif" | "aifc" => lofty_reader::parse_aiff(reader, file_len),
         "ape" => lofty_reader::parse_ape(reader),
         "wv" | "wvp" => lofty_reader::parse_wavpack(reader),
         "mpc" => lofty_reader::parse_mpc(reader),
-        "aac" => lofty_reader::parse_aac(reader),
+        "aac" => lofty_reader::parse_aac(reader, file_len),
         _ => sniff_and_parse(reader, file_len).ok_or_else(|| format!("unsupported audio extension: .{ext}")),
     }
 }
@@ -201,10 +201,10 @@ fn sniff_and_parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Extr
         return lofty_reader::parse_mp4(reader, file_len).ok();
     }
     if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
-        return lofty_reader::parse_wav(reader).ok();
+        return lofty_reader::parse_wav(reader, file_len).ok();
     }
     if head.len() >= 12 && &head[0..4] == b"FORM" && (&head[8..12] == b"AIFF" || &head[8..12] == b"AIFC") {
-        return lofty_reader::parse_aiff(reader).ok();
+        return lofty_reader::parse_aiff(reader, file_len).ok();
     }
     if head.len() >= 4 && &head[0..4] == b"MAC " {
         return lofty_reader::parse_ape(reader).ok();
@@ -308,37 +308,77 @@ pub fn parse_id3v2_slice(bytes: &[u8], tags: &mut RawTags, has_picture: &mut boo
 
 /// [`parse_id3v2_slice`] with an explicit lyrics mode.
 pub fn parse_id3v2_slice_as(bytes: &[u8], tags: &mut RawTags, has_picture: &mut bool, lyrics: lofty_reader::Id3Lyrics) {
-    if bytes.len() < 10 || &bytes[..3] != b"ID3" {
-        return;
+    parse_id3v2_bytes(bytes, tags, has_picture, lyrics, &lofty_reader::involved_frames(bytes));
+}
+
+/// Parses a standalone ID3v2 tag with `lofty`, the involved-people frames taken from `involved`. `None` when
+/// `lofty` refuses the tag (a frame it cannot decode, such as UTF-16 text without a byte-order mark), else
+/// whether the tag has any frame (TagLib's "not empty").
+fn parse_id3v2_bytes(
+    bytes: &[u8],
+    tags: &mut RawTags,
+    has_picture: &mut bool,
+    lyrics: lofty_reader::Id3Lyrics,
+    involved: &lofty_reader::InvolvedFrames,
+) -> Option<bool> {
+    if bytes.len() < 10 || &bytes[..3] != b"ID3" || bytes.len() > MAX_TAG_ALLOCATION {
+        return None;
     }
-    if bytes.len() > MAX_TAG_ALLOCATION {
-        return;
-    }
+    let id3v2 = lofty_id3v2(bytes)?;
+    lofty_reader::extract_id3v2_tag_checked(&id3v2, tags, has_picture, lyrics, involved);
+    Some(!lofty::tag::TagExt::is_empty(&id3v2))
+}
+
+/// `lofty`'s reading of a standalone ID3v2 tag, if it can read it.
+fn lofty_id3v2(bytes: &[u8]) -> Option<lofty::id3::v2::Id3v2Tag> {
     // Pad 32 zero bytes so `MpegFile::read_from`'s `-32` APE-footer probe never underflows small tags.
     let mut padded = Vec::with_capacity(bytes.len() + 32);
     padded.extend_from_slice(bytes);
     padded.resize(bytes.len() + 32, 0);
-
     let opts = ParseOptions::new().parsing_mode(ParsingMode::Relaxed).read_properties(false).read_cover_art(true);
-    let mut cursor = Cursor::new(padded);
-    if let Ok(mpeg) = MpegFile::read_from(&mut cursor, opts) {
-        if let Some(id3v2) = mpeg.id3v2() {
-            lofty_reader::extract_id3v2_tag_checked(id3v2, tags, has_picture, lyrics, lofty_reader::tipl_frames_even(bytes));
-        }
-    }
+    let mpeg = MpegFile::read_from(&mut Cursor::new(padded), opts).ok()?;
+    Some(mpeg.id3v2().cloned().unwrap_or_default())
 }
 
-/// Reads the ID3v2 tag at `start` (bounded by `end`). A tag within [`MAX_TAG_ALLOCATION`] is read whole; a
-/// larger one is walked frame by frame and rebuilt without the pictures (`APIC`/`PIC`) that do not fit, which
-/// are skipped by seeking, still counted in `has_picture` (Navidrome reports the cover), and reported in
-/// `warnings`. So a DSD file with a huge cover keeps its title, artist and album (and so its IDs).
-pub fn read_id3v2_capped<R: Read + Seek>(reader: &mut R, start: u64, end: u64, tags: &mut RawTags, has_picture: &mut bool, warnings: &mut Vec<String>) {
+/// An ID3v2 tag of `frames` (raw frames of a tag of `version`, `revision`), without extended header or footer.
+fn rebuild_id3v2(version: u8, revision: u8, flags: u8, frames: &[Vec<u8>]) -> Vec<u8> {
+    let size = frames.iter().map(Vec::len).sum::<usize>() as u32;
+    let mut out = Vec::with_capacity(size as usize + 10);
+    out.extend_from_slice(&[b'I', b'D', b'3', version, revision, flags & !0x50]);
+    out.extend_from_slice(&[((size >> 21) & 0x7f) as u8, ((size >> 14) & 0x7f) as u8, ((size >> 7) & 0x7f) as u8, (size & 0x7f) as u8]);
+    for f in frames {
+        out.extend_from_slice(f);
+    }
+    out
+}
+
+/// Reads the ID3v2 tag at `start` (bounded by `end`). A tag within [`MAX_TAG_ALLOCATION`] that `lofty` reads is
+/// read whole. A larger one, or one `lofty` refuses, is walked frame by frame and rebuilt: without the pictures
+/// (`APIC`/`PIC`) that do not fit, which are skipped by seeking, still counted in `has_picture` (Navidrome
+/// reports the cover), and without the frames `lofty` cannot decode on their own (TagLib decodes what it can of
+/// them; `lofty` refuses the whole tag), both reported in `warnings`. So a file with a huge cover or one bad
+/// frame keeps its title, artist and album (and so its IDs). Returns whether the tag has any frame (TagLib's
+/// "not empty": a tag holding only a skipped picture still hides the APE and ID3v1 tags behind it).
+pub fn read_id3v2_capped<R: Read + Seek>(reader: &mut R, start: u64, end: u64, tags: &mut RawTags, has_picture: &mut bool, warnings: &mut Vec<String>) -> bool {
+    read_id3v2_capped_as(reader, start, end, tags, has_picture, warnings, lofty_reader::Id3Lyrics::PropertyMap)
+}
+
+/// [`read_id3v2_capped`] with an explicit lyrics mode (MPEG reads raw lyrics frames).
+pub fn read_id3v2_capped_as<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    tags: &mut RawTags,
+    has_picture: &mut bool,
+    warnings: &mut Vec<String>,
+    lyrics: lofty_reader::Id3Lyrics,
+) -> bool {
     let mut h = [0u8; 10];
     if end.saturating_sub(start) < 10 || reader.seek(SeekFrom::Start(start)).is_err() || reader.read_exact(&mut h).is_err() || &h[0..3] != b"ID3" {
-        return;
+        return false;
     }
     if h[6..10].iter().any(|&b| b >= 0x80) {
-        return;
+        return false;
     }
     let version = h[3];
     let flags = h[5];
@@ -348,16 +388,17 @@ pub fn read_id3v2_capped<R: Read + Seek>(reader: &mut R, start: u64, end: u64, t
     let available = end - start;
     if total <= available && total as usize <= MAX_TAG_ALLOCATION {
         let mut buf = vec![0u8; total as usize];
-        if reader.seek(SeekFrom::Start(start)).is_ok() && reader.read_exact(&mut buf).is_ok() {
-            parse_id3v2_slice(&buf, tags, has_picture);
+        if reader.seek(SeekFrom::Start(start)).is_err() || reader.read_exact(&mut buf).is_err() {
+            return false;
         }
-        return;
+        if let Some(non_empty) = parse_id3v2_bytes(&buf, tags, has_picture, lyrics, &lofty_reader::involved_frames(&buf)) {
+            return non_empty;
+        }
+        // `lofty` refused the tag: walk it frame by frame below.
     }
     if !(2..=4).contains(&version) || (flags & 0x80 != 0 && version < 4) {
-        warnings.push(format!(
-            "an ID3v2.{version} tag of {total} bytes is over the {MAX_TAG_ALLOCATION}-byte cap and cannot be read frame by frame: its tags are skipped"
-        ));
-        return;
+        warnings.push(format!("an ID3v2.{version} tag of {total} bytes cannot be read, whole or frame by frame: its tags are skipped"));
+        return false;
     }
     let tag_end = start.saturating_add(10).saturating_add(body).min(end);
     let mut pos = start + 10;
@@ -365,7 +406,7 @@ pub fn read_id3v2_capped<R: Read + Seek>(reader: &mut R, start: u64, end: u64, t
         // Extended header: v2.3 gives its size without these 4 bytes, v2.4 (syncsafe) with them.
         let mut e = [0u8; 4];
         if reader.seek(SeekFrom::Start(pos)).is_err() || reader.read_exact(&mut e).is_err() {
-            return;
+            return false;
         }
         pos += if version == 3 {
             4 + u64::from(u32::from_be_bytes(e))
@@ -374,7 +415,10 @@ pub fn read_id3v2_capped<R: Read + Seek>(reader: &mut R, start: u64, end: u64, t
         };
     }
     let hdr_len: u64 = if version == 2 { 6 } else { 10 };
-    let mut kept: Vec<u8> = Vec::new();
+    let id_len = if version == 2 { 3 } else { 4 };
+    let mut kept: Vec<Vec<u8>> = Vec::new();
+    let mut kept_len = 0u64;
+    let mut frames_seen = 0usize;
     let mut skipped_pictures = 0u64;
     let mut skipped_other = 0u64;
     for _ in 0..MAX_CHUNKS {
@@ -393,14 +437,16 @@ pub fn read_id3v2_capped<R: Read + Seek>(reader: &mut R, start: u64, end: u64, t
             _ => (u64::from(fh[4] & 0x7f) << 21) | (u64::from(fh[5] & 0x7f) << 14) | (u64::from(fh[6] & 0x7f) << 7) | u64::from(fh[7] & 0x7f),
         };
         let Some(frame_end) = frame_body.checked_add(size).filter(|&e| e <= tag_end) else { break };
-        let is_picture = &fh[..if version == 2 { 3 } else { 4 }] == if version == 2 { &b"PIC"[..] } else { &b"APIC"[..] };
-        let fits = (kept.len() as u64).saturating_add(hdr_len).saturating_add(size) <= MAX_TAG_ALLOCATION as u64 - 10;
+        frames_seen += 1;
+        let is_picture = &fh[..id_len] == if version == 2 { &b"PIC"[..] } else { &b"APIC"[..] };
+        let fits = kept_len.saturating_add(hdr_len).saturating_add(size) <= MAX_TAG_ALLOCATION as u64 - 10;
         if fits {
             let mut frame = vec![0u8; (hdr_len + size) as usize];
             if reader.seek(SeekFrom::Start(pos)).is_err() || reader.read_exact(&mut frame).is_err() {
                 break;
             }
-            kept.extend_from_slice(&frame);
+            kept_len += hdr_len + size;
+            kept.push(frame);
         } else if is_picture {
             *has_picture = true;
             skipped_pictures += size;
@@ -415,12 +461,17 @@ pub fn read_id3v2_capped<R: Read + Seek>(reader: &mut R, start: u64, end: u64, t
     if skipped_other > 0 {
         warnings.push(format!("ID3v2 frames of {skipped_other} bytes are over the {MAX_TAG_ALLOCATION}-byte cap: skipped"));
     }
-    let size = kept.len() as u32;
-    let mut rebuilt = Vec::with_capacity(kept.len() + 10);
-    rebuilt.extend_from_slice(&[b'I', b'D', b'3', version, h[4], flags & !0x50]);
-    rebuilt.extend_from_slice(&[((size >> 21) & 0x7f) as u8, ((size >> 14) & 0x7f) as u8, ((size >> 7) & 0x7f) as u8, (size & 0x7f) as u8]);
-    rebuilt.extend_from_slice(&kept);
-    parse_id3v2_slice(&rebuilt, tags, has_picture);
+    let all = rebuild_id3v2(version, h[4], flags, &kept);
+    let involved = lofty_reader::involved_frames(&all);
+    if parse_id3v2_bytes(&all, tags, has_picture, lyrics, &involved).is_none() {
+        // Keep the frames `lofty` reads on their own; the involved-people frames still come from the raw ones.
+        let (good, bad): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+            kept.into_iter().partition(|f| lofty_id3v2(&rebuild_id3v2(version, h[4], flags, std::slice::from_ref(f))).is_some());
+        let names: Vec<String> = bad.iter().map(|f| String::from_utf8_lossy(&f[..id_len]).into_owned()).collect();
+        warnings.push(format!("ID3v2 frames the tag reader cannot decode were skipped: {}", names.join(", ")));
+        parse_id3v2_bytes(&rebuild_id3v2(version, h[4], flags, &good), tags, has_picture, lyrics, &involved);
+    }
+    frames_seen > 0
 }
 
 /// Reads an ID3v2 tag starting at the current stream position (if `"ID3"` magic is present)

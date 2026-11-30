@@ -3,6 +3,11 @@
 //! snapshots, Go's folder and extension rules, `.ndignore` as go-gitignore reads it, and tags and audio
 //! properties as the frozen Navidrome's TagLib reads them. Where a test pins a value Go wrote, the value was
 //! measured by scanning a crafted file with the frozen Navidrome (`docs/scanner.md` §2, measurements).
+//!
+//! The comparator tests (`scan-compare` end to end) use the Rust scanner's own database as the "Go database"
+//! and change it one difference at a time: they test the comparison's rules, not Go's values. In particular the
+//! DFF test with `--go-reads-dff` is no evidence of what a Go that reads DFF writes; that evidence is the DFF
+//! golden fixture built with the frozen Navidrome (`docs/scanner.md` §2.7).
 
 use std::ffi::OsString;
 use std::fs;
@@ -13,14 +18,18 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use sonus_server::scanner::cli::{CMD_SCAN_COMPARE, create_keep_db_file, run};
 use sonus_server::scanner::config::{FolderIdStyle, ScannerConfig};
+use sonus_server::scanner::lyrics::parse_lyrics as parse_lrc;
 use sonus_server::scanner::mappings::{TagMappings, is_go_word_rune};
-use sonus_server::scanner::metadata::{FileMeta, Metadata, clean_folder_path, folder_id, go_parse_float_ok};
+use sonus_server::scanner::metadata::{FileMeta, Metadata, clean_folder_path, date_year, folder_id, go_parse_float_ok, parse_date};
 use sonus_server::scanner::tags::lofty_reader::tipl_frames_even;
-use sonus_server::scanner::tags::taglib_props::{flac_props, mp4_props, mpeg_xing_props, ogg_props};
-use sonus_server::scanner::tags::{ExtractedInfo, RawTags, TAGLIB_LENIENT_EXTENSIONS, asf, extract_from_reader, finalize_tags, parse_lyrics};
-use sonus_server::scanner::tempdb::{ReadOnlyInputDb, make_temp_dir_outside, read_tracks, snapshot_wal_db};
+use sonus_server::scanner::tags::taglib_props::{adts_props, flac_props, mp4_props, mpeg_xing_props, ogg_props};
+use sonus_server::scanner::tags::{AudioProperties, ExtractedInfo, RawTags, TAGLIB_LENIENT_EXTENSIONS, asf, extract_from_reader, finalize_tags, parse_lyrics};
+use sonus_server::scanner::tempdb::{ReadOnlyInputDb, WAL_HEADER_CHECKED, is_panic_failure, make_temp_dir_outside, read_tracks, snapshot_wal_db};
 use sonus_server::scanner::text::base_name;
-use sonus_server::scanner::walk::{FormatPolicy, GO_AUDIO_EXTENSIONS, GO_IMAGE_EXTENSIONS, WalkedAudioFile, ndignore_matches, walk_library, walk_library_with};
+use sonus_server::scanner::walk::{
+    FormatPolicy, GO_AUDIO_EXTENSIONS, GO_IMAGE_EXTENSIONS, WalkedAudioFile, WalkedFolder, ndignore_matches, purge_empty_folders, walk_library,
+    walk_library_with,
+};
 
 // ============================================================================
 // Builders
@@ -317,6 +326,8 @@ fn a_panicking_file_is_recorded_as_failed_by_name_and_nothing_else_is_lost() {
         assert_eq!(failed.len(), 2, "threads={threads}");
         let panicked = failed.iter().find(|(p, _)| p == "A/07.mp3").expect("the panicking file is named");
         assert!(panicked.1.contains("panicked") && panicked.1.contains("a malformed object size"), "{panicked:?}");
+        // A panic is told apart from a read error: it fails the run whatever the policy.
+        assert_eq!(failed.iter().filter(|(_, why)| is_panic_failure(why)).count(), 1, "threads={threads}");
         assert!(failed.iter().any(|(p, e)| p == "A/13.mp3" && e == "unreadable"));
     }
 }
@@ -485,46 +496,48 @@ fn extensions_follow_gos_mime_types_yaml_plus_dff() {
     for ext in ["tta", "mp2", "mpga", "m4p", "m4r", "aifc", "spx", "mp4"] {
         assert!(!p.is_audio_ext(ext), "{ext} is not in Go's list");
     }
-    assert!(GO_AUDIO_EXTENSIONS.contains(&"mka"));
-    for ext in ["jxl", "heic", "heif"] {
-        assert!(GO_IMAGE_EXTENSIONS.contains(&ext));
-    }
-    for ext in ["tif", "tiff", "avif", "svg"] {
-        assert!(!GO_IMAGE_EXTENSIONS.contains(&ext));
-    }
+    assert!(p.is_audio_ext("weba"), "Go's built-in table makes .weba audio (measured)");
     let opt_in = FormatPolicy { with_tak_tta: true, ..Default::default() };
     assert!(opt_in.imports_ext("tak") && opt_in.imports_ext("tta"));
     let go_only = FormatPolicy { go_formats_only: true, ..Default::default() };
     assert!(!go_only.is_audio_ext("dff") && !go_only.is_audio_ext("tta"));
 
-    // The list is Navidrome's own: compare with its mime_types.yaml when the fork's checkout is beside us.
+    // Go's lists are the frozen Navidrome's mime_types.yaml plus Go 1.27's built-in MIME table (`mime/type.go`),
+    // vendored here so the check always runs (measured: `.weba` is audio; `.svg`, `.avif`, `.tif`, `.ico`,
+    // `.apng` and `.jfif` are images to the frozen Go).
+    const YAML_AUDIO: &[&str] =
+        &["mp3", "ogg", "oga", "opus", "aac", "alac", "m4a", "m4b", "flac", "wav", "wma", "ape", "mpc", "shn", "aif", "aiff", "dsf", "wv", "wvp", "tak", "mka"];
+    const YAML_IMAGES: &[&str] = &["gif", "jpg", "jpeg", "webp", "png", "bmp", "jxl", "heic", "heif"];
+    const GO_BUILTIN_AUDIO: &[&str] = &["flac", "m4a", "mp3", "oga", "ogg", "opus", "wav", "weba"];
+    const GO_BUILTIN_IMAGES: &[&str] =
+        &["apng", "avif", "bmp", "gif", "ico", "jfif", "jpeg", "jpg", "pjp", "pjpeg", "png", "svg", "tif", "tiff", "webp", "xbm"];
+    let set = |lists: &[&[&str]]| lists.iter().flat_map(|l| l.iter().map(|s| s.to_string())).collect::<std::collections::BTreeSet<String>>();
+    assert_eq!(set(&[GO_AUDIO_EXTENSIONS]), set(&[YAML_AUDIO, GO_BUILTIN_AUDIO]));
+    assert_eq!(set(&[GO_IMAGE_EXTENSIONS]), set(&[YAML_IMAGES, GO_BUILTIN_IMAGES]));
+
+    // The vendored yaml lists against Navidrome's own file, when the fork's checkout is beside us.
     let yaml = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().map(|a| a.join("navidrome/resources/mime_types.yaml")).find(|p| p.is_file());
-    if let Some(yaml) = yaml {
-        let text = fs::read_to_string(yaml).unwrap();
-        let mut audio = Vec::new();
-        let mut images = Vec::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if let Some((ext, mime)) = line.split_once(':') {
-                let (ext, mime) = (ext.trim(), mime.trim());
-                if let Some(ext) = ext.strip_prefix('.') {
-                    if mime.starts_with("audio/") && !matches!(mime, "audio/x-mpegurl" | "audio/x-scpls" | "audio/mpegurl") {
-                        audio.push(ext.to_string());
-                    } else if mime.starts_with("image/") {
-                        images.push(ext.to_string());
-                    }
+    let Some(yaml) = yaml else {
+        eprintln!("NOTE: navidrome/resources/mime_types.yaml is not beside this checkout; the vendored lists were not re-checked against it");
+        return;
+    };
+    let text = fs::read_to_string(yaml).unwrap();
+    let mut audio = Vec::new();
+    let mut images = Vec::new();
+    for line in text.lines() {
+        if let Some((ext, mime)) = line.trim().split_once(':') {
+            let (ext, mime) = (ext.trim(), mime.trim());
+            if let Some(ext) = ext.strip_prefix('.') {
+                if mime.starts_with("audio/") && !matches!(mime, "audio/x-mpegurl" | "audio/x-scpls" | "audio/mpegurl") {
+                    audio.push(ext);
+                } else if mime.starts_with("image/") {
+                    images.push(ext);
                 }
             }
         }
-        audio.sort();
-        images.sort();
-        let mut ours: Vec<String> = GO_AUDIO_EXTENSIONS.iter().map(|s| s.to_string()).collect();
-        ours.sort();
-        let mut our_images: Vec<String> = GO_IMAGE_EXTENSIONS.iter().map(|s| s.to_string()).collect();
-        our_images.sort();
-        assert_eq!(ours, audio);
-        assert_eq!(our_images, images);
     }
+    assert_eq!(set(&[&audio]), set(&[YAML_AUDIO]));
+    assert_eq!(set(&[&images]), set(&[YAML_IMAGES]));
 }
 
 #[test]
@@ -704,7 +717,7 @@ fn comments_lyrics_and_involved_people_have_taglibs_keys() {
             .concat();
     let t = read(&f, "mp3").tags;
     assert_eq!(t["producer"], vec!["Prod A"]);
-    assert_eq!(t["engineer"].iter().map(|s| s.trim()).collect::<Vec<_>>(), vec!["Eng B", "Eng C"]);
+    assert_eq!(t["engineer"], vec!["Eng B", " Eng C"], "TagLib's split leaves the space (Navidrome trims the participant)");
     assert_eq!(t["mixer"], vec!["Mix D"]);
     assert_eq!(t["djmixer"], vec!["Dj E"]);
     for frames in [vec!["producer", "Prod Name", "mastering", "Master Guy"], vec!["PRODUCER", "Prod A", "ENGINEER"], vec!["producer", "", "engineer", "Eng Z"]]
@@ -1029,13 +1042,8 @@ fn strict_is_the_default_and_lenient_is_opt_in() {
         assert!(r["diffs"].as_array().unwrap().iter().any(|d| d["column"] == col && d["severity"] == "COLUMN_DIFF"), "{col}: {r}");
     }
 
-    // The 46 old MP3s: Go's codec is "" (the row predates the column), Rust's MP3: allow-listed, by name.
-    let copy = root.join("stale.db");
-    fs::copy(&go, &copy).unwrap();
-    Connection::open(&copy).unwrap().execute("UPDATE media_file SET codec = '' WHERE path = 'Other/03.mp3'", []).unwrap();
-    let (code, r) = compare(&copy, &music, &["--go-formats-only"]);
-    assert_eq!(code, 0, "{r}");
-    assert!(r["expected_by_rule"].as_array().unwrap().iter().any(|e| e["cause"] == "stale-codec"), "{r}");
+    // An empty Go codec (the old MP3s whose rows predate the column): see
+    // `a_stale_codec_is_accepted_only_with_the_flag_and_a_row_older_than_the_migration`.
 
     // A folder hash Go would not have written fails (Go would re-import the folder).
     let copy = root.join("hash.db");
@@ -1109,6 +1117,8 @@ fn a_dff_in_an_album_go_has_changes_only_aggregates_or_fails() {
 
 #[test]
 fn a_go_that_reads_dff_is_held_to_its_dff_values() {
+    // The "Go database" is the Rust scan's own: this tests that --go-reads-dff holds DFF rows to the database's
+    // values, not what a Go that reads DFF writes (the DFF golden fixture, built with the frozen Navidrome, is).
     let root = tmp("dffgold");
     let music = library(&root, "Band");
     // A Go that reads .dff (mime_types.yaml overlay): DFF rows are ordinary rows.
@@ -1141,4 +1151,513 @@ fn go_formats_only_and_the_other_format_flags_exclude_each_other() {
     assert_eq!(walked.folders.len(), 0, "an empty library leaves no folder (Go's GC removes the empty root)");
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&db_dir);
+}
+
+// ============================================================================
+// The second review (an independent static review): each fix, measured where it changes what is read
+// ============================================================================
+
+/// An ID3v2.4 text frame with an explicit encoding and already-encoded fields.
+fn text_raw(id: &[u8; 4], encoding: u8, fields: &[Vec<u8>]) -> Vec<u8> {
+    let sep: &[u8] = if matches!(encoding, 1 | 2) { &[0, 0] } else { &[0] };
+    let mut body = vec![encoding];
+    body.extend(fields.join(sep));
+    frame(id, &body)
+}
+
+/// UTF-16 text, little- or big-endian, with or without a byte-order mark.
+fn utf16(s: &str, le: bool, bom: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if bom {
+        out.extend_from_slice(if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
+    }
+    for u in s.encode_utf16() {
+        out.extend_from_slice(&if le { u.to_le_bytes() } else { u.to_be_bytes() });
+    }
+    out
+}
+
+/// `n` ADTS frames (MPEG-4 AAC LC, 44.1 kHz, `channels` channels, 200 bytes each, silent payload).
+fn adts_frames(n: usize, channels: u8) -> Vec<u8> {
+    let len = 200usize;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let mut f = vec![0u8; len];
+        f[0] = 0xFF;
+        f[1] = 0xF1;
+        f[2] = 0x40 | (4 << 2) | ((channels >> 2) & 1);
+        f[3] = ((channels & 3) << 6) | ((len >> 11) & 3) as u8;
+        f[4] = ((len >> 3) & 0xFF) as u8;
+        f[5] = (((len & 7) << 5) | 0x1F) as u8;
+        f[6] = 0xFC;
+        out.extend(f);
+    }
+    out
+}
+
+/// A one-second 16-bit stereo WAV with an `id3 ` chunk.
+fn wav_with_id3(tag: &[u8]) -> Vec<u8> {
+    let mut fmt = Vec::new();
+    for v in [1u16, 2] {
+        fmt.extend_from_slice(&v.to_le_bytes());
+    }
+    fmt.extend_from_slice(&44_100u32.to_le_bytes());
+    fmt.extend_from_slice(&176_400u32.to_le_bytes());
+    fmt.extend_from_slice(&4u16.to_le_bytes());
+    fmt.extend_from_slice(&16u16.to_le_bytes());
+    let body = [b"WAVE".to_vec(), riff_chunk(b"fmt ", &fmt), riff_chunk(b"data", &vec![0u8; 176_400]), riff_chunk(b"id3 ", tag)].concat();
+    [b"RIFF".to_vec(), (body.len() as u32).to_le_bytes().to_vec(), body].concat()
+}
+
+/// A one-second 16-bit stereo AIFF with an `ID3 ` chunk.
+fn aiff_with_id3(tag: &[u8]) -> Vec<u8> {
+    let chunk = |id: &[u8; 4], body: &[u8]| {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    };
+    let mut comm = Vec::new();
+    comm.extend_from_slice(&2u16.to_be_bytes());
+    comm.extend_from_slice(&44_100u32.to_be_bytes());
+    comm.extend_from_slice(&16u16.to_be_bytes());
+    comm.extend_from_slice(&[0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
+    let ssnd = vec![0u8; 8 + 176_400];
+    let body = [b"AIFF".to_vec(), chunk(b"COMM", &comm), chunk(b"SSND", &ssnd), chunk(b"ID3 ", tag)].concat();
+    [b"FORM".to_vec(), (body.len() as u32).to_be_bytes().to_vec(), body].concat()
+}
+
+/// A track's participants, as Navidrome maps the tags read from it.
+fn participants_of(info: &ExtractedInfo) -> serde_json::Value {
+    let cfg = ScannerConfig::default();
+    let mappings = TagMappings::from_config(&cfg);
+    let mf = Metadata::new("A/01.mp3", info, FileMeta::default(), &mappings).to_media_file(1, "f", &cfg, &mappings);
+    serde_json::from_str(&mf.participants.to_db_json()).unwrap()
+}
+
+fn names(p: &serde_json::Value, role: &str) -> Vec<String> {
+    p[role].as_array().map(|a| a.iter().map(|x| x["name"].as_str().unwrap().to_string()).collect()).unwrap_or_default()
+}
+
+#[test]
+fn involved_people_frames_are_taglibs_field_lists() {
+    let mp3 = |frames: Vec<Vec<u8>>| read(&[id3(&[vec![text(b"TIT2", &["T"])], frames].concat()), mpeg_frames(20)].concat(), "mp3");
+    // Names split on commas keep the space TagLib's split leaves; Navidrome trims it in the participant
+    // (measured: "Eng B, Eng C" gives the engineers "Eng B" and "Eng C").
+    let info = mp3(vec![text(b"TIPL", &["engineer", "Eng B, Eng C"]), text(b"TMCL", &["piano", "Pia A, Pia B"])]);
+    assert_eq!(info.tags["engineer"], vec!["Eng B", " Eng C"]);
+    assert_eq!(info.tags["performer:piano"], vec!["Pia A", " Pia B"]);
+    let p = participants_of(&info);
+    assert_eq!(names(&p, "engineer"), vec!["Eng B", "Eng C"]);
+    assert_eq!(names(&p, "performer"), vec!["Pia A", "Pia B"]);
+    // An odd field count drops a TMCL as it drops a TIPL; an empty field is skipped before pairing, so an empty
+    // person makes the count odd, or shifts the pairs after it (all measured).
+    for frames in [vec!["guitar", "Gui G", "bass"], vec!["guitar", "", "bass", "Ba B"]] {
+        let t = mp3(vec![text(b"TMCL", &frames)]).tags;
+        assert!(!t.keys().any(|k| k.starts_with("performer")), "{frames:?}: {t:?}");
+    }
+    assert_eq!(mp3(vec![text(b"TMCL", &["guitar", "", "bass", ""])]).tags["performer:guitar"], vec!["bass"]);
+    assert_eq!(mp3(vec![text(b"TIPL", &["producer", "", "engineer", ""])]).tags["producer"], vec!["engineer"]);
+    assert_eq!(mp3(vec![text(b"TIPL", &["Producer", "Prod Case"])]).tags["producer"], vec!["Prod Case"]);
+    // UTF-16: a field without a byte-order mark takes the first field's (little- or big-endian); UTF-16BE has
+    // none (measured).
+    let frames = |enc: u8, a: Vec<u8>, b: Vec<u8>| vec![text_raw(b"TIPL", enc, &[a, b])];
+    assert_eq!(mp3(frames(1, utf16("producer", true, true), utf16("Prod First", true, false))).tags["producer"], vec!["Prod First"]);
+    assert_eq!(mp3(frames(1, utf16("producer", false, true), utf16("Prod First BE", false, false))).tags["producer"], vec!["Prod First BE"]);
+    assert_eq!(mp3(frames(2, utf16("producer", false, false), utf16("Prod BE", false, false))).tags["producer"], vec!["Prod BE"]);
+    // With no mark at all TagLib decodes the instrument as empty and drops the frame; `lofty` refuses the whole
+    // tag, so the frame is left out of it and the rest of the tag and the audio are still read (measured).
+    let info = mp3(vec![text_raw(b"TMCL", 1, &[utf16("guitar", true, false), utf16("Gui None", true, false)]), text(b"TPE1", &["Still Read"])]);
+    assert!(!info.tags.keys().any(|k| k.starts_with("performer")), "{:?}", info.tags);
+    assert_eq!(info.tags["tpe1"], vec!["Still Read"]);
+    assert_eq!((info.audio_properties.codec.as_str(), info.audio_properties.bit_rate), ("MP3", 128));
+    assert!(info.warnings.iter().any(|w| w.contains("TMCL")), "{:?}", info.warnings);
+}
+
+#[test]
+fn odd_involved_frames_are_dropped_in_every_format_that_carries_id3v2() {
+    let odd = id3(&[text(b"TIT2", &["Odd"]), text(b"TIPL", &["producer", "Prod P", "engineer"]), text(b"TMCL", &["guitar", "Gui G", "bass"])]);
+    let even = id3(&[text(b"TIT2", &["Even"]), text(b"TIPL", &["producer", "Prod Q"]), text(b"TMCL", &["drums", "Dru D"])]);
+    let files = |tag: &[u8]| -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            ("flac", [tag.to_vec(), flac_streaminfo(44_100 * 3, &[0u8; 300])].concat()),
+            ("aac", [tag.to_vec(), adts_frames(10, 2)].concat()),
+            ("wav", wav_with_id3(tag)),
+            ("aiff", aiff_with_id3(tag)),
+        ]
+    };
+    // Measured: a FLAC's, an ADTS file's, a WAV's and an AIFF's ID3v2 lose an odd TIPL and an odd TMCL.
+    for (ext, f) in files(&odd) {
+        let t = read(&f, ext).tags;
+        assert!(t.values().flatten().any(|v| v == "Odd"), ".{ext}: {t:?}");
+        assert!(!t.contains_key("producer") && !t.contains_key("engineer") && !t.keys().any(|k| k.starts_with("performer")), ".{ext}: {t:?}");
+    }
+    for (ext, f) in files(&even) {
+        let t = read(&f, ext).tags;
+        assert_eq!((t["producer"].clone(), t["performer:drums"].clone()), (vec!["Prod Q".to_string()], vec!["Dru D".to_string()]), ".{ext}");
+    }
+}
+
+#[test]
+fn adts_is_read_the_way_taglibs_mpeg_reader_reads_it() {
+    // Measured: the first header's sample rate and channel configuration, no bit rate, no length, codec AAC.
+    for channels in [1u8, 2, 6] {
+        let f = [id3(&[text(b"TIT2", &["ADTS"])]), adts_frames(10, channels)].concat();
+        let info = read(&f, "aac");
+        let p = &info.audio_properties;
+        assert_eq!((p.codec.as_str(), p.sample_rate, p.channels, p.bit_rate, p.duration_ms, p.bit_depth), ("AAC", 44_100, i32::from(channels), 0, 0, 0));
+        assert_eq!(info.tags["tit2"], vec!["ADTS"]);
+    }
+    // One frame (nothing to check it against) or no ADTS at all: no properties and no codec (measured).
+    for f in [adts_frames(1, 2), vec![0x11u8; 2048]] {
+        assert!(adts_props(&mut Cursor::new(&f), f.len() as u64).is_none());
+        assert_eq!(read(&f, "aac").audio_properties, AudioProperties::default());
+    }
+    // An APE or an ID3v1 tag counts when there is no ID3v2: TagLib reads `.aac` as an MPEG file (measured).
+    let f = [adts_frames(10, 2), ape_tag(&[("Title", "ADTS APE")])].concat();
+    assert_eq!(read(&f, "aac").tags["title"], vec!["ADTS APE"]);
+    let f = [adts_frames(10, 2), id3v1("ADTS V1", 255)].concat();
+    assert_eq!(read(&f, "aac").tags["title"], vec!["ADTS V1"]);
+}
+
+#[test]
+fn dates_and_synced_lyrics_use_gos_ascii_classes() {
+    assert_eq!(parse_date("2020-01\u{1F600}"), "2020", "Go cuts 10 bytes inside the emoji: no YYYY-MM is left (measured)");
+    assert_eq!(parse_date("2020-01-02\u{1F600}"), "2020-01-02");
+    assert_eq!(parse_date("2020-01"), "2020-01");
+    assert_eq!(parse_date("2０２０"), "", "full-width digits are no year (measured)");
+    assert_eq!(parse_date("1٢٣٤"), "", "nor Arabic-Indic ones (measured)");
+    assert_eq!(date_year("2020-05-06"), 2020);
+    assert_eq!(date_year("2０20"), 0, "Atoi of four bytes that are not four digits");
+    assert_eq!(date_year("20"), 0);
+    assert_eq!(date_year(""), 0);
+    let synced = |s: &str| parse_lrc("xxx", s).map(|l| l.synced);
+    assert_eq!(synced(" \t[00:01.00]space line"), Some(true));
+    assert_eq!(synced("\u{b}[00:01.00]vertical tab line"), Some(false), "RE2's \\s has no vertical tab (measured)");
+    assert_eq!(synced("\u{3000}[00:01.00]ideographic line"), Some(false), "nor any Unicode space (measured)");
+}
+
+#[test]
+fn mp4_codec_and_mdat_bit_rate_are_taglibs() {
+    let entry = |kind: &[u8; 4], oti: u8, avg: u32| {
+        let mut e = vec![0u8; 28];
+        e[16..18].copy_from_slice(&2u16.to_be_bytes());
+        e[18..20].copy_from_slice(&16u16.to_be_bytes());
+        e[24..26].copy_from_slice(&44_100u16.to_be_bytes());
+        let mut esds = vec![0u8; 4];
+        esds.extend_from_slice(&[0x03, 0x19, 0, 1, 0, 0x04, 0x11, oti, 0x15, 0, 0, 0]);
+        esds.extend_from_slice(&64_000u32.to_be_bytes());
+        esds.extend_from_slice(&avg.to_be_bytes());
+        atom(kind, &[e, atom(b"esds", &esds)].concat())
+    };
+    // Any `mp4a` entry is AAC to go-taglib, even with MP3 inside; a FLAC entry has no codec (measured).
+    let f = mp4_with_stsd(&entry(b"mp4a", 0x6B, 128_000), 220_500);
+    assert_eq!(mp4_props(&mut Cursor::new(&f), f.len() as u64).unwrap().codec, "AAC");
+    let f = mp4_with_stsd(&entry(b"fLaC", 0x40, 128_000), 220_500);
+    assert_eq!(mp4_props(&mut Cursor::new(&f), f.len() as u64).unwrap().codec, "");
+    // No average bit rate: whole mdat atoms (header included) * 8 / length in integers, not the maximum bit
+    // rate, and an invalid atom after the mdat changes nothing (measured: a 48387-byte mdat over 10 ms is 38709).
+    let f = mp4_with_stsd(&entry(b"mp4a", 0x40, 0), 441);
+    assert_eq!(mp4_props(&mut Cursor::new(&f), f.len() as u64).unwrap().bit_rate, Some(1008 * 8 / 10));
+    let bad = [f, vec![0, 0, 0, 3], b"free".to_vec()].concat();
+    assert_eq!(mp4_props(&mut Cursor::new(&bad), bad.len() as u64).unwrap().bit_rate, Some(806));
+}
+
+#[test]
+fn a_one_frame_mpeg_stream_has_no_audio_properties() {
+    // Measured: TagLib needs a second frame header to accept the first.
+    let f = [id3(&[text(b"TIT2", &["One Frame"])]), mpeg_frames(1)].concat();
+    let info = read(&f, "mp3");
+    let p = &info.audio_properties;
+    assert_eq!((p.codec.as_str(), p.bit_rate, p.duration_ms), ("", 0, 0));
+    assert_eq!(info.tags["tit2"], vec!["One Frame"]);
+    // A second header, even of a frame cut short, is enough (measured: MP3, 128 kbps).
+    let f = [id3(&[text(b"TIT2", &["Cut"])]), mpeg_frames(1), vec![0xFF, 0xFB, 0x90, 0x00], vec![0u8; 96]].concat();
+    let p = read(&f, "mp3").audio_properties;
+    assert_eq!((p.codec.as_str(), p.bit_rate), ("MP3", 128));
+}
+
+/// An ASF header holding only a File Properties object.
+fn asf_with_play_duration(play_100ns: u64, preroll_ms: u64) -> Vec<u8> {
+    let file_props: [u8; 16] = [0xA1, 0xDC, 0xAB, 0x8C, 0x47, 0xA9, 0xCF, 0x11, 0x8E, 0xE4, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65];
+    let mut body = vec![0u8; 80];
+    body[40..48].copy_from_slice(&play_100ns.to_le_bytes());
+    body[56..64].copy_from_slice(&preroll_ms.to_le_bytes());
+    let mut object = file_props.to_vec();
+    object.extend_from_slice(&104u64.to_le_bytes());
+    object.extend_from_slice(&body);
+    let mut file = asf::ASF_HEADER_GUID.to_vec();
+    file.extend_from_slice(&((30 + object.len()) as u64).to_le_bytes());
+    file.extend_from_slice(&1u32.to_le_bytes());
+    file.extend_from_slice(&[1, 2]);
+    file.extend_from_slice(&object);
+    file
+}
+
+#[test]
+fn wma_length_rounds_half_up_before_navidromes_10_ms_rounding() {
+    // Measured with a 6.1 s play duration and a 3100 ms preroll patched by a few tenths of a millisecond:
+    // +4.5 ms and +4.7 ms are 3.01 s in Navidrome (3005 ms, rounded), +4.4 ms is 3.00 s.
+    for (add_100ns, want_ms) in [(45_000u64, 3010u64), (47_000, 3010), (44_000, 3000), (0, 3000)] {
+        let f = asf_with_play_duration(61_000_000 + add_100ns, 3100);
+        let info = asf::parse(&mut Cursor::new(&f), f.len() as u64).unwrap();
+        assert_eq!(info.audio_properties.duration_ms, want_ms, "+{add_100ns}");
+    }
+}
+
+#[test]
+fn an_mp3_with_an_id3v2_tag_over_the_cap_is_read_frame_by_frame() {
+    let ape = ape_tag(&[("Title", "APE Behind")]);
+    let small = [id3(&[text(b"TIT2", &["Big"])]), mpeg_frames(30), ape.clone()].concat();
+    let want = read(&small, "mp3").audio_properties;
+    let f = [id3(&[text(b"TIT2", &["Big"]), apic(21 * 1024 * 1024), text(b"TALB", &["After"])]), mpeg_frames(30), ape.clone()].concat();
+    let info = read(&f, "mp3");
+    assert_eq!(info.audio_properties, want, "the audio after the tag is read as without the picture");
+    assert_eq!((info.tags["tit2"].clone(), info.tags["talb"].clone()), (vec!["Big".to_string()], vec!["After".to_string()]));
+    assert!(info.has_picture && info.warnings.iter().any(|w| w.contains("picture")), "{:?}", info.warnings);
+    assert!(!info.tags.contains_key("title"), "the APE tag behind a non-empty ID3v2 is not read");
+    // A tag holding only the picture is not empty either: the APE tag stays unread (measured: the title is the
+    // file name).
+    let f = [id3(&[apic(21 * 1024 * 1024)]), mpeg_frames(30), ape].concat();
+    let info = read(&f, "mp3");
+    assert!(info.tags.is_empty() && info.has_picture, "{:?}", info.tags);
+    assert_eq!(info.audio_properties, want);
+}
+
+#[test]
+fn a_wal_restarted_during_the_copy_is_noticed_by_its_header() {
+    let dir = tmp("walsalt");
+    let db = dir.join("navidrome.db");
+    let writer = Connection::open(&db).unwrap();
+    writer.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (1);").unwrap();
+    let wal = dir.join("navidrome.db-wal");
+    let copy_dir = tmp("walsaltcopy");
+    let attempts = std::cell::Cell::new(0u32);
+    snapshot_wal_db(&db, &copy_dir, &|attempt| {
+        attempts.set(attempt + 1);
+        if attempt == 0 {
+            // Another checkpoint sequence and other salts, same size and modification time: only the header tells.
+            use std::io::{Seek, SeekFrom, Write};
+            let mtime = fs::metadata(&wal).unwrap().modified().unwrap();
+            let mut header = fs::read(&wal).unwrap()[WAL_HEADER_CHECKED.start as usize..WAL_HEADER_CHECKED.end as usize].to_vec();
+            header.iter_mut().for_each(|b| *b ^= 0x5A);
+            let mut f = fs::OpenOptions::new().write(true).open(&wal).unwrap();
+            f.seek(SeekFrom::Start(WAL_HEADER_CHECKED.start)).unwrap();
+            f.write_all(&header).unwrap();
+            f.set_modified(mtime).unwrap();
+        }
+    })
+    .unwrap();
+    assert_eq!(attempts.get(), 2, "the first copy is refused and the copy made again");
+    assert_eq!(fs::read(copy_dir.join("input.db-wal")).unwrap(), fs::read(&wal).unwrap(), "the copy is of the -wal as it is now");
+    drop(writer);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&copy_dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn keep_temp_db_refuses_an_alternate_data_stream() {
+    let root = tmp("keepads");
+    let db_dir = root.join("data");
+    let out = root.join("out");
+    for d in [&db_dir, &out] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let db = db_dir.join("navidrome.db");
+    fs::write(&db, b"not touched").unwrap();
+    let existing = out.join("existing.db");
+    fs::write(&existing, b"keep me").unwrap();
+    for name in ["existing.db:stream", "new.db:stream"] {
+        let err = create_keep_db_file(&out.join(name), &db, std::slice::from_ref(&db_dir)).unwrap_err();
+        assert!(err.contains("alternate data stream"), "{err}");
+    }
+    assert_eq!(fs::read(&existing).unwrap(), b"keep me");
+    assert!(!out.join("new.db").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_walk_counts_files_by_extension_and_the_gc_keeps_folders_with_tracks() {
+    let lib = tmp("byext");
+    fs::create_dir_all(lib.join("A")).unwrap();
+    fs::write(lib.join("A/01.dsf"), dsf(2_822_400, None)).unwrap();
+    fs::write(lib.join("A/02.DSF"), dsf(2_822_400, None)).unwrap();
+    fs::write(lib.join("A/rip.cue"), b"FILE").unwrap();
+    fs::write(lib.join("A/rip.log"), b"log").unwrap();
+    fs::write(lib.join("A/README"), b"x").unwrap();
+    fs::write(lib.join("A/cover.svg"), b"<svg/>").unwrap();
+    let walked = walk_library(&lib, 1, &ScannerConfig::default(), FolderIdStyle::Unix).unwrap();
+    assert_eq!(walked.audio_by_ext.iter().map(|(k, v)| (k.as_str(), *v)).collect::<Vec<_>>(), vec![("dsf", 2)]);
+    assert_eq!(walked.other_by_ext.iter().map(|(k, v)| (k.as_str(), *v)).collect::<Vec<_>>(), vec![("", 1), ("cue", 1), ("log", 1)]);
+    let a = walked.folders.iter().find(|f| f.rel_path == "A").unwrap();
+    assert_eq!(a.image_files, vec!["cover.svg"], "an SVG is an image (Go's built-in MIME table, measured)");
+    let _ = fs::remove_dir_all(&lib);
+
+    // Go's purgeEmpty also keeps a folder a track row points at (a missing track keeps its folder).
+    let folder = |id: &str, parent: &str| WalkedFolder {
+        id: id.into(),
+        library_id: 1,
+        path: String::new(),
+        name: id.into(),
+        rel_path: id.into(),
+        parent_id: parent.into(),
+        num_audio_files: 0,
+        num_playlists: 0,
+        num_sub_folders: 0,
+        image_files: Vec::new(),
+        images_updated_at: None,
+        mod_time: FileMeta::default().mod_time,
+        hash: String::new(),
+        audio_files: Vec::new(),
+        go_view: None,
+    };
+    let folders = vec![folder("root", ""), folder("a", "root"), folder("b", "root")];
+    let kept: Vec<String> = purge_empty_folders(folders.clone(), &std::collections::HashSet::new()).into_iter().map(|f| f.id).collect();
+    assert_eq!(kept, vec!["root"]);
+    let with_track: std::collections::HashSet<String> = ["b".to_string()].into_iter().collect();
+    let kept: Vec<String> = purge_empty_folders(folders, &with_track).into_iter().map(|f| f.id).collect();
+    assert_eq!(kept, vec!["root", "b"]);
+}
+
+/// Makes a symbolic link to a file, or says visibly why this test cannot (Windows without the right to).
+fn symlink_file(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(target, link);
+    match made {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("SKIPPED: cannot create a symbolic link here ({e}); this test checks nothing on this machine");
+            false
+        }
+    }
+}
+
+#[test]
+fn symbolic_links_are_followed_where_go_follows_them() {
+    let root = tmp("symlinks");
+    // The walk: a linked track is its target (size, times), but the folder's hash and time use the link (lstat).
+    let lib = root.join("music");
+    fs::create_dir_all(lib.join("real")).unwrap();
+    fs::create_dir_all(lib.join("links")).unwrap();
+    let target = lib.join("real/01.dsf");
+    fs::write(&target, dsf(2_822_400, None)).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10 * 24 * 3600);
+    fs::File::options().write(true).open(&target).unwrap().set_modified(later).unwrap();
+    if !symlink_file(&target, &lib.join("links/01.dsf")) {
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+    let walked = walk_library(&lib, 1, &ScannerConfig::default(), FolderIdStyle::Unix).unwrap();
+    let links = walked.folders.iter().find(|f| f.rel_path == "links").unwrap();
+    let track = &links.audio_files[0];
+    assert_eq!(track.meta.size, fs::metadata(&target).unwrap().len() as i64);
+    assert_eq!(std::time::SystemTime::from(track.meta.mod_time), later, "the track is the target's");
+    assert!(std::time::SystemTime::from(links.mod_time) < later, "the folder's time is the link's own");
+
+    // The database: a linked --db is read with the -wal beside its target.
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let db = data.join("navidrome.db");
+    let writer = Connection::open(&db).unwrap();
+    writer.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (1), (2);").unwrap();
+    let link = root.join("navidrome-link.db");
+    assert!(symlink_file(&db, &link));
+    let ro = ReadOnlyInputDb::open(&link, std::slice::from_ref(&data)).unwrap();
+    let n: i64 = ro.conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 2, "the rows only in the target's -wal are seen");
+    drop(ro);
+    drop(writer);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_stale_codec_is_accepted_only_with_the_flag_and_a_row_older_than_the_migration() {
+    let root = tmp("stale");
+    let music = library(&root, "Band");
+    let go = rust_db(&root, &music, "go", &["--go-formats-only"]);
+    let c = Connection::open(&go).unwrap();
+    c.execute("UPDATE media_file SET codec = '' WHERE path = 'Other/03.mp3'", []).unwrap();
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS goose_db_version (id INTEGER PRIMARY KEY AUTOINCREMENT, version_id INTEGER NOT NULL, is_applied INTEGER NOT NULL, tstamp TIMESTAMP DEFAULT (datetime('now')));",
+    )
+    .unwrap();
+    let codec_diff = |r: &serde_json::Value| r["diffs"].as_array().unwrap().iter().find(|d| d["column"] == "codec").cloned().unwrap();
+    // No codec migration recorded: nothing shows the row predates the column. Rejected, flag or not.
+    for extra in [&["--go-formats-only"][..], &["--go-formats-only", "--allow-stale-codec"][..]] {
+        let (code, r) = compare(&go, &music, extra);
+        assert_eq!((code, codec_diff(&r)["severity"].as_str()), (1, Some("COLUMN_DIFF")), "{extra:?}: {r}");
+    }
+    // The migration ran after Go inserted the row and after the file last changed: the cause holds, but
+    // without --allow-stale-codec it still fails (the allow-list is the owner's decision 9).
+    c.execute("INSERT INTO goose_db_version (version_id, is_applied, tstamp) VALUES (20260307175815, 1, '2999-01-01 00:00:00')", []).unwrap();
+    let (code, r) = compare(&go, &music, &["--go-formats-only"]);
+    assert_eq!(code, 1, "{r}");
+    assert!(codec_diff(&r)["reason"].as_str().unwrap().contains("--allow-stale-codec"), "{r}");
+    let (code, r) = compare(&go, &music, &["--go-formats-only", "--allow-stale-codec"]);
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(codec_diff(&r)["cause"], "stale-codec");
+    // A migration older than the row: Go's own scan wrote that row, so its empty codec is a real difference.
+    c.execute("UPDATE goose_db_version SET tstamp = '2001-01-01 00:00:00'", []).unwrap();
+    let (code, r) = compare(&go, &music, &["--go-formats-only", "--allow-stale-codec"]);
+    assert_eq!((code, codec_diff(&r)["severity"].as_str()), (1, Some("COLUMN_DIFF")), "{r}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn birth_times_go_never_updates_are_checked_row_by_row() {
+    let root = tmp("births");
+    let music = root.join("music");
+    for d in ["Disc1", "Disc2"] {
+        fs::create_dir_all(music.join(d)).unwrap();
+    }
+    let tags = |t: &str| id3(&[text(b"TIT2", &[t]), text(b"TPE1", &["Band"]), text(b"TALB", &["Two Discs"]), text(b"TPE2", &["Band"])]);
+    fs::write(music.join("Disc1/01.dsf"), dsf(2_822_400, Some(&tags("One")))).unwrap();
+    fs::write(music.join("Disc2/01.dsf"), dsf(2_822_400, Some(&tags("Two")))).unwrap();
+    let go = rust_db(&root, &music, "go", &["--go-formats-only"]);
+    let c = Connection::open(&go).unwrap();
+    let birth = |p: &str| -> String { c.query_row("SELECT birth_time FROM media_file WHERE path = ?1", [p], |r| r.get(0)).unwrap() };
+    let (disc1, disc2) = (birth("Disc1/01.dsf"), birth("Disc2/01.dsf"));
+    let original: String = c.query_row("SELECT created_at FROM album", [], |r| r.get(0)).unwrap();
+    assert_eq!(original, disc1, "Rust keeps the first folder in walk order");
+    let diff = |r: &serde_json::Value, table: &str, col: &str| -> Option<(String, String)> {
+        r["diffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["table"] == table && d["column"] == col)
+            .map(|d| (d["severity"].as_str().unwrap().to_string(), d["cause"].as_str().unwrap_or("").to_string()))
+    };
+
+    // FolderOrder: Go stored the album from Disc2 first; its created_at is Disc2's oldest birth time.
+    if disc1 != disc2 {
+        c.execute("UPDATE album SET created_at = ?1", [&disc2]).unwrap();
+        let (code, r) = compare(&go, &music, &["--go-formats-only"]);
+        assert_eq!(code, 0, "{r}");
+        assert_eq!(diff(&r, "album", "created_at"), Some(("EXPECTED".into(), "folder-order".into())));
+    }
+    // Rejected: a value that is no folder's oldest birth time.
+    c.execute("UPDATE album SET created_at = '2001-06-01 00:00:00+00:00'", []).unwrap();
+    let (code, r) = compare(&go, &music, &["--go-formats-only"]);
+    assert_eq!((code, diff(&r, "album", "created_at")), (1, Some(("COLUMN_DIFF".into(), String::new()))), "{r}");
+
+    // Replaced since Go's import: Go keeps the old file's birth time (and the album's created_at from it),
+    // because it never updates either after the first insert.
+    c.execute("UPDATE media_file SET birth_time = '2001-01-01 00:00:00+00:00', created_at = '2001-01-02 00:00:00+00:00' WHERE path = 'Disc1/01.dsf'", [])
+        .unwrap();
+    c.execute("UPDATE album SET created_at = '2001-01-01 00:00:00+00:00'", []).unwrap();
+    let (code, r) = compare(&go, &music, &["--go-formats-only"]);
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(diff(&r, "media_file", "birth_time"), Some(("EXPECTED".into(), "replaced-since-import".into())));
+    assert_eq!(diff(&r, "album", "created_at"), Some(("EXPECTED".into(), "replaced-since-import".into())));
+    // Rejected: Go stored the row after this file was born, so the file was not replaced since.
+    c.execute("UPDATE media_file SET created_at = '2999-01-02 00:00:00+00:00' WHERE path = 'Disc1/01.dsf'", []).unwrap();
+    let (code, r) = compare(&go, &music, &["--go-formats-only"]);
+    assert_eq!((code, diff(&r, "media_file", "birth_time")), (1, Some(("COLUMN_DIFF".into(), String::new()))), "{r}");
+    let _ = fs::remove_dir_all(&root);
 }

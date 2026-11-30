@@ -1,5 +1,5 @@
 //! CLI subcommands for `sonus-server`:
-//! - `sonus-server scan-compare --db <navidrome.db> --music <dir> [--config <navidrome.toml>] [--library-id <1>] [--path-sep auto|unix|windows] [--threads <N>] [--json] [--lenient] [--go-formats-only] [--with-tak-tta] [--max-diffs <N>] [--keep-temp-db <new-file>]`
+//! - `sonus-server scan-compare --db <navidrome.db> --music <dir> [--config <navidrome.toml>] [--library-id <1>] [--path-sep auto|unix|windows] [--threads <N>] [--json] [--lenient] [--go-formats-only] [--with-tak-tta] [--go-reads-dff] [--allow-stale-codec] [--max-diffs <N>] [--keep-temp-db <new-file>]`
 //! - `sonus-server inspect-tags <audio-file> [--config <navidrome.toml>] [--library-id <1>]`
 //!
 //! Both subcommands are strictly read-only on their inputs (database and music folder). The only file
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::json;
 
-use super::compare::{ExitPolicy, compare_databases};
+use super::compare::{CompareOptions, ExitPolicy, compare_databases};
 use super::config::{FolderIdStyle, ScannerConfig};
 use super::mappings::TagMappings;
 use super::metadata::{FileMeta, Metadata, folder_id};
@@ -54,6 +54,7 @@ fn scan_compare_usage() -> String {
        --go-formats-only       Walk only what the frozen Go walks (no .dff), so zero differences can be required\n\
        --with-tak-tta          Also import .tak and walk/import .tta (not yet decided by the owner; off by default)\n\
        --go-reads-dff          The Go DB comes from a Navidrome that reads .dff (mime_types.yaml overlay): hold DFF to Go\n\
+       --allow-stale-codec     Accept an empty Go codec on rows older than Go's codec column (checked per row; not yet decided by the owner)\n\
        --max-diffs <n>         Max detailed diffs to print in text mode (default: 100)\n\
        --keep-temp-db <path>   Keep the Rust scan database at <path>: a new file, outside the input DB's folder and --music\n\
        --help, -h              Show this help message\n\
@@ -73,6 +74,7 @@ fn run_scan_compare(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -
     let mut policy = FormatPolicy::default();
     let mut max_diffs: usize = 100;
     let mut keep_temp_db: Option<PathBuf> = None;
+    let mut options = CompareOptions::default();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -117,6 +119,7 @@ fn run_scan_compare(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -
             "--go-formats-only" => policy.go_formats_only = true,
             "--with-tak-tta" => policy.with_tak_tta = true,
             "--go-reads-dff" => policy.go_reads_dff = true,
+            "--allow-stale-codec" => options.allow_stale_codec = true,
             "--max-diffs" => {
                 i += 1;
                 let v = args.get(i).ok_or("--max-diffs requires an integer")?.to_string_lossy();
@@ -182,7 +185,7 @@ fn run_scan_compare(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -
     let mut temp_conn = Connection::open(&temp_db_path).map_err(|e| format!("create temp DB {}: {e}", temp_db_path.display()))?;
 
     let stats = scan_into_temp_db(&input_db.conn, &mut temp_conn, &music_path, library_id, &cfg, threads, policy)?;
-    let report = compare_databases(&input_db.conn, &temp_conn, stats)?;
+    let report = compare_databases(&input_db.conn, &temp_conn, stats, options)?;
 
     let exit_code = if report.passes(exit_policy) { 0 } else { 1 };
 
@@ -196,9 +199,14 @@ fn run_scan_compare(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -
 
 /// Checks `--keep-temp-db` and creates it as a new, empty file (`create_new`: an existing file is an
 /// error, never deleted or overwritten). Refused: the input database itself or its `-wal`/`-shm`/`-journal`,
-/// anything inside the input database's folder, anything inside the music folder.
+/// anything inside the input database's folder, anything inside the music folder, and on Windows a name with a
+/// `:` (`file.db:stream` would write an alternate data stream of an existing file). Not checked: a parent
+/// folder reached through a junction or symbolic link is resolved, so the check applies to where it leads.
 pub fn create_keep_db_file(keep: &Path, input_db: &Path, forbidden: &[PathBuf]) -> Result<PathBuf, String> {
     let name = keep.file_name().ok_or_else(|| format!("--keep-temp-db needs a file name: {}", keep.display()))?;
+    if cfg!(windows) && name.to_string_lossy().contains(':') {
+        return Err(format!("--keep-temp-db {}: a ':' in the file name names an alternate data stream on Windows", keep.display()));
+    }
     let parent = match keep.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),

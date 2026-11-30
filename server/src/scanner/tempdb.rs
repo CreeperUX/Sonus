@@ -50,6 +50,10 @@ pub struct ScanStats {
     pub not_imported: Vec<String>,
     /// Tracks whose file has no birth time (Go writes its scan time there, which cannot be compared).
     pub birth_time_unknown: BTreeSet<String>,
+    /// Audio files walked, by lowercase extension.
+    pub audio_by_ext: BTreeMap<String, usize>,
+    /// Files neither audio, image nor playlist, by lowercase extension (`""` for none): never imported.
+    pub other_by_ext: BTreeMap<String, usize>,
     /// For folders holding new-format files: their audio count and hash as Go computes them (without
     /// those files). Keyed like the comparison keys folder rows (`path/name`).
     pub goview_folders: BTreeMap<String, GoViewFolder>,
@@ -61,6 +65,18 @@ pub struct ScanStats {
     pub total_elapsed: Duration,
     pub warnings: Vec<String>,
     pub failed_files: Vec<(String, String)>,
+    /// How many of `failed_files` failed because reading them panicked (a bug in a parser, never a property
+    /// of the file Go would share): strict mode fails on any.
+    pub panicked_files: usize,
+}
+
+/// How [`read_tracks`] words a file whose reading panicked, or whose worker thread died.
+pub const PANICKED: &str = "reading this file panicked";
+const WORKER_DIED: &str = "the worker reading this file died";
+
+/// Whether a `failed_files` reason is a panic rather than an error the parser reported.
+pub fn is_panic_failure(why: &str) -> bool {
+    why.starts_with(PANICKED) || why.starts_with(WORKER_DIED)
 }
 
 /// A folder's audio-file count and hash without the files Go does not count.
@@ -98,6 +114,9 @@ impl ReadOnlyInputDb {
         if !input_db.is_file() {
             return Err(format!("input database does not exist: {}", input_db.display()));
         }
+        // SQLite keeps the `-wal` beside the real file, so a symlinked or relative `--db` is resolved first.
+        let resolved = fs::canonicalize(input_db).map_err(|e| format!("resolve {}: {e}", input_db.display()))?;
+        let input_db = resolved.as_path();
         let wal_path = sidecar(input_db, "-wal");
 
         let db = if wal_path.exists() {
@@ -146,9 +165,26 @@ fn sidecar(db: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn stamp(p: &Path) -> Option<(u64, Option<SystemTime>)> {
-    fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()))
+/// A file's size, modification time and the header bytes at `header`: for a `-wal`, its checkpoint sequence
+/// number and salts (bytes 12..24), which change when SQLite restarts the log even if size and time do not.
+type Stamp = (u64, Option<SystemTime>, Option<Vec<u8>>);
+
+fn stamp(p: &Path, header: std::ops::Range<u64>) -> Option<Stamp> {
+    use std::io::{Read, Seek, SeekFrom};
+    let m = fs::metadata(p).ok()?;
+    let bytes = fs::File::open(p).ok().and_then(|mut f| {
+        let mut buf = vec![0u8; (header.end - header.start) as usize];
+        f.seek(SeekFrom::Start(header.start)).ok()?;
+        f.read_exact(&mut buf).ok()?;
+        Some(buf)
+    });
+    Some((m.len(), m.modified().ok(), bytes))
 }
+
+/// The `-wal` header bytes compared before and after a copy: checkpoint sequence and both salts.
+pub const WAL_HEADER_CHECKED: std::ops::Range<u64> = 12..24;
+/// The database header's file change counter (bytes 24..28).
+const DB_HEADER_CHECKED: std::ops::Range<u64> = 24..28;
 
 /// Copies `input_db` and its `-wal` into `dir` (as `input.db`, `input.db-wal`; never the `-shm`, which is
 /// the live process's shared-memory index and is rebuilt from the `-wal`). Both files are stat-ed before and
@@ -159,11 +195,11 @@ pub fn snapshot_wal_db(input_db: &Path, dir: &Path, after_copy: &dyn Fn(u32)) ->
     let copy_db = dir.join("input.db");
     let copy_wal = dir.join("input.db-wal");
     for attempt in 0..3u32 {
-        let before = (stamp(input_db), stamp(&wal));
+        let before = (stamp(input_db, DB_HEADER_CHECKED), stamp(&wal, WAL_HEADER_CHECKED));
         fs::copy(input_db, &copy_db).map_err(|e| format!("copy input DB snapshot {}: {e}", input_db.display()))?;
         fs::copy(&wal, &copy_wal).map_err(|e| format!("copy WAL snapshot: {e}"))?;
         after_copy(attempt);
-        let after = (stamp(input_db), stamp(&wal));
+        let after = (stamp(input_db, DB_HEADER_CHECKED), stamp(&wal, WAL_HEADER_CHECKED));
         if before == after && before.0.is_some() && before.1.is_some() {
             return Ok(copy_db);
         }
@@ -332,16 +368,12 @@ pub fn scan_into_temp_db(
     let read_warnings = std::sync::Mutex::new(Vec::<String>::new());
     let (mut extracted_tracks, failed_files) = read_tracks(&work_items, threads, |folder_idx, af| {
         let info = extract_from_path(&af.fs_path)?;
-        if !info.warnings.is_empty() {
-            if let Ok(mut w) = read_warnings.lock() {
-                w.extend(info.warnings.iter().map(|m| format!("{}: {m}", af.rel_path)));
-            }
-        }
+        push_warnings(&read_warnings, &af.rel_path, &info.warnings);
         let md = Metadata::new(&af.rel_path, &info, af.meta.clone(), &mappings);
         Ok(md.to_media_file(library_id, &walk.folders[folder_idx].id, &effective_cfg, &mappings))
     });
     let mut warnings = walk.warnings.clone();
-    warnings.extend(read_warnings.into_inner().unwrap_or_default());
+    warnings.extend(take_warnings(read_warnings));
     let read_tags_elapsed = read_start.elapsed();
 
     // Sort deterministically by path for reproducible artist/album aggregation
@@ -408,6 +440,8 @@ pub fn scan_into_temp_db(
         purged_empty_folders: walk.purged_empty_folders,
         not_imported,
         birth_time_unknown,
+        audio_by_ext: walk.audio_by_ext.clone(),
+        other_by_ext: walk.other_by_ext.clone(),
         goview_folders: walk
             .folders
             .iter()
@@ -419,8 +453,22 @@ pub fn scan_into_temp_db(
         persist_elapsed,
         total_elapsed: total_start.elapsed(),
         warnings,
+        panicked_files: failed_files.iter().filter(|(_, why)| is_panic_failure(why)).count(),
         failed_files,
     })
+}
+
+/// Adds a file's read warnings to the list the reading threads share. A list poisoned by a thread that
+/// panicked while holding it still takes them: one file's panic never costs another file's warnings.
+pub fn push_warnings(sink: &std::sync::Mutex<Vec<String>>, rel_path: &str, warnings: &[String]) {
+    if !warnings.is_empty() {
+        sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(warnings.iter().map(|m| format!("{rel_path}: {m}")));
+    }
+}
+
+/// The shared warnings, poisoned or not.
+pub fn take_warnings(sink: std::sync::Mutex<Vec<String>>) -> Vec<String> {
+    sink.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Tracks read (with their folder's index) and files that failed (path, why).
@@ -437,7 +485,7 @@ where
     let read_guarded = |folder_idx: usize, af: &WalkedAudioFile| -> Result<MediaFile, String> {
         match catch_unwind(AssertUnwindSafe(|| read_one(folder_idx, af))) {
             Ok(result) => result,
-            Err(panic) => Err(format!("reading this file panicked: {}", panic_message(panic.as_ref()))),
+            Err(panic) => Err(format!("{PANICKED}: {}", panic_message(panic.as_ref()))),
         }
     };
     let mut ok = Vec::with_capacity(items.len());
@@ -480,7 +528,7 @@ where
                     failed.extend(err_part);
                 }
                 Err(panic) => {
-                    let why = format!("the worker reading this file died: {}", panic_message(panic.as_ref()));
+                    let why = format!("{WORKER_DIED}: {}", panic_message(panic.as_ref()));
                     failed.extend(chunk.iter().map(|(_, af)| (af.rel_path.clone(), why.clone())));
                 }
             }
@@ -912,4 +960,34 @@ pub fn media_file_path_to_id(conn: &Connection, library_id: i32) -> Result<HashM
         map.insert(p, id);
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[test]
+    fn warnings_survive_a_list_poisoned_by_a_panic() {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        push_warnings(&sink, "a.mp3", &["first".to_string()]);
+        let held = Arc::clone(&sink);
+        let _ = std::thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            panic!("a parser bug while holding the list");
+        })
+        .join();
+        assert!(sink.is_poisoned());
+        push_warnings(&sink, "b.mp3", &["second".to_string()]);
+        let sink = Arc::try_unwrap(sink).unwrap();
+        assert_eq!(take_warnings(sink), vec!["a.mp3: first", "b.mp3: second"]);
+    }
+
+    #[test]
+    fn panics_are_told_apart_from_read_errors() {
+        assert!(is_panic_failure(&format!("{PANICKED}: index out of bounds")));
+        assert!(is_panic_failure(&format!("{WORKER_DIED}: a panic without a message")));
+        assert!(!is_panic_failure("Mpc: Invalid stream version encountered"));
+    }
 }

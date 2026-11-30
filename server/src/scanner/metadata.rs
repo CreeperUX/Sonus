@@ -998,7 +998,8 @@ pub fn legacy_album_id(mf: &MediaFile, md: &Metadata, prepend_lib_id: bool, grou
 
 // --- Tag Cleaning & Sanitization (ported from model/metadata/metadata.go) ---
 
-static DATE_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([12]\d\d\d)").expect("regex"));
+// Go's RE2 `\d` is ASCII only; the regex crate's is Unicode (it would take "2０２０" for a year).
+static DATE_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([12][0-9][0-9][0-9])").expect("regex"));
 static VORBIS_PAIR_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(([^()]+(?:\([^()]*\)[^()]*)*)\)").expect("regex"));
 
 fn clean_tags(raw: &RawTags, mappings: &TagMappings) -> Tags {
@@ -1152,7 +1153,11 @@ pub fn parse_date(tag_value: &str) -> String {
     if tag_value.len() < 5 {
         return year_match;
     }
-    let truncated = truncate_utf8_bytes(tag_value, 10);
+    // Go's `tagValue[:min(10, len(tagValue))]` cuts bytes: a cut inside a character leaves an invalid string
+    // that neither layout parses (cutting back to a character boundary instead could leave a valid "YYYY-MM").
+    let Ok(truncated) = std::str::from_utf8(&tag_value.as_bytes()[..tag_value.len().min(10)]) else {
+        return year_match;
+    };
     // Validate "YYYY-MM-DD" or "YYYY-MM"
     if truncated.len() == 10 && NaiveDate::parse_from_str(truncated, "%Y-%m-%d").is_ok() {
         return truncated.to_string();
@@ -1166,11 +1171,10 @@ pub fn parse_date(tag_value: &str) -> String {
     year_match
 }
 
+/// Go's `strconv.Atoi(date[:4])`: Go slices bytes (never panics), so a date whose first four bytes are not
+/// a whole number (or not whole characters) gives 0.
 pub fn date_year(date: &str) -> i32 {
-    if date.len() < 4 {
-        return 0;
-    }
-    date[..4].parse::<i32>().unwrap_or(0)
+    date.as_bytes().get(..4).and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0)
 }
 
 /// Whether Go's `strconv.ParseFloat(s, 64)` returns no error: decimal numbers, `inf`/`infinity`/`nan` in any
