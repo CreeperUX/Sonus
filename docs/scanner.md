@@ -232,7 +232,7 @@ flowchart TD
 | **AAC ADTS / WavPack / MPC** (`.aac`/`.wv`/`.wvp`/`.mpc`) | 0 | P1 | `lofty` 对应 `File` 类型 | AAC ADTS 首帧估算；WavPack 读 `wvpk` 块（支持 DSD/多声道）；MPC 支持 SV7/SV8 | AAC `codec = "AAC"`；MPC 按版本写 `MPC7` / `MPC8`（对齐 TagLib）；WavPack/MPC 读 `ApeTag`（`\0` 拆多值）+ `Id3v1Tag` |
 | **WMA / ASF** (`.wma`) | 0 | P1 | **自写纯 Rust ASF 解析器** | 见 2.4.3 节：解析 `File Properties` 与 `Stream Properties` 音频流 | 解析 `Content Description`、`Extended Content Description`（`WM/*`、`WM/Picture`）与 `Metadata Library`；`codec` 输出 `WMA1`/`WMA2`/`WMA9Pro`/`WMA9Lossless`（对齐 TagLib） |
 | **TAK** (`.tak`) | 0 | P1 | **自写纯 Rust 头 + `lofty` APEv2** | 见 2.4.4 节：`tBaK` StreamInfo 位域解析时长/采样率/位深/声道 | 尾部复用 `lofty::ape` 读取 APEv2 标签；`codec` 为 `""` |
-| **TTA / SHN / MKA / Ogg FLAC** | 0 | P2 | 按需小解析器 / 预留接口 | 线上 0 文件。lofty 不支持 TTA；第 1 步自写了 TTA（22 字节头 + ID3v2/APEv2）和 TAK 的小解析器，但 **Go 的 `mime_types.yaml` 里没有 `.tta`、`.tak`，Go 不收这两种**。它们进不进曲库要主人定（第 7 节）；定之前默认关，只能用比对工具的开关打开 | 若遇到未实现 P2 格式，记入扫描跳过报告而非静默丢弃或崩溃 |
+| **TTA / SHN / MKA / Ogg FLAC** | 0 | P2 | 按需小解析器 / 预留接口 | 线上 0 文件。lofty 不支持 TTA；第 1 步自写了 TTA（22 字节头 + ID3v2/APEv2）和 TAK 的小解析器。Go 的 `mime_types.yaml` 里**有 `.tak`、没有 `.tta`**：Go 把 `.tak` 计入文件夹的音频数和哈希，但 TagLib 打不开它，所以不入库（实测）；`.tta` Go 根本不遍历。它们进不进曲库要主人定（第 7 节决定 8）；定之前和 Go 一样（`.tak` 只计数、`.tta` 不管），只能用比对工具的 `--with-tak-tta` 打开 | 若遇到未实现 P2 格式，记入扫描跳过报告而非静默丢弃或崩溃 |
 
 #### 通用标签映射与派生字段（与 `resources/mappings.yaml` & `model/metadata/map_mediafile.go` 对齐）
 
@@ -326,6 +326,36 @@ DSDIFF（Philips 1.5 规范）为大端（Big-Endian）变体 IFF 容器，顶�
 - **防畸形文件 / 死循环 / Panic**：所有长度加法使用 `checked_add`，offset 必须单调递增且不超过文件实测长度；chunk/atom/frame 迭代计数设硬上限；解析层严禁 `unwrap()` 和未检查切片，所有异常以结构化 `TagReadError` 返回并继续扫描其余文件。
 - **MP3 脏字节窗口**：`ParseOptions::new().parsing_mode(ParsingMode::Relaxed).max_junk_bytes(65_536)`，避免默认 1024 字节窗口过小导致带长 padding 的 MP3 漏读。
 
+### 2.7 第 1 步对照冻结版 Go 的实测（2026-11-30）
+
+审查要求「凡是写着没核过的，用真的 Go 实扫核对」。做法：用 ffmpeg n7.1.5 和手写字节造一个难例曲库（约 100 个文件），用冻结版 `navidrome.exe`（0.64.2-sonus.10）在新数据目录里启动扫描（全量扫描加一次垃圾回收），再用 `scan-compare` 对比。另跑一遍「Go 认 `.dff`」的版本：在数据目录放 `resources/mime_types.yaml`，加一行 `.dff: audio/x-dff`（Navidrome 会用它覆盖内置的表，go-taglib 能读 DSDIFF），得到 DFF 的金标准。结论都已按 Go 改进 Rust，并有测试（`server/tests/scanner_review.rs`）：
+
+| 项目 | Go 写的值 | 第 1 步原来的 Rust | 现在 |
+|---|---|---|---|
+| Ogg Vorbis 码率（q4 / q0，5 秒） | 21 / 18 | 128 / 64（标称码率） | 21 / 18（文件字节减 3 个头包，除以按 granule 算的时长） |
+| Opus 码率（96k、48k 单声道） | 109 / 60 | 一致 | 一致（公式同上，减 2 个头包和 pre-skip） |
+| ALAC 码率（16/44.1 立体声、24/48、单声道） | 1411 / 2304 / 706 | 136 / 913 / 141 | 一致（读 `stsd` 里 `alac` 的 magic cookie） |
+| AAC 码率、位深 | 128（esds 平均 127941）、65（64565）、测试曲库的 1（1378）；位深 16 | 127、64、2；位深 NULL | 一致（`(平均码率 + 500) / 1000` 整数除；位深取 sample entry 的 16） |
+| MP3 VBR（Xing）码率 | 53 | 52 | 53（Xing 的字节数 ×8 ÷ 帧数算出的时长） |
+| FLAC 码率（24/96、截断的 FLAC） | 722 / 1 | 721 / 0 | 一致（元数据块之后到文件尾的字节 ÷ 时长） |
+| DSF / DFF / DST DFF 码率 | 5645 / 5644 / 625 | 5645 / 5645 / — | 一致（DSF 四舍五入，DSDIFF 截断） |
+| APE（手写 v3990 头，16/44.1、24/96） | 266、3.01 秒 / 580、1.38 秒 | 一致 | 一致 |
+| ID3v2（无流派）+ ID3v1（流派字节 0） | 没有流派、没有 ID3v1 的注释和曲号 | Blues、注释、曲号 7 | 一致：**只取第一个非空的标签，从不逐字段合并**（MPEG：ID3v2 → APE → ID3v1；FLAC：Vorbis → ID3v2 → ID3v1；WAV：ID3v2 → INFO；APE/WavPack/MPC：APE → ID3v1；DFF：ID3v2 → DIIN） |
+| ID3v2 只有 TXXX + ID3v1 有标题 | 标题取文件名（ID3v2 不算空） | ID3v1 的标题 | 一致 |
+| 只有描述的 COMM | 注释为空（键是 `comment:<描述>`） | 注释有值 | 一致 |
+| TIPL | 角色不分大小写；名字按逗号拆；有未知角色（如 `mastering`）或字段数为奇数时整帧丢掉 | 自己解析，`mastering` 也挂上 | 一致（奇数字段按原始字节数） |
+| 歌词 | FLAC 的 `LYRICS` 和 `LYRICS:ENG` 都保留（xxx、eng）；MP3 带描述的 USLT 得到 `lyrics:<描述>` 和 `lyrics:<语言>`；DSF 的 USLT 只得到 `lyrics:xxx` | 丢掉 `LYRICS` / 语言照搬 | 一致 |
+| WAV 的 INFO 块 | `IPRT` 是曲号，`ITRK` 不是；`IENG` 成了编曲者（arranger）；`IPRO`、`IALB`、`IDIT`、`YEAR`、`TRCK` 等不进库 | `ITRK` 当曲号，未知块原样传下去 | 一致（只传 TagLib 映射的 15 个） |
+| 坏文件 | 0 字节或乱码的 `.mp3/.aac/.aif/.aiff/.ape/.wav/.wv` 照样入库（属性为空、codec 为空）；只有标签的 MP3、改名成 `.mp3` 的 FLAC 也入库；`.flac/.ogg/.oga/.opus/.m4a/.m4b/.alac/.wma/.dsf/.shn/.mka/.tak` 不入库 | 一律拒收 | 一致。**例外**：乱码的 `.mpc` Go 会用乱码算出的属性入库（时长 97391 秒等），Rust 不模仿，比对时这两行仍报出来 |
+| 超过 20 MiB 的封面 | DSF：标签和封面都在 | 整个标签丢掉（标题变文件名，所有 ID 变了） | 一致（跳过图片数据、保留其余帧，并报警） |
+| 空文件夹 | 全量扫描保存所有文件夹，随后垃圾回收删掉一次「没有文件、也不是别人父目录」的 | 跳过所有空叶子 | 同一结果，改成照 Go 的两步显式实现 |
+| `.ndignore` | 所有层的规则摊平，按曲库相对路径匹配（`ign/.ndignore` 里的 `/sub` 不会忽略 `ign/sub`） | 按所在目录重新定基 | 一致（移植 go-gitignore 的正则转换） |
+| `.tak` | 计入文件夹的音频数和哈希，但 TagLib 打不开，不入库 | 用 Rust 解析器入库 | 一致（默认不入库，`--with-tak-tta` 才入库） |
+| 专辑 `created_at` | 第一个存进库的文件夹里那些曲目的最早出生时间（之后从不更新） | 整张专辑的最早出生时间 | 按遍历顺序（后序）取第一个文件夹；Go 的文件夹处理是并发的，偶尔先存的是另一个文件夹，比对工具在核实「等于该专辑某个文件夹的最早出生时间」后列为白名单项 |
+| ID3v2 后面 3000 字节的垃圾 | 照样读出 MP3 属性 | 读不出 | 一致（`lofty` 的垃圾窗口放宽到 4 MiB） |
+
+在 `tools/fixtures` 的测试曲库上，比对现在是**零差异**（严格模式，没有白名单项）；难例曲库上只剩那两个乱码 `.mpc` 文件及其连带的汇总差异。
+
 ---
 
 ## 3. ID 规则与方案 A / B 深度分析
@@ -401,7 +431,7 @@ DSDIFF（Philips 1.5 规范）为大端（Big-Endian）变体 IFF 容器，顶�
 
 - **影响 ID 的配置项**：`PID.Track`、`PID.Album`、`Scanner.ArtistJoiner`（影响多专辑艺人时的 `mf.AlbumArtist` 拼接串从而影响 `album.id`）、`Scanner.ArtistSplitExceptions`（本分支特有，`conf/configuration.go`：列在里面的艺人名永远不按分隔符拆，影响艺人列表，也就影响艺人 ID）、`Scanner.GroupAlbumReleases`（仅影响 `album_legacy`）、`Tags.*` 自定义标签拆分/别名配置（可能改变艺人列表或让 `discnumber`/`tracknumber` 有值）。线上均使用默认值。
 - **读标签的键名也影响 ID**：Go 拿去匹配 `mappings.yaml` 的是 **TagLib 统一后的 PropertyMap 键名**（`adapters/gotaglib/gotaglib.go`），不是原始帧名或原子名（例如 ID3v2 的 `TPE2` 在 PropertyMap 里是 `ALBUMARTIST`，MP4 的 `aART` 也是 `ALBUMARTIST`，`TXXX:FOO` 是 `FOO`）。Rust 要按格式把原始键翻译成 TagLib 的 PropertyMap 键再走别名表，否则别名匹配不上，会悄悄改掉专辑和艺人 ID。第 1 步按格式各自翻译（`server/src/scanner/tags/`），用真实的 `navidrome.exe` 扫描核对。
-- **TagLib 取哪个标签**：一个文件有多个标签（MP3 的 ID3v2 + APE + ID3v1、FLAC 的 Vorbis Comment + ID3v2 等）时，TagLib 的 PropertyMap 不是逐字段合并，按 TagLib 的规则取；第 1 步按实扫结果对齐（第 4 节的比对工具记录了测量方法）。
+- **TagLib 取哪个标签**：一个文件有多个标签（MP3 的 ID3v2 + APE + ID3v1、FLAC 的 Vorbis Comment + ID3v2 + ID3v1 等）时，TagLib 的 PropertyMap 只取**第一个非空的标签**，不逐字段合并（第 1 步实测，2.7 节）。
 - **Legacy ID（`track_legacy` / `album_legacy`，`legacy_ids.go`）**：仅当 `PID.Track` / `PID.Album` 显式设为这两个值时启用。算法使用裸 `md5.Sum`（**不加 `\u{200B}`**）再 `encode`，且 `library_id == 1` 时不加库号前缀；`album_legacy` 受 `Scanner.GroupAlbumReleases` 影响并使用 `mapDates()` 后的年份。Rust 侧实现成本极低（~40 行），建议保留兼容以通过 Go 金标准单测。
 
 ---
@@ -506,11 +536,13 @@ sonus-server scan-compare \
   [--json] \
   [--go-formats-only] \
   [--with-tak-tta] \
+  [--go-reads-dff] \
   [--lenient] \
   [--keep-temp-db <新文件>]
 # 默认严格：白名单（4.4 节）之外的任何差异都让退出码非零
 # --go-formats-only：去掉 Go 不收的格式（.dff，以及打开时的 .tak/.tta），要求真正的零差异
 # --with-tak-tta：TAK/TTA 进不进库主人还没定（第 7 节决定 8），默认不收
+# --go-reads-dff：对照的 Go 库来自认 .dff 的 Navidrome（数据目录里的 resources/mime_types.yaml 加 .dff），DFF 按 Go 的值严格比
 # --lenient：旧行为，只有 ID 差异和缺行算错，列差异不影响退出码
 # --keep-temp-db：只能是还不存在的新文件，且不能在输入数据库的目录或音乐目录里
 
@@ -541,6 +573,8 @@ sonus-server inspect-tags /music/path/to/song.dff
 
 - **时间戳**：「最近添加」排序看 `album.created_at`、`media_file.birth_time` / `created_at`。全新扫描的时间戳本来就和 Go 库里的不同（扫描时刻不同），所以只读比对工具只能比**由文件决定**的那部分：`media_file.updated_at`（Go 写文件的修改时间）、`birth_time`（有出生时间时等于它；没有时 Go 用 `time.Now()`，`core/storage/local/local.go`，Unraid 的 shfs 上很可能就是这种情况，这时无法比较，要单独计数报出来）。`created_at` 和 `album.updated_at`/`imported_at` 是扫描时刻，只能在「库副本上的零变化运行」（4.5 节）里验证「Rust 没改它们」。
 - **重复的键**：Go 库里若有路径或 ID 重复的行（不该有），比对工具要报 FATAL，不能让后一行悄悄覆盖前一行。
+- **比不了的列**：`media_file.created_at`、`album.imported_at`、`folder.updated_at`/`created_at` 都是扫描的时刻，全新扫描不可能一样，只读比对不比；它们留给 4.5 节的零变化运行。`probe_data` 由 0.8.0 播放库填写，不是扫描结果，也不比。
+- **已知差异（不影响 ID）**：同一位艺人在不同曲目里写了不同的排序名或 MusicBrainz ID 时，Go 的 `artist` 行是「按文件夹处理顺序，最后写入的非空值」（处理是并发的，顺序不固定），Rust 取第一个非空值。比对工具会把这种行报成 `artist` 列差异，不藏起来。
 
 ### 4.4 差异分级与退出码
 
@@ -829,7 +863,7 @@ pub trait ScanController: Send + Sync {
 
 ### 决策 8：TAK、TTA 进不进曲库
 
-- **事实**：Go 的 `mime_types.yaml` 里有 `.tak`、没有 `.tta`；TagLib 能读 TTA、不能读 TAK。所以冻结版 Go 不收 TTA；TAK 会被遍历到，但 TagLib 打不开（Go 实际怎么处理以第 1 步的实扫记录为准）。正式曲库里两种都没有。
+- **事实**：Go 的 `mime_types.yaml` 里有 `.tak`、没有 `.tta`；TagLib 能读 TTA、不能读 TAK。所以冻结版 Go 不收 TTA；TAK 计入文件夹的音频数，但不入库（第 1 步实测，2.7 节）。正式曲库里两种都没有。
 - **选项**：(a) 和 Go 一样不收（第 1 步已写好的 TAK/TTA 解析器只在比对工具里用开关打开）；(b) 收进曲库（和 Go 不同，Go 退役前没有影响，因为正式曲库里没有这两种文件）。
 - 第 1 步的默认：不收，开关默认关。
 
