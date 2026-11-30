@@ -615,6 +615,10 @@ mod tests {
         assert!(is_lossless_source("wav", "pcm_s24le", Some(24)));
         assert!(is_lossless_source("ape", "", None));
         assert!(is_lossless_source("dsf", "dsd_lsbf_planar", None));
+        // the frozen Go writes no codec for DSF or DFF: the suffix decides
+        assert!(is_lossless_source("dsf", "", None));
+        assert!(is_lossless_source("dff", "", None));
+        assert!(is_lossless_source("DFF", "", Some(1)));
         assert!(is_lossless_source("m4a", "alac", Some(16)));
         assert!(!is_lossless_source("mp3", "mp3", None));
         assert!(!is_lossless_source("m4a", "aac", None));
@@ -632,6 +636,8 @@ mod tests {
         assert!(!is_unplayable_lossy_source("wma", "wmalossless"));
         assert!(is_unplayable_lossless_source("ape", ""));
         assert!(is_unplayable_lossless_source("dsf", "dsd_lsbf_planar"));
+        assert!(is_unplayable_lossless_source("dff", ""));
+        assert!(is_unplayable_lossless_source("", "dsd_msbf"), "ffmpeg's codec for DSDIFF");
         assert!(is_unplayable_lossless_source("wv", "wavpack"));
         assert!(!is_unplayable_lossless_source("flac", "flac"));
         assert!(is_dsd_source("dsf", ""));

@@ -376,7 +376,7 @@ stored with, floats as Go formats them, `<`, `>` and `&` escaped as `\u003c`…
 | `search3` with `Search.Backend = legacy` or `Search.FullString` on | Navidrome's older search over another column |
 | comes from a player with a transcoding set | songs then carry `transcodedSuffix` and a content type from Go's tables |
 | comes from a player with `ReportRealPath`, on Windows | Go builds the path by Windows' rules there; on Linux (the image) it is answered here |
-| would show a song whose suffix is not in Navidrome's own list of types (`resources/mime_types.yaml`) | Go asks the operating system for its content type |
+| would show a song whose suffix is not in Navidrome's own list of types (`resources/mime_types.yaml`, plus `.dff` from the data folder's overlay: `navidrome-overlay/`, `docs/scanner.md` §6.1.1) | Go asks the operating system for its content type |
 | names a parameter that is not UTF-8 text, or a row holds JSON this server does not read as Go's decoders do (a participant's role Navidrome does not know, …) | Navidrome's answer, error or not, is its own |
 | could not be read from the database, or Navidrome registered no player for it, or its user is gone | Navidrome answers, or fails, as it would |
 
