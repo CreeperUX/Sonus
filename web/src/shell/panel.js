@@ -16,7 +16,9 @@ export function mountPanel(slot, ctx) {
     items: () => [
       { heading: t.playbackOrder }, ...Object.entries(t.orders).map(([id, label]) => ({ id: `order:${id}`, label, type: 'radio', group: 'order', checked: ctx.player.order === id })),
       { separator: true }, { id: 'stop', label: t.stopAfterCurrent, checked: ctx.player.stopAfterCurrent },
-      ...(ctx.adapter.capabilities?.replayGain === false ? [] : [{ heading: t.replayGainMode }, ...Object.entries(t.rgModes).map(([id, label]) => ({ id: `rg:${id}`, label, type: 'radio', group: 'rg', checked: ctx.player.replayGain === id }))]),
+      ...(ctx.adapter.capabilities?.replayGain === false || (ctx.player.loudnessLevel && ctx.player.loudnessLevel !== 'off')
+        ? []
+        : [{ heading: t.replayGainMode }, ...Object.entries(t.rgModes).map(([id, label]) => ({ id: `rg:${id}`, label, type: 'radio', group: 'rg', checked: ctx.player.replayGain === id }))]),
     ],
     onSelect: e => {
       const [k, v] = e.item.id.split(':');

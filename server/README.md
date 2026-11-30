@@ -762,6 +762,40 @@ in step with the library.
   - `tests/mirror_s3.rs` against versitygw again on 2026-11-26: links on the hour, a range, a HEAD link (refused for a
     GET), object downloads whole, a download of the wrong size refused and removed. Not yet tried against real R2.
 
+**Part 6: the playback library (renditions)** (`src/renditions/`, design in `docs/streaming-renditions.md`, protocol in
+`docs/protocol/renditions.md`, off by default). Pre-generates seekable lossless FLAC (with a 1-second `SEEKTABLE`
+inserted in pure Rust) and Opus 256 / 160 / 96 kbps (`audio/ogg`) renditions plus EBU R128 track and album loudness into
+the server's own SQLite ledger (`<DataFolder>/sonus-renditions.db`) and folder, leaving original files and Navidrome's
+database untouched.
+
+| Setting | |
+|---|---|
+| `SONUS_RENDITIONS_ENABLED` | Default `false`. When off, nothing runs, `sonusRenditions` is not advertised, and existing requests are byte-for-byte unchanged |
+| `SONUS_RENDITIONS_DIR` | Where generated rendition files live; default `<DataFolder>/sonus-renditions` |
+| `SONUS_RENDITIONS_CONCURRENCY` | Maximum concurrent background ffmpeg jobs; default `8` (`1`–`32`), low OS priority, yields to live on-demand transcodes |
+| `SONUS_RENDITIONS_HOURS` | Time window in server local time (`00:00-07:00`, or `all`); default `all` |
+| `SONUS_RENDITIONS_DELETE_BRAKE` | Hold deletions when more than this share of songs (> 20) disappear at once; default `10%` (`off` disables). Release with `sonus-server renditions-allow-deletions` |
+| `SONUS_RENDITIONS_MIN_FREE` | Pause generation when free disk space on the renditions volume drops below this threshold; default `5GB` (`0` or `off` disables) |
+
+- **Streaming (`stream?sonusQuality=lossless|veryHigh|high|normal|original`)**: serves ready renditions with strong
+  `ETag`s, full `Range` / `HEAD` / `If-Range` / `If-Match` / `If-None-Match` support, and `X-Sonus-*` response headers
+  (`X-Sonus-Quality`, `X-Sonus-Format`, `X-Sonus-Sample-Rate`, `X-Sonus-Bit-Depth`, `X-Sonus-Bit-Rate`, merged into
+  `Access-Control-Expose-Headers` when `Origin` is present). Playable lossy originals (e.g. MP3, AAC) are served
+  directly on `lossless` and `veryHigh`; unplayable lossy sources (e.g. WMA/MPC) serve `high` Opus or transcode;
+  pending renditions honour client `format`/`maxBitRate` and transcode pending lossy tiers on the fly. Requests without
+  `sonusQuality` are completely unchanged.
+- **Query endpoints & CLI**: `getSonusRenditions` (ready renditions and EBU R128 track/album loudness for visible songs) and
+  `getSonusLibraryHealth` (admin-only progress counts and failed/warning health-check list). Advertised as `sonusRenditions`
+  version `1` in `getOpenSubsonicExtensions` when enabled. CLI commands: `sonus-server renditions-allow-deletions` (releases
+  held deletions) and `sonus-server renditions-retry-failed` (requeues permanently failed renditions and loudness jobs).
+  A server that makes or checks renditions differently from the one before it (a new `recipe`) requeues them once by
+  itself on its first reconcile, and makes again the ready renditions the change touches.
+- **Sources**: Opus is mono or stereo. A source with more than two channels (a 5.1 FLAC) is downmixed the way the
+  clients downmix the lossless tier themselves (ITU matrix at unity gain, in float), in the Opus renditions and in
+  live `sonusQuality` Opus transcodes alike, resampled to 48 kHz and limited (−1.5 dBFS sample peak, no make-up gain) where
+  the downmix would go over; the lossless tier keeps every channel. A rendition must match the
+  library's duration within 0.1 s, or 1 s for a lossy source, whose duration is the tag reader's estimate.
+
 ## Sonus Connect version 2
 
 One playback session per user, as Spotify Connect has it: the protocol is `docs/protocol/connect.md`, and this server
