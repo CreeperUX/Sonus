@@ -108,7 +108,7 @@
      - 沿用实时 `row.is_admin` 与 `row.token_epoch`；
      - **保留原令牌的 `aud`**，不放宽也不收窄。
    - 新令牌写入响应头 `X-ND-Authorization`，并在 `Access-Control-Expose-Headers: X-ND-Authorization` 中暴露。
-   - `web/src/api/sonus.js` 收到该响应头后自动更新内存里的会话 token。为免慢请求带回的旧令牌覆盖新令牌，按「纪元 → 签发时间」比较，只在新令牌更新时替换；用户名不同（改了自己的用户名）的总是替换。
+   - `web/src/api/sonus.js` 收到该响应头后自动更新内存里的会话 token。为免慢请求带回的旧令牌覆盖新令牌，按「纪元 → 签发时间」比较，只在新令牌更新时替换；纪元和签发的那一秒都相同时，用户名不同（同一秒里改了自己的用户名）的替换。
 5. **`ExtAuth` 与 `DevAutoLoginUsername`**：
    - `/sonus/v1` **不接受**这两种身份。前面的代理如果用 Basic 认证或同站的会话 Cookie，别的网站发一个跨站 `text/plain` 表单也会带上代理的身份；`DevAutoLoginUsername` 则连凭据都不要。
    - 限制：
@@ -217,7 +217,7 @@
 | `DELETE /sonus/v1/users/{id}` | 管理员 | 无需请求体（验证码经请求头 `X-Sonus-OTP` 传入，兼容 JSON 体 `{ code? }`） | `204 No Content` | 要操作者的验证码（决定 5）。禁止自删；禁止删除最后一个管理员；同步断开该用户的 Connect 会话并推 `sessionRevoked`。网页版的确认框提示「他的歌单会一起删」，并提供「先把歌单转给别人」（决定 1，6b 做）。 |
 
 用户名的规则（新建和改名）：
-- 拒绝首尾空格、控制字符（Unicode `Cc`）和格式字符（`Cf`，如零宽空格 U+200B），回 `400 validation_failed`；不悄悄去掉，也不改写。
+- 拒绝首尾空格、控制字符（Unicode `Cc`）、格式字符（`Cf`，如零宽空格 U+200B），以及 `Cf` 之外显示为空白的字符（组合用字形连接符 U+034F、变体选择符、韩文填充符、盲文空白 U+2800、行和段落分隔符），回 `400 validation_failed`；不悄悄去掉，也不改写。
 - 不做 NFC 规范化，照原样保存，和 Go 一致。
 - 按 `server/SECURITY.md`「A name the header cannot carry」，带这些字符的名字的请求会退回给 Go 自己核对密码，等于多出一道门。
 
