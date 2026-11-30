@@ -90,7 +90,9 @@
    - 使用 `server/src/jwt.rs` 的 HS256 校验（只认 `HS256`，校验签名、`exp`、`iat`、`nbf`）。
    - `aud` 必须允许 `native`（明确拒绝 `sonus-2fa-setup`、`sonus-2fa-first-admin` 等受限令牌）。
 2. **每请求实时查库，不信令牌里的旧权限**：
-   - 每次通过 JWT 签名检查后，立即查询数据库 `SELECT id, user_name, name, email, is_admin, token_epoch FROM user WHERE user_name = ?1 COLLATE NOCASE ORDER BY id LIMIT 1`（或优先按 `uid` 查并核对 `id == claims.user_id`）。
+   - 每次通过 JWT 签名检查后，立即查询数据库：令牌带 `uid` 的按 `id = uid` 查，不带的按名字查（`WHERE user_name = ?1 COLLATE NOCASE ORDER BY id LIMIT 1`）。
+     - 按 `uid` 查，管理员改了自己的用户名之后，改名前签发的令牌（例如慢请求带回来的续期）仍然认得他；之后再新建一个用旧名字的用户，也继承不了这个令牌。
+     - `/auth` 认令牌里的用户也照此办理（Go 按名字查，改名前的令牌就谁也认不出了）。
    - 校验 `claims.user_id == row.id`（防同名新号继承旧令牌）与 `claims.epoch == row.token_epoch`（改密/开 2FA 立刻失效）。
    - **以数据库实时 `row.is_admin` 决定权限**，不采信 JWT payload 中签发时的 `adm` 字段：管理员一旦被降权或删号，下一次请求立即 `403` / `401`。
 3. **防 CSRF：身份只来自请求头里的令牌**：
@@ -105,10 +107,11 @@
    - **只有请求本身带了验过的令牌才续期**（和 Go 的 `JWTRefresher` 一样，`navidrome/server/auth.go`）。
    - 续期签发新的 session JWT：
      - 有效期从当前时刻顺延 `SessionTimeout`，默认 48 小时；
-     - 沿用实时 `row.is_admin` 与 `row.token_epoch`；
+     - 用鉴权时读到的 `row.user_name`、`row.is_admin` 与 `row.token_epoch`；
      - **保留原令牌的 `aud`**，不放宽也不收窄。
    - 新令牌写入响应头 `X-ND-Authorization`，并在 `Access-Control-Expose-Headers: X-ND-Authorization` 中暴露。
-   - `web/src/api/sonus.js` 收到该响应头后自动更新内存里的会话 token。为免慢请求带回的旧令牌覆盖新令牌，按「纪元 → 签发时间」比较，只在新令牌更新时替换；纪元和签发的那一秒都相同时，用户名不同（同一秒里改了自己的用户名）的替换。
+   - `web/src/api/sonus.js` 收到该响应头后自动更新内存里的会话 token。为免慢请求带回的旧令牌覆盖新令牌，按「纪元 → 签发时间」比较，只在新令牌更新时替换（令牌里的名字不影响：服务器按 `uid` 认人，下一次续期就带上新名字）。
+   - 收到 `401` 时，只有回应的正是手上这张令牌，才清掉会话；用已被替换的旧令牌发出的请求，用新令牌再发一次。
 5. **`ExtAuth` 与 `DevAutoLoginUsername`**：
    - `/sonus/v1` **不接受**这两种身份。前面的代理如果用 Basic 认证或同站的会话 Cookie，别的网站发一个跨站 `text/plain` 表单也会带上代理的身份；`DevAutoLoginUsername` 则连凭据都不要。
    - 限制：
@@ -138,7 +141,7 @@
      - 操作者没开（两步验证为可选且他没开），就不要求；
      - 错码计入同一个「每账号每小时 10 次」的锁定窗口。
      - 验证码在其余检查都通过之后才核对：输入格式、目标是否存在、用户名是否重名。验证码是一次性的，免得被一个之后才被拒绝的请求白白用掉。
-     - 两步验证为必须时，管理员的会话本来都来自带两步验证的登录。例外是策略改成必须之前就打开、还没过期的会话（最长 `SessionTimeout`）：这样的会话在过期前不会被要求输验证码。
+     - 两步验证为必须时，操作者没开两步验证的，这五种操作一律拒绝（`403 two_factor_setup_required`）。这样的会话只能是策略改成必须之前打开的；会话在使用中会不断续期，不拒绝的话它可以一直不用验证码。`/auth` 自己要验证码的操作也照此拒绝。
    - 验证码放在请求头 `X-Sonus-OTP`，也兼容正文的 `code` 字段。`DELETE` 用请求头，避免代理丢弃 `DELETE` 的正文。
    - 缺码或错码时回 `403`，带 `code: "code_required"` / `"invalid_code"` 和 `"twoFactor": "code"`；超限回 `429 too_many_codes`。
      - 这里和 `/auth` 不同：`/auth` 回的是 401。网页版收到 `/sonus/v1` 的 401 会清掉会话，所以这里用 403。
@@ -217,7 +220,8 @@
 | `DELETE /sonus/v1/users/{id}` | 管理员 | 无需请求体（验证码经请求头 `X-Sonus-OTP` 传入，兼容 JSON 体 `{ code? }`） | `204 No Content` | 要操作者的验证码（决定 5）。禁止自删；禁止删除最后一个管理员；同步断开该用户的 Connect 会话并推 `sessionRevoked`。网页版的确认框提示「他的歌单会一起删」，并提供「先把歌单转给别人」（决定 1，6b 做）。 |
 
 用户名的规则（新建和改名）：
-- 拒绝首尾空格、控制字符（Unicode `Cc`）、格式字符（`Cf`，如零宽空格 U+200B），以及 `Cf` 之外显示为空白的字符（组合用字形连接符 U+034F、变体选择符、韩文填充符、盲文空白 U+2800、行和段落分隔符），回 `400 validation_failed`；不悄悄去掉，也不改写。
+- 拒绝首尾空格、控制字符（Unicode `Cc`）、格式字符（`Cf`，如零宽空格 U+200B）、`Cf` 之外显示为空白的字符（组合用字形连接符 U+034F、变体选择符、蒙古文自由变体选择符、高棉文固有元音、韩文填充符、盲文空白 U+2800、行和段落分隔符），以及普通空格以外的空格（U+00A0、全角空格 U+3000 等，看上去和普通空格一样），回 `400 validation_failed`；不悄悄去掉，也不改写。
+- 拒绝变体选择符的代价：带显示选择符的 emoji（`❤️` 是 U+2764 U+FE0F）和汉字异体字序列也不能用在用户名里。
 - 不做 NFC 规范化，照原样保存，和 Go 一致。
 - 按 `server/SECURITY.md`「A name the header cannot carry」，带这些字符的名字的请求会退回给 Go 自己核对密码，等于多出一道门。
 
