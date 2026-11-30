@@ -72,6 +72,19 @@ enum Code {
     Refused,
 }
 
+/// Why `Auth::check_own_code` refused a request of the management API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnCodeRefusal {
+    /// The account has two-step verification and no code came.
+    Required,
+    /// The code (or recovery code) is not the account's.
+    Invalid,
+    /// Too many wrong codes for this account: none is looked at for a while.
+    TooMany,
+    /// The account's setup could not be read.
+    Failed,
+}
+
 /// How long a request's body may take to arrive: it is a few hundred bytes.
 const BODY_WITHIN: Duration = Duration::from_secs(10);
 
@@ -666,6 +679,29 @@ impl Auth {
     /// What a session alone must not do (hand an app a key, make an app password, reset someone's two-step
     /// verification): for an account with two-step verification, a code from its authenticator, or a recovery code.
     /// An account without it (the policy is `off`, or `optional` and not set up) goes on as it is. Err: the answer.
+    /// `own_code` for the management API (`/sonus/v1`, `admin/mod.rs`): the very same rules and the same count of
+    /// wrong codes per account, so a code refused here and one refused there add up. Ok: the code checked out, or the
+    /// account has no two-step verification.
+    pub fn check_own_code(&self, user: &User, code: &str) -> Result<(), OwnCodeRefusal> {
+        let code = code.trim();
+        match self.two_factor_enabled(user) {
+            Ok(false) => Ok(()),
+            Ok(true) if code.is_empty() => Err(OwnCodeRefusal::Required),
+            Ok(true) => match self.check_code(user, code) {
+                Code::Right => Ok(()),
+                Code::Wrong => {
+                    warn!(username = %user.user_name, "a wrong verification code was sent with a management request");
+                    Err(OwnCodeRefusal::Invalid)
+                }
+                Code::Refused => Err(OwnCodeRefusal::TooMany),
+            },
+            Err(e) => {
+                error!(user = %user.user_name, error = %e, "two-step verification: could not read the user's setup");
+                Err(OwnCodeRefusal::Failed)
+            }
+        }
+    }
+
     fn own_code(&self, user: &User, code: &str) -> Result<(), Reply> {
         match self.two_factor_enabled(user) {
             Ok(false) => Ok(()),

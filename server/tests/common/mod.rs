@@ -76,7 +76,7 @@ pub struct GatewaySetup<'a> {
     pub checks_sign_ins: bool,
     pub subsonic: Option<Subsonic>,
     /// What the gateway answers `/auth` with.
-    pub auth: Option<Auth>,
+    pub auth: Option<Arc<Auth>>,
     /// What the gateway answers `/sonus/v1` with.
     pub admin: Option<Admin>,
     /// What the gateway answers Sonus Connect version 2 with.

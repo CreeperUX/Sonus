@@ -122,17 +122,23 @@ test('user CRUD and admin 2FA methods hit expected endpoints and payloads', asyn
   assert.equal(calls.at(-1).init.method, 'PATCH');
 
   nextResponder = () => mockResponse(204, undefined);
-  await admin.resetPassword('u2', 'pw2');
+  await admin.resetPassword('u2', 'pw2', '111111');
   assert.equal(calls.at(-1).url, `${SERVER}/sonus/v1/users/u2/password`);
   assert.equal(calls.at(-1).init.method, 'PUT');
+  assert.deepEqual(JSON.parse(calls.at(-1).init.body), { newPassword: 'pw2', code: '111111' });
+
+  nextResponder = () => mockResponse(201, { user: { id: 'u3', userName: 'boss' } });
+  await admin.createUser({ userName: 'boss', password: 'pw', isAdmin: true, code: '222222' });
+  assert.deepEqual(JSON.parse(calls.at(-1).init.body), { userName: 'boss', password: 'pw', isAdmin: true, issueEnrolmentCode: false, code: '222222' });
 
   nextResponder = () => mockResponse(200, { enabled: false, mode: 'required', recoveryCodesLeft: 0 });
   await auth.userTwoFactor('u2');
   assert.equal(calls.at(-1).url, `${SERVER}/auth/2fa/users/u2`);
 
   nextResponder = () => mockResponse(200, { enrolmentCode: 'aaaa-bbbb-cccc' });
-  await auth.issueEnrolmentCode('u2');
+  await auth.issueEnrolmentCode('u2', '654321');
   assert.equal(calls.at(-1).url, `${SERVER}/auth/2fa/users/u2/enrolment-code`);
+  assert.deepEqual(JSON.parse(calls.at(-1).init.body), { code: '654321' }, 'the admin\'s own code goes along');
 
   nextResponder = () => mockResponse(200, { enrolmentCode: 'dddd-eeee-ffff' });
   await auth.resetUserTwoFactor('u2', '123456');
@@ -140,7 +146,23 @@ test('user CRUD and admin 2FA methods hit expected endpoints and payloads', asyn
   assert.deepEqual(JSON.parse(calls.at(-1).init.body), { code: '123456' });
 
   nextResponder = () => mockResponse(204, undefined);
-  await admin.deleteUser('u2');
+  await admin.deleteUser('u2', '333333');
   assert.equal(calls.at(-1).url, `${SERVER}/sonus/v1/users/u2`);
   assert.equal(calls.at(-1).init.method, 'DELETE');
+  assert.equal(calls.at(-1).init.headers['X-Sonus-OTP'], '333333', 'a DELETE carries the code in a header');
+  assert.equal(calls.at(-1).init.body, undefined);
+});
+
+test('a renewal older than the token in hand does not replace it', async () => {
+  const auth = createAuthApi(SERVER);
+  const admin = createAdminApi(SERVER);
+  const jwt = iat => `h.${Buffer.from(JSON.stringify({ iat })).toString('base64url')}.s`;
+  nextResponder = () => mockResponse(200, { id: 'u-root', username: 'root', isAdmin: true, token: jwt(100) });
+  await auth.login({ username: 'root', password: 'pw' });
+  nextResponder = () => mockResponse(200, { id: 'u-root' }, { 'X-ND-Authorization': jwt(200) });
+  await admin.me();
+  assert.equal(admin.session.token, jwt(200), 'a newer renewal replaces it');
+  nextResponder = () => mockResponse(200, { id: 'u-root' }, { 'X-ND-Authorization': jwt(150) });
+  await admin.me();
+  assert.equal(admin.session.token, jwt(200), 'an older one (a slow answer from before a password change) does not');
 });

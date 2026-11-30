@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 use super::query::{Order, Page, like_contains};
-use crate::auth::store::{self, Issued};
+use crate::auth::store::{self, NewEnrolmentCode};
 use crate::config::TwoFactor;
 use crate::db::{Db, DbError};
 use crate::secrets::{self, Keys};
@@ -47,6 +47,8 @@ pub enum UserError {
     CannotDeleteSelf,
     CannotDemoteSelf,
     LastAdmin,
+    /// The acting admin is no longer an admin (demoted or deleted while the request ran).
+    NotAdmin,
     UnreadableSecret,
     Random,
     Db(DbError),
@@ -67,6 +69,16 @@ impl From<rusqlite::Error> for UserError {
 impl From<getrandom::Error> for UserError {
     fn from(_: getrandom::Error) -> Self {
         UserError::Random
+    }
+}
+
+impl From<store::StoreError> for UserError {
+    fn from(e: store::StoreError) -> Self {
+        match e {
+            store::StoreError::Db(e) => UserError::Db(e),
+            store::StoreError::Unreadable => UserError::UnreadableSecret,
+            store::StoreError::Random => UserError::Random,
+        }
     }
 }
 
@@ -224,18 +236,56 @@ fn has_control(text: &str) -> bool {
     text.chars().any(|c| c.is_control())
 }
 
+/// Unicode's format characters (general category `Cf`): invisible, so a name with one shows as another
+/// (`root` followed by U+200B reads as `root`).
+fn is_format(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// A user name as it is stored: refused, never quietly changed, when it has spaces at either end, control characters
+/// or invisible format characters (`docs/sonus-admin.md` 3.5); kept as sent otherwise (no NFC), as Go keeps it.
 fn validate_username(raw: &str) -> Result<String, UserError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return Err(UserError::Validation("userName", "Username is required".into()));
     }
-    if trimmed.chars().count() > MAX_TEXT_CHARS {
+    if raw.trim() != raw {
+        return Err(UserError::Validation("userName", "Username must not start or end with spaces".into()));
+    }
+    if raw.chars().count() > MAX_TEXT_CHARS {
         return Err(UserError::Validation("userName", format!("Username must be at most {MAX_TEXT_CHARS} characters")));
     }
-    if has_control(trimmed) {
-        return Err(UserError::Validation("userName", "Username must not contain control characters".into()));
+    if has_control(raw) || raw.chars().any(is_format) {
+        return Err(UserError::Validation("userName", "Username must not contain control or invisible characters".into()));
     }
-    Ok(trimmed.to_string())
+    Ok(raw.to_string())
+}
+
+/// The acting admin, read again inside the write: one demoted or deleted while the request ran writes nothing.
+fn actor_still_admin(tx: &Connection, actor_id: &str) -> rusqlite::Result<bool> {
+    Ok(tx.query_row("SELECT is_admin FROM user WHERE id = ?1", [actor_id], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false))
 }
 
 fn validate_text(field: &'static str, raw: &str) -> Result<String, UserError> {
@@ -507,14 +557,27 @@ pub fn create_user(db: &Db, keys: &Keys, input: CreateUserInput, actor_id: &str,
     let sealed = keys.seal(input.password.as_bytes())?;
     let now = gotime::now_local();
     let is_admin = input.is_admin;
+    // the enrolment code is stored with the user, in one transaction: both or neither
+    let enrolment = if input.issue_enrolment_code && policy == TwoFactor::Required { Some(store::new_enrolment_code(Utc::now())?) } else { None };
+
+    enum Outcome {
+        Created,
+        UsernameTaken,
+        NotAdmin,
+    }
 
     let id_for_tx = new_id.clone();
-    let inserted = db.write_blocking_if(
+    let actor = actor_id.to_string();
+    let to_store = enrolment.clone();
+    let outcome = db.write_blocking_if(
         move |tx| {
+            if !actor_still_admin(tx, &actor)? {
+                return Ok(Outcome::NotAdmin);
+            }
             let clash: Option<String> =
                 tx.query_row("SELECT id FROM user WHERE user_name = ?1 COLLATE NOCASE LIMIT 1", [&user_name], |r| r.get(0)).optional()?;
             if clash.is_some() {
-                return Ok(false);
+                return Ok(Outcome::UsernameTaken);
             }
             // Exact columns Navidrome's `userRepository.Put` writes for a new user.
             tx.execute(
@@ -527,20 +590,19 @@ pub fn create_user(db: &Db, keys: &Keys, input: CreateUserInput, actor_id: &str,
             } else {
                 tx.execute("INSERT OR IGNORE INTO user_library (user_id, library_id) SELECT ?1, id FROM library WHERE default_new_users = 1", [&id_for_tx])?;
             }
-            Ok(true)
+            if let Some(code) = &to_store {
+                code.store(tx, &id_for_tx, &actor)?;
+            }
+            Ok(Outcome::Created)
         },
-        |ok| *ok,
+        |o| matches!(o, Outcome::Created),
     )?;
-    if !inserted {
-        return Err(UserError::UsernameTaken);
+    match outcome {
+        Outcome::Created => {}
+        Outcome::UsernameTaken => return Err(UserError::UsernameTaken),
+        Outcome::NotAdmin => return Err(UserError::NotAdmin),
     }
-
-    let mut enrolment_code = None;
-    if input.issue_enrolment_code && policy == TwoFactor::Required {
-        if let Ok(Issued::Code(code, expires)) = store::issue_enrolment_code(db, &new_id, actor_id, Utc::now()) {
-            enrolment_code = Some((code, gotime::to_json(&expires)));
-        }
-    }
+    let enrolment_code = enrolment.map(|made: NewEnrolmentCode| (made.code, gotime::to_json(&made.expires)));
     let detail = get_user(db, &new_id)?;
     Ok(CreatedUser { user: detail, enrolment_code })
 }
@@ -562,10 +624,14 @@ pub fn update_user(db: &Db, target_id: &str, actor_id: &str, input: UpdateUserIn
         UsernameTaken,
         CannotDemoteSelf,
         LastAdmin,
+        NotAdmin,
     }
 
     let outcome = db.write_blocking_if(
         move |tx| {
+            if !actor_still_admin(tx, &aid)? {
+                return Ok(Outcome::NotAdmin);
+            }
             let current: Option<(String, String, String, bool, i64)> = tx
                 .query_row("SELECT user_name, name, email, is_admin, token_epoch FROM user WHERE id = ?1", [&tid], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
@@ -618,29 +684,41 @@ pub fn update_user(db: &Db, target_id: &str, actor_id: &str, input: UpdateUserIn
         Outcome::UsernameTaken => Err(UserError::UsernameTaken),
         Outcome::CannotDemoteSelf => Err(UserError::CannotDemoteSelf),
         Outcome::LastAdmin => Err(UserError::LastAdmin),
+        Outcome::NotAdmin => Err(UserError::NotAdmin),
     }
 }
 
-/// Resets `target_id`'s password and atomically increments their `token_epoch`, revoking all existing sessions of the
-/// target user. Returns `Some(ActorUpdate)` only when the admin reset their own account.
-pub fn reset_user_password(db: &Db, keys: &Keys, target_id: &str, actor_id: &str, new_password: &str) -> Result<Option<ActorUpdate>, UserError> {
+/// Resets someone else's password (an admin's own goes through `change_own_password`, with the current one) and
+/// atomically increments their `token_epoch`, revoking all their sessions.
+pub fn reset_user_password(db: &Db, keys: &Keys, target_id: &str, actor_id: &str, new_password: &str) -> Result<(), UserError> {
     validate_password("newPassword", new_password)?;
     let sealed = keys.seal(new_password.as_bytes())?;
     let now = gotime::now_local();
     let tid = target_id.to_string();
     let aid = actor_id.to_string();
-    let row: Option<(String, bool, i64)> = db.write_blocking(move |tx| {
-        tx.query_row(
-            "UPDATE user SET password = ?1, updated_at = ?2, token_epoch = token_epoch + 1 WHERE id = ?3 RETURNING user_name, is_admin, token_epoch",
-            params![sealed, now, tid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-    })?;
-    let Some((user_name, is_admin, token_epoch)) = row else {
-        return Err(UserError::NotFound);
-    };
-    if target_id == aid { Ok(Some(ActorUpdate { user_name, is_admin, token_epoch })) } else { Ok(None) }
+
+    enum Outcome {
+        Reset,
+        NotFound,
+        NotAdmin,
+    }
+
+    let outcome = db.write_blocking_if(
+        move |tx| {
+            if !actor_still_admin(tx, &aid)? {
+                return Ok(Outcome::NotAdmin);
+            }
+            let changed =
+                tx.execute("UPDATE user SET password = ?1, updated_at = ?2, token_epoch = token_epoch + 1 WHERE id = ?3", params![sealed, now, tid])?;
+            Ok(if changed == 0 { Outcome::NotFound } else { Outcome::Reset })
+        },
+        |o| matches!(o, Outcome::Reset),
+    )?;
+    match outcome {
+        Outcome::Reset => Ok(()),
+        Outcome::NotFound => Err(UserError::NotFound),
+        Outcome::NotAdmin => Err(UserError::NotAdmin),
+    }
 }
 
 pub fn delete_user(db: &Db, target_id: &str, actor_id: &str) -> Result<(), UserError> {
@@ -648,15 +726,20 @@ pub fn delete_user(db: &Db, target_id: &str, actor_id: &str) -> Result<(), UserE
         return Err(UserError::CannotDeleteSelf);
     }
     let tid = target_id.to_string();
+    let aid = actor_id.to_string();
 
     enum Outcome {
         Deleted,
         NotFound,
         LastAdmin,
+        NotAdmin,
     }
 
     let outcome = db.write_blocking_if(
         move |tx| {
+            if !actor_still_admin(tx, &aid)? {
+                return Ok(Outcome::NotAdmin);
+            }
             let is_admin: Option<bool> = tx.query_row("SELECT is_admin FROM user WHERE id = ?1", [&tid], |r| r.get(0)).optional()?;
             let Some(is_admin) = is_admin else { return Ok(Outcome::NotFound) };
             if is_admin {
@@ -668,6 +751,7 @@ pub fn delete_user(db: &Db, target_id: &str, actor_id: &str) -> Result<(), UserE
             // Explicit cleanup of user_library beside ON DELETE CASCADE, in case a minimal test schema omits the FK.
             tx.execute("DELETE FROM user_library WHERE user_id = ?1", [&tid])?;
             tx.execute("DELETE FROM user WHERE id = ?1", [&tid])?;
+            cleanup_plugin_user_references(tx, &tid);
             Ok(Outcome::Deleted)
         },
         |o| matches!(o, Outcome::Deleted),
@@ -676,5 +760,37 @@ pub fn delete_user(db: &Db, target_id: &str, actor_id: &str) -> Result<(), UserE
         Outcome::Deleted => Ok(()),
         Outcome::NotFound => Err(UserError::NotFound),
         Outcome::LastAdmin => Err(UserError::LastAdmin),
+        Outcome::NotAdmin => Err(UserError::NotAdmin),
+    }
+}
+
+/// Navidrome's `cleanupPluginUserReferences` (`persistence/plugin_cleanup.go`), which its user `Delete` runs after the
+/// delete, outside the foreign keys: the user leaves every plugin's `users` list, and an enabled plugin that needs
+/// users, is not for all users and is left with none is disabled. As in Go a failure is logged and the delete stands
+/// (a statement that fails rolls back alone in SQLite; a test database may have no `plugin` table).
+fn cleanup_plugin_user_references(tx: &Connection, user_id: &str) {
+    let leave = tx.execute(
+        "UPDATE plugin
+         SET users = (SELECT json_group_array(value) FROM json_each(plugin.users) WHERE value != ?1),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE users IS NOT NULL
+           AND users != ''
+           AND EXISTS (SELECT 1 FROM json_each(plugin.users) WHERE value = ?1)",
+        [user_id],
+    );
+    let disable = tx.execute(
+        "UPDATE plugin
+         SET enabled = false,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE enabled = true
+           AND all_users = false
+           AND json_extract(manifest, '$.permissions.users') IS NOT NULL
+           AND (users IS NULL OR users = '' OR users = '[]' OR json_array_length(users) = 0)",
+        [],
+    );
+    for done in [leave, disable] {
+        if let Err(e) = done {
+            tracing::error!(user_id, error = %e, "/sonus/v1 could not clean up plugin references to a deleted user");
+        }
     }
 }

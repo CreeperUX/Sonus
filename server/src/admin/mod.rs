@@ -3,13 +3,22 @@
 //! limits, uniform error & pagination envelopes) plus bootstrap, self-profile/password, and admin user management.
 //!
 //! Security boundary:
-//! - Tokens are read ONLY from `X-ND-Authorization: Bearer <token>`; `Cookie: jwt=…` and `?jwt=…` are ignored so
-//!   cross-site requests cannot ride ambient browser credentials (CSRF defence) and tokens never leak into URLs.
+//! - The caller is who the session token in `X-ND-Authorization: Bearer <token>` says, and nobody else: `Cookie: jwt=…`
+//!   and `?jwt=…` are ignored, and so are a trusted proxy's user header (ExtAuth) and `DevAutoLoginUsername`, which a
+//!   cross-site `text/plain` form would carry along (the web client gets its token from `/auth/login`, which honours
+//!   both). Bodies must be `application/json`. So cross-site requests cannot ride ambient credentials (CSRF), and tokens
+//!   never leak into URLs.
+//! - A session is renewed only for a request that carried a verified token, with that token's audience.
+//! - Deleting a user, resetting someone else's password, making someone admin, creating an admin and issuing an
+//!   enrolment code at creation take the acting admin's own two-step verification code (`Auth::check_own_code`).
 //! - Every authenticated request re-reads the caller's row from SQLite (`id`, `token_epoch`, live `is_admin`); a
 //!   demoted or deleted admin loses access immediately rather than waiting for the JWT to expire.
 //! - Setup-only tokens (`sonus-2fa-setup`, `sonus-2fa-first-admin`) are rejected (`aud` must allow `native`).
 //! - Everything under `/sonus/v1` (including `OPTIONS` preflights and unknown paths) is answered locally and never
 //!   forwarded to Navidrome.
+//!
+//! Ported in part from Navidrome (GPL-3.0), © the Navidrome authors (`server/auth.go`: the authenticator and the
+//! `JWTRefresher`, by way of `auth/mod.rs`).
 
 pub mod query;
 pub mod users;
@@ -29,6 +38,7 @@ use tracing::{error, info, warn};
 
 use crate::auth::ratelimit::{RateLimiter, Verdict};
 use crate::auth::store::{self, User};
+use crate::auth::{Auth, OwnCodeRefusal};
 use crate::config::TwoFactor;
 use crate::connect::Connect;
 use crate::db::Db;
@@ -54,6 +64,9 @@ const ALLOW_HEADERS: &str = "X-ND-Authorization, Content-Type, X-Sonus-OTP";
 const EXPOSE_HEADERS: &str = "X-ND-Authorization";
 
 pub struct Setup {
+    /// The `/auth` routes' service: the acting admin's two-step verification codes are checked by it, so wrong
+    /// codes sent here and there count together.
+    pub auth: Arc<Auth>,
     pub db: Arc<Db>,
     pub keys: Keys,
     pub two_factor: TwoFactor,
@@ -68,13 +81,12 @@ pub struct Setup {
     pub rate_window: Duration,
     pub frame_options: String,
     pub enable_user_editing: bool,
-    /// `DevAutoLoginUsername`, empty when unset.
-    pub auto_login: String,
     /// When present, deleted users' active Connect v2 connections are closed immediately.
     pub connect: Option<Connect>,
 }
 
 pub struct Admin {
+    auth: Arc<Auth>,
     db: Arc<Db>,
     keys: Keys,
     policy: TwoFactor,
@@ -85,7 +97,6 @@ pub struct Admin {
     password_limiter: Option<RateLimiter>,
     frame_options: HeaderValue,
     enable_user_editing: bool,
-    auto_login: String,
     connect: Option<Connect>,
 }
 
@@ -98,8 +109,6 @@ pub struct Request<'a> {
     pub headers: &'a HeaderMap,
     /// The address decided by `trust.rs`.
     pub client: IpAddr,
-    /// Trusted proxy user header (`ExtAuth`), when configured and sent by a trusted proxy.
-    pub proxy_user: Option<&'a [u8]>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -147,8 +156,9 @@ impl Route {
         }
     }
 
-    fn expects_body(&self) -> bool {
-        matches!(self, Route::MePatch | Route::MePassword | Route::UsersCreate | Route::UserPatch(_) | Route::UserPassword(_))
+    /// Routes whose body is read: all but `DELETE` need one; a `DELETE` may carry `{ code }`.
+    fn reads_body(&self) -> bool {
+        matches!(self, Route::MePatch | Route::MePassword | Route::UsersCreate | Route::UserPatch(_) | Route::UserPassword(_) | Route::UserDelete(_))
     }
 }
 
@@ -222,6 +232,29 @@ fn route(method: &Method, path: &str) -> Result<Route, Miss> {
     if allowed.is_empty() { Err(Miss::NotFound) } else { Err(Miss::MethodNotAllowed(allowed)) }
 }
 
+/// Whether a request body is JSON: `Content-Type: application/json`, with no parameter or `charset=utf-8` only. A
+/// cross-site form can only send `text/plain`, `application/x-www-form-urlencoded` or `multipart/form-data`.
+fn json_content_type(headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else { return false };
+    let mut parts = value.split(';').map(str::trim);
+    if !parts.next().is_some_and(|media| media.eq_ignore_ascii_case("application/json")) {
+        return false;
+    }
+    parts.all(|param| param.is_empty() || param.replace(' ', "").eq_ignore_ascii_case("charset=utf-8"))
+}
+
+/// The acting admin's two-step verification code: `X-Sonus-OTP`, or the body's `code`.
+fn sent_code<'a>(headers_code: &'a str, body: Option<&'a Map<String, Value>>) -> Result<&'a str, Reply> {
+    if !headers_code.trim().is_empty() {
+        return Ok(headers_code);
+    }
+    match body.and_then(|map| map.get("code")) {
+        None | Some(Value::Null) => Ok(""),
+        Some(Value::String(code)) => Ok(code),
+        Some(_) => Err(field_err(StatusCode::BAD_REQUEST, "validation_failed", "code", "code must be a string")),
+    }
+}
+
 /// Extracts `Bearer <token>` strictly from `X-ND-Authorization` (never Cookie or query).
 fn bearer(headers: &HeaderMap) -> String {
     let value = headers.get("x-nd-authorization").map(|v| v.as_bytes()).unwrap_or_default();
@@ -284,6 +317,23 @@ fn field_err(status: StatusCode, code: &'static str, field: &'static str, messag
     Reply { status, body: Some(json!({ "error": message.into(), "code": code, "field": field })), renewed_token: None, allow: None }
 }
 
+/// A refused code: 403 with `twoFactor` (where `/auth` answers 401: the web client takes a 401 from `/sonus/v1` for a
+/// lost session), 429 when too many wrong ones were sent.
+fn code_err(refusal: OwnCodeRefusal) -> Reply {
+    let two_factor = |code: &'static str, message: &str| Reply {
+        status: StatusCode::FORBIDDEN,
+        body: Some(json!({ "error": message, "code": code, "twoFactor": "code" })),
+        renewed_token: None,
+        allow: None,
+    };
+    match refusal {
+        OwnCodeRefusal::Required => two_factor("code_required", "Verification code required"),
+        OwnCodeRefusal::Invalid => two_factor("invalid_code", "Invalid verification code"),
+        OwnCodeRefusal::TooMany => err(StatusCode::TOO_MANY_REQUESTS, "too_many_codes", "Too many wrong verification codes; try again later"),
+        OwnCodeRefusal::Failed => err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"),
+    }
+}
+
 fn query_err(e: QueryError) -> Reply {
     field_err(StatusCode::BAD_REQUEST, "invalid_request", e.field, e.message)
 }
@@ -298,6 +348,7 @@ fn user_err(e: UserError) -> Reply {
         UserError::CannotDeleteSelf => err(StatusCode::FORBIDDEN, "cannot_delete_self", "You cannot delete your own account"),
         UserError::CannotDemoteSelf => err(StatusCode::FORBIDDEN, "cannot_demote_self", "You cannot remove your own admin privileges"),
         UserError::LastAdmin => err(StatusCode::FORBIDDEN, "last_admin", "Cannot remove or demote the last admin user"),
+        UserError::NotAdmin => err(StatusCode::FORBIDDEN, "forbidden", "Admin privileges required"),
         UserError::UnreadableSecret => err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Stored credentials cannot be opened"),
         UserError::Random => err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Could not generate random data"),
         UserError::Db(e) => {
@@ -309,13 +360,19 @@ fn user_err(e: UserError) -> Reply {
 
 struct Sent {
     bearer: String,
-    proxy_user: Option<String>,
+    /// `X-Sonus-OTP`: the acting admin's two-step verification code, empty when none.
+    otp: String,
     query: Option<String>,
     address: String,
     body: Bytes,
 }
 
 impl Sent {
+    /// The body of a `DELETE`, which may carry `{ code }` or nothing.
+    fn optional_json_object(&self) -> Result<Option<Map<String, Value>>, Reply> {
+        if self.body.iter().all(u8::is_ascii_whitespace) { Ok(None) } else { self.json_object().map(Some) }
+    }
+
     fn json_object(&self) -> Result<Map<String, Value>, Reply> {
         let value: Value =
             serde_json::from_slice(&self.body).map_err(|_| err(StatusCode::BAD_REQUEST, "invalid_request", "Request body must be valid JSON"))?;
@@ -353,6 +410,7 @@ fn opt_bool(map: &Map<String, Value>, key: &'static str) -> Result<Option<bool>,
 impl Admin {
     pub fn new(setup: Setup) -> Admin {
         Admin {
+            auth: setup.auth,
             db: setup.db,
             keys: setup.keys,
             policy: setup.two_factor,
@@ -363,7 +421,6 @@ impl Admin {
             password_limiter: RateLimiter::new(setup.auth_limit, setup.auth_window),
             frame_options: HeaderValue::from_str(&setup.frame_options).unwrap_or(HeaderValue::from_static("DENY")),
             enable_user_editing: setup.enable_user_editing,
-            auto_login: setup.auto_login,
             connect: setup.connect,
         }
     }
@@ -383,7 +440,20 @@ impl Admin {
             }
         };
 
-        let body_bytes = if found.expects_body() {
+        // Cheap refusals before a body is read: a signed-in route with no token, a body that is not JSON.
+        if found.access() != Access::Public && bearer(request.headers).is_empty() {
+            return self.respond(err(StatusCode::UNAUTHORIZED, "unauthenticated", "Authentication required"), None, request.headers);
+        }
+        let declares_body =
+            request.headers.get(header::CONTENT_LENGTH).is_some_and(|v| v.as_bytes() != b"0") || request.headers.contains_key(header::TRANSFER_ENCODING);
+        if found.reads_body() && declares_body && !json_content_type(request.headers) {
+            return self.respond(
+                err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", "Request body must be application/json"),
+                None,
+                request.headers,
+            );
+        }
+        let body_bytes = if found.reads_body() {
             match read_body(request.headers, body).await {
                 BodyRead::Bytes(bytes) => bytes,
                 BodyRead::TooLarge => {
@@ -402,9 +472,17 @@ impl Admin {
             Bytes::new()
         };
 
+        if !body_bytes.is_empty() && !json_content_type(request.headers) {
+            return self.respond(
+                err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", "Request body must be application/json"),
+                None,
+                request.headers,
+            );
+        }
+
         let sent = Sent {
             bearer: bearer(request.headers),
-            proxy_user: request.proxy_user.map(|name| String::from_utf8_lossy(name).into_owned()),
+            otp: request.headers.get("x-sonus-otp").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string(),
             query: request.query.map(str::to_string),
             address: crate::subsonic::limiter_address(request.client),
             body: body_bytes,
@@ -418,11 +496,11 @@ impl Admin {
     }
 
     fn answer(&self, found: Route, sent: &Sent) -> (Reply, Option<Verdict>) {
-        // 1. Authentication (strictly header-only JWT, live SQLite lookup, setup tokens rejected)
-        let actor = match found.access() {
-            Access::Public => None,
+        // 1. Authentication (the session token alone, live SQLite lookup, setup tokens rejected)
+        let (actor, audience) = match found.access() {
+            Access::Public => (None, Vec::new()),
             Access::SignedIn | Access::Admin => match self.authenticate(sent) {
-                Ok(user) => Some(user),
+                Ok((user, claims)) => (Some(user), claims.audience),
                 Err(reply) => return (reply, None),
             },
         };
@@ -477,7 +555,7 @@ impl Admin {
                         if let Some(a) = &mut actor_for_renewal {
                             a.3 = new_epoch;
                         }
-                        let token = self.sign_session(&user.id, &user.user_name, user.is_admin, new_epoch);
+                        let token = self.sign_session(&user.id, &user.user_name, user.is_admin, new_epoch, &audience);
                         ok(json!({ "token": token }))
                     }
                     Err(reply) => reply,
@@ -509,35 +587,20 @@ impl Admin {
             Route::UserPassword(id) => {
                 let admin = actor.as_ref().expect("admin");
                 match self.user_password(admin, &id, sent) {
-                    Ok(updated_actor) => {
-                        if let (Some(updated), Some(a)) = (updated_actor, &mut actor_for_renewal) {
-                            a.1 = updated.user_name;
-                            a.2 = updated.is_admin;
-                            a.3 = updated.token_epoch;
-                        }
-                        no_content()
-                    }
+                    Ok(()) => no_content(),
                     Err(reply) => reply,
                 }
             }
             Route::UserDelete(id) => {
                 let admin = actor.as_ref().expect("admin");
-                match users::delete_user(&self.db, &id, &admin.id) {
-                    Ok(()) => {
-                        if let Some(connect) = &self.connect {
-                            connect.disconnect_user(&id);
-                        }
-                        info!(actor = %admin.user_name, target_id = %id, "admin deleted user");
-                        no_content()
-                    }
-                    Err(e) => user_err(e),
-                }
+                self.user_delete(admin, &id, sent)
             }
         };
 
-        // 5. Sliding session renewal: refresh valid sessions with current live claims on every response
+        // 5. Sliding session renewal, for the session token the request came with (step 1 took none other): its
+        //    audience kept, the live name, admin flag and epoch.
         if let Some((uid, user_name, is_admin, epoch)) = actor_for_renewal {
-            reply.renewed_token = Some(self.sign_session(&uid, &user_name, is_admin, epoch));
+            reply.renewed_token = Some(self.sign_session(&uid, &user_name, is_admin, epoch, &audience));
         }
 
         (reply, rate)
@@ -545,53 +608,44 @@ impl Admin {
 
     // ------------------------------------------------------------ auth & renewal
 
-    fn authenticate(&self, sent: &Sent) -> Result<User, Reply> {
-        let token = (!sent.bearer.is_empty()).then_some(sent.bearer.as_str());
-        let claims = match token {
-            Some(tok) => match self.signer.verify(tok, Utc::now().timestamp()) {
-                Ok(claims) => Some(claims),
-                Err(_) => return Err(err(StatusCode::UNAUTHORIZED, "unauthenticated", "Authentication required")),
-            },
-            None => None,
-        };
-        let from_token = claims.as_ref().map(|c| c.subject.as_str()).filter(|s| !s.is_empty());
-        let username = if !self.auto_login.is_empty() {
-            self.auto_login.as_str()
-        } else {
-            match from_token.or(sent.proxy_user.as_deref().filter(|n| !n.is_empty())) {
-                Some(name) => name,
-                None => return Err(err(StatusCode::UNAUTHORIZED, "unauthenticated", "Authentication required")),
-            }
-        };
-        let user = match store::find_user(&self.db, &self.keys, username) {
+    /// The caller, by the session token alone (no proxy user, no auto-login: see the module's comment), and the
+    /// token's claims (its audience is kept on renewal).
+    fn authenticate(&self, sent: &Sent) -> Result<(User, Claims), Reply> {
+        let unauthenticated = || err(StatusCode::UNAUTHORIZED, "unauthenticated", "Authentication required");
+        if sent.bearer.is_empty() {
+            return Err(unauthenticated());
+        }
+        let claims = self.signer.verify(&sent.bearer, Utc::now().timestamp()).map_err(|_| unauthenticated())?;
+        if claims.subject.is_empty() {
+            return Err(unauthenticated());
+        }
+        let user = match store::find_user(&self.db, &self.keys, &claims.subject) {
             Ok(Some(user)) => user,
-            Ok(None) => return Err(err(StatusCode::UNAUTHORIZED, "unauthenticated", "Authentication required")),
+            Ok(None) => return Err(unauthenticated()),
             Err(e) => {
                 error!(error = %e, "/sonus/v1 could not look up user");
                 return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"));
             }
         };
-        if let Some(claims) = &claims {
-            if claims.subject.to_lowercase() == user.user_name.to_lowercase() {
-                if let Err(reason) = jwt::check(claims, &user.id, user.token_epoch, jwt::AUDIENCE_NATIVE) {
-                    warn!(user = %claims.subject, ?reason, "/sonus/v1 session token refused");
-                    let code = match reason {
-                        jwt::ClaimError::Revoked => "session_revoked",
-                        _ => "unauthenticated",
-                    };
-                    return Err(err(StatusCode::UNAUTHORIZED, code, "Session is no longer valid"));
-                }
-            }
+        if let Err(reason) = jwt::check(&claims, &user.id, user.token_epoch, jwt::AUDIENCE_NATIVE) {
+            warn!(user = %claims.subject, ?reason, "/sonus/v1 session token refused");
+            let code = match reason {
+                jwt::ClaimError::Revoked => "session_revoked",
+                _ => "unauthenticated",
+            };
+            return Err(err(StatusCode::UNAUTHORIZED, code, "Session is no longer valid"));
         }
-        Ok(user)
+        Ok((user, claims))
     }
 
-    fn sign_session(&self, user_id: &str, user_name: &str, is_admin: bool, token_epoch: i64) -> String {
+    /// A renewed session: Navidrome's `JWTRefresher` keeps the token's claims and moves its expiry; here the name,
+    /// admin flag and epoch are the live ones, and the audience is the token's own.
+    fn sign_session(&self, user_id: &str, user_name: &str, is_admin: bool, token_epoch: i64, audience: &[String]) -> String {
         let now = Utc::now().timestamp();
         self.signer.sign(&Claims {
             issuer: jwt::ISSUER.into(),
             subject: user_name.to_string(),
-            audience: Vec::new(),
+            audience: audience.to_vec(),
             issued_at: now,
             expires_at: now + self.session_timeout.as_secs() as i64,
             user_id: user_id.to_string(),
@@ -656,6 +710,12 @@ impl Admin {
         }
     }
 
+    /// The acting admin's own two-step verification code, for the operations decision 5 names.
+    fn require_code(&self, actor: &User, sent: &Sent, body: Option<&Map<String, Value>>) -> Result<(), Reply> {
+        let code = sent_code(&sent.otp, body)?;
+        self.auth.check_own_code(actor, code).map_err(code_err)
+    }
+
     fn users_create(&self, actor: &User, sent: &Sent) -> Reply {
         let map = match sent.json_object() {
             Ok(m) => m,
@@ -685,6 +745,12 @@ impl Admin {
             Ok(v) => v.unwrap_or(false),
             Err(r) => return r,
         };
+        // making an admin, or an enrolment code, takes the acting admin's code (decision 5)
+        if is_admin || issue_enrolment_code {
+            if let Err(reply) = self.require_code(actor, sent, Some(&map)) {
+                return reply;
+            }
+        }
         let input = CreateUserInput { user_name, name, email, password, is_admin, issue_enrolment_code };
         match users::create_user(&self.db, &self.keys, input, &actor.id, self.policy) {
             Ok(made) => {
@@ -709,17 +775,59 @@ impl Admin {
             email: opt_str(&map, "email")?,
             is_admin: opt_bool(&map, "isAdmin")?,
         };
+        // making someone admin takes the acting admin's code (decision 5); an admin edited as an admin does not
+        if input.is_admin == Some(true) {
+            let target = users::get_user(&self.db, target_id).map_err(user_err)?;
+            if !target.summary.is_admin {
+                self.require_code(actor, sent, Some(&map))?;
+            }
+        }
+        let changed: Vec<&str> =
+            [("userName", input.user_name.is_some()), ("name", input.name.is_some()), ("email", input.email.is_some()), ("isAdmin", input.is_admin.is_some())]
+                .into_iter()
+                .filter_map(|(field, sent)| sent.then_some(field))
+                .collect();
         let res = users::update_user(&self.db, target_id, &actor.id, input).map_err(user_err)?;
-        info!(actor = %actor.user_name, target_id, "admin updated user");
+        info!(actor = %actor.user_name, target_id, fields = ?changed, "admin updated user");
         Ok(res)
     }
 
-    fn user_password(&self, actor: &User, target_id: &str, sent: &Sent) -> Result<Option<users::ActorUpdate>, Reply> {
+    /// Someone else's password, with the acting admin's code (decision 5); an admin's own goes through
+    /// `/me/password`, with the current one, as Go's `validatePasswordChange` asks.
+    fn user_password(&self, actor: &User, target_id: &str, sent: &Sent) -> Result<(), Reply> {
+        if target_id == actor.id {
+            return Err(err(StatusCode::FORBIDDEN, "use_me_password", "Change your own password with PUT /sonus/v1/me/password"));
+        }
         let map = sent.json_object()?;
         let new_pw = req_str(&map, "newPassword")?;
-        let res = users::reset_user_password(&self.db, &self.keys, target_id, &actor.id, &new_pw).map_err(user_err)?;
+        self.require_code(actor, sent, Some(&map))?;
+        users::reset_user_password(&self.db, &self.keys, target_id, &actor.id, &new_pw).map_err(user_err)?;
         info!(actor = %actor.user_name, target_id, "admin reset user password");
-        Ok(res)
+        Ok(())
+    }
+
+    /// Deletes a user, with the acting admin's code (decision 5), and closes their Connect connections.
+    fn user_delete(&self, actor: &User, target_id: &str, sent: &Sent) -> Reply {
+        let map = match sent.optional_json_object() {
+            Ok(map) => map,
+            Err(reply) => return reply,
+        };
+        if target_id == actor.id {
+            return user_err(UserError::CannotDeleteSelf);
+        }
+        if let Err(reply) = self.require_code(actor, sent, map.as_ref()) {
+            return reply;
+        }
+        match users::delete_user(&self.db, target_id, &actor.id) {
+            Ok(()) => {
+                if let Some(connect) = &self.connect {
+                    connect.disconnect_user(target_id);
+                }
+                info!(actor = %actor.user_name, target_id, "admin deleted user");
+                no_content()
+            }
+            Err(e) => user_err(e),
+        }
     }
 
     // ------------------------------------------------------------ HTTP responses
@@ -821,6 +929,44 @@ mod tests {
         assert_eq!(found("DELETE", "/users"), Err(Miss::MethodNotAllowed(vec!["GET", "POST"])));
         assert_eq!(found("POST", "/users/u1"), Err(Miss::MethodNotAllowed(vec!["GET", "PATCH", "DELETE"])));
         assert_eq!(found("POST", "/users/u1/password"), Err(Miss::MethodNotAllowed(vec!["PUT"])));
+    }
+
+    #[test]
+    fn a_body_is_json_or_refused() {
+        let with = |value: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(value));
+            json_content_type(&h)
+        };
+        for ok in
+            ["application/json", "Application/JSON", "application/json; charset=utf-8", "application/json;charset=UTF-8", "application/json; charset = utf-8"]
+        {
+            assert!(with(ok), "{ok}");
+        }
+        // what a cross-site form can send, and near misses
+        for refused in [
+            "text/plain",
+            "application/x-www-form-urlencoded",
+            "multipart/form-data; boundary=x",
+            "application/json; charset=latin1",
+            "application/jsonx",
+            "application/json+evil",
+            "text/json",
+            "",
+        ] {
+            assert!(!with(refused), "{refused}");
+        }
+        assert!(!json_content_type(&HeaderMap::new()), "no content type");
+    }
+
+    #[test]
+    fn the_code_comes_from_the_header_or_the_body() {
+        let body: Map<String, Value> = serde_json::from_str(r#"{"code":"from-body"}"#).unwrap();
+        assert_eq!(sent_code("from-header", Some(&body)).ok(), Some("from-header"), "the header first");
+        assert_eq!(sent_code("", Some(&body)).ok(), Some("from-body"));
+        assert_eq!(sent_code("  ", None).ok(), Some(""), "none: empty, asked for by check_own_code");
+        let wrong: Map<String, Value> = serde_json::from_str(r#"{"code":123456}"#).unwrap();
+        assert!(sent_code("", Some(&wrong)).is_err(), "a code is a string");
     }
 
     #[test]

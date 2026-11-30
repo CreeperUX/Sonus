@@ -114,8 +114,8 @@ impl Gateway {
     }
 
     /// Gives the gateway what it answers the `/auth` routes with. Once: a second call changes nothing.
-    pub fn set_auth(&self, auth: Auth) {
-        let _ = self.inner.auth.set(Arc::new(auth));
+    pub fn set_auth(&self, auth: impl Into<Arc<Auth>>) {
+        let _ = self.inner.auth.set(auth.into());
     }
 
     /// Gives the gateway what it answers `/sonus/v1` with. Once: a second call changes nothing.
@@ -233,14 +233,8 @@ impl Gateway {
             }
             Some(Local::Admin(rest)) => {
                 let Some(admin) = self.inner.admin.get() else { return starting() };
-                let request = admin::Request {
-                    method: &parts.method,
-                    path: &rest,
-                    query: parts.uri.query(),
-                    headers: &headers,
-                    client,
-                    proxy_user: user.as_ref().map(|name| name.as_bytes()),
-                };
+                // no trusted proxy's user here: `/sonus/v1` takes its identity from the session token alone
+                let request = admin::Request { method: &parts.method, path: &rest, query: parts.uri.query(), headers: &headers, client };
                 let response = admin.handle(request, body).await;
                 debug!(%method, path, status = response.status().as_u16(), ms = started.elapsed().as_millis() as u64, %client, "answered here");
                 return response;

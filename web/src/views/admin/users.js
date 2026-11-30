@@ -101,11 +101,16 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
     const fEmail = UI.createTextField(form, { label: M.email, name: 'new-email', type: 'email', autocomplete: 'off', maxLength: 255 }, S);
     const fPass = UI.createTextField(form, { label: L.password, name: 'new-password', type: 'password', reveal: true, autocomplete: 'new-password' }, S);
     let isAdmin = false;
-    UI.createSwitch(form, { label: M.adminRole, checked: false, onChange: e => { isAdmin = e.checked; } }, S);
+    UI.createSwitch(form, { label: M.adminRole, checked: false, onChange: e => { isAdmin = e.checked; showCode(); } }, S);
     let issueEnrol = boot?.twoFactorMode === 'required';
     if (boot?.twoFactorMode === 'required') {
-      UI.createSwitch(form, { label: M.issueEnrolOnCreate, checked: issueEnrol, onChange: e => { issueEnrol = e.checked; } }, S);
+      UI.createSwitch(form, { label: M.issueEnrolOnCreate, checked: issueEnrol, onChange: e => { issueEnrol = e.checked; showCode(); } }, S);
     }
+    // making an admin, or an enrolment code, takes your own code (when you have two-step verification)
+    const needsCode = () => isAdmin || issueEnrol;
+    const fCode = me.twoFactorEnabled ? codeField(form, { UI, S, label: L.code, description: M.adminCodeForCreate }) : null;
+    function showCode() { if (fCode) fCode.root.hidden = !needsCode(); }
+    showCode();
     const alert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
     const btns = h('div', { class: 'cm-login-actions' });
     form.append(alert, btns);
@@ -131,6 +136,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
           password,
           isAdmin,
           issueEnrolmentCode: issueEnrol,
+          code: needsCode() ? fCode?.value.trim() || undefined : undefined,
         });
         if (!res || !alive()) return;
         toggleCreate(false);
@@ -212,28 +218,16 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
     };
     const bEdit = UI.createButton(btns, { label: M.edit, variant: state.open?.id === u.id && state.open?.mode === 'edit' ? 'primary' : 'secondary', onClick: () => toggle('edit') }, S);
     bEdit.element.setAttribute('aria-label', M.editX(u.userName));
-    const bPw = UI.createButton(btns, { label: M.resetPassword, variant: state.open?.id === u.id && state.open?.mode === 'password' ? 'primary' : 'secondary', onClick: () => toggle('password') }, S);
-    bPw.element.setAttribute('aria-label', M.resetPasswordX(u.userName));
+    // one's own password is changed on the account page, with the current one
+    if (!isSelf) {
+      const bPw = UI.createButton(btns, { label: M.resetPassword, variant: state.open?.id === u.id && state.open?.mode === 'password' ? 'primary' : 'secondary', onClick: () => toggle('password') }, S);
+      bPw.element.setAttribute('aria-label', M.resetPasswordX(u.userName));
+    }
     const b2fa = UI.createButton(btns, { label: A.twoStep, variant: state.open?.id === u.id && state.open?.mode === '2fa' ? 'primary' : 'secondary', onClick: () => toggle('2fa') }, S);
     b2fa.element.setAttribute('aria-label', M.twoFactorX(u.userName));
     if (!isSelf) {
-      const bDel = UI.createButton(btns, {
-        label: M.delete,
-        variant: 'danger',
-        onClick: async () => {
-          if (!await UI.confirm({ title: M.deleteConfirm(u.userName), message: M.deleteMsg, confirmLabel: M.delete, danger: true }, S)) return;
-          try {
-            await guard(admin.deleteUser)(u.id);
-            if (!alive()) return;
-            if (state.open?.id === u.id) state.open = null;
-            UI.toast({ kind: 'ok', message: M.userDeleted(u.userName) }, S);
-            if (state.items.length === 1 && state.offset > 0) state.offset = Math.max(0, state.offset - PAGE_SIZE);
-            await load();
-          } catch (err) {
-            UI.toast({ kind: 'fail', message: err.message }, S);
-          }
-        },
-      }, S);
+      // deleting is confirmed in the row's drawer, where your own code is asked for
+      const bDel = UI.createButton(btns, { label: M.delete, variant: 'danger', onClick: () => toggle('delete') }, S);
       bDel.element.setAttribute('aria-label', M.deleteX(u.userName));
     }
 
@@ -245,6 +239,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
       if (state.open.mode === 'edit') mountEdit(drawer, u, isSelf);
       else if (state.open.mode === 'password') mountPassword(drawer, u);
       else if (state.open.mode === '2fa') mountTwoFactor(drawer, u);
+      else if (state.open.mode === 'delete') mountDelete(drawer, u);
     }
     return li;
   }
@@ -255,13 +250,17 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
     const fUser = UI.createTextField(form, { label: L.user, value: u.userName, name: 'edit-username', autocomplete: 'off', required: true, maxLength: 255 }, S);
     const fName = UI.createTextField(form, { label: M.displayName, value: u.name, name: 'edit-name', autocomplete: 'off', maxLength: 255 }, S);
     const fEmail = UI.createTextField(form, { label: M.email, value: u.email, name: 'edit-email', type: 'email', autocomplete: 'off', maxLength: 255 }, S);
-    let isAdmin = !!u.isAdmin;
+    const wasAdmin = !!u.isAdmin;
+    let isAdmin = wasAdmin;
     UI.createSwitch(form, {
       label: isSelf ? M.adminRoleSelfHint : M.adminRole,
       checked: isAdmin,
       disabled: isSelf,
-      onChange: e => { isAdmin = e.checked; },
+      onChange: e => { isAdmin = e.checked; if (fCode) fCode.root.hidden = !(isAdmin && !wasAdmin); },
     }, S);
+    // making someone an admin takes your own code (when you have two-step verification)
+    const fCode = !isSelf && !wasAdmin && me.twoFactorEnabled ? codeField(form, { UI, S, label: L.code, description: M.adminCodeForPromote }) : null;
+    if (fCode) fCode.root.hidden = true;
     const alert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
     const btns = h('div', { class: 'cm-login-actions' });
     form.append(alert, btns);
@@ -279,6 +278,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
           name: fName.value.trim(),
           email: fEmail.value.trim(),
           ...(isSelf ? {} : { isAdmin }),
+          ...(fCode && isAdmin && !wasAdmin && fCode.value.trim() ? { code: fCode.value.trim() } : {}),
         });
         if (!updated || !alive()) return;
         state.open = null;
@@ -298,6 +298,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
     const form = h('form', { class: 'cm-login-form cm-admin-form', novalidate: '' });
     drawer.append(h('h3', { class: 'cm-admin-sub' }, M.resetPasswordX(u.userName)), h('p', { class: 'cm-set-intro' }, M.resetPasswordIntro), form);
     const fPass = UI.createTextField(form, { label: M.newPassword, name: 'reset-password', type: 'password', reveal: true, autocomplete: 'new-password' }, S);
+    const fCode = me.twoFactorEnabled ? codeField(form, { UI, S, label: L.code, description: M.adminCodeForPassword }) : null;
     const alert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
     const btns = h('div', { class: 'cm-login-actions' });
     form.append(alert, btns);
@@ -309,7 +310,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
       if (!fPass.value) { alert.textContent = M.passwordRequired; alert.hidden = false; fPass.input.focus(); return; }
       save.update({ busy: true });
       try {
-        await guard(admin.resetPassword)(u.id, fPass.value);
+        await guard(admin.resetPassword)(u.id, fPass.value, fCode?.value.trim() || undefined);
         if (!alive()) return;
         state.open = null;
         UI.toast({ kind: 'ok', message: M.passwordReset(u.userName) }, S);
@@ -322,6 +323,37 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
       }
     });
     fPass.input.focus();
+  }
+
+  function mountDelete(drawer, u) {
+    const form = h('form', { class: 'cm-login-form cm-admin-form', novalidate: '' });
+    drawer.append(h('h3', { class: 'cm-admin-sub' }, M.deleteConfirm(u.userName)), h('p', { class: 'cm-set-intro' }, M.deleteMsg), form);
+    const fCode = me.twoFactorEnabled ? codeField(form, { UI, S, label: L.code, description: M.adminCodeForDelete }) : null;
+    const alert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
+    const btns = h('div', { class: 'cm-login-actions' });
+    form.append(alert, btns);
+    const submit = UI.createButton(btns, { label: M.delete, variant: 'danger', type: 'submit' }, S);
+    UI.createButton(btns, { label: L.cancel, variant: 'ghost', onClick: () => { state.open = null; renderList(); } }, S);
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      alert.hidden = true;
+      submit.update({ busy: true });
+      try {
+        await guard(admin.deleteUser)(u.id, fCode?.value.trim() || undefined);
+        if (!alive()) return;
+        state.open = null;
+        UI.toast({ kind: 'ok', message: M.userDeleted(u.userName) }, S);
+        if (state.items.length === 1 && state.offset > 0) state.offset = Math.max(0, state.offset - PAGE_SIZE);
+        await load();
+      } catch (err) {
+        if (!form.isConnected) return;
+        alert.textContent = err.message;
+        alert.hidden = false;
+        submit.update({ busy: false });
+        fCode?.input.focus();
+      }
+    });
+    (fCode?.input ?? submit.element).focus();
   }
 
   function mountTwoFactor(drawer, u) {
@@ -352,14 +384,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
           UI.createButton(btns, {
             label: M.issueEnrol,
             variant: 'primary',
-            onClick: async () => {
-              try {
-                const issued = await guard(auth.issueEnrolmentCode)(u.id);
-                if (!issued || !alive()) return;
-                showCodeBanner(M.enrolCreated(u.userName), issued.enrolmentCode, issued.expiresAt);
-                await load();
-              } catch (err) { UI.toast({ kind: 'fail', message: err.message }, S); }
-            },
+            onClick: () => askEnrolCode(),
           }, S);
         }
         if (info.enabled) {
@@ -371,6 +396,44 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
         }
         UI.createButton(btns, { label: L.cancel, variant: 'ghost', onClick: () => { state.open = null; renderList(); } }, S);
       };
+
+      // an enrolment code takes your own code (when you have two-step verification), as a reset does
+      async function issueEnrol(code) {
+        const issued = await guard(auth.issueEnrolmentCode)(u.id, code);
+        if (!issued || !alive()) return;
+        showCodeBanner(M.enrolCreated(u.userName), issued.enrolmentCode, issued.expiresAt);
+        state.open = null;
+        await load();
+      }
+      function askEnrolCode() {
+        if (!me.twoFactorEnabled) {
+          issueEnrol().catch(err => UI.toast({ kind: 'fail', message: err.message }, S));
+          return;
+        }
+        const form = h('form', { class: 'cm-login-form', novalidate: '' });
+        statusBox.replaceChildren(form);
+        const fCode = codeField(form, { UI, S, label: L.code, description: M.adminCodeForEnrol });
+        const alert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
+        const btns = h('div', { class: 'cm-login-actions' });
+        form.append(alert, btns);
+        const submit = UI.createButton(btns, { label: M.issueEnrol, variant: 'primary', type: 'submit' }, S);
+        UI.createButton(btns, { label: L.cancel, variant: 'ghost', onClick: draw }, S);
+        form.addEventListener('submit', async e => {
+          e.preventDefault();
+          alert.hidden = true;
+          submit.update({ busy: true });
+          try {
+            await issueEnrol(fCode.value.trim() || undefined);
+          } catch (err) {
+            if (!form.isConnected) return;
+            alert.textContent = err.message;
+            alert.hidden = false;
+            submit.update({ busy: false });
+            fCode.input.focus();
+          }
+        });
+        fCode.input.focus();
+      }
 
       function askResetCode() {
         const form = h('form', { class: 'cm-login-form', novalidate: '' });

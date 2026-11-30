@@ -679,7 +679,7 @@ for (const [engine, launch] of engines) {
             const target = st.users.find(x => x.id === decodeURIComponent(adm2fa[1]));
             if (!target) return json(404, { error: 'User not found' });
             if (!adm2fa[2] && m === 'GET') return json(200, { mode: st.mode, enabled: !!target.twoFactorEnabled, recoveryCodesLeft: target.twoFactorEnabled ? 10 : 0, ...(target.hasPendingEnrolment ? { enrolmentExpiresAt: new Date(Date.now() + 7 * 86400e3).toISOString() } : {}) });
-            if (adm2fa[2] === '/enrolment-code' && m === 'POST') { target.hasPendingEnrolment = true; return json(200, { enrolmentCode: 'qwer-tyui-opas', expiresAt: new Date(Date.now() + 7 * 86400e3).toISOString() }); }
+            if (adm2fa[2] === '/enrolment-code' && m === 'POST') { const refused = ownCode(); if (refused) return refused; target.hasPendingEnrolment = true; return json(200, { enrolmentCode: 'qwer-tyui-opas', expiresAt: new Date(Date.now() + 7 * 86400e3).toISOString() }); }
             if (adm2fa[2] === '/reset' && m === 'POST') { const refused = ownCode(); if (refused) return refused; target.twoFactorEnabled = false; target.hasPendingEnrolment = st.mode === 'required'; return json(200, st.mode === 'required' ? { enrolmentCode: 'zxcv-bnml-kjhg', expiresAt: new Date(Date.now() + 7 * 86400e3).toISOString() } : {}); }
           }
           if (path === '/app-passwords' && m === 'GET') return json(200, st.apps);
@@ -705,6 +705,13 @@ for (const [engine, launch] of engines) {
           if (req.headers()['x-nd-authorization'] !== `Bearer ${JWT}`) return json(401, { error: 'Authentication required', code: 'unauthenticated' });
           const me = st.users[0]; me.isAdmin = !!st.isAdmin; me.twoFactorEnabled = !!st.enabled;
           const renew = { 'X-ND-Authorization': JWT };
+          // as the server (docs/sonus-admin.md 3.2, decision 5): the acting admin's own code, from X-Sonus-OTP or the
+          // body, for an account with two-step verification; 403 with twoFactor when it is missing or wrong
+          const otp = req.headers()['x-sonus-otp'] || body.code;
+          const recovery = st.recovery ?? [];
+          const otpOk = c => c === CODE || (recovery.includes(c) && recovery.splice(recovery.indexOf(c), 1));
+          const ownCode = () => (!st.enabled || otpOk(otp) ? null
+            : json(403, { error: otp ? 'Invalid verification code' : 'Verification code required', code: otp ? 'invalid_code' : 'code_required', twoFactor: 'code' }, renew));
           if (path === '/me' && m === 'GET') return json(200, { ...me, canEditProfile: true }, renew);
           if (path === '/me' && m === 'PATCH') { if (body.name !== undefined) me.name = body.name; if (body.email !== undefined) me.email = body.email; return json(200, { ...me, canEditProfile: true }, renew); }
           if (path === '/me/password' && m === 'PUT') return json(200, { token: JWT }, renew);
@@ -716,6 +723,7 @@ for (const [engine, launch] of engines) {
           }
           if (path === '/users' && m === 'POST') {
             if (st.users.some(u => u.userName.toLowerCase() === String(body.userName || '').toLowerCase())) return json(409, { error: 'Username is already taken', code: 'username_taken', field: 'userName' }, renew);
+            if (body.isAdmin || body.issueEnrolmentCode) { const refused = ownCode(); if (refused) return refused; }
             const made = { id: `u${++st.userSeq}`, userName: body.userName, name: body.name || body.userName, email: body.email || '', isAdmin: !!body.isAdmin, lastLoginAt: null, lastAccessAt: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), twoFactorEnabled: false, hasPendingEnrolment: !!(body.issueEnrolmentCode && st.mode === 'required'), appPasswordCount: 0, playerCount: 0 };
             st.users.push(made);
             return json(201, { user: made, ...(made.hasPendingEnrolment ? { enrolmentCode: 'abcd-efgh-jkmn', enrolmentExpiresAt: new Date(Date.now() + 7 * 86400e3).toISOString() } : {}) }, renew);
@@ -727,15 +735,21 @@ for (const [engine, launch] of engines) {
             const target = st.users[idx];
             if (!uMatch[2] && m === 'GET') return json(200, target, renew);
             if (!uMatch[2] && m === 'PATCH') {
+              if (body.isAdmin === true && !target.isAdmin) { const refused = ownCode(); if (refused) return refused; }
               if (body.userName !== undefined) target.userName = body.userName;
               if (body.name !== undefined) target.name = body.name;
               if (body.email !== undefined) target.email = body.email;
               if (body.isAdmin !== undefined) target.isAdmin = !!body.isAdmin;
               return json(200, target, renew);
             }
-            if (uMatch[2] === '/password' && m === 'PUT') return json(204, undefined, renew);
+            if (uMatch[2] === '/password' && m === 'PUT') {
+              if (uid === me.id) return json(403, { error: 'Use /me/password', code: 'use_me_password' }, renew);
+              const refused = ownCode(); if (refused) return refused;
+              return json(204, undefined, renew);
+            }
             if (!uMatch[2] && m === 'DELETE') {
               if (uid === me.id) return json(403, { error: 'Cannot delete self', code: 'cannot_delete_self' }, renew);
+              const refused = ownCode(); if (refused) return refused;
               st.users.splice(idx, 1);
               return json(204, undefined, renew);
             }
@@ -904,6 +918,14 @@ for (const [engine, launch] of engines) {
         await p2.locator('.cm-admin-editor').getByLabel('用户名').fill('bob');
         await p2.locator('.cm-admin-editor').getByLabel('显示名称').fill('Bob Listener');
         await p2.locator('.cm-admin-editor').getByLabel('密码', { exact: true }).fill('bob-secret-1');
+        // an enrolment code is asked for: it takes the admin's own code (a wrong one first)
+        if (st.enabled) {
+          await p2.locator('.cm-admin-editor').getByLabel('验证码').fill('000000');
+          await p2.locator('.cm-admin-editor').getByRole('button', { name: '创建', exact: true }).click();
+          await until(async () => (await p2.locator('.cm-admin-editor .cm-login-error:not([hidden])').count()) > 0, 'a wrong code is refused');
+          assert((await p2.locator('.cm-admin-row').count()) === 1, 'nobody made with a wrong code');
+          await p2.locator('.cm-admin-editor').getByLabel('验证码').fill(CODE);
+        }
         await p2.locator('.cm-admin-editor').getByRole('button', { name: '创建', exact: true }).click();
         await until(async () => (await p2.locator('.cm-admin-row').count()) === 2, 'new user listed');
         await until(async () => (await p2.locator('.cm-made .cm-secret').count()) && (await p2.locator('.cm-made .cm-secret').textContent()) === 'abcd-efgh-jkmn', 'one-time enrolment code shown');
@@ -917,6 +939,7 @@ for (const [engine, launch] of engines) {
         // Reset password
         await p2.getByRole('button', { name: '重设密码：bob' }).click();
         await p2.locator('.cm-admin-drawer').getByLabel('新密码', { exact: true }).fill('bob-secret-2');
+        if (st.enabled) await p2.locator('.cm-admin-drawer').getByLabel('验证码').fill(CODE);
         await p2.locator('.cm-admin-drawer').getByRole('button', { name: '重设密码', exact: true }).click();
         await until(async () => (await p2.locator('.cm-admin-drawer').count()) === 0, 'password drawer closed');
 
@@ -928,9 +951,19 @@ for (const [engine, launch] of engines) {
         const phoneAxe = await axe(p2); assert(!phoneAxe.length, phoneAxe.join(' | '));
         await p2.setViewportSize({ width: 1280, height: 800 });
 
-        // Delete user via confirmation dialog
+        // An enrolment code from bob's two-step verification: the admin's own code first
+        await p2.getByRole('button', { name: 'bob 的两步验证' }).click();
+        await p2.locator('.cm-admin-drawer').getByRole('button', { name: '生成绑定码', exact: true }).click();
+        if (st.enabled) {
+          await p2.locator('.cm-admin-drawer').getByLabel('验证码').fill(CODE);
+          await p2.locator('.cm-admin-drawer').getByRole('button', { name: '生成绑定码', exact: true }).click();
+        }
+        await until(async () => (await p2.locator('.cm-made .cm-secret').count()) && (await p2.locator('.cm-made .cm-secret').textContent()) === 'qwer-tyui-opas', 'enrolment code shown');
+
+        // Delete user: confirmed in the row's drawer, with the admin's own code
         await p2.getByRole('button', { name: '删除 bob' }).click();
-        await p2.getByRole('alertdialog').getByRole('button', { name: '删除', exact: true }).click();
+        if (st.enabled) await p2.locator('.cm-admin-drawer').getByLabel('验证码').fill(CODE);
+        await p2.locator('.cm-admin-drawer').getByRole('button', { name: '删除', exact: true }).click();
         await until(async () => (await p2.locator('.cm-admin-row').count()) === 1, 'deleted user removed');
       });
       await cx2.close();

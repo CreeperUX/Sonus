@@ -28,7 +28,7 @@ use crate::subsonic::{Setup, Subsonic};
 /// What the gateway answers its own routes with.
 pub struct Local {
     pub subsonic: Subsonic,
-    pub auth: Auth,
+    pub auth: Arc<Auth>,
     pub admin: Admin,
     pub connect: Connect,
     pub library: Library,
@@ -108,7 +108,7 @@ pub async fn local(shared: &Shared, upstream: &Uri, base_path: &str) -> Result<L
         base_path: base_path.to_string(),
         public_signer,
     });
-    let auth = Auth::new(auth::Setup {
+    let auth = Arc::new(Auth::new(auth::Setup {
         db: opened.clone(),
         keys: keys.clone(),
         two_factor: shared.two_factor,
@@ -120,8 +120,9 @@ pub async fn local(shared: &Shared, upstream: &Uri, base_path: &str) -> Result<L
         frame_options: shared.frame_options.clone(),
         enable_gravatar: shared.enable_gravatar,
         auto_login: shared.dev_auto_login_username.clone(),
-    });
+    }));
     let admin = Admin::new(admin::Setup {
+        auth: auth.clone(),
         db: opened.clone(),
         keys,
         two_factor: shared.two_factor,
@@ -134,7 +135,6 @@ pub async fn local(shared: &Shared, upstream: &Uri, base_path: &str) -> Result<L
         rate_window: admin::DEFAULT_RATE_WINDOW,
         frame_options: shared.frame_options.clone(),
         enable_user_editing: shared.enable_user_editing,
-        auto_login: shared.dev_auto_login_username.clone(),
         connect: Some(connect.clone()),
     });
     Ok(Local { subsonic, auth, admin, connect, library, db: opened })

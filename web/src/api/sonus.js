@@ -144,7 +144,7 @@ export function createAuthApi(server) {
 
     // admin-only two-step verification controls for another user (already served by Rust /auth)
     userTwoFactor: id => call('GET', `/2fa/users/${encodeURIComponent(id)}`),
-    issueEnrolmentCode: id => call('POST', `/2fa/users/${encodeURIComponent(id)}/enrolment-code`),
+    issueEnrolmentCode: (id, code) => call('POST', `/2fa/users/${encodeURIComponent(id)}/enrolment-code`, code ? { code } : {}),
     resetUserTwoFactor: (id, code) => call('POST', `/2fa/users/${encodeURIComponent(id)}/reset`, code ? { code } : {}),
 
     appPasswords: () => call('GET', '/app-passwords').then(list => list ?? []),
@@ -172,11 +172,21 @@ function queryString(params) {
  * The `/sonus/v1` management routes of one server, sharing the in-memory web session with `createAuthApi`.
  * @param {string} server  The server's address (with its base path), no trailing slash.
  */
+/** When a session token was issued (its `iat`, in seconds), 0 when it cannot be read. */
+function issuedAt(token) {
+  try {
+    const part = String(token).split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    return Number(JSON.parse(atob(part + '='.repeat((4 - (part.length % 4)) % 4))).iat) || 0;
+  } catch {
+    return 0;
+  }
+}
+
 export function createAdminApi(server) {
   const base = normalizeBase(server);
-  async function call(method, path, body, { auth = true } = {}) {
+  async function call(method, path, body, { auth = true, headers: extra = {} } = {}) {
     const bearer = auth ? sessions.get(base)?.token : '';
-    const headers = {};
+    const headers = { ...extra };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (bearer) headers['X-ND-Authorization'] = `Bearer ${bearer}`;
     let res;
@@ -191,7 +201,10 @@ export function createAdminApi(server) {
     }
     const renewed = res.headers?.get?.('X-ND-Authorization');
     if (renewed && sessions.has(base)) {
-      sessions.get(base).token = renewed;
+      // a slow answer to an earlier request can bring back an older renewal (from before a password change, whose
+      // epoch is gone): it replaces the token in hand only when it was issued later
+      const s = sessions.get(base), renewedAt = issuedAt(renewed), heldAt = issuedAt(s.token);
+      if (!renewedAt || !heldAt || renewedAt > heldAt) s.token = renewed;
     }
     let data = null;
     try { data = await res.json(); } catch { /* 204, or not JSON */ }
@@ -234,7 +247,9 @@ export function createAdminApi(server) {
 
     users: ({ limit, offset, sort, order, q } = {}) => call('GET', `/users${queryString({ limit, offset, sort, order, q })}`),
     user: id => call('GET', `/users/${encodeURIComponent(id)}`),
-    createUser: ({ userName, name, email, password, isAdmin = false, issueEnrolmentCode = false }) =>
+    // `code`: the acting admin's own two-step verification code, which making an admin, issuing an enrolment code,
+    // promoting, resetting someone's password and deleting take (docs/sonus-admin.md 3.2, decision 5)
+    createUser: ({ userName, name, email, password, isAdmin = false, issueEnrolmentCode = false, code }) =>
       call('POST', '/users', {
         userName,
         ...(name !== undefined ? { name } : {}),
@@ -242,9 +257,11 @@ export function createAdminApi(server) {
         password,
         isAdmin: !!isAdmin,
         issueEnrolmentCode: !!issueEnrolmentCode,
+        ...(code ? { code } : {}),
       }),
     updateUser: (id, patch) => call('PATCH', `/users/${encodeURIComponent(id)}`, patch),
-    resetPassword: (id, newPassword) => call('PUT', `/users/${encodeURIComponent(id)}/password`, { newPassword }),
-    deleteUser: id => call('DELETE', `/users/${encodeURIComponent(id)}`),
+    resetPassword: (id, newPassword, code) => call('PUT', `/users/${encodeURIComponent(id)}/password`, { newPassword, ...(code ? { code } : {}) }),
+    // the code goes in a header: a proxy may drop the body of a DELETE
+    deleteUser: (id, code) => call('DELETE', `/users/${encodeURIComponent(id)}`, undefined, code ? { headers: { 'X-Sonus-OTP': code } } : {}),
   };
 }

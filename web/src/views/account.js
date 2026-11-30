@@ -7,6 +7,7 @@
 import { h } from '../dom.js';
 import { scope } from './common.js';
 import { createAdminApi, createAuthApi } from '../api/sonus.js';
+import { refreshLoginAfterPasswordChange } from '../api/subsonic.js';
 import { codeField, copyButton, setupPanel, recoveryPanel, sessionGate } from './twostep.js';
 
 export function accountView(holder, route, ctx) {
@@ -96,7 +97,10 @@ export function accountView(holder, route, ctx) {
       if (!fNew.value) { pwAlert.textContent = A.passwordRequired; pwAlert.hidden = false; fNew.input.focus(); return; }
       pwSave.update({ busy: true });
       try {
-        await guard(admin.changePassword)({ currentPassword: fCur.value, newPassword: fNew.value });
+        const newPassword = fNew.value;
+        await guard(admin.changePassword)({ currentPassword: fCur.value, newPassword });
+        // the music's sign-in, kept as md5(password + salt), is made again from the new password
+        await refreshLoginAfterPasswordChange(newPassword).catch(() => false);
         if (alive) {
           fCur.update({ value: '' });
           fNew.update({ value: '' });

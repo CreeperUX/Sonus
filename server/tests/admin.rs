@@ -19,7 +19,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use sonus_server::admin::{self, Admin, MAX_BODY_BYTES};
-use sonus_server::auth::{self, Auth};
+use sonus_server::auth::{self, Auth, totp};
 use sonus_server::config::TwoFactor;
 use sonus_server::db::Db;
 use sonus_server::jwt::{Claims, Signer};
@@ -37,6 +37,10 @@ struct Options {
     window: Duration,
     base_path: &'static str,
     empty: bool,
+    /// A trusted proxy on 127.0.0.1 that names its user in `Remote-User` (ExtAuth).
+    trusted_proxy: bool,
+    /// `DevAutoLoginUsername` for `/auth`.
+    auto_login: &'static str,
 }
 
 impl Default for Options {
@@ -50,6 +54,8 @@ impl Default for Options {
             window: Duration::from_secs(60),
             base_path: "",
             empty: false,
+            trusted_proxy: false,
+            auto_login: "",
         }
     }
 }
@@ -117,7 +123,7 @@ async fn world(options: Options) -> World {
     })
     .await;
 
-    let auth = Auth::new(auth::Setup {
+    let auth = Arc::new(Auth::new(auth::Setup {
         db: db.clone(),
         keys: keys.clone(),
         two_factor: options.policy,
@@ -128,9 +134,10 @@ async fn world(options: Options) -> World {
         base_path: options.base_path.into(),
         frame_options: "DENY".into(),
         enable_gravatar: false,
-        auto_login: String::new(),
-    });
+        auto_login: options.auto_login.into(),
+    }));
     let admin = Admin::new(admin::Setup {
+        auth: auth.clone(),
         db: db.clone(),
         keys: keys.clone(),
         two_factor: options.policy,
@@ -143,10 +150,17 @@ async fn world(options: Options) -> World {
         rate_window: options.window,
         frame_options: "DENY".into(),
         enable_user_editing: options.enable_user_editing,
-        auto_login: String::new(),
         connect: None,
     });
-    let setup = GatewaySetup { base_path: options.base_path, checks_sign_ins: true, auth: Some(auth), admin: Some(admin), ..GatewaySetup::default() };
+    let setup = GatewaySetup {
+        base_path: options.base_path,
+        checks_sign_ins: true,
+        trusted: if options.trusted_proxy { "127.0.0.1/32" } else { "" },
+        user_header: options.trusted_proxy.then_some("Remote-User"),
+        auth: Some(auth),
+        admin: Some(admin),
+        ..GatewaySetup::default()
+    };
     let (gateway, _) = gateway(navidrome, setup).await;
     World { gateway, reached, database: file, dir, base: options.base_path, keys, signer }
 }
@@ -605,7 +619,8 @@ async fn user_crud_pagination_sorting_safety_guards_and_go_db_layout() {
         let left_apps: i64 = conn.query_row("SELECT count(*) FROM sonus_app_password WHERE user_id = ?1", [&lin_id], |r| r.get(0)).unwrap();
         let left_players: i64 = conn.query_row("SELECT count(*) FROM player WHERE user_id = ?1", [&lin_id], |r| r.get(0)).unwrap();
         let left_libs: i64 = conn.query_row("SELECT count(*) FROM user_library WHERE user_id = ?1", [&mary_id], |r| r.get(0)).unwrap();
-        assert_eq!((left_apps, left_players, left_libs), (0, 0, 0));
+        let left_codes: i64 = conn.query_row("SELECT count(*) FROM sonus_enrolment_code WHERE user_id = ?1", [&mary_id], |r| r.get(0)).unwrap();
+        assert_eq!((left_apps, left_players, left_libs, left_codes), (0, 0, 0, 0));
     }
     assert_eq!(w.call(Method::GET, &format!("/users/{mary_id}"), None, &root).await.0, StatusCode::NOT_FOUND);
 
@@ -628,7 +643,240 @@ async fn user_crud_pagination_sorting_safety_guards_and_go_db_layout() {
         id: String::new(),
     });
     assert_eq!(w.call(Method::DELETE, "/users/id-root", None, &admin2_jwt).await.0, StatusCode::NO_CONTENT);
-    // Now admin2 is the last admin: cannot demote or delete self, and DB directly has 1 admin
-    assert_eq!(w.call(Method::DELETE, &format!("/users/{admin2_id}"), None, &admin2_jwt).await.0, StatusCode::FORBIDDEN);
+    // Now admin2 is the last admin. Through the API that is guarded by "not yourself": the acting admin is read again
+    // inside the write (they must still be an admin) and cannot target themselves, so there is always another admin
+    // and `last_admin` is only a second guard against a race; what answers here is `cannot_delete_self`.
+    let (status, _, res) = w.call(Method::DELETE, &format!("/users/{admin2_id}"), None, &admin2_jwt).await;
+    assert_eq!((status, res["code"].as_str()), (StatusCode::FORBIDDEN, Some("cannot_delete_self")));
+    let admins: i64 = w.conn().query_row("SELECT count(*) FROM user WHERE is_admin = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(admins, 1);
     assert_eq!(w.reached.load(Ordering::SeqCst), 0);
+}
+
+/// A request to `/sonus/v1` with a body of the given content type, as a cross-site form would send it.
+fn form_post(path: &str, content_type: &str, body: &str, token: &str, proxy_user: &str) -> Request<TestBody> {
+    let mut req = Request::builder().method(Method::POST).uri(format!("/sonus/v1{path}")).header(header::CONTENT_TYPE, content_type);
+    if !token.is_empty() {
+        req = req.header("X-ND-Authorization", format!("Bearer {token}"));
+    }
+    if !proxy_user.is_empty() {
+        req = req.header("Remote-User", proxy_user);
+    }
+    req.body(full(body.to_string())).unwrap()
+}
+
+#[tokio::test]
+async fn the_identity_is_the_session_token_alone_and_bodies_are_json() {
+    // a trusted proxy names root in Remote-User, and /auth signs anyone in as root: neither reaches /sonus/v1
+    let w = world(Options { trusted_proxy: true, auto_login: "root", ..Options::default() }).await;
+    let users_before: i64 = w.conn().query_row("SELECT count(*) FROM user", [], |r| r.get(0)).unwrap();
+
+    // the proxy's user header alone: 401, on reads and writes
+    let req = Request::builder().method(Method::GET).uri("/sonus/v1/users").header("Remote-User", "root").body(empty()).unwrap();
+    let (status, headers, body) = w.send(req).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("unauthenticated")), "{body}");
+    assert!(headers.get("x-nd-authorization").is_none(), "no session is made up for a request without a token");
+    // the cross-site form: a text/plain body that is JSON, with the proxy's identity: 401 before the body is read
+    let csrf = r#"{"userName":"x","password":"p","isAdmin":true,"a":"=""}"#;
+    let (status, _, body) = w.send(form_post("/users", "text/plain", csrf, "", "root")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    // auto-login (DevAutoLoginUsername) gives /sonus/v1 nobody either
+    let (status, _, body) = w.call(Method::GET, "/me", None, "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    // with a real token, a body that is not JSON is refused: 415, nothing written
+    let root = w.token_for("root", "toor").await;
+    for content_type in
+        ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "application/json; charset=latin1", "application/jsonx"]
+    {
+        let (status, _, body) = w.send(form_post("/users", content_type, r#"{"userName":"x","password":"p"}"#, &root, "")).await;
+        assert_eq!((status, body["code"].as_str()), (StatusCode::UNSUPPORTED_MEDIA_TYPE, Some("unsupported_media_type")), "{content_type}: {body}");
+    }
+    for content_type in ["application/json", "application/json; charset=utf-8", "Application/JSON;charset=UTF-8"] {
+        let (status, _, body) = w.send(form_post("/users", content_type, r#"{"userName":"ok-json","password":"p"}"#, &root, "")).await;
+        assert_eq!(status, StatusCode::CREATED, "{content_type}: {body}");
+        let id = body["user"]["id"].as_str().unwrap().to_string();
+        assert_eq!(w.call(Method::DELETE, &format!("/users/{id}"), None, &root).await.0, StatusCode::NO_CONTENT);
+    }
+    let users_after: i64 = w.conn().query_row("SELECT count(*) FROM user", [], |r| r.get(0)).unwrap();
+    assert_eq!(users_before, users_after);
+    assert_eq!(w.reached.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn renewal_keeps_the_tokens_audience() {
+    let w = world(Options::default()).await;
+    let now = now_unix();
+    let scoped = w.signer.sign(&Claims {
+        issuer: "ND".into(),
+        subject: "root".into(),
+        audience: vec!["other".into(), "native".into()],
+        issued_at: now,
+        expires_at: now + 600,
+        user_id: "id-root".into(),
+        is_admin: true,
+        epoch: 0,
+        id: String::new(),
+    });
+    let (status, headers, _) = w.call(Method::GET, "/me", None, &scoped).await;
+    assert_eq!(status, StatusCode::OK);
+    let renewed = headers["x-nd-authorization"].to_str().unwrap().to_string();
+    let claims = w.signer.verify(&renewed, now_unix()).unwrap();
+    assert_eq!(claims.audience, vec!["other".to_string(), "native".to_string()], "the audience is kept, not widened");
+    assert!(claims.expires_at > now + 600, "the expiry moves");
+    // a session from /auth/login keeps its own (empty) audience
+    let root = w.token_for("root", "toor").await;
+    let before = w.signer.verify(&root, now_unix()).unwrap().audience;
+    let (_, headers, _) = w.call(Method::GET, "/users", None, &root).await;
+    let after = w.signer.verify(headers["x-nd-authorization"].to_str().unwrap(), now_unix()).unwrap().audience;
+    assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn the_five_dangerous_operations_take_the_acting_admins_code() {
+    let w = world(Options { policy: TwoFactor::Optional, ..Options::default() }).await;
+    // root turns two-step verification on (optional policy: the session is the setup token)
+    let session = w.token_for("root", "toor").await;
+    let auth_post = |path: &str, body: Value, token: &str| {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/auth{path}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("X-ND-Authorization", format!("Bearer {token}"))
+            .body(full(body.to_string()))
+            .unwrap();
+        w.send(req)
+    };
+    let (status, _, body) = auth_post("/2fa/setup", json!({}), &session).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let secret = body["secret"].as_str().unwrap().to_string();
+    let (status, _, body) = auth_post("/2fa/confirm", json!({ "code": totp::code(&secret, now_unix()).unwrap() }), &session).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let root = body["token"].as_str().unwrap().to_string();
+    let mut codes: Vec<String> = body["recoveryCodes"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
+    let mut code = move || codes.remove(0);
+
+    let refused = |answer: Answer, what: &str, expected: &str| {
+        let (status, _, body) = answer;
+        assert_eq!((status, body["code"].as_str(), body["twoFactor"].as_str()), (StatusCode::FORBIDDEN, Some(expected), Some("code")), "{what}: {body}");
+    };
+
+    // 1. creating an admin
+    let admin = json!({ "userName": "boss", "password": "pw", "isAdmin": true });
+    refused(w.call(Method::POST, "/users", Some(admin.clone()), &root).await, "admin, no code", "code_required");
+    let mut wrong = admin.clone();
+    wrong["code"] = json!("000000");
+    refused(w.call(Method::POST, "/users", Some(wrong), &root).await, "admin, wrong code", "invalid_code");
+    assert_eq!(w.conn().query_row("SELECT count(*) FROM user WHERE user_name = 'boss'", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "nothing made");
+    let mut right = admin.clone();
+    right["code"] = json!(code());
+    let (status, _, made) = w.call(Method::POST, "/users", Some(right), &root).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    // a plain user takes none
+    let (status, _, plain) = w.call(Method::POST, "/users", Some(json!({ "userName": "plain", "password": "pw" })), &root).await;
+    assert_eq!(status, StatusCode::CREATED, "{plain}");
+    let plain_id = plain["user"]["id"].as_str().unwrap().to_string();
+
+    // 2. issuing an enrolment code at creation (asked for even where the policy issues none)
+    refused(
+        w.call(Method::POST, "/users", Some(json!({ "userName": "enrol", "password": "pw", "issueEnrolmentCode": true })), &root).await,
+        "enrolment, no code",
+        "code_required",
+    );
+
+    // 3. making someone admin: the code; editing a name, or an admin as an admin, none
+    refused(w.call(Method::PATCH, &format!("/users/{plain_id}"), Some(json!({ "isAdmin": true })), &root).await, "promote", "code_required");
+    assert_eq!(w.call(Method::PATCH, &format!("/users/{plain_id}"), Some(json!({ "name": "Plain Jane" })), &root).await.0, StatusCode::OK);
+    let (status, _, body) = w.call(Method::PATCH, &format!("/users/{plain_id}"), Some(json!({ "isAdmin": true, "code": code() })), &root).await;
+    assert_eq!((status, &body["isAdmin"]), (StatusCode::OK, &json!(true)), "{body}");
+    assert_eq!(w.call(Method::PATCH, &format!("/users/{plain_id}"), Some(json!({ "isAdmin": true, "name": "Jane" })), &root).await.0, StatusCode::OK);
+
+    // 4. someone else's password: the code; one's own: not this route
+    refused(w.call(Method::PUT, "/users/id-alice/password", Some(json!({ "newPassword": "new-pw" })), &root).await, "reset", "code_required");
+    assert_eq!(w.auth_login("alice", "sesame").await.0, StatusCode::OK, "alice's password is unchanged");
+    let (status, _, body) = w.call(Method::PUT, "/users/id-root/password", Some(json!({ "newPassword": "x", "code": code() })), &root).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::FORBIDDEN, Some("use_me_password")), "{body}");
+    assert_eq!(
+        w.call(Method::PUT, "/users/id-alice/password", Some(json!({ "newPassword": "new-pw", "code": code() })), &root).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(w.auth_login("alice", "new-pw").await.0, StatusCode::OK);
+
+    // 5. deleting a user: the code, in X-Sonus-OTP (a DELETE body may be dropped by a proxy) or in the body
+    refused(w.call(Method::DELETE, &format!("/users/{plain_id}"), None, &root).await, "delete", "code_required");
+    let delete_with_header = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/sonus/v1/users/{plain_id}"))
+        .header("X-ND-Authorization", format!("Bearer {root}"))
+        .header("X-Sonus-OTP", code())
+        .body(empty())
+        .unwrap();
+    assert_eq!(w.send(delete_with_header).await.0, StatusCode::NO_CONTENT);
+    let boss_id = made["user"]["id"].as_str().unwrap().to_string();
+    assert_eq!(w.call(Method::DELETE, &format!("/users/{boss_id}"), Some(json!({ "code": code() })), &root).await.0, StatusCode::NO_CONTENT);
+
+    // an admin without two-step verification (optional, not set up) is asked for none
+    let (status, _, body) =
+        w.call(Method::POST, "/users", Some(json!({ "userName": "admin3", "password": "pw3", "isAdmin": true, "code": code() })), &root).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let admin3 = w.token_for("admin3", "pw3").await;
+    let (status, _, body) = w.call(Method::POST, "/users", Some(json!({ "userName": "admin4", "password": "pw", "isAdmin": true })), &admin3).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // wrong codes count with /auth's, per account: ten in an hour, then none is looked at, here or there
+    // (one wrong code was sent above: nine more make ten)
+    for _ in 0..9 {
+        let (status, _, _) = w.call(Method::DELETE, "/users/id-alice", Some(json!({ "code": "000000" })), &root).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, _, body) = w.call(Method::DELETE, "/users/id-alice", Some(json!({ "code": code() })), &root).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("too_many_codes")), "{body}");
+    let (status, _, _) = auth_post("/2fa/users/id-alice/reset", json!({ "code": code() }), &root).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "the same count at /auth");
+    assert_eq!(w.conn().query_row("SELECT count(*) FROM user WHERE id = 'id-alice'", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "alice stays");
+    assert_eq!(w.reached.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn usernames_with_spaces_at_the_ends_or_invisible_characters_are_refused() {
+    let w = world(Options::default()).await;
+    let root = w.token_for("root", "toor").await;
+    for name in [" bob", "bob ", "\tbob", "root\u{200B}", "\u{FEFF}admin", "a\u{202E}b", "x\u{00AD}y"] {
+        let (status, _, body) = w.call(Method::POST, "/users", Some(json!({ "userName": name, "password": "pw" })), &root).await;
+        assert_eq!((status, body["field"].as_str()), (StatusCode::BAD_REQUEST, Some("userName")), "{name:?}: {body}");
+    }
+    // kept as sent otherwise: no trimming, no normalisation
+    let (status, _, body) = w.call(Method::POST, "/users", Some(json!({ "userName": "José", "password": "pw" })), &root).await;
+    assert_eq!((status, &body["user"]["userName"]), (StatusCode::CREATED, &json!("José")), "{body}");
+}
+
+#[tokio::test]
+async fn deleting_a_user_cleans_up_plugins_as_go_does() {
+    let w = world(Options::default()).await;
+    w.conn()
+        .execute_batch(
+            "CREATE TABLE plugin (
+                 id varchar(255) not null primary key,
+                 manifest json default '{}' not null,
+                 enabled bool default false not null,
+                 all_users bool default false not null,
+                 users json default '' not null,
+                 updated_at datetime
+             );
+             INSERT INTO plugin (id, manifest, enabled, all_users, users) VALUES
+                 ('shared', '{\"permissions\":{\"users\":{}}}', 1, 0, '[\"id-alice\",\"id-root\"]'),
+                 ('alices', '{\"permissions\":{\"users\":{}}}', 1, 0, '[\"id-alice\"]'),
+                 ('everyone', '{\"permissions\":{\"users\":{}}}', 1, 1, '[\"id-alice\"]'),
+                 ('no-users', '{}', 1, 0, '[\"id-alice\"]');",
+        )
+        .unwrap();
+    let root = w.token_for("root", "toor").await;
+    assert_eq!(w.call(Method::DELETE, "/users/id-alice", None, &root).await.0, StatusCode::NO_CONTENT);
+    let conn = w.conn();
+    let plugin =
+        |id: &str| -> (String, bool) { conn.query_row("SELECT users, enabled FROM plugin WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
+    assert_eq!(plugin("shared"), ("[\"id-root\"]".to_string(), true), "alice leaves the list");
+    assert_eq!(plugin("alices"), ("[]".to_string(), false), "left with nobody: disabled");
+    assert_eq!(plugin("everyone"), ("[]".to_string(), true), "for all users: stays on");
+    assert_eq!(plugin("no-users"), ("[]".to_string(), true), "needs no users: stays on");
 }
