@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The image's smoke test (.github/workflows/server.yml): the built image, started for real, makes the playback library
-# for one generated FLAC: all four renditions ready, none failed, loudness measured. It runs on pull requests and again
+# for two generated FLACs, one stereo and one 5.1: all eight renditions ready, none failed, the 5.1 song's Opus tiers
+# stereo and its lossless tier six channels, loudness measured. It runs on pull requests and again
 # before every publish (the weekly rebuild takes a new Navidrome/Alpine base: an Alpine tool that changed would show
 # here before `latest` is pushed). The container listens on 127.0.0.1 only; the admin password is a throwaway. A request
 # that fails inside a wait loop is simply tried again on the next round.
@@ -20,6 +21,15 @@ docker run --rm --entrypoint ffmpeg \
   -y -f lavfi -i sine=frequency=440:sample_rate=44100:duration=2 \
   -metadata title="CI Smoke" -metadata artist="CI" -metadata album="Smoke" \
   -c:a flac -sample_fmt s16 /music/01-smoke.flac
+
+# A 2-second 48 kHz / 16-bit six-channel FLAC, a different tone in every channel. ffmpeg reads a six-channel FLAC as
+# 5.1(side), which libopus's default mapping rejects: the Opus tiers must downmix it (the NAS trial had 22 such songs).
+docker run --rm --entrypoint ffmpeg \
+  -v "$WORK/music:/music" \
+  "$IMAGE" \
+  -y -f lavfi -i 'aevalsrc=0.4*sin(2*PI*440*t)|0.4*sin(2*PI*550*t)|0.4*sin(2*PI*660*t)|0.2*sin(2*PI*60*t)|0.4*sin(2*PI*770*t)|0.4*sin(2*PI*880*t):s=48000:d=2:c=5.1(side)' \
+  -metadata title="CI Surround" -metadata artist="CI" -metadata album="Smoke" \
+  -c:a flac -sample_fmt s16 /music/02-surround.flac
 
 CID=$(docker run -d --rm \
   -p 127.0.0.1:14533:4533 \
@@ -80,7 +90,7 @@ test "$EXT_READY" -eq 1
 $C -sf "http://127.0.0.1:14533/rest/startScan.view?$AUTH" >/dev/null
 for i in $(seq 1 60); do
   CNT=$($C -sf "http://127.0.0.1:14533/rest/getScanStatus.view?$AUTH" | jq -r '.["subsonic-response"].scanStatus.count // 0' || echo 0)
-  if [ "$CNT" -ge 1 ]; then
+  if [ "$CNT" -ge 2 ]; then
     echo "Scanned count=$CNT"
     break
   fi
@@ -98,16 +108,25 @@ for i in $(seq 1 90); do
     echo "ERROR: rendition failed inside the image: $HEALTH" >&2
     exit 1
   fi
-  if [ "$READY" -ge 4 ] && [ "$PENDING" -eq 0 ]; then
+  if [ "$READY" -ge 8 ] && [ "$PENDING" -eq 0 ]; then
     echo "Renditions ready inside the image: $HEALTH"
     break
   fi
   sleep 1
 done
 
-test "$READY" -eq 4
+test "$READY" -eq 8
 test "$FAILED" -eq 0
-SONG_ID=$($C -sf "http://127.0.0.1:14533/rest/search3.view?$AUTH&query=&songCount=10&albumCount=0&artistCount=0" | jq -r '.["subsonic-response"].searchResult3.song[0].id')
+SONGS=$($C -sf "http://127.0.0.1:14533/rest/search3.view?$AUTH&query=&songCount=10&albumCount=0&artistCount=0")
+SONG_ID=$(echo "$SONGS" | jq -r '.["subsonic-response"].searchResult3.song[] | select(.title == "CI Smoke") | .id')
+SURROUND_ID=$(echo "$SONGS" | jq -r '.["subsonic-response"].searchResult3.song[] | select(.title == "CI Surround") | .id')
+test -n "$SONG_ID"
+test -n "$SURROUND_ID"
+# The 5.1 song: lossless keeps its six channels, the three Opus tiers are stereo
+SURROUND=$($C -sf "http://127.0.0.1:14533/rest/getSonusRenditions.view?$AUTH&id=$SURROUND_ID")
+echo "5.1 song's renditions: $SURROUND"
+CHANNELS=$(echo "$SURROUND" | jq -r '[.["subsonic-response"].sonusRenditions.songs[0].renditions[] | "\(.tier)=\(.channels)"] | sort | join(" ")')
+test "$CHANNELS" = "high=2 lossless=6 normal=2 veryHigh=2"
 HAS_LOUD=""
 for i in $(seq 1 30); do
   INFO=$($C -sf "http://127.0.0.1:14533/rest/getSonusRenditions.view?$AUTH&id=$SONG_ID" || echo '{}')

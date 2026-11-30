@@ -664,7 +664,8 @@ file grows on disk—stderr output and repeated unchanged heartbeats (emitted ev
 timer. Every job also has an absolute wall-clock ceiling (`max(3 × track duration + 5 min, 10 min)`, or 60 min when
 duration is unknown). Legitimate long tracks run to completion while hung or runaway processes are killed. Non-deterministic
 failures (process/wrapper errors, OOM kills, disk-full or I/O errors) retry with backoff up to 3 attempts instead of failing
-permanently on attempt 1; permanently failed entries can be requeued with `sonus-server renditions-retry-failed`.
+permanently on attempt 1; permanently failed entries can be requeued with `sonus-server renditions-retry-failed`, and
+are requeued once by themselves when a new server makes or checks renditions differently (the ledger's `recipe` note).
 
 **Disk free-space FFI.** `available_disk_bytes` uses two narrow `#[allow(unsafe_code)]` platform FFI calls (`libc::statvfs`
 on Unix and `GetDiskFreeSpaceExW` on Windows, with no pointer arithmetic beyond NUL-terminated paths and stack-allocated
@@ -673,8 +674,9 @@ out-parameters) so `SONUS_RENDITIONS_MIN_FREE` can pause generation before a sha
 **Files and names.** Rendition filenames are built strictly from validated `song_id` (ASCII letters, digits, `-`, `_`),
 the 16-hex-digit file stamp version, and the fixed tier name (`<root>/<2-char shard>/<id>_<version>_<tier>.<ext>`): no
 song title, original path, or client string ever enters a filename. Files are written to random `.part` paths,
-fsynced, verified end-to-end (source decode errors flagged, full rendition decode check, duration diff <= 0.1 s,
-non-zero verified length, and source stamp unchanged), and atomically renamed into place.
+fsynced, verified end-to-end (source decode errors flagged, full rendition decode check, duration diff <= 0.1 s, or
+<= 1 s for a lossy source whose library duration is an estimate, non-zero verified length, and source stamp unchanged),
+and atomically renamed into place.
 
 **Deletions.** Same 7-day grace period and deletion brake (`SONUS_RENDITIONS_DELETE_BRAKE`, default `10%`, minimum 20
 songs) as the R2 mirror: if a disk unmounts, renditions stay until the owner runs `sonus-server
