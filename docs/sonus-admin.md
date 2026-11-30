@@ -108,11 +108,16 @@
      - 沿用实时 `row.is_admin` 与 `row.token_epoch`；
      - **保留原令牌的 `aud`**，不放宽也不收窄。
    - 新令牌写入响应头 `X-ND-Authorization`，并在 `Access-Control-Expose-Headers: X-ND-Authorization` 中暴露。
-   - `web/src/api/sonus.js` 收到该响应头后自动更新内存里的会话 token。为免慢请求带回的旧令牌覆盖新令牌，只在新令牌的签发时间不早于手上这张时才替换。
+   - `web/src/api/sonus.js` 收到该响应头后自动更新内存里的会话 token。为免慢请求带回的旧令牌覆盖新令牌，按「纪元 → 签发时间」比较，只在新令牌更新时替换；用户名不同（改了自己的用户名）的总是替换。
 5. **`ExtAuth` 与 `DevAutoLoginUsername`**：
    - `/sonus/v1` **不接受**这两种身份。前面的代理如果用 Basic 认证或同站的会话 Cookie，别的网站发一个跨站 `text/plain` 表单也会带上代理的身份；`DevAutoLoginUsername` 则连凭据都不要。
-   - 这不影响用代理登录的部署：新网页版先经 `/auth/login` 拿令牌（`/auth` 照旧按 ExtAuth / 自动登录的规则签发），之后调 `/sonus/v1` 一律带令牌。
+   - 限制：
+     - `/auth/login` 总是核对用户名和密码，ExtAuth 和自动登录只在 `/auth` 的已登录路由上认人，没有哪条路由会凭它们签发令牌。
+     - 所以只靠代理登录、用户自己不知道密码的部署（Navidrome 给这类用户的是自动生成的密码），用不了 `/sonus/v1`。
+     - Sonus 自己的部署是用密码（加两步验证）登录的，不受影响。
+     - 真要支持这种部署，需要另加一条带自己防 CSRF 措施的「代理用户换令牌」路由，留待以后决定。
    - `server/SECURITY.md` 写明这一条。
+   - 同类问题还在别处：`/auth` 和转给 Go 的 `/api` 仍接受代理身份（`/auth` 还接受 Cookie 和 `?jwt=`），也不查 `Content-Type`。前面有用 Basic 或同站 Cookie 登录的代理时，它们面临同样的跨站表单问题。`/api` 随旧界面退役一起解决；`/auth` 记为后续，交给退役前的独立安全审查。
 6. **请求体上限与超时**：
    - 所有 JSON 写入请求体硬性限制 **64 KiB**（`http_body_util::Limited`，超限返回 `413 Payload Too Large`），读取超时 **10 秒**（超时返回 `408 Request Timeout`），防止大包或慢速连接耗尽内存。
 7. **分层限流（基于 `trust.rs` 决定的客户端 IP，IPv6 按 `/64` 聚合）**：
@@ -132,6 +137,8 @@
      - 操作者开了两步验证，就必须带对的码；
      - 操作者没开（两步验证为可选且他没开），就不要求；
      - 错码计入同一个「每账号每小时 10 次」的锁定窗口。
+     - 验证码在其余检查都通过之后才核对：输入格式、目标是否存在、用户名是否重名。验证码是一次性的，免得被一个之后才被拒绝的请求白白用掉。
+     - 两步验证为必须时，管理员的会话本来都来自带两步验证的登录。例外是策略改成必须之前就打开、还没过期的会话（最长 `SessionTimeout`）：这样的会话在过期前不会被要求输验证码。
    - 验证码放在请求头 `X-Sonus-OTP`，也兼容正文的 `code` 字段。`DELETE` 用请求头，避免代理丢弃 `DELETE` 的正文。
    - 缺码或错码时回 `403`，带 `code: "code_required"` / `"invalid_code"` 和 `"twoFactor": "code"`；超限回 `429 too_many_codes`。
      - 这里和 `/auth` 不同：`/auth` 回的是 401。网页版收到 `/sonus/v1` 的 401 会清掉会话，所以这里用 403。
@@ -370,6 +377,10 @@ pub struct ScanTarget {
 pub struct ScanRequest {
     pub kind: ScanKind,
     pub targets: Vec<ScanTarget>,
+    /// 谁发起的：已登录调用者的用户名（管理员：Subsonic `startScan` 只许管理员），服务器自己发起
+    /// （文件夹监视、定时）时为 None。调用方在 `start` 之前核对此人能否访问每个目标的媒体库；
+    /// GoScanController 把这个名字作为用户交给 Go，Go 会再核一次。
+    pub requested_by: Option<String>,
 }
 
 /// 对外（/sonus/v1/scan、SSE scanStatus）与阶段 7 共享的扫描状态快照。
@@ -385,6 +396,8 @@ pub struct ScanStatus {
     pub last_scan: Option<String>,
     /// 当前或最近一次扫描的方式；Go 在外部触发时可能未知，允许 None。
     pub scan_type: Option<ScanKind>,
+    /// 当前或最近一次扫描只扫了指定的文件夹（Go 的 "quick-selective" / "full-selective"）。
+    pub selective: bool,
     /// 已耗时（毫秒）；空闲时为上次耗时或 0。
     pub elapsed_ms: u64,
     /// 阶段 7 可填更细的阶段名（如 "folders" / "missing" / "albums" / "playlists"），阶段 6 Go 实现填 None。
@@ -405,8 +418,10 @@ pub enum ScanError {
     Unavailable(String),
     /// 内部错误（HTTP 500）。
     Internal(String),
-    /// 目标不合法：库不存在或调用者无权访问、路径越界（HTTP 400；Subsonic 回 Go 的同类错误）。
+    /// 目标解析不了（HTTP 400；Subsonic 错误 0 "Invalid target parameter"）。
     InvalidTarget(String),
+    /// 没有这个媒体库，或调用者无权访问（HTTP 404；Subsonic 错误 70 "Library with ID n not found"）。
+    UnknownLibrary(i64),
 }
 
 /// 扫描控制发出的事件。
@@ -431,14 +446,24 @@ pub trait ScanController: Send + Sync {
 }
 ```
 
+和 Subsonic 衔接的三条约定（阶段 6、7 一样）：
+- Subsonic 适配层解析 `target` 和 Go 的 `model.ParseTargets`（`navidrome/model/scanner.go:44`）完全一样：
+  - 每项去掉首尾空白，空项跳过；
+  - 在第一个冒号处切开，库 id 要能解析且大于 0；
+  - 只有一个目标、路径为空、库也只有一个时，等于扫全部（同 `library_scanning.go`）。
+- `getScanStatus` 的 `scanType` 照 Go 的字符串回：`quick` / `full`，`selective` 时加 `-selective`。
+- `getScanStatus` 的 `elapsedTime` 是纳秒（Go 发的是 `int64(time.Duration)`），由 `elapsed_ms` 换算。
+
 ### 4.2 阶段 6 实现：`GoScanController`
 
 - **调用通道**：直接调冻结版 Go 的两个接口：
   - `http://127.0.0.1:<port>{base_path}/rest/startScan`，参数 `fullScan=true|false`，每个目标一个 `target=<libraryId>:<folderPath>`，外加 `f=json&v=1.16.1&c=sonus-admin`；
   - `/rest/getScanStatus`，参数 `f=json&v=1.16.1&c=sonus-admin`。
   - **为什么只走 `/rest`**：旧界面的扫描按钮本来就调 `startScan`（Go 没有 `/api/library/{id}/scan`），而且退役开关会阻断 `/api`，`/rest/*` 在阶段 7 之前一直保留。所以即使先退役旧界面，扫描按钮和进度显示照样可用。
-  - **认证方式**：使用网关已经配置好的秘密内部头 `upstream_user_header`，填上发起操作的那位管理员的 `user_name`。仅网关进程在 `127.0.0.1` 回环上调用，绝不对外暴露。
-  - **会多出一个播放器**：Go 对每个 Subsonic 请求都登记播放器（`getPlayer`，`navidrome/server/subsonic/api.go:180`），所以每位用过扫描的管理员会多一条客户端为 `sonus-admin` 的播放器记录，最多一人一条（`FindMatch` 按用户和客户端复用）。这没法避免：管理区的播放器页不显示 `client = 'sonus-admin'` 的行，旧界面里看得到（等退役）。
+  - **认证方式**：使用网关已经配置好的秘密内部头 `upstream_user_header`，仅网关进程在 `127.0.0.1` 回环上调用，绝不对外暴露。
+    - `startScan`：填 `requested_by`；为 None 时填 id 最小的管理员。
+    - 后台轮询 `getScanStatus`：没有发起人，一律填 id 最小的管理员。
+  - **会多出播放器记录**：Go 对每个 Subsonic 请求都登记播放器（`getPlayer`，`navidrome/server/subsonic/api.go:180`），所以发起过扫描的管理员、以及用来轮询的那位管理员，各会多一条客户端为 `sonus-admin` 的播放器记录，最多一人一条（`FindMatch` 按用户和客户端复用）。这没法避免：管理区的播放器页不显示 `client = 'sonus-admin'` 的行，旧界面里看得到（等退役）。
   - **并发保护**：`start()` 前先读状态，若 `scanning == true` 直接返回 `Err(ScanError::AlreadyRunning)`。
 - **进度驱动与防刷屏**：
   - 正式服务器**没有定时扫描**，新歌靠 Go 的文件夹监视触发增量扫描（见文首）；监视触发的扫描往往几秒就结束。
