@@ -2,6 +2,7 @@
 // interface's own appearance, and what the server and the app are.
 import { h, ic } from '../dom.js';
 import { scope } from './common.js';
+import { createAuthApi } from '../api/sonus.js';
 import { VERSION } from '../version.js';
 
 export function settingsView(holder, route, ctx) {
@@ -77,7 +78,13 @@ export function settingsView(holder, route, ctx) {
   // ------------------------------------------------ the account
   const acc = a.account(), accSec = section(s.account, s.accountIntro);
   facts(accSec, [[s.accountServer, acc.server], [s.accountUser, acc.user], [s.storage, a.loginStorage() === 'credential-manager' ? s.storageHost : s.storageBrowser]]);
-  if (a.extensions?.().has('sonusDeviceLogin')) row(accSec).append(h('a', { class: 'cm-linkbtn', href: '#/account' }, ic('lock'), h('span', {}, t.account)));
+  if (a.extensions?.().has('sonusDeviceLogin')) {
+    const links = row(accSec, 'cm-set-buttons');
+    links.append(h('a', { class: 'cm-linkbtn', href: '#/account' }, ic('lock'), h('span', {}, t.account)));
+    if (createAuthApi(acc.server).session?.isAdmin) {
+      links.append(h('a', { class: 'cm-linkbtn', href: '#/admin/users' }, ic('settings'), h('span', {}, t.admin.title)));
+    }
+  }
   bag.add(UI.createButton(row(accSec), { label: s.signOut, icon: 'logout', variant: 'secondary', onClick: async () => { await a.signOut(); location.replace(`${location.pathname}#/`); location.reload(); } }, ctx.S));
 
   // ------------------------------------------------ appearance (this interface)

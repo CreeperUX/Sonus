@@ -262,6 +262,18 @@ impl Connect {
         Ok(Connect { inner })
     }
 
+    /// Closes every connection of a deleted user and drops their room from memory.
+    pub fn disconnect_user(&self, user_id: &str) {
+        self.inner.dirty.lock().expect("the dirty lock").remove(user_id);
+        let room = self.inner.rooms.lock().expect("the rooms' lock").remove(user_id);
+        if let Some(room) = room {
+            let mut state = room.lock();
+            for (_, link) in state.links.drain() {
+                link.close(close::POLICY, "account deleted");
+            }
+        }
+    }
+
     /// Answers a request to `rest/connect?protocol=2`: checks the sign-in, and switches to the WebSocket.
     pub async fn handle(&self, subsonic: &Subsonic, request: Request<'_>) -> Response<Body> {
         let user = match subsonic.sign_in(request.query, request.headers, request.client).await {

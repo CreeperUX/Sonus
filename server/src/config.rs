@@ -73,6 +73,8 @@ pub struct Shared {
     pub session_timeout: Duration,
     /// `EnableGravatar` (default off): a sign-in's answer carries the user's Gravatar address.
     pub enable_gravatar: bool,
+    /// `EnableUserEditing` (default on): whether non-admin users may edit their own profile and password.
+    pub enable_user_editing: bool,
     /// `DevAutoLoginUsername`, empty when unset: Navidrome's development setting that signs everyone in as this user.
     pub dev_auto_login_username: String,
     /// The settings that change what the library's answers look like (`library`).
@@ -200,6 +202,7 @@ impl std::fmt::Debug for Shared {
             .field("frame_options", &self.frame_options)
             .field("session_timeout", &self.session_timeout)
             .field("enable_gravatar", &self.enable_gravatar)
+            .field("enable_user_editing", &self.enable_user_editing)
             .field("dev_auto_login_username", &self.dev_auto_login_username)
             .field("library", &self.library)
             .finish()
@@ -218,6 +221,7 @@ impl Default for Shared {
             frame_options: "DENY".into(),
             session_timeout: DEFAULT_SESSION_TIMEOUT,
             enable_gravatar: false,
+            enable_user_editing: true,
             dev_auto_login_username: String::new(),
             library: LibraryOptions::default(),
         }
@@ -363,6 +367,7 @@ impl Config {
                 Some(v) => v,
                 None => defaults.enable_gravatar,
             },
+            enable_user_editing: nd.get_bool("enableuserediting")?.unwrap_or(defaults.enable_user_editing),
             dev_auto_login_username: nd.get("devautologinusername")?.unwrap_or_default(),
             library: {
                 let d = defaults.library;

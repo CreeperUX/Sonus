@@ -102,7 +102,8 @@ async fn world(options: Options) -> World {
         enable_gravatar: false,
         auto_login: options.auto_login.into(),
     });
-    let setup = GatewaySetup { trusted: options.trusted, base_path: options.base_path, checks_sign_ins: true, auth: Some(auth), ..GatewaySetup::default() };
+    let setup =
+        GatewaySetup { trusted: options.trusted, base_path: options.base_path, checks_sign_ins: true, auth: Some(Arc::new(auth)), ..GatewaySetup::default() };
     let (gateway, _) = gateway(navidrome, setup).await;
     World { gateway, reached, database: file, dir, base: options.base_path, store: db }
 }

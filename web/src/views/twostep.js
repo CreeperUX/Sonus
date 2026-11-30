@@ -2,6 +2,8 @@
 // showing recovery codes once, and the password gate that opens a web session (api/sonus.js).
 import { h } from '../dom.js';
 
+export { sessionGuard } from '../api/sonus.js';
+
 /** A field for a code from the authenticator, or a recovery code (so not six boxes: recovery codes are longer). */
 export function codeField(container, { UI, S, label, description }) {
   const f = UI.createTextField(container, { label, description, autocomplete: 'one-time-code', name: 'otp' }, S);
@@ -51,7 +53,8 @@ export function setupPanel(container, { UI, S, L, auth, token, code, enrolment =
   function begin(enrolmentCode) {
     box.replaceChildren(h('p', { class: 'cm-login-status', role: 'status' }, '…'));
     auth.setupBegin({ token, code, enrolmentCode }).then(info => show(info, enrolmentCode), err => {
-      if (enrolment && (err.twoFactor === 'enrolment' || err.status === 429)) { askEnrolment(err.message); return; }
+      // the server asks for an enrolment code (the account page does not know beforehand; a sign-in says so)
+      if (err.twoFactor === 'enrolment' || (enrolment && err.status === 429)) { askEnrolment(err.message); return; }
       box.replaceChildren(h('p', { class: 'cm-login-error', role: 'alert' }, err.message));
       if (onCancel) UI.createButton(box, { label: L.back, variant: 'secondary', onClick: onCancel }, S);
     });
@@ -74,7 +77,7 @@ export function setupPanel(container, { UI, S, L, auth, token, code, enrolment =
       alert.hidden = true; submit.update({ busy: true });
       try { onDone(await auth.setupConfirm({ token, code: field.value.trim(), enrolmentCode, appPassword })); }
       catch (err) {
-        if (enrolment && err.twoFactor === 'enrolment') { askEnrolment(err.message); return; } // used or replaced meanwhile
+        if (err.twoFactor === 'enrolment') { askEnrolment(err.message); return; } // used or replaced meanwhile
         alert.textContent = err.message; alert.hidden = false; submit.update({ busy: false }); field.input.focus(); field.input.select();
       }
     });

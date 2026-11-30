@@ -72,6 +72,23 @@ enum Code {
     Refused,
 }
 
+/// Why `Auth::check_own_code` refused a request of the management API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnCodeRefusal {
+    /// The account has two-step verification and no code came.
+    Required,
+    /// The code (or recovery code) is not the account's.
+    Invalid,
+    /// Too many wrong codes for this account: none is looked at for a while.
+    TooMany,
+    /// The account's setup could not be read.
+    Failed,
+    /// The policy is `required` and the account has no two-step verification (a session opened before the policy
+    /// became `required`, or one that outlived a reset of the account's two-step verification): the management API
+    /// refuses it, where `/auth`'s own checks let such an account through.
+    SetUpFirst,
+}
+
 /// How long a request's body may take to arrive: it is a few hundred bytes.
 const BODY_WITHIN: Duration = Duration::from_secs(10);
 
@@ -250,6 +267,10 @@ const BAD_PAYLOAD: &str = "invalid request payload";
 const INVALID_CODE: &str = "Invalid verification code";
 const CODE_REQUIRED: &str = "Verification code required";
 const UNKNOWN_ERROR: &str = "Unknown error authenticating user. Please try again";
+const SET_UP_FIRST: &str = "Two-step verification must be set up";
+const OWN_PASSWORD_REQUIRED: &str = "Your password is required for your own two-step verification";
+const WRONG_PASSWORD: &str = "Wrong password";
+const TOO_MANY_TRIES: &str = "Too many wrong passwords or codes; try again later";
 
 /// The parts of a request the handlers need, owned: they run on a blocking thread.
 struct Sent {
@@ -444,7 +465,14 @@ impl Auth {
         let claims = token.and_then(|token| self.signer.verify(token, Utc::now().timestamp()).ok());
         let from_token = claims.as_ref().map(|c| c.subject.as_str()).filter(|name| !name.is_empty());
         let username = if !self.auto_login.is_empty() { &self.auto_login } else { from_token.or(sent.proxy_user.as_deref().filter(|n| !n.is_empty()))? };
-        let user = match store::find_user(&self.db, &self.keys, username) {
+        // the fork: a token's user is found by its user id where it has one, so a token made before the user renamed
+        // themself still names them (Go finds them by name, and such a token names nobody)
+        let by_id = claims.as_ref().filter(|c| self.auto_login.is_empty() && from_token.is_some() && !c.user_id.is_empty());
+        let found = match by_id {
+            Some(c) => store::find_user_by_id(&self.db, &self.keys, &c.user_id),
+            None => store::find_user(&self.db, &self.keys, username),
+        };
+        let user = match found {
             Ok(Some(user)) => user,
             Ok(None) => return None,
             Err(e) => {
@@ -453,7 +481,7 @@ impl Auth {
             }
         };
         if let Some(claims) = &claims {
-            if claims.subject.to_lowercase() == user.user_name.to_lowercase() {
+            if claims.user_id == user.id || claims.subject.to_lowercase() == user.user_name.to_lowercase() {
                 if let Err(e) = jwt::check(claims, &user.id, user.token_epoch, jwt::AUDIENCE_NATIVE) {
                     warn!(user = %claims.subject, reason = ?e, "a session token was refused");
                     return None;
@@ -470,7 +498,13 @@ impl Auth {
             return None;
         }
         let claims = self.signer.verify(token, Utc::now().timestamp()).ok()?;
-        let user = store::find_user(&self.db, &self.keys, &claims.subject).ok()??;
+        // by the token's user id where it has one, as `authenticate`
+        let user = if claims.user_id.is_empty() {
+            store::find_user(&self.db, &self.keys, &claims.subject)
+        } else {
+            store::find_user_by_id(&self.db, &self.keys, &claims.user_id)
+        }
+        .ok()??;
         jwt::check(&claims, &user.id, user.token_epoch, AUDIENCE_SETUP).ok()?;
         let first_admin = claims.audience.iter().any(|a| a == AUDIENCE_FIRST_ADMIN);
         Some((user, first_admin))
@@ -609,7 +643,7 @@ impl Auth {
             // was enough to get it, so it is not enough to set up with: that takes the account's enrolment code too
             let audience: &[&str] = if first_admin { &[AUDIENCE_SETUP, AUDIENCE_FIRST_ADMIN] } else { &[AUDIENCE_SETUP] };
             let token = self.signer.sign(&self.claims(user, audience, SETUP_TOKEN_SECONDS));
-            let mut reply = two_factor("setup", "Two-step verification must be set up");
+            let mut reply = two_factor("setup", SET_UP_FIRST);
             if let Some(Value::Object(body)) = &mut reply.body {
                 body.insert("setupToken".into(), json!(token));
                 body.insert("enrolmentCodeRequired".into(), json!(!first_admin));
@@ -663,9 +697,63 @@ impl Auth {
         Code::Wrong
     }
 
+    /// `own_code` for the management API (`/sonus/v1`, `admin/mod.rs`): the same count of wrong codes per account, so a
+    /// code refused here and one refused there add up, and the same rules, but for one: under `required` an account
+    /// without two-step verification is refused (sessions are renewed while in use, so one from before the policy, or
+    /// from before a reset, could skip codes for good). `own_code` lets it through: such an admin must still be able to
+    /// make themself an enrolment code. Ok: the code checked out, or the account has no two-step verification and the
+    /// policy does not ask for it.
+    pub fn check_own_code(&self, user: &User, code: &str) -> Result<(), OwnCodeRefusal> {
+        let code = code.trim();
+        match self.two_factor_enabled(user) {
+            Ok(false) if self.policy == TwoFactor::Required => Err(OwnCodeRefusal::SetUpFirst),
+            Ok(false) => Ok(()),
+            Ok(true) if code.is_empty() => Err(OwnCodeRefusal::Required),
+            Ok(true) => match self.check_code(user, code) {
+                Code::Right => Ok(()),
+                Code::Wrong => {
+                    warn!(username = %user.user_name, "a wrong verification code was sent with a management request");
+                    Err(OwnCodeRefusal::Invalid)
+                }
+                Code::Refused => Err(OwnCodeRefusal::TooMany),
+            },
+            Err(e) => {
+                error!(user = %user.user_name, error = %e, "two-step verification: could not read the user's setup");
+                Err(OwnCodeRefusal::Failed)
+            }
+        }
+    }
+
+    /// An admin's own enrolment code, or reset of their own two-step verification (which answers one), takes their
+    /// account password as well. The admin who needs it has no two-step verification while the policy is `required`
+    /// (signed in before it was, or theirs was reset): a session alone, which may be a stolen one, must not be enough to
+    /// bind an authenticator to the account. Wrong passwords count with wrong codes. Err: the answer.
+    fn own_password(&self, admin: &User, sent: &Sent) -> Result<(), Reply> {
+        let password = match &sent.body {
+            Some(body) if !body.iter().all(u8::is_ascii_whitespace) => match sent.fields(["password"]) {
+                Some([password]) => password,
+                None => return Err(fail(StatusCode::UNPROCESSABLE_ENTITY, BAD_PAYLOAD)),
+            },
+            _ => String::new(),
+        };
+        if password.is_empty() {
+            return Err(fail(StatusCode::FORBIDDEN, OWN_PASSWORD_REQUIRED));
+        }
+        let matches = || Ok(admin.password.as_deref().is_some_and(|stored| bool::from(stored.ct_eq(password.as_bytes()))));
+        match self.counted(&admin.id, admin, "password", matches) {
+            Code::Right => Ok(()),
+            Code::Wrong => {
+                warn!(username = %admin.user_name, "a wrong password was sent for one's own two-step verification");
+                Err(fail(StatusCode::FORBIDDEN, WRONG_PASSWORD))
+            }
+            Code::Refused => Err(fail(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_TRIES)),
+        }
+    }
+
     /// What a session alone must not do (hand an app a key, make an app password, reset someone's two-step
     /// verification): for an account with two-step verification, a code from its authenticator, or a recovery code.
-    /// An account without it (the policy is `off`, or `optional` and not set up) goes on as it is. Err: the answer.
+    /// An account without it (the policy is `off`, or `optional` or `required` and not set up) goes on as it is.
+    /// Err: the answer.
     fn own_code(&self, user: &User, code: &str) -> Result<(), Reply> {
         match self.two_factor_enabled(user) {
             Ok(false) => Ok(()),
@@ -908,6 +996,12 @@ impl Auth {
     /// the user sets it up again with (`enrolmentCode`, `expiresAt`), shown this once.
     fn user_reset(&self, admin: &User, user_id: &str, sent: &Sent) -> Reply {
         let Some(code) = sent.code() else { return fail(StatusCode::UNPROCESSABLE_ENTITY, BAD_PAYLOAD) };
+        // one's own: the password first, so that a wrong one spends no code
+        if user_id == admin.id {
+            if let Err(reply) = self.own_password(admin, sent) {
+                return reply;
+            }
+        }
         if let Err(reply) = self.own_code(admin, &code) {
             return reply;
         }
@@ -933,6 +1027,17 @@ impl Auth {
             return fail(StatusCode::CONFLICT, "Enrolment codes are used only where two-step verification is required");
         }
         let Some(code) = sent.code() else { return fail(StatusCode::UNPROCESSABLE_ENTITY, BAD_PAYLOAD) };
+        if user_id == admin.id {
+            // one's own when set up already: refused before a code or the password is looked at
+            match self.two_factor_enabled(admin) {
+                Ok(false) => {}
+                Ok(true) => return fail(StatusCode::CONFLICT, "Two-step verification is set up for this user: reset it first"),
+                Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            }
+            if let Err(reply) = self.own_password(admin, sent) {
+                return reply;
+            }
+        }
         if let Err(reply) = self.own_code(admin, &code) {
             return reply;
         }
