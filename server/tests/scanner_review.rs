@@ -27,7 +27,7 @@ use sonus_server::scanner::tags::{AudioProperties, ExtractedInfo, RawTags, TAGLI
 use sonus_server::scanner::tempdb::{ReadOnlyInputDb, WAL_HEADER_CHECKED, is_panic_failure, make_temp_dir_outside, read_tracks, snapshot_wal_db};
 use sonus_server::scanner::text::base_name;
 use sonus_server::scanner::walk::{
-    FormatPolicy, GO_AUDIO_EXTENSIONS, GO_IMAGE_EXTENSIONS, WalkedAudioFile, WalkedFolder, ndignore_matches, purge_empty_folders, walk_library,
+    FormatPolicy, GO_AUDIO_EXTENSIONS, GO_IMAGE_EXTENSIONS, WalkedAudioFile, WalkedFolder, go_birth_time, ndignore_matches, purge_empty_folders, walk_library,
     walk_library_with,
 };
 
@@ -1623,12 +1623,23 @@ fn track_text(db: &Path, path: &str, col: &str) -> String {
     Connection::open(db).unwrap().query_row(&format!("SELECT {col} FROM media_file WHERE path = ?1"), [path], |r| r.get(0)).unwrap()
 }
 
-#[test]
-fn insert_only_times_are_gos_and_album_created_at_follows_them() {
-    // Go writes birth_time and created_at once, on the first insert, and never updates them; a scan into its database
-    // keeps them. So the comparison carries Go's values over for every track Go has and compares them exactly; the
-    // album's created_at is then derived from them as Go derives it, which is what the comparison checks.
-    let root = tmp("births");
+/// `(stored, derived)` of each album whose carried `created_at` differs from the one derived from its tracks.
+fn album_differs(r: &serde_json::Value) -> Vec<(String, String)> {
+    r["album_created_at_stored_differs_from_derived"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["stored"].as_str().unwrap().to_string(), a["derived"].as_str().unwrap().to_string()))
+        .collect()
+}
+
+/// The `created_at` of the only album in a scanned database.
+fn album_created(db: &Path) -> String {
+    Connection::open(db).unwrap().query_row("SELECT created_at FROM album", [], |r| r.get(0)).unwrap()
+}
+
+/// Two discs of one album, one track each.
+fn two_discs(root: &Path) -> PathBuf {
     let music = root.join("music");
     for d in ["Disc1", "Disc2"] {
         fs::create_dir_all(music.join(d)).unwrap();
@@ -1636,48 +1647,141 @@ fn insert_only_times_are_gos_and_album_created_at_follows_them() {
     let tags = |t: &str| id3(&[text(b"TIT2", &[t]), text(b"TPE1", &["Band"]), text(b"TALB", &["Two Discs"]), text(b"TPE2", &["Band"])]);
     fs::write(music.join("Disc1/01.dsf"), dsf(2_822_400, Some(&tags("One")))).unwrap();
     fs::write(music.join("Disc2/01.dsf"), dsf(2_822_400, Some(&tags("Two")))).unwrap();
+    music
+}
+
+#[test]
+fn insert_only_times_are_gos_album_created_at_included() {
+    // Go writes media_file.birth_time and created_at, and album.created_at, once, on the first insert, and never updates
+    // them; a scan into its database keeps them. So the comparison carries Go's values over for every track and album Go
+    // has, and they compare exactly. The album's created_at is still derived from the tracks' as Go derives it, and an
+    // album whose stored value differs is listed, without failing the run.
+    let root = tmp("births");
+    let music = two_discs(&root);
     let go = rust_db(&root, &music, "go", &["--go-formats-only"]);
     let c = Connection::open(&go).unwrap();
     let disc1 = track_text(&go, "Disc1/01.dsf", "birth_time");
-    let original: String = c.query_row("SELECT created_at FROM album", [], |r| r.get(0)).unwrap();
+    let original = album_created(&go);
     assert_eq!(original, disc1, "new tracks share one created_at, so the first folder in walk order wins");
 
     // Go's times for Disc1 are not the file's (a file replaced since Go stored it, or a scan on a filesystem without
-    // birth times): carried over verbatim, offset and all, they are no difference.
+    // birth times): carried over verbatim, offset and all, they are no difference. Nor is the album's created_at, which
+    // Go never updates; but the derivation from the carried times now gives b1, so the report lists the album.
     let (b1, c1) = ("2001-01-01 00:00:00+05:30", "2001-01-02 00:00:00.123456789+05:30");
     c.execute("UPDATE media_file SET birth_time = ?1, created_at = ?2 WHERE path = 'Disc1/01.dsf'", [b1, c1]).unwrap();
-    // ... but the album's created_at is derived from them: Disc1 holds the earliest created_at and Disc1's oldest birth
-    // time is now b1, so Go's old value no longer matches.
-    let (code, r) = compare(&go, &music, &["--go-formats-only"]);
-    assert_eq!(code, 1, "{r}");
-    assert_eq!(diff_of(&r, "album", "created_at"), Some(("COLUMN_DIFF".into(), original.clone(), b1.into())), "{r}");
-    assert_eq!((diff_of(&r, "media_file", "birth_time"), diff_of(&r, "media_file", "created_at")), (None, None), "{r}");
-    assert_eq!(r["summary"]["times_carried_from_go"], 2);
-    c.execute("UPDATE album SET created_at = ?1", [b1]).unwrap();
-    let keep = root.join("kept.db");
+    let keep = root.join("kept1.db");
     let (code, r) = compare(&go, &music, &["--go-formats-only", "--keep-temp-db", keep.to_str().unwrap()]);
     assert_eq!((code, r["summary"]["column_diffs"].as_u64(), r["summary"]["expected_diffs"].as_u64()), (0, Some(0), Some(0)), "{r}");
+    assert_eq!((r["summary"]["times_carried_from_go"].as_u64(), r["summary"]["albums_created_at_carried_from_go"].as_u64()), (Some(2), Some(1)));
+    assert_eq!(album_differs(&r), vec![(original.clone(), b1.to_string())], "{r}");
     assert_eq!((track_text(&keep, "Disc1/01.dsf", "birth_time"), track_text(&keep, "Disc1/01.dsf", "created_at")), (b1.into(), c1.into()));
+    assert_eq!(album_created(&keep), original, "Go's album created_at is written back as stored");
+    // Once Go's stored value is the derived one, nothing is listed.
+    c.execute("UPDATE album SET created_at = ?1", [b1]).unwrap();
+    let (code, r) = compare(&go, &music, &["--go-formats-only"]);
+    assert_eq!((code, album_differs(&r)), (0, Vec::new()), "{r}");
 
-    // Go stored Disc2 first (its track's created_at is the album's earliest): the album's created_at is Disc2's oldest
-    // birth time, whatever the walk order. No allow-list entry is needed for the order Go's folder workers ran in.
+    // Go stored Disc2 first (its track's created_at is the album's earliest): the derivation takes Disc2's oldest birth
+    // time, whatever the walk order. No allow-list entry is needed for the order Go's folder workers ran in.
     c.execute("UPDATE media_file SET created_at = '2000-12-31 00:00:00+00:00' WHERE path = 'Disc2/01.dsf'", []).unwrap();
     let disc2 = track_text(&go, "Disc2/01.dsf", "birth_time");
     let (code, r) = compare(&go, &music, &["--go-formats-only"]);
-    assert_eq!((code, diff_of(&r, "album", "created_at")), (1, Some(("COLUMN_DIFF".into(), b1.into(), disc2.clone()))), "{r}");
+    assert_eq!((code, album_differs(&r)), (0, vec![(b1.to_string(), disc2.clone())]), "{r}");
     c.execute("UPDATE album SET created_at = ?1", [&disc2]).unwrap();
     let (code, r) = compare(&go, &music, &["--go-formats-only"]);
-    assert_eq!((code, r["summary"]["expected_diffs"].as_u64()), (0, Some(0)), "{r}");
+    assert_eq!((code, album_differs(&r), r["summary"]["expected_diffs"].as_u64()), (0, Vec::new(), Some(0)), "{r}");
     // What is left on the allow-list is only about files Go never imports.
     assert!(r["allow_list"].as_array().unwrap().iter().all(|rule| rule["cause"].as_str().unwrap().starts_with("new-format-")), "{r}");
 
-    // A Go time that is not a time is not carried: the track counts as new to Go, and the difference shows.
-    c.execute("UPDATE media_file SET birth_time = 'garbage' WHERE path = 'Disc1/01.dsf'", []).unwrap();
+    // A track new to Go comes after every track Go has, whatever their stored clocks say: Go has no row for Disc2 now,
+    // and Disc1's created_at lies in the future, yet Disc1 is still the folder Go stored first.
+    c.execute_batch(
+        "UPDATE media_file SET created_at = '2999-01-01 00:00:00+00:00' WHERE path = 'Disc1/01.dsf';
+         DELETE FROM media_file_artists WHERE media_file_id = (SELECT id FROM media_file WHERE path = 'Disc2/01.dsf');
+         DELETE FROM media_file WHERE path = 'Disc2/01.dsf';",
+    )
+    .unwrap();
+    let (_, r) = compare(&go, &music, &["--go-formats-only"]);
+    assert_eq!(album_differs(&r), vec![(disc2, b1.to_string())], "{r}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn times_go_stored_that_are_not_times_are_not_carried() {
+    let root = tmp("badtimes");
+    let music = two_discs(&root);
+    let go = rust_db(&root, &music, "go", &["--go-formats-only"]);
+    let c = Connection::open(&go).unwrap();
+    // A track's: computed as for a track new to Go, so the difference shows, with a warning about Go's database (its
+    // raw value cut short).
+    let long = format!("garbage{}", "x".repeat(500));
+    c.execute("UPDATE media_file SET birth_time = ?1 WHERE path = 'Disc1/01.dsf'", [&long]).unwrap();
+    // An album's: derived as for an album new to Go, so that difference shows too.
+    c.execute("UPDATE album SET created_at = 'not a time'", []).unwrap();
     let (code, r) = compare(&go, &music, &["--go-formats-only"]);
     assert_eq!(code, 1, "{r}");
     assert_eq!(diff_of(&r, "media_file", "birth_time").map(|d| d.0), Some("COLUMN_DIFF".into()), "{r}");
-    assert_eq!(r["summary"]["times_carried_from_go"], 1);
-    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with("Disc1/01.dsf: Go's birth_time")), "{r}");
+    assert_eq!(diff_of(&r, "album", "created_at").map(|d| (d.0, d.1)), Some(("COLUMN_DIFF".into(), "not a time".into())), "{r}");
+    assert_eq!((r["summary"]["times_carried_from_go"].as_u64(), r["summary"]["albums_created_at_carried_from_go"].as_u64()), (Some(1), Some(0)));
+    let warnings: Vec<&str> = r["go_db_warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("Disc1/01.dsf: Go's birth_time \"garbage") && w.len() < 300), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("Go's created_at \"not a time\" is not a time")), "{warnings:?}");
+    assert!(r["warnings"].as_array().unwrap().iter().all(|w| !w.as_str().unwrap().contains("is not a time")), "kept apart from the walk's: {r}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_missing_row_and_a_duplicated_path_carry_as_go_matches_them() {
+    let root = tmp("carrymatch");
+    let music = library(&root, "Band");
+    let go = rust_db(&root, &music, "go", &["--go-formats-only"]);
+    let c = Connection::open(&go).unwrap();
+    // A row Go marked missing: its file is back, Go's next scan matches it by path and keeps its times, so they are
+    // carried; the comparison still shows the row itself (Go's present rows have no such path).
+    let (m1, m2) = ("2002-02-02 02:02:02+00:00", "2002-02-03 02:02:02+00:00");
+    c.execute("UPDATE media_file SET missing = 1, birth_time = ?1, created_at = ?2 WHERE path = 'Other/03.mp3'", [m1, m2]).unwrap();
+    // A path twice: Go's lookup returns the first row by rowid (here a missing one), not the present one.
+    let (first_birth, first_created) = (track_text(&go, "Album/01.dsf", "birth_time"), track_text(&go, "Album/01.dsf", "created_at"));
+    c.execute_batch(
+        "CREATE TEMP TABLE t AS SELECT * FROM media_file WHERE path = 'Album/01.dsf';
+         UPDATE t SET id = 'second-row', birth_time = '2003-03-03 03:03:03+00:00', created_at = '2003-03-04 03:03:03+00:00';
+         INSERT INTO media_file SELECT * FROM t;
+         UPDATE media_file SET missing = 1 WHERE path = 'Album/01.dsf' AND id != 'second-row';",
+    )
+    .unwrap();
+    let keep = root.join("kept.db");
+    let (code, r) = compare(&go, &music, &["--go-formats-only", "--keep-temp-db", keep.to_str().unwrap()]);
+    assert_eq!(code, 1, "{r}");
+    assert_eq!((track_text(&keep, "Other/03.mp3", "birth_time"), track_text(&keep, "Other/03.mp3", "created_at")), (m1.into(), m2.into()));
+    assert!(r["diffs"].as_array().unwrap().iter().any(|d| d["table"] == "media_file" && d["row"] == "Other/03.mp3" && d["severity"] == "FATAL"), "{r}");
+    assert_eq!((track_text(&keep, "Album/01.dsf", "birth_time"), track_text(&keep, "Album/01.dsf", "created_at")), (first_birth, first_created));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_derived_album_created_at_skips_gos_zero_time() {
+    // Go's `older` skips its zero time, so an album new to Go takes the oldest birth time that is not zero. (Old
+    // databases can hold zero times, and carried values are written back verbatim.)
+    let root = tmp("zerobirth");
+    let music = root.join("music");
+    fs::create_dir_all(music.join("Album")).unwrap();
+    let tags = |t: &str| id3(&[text(b"TIT2", &[t]), text(b"TPE1", &["Band"]), text(b"TALB", &["Zero"]), text(b"TPE2", &["Band"])]);
+    fs::write(music.join("Album/01.dsf"), dsf(2_822_400, Some(&tags("One")))).unwrap();
+    fs::write(music.join("Album/02.dsf"), dsf(2_822_400, Some(&tags("Two")))).unwrap();
+    let go = rust_db(&root, &music, "go", &["--go-formats-only"]);
+    let c = Connection::open(&go).unwrap();
+    let zero = sonus_server::gotime::ZERO;
+    c.execute_batch(&format!(
+        "UPDATE media_file SET birth_time = '{zero}' WHERE path = 'Album/01.dsf';
+         UPDATE media_file SET birth_time = '2005-05-05 05:05:05+00:00' WHERE path = 'Album/02.dsf';
+         DELETE FROM album_artists; DELETE FROM album;"
+    ))
+    .unwrap();
+    let keep = root.join("kept.db");
+    let (_, r) = compare(&go, &music, &["--go-formats-only", "--keep-temp-db", keep.to_str().unwrap()]);
+    assert_eq!(r["summary"]["albums_created_at_carried_from_go"], 0, "{r}");
+    assert_eq!(album_created(&keep), "2005-05-05 05:05:05+00:00");
+    assert_eq!(track_text(&keep, "Album/01.dsf", "birth_time"), zero);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1884,6 +1988,20 @@ fn a_walked_birth_time_is_the_files_own() {
     assert!(meta.birth_time_known);
     assert_eq!(std::time::SystemTime::from(meta.birth_time), created);
     let _ = fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn without_a_birth_time_on_disk_it_is_the_time_the_file_is_read() {
+    // Go's `BirthTime` falls back to `time.Now()`; so does the walk (every file goes through `go_birth_time`). This
+    // machine's filesystem keeps birth times, so the fallback is pinned on the function itself.
+    let before = chrono::Local::now();
+    let (at, known) = go_birth_time(None);
+    let after = chrono::Local::now();
+    assert!(!known && before <= at && at <= after, "{before} <= {at} <= {after}");
+    let born = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let (at, known) = go_birth_time(Some(born));
+    assert!(known);
+    assert_eq!(std::time::SystemTime::from(at), born);
 }
 
 #[test]

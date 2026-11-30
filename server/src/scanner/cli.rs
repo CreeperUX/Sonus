@@ -281,9 +281,8 @@ fn run_inspect_tags(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -
 
     let fs_meta = fs::metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     let mod_t = fs_meta.modified().ok().map(chrono::DateTime::<chrono::Local>::from).unwrap_or_else(chrono::Local::now);
-    let birth = fs_meta.created().ok().map(chrono::DateTime::<chrono::Local>::from);
-    let file_meta =
-        FileMeta { size: fs_meta.len() as i64, mod_time: mod_t, birth_time: birth.unwrap_or_else(chrono::Local::now), birth_time_known: birth.is_some() };
+    let (birth_time, birth_time_known) = super::walk::go_birth_time(fs_meta.created().ok());
+    let file_meta = FileMeta { size: fs_meta.len() as i64, mod_time: mod_t, birth_time, birth_time_known };
 
     let rel = rel_override.unwrap_or_else(|| Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("track").to_string());
     let dir_rel = match rel.rfind('/') {

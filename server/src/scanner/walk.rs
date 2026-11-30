@@ -473,7 +473,7 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
             // `fs.Stat`. The folder's modification time and hash use the directory entry's own `Info()`, which
             // for a symbolic link is the link (lstat), not its target.
             let mod_t = sys_to_local(target_meta.modified().ok());
-            let birth_t = target_meta.created().ok().map(|t| sys_to_local(Some(t)));
+            let (birth_time, birth_time_known) = go_birth_time(target_meta.created().ok());
             let (entry_sz, entry_mod_t) = if is_symlink {
                 match fs::symlink_metadata(&full_path) {
                     Ok(l) => (l.len(), sys_to_local(l.modified().ok())),
@@ -500,8 +500,7 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
                     rel_path: entry_rel,
                     fs_path: resolved_path,
                     name,
-                    // No birth time on disk: Go writes the time it reads the file (`local.go::BirthTime`).
-                    meta: FileMeta { size: sz as i64, mod_time: mod_t, birth_time: birth_t.unwrap_or_else(Local::now), birth_time_known: birth_t.is_some() },
+                    meta: FileMeta { size: sz as i64, mod_time: mod_t, birth_time, birth_time_known },
                     import: ctx.policy.imports_ext(&ext),
                 });
             } else if is_valid_playlist(&classify_name) {
@@ -613,6 +612,15 @@ fn split_folder_rel(rel_path: &str, library_id: i32, style: FolderIdStyle) -> (S
 
 fn sys_to_local(st: Option<SystemTime>) -> DateTime<Local> {
     st.map(DateTime::<Local>::from).unwrap_or_else(Local::now)
+}
+
+/// A file's birth time as Go reads it (`core/storage/local/local.go::BirthTime`): the filesystem's, or, when the
+/// filesystem keeps none, the time the file is read (`time.Now()`). The flag says whether the filesystem had one.
+pub fn go_birth_time(created: Option<SystemTime>) -> (DateTime<Local>, bool) {
+    match created {
+        Some(t) => (DateTime::<Local>::from(t), true),
+        None => (Local::now(), false),
+    }
 }
 
 /// Formats UTC time matching Go's `time.Time.UTC().String()` (`2006-01-02 15:04:05.999999999 +0000 UTC`).

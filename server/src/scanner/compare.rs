@@ -14,7 +14,8 @@
 //!
 //! The Rust side holds what a scan into Go's database would leave there, so the times Go writes only on the
 //! first insert (`media_file.birth_time`, `created_at`) are Go's own for every track Go has
-//! (`tempdb::go_insert_only_times`) and compare exactly; `album.created_at` is derived from them as Go derives it.
+//! (`tempdb::go_insert_only_times`) and compare exactly, as does `album.created_at` for every album Go has
+//! (`tempdb::go_album_created_at`); it is derived from the tracks' times, as Go derives it, only for an album new to Go.
 //! An empty codec Go never re-read is not excused either: compare against Go's full rescan of a copy of the
 //! database (`docs/scanner.md` §4.7).
 //!
@@ -221,6 +222,9 @@ impl CompareReport {
                 "tracks_panicked": self.stats.panicked_files,
                 "times_carried_from_go": self.stats.times_carried,
                 "times_computed": self.stats.tracks_imported.saturating_sub(self.stats.times_carried),
+                "albums_created_at_carried_from_go": self.stats.albums_created_at_carried,
+                "albums_created_at_derived": self.stats.albums_created.saturating_sub(self.stats.albums_created_at_carried),
+                "albums_created_at_stored_differs_from_derived": self.stats.album_created_at_differs.len(),
                 "not_imported": self.stats.not_imported.len(),
                 "albums_created": self.stats.albums_created,
                 "artists_created": self.stats.artists_created,
@@ -257,6 +261,13 @@ impl CompareReport {
             "failed_files": self.stats.failed_files.iter().map(|(p, e)| json!({"path": p, "error": e})).collect::<Vec<_>>(),
             "not_imported_files": self.stats.not_imported,
             "warnings": self.stats.warnings,
+            "go_db_warnings": self.stats.db_warnings,
+            "album_created_at_stored_differs_from_derived": self.stats.album_created_at_differs.iter().map(|a| json!({
+                "id": a.id,
+                "name": a.name,
+                "stored": a.stored,
+                "derived": a.derived,
+            })).collect::<Vec<_>>(),
             "diffs": self.diffs.iter().map(|d| json!({
                 "severity": d.severity.as_str(),
                 "cause": d.cause.map(Cause::as_str),
@@ -303,6 +314,12 @@ impl CompareReport {
             self.stats.times_carried,
             self.stats.tracks_imported.saturating_sub(self.stats.times_carried),
             self.stats.birth_time_unknown.len()
+        ));
+        out.push_str(&format!(
+            "Album created_at: {} carried from Go's database, {} derived (new to Go, or Go's value did not parse); {} carried values differ from the derivation (not a failure, listed below)\n",
+            self.stats.albums_created_at_carried,
+            self.stats.albums_created.saturating_sub(self.stats.albums_created_at_carried),
+            self.stats.album_created_at_differs.len()
         ));
         let by_ext = |m: &BTreeMap<String, usize>| {
             if m.is_empty() {
@@ -406,6 +423,22 @@ impl CompareReport {
             out.push_str("\n--- Walk warnings ---\n");
             for w in &self.stats.warnings {
                 out.push_str(&format!("  {w}\n"));
+            }
+        }
+        if !self.stats.db_warnings.is_empty() {
+            out.push_str("\n--- Warnings about Go's database ---\n");
+            for w in &self.stats.db_warnings {
+                out.push_str(&format!("  {w}\n"));
+            }
+        }
+        let differs = &self.stats.album_created_at_differs;
+        if !differs.is_empty() {
+            out.push_str(&format!(
+                "\n--- Albums whose stored created_at (carried) differs from the derived one: not a failure (showing up to {max_diffs} of {}) ---\n",
+                differs.len()
+            ));
+            for a in differs.iter().take(max_diffs) {
+                out.push_str(&format!("  {} ({}) | stored={} | derived={}\n", a.id, truncate_display(&a.name, 80), a.stored, a.derived));
             }
         }
         out
@@ -1689,6 +1722,9 @@ mod tests {
             not_imported: Vec::new(),
             birth_time_unknown: BTreeSet::new(),
             times_carried: 0,
+            albums_created_at_carried: 0,
+            album_created_at_differs: Vec::new(),
+            db_warnings: Vec::new(),
             audio_by_ext: BTreeMap::new(),
             other_by_ext: BTreeMap::new(),
             goview_folders: BTreeMap::new(),
@@ -1718,13 +1754,40 @@ mod tests {
     fn the_report_says_whose_insert_only_times_were_carried() {
         let mut s = stats(0);
         (s.tracks_imported, s.times_carried) = (5, 3);
+        (s.albums_created, s.albums_created_at_carried) = (4, 3);
         s.birth_time_unknown.insert("A/01.mp3".into());
+        s.album_created_at_differs.push(crate::scanner::tempdb::AlbumCreatedAtDiff {
+            id: "al1".into(),
+            name: "Copied".into(),
+            stored: "2001-01-01 00:00:00+00:00".into(),
+            derived: "2002-01-01 00:00:00+00:00".into(),
+        });
+        s.db_warnings.push("X/01.mp3: Go's birth_time \"garbage\" or created_at \"\" is not a time; computed as for a track new to Go".into());
         let report = CompareReport { stats: s, tables: Vec::new(), diffs: Vec::new() };
-        assert!(report.format_text(10, ExitPolicy::Strict).contains(
+        assert!(report.passes(ExitPolicy::Strict), "a stored album created_at that differs from the derivation is no failure");
+        let text = report.format_text(10, ExitPolicy::Strict);
+        assert!(text.contains(
             "Insert-only times (birth_time, created_at): 3 tracks carried from Go's database, 2 computed (new to Go, or Go's times did not parse: see the warnings); 1 files without a birth time on disk"
         ));
+        assert!(text.contains(
+            "Album created_at: 3 carried from Go's database, 1 derived (new to Go, or Go's value did not parse); 1 carried values differ from the derivation (not a failure, listed below)"
+        ));
+        assert!(text.contains("  al1 (Copied) | stored=2001-01-01 00:00:00+00:00 | derived=2002-01-01 00:00:00+00:00"));
+        assert!(text.contains("--- Warnings about Go's database ---\n  X/01.mp3: Go's birth_time"), "{text}");
+        assert!(!text.contains("--- Walk warnings ---"), "{text}");
         let json = report.to_json(ExitPolicy::Strict);
         assert_eq!((json["summary"]["times_carried_from_go"].as_u64(), json["summary"]["times_computed"].as_u64()), (Some(3), Some(2)));
+        let summary = &json["summary"];
+        assert_eq!(
+            (
+                summary["albums_created_at_carried_from_go"].as_u64(),
+                summary["albums_created_at_derived"].as_u64(),
+                summary["albums_created_at_stored_differs_from_derived"].as_u64()
+            ),
+            (Some(3), Some(1), Some(1))
+        );
+        assert_eq!(json["album_created_at_stored_differs_from_derived"][0]["derived"], "2002-01-01 00:00:00+00:00");
+        assert_eq!(json["go_db_warnings"].as_array().unwrap().len(), 1);
         assert!(json["summary"].get("allow_stale_codec").is_none() && json["summary"].get("birth_times_replaced_since_import").is_none());
     }
 

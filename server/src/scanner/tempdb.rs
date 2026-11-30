@@ -14,7 +14,8 @@
 //!   from the pure-Rust scanner, and runs Navidrome's exact aggregate refresh SQL.
 //! - Writes what a scan into Go's database would leave there: for a track Go already has, the columns Go writes
 //!   only on the first insert (`media_file.birth_time`, `created_at`) are Go's, carried over verbatim
-//!   ([`go_insert_only_times`]); only tracks new to Go get them computed.
+//!   ([`go_insert_only_times`]), and so is an album's `created_at` ([`go_album_created_at`]); only tracks and albums
+//!   new to Go get them computed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -58,6 +59,14 @@ pub struct ScanStats {
     /// Tracks whose `birth_time` and `created_at` are Go's, carried over from its database ([`go_insert_only_times`]);
     /// the other imported tracks are new to Go and got them computed.
     pub times_carried: usize,
+    /// Albums whose `created_at` is Go's, carried over ([`go_album_created_at`]); the others are new to Go and got it
+    /// derived from their tracks.
+    pub albums_created_at_carried: usize,
+    /// Albums Go has whose stored `created_at` is not what the derivation gives: never a failure (Go never updates the
+    /// column, and neither will a Rust scan), listed so the derivation stays visible.
+    pub album_created_at_differs: Vec<AlbumCreatedAtDiff>,
+    /// What reading Go's database turned up (times that do not parse), apart from the walk's warnings.
+    pub db_warnings: Vec<String>,
     /// Audio files walked, by lowercase extension.
     pub audio_by_ext: BTreeMap<String, usize>,
     /// Files neither audio, image nor playlist, by lowercase extension (`""` for none): never imported.
@@ -146,10 +155,77 @@ pub fn go_insert_only_times(input_conn: &Connection, library_id: i32) -> Result<
                 let times = InsertOnlyTimes { birth_time, created_at, birth: birth.with_timezone(&Local), created: created.with_timezone(&Local) };
                 out.insert(path, times);
             }
-            _ => warnings.push(format!("{path}: Go's birth_time {birth_time:?} or created_at {created_at:?} is not a time; computed as for a track new to Go")),
+            _ => warnings.push(format!(
+                "{path}: Go's birth_time {} or created_at {} is not a time; computed as for a track new to Go",
+                shown(&birth_time),
+                shown(&created_at)
+            )),
         }
     }
     Ok((out, warnings))
+}
+
+/// An album's `created_at` as Go's database stores it: the text (written back verbatim) and the instant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAlbumTime {
+    pub text: String,
+    pub at: DateTime<Local>,
+}
+
+/// Go's stored `album.created_at` of every album it has in `library_id`, by id, and a warning for each that does not
+/// parse (that album then gets the derived value, so the comparison shows the difference).
+///
+/// Go writes it when it first inserts the album and never updates it: `albumRepository.Put` updates an existing row
+/// by id, missing or not, and `selectUpdateColumns` drops `created_at` from every UPDATE. The only other writers are
+/// `CopyAttributes` (an album whose id changed takes the old album's value) and the migrations that repaired zero or
+/// RFC 3339 values; a Rust scan into Go's database leaves the column alone just the same.
+pub fn go_album_created_at(input_conn: &Connection, library_id: i32) -> Result<(HashMap<String, StoredAlbumTime>, Vec<String>), String> {
+    let mut stmt = input_conn.prepare("SELECT id, created_at FROM album WHERE library_id = ?1").map_err(|e| format!("read Go's album created_at: {e}"))?;
+    let rows = stmt
+        .query_map([library_id], |r| {
+            let text = |i: usize| r.get_ref(i).map(|v| v.as_bytes().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default());
+            Ok((text(0)?, text(1)?))
+        })
+        .map_err(|e| format!("read Go's album created_at: {e}"))?;
+    let mut out = HashMap::new();
+    let mut warnings = Vec::new();
+    for row in rows {
+        let (id, text) = row.map_err(|e| format!("read Go's album created_at: {e}"))?;
+        match gotime::parse(&text) {
+            Some(at) => {
+                out.insert(id, StoredAlbumTime { text, at: at.with_timezone(&Local) });
+            }
+            None => warnings.push(format!("album {}: Go's created_at {} is not a time; derived as for an album new to Go", shown(&id), shown(&text))),
+        }
+    }
+    Ok((out, warnings))
+}
+
+/// An album Go has whose stored `created_at` differs from the one derived from its tracks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumCreatedAtDiff {
+    pub id: String,
+    pub name: String,
+    pub stored: String,
+    pub derived: String,
+}
+
+/// A track's `birth_time` and `created_at` as written to the temporary database, and whether they are Go's.
+struct StoredTimes {
+    birth_time: String,
+    created_at: String,
+    from_go: bool,
+}
+
+/// Whether `t` is Go's zero time (January 1, year 1, UTC), which `model/mediafile.go::older` skips.
+pub fn is_go_zero<Tz: chrono::TimeZone>(t: &DateTime<Tz>) -> bool {
+    t.timestamp() == -62_135_596_800 && t.timestamp_subsec_nanos() == 0
+}
+
+/// A raw value from Go's database for a warning: quoted, and cut to 80 characters.
+fn shown(raw: &str) -> String {
+    const MAX: usize = 80;
+    if raw.chars().count() <= MAX { format!("{raw:?}") } else { format!("{:?}...", raw.chars().take(MAX).collect::<String>()) }
 }
 
 struct TempDirGuard(PathBuf);
@@ -441,27 +517,26 @@ pub fn scan_into_temp_db(
     extracted_tracks.sort_by(|a, b| a.1.path.cmp(&b.1.path));
 
     // The insert-only times: Go's for every track it already has (a scan into its database keeps them), computed
-    // only for tracks new to Go. A new track's created_at is the time it would be inserted, after every track Go
-    // stored; all of this scan's new tracks share that one instant, so walk order alone tells their folders apart.
-    let (go_times, time_warnings) = go_insert_only_times(input_conn, library_id)?;
-    warnings.extend(time_warnings);
+    // only for tracks new to Go. A new track's created_at is the time it would be inserted; all of this scan's new
+    // tracks share that one instant.
+    let (go_times, mut db_warnings) = go_insert_only_times(input_conn, library_id)?;
     let inserted_at = Local::now();
-    let mut stored_times: HashMap<String, (String, String)> = HashMap::with_capacity(extracted_tracks.len());
+    let mut stored_times: HashMap<String, StoredTimes> = HashMap::with_capacity(extracted_tracks.len());
     let mut times_carried = 0usize;
     for (_, mf) in &mut extracted_tracks {
-        let texts = match go_times.get(&mf.path) {
+        let stored = match go_times.get(&mf.path) {
             Some(go) => {
                 times_carried += 1;
                 mf.birth_time = go.birth;
                 mf.created_at = go.created;
-                (go.birth_time.clone(), go.created_at.clone())
+                StoredTimes { birth_time: go.birth_time.clone(), created_at: go.created_at.clone(), from_go: true }
             }
             None => {
                 mf.created_at = inserted_at;
-                (gotime::format(&mf.birth_time), gotime::format(&mf.created_at))
+                StoredTimes { birth_time: gotime::format(&mf.birth_time), created_at: gotime::format(&mf.created_at), from_go: false }
             }
         };
-        stored_times.insert(mf.path.clone(), texts);
+        stored_times.insert(mf.path.clone(), stored);
     }
 
     // 3. Aggregate albums (across ALL folders — mirrors phase_1 + phase_3_refresh_albums)
@@ -480,26 +555,30 @@ pub fn scan_into_temp_db(
         all_tracks.push(mf);
     }
 
-    // Go stores an album's created_at once, when it first persists a folder holding the album: phase 1 makes the
-    // album from that folder's tracks (the oldest birth time among them, `model/mediafile.go::ToAlbum`), and no
-    // update ever touches created_at. The same transaction inserts that folder's tracks, stamping each created_at
-    // with `time.Now()`, and Go's folder transactions run one at a time; so the folder Go stored first is the one
-    // holding the album's earliest created_at. Ties (only this scan's new tracks share an instant) go to walk order
-    // (post-order). The value is written as the chosen track's birth_time is stored: Go's text for a track Go has.
+    // An album's created_at is insert-only too (`selectUpdateColumns`; `albumRepository.Put` updates by id): for an
+    // album Go has, Go's stored value is carried over. For an album new to Go it is derived as Go derives it. Go
+    // stores it once, when it first persists a folder holding the album: phase 1 makes the album from that folder's
+    // tracks (the oldest birth time among them, skipping Go's zero time, `model/mediafile.go::ToAlbum` and `older`).
+    // The same transaction inserts that folder's tracks, stamping each created_at with `time.Now()`, and Go's folder
+    // transactions run one at a time; so the folder Go stored first holds the album's earliest created_at. Tracks Go
+    // has come before tracks new to it (inserted now), then by created_at, then by walk order (post-order), which
+    // alone orders this scan's new tracks. The derived value is written as the chosen track's birth_time is stored.
     let walk_order: HashMap<&str, usize> = walk.folders.iter().enumerate().map(|(i, f)| (f.id.as_str(), i)).collect();
+    let new_to_go = |t: &MediaFile| stored_times.get(&t.path).is_none_or(|s| !s.from_go);
     let make_album = |group: &[MediaFile]| -> Option<(Album, String)> {
         let mut album = to_album(group, |k| mappings.is_album_level_tag(k))?;
-        let first_folder = group.iter().min_by_key(|t| (t.created_at, walk_order.get(t.folder_id.as_str()).copied().unwrap_or(usize::MAX)))?.folder_id.as_str();
-        let oldest = group.iter().filter(|t| t.folder_id == first_folder).min_by_key(|t| t.birth_time)?;
+        let first_folder =
+            group.iter().min_by_key(|t| (new_to_go(t), t.created_at, walk_order.get(t.folder_id.as_str()).copied().unwrap_or(usize::MAX)))?.folder_id.as_str();
+        let oldest = group.iter().filter(|t| t.folder_id == first_folder).min_by_key(|t| (is_go_zero(&t.birth_time), t.birth_time))?;
         album.created_at = oldest.birth_time;
-        let text = stored_times.get(&oldest.path).map_or_else(|| gotime::format(&oldest.birth_time), |(birth, _)| birth.clone());
+        let text = stored_times.get(&oldest.path).map_or_else(|| gotime::format(&oldest.birth_time), |s| s.birth_time.clone());
         Some((album, text))
     };
-    let albums: Vec<(Album, String)> = tracks_by_album.values().filter_map(|group| make_album(group)).collect();
+    let mut albums: Vec<(Album, String)> = tracks_by_album.values().filter_map(|group| make_album(group)).collect();
     // Albums that mix formats Go imports with formats it never imports: aggregate them again without the
     // latter, which is what Go's own scan of the same files writes.
     let is_new = |t: &MediaFile| policy.is_new_format_ext(&t.suffix);
-    let goview_albums: Vec<(Album, String)> = tracks_by_album
+    let mut goview_albums: Vec<(Album, String)> = tracks_by_album
         .values()
         .filter(|g| g.iter().any(is_new) && !g.iter().all(is_new))
         .filter_map(|g| {
@@ -507,6 +586,34 @@ pub fn scan_into_temp_db(
             make_album(&go_tracks)
         })
         .collect();
+    // Carry Go's album created_at; keep the derivation visible where it differs (Go's view for a shared album).
+    let (go_album_created, album_warnings) = go_album_created_at(input_conn, library_id)?;
+    db_warnings.extend(album_warnings);
+    let goview_derived: HashMap<String, String> = goview_albums.iter().map(|(al, text)| (al.id.clone(), text.clone())).collect();
+    let mut albums_created_at_carried = 0usize;
+    let mut album_created_at_differs = Vec::new();
+    for (al, text) in &mut albums {
+        if let Some(go) = go_album_created.get(&al.id) {
+            albums_created_at_carried += 1;
+            let derived = goview_derived.get(&al.id).unwrap_or(text);
+            if derived != &go.text {
+                album_created_at_differs.push(AlbumCreatedAtDiff {
+                    id: al.id.clone(),
+                    name: al.name.clone(),
+                    stored: go.text.clone(),
+                    derived: derived.clone(),
+                });
+            }
+            al.created_at = go.at;
+            text.clone_from(&go.text);
+        }
+    }
+    for (al, text) in &mut goview_albums {
+        if let Some(go) = go_album_created.get(&al.id) {
+            al.created_at = go.at;
+            text.clone_from(&go.text);
+        }
+    }
     let artists: Vec<Artist> = all_participants.all_artists();
 
     // 4. Persist into temp SQLite DB in one transaction + run Navidrome's exact stats refresh SQL
@@ -538,6 +645,9 @@ pub fn scan_into_temp_db(
         not_imported,
         birth_time_unknown,
         times_carried,
+        albums_created_at_carried,
+        album_created_at_differs,
+        db_warnings,
         audio_by_ext: walk.audio_by_ext.clone(),
         other_by_ext: walk.other_by_ext.clone(),
         goview_folders: walk
@@ -753,7 +863,7 @@ struct ScanRows<'a> {
     goview_albums: &'a [(Album, String)],
     tracks: &'a [MediaFile],
     /// Each track's `birth_time` and `created_at` as stored (Go's text for a track Go has), by path.
-    times: &'a HashMap<String, (String, String)>,
+    times: &'a HashMap<String, StoredTimes>,
 }
 
 fn persist_all(conn: &mut Connection, library_id: i32, rows: &ScanRows<'_>, append_subtitle: bool) -> Result<(), String> {
@@ -888,7 +998,9 @@ fn persist_all(conn: &mut Connection, library_id: i32, rows: &ScanRows<'_>, appe
             .map_err(|e| format!("prepare media_file_tags insert: {e}"))?;
 
         for m in tracks {
-            let (birth_time, created_at) = times.get(&m.path).cloned().unwrap_or_else(|| (gotime::format(&m.birth_time), gotime::format(&m.created_at)));
+            let (birth_time, created_at) = times
+                .get(&m.path)
+                .map_or_else(|| (gotime::format(&m.birth_time), gotime::format(&m.created_at)), |s| (s.birth_time.clone(), s.created_at.clone()));
             mf_stmt
                 .execute(params![
                     m.id,

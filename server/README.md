@@ -873,8 +873,11 @@ sonus-server inspect-tags <audio-file> [--config <navidrome.toml>] [--rel-path <
   - **Insert-only times are Go's** (`docs/scanner.md` §4.3, owner decision 9): Go writes `media_file.birth_time` and
     `created_at` only when it first inserts a track, so for every track Go's database has (matched by library and
     path, as Go's own upsert matches it) the Rust result carries Go's two values over verbatim, and computes them only
-    for tracks new to Go. Both columns compare exactly, and an album's `created_at` is derived from them as Go derives
-    it: the oldest birth time in the album's folder whose tracks Go stored first (the earliest `created_at`).
+    for tracks new to Go. Both columns compare exactly. An album's `created_at` is insert-only too: for every album
+    Go has (by id) Go's stored value is carried over; only an album new to Go gets it derived as Go derives it, the
+    oldest birth time (Go's zero time skipped) in the album's folder whose tracks Go stored first (tracks Go has before
+    new ones, then the earliest `created_at`, then walk order). The derivation also runs for albums Go has, and where
+    it differs from the stored value the report counts and lists the album without failing.
   - **Strict by default**: exits `0` only when every difference is on the allow-list (`compare.rs::ALLOW_LIST`: a
     table, a column and a cause, checked per row), which holds only what files Go never imports (DFF) add: their
     rows, and aggregates that without them equal Go's value. Nothing about a track Go has is excused, its codec
