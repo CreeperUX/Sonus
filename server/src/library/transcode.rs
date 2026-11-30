@@ -160,9 +160,28 @@ pub fn resolve_request(song: &Song, format: &str, bit_rate: i64, cx: &Context) -
 }
 
 /// `ResolveRequest` variant used only by `stream_with_quality` (`sonusQuality=...`), where WMA Lossless is also
-/// recognized as a lossless source for FLAC transcoding.
+/// recognized as a lossless source for FLAC transcoding, and Opus is at most stereo (`stereo_opus`).
 pub fn resolve_request_for_quality(song: &Song, format: &str, bit_rate: i64, cx: &Context) -> Request {
-    resolve_request_inner(song, format, bit_rate, cx, true)
+    let mut request = resolve_request_inner(song, format, bit_rate, cx, true);
+    stereo_opus(&mut request);
+    request
+}
+
+/// A `sonusQuality` Opus transcode is at most stereo, like the playback library's Opus renditions
+/// (`renditions::worker::opus_channel_args`): the Windows client's own Opus decoder takes one or two channels, and ffmpeg's
+/// libopus wrapper rejects 5.1(side), the layout a six-channel FLAC decodes as. Navidrome's own requests keep up to 8.
+pub fn stereo_opus(request: &mut Request) {
+    if request.format == "opus" && request.channels > 2 {
+        request.channels = 2;
+    }
+}
+
+/// For a `sonusQuality` Opus transcode of a source with more than two channels: downmix at unity gain, in float, as
+/// the renditions and the clients do (`-sample_fmt flt`; on 16-bit input ffmpeg would otherwise scale the matrix down,
+/// about 8 dB). Goes with [`make_bitexact`], before the output.
+pub fn float_downmix(args: &mut Vec<String>) {
+    let at = args.iter().rposition(|a| a == "-f").unwrap_or(args.len());
+    args.splice(at..at, ["-sample_fmt", "flt"].map(String::from));
 }
 
 fn resolve_request_inner(song: &Song, format: &str, bit_rate: i64, cx: &Context, allow_wma_lossless: bool) -> Request {
@@ -662,6 +681,14 @@ mod tests {
         let wma9l = Song { sample_rate: 96_000, bit_depth: Some(24), ..song("wma", "wma9lossless", 2400, Some(24)) };
         assert_eq!(resolve_request(&wma9l, "flac", 0, &cx).format, "opus");
         assert_eq!(resolve_request_for_quality(&wma9l, "flac", 0, &cx).format, "flac");
+        // a 5.1 FLAC: Navidrome's Opus keeps six channels (above); a sonusQuality one is stereo, a FLAC keeps all six
+        let r = resolve_request_for_quality(&hi, "opus", 160, &cx);
+        assert_eq!((r.format.as_str(), r.bit_rate, r.sample_rate, r.channels), ("opus", 160, 48000, 2));
+        let ape = Song { channels: 6, ..song("ape", "", 900, Some(24)) };
+        let r = resolve_request_for_quality(&ape, "flac", 0, &cx);
+        assert_eq!((r.format.as_str(), r.channels), ("flac", 6));
+        let r = resolve_request_for_quality(&flac(), "opus", 160, &cx);
+        assert_eq!(r.channels, 2, "stereo as it was");
     }
 
     #[test]
@@ -714,6 +741,12 @@ mod tests {
         assert_eq!(
             args.join(" "),
             "-i x -map 0:a:0 -map_metadata 0 -map_metadata 0:s:a:0 -c:a libopus -b:a 160k -ar 48000 -ac 2 -v 0 -fflags +bitexact -f opus -"
+        );
+        // ... and of a source with more than two channels, downmixed in float
+        float_downmix(&mut args);
+        assert_eq!(
+            args.join(" "),
+            "-i x -map 0:a:0 -map_metadata 0 -map_metadata 0:s:a:0 -c:a libopus -b:a 160k -ar 48000 -ac 2 -v 0 -fflags +bitexact -sample_fmt flt -f opus -"
         );
         assert!(ffmpeg_args(&Request { format: "wav".into(), ..Request::default() }, "x", 0).is_none());
         assert!(is_default_command("opus", DEFAULT_TRANSCODINGS[1].2));

@@ -233,7 +233,9 @@ fn offset_transcode_request(
                 160
             };
             let br = if max_bit_rate > 0 { max_bit_rate.min(default_br) } else { default_br };
-            transcode::Request { format: "opus".into(), bit_rate: br, sample_rate: 48_000, bit_depth: 0, channels: if channels > 8 { 8 } else { channels } }
+            let mut request = transcode::Request { format: "opus".into(), bit_rate: br, sample_rate: 48_000, bit_depth: 0, channels };
+            transcode::stereo_opus(&mut request);
+            request
         }
     }
 }
@@ -612,6 +614,9 @@ fn transcoded(
         // serial per run, and a client's Range retry of a live Opus transcode would splice two different streams
         // (review 4 §2.1). Old clients' transcodes stay exactly Navidrome's.
         transcode::make_bitexact(&mut ffmpeg_args);
+        if request.format == "opus" && song.channels > 2 {
+            transcode::float_downmix(&mut ffmpeg_args);
+        }
     }
     let estimate =
         std::str::from_utf8(scope.params.get("estimateContentLength")).map(|v| ["true", "on", "1"].contains(&v.to_lowercase().as_str())).unwrap_or(false);
@@ -1220,6 +1225,20 @@ pub fn go_float32(value: f32) -> String {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn an_offset_opus_transcode_is_at_most_stereo() {
+        // a playable lossy source at an Opus tier with timeOffset: the branch a raw request falls to
+        let surround = Song { suffix: "m4a".into(), bit_rate: 320, sample_rate: 48_000, channels: 6, ..Song::default() };
+        let r = offset_transcode_request(&surround, false, "", 0, Some(Tier::High), false, None);
+        assert_eq!((r.format.as_str(), r.bit_rate, r.sample_rate, r.channels), ("opus", 160, 48_000, 2));
+        let r = offset_transcode_request(&surround, true, "opus", 0, None, false, None);
+        assert_eq!((r.format.as_str(), r.channels), ("opus", 2));
+        let stereo = Song { channels: 2, ..surround.clone() };
+        assert_eq!(offset_transcode_request(&stereo, false, "", 0, Some(Tier::High), false, None).channels, 2);
+        let mono = Song { channels: 1, ..surround };
+        assert_eq!(offset_transcode_request(&mono, false, "", 0, Some(Tier::High), false, None).channels, 1);
+    }
 
     #[test]
     fn durations_are_written_as_go_writes_a_float32() {

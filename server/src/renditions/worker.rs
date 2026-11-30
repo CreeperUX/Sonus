@@ -56,8 +56,8 @@ pub const MAX_LOSSY_DURATION_DIFF_SECS: f64 = 1.0;
 /// Ledger note naming the recipe (how renditions are made and checked) that the ledger's failures were judged by.
 pub const RECIPE_NOTE: &str = "recipe";
 /// Bump when the way renditions are made or checked changes, so items that failed for good under an older recipe get
-/// one more try when the new server first starts. 2: Opus tiers downmix sources with more than two channels to stereo,
-/// and lossy sources get `MAX_LOSSY_DURATION_DIFF_SECS`.
+/// one more try when the new server first starts. 2: Opus tiers of a source with more than two channels are a stereo
+/// downmix (`opus_channel_args`), and lossy sources get `MAX_LOSSY_DURATION_DIFF_SECS`.
 pub const RECIPE_VERSION: &str = "2";
 /// Maximum size of one generated rendition file (4 GiB, matching `transcoder.rs`).
 pub const MAX_OUTPUT_BYTES: u64 = 4 << 30;
@@ -740,7 +740,7 @@ impl Worker {
         let input = ffmpeg_input(&input_path).ok_or("source path cannot be passed to ffmpeg")?;
         let max_dur = max_job_duration(want.duration);
         let tolerance = duration_tolerance(want.lossless);
-        let args = encode_args(tier, &input, want.dsd, use_dsd_opus_filter, opus_downmix(want.channels), raw_part)?;
+        let args = encode_args(tier, &input, want.dsd, use_dsd_opus_filter, opus_channel_args(want.channels), raw_part)?;
         let encode_stderr = run_ffmpeg(&self.ffmpeg, &args, Some(raw_part), max_dur).await?;
         // Non-fatal source warnings (e.g., MP3 trailing Lyrics3/garbage or single bad frame skipped cleanly) still
         // yield a verified playable rendition, recorded as a `warning:` in the health report instead of failing.
@@ -957,10 +957,24 @@ fn duration_tolerance(lossless_source: bool) -> f64 {
     if lossless_source { MAX_DURATION_DIFF_SECS } else { MAX_LOSSY_DURATION_DIFF_SECS }
 }
 
-/// Whether the Opus tiers are made stereo (`-ac 2`): anything not known to be mono or stereo. libopus's default
-/// mapping takes one or two channels only, and a 6-channel FLAC decodes as 5.1(side), which it rejects outright.
-fn opus_downmix(channels: i64) -> bool {
-    !(1..=2).contains(&channels)
+/// What the Opus tiers do with the source's channels (Navidrome's count, `0` when unknown):
+/// - mono stays mono;
+/// - stereo gets `-ac 2`, a no-op on a stereo file (same bytes out) that also covers one whose tag reader saw two
+///   channels where ffmpeg decodes more;
+/// - anything else is downmixed to stereo the way the clients downmix the lossless tier themselves
+///   (`GaplessAudioPipeline`, Web Audio): ffmpeg's ITU matrix at unity gain, kept at unity by `-sample_fmt flt`. On a
+///   16-bit source ffmpeg would otherwise hand libopus s16 and scale the matrix down to rule out clipping, about 8 dB
+///   under a 24-bit source's downmix, the stored loudness and the clients' own downmix.
+///
+/// Why: ffmpeg reads a six-channel FLAC as 5.1(side), and its libopus wrapper rejects that layout for the default
+/// mapping (it takes up to eight channels, in Vorbis order only): 22 such songs failed on the NAS trial. Other
+/// layouts used to give multichannel Opus, which the Windows client's own Opus decoder does not take (1–2 channels).
+fn opus_channel_args(channels: i64) -> &'static [&'static str] {
+    match channels {
+        1 => &[],
+        2 => &["-ac", "2"],
+        _ => &["-ac", "2", "-sample_fmt", "flt"],
+    }
 }
 
 /// Requeues what failed for good (renditions and loudness), once, when the ledger's failures were judged by an older
@@ -994,8 +1008,8 @@ fn truncate_health(msg: &str) -> String {
 }
 
 /// Fixed ffmpeg arguments for encoding one rendition tier (no shell, no client input, `file:` protocol only).
-/// `downmix` (`opus_downmix`) makes the Opus tiers stereo; the lossless tier always keeps every channel.
-pub fn encode_args(tier: Tier, input: &str, is_dsd: bool, dsd_opus_filter: bool, downmix: bool, output: &Path) -> Result<Vec<String>, String> {
+/// `opus_channels` (`opus_channel_args`) goes to the Opus tiers only; the lossless tier always keeps every channel.
+pub fn encode_args(tier: Tier, input: &str, is_dsd: bool, dsd_opus_filter: bool, opus_channels: &[&str], output: &Path) -> Result<Vec<String>, String> {
     let out = output.to_str().ok_or("rendition output path is not valid UTF-8")?.to_string();
     let mut args = vec![
         "-nostdin".into(),
@@ -1030,9 +1044,7 @@ pub fn encode_args(tier: Tier, input: &str, is_dsd: bool, dsd_opus_filter: bool,
             if dsd_opus_filter {
                 args.extend(["-af".into(), "aresample=48000:filter_size=128:cutoff=0.85".into()]);
             }
-            if downmix {
-                args.extend(["-ac".into(), "2".into()]);
-            }
+            args.extend(opus_channels.iter().map(|a| a.to_string()));
             let kbps = tier.target_bitrate_kbps().expect("Opus tier bitrate");
             args.extend([
                 "-c:a".into(),
@@ -1644,36 +1656,42 @@ mod tests {
 
     #[test]
     fn encode_args_are_fixed_and_safe() {
-        let flac = encode_args(Tier::Lossless, "file:/music/a.flac", false, false, false, Path::new("/tmp/x.part")).unwrap();
+        let stereo = opus_channel_args(2);
+        let flac = encode_args(Tier::Lossless, "file:/music/a.flac", false, false, stereo, Path::new("/tmp/x.part")).unwrap();
         assert_eq!(&flac[..3], &["-nostdin", "-protocol_whitelist", "file"]);
         assert!(flac.contains(&"-c:a".to_string()) && flac.contains(&"flac".to_string()));
         assert!(!flac.iter().any(|a| a.contains("aresample")));
 
-        let dsd = encode_args(Tier::Lossless, "file:/music/a.dsf", true, false, false, Path::new("/tmp/x.part")).unwrap();
+        let dsd = encode_args(Tier::Lossless, "file:/music/a.dsf", true, false, stereo, Path::new("/tmp/x.part")).unwrap();
         assert!(dsd.contains(&"aresample=88200:filter_size=128:cutoff=0.60".to_string()));
         assert!(dsd.contains(&"24".to_string()));
         assert!(dsd.windows(2).any(|w| w == ["-progress", "pipe:1"]));
 
-        let dsd_opus = encode_args(Tier::High, "file:/music/a.dsf", true, true, false, Path::new("/tmp/x.part")).unwrap();
+        let dsd_opus = encode_args(Tier::High, "file:/music/a.dsf", true, true, stereo, Path::new("/tmp/x.part")).unwrap();
         assert!(dsd_opus.contains(&"aresample=48000:filter_size=128:cutoff=0.85".to_string()));
         assert!(dsd_opus.contains(&"libopus".to_string()));
 
-        let opus = encode_args(Tier::High, "file:/music/a.flac", false, false, false, Path::new("/tmp/x.part")).unwrap();
+        let opus = encode_args(Tier::High, "file:/music/a.flac", false, false, stereo, Path::new("/tmp/x.part")).unwrap();
         assert!(opus.contains(&"libopus".to_string()));
         assert!(opus.contains(&"160k".to_string()));
         assert!(opus.contains(&"ogg".to_string()));
-        assert!(!opus.contains(&"-ac".to_string()), "mono and stereo sources keep their channels");
+        assert!(opus.windows(2).any(|w| w == ["-ac", "2"]));
+        assert!(!opus.contains(&"-sample_fmt".to_string()), "a stereo source is encoded as before");
+        let mono = encode_args(Tier::High, "file:/music/a.flac", false, false, opus_channel_args(1), Path::new("/tmp/x.part")).unwrap();
+        assert!(!mono.contains(&"-ac".to_string()), "mono stays mono");
 
-        // a 5.1 source: every Opus tier is made stereo (before the codec options), the lossless tier keeps all six
+        // a 5.1 source: every Opus tier is a stereo downmix in float (before the codec options), the lossless tier
+        // keeps all six channels
         for tier in [Tier::VeryHigh, Tier::High, Tier::Normal] {
-            let surround = encode_args(tier, "file:/music/live.flac", false, false, true, Path::new("/tmp/x.part")).unwrap();
+            let surround = encode_args(tier, "file:/music/live.flac", false, false, opus_channel_args(6), Path::new("/tmp/x.part")).unwrap();
             let ac = surround.iter().position(|a| a == "-ac").expect("-ac for a 5.1 source");
-            assert_eq!(surround[ac + 1], "2");
+            assert_eq!(&surround[ac..ac + 4], ["-ac", "2", "-sample_fmt", "flt"]);
             assert!(ac < surround.iter().position(|a| a == "-c:a").unwrap());
         }
-        let surround_flac = encode_args(Tier::Lossless, "file:/music/live.flac", false, false, true, Path::new("/tmp/x.part")).unwrap();
+        let surround_flac = encode_args(Tier::Lossless, "file:/music/live.flac", false, false, opus_channel_args(6), Path::new("/tmp/x.part")).unwrap();
         assert!(!surround_flac.contains(&"-ac".to_string()));
-        let dsd_surround = encode_args(Tier::Normal, "file:/music/a.dsf", true, true, true, Path::new("/tmp/x.part")).unwrap();
+        assert!(!surround_flac.contains(&"flt".to_string()));
+        let dsd_surround = encode_args(Tier::Normal, "file:/music/a.dsf", true, true, opus_channel_args(6), Path::new("/tmp/x.part")).unwrap();
         assert!(dsd_surround.contains(&"aresample=48000:filter_size=128:cutoff=0.85".to_string()));
         assert!(dsd_surround.windows(2).any(|w| w == ["-ac", "2"]));
 
@@ -1820,13 +1838,14 @@ mod tests {
     }
 
     #[test]
-    fn only_sources_known_to_be_mono_or_stereo_keep_their_channels_in_opus() {
-        assert!(!opus_downmix(1));
-        assert!(!opus_downmix(2));
-        assert!(opus_downmix(6), "5.1");
-        assert!(opus_downmix(8), "7.1");
-        assert!(opus_downmix(3));
-        assert!(opus_downmix(0), "unknown: stereo always encodes");
+    fn opus_tiers_are_mono_or_stereo_and_a_surround_source_is_downmixed_in_float() {
+        assert!(opus_channel_args(1).is_empty());
+        assert_eq!(opus_channel_args(2), ["-ac", "2"]);
+        let downmix = ["-ac", "2", "-sample_fmt", "flt"];
+        assert_eq!(opus_channel_args(6), downmix, "5.1");
+        assert_eq!(opus_channel_args(8), downmix, "7.1");
+        assert_eq!(opus_channel_args(3), downmix);
+        assert_eq!(opus_channel_args(0), downmix, "unknown: stereo always encodes");
     }
 
     #[test]

@@ -790,9 +790,10 @@ database untouched.
   held deletions) and `sonus-server renditions-retry-failed` (requeues permanently failed renditions and loudness jobs).
   A server that makes or checks renditions differently from the one before it (a new `recipe`) requeues them once by
   itself on its first start.
-- **Sources**: Opus tiers of a source with more than two channels (a 5.1 FLAC) are downmixed to stereo; the lossless
-  tier keeps every channel. A rendition must match the library's duration within 0.1 s, or 1 s for a lossy source,
-  whose duration is the tag reader's estimate.
+- **Sources**: Opus is mono or stereo. A source with more than two channels (a 5.1 FLAC) is downmixed the way the
+  clients downmix the lossless tier themselves (ITU matrix at unity gain, in float), in the Opus renditions and in
+  live `sonusQuality` Opus transcodes alike; the lossless tier keeps every channel. A rendition must match the
+  library's duration within 0.1 s, or 1 s for a lossy source, whose duration is the tag reader's estimate.
 
 ## Sonus Connect version 2
 
