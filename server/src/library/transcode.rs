@@ -167,7 +167,7 @@ pub fn resolve_request_for_quality(song: &Song, format: &str, bit_rate: i64, cx:
     request
 }
 
-/// A `sonusQuality` Opus transcode is at most stereo, like the playback library's Opus renditions
+/// A `sonusQuality` Opus transcode is at most stereo (downmixed by [`surround_downmix`]), like the playback library's Opus renditions
 /// (`renditions::worker::opus_channel_args`): the Windows client's own Opus decoder takes one or two channels, and ffmpeg's
 /// libopus wrapper rejects 5.1(side), the layout a six-channel FLAC decodes as. Navidrome's own requests keep up to 8.
 pub fn stereo_opus(request: &mut Request) {
@@ -176,12 +176,13 @@ pub fn stereo_opus(request: &mut Request) {
     }
 }
 
-/// For a `sonusQuality` Opus transcode of a source with more than two channels: downmix at unity gain, in float, as
-/// the renditions and the clients do (`-sample_fmt flt`; on 16-bit input ffmpeg would otherwise scale the matrix down,
-/// about 8 dB). Goes with [`make_bitexact`], before the output.
-pub fn float_downmix(args: &mut Vec<String>) {
+/// For a `sonusQuality` Opus transcode of a source with more than two channels: the renditions' downmix
+/// (`renditions::worker::SURROUND_DOWNMIX`: unity gain in float, as the clients downmix the lossless tier, then the
+/// limiter), with `-sample_fmt flt` so nothing scales it back down. Goes with [`make_bitexact`], before the output.
+pub fn surround_downmix(args: &mut Vec<String>) {
     let at = args.iter().rposition(|a| a == "-f").unwrap_or(args.len());
-    args.splice(at..at, ["-sample_fmt", "flt"].map(String::from));
+    let filters = ["-af", crate::renditions::worker::SURROUND_DOWNMIX, "-sample_fmt", "flt"];
+    args.splice(at..at, filters.map(String::from));
 }
 
 fn resolve_request_inner(song: &Song, format: &str, bit_rate: i64, cx: &Context, allow_wma_lossless: bool) -> Request {
@@ -742,11 +743,14 @@ mod tests {
             args.join(" "),
             "-i x -map 0:a:0 -map_metadata 0 -map_metadata 0:s:a:0 -c:a libopus -b:a 160k -ar 48000 -ac 2 -v 0 -fflags +bitexact -f opus -"
         );
-        // ... and of a source with more than two channels, downmixed in float
-        float_downmix(&mut args);
+        // ... and of a source with more than two channels: the renditions' downmix, limiter included
+        surround_downmix(&mut args);
         assert_eq!(
             args.join(" "),
-            "-i x -map 0:a:0 -map_metadata 0 -map_metadata 0:s:a:0 -c:a libopus -b:a 160k -ar 48000 -ac 2 -v 0 -fflags +bitexact -sample_fmt flt -f opus -"
+            format!(
+                "-i x -map 0:a:0 -map_metadata 0 -map_metadata 0:s:a:0 -c:a libopus -b:a 160k -ar 48000 -ac 2 -v 0 -fflags +bitexact -af {} -sample_fmt flt -f opus -",
+                crate::renditions::worker::SURROUND_DOWNMIX
+            )
         );
         assert!(ffmpeg_args(&Request { format: "wav".into(), ..Request::default() }, "x", 0).is_none());
         assert!(is_default_command("opus", DEFAULT_TRANSCODINGS[1].2));

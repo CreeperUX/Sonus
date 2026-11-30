@@ -665,7 +665,8 @@ timer. Every job also has an absolute wall-clock ceiling (`max(3 × track durati
 duration is unknown). Legitimate long tracks run to completion while hung or runaway processes are killed. Non-deterministic
 failures (process/wrapper errors, OOM kills, disk-full or I/O errors) retry with backoff up to 3 attempts instead of failing
 permanently on attempt 1; permanently failed entries can be requeued with `sonus-server renditions-retry-failed`, and
-are requeued once by themselves when a new server makes or checks renditions differently (the ledger's `recipe` note).
+are requeued once by themselves when a new server makes or checks renditions differently (the ledger's `recipe` note),
+which also makes again the ready renditions the change touches (each replaced atomically when its new file is ready).
 
 **Disk free-space FFI.** `available_disk_bytes` uses two narrow `#[allow(unsafe_code)]` platform FFI calls (`libc::statvfs`
 on Unix and `GetDiskFreeSpaceExW` on Windows, with no pointer arithmetic beyond NUL-terminated paths and stack-allocated

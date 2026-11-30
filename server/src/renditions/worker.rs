@@ -53,12 +53,32 @@ pub const MAX_DURATION_DIFF_SECS: f64 = 0.1;
 /// constant bit rate MP3 without a Xing/Info header comes from the file size, and decoding can run a few hundred ms past
 /// it. On the owner's library 12 such MP3s (LAME 3.93, 192/320 kbps) decoded 0.13–0.31 s longer than their estimate.
 pub const MAX_LOSSY_DURATION_DIFF_SECS: f64 = 1.0;
-/// Ledger note naming the recipe (how renditions are made and checked) that the ledger's failures were judged by.
+/// Ledger note naming the recipe (how renditions are made and checked) the ledger's renditions were made and judged
+/// by; none means 1.
 pub const RECIPE_NOTE: &str = "recipe";
-/// Bump when the way renditions are made or checked changes, so items that failed for good under an older recipe get
-/// one more try when the new server first starts. 2: Opus tiers of a source with more than two channels are a stereo
-/// downmix (`opus_channel_args`), and lossy sources get `MAX_LOSSY_DURATION_DIFF_SECS`.
-pub const RECIPE_VERSION: &str = "2";
+/// Bump when the way renditions are made or checked changes: on the first reconcile under a newer recipe, what failed
+/// for good gets one more try, and ready renditions the change touches are made again (`remade_for_recipe`).
+/// - 2: Opus tiers of a source with more than two channels are a stereo downmix (`opus_channel_args`), and lossy
+///   sources get `MAX_LOSSY_DURATION_DIFF_SECS`.
+/// - 3: a source with more than two channels is downmixed through `SURROUND_DOWNMIX`, limiter included.
+pub const RECIPE: u32 = 3;
+/// The Opus downmix of a source with more than two channels (renditions and live `sonusQuality` transcodes alike):
+/// ffmpeg's ITU matrix at unity gain in float, the same as `-ac 2 -sample_fmt flt` and as the clients' own downmix of
+/// the lossless tier, then a limiter for the moments it would go over. On the NAS trial the live 5.1 album's unity
+/// downmix peaked at +1.0 / +1.4 dBTP; the owner chose a limiter over turning whole songs down, which left songs of
+/// one live album at different levels (2026-11-30).
+/// - `aresample=48000` before the limiter: libopus takes 48 kHz, and a resample after the limiter (from 44.1/96 kHz,
+///   or a DSD decoder's 352.8 kHz in a live transcode) could push peaks back over it. A no-op at 48 kHz, after the
+///   DSD filter included (a 48 kHz source's Opus came out the same bytes with and without it).
+/// - `limit=0.8414`: -1.5 dBFS sample peak. On a test signal passing 0 dBFS all the time, the true peak after Opus
+///   came out at -1.4 / -1.2 dBTP (256 / 96 kbps).
+/// - `level=false`: no make-up gain.
+/// - `latency=true`: the lookahead is compensated, so the length and timing stay the source's.
+/// - A downmix that never reaches the limit comes out sample for sample as it was (checked with ffmpeg 7.1).
+pub const SURROUND_DOWNMIX: &str =
+    "aformat=sample_fmts=flt:channel_layouts=stereo,aresample=48000,alimiter=limit=0.8414:attack=5:release=50:level=false:latency=true";
+/// The DSD Opus tiers' resampling filter when they are made from the DSD file itself (Step 0 §12.2).
+const DSD_OPUS_FILTER: &str = "aresample=48000:filter_size=128:cutoff=0.85";
 /// Maximum size of one generated rendition file (4 GiB, matching `transcoder.rs`).
 pub const MAX_OUTPUT_BYTES: u64 = 4 << 30;
 /// Kill a background ffmpeg process if it makes no progress for this long.
@@ -174,15 +194,6 @@ impl Worker {
         .await;
         let dir = self.dir.clone();
         let _ = tokio::task::spawn_blocking(move || cleanup_part_files(&dir)).await;
-        let ledger = self.ledger.clone();
-        match tokio::task::spawn_blocking(move || retry_failed_after_recipe_change(&ledger)).await {
-            Ok(Ok(Some((renditions, loudness)))) if renditions + loudness > 0 => {
-                info!(renditions, loudness, recipe = RECIPE_VERSION, "playback library: renditions are made differently now; failed ones get another try")
-            }
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => warn!("playback library: cannot requeue failed renditions for the new recipe: {e}"),
-            Err(_) => warn!("playback library: the recipe check did not finish"),
-        }
         let mut debounce = ReconcileDebounce::default();
         loop {
             self.said.lock().expect("said lock").reconcile_needed = false;
@@ -261,6 +272,12 @@ impl Worker {
                 }
             }
 
+            // A ledger made under an older recipe: what failed for good gets one more try (before the rows are read, so
+            // those are pending below), and ready renditions the change touches are made again (`remade_for_recipe`).
+            let recipe_from = ledger_recipe(&ledger)?;
+            let (retried, retried_loudness) = if recipe_from < RECIPE { ledger.reset_failed()? } else { (0, 0) };
+            let mut remade = 0usize;
+
             let existing = ledger.all_renditions()?;
             let existing_map: HashMap<(String, String, Tier), Row> =
                 existing.into_iter().map(|r| ((r.song_id.clone(), r.version.clone(), r.tier), r)).collect();
@@ -276,7 +293,7 @@ impl Worker {
                         counts.added += 1;
                     }
                     Some(row) if row.state == State::Deleting => {
-                        if file_ok(row.file_size) && row.generated_at.is_some() {
+                        if file_ok(row.file_size) && row.generated_at.is_some() && !remade_for_recipe(recipe_from, song, *tier) {
                             changes.push(Change::KeepReady { song_id: song_id.clone(), version: version.clone(), tier: *tier });
                         } else {
                             changes.push(Change::KeepPending { song_id: song_id.clone(), version: version.clone(), tier: *tier });
@@ -287,6 +304,12 @@ impl Worker {
                         // Self-heal if rendition file was deleted or truncated
                         changes.push(Change::KeepPending { song_id: song_id.clone(), version: version.clone(), tier: *tier });
                         counts.added += 1;
+                    }
+                    Some(row) if row.state == State::Ready && remade_for_recipe(recipe_from, song, *tier) => {
+                        // made again in place: the ready file is served no more, and replaced when the new one is
+                        // ready (removed instead if making it fails)
+                        changes.push(Change::KeepPending { song_id: song_id.clone(), version: version.clone(), tier: *tier });
+                        remade += 1;
                     }
                     Some(_) => {}
                 }
@@ -310,6 +333,22 @@ impl Worker {
                 }
             }
             ledger.apply(&changes)?;
+            // The note only once the library is there: a first reconcile that runs before Navidrome's scan would
+            // otherwise take it without remaking anything.
+            // Not taken (a locked ledger, say): the next reconcile does it again, which only remakes the same rows.
+            if recipe_from < RECIPE && !wanted_songs.is_empty() {
+                match ledger.set_note(RECIPE_NOTE, &RECIPE.to_string()) {
+                    Ok(()) => info!(
+                        retried,
+                        retried_loudness,
+                        remade,
+                        recipe_from,
+                        recipe = RECIPE,
+                        "playback library: renditions are made differently now; failed ones get another try and the touched ones are made again"
+                    ),
+                    Err(e) => warn!("playback library: cannot note the recipe, the next reconcile checks again: {e}"),
+                }
+            }
 
             // Record untracked rendition-shaped files at exact depth 2 in the orphan ledger so they wait out the
             // 7-day grace window and respect the deletion brake instead of being removed immediately.
@@ -740,7 +779,7 @@ impl Worker {
         let input = ffmpeg_input(&input_path).ok_or("source path cannot be passed to ffmpeg")?;
         let max_dur = max_job_duration(want.duration);
         let tolerance = duration_tolerance(want.lossless);
-        let args = encode_args(tier, &input, want.dsd, use_dsd_opus_filter, opus_channel_args(want.channels), raw_part)?;
+        let args = encode_args(tier, &input, want.dsd, use_dsd_opus_filter, want.channels, raw_part)?;
         let encode_stderr = run_ffmpeg(&self.ffmpeg, &args, Some(raw_part), max_dur).await?;
         // Non-fatal source warnings (e.g., MP3 trailing Lyrics3/garbage or single bad frame skipped cleanly) still
         // yield a verified playable rendition, recorded as a `warning:` in the health report instead of failing.
@@ -964,7 +1003,8 @@ fn duration_tolerance(lossless_source: bool) -> f64 {
 /// - anything else is downmixed to stereo the way the clients downmix the lossless tier themselves
 ///   (`GaplessAudioPipeline`, Web Audio): ffmpeg's ITU matrix at unity gain, kept at unity by `-sample_fmt flt`. On a
 ///   16-bit source ffmpeg would otherwise hand libopus s16 and scale the matrix down to rule out clipping, about 8 dB
-///   under a 24-bit source's downmix, the stored loudness and the clients' own downmix.
+///   under a 24-bit source's downmix, the stored loudness and the clients' own downmix. A known count above two also
+///   gets the limiter (`opus_filters`, `SURROUND_DOWNMIX`); an unknown count does not, as it is most likely stereo.
 ///
 /// Why: ffmpeg reads a six-channel FLAC as 5.1(side), and its libopus wrapper rejects that layout for the default
 /// mapping (it takes up to eight channels, in Vorbis order only): 22 such songs failed on the NAS trial. Other
@@ -977,15 +1017,35 @@ fn opus_channel_args(channels: i64) -> &'static [&'static str] {
     }
 }
 
-/// Requeues what failed for good (renditions and loudness), once, when the ledger's failures were judged by an older
-/// recipe (`RECIPE_VERSION`). A new ledger just takes the note. `Some(requeued)` when the recipe changed.
-pub fn retry_failed_after_recipe_change(ledger: &Ledger) -> Result<Option<(usize, usize)>, String> {
-    if ledger.note(RECIPE_NOTE)?.as_deref() == Some(RECIPE_VERSION) {
-        return Ok(None);
+/// Whether `opus_channel_args` downmixes: more than two channels, or an unknown count.
+fn is_downmix(channels: i64) -> bool {
+    !(1..=2).contains(&channels)
+}
+
+/// The Opus tiers' filter chain, if any: the DSD filter when the tier is made from the DSD file itself, then
+/// `SURROUND_DOWNMIX` for a source known to have more than two channels.
+fn opus_filters(dsd_opus_filter: bool, channels: i64) -> Option<String> {
+    let mut chain = Vec::new();
+    if dsd_opus_filter {
+        chain.push(DSD_OPUS_FILTER);
     }
-    let requeued = ledger.reset_failed()?;
-    ledger.set_note(RECIPE_NOTE, RECIPE_VERSION)?;
-    Ok(Some(requeued))
+    if channels > 2 {
+        chain.push(SURROUND_DOWNMIX);
+    }
+    (!chain.is_empty()).then(|| chain.join(","))
+}
+
+/// The recipe a ledger's renditions were made and judged by (`RECIPE_NOTE`; none, or one this server cannot read,
+/// is 1).
+pub fn ledger_recipe(ledger: &Ledger) -> Result<u32, String> {
+    Ok(ledger.note(RECIPE_NOTE)?.and_then(|v| v.trim().parse().ok()).unwrap_or(1))
+}
+
+/// Whether a ready rendition made under recipe `from` is made again under this one: recipe 2 changed the Opus tiers
+/// of a source with more than two channels or an unknown count (`is_downmix`), recipe 3 those of a known surround
+/// source (the limiter).
+fn remade_for_recipe(from: u32, song: &WantedSong, tier: Tier) -> bool {
+    tier != Tier::Lossless && ((from < 2 && is_downmix(song.channels)) || (from < 3 && song.channels > 2))
 }
 
 fn verify_duration(actual: f64, expected: f64, tolerance: f64) -> Result<(), String> {
@@ -1008,8 +1068,9 @@ fn truncate_health(msg: &str) -> String {
 }
 
 /// Fixed ffmpeg arguments for encoding one rendition tier (no shell, no client input, `file:` protocol only).
-/// `opus_channels` (`opus_channel_args`) goes to the Opus tiers only; the lossless tier always keeps every channel.
-pub fn encode_args(tier: Tier, input: &str, is_dsd: bool, dsd_opus_filter: bool, opus_channels: &[&str], output: &Path) -> Result<Vec<String>, String> {
+/// `channels` (Navidrome's count, `0` when unknown) shapes the Opus tiers only (`opus_filters`, `opus_channel_args`);
+/// the lossless tier always keeps every channel as it is.
+pub fn encode_args(tier: Tier, input: &str, is_dsd: bool, dsd_opus_filter: bool, channels: i64, output: &Path) -> Result<Vec<String>, String> {
     let out = output.to_str().ok_or("rendition output path is not valid UTF-8")?.to_string();
     let mut args = vec![
         "-nostdin".into(),
@@ -1041,10 +1102,10 @@ pub fn encode_args(tier: Tier, input: &str, is_dsd: bool, dsd_opus_filter: bool,
             args.extend(["-c:a".into(), "flac".into(), "-compression_level".into(), "5".into(), "-f".into(), "flac".into(), "-y".into(), out]);
         }
         Tier::VeryHigh | Tier::High | Tier::Normal => {
-            if dsd_opus_filter {
-                args.extend(["-af".into(), "aresample=48000:filter_size=128:cutoff=0.85".into()]);
+            if let Some(chain) = opus_filters(dsd_opus_filter, channels) {
+                args.extend(["-af".into(), chain]);
             }
-            args.extend(opus_channels.iter().map(|a| a.to_string()));
+            args.extend(opus_channel_args(channels).iter().map(|a| a.to_string()));
             let kbps = tier.target_bitrate_kbps().expect("Opus tier bitrate");
             args.extend([
                 "-c:a".into(),
@@ -1656,44 +1717,52 @@ mod tests {
 
     #[test]
     fn encode_args_are_fixed_and_safe() {
-        let stereo = opus_channel_args(2);
-        let flac = encode_args(Tier::Lossless, "file:/music/a.flac", false, false, stereo, Path::new("/tmp/x.part")).unwrap();
+        let x = Path::new("/tmp/x.part");
+        let flac = encode_args(Tier::Lossless, "file:/music/a.flac", false, false, 2, x).unwrap();
         assert_eq!(&flac[..3], &["-nostdin", "-protocol_whitelist", "file"]);
         assert!(flac.contains(&"-c:a".to_string()) && flac.contains(&"flac".to_string()));
         assert!(!flac.iter().any(|a| a.contains("aresample")));
 
-        let dsd = encode_args(Tier::Lossless, "file:/music/a.dsf", true, false, stereo, Path::new("/tmp/x.part")).unwrap();
+        let dsd = encode_args(Tier::Lossless, "file:/music/a.dsf", true, false, 2, x).unwrap();
         assert!(dsd.contains(&"aresample=88200:filter_size=128:cutoff=0.60".to_string()));
         assert!(dsd.contains(&"24".to_string()));
         assert!(dsd.windows(2).any(|w| w == ["-progress", "pipe:1"]));
 
-        let dsd_opus = encode_args(Tier::High, "file:/music/a.dsf", true, true, stereo, Path::new("/tmp/x.part")).unwrap();
-        assert!(dsd_opus.contains(&"aresample=48000:filter_size=128:cutoff=0.85".to_string()));
+        let dsd_opus = encode_args(Tier::High, "file:/music/a.dsf", true, true, 2, x).unwrap();
+        assert!(dsd_opus.windows(2).any(|w| w == ["-af", "aresample=48000:filter_size=128:cutoff=0.85"]));
         assert!(dsd_opus.contains(&"libopus".to_string()));
 
-        let opus = encode_args(Tier::High, "file:/music/a.flac", false, false, stereo, Path::new("/tmp/x.part")).unwrap();
+        let opus = encode_args(Tier::High, "file:/music/a.flac", false, false, 2, x).unwrap();
         assert!(opus.contains(&"libopus".to_string()));
         assert!(opus.contains(&"160k".to_string()));
         assert!(opus.contains(&"ogg".to_string()));
         assert!(opus.windows(2).any(|w| w == ["-ac", "2"]));
         assert!(!opus.contains(&"-sample_fmt".to_string()), "a stereo source is encoded as before");
-        let mono = encode_args(Tier::High, "file:/music/a.flac", false, false, opus_channel_args(1), Path::new("/tmp/x.part")).unwrap();
+        assert!(!opus.contains(&"-af".to_string()), "no filters, no limiter");
+        let mono = encode_args(Tier::High, "file:/music/a.flac", false, false, 1, x).unwrap();
         assert!(!mono.contains(&"-ac".to_string()), "mono stays mono");
+        let unknown = encode_args(Tier::High, "file:/music/a.flac", false, false, 0, x).unwrap();
+        assert!(unknown.windows(4).any(|w| w == ["-ac", "2", "-sample_fmt", "flt"]));
+        assert!(!unknown.contains(&"-af".to_string()), "an unknown count is most likely stereo: no limiter");
 
-        // a 5.1 source: every Opus tier is a stereo downmix in float (before the codec options), the lossless tier
-        // keeps all six channels
+        // a 5.1 source: every Opus tier is the float stereo downmix with the limiter, before the codec options; the
+        // lossless tier keeps all six channels as they are
         for tier in [Tier::VeryHigh, Tier::High, Tier::Normal] {
-            let surround = encode_args(tier, "file:/music/live.flac", false, false, opus_channel_args(6), Path::new("/tmp/x.part")).unwrap();
+            let surround = encode_args(tier, "file:/music/live.flac", false, false, 6, x).unwrap();
+            assert!(surround.windows(2).any(|w| w == ["-af", SURROUND_DOWNMIX]));
             let ac = surround.iter().position(|a| a == "-ac").expect("-ac for a 5.1 source");
             assert_eq!(&surround[ac..ac + 4], ["-ac", "2", "-sample_fmt", "flt"]);
             assert!(ac < surround.iter().position(|a| a == "-c:a").unwrap());
         }
-        let surround_flac = encode_args(Tier::Lossless, "file:/music/live.flac", false, false, opus_channel_args(6), Path::new("/tmp/x.part")).unwrap();
+        assert!(SURROUND_DOWNMIX.starts_with("aformat=sample_fmts=flt:channel_layouts=stereo,aresample=48000,alimiter="));
+        assert!(SURROUND_DOWNMIX.contains(":level=false") && SURROUND_DOWNMIX.contains(":latency=true"));
+        let surround_flac = encode_args(Tier::Lossless, "file:/music/live.flac", false, false, 6, x).unwrap();
         assert!(!surround_flac.contains(&"-ac".to_string()));
-        assert!(!surround_flac.contains(&"flt".to_string()));
-        let dsd_surround = encode_args(Tier::Normal, "file:/music/a.dsf", true, true, opus_channel_args(6), Path::new("/tmp/x.part")).unwrap();
-        assert!(dsd_surround.contains(&"aresample=48000:filter_size=128:cutoff=0.85".to_string()));
-        assert!(dsd_surround.windows(2).any(|w| w == ["-ac", "2"]));
+        assert!(!surround_flac.iter().any(|a| a.contains("alimiter") || a.contains("flt")));
+        // a DSD source made from the DSD file: one filter chain, the DSD filter first
+        let dsd_surround = encode_args(Tier::Normal, "file:/music/a.dsf", true, true, 6, x).unwrap();
+        assert!(dsd_surround.windows(2).any(|w| w == ["-af", &format!("aresample=48000:filter_size=128:cutoff=0.85,{SURROUND_DOWNMIX}")]));
+        assert_eq!(dsd_surround.iter().filter(|a| *a == "-af").count(), 1);
 
         let loud = loudness_args("file:/music/a.flac");
         assert!(loud.windows(2).any(|w| w == ["-progress", "pipe:1"]));
@@ -1849,26 +1918,49 @@ mod tests {
     }
 
     #[test]
-    fn failures_from_an_older_recipe_get_one_more_try() {
+    fn opus_filters_are_the_dsd_filter_and_the_limiter_for_a_known_surround_source() {
+        assert_eq!(opus_filters(false, 2), None);
+        assert_eq!(opus_filters(false, 1), None);
+        assert_eq!(opus_filters(false, 0), None, "an unknown count: no limiter");
+        assert_eq!(opus_filters(false, 6).as_deref(), Some(SURROUND_DOWNMIX));
+        assert_eq!(opus_filters(true, 2).as_deref(), Some("aresample=48000:filter_size=128:cutoff=0.85"));
+        assert_eq!(opus_filters(true, 6), Some(format!("aresample=48000:filter_size=128:cutoff=0.85,{SURROUND_DOWNMIX}")));
+    }
+
+    #[test]
+    fn a_newer_recipe_remakes_only_a_surround_sources_opus() {
+        let song = |channels| WantedSong {
+            song_id: "s".into(),
+            version: "v".into(),
+            album_id: String::new(),
+            path: PathBuf::from("/music/s.flac"),
+            suffix: "flac".into(),
+            codec: "flac".into(),
+            bit_depth: Some(16),
+            channels,
+            duration: 200.0,
+            lossless: true,
+            dsd: false,
+            stamp: Stamp { size: 1, mtime_nanos: 1 },
+        };
+        for tier in [Tier::VeryHigh, Tier::High, Tier::Normal] {
+            assert!(remade_for_recipe(1, &song(6), tier));
+            assert!(remade_for_recipe(2, &song(6), tier), "the limiter");
+            assert!(remade_for_recipe(1, &song(0), tier), "recipe 2's float downmix");
+            assert!(!remade_for_recipe(2, &song(0), tier), "an unknown count gets no limiter: nothing new for it in 3");
+            assert!(!remade_for_recipe(3, &song(6), tier), "made under this recipe");
+            assert!(!remade_for_recipe(2, &song(2), tier));
+            assert!(!remade_for_recipe(1, &song(2), tier));
+            assert!(!remade_for_recipe(2, &song(1), tier));
+        }
+        assert!(!remade_for_recipe(2, &song(6), Tier::Lossless));
+
         let ledger = Ledger::in_memory();
-        let add = |song: &str, tier| Change::Add { song_id: song.into(), version: "v1".into(), tier, album_id: "al".into() };
-        ledger.apply(&[add("surround", Tier::High), add("mp3", Tier::Normal), add("fine", Tier::High)]).unwrap();
-        ledger.mark_attempt_failed("surround", "v1", Tier::High, 1, 0, true, "Invalid channel layout 5.1(side)").unwrap();
-        ledger.mark_attempt_failed("mp3", "v1", Tier::Normal, 1, 0, true, "duration mismatch: diff=0.308s").unwrap();
-        let state = |song: &str| ledger.all_renditions().unwrap().into_iter().find(|r| r.song_id == song).unwrap().state;
-        assert_eq!(state("surround"), State::Failed);
-
-        // a ledger from the first recipe (no note): both failures requeued, the note taken
-        assert_eq!(retry_failed_after_recipe_change(&ledger).unwrap(), Some((2, 0)));
-        assert_eq!(state("surround"), State::Pending);
-        assert_eq!(state("mp3"), State::Pending);
-        assert_eq!(state("fine"), State::Pending);
-        assert_eq!(ledger.note(RECIPE_NOTE).unwrap().as_deref(), Some(RECIPE_VERSION));
-
-        // the same recipe again (every later start): what fails now stays failed
-        ledger.mark_attempt_failed("surround", "v1", Tier::High, 1, 0, true, "still broken").unwrap();
-        assert_eq!(retry_failed_after_recipe_change(&ledger).unwrap(), None);
-        assert_eq!(state("surround"), State::Failed);
+        assert_eq!(ledger_recipe(&ledger).unwrap(), 1, "no note: the first recipe");
+        ledger.set_note(RECIPE_NOTE, "2").unwrap();
+        assert_eq!(ledger_recipe(&ledger).unwrap(), 2);
+        ledger.set_note(RECIPE_NOTE, "x").unwrap();
+        assert_eq!(ledger_recipe(&ledger).unwrap(), 1);
     }
 
     #[test]

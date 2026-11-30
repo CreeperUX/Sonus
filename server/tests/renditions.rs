@@ -29,7 +29,7 @@ use sonus_server::library::transcoder::{Transcoder, find_program};
 use sonus_server::library::{self, Library};
 use sonus_server::mirror::s3::Stamp;
 use sonus_server::renditions::ledger::{Change, Ledger, LoudnessChange, State};
-use sonus_server::renditions::worker::{GRACE, RELEASED_NOTE, Worker};
+use sonus_server::renditions::worker::{GRACE, RECIPE_NOTE, RELEASED_NOTE, Worker};
 use sonus_server::renditions::{Renditions, Tier, rendition_path};
 use sonus_server::secrets::Keys;
 use sonus_server::subsonic::respond::Envelope;
@@ -516,12 +516,70 @@ async fn real_ffmpeg_generates_seekable_flac_opus_loudness_and_catches_corrupt_f
     let _ = bad_stamp;
 }
 
+/// A ledger from an older recipe (`renditions::worker::RECIPE`): on the first reconcile, what failed for good is
+/// tried again and a surround source's ready Opus renditions are made again; its lossless rendition and a stereo
+/// song's renditions stay as they are, and a later reconcile changes nothing more.
+#[tokio::test]
+async fn a_newer_recipe_retries_failures_and_remakes_only_surround_opus() {
+    let w = World::new(true).await;
+    let surround = w.add_song("s-51", "a/live.flac", "flac", "flac", 48000, 16, 1500, 10.0, b"SURROUND-FLAC");
+    w.conn().execute("UPDATE media_file SET channels = 6 WHERE id = 's-51'", []).unwrap();
+    let stereo = w.add_song("s-st", "a/studio.flac", "flac", "flac", 44100, 16, 1000, 10.0, b"STEREO-FLAC");
+    let mp3 = w.add_song("s-mp3", "a/cbr.mp3", "mp3", "mp3", 44100, 0, 320, 10.0, b"CBR-MP3");
+    for (id, stamp) in [("s-51", &surround), ("s-st", &stereo)] {
+        for tier in [Tier::Lossless, Tier::VeryHigh, Tier::High, Tier::Normal] {
+            w.seed_ready_rendition(id, &stamp.version(), tier, 48000, 16, 480_000, format!("{id}-{}", tier.as_str()).as_bytes());
+        }
+    }
+    w.seed_ready_rendition("s-mp3", &mp3.version(), Tier::Normal, 48000, 0, 480_000, b"MP3-OPUS-NORMAL");
+    w.ledger.apply(&[Change::Add { song_id: "s-mp3".into(), version: mp3.version(), tier: Tier::High, album_id: "al-1".into() }]).unwrap();
+    w.ledger.mark_attempt_failed("s-mp3", &mp3.version(), Tier::High, 1, 0, true, "duration mismatch: diff=0.308s").unwrap();
+    w.ledger.set_note(RECIPE_NOTE, "2").unwrap();
+
+    let state = |id: &str, tier: Tier| w.ledger.all_renditions().unwrap().into_iter().find(|r| r.song_id == id && r.tier == tier).unwrap().state;
+    let worker = w.worker(PathBuf::from("nonexistent-ffmpeg"));
+    worker.reconcile().await.unwrap();
+    assert_eq!(state("s-51", Tier::Lossless), State::Ready);
+    for tier in [Tier::VeryHigh, Tier::High, Tier::Normal] {
+        assert_eq!(state("s-51", tier), State::Pending, "5.1 {}", tier.as_str());
+        assert_eq!(state("s-st", tier), State::Ready, "stereo {}", tier.as_str());
+        // the old file stays until the new one replaces it
+        assert!(rendition_path(&w.renditions_dir, "s-51", &surround.version(), tier).unwrap().is_file());
+    }
+    assert_eq!(state("s-st", Tier::Lossless), State::Ready);
+    assert_eq!(state("s-mp3", Tier::High), State::Pending, "failed for good: another try");
+    assert_eq!(state("s-mp3", Tier::Normal), State::Ready);
+    assert_eq!(w.ledger.note(RECIPE_NOTE).unwrap().as_deref(), Some("3"));
+
+    // made again (here: marked ready by hand), and a later reconcile leaves them be
+    for tier in [Tier::VeryHigh, Tier::High, Tier::Normal] {
+        let bytes = format!("s-51-{}", tier.as_str());
+        w.ledger.mark_ready("s-51", &surround.version(), tier, 48000, 0, 2, 480_000, bytes.len() as u64, 1_700_000_100).unwrap();
+    }
+    worker.reconcile().await.unwrap();
+    for tier in [Tier::VeryHigh, Tier::High, Tier::Normal] {
+        assert_eq!(state("s-51", tier), State::Ready, "once only: {}", tier.as_str());
+    }
+}
+
 /// Makes `path` with the real ffmpeg from a lavfi source and output options.
 fn ffmpeg_make(ffmpeg: &Path, source: &str, options: &[&str], path: &Path) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let status =
         std::process::Command::new(ffmpeg).args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", source]).args(options).arg(path).status().unwrap();
     assert!(status.success(), "ffmpeg could not make {}", path.display());
+}
+
+/// A file's EBU R128 true peak (dBTP), measured by the real ffmpeg.
+fn true_peak_db(ffmpeg: &Path, file: &Path) -> f64 {
+    let out = std::process::Command::new(ffmpeg)
+        .args(["-nostdin", "-nostats", "-i"])
+        .arg(file)
+        .args(["-af", "ebur128=peak=true", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let measured = sonus_server::renditions::audio_meta::parse_ebur128(&String::from_utf8_lossy(&out.stderr)).expect("ebur128 summary");
+    20.0 * measured.peak.log10()
 }
 
 /// The channel count in an Ogg Opus stream's `OpusHead`.
@@ -544,7 +602,7 @@ async fn real_ffmpeg_makes_surround_opus_stereo_and_takes_a_lossy_sources_estima
     let surround = w.music.join("a/surround.flac");
     ffmpeg_make(
         &ffmpeg,
-        "aevalsrc=0.4*sin(2*PI*440*t)|0.4*sin(2*PI*550*t)|0.4*sin(2*PI*660*t)|0.2*sin(2*PI*60*t)|0.4*sin(2*PI*770*t)|0.4*sin(2*PI*880*t):s=48000:d=2:c=5.1(side)",
+        "aevalsrc=0.45*sin(2*PI*440*t)|0.45*sin(2*PI*550*t)|0.45*sin(2*PI*660*t)|0.2*sin(2*PI*60*t)|0.45*sin(2*PI*770*t)|0.45*sin(2*PI*880*t):s=48000:d=2:c=5.1(side)",
         &["-c:a", "flac", "-sample_fmt", "s16"],
         &surround,
     );
@@ -556,12 +614,17 @@ async fn real_ffmpeg_makes_surround_opus_stereo_and_takes_a_lossy_sources_estima
     // 0.3 s short, like the trial's LAME 3.93 MP3s (0.13–0.31 s)
     let mp3_stamp = w.add_song("s-mp3", "a/cbr.mp3", "mp3", "mp3", 44100, 0, 192, 1.7, &std::fs::read(&mp3).unwrap());
 
-    // while its renditions are pending, a sonusQuality Opus stream of the 5.1 song is a live transcode: stereo too
+    // while its renditions are pending, a sonusQuality Opus stream of the 5.1 song is a live transcode: stereo too,
+    // through the same limited downmix
     for target in [format!("/rest/stream?{ALICE}&id=s-51&sonusQuality=high"), format!("/rest/stream?{ALICE}&id=s-51&sonusQuality=normal&timeOffset=1")] {
         let (status, headers, body) = w.get(&target, &[]).await;
         assert_eq!(status, StatusCode::OK, "{target}");
         assert_eq!(headers["x-sonus-quality"], "transcode", "{target}");
         assert_eq!(opus_head_channels(&body), Some(2), "{target}");
+        let live = w.dir.join("live.opus");
+        std::fs::write(&live, &body).unwrap();
+        let peak = true_peak_db(&ffmpeg, &live);
+        assert!(peak <= -0.8, "{target}: live downmix true peak {peak:.2} dBTP");
     }
 
     let worker = w.worker(ffmpeg.clone());
@@ -590,8 +653,15 @@ async fn real_ffmpeg_makes_surround_opus_stereo_and_takes_a_lossy_sources_estima
         .args(["-af", "ebur128=peak=true", "-f", "null", "-"])
         .output()
         .unwrap();
-    let measured = sonus_server::renditions::audio_meta::parse_ebur128(&String::from_utf8_lossy(&out.stderr)).expect("ebur128 summary").lufs;
-    assert!((measured - stored).abs() < 4.0, "Opus downmix {measured:.1} LUFS against the source's {stored:.1} LUFS");
+    let measured = sonus_server::renditions::audio_meta::parse_ebur128(&String::from_utf8_lossy(&out.stderr)).expect("ebur128 summary");
+    // about 1.6 dB under from the matrix (EBU R128 weighs surrounds 1.41, the downmix folds them in at 0.5) and about
+    // 1.8 dB from the limiter, which these tones keep busy; the 8 dB of a scaled-down matrix stays well outside
+    assert!((measured.lufs - stored).abs() < 5.0, "Opus downmix {:.1} LUFS against the source's {stored:.1} LUFS", measured.lufs);
+    // its unity-gain downmix peaks near +0.3 dBTP (0.45 + 2 × 0.318 of tones that never peak together): the limiter
+    // holds it under -1 dBTP or so, more than a dB from what an unlimited downmix gives, and does not squash it
+    let peak_db = 20.0 * measured.peak.log10();
+    assert!(peak_db <= -0.8, "Opus downmix true peak {peak_db:.2} dBTP");
+    assert!(peak_db >= -2.5, "limited at the peaks, not squashed: {peak_db:.2} dBTP");
 
     let (rows, _, _) = w.renditions.song_info("s-mp3", &mp3_stamp.version(), "al-1");
     let mut tiers: Vec<&str> = rows.iter().map(|r| r.tier.as_str()).collect();

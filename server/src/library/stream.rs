@@ -136,14 +136,24 @@ fn rendition_etag(source_ver: &str, tier: Tier, path: &Path, fallback_size: u64)
 /// which gives different bytes; under one ETag a client's `If-Range` retry would splice them (review 4 §2.1).
 /// `rendition`: the rendition file it is made from, if any. The bytes themselves are the same on every run
 /// (`transcoded` runs ffmpeg bit-exact for these).
-fn transcode_etag(source_ver: &str, request: &transcode::Request, offset: i64, rendition: Option<&Path>) -> String {
+fn transcode_etag(source_ver: &str, request: &transcode::Request, offset: i64, rendition: Option<&Path>, song: &Song) -> String {
     let from = match rendition {
         Some(path) => crate::mirror::s3::Stamp::of(path).map(|s| format!("r{}", s.version())).unwrap_or_else(|_| "r?".into()),
         None => "o".into(),
     };
-    let spec = format!("{}|{}|{}|{}|{}|{}|{from}", request.format, request.bit_rate, request.sample_rate, request.bit_depth, request.channels, offset);
+    let mut spec = format!("{}|{}|{}|{}|{}|{}|{from}", request.format, request.bit_rate, request.sample_rate, request.bit_depth, request.channels, offset);
+    if surround_opus(song, request) {
+        // other bytes than the plain `-ac 2` of the same request: the limited float downmix
+        spec.push_str("|surround");
+    }
     let hash = &crate::mirror::sigv4::sha256_hex(spec.as_bytes())[..12];
     format!("\"{source_ver}-tx-{hash}\"")
+}
+
+/// Whether a `sonusQuality` transcode is an Opus downmix of a source with more than two channels, made with
+/// [`transcode::surround_downmix`]: it then has an ETag and a cache entry of its own.
+fn surround_opus(song: &Song, request: &transcode::Request) -> bool {
+    request.format == "opus" && song.channels > 2
 }
 
 /// Builds a non-raw transcode `Request` for a `sonusQuality` request with `timeOffset > 0` when `resolve_request`
@@ -285,7 +295,7 @@ fn stream_with_quality(
                         (request.bit_rate > 0).then_some(request.bit_rate as u32),
                         has_origin,
                     );
-                    let etag = transcode_etag(&version, &request, offset, None);
+                    let etag = transcode_etag(&version, &request, offset, None, song);
                     return Ok(transcoded(song, &request, offset, scope, &find, extra, Some(&etag), true, None));
                 }
             }
@@ -446,7 +456,7 @@ fn stream_with_quality(
         has_origin,
     );
     let rendition = ready_source.as_ref().map(|(_, p)| p.as_path());
-    let etag = transcode_etag(&version, &request, offset, rendition);
+    let etag = transcode_etag(&version, &request, offset, rendition, song);
     Ok(transcoded(song, &request, offset, scope, &find, extra, Some(&etag), true, rendition))
 }
 
@@ -596,6 +606,10 @@ fn transcoded(
     if self_contained {
         // sonusQuality transcodes run bit-exact (below): entries of their own, never handed to an old client
         key.push_str(".x");
+        if surround_opus(song, request) {
+            // and the surround downmix: other bytes than an earlier server's for the same request
+            key.push_str(".s");
+        }
     }
     // A sonusQuality stream that starts at timeOffset is never answered from the cache: a cached copy is a file, sent
     // with ranges, and the clients took it for the whole song and seeked it in the wrong timeline (it starts at the
@@ -614,8 +628,8 @@ fn transcoded(
         // serial per run, and a client's Range retry of a live Opus transcode would splice two different streams
         // (review 4 §2.1). Old clients' transcodes stay exactly Navidrome's.
         transcode::make_bitexact(&mut ffmpeg_args);
-        if request.format == "opus" && song.channels > 2 {
-            transcode::float_downmix(&mut ffmpeg_args);
+        if surround_opus(song, request) {
+            transcode::surround_downmix(&mut ffmpeg_args);
         }
     }
     let estimate =
