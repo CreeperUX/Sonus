@@ -26,7 +26,7 @@ fn raw(pairs: &[(&str, &[&str])]) -> RawTags {
 }
 
 fn make_md(path: &str, tags: RawTags, ap: AudioProperties, has_pic: bool, cfg: &ScannerConfig) -> Metadata {
-    let info = ExtractedInfo { tags, audio_properties: ap, has_picture: has_pic };
+    let info = ExtractedInfo { tags, audio_properties: ap, has_picture: has_pic, warnings: Vec::new() };
     let mappings = TagMappings::from_config(cfg);
     Metadata::new(path, &info, FileMeta::default(), &mappings)
 }

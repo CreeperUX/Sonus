@@ -1,3 +1,5 @@
+//! Ported from Navidrome (GPL-3.0), © the Navidrome authors.
+//!
 //! Scanner configuration matching Navidrome's `conf/configuration.go` defaults,
 //! TOML config file (`navidrome.toml`), and `ND_*` environment overrides.
 

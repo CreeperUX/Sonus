@@ -393,7 +393,9 @@ fn dff_uncompressed_dst_and_diin_fallback() {
     assert_eq!(info.audio_properties.channels, 2);
     assert_eq!(info.audio_properties.bit_depth, 1);
     assert_eq!(info.audio_properties.duration_ms, 2000);
-    assert_eq!(info.audio_properties.bit_rate, 5645);
+    // go-taglib truncates DSDIFF's bit rate (2822400 Hz stereo: 5644, measured with the frozen Navidrome
+    // reading .dff through a mime_types.yaml overlay); DSF rounds it (5645).
+    assert_eq!(info.audio_properties.bit_rate, 5644);
     assert!(info.has_picture);
     assert_eq!(info.tags["tit2"], vec!["DSD Nocturne"]);
     assert_eq!(info.tags["tracknumber"], vec!["1"]);
@@ -497,8 +499,18 @@ fn tak_and_tta_parsers_extract_properties_and_tags() {
 fn corrupt_empty_and_oversized_inputs_never_panic() {
     let garbage = b"not a valid audio container at all 0123456789abcdef";
     for ext in ["mp3", "flac", "m4a", "ogg", "opus", "wav", "aiff", "wma", "ape", "wv", "dsf", "dff", "tak", "tta"] {
-        assert!(extract_from_reader(&mut Cursor::new(&[][..]), ext, 0).is_err(), "empty .{ext}");
-        assert!(extract_from_reader(&mut Cursor::new(&garbage[..]), ext, garbage.len() as u64).is_err(), "garbage .{ext}");
+        // TagLib (so the frozen Navidrome) imports an empty or garbage MP3, WAV, AIFF, APE or WavPack file with
+        // empty audio properties (measured); every other format is refused.
+        let lenient = sonus_server::scanner::tags::TAGLIB_LENIENT_EXTENSIONS.contains(&ext);
+        for (what, bytes) in [("empty", &[][..]), ("garbage", &garbage[..])] {
+            let got = extract_from_reader(&mut Cursor::new(bytes), ext, bytes.len() as u64);
+            if lenient {
+                let info = got.unwrap_or_else(|e| panic!("{what} .{ext} must be read as TagLib reads it: {e}"));
+                assert_eq!(info.audio_properties, Default::default(), "{what} .{ext}");
+            } else {
+                assert!(got.is_err(), "{what} .{ext}");
+            }
+        }
     }
 
     // DFF with absurd 100 GiB chunk size must fail gracefully without allocating

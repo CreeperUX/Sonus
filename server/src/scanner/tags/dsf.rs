@@ -5,7 +5,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use super::{AudioProperties, ExtractedInfo, MAX_TAG_ALLOCATION, RawTags, parse_id3v2_slice, round_10ms};
+use super::{AudioProperties, ExtractedInfo, RawTags, read_id3v2_capped, round_10ms};
 
 fn read_u32_le<R: Read>(r: &mut R) -> Result<u32, String> {
     let mut b = [0u8; 4];
@@ -61,21 +61,18 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
         return Err("dsf: invalid sampling frequency or channel count".into());
     }
 
-    let raw_duration_ms = ((u128::from(sample_count) * 1000) / u128::from(sampling_freq)) as u64;
+    // TagLib: `static_cast<int>(sampleCount * 1000.0 / samplingFrequency + 0.5)`.
+    let raw_duration_ms = ((u128::from(sample_count) * 1000 + u128::from(sampling_freq) / 2) / u128::from(sampling_freq)).min(u128::from(u64::MAX)) as u64;
     let bps = if bits_per_sample == 0 { 1 } else { bits_per_sample };
-    let bit_rate = ((u64::from(sampling_freq) * u64::from(channel_num) * u64::from(bps) + 500) / 1000) as i32;
+    // Rounded, as TagLib's DSF reader does (2822400 Hz stereo: 5645 kbps, measured).
+    let bit_rate = ((u64::from(sampling_freq) * u64::from(channel_num) * u64::from(bps) + 500) / 1000).min(i32::MAX as u64) as i32;
 
     // 3. Optional ID3v2 tag at metadata_offset
     let mut tags = RawTags::new();
     let mut has_picture = false;
+    let mut warnings = Vec::new();
     if metadata_offset > 0 && metadata_offset < file_len {
-        let meta_len = file_len - metadata_offset;
-        if meta_len >= 10 && meta_len as usize <= MAX_TAG_ALLOCATION && reader.seek(SeekFrom::Start(metadata_offset)).is_ok() {
-            let mut buf = vec![0u8; meta_len as usize];
-            if reader.read_exact(&mut buf).is_ok() {
-                parse_id3v2_slice(&buf, &mut tags, &mut has_picture);
-            }
-        }
+        read_id3v2_capped(reader, metadata_offset, file_len, &mut tags, &mut has_picture, &mut warnings);
     }
 
     Ok(ExtractedInfo {
@@ -83,11 +80,12 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
         audio_properties: AudioProperties {
             duration_ms: round_10ms(raw_duration_ms),
             bit_rate,
-            bit_depth: bps as i32,
-            sample_rate: sampling_freq as i32,
-            channels: channel_num as i32,
+            bit_depth: bps.min(i32::MAX as u32) as i32,
+            sample_rate: sampling_freq.min(i32::MAX as u32) as i32,
+            channels: channel_num.min(i32::MAX as u32) as i32,
             codec: String::new(),
         },
         has_picture,
+        warnings,
     })
 }

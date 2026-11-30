@@ -9,6 +9,7 @@ pub mod asf;
 pub mod dff;
 pub mod dsf;
 pub mod lofty_reader;
+pub mod taglib_props;
 pub mod tak;
 pub mod tta;
 
@@ -54,7 +55,15 @@ pub struct ExtractedInfo {
     pub tags: RawTags,
     pub audio_properties: AudioProperties,
     pub has_picture: bool,
+    /// What was left out to stay within the size caps (an embedded picture over 20 MiB, say).
+    pub warnings: Vec<String>,
 }
+
+/// Extensions whose TagLib reader accepts any content: the frozen Navidrome imports such a file even when
+/// it is empty or garbage, with whatever tags it finds and empty audio properties (measured with zero-byte
+/// and random files of every format Go walks; FLAC, Ogg, MP4, WMA, DSF, Shorten and Matroska are refused).
+/// Musepack is accepted too, but with properties read from the garbage, which this reader does not imitate.
+pub const TAGLIB_LENIENT_EXTENSIONS: &[&str] = &["mp3", "aac", "aif", "aiff", "ape", "wav", "wv", "wvp"];
 
 static INIT_LOFTY: Once = Once::new();
 
@@ -65,10 +74,12 @@ pub fn init_lofty_limits() {
     });
 }
 
-/// Standard relaxed `ParseOptions` that keeps cover art detection enabled while staying safe.
+/// Standard relaxed `ParseOptions` that keeps cover art detection enabled while staying safe. The junk window
+/// is wide because TagLib looks for the first MPEG frame without a limit (an MP3 with 3 000 junk bytes after
+/// its ID3v2 tag has its audio properties in Navidrome: measured).
 pub fn default_parse_options() -> ParseOptions {
     init_lofty_limits();
-    ParseOptions::new().parsing_mode(ParsingMode::Relaxed).read_properties(true).read_cover_art(true)
+    ParseOptions::new().parsing_mode(ParsingMode::Relaxed).read_properties(true).read_cover_art(true).max_junk_bytes(4 * 1024 * 1024)
 }
 
 /// Rounds milliseconds to the nearest 10 ms (half away from zero, matching Go `time.Duration.Round(10ms)`).
@@ -89,9 +100,6 @@ pub fn extract_from_path(path: &Path) -> Result<ExtractedInfo, String> {
     init_lofty_limits();
     let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let meta = file.metadata().map_err(|e| format!("stat {}: {e}", path.display()))?;
-    if meta.len() == 0 {
-        return Err(format!("{}: empty file (0 bytes)", path.display()));
-    }
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     let mut reader = BufReader::new(file);
     extract_from_reader(&mut reader, &ext, meta.len())
@@ -100,15 +108,29 @@ pub fn extract_from_path(path: &Path) -> Result<ExtractedInfo, String> {
 /// Extracts metadata and audio properties from a seekable reader given a lowercase extension hint (without `.`).
 pub fn extract_from_reader<R: Read + Seek>(reader: &mut R, ext: &str, file_len: u64) -> Result<ExtractedInfo, String> {
     init_lofty_limits();
+    let lenient = TAGLIB_LENIENT_EXTENSIONS.contains(&ext);
     if file_len == 0 {
-        return Err("empty file (0 bytes)".into());
+        // TagLib refuses an empty file of most formats; for these it reports no tags and no audio.
+        return if lenient { Ok(ExtractedInfo::default()) } else { Err("empty file (0 bytes)".into()) };
     }
 
     let primary = dispatch_by_ext(reader, ext, file_len);
     let mut info = match primary {
         Ok(info) => info,
+        Err(first_err) if lenient => {
+            // TagLib accepts the file anyway: whatever tags can be read, empty audio properties, no codec.
+            reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            let mut info = ExtractedInfo::default();
+            let start = read_id3v2_at_current(reader, file_len, &mut info.tags, &mut info.has_picture).unwrap_or(0);
+            if info.tags.is_empty() {
+                read_trailing_ape_and_id3v1(reader, file_len.max(start), &mut info.tags, &mut info.has_picture);
+            }
+            info.warnings.push(format!("audio not readable ({first_err}); imported with empty audio properties, as TagLib does"));
+            info
+        }
         Err(first_err) => {
-            // Content-sniff fallback for misnamed containers (e.g. FLAC saved as .mp3).
+            // Content-sniff fallback for misnamed containers (e.g. FLAC saved as .ogg); TagLib also falls back
+            // to the content when the extension's reader refuses the file.
             if reader.seek(SeekFrom::Start(0)).is_ok() {
                 if let Some(sniffed) = sniff_and_parse(reader, file_len) {
                     sniffed
@@ -132,11 +154,11 @@ fn dispatch_by_ext<R: Read + Seek>(reader: &mut R, ext: &str, file_len: u64) -> 
         "wma" => asf::parse(reader, file_len),
         "tak" => tak::parse(reader, file_len),
         "tta" => tta::parse(reader, file_len),
-        "mp3" | "mp2" | "mpga" => lofty_reader::parse_mpeg(reader),
-        "flac" => lofty_reader::parse_flac(reader),
-        "m4a" | "m4b" | "m4p" | "m4r" | "mp4" | "alac" => lofty_reader::parse_mp4(reader),
-        "ogg" | "oga" => lofty_reader::parse_ogg(reader),
-        "opus" => lofty_reader::parse_opus(reader),
+        "mp3" | "mp2" | "mpga" => lofty_reader::parse_mpeg(reader, file_len),
+        "flac" => lofty_reader::parse_flac(reader, file_len),
+        "m4a" | "m4b" | "m4p" | "m4r" | "mp4" | "alac" => lofty_reader::parse_mp4(reader, file_len),
+        "ogg" | "oga" => lofty_reader::parse_ogg(reader, file_len),
+        "opus" => lofty_reader::parse_opus(reader, file_len),
         "spx" => lofty_reader::parse_speex(reader),
         "wav" => lofty_reader::parse_wav(reader),
         "aiff" | "aif" | "aifc" => lofty_reader::parse_aiff(reader),
@@ -170,13 +192,13 @@ fn sniff_and_parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Extr
         return tta::parse(reader, file_len).ok();
     }
     if head.len() >= 4 && &head[0..4] == b"fLaC" {
-        return lofty_reader::parse_flac(reader).ok();
+        return lofty_reader::parse_flac(reader, file_len).ok();
     }
     if head.len() >= 4 && &head[0..4] == b"OggS" {
-        return lofty_reader::parse_ogg(reader).ok();
+        return lofty_reader::parse_ogg(reader, file_len).ok();
     }
     if head.len() >= 8 && &head[4..8] == b"ftyp" {
-        return lofty_reader::parse_mp4(reader).ok();
+        return lofty_reader::parse_mp4(reader, file_len).ok();
     }
     if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
         return lofty_reader::parse_wav(reader).ok();
@@ -196,7 +218,8 @@ fn sniff_and_parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Extr
     None
 }
 
-/// Applies Navidrome's `gotaglib.go` post-processing to normalized raw tags.
+/// Applies Navidrome's `gotaglib.go` post-processing to normalized raw tags (after the format readers,
+/// which already did `parseID3v2Frames`' part for MPEG, WAV and AIFF).
 pub fn finalize_tags(tags: &mut RawTags) {
     parse_tuple(tags, "track");
     parse_tuple(tags, "disc");
@@ -221,14 +244,11 @@ pub fn parse_tuple(tags: &mut RawTags, prop: &str) {
     }
 }
 
-/// Ported from `adapters/gotaglib/gotaglib.go:parseLyrics`.
-/// Moves untagged `lyrics` to `lyrics:xxx`, unless language-specific `lyrics:<lang>` already exist.
+/// Ported from `adapters/gotaglib/gotaglib.go:parseLyrics`: untagged `lyrics` become `lyrics:xxx` (replacing
+/// any `lyrics:xxx`), whatever other `lyrics:<lang>` keys there are. A FLAC with `LYRICS` and `LYRICS:ENG` has
+/// both in Navidrome (measured). For MPEG, WAV and AIFF the ID3v2 reader already dropped `lyrics` when the raw
+/// frames gave `lyrics:<lang>` (`parseID3v2Frames`).
 pub fn parse_lyrics(tags: &mut RawTags) {
-    let has_lang_lyrics = tags.keys().any(|k| k.starts_with("lyrics:") && k != "lyrics");
-    if has_lang_lyrics {
-        tags.remove("lyrics");
-        return;
-    }
     if let Some(lyrics) = tags.remove("lyrics") {
         if !lyrics.is_empty() {
             tags.insert("lyrics:xxx".to_string(), lyrics);
@@ -279,8 +299,15 @@ pub fn parse_tipl(tags: &mut RawTags) {
 }
 
 /// Parses a standalone ID3v2 byte buffer (starting with `"ID3"`) via `lofty::mpeg::MpegFile`
-/// with `read_properties(false)`, reusing `lofty`'s full ID3v2.2/v2.3/v2.4 frame decoder.
+/// with `read_properties(false)`, reusing `lofty`'s full ID3v2.2/v2.3/v2.4 frame decoder (`lofty::id3::v2::read`
+/// is `pub(crate)` in lofty 0.22). Used for DSF and DSDIFF, whose ID3v2 lyrics reach Navidrome only through
+/// TagLib's property map.
 pub fn parse_id3v2_slice(bytes: &[u8], tags: &mut RawTags, has_picture: &mut bool) {
+    parse_id3v2_slice_as(bytes, tags, has_picture, lofty_reader::Id3Lyrics::PropertyMap);
+}
+
+/// [`parse_id3v2_slice`] with an explicit lyrics mode.
+pub fn parse_id3v2_slice_as(bytes: &[u8], tags: &mut RawTags, has_picture: &mut bool, lyrics: lofty_reader::Id3Lyrics) {
     if bytes.len() < 10 || &bytes[..3] != b"ID3" {
         return;
     }
@@ -296,9 +323,104 @@ pub fn parse_id3v2_slice(bytes: &[u8], tags: &mut RawTags, has_picture: &mut boo
     let mut cursor = Cursor::new(padded);
     if let Ok(mpeg) = MpegFile::read_from(&mut cursor, opts) {
         if let Some(id3v2) = mpeg.id3v2() {
-            lofty_reader::extract_id3v2_tag(id3v2, tags, has_picture);
+            lofty_reader::extract_id3v2_tag_checked(id3v2, tags, has_picture, lyrics, lofty_reader::tipl_frames_even(bytes));
         }
     }
+}
+
+/// Reads the ID3v2 tag at `start` (bounded by `end`). A tag within [`MAX_TAG_ALLOCATION`] is read whole; a
+/// larger one is walked frame by frame and rebuilt without the pictures (`APIC`/`PIC`) that do not fit, which
+/// are skipped by seeking, still counted in `has_picture` (Navidrome reports the cover), and reported in
+/// `warnings`. So a DSD file with a huge cover keeps its title, artist and album (and so its IDs).
+pub fn read_id3v2_capped<R: Read + Seek>(reader: &mut R, start: u64, end: u64, tags: &mut RawTags, has_picture: &mut bool, warnings: &mut Vec<String>) {
+    let mut h = [0u8; 10];
+    if end.saturating_sub(start) < 10 || reader.seek(SeekFrom::Start(start)).is_err() || reader.read_exact(&mut h).is_err() || &h[0..3] != b"ID3" {
+        return;
+    }
+    if h[6..10].iter().any(|&b| b >= 0x80) {
+        return;
+    }
+    let version = h[3];
+    let flags = h[5];
+    let body = (u64::from(h[6]) << 21) | (u64::from(h[7]) << 14) | (u64::from(h[8]) << 7) | u64::from(h[9]);
+    let footer = if flags & 0x10 != 0 { 10 } else { 0 };
+    let total = 10 + body + footer;
+    let available = end - start;
+    if total <= available && total as usize <= MAX_TAG_ALLOCATION {
+        let mut buf = vec![0u8; total as usize];
+        if reader.seek(SeekFrom::Start(start)).is_ok() && reader.read_exact(&mut buf).is_ok() {
+            parse_id3v2_slice(&buf, tags, has_picture);
+        }
+        return;
+    }
+    if !(2..=4).contains(&version) || (flags & 0x80 != 0 && version < 4) {
+        warnings.push(format!(
+            "an ID3v2.{version} tag of {total} bytes is over the {MAX_TAG_ALLOCATION}-byte cap and cannot be read frame by frame: its tags are skipped"
+        ));
+        return;
+    }
+    let tag_end = start.saturating_add(10).saturating_add(body).min(end);
+    let mut pos = start + 10;
+    if flags & 0x40 != 0 {
+        // Extended header: v2.3 gives its size without these 4 bytes, v2.4 (syncsafe) with them.
+        let mut e = [0u8; 4];
+        if reader.seek(SeekFrom::Start(pos)).is_err() || reader.read_exact(&mut e).is_err() {
+            return;
+        }
+        pos += if version == 3 {
+            4 + u64::from(u32::from_be_bytes(e))
+        } else {
+            (u64::from(e[0] & 0x7f) << 21) | (u64::from(e[1] & 0x7f) << 14) | (u64::from(e[2] & 0x7f) << 7) | u64::from(e[3] & 0x7f)
+        };
+    }
+    let hdr_len: u64 = if version == 2 { 6 } else { 10 };
+    let mut kept: Vec<u8> = Vec::new();
+    let mut skipped_pictures = 0u64;
+    let mut skipped_other = 0u64;
+    for _ in 0..MAX_CHUNKS {
+        let Some(frame_body) = pos.checked_add(hdr_len) else { break };
+        if frame_body > tag_end {
+            break;
+        }
+        let mut fh = [0u8; 10];
+        let fh = &mut fh[..hdr_len as usize];
+        if reader.seek(SeekFrom::Start(pos)).is_err() || reader.read_exact(fh).is_err() || fh[0] == 0 {
+            break;
+        }
+        let size = match version {
+            2 => (u64::from(fh[3]) << 16) | (u64::from(fh[4]) << 8) | u64::from(fh[5]),
+            3 => u64::from(u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]])),
+            _ => (u64::from(fh[4] & 0x7f) << 21) | (u64::from(fh[5] & 0x7f) << 14) | (u64::from(fh[6] & 0x7f) << 7) | u64::from(fh[7] & 0x7f),
+        };
+        let Some(frame_end) = frame_body.checked_add(size).filter(|&e| e <= tag_end) else { break };
+        let is_picture = &fh[..if version == 2 { 3 } else { 4 }] == if version == 2 { &b"PIC"[..] } else { &b"APIC"[..] };
+        let fits = (kept.len() as u64).saturating_add(hdr_len).saturating_add(size) <= MAX_TAG_ALLOCATION as u64 - 10;
+        if fits {
+            let mut frame = vec![0u8; (hdr_len + size) as usize];
+            if reader.seek(SeekFrom::Start(pos)).is_err() || reader.read_exact(&mut frame).is_err() {
+                break;
+            }
+            kept.extend_from_slice(&frame);
+        } else if is_picture {
+            *has_picture = true;
+            skipped_pictures += size;
+        } else {
+            skipped_other += size;
+        }
+        pos = frame_end;
+    }
+    if skipped_pictures > 0 {
+        warnings.push(format!("embedded picture data of {skipped_pictures} bytes is over the {MAX_TAG_ALLOCATION}-byte cap: skipped, the other tags are kept"));
+    }
+    if skipped_other > 0 {
+        warnings.push(format!("ID3v2 frames of {skipped_other} bytes are over the {MAX_TAG_ALLOCATION}-byte cap: skipped"));
+    }
+    let size = kept.len() as u32;
+    let mut rebuilt = Vec::with_capacity(kept.len() + 10);
+    rebuilt.extend_from_slice(&[b'I', b'D', b'3', version, h[4], flags & !0x50]);
+    rebuilt.extend_from_slice(&[((size >> 21) & 0x7f) as u8, ((size >> 14) & 0x7f) as u8, ((size >> 7) & 0x7f) as u8, (size & 0x7f) as u8]);
+    rebuilt.extend_from_slice(&kept);
+    parse_id3v2_slice(&rebuilt, tags, has_picture);
 }
 
 /// Reads an ID3v2 tag starting at the current stream position (if `"ID3"` magic is present)

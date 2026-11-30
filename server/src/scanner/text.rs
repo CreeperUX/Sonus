@@ -186,13 +186,13 @@ pub fn canonical_uuid(input: &str) -> Option<String> {
     }
 }
 
-/// Mirrors Navidrome's `utils.BaseName(filePath)`: filename without directory and without extension.
+/// Mirrors Navidrome's `utils.BaseName(filePath)` (`path.Base`, then `strings.TrimSuffix(p, path.Ext(p))`):
+/// filename without directory and without extension. The `path` package splits on `/` only.
 pub fn base_name(file_path: &str) -> String {
-    let normalized = file_path.replace('\\', "/");
-    let fname = normalized.rsplit('/').next().unwrap_or(&normalized);
+    let fname = file_path.rsplit('/').next().unwrap_or(file_path);
     match fname.rfind('.') {
-        Some(idx) if idx > 0 => fname[..idx].to_string(),
-        _ => fname.to_string(),
+        Some(idx) => fname[..idx].to_string(),
+        None => fname.to_string(),
     }
 }
 

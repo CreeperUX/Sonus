@@ -4,6 +4,7 @@
 //! (from `model/tag_mappings.go`), including rune-aware `ArtistSplitExceptions` protection.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -99,8 +100,17 @@ fn protected_spans(tag: &str, rx: Option<&Regex>) -> Vec<(usize, usize)> {
     spans
 }
 
+/// Go's `unicode.IsLetter(r) || unicode.IsDigit(r)`: general categories L and Nd only (Rust's
+/// `is_alphabetic`/`is_numeric` also take letter numbers, other numbers and some combining marks).
+static WORD_RUNE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\p{L}\p{Nd}]$").expect("regex"));
+
+pub fn is_go_word_rune(c: char) -> bool {
+    let mut buf = [0u8; 4];
+    WORD_RUNE.is_match(c.encode_utf8(&mut buf))
+}
+
 fn is_word_bounded(s: &str, start: usize, end: usize) -> bool {
-    let is_word = |c: char| c.is_alphabetic() || c.is_numeric();
+    let is_word = is_go_word_rune;
     let before = s[..start].chars().next_back();
     let after = s[end..].chars().next();
     !before.is_some_and(is_word) && !after.is_some_and(is_word)

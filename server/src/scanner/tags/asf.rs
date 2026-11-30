@@ -6,6 +6,10 @@
 //! - Content Description Object (Title, Author, Copyright, Description)
 //! - Extended Content Description Object (`WM/*`, `MusicBrainz/*`, `WM/Picture`)
 //! - Header Extension Object → Metadata Object & Metadata Library Object (multi-value attributes & pictures)
+//!
+//! Every length read from the file is untrusted: offsets are added with `checked_add` and compared against
+//! the bytes actually present, so an object claiming `0xFFFF_FFFF_FFFF_FFFF` bytes ends the walk instead of
+//! overflowing (debug builds) or wrapping into an out-of-bounds slice (release builds).
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -32,6 +36,12 @@ const METADATA_LIB_GUID: [u8; 16] = [0x94, 0x1C, 0x23, 0x44, 0x98, 0x94, 0xD1, 0
 
 fn u16_le(s: &[u8]) -> u16 {
     u16::from_le_bytes([s[0], s[1]])
+}
+
+fn guid_at(s: &[u8]) -> [u8; 16] {
+    let mut g = [0u8; 16];
+    g.copy_from_slice(&s[..16]);
+    g
 }
 
 fn u32_le(s: &[u8]) -> u32 {
@@ -85,12 +95,14 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
         if reader.read_exact(&mut obj_hdr).is_err() {
             break;
         }
-        let guid: [u8; 16] = obj_hdr[0..16].try_into().unwrap();
+        let guid = guid_at(&obj_hdr);
         let obj_size = u64_le(&obj_hdr[16..24]);
-        if obj_size < 24 || pos.saturating_add(obj_size) > header_size {
+        let Some(obj_end) = pos.checked_add(obj_size) else { break };
+        if obj_size < 24 || obj_end > header_size {
             break;
         }
-        let body_len = (obj_size - 24) as usize;
+        // `obj_size >= 24` was checked; a body too large for this platform's usize is skipped like an oversized one.
+        let body_len = usize::try_from(obj_size - 24).unwrap_or(usize::MAX);
 
         if body_len <= MAX_TAG_ALLOCATION {
             if guid == FILE_PROPS_GUID && body_len >= 80 {
@@ -111,9 +123,9 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
                         let wf = &buf[54..54 + ts_len];
                         let format_tag = u16_le(&wf[0..2]);
                         channels = i32::from(u16_le(&wf[2..4]));
-                        sample_rate = u32_le(&wf[4..8]) as i32;
+                        sample_rate = i32::try_from(u32_le(&wf[4..8])).unwrap_or(i32::MAX);
                         let avg_bytes_per_sec = u32_le(&wf[8..12]);
-                        bit_rate = ((u64::from(avg_bytes_per_sec) * 8 + 500) / 1000) as i32;
+                        bit_rate = i32::try_from((u64::from(avg_bytes_per_sec) * 8 + 500) / 1000).unwrap_or(i32::MAX);
                         bit_depth = i32::from(u16_le(&wf[14..16]));
                         codec = match format_tag {
                             0x0160 => "WMA1",
@@ -143,7 +155,7 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
             }
         }
 
-        pos = pos.saturating_add(obj_size);
+        pos = obj_end;
     }
 
     if sample_rate == 0 && channels == 0 && duration_ms == 0 {
@@ -154,6 +166,7 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
         tags,
         audio_properties: AudioProperties { duration_ms: round_10ms(duration_ms), bit_rate, bit_depth, sample_rate, channels, codec },
         has_picture,
+        warnings: Vec::new(),
     })
 }
 
@@ -185,24 +198,16 @@ fn parse_ext_content_desc(buf: &[u8], tags: &mut RawTags, has_picture: &mut bool
     let count = usize::from(u16_le(&buf[0..2])).min(MAX_CHUNKS);
     let mut pos = 2usize;
     for _ in 0..count {
-        if pos + 2 > buf.len() {
-            break;
-        }
-        let name_len = usize::from(u16_le(&buf[pos..pos + 2]));
-        pos += 2;
-        if pos + name_len + 4 > buf.len() {
-            break;
-        }
-        let name = decode_utf16le(&buf[pos..pos + name_len]);
-        pos += name_len;
-        let data_type = u16_le(&buf[pos..pos + 2]);
-        let val_len = usize::from(u16_le(&buf[pos + 2..pos + 4]));
-        pos += 4;
-        if pos + val_len > buf.len() {
-            break;
-        }
-        let val_bytes = &buf[pos..pos + val_len];
-        pos += val_len;
+        let Some(name_start) = pos.checked_add(2).filter(|&e| e <= buf.len()) else { break };
+        let name_len = usize::from(u16_le(&buf[pos..name_start]));
+        let Some(name_end) = name_start.checked_add(name_len) else { break };
+        let Some(head_end) = name_end.checked_add(4).filter(|&e| e <= buf.len()) else { break };
+        let name = decode_utf16le(&buf[name_start..name_end]);
+        let data_type = u16_le(&buf[name_end..name_end + 2]);
+        let val_len = usize::from(u16_le(&buf[name_end + 2..head_end]));
+        let Some(val_end) = head_end.checked_add(val_len).filter(|&e| e <= buf.len()) else { break };
+        let val_bytes = &buf[head_end..val_end];
+        pos = val_end;
 
         emit_asf_attribute(&name, data_type, val_bytes, tags, has_picture);
     }
@@ -210,23 +215,26 @@ fn parse_ext_content_desc(buf: &[u8], tags: &mut RawTags, has_picture: &mut bool
 
 fn parse_header_extension(buf: &[u8], tags: &mut RawTags, has_picture: &mut bool) {
     // 16B reserved1, 2B reserved2, 4B data_size
-    let data_size = u32_le(&buf[18..22]) as usize;
-    let end = (22 + data_size).min(buf.len());
+    let data_size = usize::try_from(u32_le(&buf[18..22])).unwrap_or(usize::MAX);
+    let end = data_size.saturating_add(22).min(buf.len());
     let mut pos = 22usize;
     let mut count = 0usize;
 
-    while pos + 24 <= end && count < MAX_CHUNKS {
+    while count < MAX_CHUNKS {
         count += 1;
-        let guid: [u8; 16] = buf[pos..pos + 16].try_into().unwrap();
-        let obj_size = u64_le(&buf[pos + 16..pos + 24]) as usize;
-        if obj_size < 24 || pos + obj_size > end {
+        let Some(head_end) = pos.checked_add(24).filter(|&e| e <= end) else { break };
+        let guid = guid_at(&buf[pos..head_end]);
+        let obj_size = u64_le(&buf[pos + 16..head_end]);
+        // An object size beyond the buffer (or beyond usize) ends the walk: never slice past `end`.
+        let Some(obj_end) = usize::try_from(obj_size).ok().and_then(|n| pos.checked_add(n)) else { break };
+        if obj_size < 24 || obj_end > end {
             break;
         }
-        let body = &buf[pos + 24..pos + obj_size];
+        let body = &buf[head_end..obj_end];
         if (guid == METADATA_OBJ_GUID || guid == METADATA_LIB_GUID) && body.len() >= 2 {
             parse_metadata_records(body, tags, has_picture);
         }
-        pos += obj_size;
+        pos = obj_end;
     }
 }
 
@@ -235,20 +243,15 @@ fn parse_metadata_records(buf: &[u8], tags: &mut RawTags, has_picture: &mut bool
     let mut pos = 2usize;
     for _ in 0..count {
         // 2B lang_idx, 2B stream_num, 2B name_len, 2B data_type, 4B data_len
-        if pos + 12 > buf.len() {
-            break;
-        }
+        let Some(head_end) = pos.checked_add(12).filter(|&e| e <= buf.len()) else { break };
         let name_len = usize::from(u16_le(&buf[pos + 4..pos + 6]));
         let data_type = u16_le(&buf[pos + 6..pos + 8]);
-        let val_len = u32_le(&buf[pos + 8..pos + 12]) as usize;
-        pos += 12;
-        if pos + name_len + val_len > buf.len() {
-            break;
-        }
-        let name = decode_utf16le(&buf[pos..pos + name_len]);
-        pos += name_len;
-        let val_bytes = &buf[pos..pos + val_len];
-        pos += val_len;
+        let val_len = usize::try_from(u32_le(&buf[pos + 8..head_end])).unwrap_or(usize::MAX);
+        let Some(name_end) = head_end.checked_add(name_len).filter(|&e| e <= buf.len()) else { break };
+        let Some(val_end) = name_end.checked_add(val_len).filter(|&e| e <= buf.len()) else { break };
+        let name = decode_utf16le(&buf[head_end..name_end]);
+        let val_bytes = &buf[name_end..val_end];
+        pos = val_end;
 
         emit_asf_attribute(&name, data_type, val_bytes, tags, has_picture);
     }

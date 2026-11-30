@@ -1,3 +1,5 @@
+//! Ported in part from Navidrome's `adapters/gotaglib/gotaglib.go` (GPL-3.0), © the Navidrome authors.
+//!
 //! Concrete `lofty` readers for MP3, FLAC, MP4/M4A/ALAC, Ogg Vorbis, Opus, Speex,
 //! WAV, AIFF, APE, WavPack, Musepack, and AAC.
 //!
@@ -6,12 +8,18 @@
 //! - `Ilst::split_tag` drops multi-value MP4 atoms and integer atoms (`tmpo`, `rtng`, `cpil`);
 //! - `OpusProperties` reports input sample rate instead of RFC 7845 / TagLib's fixed `48000` Hz;
 //! - `FlacProperties` truncates 36-bit `total_samples` in a `u32` (patched directly from STREAMINFO).
+//!
+//! Which tag a file's properties come from follows TagLib's `TagUnion::properties()`: the first tag that
+//! is present and not empty supplies all of them; tags are never merged field by field (measured with the
+//! frozen Navidrome: an MP3 whose ID3v2 has no genre does not take the genre of its ID3v1 tag). The order is
+//! TagLib's: MPEG ID3v2, APE, ID3v1; FLAC Vorbis comments, ID3v2, ID3v1; WAV ID3v2, RIFF INFO; APE, WavPack and
+//! Musepack APE, ID3v1. Audio properties that `lofty` computes differently come from [`super::taglib_props`].
 
 use std::io::{Read, Seek, SeekFrom};
 
 use lofty::aac::AacFile;
 use lofty::ape::{ApeFile, ApeTag};
-use lofty::config::{ParseOptions, ParsingMode};
+use lofty::config::ParseOptions;
 use lofty::file::AudioFile;
 use lofty::flac::FlacFile;
 use lofty::id3::v1::Id3v1Tag;
@@ -23,135 +31,185 @@ use lofty::mpeg::{Layer, MpegFile};
 use lofty::musepack::{MpcFile, MpcStreamVersion};
 use lofty::ogg::{OggPictureStorage, OpusFile, SpeexFile, VorbisComments, VorbisFile};
 use lofty::properties::FileProperties;
-use lofty::tag::ItemValue;
+use lofty::tag::{ItemValue, TagExt};
 use lofty::wavpack::WavPackFile;
 
+use super::taglib_props::{flac_props, mp4_props, mpeg_first_frame_kbps, mpeg_xing_props, ogg_props};
 use super::{AudioProperties, ExtractedInfo, RawTags, default_parse_options, emit_ape_key_value, expand_id3_genre, id3v1_genre, push_tag, round_10ms};
+
+/// How lyrics frames of an ID3v2 tag reach Navidrome: go-taglib reads the raw `USLT`/`SYLT` frames (with
+/// their language) only for MPEG, WAV and AIFF files; elsewhere (DSF, DSDIFF, FLAC's ID3v2) only TagLib's
+/// property map has them, as `LYRICS` (or `LYRICS:<description>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Id3Lyrics {
+    RawFrames,
+    PropertyMap,
+}
 
 fn props_from_lofty(p: &FileProperties, codec: &str) -> AudioProperties {
     AudioProperties {
         duration_ms: round_10ms(p.duration().as_millis() as u64),
-        bit_rate: p.audio_bitrate().or_else(|| p.overall_bitrate()).unwrap_or(0) as i32,
+        bit_rate: p.audio_bitrate().or_else(|| p.overall_bitrate()).unwrap_or(0).min(i32::MAX as u32) as i32,
         bit_depth: i32::from(p.bit_depth().unwrap_or(0)),
-        sample_rate: p.sample_rate().unwrap_or(0) as i32,
+        sample_rate: p.sample_rate().unwrap_or(0).min(i32::MAX as u32) as i32,
         channels: i32::from(p.channels().unwrap_or(0)),
         codec: codec.to_string(),
     }
 }
 
-pub fn parse_mpeg<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
-    let opts = default_parse_options();
-    let mpeg = match MpegFile::read_from(reader, opts) {
-        Ok(f) => f,
+/// TagLib's ID3v1 `isEmpty`: no title, artist, album, comment, genre name, year or track.
+fn id3v1_is_empty(t: &Id3v1Tag) -> bool {
+    let blank = |s: &Option<String>| s.as_deref().is_none_or(|v| v.trim().is_empty());
+    blank(&t.title)
+        && blank(&t.artist)
+        && blank(&t.album)
+        && blank(&t.comment)
+        && t.year.as_deref().is_none_or(|y| y.trim().parse::<u32>().unwrap_or(0) == 0)
+        && t.track_number.is_none_or(|n| n == 0)
+        && t.genre.and_then(id3v1_genre).is_none()
+}
+
+/// Options for re-reading only the tags of a file whose audio `lofty` cannot parse.
+fn tags_only_options() -> ParseOptions {
+    default_parse_options().read_properties(false)
+}
+
+pub fn parse_mpeg<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
+    let (mpeg, have_audio) = match MpegFile::read_from(reader, default_parse_options()) {
+        Ok(f) => (f, true),
         Err(first_err) => {
-            // Fallback when MPEG frame sync fails (e.g. truncated/zero-audio tagged MP3):
-            // retry with read_properties(false) to preserve tags if an ID3/APE tag actually exists.
+            // No MPEG frame (a tag-only, truncated or junk file): TagLib still reads the tags, with empty audio
+            // properties and no codec (its layer is 0).
             reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-            let fallback_opts = ParseOptions::new().parsing_mode(ParsingMode::Relaxed).read_properties(false).read_cover_art(true);
-            let f = MpegFile::read_from(reader, fallback_opts).map_err(|_| first_err.to_string())?;
-            if f.id3v2().is_none() && f.ape().is_none() && f.id3v1().is_none() {
-                return Err(first_err.to_string());
-            }
-            f
+            (MpegFile::read_from(reader, tags_only_options()).map_err(|_| first_err.to_string())?, false)
         }
     };
 
-    let codec = match mpeg.properties().layer() {
-        Layer::Layer1 => "MP1",
-        Layer::Layer2 => "MP2",
-        Layer::Layer3 => "MP3",
+    let mut audio_properties = if have_audio {
+        let codec = match mpeg.properties().layer() {
+            Layer::Layer1 => "MP1",
+            Layer::Layer2 => "MP2",
+            Layer::Layer3 => "MP3",
+        };
+        props_from_lofty(&FileProperties::from(*mpeg.properties()), codec)
+    } else {
+        AudioProperties::default()
     };
-    let audio_properties = props_from_lofty(&FileProperties::from(*mpeg.properties()), codec);
+    if have_audio {
+        // A Xing/Info/VBRI header gives TagLib's length and bit rate.
+        if let Some(x) = mpeg_xing_props(reader, file_len) {
+            audio_properties.duration_ms = round_10ms(x.length_ms);
+            audio_properties.bit_rate = x.bit_rate;
+        } else if let Some(kbps) = mpeg_first_frame_kbps(reader, file_len) {
+            // No VBR header: TagLib takes the first frame's bit rate.
+            audio_properties.bit_rate = kbps;
+        }
+    }
 
     let mut tags = RawTags::new();
     let mut has_picture = false;
-
-    // Priority: ID3v2 > APEv2 > ID3v1 (matches TagLib MPEG::File)
-    if let Some(id3v2) = mpeg.id3v2() {
-        extract_id3v2_tag(id3v2, &mut tags, &mut has_picture);
+    if let Some(id3v2) = mpeg.id3v2().filter(|t| !t.is_empty()) {
+        let tipl_even = leading_id3v2_bytes(reader, file_len).is_none_or(|raw| tipl_frames_even(&raw));
+        extract_id3v2_tag_checked(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames, tipl_even);
+    } else if let Some(ape) = mpeg.ape().filter(|t| !t.is_empty()) {
+        extract_ape_tag(ape, &mut tags, &mut has_picture);
+    } else if let Some(id3v1) = mpeg.id3v1().filter(|t| !id3v1_is_empty(t)) {
+        extract_id3v1(id3v1, &mut tags);
     }
-    if let Some(ape) = mpeg.ape() {
-        if tags.is_empty() {
-            extract_ape_tag(ape, &mut tags, &mut has_picture);
-        } else {
-            let mut ape_tags = RawTags::new();
-            extract_ape_tag(ape, &mut ape_tags, &mut has_picture);
-            merge_missing(&mut tags, ape_tags);
-        }
-    }
-    if let Some(id3v1) = mpeg.id3v1() {
-        extract_id3v1_fallback(id3v1, &mut tags);
+    if !has_picture {
+        has_picture = mpeg.id3v2().is_some_and(id3v2_has_picture) || mpeg.ape().is_some_and(ape_has_picture);
     }
 
-    Ok(ExtractedInfo { tags, audio_properties, has_picture })
+    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
 }
 
-pub fn parse_flac<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
-    let streaminfo_override = read_flac_streaminfo_64(reader);
+/// The raw ID3v2 tag at the start of a file, when it fits the allocation cap.
+fn leading_id3v2_bytes<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Vec<u8>> {
+    let mut h = [0u8; 10];
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    reader.read_exact(&mut h).ok()?;
+    if &h[0..3] != b"ID3" || h[6..10].iter().any(|&b| b >= 0x80) {
+        return None;
+    }
+    let size = (u64::from(h[6]) << 21) | (u64::from(h[7]) << 14) | (u64::from(h[8]) << 7) | u64::from(h[9]);
+    let total = (10 + size).min(file_len);
+    if total as usize > super::MAX_TAG_ALLOCATION {
+        return None;
+    }
+    let mut buf = vec![0u8; total as usize];
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    reader.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn id3v2_has_picture(tag: &Id3v2Tag) -> bool {
+    tag.into_iter().any(|f| matches!(f, Frame::Picture(p) if !p.picture.data().is_empty()))
+}
+
+fn ape_has_picture(tag: &ApeTag) -> bool {
+    tag.into_iter().any(|item| item.key().to_lowercase().starts_with("cover art") && matches!(item.value(), ItemValue::Binary(b) if !b.is_empty()))
+}
+
+pub fn parse_flac<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
+    let taglib = flac_props(reader, file_len);
     reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
 
     let flac = FlacFile::read_from(reader, default_parse_options()).map_err(|e| e.to_string())?;
     let mut audio_properties = props_from_lofty(&FileProperties::from(*flac.properties()), "");
-    // Patch lofty's 32-bit total_samples overflow for >2^32-sample FLAC streams.
-    if let Some((sr, total_samples)) = streaminfo_override {
-        if sr > 0 && total_samples > u64::from(u32::MAX) {
-            let ms = ((u128::from(total_samples) * 1000) / u128::from(sr)) as u64;
-            audio_properties.duration_ms = round_10ms(ms);
-        }
+    if let Some(p) = taglib {
+        // TagLib's length (36-bit sample count) and bit rate (frames over length).
+        audio_properties.duration_ms = round_10ms(p.length_ms);
+        audio_properties.bit_rate = p.bit_rate;
     }
 
     let mut tags = RawTags::new();
     let mut has_picture = !flac.pictures().is_empty();
-
-    if let Some(vc) = flac.vorbis_comments() {
+    let id3v1 = read_trailing_id3v1(reader, file_len);
+    if let Some(vc) = flac.vorbis_comments().filter(|vc| vc.items().any(|(_, v)| !v.is_empty())) {
         extract_vorbis_comments(vc, &mut tags, &mut has_picture);
+    } else if let Some(id3v2) = flac.id3v2().filter(|t| !t.is_empty()) {
+        extract_id3v2_tag(id3v2, &mut tags, &mut has_picture, Id3Lyrics::PropertyMap);
+    } else if let Some(v1) = id3v1.as_ref().filter(|t| !id3v1_is_empty(t)) {
+        extract_id3v1(v1, &mut tags);
     }
-    if let Some(id3v2) = flac.id3v2() {
-        let mut id3_tags = RawTags::new();
-        extract_id3v2_tag(id3v2, &mut id3_tags, &mut has_picture);
-        merge_missing(&mut tags, id3_tags);
+    if let Some(vc) = flac.vorbis_comments() {
+        has_picture |= !vc.pictures().is_empty();
     }
 
-    Ok(ExtractedInfo { tags, audio_properties, has_picture })
+    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
 }
 
-/// Reads sample_rate (20-bit) and 36-bit total_samples directly from FLAC STREAMINFO block.
-fn read_flac_streaminfo_64<R: Read + Seek>(reader: &mut R) -> Option<(u32, u64)> {
-    reader.seek(SeekFrom::Start(0)).ok()?;
-    let mut magic = [0u8; 4];
-    reader.read_exact(&mut magic).ok()?;
-    // Skip optional leading ID3v2 tag before fLaC
-    if &magic[0..3] == b"ID3" {
-        let mut rest = [0u8; 6];
-        reader.read_exact(&mut rest).ok()?;
-        if rest[2..6].iter().any(|&b| b >= 0x80) {
-            return None;
-        }
-        let sz = ((u64::from(rest[2]) & 0x7f) << 21) | ((u64::from(rest[3]) & 0x7f) << 14) | ((u64::from(rest[4]) & 0x7f) << 7) | (u64::from(rest[5]) & 0x7f);
-        let footer = if (rest[1] & 0x10) != 0 { 10 } else { 0 };
-        reader.seek(SeekFrom::Current((sz + footer) as i64)).ok()?;
-        reader.read_exact(&mut magic).ok()?;
-    }
-    if &magic != b"fLaC" {
+/// The ID3v1 tag in a file's last 128 bytes, if any (for formats whose `lofty` reader ignores it).
+fn read_trailing_id3v1<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Id3v1Tag> {
+    if file_len < 128 {
         return None;
     }
-    let mut hdr = [0u8; 4];
-    reader.read_exact(&mut hdr).ok()?;
-    let block_type = hdr[0] & 0x7f;
-    let block_len = ((hdr[1] as usize) << 16) | ((hdr[2] as usize) << 8) | (hdr[3] as usize);
-    if block_type != 0 || block_len < 34 {
+    let mut buf = [0u8; 128];
+    reader.seek(SeekFrom::Start(file_len - 128)).ok()?;
+    reader.read_exact(&mut buf).ok()?;
+    if &buf[0..3] != b"TAG" {
         return None;
     }
-    let mut si = [0u8; 34];
-    reader.read_exact(&mut si).ok()?;
-    // Bytes 10..18: sample_rate (20 bits), channels-1 (3 bits), bps-1 (5 bits), total_samples (36 bits)
-    let sample_rate = ((u32::from(si[10]) << 12) | (u32::from(si[11]) << 4) | (u32::from(si[12]) >> 4)) & 0xFFFFF;
-    let total_samples =
-        ((u64::from(si[13]) & 0x0f) << 32) | (u64::from(si[14]) << 24) | (u64::from(si[15]) << 16) | (u64::from(si[16]) << 8) | u64::from(si[17]);
-    Some((sample_rate, total_samples))
+    let text = |s: &[u8]| -> Option<String> {
+        let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+        let v: String = s[..end].iter().map(|&b| b as char).collect::<String>().trim().to_string();
+        (!v.is_empty()).then_some(v)
+    };
+    let (comment_end, track) = if buf[125] == 0 && buf[126] != 0 { (125, Some(buf[126])) } else { (127, None) };
+    Some(Id3v1Tag {
+        title: text(&buf[3..33]),
+        artist: text(&buf[33..63]),
+        album: text(&buf[63..93]),
+        year: text(&buf[93..97]),
+        comment: text(&buf[97..comment_end]),
+        track_number: track,
+        genre: Some(buf[127]),
+    })
 }
 
-pub fn parse_mp4<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
+pub fn parse_mp4<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
+    let taglib = mp4_props(reader, file_len);
+    reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let mp4 = Mp4File::read_from(reader, default_parse_options()).map_err(|e| e.to_string())?;
     let codec = match mp4.properties().codec() {
         Mp4Codec::AAC => "AAC",
@@ -160,7 +218,26 @@ pub fn parse_mp4<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String
         Mp4Codec::FLAC => "FLAC",
         _ => "",
     };
-    let audio_properties = props_from_lofty(&FileProperties::from(mp4.properties().clone()), codec);
+    // TagLib names only AAC and ALAC (go-taglib's `extract_codec`).
+    let codec = if matches!(codec, "AAC" | "ALAC") { codec } else { "" };
+    let mut audio_properties = props_from_lofty(&FileProperties::from(mp4.properties().clone()), codec);
+    if let Some(p) = taglib {
+        if let Some(ms) = p.length_ms {
+            audio_properties.duration_ms = round_10ms(ms);
+        }
+        if let Some(b) = p.bits_per_sample {
+            audio_properties.bit_depth = b;
+        }
+        if let Some(b) = p.bit_rate {
+            audio_properties.bit_rate = b;
+        }
+        if let Some(c) = p.channels {
+            audio_properties.channels = c;
+        }
+        if let Some(sr) = p.sample_rate {
+            audio_properties.sample_rate = sr;
+        }
+    }
     let mut tags = RawTags::new();
     let mut has_picture = false;
 
@@ -168,10 +245,10 @@ pub fn parse_mp4<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String
         extract_mp4_ilst(ilst, &mut tags, &mut has_picture);
     }
 
-    Ok(ExtractedInfo { tags, audio_properties, has_picture })
+    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
 }
 
-pub fn parse_ogg<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
+pub fn parse_ogg<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
     // Inspect first Ogg page payload signature to distinguish Vorbis vs Opus vs Speex vs FLAC-in-Ogg.
     let mut header = [0u8; 64];
     let n = reader.read(&mut header).map_err(|e| e.to_string())?;
@@ -183,34 +260,64 @@ pub fn parse_ogg<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String
         if payload_start + 8 <= n {
             let sig = &header[payload_start..payload_start + 8];
             if sig == b"OpusHead" {
-                return parse_opus(reader);
+                return parse_opus(reader, file_len);
             }
             if sig == b"Speex   " {
                 return parse_speex(reader);
             }
         }
     }
-    parse_vorbis(reader)
+    parse_vorbis(reader, file_len)
 }
 
-pub fn parse_vorbis<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
+pub fn parse_vorbis<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
     let ogg = VorbisFile::read_from(reader, default_parse_options()).map_err(|e| e.to_string())?;
-    let audio_properties = props_from_lofty(&FileProperties::from(*ogg.properties()), "");
+    let mut audio_properties = props_from_lofty(&FileProperties::from(*ogg.properties()), "");
+    match ogg_props(reader, file_len, 3, ogg.properties().sample_rate(), 0) {
+        Some(p) => {
+            audio_properties.duration_ms = round_10ms(p.length_ms);
+            audio_properties.bit_rate = p.bit_rate;
+        }
+        // TagLib's fallback: the nominal bit rate.
+        None if ogg.properties().bitrate_nominal() > 0 => {
+            audio_properties.bit_rate = (f64::from(ogg.properties().bitrate_nominal()) / 1000.0 + 0.5) as i32;
+        }
+        None => {}
+    }
     let mut tags = RawTags::new();
     let mut has_picture = false;
     extract_vorbis_comments(ogg.vorbis_comments(), &mut tags, &mut has_picture);
-    Ok(ExtractedInfo { tags, audio_properties, has_picture })
+    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
 }
 
-pub fn parse_opus<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
+/// Opus's pre-skip (RFC 7845 §5.1: bytes 10..12 of `OpusHead`, little-endian).
+fn opus_pre_skip<R: Read + Seek>(reader: &mut R) -> u64 {
+    let mut head = [0u8; 27 + 255 + 19];
+    if reader.seek(SeekFrom::Start(0)).is_err() || reader.read(&mut head).is_err() {
+        return 0;
+    }
+    let payload = 27 + usize::from(head[26]);
+    match head.get(payload..payload + 12) {
+        Some(p) if &p[0..8] == b"OpusHead" => u64::from(u16::from_le_bytes([p[10], p[11]])),
+        _ => 0,
+    }
+}
+
+pub fn parse_opus<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
+    let pre_skip = opus_pre_skip(reader);
+    reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let opus = OpusFile::read_from(reader, default_parse_options()).map_err(|e| e.to_string())?;
     let mut audio_properties = props_from_lofty(&FileProperties::from(*opus.properties()), "");
     // RFC 7845 / TagLib always report 48000 Hz for Opus (lofty stores the input_sample_rate).
     audio_properties.sample_rate = 48_000;
+    if let Some(p) = ogg_props(reader, file_len, 2, 48_000, pre_skip) {
+        audio_properties.duration_ms = round_10ms(p.length_ms);
+        audio_properties.bit_rate = p.bit_rate;
+    }
     let mut tags = RawTags::new();
     let mut has_picture = false;
     extract_vorbis_comments(opus.vorbis_comments(), &mut tags, &mut has_picture);
-    Ok(ExtractedInfo { tags, audio_properties, has_picture })
+    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
 }
 
 pub fn parse_speex<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
@@ -219,7 +326,7 @@ pub fn parse_speex<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, Stri
     let mut tags = RawTags::new();
     let mut has_picture = false;
     extract_vorbis_comments(spx.vorbis_comments(), &mut tags, &mut has_picture);
-    Ok(ExtractedInfo { tags, audio_properties, has_picture })
+    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
 }
 
 pub fn parse_wav<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
@@ -228,17 +335,14 @@ pub fn parse_wav<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String
     let mut tags = RawTags::new();
     let mut has_picture = false;
 
-    // Priority: ID3v2 > RIFF INFO (matches TagLib RIFF::WAV::File::properties)
-    if let Some(id3v2) = wav.id3v2() {
-        extract_id3v2_tag(id3v2, &mut tags, &mut has_picture);
-    }
-    if tags.is_empty() {
-        if let Some(info) = wav.riff_info() {
-            extract_riff_info(info, &mut tags);
-        }
+    // TagLib RIFF::WAV::File: ID3v2 if it is not empty, else RIFF INFO.
+    if let Some(id3v2) = wav.id3v2().filter(|t| !t.is_empty()) {
+        extract_id3v2_tag(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames);
+    } else if let Some(info) = wav.riff_info() {
+        extract_riff_info(info, &mut tags);
     }
 
-    Ok(ExtractedInfo { tags, audio_properties, has_picture })
+    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
 }
 
 pub fn parse_aiff<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
@@ -249,10 +353,22 @@ pub fn parse_aiff<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, Strin
 
     // Match TagLib RIFF::AIFF::File: reads ID3v2 chunk only (AIFF NAME/AUTH text chunks are ignored by TagLib).
     if let Some(id3v2) = aiff.id3v2() {
-        extract_id3v2_tag(id3v2, &mut tags, &mut has_picture);
+        extract_id3v2_tag(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames);
     }
 
-    Ok(ExtractedInfo { tags, audio_properties, has_picture })
+    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
+}
+
+/// TagLib's APE, WavPack and Musepack files: the APE tag if it is not empty, else ID3v1.
+fn ape_or_id3v1(ape: Option<&ApeTag>, id3v1: Option<&Id3v1Tag>, tags: &mut RawTags, has_picture: &mut bool) {
+    if let Some(tag) = ape.filter(|t| !t.is_empty()) {
+        extract_ape_tag(tag, tags, has_picture);
+    } else if let Some(v1) = id3v1.filter(|t| !id3v1_is_empty(t)) {
+        extract_id3v1(v1, tags);
+    }
+    if !*has_picture {
+        *has_picture = ape.is_some_and(ape_has_picture);
+    }
 }
 
 pub fn parse_ape<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
@@ -260,15 +376,8 @@ pub fn parse_ape<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String
     let audio_properties = props_from_lofty(&FileProperties::from(ape.properties().clone()), "");
     let mut tags = RawTags::new();
     let mut has_picture = false;
-
-    if let Some(tag) = ape.ape() {
-        extract_ape_tag(tag, &mut tags, &mut has_picture);
-    }
-    if let Some(id3v1) = ape.id3v1() {
-        extract_id3v1_fallback(id3v1, &mut tags);
-    }
-
-    Ok(ExtractedInfo { tags, audio_properties, has_picture })
+    ape_or_id3v1(ape.ape(), ape.id3v1(), &mut tags, &mut has_picture);
+    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
 }
 
 pub fn parse_wavpack<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
@@ -276,19 +385,13 @@ pub fn parse_wavpack<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, St
     let audio_properties = props_from_lofty(&FileProperties::from(*wv.properties()), "");
     let mut tags = RawTags::new();
     let mut has_picture = false;
-
-    if let Some(tag) = wv.ape() {
-        extract_ape_tag(tag, &mut tags, &mut has_picture);
-    }
-    if let Some(id3v1) = wv.id3v1() {
-        extract_id3v1_fallback(id3v1, &mut tags);
-    }
+    ape_or_id3v1(wv.ape(), wv.id3v1(), &mut tags, &mut has_picture);
 
     if audio_properties.sample_rate == 0 && audio_properties.channels == 0 && tags.is_empty() {
         return Err("wavpack: missing valid wvpk header".into());
     }
 
-    Ok(ExtractedInfo { tags, audio_properties, has_picture })
+    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
 }
 
 pub fn parse_mpc<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
@@ -296,25 +399,13 @@ pub fn parse_mpc<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String
     let codec = match mpc.stream_version() {
         MpcStreamVersion::Sv8 => "MPC8",
         MpcStreamVersion::Sv7 => "MPC7",
-        MpcStreamVersion::Sv4to6 => "MPC",
+        MpcStreamVersion::Sv4to6 => "",
     };
     let audio_properties = props_from_lofty(&FileProperties::from(mpc.properties().clone()), codec);
     let mut tags = RawTags::new();
     let mut has_picture = false;
-
-    if let Some(tag) = mpc.ape() {
-        extract_ape_tag(tag, &mut tags, &mut has_picture);
-    }
-    if let Some(id3v2) = mpc.id3v2() {
-        let mut id3_tags = RawTags::new();
-        extract_id3v2_tag(id3v2, &mut id3_tags, &mut has_picture);
-        merge_missing(&mut tags, id3_tags);
-    }
-    if let Some(id3v1) = mpc.id3v1() {
-        extract_id3v1_fallback(id3v1, &mut tags);
-    }
-
-    Ok(ExtractedInfo { tags, audio_properties, has_picture })
+    ape_or_id3v1(mpc.ape(), mpc.id3v1(), &mut tags, &mut has_picture);
+    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
 }
 
 pub fn parse_aac<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String> {
@@ -323,22 +414,92 @@ pub fn parse_aac<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String
     let mut tags = RawTags::new();
     let mut has_picture = false;
 
-    if let Some(id3v2) = aac.id3v2() {
-        extract_id3v2_tag(id3v2, &mut tags, &mut has_picture);
-    }
-    if let Some(id3v1) = aac.id3v1() {
-        extract_id3v1_fallback(id3v1, &mut tags);
+    if let Some(id3v2) = aac.id3v2().filter(|t| !t.is_empty()) {
+        extract_id3v2_tag(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames);
+    } else if let Some(id3v1) = aac.id3v1().filter(|t| !id3v1_is_empty(t)) {
+        extract_id3v1(id3v1, &mut tags);
     }
 
-    Ok(ExtractedInfo { tags, audio_properties, has_picture })
+    Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
 }
 
 /// Extracts all ID3v2 frames directly from `Id3v2Tag` without going through `lofty::SplitTag`.
-pub fn extract_id3v2_tag(tag: &Id3v2Tag, tags: &mut RawTags, has_picture: &mut bool) {
+/// Whether every `TIPL`/`IPLS` frame of a raw ID3v2 tag has an even number of fields, counted as TagLib counts
+/// them (trailing terminators dropped, empty fields skipped). TagLib drops a frame with an odd count whole;
+/// `lofty` keeps its complete pairs, so the raw bytes decide. Tags it cannot walk (tag-level unsynchronisation,
+/// a frame-level transformation) count as even.
+pub fn tipl_frames_even(raw: &[u8]) -> bool {
+    if raw.len() < 10 || &raw[0..3] != b"ID3" || raw[6..10].iter().any(|&b| b >= 0x80) {
+        return true;
+    }
+    let version = raw[3];
+    let flags = raw[5];
+    if !(2..=4).contains(&version) || (flags & 0x80 != 0 && version < 4) {
+        return true;
+    }
+    let size = (usize::from(raw[6]) << 21) | (usize::from(raw[7]) << 14) | (usize::from(raw[8]) << 7) | usize::from(raw[9]);
+    let end = size.saturating_add(10).min(raw.len());
+    let mut pos = 10usize;
+    if flags & 0x40 != 0 && version >= 3 {
+        let Some(e) = raw.get(pos..pos + 4) else { return true };
+        pos += if version == 3 {
+            4 + u32::from_be_bytes([e[0], e[1], e[2], e[3]]) as usize
+        } else {
+            (usize::from(e[0] & 0x7f) << 21) | (usize::from(e[1] & 0x7f) << 14) | (usize::from(e[2] & 0x7f) << 7) | usize::from(e[3] & 0x7f)
+        };
+    }
+    let hdr = if version == 2 { 6 } else { 10 };
+    for _ in 0..super::MAX_CHUNKS {
+        let Some(h) = raw.get(pos..pos + hdr).filter(|_| pos + hdr <= end) else { break };
+        if h[0] == 0 {
+            break;
+        }
+        let (id, fsize, fflags) = match version {
+            2 => (&h[0..3], (usize::from(h[3]) << 16) | (usize::from(h[4]) << 8) | usize::from(h[5]), 0u8),
+            3 => (&h[0..4], u32::from_be_bytes([h[4], h[5], h[6], h[7]]) as usize, h[9]),
+            _ => (
+                &h[0..4],
+                (usize::from(h[4] & 0x7f) << 21) | (usize::from(h[5] & 0x7f) << 14) | (usize::from(h[6] & 0x7f) << 7) | usize::from(h[7] & 0x7f),
+                h[9],
+            ),
+        };
+        let Some(body) = raw.get(pos + hdr..pos + hdr + fsize).filter(|_| pos + hdr + fsize <= end) else { break };
+        if matches!(id, b"TIPL" | b"IPLS" | b"IPL") && fflags & 0x0f == 0 && !body.is_empty() {
+            let wide = matches!(body[0], 1 | 2);
+            let mut text = &body[1..];
+            // Drop the trailing terminators (keeping UTF-16's two-byte alignment).
+            let mut len = text.len();
+            while len > 0 && text[len - 1] == 0 {
+                len -= 1;
+            }
+            if wide && len % 2 == 1 {
+                len += 1;
+            }
+            text = &text[..len.min(text.len())];
+            let fields = if wide {
+                text.chunks(2).collect::<Vec<_>>().split(|c| *c == [0, 0]).filter(|f| !f.is_empty()).count()
+            } else {
+                text.split(|&b| b == 0).filter(|f| !f.is_empty()).count()
+            };
+            if fields % 2 != 0 {
+                return false;
+            }
+        }
+        pos += hdr + fsize;
+    }
+    true
+}
+
+pub fn extract_id3v2_tag(tag: &Id3v2Tag, tags: &mut RawTags, has_picture: &mut bool, lyrics: Id3Lyrics) {
+    extract_id3v2_tag_checked(tag, tags, has_picture, lyrics, true);
+}
+
+/// [`extract_id3v2_tag`], with `tipl_even` from [`tipl_frames_even`] on the tag's raw bytes.
+pub fn extract_id3v2_tag_checked(tag: &Id3v2Tag, tags: &mut RawTags, has_picture: &mut bool, lyrics: Id3Lyrics, tipl_even: bool) {
     let mut tyer: Option<String> = None;
     let mut tdat: Option<String> = None;
     let mut empty_desc_comments: Vec<String> = Vec::new();
-    let mut other_comments: Vec<String> = Vec::new();
+    let mut other_comments: Vec<(String, String)> = Vec::new();
 
     for frame in tag {
         let id = frame.id_str().to_lowercase();
@@ -424,54 +585,70 @@ pub fn extract_id3v2_tag(tag: &Id3v2Tag, tags: &mut RawTags, has_picture: &mut b
                 }
             }
             Frame::KeyValue(f) => {
+                if (id == "tipl" || id == "ipls") && !tipl_even {
+                    continue;
+                }
                 if id == "tipl" || id == "ipls" {
-                    for (k, v) in &f.key_value_pairs {
-                        if v.is_empty() {
-                            continue;
-                        }
-                        let role_key = match k.to_lowercase().as_str() {
-                            "arranger" => Some("tipl:arranger"),
-                            "engineer" => Some("tipl:engineer"),
-                            "producer" => Some("tipl:producer"),
-                            "mix" => Some("tipl:mix"),
-                            "dj-mix" => Some("tipl:dj-mix"),
-                            _ => None,
-                        };
-                        if let Some(rk) = role_key {
-                            for p in v.split('\0').filter(|s| !s.is_empty()) {
-                                push_tag(tags, rk, p.to_string());
-                            }
+                    // TagLib's `makeTIPLProperties`: every role must be one it knows (any case), or the whole
+                    // frame is dropped; a role without a person (an odd field count) drops it too. Names are
+                    // split on commas. Measured with the frozen Navidrome (`mastering` drops the frame).
+                    let mapped: Option<Vec<(&str, &str)>> = f
+                        .key_value_pairs
+                        .iter()
+                        .map(|(k, v)| {
+                            let role = match k.to_uppercase().as_str() {
+                                "ARRANGER" => "arranger",
+                                "ENGINEER" => "engineer",
+                                "PRODUCER" => "producer",
+                                "DJ-MIX" => "djmixer",
+                                "MIX" => "mixer",
+                                _ => return None,
+                            };
+                            (!v.is_empty()).then_some((role, v.as_str()))
+                        })
+                        .collect();
+                    for (role, names) in mapped.unwrap_or_default() {
+                        for name in names.split(',') {
+                            push_tag(tags, role, name.to_string());
                         }
                     }
                 } else if id == "tmcl" {
+                    // TagLib's `makeTMCLProperties`: `PERFORMER:<INSTRUMENT>`, names split on commas.
+                    if f.key_value_pairs.iter().any(|(_, v)| v.is_empty()) {
+                        continue;
+                    }
                     for (inst, person) in &f.key_value_pairs {
-                        if person.is_empty() {
-                            continue;
-                        }
-                        let inst_lower = inst.trim().to_lowercase();
-                        let perf_key = format!("performer:{inst_lower}");
-                        for p in person.split('\0').filter(|s| !s.is_empty()) {
+                        let perf_key = format!("performer:{}", inst.to_lowercase());
+                        for p in person.split(',') {
                             push_tag(tags, &perf_key, p.to_string());
                         }
                     }
                 }
             }
             Frame::Comment(f) => {
-                if f.content.is_empty() || is_itunes_internal_comment(&f.description) {
+                // TagLib's property map: `COMMENT` for an empty description, `COMMENT:<DESCRIPTION>` otherwise
+                // (an MP3 whose only comment has a description has no comment in Navidrome: measured).
+                if f.content.is_empty() {
                     continue;
                 }
                 if f.description.is_empty() {
                     empty_desc_comments.push(f.content.clone());
                 } else {
-                    other_comments.push(f.content.clone());
+                    other_comments.push((format!("comment:{}", f.description.to_lowercase()), f.content.clone()));
                 }
             }
             Frame::UnsynchronizedText(f) => {
                 if f.content.is_empty() {
                     continue;
                 }
-                let lang = normalize_id3_lang(f.language);
-                push_tag(tags, &format!("lyrics:{lang}"), f.content.clone());
+                // The property map has `LYRICS` (or `LYRICS:<description>`); go-taglib adds the raw frame's
+                // language as `lyrics:<lang>` for MPEG, WAV and AIFF only.
+                let generic = if f.description.is_empty() { "lyrics".to_string() } else { format!("lyrics:{}", f.description.to_lowercase()) };
+                push_tag(tags, &generic, f.content.clone());
+                if lyrics == Id3Lyrics::RawFrames {
+                    let lang = normalize_id3_lang(f.language);
+                    push_tag(tags, &format!("lyrics:{lang}"), f.content.clone());
+                }
             }
             Frame::UniqueFileIdentifier(f) => {
                 let owner = f.owner.to_lowercase();
@@ -490,7 +667,7 @@ pub fn extract_id3v2_tag(tag: &Id3v2Tag, tags: &mut RawTags, has_picture: &mut b
                     push_tag(tags, "website", f.content.clone());
                 }
             }
-            Frame::Binary(f) if id == "sylt" => {
+            Frame::Binary(f) if id == "sylt" && lyrics == Id3Lyrics::RawFrames => {
                 if let Ok(sylt) = SynchronizedTextFrame::parse(&f.data, f.flags()) {
                     if let Some(lrc) = format_sylt_as_lrc(&sylt) {
                         let lang = normalize_id3_lang(sylt.language);
@@ -502,12 +679,15 @@ pub fn extract_id3v2_tag(tag: &Id3v2Tag, tags: &mut RawTags, has_picture: &mut b
         }
     }
 
-    // Comments: prefer empty-description COMM over named COMM, matching TagLib
     for c in empty_desc_comments {
         push_tag(tags, "comment", c);
     }
-    for c in other_comments {
-        push_tag(tags, "comment", c);
+    for (key, c) in other_comments {
+        push_tag(tags, &key, c);
+    }
+    // go-taglib's `parseID3v2Frames`: with language-tagged lyrics from the raw frames, the generic key goes.
+    if lyrics == Id3Lyrics::RawFrames && tags.keys().any(|k| k.starts_with("lyrics:")) {
+        tags.remove("lyrics");
     }
 
     // Combine ID3v2.3 TYER + TDAT (DDMM) into tdrc if tdrc is absent
@@ -552,10 +732,6 @@ fn format_sylt_as_lrc(sylt: &SynchronizedTextFrame<'_>) -> Option<String> {
         out.push_str(&format!("[{minutes:02}:{seconds:02}.{centis:02}]{clean}\n"));
     }
     Some(out)
-}
-
-fn is_itunes_internal_comment(desc: &str) -> bool {
-    matches!(desc, "iTunPGAP" | "iTunNORM" | "iTunSMPB" | "iTunes_CDDB_1" | "iTunes_CDDB_TrackNumber" | "iTunes_CDDB_IDs")
 }
 
 fn is_standard_id3_frame_id(s: &str) -> bool {
@@ -780,50 +956,55 @@ pub fn extract_ape_tag(ape: &ApeTag, tags: &mut RawTags, has_picture: &mut bool)
     }
 }
 
+/// The RIFF INFO chunks that reach Navidrome, under TagLib's property names, measured with the frozen
+/// Navidrome (a WAV carrying 23 INFO chunks): `IENG` becomes the arranger, `IPRT` the track number; `ITRK`,
+/// `TRCK`, `IPRO`, `IALB`, `IDIT`, `YEAR`, `TORG`, `IKEY`, `ISBJ`, `IENC` and `ISFT` reach no column or tag, so
+/// they are dropped here too (passing them on raw would let `itrk`, `ipro` and others match Navidrome's aliases).
+const RIFF_INFO_KEYS: &[(&str, &str)] = &[
+    ("INAM", "title"),
+    ("IART", "artist"),
+    ("IPRD", "album"),
+    ("IGNR", "genre"),
+    ("ICRD", "date"),
+    ("IPRT", "tracknumber"),
+    ("ICMT", "comment"),
+    ("ICOP", "copyright"),
+    ("IENG", "arranger"),
+    ("IMUS", "composer"),
+    ("IWRI", "lyricist"),
+    ("ISRC", "isrc"),
+    ("ITCH", "encodedby"),
+    ("ILNG", "language"),
+    ("IBPM", "bpm"),
+];
+
 fn extract_riff_info(info: &RiffInfoList, tags: &mut RawTags) {
     for (k, v) in info {
         if v.is_empty() {
             continue;
         }
-        let lower = k.to_lowercase();
-        if lower == "iprt" || lower == "itrk" {
-            // TagLib RIFF::Info::Tag maps IPRT/ITRK to TRACKNUMBER (split into track/tracktotal by parse_tuple).
-            push_tag(tags, "tracknumber", v.to_string());
-        } else {
-            push_tag(tags, &lower, v.to_string());
+        if let Some((_, key)) = RIFF_INFO_KEYS.iter().find(|(id, _)| id.eq_ignore_ascii_case(k)) {
+            push_tag(tags, key, v.to_string());
         }
     }
 }
 
-fn extract_id3v1_fallback(id3v1: &Id3v1Tag, tags: &mut RawTags) {
-    let set_if = |tags: &mut RawTags, keys: &[&str], target: &str, val: Option<&String>| {
-        if let Some(v) = val.filter(|s| !s.is_empty()) {
-            if keys.iter().all(|k| !tags.contains_key(*k)) {
-                push_tag(tags, target, v.clone());
-            }
+/// An ID3v1 tag as TagLib's property map has it (used only when it is the first non-empty tag).
+fn extract_id3v1(id3v1: &Id3v1Tag, tags: &mut RawTags) {
+    let mut put = |key: &str, val: Option<&String>| {
+        if let Some(v) = val.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            push_tag(tags, key, v.to_string());
         }
     };
-    set_if(tags, &["title", "tit2"], "title", id3v1.title.as_ref());
-    set_if(tags, &["artist", "tpe1"], "artist", id3v1.artist.as_ref());
-    set_if(tags, &["album", "talb"], "album", id3v1.album.as_ref());
-    set_if(tags, &["date", "tdrc", "year", "releasedate"], "date", id3v1.year.as_ref());
-    set_if(tags, &["comment", "comm:description"], "comment", id3v1.comment.as_ref());
+    put("title", id3v1.title.as_ref());
+    put("artist", id3v1.artist.as_ref());
+    put("album", id3v1.album.as_ref());
+    put("date", id3v1.year.as_ref().filter(|y| y.trim().parse::<u32>().unwrap_or(0) != 0));
+    put("comment", id3v1.comment.as_ref());
     if let Some(track) = id3v1.track_number.filter(|&t| t > 0) {
-        if ["tracknumber", "trck", "track"].iter().all(|k| !tags.contains_key(*k)) {
-            push_tag(tags, "tracknumber", track.to_string());
-        }
+        push_tag(tags, "tracknumber", track.to_string());
     }
-    if let Some(g_code) = id3v1.genre {
-        if let Some(g) = id3v1_genre(g_code) {
-            if ["genre", "tcon"].iter().all(|k| !tags.contains_key(*k)) {
-                push_tag(tags, "genre", g.to_string());
-            }
-        }
-    }
-}
-
-fn merge_missing(primary: &mut RawTags, secondary: RawTags) {
-    for (k, v) in secondary {
-        primary.entry(k).or_insert(v);
+    if let Some(g) = id3v1.genre.and_then(id3v1_genre) {
+        push_tag(tags, "genre", g.to_string());
     }
 }

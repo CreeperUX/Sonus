@@ -45,7 +45,7 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
 
     let raw_duration_ms = ((u128::from(total_samples) * 1000) / u128::from(sample_rate)) as u64;
     let audio_bytes = audio_end.saturating_sub(audio_start);
-    let bit_rate = if raw_duration_ms > 0 { ((u128::from(audio_bytes) * 8) / u128::from(raw_duration_ms)) as i32 } else { 0 };
+    let bit_rate = if raw_duration_ms > 0 { i32::try_from((u128::from(audio_bytes) * 8) / u128::from(raw_duration_ms)).unwrap_or(i32::MAX) } else { 0 };
 
     Ok(ExtractedInfo {
         tags,
@@ -53,10 +53,11 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
             duration_ms: round_10ms(raw_duration_ms),
             bit_rate,
             bit_depth: i32::from(bits_per_sample),
-            sample_rate: sample_rate as i32,
+            sample_rate: i32::try_from(sample_rate).unwrap_or(i32::MAX),
             channels: i32::from(channels),
             codec: String::new(),
         },
         has_picture,
+        warnings: Vec::new(),
     })
 }

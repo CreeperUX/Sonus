@@ -10,7 +10,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use super::{AudioProperties, ExtractedInfo, MAX_CHUNKS, MAX_TAG_ALLOCATION, RawTags, parse_id3v2_slice, push_tag, round_10ms};
+use super::{AudioProperties, ExtractedInfo, MAX_CHUNKS, RawTags, push_tag, read_id3v2_capped, round_10ms};
 
 fn read_u16_be<R: Read>(r: &mut R) -> Result<u16, String> {
     let mut b = [0u8; 2];
@@ -60,6 +60,7 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
     let mut diin_title: Option<String> = None;
     let mut tags = RawTags::new();
     let mut has_picture = false;
+    let mut warnings = Vec::new();
 
     let mut pos: u64 = 16;
     let mut chunks_seen: usize = 0;
@@ -78,7 +79,7 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
 
         match &ck_id {
             b"PROP" => {
-                parse_prop(reader, data_start, data_end, &mut sample_rate, &mut channels, &mut tags, &mut has_picture)?;
+                parse_prop(reader, data_start, data_end, &mut sample_rate, &mut channels, &mut tags, &mut has_picture, &mut warnings)?;
             }
             b"DSD " => {
                 dsd_data_size = Some(ck_size);
@@ -91,7 +92,7 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
                 parse_diin(reader, data_start, data_end, &mut diin_artist, &mut diin_title);
             }
             b"ID3 " => {
-                read_id3_chunk(reader, data_start, data_end, &mut tags, &mut has_picture);
+                read_id3_chunk(reader, data_start, data_end, &mut tags, &mut has_picture, &mut warnings);
             }
             _ => {}
         }
@@ -108,16 +109,16 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
     // Some taggers append a raw ID3v2 tag after FRM8 (outside the FRM8 size)
     if tags.is_empty() && frm8_end.saturating_add(10) <= file_len {
         let trailing_len = file_len - frm8_end;
-        if trailing_len as usize <= MAX_TAG_ALLOCATION && reader.seek(SeekFrom::Start(frm8_end)).is_ok() {
+        if reader.seek(SeekFrom::Start(frm8_end)).is_ok() {
             let mut probe = [0u8; 4];
             if reader.read_exact(&mut probe).is_ok() {
                 if &probe[0..3] == b"ID3" {
-                    read_id3_chunk(reader, frm8_end, file_len, &mut tags, &mut has_picture);
+                    read_id3_chunk(reader, frm8_end, file_len, &mut tags, &mut has_picture, &mut warnings);
                 } else if &probe == b"ID3 " && trailing_len >= 12 {
                     if let Ok(sz) = read_u64_be(reader) {
                         let start = frm8_end + 12;
                         let end = start.saturating_add(sz).min(file_len);
-                        read_id3_chunk(reader, start, end, &mut tags, &mut has_picture);
+                        read_id3_chunk(reader, start, end, &mut tags, &mut has_picture, &mut warnings);
                     }
                 }
             }
@@ -128,14 +129,13 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
         return Err("dff: missing required PROP/FS or PROP/CHNL audio properties".into());
     }
 
-    // Apply DIIN fallbacks when ID3 didn't supply title/artist
-    if let Some(artist) = diin_artist {
-        if !tags.contains_key("tpe1") && !tags.contains_key("artist") {
+    // TagLib's DSDIFF file: the ID3v2 tag if it is not empty, else the DIIN chunk; never field by field (a DFF
+    // whose ID3v2 has only a title has no artist in go-taglib, whatever DIAR says: measured).
+    if tags.is_empty() {
+        if let Some(artist) = diin_artist {
             push_tag(&mut tags, "artist", artist);
         }
-    }
-    if let Some(title) = diin_title {
-        if !tags.contains_key("tit2") && !tags.contains_key("title") {
+        if let Some(title) = diin_title {
             push_tag(&mut tags, "title", title);
         }
     }
@@ -143,7 +143,7 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
     let (raw_duration_ms, bit_rate) = if let Some(ms) = dst_duration_ms {
         let br = if ms > 0 {
             let bytes = dst_data_size.unwrap_or(0);
-            ((u128::from(bytes) * 8) / u128::from(ms)) as i32
+            i32::try_from((u128::from(bytes) * 8) / u128::from(ms)).unwrap_or(i32::MAX)
         } else {
             0
         };
@@ -151,11 +151,12 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
     } else if let Some(dsd_bytes) = dsd_data_size {
         // 1 bit per sample per channel: total_samples_per_ch = (dsd_bytes * 8) / channels
         let samples_per_ch = (u128::from(dsd_bytes) * 8) / u128::from(channels);
-        let ms = ((samples_per_ch * 1000) / u128::from(sample_rate)) as u64;
-        let br = ((u64::from(sample_rate) * u64::from(channels) + 500) / 1000) as i32;
+        let ms = ((samples_per_ch * 1000 + u128::from(sample_rate) / 2) / u128::from(sample_rate)).min(u128::from(u64::MAX)) as u64;
+        // Truncated, as go-taglib's DSDIFF reader does (2822400 Hz stereo: 5644 kbps, measured; DSF rounds).
+        let br = ((u64::from(sample_rate) * u64::from(channels)) / 1000).min(i32::MAX as u64) as i32;
         (ms, br)
     } else {
-        (0, ((u64::from(sample_rate) * u64::from(channels) + 500) / 1000) as i32)
+        (0, ((u64::from(sample_rate) * u64::from(channels)) / 1000).min(i32::MAX as u64) as i32)
     };
 
     Ok(ExtractedInfo {
@@ -164,14 +165,16 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
             duration_ms: round_10ms(raw_duration_ms),
             bit_rate,
             bit_depth: 1,
-            sample_rate: sample_rate as i32,
+            sample_rate: i32::try_from(sample_rate).unwrap_or(i32::MAX),
             channels: i32::from(channels),
             codec: String::new(),
         },
         has_picture,
+        warnings,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_prop<R: Read + Seek>(
     reader: &mut R,
     start: u64,
@@ -180,6 +183,7 @@ fn parse_prop<R: Read + Seek>(
     channels: &mut u16,
     tags: &mut RawTags,
     has_picture: &mut bool,
+    warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     if end.saturating_sub(start) < 4 {
         return Ok(());
@@ -214,7 +218,7 @@ fn parse_prop<R: Read + Seek>(
                 *channels = read_u16_be(reader)?;
             }
             b"ID3 " => {
-                read_id3_chunk(reader, d_start, d_end, tags, has_picture);
+                read_id3_chunk(reader, d_start, d_end, tags, has_picture, warnings);
             }
             _ => {}
         }
@@ -299,16 +303,6 @@ fn parse_diin<R: Read + Seek>(reader: &mut R, start: u64, end: u64, artist: &mut
     }
 }
 
-fn read_id3_chunk<R: Read + Seek>(reader: &mut R, start: u64, end: u64, tags: &mut RawTags, has_picture: &mut bool) {
-    let len = end.saturating_sub(start);
-    if len < 10 || len as usize > MAX_TAG_ALLOCATION {
-        return;
-    }
-    if reader.seek(SeekFrom::Start(start)).is_err() {
-        return;
-    }
-    let mut buf = vec![0u8; len as usize];
-    if reader.read_exact(&mut buf).is_ok() {
-        parse_id3v2_slice(&buf, tags, has_picture);
-    }
+fn read_id3_chunk<R: Read + Seek>(reader: &mut R, start: u64, end: u64, tags: &mut RawTags, has_picture: &mut bool, warnings: &mut Vec<String>) {
+    read_id3v2_capped(reader, start, end, tags, has_picture, warnings);
 }
