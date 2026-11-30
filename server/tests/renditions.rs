@@ -669,6 +669,163 @@ async fn real_ffmpeg_makes_surround_opus_stereo_and_takes_a_lossy_sources_estima
     assert_eq!(tiers, ["high", "normal"], "MP3 song: {rows:?}");
 }
 
+/// DSD64's bit rate, per channel.
+const DSD64: u32 = 2_822_400;
+
+/// A DSD64 bit stream of a sine (first-order sigma-delta), `bytes` bytes, the first bit in the high bit (DSDIFF's
+/// order, `dsd_msbf`).
+fn dsd_sine(freq: f64, amplitude: f64, bytes: usize) -> Vec<u8> {
+    let (mut integrator, mut out) = (0.0f64, 0.0f64);
+    let mut stream = Vec::with_capacity(bytes);
+    for i in 0..bytes {
+        let mut byte = 0u8;
+        for bit in 0..8 {
+            let n = (i * 8 + bit) as f64;
+            integrator += amplitude * (2.0 * std::f64::consts::PI * freq * n / f64::from(DSD64)).sin() - out;
+            out = if integrator >= 0.0 { 1.0 } else { -1.0 };
+            byte = (byte << 1) | u8::from(out > 0.0);
+        }
+        stream.push(byte);
+    }
+    stream
+}
+
+fn dff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut chunk = id.to_vec();
+    chunk.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    chunk.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        chunk.push(0);
+    }
+    chunk
+}
+
+/// A stereo DSD64 DSDIFF (`.dff`, uncompressed): ffmpeg reads DSDIFF but cannot write it (no DSD encoder, no DSDIFF
+/// muxer in n7.1.5), so it is put together here. Samples interleave byte by byte, high bit first.
+fn dff_file(left: &[u8], right: &[u8]) -> Vec<u8> {
+    let mut prop = b"SND ".to_vec();
+    prop.extend(dff_chunk(b"FS  ", &DSD64.to_be_bytes()));
+    prop.extend(dff_chunk(b"CHNL", b"\x00\x02SLFTSRGT"));
+    prop.extend(dff_chunk(b"CMPR", b"DSD \x0enot compressed\x00")); // a pstring, padded to even within the chunk
+    let samples: Vec<u8> = left.iter().zip(right).flat_map(|(l, r)| [*l, *r]).collect();
+    let mut body = b"DSD ".to_vec();
+    body.extend(dff_chunk(b"FVER", &[1, 5, 0, 0]));
+    body.extend(dff_chunk(b"PROP", &prop));
+    body.extend(dff_chunk(b"DSD ", &samples));
+    let mut file = b"FRM8".to_vec();
+    file.extend_from_slice(&(body.len() as u64).to_be_bytes());
+    file.extend(body);
+    file
+}
+
+/// The same samples as a DSF (`.dsf`): each channel in 4096-byte blocks, the first bit in the low bit.
+fn dsf_file(left: &[u8], right: &[u8]) -> Vec<u8> {
+    const BLOCK: usize = 4096;
+    assert!(left.len() == right.len() && left.len() % BLOCK == 0, "whole blocks, so there is no padding to trim");
+    let data_len = (left.len() * 2) as u64;
+    let mut file = b"DSD ".to_vec();
+    file.extend_from_slice(&28u64.to_le_bytes());
+    file.extend_from_slice(&(28 + 52 + 12 + data_len).to_le_bytes());
+    file.extend_from_slice(&0u64.to_le_bytes()); // no metadata
+    file.extend_from_slice(b"fmt ");
+    file.extend_from_slice(&52u64.to_le_bytes());
+    for field in [1u32, 0, 2, 2, DSD64, 1] {
+        // version, DSD raw, stereo, two channels, sampling frequency, one bit
+        file.extend_from_slice(&field.to_le_bytes());
+    }
+    file.extend_from_slice(&((left.len() * 8) as u64).to_le_bytes());
+    file.extend_from_slice(&(BLOCK as u32).to_le_bytes());
+    file.extend_from_slice(&0u32.to_le_bytes());
+    file.extend_from_slice(b"data");
+    file.extend_from_slice(&(12 + data_len).to_le_bytes());
+    for (l, r) in left.chunks(BLOCK).zip(right.chunks(BLOCK)) {
+        file.extend(l.iter().map(|b| b.reverse_bits()));
+        file.extend(r.iter().map(|b| b.reverse_bits()));
+    }
+    file
+}
+
+/// Owner's decision 7 (2026-11-30): the frozen Go imports DFF through a `mime_types.yaml` overlay, and the gateway
+/// must then answer for DFF songs as for DSF ones. A DFF song (as Go stores it: no codec, 1 bit, 5644 kbps) is
+/// served raw as `audio/x-dff` by the gateway itself, transcoded live while its renditions are pending, and given
+/// the same four renditions as a DSF song holding the same DSD bits: the same 88.2 kHz / 24-bit FLAC, sample for
+/// sample (STREAMINFO's MD5), and the same loudness.
+#[tokio::test]
+async fn real_ffmpeg_makes_a_dff_songs_renditions_as_a_dsf_songs() {
+    let Some(ffmpeg) = local_ffmpeg() else {
+        eprintln!("skipping real_ffmpeg test: ffmpeg binary not found");
+        return;
+    };
+    let w = World::new_with_ffmpeg(true, Some(ffmpeg.clone())).await;
+    let bytes = 4096 * 172; // about 2 s of DSD64 per channel
+    let (left, right) = (dsd_sine(1000.0, 0.5, bytes), dsd_sine(1500.0, 0.5, bytes));
+    let (dff, dsf) = (dff_file(&left, &right), dsf_file(&left, &right));
+    let secs = (bytes * 8) as f64 / f64::from(DSD64);
+    let dff_stamp = w.add_song("s-dff", "d/dsdiff.dff", "dff", "", i64::from(DSD64), 1, 5644, secs, &dff);
+    let dsf_stamp = w.add_song("s-dsf", "d/dsd.dsf", "dsf", "", i64::from(DSD64), 1, 5645, secs, &dsf);
+
+    // the gateway answers for the DFF song itself (Navidrome, the test's upstream, would give no song)
+    let (status, _, body) = w.get(&format!("/rest/getSong?{ALICE}&id=s-dff"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let song: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(song["subsonic-response"]["song"]["contentType"], "audio/x-dff", "{song}");
+    assert_eq!(song["subsonic-response"]["song"]["suffix"], "dff", "{song}");
+    let (status, headers, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-dff&format=raw"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "audio/x-dff");
+    assert!(body == dff, "the original DFF, byte for byte");
+
+    // while its renditions are pending, a sonusQuality stream is a live Opus transcode of the DFF itself
+    let (status, headers, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-dff&sonusQuality=high"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-sonus-quality"], "transcode");
+    assert_eq!(opus_head_channels(&body), Some(2));
+
+    let worker = w.worker(ffmpeg.clone());
+    worker.reconcile().await.unwrap();
+    // a DSD song's loudness is measured from its FLAC, in a round after the renditions
+    let measured = |id: &str, stamp: &Stamp| w.renditions.song_info(id, &stamp.version(), "al-1").1.and_then(|t| t.lufs).is_some();
+    for _ in 0..12 {
+        worker.process_round(tokio::time::Instant::now() + Duration::from_secs(60)).await;
+        if w.renditions.health_report(50, 0).unwrap().pending == 0 && measured("s-dff", &dff_stamp) && measured("s-dsf", &dsf_stamp) {
+            break;
+        }
+    }
+    let report = w.renditions.health_report(50, 0).unwrap();
+    assert_eq!((report.failed, report.pending), (0, 0), "{report:?}");
+
+    let mut made = Vec::new();
+    for (id, stamp) in [("s-dff", &dff_stamp), ("s-dsf", &dsf_stamp)] {
+        let (rows, track, _) = w.renditions.song_info(id, &stamp.version(), "al-1");
+        let mut tiers: Vec<&str> = rows.iter().map(|r| r.tier.as_str()).collect();
+        tiers.sort();
+        assert_eq!(tiers, ["high", "lossless", "normal", "veryHigh"], "{id}: {rows:?}");
+        let lossless = rows.iter().find(|r| r.tier == Tier::Lossless).unwrap();
+        assert_eq!((lossless.sample_rate, lossless.bit_depth, lossless.channels), (88_200, 24, 2), "{id}: DSD to 88.2 kHz / 24-bit");
+        let lufs = track.and_then(|t| t.lufs).unwrap_or_else(|| panic!("{id}: loudness measured"));
+        assert!((-30.0..-3.0).contains(&lufs), "{id}: {lufs} LUFS");
+        let flac = std::fs::read(rendition_path(&w.renditions_dir, id, &stamp.version(), Tier::Lossless).unwrap()).unwrap();
+        assert_eq!(&flac[0..4], b"fLaC");
+        let md5 = flac[8 + 18..8 + 34].to_vec(); // STREAMINFO's MD5 of the decoded samples
+        assert!(md5.iter().any(|b| *b != 0), "{id}: the encoder wrote an MD5");
+        made.push((lossless.total_samples, lufs, md5));
+    }
+    let (dff_made, dsf_made) = (&made[0], &made[1]);
+    let expected_samples = (bytes as u64 * 8) * 88_200 / u64::from(DSD64);
+    assert!(dff_made.0.abs_diff(expected_samples) <= 2, "DFF: {} samples, {expected_samples} expected", dff_made.0);
+    assert_eq!(dff_made.0, dsf_made.0, "the same length as the DSF's");
+    assert!((dff_made.1 - dsf_made.1).abs() < 0.05, "loudness: DFF {} against DSF {} LUFS", dff_made.1, dsf_made.1);
+    assert_eq!(dff_made.2, dsf_made.2, "the same DSD bits decode to the same samples in either container");
+
+    // and a lossless stream of the DFF is now its FLAC rendition
+    let (status, headers, _) = w.get(&format!("/rest/stream?{ALICE}&id=s-dff&sonusQuality=lossless"), &[("Range", "bytes=0-3")]).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(headers["x-sonus-quality"], "lossless");
+    assert_eq!(headers[header::CONTENT_TYPE], "audio/flac");
+    assert_eq!(headers["x-sonus-sample-rate"], "88200");
+    assert_eq!(headers["x-sonus-bit-depth"], "24");
+}
+
 #[tokio::test]
 async fn renditions_disabled_handles_sonus_quality_safely() {
     let w = World::new(false).await;

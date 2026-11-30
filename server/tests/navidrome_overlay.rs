@@ -1,0 +1,130 @@
+//! The frozen Navidrome's `<DataFolder>/resources/mime_types.yaml` overlay (`server/navidrome-overlay/`, owner's
+//! decision 7, `docs/scanner.md` §6.1.1): Navidrome reads that file instead of its built-in one, whole, so the overlay
+//! must be the built-in file plus `.dff` and nothing else; and the gateway's content types (`entities::content_type`)
+//! must be what Navidrome answers with that overlay in place.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use sonus_server::library::entities::content_type;
+
+/// The frozen Navidrome's own `resources/mime_types.yaml` (0.64.2, unchanged since upstream #5998), vendored so the
+/// check always runs; re-checked against the fork's file when its checkout is beside this one.
+const FROZEN_TYPES: &[(&str, &str)] = &[
+    (".mp3", "audio/mpeg"),
+    (".ogg", "audio/ogg"),
+    (".oga", "audio/ogg"),
+    (".opus", "audio/ogg"),
+    (".aac", "audio/aac"),
+    (".alac", "audio/mp4"),
+    (".m4a", "audio/mp4"),
+    (".m4b", "audio/mp4"),
+    (".flac", "audio/flac"),
+    (".wav", "audio/x-wav"),
+    (".wma", "audio/x-ms-wma"),
+    (".ape", "audio/x-monkeys-audio"),
+    (".mpc", "audio/x-musepack"),
+    (".shn", "audio/x-shn"),
+    (".aif", "audio/x-aiff"),
+    (".aiff", "audio/x-aiff"),
+    (".m3u", "audio/x-mpegurl"),
+    (".pls", "audio/x-scpls"),
+    (".dsf", "audio/x-dsf"),
+    (".wv", "audio/x-wavpack"),
+    (".wvp", "audio/x-wavpack"),
+    (".tak", "audio/tak"),
+    (".mka", "audio/x-matroska"),
+    (".gif", "image/gif"),
+    (".jpg", "image/jpeg"),
+    (".jpeg", "image/jpeg"),
+    (".webp", "image/webp"),
+    (".png", "image/png"),
+    (".bmp", "image/bmp"),
+    (".jxl", "image/jxl"),
+    (".heic", "image/heic"),
+    (".heif", "image/heif"),
+];
+const FROZEN_LOSSLESS: &[&str] = &[".flac", ".alac", ".ape", ".shn", ".dsf", ".wv", ".wvp", ".tak", ".wav"];
+
+/// The two sections of a `mime_types.yaml` as Navidrome's file writes them: `types:` with `  .ext: type` lines,
+/// `lossless:` with `  - .ext` lines. Anything else (a line this reader does not know) fails the test, so the overlay
+/// stays in the plain shape Go's `yaml.v3` reads the same way.
+fn sections(text: &str) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut types = BTreeMap::new();
+    let mut lossless = Vec::new();
+    let mut section = "";
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.trim_end();
+        let content = line.trim_start();
+        if content.is_empty() || content.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') {
+            section = match content {
+                "types:" => "types",
+                "lossless:" => "lossless",
+                other => panic!("line {}: an unknown section {other:?}", n + 1),
+            };
+            continue;
+        }
+        match section {
+            "types" => {
+                let (ext, mime) = content.split_once(':').unwrap_or_else(|| panic!("line {}: not `.ext: type`", n + 1));
+                let (ext, mime) = (ext.trim(), mime.trim());
+                assert!(ext.starts_with('.') && ext.len() > 1 && !mime.is_empty() && !mime.contains(' '), "line {}: {content:?}", n + 1);
+                assert!(types.insert(ext.to_string(), mime.to_string()).is_none(), "line {}: {ext} twice", n + 1);
+            }
+            "lossless" => {
+                let ext = content.strip_prefix("- ").unwrap_or_else(|| panic!("line {}: not `- .ext`", n + 1)).trim();
+                assert!(ext.starts_with('.') && ext.len() > 1, "line {}: {content:?}", n + 1);
+                lossless.push(ext.to_string());
+            }
+            _ => panic!("line {}: outside a section", n + 1),
+        }
+    }
+    (types, lossless)
+}
+
+fn overlay() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("navidrome-overlay/resources/mime_types.yaml");
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+#[test]
+fn the_overlay_is_the_frozen_file_plus_dff_and_nothing_else() {
+    let (types, lossless) = sections(&overlay());
+    let mut want: BTreeMap<String, String> = FROZEN_TYPES.iter().map(|(e, m)| (e.to_string(), m.to_string())).collect();
+    want.insert(".dff".into(), "audio/x-dff".into());
+    assert_eq!(types, want, "every built-in line, plus .dff: Navidrome reads the overlay instead of its own file");
+    let mut want_lossless: Vec<String> = FROZEN_LOSSLESS.iter().map(|e| e.to_string()).collect();
+    want_lossless.push(".dff".into());
+    let mut got = lossless.clone();
+    got.sort();
+    want_lossless.sort();
+    assert_eq!(got, want_lossless, "lossless: the built-in list plus .dff, as .dsf");
+}
+
+#[test]
+fn the_gateway_answers_every_overlay_type_as_navidrome_does() {
+    let (types, _) = sections(&overlay());
+    for (ext, mime) in &types {
+        let suffix = ext.trim_start_matches('.');
+        assert_eq!(content_type(suffix), Some(mime.as_str()), "{ext}");
+        assert_eq!(content_type(&suffix.to_ascii_uppercase()), Some(mime.as_str()), "{ext}, upper case");
+    }
+    assert_eq!(content_type("dff"), Some("audio/x-dff"));
+}
+
+#[test]
+fn the_vendored_frozen_file_is_the_forks_own() {
+    let yaml = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().map(|a| a.join("navidrome/resources/mime_types.yaml")).find(|p| p.is_file());
+    let Some(yaml) = yaml else {
+        eprintln!("NOTE: navidrome/resources/mime_types.yaml is not beside this checkout; the vendored list was not re-checked against it");
+        return;
+    };
+    let (types, lossless) = sections(&std::fs::read_to_string(&yaml).unwrap());
+    let want: BTreeMap<String, String> = FROZEN_TYPES.iter().map(|(e, m)| (e.to_string(), m.to_string())).collect();
+    assert_eq!(types, want, "{}", yaml.display());
+    assert_eq!(lossless, FROZEN_LOSSLESS.iter().map(|e| e.to_string()).collect::<Vec<_>>(), "{}", yaml.display());
+    assert!(!types.contains_key(".dff"), "the fork itself does not read .dff: only the overlay adds it");
+}
