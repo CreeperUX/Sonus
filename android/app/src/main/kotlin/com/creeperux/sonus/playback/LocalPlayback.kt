@@ -1,6 +1,10 @@
 package com.creeperux.sonus.playback
 
 import android.content.Context
+import android.media.audiofx.LoudnessEnhancer
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -20,14 +24,21 @@ import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
+import com.creeperux.sonus.core.AudioQuality
+import com.creeperux.sonus.core.LoudnessLevel
+import com.creeperux.sonus.core.LoudnessMode
 import com.creeperux.sonus.core.PlayContext
 import com.creeperux.sonus.core.PlayQueue
 import com.creeperux.sonus.core.PlaybackOrder
+import com.creeperux.sonus.core.QualityBadgeInfo
+import com.creeperux.sonus.core.QualityPolicy
 import com.creeperux.sonus.core.QueueEntry
 import com.creeperux.sonus.core.RemoteQueue
 import com.creeperux.sonus.core.ReplayGainMode
 import com.creeperux.sonus.core.Scrobbling
 import com.creeperux.sonus.core.ServerUnreachableException
+import com.creeperux.sonus.core.SongRenditions
+import com.creeperux.sonus.core.StreamHeaderInfo
 import com.creeperux.sonus.core.SubsonicException
 import com.creeperux.sonus.core.Track
 import com.creeperux.sonus.core.connect.PlaybackSession
@@ -45,6 +56,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -55,12 +67,16 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+import kotlin.math.log10
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /**
  * This device's own player (the playing half of the Windows app's MusicService): the queue ([PlayQueue]) decides what
@@ -96,6 +112,26 @@ class LocalPlayback(
     private var failures = 0 // songs in a row that could not play (without a session: skipped, up to five)
     private val noPreload = mutableSetOf<String>() // songs whose early load failed: loaded only when they come up
     private var positionHeldUntil = 0L // a seek sent for another device: the session's position is not shown until it says so
+    private data class CachedRenditions(val data: SongRenditions, val fetchedAtMs: Long)
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val renditionsCache = ConcurrentHashMap<String, CachedRenditions>()
+    private val renditionsLoading = mutableSetOf<String>()
+    private val streamHeaders = ConcurrentHashMap<String, StreamHeaderInfo>()
+    private val streamEtags = newStreamEtagStore()
+    private val requestedTiers = ConcurrentHashMap<String, String>()
+    private var transcodeOffsetSec: Double = 0.0
+    private var pendingMidStartTrackId: String? = null
+    private var pendingMidStartAtSec: Double = 0.0
+    private var libraryWatcherJob: Job? = null
+    @Volatile private var meteredNetwork = false
+    private var autoDowngradeSteps = 0
+    private var smoothTracksSinceDowngrade = 0
+    private var bufferingSinceMs = 0L
+    private var downgradedThisStall = false
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var enhancerSessionId: Int = C.AUDIO_SESSION_ID_UNSET
+    private var networkCallbackRegistered = false
 
     // Sonus Connect version 2: the session as last applied, and what the player has of it
     private var remote: PlaybackSession? = null
@@ -123,6 +159,70 @@ class LocalPlayback(
             applyVolume(current)
         }
 
+    var wifiQuality: AudioQuality = settings.wifiQuality
+        set(v) {
+            if (field == v) return
+            field = v
+            settings.wifiQuality = v
+            autoDowngradeSteps = 0
+            smoothTracksSinceDowngrade = 0
+            refreshPreload()
+        }
+
+    var cellularQuality: AudioQuality = settings.cellularQuality
+        set(v) {
+            if (field == v) return
+            field = v
+            settings.cellularQuality = v
+            autoDowngradeSteps = 0
+            smoothTracksSinceDowngrade = 0
+            refreshPreload()
+        }
+
+    var loudnessLevel: LoudnessLevel = settings.loudnessLevel
+        set(v) {
+            if (field == v) return
+            field = v
+            settings.loudnessLevel = v
+            applyVolume(current)
+        }
+
+    var loudnessMode: LoudnessMode = settings.loudnessMode
+        set(v) {
+            if (field == v) return
+            field = v
+            settings.loudnessMode = v
+            applyVolume(current)
+        }
+
+    var alwaysOriginal: Boolean = settings.alwaysOriginal
+        set(v) {
+            if (field == v) return
+            field = v
+            settings.alwaysOriginal = v
+            autoDowngradeSteps = 0
+            smoothTracksSinceDowngrade = 0
+            refreshPreload()
+        }
+
+    private val activeNetworkQuality: AudioQuality get() = if (meteredNetwork) cellularQuality else wifiQuality
+
+    /** OkHttp derivative for ExoPlayer that captures X-Sonus-* rendition headers and guards Range requests with If-Range ETag. */
+    private val streamHttp: OkHttpClient by lazy {
+        http.newBuilder()
+            .addNetworkInterceptor(
+                StreamIfRangeInterceptor(
+                    streamEtags = streamEtags,
+                    shouldGuard = { session?.client?.supportsRenditions == true },
+                    onStreamHeaders = { songId, info ->
+                        streamHeaders[songId] = info
+                        mainHandler.post { if (current?.id == songId) updateBadge(current) }
+                    },
+                ),
+            )
+            .build()
+    }
+
     val current: Track? get() = session?.lib?.track(queue.current)
 
     /** With a session, another device plays it (or none does): this one shows it and its player is silent. */
@@ -142,14 +242,48 @@ class LocalPlayback(
 
     /** The player: made on first use, on the main thread, and kept for the life of the app. */
     val exo: ExoPlayer by lazy {
+        ensureNetworkObserver()
         ExoPlayer.Builder(context)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(OkHttpDataSource.Factory(http)))
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(OkHttpDataSource.Factory(streamHttp))
+                    .setLoadErrorHandlingPolicy(StreamLoadErrorHandlingPolicy()),
+            )
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
             .also { it.addListener(listener) }
     }
+
+    private fun ensureNetworkObserver() {
+        if (networkCallbackRegistered) return
+        networkCallbackRegistered = true
+        meteredNetwork = detectMeteredNetwork()
+        runCatching {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    val metered = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                        !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    if (metered != meteredNetwork) {
+                        meteredNetwork = metered
+                        mainHandler.post {
+                            autoDowngradeSteps = 0
+                            smoothTracksSinceDowngrade = 0
+                            Log.i(TAG, "network changed -> ${if (metered) "metered/cellular" else "wifi/unmetered"} (next track)")
+                            refreshPreload()
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    private fun detectMeteredNetwork(): Boolean = runCatching {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }.getOrDefault(false)
 
     /** What the system's media controls (notification, lock screen, headphones, car) talk to: the player, with next and
      *  previous going through the queue, or another device's playback while that one plays the session. */
@@ -163,14 +297,36 @@ class LocalPlayback(
             stop()
             exo.clearMediaItems()
         }
+        libraryWatcherJob?.cancel()
+        libraryWatcherJob = null
         session = s
         linkFlow.value = null
         remote = null
         engineKey = null
         advancedTo = null
+        renditionsCache.clear()
+        renditionsLoading.clear()
+        streamHeaders.clear()
+        streamEtags.clear()
+        requestedTiers.clear()
+        transcodeOffsetSec = 0.0
+        pendingMidStartTrackId = null
+        pendingMidStartAtSec = 0.0
+        autoDowngradeSteps = 0
+        smoothTracksSinceDowngrade = 0
         queue = newQueue()
         stateFlow.value = PlayerState(order = queue.order)
         sessionPlayer.refresh()
+        if (s != null) {
+            libraryWatcherJob = scope.launch {
+                s.libraryState.drop(1).collect {
+                    // Only what the server said about renditions goes stale with the library. The If-Range ETags stay:
+                    // they are what keeps a Range request on the playing song from splicing a new representation onto
+                    // the old one (a refresh after a rescan must not reopen that, review 4 §1.1).
+                    renditionsCache.clear()
+                }
+            }
+        }
     }
 
     /** Sonus Connect version 2 for this sign-in (null: none). */
@@ -199,6 +355,7 @@ class LocalPlayback(
         val start = queue.start(context, ids, startId, shuffle) ?: return
         settings.order = queue.order
         failures = 0
+        ensureRenditions(*(listOf(start) + queue.entries.take(19).map { it.trackId }).toTypedArray())
         load(start, autoplay = true)
     }
 
@@ -268,9 +425,69 @@ class LocalPlayback(
 
     fun stop() {
         exo.stop()
+        transcodeOffsetSec = 0.0
+        pendingMidStartTrackId = null
+        pendingMidStartAtSec = 0.0
         positionFlow.value = 0.0
-        setStatus(PlayerStatus.Stopped)
+        stateFlow.update { it.copy(status = PlayerStatus.Stopped, error = null, qualityBadge = null, qualityIsLossless = false) }
         ticker?.cancel()
+    }
+
+    private fun currentPositionSec(): Double = transcodeOffsetSec + exo.currentPosition / 1000.0
+
+    private fun isLiveTranscodeUnseekable(trackId: String?): Boolean {
+        val id = trackId ?: return false
+        val h = streamHeaders[id] ?: return false
+        if (h.quality != "transcode") return false
+        return !exo.isCurrentMediaItemSeekable || transcodeOffsetSec > 0.0
+    }
+
+    private fun isRequestedTierReady(t: Track): Boolean {
+        val s = session ?: return false
+        if (!s.client.supportsRenditions) return false
+        val tier = requestedTiers[t.id] ?: return false
+        if (tier == "original") return true
+        val rend = renditionsCache[t.id]?.data ?: return false
+        val srcFmt = rend.sourceFormat.ifEmpty { t.suffix }.trim().lowercase()
+        val isUnplayableLossy = srcFmt == "wma" || srcFmt == "mpc"
+        if (!rend.sourceLossless && !isUnplayableLossy && (tier == "lossless" || tier == "veryHigh")) return true
+        val lookupTier = if (isUnplayableLossy && (tier == "lossless" || tier == "veryHigh")) "high" else tier
+        return rend.renditions.any { it.tier.equals(lookupTier, ignoreCase = true) }
+    }
+
+    private fun seekLiveTranscode(trackId: String, targetSec: Double, autoplay: Boolean) {
+        val t = session?.lib?.track(trackId)
+        if (t != null && isRequestedTierReady(t)) {
+            // Rendition is now ready: reload cleanly without timeOffset so ExoPlayer seeks via Range.
+            load(trackId, autoplay = autoplay, at = targetSec, useTimeOffset = false, preservePlaybackStats = true)
+            return
+        }
+        refreshRenditionNow(trackId)
+        load(trackId, autoplay = autoplay, at = targetSec, useTimeOffset = targetSec >= 1.0, preservePlaybackStats = true)
+    }
+
+    private fun refreshRenditionNow(trackId: String) {
+        val s = session ?: return
+        if (!s.client.supportsRenditions || trackId.isEmpty() || !renditionsLoading.add(trackId)) return
+        scope.launch {
+            try {
+                val found = s.client.getSonusRenditions(listOf(trackId))
+                val now = System.currentTimeMillis()
+                mainHandler.post {
+                    renditionsLoading.remove(trackId)
+                    found[trackId]?.let { info ->
+                        renditionsCache[trackId] = CachedRenditions(info, now)
+                        if (current?.id == trackId) {
+                            applyVolume(current)
+                            updateBadge(current)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                mainHandler.post { renditionsLoading.remove(trackId) }
+                Log.i(TAG, "refreshRenditionNow: ${e.message}")
+            }
+        }
     }
 
     override fun seek(seconds: Double) {
@@ -281,13 +498,23 @@ class LocalPlayback(
             if (elsewhere) {
                 positionHeldUntil = System.currentTimeMillis() + 2_000 // until the session says where it is now
             } else if (currentPlayerId() == queue.current) {
-                // the active device seeks at once: the session's answer then matches, and is not applied again
-                exo.seekTo((at * 1000).toLong())
+                if (isLiveTranscodeUnseekable(queue.current)) {
+                    seekLiveTranscode(queue.current!!, at, exo.playWhenReady)
+                } else {
+                    // the active device seeks at once: the session's answer then matches, and is not applied again
+                    exo.seekTo((at * 1000).toLong())
+                }
             }
             return
         }
         positionFlow.value = at
-        if (currentPlayerId() == queue.current) exo.seekTo((at * 1000).toLong())
+        if (currentPlayerId() == queue.current) {
+            if (isLiveTranscodeUnseekable(queue.current)) {
+                seekLiveTranscode(queue.current!!, at, exo.playWhenReady)
+            } else {
+                exo.seekTo((at * 1000).toLong())
+            }
+        }
         scheduleSave()
     }
 
@@ -341,6 +568,9 @@ class LocalPlayback(
         positionHeldUntil = 0
         val ctx = s.context?.let { PlayContext(it.kind, it.id, it.label) }
         queue.mirror(ctx, q.order, q.pointer, q.manual.map { it.key to it.trackId }, s.current?.trackId, SessionModes.parse(s.mode), s.stopAfterCurrent)
+        s.current?.trackId?.let { curId ->
+            ensureRenditions(*(listOf(curId) + queue.entries.take(19).map { it.trackId }).toTypedArray())
+        }
         if (here) followHere(s) else showElsewhere(s)
         stateFlow.update { it.copy(queueVersion = it.queueVersion + 1) }
         sessionPlayer.refresh()
@@ -353,12 +583,16 @@ class LocalPlayback(
         }
         engineKey = null
         advancedTo = null
+        transcodeOffsetSec = 0.0
+        pendingMidStartTrackId = null
+        pendingMidStartAtSec = 0.0
         val t = session?.lib?.track(s.current?.trackId)
         stateFlow.update {
             it.copy(
                 trackId = s.current?.trackId, error = null,
                 status = if (s.current == null) PlayerStatus.Stopped else if (s.playing) PlayerStatus.Playing else PlayerStatus.Paused,
                 duration = if (s.durationMs > 0) s.durationMs / 1000.0 else t?.duration ?: 0.0,
+                qualityBadge = null, qualityIsLossless = false,
             )
         }
         positionFlow.value = s.positionAt(linkFlow.value?.serverNow ?: System.currentTimeMillis()) / 1000.0
@@ -415,7 +649,12 @@ class LocalPlayback(
             }
             return
         }
-        if (exo.playbackState == Player.STATE_READY && abs(exo.currentPosition / 1000.0 - want) > 1.5) {
+        if (exo.playbackState == Player.STATE_READY && abs(currentPositionSec() - want) > 1.5) {
+            if (isLiveTranscodeUnseekable(cur.trackId)) {
+                seekLiveTranscode(cur.trackId, want, s.playing)
+                sayPositionAt = System.currentTimeMillis() + 500
+                return
+            }
             exo.seekTo((want * 1000).toLong())
             positionFlow.value = want
             sayPositionAt = System.currentTimeMillis() + 500
@@ -436,7 +675,7 @@ class LocalPlayback(
         val l = linkFlow.value ?: return
         val key = engineKey ?: return
         if (!l.isActiveHere) return
-        val p = exo.currentPosition / 1000.0
+        val p = currentPositionSec()
         if (!loadedSaid && event != "failed") {
             loadedSaid = true
             val t = session?.lib?.track(currentPlayerId() ?: queue.current)
@@ -475,23 +714,83 @@ class LocalPlayback(
     /** [resumeState], on the main thread. */
     private fun resumeHere(rev: Long): SessionResume? {
         if (currentPlayerId() == null) return null
-        return SessionResume(rev, exo.playWhenReady, exo.currentPosition)
+        return SessionResume(rev, exo.playWhenReady, (currentPositionSec() * 1000).toLong())
     }
 
     // ---------------------------------------------------------------- the player
 
     private fun currentPlayerId(): String? = if (exo.mediaItemCount > 0) exo.currentMediaItem?.mediaId else null
 
-    private fun itemFor(t: Track): MediaItem {
+    private fun itemFor(t: Track, timeOffset: Int = 0): MediaItem {
         val s = session!!
-        // ExoPlayer plays FLAC, ALAC, AAC, MP3, WAV, Opus and Vorbis; the rest is asked for as MP3, which every server
-        // can transcode to (the same list as the Windows app)
-        val transcode = if (t.suffix in TRANSCODED) "mp3" else null
+        val req = QualityPolicy.resolveStreamRequest(
+            suffix = t.suffix,
+            setting = activeNetworkQuality,
+            metered = meteredNetwork,
+            alwaysOriginal = alwaysOriginal,
+            autoDowngradeSteps = autoDowngradeSteps,
+            serverHasRenditions = s.client.supportsRenditions,
+        )
+        val tier = req.sonusQuality
+        if (tier != null) requestedTiers[t.id] = tier else requestedTiers.remove(t.id)
+        val streamUrl = s.client.streamUrl(t.id, transcodeTo = req.transcodeTo, sonusQuality = tier, timeOffset = timeOffset)
         return MediaItem.Builder()
             .setMediaId(t.id)
-            .setUri(s.client.streamUrl(t.id, transcode))
+            .setUri(streamUrl)
             .setMediaMetadata(metadataFor(t))
             .build()
+    }
+
+    private fun isRenditionsFresh(entry: CachedRenditions?): Boolean {
+        if (entry == null) return false
+        val d = entry.data
+        val complete = d.loudness != null && d.renditions.size >= if (d.sourceLossless) 4 else 2
+        val ttl = if (complete) RENDITIONS_TTL_COMPLETE_MS else RENDITIONS_TTL_INCOMPLETE_MS
+        return System.currentTimeMillis() - entry.fetchedAtMs < ttl
+    }
+
+    private fun ensureRenditions(vararg ids: String?) {
+        val s = session ?: return
+        if (!s.client.supportsRenditions) return
+        val need = ids.filterNotNull().filter { it.isNotEmpty() && !isRenditionsFresh(renditionsCache[it]) && renditionsLoading.add(it) }.distinct()
+        if (need.isEmpty()) return
+        scope.launch {
+            try {
+                val found = s.client.getSonusRenditions(need)
+                val now = System.currentTimeMillis()
+                mainHandler.post {
+                    need.forEach { renditionsLoading.remove(it) }
+                    if (found.isNotEmpty()) {
+                        found.forEach { (id, info) -> renditionsCache[id] = CachedRenditions(info, now) }
+                        current?.let { cur ->
+                            if (cur.id in found) {
+                                applyVolume(cur)
+                                updateBadge(cur)
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                mainHandler.post { need.forEach { renditionsLoading.remove(it) } }
+                Log.i(TAG, "getSonusRenditions: ${e.message}")
+            }
+        }
+    }
+
+    private fun badgeFor(t: Track?): QualityBadgeInfo = if (t == null || elsewhere) {
+        QualityBadgeInfo.Empty
+    } else {
+        QualityPolicy.formatBadge(
+            stream = streamHeaders[t.id],
+            renditions = renditionsCache[t.id]?.data,
+            track = t,
+            requestedTier = requestedTiers[t.id],
+        )
+    }
+
+    private fun updateBadge(t: Track?) {
+        val b = badgeFor(t)
+        stateFlow.update { it.copy(qualityBadge = b.text.ifEmpty { null }, qualityIsLossless = b.isLossless) }
     }
 
     /** What the system's media controls show of a song. */
@@ -519,24 +818,53 @@ class LocalPlayback(
         return next?.takeIf { it != currentId && it !in noPreload }?.let { session?.lib?.track(it) }?.let(::itemFor)
     }
 
-    private fun load(trackId: String, autoplay: Boolean, at: Double = 0.0) {
+    private fun load(
+        trackId: String,
+        autoplay: Boolean,
+        at: Double = 0.0,
+        useTimeOffset: Boolean = false,
+        preservePlaybackStats: Boolean = false,
+    ) {
         val t = session?.lib?.track(trackId)
         if (t == null) {
             setStatus(PlayerStatus.Error, "这首歌已不在媒体库中。")
             return
         }
-        counted = false
-        nowPlayingSent = false
-        startedAt = System.currentTimeMillis()
-        positionFlow.value = at
+        if (!preservePlaybackStats) {
+            counted = false
+            nowPlayingSent = false
+            startedAt = System.currentTimeMillis()
+        }
+        bufferingSinceMs = 0L
+        downgradedThisStall = false
+        val timeOffset = if (useTimeOffset && at >= 1.0) at.toInt() else 0
+        transcodeOffsetSec = timeOffset.toDouble()
+        if (!useTimeOffset && at >= 1.0 && session?.client?.supportsRenditions == true) {
+            pendingMidStartTrackId = trackId
+            pendingMidStartAtSec = at
+        } else {
+            pendingMidStartTrackId = null
+            pendingMidStartAtSec = 0.0
+        }
+        positionFlow.value = if (timeOffset > 0) transcodeOffsetSec else at
         noPreload -= trackId // tried again now that it comes up
+        if (!useTimeOffset) streamHeaders.remove(trackId)
         // the start position is given here only, once (the session's position is not applied again unless the player
         // is more than 1.5 s off it: see followHere)
-        val items = listOfNotNull(itemFor(t), nextItem(trackId))
+        val next = nextItem(trackId)
+        val items = listOfNotNull(itemFor(t, timeOffset = timeOffset), next)
+        ensureRenditions(trackId, next?.mediaId)
         applyVolume(t)
+        val badge = badgeFor(t)
         // the state first: the player reports what it does (playing …) from within the calls below
-        stateFlow.update { it.copy(trackId = trackId, duration = t.duration, error = null, status = if (autoplay) PlayerStatus.Loading else PlayerStatus.Paused) }
-        exo.setMediaItems(items, 0, (at * 1000).toLong())
+        stateFlow.update {
+            it.copy(
+                trackId = trackId, duration = t.duration, error = null,
+                status = if (autoplay) PlayerStatus.Loading else PlayerStatus.Paused,
+                qualityBadge = badge.text.ifEmpty { null }, qualityIsLossless = badge.isLossless,
+            )
+        }
+        exo.setMediaItems(items, 0, if (timeOffset > 0) 0L else (at * 1000).toLong())
         exo.prepare()
         exo.playWhenReady = autoplay
         if (autoplay) startTicker()
@@ -549,9 +877,12 @@ class LocalPlayback(
         if (exo.getMediaItemAt(i).mediaId != queue.current) return
         val wanted = nextItem(queue.current)
         val have = if (i + 1 < exo.mediaItemCount) exo.getMediaItemAt(i + 1) else null
-        if (have?.mediaId == wanted?.mediaId) return
+        if (have?.mediaId == wanted?.mediaId && have?.localConfiguration?.uri == wanted?.localConfiguration?.uri) return
         if (i + 1 < exo.mediaItemCount) exo.removeMediaItems(i + 1, exo.mediaItemCount)
-        wanted?.let(exo::addMediaItem)
+        wanted?.let {
+            ensureRenditions(it.mediaId)
+            exo.addMediaItem(it)
+        }
     }
 
     private val listener = object : Player.Listener {
@@ -574,27 +905,55 @@ class LocalPlayback(
             }
             val i = exo.currentMediaItemIndex
             if (i > 0) exo.removeMediaItems(0, i)
+            if (autoDowngradeSteps > 0 && !downgradedThisStall && ++smoothTracksSinceDowngrade >= 2) {
+                autoDowngradeSteps--
+                smoothTracksSinceDowngrade = 0
+                Log.i(TAG, "recovered one quality step -> downgrade=$autoDowngradeSteps")
+            }
             refreshPreload()
             counted = false
             nowPlayingSent = false
+            bufferingSinceMs = 0L
+            downgradedThisStall = false
+            transcodeOffsetSec = 0.0
+            pendingMidStartTrackId = null
+            pendingMidStartAtSec = 0.0
             startedAt = System.currentTimeMillis()
             val t = session?.lib?.track(id)
+            ensureRenditions(id, nextTrackId)
             applyVolume(t)
-            stateFlow.update { it.copy(trackId = id, duration = t?.duration ?: 0.0, error = null) }
+            val badge = badgeFor(t)
+            stateFlow.update {
+                it.copy(
+                    trackId = id, duration = t?.duration ?: 0.0, error = null,
+                    qualityBadge = badge.text.ifEmpty { null }, qualityIsLossless = badge.isLossless,
+                )
+            }
             positionFlow.value = 0.0
             if (exo.isPlaying) nowPlaying()
+        }
+
+        override fun onAudioSessionIdChanged(audioSessionId: Int) {
+            applyVolume(current)
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (elsewhere) return
             if (isPlaying) {
+                val curId = currentPlayerId()
+                if (curId != null && curId == pendingMidStartTrackId && pendingMidStartAtSec >= 1.0 &&
+                    streamHeaders[curId]?.quality == "transcode" && !exo.isCurrentMediaItemSeekable && exo.currentPosition < 1_000L
+                ) {
+                    // Defer reporting 0:00 while STATE_READY reloads this unseekable live transcode at pendingMidStartAtSec.
+                    return
+                }
                 failures = 0
                 setStatus(PlayerStatus.Playing)
                 if (!nowPlayingSent) nowPlaying()
                 startTicker()
                 sayHere("playing")
             } else {
-                positionFlow.value = exo.currentPosition / 1000.0
+                positionFlow.value = currentPositionSec()
                 if (exo.playbackState == Player.STATE_BUFFERING && exo.playWhenReady) {
                     setStatus(PlayerStatus.Loading)
                 } else if (!exo.playWhenReady && queue.current != null && state.value.status != PlayerStatus.Stopped && state.value.status != PlayerStatus.Error) {
@@ -619,9 +978,33 @@ class LocalPlayback(
                     if (id != null) load(id, autoplay = true) else stop()
                 }
                 Player.STATE_READY -> {
+                    val curId = currentPlayerId()
+                    // 1. Mid-song start fell back to 0:00 on an unseekable live transcode (review3 §2 Android #3):
+                    //    reload once with timeOffset so Connect takeover / resume / continueQueue lands at the target time.
+                    if (curId != null && curId == pendingMidStartTrackId && pendingMidStartAtSec >= 1.0) {
+                        val want = pendingMidStartAtSec
+                        pendingMidStartTrackId = null
+                        pendingMidStartAtSec = 0.0
+                        if (streamHeaders[curId]?.quality == "transcode" && !exo.isCurrentMediaItemSeekable && exo.currentPosition < 1_000L) {
+                            Log.i(TAG, "mid-song start at ${"%.1f".format(want)}s landed on unseekable transcode; reloading with timeOffset")
+                            load(curId, autoplay = exo.playWhenReady, at = want, useTimeOffset = true, preservePlaybackStats = true)
+                            return
+                        }
+                    }
+                    // 2. Non-transcode seekable response to a timeOffset request (review3 §1.2):
+                    //    clear transcodeOffsetSec and seek normally via Range so playback doesn't start from 0:00 with a bogus offset.
+                    if (transcodeOffsetSec > 0.0 && curId != null) {
+                        val q = streamHeaders[curId]?.quality
+                        if (q != null && q != "transcode" && exo.isCurrentMediaItemSeekable) {
+                            val want = transcodeOffsetSec
+                            transcodeOffsetSec = 0.0
+                            exo.seekTo((want * 1000).toLong())
+                            positionFlow.value = want
+                        }
+                    }
                     // the library's length stands (the bar, `loaded`); the player's only when the library has none
                     val d = exo.duration
-                    val known = session?.lib?.track(currentPlayerId())?.duration ?: 0.0
+                    val known = session?.lib?.track(curId)?.duration ?: 0.0
                     if (known <= 0 && d != C.TIME_UNSET && d > 0) stateFlow.update { it.copy(duration = d / 1000.0) }
                 }
                 else -> Unit
@@ -629,6 +1012,28 @@ class LocalPlayback(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            val changed = findRepresentationChangedError(error)
+            if (changed != null) {
+                streamEtags.remove(changed.urlKey)
+                val playing = currentPlayerId()
+                if (changed.songId != null && playing != null && changed.songId != playing) {
+                    // Preloaded next track changed representation while current track is still audible: drop the stale
+                    // preloaded item so the current track plays uninterrupted and next loads fresh on transition.
+                    Log.i(TAG, "preloaded ${changed.songId} changed representation; keeping $playing playing")
+                    for (i in exo.mediaItemCount - 1 downTo 0) {
+                        if (i != exo.currentMediaItemIndex && exo.getMediaItemAt(i).mediaId == changed.songId) exo.removeMediaItem(i)
+                    }
+                    exo.prepare()
+                    return
+                }
+                val curId = playing ?: queue.current
+                if (curId != null) {
+                    val resumeAt = currentPositionSec()
+                    Log.i(TAG, "stream representation changed for $curId at ${"%.1f".format(resumeAt)}s; reloading cleanly")
+                    load(curId, autoplay = exo.playWhenReady, at = resumeAt, preservePlaybackStats = true)
+                    return
+                }
+            }
             val failed = failedSong(error)
             val playing = currentPlayerId()
             if (failed != null && playing != null && failed != playing) {
@@ -738,10 +1143,29 @@ class LocalPlayback(
                     sayHere("position") // a seek done
                 }
                 if (!exo.isPlaying) {
+                    if (exo.playbackState == Player.STATE_BUFFERING && exo.playWhenReady) {
+                        val now = System.currentTimeMillis()
+                        if (bufferingSinceMs == 0L) bufferingSinceMs = now
+                        else if (!downgradedThisStall && now - bufferingSinceMs >= 4_500 &&
+                            session?.client?.supportsRenditions == true && !alwaysOriginal &&
+                            activeNetworkQuality == AudioQuality.Auto && autoDowngradeSteps < QualityPolicy.maxAutoDowngradeSteps(meteredNetwork)
+                        ) {
+                            downgradedThisStall = true
+                            autoDowngradeSteps++
+                            smoothTracksSinceDowngrade = 0
+                            Log.i(TAG, "slow buffering (>4.5s), auto-downgrade step -> $autoDowngradeSteps (next track)")
+                            refreshPreload()
+                        }
+                    } else {
+                        bufferingSinceMs = 0L
+                        downgradedThisStall = false
+                    }
                     if (state.value.status != PlayerStatus.Loading) break
                     continue
                 }
-                val p = exo.currentPosition / 1000.0
+                bufferingSinceMs = 0L
+                downgradedThisStall = false
+                val p = currentPositionSec()
                 positionFlow.value = p
                 val t = session?.lib?.track(currentPlayerId())
                 if (!counted && t != null && Scrobbling.counts(p, state.value.duration)) {
@@ -774,11 +1198,53 @@ class LocalPlayback(
         }
     }
 
-    /** The volume after replay gain: gains only lower it (ExoPlayer cannot go above full volume). */
+    /** Applies EBU R128 loudness normalization (using exo.volume for attenuation and LoudnessEnhancer for peak-safe
+     *  boost) or legacy ReplayGain when loudness normalization is off. */
     private fun applyVolume(t: Track?) {
+        if (loudnessLevel != LoudnessLevel.Off) {
+            val loudness = t?.let { renditionsCache[it.id]?.data?.loudness }
+            val linear = QualityPolicy.computeLoudnessGain(
+                level = loudnessLevel,
+                mode = loudnessMode,
+                loudness = loudness,
+                rgAlbum = t?.albumGain,
+                rgTrack = t?.trackGain,
+                allowBoost = true,
+                rgAlbumPeak = t?.albumPeak,
+                rgTrackPeak = t?.trackPeak,
+            )
+            if (linear <= 1.0) {
+                exo.volume = linear.toFloat().coerceIn(0f, 1f)
+                setEnhancerBoostMb(0)
+            } else {
+                exo.volume = 1.0f
+                val boostMb = (20.0 * log10(linear) * 100.0).roundToInt().coerceIn(0, 1200)
+                setEnhancerBoostMb(boostMb)
+            }
+            return
+        }
+        setEnhancerBoostMb(0)
         val gain = if (t == null || replayGain == ReplayGainMode.Off) null
         else if (replayGain == ReplayGainMode.Album) t.albumGain ?: t.trackGain else t.trackGain ?: t.albumGain
         exo.volume = (gain?.let { min(1.0, 10.0.pow(it / 20)) } ?: 1.0).toFloat()
+    }
+
+    private fun setEnhancerBoostMb(gainMb: Int) {
+        if (gainMb <= 0) {
+            runCatching { loudnessEnhancer?.enabled = false }
+            return
+        }
+        val sid = exo.audioSessionId
+        if (sid == C.AUDIO_SESSION_ID_UNSET || sid <= 0) return
+        runCatching {
+            if (loudnessEnhancer == null || enhancerSessionId != sid) {
+                runCatching { loudnessEnhancer?.release() }
+                loudnessEnhancer = LoudnessEnhancer(sid)
+                enhancerSessionId = sid
+            }
+            loudnessEnhancer?.setTargetGain(gainMb)
+            loudnessEnhancer?.enabled = true
+        }.onFailure { Log.i(TAG, "LoudnessEnhancer unavailable: ${it.message}") }
     }
 
     // ---------------------------------------------------------------- continue on another device (without Connect v2)
@@ -799,7 +1265,7 @@ class LocalPlayback(
         val c = queue.current ?: return
         savedAt = System.currentTimeMillis()
         val ids = queue.forServer()
-        val at = if (currentPlayerId() == c) exo.currentPosition / 1000.0 else position.value
+        val at = if (currentPlayerId() == c) currentPositionSec() else position.value
         quietly { s.client.savePlayQueue(ids, c, at) }
     }
 
@@ -821,6 +1287,7 @@ class LocalPlayback(
     private companion object {
         const val TAG = "Sonus"
         const val RESUME_WAIT_MS = 1_000L // how long a reconnect's hello waits for the main thread to read the player
-        val TRANSCODED = setOf("dsf", "dff", "ape", "wv", "tta", "tak", "mpc", "wma")
+        const val RENDITIONS_TTL_INCOMPLETE_MS = 30_000L
+        const val RENDITIONS_TTL_COMPLETE_MS = 600_000L
     }
 }

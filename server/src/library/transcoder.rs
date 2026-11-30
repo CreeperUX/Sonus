@@ -51,7 +51,8 @@ pub struct Settings {
 /// One transcode to run.
 #[derive(Debug, Clone)]
 pub struct Job {
-    /// `streamJob.Key()`: what the cache knows it by.
+    /// `streamJob.Key()`: what the cache knows it by. Empty: not cached at all (nothing written, and ffmpeg ends when
+    /// nobody reads any more).
     pub key: String,
     /// ffmpeg's arguments after the program.
     pub args: Vec<String>,
@@ -112,6 +113,16 @@ impl Transcoder {
 
     pub fn available(&self) -> bool {
         self.settings.ffmpeg.is_some()
+    }
+
+    /// Configured or PATH-resolved ffmpeg executable, when available.
+    pub fn ffmpeg_path(&self) -> Option<PathBuf> {
+        self.settings.ffmpeg.clone()
+    }
+
+    /// How many live on-demand transcodes are running right now (used by background renditions to yield).
+    pub fn active_count(&self) -> usize {
+        self.running.lock().expect("the transcodes' lock").total
     }
 
     /// The finished cache entry for a key, if there is one.
@@ -190,7 +201,7 @@ impl Transcoder {
         transcode::patch_flac_total_samples(&mut first, job.flac_duration);
 
         let (tx, rx) = mpsc::channel(8);
-        let cache = self.cache.clone().and_then(|cache| cache.begin(&job.key));
+        let cache = self.cache.clone().filter(|_| !job.key.is_empty()).and_then(|cache| cache.begin(&job.key));
         let keep_going = cache.is_some() && !(self.settings.enable_cancellation || self.settings.max_concurrent > 0 || self.settings.max_per_user > 0);
         tokio::spawn(pump(child, stdout, first, tx, cache, keep_going, errors, slot));
         Ok(rx)

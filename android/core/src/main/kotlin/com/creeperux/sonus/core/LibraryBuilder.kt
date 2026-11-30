@@ -69,6 +69,7 @@ object LibraryBuilder {
             channels = if (channels > 0) channels else 2,
             path = path, size = J.num(s, "size").toLong(), added = J.date(s, "created"), playCount = J.int(s, "playCount"), lastPlayed = J.date(s, "played"),
             liked = J.str(s, "starred") != null, starredAt = J.date(s, "starred"), trackGain = J.numOrNull(rg, "trackGain"), albumGain = J.numOrNull(rg, "albumGain"),
+            trackPeak = J.numOrNull(rg, "trackPeak"), albumPeak = J.numOrNull(rg, "albumPeak"),
             suffix = suffix, contentType = contentType, coverArt = J.str(s, "coverArt") ?: al?.coverArt, label = al?.label.orEmpty(),
         )
     }

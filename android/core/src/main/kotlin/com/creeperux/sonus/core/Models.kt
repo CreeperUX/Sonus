@@ -33,6 +33,8 @@ class Track(
     val added: Long? = null,
     val trackGain: Double? = null,
     val albumGain: Double? = null,
+    val trackPeak: Double? = null,
+    val albumPeak: Double? = null,
     /** The file's extension, lower case ("flac", "dsf" …). */
     val suffix: String = "",
     val contentType: String = "",
