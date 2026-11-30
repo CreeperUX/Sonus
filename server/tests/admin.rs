@@ -473,7 +473,15 @@ async fn bootstrap_and_self_profile_and_password_change() {
 #[tokio::test]
 async fn user_crud_pagination_sorting_safety_guards_and_go_db_layout() {
     let w = world(Options { policy: TwoFactor::Required, base_path: "/music", ..Options::default() }).await;
-    // With policy=Required we issue a session JWT directly for root (as after 2FA sign-in)
+    // With policy=Required root has two-step verification and a session JWT issued directly (as after a 2FA sign-in);
+    // the operations that take the acting admin's code get one of root's recovery codes
+    database::add_two_factor(&w.conn(), "id-root", true);
+    let db = Db::open(&w.database).unwrap();
+    let codes = std::cell::RefCell::new(auth::store::new_recovery_codes(&db, "id-root").unwrap());
+    let coded = |mut body: Value| {
+        body["code"] = json!(codes.borrow_mut().pop().expect("a recovery code left"));
+        body
+    };
     let now = now_unix();
     let root = w.signer.sign(&Claims {
         issuer: "ND".into(),
@@ -492,7 +500,7 @@ async fn user_crud_pagination_sorting_safety_guards_and_go_db_layout() {
         .call(
             Method::POST,
             "/users",
-            Some(json!({ "userName": "mary ann", "email": "mary@example.com", "password": "pw-1", "isAdmin": false, "issueEnrolmentCode": true })),
+            Some(coded(json!({ "userName": "mary ann", "email": "mary@example.com", "password": "pw-1", "isAdmin": false, "issueEnrolmentCode": true }))),
             &root,
         )
         .await;
@@ -536,7 +544,7 @@ async fn user_crud_pagination_sorting_safety_guards_and_go_db_layout() {
 
     // Add a CJK user + a player + an app password to verify search, pagination, sorting, and counts
     let (status, _, cjk) =
-        w.call(Method::POST, "/users", Some(json!({ "userName": "lin_xiyu", "name": "林夕雨", "password": "pw-2", "isAdmin": true })), &root).await;
+        w.call(Method::POST, "/users", Some(coded(json!({ "userName": "lin_xiyu", "name": "林夕雨", "password": "pw-2", "isAdmin": true }))), &root).await;
     assert_eq!(status, StatusCode::CREATED);
     let lin_id = cjk["user"]["id"].as_str().unwrap().to_string();
     {
@@ -575,7 +583,7 @@ async fn user_crud_pagination_sorting_safety_guards_and_go_db_layout() {
         .call(
             Method::PATCH,
             &format!("/users/{mary_id}"),
-            Some(json!({ "userName": "mary", "name": "Mary A.", "email": "m@example.com", "isAdmin": true })),
+            Some(coded(json!({ "userName": "mary", "name": "Mary A.", "email": "m@example.com", "isAdmin": true }))),
             &root,
         )
         .await;
@@ -598,7 +606,7 @@ async fn user_crud_pagination_sorting_safety_guards_and_go_db_layout() {
         epoch: 0,
         id: String::new(),
     });
-    let (status, _, _) = w.call(Method::PUT, &format!("/users/{mary_id}/password"), Some(json!({ "newPassword": "pw-reset-2" })), &root).await;
+    let (status, _, _) = w.call(Method::PUT, &format!("/users/{mary_id}/password"), Some(coded(json!({ "newPassword": "pw-reset-2" }))), &root).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(w.call(Method::GET, "/me", None, &mary_jwt_before).await.0, StatusCode::UNAUTHORIZED, "target session revoked");
     assert_eq!(w.call(Method::GET, "/me", None, &root).await.0, StatusCode::OK, "admin session stays valid");
@@ -612,8 +620,8 @@ async fn user_crud_pagination_sorting_safety_guards_and_go_db_layout() {
     assert_eq!((status, res["code"].as_str()), (StatusCode::FORBIDDEN, Some("cannot_delete_self")));
 
     // Delete lin_xiyu & mary (cascades app passwords, players, enrolment codes, user_library)
-    assert_eq!(w.call(Method::DELETE, &format!("/users/{lin_id}"), None, &root).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(w.call(Method::DELETE, &format!("/users/{mary_id}"), None, &root).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(w.call(Method::DELETE, &format!("/users/{lin_id}"), Some(coded(json!({}))), &root).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(w.call(Method::DELETE, &format!("/users/{mary_id}"), Some(coded(json!({}))), &root).await.0, StatusCode::NO_CONTENT);
     {
         let conn = w.conn();
         let left_apps: i64 = conn.query_row("SELECT count(*) FROM sonus_app_password WHERE user_id = ?1", [&lin_id], |r| r.get(0)).unwrap();
@@ -625,12 +633,12 @@ async fn user_crud_pagination_sorting_safety_guards_and_go_db_layout() {
     assert_eq!(w.call(Method::GET, &format!("/users/{mary_id}"), None, &root).await.0, StatusCode::NOT_FOUND);
 
     // Cannot demote or delete the last remaining admin (simulate another actor or direct check via second admin demoted first)
-    let (_, _, tmp) = w.call(Method::POST, "/users", Some(json!({ "userName": "admin2", "password": "pw", "isAdmin": true })), &root).await;
+    let (_, _, tmp) = w.call(Method::POST, "/users", Some(coded(json!({ "userName": "admin2", "password": "pw", "isAdmin": true }))), &root).await;
     let admin2_id = tmp["user"]["id"].as_str().unwrap().to_string();
     assert_eq!(w.call(Method::PATCH, &format!("/users/{admin2_id}"), Some(json!({ "isAdmin": false })), &root).await.0, StatusCode::OK);
     // Now root is the ONLY admin. Even if admin2 somehow calls? No, admin2 is not admin anymore; test deleting/demoting
     // when only 1 admin exists by having admin2 promoted back and demoting root, then checking last_admin!
-    assert_eq!(w.call(Method::PATCH, &format!("/users/{admin2_id}"), Some(json!({ "isAdmin": true })), &root).await.0, StatusCode::OK);
+    assert_eq!(w.call(Method::PATCH, &format!("/users/{admin2_id}"), Some(coded(json!({ "isAdmin": true }))), &root).await.0, StatusCode::OK);
     let admin2_jwt = w.signer.sign(&Claims {
         issuer: "ND".into(),
         subject: "admin2".into(),
@@ -642,7 +650,9 @@ async fn user_crud_pagination_sorting_safety_guards_and_go_db_layout() {
         epoch: 0,
         id: String::new(),
     });
-    assert_eq!(w.call(Method::DELETE, "/users/id-root", None, &admin2_jwt).await.0, StatusCode::NO_CONTENT);
+    database::add_two_factor(&w.conn(), &admin2_id, true);
+    let admin2_code = auth::store::new_recovery_codes(&db, &admin2_id).unwrap().remove(0);
+    assert_eq!(w.call(Method::DELETE, "/users/id-root", Some(json!({ "code": admin2_code })), &admin2_jwt).await.0, StatusCode::NO_CONTENT);
     // Now admin2 is the last admin. Through the API that is guarded by "not yourself": the acting admin is read again
     // inside the write (they must still be an admin) and cannot target themselves, so there is always another admin
     // and `last_admin` is only a second guard against a race; what answers here is `cannot_delete_self`.
@@ -933,18 +943,19 @@ async fn under_required_an_admin_without_two_step_verification_is_refused_the_da
     assert_eq!((status, body["code"].as_str()), (StatusCode::FORBIDDEN, Some("two_factor_setup_required")), "{body}");
     let (status, _, body) = w.call(Method::POST, "/users", Some(json!({ "userName": "boss", "password": "pw", "isAdmin": true })), &root).await;
     assert_eq!((status, body["code"].as_str()), (StatusCode::FORBIDDEN, Some("two_factor_setup_required")), "{body}");
-    // and /auth's, the same rule
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/auth/app-passwords")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("X-ND-Authorization", format!("Bearer {root}"))
-        .body(full(json!({ "name": "phone" }).to_string()))
-        .unwrap();
-    let (status, _, body) = w.send(req).await;
-    assert_eq!((status, body["error"].as_str()), (StatusCode::FORBIDDEN, Some("Two-step verification must be set up")), "{body}");
     let users: i64 = w.conn().query_row("SELECT count(*) FROM user", [], |r| r.get(0)).unwrap();
     assert_eq!(users, 2, "nobody made or deleted");
+    // the way out: /auth still lets them make themself an enrolment code, to set two-step verification up with
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/2fa/users/id-root/enrolment-code")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-ND-Authorization", format!("Bearer {root}"))
+        .body(full(""))
+        .unwrap();
+    let (status, _, body) = w.send(req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["enrolmentCode"].is_string(), "{body}");
 }
 
 #[tokio::test]

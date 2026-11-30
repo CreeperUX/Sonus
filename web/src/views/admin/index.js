@@ -4,7 +4,7 @@
 import { h } from '../../dom.js';
 import { scope } from '../common.js';
 import { createAdminApi, createAuthApi } from '../../api/sonus.js';
-import { sessionGate } from '../twostep.js';
+import { sessionGate, sessionGuard } from '../twostep.js';
 import { usersPanel } from './users.js';
 
 export function adminView(holder, route, ctx) {
@@ -27,26 +27,7 @@ export function adminView(holder, route, ctx) {
     panelCleanup = null;
   });
 
-  const guard = fn => async (...args) => {
-    const sentWith = admin.session?.token;
-    try {
-      return await fn(...args);
-    } catch (err) {
-      if (err.status !== 401 || err.twoFactor || !alive) throw err;
-      // sent with a token a newer one has since replaced (a renewal, a password change): the server refused it
-      // before doing anything, so it is sent once more with the session in hand
-      const held = admin.session?.token;
-      if (held && held !== sentWith) {
-        try {
-          return await fn(...args);
-        } catch (again) {
-          if (again.status !== 401 || again.twoFactor || !alive) throw again;
-        }
-      }
-      start();
-      return undefined;
-    }
-  };
+  const guard = sessionGuard(admin, { alive: () => alive, start: () => start() });
 
   function clearPanel() {
     panelCleanup?.();

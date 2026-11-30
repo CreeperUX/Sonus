@@ -8,7 +8,7 @@ import { h } from '../dom.js';
 import { scope } from './common.js';
 import { createAdminApi, createAuthApi } from '../api/sonus.js';
 import { refreshLoginAfterPasswordChange } from '../api/subsonic.js';
-import { codeField, copyButton, setupPanel, recoveryPanel, sessionGate } from './twostep.js';
+import { codeField, copyButton, setupPanel, recoveryPanel, sessionGate, sessionGuard } from './twostep.js';
 
 export function accountView(holder, route, ctx) {
   const t = ctx.t, A = t.acc, L = t.login, bag = scope(), { UI, S } = ctx;
@@ -24,7 +24,7 @@ export function accountView(holder, route, ctx) {
   const section = (title, intro) => { const sec = h('section', { class: 'cm-set', 'aria-label': title }, h('h2', { class: 'cm-set-title' }, title), intro ? h('p', { class: 'cm-set-intro' }, intro) : null); area.append(sec); return sec; };
   const fail = (sec, err) => sec.append(h('p', { class: 'cm-login-error', role: 'alert' }, err.message));
   // the session ran out while the page was open: ask again
-  const guard = fn => async (...args) => { try { return await fn(...args); } catch (err) { if (err.status === 401 && !err.twoFactor && alive) { start(); return undefined; } throw err; } };
+  const guard = sessionGuard(auth, { alive: () => alive, start: () => start() });
 
   function start() {
     area.replaceChildren();

@@ -83,8 +83,9 @@ pub enum OwnCodeRefusal {
     TooMany,
     /// The account's setup could not be read.
     Failed,
-    /// The policy is `required` and the account has no two-step verification: a session opened before the policy
-    /// became `required` (sessions are renewed while in use, so it could last).
+    /// The policy is `required` and the account has no two-step verification (a session opened before the policy
+    /// became `required`, or one that outlived a reset of the account's two-step verification): the management API
+    /// refuses it, where `/auth`'s own checks let such an account through.
     SetUpFirst,
 }
 
@@ -494,7 +495,13 @@ impl Auth {
             return None;
         }
         let claims = self.signer.verify(token, Utc::now().timestamp()).ok()?;
-        let user = store::find_user(&self.db, &self.keys, &claims.subject).ok()??;
+        // by the token's user id where it has one, as `authenticate`
+        let user = if claims.user_id.is_empty() {
+            store::find_user(&self.db, &self.keys, &claims.subject)
+        } else {
+            store::find_user_by_id(&self.db, &self.keys, &claims.user_id)
+        }
+        .ok()??;
         jwt::check(&claims, &user.id, user.token_epoch, AUDIENCE_SETUP).ok()?;
         let first_admin = claims.audience.iter().any(|a| a == AUDIENCE_FIRST_ADMIN);
         Some((user, first_admin))
@@ -687,9 +694,12 @@ impl Auth {
         Code::Wrong
     }
 
-    /// `own_code` for the management API (`/sonus/v1`, `admin/mod.rs`): the very same rules and the same count of
-    /// wrong codes per account, so a code refused here and one refused there add up. Ok: the code checked out, or the
-    /// account has no two-step verification and the policy does not ask for it.
+    /// `own_code` for the management API (`/sonus/v1`, `admin/mod.rs`): the same count of wrong codes per account, so a
+    /// code refused here and one refused there add up, and the same rules, but for one: under `required` an account
+    /// without two-step verification is refused (sessions are renewed while in use, so one from before the policy, or
+    /// from before a reset, could skip codes for good). `own_code` lets it through: such an admin must still be able to
+    /// make themself an enrolment code. Ok: the code checked out, or the account has no two-step verification and the
+    /// policy does not ask for it.
     pub fn check_own_code(&self, user: &User, code: &str) -> Result<(), OwnCodeRefusal> {
         let code = code.trim();
         match self.two_factor_enabled(user) {
@@ -713,11 +723,9 @@ impl Auth {
 
     /// What a session alone must not do (hand an app a key, make an app password, reset someone's two-step
     /// verification): for an account with two-step verification, a code from its authenticator, or a recovery code.
-    /// An account without it goes on as it is when the policy is `off`, or `optional`; under `required` it is refused
-    /// (a session opened before the policy became `required`: renewed while in use, it could last). Err: the answer.
+    /// An account without it (the policy is `off`, or `optional` and not set up) goes on as it is. Err: the answer.
     fn own_code(&self, user: &User, code: &str) -> Result<(), Reply> {
         match self.two_factor_enabled(user) {
-            Ok(false) if self.policy == TwoFactor::Required => Err(fail(StatusCode::FORBIDDEN, SET_UP_FIRST)),
             Ok(false) => Ok(()),
             Ok(true) if code.is_empty() => Err(two_factor("code", CODE_REQUIRED)),
             Ok(true) => match self.check_code(user, code) {

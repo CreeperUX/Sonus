@@ -95,6 +95,35 @@ export function recoveryPanel(container, { UI, S, L, codes, onDone }) {
 }
 
 /**
+ * Wraps calls that need the web session. A 401 that is not a two-step answer means the session ran out: `start`
+ * asks for the password again. Unless it answered a token a newer one of the same account has since replaced (a
+ * renewal, a password change): the server answers 401 before it does anything, so the call is sent once more with the
+ * session in hand.
+ * @param api    Anything with the shared `session` (`createAuthApi` or `createAdminApi` of the server).
+ * @param alive  Whether the view is still shown.
+ */
+export function sessionGuard(api, { alive, start }) {
+  return fn => async (...args) => {
+    const sentAs = api.session?.id, sentWith = api.session?.token;
+    try {
+      return await fn(...args);
+    } catch (err) {
+      if (err.status !== 401 || err.twoFactor || !alive()) throw err;
+      const held = api.session;
+      if (held && held.token !== sentWith && held.id === sentAs) {
+        try {
+          return await fn(...args);
+        } catch (again) {
+          if (again.status !== 401 || again.twoFactor || !alive()) throw again;
+        }
+      }
+      start();
+      return undefined;
+    }
+  };
+}
+
+/**
  * Opens a web session with the account password (and a code when two-step verification is on), then calls onReady.
  * Shows nothing and calls onReady at once when there is a session already.
  */

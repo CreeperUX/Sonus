@@ -196,3 +196,26 @@ test('a 401 to a request sent with an older token leaves the newer session alone
   await admin.users().catch(() => {});
   assert.equal(admin.session, null);
 });
+
+test('the views’ session guard sends a call refused with a replaced token once more, for the same account only', async () => {
+  const { sessionGuard } = await import('../src/views/twostep.js');
+  const api = { session: { id: 'u-root', token: 'old' } };
+  const lost = { status: 401 };
+  let starts = 0, tries = 0;
+  const guard = sessionGuard(api, { alive: () => true, start: () => { starts++; } });
+  // the token was replaced while the call was out: sent again, with the new one
+  const replacedMeanwhile = guard(async () => { tries++; if (tries === 1) { api.session.token = 'new'; throw lost; } return 'done'; });
+  assert.equal(await replacedMeanwhile(), 'done');
+  assert.deepEqual([tries, starts], [2, 0]);
+  // the token in hand was refused: ask for the password, nothing sent again
+  tries = 0;
+  assert.equal(await guard(async () => { tries++; throw lost; })(), undefined);
+  assert.deepEqual([tries, starts], [1, 1]);
+  // another account signed in meanwhile: not sent again as them
+  tries = 0; api.session = { id: 'u-root', token: 'a' };
+  assert.equal(await guard(async () => { tries++; api.session = { id: 'u-other', token: 'b' }; throw lost; })(), undefined);
+  assert.deepEqual([tries, starts], [1, 2]);
+  // a two-step answer or another status is the caller's
+  await assert.rejects(guard(async () => { throw { status: 401, twoFactor: 'code' }; })(), e => e.twoFactor === 'code');
+  await assert.rejects(guard(async () => { throw { status: 403 }; })(), e => e.status === 403);
+});

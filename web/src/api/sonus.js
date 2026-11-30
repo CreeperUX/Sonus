@@ -62,7 +62,7 @@ const CODE_MESSAGES = {
   rate_limited: '请求太频繁，请稍后再试。',
   validation_failed: '输入的内容不符合要求，请检查后再试。',
   invalid_request: '请求参数无效。',
-  two_factor_setup_required: '这个服务器要求两步验证：先给自己的账号设置好两步验证（退出后重新登录会引导设置），再做这项操作。',
+  two_factor_setup_required: '这个服务器要求两步验证，你的账号还没有设置。请先在「账号」页设置两步验证再做这项操作；设置要用的绑定码，可以在用户列表里自己那一行的「两步验证」中签发。设置好之前不要退出登录：重新登录同样要绑定码。',
 };
 
 function normalizeBase(server) {
