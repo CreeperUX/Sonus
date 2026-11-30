@@ -1,0 +1,259 @@
+//! Ported from Navidrome (GPL-3.0), © the Navidrome authors.
+//!
+//! Scanner configuration matching Navidrome's `conf/configuration.go` defaults,
+//! TOML config file (`navidrome.toml`), and `ND_*` environment overrides.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Per-tag override from `[Tags.<name>]` in `navidrome.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TagOverride {
+    pub aliases: Vec<String>,
+    pub tag_type: String,
+    pub max_length: usize,
+    pub split: Option<Vec<String>>,
+    pub album: bool,
+    pub ignore: bool,
+}
+
+/// Path separator style used by Navidrome's `model.FolderID` (`filepath.Clean`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderIdStyle {
+    /// Detect automatically from an existing Navidrome DB when comparing, else OS default.
+    Auto,
+    /// Forward slash `/` (Linux / macOS).
+    Unix,
+    /// Backslash `\` (Windows).
+    Windows,
+}
+
+impl FolderIdStyle {
+    pub fn os_default() -> Self {
+        if cfg!(windows) { Self::Windows } else { Self::Unix }
+    }
+}
+
+/// Complete scanner configuration relevant to metadata mapping, ID generation, and directory walking.
+#[derive(Debug, Clone)]
+pub struct ScannerConfig {
+    pub pid_track: String,
+    pub pid_album: String,
+    pub artist_joiner: String,
+    pub ignored_articles: String,
+    pub artist_split_exceptions: Vec<String>,
+    pub group_album_releases: bool,
+    pub follow_symlinks: bool,
+    pub ignore_dot_folders: bool,
+    pub genre_separators: String,
+    pub append_subtitle: bool,
+    pub tags: BTreeMap<String, TagOverride>,
+    pub folder_id_style: FolderIdStyle,
+}
+
+impl Default for ScannerConfig {
+    fn default() -> Self {
+        Self {
+            pid_track: "musicbrainz_trackid|albumid,discnumber,tracknumber,title".to_string(),
+            pid_album: "musicbrainz_albumid|albumartistid,album,albumversion,releasedate".to_string(),
+            artist_joiner: " • ".to_string(),
+            ignored_articles: "The El La Los Las Le Les Os As O A".to_string(),
+            artist_split_exceptions: Vec::new(),
+            group_album_releases: false,
+            follow_symlinks: true,
+            ignore_dot_folders: true,
+            genre_separators: String::new(),
+            append_subtitle: true,
+            tags: BTreeMap::new(),
+            folder_id_style: FolderIdStyle::Auto,
+        }
+    }
+}
+
+impl ScannerConfig {
+    /// Loads scanner settings from an optional `navidrome.toml` file plus `ND_*` environment lookup.
+    pub fn load(config_path: Option<&Path>, env: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let mut cfg = Self::default();
+
+        if let Some(path) = config_path {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read Navidrome config {}: {e}", path.display()))?;
+            cfg.apply_toml(&text, path)?;
+        }
+
+        cfg.apply_env(env);
+        Ok(cfg)
+    }
+
+    /// Parses scanner-relevant keys from a Navidrome TOML config string (case-insensitive, viper-style).
+    pub fn apply_toml(&mut self, text: &str, path: &Path) -> Result<(), String> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let table: toml::Table = text.parse().map_err(|e| format!("{}: {e}", path.display()))?;
+
+        let mut flat = BTreeMap::<String, toml::Value>::new();
+        flatten_toml(&table, "", &mut flat);
+
+        let get_str = |k: &str| -> Option<String> {
+            flat.get(k).and_then(|v| match v {
+                toml::Value::String(s) => Some(s.clone()),
+                toml::Value::Integer(i) => Some(i.to_string()),
+                _ => None,
+            })
+        };
+        let get_bool = |k: &str| -> Option<bool> {
+            flat.get(k).and_then(|v| match v {
+                toml::Value::Boolean(b) => Some(*b),
+                toml::Value::String(s) => parse_bool_loose(s),
+                _ => None,
+            })
+        };
+        let get_str_list = |k: &str| -> Option<Vec<String>> {
+            flat.get(k).and_then(|v| match v {
+                toml::Value::Array(arr) => Some(arr.iter().filter_map(|item| item.as_str().map(str::to_string)).collect()),
+                toml::Value::String(s) => Some(s.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()),
+                _ => None,
+            })
+        };
+
+        if let Some(v) = get_str("pid.track").or_else(|| get_str("nd_pid_track")) {
+            self.pid_track = v;
+        }
+        if let Some(v) = get_str("pid.album").or_else(|| get_str("nd_pid_album")) {
+            self.pid_album = v;
+        }
+        if let Some(v) = get_str("scanner.artistjoiner").or_else(|| get_str("nd_scanner_artistjoiner")) {
+            self.artist_joiner = v;
+        }
+        if let Some(v) = get_str("ignoredarticles").or_else(|| get_str("nd_ignoredarticles")) {
+            self.ignored_articles = v;
+        }
+        if let Some(v) = get_str_list("scanner.artistsplitexceptions").or_else(|| get_str_list("nd_scanner_artistsplitexceptions")) {
+            self.artist_split_exceptions = v;
+        }
+        if let Some(v) = get_bool("scanner.groupalbumreleases").or_else(|| get_bool("nd_scanner_groupalbumreleases")) {
+            self.group_album_releases = v;
+        }
+        if let Some(v) = get_bool("scanner.followsymlinks").or_else(|| get_bool("nd_scanner_followsymlinks")) {
+            self.follow_symlinks = v;
+        }
+        if let Some(v) = get_bool("scanner.ignoredotfolders").or_else(|| get_bool("nd_scanner_ignoredotfolders")) {
+            self.ignore_dot_folders = v;
+        }
+        if let Some(v) = get_str("scanner.genreseparators").or_else(|| get_str("nd_scanner_genreseparators")) {
+            self.genre_separators = v;
+        }
+        if let Some(v) = get_bool("subsonic.appendsubtitle").or_else(|| get_bool("nd_subsonic_appendsubtitle")) {
+            self.append_subtitle = v;
+        }
+
+        // `[Tags.<name>]` table overrides
+        for (key, val) in &table {
+            if key.eq_ignore_ascii_case("tags") {
+                if let toml::Value::Table(tags_tbl) = val {
+                    for (tag_name, tag_val) in tags_tbl {
+                        if let toml::Value::Table(t) = tag_val {
+                            let ov = parse_tag_override(t);
+                            self.tags.insert(tag_name.to_lowercase(), ov);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Applies `ND_*` environment variable overrides.
+    pub fn apply_env(&mut self, env: &dyn Fn(&str) -> Option<String>) {
+        if let Some(v) = env("ND_PID_TRACK").filter(|s| !s.is_empty()) {
+            self.pid_track = v;
+        }
+        if let Some(v) = env("ND_PID_ALBUM").filter(|s| !s.is_empty()) {
+            self.pid_album = v;
+        }
+        if let Some(v) = env("ND_SCANNER_ARTISTJOINER") {
+            self.artist_joiner = v;
+        }
+        if let Some(v) = env("ND_IGNOREDARTICLES") {
+            self.ignored_articles = v;
+        }
+        if let Some(v) = env("ND_SCANNER_ARTISTSPLITEXCEPTIONS") {
+            self.artist_split_exceptions = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        }
+        if let Some(v) = env("ND_SCANNER_GROUPALBUMRELEASES").and_then(|s| parse_bool_loose(&s)) {
+            self.group_album_releases = v;
+        }
+        if let Some(v) = env("ND_SCANNER_FOLLOWSYMLINKS").and_then(|s| parse_bool_loose(&s)) {
+            self.follow_symlinks = v;
+        }
+        if let Some(v) = env("ND_SCANNER_IGNOREDOTFOLDERS").and_then(|s| parse_bool_loose(&s)) {
+            self.ignore_dot_folders = v;
+        }
+        if let Some(v) = env("ND_SCANNER_GENRESEPARATORS") {
+            self.genre_separators = v;
+        }
+        if let Some(v) = env("ND_SUBSONIC_APPENDSUBTITLE").and_then(|s| parse_bool_loose(&s)) {
+            self.append_subtitle = v;
+        }
+    }
+}
+
+fn flatten_toml(table: &toml::Table, prefix: &str, out: &mut BTreeMap<String, toml::Value>) {
+    for (k, v) in table {
+        let name = format!("{prefix}{}", k.to_lowercase());
+        if let toml::Value::Table(inner) = v {
+            flatten_toml(inner, &format!("{name}."), out);
+        } else {
+            out.insert(name, v.clone());
+        }
+    }
+}
+
+fn parse_tag_override(t: &toml::Table) -> TagOverride {
+    let mut ov = TagOverride::default();
+    for (k, v) in t {
+        match k.to_lowercase().as_str() {
+            "aliases" => {
+                if let toml::Value::Array(arr) = v {
+                    ov.aliases = arr.iter().filter_map(|x| x.as_str().map(str::to_lowercase)).collect();
+                }
+            }
+            "type" => {
+                if let Some(s) = v.as_str() {
+                    ov.tag_type = s.to_lowercase();
+                }
+            }
+            "maxlength" => {
+                if let Some(i) = v.as_integer() {
+                    if i > 0 {
+                        ov.max_length = i as usize;
+                    }
+                }
+            }
+            "split" => {
+                if let toml::Value::Array(arr) = v {
+                    ov.split = Some(arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
+                }
+            }
+            "album" => {
+                if let Some(b) = v.as_bool() {
+                    ov.album = b;
+                }
+            }
+            "ignore" => {
+                if let Some(b) = v.as_bool() {
+                    ov.ignore = b;
+                }
+            }
+            _ => {}
+        }
+    }
+    ov
+}
+
+fn parse_bool_loose(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "t" | "true" | "yes" | "on" => Some(true),
+        "0" | "f" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}

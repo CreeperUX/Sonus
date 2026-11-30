@@ -1,0 +1,919 @@
+//! Pure-Rust audio metadata & property extraction.
+//!
+//! Ported in part from Navidrome's `adapters/gotaglib/gotaglib.go` (GPL-3.0), © the Navidrome authors.
+//! Uses `lofty` concrete tag types (never generic `TaggedFile::primary_tag()`) for MP3, FLAC, MP4/M4A/ALAC,
+//! Ogg Vorbis, Opus, Speex, WAV, AIFF, APE, WavPack, MPC, and AAC, plus pure-Rust parsers for
+//! DFF (DSDIFF), DSF, WMA/ASF, TAK, and TTA. No C libraries and no FFmpeg are used.
+
+pub mod asf;
+pub mod dff;
+pub mod dsf;
+pub mod lofty_reader;
+pub mod taglib_props;
+pub mod tak;
+pub mod tta;
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::Once;
+
+use lofty::config::{GlobalOptions, ParseOptions, ParsingMode, apply_global_options};
+use lofty::file::AudioFile;
+use lofty::mpeg::MpegFile;
+
+/// Upper bound (bytes) on single tag/picture allocations in `lofty` and custom parsers (20 MiB).
+pub const MAX_TAG_ALLOCATION: usize = 20 * 1024 * 1024;
+
+/// Upper bound on container chunks/objects scanned in a single file to defeat chunk bombs.
+pub const MAX_CHUNKS: usize = 4096;
+
+/// Lowercase raw tag map matching Navidrome's `model.RawTags` (`map[string][]string`).
+pub type RawTags = BTreeMap<String, Vec<String>>;
+
+/// Extracted audio stream properties matching Navidrome's `metadata.AudioProperties`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioProperties {
+    /// Duration rounded to the nearest 10 ms (matching `gotaglib`: `props.Length.Round(10ms)`).
+    pub duration_ms: u64,
+    /// Bitrate in kbps.
+    pub bit_rate: i32,
+    /// Bits per sample (0 when unset/lossy).
+    pub bit_depth: i32,
+    /// Sample rate in Hz.
+    pub sample_rate: i32,
+    /// Channel count.
+    pub channels: i32,
+    /// Stored codec string matching `deluan/go-taglib` (`"AAC"`, `"ALAC"`, `"MP3"`, `"WMA2"`, ..., or `""`).
+    pub codec: String,
+}
+
+/// Extracted metadata and properties for one audio file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtractedInfo {
+    pub tags: RawTags,
+    pub audio_properties: AudioProperties,
+    pub has_picture: bool,
+    /// What was left out to stay within the size caps (an embedded picture over 20 MiB, say).
+    pub warnings: Vec<String>,
+}
+
+/// Extensions whose TagLib reader accepts any content: the frozen Navidrome imports such a file even when
+/// it is empty or garbage, with whatever tags it finds and empty audio properties (measured with zero-byte
+/// and random files of every format Go walks; FLAC, Ogg, MP4, WMA, DSF, Shorten and Matroska are refused).
+/// Musepack is accepted too, but with properties read from the garbage, which this reader does not imitate.
+pub const TAGLIB_LENIENT_EXTENSIONS: &[&str] = &["mp3", "aac", "aif", "aiff", "ape", "wav", "wv", "wvp"];
+
+static INIT_LOFTY: Once = Once::new();
+
+/// Ensures `lofty`'s global allocation limit is initialized once (20 MiB).
+pub fn init_lofty_limits() {
+    INIT_LOFTY.call_once(|| {
+        apply_global_options(GlobalOptions::new().allocation_limit(MAX_TAG_ALLOCATION));
+    });
+}
+
+/// Standard relaxed `ParseOptions` that keeps cover art detection enabled while staying safe. The junk window
+/// is wide because TagLib looks for the first MPEG frame without a limit (an MP3 with 3 000 junk bytes after
+/// its ID3v2 tag has its audio properties in Navidrome: measured).
+pub fn default_parse_options() -> ParseOptions {
+    init_lofty_limits();
+    ParseOptions::new().parsing_mode(ParsingMode::Relaxed).read_properties(true).read_cover_art(true).max_junk_bytes(4 * 1024 * 1024)
+}
+
+/// Rounds milliseconds to the nearest 10 ms (half away from zero, matching Go `time.Duration.Round(10ms)`).
+pub fn round_10ms(ms: u64) -> u64 {
+    ((ms.saturating_add(5)) / 10) * 10
+}
+
+/// Pushes a non-empty value into `tags[key]` under its lowercase key.
+pub fn push_tag(tags: &mut RawTags, key: &str, value: String) {
+    if value.is_empty() {
+        return;
+    }
+    tags.entry(key.to_lowercase()).or_default().push(value);
+}
+
+/// Extracts metadata and audio properties from a file on disk (strictly read-only).
+pub fn extract_from_path(path: &Path) -> Result<ExtractedInfo, String> {
+    init_lofty_limits();
+    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mut reader = BufReader::new(file);
+    extract_from_reader(&mut reader, &ext, meta.len())
+}
+
+/// Extracts metadata and audio properties from a seekable reader given a lowercase extension hint (without `.`).
+pub fn extract_from_reader<R: Read + Seek>(reader: &mut R, ext: &str, file_len: u64) -> Result<ExtractedInfo, String> {
+    init_lofty_limits();
+    let lenient = TAGLIB_LENIENT_EXTENSIONS.contains(&ext);
+    if file_len == 0 {
+        // TagLib refuses an empty file of most formats; for these it reports no tags and no audio.
+        return if lenient { Ok(ExtractedInfo::default()) } else { Err("empty file (0 bytes)".into()) };
+    }
+
+    let primary = dispatch_by_ext(reader, ext, file_len);
+    let mut info = match primary {
+        Ok(info) => info,
+        Err(first_err) if lenient => {
+            // TagLib accepts the file anyway: empty audio properties, no codec, and the tags its reader for the
+            // extension finds, the first that is not empty, never merged (measured).
+            reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            let mut info = ExtractedInfo::default();
+            match ext {
+                // MPEG: a leading ID3v2, else APE, else ID3v1.
+                "mp3" | "aac" => {
+                    let lyrics = lofty_reader::Id3Lyrics::RawFrames;
+                    if !read_id3v2_capped_as(reader, 0, file_len, &mut info.tags, &mut info.has_picture, &mut info.warnings, lyrics) {
+                        read_trailing_ape_and_id3v1(reader, file_len, &mut info.tags, &mut info.has_picture);
+                    }
+                }
+                // APE, WavPack: APE, else ID3v1.
+                "ape" | "wv" | "wvp" => {
+                    read_trailing_ape_and_id3v1(reader, file_len, &mut info.tags, &mut info.has_picture);
+                }
+                // WAV and AIFF: only a RIFF/FORM file has tags (its ID3 chunk, read by the WAV/AIFF parser); one
+                // that is not has none (measured: an APE and an ID3v1 at the end of a junk `.wav` are not read).
+                _ => {}
+            }
+            info.warnings.push(format!("audio not readable ({first_err}); imported with empty audio properties, as TagLib does"));
+            info
+        }
+        Err(first_err) => {
+            // Content-sniff fallback for misnamed containers (e.g. FLAC saved as .ogg); TagLib also falls back
+            // to the content when the extension's reader refuses the file.
+            if reader.seek(SeekFrom::Start(0)).is_ok() {
+                if let Some(sniffed) = sniff_and_parse(reader, file_len) {
+                    sniffed
+                } else {
+                    return Err(first_err);
+                }
+            } else {
+                return Err(first_err);
+            }
+        }
+    };
+
+    finalize_tags(&mut info.tags);
+    Ok(info)
+}
+
+fn dispatch_by_ext<R: Read + Seek>(reader: &mut R, ext: &str, file_len: u64) -> Result<ExtractedInfo, String> {
+    match ext {
+        "dff" => dff::parse(reader, file_len),
+        "dsf" => dsf::parse(reader, file_len),
+        "wma" => asf::parse(reader, file_len),
+        "tak" => tak::parse(reader, file_len),
+        "tta" => tta::parse(reader, file_len),
+        "mp3" | "mp2" | "mpga" => lofty_reader::parse_mpeg(reader, file_len),
+        "flac" => lofty_reader::parse_flac(reader, file_len),
+        "m4a" | "m4b" | "m4p" | "m4r" | "mp4" | "alac" => lofty_reader::parse_mp4(reader, file_len),
+        "ogg" | "oga" => lofty_reader::parse_ogg(reader, file_len),
+        "opus" => lofty_reader::parse_opus(reader, file_len),
+        "spx" => lofty_reader::parse_speex(reader),
+        "wav" => lofty_reader::parse_wav(reader, file_len),
+        "aiff" | "aif" | "aifc" => lofty_reader::parse_aiff(reader, file_len),
+        "ape" => lofty_reader::parse_ape(reader),
+        "wv" | "wvp" => lofty_reader::parse_wavpack(reader),
+        "mpc" => lofty_reader::parse_mpc(reader),
+        "aac" => lofty_reader::parse_aac(reader, file_len),
+        _ => sniff_and_parse(reader, file_len).ok_or_else(|| format!("unsupported audio extension: .{ext}")),
+    }
+}
+
+fn sniff_and_parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<ExtractedInfo> {
+    let mut magic = [0u8; 16];
+    let n = reader.read(&mut magic).ok()?;
+    let head = &magic[..n];
+    reader.seek(SeekFrom::Start(0)).ok()?;
+
+    if head.len() >= 16 && &head[0..4] == b"FRM8" && &head[12..16] == b"DSD " {
+        return dff::parse(reader, file_len).ok();
+    }
+    if head.len() >= 4 && &head[0..4] == b"DSD " {
+        return dsf::parse(reader, file_len).ok();
+    }
+    if head.len() >= 16 && head[0..16] == asf::ASF_HEADER_GUID {
+        return asf::parse(reader, file_len).ok();
+    }
+    if head.len() >= 4 && &head[0..4] == b"tBaK" {
+        return tak::parse(reader, file_len).ok();
+    }
+    if head.len() >= 4 && &head[0..4] == b"TTA1" {
+        return tta::parse(reader, file_len).ok();
+    }
+    if head.len() >= 4 && &head[0..4] == b"fLaC" {
+        return lofty_reader::parse_flac(reader, file_len).ok();
+    }
+    if head.len() >= 4 && &head[0..4] == b"OggS" {
+        return lofty_reader::parse_ogg(reader, file_len).ok();
+    }
+    if head.len() >= 8 && &head[4..8] == b"ftyp" {
+        return lofty_reader::parse_mp4(reader, file_len).ok();
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        return lofty_reader::parse_wav(reader, file_len).ok();
+    }
+    if head.len() >= 12 && &head[0..4] == b"FORM" && (&head[8..12] == b"AIFF" || &head[8..12] == b"AIFC") {
+        return lofty_reader::parse_aiff(reader, file_len).ok();
+    }
+    if head.len() >= 4 && &head[0..4] == b"MAC " {
+        return lofty_reader::parse_ape(reader).ok();
+    }
+    if head.len() >= 4 && &head[0..4] == b"wvpk" {
+        return lofty_reader::parse_wavpack(reader).ok();
+    }
+    if head.len() >= 4 && (&head[0..4] == b"MPCK" || &head[0..3] == b"MP+") {
+        return lofty_reader::parse_mpc(reader).ok();
+    }
+    None
+}
+
+/// Applies Navidrome's `gotaglib.go` post-processing to normalized raw tags (after the format readers,
+/// which already did `parseID3v2Frames`' part for MPEG, WAV and AIFF).
+pub fn finalize_tags(tags: &mut RawTags) {
+    parse_tuple(tags, "track");
+    parse_tuple(tags, "disc");
+    parse_lyrics(tags);
+    parse_tipl(tags);
+    tags.remove("tmcl");
+}
+
+/// Ported from `adapters/gotaglib/gotaglib.go:parseTuple`.
+/// Splits `"N/Total"` in `tracknumber`/`discnumber` into `tracknumber` + `tracktotal`.
+pub fn parse_tuple(tags: &mut RawTags, prop: &str) {
+    let tag_name = format!("{prop}number");
+    let tag_total = format!("{prop}total");
+    if let Some(values) = tags.get(&tag_name) {
+        if let Some(first) = values.first().cloned() {
+            let parts: Vec<&str> = first.split('/').collect();
+            tags.insert(tag_name, vec![parts[0].to_string()]);
+            if parts.len() == 2 {
+                tags.insert(tag_total, vec![parts[1].to_string()]);
+            }
+        }
+    }
+}
+
+/// Ported from `adapters/gotaglib/gotaglib.go:parseLyrics`: untagged `lyrics` become `lyrics:xxx` (replacing
+/// any `lyrics:xxx`), whatever other `lyrics:<lang>` keys there are. A FLAC with `LYRICS` and `LYRICS:ENG` has
+/// both in Navidrome (measured). For MPEG, WAV and AIFF the ID3v2 reader already dropped `lyrics` when the raw
+/// frames gave `lyrics:<lang>` (`parseID3v2Frames`).
+pub fn parse_lyrics(tags: &mut RawTags) {
+    if let Some(lyrics) = tags.remove("lyrics") {
+        if !lyrics.is_empty() {
+            tags.insert("lyrics:xxx".to_string(), lyrics);
+        }
+    }
+}
+
+fn tipl_role(token: &str) -> Option<&'static str> {
+    match token {
+        "arranger" => Some("arranger"),
+        "engineer" => Some("engineer"),
+        "producer" => Some("producer"),
+        "mix" => Some("mixer"),
+        "DJ-mix" => Some("djmixer"),
+        _ => None,
+    }
+}
+
+/// Ported from `adapters/gotaglib/gotaglib.go:parseTIPL`.
+/// Breaks space-delimited TagLib TIPL strings (`"arranger Andrew Powell producer Eric Woolfson"`)
+/// into individual role keys.
+pub fn parse_tipl(tags: &mut RawTags) {
+    let Some(tipl_vals) = tags.remove("tipl") else {
+        return;
+    };
+    let Some(first) = tipl_vals.first() else {
+        return;
+    };
+    let mut current_role: Option<&'static str> = None;
+    let mut current_value: Vec<&str> = Vec::new();
+    let flush = |role: Option<&'static str>, vals: &[&str], out: &mut RawTags| {
+        if let Some(r) = role {
+            if !vals.is_empty() {
+                out.entry(r.to_string()).or_default().push(vals.join(" "));
+            }
+        }
+    };
+    for part in first.split(' ') {
+        if let Some(role) = tipl_role(part) {
+            flush(current_role, &current_value, tags);
+            current_role = Some(role);
+            current_value.clear();
+            continue;
+        }
+        current_value.push(part);
+    }
+    flush(current_role, &current_value, tags);
+}
+
+/// Parses a standalone ID3v2 byte buffer (starting with `"ID3"`) via `lofty::mpeg::MpegFile`
+/// with `read_properties(false)`, reusing `lofty`'s full ID3v2.2/v2.3/v2.4 frame decoder (`lofty::id3::v2::read`
+/// is `pub(crate)` in lofty 0.22). Used for DSF and DSDIFF, whose ID3v2 lyrics reach Navidrome only through
+/// TagLib's property map.
+pub fn parse_id3v2_slice(bytes: &[u8], tags: &mut RawTags, has_picture: &mut bool) {
+    parse_id3v2_slice_as(bytes, tags, has_picture, lofty_reader::Id3Lyrics::PropertyMap);
+}
+
+/// [`parse_id3v2_slice`] with an explicit lyrics mode.
+pub fn parse_id3v2_slice_as(bytes: &[u8], tags: &mut RawTags, has_picture: &mut bool, lyrics: lofty_reader::Id3Lyrics) {
+    parse_id3v2_bytes(bytes, tags, has_picture, lyrics, &lofty_reader::involved_frames(bytes));
+}
+
+/// Parses a standalone ID3v2 tag with `lofty`, the involved-people frames taken from `involved`. `None` when
+/// `lofty` refuses the tag (a frame it cannot decode, such as UTF-16 text without a byte-order mark), else
+/// whether the tag has any frame (TagLib's "not empty").
+fn parse_id3v2_bytes(
+    bytes: &[u8],
+    tags: &mut RawTags,
+    has_picture: &mut bool,
+    lyrics: lofty_reader::Id3Lyrics,
+    involved: &lofty_reader::InvolvedFrames,
+) -> Option<bool> {
+    if bytes.len() < 10 || &bytes[..3] != b"ID3" || bytes.len() > MAX_TAG_ALLOCATION {
+        return None;
+    }
+    let id3v2 = lofty_id3v2(bytes)?;
+    lofty_reader::extract_id3v2_tag_checked(&id3v2, tags, has_picture, lyrics, involved);
+    Some(!lofty::tag::TagExt::is_empty(&id3v2))
+}
+
+/// `lofty`'s reading of a standalone ID3v2 tag, if it can read it.
+fn lofty_id3v2(bytes: &[u8]) -> Option<lofty::id3::v2::Id3v2Tag> {
+    // Pad 32 zero bytes so `MpegFile::read_from`'s `-32` APE-footer probe never underflows small tags.
+    let mut padded = Vec::with_capacity(bytes.len() + 32);
+    padded.extend_from_slice(bytes);
+    padded.resize(bytes.len() + 32, 0);
+    let opts = ParseOptions::new().parsing_mode(ParsingMode::Relaxed).read_properties(false).read_cover_art(true);
+    let mpeg = MpegFile::read_from(&mut Cursor::new(padded), opts).ok()?;
+    Some(mpeg.id3v2().cloned().unwrap_or_default())
+}
+
+/// An ID3v2 tag of `frames` (raw frames of a tag of `version`, `revision`), without extended header or footer.
+fn rebuild_id3v2(version: u8, revision: u8, flags: u8, frames: &[Vec<u8>]) -> Vec<u8> {
+    let size = frames.iter().map(Vec::len).sum::<usize>() as u32;
+    let mut out = Vec::with_capacity(size as usize + 10);
+    out.extend_from_slice(&[b'I', b'D', b'3', version, revision, flags & !0x50]);
+    out.extend_from_slice(&[((size >> 21) & 0x7f) as u8, ((size >> 14) & 0x7f) as u8, ((size >> 7) & 0x7f) as u8, (size & 0x7f) as u8]);
+    for f in frames {
+        out.extend_from_slice(f);
+    }
+    out
+}
+
+/// Reads the ID3v2 tag at `start` (bounded by `end`). A tag within [`MAX_TAG_ALLOCATION`] that `lofty` reads is
+/// read whole. A larger one, or one `lofty` refuses, is walked frame by frame and rebuilt: without the pictures
+/// (`APIC`/`PIC`) that do not fit, which are skipped by seeking, still counted in `has_picture` (Navidrome
+/// reports the cover), and without the frames `lofty` cannot decode on their own (TagLib decodes what it can of
+/// them; `lofty` refuses the whole tag), both reported in `warnings`. So a file with a huge cover or one bad
+/// frame keeps its title, artist and album (and so its IDs). Returns whether the tag has any frame (TagLib's
+/// "not empty": a tag holding only a skipped picture still hides the APE and ID3v1 tags behind it).
+pub fn read_id3v2_capped<R: Read + Seek>(reader: &mut R, start: u64, end: u64, tags: &mut RawTags, has_picture: &mut bool, warnings: &mut Vec<String>) -> bool {
+    read_id3v2_capped_as(reader, start, end, tags, has_picture, warnings, lofty_reader::Id3Lyrics::PropertyMap)
+}
+
+/// [`read_id3v2_capped`] with an explicit lyrics mode (MPEG reads raw lyrics frames).
+pub fn read_id3v2_capped_as<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    tags: &mut RawTags,
+    has_picture: &mut bool,
+    warnings: &mut Vec<String>,
+    lyrics: lofty_reader::Id3Lyrics,
+) -> bool {
+    let mut h = [0u8; 10];
+    if end.saturating_sub(start) < 10 || reader.seek(SeekFrom::Start(start)).is_err() || reader.read_exact(&mut h).is_err() || &h[0..3] != b"ID3" {
+        return false;
+    }
+    if h[6..10].iter().any(|&b| b >= 0x80) {
+        return false;
+    }
+    let version = h[3];
+    let flags = h[5];
+    let body = (u64::from(h[6]) << 21) | (u64::from(h[7]) << 14) | (u64::from(h[8]) << 7) | u64::from(h[9]);
+    let footer = if flags & 0x10 != 0 { 10 } else { 0 };
+    let total = 10 + body + footer;
+    let available = end - start;
+    if total <= available && total as usize <= MAX_TAG_ALLOCATION {
+        let mut buf = vec![0u8; total as usize];
+        if reader.seek(SeekFrom::Start(start)).is_err() || reader.read_exact(&mut buf).is_err() {
+            return false;
+        }
+        if let Some(non_empty) = parse_id3v2_bytes(&buf, tags, has_picture, lyrics, &lofty_reader::involved_frames(&buf)) {
+            return non_empty;
+        }
+        // `lofty` refused the tag: walk it frame by frame below.
+    }
+    if !(2..=4).contains(&version) || (flags & 0x80 != 0 && version < 4) {
+        warnings.push(format!("an ID3v2.{version} tag of {total} bytes cannot be read, whole or frame by frame: its tags are skipped"));
+        return false;
+    }
+    let tag_end = start.saturating_add(10).saturating_add(body).min(end);
+    let mut pos = start + 10;
+    if flags & 0x40 != 0 {
+        // Extended header: v2.3 gives its size without these 4 bytes, v2.4 (syncsafe) with them.
+        let mut e = [0u8; 4];
+        if reader.seek(SeekFrom::Start(pos)).is_err() || reader.read_exact(&mut e).is_err() {
+            return false;
+        }
+        pos += if version == 3 {
+            4 + u64::from(u32::from_be_bytes(e))
+        } else {
+            (u64::from(e[0] & 0x7f) << 21) | (u64::from(e[1] & 0x7f) << 14) | (u64::from(e[2] & 0x7f) << 7) | u64::from(e[3] & 0x7f)
+        };
+    }
+    let hdr_len: u64 = if version == 2 { 6 } else { 10 };
+    let id_len = if version == 2 { 3 } else { 4 };
+    let mut kept: Vec<Vec<u8>> = Vec::new();
+    let mut kept_len = 0u64;
+    let mut frames_seen = 0usize;
+    let mut skipped_pictures = 0u64;
+    let mut skipped_other = 0u64;
+    for _ in 0..MAX_CHUNKS {
+        let Some(frame_body) = pos.checked_add(hdr_len) else { break };
+        if frame_body > tag_end {
+            break;
+        }
+        let mut fh = [0u8; 10];
+        let fh = &mut fh[..hdr_len as usize];
+        if reader.seek(SeekFrom::Start(pos)).is_err() || reader.read_exact(fh).is_err() || fh[0] == 0 {
+            break;
+        }
+        let size = match version {
+            2 => (u64::from(fh[3]) << 16) | (u64::from(fh[4]) << 8) | u64::from(fh[5]),
+            3 => u64::from(u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]])),
+            _ => (u64::from(fh[4] & 0x7f) << 21) | (u64::from(fh[5] & 0x7f) << 14) | (u64::from(fh[6] & 0x7f) << 7) | u64::from(fh[7] & 0x7f),
+        };
+        let Some(frame_end) = frame_body.checked_add(size).filter(|&e| e <= tag_end) else { break };
+        frames_seen += 1;
+        let is_picture = &fh[..id_len] == if version == 2 { &b"PIC"[..] } else { &b"APIC"[..] };
+        let fits = kept_len.saturating_add(hdr_len).saturating_add(size) <= MAX_TAG_ALLOCATION as u64 - 10;
+        if fits {
+            let mut frame = vec![0u8; (hdr_len + size) as usize];
+            if reader.seek(SeekFrom::Start(pos)).is_err() || reader.read_exact(&mut frame).is_err() {
+                break;
+            }
+            kept_len += hdr_len + size;
+            kept.push(frame);
+        } else if is_picture {
+            *has_picture = true;
+            skipped_pictures += size;
+        } else {
+            skipped_other += size;
+        }
+        pos = frame_end;
+    }
+    if skipped_pictures > 0 {
+        warnings.push(format!("embedded picture data of {skipped_pictures} bytes is over the {MAX_TAG_ALLOCATION}-byte cap: skipped, the other tags are kept"));
+    }
+    if skipped_other > 0 {
+        warnings.push(format!("ID3v2 frames of {skipped_other} bytes are over the {MAX_TAG_ALLOCATION}-byte cap: skipped"));
+    }
+    let all = rebuild_id3v2(version, h[4], flags, &kept);
+    let involved = lofty_reader::involved_frames(&all);
+    if parse_id3v2_bytes(&all, tags, has_picture, lyrics, &involved).is_none() {
+        // Keep the frames `lofty` reads on their own; the involved-people frames still come from the raw ones.
+        let (good, bad): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+            kept.into_iter().partition(|f| lofty_id3v2(&rebuild_id3v2(version, h[4], flags, std::slice::from_ref(f))).is_some());
+        let names: Vec<String> = bad.iter().map(|f| String::from_utf8_lossy(&f[..id_len]).into_owned()).collect();
+        warnings.push(format!("ID3v2 frames the tag reader cannot decode were skipped: {}", names.join(", ")));
+        parse_id3v2_bytes(&rebuild_id3v2(version, h[4], flags, &good), tags, has_picture, lyrics, &involved);
+    }
+    frames_seen > 0
+}
+
+/// Reads an ID3v2 tag starting at the current stream position (if `"ID3"` magic is present)
+/// and returns the total byte size consumed (including optional 10-byte footer), or `0`.
+pub fn read_id3v2_at_current<R: Read + Seek>(reader: &mut R, max_len: u64, tags: &mut RawTags, has_picture: &mut bool) -> Result<u64, String> {
+    let start = reader.stream_position().map_err(|e| e.to_string())?;
+    let mut header = [0u8; 10];
+    if reader.read_exact(&mut header).is_err() {
+        let _ = reader.seek(SeekFrom::Start(start));
+        return Ok(0);
+    }
+    if &header[0..3] != b"ID3" {
+        let _ = reader.seek(SeekFrom::Start(start));
+        return Ok(0);
+    }
+    // Syncsafe 28-bit size
+    if header[6..10].iter().any(|&b| b >= 0x80) {
+        let _ = reader.seek(SeekFrom::Start(start));
+        return Ok(0);
+    }
+    let body_size =
+        ((u64::from(header[6]) & 0x7f) << 21) | ((u64::from(header[7]) & 0x7f) << 14) | ((u64::from(header[8]) & 0x7f) << 7) | (u64::from(header[9]) & 0x7f);
+    let has_footer = (header[5] & 0x10) != 0;
+    let total_size = 10u64.saturating_add(body_size).saturating_add(if has_footer { 10 } else { 0 });
+
+    if total_size > max_len || total_size as usize > MAX_TAG_ALLOCATION {
+        // Still advance past it if within file bounds, without allocating more than MAX_TAG_ALLOCATION
+        let skip = total_size.min(max_len);
+        let _ = reader.seek(SeekFrom::Start(start.saturating_add(skip)));
+        return Ok(skip);
+    }
+
+    let mut buf = vec![0u8; total_size as usize];
+    buf[..10].copy_from_slice(&header);
+    if reader.read_exact(&mut buf[10..]).is_ok() {
+        parse_id3v2_slice(&buf, tags, has_picture);
+    }
+    Ok(total_size)
+}
+
+/// Pure-Rust trailing APEv2 (+ optional ID3v1 fallback) reader for formats `lofty` does not own (TAK, TTA) and
+/// for files no reader accepts. The ID3v1 tag is read only when there is no APE item: TagLib takes the first
+/// tag that is not empty and never merges them (measured). Returns the byte offset where trailing tags begin (so
+/// callers know audio payload size).
+pub fn read_trailing_ape_and_id3v1<R: Read + Seek>(reader: &mut R, file_len: u64, tags: &mut RawTags, has_picture: &mut bool) -> u64 {
+    let mut audio_end = file_len;
+
+    // 1. Check ID3v1 (last 128 bytes starting with "TAG")
+    let mut id3v1_buf: Option<[u8; 128]> = None;
+    if file_len >= 128 && reader.seek(SeekFrom::Start(file_len - 128)).is_ok() {
+        let mut buf = [0u8; 128];
+        if reader.read_exact(&mut buf).is_ok() && &buf[0..3] == b"TAG" {
+            id3v1_buf = Some(buf);
+            audio_end = file_len - 128;
+        }
+    }
+
+    // 2. Check APEv2 footer immediately before `audio_end`
+    let mut ape_items = false;
+    if audio_end >= 32 && reader.seek(SeekFrom::Start(audio_end - 32)).is_ok() {
+        let mut footer = [0u8; 32];
+        if reader.read_exact(&mut footer).is_ok() && &footer[0..8] == b"APETAGEX" {
+            let tag_size = u32::from_le_bytes([footer[12], footer[13], footer[14], footer[15]]) as u64;
+            let item_count = u32::from_le_bytes([footer[16], footer[17], footer[18], footer[19]]);
+            let flags = u32::from_le_bytes([footer[20], footer[21], footer[22], footer[23]]);
+            let has_header = (flags & (1 << 31)) != 0;
+
+            if tag_size >= 32 && tag_size <= audio_end && tag_size as usize <= MAX_TAG_ALLOCATION && item_count as usize <= MAX_CHUNKS {
+                let items_start = audio_end - tag_size;
+                let items_len = (tag_size - 32) as usize;
+                let total_ape_len = tag_size + if has_header { 32 } else { 0 };
+                if total_ape_len <= audio_end {
+                    audio_end -= total_ape_len;
+                } else {
+                    audio_end = items_start;
+                }
+                if reader.seek(SeekFrom::Start(items_start)).is_ok() {
+                    let mut buf = vec![0u8; items_len];
+                    if reader.read_exact(&mut buf).is_ok() {
+                        ape_items = item_count > 0;
+                        parse_ape_items(&buf, item_count, tags, has_picture);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. The ID3v1 tag only when the APE tag is absent or empty.
+    if let Some(buf) = id3v1_buf.filter(|_| !ape_items) {
+        apply_raw_id3v1(&buf, tags);
+    }
+
+    audio_end
+}
+
+fn parse_ape_items(buf: &[u8], item_count: u32, tags: &mut RawTags, has_picture: &mut bool) {
+    let mut pos = 0usize;
+    for _ in 0..item_count {
+        if pos + 9 > buf.len() {
+            break;
+        }
+        let val_size = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+        let flags = u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
+        pos += 8;
+        let Some(nul_rel) = buf[pos..].iter().position(|&b| b == 0) else {
+            break;
+        };
+        let key_bytes = &buf[pos..pos + nul_rel];
+        pos += nul_rel + 1;
+        if pos.saturating_add(val_size) > buf.len() {
+            break;
+        }
+        let val_bytes = &buf[pos..pos + val_size];
+        pos += val_size;
+
+        let Ok(key_str) = std::str::from_utf8(key_bytes) else {
+            continue;
+        };
+        let key_lower = key_str.to_lowercase();
+        let item_type = (flags >> 1) & 3;
+        if item_type == 1 {
+            // Binary item
+            if key_lower.starts_with("cover art") && !val_bytes.is_empty() {
+                *has_picture = true;
+            }
+            continue;
+        }
+        if item_type == 0 || item_type == 2 {
+            let text = String::from_utf8_lossy(val_bytes);
+            for part in text.split('\0') {
+                if !part.is_empty() {
+                    emit_ape_key_value(&key_lower, part, tags);
+                }
+            }
+        }
+    }
+}
+
+/// Maps APEv2 keys to match TagLib's PropertyMap conventions (shared by `lofty_reader` and `parse_ape_items`).
+pub fn emit_ape_key_value(key_lower: &str, value: &str, tags: &mut RawTags) {
+    if value.is_empty() {
+        return;
+    }
+    match key_lower {
+        "track" => push_tag(tags, "tracknumber", value.to_string()),
+        "disc" => push_tag(tags, "discnumber", value.to_string()),
+        "year" => push_tag(tags, "date", value.to_string()),
+        "album artist" => push_tag(tags, "albumartist", value.to_string()),
+        "mixartist" => push_tag(tags, "remixer", value.to_string()),
+        _ => push_tag(tags, key_lower, value.to_string()),
+    }
+}
+
+fn apply_raw_id3v1(buf: &[u8; 128], tags: &mut RawTags) {
+    let trim_latin1 = |slice: &[u8]| -> String {
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        slice[..end].iter().map(|&b| b as char).collect::<String>().trim().to_string()
+    };
+    let set_if_absent = |tags: &mut RawTags, keys: &[&str], target: &str, val: String| {
+        if val.is_empty() {
+            return;
+        }
+        if keys.iter().all(|k| !tags.contains_key(*k)) {
+            push_tag(tags, target, val);
+        }
+    };
+    set_if_absent(tags, &["title", "tit2"], "title", trim_latin1(&buf[3..33]));
+    set_if_absent(tags, &["artist", "tpe1"], "artist", trim_latin1(&buf[33..63]));
+    set_if_absent(tags, &["album", "talb"], "album", trim_latin1(&buf[63..93]));
+    set_if_absent(tags, &["date", "tdrc", "year", "releasedate"], "date", trim_latin1(&buf[93..97]));
+    let comment_end = if buf[125] == 0 && buf[126] != 0 {
+        set_if_absent(tags, &["tracknumber", "trck", "track"], "tracknumber", buf[126].to_string());
+        125
+    } else {
+        127
+    };
+    set_if_absent(tags, &["comment", "comm:description"], "comment", trim_latin1(&buf[97..comment_end]));
+    if let Some(g) = id3v1_genre(buf[127]) {
+        set_if_absent(tags, &["genre", "tcon"], "genre", g.to_string());
+    }
+}
+
+/// Standard 192 ID3v1 / Winamp genre names (index 0..=191).
+pub fn id3v1_genre(code: u8) -> Option<&'static str> {
+    ID3V1_GENRES.get(usize::from(code)).copied()
+}
+
+/// Expands ID3v2 `TCON` numeric genre references like `"(17)"`, `"17"`, `"(17)Rock"`, `"(RX)"`, `"(CR)"`.
+pub fn expand_id3_genre(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    // Pure integer (ID3v2.4 allows "17")
+    if let Ok(num) = trimmed.parse::<u8>() {
+        if let Some(g) = id3v1_genre(num) {
+            return vec![g.to_string()];
+        }
+    }
+    if !trimmed.starts_with('(') {
+        return vec![trimmed.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut rest = trimmed;
+    while rest.starts_with('(') {
+        if rest.starts_with("((") {
+            // Escaped literal '('
+            rest = &rest[1..];
+            break;
+        }
+        let Some(close) = rest.find(')') else {
+            break;
+        };
+        let inside = &rest[1..close];
+        if inside == "RX" {
+            out.push("Remix".to_string());
+        } else if inside == "CR" {
+            out.push("Cover".to_string());
+        } else if let Ok(num) = inside.parse::<u8>() {
+            if let Some(g) = id3v1_genre(num) {
+                out.push(g.to_string());
+            }
+        } else {
+            // Not a genre ref; treat whole remainder as literal
+            break;
+        }
+        rest = &rest[close + 1..];
+    }
+    let tail = rest.trim();
+    if !tail.is_empty() && out.last().map(|s| s.as_str()) != Some(tail) {
+        out.push(tail.to_string());
+    }
+    if out.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
+const ID3V1_GENRES: [&str; 192] = [
+    "Blues",
+    "Classic Rock",
+    "Country",
+    "Dance",
+    "Disco",
+    "Funk",
+    "Grunge",
+    "Hip-Hop",
+    "Jazz",
+    "Metal",
+    "New Age",
+    "Oldies",
+    "Other",
+    "Pop",
+    "R&B",
+    "Rap",
+    "Reggae",
+    "Rock",
+    "Techno",
+    "Industrial",
+    "Alternative",
+    "Ska",
+    "Death Metal",
+    "Pranks",
+    "Soundtrack",
+    "Euro-Techno",
+    "Ambient",
+    "Trip-Hop",
+    "Vocal",
+    "Jazz+Funk",
+    "Fusion",
+    "Trance",
+    "Classical",
+    "Instrumental",
+    "Acid",
+    "House",
+    "Game",
+    "Sound Clip",
+    "Gospel",
+    "Noise",
+    "Alternative Rock",
+    "Bass",
+    "Soul",
+    "Punk",
+    "Space",
+    "Meditative",
+    "Instrumental Pop",
+    "Instrumental Rock",
+    "Ethnic",
+    "Gothic",
+    "Darkwave",
+    "Techno-Industrial",
+    "Electronic",
+    "Pop-Folk",
+    "Eurodance",
+    "Dream",
+    "Southern Rock",
+    "Comedy",
+    "Cult",
+    "Gangsta",
+    "Top 40",
+    "Christian Rap",
+    "Pop/Funk",
+    "Jungle",
+    "Native American",
+    "Cabaret",
+    "New Wave",
+    "Psychedelic",
+    "Rave",
+    "Showtunes",
+    "Trailer",
+    "Lo-Fi",
+    "Tribal",
+    "Acid Punk",
+    "Acid Jazz",
+    "Polka",
+    "Retro",
+    "Musical",
+    "Rock & Roll",
+    "Hard Rock",
+    "Folk",
+    "Folk-Rock",
+    "National Folk",
+    "Swing",
+    "Fast Fusion",
+    "Bebop",
+    "Latin",
+    "Revival",
+    "Celtic",
+    "Bluegrass",
+    "Avantgarde",
+    "Gothic Rock",
+    "Progressive Rock",
+    "Psychedelic Rock",
+    "Symphonic Rock",
+    "Slow Rock",
+    "Big Band",
+    "Chorus",
+    "Easy Listening",
+    "Acoustic",
+    "Humour",
+    "Speech",
+    "Chanson",
+    "Opera",
+    "Chamber Music",
+    "Sonata",
+    "Symphony",
+    "Booty Bass",
+    "Primus",
+    "Porn Groove",
+    "Satire",
+    "Slow Jam",
+    "Club",
+    "Tango",
+    "Samba",
+    "Folklore",
+    "Ballad",
+    "Power Ballad",
+    "Rhythmic Soul",
+    "Freestyle",
+    "Duet",
+    "Punk Rock",
+    "Drum Solo",
+    "A Cappella",
+    "Euro-House",
+    "Dance Hall",
+    "Goa",
+    "Drum & Bass",
+    "Club-House",
+    "Hardcore Techno",
+    "Terror",
+    "Indie",
+    "BritPop",
+    "Negerpunk",
+    "Polsk Punk",
+    "Beat",
+    "Christian Gangsta Rap",
+    "Heavy Metal",
+    "Black Metal",
+    "Crossover",
+    "Contemporary Christian",
+    "Christian Rock",
+    "Merengue",
+    "Salsa",
+    "Thrash Metal",
+    "Anime",
+    "Jpop",
+    "Synthpop",
+    "Abstract",
+    "Art Rock",
+    "Baroque",
+    "Bhangra",
+    "Big Beat",
+    "Breakbeat",
+    "Chillout",
+    "Downtempo",
+    "Dub",
+    "EBM",
+    "Eclectic",
+    "Electro",
+    "Electroclash",
+    "Emo",
+    "Experimental",
+    "Garage",
+    "Global",
+    "IDM",
+    "Illbient",
+    "Industro-Goth",
+    "Jam Band",
+    "Krautrock",
+    "Leftfield",
+    "Lounge",
+    "Math Rock",
+    "New Romantic",
+    "Nu-Breakz",
+    "Post-Punk",
+    "Post-Rock",
+    "Psytrance",
+    "Shoegaze",
+    "Space Rock",
+    "Trop Rock",
+    "World Music",
+    "Neoclassical",
+    "Audiobook",
+    "Audio Theatre",
+    "Neue Deutsche Welle",
+    "Podcast",
+    "Indie Rock",
+    "G-Funk",
+    "Dubstep",
+    "Garage Rock",
+    "Psybient",
+];

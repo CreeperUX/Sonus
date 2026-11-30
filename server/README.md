@@ -850,6 +850,48 @@ Where it knowingly differs from the reference (`connect-session.mjs`), none of i
 - a device's name is cut to 80 UTF-16 units as in the reference, but never through the middle of a character;
 - numbers shown inside an error's message (an unknown `mode` that is a number, say) are written as Rust writes them.
 
+## Pure-Rust tag reader and read-only scanner comparison (phase 7, step 1)
+
+`src/scanner/` (design: `docs/scanner.md`) adds a pure-Rust audio tag reader (no C libraries, no FFmpeg) and two
+strictly read-only CLI subcommands built directly into `sonus-server` (and therefore available inside the release
+image):
+
+```sh
+sonus-server scan-compare --db <copy-of-navidrome.db> --music <music-dir> [--config <navidrome.toml>] [--json]
+    [--go-formats-only | --with-tak-tta] [--go-reads-dff] [--allow-stale-codec] [--lenient] [--keep-temp-db <new-file>]
+sonus-server inspect-tags <audio-file> [--config <navidrome.toml>] [--rel-path <relative/path>]
+```
+
+- **Formats**: MP3, FLAC, MP4/M4A (AAC/ALAC), Ogg Vorbis, Opus, Speex, WAV, AIFF, APE, WavPack, MPC, AAC via `lofty`,
+  plus custom pure-Rust parsers for DSDIFF (`.dff`, including uncompressed DSD, compressed DST, `DIIN` metadata, and
+  embedded/trailing ID3v2), DSF (`.dsf`), ASF/WMA (`.wma`), TAK (`.tak`), and TrueAudio (`.tta`).
+- **`scan-compare`**: walks `--music` read-only, extracts tags in parallel, maps metadata and Option A deterministic
+  IDs, writes the result to an isolated temporary SQLite database, and compares it table by table, row by row, and
+  column by column against `--db` (opened strictly read-only without creating `-wal`/`-shm` sidecars in the input
+  directory). No tolerances: durations, bit rates, bit depths, folder hashes and file timestamps must be what the
+  frozen Go wrote.
+  - **Strict by default**: exits `0` only when every difference is on the allow-list (`compare.rs::ALLOW_LIST`: a
+    table, a column and a cause, checked per row: rows and aggregates that only files Go never imports (DFF) add; a
+    birth time the filesystem does not keep (Go's must be within minutes of its row's `created_at`) or a file
+    replaced since Go stored it (Go never updates `birth_time`/`created_at`); an album's `created_at` that is the
+    oldest birth time Go stored for one of its folders). An empty Go `codec` on a row older than Go's codec
+    migration (`goose_db_version`) is accepted only with `--allow-stale-codec`, until the owner decides the list,
+    and never when Go's last scan was a full one that began after the migration (`property`) or Go re-read the
+    file's folder since (an older track there has a codec). `1` otherwise, and always when reading a file
+    panicked; `2` when it could not compare. `--lenient` restores the step-1 rule (only ID and row differences
+    fail); `--strict` is accepted and changes nothing. The report counts the audio files by extension, the other
+    files (neither audio, image nor playlist) by extension, and the birth times accepted as replaced since import
+    (also on the verdict line). Text Go stored as bytes that are not UTF-8 (Linux file names) is read lossily.
+  - **Formats**: Go's `mime_types.yaml` list plus `.dff` (`.tak` is counted in its folder but, as in Go, not
+    imported). `--go-formats-only` walks exactly Go's list, so a run can require zero differences; `--with-tak-tta`
+    imports `.tak` and walks `.tta` (not decided yet, off by default); `--go-reads-dff` compares with a Go that reads
+    `.dff` (its `resources/mime_types.yaml` overlaid with `.dff: audio/x-dff`), holding DFF to Go's values.
+  - **`--keep-temp-db <new-file>`** keeps the Rust result: the file must not exist, and must not be the input
+    database, its sidecars, or anything inside the input database's folder or `--music`; on Windows its name must
+    not contain `:` (an alternate data stream of an existing file).
+- **`inspect-tags`**: prints JSON with extracted raw tags, audio properties, mapped `media_file` columns, and
+  deterministic Option A IDs for a single audio file.
+
 ## The image
 
 `Dockerfile` (build context `server/`) starts from `ARG NAVIDROME_IMAGE=ghcr.io/creeperux/navidrome:latest` and adds
@@ -1450,6 +1492,9 @@ binaries (no Linux here).
   queries; `search.rs`: its
   search syntax; `entities.rs`: albums, songs, artists and playlists as its JSON; `json.rs`: Go's JSON;
   `player.rs`: the player, registered by Navidrome; `natural.rs`: the `NATSORT` collation.
+- `src/scanner/`: pure-Rust tag readers (`tags/`: `lofty` + custom DFF, DSF, ASF/WMA, TAK, TTA parsers), metadata
+  mapping, Option A deterministic IDs, album aggregation, temporary SQLite comparison engine, and the read-only
+  `scan-compare` / `inspect-tags` CLI subcommands.
 - `src/jwt.rs`: session tokens; `src/id.rs`: ids and the random strings people type.
 - `src/db.rs`: Navidrome's database; `src/gotime.rs`: its timestamps; `src/secrets.rs`: its encryption.
 - `src/startup.rs`: what must hold before anything is answered here.
