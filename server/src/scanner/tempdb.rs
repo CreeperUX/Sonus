@@ -1,17 +1,23 @@
+//! Ported in part from Navidrome (GPL-3.0), © the Navidrome authors: the statistics SQL below is copied from
+//! `persistence/artist_repository.go` (`RefreshStats`), `persistence/tag_repository.go` (`UpdateCounts`) and
+//! `persistence/library_repository.go` (`RefreshStats`).
+//!
 //! Read-only input DB handle and temporary SQLite DB builder for `scan-compare`.
 //!
 //! Guarantees:
 //! - NEVER modifies the input Navidrome database (opens via `SQLITE_OPEN_READ_ONLY` +
 //!   `PRAGMA query_only = ON`, using `immutable=1` when no `-wal` exists, or reading a
-//!   temp copy of the WAL snapshot when `-wal` exists).
+//!   private copy of the database and its `-wal` when one exists; the live `-shm` is never copied).
 //! - NEVER modifies the music folder.
+//! - The temporary directory is never inside the input database's folder or the music folder.
 //! - Clones the input DB schema DDL into a brand-new temporary SQLite DB, populates it
 //!   from the pure-Rust scanner, and runs Navidrome's exact aggregate refresh SQL.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rusqlite::{Connection, OpenFlags, params};
 
@@ -20,7 +26,7 @@ use super::config::{FolderIdStyle, ScannerConfig};
 use super::mappings::TagMappings;
 use super::metadata::{Artist, MediaFile, Metadata, Participants, Tag, folder_id};
 use super::tags::extract_from_path;
-use super::walk::{WalkedAudioFile, WalkedFolder, walk_library};
+use super::walk::{FormatPolicy, WalkedAudioFile, WalkedFolder, walk_library_with};
 use crate::gotime;
 
 /// Summary metrics returned after scanning into a temporary SQLite DB.
@@ -36,12 +42,37 @@ pub struct ScanStats {
     pub artists_created: usize,
     pub tags_created: usize,
     pub skipped_symlinks: usize,
+    /// Directory entries skipped because their names are not valid Unicode (Go would have read them).
+    pub non_utf8_names: usize,
+    /// Folders without audio, playlists or images that Go's garbage collector deletes after a full scan.
+    pub purged_empty_folders: usize,
+    /// Audio files counted in their folder but not imported, as Go does (TAK: TagLib cannot open it).
+    pub not_imported: Vec<String>,
+    /// Tracks whose file has no birth time (Go writes its scan time there, which cannot be compared).
+    pub birth_time_unknown: BTreeSet<String>,
+    /// For folders holding new-format files: their audio count and hash as Go computes them (without
+    /// those files). Keyed like the comparison keys folder rows (`path/name`).
+    pub goview_folders: BTreeMap<String, GoViewFolder>,
+    /// Which formats this scan walked and imported.
+    pub policy: FormatPolicy,
     pub walk_elapsed: Duration,
     pub read_tags_elapsed: Duration,
     pub persist_elapsed: Duration,
     pub total_elapsed: Duration,
     pub warnings: Vec<String>,
     pub failed_files: Vec<(String, String)>,
+}
+
+/// A folder's audio-file count and hash without the files Go does not count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoViewFolder {
+    pub num_audio_files: i32,
+    pub hash: String,
+}
+
+/// How the comparison keys a `folder` row: `path/name` (`./Artist` for a top-level folder, `/.` for the root).
+pub fn folder_row_key(path: &str, name: &str) -> String {
+    format!("{path}/{name}")
 }
 
 struct TempDirGuard(PathBuf);
@@ -53,8 +84,8 @@ impl Drop for TempDirGuard {
 }
 
 /// Strictly read-only handle to an input Navidrome DB.
-/// If a `-wal` sidecar exists beside `input_db`, copies the snapshot into a private temp dir
-/// so SQLite never writes `-shm` or checkpoints the input directory.
+/// If a `-wal` sidecar exists beside `input_db`, copies the database and its `-wal` (never the live `-shm`)
+/// into a private temp dir, so SQLite never writes `-shm` or checkpoints the input directory.
 /// Field order matters: `conn` drops first so the SQLite handle closes before `_snapshot_dir` is removed.
 pub struct ReadOnlyInputDb {
     pub conn: Connection,
@@ -62,33 +93,85 @@ pub struct ReadOnlyInputDb {
 }
 
 impl ReadOnlyInputDb {
-    pub fn open(input_db: &Path) -> Result<Self, String> {
+    /// Opens `input_db` read-only; any temporary copy goes outside `forbidden` (the inputs' folders).
+    pub fn open(input_db: &Path, forbidden: &[PathBuf]) -> Result<Self, String> {
         if !input_db.is_file() {
             return Err(format!("input database does not exist: {}", input_db.display()));
         }
-        let wal_path = PathBuf::from(format!("{}-wal", input_db.display()));
-        let shm_path = PathBuf::from(format!("{}-shm", input_db.display()));
+        let wal_path = sidecar(input_db, "-wal");
 
-        if wal_path.exists() {
-            let tmp_dir = make_temp_dir("sonus-scan-ro")?;
-            let copy_db = tmp_dir.join("input.db");
-            fs::copy(input_db, &copy_db).map_err(|e| format!("copy input DB snapshot {}: {e}", input_db.display()))?;
-            fs::copy(&wal_path, tmp_dir.join("input.db-wal")).map_err(|e| format!("copy WAL snapshot: {e}"))?;
-            if shm_path.exists() {
-                let _ = fs::copy(&shm_path, tmp_dir.join("input.db-shm"));
-            }
-            let conn = Connection::open_with_flags(&copy_db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-                .map_err(|e| format!("open WAL snapshot read-only: {e}"))?;
+        let db = if wal_path.exists() {
+            let tmp_dir = make_temp_dir_outside("sonus-scan-ro", forbidden)?;
+            let guard = TempDirGuard(tmp_dir.clone());
+            let copy_db = snapshot_wal_db(input_db, &tmp_dir, &|_| {})?;
+            // A private copy: opened read-write so SQLite can build its own `-shm` and read the `-wal`;
+            // `query_only` then refuses every write through this handle.
+            let conn = Connection::open_with_flags(&copy_db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+                .map_err(|e| format!("open WAL snapshot: {e}"))?;
             conn.execute_batch("PRAGMA query_only = ON;").map_err(|e| format!("PRAGMA query_only: {e}"))?;
-            Ok(Self { conn, _snapshot_dir: Some(TempDirGuard(tmp_dir)) })
+            Self { conn, _snapshot_dir: Some(guard) }
         } else {
             let uri = sqlite_ro_immutable_uri(input_db);
             let conn = Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX)
                 .map_err(|e| format!("open input DB read-only {}: {e}", input_db.display()))?;
             conn.execute_batch("PRAGMA query_only = ON;").map_err(|e| format!("PRAGMA query_only: {e}"))?;
-            Ok(Self { conn, _snapshot_dir: None })
+            Self { conn, _snapshot_dir: None }
+        };
+        quick_check(&db.conn)?;
+        Ok(db)
+    }
+}
+
+/// `PRAGMA quick_check` must answer `ok`: a torn or damaged snapshot is refused instead of compared.
+pub fn quick_check(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn.prepare("PRAGMA quick_check").map_err(|e| format!("quick_check: {e}"))?;
+    let rows: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("quick_check: {e}"))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("quick_check: {e}"))?;
+    if rows.len() == 1 && rows[0] == "ok" {
+        Ok(())
+    } else {
+        Err(format!(
+            "the input database failed PRAGMA quick_check ({}); copy it with `sqlite3 navidrome.db \".backup copy.db\"` and compare the copy",
+            rows.join("; ")
+        ))
+    }
+}
+
+fn sidecar(db: &Path, suffix: &str) -> PathBuf {
+    let mut s = db.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn stamp(p: &Path) -> Option<(u64, Option<SystemTime>)> {
+    fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()))
+}
+
+/// Copies `input_db` and its `-wal` into `dir` (as `input.db`, `input.db-wal`; never the `-shm`, which is
+/// the live process's shared-memory index and is rebuilt from the `-wal`). Both files are stat-ed before and
+/// after the copy; if either changed (Navidrome wrote or checkpointed meanwhile) the copy is retried, and
+/// after three attempts refused. `after_copy` runs after each attempt's copy (tests use it to write).
+pub fn snapshot_wal_db(input_db: &Path, dir: &Path, after_copy: &dyn Fn(u32)) -> Result<PathBuf, String> {
+    let wal = sidecar(input_db, "-wal");
+    let copy_db = dir.join("input.db");
+    let copy_wal = dir.join("input.db-wal");
+    for attempt in 0..3u32 {
+        let before = (stamp(input_db), stamp(&wal));
+        fs::copy(input_db, &copy_db).map_err(|e| format!("copy input DB snapshot {}: {e}", input_db.display()))?;
+        fs::copy(&wal, &copy_wal).map_err(|e| format!("copy WAL snapshot: {e}"))?;
+        after_copy(attempt);
+        let after = (stamp(input_db), stamp(&wal));
+        if before == after && before.0.is_some() && before.1.is_some() {
+            return Ok(copy_db);
         }
     }
+    Err(format!(
+        "{} kept changing while it was copied (Navidrome is writing to it): stop Navidrome, or copy it with `sqlite3 navidrome.db \".backup copy.db\"` and compare the copy",
+        input_db.display()
+    ))
 }
 
 fn sqlite_ro_immutable_uri(path: &Path) -> String {
@@ -106,9 +189,23 @@ fn sqlite_ro_immutable_uri(path: &Path) -> String {
 }
 
 pub fn make_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    make_temp_dir_outside(prefix, &[])
+}
+
+/// A new private directory under the system temp dir, refused when that would be inside one of
+/// `forbidden` (the input database's folder, the music folder): the comparison never writes there.
+pub fn make_temp_dir_outside(prefix: &str, forbidden: &[PathBuf]) -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    let canon_base = fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
+    for f in forbidden {
+        let canon_f = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+        if canon_base.starts_with(&canon_f) {
+            return Err(format!("the temporary directory {} is inside {}; point TMPDIR (TEMP on Windows) somewhere else", base.display(), f.display()));
+        }
+    }
     let rand = crate::id::random_hex(8).map_err(|e| format!("random temp dir name: {e}"))?;
-    let dir = std::env::temp_dir().join(format!("{prefix}-{rand}"));
-    fs::create_dir_all(&dir).map_err(|e| format!("create temp dir {}: {e}", dir.display()))?;
+    let dir = base.join(format!("{prefix}-{rand}"));
+    fs::create_dir(&dir).map_err(|e| format!("create temp dir {}: {e}", dir.display()))?;
     Ok(dir)
 }
 
@@ -202,6 +299,7 @@ pub fn scan_into_temp_db(
     library_id: i32,
     cfg: &ScannerConfig,
     threads: usize,
+    policy: FormatPolicy,
 ) -> Result<ScanStats, String> {
     let total_start = Instant::now();
 
@@ -216,69 +314,34 @@ pub fn scan_into_temp_db(
 
     // 1. Walk directory tree (strictly read-only)
     let walk_start = Instant::now();
-    let walk = walk_library(music_folder, library_id, &effective_cfg, style)?;
+    let walk = walk_library_with(music_folder, library_id, &effective_cfg, style, policy)?;
     let walk_elapsed = walk_start.elapsed();
 
     let total_files: usize = walk.folders.iter().map(|f| f.audio_files.len()).sum();
 
-    // Flatten audio work items (folder_idx, file_idx) for parallel pure-Rust tag extraction
-    let work_items: Vec<(usize, &WalkedAudioFile)> = walk.folders.iter().enumerate().flat_map(|(fi, f)| f.audio_files.iter().map(move |af| (fi, af))).collect();
+    // Flatten audio work items (folder_idx, file) for parallel pure-Rust tag extraction; files Go counts but
+    // never imports (TAK by default) stay in their folder's count and hash only.
+    let not_imported: Vec<String> = walk.folders.iter().flat_map(|f| f.audio_files.iter().filter(|a| !a.import).map(|a| a.rel_path.clone())).collect();
+    let birth_time_unknown: BTreeSet<String> =
+        walk.folders.iter().flat_map(|f| f.audio_files.iter().filter(|a| a.import && !a.meta.birth_time_known).map(|a| a.rel_path.clone())).collect();
+    let work_items: Vec<(usize, &WalkedAudioFile)> =
+        walk.folders.iter().enumerate().flat_map(|(fi, f)| f.audio_files.iter().filter(|a| a.import).map(move |af| (fi, af))).collect();
 
     // 2. Extract tags & map MediaFiles (parallel when threads > 1 and files > 8)
     let read_start = Instant::now();
-    let worker_count = threads.max(1).min(work_items.len().max(1));
-    let mut extracted_tracks: Vec<(usize, MediaFile)> = Vec::with_capacity(work_items.len());
-    let mut failed_files: Vec<(String, String)> = Vec::new();
-
-    if worker_count == 1 || work_items.len() <= 8 {
-        for (folder_idx, af) in &work_items {
-            let fid = &walk.folders[*folder_idx].id;
-            match extract_from_path(&af.fs_path) {
-                Ok(info) => {
-                    let md = Metadata::new(&af.rel_path, &info, af.meta.clone(), &mappings);
-                    let mf = md.to_media_file(library_id, fid, &effective_cfg, &mappings);
-                    extracted_tracks.push((*folder_idx, mf));
-                }
-                Err(err) => {
-                    failed_files.push((af.rel_path.clone(), err));
-                }
+    let read_warnings = std::sync::Mutex::new(Vec::<String>::new());
+    let (mut extracted_tracks, failed_files) = read_tracks(&work_items, threads, |folder_idx, af| {
+        let info = extract_from_path(&af.fs_path)?;
+        if !info.warnings.is_empty() {
+            if let Ok(mut w) = read_warnings.lock() {
+                w.extend(info.warnings.iter().map(|m| format!("{}: {m}", af.rel_path)));
             }
         }
-    } else {
-        type WorkerBatch = (Vec<(usize, MediaFile)>, Vec<(String, String)>);
-        let chunk_size = work_items.len().div_ceil(worker_count);
-        let results: Vec<WorkerBatch> = std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for chunk in work_items.chunks(chunk_size) {
-                let folders_ref = &walk.folders;
-                let cfg_ref = &effective_cfg;
-                let mappings_ref = &mappings;
-                handles.push(scope.spawn(move || {
-                    let mut ok_out = Vec::with_capacity(chunk.len());
-                    let mut err_out = Vec::new();
-                    for &(folder_idx, af) in chunk {
-                        let fid = &folders_ref[folder_idx].id;
-                        match extract_from_path(&af.fs_path) {
-                            Ok(info) => {
-                                let md = Metadata::new(&af.rel_path, &info, af.meta.clone(), mappings_ref);
-                                let mf = md.to_media_file(library_id, fid, cfg_ref, mappings_ref);
-                                ok_out.push((folder_idx, mf));
-                            }
-                            Err(err) => {
-                                err_out.push((af.rel_path.clone(), err));
-                            }
-                        }
-                    }
-                    (ok_out, err_out)
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-        });
-        for (ok_part, err_part) in results {
-            extracted_tracks.extend(ok_part);
-            failed_files.extend(err_part);
-        }
-    }
+        let md = Metadata::new(&af.rel_path, &info, af.meta.clone(), &mappings);
+        Ok(md.to_media_file(library_id, &walk.folders[folder_idx].id, &effective_cfg, &mappings))
+    });
+    let mut warnings = walk.warnings.clone();
+    warnings.extend(read_warnings.into_inner().unwrap_or_default());
     let read_tags_elapsed = read_start.elapsed();
 
     // Sort deterministically by path for reproducible artist/album aggregation
@@ -291,7 +354,7 @@ pub fn scan_into_temp_db(
     let mut unique_tags: BTreeMap<String, Tag> = BTreeMap::new();
     let mut all_tracks: Vec<MediaFile> = Vec::with_capacity(extracted_tracks.len());
 
-    for (_, mf) in extracted_tracks {
+    for (_, mf) in extracted_tracks.drain(..) {
         for t in mf.tags.flatten_all() {
             unique_tags.entry(t.id.clone()).or_insert(t);
         }
@@ -300,11 +363,34 @@ pub fn scan_into_temp_db(
         all_tracks.push(mf);
     }
 
-    let albums: Vec<Album> = tracks_by_album.values().filter_map(|group| to_album(group, |k| mappings.is_album_level_tag(k))).collect();
+    // Go stores an album's created_at once, when the first folder holding it is persisted (phase 1 makes the
+    // album from that folder's tracks; `put` never updates created_at), so it is the oldest birth time among the
+    // tracks of the album's first folder in walk order (post-order), not of the whole album.
+    let walk_order: HashMap<&str, usize> = walk.folders.iter().enumerate().map(|(i, f)| (f.id.as_str(), i)).collect();
+    let make_album = |group: &[MediaFile]| -> Option<Album> {
+        let mut album = to_album(group, |k| mappings.is_album_level_tag(k))?;
+        let first_folder = group.iter().filter_map(|t| walk_order.get(t.folder_id.as_str()).map(|&i| (i, t.folder_id.as_str()))).min().map(|(_, f)| f);
+        if let Some(created) = group.iter().filter(|t| Some(t.folder_id.as_str()) == first_folder).map(|t| t.birth_time).min() {
+            album.created_at = created;
+        }
+        Some(album)
+    };
+    let albums: Vec<Album> = tracks_by_album.values().filter_map(|group| make_album(group)).collect();
+    // Albums that mix formats Go imports with formats it never imports: aggregate them again without the
+    // latter, which is what Go's own scan of the same files writes.
+    let is_new = |t: &MediaFile| policy.is_new_format_ext(&t.suffix);
+    let goview_albums: Vec<Album> = tracks_by_album
+        .values()
+        .filter(|g| g.iter().any(is_new) && !g.iter().all(is_new))
+        .filter_map(|g| {
+            let go_tracks: Vec<MediaFile> = g.iter().filter(|t| !is_new(t)).cloned().collect();
+            make_album(&go_tracks)
+        })
+        .collect();
     let artists: Vec<Artist> = all_participants.all_artists();
 
     // 4. Persist into temp SQLite DB in one transaction + run Navidrome's exact stats refresh SQL
-    persist_all(temp_conn, library_id, &walk.folders, &unique_tags, &artists, &albums, &all_tracks, effective_cfg.append_subtitle)?;
+    persist_all(temp_conn, library_id, &walk.folders, &unique_tags, &artists, &albums, &goview_albums, &all_tracks, effective_cfg.append_subtitle)?;
     let persist_elapsed = persist_start.elapsed();
 
     Ok(ScanStats {
@@ -318,13 +404,99 @@ pub fn scan_into_temp_db(
         artists_created: artists.len(),
         tags_created: unique_tags.len(),
         skipped_symlinks: walk.skipped_symlinks,
+        non_utf8_names: walk.non_utf8_names,
+        purged_empty_folders: walk.purged_empty_folders,
+        not_imported,
+        birth_time_unknown,
+        goview_folders: walk
+            .folders
+            .iter()
+            .filter_map(|f| f.go_view.as_ref().map(|(n, h)| (folder_row_key(&f.path, &f.name), GoViewFolder { num_audio_files: *n, hash: h.clone() })))
+            .collect(),
+        policy,
         walk_elapsed,
         read_tags_elapsed,
         persist_elapsed,
         total_elapsed: total_start.elapsed(),
-        warnings: walk.warnings,
+        warnings,
         failed_files,
     })
+}
+
+/// Tracks read (with their folder's index) and files that failed (path, why).
+pub type ReadOutcome = (Vec<(usize, MediaFile)>, Vec<(String, String)>);
+
+/// Reads every work item with `read_one`, on up to `threads` threads. Each call runs inside
+/// `catch_unwind` (the release profile keeps `panic = "unwind"`), so a file whose parsing panics is
+/// recorded as failed, by name, and never takes other files with it. Should a worker thread itself
+/// still die, every file of its share is recorded as failed: nothing is ever silently dropped.
+pub fn read_tracks<F>(items: &[(usize, &WalkedAudioFile)], threads: usize, read_one: F) -> ReadOutcome
+where
+    F: Fn(usize, &WalkedAudioFile) -> Result<MediaFile, String> + Sync,
+{
+    let read_guarded = |folder_idx: usize, af: &WalkedAudioFile| -> Result<MediaFile, String> {
+        match catch_unwind(AssertUnwindSafe(|| read_one(folder_idx, af))) {
+            Ok(result) => result,
+            Err(panic) => Err(format!("reading this file panicked: {}", panic_message(panic.as_ref()))),
+        }
+    };
+    let mut ok = Vec::with_capacity(items.len());
+    let mut failed = Vec::new();
+    let worker_count = threads.max(1).min(items.len().max(1));
+    if worker_count == 1 || items.len() <= 8 {
+        for &(folder_idx, af) in items {
+            match read_guarded(folder_idx, af) {
+                Ok(mf) => ok.push((folder_idx, mf)),
+                Err(e) => failed.push((af.rel_path.clone(), e)),
+            }
+        }
+        return (ok, failed);
+    }
+    type Batch = (Vec<(usize, MediaFile)>, Vec<(String, String)>);
+    let chunk_size = items.len().div_ceil(worker_count);
+    std::thread::scope(|scope| {
+        let read_guarded = &read_guarded;
+        let handles: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let handle = scope.spawn(move || -> Batch {
+                    let mut ok_out = Vec::with_capacity(chunk.len());
+                    let mut err_out = Vec::new();
+                    for &(folder_idx, af) in chunk {
+                        match read_guarded(folder_idx, af) {
+                            Ok(mf) => ok_out.push((folder_idx, mf)),
+                            Err(e) => err_out.push((af.rel_path.clone(), e)),
+                        }
+                    }
+                    (ok_out, err_out)
+                });
+                (chunk, handle)
+            })
+            .collect();
+        for (chunk, h) in handles {
+            match h.join() {
+                Ok((ok_part, err_part)) => {
+                    ok.extend(ok_part);
+                    failed.extend(err_part);
+                }
+                Err(panic) => {
+                    let why = format!("the worker reading this file died: {}", panic_message(panic.as_ref()));
+                    failed.extend(chunk.iter().map(|(_, af)| (af.rel_path.clone(), why.clone())));
+                }
+            }
+        }
+    });
+    (ok, failed)
+}
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = panic.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = panic.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "a panic without a message".to_string()
+    }
 }
 
 fn copy_library_row(input_conn: &Connection, temp_conn: &Connection, library_id: i32, music_folder: &Path) -> Result<(), String> {
@@ -346,6 +518,77 @@ fn copy_library_row(input_conn: &Connection, temp_conn: &Connection, library_id:
     Ok(())
 }
 
+/// The table holding the Go view of albums that also contain new-format tracks (see `scan_into_temp_db`).
+pub const GOVIEW_ALBUM_TABLE: &str = "sonus_goview_album";
+
+fn album_insert_sql(table: &str) -> String {
+    format!(
+        "INSERT INTO {table}
+         (id, name, embed_art_path, album_artist, min_year, max_year, compilation, song_count,
+          duration, genre, created_at, updated_at, full_text, album_artist_id, size,
+          description, small_image_url, medium_image_url, large_image_url, external_url,
+          external_info_updated_at, date, min_original_year, max_original_year, original_date,
+          release_date, releases, order_album_name, order_album_artist_name, sort_album_name,
+          sort_album_artist_name, catalog_num, comment, mbz_album_id, mbz_album_artist_id,
+          mbz_album_type, mbz_album_comment, discs, library_id, imported_at, missing,
+          mbz_release_group_id, tags, participants, folder_ids, explicit_status,
+          average_rating, search_participants, search_normalized, rg_album_gain, rg_album_peak)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, ?12, ?13, ?14,
+                 '', '', '', '', '', NULL, ?15, ?16, ?17, ?18, ?19, 0, ?20, ?21, ?22, ?23,
+                 ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37,
+                 ?38, 0.0, ?39, ?40, ?41, ?42)"
+    )
+}
+
+fn insert_album(stmt: &mut rusqlite::Statement<'_>, al: &Album) -> Result<(), String> {
+    stmt.execute(params![
+        al.id,
+        al.name,
+        al.embed_art_path,
+        al.album_artist,
+        al.min_year,
+        al.max_year,
+        al.compilation,
+        al.song_count,
+        f64::from(al.duration),
+        gotime::format(&al.created_at),
+        gotime::format(&al.updated_at),
+        al.full_text(),
+        al.album_artist_id,
+        al.size,
+        al.date,
+        al.min_original_year,
+        al.max_original_year,
+        al.original_date,
+        al.release_date,
+        al.order_album_name,
+        al.order_album_artist_name,
+        al.sort_album_name,
+        al.sort_album_artist_name,
+        al.catalog_num,
+        al.comment,
+        al.mbz_album_id,
+        al.mbz_album_artist_id,
+        al.mbz_album_type,
+        al.mbz_album_comment,
+        al.discs_json(),
+        al.library_id,
+        gotime::format(&al.imported_at),
+        al.missing,
+        al.mbz_release_group_id,
+        al.tags.to_db_json(),
+        al.participants.to_db_json(),
+        al.folder_ids_json(),
+        al.explicit_status,
+        al.search_participants(),
+        al.search_normalized(),
+        al.rg_album_gain,
+        al.rg_album_peak,
+    ])
+    .map(|_| ())
+    .map_err(|e| format!("insert album {}: {e}", al.name))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn persist_all(
     conn: &mut Connection,
@@ -354,6 +597,7 @@ fn persist_all(
     tags: &BTreeMap<String, Tag>,
     artists: &[Artist],
     albums: &[Album],
+    goview_albums: &[Album],
     tracks: &[MediaFile],
     append_subtitle: bool,
 ) -> Result<(), String> {
@@ -419,24 +663,7 @@ fn persist_all(
 
     // 4. Albums + album_artists + album_tags
     {
-        let mut al_stmt = tx
-            .prepare(
-                "INSERT INTO album
-                 (id, name, embed_art_path, album_artist, min_year, max_year, compilation, song_count,
-                  duration, genre, created_at, updated_at, full_text, album_artist_id, size,
-                  description, small_image_url, medium_image_url, large_image_url, external_url,
-                  external_info_updated_at, date, min_original_year, max_original_year, original_date,
-                  release_date, releases, order_album_name, order_album_artist_name, sort_album_name,
-                  sort_album_artist_name, catalog_num, comment, mbz_album_id, mbz_album_artist_id,
-                  mbz_album_type, mbz_album_comment, discs, library_id, imported_at, missing,
-                  mbz_release_group_id, tags, participants, folder_ids, explicit_status,
-                  average_rating, search_participants, search_normalized, rg_album_gain, rg_album_peak)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, ?12, ?13, ?14,
-                         '', '', '', '', '', NULL, ?15, ?16, ?17, ?18, ?19, 0, ?20, ?21, ?22, ?23,
-                         ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37,
-                         ?38, 0.0, ?39, ?40, ?41, ?42)",
-            )
-            .map_err(|e| format!("prepare album insert: {e}"))?;
+        let mut al_stmt = tx.prepare(&album_insert_sql("album")).map_err(|e| format!("prepare album insert: {e}"))?;
         let mut aa_stmt = tx
             .prepare(
                 "INSERT OR IGNORE INTO album_artists (album_id, artist_id, role, sub_role)
@@ -447,53 +674,7 @@ fn persist_all(
             tx.prepare("INSERT OR IGNORE INTO album_tags (album_id, tag_id) VALUES (?1, ?2)").map_err(|e| format!("prepare album_tags insert: {e}"))?;
 
         for al in albums {
-            al_stmt
-                .execute(params![
-                    al.id,
-                    al.name,
-                    al.embed_art_path,
-                    al.album_artist,
-                    al.min_year,
-                    al.max_year,
-                    al.compilation,
-                    al.song_count,
-                    f64::from(al.duration),
-                    gotime::format(&al.created_at),
-                    gotime::format(&al.updated_at),
-                    al.full_text(),
-                    al.album_artist_id,
-                    al.size,
-                    al.date,
-                    al.min_original_year,
-                    al.max_original_year,
-                    al.original_date,
-                    al.release_date,
-                    al.order_album_name,
-                    al.order_album_artist_name,
-                    al.sort_album_name,
-                    al.sort_album_artist_name,
-                    al.catalog_num,
-                    al.comment,
-                    al.mbz_album_id,
-                    al.mbz_album_artist_id,
-                    al.mbz_album_type,
-                    al.mbz_album_comment,
-                    al.discs_json(),
-                    al.library_id,
-                    gotime::format(&al.imported_at),
-                    al.missing,
-                    al.mbz_release_group_id,
-                    al.tags.to_db_json(),
-                    al.participants.to_db_json(),
-                    al.folder_ids_json(),
-                    al.explicit_status,
-                    al.search_participants(),
-                    al.search_normalized(),
-                    al.rg_album_gain,
-                    al.rg_album_peak,
-                ])
-                .map_err(|e| format!("insert album {}: {e}", al.name))?;
-
+            insert_album(&mut al_stmt, al)?;
             for (role, list) in &al.participants.0 {
                 for p in list {
                     aa_stmt.execute(params![al.id, p.artist.id, role, p.sub_role]).map_err(|e| format!("insert album_artists: {e}"))?;
@@ -503,6 +684,15 @@ fn persist_all(
                 let tid = Tag::new("genre", g).id;
                 at_stmt.execute(params![al.id, tid]).map_err(|e| format!("insert album_tags: {e}"))?;
             }
+        }
+
+        // The Go view of albums that also hold new-format tracks: what Go's scan, which never sees those
+        // tracks, aggregates for them (the comparison holds Go's rows to this, column by column).
+        tx.execute_batch(&format!("DROP TABLE IF EXISTS {GOVIEW_ALBUM_TABLE}; CREATE TABLE {GOVIEW_ALBUM_TABLE} AS SELECT * FROM album WHERE 0;"))
+            .map_err(|e| format!("create {GOVIEW_ALBUM_TABLE}: {e}"))?;
+        let mut gv_stmt = tx.prepare(&album_insert_sql(GOVIEW_ALBUM_TABLE)).map_err(|e| format!("prepare {GOVIEW_ALBUM_TABLE} insert: {e}"))?;
+        for al in goview_albums {
+            insert_album(&mut gv_stmt, al)?;
         }
     }
 

@@ -69,11 +69,21 @@ pub fn folder_id(lib_id: i32, rel_path: &str, style: FolderIdStyle) -> String {
     new_hash(&[&format!("{lib_id}:{clean}")])
 }
 
+/// The separators Go's `filepath` package splits on: only `/` on Unix (there a `\` is part of a name),
+/// both `/` and `\` on Windows.
+fn path_seps(style: FolderIdStyle) -> &'static [char] {
+    match style {
+        FolderIdStyle::Windows => &['/', '\\'],
+        FolderIdStyle::Unix | FolderIdStyle::Auto => &['/'],
+    }
+}
+
 /// Cleans a library-relative path matching Go's `filepath.Clean` for Unix or Windows separators.
 pub fn clean_folder_path(rel_path: &str, style: FolderIdStyle) -> String {
-    let trimmed = rel_path.trim_start_matches(['/', '\\']);
+    let seps = path_seps(style);
+    let trimmed = rel_path.trim_start_matches(seps);
     let mut parts: Vec<&str> = Vec::new();
-    for seg in trimmed.split(['/', '\\']) {
+    for seg in trimmed.split(seps) {
         match seg {
             "" | "." => {}
             ".." => {
@@ -97,7 +107,8 @@ fn dir_for_pid(path: &str, style: FolderIdStyle) -> String {
         FolderIdStyle::Auto => FolderIdStyle::os_default(),
         other => other,
     };
-    let normalized = path.replace('\\', "/");
+    // `filepath.Dir`: on Unix only `/` separates (a `\` is part of the file name).
+    let normalized = if effective == FolderIdStyle::Windows { path.replace('\\', "/") } else { path.to_string() };
     let has_leading_slash = normalized.starts_with('/');
     let parent = match normalized.rfind('/') {
         Some(0) => "/",
@@ -315,12 +326,15 @@ pub struct FileMeta {
     pub size: i64,
     pub mod_time: DateTime<Local>,
     pub birth_time: DateTime<Local>,
+    /// False when the filesystem reports no birth time: Go then writes the time of its scan
+    /// (`core/storage/local/local.go:BirthTime` returns `time.Now()`), which no later scan can reproduce.
+    pub birth_time_known: bool,
 }
 
 impl Default for FileMeta {
     fn default() -> Self {
         let now = Local::now();
-        Self { size: 0, mod_time: now, birth_time: now }
+        Self { size: 0, mod_time: now, birth_time: now, birth_time_known: false }
     }
 }
 
@@ -454,9 +468,10 @@ impl Metadata {
         &self.file_path
     }
 
+    /// Go's `strings.ToLower(strings.TrimPrefix(path.Ext(filePath), "."))`: the `path` package, so only `/`
+    /// separates (a `\` in a Unix file name is part of the name).
     pub fn suffix(&self) -> String {
-        let normalized = self.file_path.replace('\\', "/");
-        let fname = normalized.rsplit('/').next().unwrap_or(&normalized);
+        let fname = self.file_path.rsplit('/').next().unwrap_or(&self.file_path);
         match fname.rfind('.') {
             Some(idx) => fname[idx + 1..].to_ascii_lowercase(),
             None => String::new(),
@@ -1116,11 +1131,9 @@ fn sanitize_tag_value(conf: &TagConf, value: &str) -> String {
             }
         }
         TagType::Float => {
-            if parse_nullable_float(val).is_some() {
-                val.to_string()
-            } else {
-                String::new()
-            }
+            // Go keeps any value `strconv.ParseFloat` accepts, NaN and Inf included; only reading the
+            // number (`nullableFloat`) drops those later.
+            if go_parse_float_ok(val) { val.to_string() } else { String::new() }
         }
         TagType::Uuid => canonical_uuid(val).unwrap_or_default(),
         TagType::String | TagType::Pair => val.to_string(),
@@ -1158,6 +1171,17 @@ pub fn date_year(date: &str) -> i32 {
         return 0;
     }
     date[..4].parse::<i32>().unwrap_or(0)
+}
+
+/// Whether Go's `strconv.ParseFloat(s, 64)` returns no error: decimal numbers, `inf`/`infinity`/`nan` in any
+/// case (with a sign for the infinities), but not a finite literal too large for a float64 (`ErrRange`).
+pub fn go_parse_float_ok(s: &str) -> bool {
+    let Ok(v) = s.parse::<f64>() else { return false };
+    if v.is_finite() || v.is_nan() {
+        return true;
+    }
+    let word = s.trim_start_matches(['+', '-']).to_ascii_lowercase();
+    word == "inf" || word == "infinity"
 }
 
 fn parse_nullable_float(s: &str) -> Option<f64> {

@@ -1,8 +1,10 @@
 //! CLI subcommands for `sonus-server`:
-//! - `sonus-server scan-compare --db <navidrome.db> --music <dir> [--config <navidrome.toml>] [--library-id <1>] [--path-sep auto|unix|windows] [--threads <N>] [--json] [--strict] [--max-diffs <N>] [--keep-temp-db <path>]`
+//! - `sonus-server scan-compare --db <navidrome.db> --music <dir> [--config <navidrome.toml>] [--library-id <1>] [--path-sep auto|unix|windows] [--threads <N>] [--json] [--lenient] [--go-formats-only] [--with-tak-tta] [--max-diffs <N>] [--keep-temp-db <new-file>]`
 //! - `sonus-server inspect-tags <audio-file> [--config <navidrome.toml>] [--library-id <1>]`
 //!
-//! Both subcommands are strictly read-only on their inputs (database and music folder).
+//! Both subcommands are strictly read-only on their inputs (database and music folder). The only file
+//! `scan-compare` ever creates outside its private temporary directory is `--keep-temp-db`, which must be
+//! a new file outside the input database's folder and the music folder.
 
 use std::ffi::OsString;
 use std::fs;
@@ -11,12 +13,13 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::json;
 
-use super::compare::compare_databases;
+use super::compare::{ExitPolicy, compare_databases};
 use super::config::{FolderIdStyle, ScannerConfig};
 use super::mappings::TagMappings;
 use super::metadata::{FileMeta, Metadata, folder_id};
 use super::tags::extract_from_path;
-use super::tempdb::{ReadOnlyInputDb, make_temp_dir, scan_into_temp_db};
+use super::tempdb::{ReadOnlyInputDb, make_temp_dir_outside, scan_into_temp_db};
+use super::walk::FormatPolicy;
 
 pub const CMD_SCAN_COMPARE: &str = "scan-compare";
 pub const CMD_INSPECT_TAGS: &str = "inspect-tags";
@@ -46,10 +49,15 @@ fn scan_compare_usage() -> String {
        --path-sep <mode>       Folder ID separator: auto | unix | windows (default: auto)\n\
        --threads <n>           Worker threads for tag reading (default: CPU count)\n\
        --json                  Output machine-readable JSON report\n\
-       --strict                Exit non-zero on any unexpected column diff (not only ID/fatal diffs)\n\
+       --lenient               Exit 0 when only column values differ (the old default; IDs and rows still count)\n\
+       --strict                Accepted for compatibility: strict is the default\n\
+       --go-formats-only       Walk only what the frozen Go walks (no .dff), so zero differences can be required\n\
+       --with-tak-tta          Also import .tak and walk/import .tta (not yet decided by the owner; off by default)\n\
+       --go-reads-dff          The Go DB comes from a Navidrome that reads .dff (mime_types.yaml overlay): hold DFF to Go\n\
        --max-diffs <n>         Max detailed diffs to print in text mode (default: 100)\n\
-       --keep-temp-db <path>   Write temporary Rust scan DB to <path> and keep it after exit\n\
-       --help, -h              Show this help message"
+       --keep-temp-db <path>   Keep the Rust scan database at <path>: a new file, outside the input DB's folder and --music\n\
+       --help, -h              Show this help message\n\
+     Exit codes: 0 = no differences except allow-listed EXPECTED ones; 1 = differences; 2 = could not compare."
         .to_string()
 }
 
@@ -61,7 +69,8 @@ fn run_scan_compare(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -
     let mut folder_id_style = FolderIdStyle::Auto;
     let mut threads: usize = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut json_mode = false;
-    let mut strict = false;
+    let mut exit_policy = ExitPolicy::Strict;
+    let mut policy = FormatPolicy::default();
     let mut max_diffs: usize = 100;
     let mut keep_temp_db: Option<PathBuf> = None;
 
@@ -103,7 +112,11 @@ fn run_scan_compare(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -
                 threads = v.parse::<usize>().map_err(|_| format!("invalid --threads: {v}"))?.max(1);
             }
             "--json" => json_mode = true,
-            "--strict" => strict = true,
+            "--strict" => exit_policy = ExitPolicy::Strict,
+            "--lenient" => exit_policy = ExitPolicy::Lenient,
+            "--go-formats-only" => policy.go_formats_only = true,
+            "--with-tak-tta" => policy.with_tak_tta = true,
+            "--go-reads-dff" => policy.go_reads_dff = true,
             "--max-diffs" => {
                 i += 1;
                 let v = args.get(i).ok_or("--max-diffs requires an integer")?.to_string_lossy();
@@ -117,6 +130,9 @@ fn run_scan_compare(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -
         }
         i += 1;
     }
+    if policy.go_formats_only && (policy.with_tak_tta || policy.go_reads_dff) {
+        return Err("--go-formats-only contradicts --with-tak-tta and --go-reads-dff".to_string());
+    }
 
     let db_path = db_path.ok_or_else(|| format!("missing required --db\n\n{}", scan_compare_usage()))?;
     let music_path = music_path.ok_or_else(|| format!("missing required --music\n\n{}", scan_compare_usage()))?;
@@ -124,19 +140,29 @@ fn run_scan_compare(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -
     let mut cfg = ScannerConfig::load(config_path.as_deref(), env)?;
     cfg.folder_id_style = folder_id_style;
 
+    // Nothing is ever written inside these: the input database's folder and the music folder.
+    let db_dir = fs::canonicalize(&db_path)
+        .map_err(|e| format!("input database {}: {e}", db_path.display()))?
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("input database has no folder: {}", db_path.display()))?;
+    let music_dir = fs::canonicalize(&music_path).map_err(|e| format!("music folder {}: {e}", music_path.display()))?;
+    let forbidden = [db_dir.clone(), music_dir.clone()];
+
+    // The only file created outside the private temp dir: checked, then created new (never replaced).
+    let keep = match &keep_temp_db {
+        Some(p) => Some(create_keep_db_file(p, &db_path, &forbidden)?),
+        None => None,
+    };
+
     // Open input DB strictly read-only (never writes a byte to input DB or its folder)
-    let input_db = ReadOnlyInputDb::open(&db_path)?;
+    let input_db = ReadOnlyInputDb::open(&db_path, &forbidden)?;
 
     // Create temp DB outside input DB and music folder
-    let (temp_dir_guard, temp_db_path) = match keep_temp_db {
-        Some(p) => {
-            if p.exists() {
-                fs::remove_file(&p).map_err(|e| format!("remove existing {}: {e}", p.display()))?;
-            }
-            (None, p)
-        }
+    let (temp_dir_guard, temp_db_path) = match keep {
+        Some(p) => (None, p),
         None => {
-            let dir = make_temp_dir("sonus-scan-compare")?;
+            let dir = make_temp_dir_outside("sonus-scan-compare", &forbidden)?;
             let p = dir.join("rust-scan.db");
             (Some(dir), p)
         }
@@ -155,13 +181,57 @@ fn run_scan_compare(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -
 
     let mut temp_conn = Connection::open(&temp_db_path).map_err(|e| format!("create temp DB {}: {e}", temp_db_path.display()))?;
 
-    let stats = scan_into_temp_db(&input_db.conn, &mut temp_conn, &music_path, library_id, &cfg, threads)?;
+    let stats = scan_into_temp_db(&input_db.conn, &mut temp_conn, &music_path, library_id, &cfg, threads, policy)?;
     let report = compare_databases(&input_db.conn, &temp_conn, stats)?;
 
-    let exit_code = if !report.is_id_clean() || (strict && report.total_column_diffs() > 0) { 1 } else { 0 };
+    let exit_code = if report.passes(exit_policy) { 0 } else { 1 };
 
-    let output = if json_mode { serde_json::to_string_pretty(&report.to_json()).map_err(|e| e.to_string())? } else { report.format_text(max_diffs) };
+    let output = if json_mode {
+        serde_json::to_string_pretty(&report.to_json(exit_policy)).map_err(|e| e.to_string())?
+    } else {
+        report.format_text(max_diffs, exit_policy)
+    };
     Ok((output, exit_code))
+}
+
+/// Checks `--keep-temp-db` and creates it as a new, empty file (`create_new`: an existing file is an
+/// error, never deleted or overwritten). Refused: the input database itself or its `-wal`/`-shm`/`-journal`,
+/// anything inside the input database's folder, anything inside the music folder.
+pub fn create_keep_db_file(keep: &Path, input_db: &Path, forbidden: &[PathBuf]) -> Result<PathBuf, String> {
+    let name = keep.file_name().ok_or_else(|| format!("--keep-temp-db needs a file name: {}", keep.display()))?;
+    let parent = match keep.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let canon_parent = fs::canonicalize(&parent).map_err(|e| format!("--keep-temp-db folder {}: {e}", parent.display()))?;
+    let target = canon_parent.join(name);
+
+    let canon_db = fs::canonicalize(input_db).map_err(|e| format!("input database {}: {e}", input_db.display()))?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut s = canon_db.as_os_str().to_os_string();
+        s.push(suffix);
+        if target.as_os_str() == s {
+            return Err(format!(
+                "--keep-temp-db {} is the input database{}",
+                keep.display(),
+                if suffix.is_empty() { String::new() } else { format!("'s {suffix}") }
+            ));
+        }
+    }
+    for f in forbidden {
+        let canon_f = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+        if target.starts_with(&canon_f) {
+            return Err(format!("--keep-temp-db {} is inside {}, which scan-compare never writes to", keep.display(), f.display()));
+        }
+    }
+    fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("--keep-temp-db {} already exists; name a new file (it is never overwritten)", keep.display())
+        } else {
+            format!("--keep-temp-db {}: {e}", keep.display())
+        }
+    })?;
+    Ok(target)
 }
 
 fn run_inspect_tags(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result<(String, u8), String> {
@@ -205,8 +275,8 @@ fn run_inspect_tags(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -
 
     let fs_meta = fs::metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     let mod_t = fs_meta.modified().ok().map(chrono::DateTime::<chrono::Local>::from).unwrap_or_else(chrono::Local::now);
-    let birth_t = fs_meta.created().ok().map(chrono::DateTime::<chrono::Local>::from).unwrap_or(mod_t);
-    let file_meta = FileMeta { size: fs_meta.len() as i64, mod_time: mod_t, birth_time: birth_t };
+    let birth = fs_meta.created().ok().map(chrono::DateTime::<chrono::Local>::from);
+    let file_meta = FileMeta { size: fs_meta.len() as i64, mod_time: mod_t, birth_time: birth.unwrap_or(mod_t), birth_time_known: birth.is_some() };
 
     let rel = rel_override.unwrap_or_else(|| Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("track").to_string());
     let dir_rel = match rel.rfind('/') {

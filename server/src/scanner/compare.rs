@@ -1,23 +1,26 @@
 //! Table-by-table, row-by-row, column-by-column comparison engine between a frozen Go Navidrome
 //! SQLite DB (read-only) and the Rust scanner's temporary SQLite DB.
 //!
-//! Classifies every discrepancy as:
-//! - `IdDiff` (FATAL): any mismatch in deterministic Option A IDs (`folder.id`, `folder.parent_id`,
-//!   `media_file.pid`, `media_file.album_id`, `media_file.artist_id`, `media_file.album_artist_id`,
-//!   `media_file.folder_id`, `album.id`, `album.album_artist_id`, `album.folder_ids`, `artist.id`,
-//!   `tag.id`, or join-table ID sets).
-//! - `Fatal`: missing/extra non-DFF rows.
-//! - `ColumnDiff`: unexpected value difference on a non-ID column.
-//! - `Expected`: known, documented intentional/library differences (e.g. newly ingested `.dff` files,
-//!   TagLib reporting `bit_depth = 16` for lossy M4A AAC vs lofty `NULL`, ±0.02s duration / ±2 kbps
-//!   bitrate rounding, historical empty `codec` column, or OS-dependent `folder.hash`).
+//! Every difference is one of:
+//! - `IdDiff`: a deterministic Option A ID differs (`folder.id`/`parent_id`, `media_file.pid`/`album_id`/
+//!   `artist_id`/`album_artist_id`/`folder_id`, `album.id`/`album_artist_id`/`folder_ids`, `artist.id`,
+//!   `tag.id`, join-table rows).
+//! - `Fatal`: a row exists on one side only, or a key is duplicated.
+//! - `ColumnDiff`: any other value differs. There are no tolerances: durations, bit rates and bit depths
+//!   must be what Go wrote.
+//! - `Expected`: the difference matches one entry of [`ALLOW_LIST`] (a table, a column and a cause), and
+//!   the cause's condition was checked for that row. Nothing else is ever expected.
+//!
+//! The exit code is strict by default: anything but `Expected` fails ([`ExitPolicy::Strict`]).
+//! [`ExitPolicy::Lenient`] (`--lenient`) is the step-1 behaviour: only IDs and rows fail.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 
-use super::tempdb::ScanStats;
+use super::tempdb::{GOVIEW_ALBUM_TABLE, ScanStats, folder_row_key};
+use super::walk::FormatPolicy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -38,9 +41,120 @@ impl Severity {
     }
 }
 
+/// Why a difference may be expected. Each cause is checked against the row before it is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Cause {
+    /// The row exists only because of files Go never imports (`.dff`; `.tak`/`.tta` with `--with-tak-tta`).
+    NewFormatRow,
+    /// An aggregate of a row Go also has grows by what the new-format files add; the same aggregate
+    /// computed without them equals Go's value exactly.
+    NewFormatAggregate,
+    /// `media_file.codec`: Go's row is `""` (written before the `codec` column existed and never rescanned),
+    /// Rust's is a codec TagLib writes (`MP3`, `AAC`, `ALAC`, `WMA*`, `MPC*`) for a file of that format.
+    StaleCodec,
+    /// The file has no birth time on disk: Go wrote the time of its own scan there, which no later scan
+    /// can reproduce.
+    BirthTimeUnknown,
+    /// `album.created_at` of an album spread over several folders: Go keeps the value from whichever of those
+    /// folders it stored first, and its folder workers run concurrently; Go's value is the oldest birth time
+    /// of the album's tracks in one of its folders.
+    FolderOrder,
+}
+
+impl Cause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NewFormatRow => "new-format-row",
+            Self::NewFormatAggregate => "new-format-aggregate",
+            Self::StaleCodec => "stale-codec",
+            Self::BirthTimeUnknown => "birth-time-unknown",
+            Self::FolderOrder => "folder-order",
+        }
+    }
+}
+
+/// One allowed (table, column, cause).
+#[derive(Debug, Clone, Copy)]
+pub struct AllowRule {
+    pub table: &'static str,
+    pub column: &'static str,
+    pub cause: Cause,
+    pub why: &'static str,
+}
+
+const NEW_ROW: &str = "only exists because of files Go never imports (DFF, owner decision 2026-11-29; TAK/TTA only with --with-tak-tta)";
+const NEW_AGG: &str = "aggregate grows by what new-format files add; the same aggregate without them equals Go's value";
+
+/// The complete list of differences `scan-compare` accepts. Everything else fails the run (strict).
+/// For the owner to review (`docs/scanner.md` §7, decision 9).
+pub const ALLOW_LIST: &[AllowRule] = &[
+    AllowRule { table: "media_file", column: "<row>", cause: Cause::NewFormatRow, why: NEW_ROW },
+    AllowRule { table: "media_file_artists", column: "<link>", cause: Cause::NewFormatRow, why: NEW_ROW },
+    AllowRule { table: "media_file_tags", column: "<link>", cause: Cause::NewFormatRow, why: NEW_ROW },
+    AllowRule { table: "album", column: "<row>", cause: Cause::NewFormatRow, why: NEW_ROW },
+    AllowRule { table: "album_artists", column: "<link>", cause: Cause::NewFormatRow, why: NEW_ROW },
+    AllowRule { table: "album_tags", column: "<link>", cause: Cause::NewFormatRow, why: NEW_ROW },
+    AllowRule { table: "artist", column: "<row>", cause: Cause::NewFormatRow, why: NEW_ROW },
+    AllowRule { table: "library_artist", column: "<row>", cause: Cause::NewFormatRow, why: NEW_ROW },
+    AllowRule { table: "tag/library_tag", column: "<row>", cause: Cause::NewFormatRow, why: NEW_ROW },
+    AllowRule { table: "folder", column: "<row>", cause: Cause::NewFormatRow, why: NEW_ROW },
+    AllowRule { table: "folder", column: "num_audio_files", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "folder", column: "hash", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "album", column: "song_count", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "album", column: "duration", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "album", column: "size", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "album", column: "discs", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "album", column: "folder_ids", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "album", column: "min_year", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "album", column: "max_year", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "album", column: "min_original_year", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "album", column: "max_original_year", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "album", column: "created_at", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "album", column: "updated_at", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "library_artist", column: "stats", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "tag/library_tag", column: "album_count", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "tag/library_tag", column: "media_file_count", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "library", column: "total_songs", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "library", column: "total_albums", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "library", column: "total_artists", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "library", column: "total_folders", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "library", column: "total_files", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "library", column: "total_size", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule { table: "library", column: "total_duration", cause: Cause::NewFormatAggregate, why: NEW_AGG },
+    AllowRule {
+        table: "media_file",
+        column: "codec",
+        cause: Cause::StaleCodec,
+        why: "Go's row predates the codec column and was never rescanned; Go's scan of the file now writes Rust's value",
+    },
+    AllowRule { table: "media_file", column: "birth_time", cause: Cause::BirthTimeUnknown, why: "no birth time on disk; Go wrote its scan time" },
+    AllowRule { table: "album", column: "created_at", cause: Cause::BirthTimeUnknown, why: "a track has no birth time on disk; Go wrote its scan time" },
+    AllowRule {
+        table: "album",
+        column: "created_at",
+        cause: Cause::FolderOrder,
+        why: "an album in several folders: Go keeps the created_at of the folder it stored first (its folder workers run concurrently)",
+    },
+];
+
+/// Whether `(table, column, cause)` is on [`ALLOW_LIST`].
+pub fn is_allowed(table: &str, column: &str, cause: Cause) -> bool {
+    ALLOW_LIST.iter().any(|r| r.table == table && r.column == column && r.cause == cause)
+}
+
+/// How differences turn into the exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitPolicy {
+    /// Default: anything not on the allow-list fails.
+    Strict,
+    /// `--lenient`: only ID differences and missing/extra/duplicate rows fail.
+    Lenient,
+}
+
 #[derive(Debug, Clone)]
 pub struct DiffEntry {
     pub severity: Severity,
+    pub cause: Option<Cause>,
     pub table: String,
     pub row_key: String,
     pub column: String,
@@ -88,24 +202,48 @@ impl CompareReport {
         self.total_id_diffs() == 0 && self.total_fatal_diffs() == 0
     }
 
-    pub fn to_json(&self) -> Value {
+    /// Whether the run passes under `policy`.
+    pub fn passes(&self, policy: ExitPolicy) -> bool {
+        self.is_id_clean() && (policy == ExitPolicy::Lenient || self.total_column_diffs() == 0)
+    }
+
+    /// Allow-list entries that matched, with counts.
+    pub fn expected_by_rule(&self) -> BTreeMap<(String, String, Cause), usize> {
+        let mut out = BTreeMap::new();
+        for d in self.diffs.iter().filter(|d| d.severity == Severity::Expected) {
+            if let Some(c) = d.cause {
+                *out.entry((d.table.clone(), d.column.clone(), c)).or_insert(0) += 1;
+            }
+        }
+        out
+    }
+
+    pub fn to_json(&self, policy: ExitPolicy) -> Value {
         let mut by_col: BTreeMap<String, usize> = BTreeMap::new();
         for d in &self.diffs {
             *by_col.entry(format!("{}.{} [{}]", d.table, d.column, d.severity.as_str())).or_insert(0) += 1;
         }
         json!({
-            "ok": self.is_id_clean(),
+            "ok": self.passes(policy),
+            "exit_policy": match policy { ExitPolicy::Strict => "strict", ExitPolicy::Lenient => "lenient" },
             "summary": {
                 "library_id": self.stats.library_id,
                 "folder_id_style": format!("{:?}", self.stats.folder_id_style),
+                "with_tak_tta": self.stats.policy.with_tak_tta,
+                "go_formats_only": self.stats.policy.go_formats_only,
+                "go_reads_dff": self.stats.policy.go_reads_dff,
                 "folders_scanned": self.stats.folders_scanned,
                 "files_discovered": self.stats.files_discovered,
                 "tracks_imported": self.stats.tracks_imported,
                 "tracks_failed": self.stats.tracks_failed,
+                "not_imported": self.stats.not_imported.len(),
                 "albums_created": self.stats.albums_created,
                 "artists_created": self.stats.artists_created,
                 "tags_created": self.stats.tags_created,
                 "skipped_symlinks": self.stats.skipped_symlinks,
+                "non_utf8_names": self.stats.non_utf8_names,
+                "purged_empty_folders": self.stats.purged_empty_folders,
+                "birth_time_unknown": self.stats.birth_time_unknown.len(),
                 "id_diffs": self.total_id_diffs(),
                 "fatal_diffs": self.total_fatal_diffs(),
                 "column_diffs": self.total_column_diffs(),
@@ -117,6 +255,8 @@ impl CompareReport {
                     "total": self.stats.total_elapsed.as_secs_f64() * 1000.0,
                 }
             },
+            "allow_list": ALLOW_LIST.iter().map(|r| json!({"table": r.table, "column": r.column, "cause": r.cause.as_str(), "why": r.why})).collect::<Vec<_>>(),
+            "expected_by_rule": self.expected_by_rule().iter().map(|((t, c, cause), n)| json!({"table": t, "column": c, "cause": cause.as_str(), "count": n})).collect::<Vec<_>>(),
             "tables": self.tables.iter().map(|t| json!({
                 "table": t.table,
                 "go_rows": t.go_rows,
@@ -128,8 +268,11 @@ impl CompareReport {
             })).collect::<Vec<_>>(),
             "diff_counts_by_column": by_col,
             "failed_files": self.stats.failed_files.iter().map(|(p, e)| json!({"path": p, "error": e})).collect::<Vec<_>>(),
+            "not_imported_files": self.stats.not_imported,
+            "warnings": self.stats.warnings,
             "diffs": self.diffs.iter().map(|d| json!({
                 "severity": d.severity.as_str(),
+                "cause": d.cause.map(Cause::as_str),
                 "table": d.table,
                 "row": d.row_key,
                 "column": d.column,
@@ -140,13 +283,30 @@ impl CompareReport {
         })
     }
 
-    pub fn format_text(&self, max_diffs: usize) -> String {
+    pub fn format_text(&self, max_diffs: usize, policy: ExitPolicy) -> String {
         let mut out = String::new();
         out.push_str("=== Sonus Rust Scanner vs Go Navidrome DB Comparison ===\n");
-        out.push_str(&format!("Library ID: {} | Folder ID style: {:?}\n", self.stats.library_id, self.stats.folder_id_style));
         out.push_str(&format!(
-            "Scanned: {} folders, {} audio files discovered, {} imported, {} failed/skipped, {} skipped symlinks\n",
-            self.stats.folders_scanned, self.stats.files_discovered, self.stats.tracks_imported, self.stats.tracks_failed, self.stats.skipped_symlinks
+            "Library ID: {} | Folder ID style: {:?} | formats: {}\n",
+            self.stats.library_id,
+            self.stats.folder_id_style,
+            if self.stats.policy.go_formats_only {
+                "Go's only"
+            } else if self.stats.policy.with_tak_tta {
+                "Go's + DFF + TAK/TTA"
+            } else {
+                "Go's + DFF"
+            }
+        ));
+        out.push_str(&format!(
+            "Scanned: {} folders, {} audio files discovered, {} imported, {} failed, {} counted but not imported (as Go), {} skipped symlinks, {} names not valid Unicode\n",
+            self.stats.folders_scanned,
+            self.stats.files_discovered,
+            self.stats.tracks_imported,
+            self.stats.tracks_failed,
+            self.stats.not_imported.len(),
+            self.stats.skipped_symlinks,
+            self.stats.non_utf8_names
         ));
         out.push_str(&format!(
             "Timing: total={:.1}ms (walk={:.1}ms, tags={:.1}ms, persist={:.1}ms)\n\n",
@@ -175,12 +335,26 @@ impl CompareReport {
             self.total_expected_diffs()
         ));
         out.push_str(&format!(
-            "VERDICT: {}\n",
-            if self.is_id_clean() { "PASS (zero deterministic ID differences)" } else { "FAIL (deterministic ID or fatal row differences detected)" }
+            "VERDICT ({}): {}\n",
+            if policy == ExitPolicy::Strict { "strict" } else { "lenient" },
+            if self.passes(policy) {
+                "PASS (no differences beyond the allow-list)"
+            } else if self.is_id_clean() {
+                "FAIL (column differences)"
+            } else {
+                "FAIL (ID or row differences)"
+            }
         ));
 
+        let expected = self.expected_by_rule();
+        if !expected.is_empty() {
+            out.push_str("\n--- Allow-listed (EXPECTED) differences, by rule ---\n");
+            for ((tbl, col, cause), cnt) in &expected {
+                out.push_str(&format!("  {tbl}.{col} [{}] ({cnt}x)\n", cause.as_str()));
+            }
+        }
+
         if !self.diffs.is_empty() {
-            // Group summary by (table, column, severity, reason)
             let mut grouped: BTreeMap<(String, String, String, String), usize> = BTreeMap::new();
             for d in &self.diffs {
                 *grouped.entry((d.severity.as_str().to_string(), d.table.clone(), d.column.clone(), d.reason.clone())).or_insert(0) += 1;
@@ -193,8 +367,9 @@ impl CompareReport {
             out.push_str(&format!("\n--- Detailed Differences (showing up to {max_diffs} of {}) ---\n", self.diffs.len()));
             for d in self.diffs.iter().take(max_diffs) {
                 out.push_str(&format!(
-                    "  [{}] {}.{} @ {} | go={} | rust={} ({})\n",
+                    "  [{}{}] {}.{} @ {} | go={} | rust={} ({})\n",
                     d.severity.as_str(),
+                    d.cause.map(|c| format!(":{}", c.as_str())).unwrap_or_default(),
                     d.table,
                     d.column,
                     d.row_key,
@@ -209,9 +384,21 @@ impl CompareReport {
         }
 
         if !self.stats.failed_files.is_empty() {
-            out.push_str("\n--- Files Skipped / Failed Tag Extraction ---\n");
+            out.push_str("\n--- Files whose tags could not be read ---\n");
             for (p, err) in &self.stats.failed_files {
                 out.push_str(&format!("  {p}: {err}\n"));
+            }
+        }
+        if !self.stats.not_imported.is_empty() {
+            out.push_str("\n--- Audio files counted but not imported (as Go does) ---\n");
+            for p in &self.stats.not_imported {
+                out.push_str(&format!("  {p}\n"));
+            }
+        }
+        if !self.stats.warnings.is_empty() {
+            out.push_str("\n--- Walk warnings ---\n");
+            for w in &self.stats.warnings {
+                out.push_str(&format!("  {w}\n"));
             }
         }
         out
@@ -228,12 +415,14 @@ fn truncate_display(s: &str, max_chars: usize) -> String {
 
 type RowMap = BTreeMap<String, String>;
 
+/// Rows keyed by `key_fn`, plus every key that occurs more than once (a duplicate is reported, never
+/// silently replaced by the later row).
 fn query_rows_by_key(
     conn: &Connection,
     sql: &str,
     params: &[&dyn rusqlite::ToSql],
     key_fn: impl Fn(&RowMap) -> String,
-) -> Result<BTreeMap<String, RowMap>, String> {
+) -> Result<(BTreeMap<String, RowMap>, Vec<String>), String> {
     let mut stmt = conn.prepare(sql).map_err(|e| format!("prepare `{sql}`: {e}"))?;
     let col_names: Vec<String> = stmt.column_names().iter().map(|s| (*s).to_string()).collect();
     let rows = stmt
@@ -248,12 +437,18 @@ fn query_rows_by_key(
         .map_err(|e| format!("query `{sql}`: {e}"))?;
 
     let mut out = BTreeMap::new();
+    let mut dups = Vec::new();
     for r in rows {
         let map = r.map_err(|e| e.to_string())?;
         let key = key_fn(&map);
-        out.insert(key, map);
+        match out.entry(key) {
+            std::collections::btree_map::Entry::Occupied(e) => dups.push(e.key().clone()),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(map);
+            }
+        }
     }
-    Ok(out)
+    Ok((out, dups))
 }
 
 fn value_to_string(v: rusqlite::types::ValueRef<'_>) -> String {
@@ -266,221 +461,173 @@ fn value_to_string(v: rusqlite::types::ValueRef<'_>) -> String {
     }
 }
 
+/// Collects differences for one table.
+struct Diffs<'a> {
+    out: &'a mut Vec<DiffEntry>,
+    table: &'static str,
+}
+
+impl Diffs<'_> {
+    fn push(&mut self, severity: Severity, row: &str, column: &str, go: &str, rust: &str, reason: impl Into<String>) {
+        self.out.push(DiffEntry {
+            severity,
+            cause: None,
+            table: self.table.into(),
+            row_key: row.into(),
+            column: column.into(),
+            go_value: go.into(),
+            rust_value: rust.into(),
+            reason: reason.into(),
+        });
+    }
+
+    /// An allow-listed difference: `Expected` only when `(table, column, cause)` is on [`ALLOW_LIST`].
+    fn expected(&mut self, cause: Cause, row: &str, column: &str, go: &str, rust: &str, reason: impl Into<String>) {
+        let allowed = is_allowed(self.table, column, cause);
+        self.out.push(DiffEntry {
+            severity: if allowed { Severity::Expected } else { Severity::ColumnDiff },
+            cause: allowed.then_some(cause),
+            table: self.table.into(),
+            row_key: row.into(),
+            column: column.into(),
+            go_value: go.into(),
+            rust_value: rust.into(),
+            reason: reason.into(),
+        });
+    }
+
+    fn duplicates(&mut self, side: &str, dups: &[String]) {
+        for k in dups {
+            self.push(
+                Severity::Fatal,
+                k,
+                "<row>",
+                if side == "Go" { "<DUPLICATE>" } else { "" },
+                if side == "Go" { "" } else { "<DUPLICATE>" },
+                format!("key occurs more than once in the {side} DB"),
+            );
+        }
+    }
+}
+
+/// What the new-format files (Go never imports them) touch, worked out from the Rust DB.
+#[derive(Default)]
+struct NewFormatCtx {
+    /// Lowercase suffixes treated as new formats.
+    suffixes: BTreeSet<String>,
+    track_paths: BTreeSet<String>,
+    /// Albums whose every track is a new-format track.
+    only_albums: BTreeSet<String>,
+    /// Albums with both kinds of tracks (their Go view is in `sonus_goview_album`).
+    shared_albums: BTreeSet<String>,
+    only_artists: BTreeSet<String>,
+    shared_artists: BTreeSet<String>,
+    only_tags: BTreeSet<String>,
+    shared_tags: BTreeSet<String>,
+}
+
+impl NewFormatCtx {
+    fn suffix_list(&self) -> String {
+        if self.suffixes.is_empty() { "''".to_string() } else { self.suffixes.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(",") }
+    }
+}
+
+fn collect_new_format(rust_conn: &Connection, lib_id: i32, policy: FormatPolicy) -> Result<NewFormatCtx, String> {
+    let mut ctx = NewFormatCtx::default();
+    for ext in ["dff", "tak", "tta"] {
+        if policy.imports_ext(ext) && policy.is_new_format_ext(ext) {
+            ctx.suffixes.insert(ext.into());
+        }
+    }
+    let is_new = |suffix: &str| ctx.suffixes.contains(&suffix.to_ascii_lowercase());
+
+    let mut album_kinds: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    let mut artist_kinds: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    let mut tag_kinds: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    let mut paths = BTreeSet::new();
+    let mark = |m: &mut BTreeMap<String, (bool, bool)>, id: String, new: bool| {
+        let e = m.entry(id).or_insert((false, false));
+        if new {
+            e.0 = true;
+        } else {
+            e.1 = true;
+        }
+    };
+    {
+        let mut stmt = rust_conn.prepare("SELECT path, album_id, suffix FROM media_file WHERE library_id = ?1 AND missing = 0").map_err(|e| e.to_string())?;
+        for r in
+            stmt.query_map([lib_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))).map_err(|e| e.to_string())?
+        {
+            let (p, aid, suffix) = r.map_err(|e| e.to_string())?;
+            let new = is_new(&suffix);
+            if new {
+                paths.insert(p);
+            }
+            mark(&mut album_kinds, aid, new);
+        }
+    }
+    {
+        let mut stmt = rust_conn
+            .prepare("SELECT mf.suffix, mfa.artist_id FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id WHERE mf.library_id = ?1")
+            .map_err(|e| e.to_string())?;
+        for r in stmt.query_map([lib_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|e| e.to_string())? {
+            let (suffix, aid) = r.map_err(|e| e.to_string())?;
+            mark(&mut artist_kinds, aid, is_new(&suffix));
+        }
+    }
+    {
+        let mut stmt = rust_conn
+            .prepare(
+                "SELECT mf.suffix, jt.value FROM media_file mf, json_tree(mf.tags, '$') jt WHERE mf.library_id = ?1 AND jt.atom IS NOT NULL AND jt.key = 'id'",
+            )
+            .map_err(|e| e.to_string())?;
+        for r in stmt.query_map([lib_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|e| e.to_string())? {
+            let (suffix, tid) = r.map_err(|e| e.to_string())?;
+            mark(&mut tag_kinds, tid, is_new(&suffix));
+        }
+    }
+    ctx.track_paths = paths;
+    for (id, (new, old)) in album_kinds {
+        match (new, old) {
+            (true, false) => ctx.only_albums.insert(id),
+            (true, true) => ctx.shared_albums.insert(id),
+            _ => false,
+        };
+    }
+    for (id, (new, old)) in artist_kinds {
+        match (new, old) {
+            (true, false) => ctx.only_artists.insert(id),
+            (true, true) => ctx.shared_artists.insert(id),
+            _ => false,
+        };
+    }
+    for (id, (new, old)) in tag_kinds {
+        match (new, old) {
+            (true, false) => ctx.only_tags.insert(id),
+            (true, true) => ctx.shared_tags.insert(id),
+            _ => false,
+        };
+    }
+    Ok(ctx)
+}
+
 /// Runs the complete table-by-table, row-by-row, column-by-column comparison.
 pub fn compare_databases(go_conn: &Connection, rust_conn: &Connection, stats: ScanStats) -> Result<CompareReport, String> {
     let lib_id = stats.library_id;
     let mut diffs = Vec::<DiffEntry>::new();
     let mut tables = Vec::<TableSummary>::new();
+    let nf = collect_new_format(rust_conn, lib_id, stats.policy)?;
 
-    // 1. folder (keyed by path + "/" + name)
-    compare_folder(go_conn, rust_conn, lib_id, &mut diffs, &mut tables)?;
-
-    // 2. media_file (keyed by path) + collect Go/Rust expected-delta paths (DFF/TAK/TTA & Go-imported corrupt 0s files)
-    let failed_paths: BTreeSet<String> = stats.failed_files.iter().map(|(p, _)| p.clone()).collect();
-    let (extra_rust_paths, go_corrupt_paths) = compare_media_file(go_conn, rust_conn, lib_id, &failed_paths, &mut diffs, &mut tables)?;
-
-    // Collect IDs introduced or touched by expected format/corrupt deltas so downstream album/artist/tag
-    // counts aren't misclassified as ID/fatal bugs while all real mismatches stay FATAL/ID_DIFF.
-    let delta_ctx = collect_expected_delta_ids(go_conn, rust_conn, lib_id, &extra_rust_paths, &go_corrupt_paths)?;
-
-    // 3. album (keyed by id)
-    compare_album(go_conn, rust_conn, lib_id, &delta_ctx, &mut diffs, &mut tables)?;
-
-    // 4. artist (keyed by id, scoped to library_artist)
-    compare_artist(go_conn, rust_conn, lib_id, &delta_ctx, &mut diffs, &mut tables)?;
-
-    // 5. library_artist (keyed by artist_id)
-    compare_library_artist(go_conn, rust_conn, lib_id, &delta_ctx, &mut diffs, &mut tables)?;
-
-    // 6. tag & library_tag (scoped to library_tag)
-    compare_tags(go_conn, rust_conn, lib_id, &delta_ctx, &mut diffs, &mut tables)?;
-
-    // 7. Join tables: media_file_artists, album_artists, media_file_tags, album_tags
-    compare_join_tables(go_conn, rust_conn, lib_id, &extra_rust_paths, &go_corrupt_paths, &delta_ctx, &mut diffs, &mut tables)?;
-
-    // 8. library aggregate stats
-    let has_expected_track_deltas = !extra_rust_paths.is_empty() || !go_corrupt_paths.is_empty();
-    compare_library(go_conn, rust_conn, lib_id, has_expected_track_deltas, &mut diffs, &mut tables)?;
+    compare_folder(go_conn, rust_conn, lib_id, &stats, &mut diffs, &mut tables)?;
+    compare_media_file(go_conn, rust_conn, lib_id, &stats, &nf, &mut diffs, &mut tables)?;
+    compare_album(go_conn, rust_conn, lib_id, &stats, &nf, &mut diffs, &mut tables)?;
+    compare_artist(go_conn, rust_conn, lib_id, &nf, &mut diffs, &mut tables)?;
+    compare_library_artist(go_conn, rust_conn, lib_id, &nf, &mut diffs, &mut tables)?;
+    compare_tags(go_conn, rust_conn, lib_id, &nf, &mut diffs, &mut tables)?;
+    compare_join_tables(go_conn, rust_conn, lib_id, &nf, &mut diffs, &mut tables)?;
+    compare_library(go_conn, rust_conn, lib_id, &stats, &nf, &mut diffs, &mut tables)?;
 
     Ok(CompareReport { stats, tables, diffs })
-}
-
-#[derive(Default)]
-struct DffContext {
-    album_ids: BTreeSet<String>,
-    artist_ids: BTreeSet<String>,
-    tag_ids: BTreeSet<String>,
-    /// Albums/artists/tags that ALSO contain shared tracks, so their aggregate counts/sizes change
-    shared_album_ids: BTreeSet<String>,
-    shared_artist_ids: BTreeSet<String>,
-    shared_tag_ids: BTreeSet<String>,
-    /// Albums/artists/tags present in Go solely because Go imported 0-second corrupt/empty files
-    go_corrupt_album_ids: BTreeSet<String>,
-    go_corrupt_artist_ids: BTreeSet<String>,
-    go_corrupt_tag_ids: BTreeSet<String>,
-}
-
-fn collect_expected_delta_ids(
-    go_conn: &Connection,
-    rust_conn: &Connection,
-    lib_id: i32,
-    extra_rust_paths: &BTreeSet<String>,
-    go_corrupt_paths: &BTreeSet<String>,
-) -> Result<DffContext, String> {
-    let mut ctx = DffContext::default();
-
-    if !extra_rust_paths.is_empty() {
-        let mut non_extra_albums = BTreeSet::new();
-        let mut extra_albums = BTreeSet::new();
-        let mut non_extra_artists = BTreeSet::new();
-        let mut extra_artists = BTreeSet::new();
-        let mut non_extra_tags = BTreeSet::new();
-        let mut extra_tags = BTreeSet::new();
-
-        {
-            let mut stmt = rust_conn.prepare("SELECT path, album_id FROM media_file WHERE library_id = ?1").map_err(|e| e.to_string())?;
-            for r in stmt.query_map([lib_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|e| e.to_string())? {
-                let (p, aid) = r.map_err(|e| e.to_string())?;
-                if extra_rust_paths.contains(&p) {
-                    extra_albums.insert(aid);
-                } else {
-                    non_extra_albums.insert(aid);
-                }
-            }
-        }
-        {
-            let mut stmt = rust_conn
-                .prepare(
-                    "SELECT mf.path, mfa.artist_id FROM media_file_artists mfa
-                     JOIN media_file mf ON mf.id = mfa.media_file_id
-                     WHERE mf.library_id = ?1",
-                )
-                .map_err(|e| e.to_string())?;
-            for r in stmt.query_map([lib_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|e| e.to_string())? {
-                let (p, aid) = r.map_err(|e| e.to_string())?;
-                if extra_rust_paths.contains(&p) {
-                    extra_artists.insert(aid);
-                } else {
-                    non_extra_artists.insert(aid);
-                }
-            }
-        }
-        {
-            let mut stmt = rust_conn
-                .prepare(
-                    "SELECT mf.path, jt.value FROM media_file mf, json_tree(mf.tags, '$') jt
-                     WHERE mf.library_id = ?1 AND jt.atom IS NOT NULL AND jt.key = 'id'",
-                )
-                .map_err(|e| e.to_string())?;
-            for r in stmt.query_map([lib_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|e| e.to_string())? {
-                let (p, tid) = r.map_err(|e| e.to_string())?;
-                if extra_rust_paths.contains(&p) {
-                    extra_tags.insert(tid);
-                } else {
-                    non_extra_tags.insert(tid);
-                }
-            }
-        }
-
-        for id in extra_albums {
-            if non_extra_albums.contains(&id) {
-                ctx.shared_album_ids.insert(id);
-            } else {
-                ctx.album_ids.insert(id);
-            }
-        }
-        for id in extra_artists {
-            if non_extra_artists.contains(&id) {
-                ctx.shared_artist_ids.insert(id);
-            } else {
-                ctx.artist_ids.insert(id);
-            }
-        }
-        for id in extra_tags {
-            if non_extra_tags.contains(&id) {
-                ctx.shared_tag_ids.insert(id);
-            } else {
-                ctx.tag_ids.insert(id);
-            }
-        }
-    }
-
-    if !go_corrupt_paths.is_empty() {
-        let mut ok_albums = BTreeSet::new();
-        let mut bad_albums = BTreeSet::new();
-        let mut ok_artists = BTreeSet::new();
-        let mut bad_artists = BTreeSet::new();
-        let mut ok_tags = BTreeSet::new();
-        let mut bad_tags = BTreeSet::new();
-
-        {
-            let mut stmt = go_conn.prepare("SELECT path, album_id FROM media_file WHERE library_id = ?1 AND missing = 0").map_err(|e| e.to_string())?;
-            for r in stmt.query_map([lib_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|e| e.to_string())? {
-                let (p, aid) = r.map_err(|e| e.to_string())?;
-                if go_corrupt_paths.contains(&p) {
-                    bad_albums.insert(aid);
-                } else {
-                    ok_albums.insert(aid);
-                }
-            }
-        }
-        {
-            let mut stmt = go_conn
-                .prepare(
-                    "SELECT mf.path, mfa.artist_id FROM media_file_artists mfa
-                     JOIN media_file mf ON mf.id = mfa.media_file_id
-                     WHERE mf.library_id = ?1 AND mf.missing = 0",
-                )
-                .map_err(|e| e.to_string())?;
-            for r in stmt.query_map([lib_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|e| e.to_string())? {
-                let (p, aid) = r.map_err(|e| e.to_string())?;
-                if go_corrupt_paths.contains(&p) {
-                    bad_artists.insert(aid);
-                } else {
-                    ok_artists.insert(aid);
-                }
-            }
-        }
-        {
-            let mut stmt = go_conn
-                .prepare(
-                    "SELECT mf.path, jt.value FROM media_file mf, json_tree(mf.tags, '$') jt
-                     WHERE mf.library_id = ?1 AND mf.missing = 0 AND jt.atom IS NOT NULL AND jt.key = 'id'",
-                )
-                .map_err(|e| e.to_string())?;
-            for r in stmt.query_map([lib_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|e| e.to_string())? {
-                let (p, tid) = r.map_err(|e| e.to_string())?;
-                if go_corrupt_paths.contains(&p) {
-                    bad_tags.insert(tid);
-                } else {
-                    ok_tags.insert(tid);
-                }
-            }
-        }
-        for id in bad_albums {
-            if ok_albums.contains(&id) {
-                ctx.shared_album_ids.insert(id);
-            } else {
-                ctx.go_corrupt_album_ids.insert(id);
-            }
-        }
-        for id in bad_artists {
-            if ok_artists.contains(&id) {
-                ctx.shared_artist_ids.insert(id);
-            } else {
-                ctx.go_corrupt_artist_ids.insert(id);
-            }
-        }
-        for id in bad_tags {
-            if ok_tags.contains(&id) {
-                ctx.shared_tag_ids.insert(id);
-            } else {
-                ctx.go_corrupt_tag_ids.insert(id);
-            }
-        }
-    }
-
-    Ok(ctx)
 }
 
 fn push_table_summary(tables: &mut Vec<TableSummary>, diffs: &[DiffEntry], start_idx: usize, table: &str, go_rows: usize, rust_rows: usize) {
@@ -496,115 +643,97 @@ fn push_table_summary(tables: &mut Vec<TableSummary>, diffs: &[DiffEntry], start
     });
 }
 
-fn compare_folder(go_conn: &Connection, rust_conn: &Connection, lib_id: i32, diffs: &mut Vec<DiffEntry>, tables: &mut Vec<TableSummary>) -> Result<(), String> {
-    let start = diffs.len();
+fn compare_folder(
+    go_conn: &Connection,
+    rust_conn: &Connection,
+    lib_id: i32,
+    stats: &ScanStats,
+    out: &mut Vec<DiffEntry>,
+    tables: &mut Vec<TableSummary>,
+) -> Result<(), String> {
+    let start = out.len();
     let sql = "SELECT id, path, name, parent_id, num_audio_files, num_playlists, image_files, missing, hash
                FROM folder WHERE library_id = ?1 AND missing = 0";
-    let key_fn = |r: &RowMap| format!("{}/{}", r["path"], r["name"]);
-    let go_rows = query_rows_by_key(go_conn, sql, &[&lib_id], key_fn)?;
-    let rust_rows = query_rows_by_key(rust_conn, sql, &[&lib_id], key_fn)?;
+    let key_fn = |r: &RowMap| folder_row_key(&r["path"], &r["name"]);
+    let (go_rows, go_dups) = query_rows_by_key(go_conn, sql, &[&lib_id], key_fn)?;
+    let (rust_rows, rust_dups) = query_rows_by_key(rust_conn, sql, &[&lib_id], key_fn)?;
+    let mut d = Diffs { out, table: "folder" };
+    d.duplicates("Go", &go_dups);
+    d.duplicates("Rust", &rust_dups);
 
     let all_keys: BTreeSet<&String> = go_rows.keys().chain(rust_rows.keys()).collect();
     for key in all_keys {
+        let goview = stats.goview_folders.get(key.as_str());
         match (go_rows.get(key), rust_rows.get(key)) {
             (Some(g), Some(r)) => {
                 for id_col in ["id", "parent_id"] {
                     if g[id_col] != r[id_col] {
-                        diffs.push(DiffEntry {
-                            severity: Severity::IdDiff,
-                            table: "folder".into(),
-                            row_key: key.clone(),
-                            column: id_col.into(),
-                            go_value: g[id_col].clone(),
-                            rust_value: r[id_col].clone(),
-                            reason: "folder deterministic ID mismatch".into(),
-                        });
+                        d.push(Severity::IdDiff, key, id_col, &g[id_col], &r[id_col], "folder deterministic ID mismatch");
                     }
                 }
                 if g["num_audio_files"] != r["num_audio_files"] {
-                    let g_n: i64 = g["num_audio_files"].parse().unwrap_or(0);
-                    let r_n: i64 = r["num_audio_files"].parse().unwrap_or(0);
-                    let sev = if r_n > g_n { Severity::Expected } else { Severity::ColumnDiff };
-                    diffs.push(DiffEntry {
-                        severity: sev,
-                        table: "folder".into(),
-                        row_key: key.clone(),
-                        column: "num_audio_files".into(),
-                        go_value: g["num_audio_files"].clone(),
-                        rust_value: r["num_audio_files"].clone(),
-                        reason: if sev == Severity::Expected {
-                            "Rust counts newly supported audio formats (e.g. .dff) in folder".into()
-                        } else {
-                            "audio file count mismatch".into()
-                        },
-                    });
+                    if goview.is_some_and(|gv| gv.num_audio_files.to_string() == g["num_audio_files"]) {
+                        d.expected(
+                            Cause::NewFormatAggregate,
+                            key,
+                            "num_audio_files",
+                            &g["num_audio_files"],
+                            &r["num_audio_files"],
+                            "Rust also counts the folder's new-format files; without them the count is Go's",
+                        );
+                    } else {
+                        d.push(Severity::ColumnDiff, key, "num_audio_files", &g["num_audio_files"], &r["num_audio_files"], "audio file count mismatch");
+                    }
+                }
+                if g["hash"] != r["hash"] {
+                    if goview.is_some_and(|gv| gv.hash == g["hash"]) {
+                        d.expected(
+                            Cause::NewFormatAggregate,
+                            key,
+                            "hash",
+                            &g["hash"],
+                            &r["hash"],
+                            "the hash lists the new-format files; without them it is Go's",
+                        );
+                    } else {
+                        d.push(
+                            Severity::ColumnDiff,
+                            key,
+                            "hash",
+                            &g["hash"],
+                            &r["hash"],
+                            "folder hash mismatch (Go would re-import the whole folder on its next scan)",
+                        );
+                    }
                 }
                 if g["num_playlists"] != r["num_playlists"] {
-                    diffs.push(DiffEntry {
-                        severity: Severity::ColumnDiff,
-                        table: "folder".into(),
-                        row_key: key.clone(),
-                        column: "num_playlists".into(),
-                        go_value: g["num_playlists"].clone(),
-                        rust_value: r["num_playlists"].clone(),
-                        reason: "playlist count mismatch".into(),
-                    });
+                    d.push(Severity::ColumnDiff, key, "num_playlists", &g["num_playlists"], &r["num_playlists"], "playlist count mismatch");
                 }
                 if !json_string_set_eq(&g["image_files"], &r["image_files"]) {
-                    diffs.push(DiffEntry {
-                        severity: Severity::ColumnDiff,
-                        table: "folder".into(),
-                        row_key: key.clone(),
-                        column: "image_files".into(),
-                        go_value: g["image_files"].clone(),
-                        rust_value: r["image_files"].clone(),
-                        reason: "image file list mismatch".into(),
-                    });
+                    d.push(Severity::ColumnDiff, key, "image_files", &g["image_files"], &r["image_files"], "image file list mismatch");
                 }
             }
-            (Some(g), None) => {
-                diffs.push(DiffEntry {
-                    severity: Severity::Fatal,
-                    table: "folder".into(),
-                    row_key: key.clone(),
-                    column: "<row>".into(),
-                    go_value: g["id"].clone(),
-                    rust_value: "<MISSING>".into(),
-                    reason: "folder present in Go DB but missing in Rust scan".into(),
-                });
-            }
+            (Some(g), None) => d.push(Severity::Fatal, key, "<row>", &g["id"], "<MISSING>", "folder present in Go DB but missing in Rust scan"),
             (None, Some(r)) => {
-                // Could be a DFF-only folder
-                let has_audio: i64 = r["num_audio_files"].parse().unwrap_or(0);
-                let sev = if has_audio > 0 { Severity::Expected } else { Severity::ColumnDiff };
-                diffs.push(DiffEntry {
-                    severity: sev,
-                    table: "folder".into(),
-                    row_key: key.clone(),
-                    column: "<row>".into(),
-                    go_value: "<MISSING>".into(),
-                    rust_value: r["id"].clone(),
-                    reason: "folder present only in Rust scan (e.g. DFF-only folder or newly non-empty)".into(),
-                });
+                // Go's garbage collector deletes a folder with nothing it counts that is nobody's parent:
+                // a folder holding only new-format files.
+                let go_would_purge =
+                    goview.is_some_and(|gv| gv.num_audio_files == 0) && r["num_playlists"] == "0" && json_string_set_eq(&r["image_files"], "[]");
+                if go_would_purge {
+                    d.expected(Cause::NewFormatRow, key, "<row>", "<MISSING>", &r["id"], "a folder holding only new-format files (Go deletes it as empty)");
+                } else {
+                    d.push(Severity::Fatal, key, "<row>", "<MISSING>", &r["id"], "folder present only in Rust scan");
+                }
             }
             (None, None) => {}
         }
     }
 
-    push_table_summary(tables, diffs, start, "folder", go_rows.len(), rust_rows.len());
+    push_table_summary(tables, out, start, "folder", go_rows.len(), rust_rows.len());
     Ok(())
 }
 
-fn compare_media_file(
-    go_conn: &Connection,
-    rust_conn: &Connection,
-    lib_id: i32,
-    failed_paths: &BTreeSet<String>,
-    diffs: &mut Vec<DiffEntry>,
-    tables: &mut Vec<TableSummary>,
-) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
-    let start = diffs.len();
-    let sql = "SELECT path, pid, album_id, artist_id, album_artist_id, folder_id,
+const MEDIA_FILE_SQL: &str = "SELECT path, pid, album_id, artist_id, album_artist_id, folder_id,
                       title, album, artist, album_artist, has_cover_art, track_number, disc_number,
                       year, size, suffix, duration, bit_rate, genre, compilation, full_text,
                       date, original_year, original_date, release_year, release_date,
@@ -615,15 +744,39 @@ fn compare_media_file(
                       mbz_album_type, mbz_album_comment, mbz_release_track_id, mbz_release_group_id,
                       channels, lyrics, sample_rate, tags, participants, explicit_status,
                       rg_album_gain, rg_album_peak, rg_track_gain, rg_track_peak,
-                      search_participants, search_normalized, codec, bpm, bit_depth
+                      search_participants, search_normalized, codec, bpm, bit_depth,
+                      updated_at, birth_time
                FROM media_file WHERE library_id = ?1 AND missing = 0";
-    let key_fn = |r: &RowMap| r["path"].clone();
-    let go_rows = query_rows_by_key(go_conn, sql, &[&lib_id], key_fn)?;
-    let rust_rows = query_rows_by_key(rust_conn, sql, &[&lib_id], key_fn)?;
 
-    let mut extra_rust_paths = BTreeSet::new();
-    let mut go_corrupt_paths = BTreeSet::new();
-    let all_keys: BTreeSet<&String> = go_rows.keys().chain(rust_rows.keys()).collect();
+/// Codecs TagLib (go-taglib's `extract_codec`) writes, by suffix.
+fn taglib_codec_for(suffix: &str, codec: &str) -> bool {
+    match suffix {
+        "mp3" | "mp2" | "mp1" => matches!(codec, "MP1" | "MP2" | "MP3"),
+        "m4a" | "m4b" | "mp4" | "alac" => matches!(codec, "AAC" | "ALAC"),
+        "aac" => codec == "AAC",
+        "wma" => matches!(codec, "WMA1" | "WMA2" | "WMA9Pro" | "WMA9Lossless"),
+        "mpc" => matches!(codec, "MPC7" | "MPC8"),
+        _ => false,
+    }
+}
+
+fn compare_media_file(
+    go_conn: &Connection,
+    rust_conn: &Connection,
+    lib_id: i32,
+    stats: &ScanStats,
+    nf: &NewFormatCtx,
+    out: &mut Vec<DiffEntry>,
+    tables: &mut Vec<TableSummary>,
+) -> Result<(), String> {
+    let start = out.len();
+    let key_fn = |r: &RowMap| r["path"].clone();
+    let (go_rows, go_dups) = query_rows_by_key(go_conn, MEDIA_FILE_SQL, &[&lib_id], key_fn)?;
+    let (rust_rows, rust_dups) = query_rows_by_key(rust_conn, MEDIA_FILE_SQL, &[&lib_id], key_fn)?;
+    let mut d = Diffs { out, table: "media_file" };
+    d.duplicates("Go", &go_dups);
+    d.duplicates("Rust", &rust_dups);
+    let failed: BTreeMap<&str, &str> = stats.failed_files.iter().map(|(p, e)| (p.as_str(), e.as_str())).collect();
 
     const ID_COLS: &[&str] = &["pid", "album_id", "artist_id", "album_artist_id", "folder_id"];
     const EXACT_COLS: &[&str] = &[
@@ -637,6 +790,8 @@ fn compare_media_file(
         "year",
         "size",
         "suffix",
+        "bit_rate",
+        "bit_depth",
         "genre",
         "compilation",
         "full_text",
@@ -669,240 +824,107 @@ fn compare_media_file(
         "explicit_status",
         "search_normalized",
         "bpm",
+        "updated_at",
     ];
-    const FLOAT_COLS: &[&str] = &["rg_album_gain", "rg_album_peak", "rg_track_gain", "rg_track_peak"];
+    const FLOAT_COLS: &[&str] = &["duration", "rg_album_gain", "rg_album_peak", "rg_track_gain", "rg_track_peak"];
 
+    let all_keys: BTreeSet<&String> = go_rows.keys().chain(rust_rows.keys()).collect();
     for path in all_keys {
         match (go_rows.get(path), rust_rows.get(path)) {
             (Some(g), Some(r)) => {
                 for &col in ID_COLS {
                     if g[col] != r[col] {
-                        diffs.push(DiffEntry {
-                            severity: Severity::IdDiff,
-                            table: "media_file".into(),
-                            row_key: path.clone(),
-                            column: col.into(),
-                            go_value: g[col].clone(),
-                            rust_value: r[col].clone(),
-                            reason: "deterministic ID mismatch".into(),
-                        });
+                        d.push(Severity::IdDiff, path, col, &g[col], &r[col], "deterministic ID mismatch");
                     }
                 }
                 for &col in EXACT_COLS {
                     if g[col] != r[col] {
-                        diffs.push(DiffEntry {
-                            severity: Severity::ColumnDiff,
-                            table: "media_file".into(),
-                            row_key: path.clone(),
-                            column: col.into(),
-                            go_value: g[col].clone(),
-                            rust_value: r[col].clone(),
-                            reason: "value mismatch".into(),
-                        });
+                        d.push(Severity::ColumnDiff, path, col, &g[col], &r[col], "value mismatch");
+                    }
+                }
+                for &col in FLOAT_COLS {
+                    if !float_eq(&g[col], &r[col]) {
+                        d.push(Severity::ColumnDiff, path, col, &g[col], &r[col], "value mismatch");
+                    }
+                }
+                if g["codec"] != r["codec"] {
+                    if g["codec"].is_empty() && taglib_codec_for(&r["suffix"], &r["codec"]) {
+                        d.expected(Cause::StaleCodec, path, "codec", &g["codec"], &r["codec"], "Go's row predates the codec column");
+                    } else {
+                        d.push(Severity::ColumnDiff, path, "codec", &g["codec"], &r["codec"], "codec mismatch");
+                    }
+                }
+                if g["birth_time"] != r["birth_time"] {
+                    if stats.birth_time_unknown.contains(path.as_str()) {
+                        d.expected(Cause::BirthTimeUnknown, path, "birth_time", &g["birth_time"], &r["birth_time"], "no birth time on disk");
+                    } else {
+                        d.push(Severity::ColumnDiff, path, "birth_time", &g["birth_time"], &r["birth_time"], "value mismatch");
                     }
                 }
                 // search_participants: compare as whitespace-separated word set (Go map order is random)
                 if !word_set_eq(&g["search_participants"], &r["search_participants"]) {
-                    diffs.push(DiffEntry {
-                        severity: Severity::ColumnDiff,
-                        table: "media_file".into(),
-                        row_key: path.clone(),
-                        column: "search_participants".into(),
-                        go_value: g["search_participants"].clone(),
-                        rust_value: r["search_participants"].clone(),
-                        reason: "participant search words mismatch".into(),
-                    });
+                    d.push(
+                        Severity::ColumnDiff,
+                        path,
+                        "search_participants",
+                        &g["search_participants"],
+                        &r["search_participants"],
+                        "participant search words mismatch",
+                    );
                 }
-                // tags JSON (including tag IDs!)
                 if !semantic_json_eq(&g["tags"], &r["tags"]) {
                     let sev = if json_tag_ids_differ(&g["tags"], &r["tags"]) { Severity::IdDiff } else { Severity::ColumnDiff };
-                    diffs.push(DiffEntry {
-                        severity: sev,
-                        table: "media_file".into(),
-                        row_key: path.clone(),
-                        column: "tags".into(),
-                        go_value: g["tags"].clone(),
-                        rust_value: r["tags"].clone(),
-                        reason: "tags JSON mismatch".into(),
-                    });
+                    d.push(sev, path, "tags", &g["tags"], &r["tags"], "tags JSON mismatch");
                 }
-                // participants JSON (including artist IDs!)
                 if !semantic_participants_eq(&g["participants"], &r["participants"]) {
-                    diffs.push(DiffEntry {
-                        severity: Severity::ColumnDiff,
-                        table: "media_file".into(),
-                        row_key: path.clone(),
-                        column: "participants".into(),
-                        go_value: g["participants"].clone(),
-                        rust_value: r["participants"].clone(),
-                        reason: "participants JSON mismatch".into(),
-                    });
+                    d.push(Severity::ColumnDiff, path, "participants", &g["participants"], &r["participants"], "participants JSON mismatch");
                 }
-                // lyrics JSON (semantic, order-insensitive across language tracks)
                 if !semantic_lyrics_eq(&g["lyrics"], &r["lyrics"]) {
-                    diffs.push(DiffEntry {
-                        severity: Severity::ColumnDiff,
-                        table: "media_file".into(),
-                        row_key: path.clone(),
-                        column: "lyrics".into(),
-                        go_value: g["lyrics"].clone(),
-                        rust_value: r["lyrics"].clone(),
-                        reason: "lyrics JSON mismatch".into(),
-                    });
-                }
-                // duration (±0.02s tolerance)
-                compare_float_col(
-                    diffs,
-                    "media_file",
-                    path,
-                    "duration",
-                    &g["duration"],
-                    &r["duration"],
-                    0.021,
-                    "TagLib vs lofty duration rounding within ±0.02s",
-                );
-                // bit_rate (±2 kbps tolerance)
-                let g_br: i64 = g["bit_rate"].parse().unwrap_or(0);
-                let r_br: i64 = r["bit_rate"].parse().unwrap_or(0);
-                if g_br != r_br {
-                    let delta = (g_br - r_br).abs();
-                    let sev = if delta <= 2 || (g_br <= 4 && r_br <= 4) { Severity::Expected } else { Severity::ColumnDiff };
-                    diffs.push(DiffEntry {
-                        severity: sev,
-                        table: "media_file".into(),
-                        row_key: path.clone(),
-                        column: "bit_rate".into(),
-                        go_value: g["bit_rate"].clone(),
-                        rust_value: r["bit_rate"].clone(),
-                        reason: if sev == Severity::Expected {
-                            format!("bitrate calculation delta {delta} kbps (TagLib vs lofty)")
-                        } else {
-                            format!("bitrate delta {delta} kbps")
-                        },
-                    });
-                }
-                // bit_depth (M4A AAC: TagLib=16 vs lofty=NULL is expected)
-                if g["bit_depth"] != r["bit_depth"] {
-                    let is_aac_bd = r["codec"] == "AAC" && g["bit_depth"] == "16" && r["bit_depth"] == "<NULL>";
-                    diffs.push(DiffEntry {
-                        severity: if is_aac_bd { Severity::Expected } else { Severity::ColumnDiff },
-                        table: "media_file".into(),
-                        row_key: path.clone(),
-                        column: "bit_depth".into(),
-                        go_value: g["bit_depth"].clone(),
-                        rust_value: r["bit_depth"].clone(),
-                        reason: if is_aac_bd { "TagLib reports 16 for lossy AAC; lofty reports NULL".into() } else { "bit_depth mismatch".into() },
-                    });
-                }
-                // codec
-                if g["codec"] != r["codec"] {
-                    let hist = g["codec"].is_empty() && !r["codec"].is_empty();
-                    diffs.push(DiffEntry {
-                        severity: if hist { Severity::Expected } else { Severity::ColumnDiff },
-                        table: "media_file".into(),
-                        row_key: path.clone(),
-                        column: "codec".into(),
-                        go_value: g["codec"].clone(),
-                        rust_value: r["codec"].clone(),
-                        reason: if hist { "historical Go DB scanned before codec column populated".into() } else { "codec mismatch".into() },
-                    });
-                }
-                // ReplayGain floats
-                for &col in FLOAT_COLS {
-                    compare_float_col(diffs, "media_file", path, col, &g[col], &r[col], 1e-6, "floating-point representation delta");
+                    d.push(Severity::ColumnDiff, path, "lyrics", &g["lyrics"], &r["lyrics"], "lyrics JSON mismatch");
                 }
             }
             (Some(g), None) => {
-                let is_go_zero_corrupt = failed_paths.contains(path)
-                    && g["duration"].parse::<f64>().unwrap_or(1.0) == 0.0
-                    && g["bit_rate"] == "0"
-                    && g["sample_rate"] == "0"
-                    && g["channels"] == "0";
-                if is_go_zero_corrupt {
-                    go_corrupt_paths.insert(path.clone());
-                    diffs.push(DiffEntry {
-                        severity: Severity::Expected,
-                        table: "media_file".into(),
-                        row_key: path.clone(),
-                        column: "<row>".into(),
-                        go_value: g["pid"].clone(),
-                        rust_value: "<REJECTED_CORRUPT>".into(),
-                        reason: "Go TagLib imported 0-second corrupt/empty file; Rust safely rejected it".into(),
-                    });
-                } else {
-                    diffs.push(DiffEntry {
-                        severity: Severity::Fatal,
-                        table: "media_file".into(),
-                        row_key: path.clone(),
-                        column: "<row>".into(),
-                        go_value: g["pid"].clone(),
-                        rust_value: "<MISSING>".into(),
-                        reason: "track exists in Go DB but missing in Rust scan".into(),
-                    });
-                }
+                let why = match failed.get(path.as_str()) {
+                    Some(e) => format!("track exists in Go DB; Rust could not read it: {e}"),
+                    None => "track exists in Go DB but missing in Rust scan".to_string(),
+                };
+                d.push(Severity::Fatal, path, "<row>", &g["pid"], "<MISSING>", why);
             }
             (None, Some(r)) => {
-                if matches!(r["suffix"].as_str(), "dff" | "tak" | "tta") {
-                    extra_rust_paths.insert(path.clone());
-                    let reason = match r["suffix"].as_str() {
-                        "dff" => "DFF is newly ingested by Rust scanner (owner decision)",
-                        "tak" => "TAK is supported by pure-Rust parser (go-taglib cannot read TAK)",
-                        _ => "TTA is supported by pure-Rust parser (not in Go default mime_types.yaml)",
-                    };
-                    diffs.push(DiffEntry {
-                        severity: Severity::Expected,
-                        table: "media_file".into(),
-                        row_key: path.clone(),
-                        column: "<row>".into(),
-                        go_value: "<NOT_SUPPORTED_IN_GO>".into(),
-                        rust_value: r["pid"].clone(),
-                        reason: reason.into(),
-                    });
+                if nf.track_paths.contains(path.as_str()) {
+                    d.expected(Cause::NewFormatRow, path, "<row>", "<NOT_IMPORTED_BY_GO>", &r["pid"], format!("a .{} track", r["suffix"]));
                 } else {
-                    diffs.push(DiffEntry {
-                        severity: Severity::Fatal,
-                        table: "media_file".into(),
-                        row_key: path.clone(),
-                        column: "<row>".into(),
-                        go_value: "<MISSING>".into(),
-                        rust_value: r["pid"].clone(),
-                        reason: "extra non-DFF/TAK/TTA track in Rust scan not present in Go DB".into(),
-                    });
+                    d.push(Severity::Fatal, path, "<row>", "<MISSING>", &r["pid"], "track only in Rust scan");
                 }
             }
             (None, None) => {}
         }
     }
 
-    push_table_summary(tables, diffs, start, "media_file", go_rows.len(), rust_rows.len());
-    Ok((extra_rust_paths, go_corrupt_paths))
+    push_table_summary(tables, out, start, "media_file", go_rows.len(), rust_rows.len());
+    Ok(())
 }
 
-fn compare_album(
-    go_conn: &Connection,
-    rust_conn: &Connection,
-    lib_id: i32,
-    dff_ctx: &DffContext,
-    diffs: &mut Vec<DiffEntry>,
-    tables: &mut Vec<TableSummary>,
-) -> Result<(), String> {
-    let start = diffs.len();
-    let sql = "SELECT id, name, embed_art_path, album_artist, album_artist_id,
+const ALBUM_COLS: &str = "id, name, embed_art_path, album_artist, album_artist_id,
                       min_year, max_year, compilation, song_count, duration, genre, full_text, size,
                       date, min_original_year, max_original_year, original_date, release_date,
                       order_album_name, order_album_artist_name, sort_album_name, sort_album_artist_name,
                       catalog_num, comment, mbz_album_id, mbz_album_artist_id, mbz_album_type,
                       mbz_album_comment, mbz_release_group_id, discs, tags, participants, folder_ids,
-                      explicit_status, search_participants, search_normalized, rg_album_gain, rg_album_peak
-               FROM album WHERE library_id = ?1 AND missing = 0";
-    let key_fn = |r: &RowMap| r["id"].clone();
-    let go_rows = query_rows_by_key(go_conn, sql, &[&lib_id], key_fn)?;
-    let rust_rows = query_rows_by_key(rust_conn, sql, &[&lib_id], key_fn)?;
+                      explicit_status, search_participants, search_normalized, rg_album_gain, rg_album_peak,
+                      created_at, updated_at";
 
-    const EXACT_COLS: &[&str] = &[
+/// Album columns the new-format tracks of a shared album may change (the rest must stay Go's).
+const ALBUM_AGGREGATES: &[&str] =
+    &["song_count", "duration", "size", "discs", "folder_ids", "min_year", "max_year", "min_original_year", "max_original_year", "created_at", "updated_at"];
+
+/// Compares two album rows column by column; returns the columns that differ.
+fn album_row_diffs(g: &RowMap, r: &RowMap) -> Vec<&'static str> {
+    const EXACT: &[&str] = &[
         "name",
         "embed_art_path",
         "album_artist",
+        "album_artist_id",
         "min_year",
         "max_year",
         "compilation",
@@ -928,148 +950,139 @@ fn compare_album(
         "mbz_release_group_id",
         "explicit_status",
         "search_normalized",
+        "created_at",
+        "updated_at",
     ];
+    let mut out: Vec<&'static str> = EXACT.iter().copied().filter(|c| g[*c] != r[*c]).collect();
+    if !json_string_set_eq(&g["folder_ids"], &r["folder_ids"]) {
+        out.push("folder_ids");
+    }
+    if !semantic_json_eq(&g["discs"], &r["discs"]) {
+        out.push("discs");
+    }
+    if !semantic_json_eq(&g["tags"], &r["tags"]) {
+        out.push("tags");
+    }
+    if !semantic_participants_eq(&g["participants"], &r["participants"]) {
+        out.push("participants");
+    }
+    if !word_set_eq(&g["search_participants"], &r["search_participants"]) {
+        out.push("search_participants");
+    }
+    for c in ["duration", "rg_album_gain", "rg_album_peak"] {
+        if !float_eq(&g[c], &r[c]) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn compare_album(
+    go_conn: &Connection,
+    rust_conn: &Connection,
+    lib_id: i32,
+    stats: &ScanStats,
+    nf: &NewFormatCtx,
+    out: &mut Vec<DiffEntry>,
+    tables: &mut Vec<TableSummary>,
+) -> Result<(), String> {
+    let start = out.len();
+    let sql = format!("SELECT {ALBUM_COLS} FROM album WHERE library_id = ?1 AND missing = 0");
+    let key_fn = |r: &RowMap| r["id"].clone();
+    let (go_rows, go_dups) = query_rows_by_key(go_conn, &sql, &[&lib_id], key_fn)?;
+    let (rust_rows, rust_dups) = query_rows_by_key(rust_conn, &sql, &[&lib_id], key_fn)?;
+    let (goview_rows, _) = query_rows_by_key(rust_conn, &format!("SELECT {ALBUM_COLS} FROM {GOVIEW_ALBUM_TABLE} WHERE library_id = ?1"), &[&lib_id], key_fn)?;
+    let mut d = Diffs { out, table: "album" };
+    d.duplicates("Go", &go_dups);
+    d.duplicates("Rust", &rust_dups);
+
+    // Albums with a track that has no birth time (Go's created_at is its scan time), and for every album the
+    // oldest birth time of its tracks in each of its folders (Go keeps one of these).
+    let mut unknown_birth_albums = BTreeSet::new();
+    let mut folder_created: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    {
+        let mut stmt = rust_conn.prepare("SELECT path, album_id, folder_id, birth_time FROM media_file WHERE library_id = ?1").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([lib_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)))
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            let (p, aid, fid, birth) = r.map_err(|e| e.to_string())?;
+            if stats.birth_time_unknown.contains(&p) {
+                unknown_birth_albums.insert(aid.clone());
+            }
+            if nf.track_paths.contains(&p) {
+                continue;
+            }
+            let slot = folder_created.entry(aid).or_default().entry(fid).or_insert_with(|| birth.clone());
+            if gotime_before(&birth, slot) {
+                *slot = birth;
+            }
+        }
+    }
 
     let all_keys: BTreeSet<&String> = go_rows.keys().chain(rust_rows.keys()).collect();
     for id in all_keys {
         match (go_rows.get(id), rust_rows.get(id)) {
             (Some(g), Some(r)) => {
-                let dff_shared = dff_ctx.shared_album_ids.contains(id);
-                if g["album_artist_id"] != r["album_artist_id"] {
-                    diffs.push(DiffEntry {
-                        severity: Severity::IdDiff,
-                        table: "album".into(),
-                        row_key: format!("{id} ({})", g["name"]),
-                        column: "album_artist_id".into(),
-                        go_value: g["album_artist_id"].clone(),
-                        rust_value: r["album_artist_id"].clone(),
-                        reason: "album_artist_id mismatch".into(),
-                    });
-                }
-                if !json_string_set_eq(&g["folder_ids"], &r["folder_ids"]) {
-                    diffs.push(DiffEntry {
-                        severity: if dff_shared { Severity::Expected } else { Severity::IdDiff },
-                        table: "album".into(),
-                        row_key: format!("{id} ({})", g["name"]),
-                        column: "folder_ids".into(),
-                        go_value: g["folder_ids"].clone(),
-                        rust_value: r["folder_ids"].clone(),
-                        reason: "album folder_ids mismatch".into(),
-                    });
-                }
-                for &col in EXACT_COLS {
-                    if g[col] != r[col] {
-                        let sev = if dff_shared { Severity::Expected } else { Severity::ColumnDiff };
-                        diffs.push(DiffEntry {
-                            severity: sev,
-                            table: "album".into(),
-                            row_key: format!("{id} ({})", g["name"]),
-                            column: col.into(),
-                            go_value: g[col].clone(),
-                            rust_value: r[col].clone(),
-                            reason: if sev == Severity::Expected {
-                                "album aggregates differ due to newly supported formats (DFF/TAK/TTA) or rejected corrupt files".into()
-                            } else {
-                                "value mismatch".into()
-                            },
-                        });
+                let row = format!("{id} ({})", g["name"]);
+                // A shared album: Go's row must equal the Go view exactly; the real row may then differ from
+                // the Go view only in aggregate columns.
+                let goview = if nf.shared_albums.contains(id.as_str()) { goview_rows.get(id) } else { None };
+                let reference = goview.unwrap_or(r);
+                for col in album_row_diffs(g, reference) {
+                    let sev = match col {
+                        "album_artist_id" | "folder_ids" => Severity::IdDiff,
+                        _ => Severity::ColumnDiff,
+                    };
+                    let folder_candidates = folder_created.get(id.as_str());
+                    if col == "created_at" && unknown_birth_albums.contains(id.as_str()) {
+                        d.expected(Cause::BirthTimeUnknown, &row, col, &g[col], &reference[col], "a track has no birth time on disk");
+                    } else if col == "created_at" && folder_candidates.is_some_and(|c| c.len() > 1 && c.values().any(|v| v == &g[col])) {
+                        d.expected(
+                            Cause::FolderOrder,
+                            &row,
+                            col,
+                            &g[col],
+                            &reference[col],
+                            "the oldest birth time of the album's tracks in another of its folders",
+                        );
+                    } else {
+                        d.push(
+                            sev,
+                            &row,
+                            col,
+                            &g[col],
+                            &reference[col],
+                            if goview.is_some() { "value mismatch (Go view, new-format tracks left out)" } else { "value mismatch" },
+                        );
                     }
                 }
-                if !semantic_json_eq(&g["discs"], &r["discs"]) {
-                    diffs.push(DiffEntry {
-                        severity: if dff_shared { Severity::Expected } else { Severity::ColumnDiff },
-                        table: "album".into(),
-                        row_key: format!("{id} ({})", g["name"]),
-                        column: "discs".into(),
-                        go_value: g["discs"].clone(),
-                        rust_value: r["discs"].clone(),
-                        reason: "discs JSON mismatch".into(),
-                    });
-                }
-                if !semantic_json_eq(&g["tags"], &r["tags"]) {
-                    diffs.push(DiffEntry {
-                        severity: if dff_shared { Severity::Expected } else { Severity::ColumnDiff },
-                        table: "album".into(),
-                        row_key: format!("{id} ({})", g["name"]),
-                        column: "tags".into(),
-                        go_value: g["tags"].clone(),
-                        rust_value: r["tags"].clone(),
-                        reason: "tags JSON mismatch".into(),
-                    });
-                }
-                if !semantic_participants_eq(&g["participants"], &r["participants"]) {
-                    diffs.push(DiffEntry {
-                        severity: if dff_shared { Severity::Expected } else { Severity::ColumnDiff },
-                        table: "album".into(),
-                        row_key: format!("{id} ({})", g["name"]),
-                        column: "participants".into(),
-                        go_value: g["participants"].clone(),
-                        rust_value: r["participants"].clone(),
-                        reason: "participants JSON mismatch".into(),
-                    });
-                }
-                if !word_set_eq(&g["search_participants"], &r["search_participants"]) {
-                    diffs.push(DiffEntry {
-                        severity: if dff_shared { Severity::Expected } else { Severity::ColumnDiff },
-                        table: "album".into(),
-                        row_key: format!("{id} ({})", g["name"]),
-                        column: "search_participants".into(),
-                        go_value: g["search_participants"].clone(),
-                        rust_value: r["search_participants"].clone(),
-                        reason: "participant search words mismatch".into(),
-                    });
-                }
-                compare_float_col(
-                    diffs,
-                    "album",
-                    &format!("{id} ({})", g["name"]),
-                    "duration",
-                    &g["duration"],
-                    &r["duration"],
-                    if dff_shared { f64::INFINITY } else { 0.1 },
-                    if dff_shared { "album duration includes newly supported format tracks" } else { "sum of per-track duration rounding deltas" },
-                );
-                for col in ["rg_album_gain", "rg_album_peak"] {
-                    compare_float_col(diffs, "album", &format!("{id} ({})", g["name"]), col, &g[col], &r[col], 1e-6, "floating-point delta");
+                if let Some(gv) = goview {
+                    for col in album_row_diffs(gv, r) {
+                        if ALBUM_AGGREGATES.contains(&col) {
+                            d.expected(Cause::NewFormatAggregate, &row, col, &g[col], &r[col], "grows by the album's new-format tracks");
+                        } else {
+                            d.push(Severity::ColumnDiff, &row, col, &g[col], &r[col], "the album's new-format tracks change a column that is not an aggregate");
+                        }
+                    }
                 }
             }
             (Some(g), None) => {
-                let is_go_corrupt = dff_ctx.go_corrupt_album_ids.contains(id);
-                diffs.push(DiffEntry {
-                    severity: if is_go_corrupt { Severity::Expected } else { Severity::IdDiff },
-                    table: "album".into(),
-                    row_key: format!("{id} ({})", g["name"]),
-                    column: "id".into(),
-                    go_value: id.clone(),
-                    rust_value: "<MISSING>".into(),
-                    reason: if is_go_corrupt {
-                        "album present in Go solely due to 0-second corrupt/empty file rejected by Rust".into()
-                    } else {
-                        "album ID exists in Go DB but missing in Rust DB".into()
-                    },
-                });
+                d.push(Severity::IdDiff, &format!("{id} ({})", g["name"]), "<row>", id, "<MISSING>", "album ID exists in Go DB but missing in Rust DB")
             }
             (None, Some(r)) => {
-                let is_dff = dff_ctx.album_ids.contains(id);
-                diffs.push(DiffEntry {
-                    severity: if is_dff { Severity::Expected } else { Severity::IdDiff },
-                    table: "album".into(),
-                    row_key: format!("{id} ({})", r["name"]),
-                    column: "id".into(),
-                    go_value: "<MISSING>".into(),
-                    rust_value: id.clone(),
-                    reason: if is_dff {
-                        "album created solely by newly supported format file(s) (DFF/TAK/TTA)".into()
-                    } else {
-                        "album ID exists in Rust DB but not in Go DB".into()
-                    },
-                });
+                let row = format!("{id} ({})", r["name"]);
+                if nf.only_albums.contains(id.as_str()) {
+                    d.expected(Cause::NewFormatRow, &row, "<row>", "<MISSING>", id, "an album of new-format tracks only");
+                } else {
+                    d.push(Severity::IdDiff, &row, "<row>", "<MISSING>", id, "album ID exists in Rust DB but not in Go DB");
+                }
             }
             (None, None) => {}
         }
     }
 
-    push_table_summary(tables, diffs, start, "album", go_rows.len(), rust_rows.len());
+    push_table_summary(tables, out, start, "album", go_rows.len(), rust_rows.len());
     Ok(())
 }
 
@@ -1077,19 +1090,22 @@ fn compare_artist(
     go_conn: &Connection,
     rust_conn: &Connection,
     lib_id: i32,
-    dff_ctx: &DffContext,
-    diffs: &mut Vec<DiffEntry>,
+    nf: &NewFormatCtx,
+    out: &mut Vec<DiffEntry>,
     tables: &mut Vec<TableSummary>,
 ) -> Result<(), String> {
-    let start = diffs.len();
+    let start = out.len();
     let sql = "SELECT a.id, a.name, a.full_text, a.order_artist_name, a.sort_artist_name,
                       a.mbz_artist_id, a.search_normalized
                FROM artist a
                JOIN library_artist la ON la.artist_id = a.id
                WHERE la.library_id = ?1 AND a.missing = 0";
     let key_fn = |r: &RowMap| r["id"].clone();
-    let go_rows = query_rows_by_key(go_conn, sql, &[&lib_id], key_fn)?;
-    let rust_rows = query_rows_by_key(rust_conn, sql, &[&lib_id], key_fn)?;
+    let (go_rows, go_dups) = query_rows_by_key(go_conn, sql, &[&lib_id], key_fn)?;
+    let (rust_rows, rust_dups) = query_rows_by_key(rust_conn, sql, &[&lib_id], key_fn)?;
+    let mut d = Diffs { out, table: "artist" };
+    d.duplicates("Go", &go_dups);
+    d.duplicates("Rust", &rust_dups);
 
     let all_keys: BTreeSet<&String> = go_rows.keys().chain(rust_rows.keys()).collect();
     for id in all_keys {
@@ -1097,225 +1113,215 @@ fn compare_artist(
             (Some(g), Some(r)) => {
                 for col in ["name", "full_text", "order_artist_name", "sort_artist_name", "mbz_artist_id", "search_normalized"] {
                     if g[col] != r[col] {
-                        diffs.push(DiffEntry {
-                            severity: Severity::ColumnDiff,
-                            table: "artist".into(),
-                            row_key: format!("{id} ({})", g["name"]),
-                            column: col.into(),
-                            go_value: g[col].clone(),
-                            rust_value: r[col].clone(),
-                            reason: "value mismatch".into(),
-                        });
+                        d.push(Severity::ColumnDiff, &format!("{id} ({})", g["name"]), col, &g[col], &r[col], "value mismatch");
                     }
                 }
             }
             (Some(g), None) => {
-                let is_go_corrupt = dff_ctx.go_corrupt_artist_ids.contains(id);
-                diffs.push(DiffEntry {
-                    severity: if is_go_corrupt { Severity::Expected } else { Severity::IdDiff },
-                    table: "artist".into(),
-                    row_key: format!("{id} ({})", g["name"]),
-                    column: "id".into(),
-                    go_value: id.clone(),
-                    rust_value: "<MISSING>".into(),
-                    reason: if is_go_corrupt {
-                        "artist present in Go solely due to 0-second corrupt/empty file rejected by Rust".into()
-                    } else {
-                        "artist ID exists in Go DB but missing in Rust DB".into()
-                    },
-                });
+                d.push(Severity::IdDiff, &format!("{id} ({})", g["name"]), "<row>", id, "<MISSING>", "artist ID exists in Go DB but missing in Rust DB")
             }
             (None, Some(r)) => {
-                let is_dff = dff_ctx.artist_ids.contains(id);
-                diffs.push(DiffEntry {
-                    severity: if is_dff { Severity::Expected } else { Severity::IdDiff },
-                    table: "artist".into(),
-                    row_key: format!("{id} ({})", r["name"]),
-                    column: "id".into(),
-                    go_value: "<MISSING>".into(),
-                    rust_value: id.clone(),
-                    reason: if is_dff {
-                        "artist introduced solely by newly supported format file(s) (DFF/TAK/TTA)".into()
-                    } else {
-                        "artist ID exists in Rust DB but not in Go DB".into()
-                    },
-                });
+                let row = format!("{id} ({})", r["name"]);
+                if nf.only_artists.contains(id.as_str()) {
+                    d.expected(Cause::NewFormatRow, &row, "<row>", "<MISSING>", id, "credited on new-format tracks only");
+                } else {
+                    d.push(Severity::IdDiff, &row, "<row>", "<MISSING>", id, "artist ID exists in Rust DB but not in Go DB");
+                }
             }
             (None, None) => {}
         }
     }
 
-    push_table_summary(tables, diffs, start, "artist", go_rows.len(), rust_rows.len());
+    push_table_summary(tables, out, start, "artist", go_rows.len(), rust_rows.len());
     Ok(())
+}
+
+/// Navidrome's `RefreshStats` counters for `library_artist`, computed on the Rust DB, optionally leaving
+/// out tracks with the given suffixes (the Go view).
+fn artist_stats(conn: &Connection, lib_id: i32, exclude_suffixes: &str) -> Result<BTreeMap<String, String>, String> {
+    let filter = format!("mf.library_id = {lib_id} AND lower(mf.suffix) NOT IN ({exclude_suffixes})");
+    let sql = format!(
+        "WITH artist_role_counters AS (
+            SELECT mfa.artist_id, mfa.role, count(DISTINCT mf.album_id) AS album_count, count(DISTINCT mf.id) AS count, sum(mf.size) AS size
+            FROM media_file_artists mfa JOIN media_file mf ON mfa.media_file_id = mf.id WHERE {filter}
+            GROUP BY mfa.artist_id, mfa.role
+        ),
+        artist_total_counters AS (
+            SELECT mfa.artist_id, 'total' AS role, count(DISTINCT mf.album_id) AS album_count, count(DISTINCT mf.id) AS count, sum(mf.size) AS size
+            FROM media_file_artists mfa JOIN media_file mf ON mfa.media_file_id = mf.id WHERE {filter}
+            GROUP BY mfa.artist_id
+        ),
+        artist_participant_counter AS (
+            SELECT mfa.artist_id, 'maincredit' AS role, count(DISTINCT mf.album_id) AS album_count, count(DISTINCT mf.id) AS count, sum(mf.size) AS size
+            FROM media_file_artists mfa JOIN media_file mf ON mfa.media_file_id = mf.id WHERE {filter} AND mfa.role IN ('albumartist', 'artist')
+            GROUP BY mfa.artist_id
+        ),
+        combined AS (
+            SELECT * FROM artist_role_counters UNION ALL SELECT * FROM artist_total_counters UNION ALL SELECT * FROM artist_participant_counter
+        )
+        SELECT artist_id, json_group_object(role, json_object('a', album_count, 'm', count, 's', size)) FROM combined GROUP BY artist_id"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("artist stats: {e}"))?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| format!("artist stats: {e}"))?;
+    let mut out = BTreeMap::new();
+    for r in rows {
+        let (k, v) = r.map_err(|e| e.to_string())?;
+        out.insert(k, v);
+    }
+    Ok(out)
 }
 
 fn compare_library_artist(
     go_conn: &Connection,
     rust_conn: &Connection,
     lib_id: i32,
-    dff_ctx: &DffContext,
-    diffs: &mut Vec<DiffEntry>,
+    nf: &NewFormatCtx,
+    out: &mut Vec<DiffEntry>,
     tables: &mut Vec<TableSummary>,
 ) -> Result<(), String> {
-    let start = diffs.len();
+    let start = out.len();
     let sql = "SELECT artist_id, stats FROM library_artist WHERE library_id = ?1";
     let key_fn = |r: &RowMap| r["artist_id"].clone();
-    let go_rows = query_rows_by_key(go_conn, sql, &[&lib_id], key_fn)?;
-    let rust_rows = query_rows_by_key(rust_conn, sql, &[&lib_id], key_fn)?;
+    let (go_rows, go_dups) = query_rows_by_key(go_conn, sql, &[&lib_id], key_fn)?;
+    let (rust_rows, rust_dups) = query_rows_by_key(rust_conn, sql, &[&lib_id], key_fn)?;
+    let goview_stats = if nf.shared_artists.is_empty() { BTreeMap::new() } else { artist_stats(rust_conn, lib_id, &nf.suffix_list())? };
+    let mut d = Diffs { out, table: "library_artist" };
+    d.duplicates("Go", &go_dups);
+    d.duplicates("Rust", &rust_dups);
 
     let all_keys: BTreeSet<&String> = go_rows.keys().chain(rust_rows.keys()).collect();
     for id in all_keys {
         match (go_rows.get(id), rust_rows.get(id)) {
             (Some(g), Some(r)) => {
                 if !semantic_json_eq(&g["stats"], &r["stats"]) {
-                    let sev = if dff_ctx.shared_artist_ids.contains(id) { Severity::Expected } else { Severity::ColumnDiff };
-                    diffs.push(DiffEntry {
-                        severity: sev,
-                        table: "library_artist".into(),
-                        row_key: id.clone(),
-                        column: "stats".into(),
-                        go_value: g["stats"].clone(),
-                        rust_value: r["stats"].clone(),
-                        reason: if sev == Severity::Expected {
-                            "artist stats differ due to newly supported formats (DFF/TAK/TTA) or rejected corrupt files".into()
-                        } else {
-                            "artist stats JSON mismatch".into()
-                        },
-                    });
+                    let goview_matches =
+                        nf.shared_artists.contains(id.as_str()) && goview_stats.get(id.as_str()).is_some_and(|gv| semantic_json_eq(&g["stats"], gv));
+                    if goview_matches {
+                        d.expected(Cause::NewFormatAggregate, id, "stats", &g["stats"], &r["stats"], "counts grow by the artist's new-format tracks");
+                    } else {
+                        d.push(Severity::ColumnDiff, id, "stats", &g["stats"], &r["stats"], "artist stats JSON mismatch");
+                    }
                 }
             }
-            (Some(_), None) => {
-                let is_go_corrupt = dff_ctx.go_corrupt_artist_ids.contains(id);
-                diffs.push(DiffEntry {
-                    severity: if is_go_corrupt { Severity::Expected } else { Severity::IdDiff },
-                    table: "library_artist".into(),
-                    row_key: id.clone(),
-                    column: "artist_id".into(),
-                    go_value: id.clone(),
-                    rust_value: "<MISSING>".into(),
-                    reason: if is_go_corrupt {
-                        "library_artist present in Go solely due to 0-second corrupt/empty file rejected by Rust".into()
-                    } else {
-                        "library_artist missing in Rust DB".into()
-                    },
-                });
-            }
+            (Some(_), None) => d.push(Severity::IdDiff, id, "<row>", id, "<MISSING>", "library_artist missing in Rust DB"),
             (None, Some(_)) => {
-                let is_dff = dff_ctx.artist_ids.contains(id);
-                diffs.push(DiffEntry {
-                    severity: if is_dff { Severity::Expected } else { Severity::IdDiff },
-                    table: "library_artist".into(),
-                    row_key: id.clone(),
-                    column: "artist_id".into(),
-                    go_value: "<MISSING>".into(),
-                    rust_value: id.clone(),
-                    reason: if is_dff {
-                        "library_artist introduced by newly supported format file(s) (DFF/TAK/TTA)".into()
-                    } else {
-                        "extra library_artist in Rust DB".into()
-                    },
-                });
+                if nf.only_artists.contains(id.as_str()) {
+                    d.expected(Cause::NewFormatRow, id, "<row>", "<MISSING>", id, "credited on new-format tracks only");
+                } else {
+                    d.push(Severity::IdDiff, id, "<row>", "<MISSING>", id, "extra library_artist in Rust DB");
+                }
             }
             (None, None) => {}
         }
     }
 
-    push_table_summary(tables, diffs, start, "library_artist", go_rows.len(), rust_rows.len());
+    push_table_summary(tables, out, start, "library_artist", go_rows.len(), rust_rows.len());
     Ok(())
+}
+
+/// Navidrome's `UpdateCounts` for genre tags on the Rust DB, leaving out tracks with the given suffixes (the
+/// album count uses the Go view of shared albums).
+fn tag_counts(conn: &Connection, lib_id: i32, exclude_suffixes: &str) -> Result<BTreeMap<String, (i64, i64)>, String> {
+    let mut out: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    let mf_sql = format!(
+        "SELECT jt.value, count(DISTINCT mf.id) FROM media_file mf JOIN json_tree(mf.tags, '$.genre') AS jt ON jt.atom IS NOT NULL AND jt.key = 'id'
+         WHERE mf.library_id = {lib_id} AND lower(mf.suffix) NOT IN ({exclude_suffixes}) GROUP BY jt.value"
+    );
+    let al_sql = format!(
+        "SELECT jt.value, count(DISTINCT al.id) FROM (
+            SELECT id, tags FROM album WHERE library_id = {lib_id} AND id NOT IN (SELECT id FROM {GOVIEW_ALBUM_TABLE})
+              AND id IN (SELECT album_id FROM media_file WHERE lower(suffix) NOT IN ({exclude_suffixes}))
+            UNION ALL SELECT id, tags FROM {GOVIEW_ALBUM_TABLE} WHERE library_id = {lib_id}
+         ) al JOIN json_tree(al.tags, '$.genre') AS jt ON jt.atom IS NOT NULL AND jt.key = 'id' GROUP BY jt.value"
+    );
+    for (sql, is_album) in [(mf_sql, false), (al_sql, true)] {
+        let mut stmt = conn.prepare(&sql).map_err(|e| format!("tag counts: {e}"))?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(|e| format!("tag counts: {e}"))?;
+        for r in rows {
+            let (id, n) = r.map_err(|e| e.to_string())?;
+            let e = out.entry(id).or_insert((0, 0));
+            if is_album {
+                e.0 = n;
+            } else {
+                e.1 = n;
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn compare_tags(
     go_conn: &Connection,
     rust_conn: &Connection,
     lib_id: i32,
-    dff_ctx: &DffContext,
-    diffs: &mut Vec<DiffEntry>,
+    nf: &NewFormatCtx,
+    out: &mut Vec<DiffEntry>,
     tables: &mut Vec<TableSummary>,
 ) -> Result<(), String> {
-    let start = diffs.len();
+    let start = out.len();
     let sql = "SELECT t.id, t.tag_name, t.tag_value, lt.album_count, lt.media_file_count
                FROM tag t
                JOIN library_tag lt ON lt.tag_id = t.id
                WHERE lt.library_id = ?1";
     let key_fn = |r: &RowMap| r["id"].clone();
-    let go_rows = query_rows_by_key(go_conn, sql, &[&lib_id], key_fn)?;
-    let rust_rows = query_rows_by_key(rust_conn, sql, &[&lib_id], key_fn)?;
+    let (go_rows, go_dups) = query_rows_by_key(go_conn, sql, &[&lib_id], key_fn)?;
+    let (rust_rows, rust_dups) = query_rows_by_key(rust_conn, sql, &[&lib_id], key_fn)?;
+    let goview_counts = if nf.shared_tags.is_empty() { BTreeMap::new() } else { tag_counts(rust_conn, lib_id, &nf.suffix_list())? };
+    let mut d = Diffs { out, table: "tag/library_tag" };
+    d.duplicates("Go", &go_dups);
+    d.duplicates("Rust", &rust_dups);
 
     let all_keys: BTreeSet<&String> = go_rows.keys().chain(rust_rows.keys()).collect();
     for id in all_keys {
         match (go_rows.get(id), rust_rows.get(id)) {
             (Some(g), Some(r)) => {
+                let row = format!("{id} ({}={})", g["tag_name"], g["tag_value"]);
                 for col in ["tag_name", "tag_value", "album_count", "media_file_count"] {
-                    if g[col] != r[col] {
-                        let sev = if dff_ctx.shared_tag_ids.contains(id) && matches!(col, "album_count" | "media_file_count") {
-                            Severity::Expected
-                        } else {
-                            Severity::ColumnDiff
-                        };
-                        diffs.push(DiffEntry {
-                            severity: sev,
-                            table: "tag/library_tag".into(),
-                            row_key: format!("{id} ({}={})", g["tag_name"], g["tag_value"]),
-                            column: col.into(),
-                            go_value: g[col].clone(),
-                            rust_value: r[col].clone(),
-                            reason: "tag column mismatch".into(),
-                        });
+                    if g[col] == r[col] {
+                        continue;
+                    }
+                    let gv = goview_counts.get(id.as_str()).map(|(a, m)| if col == "album_count" { a.to_string() } else { m.to_string() });
+                    let is_count = matches!(col, "album_count" | "media_file_count");
+                    if is_count && nf.shared_tags.contains(id.as_str()) && gv.as_deref() == Some(g[col].as_str()) {
+                        d.expected(Cause::NewFormatAggregate, &row, col, &g[col], &r[col], "counts grow by new-format tracks");
+                    } else {
+                        d.push(Severity::ColumnDiff, &row, col, &g[col], &r[col], "tag column mismatch");
                     }
                 }
             }
-            (Some(g), None) => {
-                let is_go_corrupt = dff_ctx.go_corrupt_tag_ids.contains(id);
-                diffs.push(DiffEntry {
-                    severity: if is_go_corrupt { Severity::Expected } else { Severity::IdDiff },
-                    table: "tag/library_tag".into(),
-                    row_key: format!("{id} ({}={})", g["tag_name"], g["tag_value"]),
-                    column: "id".into(),
-                    go_value: id.clone(),
-                    rust_value: "<MISSING>".into(),
-                    reason: if is_go_corrupt {
-                        "tag present in Go solely due to 0-second corrupt/empty file rejected by Rust".into()
-                    } else {
-                        "tag ID exists in Go DB but missing in Rust DB".into()
-                    },
-                });
-            }
+            (Some(g), None) => d.push(
+                Severity::IdDiff,
+                &format!("{id} ({}={})", g["tag_name"], g["tag_value"]),
+                "<row>",
+                id,
+                "<MISSING>",
+                "tag ID exists in Go DB but missing in Rust DB",
+            ),
             (None, Some(r)) => {
-                let is_dff = dff_ctx.tag_ids.contains(id);
-                diffs.push(DiffEntry {
-                    severity: if is_dff { Severity::Expected } else { Severity::IdDiff },
-                    table: "tag/library_tag".into(),
-                    row_key: format!("{id} ({}={})", r["tag_name"], r["tag_value"]),
-                    column: "id".into(),
-                    go_value: "<MISSING>".into(),
-                    rust_value: id.clone(),
-                    reason: if is_dff {
-                        "tag introduced solely by newly supported format file(s) (DFF/TAK/TTA)".into()
-                    } else {
-                        "extra tag ID in Rust DB".into()
-                    },
-                });
+                let row = format!("{id} ({}={})", r["tag_name"], r["tag_value"]);
+                if nf.only_tags.contains(id.as_str()) {
+                    d.expected(Cause::NewFormatRow, &row, "<row>", "<MISSING>", id, "a tag of new-format tracks only");
+                } else {
+                    d.push(Severity::IdDiff, &row, "<row>", "<MISSING>", id, "extra tag ID in Rust DB");
+                }
             }
             (None, None) => {}
         }
     }
 
-    push_table_summary(tables, diffs, start, "tag/library_tag", go_rows.len(), rust_rows.len());
+    push_table_summary(tables, out, start, "tag/library_tag", go_rows.len(), rust_rows.len());
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compare_join_tables(
     go_conn: &Connection,
     rust_conn: &Connection,
     lib_id: i32,
-    extra_rust_paths: &BTreeSet<String>,
-    go_corrupt_paths: &BTreeSet<String>,
-    dff_ctx: &DffContext,
-    diffs: &mut Vec<DiffEntry>,
+    nf: &NewFormatCtx,
+    out: &mut Vec<DiffEntry>,
     tables: &mut Vec<TableSummary>,
 ) -> Result<(), String> {
-    // media_file_artists mapped by track path
+    let path_of = |key: &str| key.split('|').next().unwrap_or("").to_string();
     compare_set_table(
         go_conn,
         rust_conn,
@@ -1325,19 +1331,10 @@ fn compare_join_tables(
          JOIN media_file mf ON mf.id = mfa.media_file_id
          WHERE mf.library_id = ?1 AND mf.missing = 0",
         lib_id,
-        |key| {
-            let p = key.split('|').next().unwrap_or("");
-            go_corrupt_paths.contains(p)
-        },
-        |key| {
-            let p = key.split('|').next().unwrap_or("");
-            extra_rust_paths.contains(p)
-        },
-        diffs,
+        |key| nf.track_paths.contains(&path_of(key)),
+        out,
         tables,
     )?;
-
-    // album_artists
     compare_set_table(
         go_conn,
         rust_conn,
@@ -1347,19 +1344,10 @@ fn compare_join_tables(
          JOIN album al ON al.id = aa.album_id
          WHERE al.library_id = ?1 AND al.missing = 0",
         lib_id,
-        |key| {
-            let aid = key.split('|').next().unwrap_or("");
-            dff_ctx.go_corrupt_album_ids.contains(aid) || dff_ctx.shared_album_ids.contains(aid)
-        },
-        |key| {
-            let aid = key.split('|').next().unwrap_or("");
-            dff_ctx.album_ids.contains(aid) || dff_ctx.shared_album_ids.contains(aid)
-        },
-        diffs,
+        |key| nf.only_albums.contains(&path_of(key)),
+        out,
         tables,
     )?;
-
-    // media_file_tags mapped by track path
     compare_set_table(
         go_conn,
         rust_conn,
@@ -1369,19 +1357,10 @@ fn compare_join_tables(
          JOIN media_file mf ON mf.id = mft.media_file_id
          WHERE mf.library_id = ?1 AND mf.missing = 0",
         lib_id,
-        |key| {
-            let p = key.split('|').next().unwrap_or("");
-            go_corrupt_paths.contains(p)
-        },
-        |key| {
-            let p = key.split('|').next().unwrap_or("");
-            extra_rust_paths.contains(p)
-        },
-        diffs,
+        |key| nf.track_paths.contains(&path_of(key)),
+        out,
         tables,
     )?;
-
-    // album_tags
     compare_set_table(
         go_conn,
         rust_conn,
@@ -1391,168 +1370,162 @@ fn compare_join_tables(
          JOIN album al ON al.id = at.album_id
          WHERE al.library_id = ?1 AND al.missing = 0",
         lib_id,
-        |key| {
-            let aid = key.split('|').next().unwrap_or("");
-            dff_ctx.go_corrupt_album_ids.contains(aid) || dff_ctx.shared_album_ids.contains(aid)
-        },
-        |key| {
-            let aid = key.split('|').next().unwrap_or("");
-            dff_ctx.album_ids.contains(aid) || dff_ctx.shared_album_ids.contains(aid)
-        },
-        diffs,
+        |key| nf.only_albums.contains(&path_of(key)),
+        out,
         tables,
     )?;
-
     Ok(())
 }
 
+/// Set comparison of join rows. A row only in Rust is expected only when `is_new_format_row` says it belongs
+/// to a new-format track or an album of new-format tracks only; nothing only in Go is ever expected.
 #[allow(clippy::too_many_arguments)]
 fn compare_set_table(
     go_conn: &Connection,
     rust_conn: &Connection,
-    table: &str,
+    table: &'static str,
     sql: &str,
     lib_id: i32,
-    is_expected_go_only: impl Fn(&str) -> bool,
-    is_expected_rust_only: impl Fn(&str) -> bool,
-    diffs: &mut Vec<DiffEntry>,
+    is_new_format_row: impl Fn(&str) -> bool,
+    out: &mut Vec<DiffEntry>,
     tables: &mut Vec<TableSummary>,
 ) -> Result<(), String> {
-    let start = diffs.len();
-    let fetch = |conn: &Connection| -> Result<BTreeSet<String>, String> {
+    let start = out.len();
+    let fetch = |conn: &Connection| -> Result<(BTreeSet<String>, Vec<String>), String> {
         let mut stmt = conn.prepare(sql).map_err(|e| format!("prepare {table}: {e}"))?;
         let rows = stmt.query_map([lib_id], |r| r.get::<_, String>(0)).map_err(|e| format!("query {table}: {e}"))?;
         let mut set = BTreeSet::new();
+        let mut dups = Vec::new();
         for r in rows {
-            set.insert(r.map_err(|e| e.to_string())?);
+            let k = r.map_err(|e| e.to_string())?;
+            if !set.insert(k.clone()) {
+                dups.push(k);
+            }
         }
-        Ok(set)
+        Ok((set, dups))
     };
-    let go_set = fetch(go_conn)?;
-    let rust_set = fetch(rust_conn)?;
+    let (go_set, go_dups) = fetch(go_conn)?;
+    let (rust_set, rust_dups) = fetch(rust_conn)?;
+    let mut d = Diffs { out, table };
+    d.duplicates("Go", &go_dups);
+    d.duplicates("Rust", &rust_dups);
 
     for k in go_set.difference(&rust_set) {
-        let exp = is_expected_go_only(k);
-        diffs.push(DiffEntry {
-            severity: if exp { Severity::Expected } else { Severity::IdDiff },
-            table: table.into(),
-            row_key: k.clone(),
-            column: "<link>".into(),
-            go_value: "present".into(),
-            rust_value: "<MISSING>".into(),
-            reason: if exp {
-                "join row from Go-imported 0-second corrupt/empty file rejected by Rust".into()
-            } else {
-                "join row present in Go DB but missing in Rust DB".into()
-            },
-        });
+        d.push(Severity::IdDiff, k, "<link>", "present", "<MISSING>", "join row present in Go DB but missing in Rust DB");
     }
     for k in rust_set.difference(&go_set) {
-        let exp = is_expected_rust_only(k);
-        diffs.push(DiffEntry {
-            severity: if exp { Severity::Expected } else { Severity::IdDiff },
-            table: table.into(),
-            row_key: k.clone(),
-            column: "<link>".into(),
-            go_value: "<MISSING>".into(),
-            rust_value: "present".into(),
-            reason: if exp { "join row from newly supported format track (DFF/TAK/TTA)".into() } else { "extra join row in Rust DB".into() },
-        });
+        if is_new_format_row(k) {
+            d.expected(Cause::NewFormatRow, k, "<link>", "<MISSING>", "present", "join row of a new-format track or album");
+        } else {
+            d.push(Severity::IdDiff, k, "<link>", "<MISSING>", "present", "extra join row in Rust DB");
+        }
     }
 
-    push_table_summary(tables, diffs, start, table, go_set.len(), rust_set.len());
+    push_table_summary(tables, out, start, table, go_set.len(), rust_set.len());
     Ok(())
+}
+
+/// The library's totals as Go computes them, on the Rust DB with the new-format files left out.
+fn goview_library_totals(rust_conn: &Connection, lib_id: i32, stats: &ScanStats, nf: &NewFormatCtx) -> Result<BTreeMap<&'static str, String>, String> {
+    let ex = nf.suffix_list();
+    let one = |sql: String| -> Result<String, String> {
+        rust_conn.query_row(&sql, [], |r| r.get_ref(0).map(value_to_string)).map_err(|e| format!("library totals: {e}"))
+    };
+    let go_albums = format!(
+        "SELECT id, size, duration FROM album WHERE library_id = {lib_id} AND missing = 0 AND id NOT IN (SELECT id FROM {GOVIEW_ALBUM_TABLE})
+           AND id IN (SELECT album_id FROM media_file WHERE lower(suffix) NOT IN ({ex}))
+         UNION ALL SELECT id, size, duration FROM {GOVIEW_ALBUM_TABLE} WHERE library_id = {lib_id}"
+    );
+    let mut out = BTreeMap::new();
+    out.insert("total_songs", one(format!("SELECT count(*) FROM media_file WHERE library_id = {lib_id} AND missing = 0 AND lower(suffix) NOT IN ({ex})"))?);
+    out.insert("total_albums", one(format!("SELECT count(*) FROM ({go_albums})"))?);
+    out.insert(
+        "total_artists",
+        one(format!(
+            "SELECT count(DISTINCT mfa.artist_id) FROM media_file_artists mfa JOIN media_file mf ON mf.id = mfa.media_file_id
+             WHERE mf.library_id = {lib_id} AND lower(mf.suffix) NOT IN ({ex})"
+        ))?,
+    );
+    out.insert("total_size", one(format!("SELECT ifnull(sum(size), 0) FROM ({go_albums})"))?);
+    out.insert("total_duration", one(format!("SELECT ifnull(sum(duration), 0.0) FROM ({go_albums})"))?);
+    // Folders and files: the Rust rows with each folder's Go-view audio count; folders Go deletes as empty
+    // (only new-format files) drop out.
+    let mut stmt = rust_conn
+        .prepare("SELECT path, name, num_audio_files, num_playlists, json_array_length(image_files) FROM folder WHERE library_id = ?1 AND missing = 0")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([lib_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)))
+        .map_err(|e| e.to_string())?;
+    let (mut folders, mut files) = (0i64, 0i64);
+    for r in rows {
+        let (path, name, audio, playlists, images) = r.map_err(|e| e.to_string())?;
+        let audio = stats.goview_folders.get(&folder_row_key(&path, &name)).map_or(audio, |gv| i64::from(gv.num_audio_files));
+        if audio > 0 {
+            folders += 1;
+        }
+        files += audio + playlists + images;
+    }
+    out.insert("total_folders", folders.to_string());
+    out.insert("total_files", files.to_string());
+    Ok(out)
 }
 
 fn compare_library(
     go_conn: &Connection,
     rust_conn: &Connection,
     lib_id: i32,
-    has_dff: bool,
-    diffs: &mut Vec<DiffEntry>,
+    stats: &ScanStats,
+    nf: &NewFormatCtx,
+    out: &mut Vec<DiffEntry>,
     tables: &mut Vec<TableSummary>,
 ) -> Result<(), String> {
-    let start = diffs.len();
+    let start = out.len();
     let sql = "SELECT id, total_songs, total_albums, total_artists, total_folders,
                       total_files, total_missing_files, total_size, total_duration
                FROM library WHERE id = ?1";
     let key_fn = |r: &RowMap| r["id"].clone();
-    let go_rows = query_rows_by_key(go_conn, sql, &[&lib_id], key_fn)?;
-    let rust_rows = query_rows_by_key(rust_conn, sql, &[&lib_id], key_fn)?;
+    let (go_rows, _) = query_rows_by_key(go_conn, sql, &[&lib_id], key_fn)?;
+    let (rust_rows, _) = query_rows_by_key(rust_conn, sql, &[&lib_id], key_fn)?;
+    let has_new = !nf.track_paths.is_empty() || !stats.goview_folders.is_empty();
+    let goview = if has_new { goview_library_totals(rust_conn, lib_id, stats, nf)? } else { BTreeMap::new() };
+    let mut d = Diffs { out, table: "library" };
 
     if let (Some(g), Some(r)) = (go_rows.get(&lib_id.to_string()), rust_rows.get(&lib_id.to_string())) {
-        for col in ["total_songs", "total_albums", "total_artists", "total_folders", "total_files", "total_missing_files", "total_size"] {
-            if g[col] != r[col] {
-                diffs.push(DiffEntry {
-                    severity: if has_dff { Severity::Expected } else { Severity::ColumnDiff },
-                    table: "library".into(),
-                    row_key: lib_id.to_string(),
-                    column: col.into(),
-                    go_value: g[col].clone(),
-                    rust_value: r[col].clone(),
-                    reason: if has_dff {
-                        "library totals differ due to newly supported formats (DFF/TAK/TTA) or rejected corrupt files".into()
-                    } else {
-                        "library aggregate stat mismatch".into()
-                    },
-                });
+        let row = lib_id.to_string();
+        for col in ["total_songs", "total_albums", "total_artists", "total_folders", "total_files", "total_missing_files", "total_size", "total_duration"] {
+            let same = if col == "total_duration" { float_eq(&g[col], &r[col]) } else { g[col] == r[col] };
+            if same {
+                continue;
+            }
+            let goview_same = goview.get(col).is_some_and(|gv| if col == "total_duration" { float_eq(&g[col], gv) } else { &g[col] == gv });
+            if goview_same {
+                d.expected(Cause::NewFormatAggregate, &row, col, &g[col], &r[col], "totals grow by the new-format files");
+            } else {
+                d.push(Severity::ColumnDiff, &row, col, &g[col], &r[col], "library aggregate stat mismatch");
             }
         }
-        compare_float_col(
-            diffs,
-            "library",
-            &lib_id.to_string(),
-            "total_duration",
-            &g["total_duration"],
-            &r["total_duration"],
-            if has_dff { f64::INFINITY } else { 0.5 },
-            if has_dff {
-                "total_duration differs due to newly supported formats (DFF/TAK/TTA) or rejected corrupt files"
-            } else {
-                "sum of per-track duration rounding deltas"
-            },
-        );
     }
 
-    push_table_summary(tables, diffs, start, "library", go_rows.len(), rust_rows.len());
+    push_table_summary(tables, out, start, "library", go_rows.len(), rust_rows.len());
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compare_float_col(diffs: &mut Vec<DiffEntry>, table: &str, row_key: &str, col: &str, go_s: &str, rust_s: &str, tol: f64, tol_reason: &str) {
-    if go_s == rust_s {
-        return;
+/// Whether Go timestamp `a` is before `b` (both as Go writes them: `2006-01-02 15:04:05.999999999-07:00`).
+fn gotime_before(a: &str, b: &str) -> bool {
+    match (crate::gotime::parse(a), crate::gotime::parse(b)) {
+        (Some(x), Some(y)) => x < y,
+        _ => a < b,
     }
-    let g_opt = go_s.parse::<f64>().ok();
-    let r_opt = rust_s.parse::<f64>().ok();
-    match (g_opt, r_opt) {
-        (Some(gv), Some(rv)) => {
-            let delta = (gv - rv).abs();
-            if delta < 1e-6 {
-                return;
-            }
-            let sev = if delta <= tol { Severity::Expected } else { Severity::ColumnDiff };
-            diffs.push(DiffEntry {
-                severity: sev,
-                table: table.into(),
-                row_key: row_key.into(),
-                column: col.into(),
-                go_value: go_s.into(),
-                rust_value: rust_s.into(),
-                reason: if sev == Severity::Expected { tol_reason.into() } else { format!("float delta {delta:.4}") },
-            });
-        }
-        _ => {
-            diffs.push(DiffEntry {
-                severity: Severity::ColumnDiff,
-                table: table.into(),
-                row_key: row_key.into(),
-                column: col.into(),
-                go_value: go_s.into(),
-                rust_value: rust_s.into(),
-                reason: "null/non-null float mismatch".into(),
-            });
-        }
+}
+
+/// Two REAL (or NULL) column values are equal, allowing only for how a float prints (`3` vs `3.0`).
+fn float_eq(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(x), Ok(y)) => (x - y).abs() < 1e-9 * x.abs().max(1.0),
+        _ => false,
     }
 }
 
@@ -1659,5 +1632,53 @@ fn canonical_json(v: &Value) -> String {
             format!("[{}]", items.join(","))
         }
         other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_expected_cause_used_in_code_is_on_the_allow_list() {
+        // The pairs `Diffs::expected` is called with in this file.
+        for (t, c, cause) in [
+            ("folder", "num_audio_files", Cause::NewFormatAggregate),
+            ("folder", "hash", Cause::NewFormatAggregate),
+            ("folder", "<row>", Cause::NewFormatRow),
+            ("media_file", "codec", Cause::StaleCodec),
+            ("media_file", "birth_time", Cause::BirthTimeUnknown),
+            ("media_file", "<row>", Cause::NewFormatRow),
+            ("album", "created_at", Cause::BirthTimeUnknown),
+            ("album", "<row>", Cause::NewFormatRow),
+            ("artist", "<row>", Cause::NewFormatRow),
+            ("library_artist", "<row>", Cause::NewFormatRow),
+            ("library_artist", "stats", Cause::NewFormatAggregate),
+            ("tag/library_tag", "<row>", Cause::NewFormatRow),
+            ("tag/library_tag", "album_count", Cause::NewFormatAggregate),
+            ("media_file_artists", "<link>", Cause::NewFormatRow),
+            ("album_tags", "<link>", Cause::NewFormatRow),
+            ("library", "total_duration", Cause::NewFormatAggregate),
+        ] {
+            assert!(is_allowed(t, c, cause), "{t}.{c} {cause:?}");
+        }
+        for col in ALBUM_AGGREGATES {
+            assert!(is_allowed("album", col, Cause::NewFormatAggregate), "album.{col}");
+        }
+        // Nothing about titles, artists, participants, bit rates or durations of a track is ever expected.
+        for col in ["title", "artist", "album_artist", "participants", "tags", "bit_rate", "bit_depth", "duration", "sample_rate", "has_cover_art"] {
+            for cause in [Cause::NewFormatRow, Cause::NewFormatAggregate, Cause::StaleCodec, Cause::BirthTimeUnknown] {
+                assert!(!is_allowed("media_file", col, cause), "media_file.{col} must never be allow-listed");
+            }
+        }
+    }
+
+    #[test]
+    fn floats_compare_exactly_up_to_formatting() {
+        assert!(float_eq("3", "3.0"));
+        assert!(float_eq("5.019999980926514", "5.019999980926514"));
+        assert!(!float_eq("5.02", "5.03"));
+        assert!(!float_eq("4.05", "4.04"));
+        assert!(!float_eq("<NULL>", "0"));
     }
 }

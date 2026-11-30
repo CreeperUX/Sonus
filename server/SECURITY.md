@@ -702,9 +702,21 @@ likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Origi
 - **Strictly read-only inputs.** `scan-compare` never writes to the music folder or to the input Navidrome database
   directory. When no `-wal` sidecar exists beside the input database, it opens the file via SQLite URI
   `mode=ro&immutable=1` with `PRAGMA query_only = ON`, so SQLite never creates `-shm`/`-wal` sidecars or touches file
-  timestamps (safe on `:ro` container mounts). When a `-wal` sidecar exists, it copies the database and sidecars into
-  a private temporary directory and opens that copy read-only, closing the handle before removing the directory. The
-  Rust scan result is written only into a separate temporary SQLite database outside both input paths.
+  timestamps (safe on `:ro` container mounts). When a `-wal` sidecar exists, it copies the database and its `-wal`
+  (never the live `-shm`) into a private temporary directory, checking both files' size and modification time before
+  and after the copy (retried, then refused, if Navidrome wrote meanwhile), and opens that private copy with
+  `query_only`, closing the handle before removing the directory. Either way the database must pass
+  `PRAGMA quick_check` before it is compared. Safest is still to stop Navidrome or copy the database with
+  `sqlite3 navidrome.db ".backup copy.db"` first.
+- **The temporary directory** must not be inside the input database's folder or the music folder (refused
+  otherwise; point `TMPDIR`/`TEMP` elsewhere). The Rust scan result is written only there.
+- **`--keep-temp-db`** is the only path the user names for writing: it is created with `create_new` (an existing
+  file is an error, never deleted or overwritten) and refused when it is the input database or its
+  `-wal`/`-shm`/`-journal`, or lies inside the input database's folder or the music folder.
+- **A malformed file affects only itself.** Each file's tag reading runs under `catch_unwind` (the release profile
+  keeps `panic = "unwind"`): a panic is recorded as that file's failure, by name, and a dead worker thread marks
+  every file of its share failed instead of dropping them. The ASF parser adds every untrusted length with
+  `checked_add` and compares it with the bytes present before slicing.
 - **Filesystem traversal boundary** (`src/scanner/walk.rs`). The walker canonicalizes the library root and skips any
   symbolic link whose resolved target escapes the library root, or whose canonical directory was already visited
   (preventing symlink loops). `.ndignore` markers and Navidrome's hidden/special-directory rules are honoured.
@@ -713,6 +725,8 @@ likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Origi
   for DFF, DSF, ASF/WMA, TAK, TTA, and trailing APEv2/ID3v1 enforce a 20 MiB per-allocation cap
   (`MAX_TAG_ALLOCATION`), a 4,096 chunk/object iteration cap (`MAX_CHUNKS`), checked offset arithmetic, and bounded
   reads, so malformed, truncated, 0-byte, or chunk-bomb files fail cleanly without panics or unbounded allocation.
+  An ID3v2 tag over the cap (a DSD file with a huge cover) is walked frame by frame: pictures that do not fit are
+  skipped by seeking, never read, and reported; the other frames are kept.
 
 
 ## Secrets

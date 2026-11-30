@@ -1,16 +1,24 @@
 //! Ported from Navidrome (GPL-3.0), © the Navidrome authors.
 //!
 //! Read-only directory tree walker matching `scanner/walk_dir_tree.go`, `folder_entry.go`,
-//! `ignore_checker.go`, and `model/file_types.go`, plus DFF inclusion (owner decision) and
-//! strict symlink containment within the library root (security boundary).
+//! `ignore_checker.go` (with `github.com/sabhiram/go-gitignore`), `model/file_types.go` and
+//! `resources/mime_types.yaml`, plus DFF inclusion (owner decision) and strict symlink containment
+//! within the library root (security boundary).
+//!
+//! What a walk returns is what the frozen Go's full scan leaves in the `folder` table: every folder it
+//! reaches, then one pass of its garbage collector (`persistence/folder_repository.go:purgeEmpty`), which
+//! deletes the folders that have no audio, playlist or image files and that no other folder names as
+//! its parent.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Local, Timelike, Utc};
 use md5::{Digest, Md5};
+use regex::{NoExpand, Regex};
 
 use super::config::{FolderIdStyle, ScannerConfig};
 use super::metadata::{FileMeta, folder_id};
@@ -20,50 +28,79 @@ pub const MAX_SYMLINK_HOPS: usize = 40;
 
 const IGNORED_DIRS: &[&str] = &["$RECYCLE.BIN", "#snapshot", "@Recycle", "@eaDir", "@Recently-Snapshot", ".git", ".streams", "lost+found"];
 
-/// Supported audio file extensions (Navidrome `mime_types.yaml` + `.dff`).
+/// The `audio/*` extensions of the frozen Navidrome's `resources/mime_types.yaml`, without the playlist types
+/// it excludes (`.m3u` is `audio/x-mpegurl`, `.pls` is `audio/x-scpls`). Go also consults the system's MIME
+/// table (`mime.TypeByExtension`); this list does not (see `docs/scanner.md` §1.2).
+pub const GO_AUDIO_EXTENSIONS: &[&str] =
+    &["mp3", "ogg", "oga", "opus", "aac", "alac", "m4a", "m4b", "flac", "wav", "wma", "ape", "mpc", "shn", "aif", "aiff", "dsf", "wv", "wvp", "tak", "mka"];
+
+/// The `image/*` extensions of the same file.
+pub const GO_IMAGE_EXTENSIONS: &[&str] = &["gif", "jpg", "jpeg", "webp", "png", "bmp", "jxl", "heic", "heif"];
+
+/// Which audio formats a scan walks and imports.
+///
+/// - Default: Go's list plus `.dff` (owner decision). `.tak` is in Go's list, so Go counts it in its folder
+///   (and in the folder's hash), but TagLib cannot open it, so Go never imports it: neither does this scan.
+///   `.tta` is not in Go's list at all.
+/// - `with_tak_tta`: also walk `.tta` and import `.tak`/`.tta` with the pure-Rust parsers (whether they
+///   join the library is the owner's call, `docs/scanner.md` §7 decision 8).
+/// - `go_formats_only`: walk exactly what Go walks (no `.dff`), so a run can demand zero differences.
+/// - `go_reads_dff`: the Go database to compare with was made by a Navidrome that reads `.dff` (its
+///   `resources/mime_types.yaml` overlaid with `.dff: audio/x-dff`; go-taglib reads DSDIFF), so DFF is held
+///   to Go's values like any other format instead of being a new one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FormatPolicy {
+    pub with_tak_tta: bool,
+    pub go_formats_only: bool,
+    pub go_reads_dff: bool,
+}
+
+impl FormatPolicy {
+    /// Whether a lowercase extension (without the dot) is an audio file for this scan.
+    pub fn is_audio_ext(&self, ext: &str) -> bool {
+        GO_AUDIO_EXTENSIONS.contains(&ext) || (!self.go_formats_only && (ext == "dff" || (self.with_tak_tta && ext == "tta")))
+    }
+
+    /// Whether an audio file with this extension gets a `media_file` row.
+    pub fn imports_ext(&self, ext: &str) -> bool {
+        self.is_audio_ext(ext) && (ext != "tak" || self.with_tak_tta)
+    }
+
+    /// Formats the Go side never imports, so their rows (and what they add to albums, artists, tags,
+    /// folders and the library's totals) only exist on the Rust side.
+    pub fn is_new_format_ext(&self, ext: &str) -> bool {
+        match ext {
+            "dff" => !self.go_reads_dff,
+            "tak" | "tta" => true,
+            _ => false,
+        }
+    }
+
+    /// Whether Go counts a file with this extension in its folder (and the folder's hash).
+    pub fn go_counts_ext(&self, ext: &str) -> bool {
+        GO_AUDIO_EXTENSIONS.contains(&ext) || (self.go_reads_dff && ext == "dff")
+    }
+}
+
+fn lower_ext(name: &str) -> String {
+    // Go's `filepath.Ext`: the suffix from the last dot of the final element.
+    match name.rfind('.') {
+        Some(i) => name[i + 1..].to_ascii_lowercase(),
+        None => String::new(),
+    }
+}
+
+/// Audio file by Go's list plus `.dff` (the default policy).
 pub fn is_audio_file(name: &str) -> bool {
-    let ext = Path::new(name).extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    matches!(
-        ext.as_str(),
-        "mp3"
-            | "mp2"
-            | "mpga"
-            | "ogg"
-            | "oga"
-            | "opus"
-            | "aac"
-            | "m4a"
-            | "m4b"
-            | "m4p"
-            | "m4r"
-            | "alac"
-            | "flac"
-            | "wav"
-            | "aif"
-            | "aiff"
-            | "aifc"
-            | "wma"
-            | "ape"
-            | "wv"
-            | "wvp"
-            | "mpc"
-            | "dsf"
-            | "dff"
-            | "tta"
-            | "tak"
-            | "shn"
-            | "spx"
-    )
+    FormatPolicy::default().is_audio_ext(&lower_ext(name))
 }
 
 pub fn is_image_file(name: &str) -> bool {
-    let ext = Path::new(name).extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "avif" | "tif" | "tiff" | "svg")
+    GO_IMAGE_EXTENSIONS.contains(&lower_ext(name).as_str())
 }
 
 pub fn is_valid_playlist(name: &str) -> bool {
-    let ext = Path::new(name).extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    matches!(ext.as_str(), "m3u" | "m3u8" | "nsp")
+    matches!(lower_ext(name).as_str(), "m3u" | "m3u8" | "nsp")
 }
 
 pub fn is_dir_ignored(name: &str) -> bool {
@@ -93,6 +130,8 @@ pub struct WalkedAudioFile {
     /// File name inside the folder.
     pub name: String,
     pub meta: FileMeta,
+    /// False for files Go counts in the folder but never imports (`.tak` unless `with_tak_tta`).
+    pub import: bool,
 }
 
 /// Discovered folder matching Navidrome's `model.Folder` + `folderEntry`.
@@ -115,6 +154,9 @@ pub struct WalkedFolder {
     pub mod_time: DateTime<Local>,
     pub hash: String,
     pub audio_files: Vec<WalkedAudioFile>,
+    /// When the folder holds files of formats Go never counts (`.dff`, `.tta`): its audio-file count and
+    /// hash as Go computes them, without those files.
+    pub go_view: Option<(i32, String)>,
 }
 
 impl WalkedFolder {
@@ -128,133 +170,145 @@ pub struct WalkResult {
     pub folders: Vec<WalkedFolder>,
     pub warnings: Vec<String>,
     pub skipped_symlinks: usize,
+    /// Directory entries whose names are not valid Unicode (Go reads them; this scan cannot yet).
+    pub non_utf8_names: usize,
+    /// Folders the frozen Go's garbage collector would delete after its full scan.
+    pub purged_empty_folders: usize,
 }
 
-/// Simple `.ndignore` matcher supporting empty-file (`**/*`), `#` comments, `*`, `?`, `**`,
-/// trailing `/` (directory-only), and `!` negation.
+// ---------------------------------------------------------------- .ndignore (go-gitignore)
+
+/// One compiled `.ndignore` line, as `github.com/sabhiram/go-gitignore` compiles it (`getPatternFromLine`).
 #[derive(Debug, Clone)]
-struct IgnoreLayer {
-    base_rel: String,
-    ignore_all: bool,
-    rules: Vec<IgnoreRule>,
+struct IgnorePattern {
+    regex: Regex,
+    negate: bool,
 }
 
-#[derive(Debug, Clone)]
-struct IgnoreRule {
-    negated: bool,
-    dir_only: bool,
-    anchored: bool,
-    pattern: String,
+static RX_ESCAPED_LEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\#|\!)").expect("regex"));
+static RX_DIR_GLOB_EXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([^/+])/.*\*\.").expect("regex"));
+static RX_DOT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.").expect("regex"));
+static RX_SLASH_STARSTAR_SLASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/\*\*/").expect("regex"));
+static RX_STARSTAR_SLASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*\*/").expect("regex"));
+static RX_SLASH_STARSTAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/\*\*").expect("regex"));
+static RX_ESCAPED_STAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\\*").expect("regex"));
+static RX_STAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*").expect("regex"));
+
+/// Port of go-gitignore's `getPatternFromLine`, quirks included (`?` matches a literal `?`, other regex
+/// characters pass through, a pattern that does not compile is dropped).
+fn compile_ignore_line(line: &str) -> Option<IgnorePattern> {
+    const MAGIC_STAR: &str = "#$~";
+    let line = line.trim_end_matches('\r');
+    if line.starts_with('#') {
+        return None;
+    }
+    let mut line = line.trim_matches(' ').to_string();
+    if line.is_empty() {
+        return None;
+    }
+    let mut negate = false;
+    if let Some(rest) = line.strip_prefix('!') {
+        negate = true;
+        line = rest.to_string();
+    }
+    if RX_ESCAPED_LEAD.is_match(&line) {
+        line = line[1..].to_string();
+    }
+    if RX_DIR_GLOB_EXT.is_match(&line) && !line.starts_with('/') {
+        line = format!("/{line}");
+    }
+    line = RX_DOT.replace_all(&line, NoExpand(r"\.")).into_owned();
+    if line.starts_with("/**/") {
+        line = line[1..].to_string();
+    }
+    line = RX_SLASH_STARSTAR_SLASH.replace_all(&line, NoExpand("(/|/.+/)")).into_owned();
+    line = RX_STARSTAR_SLASH.replace_all(&line, NoExpand(&format!("(|.{MAGIC_STAR}/)"))).into_owned();
+    line = RX_SLASH_STARSTAR.replace_all(&line, NoExpand(&format!("(|/.{MAGIC_STAR})"))).into_owned();
+    line = RX_ESCAPED_STAR.replace_all(&line, NoExpand(&format!(r"\{MAGIC_STAR}"))).into_owned();
+    line = RX_STAR.replace_all(&line, NoExpand("([^/]*)")).into_owned();
+    line = line.replace('?', r"\?");
+    line = line.replace(MAGIC_STAR, "*");
+    let mut expr = if line.ends_with('/') { format!("{line}(|.*)$") } else { format!("{line}(|/.*)$") };
+    expr = match expr.strip_prefix('/') {
+        Some(rest) => format!("^(|/){rest}"),
+        None => format!("^(|.*/){expr}"),
+    };
+    Regex::new(&expr).ok().map(|regex| IgnorePattern { regex, negate })
 }
 
-impl IgnoreLayer {
-    fn from_ndignore_file(dir_fs: &Path, base_rel: &str) -> Option<Self> {
+/// The `.ndignore` lines in effect: every file from the library root down to the current folder, flattened
+/// in that order and matched against library-relative paths (`scanner/ignore_checker.go`).
+#[derive(Debug, Default)]
+struct IgnoreChecker {
+    stack: Vec<Vec<IgnorePattern>>,
+}
+
+impl IgnoreChecker {
+    /// Loads `<dir>/.ndignore` (an empty file means `**/*`) and pushes its lines.
+    fn push(&mut self, dir_fs: &Path) {
+        let mut patterns = Vec::new();
         let p = dir_fs.join(".ndignore");
-        let meta = fs::metadata(&p).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        let content = fs::read_to_string(&p).ok()?;
-        let mut rules = Vec::new();
-        for raw_line in content.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let (negated, rest) = match line.strip_prefix('!') {
-                Some(r) => (true, r),
-                None => (false, line),
-            };
-            let (dir_only, rest) = match rest.strip_suffix('/') {
-                Some(r) => (true, r),
-                None => (false, rest),
-            };
-            let (anchored, pat) = match rest.strip_prefix('/') {
-                Some(r) => (true, r),
-                None => (rest.contains('/'), rest),
-            };
-            if !pat.is_empty() {
-                rules.push(IgnoreRule { negated, dir_only, anchored, pattern: pat.to_string() });
+        if fs::metadata(&p).is_ok_and(|m| m.is_file()) {
+            if let Ok(bytes) = fs::read(&p) {
+                let text = String::from_utf8_lossy(&bytes);
+                // bufio.Scanner lines, each trimmed of white space; blank lines and comments dropped.
+                let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+                if lines.is_empty() {
+                    patterns.extend(compile_ignore_line("**/*"));
+                } else {
+                    patterns.extend(lines.into_iter().filter_map(compile_ignore_line));
+                }
             }
         }
-        let ignore_all = rules.is_empty();
-        Some(Self { base_rel: base_rel.to_string(), ignore_all, rules })
+        self.stack.push(patterns);
     }
 
-    fn matches(&self, rel_path: &str, name: &str, is_dir: bool) -> Option<bool> {
-        // Compute path relative to this layer's base directory
-        let sub = if self.base_rel == "." { rel_path } else { rel_path.strip_prefix(&format!("{}/", self.base_rel))? };
-        if self.ignore_all {
-            return Some(true);
-        }
-        let mut decision: Option<bool> = None;
-        for rule in &self.rules {
-            if rule.dir_only && !is_dir {
-                continue;
-            }
-            let target = if rule.anchored { sub } else { name };
-            if glob_match(&rule.pattern, target) || (!rule.anchored && glob_match(&rule.pattern, sub)) {
-                decision = Some(!rule.negated);
-            }
-        }
-        decision
+    fn pop(&mut self) {
+        self.stack.pop();
     }
-}
 
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    glob_match_slice(&p, &t)
-}
-
-fn glob_match_slice(p: &[char], t: &[char]) -> bool {
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-    let mut double_star = false;
-
-    while ti < t.len() {
-        if pi + 1 < p.len() && p[pi] == '*' && p[pi + 1] == '*' {
-            star_pi = Some(pi + 2);
-            star_ti = ti;
-            double_star = true;
-            pi += 2;
-            if pi < p.len() && p[pi] == '/' {
-                pi += 1;
-                star_pi = Some(pi);
-            }
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi + 1);
-            star_ti = ti;
-            double_star = false;
-            pi += 1;
-        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if let Some(sp) = star_pi {
-            if !double_star && t[star_ti] == '/' {
-                return false;
-            }
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp;
-        } else {
+    /// go-gitignore's `MatchesPath`: the last matching line decides, but a negation only clears a match.
+    fn should_ignore(&self, rel_path: &str) -> bool {
+        if rel_path.is_empty() || rel_path == "." {
             return false;
         }
-    }
-    while pi < p.len() && (p[pi] == '*' || p[pi] == '/') {
-        if p[pi] == '*' {
-            pi += 1;
-        } else {
-            break;
+        let mut matched = false;
+        for p in self.stack.iter().flatten() {
+            if p.regex.is_match(rel_path) {
+                if !p.negate {
+                    matched = true;
+                } else if matched {
+                    matched = false;
+                }
+            }
         }
+        matched
     }
-    pi == p.len()
 }
 
+/// Whether `rel_path` (library-relative, `/`-separated) is ignored by these `.ndignore` contents, given from
+/// the library root down. For tests and `inspect`-style tooling.
+pub fn ndignore_matches(ndignore_files: &[&str], rel_path: &str) -> bool {
+    let mut checker = IgnoreChecker::default();
+    for content in ndignore_files {
+        let lines: Vec<&str> = content.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+        let patterns =
+            if lines.is_empty() { compile_ignore_line("**/*").into_iter().collect() } else { lines.into_iter().filter_map(compile_ignore_line).collect() };
+        checker.stack.push(patterns);
+    }
+    checker.should_ignore(rel_path)
+}
+
+// ---------------------------------------------------------------- the walk
+
 /// Walks `library_root` read-only in post-order matching Navidrome's `walkDirTree`, enforcing
-/// strict symlink containment inside `library_root`.
+/// strict symlink containment inside `library_root`, with the default [`FormatPolicy`].
 pub fn walk_library(library_root: &Path, library_id: i32, cfg: &ScannerConfig, style: FolderIdStyle) -> Result<WalkResult, String> {
+    walk_library_with(library_root, library_id, cfg, style, FormatPolicy::default())
+}
+
+/// [`walk_library`] with an explicit [`FormatPolicy`].
+pub fn walk_library_with(library_root: &Path, library_id: i32, cfg: &ScannerConfig, style: FolderIdStyle, policy: FormatPolicy) -> Result<WalkResult, String> {
     let canonical_root = fs::canonicalize(library_root).map_err(|e| format!("cannot canonicalize music folder {}: {e}", library_root.display()))?;
     if !canonical_root.is_dir() {
         return Err(format!("music folder is not a directory: {}", library_root.display()));
@@ -263,39 +317,45 @@ pub fn walk_library(library_root: &Path, library_id: i32, cfg: &ScannerConfig, s
     let mut result = WalkResult::default();
     let mut visited_dirs = HashSet::<PathBuf>::new();
     visited_dirs.insert(canonical_root.clone());
-    let mut ignore_stack = Vec::<IgnoreLayer>::new();
+    let mut ignore = IgnoreChecker::default();
+    let ctx = WalkCtx { canonical_root: &canonical_root, library_id, cfg, style, policy };
 
-    walk_dir(&canonical_root, library_root, ".", library_id, cfg, style, &mut visited_dirs, &mut ignore_stack, &mut result);
+    walk_dir(&ctx, library_root, ".", &mut visited_dirs, &mut ignore, &mut result);
 
+    let before = result.folders.len();
+    result.folders = purge_empty_folders(std::mem::take(&mut result.folders));
+    result.purged_empty_folders = before - result.folders.len();
     Ok(result)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_dir(
-    canonical_root: &Path,
-    dir_fs: &Path,
-    rel_path: &str,
-    library_id: i32,
-    cfg: &ScannerConfig,
-    style: FolderIdStyle,
-    visited_dirs: &mut HashSet<PathBuf>,
-    ignore_stack: &mut Vec<IgnoreLayer>,
-    result: &mut WalkResult,
-) {
-    let pushed_ignore = if let Some(layer) = IgnoreLayer::from_ndignore_file(dir_fs, rel_path) {
-        ignore_stack.push(layer);
-        true
-    } else {
-        false
-    };
+/// One pass of Go's `folderRepository.purgeEmpty` over a fresh full scan: drops folders with no audio,
+/// playlist or image files that are nobody's parent. The parent set is taken before anything is dropped,
+/// as SQLite evaluates the statement's `id not in (select parent_id from folder)` once, so a chain of empty
+/// folders loses only its last link.
+pub fn purge_empty_folders(folders: Vec<WalkedFolder>) -> Vec<WalkedFolder> {
+    let parents: HashSet<String> = folders.iter().map(|f| f.parent_id.clone()).collect();
+    folders.into_iter().filter(|f| f.num_audio_files != 0 || f.num_playlists != 0 || !f.image_files.is_empty() || parents.contains(&f.id)).collect()
+}
 
+struct WalkCtx<'a> {
+    canonical_root: &'a Path,
+    library_id: i32,
+    cfg: &'a ScannerConfig,
+    style: FolderIdStyle,
+    policy: FormatPolicy,
+}
+
+fn walk_dir(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs: &mut HashSet<PathBuf>, ignore: &mut IgnoreChecker, result: &mut WalkResult) {
+    ignore.push(dir_fs);
+    walk_dir_inner(ctx, dir_fs, rel_path, visited_dirs, ignore, result);
+    ignore.pop();
+}
+
+fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs: &mut HashSet<PathBuf>, ignore: &mut IgnoreChecker, result: &mut WalkResult) {
     let dir_meta = match fs::metadata(dir_fs) {
         Ok(m) => m,
         Err(e) => {
             result.warnings.push(format!("stat dir {rel_path}: {e}"));
-            if pushed_ignore {
-                ignore_stack.pop();
-            }
             return;
         }
     };
@@ -305,9 +365,6 @@ fn walk_dir(
         Ok(rd) => rd,
         Err(e) => {
             result.warnings.push(format!("read dir {rel_path}: {e}"));
-            if pushed_ignore {
-                ignore_stack.pop();
-            }
             return;
         }
     };
@@ -315,7 +372,14 @@ fn walk_dir(
     let mut entries: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
     for entry_res in read_dir {
         let Ok(entry) = entry_res else { continue };
-        let Ok(name) = entry.file_name().into_string() else { continue };
+        let name = match entry.file_name().into_string() {
+            Ok(n) => n,
+            Err(raw) => {
+                result.non_utf8_names += 1;
+                result.warnings.push(format!("skipping a name that is not valid Unicode in {rel_path}: {}", raw.to_string_lossy()));
+                continue;
+            }
+        };
         let Ok(ft) = entry.file_type() else { continue };
         entries.push((name, entry.path(), ft));
     }
@@ -326,18 +390,24 @@ fn walk_dir(
     let mut image_entries = BTreeMap::<String, (u64, DateTime<Local>)>::new();
     let mut playlist_entries = BTreeMap::<String, (u64, DateTime<Local>)>::new();
     let mut audio_hash_entries = BTreeMap::<String, (u64, DateTime<Local>)>::new();
+    let mut go_audio_hash_entries = BTreeMap::<String, (u64, DateTime<Local>)>::new();
     let mut images_updated_at: Option<DateTime<Local>> = None;
 
     for (name, full_path, ft) in entries {
         let entry_rel = if rel_path == "." { name.clone() } else { format!("{rel_path}/{name}") };
 
+        // Go checks `.ndignore` before it looks at what the entry is.
+        if ignore.should_ignore(&entry_rel) {
+            continue;
+        }
+
         let is_symlink = ft.is_symlink();
         let (resolved_path, target_meta, is_dir) = if is_symlink {
-            if !cfg.follow_symlinks {
+            if !ctx.cfg.follow_symlinks {
                 result.skipped_symlinks += 1;
                 continue;
             }
-            match resolve_safe_symlink(&full_path, canonical_root) {
+            match resolve_safe_symlink(&full_path, ctx.canonical_root) {
                 Ok((canon, meta)) => {
                     let is_d = meta.is_dir();
                     (canon, meta, is_d)
@@ -357,10 +427,7 @@ fn walk_dir(
             (full_path.clone(), meta, is_d)
         };
 
-        if should_ignore(ignore_stack, &entry_rel, &name, is_dir) {
-            continue;
-        }
-        if is_ignored_entry(&name, is_dir, cfg.ignore_dot_folders) {
+        if is_ignored_entry(&name, is_dir, ctx.cfg.ignore_dot_folders) {
             continue;
         }
 
@@ -369,7 +436,7 @@ fn walk_dir(
                 Ok(c) => c,
                 Err(_) => continue,
             };
-            if !canon_dir.starts_with(canonical_root) {
+            if !canon_dir.starts_with(ctx.canonical_root) {
                 result.skipped_symlinks += 1;
                 result.warnings.push(format!("skipping directory outside library root: {entry_rel}"));
                 continue;
@@ -384,25 +451,30 @@ fn walk_dir(
             }
         } else {
             let mod_t = sys_to_local(target_meta.modified().ok());
-            let birth_t = target_meta.created().ok().map(|t| sys_to_local(Some(t))).unwrap_or(mod_t);
+            let birth_t = target_meta.created().ok().map(|t| sys_to_local(Some(t)));
             if mod_t > folder_mod_time {
                 folder_mod_time = mod_t;
             }
             // Classify by target filename if symlink (matches Go resolveEntryName)
             let classify_name = if is_symlink { resolved_path.file_name().and_then(|s| s.to_str()).unwrap_or(&name).to_string() } else { name.clone() };
+            let ext = lower_ext(&classify_name);
 
             let sz = target_meta.len();
-            if is_audio_file(&classify_name) {
+            if ctx.policy.is_audio_ext(&ext) {
                 audio_hash_entries.insert(name.clone(), (sz, mod_t));
+                if ctx.policy.go_counts_ext(&ext) {
+                    go_audio_hash_entries.insert(name.clone(), (sz, mod_t));
+                }
                 audio_files.push(WalkedAudioFile {
                     rel_path: entry_rel,
                     fs_path: resolved_path,
                     name,
-                    meta: FileMeta { size: sz as i64, mod_time: mod_t, birth_time: birth_t },
+                    meta: FileMeta { size: sz as i64, mod_time: mod_t, birth_time: birth_t.unwrap_or(mod_t), birth_time_known: birth_t.is_some() },
+                    import: ctx.policy.imports_ext(&ext),
                 });
             } else if is_valid_playlist(&classify_name) {
                 playlist_entries.insert(name, (sz, mod_t));
-            } else if is_image_file(&classify_name) {
+            } else if GO_IMAGE_EXTENSIONS.contains(&ext.as_str()) {
                 image_entries.insert(name, (sz, mod_t));
                 let candidate = if mod_t > folder_mod_time { mod_t } else { folder_mod_time };
                 images_updated_at = Some(match images_updated_at {
@@ -415,11 +487,11 @@ fn walk_dir(
 
     let num_sub_folders = children.len();
     for (child_rel, child_fs) in children {
-        walk_dir(canonical_root, &child_fs, &child_rel, library_id, cfg, style, visited_dirs, ignore_stack, result);
+        walk_dir(ctx, &child_fs, &child_rel, visited_dirs, ignore, result);
     }
 
-    let (parent_dir, folder_name, parent_id) = split_folder_rel(rel_path, library_id, style);
-    let fid = folder_id(library_id, rel_path, style);
+    let (parent_dir, folder_name, parent_id) = split_folder_rel(rel_path, ctx.library_id, ctx.style);
+    let fid = folder_id(ctx.library_id, rel_path, ctx.style);
     let hash = compute_folder_hash(
         folder_mod_time,
         playlist_entries.len(),
@@ -429,44 +501,38 @@ fn walk_dir(
         &image_entries,
         &playlist_entries,
     );
+    let go_view = (go_audio_hash_entries.len() != audio_hash_entries.len()).then(|| {
+        let go_hash = compute_folder_hash(
+            folder_mod_time,
+            playlist_entries.len(),
+            num_sub_folders,
+            images_updated_at,
+            &go_audio_hash_entries,
+            &image_entries,
+            &playlist_entries,
+        );
+        (i32::try_from(go_audio_hash_entries.len()).unwrap_or(i32::MAX), go_hash)
+    });
     let mut image_files: Vec<String> = image_entries.keys().cloned().collect();
     image_files.sort();
 
-    let walked = WalkedFolder {
+    result.folders.push(WalkedFolder {
         id: fid,
-        library_id,
+        library_id: ctx.library_id,
         path: parent_dir,
         name: folder_name,
         rel_path: rel_path.to_string(),
         parent_id,
-        num_audio_files: audio_files.len() as i32,
-        num_playlists: playlist_entries.len() as i32,
+        num_audio_files: i32::try_from(audio_files.len()).unwrap_or(i32::MAX),
+        num_playlists: i32::try_from(playlist_entries.len()).unwrap_or(i32::MAX),
         num_sub_folders,
         image_files,
         images_updated_at,
         mod_time: folder_mod_time,
         hash,
         audio_files,
-    };
-
-    // Match phase_1_folders.go: skip completely empty leaf folders (no files & no subfolders)
-    if !walked.is_empty() {
-        result.folders.push(walked);
-    }
-
-    if pushed_ignore {
-        ignore_stack.pop();
-    }
-}
-
-fn should_ignore(stack: &[IgnoreLayer], rel_path: &str, name: &str, is_dir: bool) -> bool {
-    let mut ignored = false;
-    for layer in stack {
-        if let Some(decision) = layer.matches(rel_path, name, is_dir) {
-            ignored = decision;
-        }
-    }
-    ignored
+        go_view,
+    });
 }
 
 /// Resolves a symlink chain with hop limit `MAX_SYMLINK_HOPS` and verifies the canonical target

@@ -682,12 +682,18 @@ fn scan_compare_never_writes_to_input_db_or_music_folder() {
     assert_eq!(db_entries_after, db_entries_before, "sidecar files created in input DB dir!");
     assert_eq!(music_entries_after, music_entries_before, "files created in music folder!");
 
-    // DFF-only extra track is classified as EXPECTED → exit code 0!
-    assert_eq!(code, 0, "DFF-only diff should pass: {json_out}");
+    // The DFF track and what only it brings (its folder, album, artist) are allow-listed. The hand-made Go DB
+    // lacks the library's root folder row, which the frozen Go writes for every scan: under the strict
+    // default that one difference fails the run.
     let report: serde_json::Value = serde_json::from_str(&json_out).unwrap();
-    assert_eq!(report["summary"]["id_diffs"], 0);
-    assert_eq!(report["summary"]["fatal_diffs"], 0);
     assert_eq!(report["summary"]["tracks_imported"], 1);
+    assert_eq!(report["summary"]["id_diffs"], 0);
+    let failing: Vec<&serde_json::Value> = report["diffs"].as_array().unwrap().iter().filter(|d| d["severity"] != "EXPECTED").collect();
+    assert_eq!(failing.len(), 1, "{json_out}");
+    assert_eq!(failing[0]["table"], "folder");
+    assert_eq!(failing[0]["row"], "/.");
+    assert!(report["diffs"].as_array().unwrap().iter().any(|d| d["table"] == "media_file" && d["cause"] == "new-format-row"), "{json_out}");
+    assert_eq!(code, 1, "strict by default: {json_out}");
 
     let _ = fs::remove_dir_all(&tmp);
 }
