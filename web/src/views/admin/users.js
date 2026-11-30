@@ -411,22 +411,27 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
         UI.createButton(btns, { label: L.cancel, variant: 'ghost', onClick: () => { state.open = null; renderList(); } }, S);
       };
 
-      // an enrolment code takes your own code (when you have two-step verification), as a reset does
-      async function issueEnrol(code) {
-        const issued = await guard(auth.issueEnrolmentCode)(u.id, code);
+      // an enrolment code takes your own code (when you have two-step verification), as a reset does; your own enrolment
+      // code takes your password as well
+      async function issueEnrol(code, password) {
+        const issued = await guard(auth.issueEnrolmentCode)(u.id, code, password);
         if (!issued || !alive()) return;
         showCodeBanner(M.enrolCreated(u.userName), issued.enrolmentCode, issued.expiresAt);
         state.open = null;
         await load();
       }
       function askEnrolCode() {
-        if (!me.twoFactorEnabled) {
+        const own = u.id === me.id;
+        if (!me.twoFactorEnabled && !own) {
           issueEnrol().catch(err => UI.toast({ kind: 'fail', message: err.message }, S));
           return;
         }
         const form = h('form', { class: 'cm-login-form', novalidate: '' });
         statusBox.replaceChildren(form);
-        const fCode = codeField(form, { UI, S, label: L.code, description: M.adminCodeForEnrol });
+        const fPass = own
+          ? UI.createTextField(form, { label: L.password, name: 'enrol-password', type: 'password', reveal: true, autocomplete: 'current-password', description: M.enrolOwnPassword }, S)
+          : null;
+        const fCode = me.twoFactorEnabled ? codeField(form, { UI, S, label: L.code, description: M.adminCodeForEnrol }) : null;
         const alert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
         const btns = h('div', { class: 'cm-login-actions' });
         form.append(alert, btns);
@@ -437,17 +442,17 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
           alert.hidden = true;
           submit.update({ busy: true });
           try {
-            await issueEnrol(fCode.value.trim() || undefined);
+            await issueEnrol(fCode?.value.trim() || undefined, fPass?.value || undefined);
           } catch (err) {
             if (!form.isConnected) return;
             alert.textContent = err.message;
             alert.hidden = false;
             submit.update({ busy: false });
             freshCode(fCode);
-            fCode.input.focus();
+            (fPass ?? fCode).input.focus();
           }
         });
-        fCode.input.focus();
+        (fPass ?? fCode).input.focus();
       }
 
       function askResetCode() {

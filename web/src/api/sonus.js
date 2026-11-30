@@ -45,6 +45,8 @@ const MESSAGES = {
   'No sign-in waiting for this code: it may have expired': '没有等待这个代码的登录请求：可能已经过期。',
   'Not authenticated': '登录已过期，请重新输入密码。',
   'No such app password': '找不到这个应用专用密码。',
+  'Your password is required to make your own enrolment code': '给自己签绑定码，要输入你的账号密码。',
+  'Wrong password': '密码不正确。',
 };
 
 const CODE_MESSAGES = {
@@ -62,7 +64,7 @@ const CODE_MESSAGES = {
   rate_limited: '请求太频繁，请稍后再试。',
   validation_failed: '输入的内容不符合要求，请检查后再试。',
   invalid_request: '请求参数无效。',
-  two_factor_setup_required: '这个服务器要求两步验证，你的账号还没有设置。请先在「账号」页设置两步验证再做这项操作；设置要用的绑定码，可以在用户列表里自己那一行的「两步验证」中签发。设置好之前不要退出登录：重新登录同样要绑定码。',
+  two_factor_setup_required: '这个服务器要求两步验证，你的账号还没有设置。请先设置再做这项操作：在用户列表里自己那一行的「两步验证」中给自己签一个绑定码（要输入账号密码），再到「账号」页用它设置。拿到绑定码之前不要退出登录：重新登录也要用到它。',
 };
 
 function normalizeBase(server) {
@@ -119,9 +121,12 @@ export function createAuthApi(server) {
   }
   const keep = payload => {
     if (payload?.token) {
+      // a payload without an id (a confirmation) keeps the id of the session it renews, never another account's
+      const held = sessions.get(base);
+      const sameAccount = held && String(held.username ?? '').toLowerCase() === String(payload.username ?? '').toLowerCase();
       sessions.set(base, {
         token: payload.token,
-        id: payload.id ?? sessions.get(base)?.id ?? '',
+        id: payload.id ?? (sameAccount ? held.id : '') ?? '',
         username: payload.username,
         isAdmin: !!payload.isAdmin,
       });
@@ -146,7 +151,9 @@ export function createAuthApi(server) {
 
     // admin-only two-step verification controls for another user (already served by Rust /auth)
     userTwoFactor: id => call('GET', `/2fa/users/${encodeURIComponent(id)}`),
-    issueEnrolmentCode: (id, code) => call('POST', `/2fa/users/${encodeURIComponent(id)}/enrolment-code`, code ? { code } : {}),
+    /** `password`: one's own enrolment code takes the account password as well. */
+    issueEnrolmentCode: (id, code, password) =>
+      call('POST', `/2fa/users/${encodeURIComponent(id)}/enrolment-code`, { ...(code ? { code } : {}), ...(password ? { password } : {}) }),
     resetUserTwoFactor: (id, code) => call('POST', `/2fa/users/${encodeURIComponent(id)}/reset`, code ? { code } : {}),
 
     appPasswords: () => call('GET', '/app-passwords').then(list => list ?? []),
@@ -168,6 +175,35 @@ function queryString(params) {
   }
   const text = q.toString();
   return text ? `?${text}` : '';
+}
+
+/**
+ * Wraps calls that need the web session (the views' guard). A 401 that is not a two-step answer means the session ran
+ * out: `start` asks for the password again. Unless it answered a token that a newer one of the same account has since
+ * replaced (a renewal, a password change): the server answers 401 before it does anything, so the call is sent once
+ * more with the session in hand.
+ * @param api    Anything with the shared `session` (`createAuthApi` or `createAdminApi` of the server).
+ * @param alive  Whether the view is still shown.
+ */
+export function sessionGuard(api, { alive, start }) {
+  return fn => async (...args) => {
+    const sentAs = api.session?.id, sentWith = api.session?.token;
+    try {
+      return await fn(...args);
+    } catch (err) {
+      if (err.status !== 401 || err.twoFactor || !alive()) throw err;
+      const held = api.session;
+      if (held && sentAs && held.id === sentAs && held.token !== sentWith) {
+        try {
+          return await fn(...args);
+        } catch (again) {
+          if (again.status !== 401 || again.twoFactor || !alive()) throw again;
+        }
+      }
+      start();
+      return undefined;
+    }
+  };
 }
 
 /** A session token's epoch (`ep`, 0 when absent) and issue time (`iat`, seconds); null when unreadable. */

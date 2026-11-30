@@ -2,6 +2,8 @@
 // showing recovery codes once, and the password gate that opens a web session (api/sonus.js).
 import { h } from '../dom.js';
 
+export { sessionGuard } from '../api/sonus.js';
+
 /** A field for a code from the authenticator, or a recovery code (so not six boxes: recovery codes are longer). */
 export function codeField(container, { UI, S, label, description }) {
   const f = UI.createTextField(container, { label, description, autocomplete: 'one-time-code', name: 'otp' }, S);
@@ -51,7 +53,8 @@ export function setupPanel(container, { UI, S, L, auth, token, code, enrolment =
   function begin(enrolmentCode) {
     box.replaceChildren(h('p', { class: 'cm-login-status', role: 'status' }, '…'));
     auth.setupBegin({ token, code, enrolmentCode }).then(info => show(info, enrolmentCode), err => {
-      if (enrolment && (err.twoFactor === 'enrolment' || err.status === 429)) { askEnrolment(err.message); return; }
+      // the server asks for an enrolment code (the account page does not know beforehand; a sign-in says so)
+      if (err.twoFactor === 'enrolment' || (enrolment && err.status === 429)) { askEnrolment(err.message); return; }
       box.replaceChildren(h('p', { class: 'cm-login-error', role: 'alert' }, err.message));
       if (onCancel) UI.createButton(box, { label: L.back, variant: 'secondary', onClick: onCancel }, S);
     });
@@ -74,7 +77,7 @@ export function setupPanel(container, { UI, S, L, auth, token, code, enrolment =
       alert.hidden = true; submit.update({ busy: true });
       try { onDone(await auth.setupConfirm({ token, code: field.value.trim(), enrolmentCode, appPassword })); }
       catch (err) {
-        if (enrolment && err.twoFactor === 'enrolment') { askEnrolment(err.message); return; } // used or replaced meanwhile
+        if (err.twoFactor === 'enrolment') { askEnrolment(err.message); return; } // used or replaced meanwhile
         alert.textContent = err.message; alert.hidden = false; submit.update({ busy: false }); field.input.focus(); field.input.select();
       }
     });
@@ -92,35 +95,6 @@ export function recoveryPanel(container, { UI, S, L, codes, onDone }) {
   copyButton(actions, { UI, S, L, text: () => codes.join('\n'), target: list });
   ok.element.focus();
   return box;
-}
-
-/**
- * Wraps calls that need the web session. A 401 that is not a two-step answer means the session ran out: `start`
- * asks for the password again. Unless it answered a token a newer one of the same account has since replaced (a
- * renewal, a password change): the server answers 401 before it does anything, so the call is sent once more with the
- * session in hand.
- * @param api    Anything with the shared `session` (`createAuthApi` or `createAdminApi` of the server).
- * @param alive  Whether the view is still shown.
- */
-export function sessionGuard(api, { alive, start }) {
-  return fn => async (...args) => {
-    const sentAs = api.session?.id, sentWith = api.session?.token;
-    try {
-      return await fn(...args);
-    } catch (err) {
-      if (err.status !== 401 || err.twoFactor || !alive()) throw err;
-      const held = api.session;
-      if (held && held.token !== sentWith && held.id === sentAs) {
-        try {
-          return await fn(...args);
-        } catch (again) {
-          if (again.status !== 401 || again.twoFactor || !alive()) throw again;
-        }
-      }
-      start();
-      return undefined;
-    }
-  };
 }
 
 /**

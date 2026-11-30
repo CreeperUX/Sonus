@@ -945,17 +945,33 @@ async fn under_required_an_admin_without_two_step_verification_is_refused_the_da
     assert_eq!((status, body["code"].as_str()), (StatusCode::FORBIDDEN, Some("two_factor_setup_required")), "{body}");
     let users: i64 = w.conn().query_row("SELECT count(*) FROM user", [], |r| r.get(0)).unwrap();
     assert_eq!(users, 2, "nobody made or deleted");
-    // the way out: /auth still lets them make themself an enrolment code, to set two-step verification up with
+    // the way out: /auth lets them make themself an enrolment code, to set two-step verification up with, with their
+    // password (the session alone, which may be a stolen one, is not enough)
+    let own_code = |body: &'static str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/auth/2fa/users/id-root/enrolment-code")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("X-ND-Authorization", format!("Bearer {root}"))
+            .body(full(body))
+            .unwrap()
+    };
+    for (body, expected) in [("", "Your password is required to make your own enrolment code"), (r#"{"password":"nope"}"#, "Wrong password")] {
+        let (status, _, answer) = w.send(own_code(body)).await;
+        assert_eq!((status, answer["error"].as_str()), (StatusCode::FORBIDDEN, Some(expected)), "{body}: {answer}");
+    }
+    let (status, _, body) = w.send(own_code(r#"{"password":"toor"}"#)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["enrolmentCode"].is_string(), "{body}");
+    // for someone else, as before: the admin's code, which an admin without two-step verification is not asked for
     let req = Request::builder()
         .method(Method::POST)
-        .uri("/auth/2fa/users/id-root/enrolment-code")
+        .uri("/auth/2fa/users/id-alice/enrolment-code")
         .header(header::CONTENT_TYPE, "application/json")
         .header("X-ND-Authorization", format!("Bearer {root}"))
         .body(full(""))
         .unwrap();
-    let (status, _, body) = w.send(req).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body["enrolmentCode"].is_string(), "{body}");
+    assert_eq!(w.send(req).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
