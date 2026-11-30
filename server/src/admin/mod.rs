@@ -318,7 +318,8 @@ fn field_err(status: StatusCode, code: &'static str, field: &'static str, messag
 }
 
 /// A refused code: 403 with `twoFactor` (where `/auth` answers 401: the web client takes a 401 from `/sonus/v1` for a
-/// lost session), 429 when too many wrong ones were sent.
+/// lost session), 429 when too many wrong ones were sent, 403 `two_factor_setup_required` for an admin without
+/// two-step verification where the policy is `required`.
 fn code_err(refusal: OwnCodeRefusal) -> Reply {
     let two_factor = |code: &'static str, message: &str| Reply {
         status: StatusCode::FORBIDDEN,
@@ -331,6 +332,7 @@ fn code_err(refusal: OwnCodeRefusal) -> Reply {
         OwnCodeRefusal::Invalid => two_factor("invalid_code", "Invalid verification code"),
         OwnCodeRefusal::TooMany => err(StatusCode::TOO_MANY_REQUESTS, "too_many_codes", "Too many wrong verification codes; try again later"),
         OwnCodeRefusal::Failed => err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"),
+        OwnCodeRefusal::SetUpFirst => err(StatusCode::FORBIDDEN, "two_factor_setup_required", "Two-step verification must be set up"),
     }
 }
 
@@ -621,7 +623,14 @@ impl Admin {
         if claims.subject.is_empty() {
             return Err(unauthenticated());
         }
-        let user = match store::find_user(&self.db, &self.keys, &claims.subject) {
+        // by the token's user id where it has one (`jwt::check` then holds it to this user and epoch): a token made
+        // before the user renamed themself, still on its way back from a slow request, keeps working
+        let found = if claims.user_id.is_empty() {
+            store::find_user(&self.db, &self.keys, &claims.subject)
+        } else {
+            store::find_user_by_id(&self.db, &self.keys, &claims.user_id)
+        };
+        let user = match found {
             Ok(Some(user)) => user,
             Ok(None) => return Err(unauthenticated()),
             Err(e) => {

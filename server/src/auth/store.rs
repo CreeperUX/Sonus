@@ -77,12 +77,19 @@ pub struct User {
 
 /// Navidrome's `FindByUsernameWithPassword`: the user by name, in any (ASCII) case.
 pub fn find_user(db: &Db, keys: &Keys, username: &str) -> Result<Option<User>, DbError> {
+    find_user_where(db, keys, "user_name = ?1 COLLATE NOCASE ORDER BY id LIMIT 1", username)
+}
+
+/// The user a session token's `uid` names: one who renamed themself is still found by a token made before.
+pub fn find_user_by_id(db: &Db, keys: &Keys, user_id: &str) -> Result<Option<User>, DbError> {
+    find_user_where(db, keys, "id = ?1", user_id)
+}
+
+fn find_user_where(db: &Db, keys: &Keys, condition: &'static str, value: &str) -> Result<Option<User>, DbError> {
     let row = db.read_blocking(|conn| {
-        conn.query_row(
-            "SELECT id, user_name, name, email, is_admin, token_epoch, password FROM user WHERE user_name = ?1 COLLATE NOCASE ORDER BY id LIMIT 1",
-            [username],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, bool>(4)?, r.get(5)?, r.get::<_, String>(6)?)),
-        )
+        conn.query_row(&format!("SELECT id, user_name, name, email, is_admin, token_epoch, password FROM user WHERE {condition}"), [value], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, bool>(4)?, r.get(5)?, r.get::<_, String>(6)?))
+        })
         .optional()
     })?;
     Ok(row.map(|(id, user_name, name, email, is_admin, token_epoch, sealed)| User {

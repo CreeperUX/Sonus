@@ -62,6 +62,7 @@ const CODE_MESSAGES = {
   rate_limited: '请求太频繁，请稍后再试。',
   validation_failed: '输入的内容不符合要求，请检查后再试。',
   invalid_request: '请求参数无效。',
+  two_factor_setup_required: '这个服务器要求两步验证：先给自己的账号设置好两步验证（退出后重新登录会引导设置），再做这项操作。',
 };
 
 function normalizeBase(server) {
@@ -103,7 +104,8 @@ export function createAuthApi(server) {
     let data = null;
     try { data = await res.json(); } catch { /* 204, or not JSON */ }
     if (!res.ok) {
-      if (res.status === 401 && !data?.twoFactor && bearer && token === undefined) sessions.delete(base);
+      // only the session this request was sent with: a newer one (a renewal, a password change) stays
+      if (res.status === 401 && !data?.twoFactor && bearer && token === undefined && sessions.get(base)?.token === bearer) sessions.delete(base);
       throw new ServerError(errorMessage(res, data), {
         status: res.status,
         code: data?.code ?? null,
@@ -168,13 +170,13 @@ function queryString(params) {
   return text ? `?${text}` : '';
 }
 
-/** A session token's name (`sub`), epoch (`ep`, 0 when absent) and issue time (`iat`, seconds); null when unreadable. */
+/** A session token's epoch (`ep`, 0 when absent) and issue time (`iat`, seconds); null when unreadable. */
 function tokenClaims(token) {
   try {
     const part = String(token).split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
     const c = JSON.parse(atob(part + '='.repeat((4 - (part.length % 4)) % 4)));
     const iat = Number(c.iat) || 0;
-    return iat ? { sub: String(c.sub ?? ''), ep: Number(c.ep) || 0, iat } : null;
+    return iat ? { ep: Number(c.ep) || 0, iat } : null;
   } catch {
     return null;
   }
@@ -183,15 +185,15 @@ function tokenClaims(token) {
 /**
  * Whether a renewed session token replaces the one in hand. A slow answer to an earlier request can bring back an
  * older renewal: one from before a password change (an older epoch, which the server no longer takes), or one issued
- * earlier. Same epoch and second: taken when it carries another name (an admin renamed themself, and the server finds
- * a session's user by name). A token that cannot be read is taken.
+ * earlier. The name in it does not matter: the server finds a session's user by its id (an admin who renamed themself
+ * is still found by a token made before, and the next renewal carries the new name). A token that cannot be read is
+ * taken.
  */
 function replacesHeld(renewed, held) {
   const r = tokenClaims(renewed), h = tokenClaims(held);
   if (!r || !h) return true;
   if (r.ep !== h.ep) return r.ep > h.ep;
-  if (r.iat !== h.iat) return r.iat > h.iat;
-  return r.sub !== h.sub;
+  return r.iat > h.iat;
 }
 
 /**
@@ -223,7 +225,8 @@ export function createAdminApi(server) {
     let data = null;
     try { data = await res.json(); } catch { /* 204, or not JSON */ }
     if (!res.ok) {
-      if (res.status === 401 && auth && bearer) sessions.delete(base);
+      // only the session this request was sent with: a newer one (a renewal, a password change) stays
+      if (res.status === 401 && auth && bearer && sessions.get(base)?.token === bearer) sessions.delete(base);
       throw new ServerError(errorMessage(res, data), {
         status: res.status,
         code: data?.code ?? null,

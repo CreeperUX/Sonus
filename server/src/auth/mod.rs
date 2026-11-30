@@ -83,6 +83,9 @@ pub enum OwnCodeRefusal {
     TooMany,
     /// The account's setup could not be read.
     Failed,
+    /// The policy is `required` and the account has no two-step verification: a session opened before the policy
+    /// became `required` (sessions are renewed while in use, so it could last).
+    SetUpFirst,
 }
 
 /// How long a request's body may take to arrive: it is a few hundred bytes.
@@ -263,6 +266,7 @@ const BAD_PAYLOAD: &str = "invalid request payload";
 const INVALID_CODE: &str = "Invalid verification code";
 const CODE_REQUIRED: &str = "Verification code required";
 const UNKNOWN_ERROR: &str = "Unknown error authenticating user. Please try again";
+const SET_UP_FIRST: &str = "Two-step verification must be set up";
 
 /// The parts of a request the handlers need, owned: they run on a blocking thread.
 struct Sent {
@@ -457,7 +461,14 @@ impl Auth {
         let claims = token.and_then(|token| self.signer.verify(token, Utc::now().timestamp()).ok());
         let from_token = claims.as_ref().map(|c| c.subject.as_str()).filter(|name| !name.is_empty());
         let username = if !self.auto_login.is_empty() { &self.auto_login } else { from_token.or(sent.proxy_user.as_deref().filter(|n| !n.is_empty()))? };
-        let user = match store::find_user(&self.db, &self.keys, username) {
+        // the fork: a token's user is found by its user id where it has one, so a token made before the user renamed
+        // themself still names them (Go finds them by name, and such a token names nobody)
+        let by_id = claims.as_ref().filter(|c| self.auto_login.is_empty() && from_token.is_some() && !c.user_id.is_empty());
+        let found = match by_id {
+            Some(c) => store::find_user_by_id(&self.db, &self.keys, &c.user_id),
+            None => store::find_user(&self.db, &self.keys, username),
+        };
+        let user = match found {
             Ok(Some(user)) => user,
             Ok(None) => return None,
             Err(e) => {
@@ -466,7 +477,7 @@ impl Auth {
             }
         };
         if let Some(claims) = &claims {
-            if claims.subject.to_lowercase() == user.user_name.to_lowercase() {
+            if claims.user_id == user.id || claims.subject.to_lowercase() == user.user_name.to_lowercase() {
                 if let Err(e) = jwt::check(claims, &user.id, user.token_epoch, jwt::AUDIENCE_NATIVE) {
                     warn!(user = %claims.subject, reason = ?e, "a session token was refused");
                     return None;
@@ -622,7 +633,7 @@ impl Auth {
             // was enough to get it, so it is not enough to set up with: that takes the account's enrolment code too
             let audience: &[&str] = if first_admin { &[AUDIENCE_SETUP, AUDIENCE_FIRST_ADMIN] } else { &[AUDIENCE_SETUP] };
             let token = self.signer.sign(&self.claims(user, audience, SETUP_TOKEN_SECONDS));
-            let mut reply = two_factor("setup", "Two-step verification must be set up");
+            let mut reply = two_factor("setup", SET_UP_FIRST);
             if let Some(Value::Object(body)) = &mut reply.body {
                 body.insert("setupToken".into(), json!(token));
                 body.insert("enrolmentCodeRequired".into(), json!(!first_admin));
@@ -678,10 +689,11 @@ impl Auth {
 
     /// `own_code` for the management API (`/sonus/v1`, `admin/mod.rs`): the very same rules and the same count of
     /// wrong codes per account, so a code refused here and one refused there add up. Ok: the code checked out, or the
-    /// account has no two-step verification.
+    /// account has no two-step verification and the policy does not ask for it.
     pub fn check_own_code(&self, user: &User, code: &str) -> Result<(), OwnCodeRefusal> {
         let code = code.trim();
         match self.two_factor_enabled(user) {
+            Ok(false) if self.policy == TwoFactor::Required => Err(OwnCodeRefusal::SetUpFirst),
             Ok(false) => Ok(()),
             Ok(true) if code.is_empty() => Err(OwnCodeRefusal::Required),
             Ok(true) => match self.check_code(user, code) {
@@ -701,9 +713,11 @@ impl Auth {
 
     /// What a session alone must not do (hand an app a key, make an app password, reset someone's two-step
     /// verification): for an account with two-step verification, a code from its authenticator, or a recovery code.
-    /// An account without it (the policy is `off`, or `optional` and not set up) goes on as it is. Err: the answer.
+    /// An account without it goes on as it is when the policy is `off`, or `optional`; under `required` it is refused
+    /// (a session opened before the policy became `required`: renewed while in use, it could last). Err: the answer.
     fn own_code(&self, user: &User, code: &str) -> Result<(), Reply> {
         match self.two_factor_enabled(user) {
+            Ok(false) if self.policy == TwoFactor::Required => Err(fail(StatusCode::FORBIDDEN, SET_UP_FIRST)),
             Ok(false) => Ok(()),
             Ok(true) if code.is_empty() => Err(two_factor("code", CODE_REQUIRED)),
             Ok(true) => match self.check_code(user, code) {

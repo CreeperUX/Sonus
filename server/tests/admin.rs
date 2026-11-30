@@ -696,7 +696,7 @@ async fn the_identity_is_the_session_token_alone_and_bodies_are_json() {
 
     let w = world(Options::default()).await;
     let users_before: i64 = w.conn().query_row("SELECT count(*) FROM user", [], |r| r.get(0)).unwrap();
-    // a token that does not verify is refused before its body is read: 401 where the body alone is a 413
+    // a token that does not verify is refused before its body is read: a body that never comes is not waited for
     let now = now_unix();
     let forged = Signer::new(b"not-the-servers-secret").sign(&Claims {
         issuer: "ND".into(),
@@ -707,16 +707,29 @@ async fn the_identity_is_the_session_token_alone_and_bodies_are_json() {
         is_admin: true,
         ..Claims::default()
     });
-    let huge = format!("{{\"userName\":\"x\",\"password\":\"{}\"}}", "a".repeat(MAX_BODY_BYTES + 128));
+    let root = w.token_for("root", "toor").await;
+    let never_ending = |token: &str| {
+        let (chunks, body) = channel_body();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/sonus/v1/users")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, "100")
+            .header("X-ND-Authorization", format!("Bearer {token}"))
+            .body(body)
+            .unwrap();
+        (chunks, send(w.gateway, req))
+    };
     for token in ["x", forged.as_str()] {
-        let (status, _, body) = w.send(form_post("/users", "application/json", &huge, token, "")).await;
-        assert_eq!((status, body["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("unauthenticated")), "{body}");
+        let (_chunks, sent) = never_ending(token);
+        let response = tokio::time::timeout(Duration::from_secs(5), sent).await.expect("answered without the body");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
+    // the control: with a real token the body is waited for
+    let (_chunks, sent) = never_ending(&root);
+    assert!(tokio::time::timeout(Duration::from_secs(1), sent).await.is_err(), "a real token's body is read");
 
     // with a real token, a body that is not JSON is refused: 415, nothing written
-    let root = w.token_for("root", "toor").await;
-    let (status, _, body) = w.send(form_post("/users", "application/json", &huge, &root, "")).await;
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "the control: {body}");
     for content_type in
         ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "application/json; charset=latin1", "application/jsonx"]
     {
@@ -886,14 +899,98 @@ async fn the_five_dangerous_operations_take_the_acting_admins_code() {
 }
 
 #[tokio::test]
+async fn a_promotion_raced_by_a_demotion_still_takes_the_code() {
+    // the handler found the target an admin (no code needed); by the write they are not: the write refuses
+    let w = world(Options::default()).await;
+    let db = Db::open(&w.database).unwrap();
+    let promote = || admin::users::UpdateUserInput { user_name: None, name: None, email: None, is_admin: Some(true) };
+    let refused = admin::users::update_user(&db, "id-alice", "id-root", promote(), false);
+    assert!(matches!(refused, Err(admin::users::UserError::CodeRequired)), "{refused:?}");
+    let alice_admin = || w.conn().query_row("SELECT is_admin FROM user WHERE id = 'id-alice'", [], |r| r.get::<_, bool>(0)).unwrap();
+    assert!(!alice_admin(), "nothing written");
+    let (detail, _) = admin::users::update_user(&db, "id-alice", "id-root", promote(), true).unwrap();
+    assert!(detail.summary.is_admin && alice_admin(), "with the code checked");
+    // an admin edited as an admin takes none
+    admin::users::update_user(&db, "id-alice", "id-root", promote(), false).unwrap();
+}
+
+#[tokio::test]
+async fn under_required_an_admin_without_two_step_verification_is_refused_the_dangerous_operations() {
+    // a session opened before the policy became `required` (sign-ins under it give no session without a setup)
+    let w = world(Options { policy: TwoFactor::Required, ..Options::default() }).await;
+    let now = now_unix();
+    let root = w.signer.sign(&Claims {
+        issuer: "ND".into(),
+        subject: "root".into(),
+        issued_at: now,
+        expires_at: now + 600,
+        user_id: "id-root".into(),
+        is_admin: true,
+        ..Claims::default()
+    });
+    assert_eq!(w.call(Method::GET, "/users", None, &root).await.0, StatusCode::OK, "the session works");
+    let (status, _, body) = w.call(Method::DELETE, "/users/id-alice", None, &root).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::FORBIDDEN, Some("two_factor_setup_required")), "{body}");
+    let (status, _, body) = w.call(Method::POST, "/users", Some(json!({ "userName": "boss", "password": "pw", "isAdmin": true })), &root).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::FORBIDDEN, Some("two_factor_setup_required")), "{body}");
+    // and /auth's, the same rule
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/app-passwords")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-ND-Authorization", format!("Bearer {root}"))
+        .body(full(json!({ "name": "phone" }).to_string()))
+        .unwrap();
+    let (status, _, body) = w.send(req).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::FORBIDDEN, Some("Two-step verification must be set up")), "{body}");
+    let users: i64 = w.conn().query_row("SELECT count(*) FROM user", [], |r| r.get(0)).unwrap();
+    assert_eq!(users, 2, "nobody made or deleted");
+}
+
+#[tokio::test]
+async fn a_token_made_before_renaming_oneself_still_works() {
+    // a slow request's renewal can bring back a token with the old name: the user is found by the token's id
+    let w = world(Options::default()).await;
+    let before = w.token_for("root", "toor").await;
+    let (status, _, body) = w.call(Method::PATCH, "/users/id-root", Some(json!({ "userName": "rooty" })), &before).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, headers, body) = w.call(Method::GET, "/me", None, &before).await;
+    assert_eq!((status, body["userName"].as_str()), (StatusCode::OK, Some("rooty")), "{body}");
+    let renewed = w.signer.verify(headers["x-nd-authorization"].to_str().unwrap(), now_unix()).unwrap();
+    assert_eq!(renewed.subject, "rooty", "the renewal carries the new name");
+    let req = Request::builder().method(Method::GET).uri("/auth/2fa").header("X-ND-Authorization", format!("Bearer {before}")).body(empty()).unwrap();
+    assert_eq!(w.send(req).await.0, StatusCode::OK, "/auth too");
+    // a new user with the old name does not inherit it
+    let (status, _, body) = w.call(Method::POST, "/users", Some(json!({ "userName": "root", "password": "pw2" })), &before).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, _, body) = w.call(Method::GET, "/me", None, &before).await;
+    assert_eq!((status, body["userName"].as_str()), (StatusCode::OK, Some("rooty")), "{body}");
+}
+
+#[tokio::test]
 async fn usernames_with_spaces_at_the_ends_or_invisible_characters_are_refused() {
     let w = world(Options::default()).await;
     let root = w.token_for("root", "toor").await;
     let bad = [
         // spaces at the ends, control and format (Cf) characters
-        " bob", "bob ", "\tbob", "root\u{200B}", "\u{FEFF}admin", "a\u{202E}b", "x\u{00AD}y",
+        " bob",
+        "bob ",
+        "\tbob",
+        "root\u{200B}",
+        "\u{FEFF}admin",
+        "a\u{202E}b",
+        "x\u{00AD}y",
+        // spaces other than the ordinary one
+        "john\u{00A0}smith",
+        "john\u{3000}smith",
+        "john\u{2009}smith",
         // invisible outside Cf
-        "ro\u{034F}ot", "root\u{FE0F}", "\u{3164}", "a\u{115F}", "\u{2800}", "a\u{2028}b",
+        "ro\u{034F}ot",
+        "root\u{FE0F}",
+        "\u{3164}",
+        "a\u{115F}",
+        "\u{2800}",
+        "a\u{2028}b",
     ];
     for name in bad {
         let (status, _, body) = w.call(Method::POST, "/users", Some(json!({ "userName": name, "password": "pw" })), &root).await;
@@ -903,6 +1000,8 @@ async fn usernames_with_spaces_at_the_ends_or_invisible_characters_are_refused()
     }
     let alice: String = w.conn().query_row("SELECT user_name FROM user WHERE id = 'id-alice'", [], |r| r.get(0)).unwrap();
     assert_eq!(alice, "alice");
+    let (status, _, body) = w.call(Method::POST, "/users", Some(json!({ "userName": "john smith", "password": "pw" })), &root).await;
+    assert_eq!(status, StatusCode::CREATED, "the ordinary space inside a name: {body}");
     // kept as sent otherwise: no trimming, no normalisation
     let (status, _, body) = w.call(Method::POST, "/users", Some(json!({ "userName": "José", "password": "pw" })), &root).await;
     assert_eq!((status, &body["user"]["userName"]), (StatusCode::CREATED, &json!("José")), "{body}");

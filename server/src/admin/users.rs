@@ -228,6 +228,7 @@ pub struct UpdateUserInput {
 }
 
 /// Updated identity fields returned when a mutation may have altered the caller's own session claims.
+#[derive(Debug)]
 pub struct ActorUpdate {
     pub user_name: String,
     pub is_admin: bool,
@@ -289,8 +290,9 @@ fn is_invisible(c: char) -> bool {
     )
 }
 
-/// A user name as it is stored: refused, never quietly changed, when it has spaces at either end, control characters
-/// or invisible characters (`docs/sonus-admin.md` 3.5); kept as sent otherwise (no NFC), as Go keeps it.
+/// A user name as it is stored: refused, never quietly changed, when it has spaces at either end, control characters,
+/// invisible characters, or a space other than the ordinary one (U+00A0, U+3000 and the like read as one)
+/// (`docs/sonus-admin.md` 3.5); kept as sent otherwise (no NFC), as Go keeps it.
 fn validate_username(raw: &str) -> Result<String, UserError> {
     if raw.trim().is_empty() {
         return Err(UserError::Validation("userName", "Username is required".into()));
@@ -303,6 +305,9 @@ fn validate_username(raw: &str) -> Result<String, UserError> {
     }
     if has_control(raw) || raw.chars().any(|c| is_format(c) || is_invisible(c)) {
         return Err(UserError::Validation("userName", "Username must not contain control or invisible characters".into()));
+    }
+    if raw.chars().any(|c| c.is_whitespace() && c != ' ') {
+        return Err(UserError::Validation("userName", "Username must not contain spaces other than the ordinary space".into()));
     }
     Ok(raw.to_string())
 }
@@ -368,14 +373,12 @@ pub fn check_update(db: &Db, target_id: &str, actor_id: &str, input: &UpdateUser
         }
     }
     let found = db.read_blocking(|conn| {
-        let Some(is_admin) = conn.query_row("SELECT is_admin FROM user WHERE id = ?1", [target_id], |r| r.get::<_, bool>(0)).optional()? else {
-            return Ok(None);
-        };
+        let current: Option<(String, bool)> =
+            conn.query_row("SELECT user_name, is_admin FROM user WHERE id = ?1", [target_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((current_name, is_admin)) = current else { return Ok(None) };
         let other_admins: i64 = conn.query_row("SELECT count(*) FROM user WHERE is_admin = 1 AND id != ?1", [target_id], |r| r.get(0))?;
-        let taken = match &user_name {
-            Some(name) => name_taken(conn, name, target_id)?,
-            None => false,
-        };
+        // the name it will have, as the write checks it (an old database may hold two names that differ in case only)
+        let taken = name_taken(conn, user_name.as_deref().unwrap_or(&current_name), target_id)?;
         Ok(Some((is_admin, other_admins, taken)))
     })?;
     let Some((is_admin, other_admins, taken)) = found else { return Err(UserError::NotFound) };
@@ -752,9 +755,6 @@ pub fn update_user(
             let Some((cur_user_name, cur_name, cur_email, cur_is_admin, cur_epoch)) = current else {
                 return Ok(Outcome::NotFound);
             };
-            if is_admin == Some(true) && !cur_is_admin && !code_checked {
-                return Ok(Outcome::CodeRequired);
-            }
             if is_admin == Some(false) {
                 if tid == aid {
                     return Ok(Outcome::CannotDemoteSelf);
@@ -772,6 +772,10 @@ pub fn update_user(
                 .optional()?;
             if clash.is_some() {
                 return Ok(Outcome::UsernameTaken);
+            }
+            // last, as the handler checks the code last
+            if is_admin == Some(true) && !cur_is_admin && !code_checked {
+                return Ok(Outcome::CodeRequired);
             }
             let next_name = match name {
                 Some(n) if !n.is_empty() => n,

@@ -171,8 +171,28 @@ test('a renewal older than the token in hand does not replace it', async () => {
   assert.equal(admin.session.token, jwt(300, 1), 'a password change: the next epoch');
   await renewTo(jwt(310, 0));
   assert.equal(admin.session.token, jwt(300, 1), 'a slow answer authenticated before the password change, signed after it, does not');
-  await renewTo(jwt(300, 1, 'rooty'));
-  assert.equal(admin.session.token, jwt(300, 1, 'rooty'), 'renaming oneself in the same second: the new name');
-  await renewTo(jwt(290, 1, 'root'));
-  assert.equal(admin.session.token, jwt(300, 1, 'rooty'), 'an older renewal under the old name does not');
+  await renewTo(jwt(301, 1, 'rooty'));
+  assert.equal(admin.session.token, jwt(301, 1, 'rooty'), 'renaming oneself: the newer token, with the new name');
+  await renewTo(jwt(301, 1, 'root'));
+  assert.equal(admin.session.token, jwt(301, 1, 'rooty'), 'one from the same second does not (the server finds the user by id either way)');
+});
+
+test('a 401 to a request sent with an older token leaves the newer session alone', async () => {
+  const auth = createAuthApi(SERVER);
+  const admin = createAdminApi(SERVER);
+  nextResponder = () => mockResponse(200, { id: 'u-root', username: 'root', isAdmin: true, token: 'jwt-old' });
+  await auth.login({ username: 'root', password: 'pw' });
+  // a request leaves with jwt-old; before its answer comes, a password change brings jwt-new
+  let answer;
+  nextResponder = () => new Promise(resolve => { answer = resolve; });
+  const slow = admin.users().catch(err => err);
+  await new Promise(resolve => setImmediate(resolve));
+  admin.session.token = 'jwt-new';
+  answer(mockResponse(401, { error: 'Session is no longer valid', code: 'session_revoked' }));
+  assert.equal((await slow).status, 401);
+  assert.equal(admin.session?.token, 'jwt-new', 'the session in hand stays');
+  // a 401 to the token in hand ends it
+  nextResponder = () => mockResponse(401, { error: 'Session is no longer valid', code: 'session_revoked' });
+  await admin.users().catch(() => {});
+  assert.equal(admin.session, null);
 });

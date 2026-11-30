@@ -28,14 +28,23 @@ export function adminView(holder, route, ctx) {
   });
 
   const guard = fn => async (...args) => {
+    const sentWith = admin.session?.token;
     try {
       return await fn(...args);
     } catch (err) {
-      if (err.status === 401 && !err.twoFactor && alive) {
-        start();
-        return undefined;
+      if (err.status !== 401 || err.twoFactor || !alive) throw err;
+      // sent with a token a newer one has since replaced (a renewal, a password change): the server refused it
+      // before doing anything, so it is sent once more with the session in hand
+      const held = admin.session?.token;
+      if (held && held !== sentWith) {
+        try {
+          return await fn(...args);
+        } catch (again) {
+          if (again.status !== 401 || again.twoFactor || !alive) throw again;
+        }
       }
-      throw err;
+      start();
+      return undefined;
     }
   };
 

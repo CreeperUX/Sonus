@@ -7,7 +7,10 @@ import { codeField, copyButton } from '../twostep.js';
 
 const PAGE_SIZE = 25;
 
-/** After a refusal the code field is emptied: a code is good once and for half a minute, so a new try takes a new one. */
+/**
+ * After a refusal the code field is emptied, so a new try takes a new code: an authenticator's code lasts half a
+ * minute, and one sent again after that counts as a wrong one (ten an hour and the account takes no code for a while).
+ */
 function freshCode(fCode) {
   if (!fCode) return;
   fCode.input.value = ''; // the field leaves a focused input as it is (Enter in the code field keeps the focus there)
