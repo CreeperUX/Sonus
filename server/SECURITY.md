@@ -631,6 +631,26 @@ place.
 Failing files back off, and after 5 failures wait for the daily check. A refusal (401/403) stops everything until the
 health check passes again.
 
+## The scanner and read-only comparison tool (phase 7, step 1)
+
+`src/scanner/` (design: `docs/scanner.md`). Offline command-line subcommands only (`sonus-server scan-compare` and
+`sonus-server inspect-tags`); not exposed over HTTP, and not yet wired into live server scanning.
+
+- **Strictly read-only inputs.** `scan-compare` never writes to the music folder or to the input Navidrome database
+  directory. When no `-wal` sidecar exists beside the input database, it opens the file via SQLite URI
+  `mode=ro&immutable=1` with `PRAGMA query_only = ON`, so SQLite never creates `-shm`/`-wal` sidecars or touches file
+  timestamps (safe on `:ro` container mounts). When a `-wal` sidecar exists, it copies the database and sidecars into
+  a private temporary directory and opens that copy read-only, closing the handle before removing the directory. The
+  Rust scan result is written only into a separate temporary SQLite database outside both input paths.
+- **Filesystem traversal boundary** (`src/scanner/walk.rs`). The walker canonicalizes the library root and skips any
+  symbolic link whose resolved target escapes the library root, or whose canonical directory was already visited
+  (preventing symlink loops). `.ndignore` markers and Navidrome's hidden/special-directory rules are honoured.
+- **Pure-Rust parsing bounds** (`src/scanner/tags/`). Pure Rust with `#![deny(unsafe_code)]`; no C libraries and no
+  FFmpeg invocations are used to read tags. Both `lofty` (`ParseOptions::max_allocation_bytes`) and the custom parsers
+  for DFF, DSF, ASF/WMA, TAK, TTA, and trailing APEv2/ID3v1 enforce a 20 MiB per-allocation cap
+  (`MAX_TAG_ALLOCATION`), a 4,096 chunk/object iteration cap (`MAX_CHUNKS`), checked offset arithmetic, and bounded
+  reads, so malformed, truncated, 0-byte, or chunk-bomb files fail cleanly without panics or unbounded allocation.
+
 
 ## Secrets
 

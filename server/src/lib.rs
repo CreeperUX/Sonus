@@ -15,6 +15,7 @@ pub mod jwt;
 pub mod library;
 pub mod mirror;
 pub mod routes;
+pub mod scanner;
 pub mod secrets;
 pub mod startup;
 pub mod subsonic;

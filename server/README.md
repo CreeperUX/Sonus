@@ -814,6 +814,28 @@ Where it knowingly differs from the reference (`connect-session.mjs`), none of i
 - a device's name is cut to 80 UTF-16 units as in the reference, but never through the middle of a character;
 - numbers shown inside an error's message (an unknown `mode` that is a number, say) are written as Rust writes them.
 
+## Pure-Rust tag reader and read-only scanner comparison (phase 7, step 1)
+
+`src/scanner/` (design: `docs/scanner.md`) adds a pure-Rust audio tag reader (no C libraries, no FFmpeg) and two
+strictly read-only CLI subcommands built directly into `sonus-server` (and therefore available inside the release
+image):
+
+```sh
+sonus-server scan-compare --db <copy-of-navidrome.db> --music <music-dir> [--config <navidrome.toml>] [--strict] [--json]
+sonus-server inspect-tags <audio-file> [--config <navidrome.toml>] [--rel-path <relative/path>]
+```
+
+- **Formats**: MP3, FLAC, MP4/M4A (AAC/ALAC), Ogg Vorbis, Opus, Speex, WAV, AIFF, APE, WavPack, MPC, AAC via `lofty`,
+  plus custom pure-Rust parsers for DSDIFF (`.dff`, including uncompressed DSD, compressed DST, `DIIN` metadata, and
+  embedded/trailing ID3v2), DSF (`.dsf`), ASF/WMA (`.wma`), TAK (`.tak`), and TrueAudio (`.tta`).
+- **`scan-compare`**: walks `--music` read-only, extracts tags in parallel, maps metadata and Option A deterministic
+  IDs, writes the result to an isolated temporary SQLite database, and compares it table by table, row by row, and
+  column by column against `--db` (opened strictly read-only without creating `-wal`/`-shm` sidecars in the input
+  directory). Exits `0` when all deterministic IDs match with zero fatal row discrepancies (or with `--strict`, also
+  zero unexpected column differences), and `1` otherwise.
+- **`inspect-tags`**: prints JSON with extracted raw tags, audio properties, mapped `media_file` columns, and
+  deterministic Option A IDs for a single audio file.
+
 ## The image
 
 `Dockerfile` (build context `server/`) starts from `ARG NAVIDROME_IMAGE=ghcr.io/creeperux/navidrome:latest` and adds
@@ -1414,6 +1436,9 @@ binaries (no Linux here).
   queries; `search.rs`: its
   search syntax; `entities.rs`: albums, songs, artists and playlists as its JSON; `json.rs`: Go's JSON;
   `player.rs`: the player, registered by Navidrome; `natural.rs`: the `NATSORT` collation.
+- `src/scanner/`: pure-Rust tag readers (`tags/`: `lofty` + custom DFF, DSF, ASF/WMA, TAK, TTA parsers), metadata
+  mapping, Option A deterministic IDs, album aggregation, temporary SQLite comparison engine, and the read-only
+  `scan-compare` / `inspect-tags` CLI subcommands.
 - `src/jwt.rs`: session tokens; `src/id.rs`: ids and the random strings people type.
 - `src/db.rs`: Navidrome's database; `src/gotime.rs`: its timestamps; `src/secrets.rs`: its encryption.
 - `src/startup.rs`: what must hold before anything is answered here.

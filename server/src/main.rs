@@ -16,6 +16,20 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // `sonus-server scan-compare …`, `sonus-server inspect-tags …`: read-only scanner tools (scanner/cli.rs)
+    let mut scan_args = std::env::args_os().skip(1);
+    if let Some(command) = scan_args.next().filter(sonus_server::scanner::cli::is_command) {
+        return match sonus_server::scanner::cli::run(&command, scan_args.collect(), &|name| std::env::var(name).ok()) {
+            Ok((said, code)) => {
+                println!("{said}");
+                ExitCode::from(code)
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                ExitCode::from(2)
+            }
+        };
+    }
     // `sonus-server enrolment-code <user>`: not the server, a word to its database (enrol.rs)
     // `sonus-server r2-restore …`, `sonus-server r2-allow-deletions`: the R2 mirror's (mirror/cli.rs)
     let mut mirror_args = std::env::args_os().skip(1);
