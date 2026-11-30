@@ -759,6 +759,33 @@ fn tone_share(samples: &[f64], freq: f64, rate: f64) -> f64 {
     2.0 * power_at / (samples.len() as f64 * energy)
 }
 
+/// Owner's decision 7: with the overlay, the frozen Go answers a DFF song's content type as `audio/x-dff` (measured),
+/// and so must the gateway, itself, not by handing the song to Navidrome: in its lists and for the raw file. Needs no
+/// ffmpeg, so CI runs it.
+#[tokio::test]
+async fn the_gateway_answers_a_dff_song_itself() {
+    let w = World::new(true).await;
+    let (left, right) = (dsd_sine(1000.0, 0.5, 4096), dsd_sine(1500.0, 0.5, 4096));
+    let dff = dff_file(&left, &right);
+    let secs = (4096 * 8) as f64 / f64::from(DSD64);
+    w.add_song("s-dff", "d/dsdiff.dff", "dff", "", i64::from(DSD64), 1, 5644, secs, &dff);
+
+    // Navidrome, the test's upstream, would answer without a song: the song here is the gateway's own answer
+    let (status, _, body) = w.get(&format!("/rest/getSong?{ALICE}&id=s-dff"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let song: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(song["subsonic-response"]["song"]["contentType"], "audio/x-dff", "{song}");
+    assert_eq!(song["subsonic-response"]["song"]["suffix"], "dff", "{song}");
+    let (status, _, body) = w.get(&format!("/rest/getAlbum?{ALICE}&id=al-1"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let album: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(album["subsonic-response"]["album"]["song"][0]["contentType"], "audio/x-dff", "{album}");
+    let (status, headers, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-dff&format=raw"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "audio/x-dff");
+    assert!(body == dff, "the original DFF, byte for byte");
+}
+
 /// Owner's decision 7 (2026-11-30): the frozen Go imports DFF through a `mime_types.yaml` overlay, and the gateway
 /// must then answer for DFF songs as for DSF ones. A DFF song (as Go stores it: no codec, 1 bit, 5644 kbps) is
 /// served raw as `audio/x-dff` by the gateway itself, transcoded live while its renditions are pending, and given
@@ -778,17 +805,7 @@ async fn real_ffmpeg_makes_a_dff_songs_renditions_as_a_dsf_songs() {
     let dff_stamp = w.add_song("s-dff", "d/dsdiff.dff", "dff", "", i64::from(DSD64), 1, 5644, secs, &dff);
     let dsf_stamp = w.add_song("s-dsf", "d/dsd.dsf", "dsf", "", i64::from(DSD64), 1, 5645, secs, &dsf);
 
-    // the gateway answers for the DFF song itself (Navidrome, the test's upstream, would give no song)
-    let (status, _, body) = w.get(&format!("/rest/getSong?{ALICE}&id=s-dff"), &[]).await;
-    assert_eq!(status, StatusCode::OK);
-    let song: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(song["subsonic-response"]["song"]["contentType"], "audio/x-dff", "{song}");
-    assert_eq!(song["subsonic-response"]["song"]["suffix"], "dff", "{song}");
-    let (status, headers, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-dff&format=raw"), &[]).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers[header::CONTENT_TYPE], "audio/x-dff");
-    assert!(body == dff, "the original DFF, byte for byte");
-
+    // (how the gateway answers for a DFF song without ffmpeg: `the_gateway_answers_a_dff_song_itself`)
     // while its renditions are pending, a sonusQuality stream is a live Opus transcode of the DFF itself
     let (status, headers, body) = w.get(&format!("/rest/stream?{ALICE}&id=s-dff&sonusQuality=high"), &[]).await;
     assert_eq!(status, StatusCode::OK);
