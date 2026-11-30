@@ -221,14 +221,14 @@ flowchart TD
 | 格式（扩展名） | 线上数量 | 优先级 | 解析方案 | 时长 / 码率 / 采样率 / 位深 / 声道差异 | 标签 / 多值 / 歌词 / 封面 / Codec 差异与对齐方案 |
 |---|---|---|---|---|---|
 | **MP3** (`.mp3`) | 1154 | P0 | `lofty::mpeg::MpegFile` | `lofty` 时长为 ms，对齐 TagLib `Round(10ms)`；有 Xing/VBRI 用帧数精确算，无则与 TagLib `ReadStyleFast` 同用首帧码率估算；位深 `None` → `NULL` | 读 `Id3v2Tag` / `ApeTag` / `Id3v1Tag`，**取哪一个、合不合并，照 TagLib 的 PropertyMap 规则**（用 `navidrome.exe` 实扫核对，不逐字段合并）；`TXXX`、多值 `\0`（ID3v2.4）、`TCON` 编号流派、`TRCK`/`TPOS` `N/T` 拆分、`UFID:http://musicbrainz.org`、`USLT`/`SYLT`（格式 `[mm:ss.xx]text\n` + 3 字节语言码，缺失填 `xxx`）、`TIPL`/`TMCL` 从原始帧字节照 TagLib 的字段规则解析（2.1 节第 3 条）；ID3v2 超过 20 MiB 或被 `lofty` 整个拒读时逐帧读（2.6 节）；`codec` 按 `layer()` 写 `MP1`/`MP2`/`MP3`（空 codec 见 2.3 节）；只有一帧（读不到第二个帧头）时没有音频属性、codec 为空（实测） |
-| **FLAC** (`.flac`) | 1037 | P0 | `lofty::flac::FlacFile` | 时长从 STREAMINFO 36-bit `total_samples`（自解 u64 避开 lofty 溢出 bug）计算并按 10ms 舍入；`sample_rate` / `bit_depth` / `channels` 取 STREAMINFO；码率是元数据块之后到文件尾的字节 ×8 ÷ 时长（实测，2.7 节） | 读 `VorbisComments` 全部 `(k, v)`（大小写不敏感、原生多值），Vorbis 为空才用头部 `Id3v2Tag`，再为空才用 ID3v1（只取第一个非空的标签）；头部 ID3v2 超过 20 MiB 时整个文件读失败（2.6 节）；封面检查 `FlacFile::pictures()` 与 `METADATA_BLOCK_PICTURE`；`LYRICS` 映射为 `lyrics:xxx`；`PERFORMER` 解析 `名字 (乐器)` 子角色；`codec` 同 TagLib 为 `""` |
-| **WAV** (`.wav`) | 109 | P0 | `lofty::iff::wav::WavFile` | `fmt `（含 `WAVE_FORMAT_EXTENSIBLE`）与 `data` 算精确时长、采样率、位深、声道；`audio_bitrate` 与 TagLib 一致 | 先读 `Id3v2Tag`（`ID3 `/`id3 ` chunk），为空才用 `RiffInfoList`，**从不合并**（实测；INFO 只取 TagLib 映射的 15 个块，如 `IPRT` 是曲号、`ITRK` 不是，2.7 节）；歌词/封面同 ID3v2；`codec` 同 TagLib 为 `""` |
+| **FLAC** (`.flac`) | 1037 | P0 | `lofty::flac::FlacFile` | 时长从 STREAMINFO 36-bit `total_samples`（自解 u64 避开 lofty 溢出 bug）计算并按 10ms 舍入；`sample_rate` / `bit_depth` / `channels` 取 STREAMINFO；码率是元数据块之后到文件尾的字节 ×8 ÷ 时长（实测，2.7 节） | 读 `VorbisComments` 全部 `(k, v)`（大小写不敏感、原生多值），Vorbis 为空才用头部 `Id3v2Tag`，再为空才用 ID3v1（只取第一个非空的标签）；头部 ID3v2 被 `lofty` 拒读（超过 20 MiB，或有它解不了的帧）时逐帧读它，`lofty` 只读后面的 FLAC 流（实测 Go 照样读，2.6 节）；封面只算 FLAC 的 PICTURE 块（`FlacFile::pictures()` 与 `METADATA_BLOCK_PICTURE`），ID3v2 里的 APIC 不算（实测，大图小图都不算）；`LYRICS` 映射为 `lyrics:xxx`；`PERFORMER` 解析 `名字 (乐器)` 子角色；`codec` 同 TagLib 为 `""` |
+| **WAV** (`.wav`) | 109 | P0 | `lofty::iff::wav::WavFile` | `fmt `（含 `WAVE_FORMAT_EXTENSIBLE`）与 `data` 算精确时长、采样率、位深、声道；`audio_bitrate` 与 TagLib 一致 | 先读 `Id3v2Tag`（`ID3 `/`id3 ` chunk），为空才用 `RiffInfoList`，**从不合并**（实测；INFO 只取 TagLib 映射的 15 个块，如 `IPRT` 是曲号、`ITRK` 不是，2.7 节）；ID3 chunk 被 `lofty` 拒读（超过 20 MiB、有它解不了的帧）或没有 `fmt ` 块时，属性关掉标签读取再读、ID3 chunk 逐帧读（实测 Go 照样读；没有 `fmt ` 时属性为空）；不是 RIFF 文件的 `.wav` 没有标签（实测）；歌词/封面同 ID3v2；`codec` 同 TagLib 为 `""` |
 | **DSF** (`.dsf`) | 60 | P0 | **自写纯 Rust + `lofty` ID3v2** | 读 28B `DSD ` 头 + 52B `fmt ` 块：`sample_rate`（如 2822400）、`bit_depth=1`、`channels`、`duration = sample_count / sample_rate`、`bit_rate = sample_rate * channels / 1000` | 若 `metadata_offset > 0` 跳转后读出 ID3v2 原始字节，交给 `lofty::mpeg::MpegFile::read_from`（`read_properties(false)`）解析，取它的 `id3v2()`（含多值、歌词、APIC 封面）；`codec` 同 TagLib 为 `""`。lofty 0.22.4 的 `lofty::id3::v2::read` 模块和 `parse_id3v2` 是 `pub(crate)`，调不到（`lofty-0.22.4/src/id3/v2/mod.rs`、`read.rs`），所以用这个办法绕开 |
 | **DFF** (`.dff`) | **45** | **P0（已定）** | **自写纯 Rust + `lofty` ID3v2** | 见 2.4.1 节：大端 `FRM8`/`DSD ` 容器，支持未压缩 `DSD ` 与压缩 `DST `（`FRTE`）时长计算；`bit_depth=1`、`sample_rate`、`channels` | 优先读常见工具附加的 `ID3 ` chunk（同 DSF，原始字节交给 `MpegFile::read_from`），并回退 `DIIN`（`DIAR`/`DITI`）；`codec` 设 `""`（或 `DST` 时按需区分，不影响播放库 `is_dsd_source` 判别）。go-taglib 能读 DSDIFF（第 2.4.1 节），以它的输出做金标准 |
 | **APE** (`.ape`) | 13 | P0 | `lofty::ape::ApeFile` | 支持 MAC v3980+ 及旧版 `<3980`，时长/采样率/位深/声道/码率与 TagLib 一致 | 直接读 `ApeTag`（`ApeItem` 文本按 `\0` 拆多值），回退 `Id3v1Tag`；封面检查二进制 `Cover Art (Front)` 等 key；`codec` 为 `""` |
-| **M4A / ALAC** (`.m4a`/`.m4b`/`.alac`) | 6 | P0 | `lofty::mp4::Mp4File` | 时长从 `mdhd` 计算；**位深差异**：ALAC 均报真实位深（16/24）；**AAC 下 TagLib 报 `16`，`lofty` 报 `None`（`NULL`）**，共存期照 Go 写 `16`（写 `NULL` 是第 7 节决定 6 的 6a，等 Go 退役后再议）；码率照 TagLib 的算法（AAC 取 esds 的平均码率，`(平均 + 500) / 1000` 整数除；ALAC 从 `stsd/alac` 的 magic cookie 读；没有平均码率时 = 全部 `mdat` 原子连 8 字节头 ×8 ÷ 时长，整数除，后面有无效原子也照算）；`codec`：任何 `mp4a` 都是 `AAC`（里面装的是 MP3 也一样），能读的 `alac` 是 `ALAC`，其余（如 MP4 里的 FLAC）为 `""`（都实测） | 直接读 `Ilst` 全部 `Atom` 与多值 `data()`：`©nam`/`©ART`/`aART`/`©alb`/`©day`/`©gen`/`gnre`/`©cmt`/`©lyr`/`trkn`/`disk`/`cpil`/`tmpo`/`rtng`/`covr` 及全部 `----:com.apple.iTunes:*` freeform 原子（ReplayGain、MBID、多艺人等） |
+| **M4A / ALAC** (`.m4a`/`.m4b`/`.alac`) | 6 | P0 | `lofty::mp4::Mp4File` | 时长从 `mdhd` 计算；**位深差异**：ALAC 均报真实位深（16/24）；**AAC 下 TagLib 报 `16`，`lofty` 报 `None`（`NULL`）**，共存期照 Go 写 `16`（写 `NULL` 是第 7 节决定 6 的 6a，等 Go 退役后再议）；码率照 TagLib 的算法（AAC 取 esds 的平均码率，`(平均 + 500) / 1000` 整数除；ALAC 从 `stsd/alac` 的 magic cookie 读；没有平均码率时 = 全部 `mdat` 原子连 8 字节头 ×8 ÷ 时长，整数除，后面有无效原子也照算）；`codec`：任何 `mp4a` 都是 `AAC`（里面装的是 MP3 也一样），能读的 `alac` 是 `ALAC`，其余（如 MP4 里的 FLAC）为 `""`；TagLib 读不了的 `alac` 项（`stsd` 不是 88 字节，ffmpeg `-f mp4` 写的是 108）只有时长，码率、声道、采样率、位深全是 0；其他采样项（FLAC、Opus）取 AudioSampleEntry 的声道、位深、采样率，码率按 `mdat` 算（都实测） | 直接读 `Ilst` 全部 `Atom` 与多值 `data()`：`©nam`/`©ART`/`aART`/`©alb`/`©day`/`©gen`/`gnre`/`©cmt`/`©lyr`/`trkn`/`disk`/`cpil`/`tmpo`/`rtng`/`covr` 及全部 `----:com.apple.iTunes:*` freeform 原子（ReplayGain、MBID、多艺人等） |
 | **OGG Vorbis / Opus** (`.ogg`/`.oga`/`.opus`) | 0 | P1 | `lofty::ogg::{VorbisFile, OpusFile}` | Vorbis 与 TagLib 一致（位深 `NULL`）；**Opus 采样率必须固定写 `48000`** 覆盖 `lofty` 的 `input_sample_rate`（位深 `NULL`） | `VorbisComments` 原生多值 + `METADATA_BLOCK_PICTURE`；Opus 同步解析 `R128_TRACK_GAIN` / `R128_ALBUM_GAIN`（Q7.8 定点转 dB，加上 RFC 7845 5 dB 偏移对齐 `map_mediafile.go`）；`codec` 为 `""` |
-| **AIFF** (`.aif`/`.aiff`) | 0 | P1 | `lofty::iff::aiff::AiffFile` | `COMM` 块 80-bit 浮点采样率、位深、声道、时长与 TagLib 一致 | 只读内嵌 `ID3 ` chunk（`Id3v2Tag`）；TagLib 不读 `NAME`/`AUTH`/`ANNO` 文本块，Rust 也不读；`codec` 为 `""` |
+| **AIFF** (`.aif`/`.aiff`) | 0 | P1 | `lofty::iff::aiff::AiffFile` | `COMM` 块 80-bit 浮点采样率、位深、声道、时长与 TagLib 一致 | 只读内嵌 `ID3 ` chunk（`Id3v2Tag`）；TagLib 不读 `NAME`/`AUTH`/`ANNO` 文本块，Rust 也不读；`ID3 ` chunk 被 `lofty` 拒读或没有 `COMM` 块时同 WAV（实测）；`codec` 为 `""` |
 | **AAC ADTS / WavPack / MPC** (`.aac`/`.wv`/`.wvp`/`.mpc`) | 0 | P1 | `lofty` 对应 `File` 类型 | AAC ADTS：TagLib 2 用 MPEG 读取器读 `.aac`，采样率、声道取第一个 ADTS 头（要有下一个头核对），码率 0、时长 0、位深 NULL（实测；`lofty` 的 AAC 读取器读不了 ffmpeg 写的 ADTS，不用它）；WavPack 读 `wvpk` 块（支持 DSD/多声道）；MPC 支持 SV7/SV8 | AAC `codec = "AAC"`（找不到 ADTS 头时为 `""`），标签照 MPEG：ID3v2 → APE → ID3v1；MPC 按版本写 `MPC7` / `MPC8`（对齐 TagLib）；WavPack/MPC 读 `ApeTag`（`\0` 拆多值）+ `Id3v1Tag` |
 | **WMA / ASF** (`.wma`) | 0 | P1 | **自写纯 Rust ASF 解析器** | 见 2.4.3 节：解析 `File Properties` 与 `Stream Properties` 音频流；时长照 TagLib 四舍五入到毫秒 | 解析 `Content Description`、`Extended Content Description`（`WM/*`、`WM/Picture`）与 `Metadata Library`；`codec` 输出 `WMA1`/`WMA2`/`WMA9Pro`/`WMA9Lossless`（对齐 TagLib） |
 | **TAK** (`.tak`) | 0 | P1 | **自写纯 Rust 头 + `lofty` APEv2** | 见 2.4.4 节：`tBaK` StreamInfo 位域解析时长/采样率/位深/声道 | 尾部用自写的 APEv2/ID3v1 读取器（`tags/mod.rs::read_trailing_ape_and_id3v1`）；`codec` 为 `""`。默认不入库（TagLib 打不开 `.tak`，第 7 节决定 8），只在 `--with-tak-tta` 时读 |
@@ -254,7 +254,7 @@ flowchart TD
 3. **影响与处理建议**：
    - `codec` **不参与任何 ID 计算**；Navidrome 的 `MediaFile.AudioCodec()` 与 Sonus 0.8.0 的 `is_lossless_song()` 在 `codec == ""` 时均已回退到 `suffix`。
    - **第 1 步比对工具**在跑线上副本时会直接分辨出这 46 首属于成因 A（Rust 读出 `MP3`、旧库为 `""`）还是成因 B（文件头确实异常），并在报告中单列核实。
-   - **共存期按 Go 的写法**：Rust 对一首 MP3 读出的 `codec` 和 Go 重扫它时写的一样（成因 A 的文件 Go 重扫也会写 `MP3`；成因 B 写 `""`）。区别只在「什么时候重扫」：增量扫描时 Go 不碰目录哈希没变的这 46 首，Rust 也不应碰。全量扫描或第一次切换时把它们补成 `MP3`，是第 7 节决定 6 的 6b，要主人明确接受。比对工具把这一类差异列进白名单（「Go 的行是旧数据」），但**逐行核实**：Go 那一行的 `created_at`（首次入库的时刻）和 `updated_at`（文件的修改时间）都早于 Go 库 `goose_db_version` 里迁移 `20260307175815` 的 `tstamp`，Rust 读出的 codec 也是 TagLib 对这种后缀会写的；而且只在加 `--allow-stale-codec` 时放过，默认仍算错（第 7 节决定 9 定之前）。
+   - **共存期按 Go 的写法**：Rust 对一首 MP3 读出的 `codec` 和 Go 重扫它时写的一样（成因 A 的文件 Go 重扫也会写 `MP3`；成因 B 写 `""`）。区别只在「什么时候重扫」：增量扫描时 Go 不碰目录哈希没变的这 46 首，Rust 也不应碰。全量扫描或第一次切换时把它们补成 `MP3`，是第 7 节决定 6 的 6b，要主人明确接受。比对工具把这一类差异列进白名单（「Go 的行是旧数据」），但**逐行核实**：Go 那一行的 `created_at`（首次入库的时刻）和 `updated_at`（文件的修改时间）都早于 Go 库 `goose_db_version` 里迁移 `20260307175815` 的 `tstamp`，Rust 读出的 codec 也是 TagLib 对这种后缀会写的；而且只在加 `--allow-stale-codec` 时放过，默认仍算错（第 7 节决定 9 定之前）。另有两条反证，有一条成立就不放过：Go 的最后一次扫描是全量扫描、而且开始于迁移之后（`property` 表的 `LastScanType` 以 `full` 开头、`LastScanStartTime` 晚于 `tstamp`；全量扫描不看修改时间，每个文件都重读，`scanner/phase_1_folders.go` 的 `|| p.state.fullScan`，读完 codec 还为空就是成因 B）；同一个 Go 文件夹里另有一首同样早于迁移的曲目已经有 codec（说明 Go 在迁移后重读过这个文件夹）。`property` 只记最后一次扫描，更早的全量扫描看不出来，所以第 2 步之前要在 NAS 上核实（4.7 节）。
 
 ### 2.4 自写纯 Rust 解析器字节级设计
 
@@ -320,12 +320,13 @@ DSDIFF（Philips 1.5 规范）为大端（Big-Endian）变体 IFF 容器，顶�
 
 ### 2.6 安全与健壮性边界
 
-- **防 OOM**：为 `lofty` 线程配置 `GlobalOptions::new().allocation_limit(20 * 1024 * 1024)`（对齐 `MaxImageSize = 20MB`）；自写解析器对任意单块元数据/ID3 载荷实施同样的 20 MiB 硬上限。**超限时跳过图片数据，而不是丢掉整个标签**（嵌了大封面的高解析或 DSD 文件要是整个标签都丢，标题变成文件名、专辑变成 `[Unknown Album]`，所有 ID 都会变），并且报警、计数。MP3 和 ADTS 的头部 ID3v2 超过上限时逐帧读：放不下的图片跳过（照样算有封面）、其余帧保留，`lofty` 只读标签后面的音频流；只有一张大图的 ID3v2 也不算空，后面的 APE、ID3v1 照 TagLib 不读（实测）。**FLAC 的头部 ID3v2 超过上限时整个文件读失败**（`lofty` 拒绝；记为读失败，Go 会入库，比对时报 FATAL）。正式曲库里最大的内嵌图片和 ID3v2 有多大，第 2 步开工前要在 NAS 上只读量一次（4.7 节）。
+- **防 OOM**：为 `lofty` 线程配置 `GlobalOptions::new().allocation_limit(20 * 1024 * 1024)`（对齐 `MaxImageSize = 20MB`）；自写解析器对任意单块元数据/ID3 载荷实施同样的 20 MiB 硬上限。**超限时跳过图片数据，而不是丢掉整个标签**（嵌了大封面的高解析或 DSD 文件要是整个标签都丢，标题变成文件名、专辑变成 `[Unknown Album]`，所有 ID 都会变），并且报警、计数。MP3、ADTS 和 FLAC 的头部 ID3v2 超过上限时逐帧读：放不下的图片跳过（MP3 照样算有封面；FLAC 的封面本来就只算 PICTURE 块）、其余帧保留，`lofty` 只读标签后面的流；只有一张大图的 ID3v2 也不算空，后面的 APE、ID3v1 照 TagLib 不读；只有标签、没有音频的 MP3 照样留下标签和封面（都实测）。WAV、AIFF 的 ID3 chunk 超过上限时，属性关掉 `lofty` 的标签读取再读，chunk 逐帧读（实测）。正式曲库里最大的内嵌图片和 ID3v2 有多大，第 2 步开工前还是要在 NAS 上只读量一次（4.7 节）。
 - **不让一个坏文件拖垮一批**：每个文件的读取都包在 `catch_unwind` 里，崩溃的文件记为读失败并报出文件名；工作线程 `join` 失败绝不吞掉结果。崩溃单独计数，不管哪种退出策略都让比对失败（即使 Go 库里没有这一行）；各线程共用的警告列表在锁被崩溃毒化后照样读出。
 - **版权说明**：照着 Navidrome 逻辑移植的 Rust 文件（映射、ID、遍历规则、统计 SQL、配置等）在文件头保留 `Ported from Navidrome (GPL-3.0), © the Navidrome authors`（交接单规则 8，与 `server/src/library/*.rs` 的惯例一致）。
 - **防畸形文件 / 死循环 / Panic**：所有长度加法使用 `checked_add`，offset 必须单调递增且不超过文件实测长度；chunk/atom/frame 迭代计数设硬上限；解析层严禁 `unwrap()` 和未检查切片，所有异常以错误字符串（`Result<_, String>`）返回，记为该文件的读失败，继续扫描其余文件。
 - **MP3 脏字节窗口**：`ParseOptions::new().parsing_mode(ParsingMode::Relaxed).max_junk_bytes(4 * 1024 * 1024)`（4 MiB），避免默认 1024 字节窗口过小导致带长 padding 的 MP3 漏读（实测：ID3v2 后有 3000 字节垃圾时 Go 照样读出属性，2.7 节）。
-- **`lofty` 整个拒读的 ID3v2**：例如一个 UTF-16 字段没有字节序标记。TagLib 只把那个字段读成空串，`lofty` 却拒读整个标签，连音频属性也丢。Rust 遇到这种情况逐帧重读，只扔掉 `lofty` 单独也读不了的帧并报警（实测：`TMCL` 的字段都没有字节序标记时 Go 丢掉这一帧，其余标签和属性照常）。
+- **`lofty` 整个拒读的 ID3v2**：例如一个 UTF-16 字段没有字节序标记。TagLib 只把那个字段读成空串，`lofty` 却拒读整个标签，连音频属性也丢。Rust 遇到这种情况逐帧重读，只扔掉 `lofty` 单独也读不了的帧并报警；MP3、ADTS、FLAC、WAV、AIFF 都这样（实测：`TMCL` 的字段都没有字节序标记时 Go 丢掉这一帧，其余标签和属性照常）。`lofty` 扔掉的 `TIPL`/`TMCL` 照样从原始字节按 TagLib 的规则读。
+- **读不了音频的文件**（TagLib 照样入库的那几种扩展名，2.7 节）：标签照 TagLib 对该扩展名的读法取第一个非空的，从不合并：`.mp3`/`.aac` 是头部 ID3v2、再 APE、再 ID3v1；`.ape`/`.wv`/`.wvp` 是 APE、再 ID3v1；不是 RIFF/FORM 文件的 `.wav`/`.aif`/`.aiff` 没有标签（都实测）。MPEG 找不到「下一帧对得上」的第一帧时没有音频属性，不管 `lofty` 读出了什么（实测）。
 - **已知差异（未修）**：标签值超过 `maxLength`（默认 1024 字节）时 Go 按字节截断（`value[:maxLength]`），切口落在多字节字符中间时会把非法 UTF-8 写进库；Rust 的字符串存不了非法 UTF-8，只能截到字符边界。只有这种超长值会不同，比对时报 COLUMN_DIFF。日期另说：`parseDate` 也按字节切前 10 个字节，Rust 已照做（2.7 节）。
 
 ### 2.7 第 1 步对照冻结版 Go 的实测（2026-11-30）
@@ -368,8 +369,17 @@ DSDIFF（Philips 1.5 规范）为大端（Big-Endian）变体 IFF 容器，顶�
 | Go 内置 MIME 表 | `.weba` 算音频；`.svg`、`.avif`、`.tif`、`.ico`、`.apng`、`.jfif` 算图片 | 只认 yaml | 一致 |
 | 参与者的顺序 | 曲目每个角色按标签里的顺序 | 按集合比 | 比对工具改为曲目按顺序比（演奏者、专辑仍按集合），全部难例一致 |
 | 符号链接的文件 | 本机没法实测（Windows 上建符号链接要权限，报 EPERM） | — | 按源码：曲目取链接指向的文件，文件夹哈希用链接本身；测试在能建链接的机器上才跑，这里会打印「跳过」 |
+| **第三轮** | | | |
+| WAV、AIFF 的 ID3 chunk 被 `lofty` 拒读（没有 BOM 的 UTF-16 帧、21 MiB 的图） | 标签（不含那个 TMCL）、封面、属性都在 | 整个文件读不了：标题变文件名、属性全 0、所有 ID 都错 | 一致 |
+| 没有 `fmt `/`COMM` 块的 WAV、AIFF | ID3 chunk 的标签照读，属性为 0 | 没有标签 | 一致 |
+| FLAC 的头部 ID3v2 被 `lofty` 拒读 | 标签取 ID3v2（没有 Vorbis 时）、属性都在；有 Vorbis 时 Vorbis 优先；没有封面（ID3v2 的 APIC 不算，小图也不算） | 整个文件读失败（FATAL） | 一致 |
+| 只有标签的 MP3（21 MiB 的图）、标签后是乱码的 MP3 | 标签、封面在，属性为空 | 标签丢掉 | 一致 |
+| 读不了音频、末尾有 APE 和 ID3v1 | `.mp3`、`.ape`、`.wv`：只取 APE（ID3v1 的艺人不进来）；`.wav`：都不读 | ID3v1 补进 APE 缺的字段；`.wav` 也读 | 一致 |
+| 44.1 kHz、48 kHz 帧交替的 MP3 | 没有音频属性、codec 为空 | 同（`lofty` 也读不出；防御性地照 TagLib 清空） | 一致 |
+| MP4 里的 Opus；ffmpeg `-f mp4` 写的 ALAC（`stsd` 108 字节）、加长的 ALAC 项 | Opus：2 声道、16 位、48000 Hz、108 kbps（`mdat` 算）；ALAC：只有时长 | Opus 的声道等为 0；ALAC 有码率 | 一致 |
+| WAV 的 ID3 小图 | 算封面 | 一致 | 一致 |
 
-在 `tools/fixtures` 的测试曲库上，比对现在是**零差异**（严格模式，没有白名单项）；难例曲库上只剩那两个乱码 `.mpc` 文件及其连带的汇总差异，第二轮的 5 组难例全部严格零差异（只有一个跨文件夹专辑的 `created_at` 按「文件夹顺序」放过）。
+在 `tools/fixtures` 的测试曲库上，比对现在是**零差异**（严格模式，没有白名单项）；难例曲库上只剩那两个乱码 `.mpc` 文件及其连带的汇总差异，第二轮的 5 组难例全部严格零差异（只有一个跨文件夹专辑的 `created_at` 按「文件夹顺序」放过），第三轮的两组（21 个文件）也是。
 
 ---
 
@@ -600,13 +610,15 @@ sonus-server inspect-tags /music/path/to/song.dff
   - 新格式（DFF）带来的行；含新格式曲目的汇总列，去掉新格式曲目后必须正好等于 Go 的值；
   - `media_file.birth_time`：文件没有出生时间（Go 的值在该行 `created_at` 前后 10 分钟内），或文件在 Go 入库后被替换过（Go 的 `birth_time`、`created_at` 都早于文件现在的出生时间）；
   - `album.created_at`：Go 的值必须等于 Go 库里这张专辑某个文件夹的曲目最早出生时间；原因按那个文件夹定：Rust 对它算出的也是这个值、专辑跨几个文件夹（文件夹顺序），或那个文件夹里有曲目没有出生时间、被替换过；
-  - `media_file.codec` 为空的旧行：只在加 `--allow-stale-codec` 时放过（2.3 节）。
+  - `media_file.codec` 为空的旧行：只在加 `--allow-stale-codec` 时放过，Go 在迁移后做过全量扫描或重读过那个文件夹时不放过（2.3 节）。
+
+  「入库后被替换」放过的出生时间个数另外报出来（摘要里和结论那一行），因为这一条会放过「Rust 读出的出生时间偏新」：要是扫描器错把 ctime 或扫描时刻当成出生时间，这个数会一下子变大。
 
   名单交主人过目（第 7 节决定 9）；名单外的差异一律算错。报告里白名单项单独列出、计数，不藏起来。
 - **DFF 所在的专辑**：DFF 是新收的，Go 库里没有这些曲目，所以含 DFF 的专辑只放过**汇总类的列**（`song_count`、`duration`、`size`、`discs` 等受新增曲目影响的列），`name`、ID、参与者等照常比。
 - **只比 Go 支持的格式的模式**（`--go-formats-only`）：只遍历 Go 遍历的扩展名（不遍历 `.dff` 和 `.tta`；`.tak` 和 Go 一样计入文件夹、不入库），这样同一份 Go 库可以要求**真正的零差异**；它和 `--with-tak-tta`、`--go-reads-dff` 互斥。
 - **统计与诊断**：总耗时和各阶段耗时；按扩展名分的音频文件数，和其余文件（不是音频、图片、歌单的，如 `.ncm`/`.cue`/`.iso`/`.txt`）按扩展名的个数（只计数，不列文件名）；读失败的文件名和原因、读时崩溃的个数；Go 计数但不入库的文件（`.tak`）；非 UTF-8 的文件名个数；以及前 `N` 个差异样例。
-- **已知会报出来的差异**：乱码的 `.mpc`（2.7 节）；头部 ID3v2 超过 20 MiB 的 FLAC（2.6 节）；超长标签值的截断切开多字节字符（2.6 节）。
+- **已知会报出来的差异**：乱码的 `.mpc`（2.7 节）；超长标签值的截断切开多字节字符（2.6 节）；文件名不是 UTF-8 的曲目（Go 按字节存，Rust 的遍历跳过这种名字并计数，比对把 Go 的行按有损解码报成缺行，不会中断）。
 
 ### 4.5 在正式库副本上的零变化运行（第 2 步之后，切换前必须做）
 
@@ -635,10 +647,11 @@ sonus-server inspect-tags /music/path/to/song.dff
 都只读，由协调会话经主人同意后在 NAS 上做：
 
 1. 正式容器的系统 MIME 表（`/etc/mime.types` 等）有没有让别的扩展名算音频或图片（1.2 节）。
-2. 曲库里最大的内嵌图片和 ID3v2 标签有多大：有没有超过 20 MiB 的，尤其是 FLAC 头部的 ID3v2（超过的话 Rust 读这个文件会失败，2.6 节）。
+2. 曲库里最大的内嵌图片和 ID3v2 标签有多大：有没有超过 20 MiB 的，在哪些格式里（MP3、FLAC、WAV、AIFF、DSF、DFF 都已逐帧读、实测和 Go 一样，2.6 节；还是要知道线上有没有，以及是不是都落在这些已测过的路径上）。
 3. shfs 上的文件有没有出生时间（没有的话 Go 的 `birth_time` 全是它的扫描时刻，比对靠「没有出生时间」这条白名单）。
-4. Go 库 `goose_db_version` 里迁移 `20260307175815` 的 `tstamp`，以及那 46 首 MP3 的 `created_at`、`updated_at`（`--allow-stale-codec` 的核实依据，2.3 节）。
+4. Go 库 `goose_db_version` 里迁移 `20260307175815` 的 `tstamp`，以及那 46 首 MP3 的 `created_at`、`updated_at`（`--allow-stale-codec` 的核实依据，2.3 节）；迁移之后有没有做过全量扫描（`property` 只记最后一次的 `LastScanType`、`LastScanStartTime`，更早的要看日志）。
 5. 曲库里有没有符号链接（1.2 节；Windows 开发机上测不了）。
+6. 有没有文件名或文件夹名不是 UTF-8 的（Go 按字节存，Rust 的遍历跳过并计数，比对报成缺行，4.4 节）。
 
 ---
 
@@ -905,7 +918,7 @@ pub trait ScanController: Send + Sync {
 
 ### 决策 9：比对工具的 EXPECTED 白名单
 
-- **事实**：比对工具默认严格，只有白名单里「表 + 列 + 原因」的差异不算错，每条原因都逐行核实（4.4 节）。白名单列在比对工具的代码里（`server/src/scanner/compare.rs::ALLOW_LIST`），报告里逐条计数。复审后：`codec` 为空的旧行（46 首 MP3）默认**不放过**，只在加 `--allow-stale-codec` 时放过；新增一条「入库后被替换的文件」（`media_file.birth_time` 和 `album.created_at`，Go 从不更新这两列）。
+- **事实**：比对工具默认严格，只有白名单里「表 + 列 + 原因」的差异不算错，每条原因都逐行核实（4.4 节）。白名单列在比对工具的代码里（`server/src/scanner/compare.rs::ALLOW_LIST`），报告里逐条计数。复审后：`codec` 为空的旧行（46 首 MP3）默认**不放过**，只在加 `--allow-stale-codec` 时放过；新增一条「入库后被替换的文件」（`media_file.birth_time` 和 `album.created_at`，Go 从不更新这两列；默认放过，个数单独报出来）。第三轮：`codec` 这一条在 Go 迁移后做过全量扫描、或重读过那个文件夹时，加了 `--allow-stale-codec` 也不放过。
 - **要主人定的**：白名单里每一条是否接受，以及 `--allow-stale-codec` 要不要默认打开。尤其是「Go 的值是旧数据、Rust 的值是 Go 现在重扫会写的值」这一类（例如 46 首 MP3 的 `codec`），接受就意味着第 2 步写入后这些行会变。
 
 ### 决策 10：阶段 7 的拆分（7a–7g）
