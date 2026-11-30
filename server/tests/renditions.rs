@@ -745,6 +745,20 @@ fn dsf_file(left: &[u8], right: &[u8]) -> Vec<u8> {
     file
 }
 
+/// The share of a signal's power at one frequency (Goertzel over the whole signal): about 1 for a pure tone there.
+fn tone_share(samples: &[f64], freq: f64, rate: f64) -> f64 {
+    let coeff = 2.0 * (2.0 * std::f64::consts::PI * freq / rate).cos();
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for x in samples {
+        let s0 = x + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    let power_at = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+    let energy: f64 = samples.iter().map(|x| x * x).sum();
+    2.0 * power_at / (samples.len() as f64 * energy)
+}
+
 /// Owner's decision 7 (2026-11-30): the frozen Go imports DFF through a `mime_types.yaml` overlay, and the gateway
 /// must then answer for DFF songs as for DSF ones. A DFF song (as Go stores it: no codec, 1 bit, 5644 kbps) is
 /// served raw as `audio/x-dff` by the gateway itself, transcoded live while its renditions are pending, and given
@@ -816,6 +830,28 @@ async fn real_ffmpeg_makes_a_dff_songs_renditions_as_a_dsf_songs() {
     assert_eq!(dff_made.0, dsf_made.0, "the same length as the DSF's");
     assert!((dff_made.1 - dsf_made.1).abs() < 0.05, "loudness: DFF {} against DSF {} LUFS", dff_made.1, dsf_made.1);
     assert_eq!(dff_made.2, dsf_made.2, "the same DSD bits decode to the same samples in either container");
+    // on its own, too: the DFF's FLAC is the 1 kHz tone on the left and the 1.5 kHz one on the right (a wrong bit
+    // order or a swapped channel would fail here even if both writers made the same mistake)
+    let flac = rendition_path(&w.renditions_dir, "s-dff", &dff_stamp.version(), Tier::Lossless).unwrap();
+    let pcm = std::process::Command::new(&ffmpeg)
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(&flac)
+        .args(["-f", "s32le", "-acodec", "pcm_s32le", "-"])
+        .output()
+        .unwrap()
+        .stdout;
+    let (left, right): (Vec<f64>, Vec<f64>) = pcm
+        .chunks_exact(8)
+        .map(|frame| {
+            let s = |b: &[u8]| f64::from(i32::from_le_bytes(b.try_into().unwrap())) / f64::from(i32::MAX);
+            (s(&frame[..4]), s(&frame[4..]))
+        })
+        .unzip();
+    assert_eq!(left.len() as u64, dff_made.0);
+    for (channel, samples, tone, other) in [("left", &left, 1000.0, 1500.0), ("right", &right, 1500.0, 1000.0)] {
+        let (at_tone, at_other) = (tone_share(samples, tone, 88_200.0), tone_share(samples, other, 88_200.0));
+        assert!(at_tone > 0.9 && at_other < 0.01, "{channel}: {:.3} of its power at {tone} Hz, {:.4} at {other} Hz", at_tone, at_other);
+    }
 
     // and a lossless stream of the DFF is now its FLAC rendition
     let (status, headers, _) = w.get(&format!("/rest/stream?{ALICE}&id=s-dff&sonusQuality=lossless"), &[("Range", "bytes=0-3")]).await;

@@ -797,16 +797,20 @@ pub trait ScanController: Send + Sync {
 - 重启后的启动扫描（`Scanner.ScanOnStartup` 默认开）是增量扫描。文件夹哈希里有音频文件的名字（`scanner/folder_entry.go` 的 `hash()`），含 `.dff` 的文件夹哈希变了，所以只重读这些文件夹，而且只导入库里还没有的文件。三种文件夹（DFF 和别的音频在一起、只有 DFF、DFF 加封面）都进了库；其余歌曲的 `id`、`updated_at`、`missing` 一个都没变。
 - `media_file.id` 在首次导入时随机生成（3.1 节）。同一批 DFF 从同一份库各导入一次，得到的 ID 不同（实测）。所以试用容器里 DFF 的 ID，以及按 ID 存放的播放库文件和 R2 对象（`m/<id>/<version>`），到正式服务器都用不上：正式服务器会自己再导入一次、再转码一遍、再上传一遍。
 - 和 DFF 同名的已有专辑会多出歌曲：`song_count`、时长、`updated_at` 会变，专辑 ID 不变。
-- **m3u 歌单不会自己补上 DFF**。Go 只重新导入**这次扫描碰过的文件夹**里的歌单（`scanner/phase_4_playlists.go` 的 `GetTouchedWithPlaylists`），而以前导入时 `.dff` 那几行被跳过了（`core/playlists/parse_m3u.go` 只收音频文件）。歌单所在的文件夹没变，增量扫描就不碰它（实测：重启后的增量扫描、再跑一次 `navidrome scan`，歌单都还是原样）。要补上，对歌单所在的文件夹做一次定向全量扫描：`navidrome scan --full -t "1:<曲库里的相对路径>"`。实测这样歌单补上了 DFF，歌曲行一个不变。注意 `-t 1:.` 是整个曲库的全量扫描：会把所有文件重读一遍，正式库里那 46 首 `codec` 为空的 MP3 也会被改写（2.3 节、决定 9），所以只对歌单所在的文件夹做。
+- **m3u 歌单不会自己补上 DFF**。Go 只重新导入**这次扫描碰过的文件夹**里的歌单（`scanner/phase_4_playlists.go` 的 `GetTouchedWithPlaylists`），而以前导入时 `.dff` 那几行被跳过了（`core/playlists/parse_m3u.go` 只收音频文件）。歌单所在的文件夹没变，增量扫描就不碰它（实测：重启后的增量扫描、再跑一次 `navidrome scan`，歌单都还是原样）。关掉了同步（`sync`）的歌单无论怎么扫都不更新（`core/playlists/import.go`）。要补上，有两个办法，都实测过（歌单补上了 DFF，歌曲行一个不变）：
+  - 定向全量扫描歌单所在的文件夹：`navidrome scan --full -t "1:<曲库里的相对路径>"`。它是**递归**的：那个文件夹下面所有子文件夹的音频都会被重读（`scanner/walk_dir_tree.go`），歌单在曲库根目录时 `-t 1:.` 就是整库全量扫描，正式库里那 46 首 `codec` 为空的 MP3 会被改写（2.3 节、决定 9）。所以先确认这 46 首没有一首在目标文件夹下面。全量扫描中途被打断时 `library.full_scan_in_progress` 留在 1，下一次扫描（包括启动扫描）会变成整库全量扫描。
+  - 只改歌单文件的修改时间（`touch`，内容不变）：文件夹哈希里有歌单文件的大小和修改时间（`folder_entry.go`），下一次增量扫描就碰这个文件夹、重新导入它的歌单，别的文件不重读。但这改了主人音乐目录里的文件（时间戳），要主人同意。
 - 网关：播放库按 `media_file` 发现新歌（行数或最新的 `updated_at` 变了就马上对账），每首 DFF 做 4 档（88.2 kHz / 24 位 FLAC，加 3 档 Opus；和 DSF 同一条路，`server/tests/renditions.rs` 的 `real_ffmpeg_makes_a_dff_songs_renditions_as_a_dsf_songs` 用同一段 DSD 数据比过两种容器，FLAC 逐样本相同）。R2 镜像如果开着，会上传每个 DFF 原文件（`audio/x-dff`），45 个约 8.8 GB，按 `SONUS_R2_UPLOAD_HOURS`（默认 00:00–07:00）、`SONUS_R2_DAILY_UPLOAD`（默认每天 20 GB）、`SONUS_R2_UPLOAD_RATE`（默认 2 MB/s，一晚最多约 50 GB）传。
 
 **步骤**（容器名、宿主机路径按实际）
 
-1. 只读确认：`docker inspect` 看 `/data` 映射到宿主机哪个目录、容器进程以哪个用户跑（`.Config.User`）、`ND_SCANNER_ENABLED` 和 `ND_SCANNER_SCANONSTARTUP`、R2 开没开以及是哪个桶（`SONUS_R2_BUCKET`，只看名字，不看密钥）；`<data>/resources/` 在不在；`.m3u` 里有没有 `.dff` 行、这些歌单在哪个文件夹。
-2. 备份数据库：`sqlite3 <data>/navidrome.db ".backup '<data>/navidrome.db.before-dff-<日期>'"`（在线备份，不用停容器）。
+1. 只读确认：`docker inspect` 看 `/data` 映射到宿主机哪个目录、容器进程以哪个用户跑（`.Config.User`）、`ND_SCANNER_ENABLED` 和 `ND_SCANNER_SCANONSTARTUP`、`ND_SCANNER_PURGEMISSING`（还有 `navidrome.toml` 里的 `Scanner.PurgeMissing`，如果有这个文件）、R2 开没开以及是哪个桶（`SONUS_R2_BUCKET`，只看名字，不看密钥）；`<data>/resources/` 在不在；`.m3u` 里有没有 `.dff` 行、这些歌单在哪个文件夹，46 首 `codec` 为空的 MP3 在哪些文件夹。`PurgeMissing` 默认 `never`；是 `always` 时每次扫描、是 `full` 时每次全量扫描（定向的也算）都会把**整个库**里标成缺失的行删掉（`scanner/phase_2_missing_tracks.go`，`DeleteAllMissing` 不分文件夹），下面第 5 步和回滚都要按这个调整。
+2. 备份数据库：`sqlite3 <data>/navidrome.db ".backup '<data>/navidrome.db.before-dff-<日期>'"`（在线备份，不用停容器；在 Unraid 宿主机上跑，镜像里不一定有 `sqlite3`）。
 3. 放文件：`<data>/resources/mime_types.yaml`，内容和仓库文件逐字节相同（放好后比 sha256），属主、权限和同目录的 `navidrome.db` 一样，保证容器进程能读。
 4. 重启容器。日志里不能有 `Fatal error parsing mime_types.yaml`，要有 `Executing initial scan` 和 `Scan completed`。关了扫描的容器（`ND_SCANNER_ENABLED=false` 或 `ND_SCANNER_SCANONSTARTUP=false`）不会自己扫：用 `docker exec --user <容器进程的用户> <容器> /app/navidrome scan`（增量扫描，用容器自己的环境变量；网关给 Navidrome 子进程另设的只有监听地址、端口和认证相关的变量，不影响扫描；容器命令行如果给 Navidrome 带了参数，`docker inspect` 的 `.Args`，要一并带上）。
-5. 有歌单含 `.dff` 行时：`docker exec --user <同上> <容器> /app/navidrome scan --full -t "1:<歌单所在文件夹>"`。
+5. 有歌单含 `.dff` 行时，按上面两个办法之一补歌单。定向全量扫描：`docker exec --user <同上> <容器> /app/navidrome scan --full -t "1:<歌单所在文件夹>"`，前提是 `PurgeMissing` 不是 `always` 或 `full`、目标下面没有那 46 首 MP3。
+
+在容器里另跑的 `navidrome scan` 和服务进程自己的扫描（启动扫描、文件夹监视）之间没有锁（`scanner/controller.go` 的 `lockScan` 只管同一个进程），所以只在日志出现 `Scan completed`、没有扫描在跑的时候跑。
 6. 核对（下一段）。
 
 **核对**
@@ -816,7 +820,7 @@ pub trait ScanController: Send + Sync {
 - 网关：`getSong` 的 `contentType` 是 `audio/x-dff`；`stream?format=raw` 回原文件；渲染好之后 `sonusQuality=lossless` 是 88.2 kHz / 24 位 FLAC；播放库健康页没有失败。
 - R2：只往主人同意的桶里传。试用容器不能用正式桶：DFF 的 ID 和正式服务器的不同，传上去的对象正式服务器用不上，试用容器的清单（manifest）和删除还会动到正式桶里的东西。
 
-**回滚**：删掉 `<data>/resources/mime_types.yaml`（`resources` 目录里没有别的文件就整个删掉），重启。下一次扫描把 DFF 行标成缺失（实测 `missing=1`，行还在，收藏、播放次数这些也还在）；播放库在宽限期后释放它们的渲染文件，R2 的删除受删除刹车保护（`SONUS_R2_DELETE_BRAKE`）。要完全回到加之前，用第 2 步的备份。
+**回滚**：删掉 `<data>/resources/mime_types.yaml`（`resources` 目录里没有别的文件就整个删掉），重启。下一次扫描把 DFF 行标成缺失（实测 `missing=1`，行还在，收藏、播放次数这些也还在；这是 `PurgeMissing` 为默认 `never` 时。是 `always` 时这些行会被删掉，它们的收藏等随后也被当成孤儿清掉，那就直接用第 2 步的备份）；播放库在宽限期后释放它们的渲染文件，R2 的删除受删除刹车保护（`SONUS_R2_DELETE_BRAKE`）。要完全回到加之前，用第 2 步的备份。
 
 **以后**：Rust 扫描器（7b 起）按 `--go-reads-dff` 口径对照，DFF 行就是普通的行。Go 退役后这份覆盖文件就不要了。冻结版的自带 `mime_types.yaml` 要是改了，`navidrome_overlay.rs` 会失败，覆盖文件得跟着改。
 

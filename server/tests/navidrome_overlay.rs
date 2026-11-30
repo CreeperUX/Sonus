@@ -67,6 +67,8 @@ fn sections(text: &str) -> (BTreeMap<String, String>, Vec<String>) {
             };
             continue;
         }
+        // every entry exactly as Navidrome's file indents it: yaml.v3 would refuse a stray indentation (fatal at start)
+        assert!(line.starts_with("  ") && !line[2..].starts_with(' '), "line {}: indented by two spaces, as Navidrome's file: {raw:?}", n + 1);
         match section {
             "types" => {
                 let (ext, mime) = content.split_once(':').unwrap_or_else(|| panic!("line {}: not `.ext: type`", n + 1));
@@ -113,6 +115,11 @@ fn the_gateway_answers_every_overlay_type_as_navidrome_does() {
         assert_eq!(content_type(&suffix.to_ascii_uppercase()), Some(mime.as_str()), "{ext}, upper case");
     }
     assert_eq!(content_type("dff"), Some("audio/x-dff"));
+    // and nothing the overlay leaves out: Navidrome would not import such a song, or would ask the system's tables
+    for suffix in ["tta", "mp2", "mpga", "m4p", "m4r", "aifc", "spx", "caf", "ac3", "dts", "mp4", "ncm", "cue", "iso", "txt"] {
+        assert!(!types.contains_key(&format!(".{suffix}")), "{suffix} is not meant to be in the overlay");
+        assert_eq!(content_type(suffix), None, "{suffix}: not in the overlay, so not answered here");
+    }
 }
 
 #[test]
