@@ -67,8 +67,8 @@ const LAYOUTS = [
   { id: 'phone-light', w: 390, h: 844, q: 'theme=light' },
 ];
 const e = encodeURIComponent;
-// the library as pages, Now playing as a page, and the account pages (closed: they show their password form)
-const PAGES = ['#/library/playlists', '#/library/albums', '#/library/artists', '#/library/songs', '#/now', '#/account', '#/device'];
+// the library as pages, Now playing as a page, and the account/admin pages (closed: they show their password form)
+const PAGES = ['#/library/playlists', '#/library/albums', '#/library/artists', '#/library/songs', '#/now', '#/account', '#/device', '#/admin/users'];
 // the demo's al0, pl1, ar5, 夜 and Jazz; another server's own
 const ROUTES = cat ? ['#/', `#/album/${cat.browse.id}`, `#/playlist/${cat.ownPlaylist.id}`, '#/playlist/liked', '#/playlist/library', `#/artist/${cat.artist.id}`, '#/search/', `#/search/${e(cat.search.term)}`, ...(cat.genre ? [`#/genre/${e(cat.genre)}`] : []), '#/shelf/recent', '#/lyrics', '#/settings', ...PAGES]
   : ['#/', '#/album/al0', '#/playlist/pl1', '#/playlist/liked', '#/playlist/library', '#/artist/ar5', '#/search/', '#/search/%E5%A4%9C', '#/genre/Jazz', '#/shelf/recent', '#/lyrics', '#/settings', ...PAGES];
@@ -606,15 +606,20 @@ for (const [engine, launch] of engines) {
       const ACCOUNT_PW = 'account-password-2fa', CODE = '246810', JWT = 'stand-in.jwt', SETUP = 'stand-in.setup', ENROL = 'abcd-efgh-jkmn';
       const codes = n => Array.from({ length: 10 }, (_, i) => `rc${n}-${String(i).padStart(4, '0')}`);
       const standIn = async (p, st) => {
-        Object.assign(st, { enabled: true, mode: 'optional', recovery: codes(0), apps: [], n: 0, made: 0, ...st });
+        Object.assign(st, {
+          enabled: true, mode: 'optional', isAdmin: false, recovery: codes(0), apps: [], n: 0, made: 0,
+          users: [{ id: 'u1', userName: account.user, name: account.user, email: '', isAdmin: false, lastLoginAt: new Date().toISOString(), lastAccessAt: new Date().toISOString(), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), twoFactorEnabled: true, hasPendingEnrolment: false, appPasswordCount: 1, playerCount: 1 }],
+          userSeq: 1, ...st,
+        });
+        const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': '*', 'Access-Control-Expose-Headers': 'X-ND-Authorization' };
+        const replyJson = (route, status, data, extra = {}) => route.fulfill({ status, headers: { ...cors, ...extra }, contentType: 'application/json', body: data === undefined ? '' : JSON.stringify(data) });
         await p.route(u => u.href.startsWith(`${server}/auth/`), async route => {
           const req = route.request(), path = new URL(req.url()).pathname.slice('/auth'.length), m = req.method();
           if (/^\/device\/(start|poll|revoke)$/.test(path)) return route.fallback(); // the demo server's own
-          const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': '*' };
-          const json = (status, data) => route.fulfill({ status, headers: cors, contentType: 'application/json', body: data === undefined ? '' : JSON.stringify(data) });
+          const json = (status, data) => replyJson(route, status, data);
           if (m === 'OPTIONS') return json(204);
           let body = {}; try { body = req.postDataJSON() ?? {}; } catch { /* none */ }
-          const session = req.headers()['x-nd-authorization'] === `Bearer ${JWT}`, payload = { id: 'u1', name: account.user, username: account.user, isAdmin: false, token: JWT };
+          const session = req.headers()['x-nd-authorization'] === `Bearer ${JWT}`, payload = { id: 'u1', name: account.user, username: account.user, isAdmin: !!st.isAdmin, token: JWT };
           const codeOk = c => c === CODE || (st.recovery.includes(c) && st.recovery.splice(st.recovery.indexOf(c), 1));
           // what a session alone does not do, for an account with two-step verification: null when the code is good
           const ownCode = () => (!st.enabled || codeOk(body.code) ? null : json(401, { error: body.code ? 'Invalid verification code' : 'Verification code required', twoFactor: 'code' }));
@@ -642,6 +647,15 @@ for (const [engine, launch] of engines) {
           if (path === '/2fa' && m === 'GET') return json(200, { mode: st.mode, enabled: st.enabled, ...(st.enabled ? { enabledAt: new Date(Date.now() - 3 * 86400e3).toISOString() } : {}), recoveryCodesLeft: st.enabled ? st.recovery.length : 0 });
           if (path === '/2fa/recovery-codes' && m === 'POST') { if (!codeOk(body.code)) return json(401, { error: 'Invalid verification code', twoFactor: 'code' }); st.recovery = codes(++st.n); return json(200, { recoveryCodes: st.recovery }); }
           if (path === '/2fa/disable' && m === 'POST') { if (st.mode === 'required') return json(403, { error: 'Two-step verification is required on this server' }); if (!codeOk(body.code)) return json(401, { error: 'Invalid verification code', twoFactor: 'code' }); st.enabled = false; return json(204); }
+          const adm2fa = /^\/2fa\/users\/([^/]+)(\/enrolment-code|\/reset)?$/.exec(path);
+          if (adm2fa) {
+            if (!st.isAdmin) return json(403, { error: 'Admin privileges required' });
+            const target = st.users.find(x => x.id === decodeURIComponent(adm2fa[1]));
+            if (!target) return json(404, { error: 'User not found' });
+            if (!adm2fa[2] && m === 'GET') return json(200, { mode: st.mode, enabled: !!target.twoFactorEnabled, recoveryCodesLeft: target.twoFactorEnabled ? 10 : 0, ...(target.hasPendingEnrolment ? { enrolmentExpiresAt: new Date(Date.now() + 7 * 86400e3).toISOString() } : {}) });
+            if (adm2fa[2] === '/enrolment-code' && m === 'POST') { target.hasPendingEnrolment = true; return json(200, { enrolmentCode: 'qwer-tyui-opas', expiresAt: new Date(Date.now() + 7 * 86400e3).toISOString() }); }
+            if (adm2fa[2] === '/reset' && m === 'POST') { const refused = ownCode(); if (refused) return refused; target.twoFactorEnabled = false; target.hasPendingEnrolment = st.mode === 'required'; return json(200, st.mode === 'required' ? { enrolmentCode: 'zxcv-bnml-kjhg', expiresAt: new Date(Date.now() + 7 * 86400e3).toISOString() } : {}); }
+          }
           if (path === '/app-passwords' && m === 'GET') return json(200, st.apps);
           if (path === '/app-passwords' && m === 'POST') return ownCode() ?? json(200, makeApp(body.name));
           if (path.startsWith('/app-passwords/') && m === 'DELETE') { const i = st.apps.findIndex(a => a.id === decodeURIComponent(path.slice(15))); if (i < 0) return json(404, { error: 'No such app password' }); st.apps.splice(i, 1); return json(204); }
@@ -655,6 +669,52 @@ for (const [engine, launch] of engines) {
             return json(204);
           }
           return json(404, { error: 'not found' });
+        });
+        await p.route(u => u.href.startsWith(`${server}/sonus/v1`), async route => {
+          const req = route.request(), url = new URL(req.url()), path = url.pathname.slice('/sonus/v1'.length), m = req.method();
+          const json = (status, data, extra) => replyJson(route, status, data, extra);
+          if (m === 'OPTIONS') return json(204);
+          let body = {}; try { body = req.postDataJSON() ?? {}; } catch { /* none */ }
+          if (path === '/bootstrap' && m === 'GET') return json(200, { firstTime: false, version: '0.1.0', twoFactorMode: st.mode, allowUserEditing: true, legacyRetired: false });
+          if (req.headers()['x-nd-authorization'] !== `Bearer ${JWT}`) return json(401, { error: 'Authentication required', code: 'unauthenticated' });
+          const me = st.users[0]; me.isAdmin = !!st.isAdmin; me.twoFactorEnabled = !!st.enabled;
+          const renew = { 'X-ND-Authorization': JWT };
+          if (path === '/me' && m === 'GET') return json(200, { ...me, canEditProfile: true }, renew);
+          if (path === '/me' && m === 'PATCH') { if (body.name !== undefined) me.name = body.name; if (body.email !== undefined) me.email = body.email; return json(200, { ...me, canEditProfile: true }, renew); }
+          if (path === '/me/password' && m === 'PUT') return json(200, { token: JWT }, renew);
+          if (!st.isAdmin) return json(403, { error: 'Admin privileges required', code: 'forbidden' }, renew);
+          if (path === '/users' && m === 'GET') {
+            const q = (url.searchParams.get('q') || '').toLowerCase();
+            const filtered = q ? st.users.filter(u => `${u.userName} ${u.name} ${u.email}`.toLowerCase().includes(q)) : st.users;
+            return json(200, { items: filtered, total: filtered.length, limit: 25, offset: 0 }, renew);
+          }
+          if (path === '/users' && m === 'POST') {
+            if (st.users.some(u => u.userName.toLowerCase() === String(body.userName || '').toLowerCase())) return json(409, { error: 'Username is already taken', code: 'username_taken', field: 'userName' }, renew);
+            const made = { id: `u${++st.userSeq}`, userName: body.userName, name: body.name || body.userName, email: body.email || '', isAdmin: !!body.isAdmin, lastLoginAt: null, lastAccessAt: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), twoFactorEnabled: false, hasPendingEnrolment: !!(body.issueEnrolmentCode && st.mode === 'required'), appPasswordCount: 0, playerCount: 0 };
+            st.users.push(made);
+            return json(201, { user: made, ...(made.hasPendingEnrolment ? { enrolmentCode: 'abcd-efgh-jkmn', enrolmentExpiresAt: new Date(Date.now() + 7 * 86400e3).toISOString() } : {}) }, renew);
+          }
+          const uMatch = /^\/users\/([^/]+)(\/password)?$/.exec(path);
+          if (uMatch) {
+            const uid = decodeURIComponent(uMatch[1]), idx = st.users.findIndex(u => u.id === uid);
+            if (idx < 0) return json(404, { error: 'User not found', code: 'not_found' }, renew);
+            const target = st.users[idx];
+            if (!uMatch[2] && m === 'GET') return json(200, target, renew);
+            if (!uMatch[2] && m === 'PATCH') {
+              if (body.userName !== undefined) target.userName = body.userName;
+              if (body.name !== undefined) target.name = body.name;
+              if (body.email !== undefined) target.email = body.email;
+              if (body.isAdmin !== undefined) target.isAdmin = !!body.isAdmin;
+              return json(200, target, renew);
+            }
+            if (uMatch[2] === '/password' && m === 'PUT') return json(204, undefined, renew);
+            if (!uMatch[2] && m === 'DELETE') {
+              if (uid === me.id) return json(403, { error: 'Cannot delete self', code: 'cannot_delete_self' }, renew);
+              st.users.splice(idx, 1);
+              return json(204, undefined, renew);
+            }
+          }
+          return json(404, { error: 'Endpoint not found', code: 'not_found' }, renew);
         });
       };
 
@@ -794,6 +854,58 @@ for (const [engine, launch] of engines) {
         await p2.getByRole('button', { name: '我已保存' }).click();
         await until(async () => (await p2.locator('.cm-state[data-on]').count()) === 1, 'two-step verification is on');
         assert(!(await p2.getByRole('button', { name: '关闭两步验证' }).count()), 'a required two-step verification cannot be turned off');
+      });
+      await check('admin users page: non-admin is refused; admin creates, edits, resets password, checks 2FA, and deletes a user (desktop & phone, 0 axe violations)', async () => {
+        // 1. Non-admin sees refusal, no user list or create button
+        st.isAdmin = false;
+        await app(() => { location.hash = '#/admin/users'; }, undefined, p2);
+        await p2.getByRole('heading', { name: '需要管理员权限' }).waitFor({ timeout: 10000 });
+        assert(!(await p2.locator('.cm-admin-users').count()), 'non-admin sees no user management controls');
+        await sleep(450); await settle(p2);
+        const deniedAxe = await axe(p2); assert(!deniedAxe.length, deniedAxe.join(' | '));
+
+        // 2. Admin unlocks and manages users
+        st.isAdmin = true;
+        await app(() => { location.hash = '#/account'; }, undefined, p2);
+        await p2.getByRole('link', { name: '服务器管理' }).click();
+        await p2.locator('.cm-admin-users').waitFor({ timeout: 10000 });
+        await until(async () => (await p2.locator('.cm-admin-row').count()) === 1, 'initial admin user listed');
+        await sleep(450); await settle(p2);
+        const listAxe = await axe(p2); assert(!listAxe.length, listAxe.join(' | '));
+
+        // Create user with enrolment code
+        await p2.getByRole('button', { name: '新建用户' }).click();
+        await p2.locator('.cm-admin-editor').getByLabel('用户名').fill('bob');
+        await p2.locator('.cm-admin-editor').getByLabel('显示名称').fill('Bob Listener');
+        await p2.locator('.cm-admin-editor').getByLabel('密码', { exact: true }).fill('bob-secret-1');
+        await p2.locator('.cm-admin-editor').getByRole('button', { name: '创建', exact: true }).click();
+        await until(async () => (await p2.locator('.cm-admin-row').count()) === 2, 'new user listed');
+        await until(async () => (await p2.locator('.cm-made .cm-secret').count()) && (await p2.locator('.cm-made .cm-secret').textContent()) === 'abcd-efgh-jkmn', 'one-time enrolment code shown');
+
+        // Edit user
+        await p2.getByRole('button', { name: '编辑 bob' }).click();
+        await p2.locator('.cm-admin-drawer').getByLabel('显示名称').fill('Bob Updated');
+        await p2.locator('.cm-admin-drawer').getByRole('button', { name: '保存', exact: true }).click();
+        await until(async () => (await p2.locator('.cm-admin-list').textContent()).includes('Bob Updated'), 'updated display name shown');
+
+        // Reset password
+        await p2.getByRole('button', { name: '重设密码：bob' }).click();
+        await p2.locator('.cm-admin-drawer').getByLabel('新密码', { exact: true }).fill('bob-secret-2');
+        await p2.locator('.cm-admin-drawer').getByRole('button', { name: '重设密码', exact: true }).click();
+        await until(async () => (await p2.locator('.cm-admin-drawer').count()) === 0, 'password drawer closed');
+
+        // Phone width layout & axe check while users are listed
+        await p2.setViewportSize({ width: 390, height: 844 });
+        await sleep(450); await settle(p2);
+        const phoneOverflow = await p2.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+        assert(phoneOverflow <= 0, `phone admin users overflows by ${phoneOverflow}px`);
+        const phoneAxe = await axe(p2); assert(!phoneAxe.length, phoneAxe.join(' | '));
+        await p2.setViewportSize({ width: 1280, height: 800 });
+
+        // Delete user via confirmation dialog
+        await p2.getByRole('button', { name: '删除 bob' }).click();
+        await p2.getByRole('alertdialog').getByRole('button', { name: '删除', exact: true }).click();
+        await until(async () => (await p2.locator('.cm-admin-row').count()) === 1, 'deleted user removed');
       });
       await cx2.close();
     }

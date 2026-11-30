@@ -116,7 +116,8 @@ async fn main() -> ExitCode {
                     gateway.set_library(local.library);
                     gateway.set_subsonic(local.subsonic);
                     gateway.set_auth(local.auth);
-                    info!("Subsonic sign-ins are checked here; /auth, Sonus Connect version 2 and the library reads are answered here");
+                    gateway.set_admin(local.admin);
+                    info!("Subsonic sign-ins are checked here; /auth, /sonus/v1, Sonus Connect version 2 and the library reads are answered here");
                     // off without the owner's bucket and keys (SONUS_R2_*): then nothing of it runs
                     if let Some(settings) = mirror {
                         match sonus_server::mirror::start(settings, local.db, std::path::PathBuf::from(&shared.data_folder)) {

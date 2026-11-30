@@ -13,6 +13,7 @@ use hyper_util::rt::TokioExecutor;
 use rusqlite::OptionalExtension;
 use tracing::{info, warn};
 
+use crate::admin::{self, Admin};
 use crate::auth::{self, Auth};
 use crate::config::Shared;
 use crate::connect::{self, Connect};
@@ -28,6 +29,7 @@ use crate::subsonic::{Setup, Subsonic};
 pub struct Local {
     pub subsonic: Subsonic,
     pub auth: Auth,
+    pub admin: Admin,
     pub connect: Connect,
     pub library: Library,
     /// Navidrome's database, for the parts that run beside the answers (the R2 mirror).
@@ -108,9 +110,9 @@ pub async fn local(shared: &Shared, upstream: &Uri, base_path: &str) -> Result<L
     });
     let auth = Auth::new(auth::Setup {
         db: opened.clone(),
-        keys,
+        keys: keys.clone(),
         two_factor: shared.two_factor,
-        signer,
+        signer: signer.clone(),
         session_timeout: shared.session_timeout,
         limit: shared.auth_request_limit,
         window: shared.auth_window,
@@ -119,7 +121,23 @@ pub async fn local(shared: &Shared, upstream: &Uri, base_path: &str) -> Result<L
         enable_gravatar: shared.enable_gravatar,
         auto_login: shared.dev_auto_login_username.clone(),
     });
-    Ok(Local { subsonic, auth, connect, library, db: opened })
+    let admin = Admin::new(admin::Setup {
+        db: opened.clone(),
+        keys,
+        two_factor: shared.two_factor,
+        signer,
+        session_timeout: shared.session_timeout,
+        auth_limit: shared.auth_request_limit,
+        auth_window: shared.auth_window,
+        read_limit: admin::DEFAULT_READ_LIMIT,
+        write_limit: admin::DEFAULT_WRITE_LIMIT,
+        rate_window: admin::DEFAULT_RATE_WINDOW,
+        frame_options: shared.frame_options.clone(),
+        enable_user_editing: shared.enable_user_editing,
+        auto_login: shared.dev_auto_login_username.clone(),
+        connect: Some(connect.clone()),
+    });
+    Ok(Local { subsonic, auth, admin, connect, library, db: opened })
 }
 
 /// The user name of the sign-in the server tries at Navidrome when it starts: nobody's.

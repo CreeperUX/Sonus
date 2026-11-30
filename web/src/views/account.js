@@ -6,12 +6,12 @@
 // further views once the server has /sonus/v1 (docs/server-roadmap.md, phase 6).
 import { h } from '../dom.js';
 import { scope } from './common.js';
-import { createAuthApi } from '../api/sonus.js';
+import { createAdminApi, createAuthApi } from '../api/sonus.js';
 import { codeField, copyButton, setupPanel, recoveryPanel, sessionGate } from './twostep.js';
 
 export function accountView(holder, route, ctx) {
   const t = ctx.t, A = t.acc, L = t.login, bag = scope(), { UI, S } = ctx;
-  const acc = ctx.adapter.account(), auth = createAuthApi(acc.server);
+  const acc = ctx.adapter.account(), auth = createAuthApi(acc.server), admin = createAdminApi(acc.server);
   holder.classList.add('cm-settings');
   const body = h('div', { class: 'cm-pad' }, h('h1', { class: 'cm-greeting' }, t.account), h('p', { class: 'cm-set-intro' }, A.intro));
   holder.append(body);
@@ -34,12 +34,80 @@ export function accountView(holder, route, ctx) {
   function render() {
     area.replaceChildren();
     const top = h('div', { class: 'cm-account-top' }, h('span', { class: 'cm-set-status' }, A.verified(auth.session?.username ?? acc.user)));
+    const topActions = h('div', { class: 'cm-admin-top-actions' });
+    if (auth.session?.isAdmin) {
+      topActions.append(h('a', { class: 'cm-linkbtn', href: '#/admin/users' }, h('span', {}, t.admin.title)));
+    }
+    UI.createButton(topActions, { label: A.lock, icon: 'lock', variant: 'ghost', onClick: () => { auth.forget(); start(); } }, S);
+    top.append(topActions);
     area.append(top);
-    UI.createButton(top, { label: A.lock, icon: 'lock', variant: 'ghost', onClick: () => { auth.forget(); start(); } }, S);
     twoStep(section(A.twoStep));
     appPasswords(section(A.appPasswords, A.appIntro));
     const dev = section(A.devices, A.devicesIntro);
     dev.append(h('a', { class: 'cm-linkbtn', href: '#/device' }, h('span', {}, A.devOpen)));
+    const profileSlot = h('div');
+    area.append(profileSlot);
+    loadProfile(profileSlot, topActions);
+  }
+
+  async function loadProfile(slot, topActions) {
+    let me;
+    try { me = await admin.me(); } catch { return; } // older server without /sonus/v1, or network hiccup
+    if (!me || !alive) return;
+    if (me.isAdmin && !topActions.querySelector('a[href="#/admin/users"]')) {
+      topActions.prepend(h('a', { class: 'cm-linkbtn', href: '#/admin/users' }, h('span', {}, t.admin.title)));
+    }
+    const sec = h('section', { class: 'cm-set', 'aria-label': A.profile },
+      h('h2', { class: 'cm-set-title' }, A.profile),
+      h('p', { class: 'cm-set-intro' }, me.canEditProfile ? A.profileIntro : A.profileReadOnly));
+    slot.replaceChildren(sec);
+    if (!me.canEditProfile) return;
+
+    const pForm = h('form', { class: 'cm-login-form cm-admin-form', novalidate: '' });
+    const fName = UI.createTextField(pForm, { label: A.displayName, value: me.name, name: 'profile-name', maxLength: 255 }, S);
+    const fEmail = UI.createTextField(pForm, { label: A.email, value: me.email, name: 'profile-email', type: 'email', maxLength: 255 }, S);
+    const pAlert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
+    const pActions = h('div', { class: 'cm-login-actions' });
+    pForm.append(pAlert, pActions);
+    const pSave = UI.createButton(pActions, { label: A.saveProfile, variant: 'secondary', type: 'submit' }, S);
+    pForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      pAlert.hidden = true;
+      pSave.update({ busy: true });
+      try {
+        await guard(admin.updateMe)({ name: fName.value.trim(), email: fEmail.value.trim() });
+        if (alive) UI.toast({ kind: 'ok', message: A.profileSaved }, S);
+      } catch (err) {
+        if (pForm.isConnected) { pAlert.textContent = err.message; pAlert.hidden = false; }
+      }
+      if (pForm.isConnected) pSave.update({ busy: false });
+    });
+
+    const pwForm = h('form', { class: 'cm-login-form cm-admin-form cm-admin-pw-form', novalidate: '' });
+    const fCur = UI.createTextField(pwForm, { label: A.currentPassword, name: 'current-password', type: 'password', reveal: true, autocomplete: 'current-password' }, S);
+    const fNew = UI.createTextField(pwForm, { label: A.newPassword, name: 'new-password', type: 'password', reveal: true, autocomplete: 'new-password' }, S);
+    const pwAlert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
+    const pwActions = h('div', { class: 'cm-login-actions' });
+    pwForm.append(pwAlert, pwActions);
+    const pwSave = UI.createButton(pwActions, { label: A.changePassword, variant: 'primary', type: 'submit' }, S);
+    pwForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      pwAlert.hidden = true;
+      if (!fNew.value) { pwAlert.textContent = A.passwordRequired; pwAlert.hidden = false; fNew.input.focus(); return; }
+      pwSave.update({ busy: true });
+      try {
+        await guard(admin.changePassword)({ currentPassword: fCur.value, newPassword: fNew.value });
+        if (alive) {
+          fCur.update({ value: '' });
+          fNew.update({ value: '' });
+          UI.toast({ kind: 'ok', message: A.passwordChanged }, S);
+        }
+      } catch (err) {
+        if (pwForm.isConnected) { pwAlert.textContent = err.message; pwAlert.hidden = false; }
+      }
+      if (pwForm.isConnected) pwSave.update({ busy: false });
+    });
+    sec.append(pForm, h('h3', { class: 'cm-admin-sub' }, A.changePassword), pwForm);
   }
 
   // ------------------------------------------------ two-step verification

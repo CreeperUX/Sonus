@@ -50,6 +50,7 @@ client ──► [ trusted proxy ] ──► Sonus server (gateway) ──► Na
 9. **Sonus Connect version 2** (`connect/`): who a WebSocket at `rest/connect?protocol=2` belongs to, each user's
    playback session and what its devices are sent, and what of it is kept in the database.
 10. **What `getOpenSubsonicExtensions` lists**: Navidrome's answer, with `sonusConnect` version 2 added.
+11. **Everything under `/sonus/v1`** (`admin/`): Sonus's own management API (currently `bootstrap`, self profile/password under `/me`, and admin user management under `/users`), CORS preflights and unknown paths included; nothing under `/sonus/v1` ever reaches Navidrome.
 
 ## What Navidrome still decides
 
@@ -648,12 +649,23 @@ health check passes again.
 - Credentials still travel in query strings from client to gateway (the Subsonic protocol); TLS is the proxy's job in
   front (the gateway refuses to start with Navidrome's TLS settings rather than serve plain HTTP unnoticed).
 
+## The management API (`/sonus/v1`)
+
+`src/admin/` (phase 6, step 1: skeleton, `GET /bootstrap`, `/me`, `/me/password`, and `/users*`); checked by `server/tests/admin.rs` and `tools/contract/admin-users.test.mjs`. Everything under `/sonus/v1` — unknown paths (404), wrong methods (405), and `OPTIONS` CORS preflights (204) — is answered locally by the Rust gateway and never forwarded to Navidrome.
+
+- **Authentication and CSRF defence.** Session tokens are the same HS256 JWTs verified by `src/jwt.rs` (`aud` must allow `native`; `sonus-2fa-setup` and `sonus-2fa-first-admin` setup tokens are rejected). Unlike `/auth` and Navidrome's `/api`, `/sonus/v1` reads tokens **only** from `X-ND-Authorization: Bearer <token>` and ignores `Cookie: jwt=…` and `?jwt=…`, and never sends `Access-Control-Allow-Credentials: true`. Cross-site browser requests cannot ride ambient cookies, and tokens never appear in URLs or access logs. `DevAutoLoginUsername` and trusted-proxy `ExtAuth` headers are honoured as under `/auth` (never creating users).
+- **Live privilege and revocation checks.** Every authenticated request re-reads the caller's row from SQLite (`id`, `user_name`, `is_admin`, `token_epoch`). Authorization uses the database's live `is_admin` rather than the JWT's `adm` claim: an admin demoted in SQLite gets `403 forbidden` on their next admin call, and a deleted user or revoked `token_epoch` immediately gets `401`.
+- **Sliding session renewal.** Authenticated responses issue a refreshed HS256 JWT (good for `SessionTimeout`, reflecting the caller's live `user_name`, `is_admin`, and `token_epoch`) in the `X-ND-Authorization` response header (exposed via `Access-Control-Expose-Headers: X-ND-Authorization`).
+- **Admin-only enforcement and lock-out guards.** Every `/sonus/v1/users*` route requires live `is_admin = 1` (checked by automated tests for plain users and freshly demoted admins). Admins cannot delete themselves (`cannot_delete_self`), remove their own admin flag (`cannot_demote_self`), or delete/demote the last remaining admin (`last_admin`). Deleting a user runs in a single `BEGIN IMMEDIATE` transaction, cascades their rows (`user_library`, `player`, `sonus_*`, playlists, annotations), and immediately closes any active Sonus Connect v2 WebSockets for that user (`Connect::disconnect_user`).
+- **Self profile and password edits.** Non-admin `PATCH /me` and `PUT /me/password` obey `EnableUserEditing` (`403 user_editing_disabled` when off); admins may always edit their own profile. `PUT /me/password` verifies `currentPassword` in constant time (except Navidrome's `__NAVIDROME_AUTOGEN__` external-auth placeholder), seals the new password with Navidrome's AES-256-GCM key (`Keys::seal`), and atomically runs `UPDATE user SET password = ?, updated_at = ?, token_epoch = token_epoch + 1 WHERE id = ? RETURNING token_epoch` in one statement so earlier sessions are revoked without race conditions. Admin password resets (`PUT /users/{id}/password`) bump the target's `token_epoch` without altering the admin's own epoch. Passwords are never returned in any response.
+- **Input, body, SQL, and rate limits.** JSON bodies are capped at 64 KiB (`413 payload_too_large`) with a 10 s read timeout (`408 request_timeout`). Pagination (`limit` 1..=200, `offset >= 0`), sort keys (mapped strictly through a static whitelist to constant SQL expressions), and search strings (`q`, parameterized with `%`/`_`/`\` escaped for `LIKE … ESCAPE '\'`) never interpolate user text into SQL. Per-IP limits (via `trust.rs`, IPv6 `/64`): 240 reads/min, 60 writes/min, and `AuthRequestLimit`/`AuthWindowLength` on `PUT /me/password`. Every response carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options`, and `Referrer-Policy: same-origin`.
+
 ## The database
 
 - Opened read-write. Written: an app password's `last_used_at`/`last_used_by` (as Navidrome notes it), a user's
   `last_access_at` for `tokenInfo` and for the library's reads answered here, and `last_login_at` at a web sign-in, at start the key hash of app passwords made
-  before API keys existed, the first admin (a `user` row and its `user_library` rows), and the fork's own tables
-  (`sonus_two_factor`, `sonus_recovery_code`, `sonus_app_password`). Each write is one short `BEGIN IMMEDIATE`
+  before API keys existed, the first admin and `/sonus/v1` user management writes (`user` and `user_library` rows, matching Navidrome's columns, AES-256-GCM sealed passwords, local timestamps, and atomic `token_epoch` increments), and the fork's own tables
+  (`sonus_two_factor`, `sonus_recovery_code`, `sonus_app_password`, `sonus_enrolment_code`). Each write is one short `BEGIN IMMEDIATE`
   transaction; every statement is parameterized.
 - Two tables of the server's own, made at the first start and written by nobody else: `sonus_server_schema` and
   `sonus_connect_session` (a user's Connect session, as JSON). Sonus Connect reads `media_file`, `user` and

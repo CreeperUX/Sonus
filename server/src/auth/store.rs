@@ -103,7 +103,7 @@ pub fn touch_last_login(db: &Db, user_id: &str) -> Result<(), DbError> {
 }
 
 /// Go's `cases.Title(language.Und)` for a user name: each word's first letter in capitals, the rest small.
-fn title_case(text: &str) -> String {
+pub(crate) fn title_case(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut start = true;
     for c in text.chars() {
