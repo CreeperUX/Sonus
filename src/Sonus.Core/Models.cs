@@ -30,6 +30,8 @@ public sealed class Track
     public DateTimeOffset? Added { get; init; }
     public double? TrackGain { get; init; }
     public double? AlbumGain { get; init; }
+    public double? TrackPeak { get; init; }
+    public double? AlbumPeak { get; init; }
     /// <summary>The file's extension, lower case ("flac", "dsf" …).</summary>
     public string Suffix { get; init; } = "";
     public string ContentType { get; init; } = "";
