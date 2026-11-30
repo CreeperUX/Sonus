@@ -607,17 +607,42 @@ sonus-server inspect-tags /music/path/to/song.dff
 
 ### 5.3 扫描控制接口：实现阶段 6 的 `ScanController`
 
-阶段 7 **不定义自己的接口**，直接实现阶段 6 在 `server/src/scan.rs` 定的 `ScanController`。最终形状如下（阶段 6 的 `docs/sonus-admin.md` 写的是同一份；字段类型和 `derive` 以那份为准）：
+阶段 7 **不定义自己的接口**，直接实现阶段 6 在 `server/src/scan.rs` 定的 `ScanController`。最终形状如下（阶段 6 的 `docs/sonus-admin.md` §4.1 写的是同一份；字段类型和 `derive` 以那份为准）：
 
 ```rust
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[serde(rename_all = "camelCase")] pub enum ScanKind { Quick, Full }
 /// One library folder (Navidrome's model.ScanTarget; Subsonic startScan `target=<libraryId>:<folderPath>`, "" = whole library).
 pub struct ScanTarget { pub library_id: i64, pub folder_path: String }
-/// `targets` empty = every library.
-pub struct ScanRequest { pub kind: ScanKind, pub targets: Vec<ScanTarget> }
-pub struct ScanStatus { scanning, count, folder_count, last_scan: Option<String>, scan_type: Option<ScanKind>, elapsed_ms, phase: Option<String>, warnings: u64, error: Option<String> }
-pub enum ScanError { AlreadyRunning /*409*/, Unavailable(String) /*503*/, Internal(String) /*500*/, InvalidTarget(String) /*400*/ }
+
+/// One scan request; `targets` empty = every library.
+pub struct ScanRequest {
+    pub kind: ScanKind,
+    pub targets: Vec<ScanTarget>,
+    /// Who asked: the signed-in caller's user name (an admin: Subsonic startScan is admin-only), None for the server
+    /// itself (the folder watcher, a schedule). The caller checks that user's access to each target's library
+    /// before `start`; GoScanController passes the name to Go as the user, and Go checks again.
+    pub requested_by: Option<String>,
+}
+
+pub struct ScanStatus {
+    scanning, count, folder_count, last_scan: Option<String>,
+    scan_type: Option<ScanKind>,
+    /// The current or last scan covered chosen folders only (Go's "quick-selective" / "full-selective").
+    selective: bool,
+    elapsed_ms, phase: Option<String>, warnings: u64, error: Option<String>,
+}
+
+pub enum ScanError {
+    AlreadyRunning,          // 409
+    Unavailable(String),     // 503
+    Internal(String),        // 500
+    /// A target that does not parse (400; Subsonic error 0 "Invalid target parameter").
+    InvalidTarget(String),
+    /// No such library, or not the caller's (404; Subsonic error 70 "Library with ID n not found").
+    UnknownLibrary(i64),
+}
+
 pub enum ScanEvent {
     Status(ScanStatus),
     /// After a scan that added, changed or removed songs; the admin page refreshes its stats.
@@ -632,9 +657,13 @@ pub trait ScanController: Send + Sync {
 ```
 
 - 阶段 6 先给它一个「转给 Go」的实现（`GoScanController`）；阶段 7 的 Rust 扫描器提供另一个实现，网关按阶段 7 的开关注入其中一个。Subsonic 的 `startScan`/`getScanStatus`、`/sonus/v1/scan` 和 SSE 都用同一个实例。
+- **解析 `target`**：Subsonic 适配层解析 `target` 的方式和 Go 的 `model.ParseTargets`（`navidrome/model/scanner.go`）完全一样：每一项先去掉首尾空白，空项跳过；在第一个冒号处切开；媒体库 ID 必须能解析成整数且大于 0。只有一个媒体库时，单个路径为空的目标等于「扫描全部」（和 `server/subsonic/library_scanning.go` 一样）。解析失败是 `ScanError::InvalidTarget`；没有这个媒体库、或者调用者无权访问它，是 `ScanError::UnknownLibrary`。
+- **给客户端的 `scanType`**：Subsonic `getScanStatus` 里的 `scanType` 是 Go 的字符串：`quick` / `full`，`selective` 为真时再加 `-selective`（`quick-selective`、`full-selective`）。
+- **耗时**：`elapsedTime` 的单位是纳秒（Go 发送的是 `int64(time.Duration)`），所以适配层要把 `elapsed_ms` 换算过去。
+- **谁发起的扫描**：`requested_by` 是登录调用者的用户名（Subsonic `startScan` 只允许管理员），服务器自己发起（文件夹监视、定时扫描）时为 `None`。调用方在 `start` 之前检查这个用户对每个目标媒体库的访问权；`GoScanController` 把用户名作为用户传给 Go，Go 再检查一次。Rust 实现照同样的规则检查。
 - Rust 实现的要点：
   - 已经在扫描时 `start` 返回 `ScanError::AlreadyRunning`（和 Go 的 `ErrAlreadyScanning` 一样，不排队、不等待）；
-  - `targets` 的语义和 Go 的 `ScanFolders` 一样：只扫这些子树，只在这些子树里标缺失；目标不存在或不在媒体库里返回 `InvalidTarget`；
+  - `targets` 的语义和 Go 的 `ScanFolders` 一样：只扫这些子树，只在这些子树里标缺失，`ScanStatus.selective` 为真；
   - `phase` 填 `"folders"` / `"missing"` / `"albums"` / `"playlists"` 等，`warnings` 填本次读失败或跳过的文件数；
   - 有歌曲增加、变化或删除时，扫描结束发 `ScanEvent::LibraryChanged`。
 
