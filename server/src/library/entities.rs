@@ -288,6 +288,10 @@ pub const REAL_PATHS: bool = cfg!(unix);
 /// A song's content type by its suffix: Go's `mime.TypeByExtension` with the types Navidrome registers
 /// (`resources/mime_types.yaml`) over Go's own. None for a suffix in neither: Go then asks the operating system's
 /// tables, which this server does not read, so such a song's answer is left to Navidrome.
+///
+/// `.dff` is not in the frozen Navidrome's own list: it is the one line the data folder's overlay adds
+/// (`server/navidrome-overlay/resources/mime_types.yaml`, `docs/scanner.md` §6.1.1, owner's decision 7). A Navidrome
+/// without that overlay never imports a `.dff`, so no song of that suffix reaches this table there.
 pub fn content_type(suffix: &str) -> Option<&'static str> {
     // Go looks the extension up as written, then lowercased
     Some(match suffix.to_ascii_lowercase().as_str() {
@@ -305,6 +309,7 @@ pub fn content_type(suffix: &str) -> Option<&'static str> {
         "m3u" => "audio/x-mpegurl",
         "pls" => "audio/x-scpls",
         "dsf" => "audio/x-dsf",
+        "dff" => "audio/x-dff",
         "wv" | "wvp" => "audio/x-wavpack",
         "tak" => "audio/tak",
         "mka" => "audio/x-matroska",
@@ -769,6 +774,10 @@ mod tests {
         assert_eq!(content_type("flac"), Some("audio/flac"));
         assert_eq!(content_type("M4A"), Some("audio/mp4"));
         assert_eq!(content_type("wav"), Some("audio/x-wav"));
+        assert_eq!(content_type("dsf"), Some("audio/x-dsf"));
+        assert_eq!(content_type("dff"), Some("audio/x-dff"), "the data folder's overlay (decision 7)");
+        assert_eq!(content_type("DFF"), Some("audio/x-dff"));
+        assert!(songs_are_answerable(&[Song { suffix: "dff".into(), ..Song::default() }]));
         assert_eq!(content_type("xyz"), None);
         assert_eq!(content_type(""), None);
     }

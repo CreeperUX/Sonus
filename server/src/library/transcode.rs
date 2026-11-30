@@ -710,6 +710,9 @@ mod tests {
         assert_eq!(audio_codec(&song("m4a", "", 0, Some(16))), "alac");
         assert_eq!(audio_codec(&song("m4a", "", 0, None)), "aac");
         assert_eq!(audio_codec(&song("OGG", "", 0, None)), "vorbis");
+        assert_eq!(audio_codec(&song("dsf", "", 5645, Some(1))), "dsd");
+        assert_eq!(audio_codec(&song("dff", "", 5644, Some(1))), "dsd", "a DSDIFF song is DSD, lossless, as a DSF one");
+        assert!(is_lossless(&audio_codec(&song("dff", "", 5644, Some(1)))));
         assert_eq!(audio_codec(&song("xyz", "", 0, None)), "");
         assert_eq!(audio_codec(&song("mp3", "MP3", 0, None)), "mp3");
         let s = |list: &[&str]| list.iter().map(|x| x.to_string()).collect::<Vec<_>>();
