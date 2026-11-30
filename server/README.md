@@ -286,7 +286,8 @@ not enough for these three; each takes `code` (from the authenticator, or a reco
 
 Wrong codes on these routes count against the account with the sign-in's (ten in an hour, then 429 for all of
 them). An account without two-step verification (`off`, or `optional` or `required` and not set up) does all three
-as before; an admin's own enrolment code (`/enrolment-code` for themself) takes their account password as well.
+as before; an admin's own enrolment code or reset (`/enrolment-code` or `/reset` for themself) takes their account
+password as well.
 
 A client that signs in with the password and a code and then keeps an app password of its own (the web client)
 would need two codes thirty seconds apart: so a sign-in can ask for the app password in the same request

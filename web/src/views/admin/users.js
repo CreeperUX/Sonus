@@ -429,7 +429,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
         const form = h('form', { class: 'cm-login-form', novalidate: '' });
         statusBox.replaceChildren(form);
         const fPass = own
-          ? UI.createTextField(form, { label: L.password, name: 'enrol-password', type: 'password', reveal: true, autocomplete: 'current-password', description: M.enrolOwnPassword }, S)
+          ? UI.createTextField(form, { label: L.password, name: 'enrol-password', type: 'password', reveal: true, autocomplete: 'current-password', description: M.ownTwoFactorPassword }, S)
           : null;
         const fCode = me.twoFactorEnabled ? codeField(form, { UI, S, label: L.code, description: M.adminCodeForEnrol }) : null;
         const alert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
@@ -458,6 +458,10 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
       function askResetCode() {
         const form = h('form', { class: 'cm-login-form', novalidate: '' });
         statusBox.replaceChildren(h('p', { class: 'cm-set-intro' }, M.reset2faIntro), form);
+        // resetting your own takes your password as well
+        const fPass = u.id === me.id
+          ? UI.createTextField(form, { label: L.password, name: 'reset-own-password', type: 'password', reveal: true, autocomplete: 'current-password', description: M.ownTwoFactorPassword }, S)
+          : null;
         const fCode = me.twoFactorEnabled ? codeField(form, { UI, S, label: L.code, description: M.adminCodeForReset }) : null;
         const alert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
         const btns = h('div', { class: 'cm-login-actions' });
@@ -469,7 +473,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
           alert.hidden = true;
           submit.update({ busy: true });
           try {
-            const res = await guard(auth.resetUserTwoFactor)(u.id, fCode?.value.trim() || undefined);
+            const res = await guard(auth.resetUserTwoFactor)(u.id, fCode?.value.trim() || undefined, fPass?.value || undefined);
             if (!alive()) return;
             UI.toast({ kind: 'ok', message: M.twoFactorReset(u.userName) }, S);
             if (res?.enrolmentCode) showCodeBanner(M.enrolCreated(u.userName), res.enrolmentCode, res.expiresAt);
@@ -481,10 +485,10 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
             alert.hidden = false;
             submit.update({ busy: false });
             freshCode(fCode);
-            fCode?.input.focus();
+            (fPass ?? fCode)?.input.focus();
           }
         });
-        (fCode?.input ?? submit.element).focus();
+        (fPass?.input ?? fCode?.input ?? submit.element).focus();
       }
       draw();
     })();

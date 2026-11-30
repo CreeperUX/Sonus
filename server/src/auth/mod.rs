@@ -268,8 +268,9 @@ const INVALID_CODE: &str = "Invalid verification code";
 const CODE_REQUIRED: &str = "Verification code required";
 const UNKNOWN_ERROR: &str = "Unknown error authenticating user. Please try again";
 const SET_UP_FIRST: &str = "Two-step verification must be set up";
-const OWN_PASSWORD_REQUIRED: &str = "Your password is required to make your own enrolment code";
+const OWN_PASSWORD_REQUIRED: &str = "Your password is required for your own two-step verification";
 const WRONG_PASSWORD: &str = "Wrong password";
+const TOO_MANY_TRIES: &str = "Too many wrong passwords or codes; try again later";
 
 /// The parts of a request the handlers need, owned: they run on a blocking thread.
 struct Sent {
@@ -723,6 +724,32 @@ impl Auth {
         }
     }
 
+    /// An admin's own enrolment code, or reset of their own two-step verification (which answers one), takes their
+    /// account password as well. The admin who needs it has no two-step verification while the policy is `required`
+    /// (signed in before it was, or theirs was reset): a session alone, which may be a stolen one, must not be enough to
+    /// bind an authenticator to the account. Wrong passwords count with wrong codes. Err: the answer.
+    fn own_password(&self, admin: &User, sent: &Sent) -> Result<(), Reply> {
+        let password = match &sent.body {
+            Some(body) if !body.iter().all(u8::is_ascii_whitespace) => match sent.fields(["password"]) {
+                Some([password]) => password,
+                None => return Err(fail(StatusCode::UNPROCESSABLE_ENTITY, BAD_PAYLOAD)),
+            },
+            _ => String::new(),
+        };
+        if password.is_empty() {
+            return Err(fail(StatusCode::FORBIDDEN, OWN_PASSWORD_REQUIRED));
+        }
+        let matches = || Ok(admin.password.as_deref().is_some_and(|stored| bool::from(stored.ct_eq(password.as_bytes()))));
+        match self.counted(&admin.id, admin, "password", matches) {
+            Code::Right => Ok(()),
+            Code::Wrong => {
+                warn!(username = %admin.user_name, "a wrong password was sent for one's own two-step verification");
+                Err(fail(StatusCode::FORBIDDEN, WRONG_PASSWORD))
+            }
+            Code::Refused => Err(fail(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_TRIES)),
+        }
+    }
+
     /// What a session alone must not do (hand an app a key, make an app password, reset someone's two-step
     /// verification): for an account with two-step verification, a code from its authenticator, or a recovery code.
     /// An account without it (the policy is `off`, or `optional` or `required` and not set up) goes on as it is.
@@ -969,6 +996,12 @@ impl Auth {
     /// the user sets it up again with (`enrolmentCode`, `expiresAt`), shown this once.
     fn user_reset(&self, admin: &User, user_id: &str, sent: &Sent) -> Reply {
         let Some(code) = sent.code() else { return fail(StatusCode::UNPROCESSABLE_ENTITY, BAD_PAYLOAD) };
+        // one's own: the password first, so that a wrong one spends no code
+        if user_id == admin.id {
+            if let Err(reply) = self.own_password(admin, sent) {
+                return reply;
+            }
+        }
         if let Err(reply) = self.own_code(admin, &code) {
             return reply;
         }
@@ -994,26 +1027,19 @@ impl Auth {
             return fail(StatusCode::CONFLICT, "Enrolment codes are used only where two-step verification is required");
         }
         let Some(code) = sent.code() else { return fail(StatusCode::UNPROCESSABLE_ENTITY, BAD_PAYLOAD) };
+        if user_id == admin.id {
+            // one's own when set up already: refused before a code or the password is looked at
+            match self.two_factor_enabled(admin) {
+                Ok(false) => {}
+                Ok(true) => return fail(StatusCode::CONFLICT, "Two-step verification is set up for this user: reset it first"),
+                Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            }
+            if let Err(reply) = self.own_password(admin, sent) {
+                return reply;
+            }
+        }
         if let Err(reply) = self.own_code(admin, &code) {
             return reply;
-        }
-        // one's own takes the account password as well. The admin who needs one has no two-step verification while the
-        // policy is `required` (signed in before it was, or theirs was reset): a session alone, which may be a stolen
-        // one, must not be enough to bind an authenticator to the account. Wrong passwords count with wrong codes.
-        if user_id == admin.id {
-            let password = sent.fields(["password"]).map(|[password]| password).unwrap_or_default();
-            if password.is_empty() {
-                return fail(StatusCode::FORBIDDEN, OWN_PASSWORD_REQUIRED);
-            }
-            let matches = || Ok(admin.password.as_deref().is_some_and(|stored| bool::from(stored.ct_eq(password.as_bytes()))));
-            match self.counted(&admin.id, admin, "password", matches) {
-                Code::Right => {}
-                Code::Wrong => {
-                    warn!(username = %admin.user_name, "a wrong password was sent for one's own enrolment code");
-                    return fail(StatusCode::FORBIDDEN, WRONG_PASSWORD);
-                }
-                Code::Refused => return fail(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_CODES),
-            }
         }
         match self.issue_enrolment_code(admin, user_id) {
             Ok(reply) | Err(reply) => reply,

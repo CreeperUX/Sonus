@@ -45,8 +45,9 @@ const MESSAGES = {
   'No sign-in waiting for this code: it may have expired': '没有等待这个代码的登录请求：可能已经过期。',
   'Not authenticated': '登录已过期，请重新输入密码。',
   'No such app password': '找不到这个应用专用密码。',
-  'Your password is required to make your own enrolment code': '给自己签绑定码，要输入你的账号密码。',
+  'Your password is required for your own two-step verification': '给自己签绑定码或重置自己的两步验证，要输入你的账号密码。',
   'Wrong password': '密码不正确。',
+  'Too many wrong passwords or codes; try again later': '错误的密码或验证码太多了：请最多一小时后再试。',
 };
 
 const CODE_MESSAGES = {
@@ -121,12 +122,12 @@ export function createAuthApi(server) {
   }
   const keep = payload => {
     if (payload?.token) {
-      // a payload without an id (a confirmation) keeps the id of the session it renews, never another account's
+      // a payload without an id (none does now) keeps the id of the session it replaces, never another account's
       const held = sessions.get(base);
       const sameAccount = held && String(held.username ?? '').toLowerCase() === String(payload.username ?? '').toLowerCase();
       sessions.set(base, {
         token: payload.token,
-        id: payload.id ?? (sameAccount ? held.id : '') ?? '',
+        id: payload.id ?? (sameAccount ? held.id : ''),
         username: payload.username,
         isAdmin: !!payload.isAdmin,
       });
@@ -154,7 +155,9 @@ export function createAuthApi(server) {
     /** `password`: one's own enrolment code takes the account password as well. */
     issueEnrolmentCode: (id, code, password) =>
       call('POST', `/2fa/users/${encodeURIComponent(id)}/enrolment-code`, { ...(code ? { code } : {}), ...(password ? { password } : {}) }),
-    resetUserTwoFactor: (id, code) => call('POST', `/2fa/users/${encodeURIComponent(id)}/reset`, code ? { code } : {}),
+    /** `password`: resetting one's own takes the account password as well. */
+    resetUserTwoFactor: (id, code, password) =>
+      call('POST', `/2fa/users/${encodeURIComponent(id)}/reset`, { ...(code ? { code } : {}), ...(password ? { password } : {}) }),
 
     appPasswords: () => call('GET', '/app-passwords').then(list => list ?? []),
     createAppPassword: (name, code) => call('POST', '/app-passwords', { name, ...(code ? { code } : {}) }),

@@ -956,10 +956,27 @@ async fn under_required_an_admin_without_two_step_verification_is_refused_the_da
             .body(full(body))
             .unwrap()
     };
-    for (body, expected) in [("", "Your password is required to make your own enrolment code"), (r#"{"password":"nope"}"#, "Wrong password")] {
+    for (body, expected) in [("", "Your password is required for your own two-step verification"), (r#"{"password":"nope"}"#, "Wrong password")] {
         let (status, _, answer) = w.send(own_code(body)).await;
         assert_eq!((status, answer["error"].as_str()), (StatusCode::FORBIDDEN, Some(expected)), "{body}: {answer}");
     }
+    assert_eq!(w.send(own_code(r#"{"password":7}"#)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // resetting one's own, which also answers an enrolment code, the same
+    let own_reset = |body: &'static str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/auth/2fa/users/id-root/reset")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("X-ND-Authorization", format!("Bearer {root}"))
+            .body(full(body))
+            .unwrap()
+    };
+    let (status, _, answer) = w.send(own_reset("")).await;
+    assert_eq!((status, answer["error"].as_str()), (StatusCode::FORBIDDEN, Some("Your password is required for your own two-step verification")), "{answer}");
+    assert!(answer.get("enrolmentCode").is_none());
+    let (status, _, answer) = w.send(own_reset(r#"{"password":"toor"}"#)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(answer["enrolmentCode"].is_string(), "{answer}");
     let (status, _, body) = w.send(own_code(r#"{"password":"toor"}"#)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["enrolmentCode"].is_string(), "{body}");
