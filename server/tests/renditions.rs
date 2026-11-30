@@ -516,6 +516,89 @@ async fn real_ffmpeg_generates_seekable_flac_opus_loudness_and_catches_corrupt_f
     let _ = bad_stamp;
 }
 
+/// Makes `path` with the real ffmpeg from a lavfi source and output options.
+fn ffmpeg_make(ffmpeg: &Path, source: &str, options: &[&str], path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let status =
+        std::process::Command::new(ffmpeg).args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", source]).args(options).arg(path).status().unwrap();
+    assert!(status.success(), "ffmpeg could not make {}", path.display());
+}
+
+/// The channel count in an Ogg Opus stream's `OpusHead`.
+fn opus_head_channels(ogg: &[u8]) -> Option<u8> {
+    let at = ogg.windows(8).position(|w| w == b"OpusHead")?;
+    ogg.get(at + 9).copied()
+}
+
+/// The NAS trial's two failures (2026-11-30): a six-channel FLAC (read as 5.1(side), which ffmpeg's libopus wrapper
+/// rejects for its default mapping) must give stereo Opus tiers, downmixed at the clients' level, and a six-channel
+/// lossless tier, live sonusQuality Opus included; and a CBR MP3 whose library duration is the tag reader's estimate,
+/// a few hundred ms short of what decodes, must not fail the duration check.
+#[tokio::test]
+async fn real_ffmpeg_makes_surround_opus_stereo_and_takes_a_lossy_sources_estimated_duration() {
+    let Some(ffmpeg) = local_ffmpeg() else {
+        eprintln!("skipping real_ffmpeg test: ffmpeg binary not found");
+        return;
+    };
+    let w = World::new_with_ffmpeg(true, Some(ffmpeg.clone())).await;
+    let surround = w.music.join("a/surround.flac");
+    ffmpeg_make(
+        &ffmpeg,
+        "aevalsrc=0.4*sin(2*PI*440*t)|0.4*sin(2*PI*550*t)|0.4*sin(2*PI*660*t)|0.2*sin(2*PI*60*t)|0.4*sin(2*PI*770*t)|0.4*sin(2*PI*880*t):s=48000:d=2:c=5.1(side)",
+        &["-c:a", "flac", "-sample_fmt", "s16"],
+        &surround,
+    );
+    let mp3 = w.music.join("a/cbr.mp3");
+    ffmpeg_make(&ffmpeg, "sine=frequency=440:sample_rate=44100:duration=2", &["-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k"], &mp3);
+
+    let surround_stamp = w.add_song("s-51", "a/surround.flac", "flac", "flac", 48000, 16, 1500, 2.0, &std::fs::read(&surround).unwrap());
+    w.conn().execute("UPDATE media_file SET channels = 6 WHERE id = 's-51'", []).unwrap();
+    // 0.3 s short, like the trial's LAME 3.93 MP3s (0.13–0.31 s)
+    let mp3_stamp = w.add_song("s-mp3", "a/cbr.mp3", "mp3", "mp3", 44100, 0, 192, 1.7, &std::fs::read(&mp3).unwrap());
+
+    // while its renditions are pending, a sonusQuality Opus stream of the 5.1 song is a live transcode: stereo too
+    for target in [format!("/rest/stream?{ALICE}&id=s-51&sonusQuality=high"), format!("/rest/stream?{ALICE}&id=s-51&sonusQuality=normal&timeOffset=1")] {
+        let (status, headers, body) = w.get(&target, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{target}");
+        assert_eq!(headers["x-sonus-quality"], "transcode", "{target}");
+        assert_eq!(opus_head_channels(&body), Some(2), "{target}");
+    }
+
+    let worker = w.worker(ffmpeg.clone());
+    worker.reconcile().await.unwrap();
+    for _ in 0..8 {
+        worker.process_round(tokio::time::Instant::now() + Duration::from_secs(60)).await;
+        let report = w.renditions.health_report(50, 0).unwrap();
+        if report.pending == 0 {
+            break;
+        }
+    }
+    let report = w.renditions.health_report(50, 0).unwrap();
+    assert_eq!(report.failed, 0, "nothing fails: {report:?}");
+
+    let (rows, track, _) = w.renditions.song_info("s-51", &surround_stamp.version(), "al-1");
+    let mut channels: Vec<(String, u8)> = rows.iter().map(|r| (r.tier.as_str().to_string(), r.channels)).collect();
+    channels.sort();
+    assert_eq!(channels, [("high".to_string(), 2), ("lossless".to_string(), 6), ("normal".to_string(), 2), ("veryHigh".to_string(), 2)], "5.1 song: {rows:?}");
+    // the downmix is at unity gain, as the clients downmix the lossless tier: near the stored (six-channel) loudness,
+    // not the ~8 dB lower that ffmpeg's scaled-down matrix gives a 16-bit source
+    let stored = track.and_then(|t| t.lufs).expect("track loudness measured");
+    let opus = rendition_path(&w.renditions_dir, "s-51", &surround_stamp.version(), Tier::High).unwrap();
+    let out = std::process::Command::new(&ffmpeg)
+        .args(["-nostdin", "-nostats", "-i"])
+        .arg(&opus)
+        .args(["-af", "ebur128=peak=true", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let measured = sonus_server::renditions::audio_meta::parse_ebur128(&String::from_utf8_lossy(&out.stderr)).expect("ebur128 summary").lufs;
+    assert!((measured - stored).abs() < 4.0, "Opus downmix {measured:.1} LUFS against the source's {stored:.1} LUFS");
+
+    let (rows, _, _) = w.renditions.song_info("s-mp3", &mp3_stamp.version(), "al-1");
+    let mut tiers: Vec<&str> = rows.iter().map(|r| r.tier.as_str()).collect();
+    tiers.sort();
+    assert_eq!(tiers, ["high", "normal"], "MP3 song: {rows:?}");
+}
+
 #[tokio::test]
 async fn renditions_disabled_handles_sonus_quality_safely() {
     let w = World::new(false).await;

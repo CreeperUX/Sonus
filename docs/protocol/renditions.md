@@ -38,6 +38,7 @@ When the playback library is disabled (default), `sonusRenditions` is not advert
   - **Not always honored**: when ffmpeg fails before its first byte, when the server's transcoding slots are full and the request is not for JSON, or when a custom transcoding command is configured, the request is handed to Navidrome, which answers it as an old client's: without `X-Sonus-*` headers, the original from `0:00` (with ranges) when it does not transcode, or its own transcode at the offset (without ranges) when the request carries `format=` or a transcoding command applies. A client must not take a reply without `X-Sonus-Quality: transcode` for one that started at the offset unless it cannot seek: when it accepts ranges it starts at `0:00`, so seek it with `Range` to the position wanted.
 - Lossless classification of `.m4a` / `.mp4` files: when Navidrome's `media_file.codec` is populated (e.g. `alac` vs `aac`) or `probe_data` contains a `"codec"` (requires `DevEnableMediaFileProbe` in Navidrome), that codec is authoritative. When both are empty, the server falls back to `bit_rate >= 400` kbps, which may classify high-bitrate multichannel AAC (`>= 400` kbps) as lossless or very quiet/mono ALAC (`< 400` kbps) as lossy.
 - Opus renditions are always served with `Content-Type: audio/ogg` (not `audio/opus`) so browsers (`HTMLAudioElement`), ExoPlayer, and native clients all accept them uniformly.
+- Channels: `sonusQuality` Opus, renditions and live transcodes alike, is mono or stereo. A source with more than two channels (a 5.1 FLAC) is downmixed with the ITU matrix at unity gain, in float, the same downmix a client would make of the lossless tier, so its loudness stays close to the song's stored loudness; peaks of a loud surround master can then pass 0 dBFS, as in a client's own downmix. The `lossless` tier keeps every channel.
 
 ### Response Headers
 
@@ -121,7 +122,7 @@ Returns available ready renditions and EBU R128 loudness measurements for one or
 
 ### `getSonusLibraryHealth`
 
-Admin-only endpoint returning playback library progress counts and the health-check issue list: permanently failed items (`"state": "failed"`, e.g. songs whose source failed decoding or whose rendition duration differed from the source by more than 0.1 s) and playable renditions generated with non-fatal source warnings (`"state": "warning"`, e.g. trailing garbage in an MP3).
+Admin-only endpoint returning playback library progress counts and the health-check issue list: permanently failed items (`"state": "failed"`, e.g. songs whose source failed decoding or whose rendition duration differed from the source by more than 0.1 s, or 1 s for a lossy source, whose duration in the library is an estimate) and playable renditions generated with non-fatal source warnings (`"state": "warning"`, e.g. trailing garbage in an MP3).
 
 **Authorization**
 - Requires an admin user. Non-admin users receive Subsonic error `50` (`User is not authorized for the given operation`).

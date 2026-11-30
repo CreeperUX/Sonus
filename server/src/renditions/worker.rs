@@ -3,7 +3,7 @@
 //! - generates missing renditions concurrently (default 8 workers, low OS priority, yielding to live on-demand
 //!   transcodes, honoring `SONUS_RENDITIONS_HOURS`);
 //! - injects a 1-second `SEEKTABLE` into every generated FLAC;
-//! - decodes every generated rendition end-to-end and checks duration tolerance (`<= 0.1 s`);
+//! - decodes every generated rendition end-to-end and checks duration tolerance (`<= 0.1 s`, `<= 1 s` for lossy sources);
 //! - measures EBU R128 loudness & true peak per song and aggregates album loudness;
 //! - deletes renditions for removed songs after a 7-day grace period, protected by the deletion brake.
 
@@ -49,6 +49,16 @@ pub const GRACE: i64 = 7 * 24 * 3600;
 pub const MAX_FAILURES: u32 = 3;
 /// Maximum allowed duration difference between source song and generated rendition (seconds).
 pub const MAX_DURATION_DIFF_SECS: f64 = 0.1;
+/// The same for a lossy source (MP3, AAC, ...): its duration in the library is the tag reader's estimate, which for a
+/// constant bit rate MP3 without a Xing/Info header comes from the file size, and decoding can run a few hundred ms past
+/// it. On the owner's library 12 such MP3s (LAME 3.93, 192/320 kbps) decoded 0.13–0.31 s longer than their estimate.
+pub const MAX_LOSSY_DURATION_DIFF_SECS: f64 = 1.0;
+/// Ledger note naming the recipe (how renditions are made and checked) that the ledger's failures were judged by.
+pub const RECIPE_NOTE: &str = "recipe";
+/// Bump when the way renditions are made or checked changes, so items that failed for good under an older recipe get
+/// one more try when the new server first starts. 2: Opus tiers of a source with more than two channels are a stereo
+/// downmix (`opus_channel_args`), and lossy sources get `MAX_LOSSY_DURATION_DIFF_SECS`.
+pub const RECIPE_VERSION: &str = "2";
 /// Maximum size of one generated rendition file (4 GiB, matching `transcoder.rs`).
 pub const MAX_OUTPUT_BYTES: u64 = 4 << 30;
 /// Kill a background ffmpeg process if it makes no progress for this long.
@@ -68,6 +78,8 @@ pub struct WantedSong {
     pub suffix: String,
     pub codec: String,
     pub bit_depth: Option<i64>,
+    /// Navidrome's channel count (`0` when the tag reader did not say).
+    pub channels: i64,
     pub duration: f64,
     pub lossless: bool,
     pub dsd: bool,
@@ -162,6 +174,15 @@ impl Worker {
         .await;
         let dir = self.dir.clone();
         let _ = tokio::task::spawn_blocking(move || cleanup_part_files(&dir)).await;
+        let ledger = self.ledger.clone();
+        match tokio::task::spawn_blocking(move || retry_failed_after_recipe_change(&ledger)).await {
+            Ok(Ok(Some((renditions, loudness)))) if renditions + loudness > 0 => {
+                info!(renditions, loudness, recipe = RECIPE_VERSION, "playback library: renditions are made differently now; failed ones get another try")
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => warn!("playback library: cannot requeue failed renditions for the new recipe: {e}"),
+            Err(_) => warn!("playback library: the recipe check did not finish"),
+        }
         let mut debounce = ReconcileDebounce::default();
         loop {
             self.said.lock().expect("said lock").reconcile_needed = false;
@@ -718,7 +739,8 @@ impl Worker {
 
         let input = ffmpeg_input(&input_path).ok_or("source path cannot be passed to ffmpeg")?;
         let max_dur = max_job_duration(want.duration);
-        let args = encode_args(tier, &input, want.dsd, use_dsd_opus_filter, raw_part)?;
+        let tolerance = duration_tolerance(want.lossless);
+        let args = encode_args(tier, &input, want.dsd, use_dsd_opus_filter, opus_channel_args(want.channels), raw_part)?;
         let encode_stderr = run_ffmpeg(&self.ffmpeg, &args, Some(raw_part), max_dur).await?;
         // Non-fatal source warnings (e.g., MP3 trailing Lyrics3/garbage or single bad frame skipped cleanly) still
         // yield a verified playable rendition, recorded as a `warning:` in the health report instead of failing.
@@ -734,7 +756,7 @@ impl Worker {
                 if flac.file_size == 0 {
                     return Err("FLAC rendition is empty".into());
                 }
-                verify_duration(flac.duration_secs(), want.duration)?;
+                verify_duration(flac.duration_secs(), want.duration, tolerance)?;
                 health_decode(&self.ffmpeg, ready_part, max_dur).await?;
                 let check_path = ready_part.to_path_buf();
                 let expected_size = flac.file_size;
@@ -759,7 +781,7 @@ impl Worker {
                 if opus.file_size == 0 {
                     return Err("Opus rendition is empty".into());
                 }
-                verify_duration(opus.duration_secs(), want.duration)?;
+                verify_duration(opus.duration_secs(), want.duration, tolerance)?;
                 health_decode(&self.ffmpeg, raw_part, max_dur).await?;
                 let check_path = raw_part.to_path_buf();
                 let expected_size = opus.file_size;
@@ -929,13 +951,50 @@ struct BuiltMeta {
     warning: Option<String>,
 }
 
-fn verify_duration(actual: f64, expected: f64) -> Result<(), String> {
+/// How far a rendition may run from the library's duration: a lossless source's duration is exact (sample counts in
+/// its header), a lossy one's is an estimate (`MAX_LOSSY_DURATION_DIFF_SECS`).
+fn duration_tolerance(lossless_source: bool) -> f64 {
+    if lossless_source { MAX_DURATION_DIFF_SECS } else { MAX_LOSSY_DURATION_DIFF_SECS }
+}
+
+/// What the Opus tiers do with the source's channels (Navidrome's count, `0` when unknown):
+/// - mono stays mono;
+/// - stereo gets `-ac 2`, a no-op on a stereo file (same bytes out) that also covers one whose tag reader saw two
+///   channels where ffmpeg decodes more;
+/// - anything else is downmixed to stereo the way the clients downmix the lossless tier themselves
+///   (`GaplessAudioPipeline`, Web Audio): ffmpeg's ITU matrix at unity gain, kept at unity by `-sample_fmt flt`. On a
+///   16-bit source ffmpeg would otherwise hand libopus s16 and scale the matrix down to rule out clipping, about 8 dB
+///   under a 24-bit source's downmix, the stored loudness and the clients' own downmix.
+///
+/// Why: ffmpeg reads a six-channel FLAC as 5.1(side), and its libopus wrapper rejects that layout for the default
+/// mapping (it takes up to eight channels, in Vorbis order only): 22 such songs failed on the NAS trial. Other
+/// layouts used to give multichannel Opus, which the Windows client's own Opus decoder does not take (1–2 channels).
+fn opus_channel_args(channels: i64) -> &'static [&'static str] {
+    match channels {
+        1 => &[],
+        2 => &["-ac", "2"],
+        _ => &["-ac", "2", "-sample_fmt", "flt"],
+    }
+}
+
+/// Requeues what failed for good (renditions and loudness), once, when the ledger's failures were judged by an older
+/// recipe (`RECIPE_VERSION`). A new ledger just takes the note. `Some(requeued)` when the recipe changed.
+pub fn retry_failed_after_recipe_change(ledger: &Ledger) -> Result<Option<(usize, usize)>, String> {
+    if ledger.note(RECIPE_NOTE)?.as_deref() == Some(RECIPE_VERSION) {
+        return Ok(None);
+    }
+    let requeued = ledger.reset_failed()?;
+    ledger.set_note(RECIPE_NOTE, RECIPE_VERSION)?;
+    Ok(Some(requeued))
+}
+
+fn verify_duration(actual: f64, expected: f64, tolerance: f64) -> Result<(), String> {
     if !actual.is_finite() || actual <= 0.0 {
         return Err("rendition has zero duration".into());
     }
     if expected.is_finite() && expected > 0.0 {
         let diff = (actual - expected).abs();
-        if diff > MAX_DURATION_DIFF_SECS {
+        if diff > tolerance {
             return Err(format!("duration mismatch: actual={actual:.3}s expected={expected:.3}s diff={diff:.3}s"));
         }
     }
@@ -949,7 +1008,8 @@ fn truncate_health(msg: &str) -> String {
 }
 
 /// Fixed ffmpeg arguments for encoding one rendition tier (no shell, no client input, `file:` protocol only).
-pub fn encode_args(tier: Tier, input: &str, is_dsd: bool, dsd_opus_filter: bool, output: &Path) -> Result<Vec<String>, String> {
+/// `opus_channels` (`opus_channel_args`) goes to the Opus tiers only; the lossless tier always keeps every channel.
+pub fn encode_args(tier: Tier, input: &str, is_dsd: bool, dsd_opus_filter: bool, opus_channels: &[&str], output: &Path) -> Result<Vec<String>, String> {
     let out = output.to_str().ok_or("rendition output path is not valid UTF-8")?.to_string();
     let mut args = vec![
         "-nostdin".into(),
@@ -984,6 +1044,7 @@ pub fn encode_args(tier: Tier, input: &str, is_dsd: bool, dsd_opus_filter: bool,
             if dsd_opus_filter {
                 args.extend(["-af".into(), "aresample=48000:filter_size=128:cutoff=0.85".into()]);
             }
+            args.extend(opus_channels.iter().map(|a| a.to_string()));
             let kbps = tier.target_bitrate_kbps().expect("Opus tier bitrate");
             args.extend([
                 "-c:a".into(),
@@ -1406,25 +1467,26 @@ pub fn library_fingerprint(db: &Db) -> Result<(i64, String), String> {
 
 /// Scans Navidrome's `media_file` table for non-missing songs whose paths stay inside their library folder.
 pub fn scan_library(db: &Db) -> Result<Vec<WantedSong>, String> {
-    type DbRow = (String, String, String, String, Option<i64>, i64, String, f64, String, String);
+    type DbRow = (String, String, String, String, Option<i64>, i64, String, f64, String, String, i64);
     let rows: Vec<DbRow> = db
         .read_blocking(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.path, coalesce(m.suffix, ''), coalesce(m.codec, ''), m.bit_depth,
                         coalesce(m.bit_rate, 0), coalesce(m.probe_data, ''),
-                        coalesce(m.duration, 0), coalesce(m.album_id, ''), l.path
+                        coalesce(m.duration, 0), coalesce(m.album_id, ''), l.path, coalesce(m.channels, 0)
                  FROM media_file m
                  JOIN library l ON l.id = m.library_id
                  WHERE m.missing = 0",
             )?;
-            let mapped =
-                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?))
+            })?;
             mapped.collect()
         })
         .map_err(|e| format!("cannot read Navidrome's library: {e}"))?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for (song_id, rel_path, suffix, codec, bit_depth, bit_rate, probe_data, duration, album_id, lib_path) in rows {
+    for (song_id, rel_path, suffix, codec, bit_depth, bit_rate, probe_data, duration, album_id, lib_path, channels) in rows {
         if song_id.is_empty() || !song_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') || !inside_library(&rel_path) {
             continue;
         }
@@ -1433,7 +1495,7 @@ pub fn scan_library(db: &Db) -> Result<Vec<WantedSong>, String> {
         let version = stamp.version();
         let lossless = is_lossless_song(&suffix, &codec, bit_depth, bit_rate, &probe_data);
         let dsd = is_dsd_source(&suffix, &codec);
-        out.push(WantedSong { song_id, version, album_id, path, suffix, codec, bit_depth, duration, lossless, dsd, stamp });
+        out.push(WantedSong { song_id, version, album_id, path, suffix, codec, bit_depth, channels, duration, lossless, dsd, stamp });
     }
     Ok(out)
 }
@@ -1594,24 +1656,44 @@ mod tests {
 
     #[test]
     fn encode_args_are_fixed_and_safe() {
-        let flac = encode_args(Tier::Lossless, "file:/music/a.flac", false, false, Path::new("/tmp/x.part")).unwrap();
+        let stereo = opus_channel_args(2);
+        let flac = encode_args(Tier::Lossless, "file:/music/a.flac", false, false, stereo, Path::new("/tmp/x.part")).unwrap();
         assert_eq!(&flac[..3], &["-nostdin", "-protocol_whitelist", "file"]);
         assert!(flac.contains(&"-c:a".to_string()) && flac.contains(&"flac".to_string()));
         assert!(!flac.iter().any(|a| a.contains("aresample")));
 
-        let dsd = encode_args(Tier::Lossless, "file:/music/a.dsf", true, false, Path::new("/tmp/x.part")).unwrap();
+        let dsd = encode_args(Tier::Lossless, "file:/music/a.dsf", true, false, stereo, Path::new("/tmp/x.part")).unwrap();
         assert!(dsd.contains(&"aresample=88200:filter_size=128:cutoff=0.60".to_string()));
         assert!(dsd.contains(&"24".to_string()));
         assert!(dsd.windows(2).any(|w| w == ["-progress", "pipe:1"]));
 
-        let dsd_opus = encode_args(Tier::High, "file:/music/a.dsf", true, true, Path::new("/tmp/x.part")).unwrap();
+        let dsd_opus = encode_args(Tier::High, "file:/music/a.dsf", true, true, stereo, Path::new("/tmp/x.part")).unwrap();
         assert!(dsd_opus.contains(&"aresample=48000:filter_size=128:cutoff=0.85".to_string()));
         assert!(dsd_opus.contains(&"libopus".to_string()));
 
-        let opus = encode_args(Tier::High, "file:/music/a.flac", false, false, Path::new("/tmp/x.part")).unwrap();
+        let opus = encode_args(Tier::High, "file:/music/a.flac", false, false, stereo, Path::new("/tmp/x.part")).unwrap();
         assert!(opus.contains(&"libopus".to_string()));
         assert!(opus.contains(&"160k".to_string()));
         assert!(opus.contains(&"ogg".to_string()));
+        assert!(opus.windows(2).any(|w| w == ["-ac", "2"]));
+        assert!(!opus.contains(&"-sample_fmt".to_string()), "a stereo source is encoded as before");
+        let mono = encode_args(Tier::High, "file:/music/a.flac", false, false, opus_channel_args(1), Path::new("/tmp/x.part")).unwrap();
+        assert!(!mono.contains(&"-ac".to_string()), "mono stays mono");
+
+        // a 5.1 source: every Opus tier is a stereo downmix in float (before the codec options), the lossless tier
+        // keeps all six channels
+        for tier in [Tier::VeryHigh, Tier::High, Tier::Normal] {
+            let surround = encode_args(tier, "file:/music/live.flac", false, false, opus_channel_args(6), Path::new("/tmp/x.part")).unwrap();
+            let ac = surround.iter().position(|a| a == "-ac").expect("-ac for a 5.1 source");
+            assert_eq!(&surround[ac..ac + 4], ["-ac", "2", "-sample_fmt", "flt"]);
+            assert!(ac < surround.iter().position(|a| a == "-c:a").unwrap());
+        }
+        let surround_flac = encode_args(Tier::Lossless, "file:/music/live.flac", false, false, opus_channel_args(6), Path::new("/tmp/x.part")).unwrap();
+        assert!(!surround_flac.contains(&"-ac".to_string()));
+        assert!(!surround_flac.contains(&"flt".to_string()));
+        let dsd_surround = encode_args(Tier::Normal, "file:/music/a.dsf", true, true, opus_channel_args(6), Path::new("/tmp/x.part")).unwrap();
+        assert!(dsd_surround.contains(&"aresample=48000:filter_size=128:cutoff=0.85".to_string()));
+        assert!(dsd_surround.windows(2).any(|w| w == ["-ac", "2"]));
 
         let loud = loudness_args("file:/music/a.flac");
         assert!(loud.windows(2).any(|w| w == ["-progress", "pipe:1"]));
@@ -1734,11 +1816,59 @@ mod tests {
 
     #[test]
     fn duration_tolerance_checks_within_tenth_of_a_second() {
-        assert!(verify_duration(180.00, 180.00).is_ok());
-        assert!(verify_duration(180.09, 180.00).is_ok());
-        assert!(verify_duration(179.85, 180.00).is_err());
-        assert!(verify_duration(0.0, 180.00).is_err());
-        assert!(verify_duration(12.5, 0.0).is_ok(), "unscanned source duration=0 skips diff check");
+        let lossless = duration_tolerance(true);
+        assert!(verify_duration(180.00, 180.00, lossless).is_ok());
+        assert!(verify_duration(180.09, 180.00, lossless).is_ok());
+        assert!(verify_duration(179.85, 180.00, lossless).is_err());
+        assert!(verify_duration(0.0, 180.00, lossless).is_err());
+        assert!(verify_duration(12.5, 0.0, lossless).is_ok(), "unscanned source duration=0 skips diff check");
+    }
+
+    #[test]
+    fn a_lossy_sources_estimated_duration_gets_a_second() {
+        let lossy = duration_tolerance(false);
+        // the NAS trial's worst CBR MP3: Opus 206.158 s against the tag reader's 205.850 s estimate
+        assert!(verify_duration(206.158, 205.850, lossy).is_ok());
+        assert!(verify_duration(321.437, 321.160, lossy).is_ok());
+        assert!(verify_duration(205.0, 205.850, lossy).is_ok());
+        // a real cut is still caught
+        assert!(verify_duration(203.0, 205.850, lossy).is_err());
+        assert!(verify_duration(207.2, 205.850, lossy).is_err());
+        assert!(verify_duration(0.0, 205.850, lossy).is_err());
+    }
+
+    #[test]
+    fn opus_tiers_are_mono_or_stereo_and_a_surround_source_is_downmixed_in_float() {
+        assert!(opus_channel_args(1).is_empty());
+        assert_eq!(opus_channel_args(2), ["-ac", "2"]);
+        let downmix = ["-ac", "2", "-sample_fmt", "flt"];
+        assert_eq!(opus_channel_args(6), downmix, "5.1");
+        assert_eq!(opus_channel_args(8), downmix, "7.1");
+        assert_eq!(opus_channel_args(3), downmix);
+        assert_eq!(opus_channel_args(0), downmix, "unknown: stereo always encodes");
+    }
+
+    #[test]
+    fn failures_from_an_older_recipe_get_one_more_try() {
+        let ledger = Ledger::in_memory();
+        let add = |song: &str, tier| Change::Add { song_id: song.into(), version: "v1".into(), tier, album_id: "al".into() };
+        ledger.apply(&[add("surround", Tier::High), add("mp3", Tier::Normal), add("fine", Tier::High)]).unwrap();
+        ledger.mark_attempt_failed("surround", "v1", Tier::High, 1, 0, true, "Invalid channel layout 5.1(side)").unwrap();
+        ledger.mark_attempt_failed("mp3", "v1", Tier::Normal, 1, 0, true, "duration mismatch: diff=0.308s").unwrap();
+        let state = |song: &str| ledger.all_renditions().unwrap().into_iter().find(|r| r.song_id == song).unwrap().state;
+        assert_eq!(state("surround"), State::Failed);
+
+        // a ledger from the first recipe (no note): both failures requeued, the note taken
+        assert_eq!(retry_failed_after_recipe_change(&ledger).unwrap(), Some((2, 0)));
+        assert_eq!(state("surround"), State::Pending);
+        assert_eq!(state("mp3"), State::Pending);
+        assert_eq!(state("fine"), State::Pending);
+        assert_eq!(ledger.note(RECIPE_NOTE).unwrap().as_deref(), Some(RECIPE_VERSION));
+
+        // the same recipe again (every later start): what fails now stays failed
+        ledger.mark_attempt_failed("surround", "v1", Tier::High, 1, 0, true, "still broken").unwrap();
+        assert_eq!(retry_failed_after_recipe_change(&ledger).unwrap(), None);
+        assert_eq!(state("surround"), State::Failed);
     }
 
     #[test]
