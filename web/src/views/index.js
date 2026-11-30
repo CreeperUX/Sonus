@@ -10,9 +10,10 @@ import { libraryView } from './library.js';
 import { nowView } from './now.js';
 import { accountView } from './account.js';
 import { deviceView } from './device.js';
+import { adminView } from './admin/index.js';
 
 export const VIEWS = { home: homeView, album: albumView, artist: artistView, playlist: playlistView, search: searchView, lyrics: lyricsView, shelf: shelfView, genre: genreView, settings: settingsView,
-  library: libraryView, now: nowView, account: accountView, device: deviceView };
+  library: libraryView, now: nowView, account: accountView, device: deviceView, admin: adminView };
 
 /** '#/album/al3' → { name: 'album', id: 'al3' }; '#/search/雨' → { name: 'search', id: '雨' }; '#/device?code=AB-CD' → { name: 'device', id: '', query }. */
 export function parseRoute(hash) {
