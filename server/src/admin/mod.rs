@@ -349,6 +349,7 @@ fn user_err(e: UserError) -> Reply {
         UserError::CannotDemoteSelf => err(StatusCode::FORBIDDEN, "cannot_demote_self", "You cannot remove your own admin privileges"),
         UserError::LastAdmin => err(StatusCode::FORBIDDEN, "last_admin", "Cannot remove or demote the last admin user"),
         UserError::NotAdmin => err(StatusCode::FORBIDDEN, "forbidden", "Admin privileges required"),
+        UserError::CodeRequired => code_err(OwnCodeRefusal::Required),
         UserError::UnreadableSecret => err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Stored credentials cannot be opened"),
         UserError::Random => err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Could not generate random data"),
         UserError::Db(e) => {
@@ -440,8 +441,9 @@ impl Admin {
             }
         };
 
-        // Cheap refusals before a body is read: a signed-in route with no token, a body that is not JSON.
-        if found.access() != Access::Public && bearer(request.headers).is_empty() {
+        // Cheap refusals before a body is read: a signed-in route without a token whose signature and expiry check out
+        // (`answer` then looks its user up), a body that is not JSON.
+        if found.access() != Access::Public && self.signer.verify(&bearer(request.headers), Utc::now().timestamp()).is_err() {
             return self.respond(err(StatusCode::UNAUTHORIZED, "unauthenticated", "Authentication required"), None, request.headers);
         }
         let declares_body =
@@ -710,7 +712,9 @@ impl Admin {
         }
     }
 
-    /// The acting admin's own two-step verification code, for the operations decision 5 names.
+    /// The acting admin's own two-step verification code, for the operations decision 5 names. A code is good once,
+    /// so each caller first runs the read-only checks of `users::check_*`: a request refused for another reason does
+    /// not spend it.
     fn require_code(&self, actor: &User, sent: &Sent, body: Option<&Map<String, Value>>) -> Result<(), Reply> {
         let code = sent_code(&sent.otp, body)?;
         self.auth.check_own_code(actor, code).map_err(code_err)
@@ -745,13 +749,16 @@ impl Admin {
             Ok(v) => v.unwrap_or(false),
             Err(r) => return r,
         };
+        let input = CreateUserInput { user_name, name, email, password, is_admin, issue_enrolment_code };
         // making an admin, or an enrolment code, takes the acting admin's code (decision 5)
         if is_admin || issue_enrolment_code {
+            if let Err(e) = users::check_create(&self.db, &input) {
+                return user_err(e);
+            }
             if let Err(reply) = self.require_code(actor, sent, Some(&map)) {
                 return reply;
             }
         }
-        let input = CreateUserInput { user_name, name, email, password, is_admin, issue_enrolment_code };
         match users::create_user(&self.db, &self.keys, input, &actor.id, self.policy) {
             Ok(made) => {
                 info!(actor = %actor.user_name, created = %made.user.summary.user_name, admin = made.user.summary.is_admin, "admin created user");
@@ -776,10 +783,12 @@ impl Admin {
             is_admin: opt_bool(&map, "isAdmin")?,
         };
         // making someone admin takes the acting admin's code (decision 5); an admin edited as an admin does not
+        let mut code_checked = false;
         if input.is_admin == Some(true) {
-            let target = users::get_user(&self.db, target_id).map_err(user_err)?;
-            if !target.summary.is_admin {
+            let target_is_admin = users::check_update(&self.db, target_id, &actor.id, &input).map_err(user_err)?;
+            if !target_is_admin {
                 self.require_code(actor, sent, Some(&map))?;
+                code_checked = true;
             }
         }
         let changed: Vec<&str> =
@@ -787,7 +796,15 @@ impl Admin {
                 .into_iter()
                 .filter_map(|(field, sent)| sent.then_some(field))
                 .collect();
-        let res = users::update_user(&self.db, target_id, &actor.id, input).map_err(user_err)?;
+        let res = match users::update_user(&self.db, target_id, &actor.id, input.clone(), code_checked) {
+            // demoted between the check and the write: the code after all
+            Err(UserError::CodeRequired) => {
+                self.require_code(actor, sent, Some(&map))?;
+                users::update_user(&self.db, target_id, &actor.id, input, true)
+            }
+            other => other,
+        }
+        .map_err(user_err)?;
         info!(actor = %actor.user_name, target_id, fields = ?changed, "admin updated user");
         Ok(res)
     }
@@ -800,6 +817,7 @@ impl Admin {
         }
         let map = sent.json_object()?;
         let new_pw = req_str(&map, "newPassword")?;
+        users::check_reset(&self.db, target_id, &new_pw).map_err(user_err)?;
         self.require_code(actor, sent, Some(&map))?;
         users::reset_user_password(&self.db, &self.keys, target_id, &actor.id, &new_pw).map_err(user_err)?;
         info!(actor = %actor.user_name, target_id, "admin reset user password");
@@ -812,8 +830,8 @@ impl Admin {
             Ok(map) => map,
             Err(reply) => return reply,
         };
-        if target_id == actor.id {
-            return user_err(UserError::CannotDeleteSelf);
+        if let Err(e) = users::check_delete(&self.db, target_id, &actor.id) {
+            return user_err(e);
         }
         if let Err(reply) = self.require_code(actor, sent, map.as_ref()) {
             return reply;

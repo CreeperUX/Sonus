@@ -924,6 +924,7 @@ for (const [engine, launch] of engines) {
           await p2.locator('.cm-admin-editor').getByRole('button', { name: '创建', exact: true }).click();
           await until(async () => (await p2.locator('.cm-admin-editor .cm-login-error:not([hidden])').count()) > 0, 'a wrong code is refused');
           assert((await p2.locator('.cm-admin-row').count()) === 1, 'nobody made with a wrong code');
+          assert((await p2.locator('.cm-admin-editor').getByLabel('验证码').inputValue()) === '', 'the code field is emptied after a refusal');
           await p2.locator('.cm-admin-editor').getByLabel('验证码').fill(CODE);
         }
         await p2.locator('.cm-admin-editor').getByRole('button', { name: '创建', exact: true }).click();

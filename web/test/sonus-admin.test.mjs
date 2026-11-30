@@ -156,13 +156,23 @@ test('user CRUD and admin 2FA methods hit expected endpoints and payloads', asyn
 test('a renewal older than the token in hand does not replace it', async () => {
   const auth = createAuthApi(SERVER);
   const admin = createAdminApi(SERVER);
-  const jwt = iat => `h.${Buffer.from(JSON.stringify({ iat })).toString('base64url')}.s`;
+  const jwt = (iat, ep = 0, sub = 'root') => `h.${Buffer.from(JSON.stringify(ep ? { sub, iat, ep } : { sub, iat })).toString('base64url')}.s`;
+  const renewTo = async token => {
+    nextResponder = () => mockResponse(200, { id: 'u-root' }, { 'X-ND-Authorization': token });
+    await admin.me();
+  };
   nextResponder = () => mockResponse(200, { id: 'u-root', username: 'root', isAdmin: true, token: jwt(100) });
   await auth.login({ username: 'root', password: 'pw' });
-  nextResponder = () => mockResponse(200, { id: 'u-root' }, { 'X-ND-Authorization': jwt(200) });
-  await admin.me();
+  await renewTo(jwt(200));
   assert.equal(admin.session.token, jwt(200), 'a newer renewal replaces it');
-  nextResponder = () => mockResponse(200, { id: 'u-root' }, { 'X-ND-Authorization': jwt(150) });
-  await admin.me();
-  assert.equal(admin.session.token, jwt(200), 'an older one (a slow answer from before a password change) does not');
+  await renewTo(jwt(150));
+  assert.equal(admin.session.token, jwt(200), 'one issued earlier does not');
+  await renewTo(jwt(300, 1));
+  assert.equal(admin.session.token, jwt(300, 1), 'a password change: the next epoch');
+  await renewTo(jwt(310, 0));
+  assert.equal(admin.session.token, jwt(300, 1), 'a slow answer authenticated before the password change, signed after it, does not');
+  await renewTo(jwt(300, 1, 'rooty'));
+  assert.equal(admin.session.token, jwt(300, 1, 'rooty'), 'renaming oneself in the same second: the new name');
+  await renewTo(jwt(290, 1, 'root'));
+  assert.equal(admin.session.token, jwt(300, 1, 'rooty'), 'an older renewal under the old name does not');
 });

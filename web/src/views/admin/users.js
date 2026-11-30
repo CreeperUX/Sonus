@@ -7,6 +7,13 @@ import { codeField, copyButton } from '../twostep.js';
 
 const PAGE_SIZE = 25;
 
+/** After a refusal the code field is emptied: a code is good once and for half a minute, so a new try takes a new one. */
+function freshCode(fCode) {
+  if (!fCode) return;
+  fCode.input.value = ''; // the field leaves a focused input as it is (Enter in the code field keeps the focus there)
+  fCode.update({ value: '' });
+}
+
 export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, alive }) {
   const M = t.admin, L = t.login, A = t.acc, bag = scope();
   const state = { q: '', sort: 'userName', order: 'asc', offset: 0, total: 0, items: [], creating: false, open: null };
@@ -150,6 +157,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
         alert.textContent = err.message;
         alert.hidden = false;
         submit.update({ busy: false });
+        freshCode(fCode);
       }
     });
     fUser.input.focus();
@@ -289,6 +297,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
         alert.textContent = err.message;
         alert.hidden = false;
         save.update({ busy: false });
+        freshCode(fCode);
       }
     });
     fName.input.focus();
@@ -320,6 +329,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
         alert.textContent = err.message;
         alert.hidden = false;
         save.update({ busy: false });
+        freshCode(fCode);
       }
     });
     fPass.input.focus();
@@ -350,6 +360,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
         alert.textContent = err.message;
         alert.hidden = false;
         submit.update({ busy: false });
+        freshCode(fCode);
         fCode?.input.focus();
       }
     });
@@ -429,6 +440,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
             alert.textContent = err.message;
             alert.hidden = false;
             submit.update({ busy: false });
+            freshCode(fCode);
             fCode.input.focus();
           }
         });
@@ -460,6 +472,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
             alert.textContent = err.message;
             alert.hidden = false;
             submit.update({ busy: false });
+            freshCode(fCode);
             fCode?.input.focus();
           }
         });

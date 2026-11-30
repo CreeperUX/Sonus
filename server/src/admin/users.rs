@@ -49,6 +49,9 @@ pub enum UserError {
     LastAdmin,
     /// The acting admin is no longer an admin (demoted or deleted while the request ran).
     NotAdmin,
+    /// The write would make someone an admin, which takes the acting admin's code, and none was checked: the target
+    /// was an admin when the request was checked and was demoted before the write.
+    CodeRequired,
     UnreadableSecret,
     Random,
     Db(DbError),
@@ -216,6 +219,7 @@ pub struct CreatedUser {
     pub enrolment_code: Option<(String, String)>,
 }
 
+#[derive(Clone)]
 pub struct UpdateUserInput {
     pub user_name: Option<String>,
     pub name: Option<String>,
@@ -265,8 +269,28 @@ fn is_format(c: char) -> bool {
     )
 }
 
+/// Characters outside `Cf` that show as nothing, or as a blank, on their own: the combining grapheme joiner, the
+/// variation selectors, the Mongolian free variation selectors, the Khmer inherent vowels, the Hangul fillers, the
+/// braille blank, and the line and paragraph separators.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x034F
+            | 0x115F..=0x1160
+            | 0x17B4..=0x17B5
+            | 0x180B..=0x180D
+            | 0x180F
+            | 0x2028..=0x2029
+            | 0x2800
+            | 0x3164
+            | 0xFE00..=0xFE0F
+            | 0xFFA0
+            | 0xE0100..=0xE01EF
+    )
+}
+
 /// A user name as it is stored: refused, never quietly changed, when it has spaces at either end, control characters
-/// or invisible format characters (`docs/sonus-admin.md` 3.5); kept as sent otherwise (no NFC), as Go keeps it.
+/// or invisible characters (`docs/sonus-admin.md` 3.5); kept as sent otherwise (no NFC), as Go keeps it.
 fn validate_username(raw: &str) -> Result<String, UserError> {
     if raw.trim().is_empty() {
         return Err(UserError::Validation("userName", "Username is required".into()));
@@ -277,7 +301,7 @@ fn validate_username(raw: &str) -> Result<String, UserError> {
     if raw.chars().count() > MAX_TEXT_CHARS {
         return Err(UserError::Validation("userName", format!("Username must be at most {MAX_TEXT_CHARS} characters")));
     }
-    if has_control(raw) || raw.chars().any(is_format) {
+    if has_control(raw) || raw.chars().any(|c| is_format(c) || is_invisible(c)) {
         return Err(UserError::Validation("userName", "Username must not contain control or invisible characters".into()));
     }
     Ok(raw.to_string())
@@ -307,6 +331,85 @@ fn validate_password(field: &'static str, raw: &str) -> Result<(), UserError> {
         return Err(UserError::Validation(field, format!("Password must be at most {MAX_PASSWORD_BYTES} bytes")));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------- checks before the acting admin's code
+
+// A two-step verification code is good once, so the operations that take one (decision 5) first run, read-only,
+// every check the write would refuse them for apart from a race: the input, that the target exists, that the name is
+// free. The write checks it all again in its transaction; only a change made in between can then spend a code on a
+// refused request.
+
+fn name_taken(conn: &Connection, user_name: &str, except_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM user WHERE user_name = ?1 COLLATE NOCASE AND id != ?2)", params![user_name, except_id], |r| r.get(0))
+}
+
+/// What `create_user` would refuse.
+pub fn check_create(db: &Db, input: &CreateUserInput) -> Result<(), UserError> {
+    let user_name = validate_username(&input.user_name)?;
+    validate_password("password", &input.password)?;
+    for (field, raw) in [("name", &input.name), ("email", &input.email)] {
+        if let Some(raw) = raw {
+            validate_text(field, raw)?;
+        }
+    }
+    if db.read_blocking(|conn| name_taken(conn, &user_name, ""))? {
+        return Err(UserError::UsernameTaken);
+    }
+    Ok(())
+}
+
+/// What `update_user` would refuse, in its order. Ok: whether the target is an admin now.
+pub fn check_update(db: &Db, target_id: &str, actor_id: &str, input: &UpdateUserInput) -> Result<bool, UserError> {
+    let user_name = input.user_name.as_deref().map(validate_username).transpose()?;
+    for (field, raw) in [("name", &input.name), ("email", &input.email)] {
+        if let Some(raw) = raw {
+            validate_text(field, raw)?;
+        }
+    }
+    let found = db.read_blocking(|conn| {
+        let Some(is_admin) = conn.query_row("SELECT is_admin FROM user WHERE id = ?1", [target_id], |r| r.get::<_, bool>(0)).optional()? else {
+            return Ok(None);
+        };
+        let other_admins: i64 = conn.query_row("SELECT count(*) FROM user WHERE is_admin = 1 AND id != ?1", [target_id], |r| r.get(0))?;
+        let taken = match &user_name {
+            Some(name) => name_taken(conn, name, target_id)?,
+            None => false,
+        };
+        Ok(Some((is_admin, other_admins, taken)))
+    })?;
+    let Some((is_admin, other_admins, taken)) = found else { return Err(UserError::NotFound) };
+    if input.is_admin == Some(false) {
+        if target_id == actor_id {
+            return Err(UserError::CannotDemoteSelf);
+        }
+        if is_admin && other_admins == 0 {
+            return Err(UserError::LastAdmin);
+        }
+    }
+    if taken {
+        return Err(UserError::UsernameTaken);
+    }
+    Ok(is_admin)
+}
+
+/// What `reset_user_password` would refuse.
+pub fn check_reset(db: &Db, target_id: &str, new_password: &str) -> Result<(), UserError> {
+    validate_password("newPassword", new_password)?;
+    user_exists(db, target_id)
+}
+
+/// What `delete_user` would refuse (the last admin cannot be the target: the acting admin is another one).
+pub fn check_delete(db: &Db, target_id: &str, actor_id: &str) -> Result<(), UserError> {
+    if target_id == actor_id {
+        return Err(UserError::CannotDeleteSelf);
+    }
+    user_exists(db, target_id)
+}
+
+fn user_exists(db: &Db, user_id: &str) -> Result<(), UserError> {
+    let found = db.read_blocking(|conn| conn.query_row("SELECT EXISTS(SELECT 1 FROM user WHERE id = ?1)", [user_id], |r| r.get::<_, bool>(0)))?;
+    if found { Ok(()) } else { Err(UserError::NotFound) }
 }
 
 fn stored_opt(raw: Option<String>) -> Option<String> {
@@ -607,7 +710,15 @@ pub fn create_user(db: &Db, keys: &Keys, input: CreateUserInput, actor_id: &str,
     Ok(CreatedUser { user: detail, enrolment_code })
 }
 
-pub fn update_user(db: &Db, target_id: &str, actor_id: &str, input: UpdateUserInput) -> Result<(UserDetail, Option<ActorUpdate>), UserError> {
+/// `code_checked`: the acting admin's code was checked, which making someone an admin takes (decision 5); without it
+/// a write that would promote someone is refused with `CodeRequired`.
+pub fn update_user(
+    db: &Db,
+    target_id: &str,
+    actor_id: &str,
+    input: UpdateUserInput,
+    code_checked: bool,
+) -> Result<(UserDetail, Option<ActorUpdate>), UserError> {
     let user_name = input.user_name.map(|u| validate_username(&u)).transpose()?;
     let name = input.name.map(|n| validate_text("name", &n)).transpose()?;
     let email = input.email.map(|e| validate_text("email", &e)).transpose()?;
@@ -625,6 +736,7 @@ pub fn update_user(db: &Db, target_id: &str, actor_id: &str, input: UpdateUserIn
         CannotDemoteSelf,
         LastAdmin,
         NotAdmin,
+        CodeRequired,
     }
 
     let outcome = db.write_blocking_if(
@@ -640,6 +752,9 @@ pub fn update_user(db: &Db, target_id: &str, actor_id: &str, input: UpdateUserIn
             let Some((cur_user_name, cur_name, cur_email, cur_is_admin, cur_epoch)) = current else {
                 return Ok(Outcome::NotFound);
             };
+            if is_admin == Some(true) && !cur_is_admin && !code_checked {
+                return Ok(Outcome::CodeRequired);
+            }
             if is_admin == Some(false) {
                 if tid == aid {
                     return Ok(Outcome::CannotDemoteSelf);
@@ -685,6 +800,7 @@ pub fn update_user(db: &Db, target_id: &str, actor_id: &str, input: UpdateUserIn
         Outcome::CannotDemoteSelf => Err(UserError::CannotDemoteSelf),
         Outcome::LastAdmin => Err(UserError::LastAdmin),
         Outcome::NotAdmin => Err(UserError::NotAdmin),
+        Outcome::CodeRequired => Err(UserError::CodeRequired),
     }
 }
 

@@ -667,25 +667,56 @@ fn form_post(path: &str, content_type: &str, body: &str, token: &str, proxy_user
 
 #[tokio::test]
 async fn the_identity_is_the_session_token_alone_and_bodies_are_json() {
-    // a trusted proxy names root in Remote-User, and /auth signs anyone in as root: neither reaches /sonus/v1
-    let w = world(Options { trusted_proxy: true, auto_login: "root", ..Options::default() }).await;
-    let users_before: i64 = w.conn().query_row("SELECT count(*) FROM user", [], |r| r.get(0)).unwrap();
+    // a trusted proxy that names root in Remote-User, and /auth signing anyone in as root (DevAutoLoginUsername): /auth
+    // takes each of them (the control), /sonus/v1 neither
+    for (options, proxy_user) in [(Options { trusted_proxy: true, ..Options::default() }, "root"), (Options { auto_login: "root", ..Options::default() }, "")] {
+        let w = world(options).await;
+        let with_proxy_user = |path: &str| {
+            let req = Request::builder().method(Method::GET).uri(path);
+            let req = if proxy_user.is_empty() { req } else { req.header("Remote-User", proxy_user) };
+            req.body(empty()).unwrap()
+        };
+        let (status, _, body) = w.send(with_proxy_user("/auth/2fa")).await;
+        assert_eq!(status, StatusCode::OK, "the control: /auth knows the caller ({proxy_user:?}): {body}");
+        let users_before: i64 = w.conn().query_row("SELECT count(*) FROM user", [], |r| r.get(0)).unwrap();
 
-    // the proxy's user header alone: 401, on reads and writes
-    let req = Request::builder().method(Method::GET).uri("/sonus/v1/users").header("Remote-User", "root").body(empty()).unwrap();
-    let (status, headers, body) = w.send(req).await;
-    assert_eq!((status, body["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("unauthenticated")), "{body}");
-    assert!(headers.get("x-nd-authorization").is_none(), "no session is made up for a request without a token");
-    // the cross-site form: a text/plain body that is JSON, with the proxy's identity: 401 before the body is read
-    let csrf = r#"{"userName":"x","password":"p","isAdmin":true,"a":"=""}"#;
-    let (status, _, body) = w.send(form_post("/users", "text/plain", csrf, "", "root")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    // auto-login (DevAutoLoginUsername) gives /sonus/v1 nobody either
-    let (status, _, body) = w.call(Method::GET, "/me", None, "").await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        let (status, headers, body) = w.send(with_proxy_user("/sonus/v1/users")).await;
+        assert_eq!((status, body["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("unauthenticated")), "{proxy_user:?}: {body}");
+        assert!(headers.get("x-nd-authorization").is_none(), "no session is made up for a request without a token");
+        // the cross-site form: `<input name='{"userName":"x","password":"p","isAdmin":true,"a":"' value='"}'>` sent as
+        // text/plain is this body, which is JSON
+        let csrf = r#"{"userName":"x","password":"p","isAdmin":true,"a":"="}"#;
+        assert!(serde_json::from_str::<Value>(csrf).is_ok(), "the form's body is JSON");
+        let (status, _, body) = w.send(form_post("/users", "text/plain", csrf, "", proxy_user)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{proxy_user:?}: {body}");
+        let users_after: i64 = w.conn().query_row("SELECT count(*) FROM user", [], |r| r.get(0)).unwrap();
+        assert_eq!(users_before, users_after);
+        assert_eq!(w.reached.load(Ordering::SeqCst), 0);
+    }
+
+    let w = world(Options::default()).await;
+    let users_before: i64 = w.conn().query_row("SELECT count(*) FROM user", [], |r| r.get(0)).unwrap();
+    // a token that does not verify is refused before its body is read: 401 where the body alone is a 413
+    let now = now_unix();
+    let forged = Signer::new(b"not-the-servers-secret").sign(&Claims {
+        issuer: "ND".into(),
+        subject: "root".into(),
+        issued_at: now,
+        expires_at: now + 600,
+        user_id: "id-root".into(),
+        is_admin: true,
+        ..Claims::default()
+    });
+    let huge = format!("{{\"userName\":\"x\",\"password\":\"{}\"}}", "a".repeat(MAX_BODY_BYTES + 128));
+    for token in ["x", forged.as_str()] {
+        let (status, _, body) = w.send(form_post("/users", "application/json", &huge, token, "")).await;
+        assert_eq!((status, body["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("unauthenticated")), "{body}");
+    }
 
     // with a real token, a body that is not JSON is refused: 415, nothing written
     let root = w.token_for("root", "toor").await;
+    let (status, _, body) = w.send(form_post("/users", "application/json", &huge, &root, "")).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "the control: {body}");
     for content_type in
         ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "application/json; charset=latin1", "application/jsonx"]
     {
@@ -777,6 +808,23 @@ async fn the_five_dangerous_operations_take_the_acting_admins_code() {
     assert_eq!(status, StatusCode::CREATED, "{plain}");
     let plain_id = plain["user"]["id"].as_str().unwrap().to_string();
 
+    // the code is checked after everything else: a request refused for another reason does not spend it (one recovery
+    // code, sent with each of these, then makes plain an admin below)
+    let kept = code();
+    for (method, path, body, expected) in [
+        (Method::POST, "/users".to_string(), json!({ "userName": "ALICE", "password": "pw", "isAdmin": true, "code": kept }), "username_taken"),
+        (Method::POST, "/users".to_string(), json!({ "userName": "ok\u{200B}", "password": "pw", "isAdmin": true, "code": kept }), "validation_failed"),
+        (Method::POST, "/users".to_string(), json!({ "userName": "nopw", "password": "", "issueEnrolmentCode": true, "code": kept }), "validation_failed"),
+        (Method::PATCH, format!("/users/{plain_id}"), json!({ "isAdmin": true, "userName": "alice", "code": kept }), "username_taken"),
+        (Method::PATCH, "/users/nobody".to_string(), json!({ "isAdmin": true, "code": kept }), "not_found"),
+        (Method::PUT, "/users/id-alice/password".to_string(), json!({ "newPassword": "", "code": kept }), "validation_failed"),
+        (Method::PUT, "/users/nobody/password".to_string(), json!({ "newPassword": "pw", "code": kept }), "not_found"),
+        (Method::DELETE, "/users/nobody".to_string(), json!({ "code": kept }), "not_found"),
+    ] {
+        let (status, _, body) = w.call(method.clone(), &path, Some(body), &root).await;
+        assert_eq!(body["code"].as_str(), Some(expected), "{method} {path}: {status} {body}");
+    }
+
     // 2. issuing an enrolment code at creation (asked for even where the policy issues none)
     refused(
         w.call(Method::POST, "/users", Some(json!({ "userName": "enrol", "password": "pw", "issueEnrolmentCode": true })), &root).await,
@@ -787,8 +835,8 @@ async fn the_five_dangerous_operations_take_the_acting_admins_code() {
     // 3. making someone admin: the code; editing a name, or an admin as an admin, none
     refused(w.call(Method::PATCH, &format!("/users/{plain_id}"), Some(json!({ "isAdmin": true })), &root).await, "promote", "code_required");
     assert_eq!(w.call(Method::PATCH, &format!("/users/{plain_id}"), Some(json!({ "name": "Plain Jane" })), &root).await.0, StatusCode::OK);
-    let (status, _, body) = w.call(Method::PATCH, &format!("/users/{plain_id}"), Some(json!({ "isAdmin": true, "code": code() })), &root).await;
-    assert_eq!((status, &body["isAdmin"]), (StatusCode::OK, &json!(true)), "{body}");
+    let (status, _, body) = w.call(Method::PATCH, &format!("/users/{plain_id}"), Some(json!({ "isAdmin": true, "code": kept })), &root).await;
+    assert_eq!((status, &body["isAdmin"]), (StatusCode::OK, &json!(true)), "the code kept above: {body}");
     assert_eq!(w.call(Method::PATCH, &format!("/users/{plain_id}"), Some(json!({ "isAdmin": true, "name": "Jane" })), &root).await.0, StatusCode::OK);
 
     // 4. someone else's password: the code; one's own: not this route
@@ -841,10 +889,20 @@ async fn the_five_dangerous_operations_take_the_acting_admins_code() {
 async fn usernames_with_spaces_at_the_ends_or_invisible_characters_are_refused() {
     let w = world(Options::default()).await;
     let root = w.token_for("root", "toor").await;
-    for name in [" bob", "bob ", "\tbob", "root\u{200B}", "\u{FEFF}admin", "a\u{202E}b", "x\u{00AD}y"] {
+    let bad = [
+        // spaces at the ends, control and format (Cf) characters
+        " bob", "bob ", "\tbob", "root\u{200B}", "\u{FEFF}admin", "a\u{202E}b", "x\u{00AD}y",
+        // invisible outside Cf
+        "ro\u{034F}ot", "root\u{FE0F}", "\u{3164}", "a\u{115F}", "\u{2800}", "a\u{2028}b",
+    ];
+    for name in bad {
         let (status, _, body) = w.call(Method::POST, "/users", Some(json!({ "userName": name, "password": "pw" })), &root).await;
         assert_eq!((status, body["field"].as_str()), (StatusCode::BAD_REQUEST, Some("userName")), "{name:?}: {body}");
+        let (status, _, body) = w.call(Method::PATCH, "/users/id-alice", Some(json!({ "userName": name })), &root).await;
+        assert_eq!((status, body["field"].as_str()), (StatusCode::BAD_REQUEST, Some("userName")), "PATCH {name:?}: {body}");
     }
+    let alice: String = w.conn().query_row("SELECT user_name FROM user WHERE id = 'id-alice'", [], |r| r.get(0)).unwrap();
+    assert_eq!(alice, "alice");
     // kept as sent otherwise: no trimming, no normalisation
     let (status, _, body) = w.call(Method::POST, "/users", Some(json!({ "userName": "José", "password": "pw" })), &root).await;
     assert_eq!((status, &body["user"]["userName"]), (StatusCode::CREATED, &json!("José")), "{body}");

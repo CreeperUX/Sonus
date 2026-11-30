@@ -168,20 +168,36 @@ function queryString(params) {
   return text ? `?${text}` : '';
 }
 
+/** A session token's name (`sub`), epoch (`ep`, 0 when absent) and issue time (`iat`, seconds); null when unreadable. */
+function tokenClaims(token) {
+  try {
+    const part = String(token).split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const c = JSON.parse(atob(part + '='.repeat((4 - (part.length % 4)) % 4)));
+    const iat = Number(c.iat) || 0;
+    return iat ? { sub: String(c.sub ?? ''), ep: Number(c.ep) || 0, iat } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether a renewed session token replaces the one in hand. A slow answer to an earlier request can bring back an
+ * older renewal: one from before a password change (an older epoch, which the server no longer takes), or one issued
+ * earlier. Same epoch and second: taken when it carries another name (an admin renamed themself, and the server finds
+ * a session's user by name). A token that cannot be read is taken.
+ */
+function replacesHeld(renewed, held) {
+  const r = tokenClaims(renewed), h = tokenClaims(held);
+  if (!r || !h) return true;
+  if (r.ep !== h.ep) return r.ep > h.ep;
+  if (r.iat !== h.iat) return r.iat > h.iat;
+  return r.sub !== h.sub;
+}
+
 /**
  * The `/sonus/v1` management routes of one server, sharing the in-memory web session with `createAuthApi`.
  * @param {string} server  The server's address (with its base path), no trailing slash.
  */
-/** When a session token was issued (its `iat`, in seconds), 0 when it cannot be read. */
-function issuedAt(token) {
-  try {
-    const part = String(token).split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
-    return Number(JSON.parse(atob(part + '='.repeat((4 - (part.length % 4)) % 4))).iat) || 0;
-  } catch {
-    return 0;
-  }
-}
-
 export function createAdminApi(server) {
   const base = normalizeBase(server);
   async function call(method, path, body, { auth = true, headers: extra = {} } = {}) {
@@ -201,10 +217,8 @@ export function createAdminApi(server) {
     }
     const renewed = res.headers?.get?.('X-ND-Authorization');
     if (renewed && sessions.has(base)) {
-      // a slow answer to an earlier request can bring back an older renewal (from before a password change, whose
-      // epoch is gone): it replaces the token in hand only when it was issued later
-      const s = sessions.get(base), renewedAt = issuedAt(renewed), heldAt = issuedAt(s.token);
-      if (!renewedAt || !heldAt || renewedAt > heldAt) s.token = renewed;
+      const s = sessions.get(base);
+      if (replacesHeld(renewed, s.token)) s.token = renewed;
     }
     let data = null;
     try { data = await res.json(); } catch { /* 204, or not JSON */ }
