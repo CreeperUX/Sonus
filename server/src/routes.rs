@@ -18,6 +18,9 @@ pub enum Local {
     /// Everything under `/auth` (auth/mod.rs): the web sign-in, two-step verification, app passwords, the browser
     /// sign-in for apps. Answered here whole, unknown paths included; the path after `/auth`.
     Auth(String),
+    /// Everything under `/sonus/v1` (admin/mod.rs): Sonus's own management API, CORS preflights and unknown paths
+    /// included; nothing under it ever reaches Navidrome. The path after `/sonus/v1`.
+    Admin(String),
     /// `getOpenSubsonicExtensions`: Navidrome answers it, and the gateway adds what this server speaks itself to the
     /// list (connect/extensions.rs).
     Extensions,
@@ -51,6 +54,11 @@ pub fn find(method: &Method, path: &str, headers: &HeaderMap, base_path: &str) -
         let preflight = method == Method::OPTIONS && headers.contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
         if (rest.is_empty() || rest.starts_with('/')) && !preflight {
             return Some(Local::Auth(rest.to_string()));
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/sonus/v1") {
+        if rest.is_empty() || rest.starts_with('/') {
+            return Some(Local::Admin(rest.to_string()));
         }
     }
     None
@@ -90,6 +98,20 @@ mod tests {
         preflight.insert(header::ACCESS_CONTROL_REQUEST_METHOD, "POST".parse().unwrap());
         assert_eq!(find(&Method::OPTIONS, "/auth/device/start", &preflight, ""), None, "a CORS preflight is Navidrome's");
         assert_eq!(find(&Method::OPTIONS, "/auth/device/start", &HeaderMap::new(), ""), Some(Local::Auth("/device/start".into())));
+    }
+
+    #[test]
+    fn everything_under_sonus_v1_is_answered_here_preflights_included() {
+        assert_eq!(get("/sonus/v1", ""), Some(Local::Admin(String::new())));
+        assert_eq!(get("/sonus/v1/", ""), Some(Local::Admin("/".into())));
+        assert_eq!(get("/sonus/v1/users", ""), Some(Local::Admin("/users".into())));
+        assert_eq!(get("/sonus/v1/users/u1", ""), Some(Local::Admin("/users/u1".into())));
+        assert_eq!(get("/music/sonus/v1/bootstrap", "/music"), Some(Local::Admin("/bootstrap".into())));
+        assert_eq!(get("/sonus/v10/users", ""), None);
+        assert_eq!(get("/sonus/v2/users", ""), None);
+        let mut preflight = HeaderMap::new();
+        preflight.insert(header::ACCESS_CONTROL_REQUEST_METHOD, "DELETE".parse().unwrap());
+        assert_eq!(find(&Method::OPTIONS, "/sonus/v1/users/u1", &preflight, ""), Some(Local::Admin("/users/u1".into())));
     }
 
     #[test]

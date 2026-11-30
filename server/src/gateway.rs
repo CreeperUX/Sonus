@@ -26,6 +26,7 @@ use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::TcpListener;
 use tracing::{debug, warn};
 
+use crate::admin::{self, Admin};
 use crate::auth::{self, Auth};
 use crate::connect::{self, Connect};
 use crate::library::{self, Library};
@@ -81,6 +82,7 @@ struct Inner {
     ready: Arc<AtomicBool>,
     subsonic: OnceLock<Arc<Subsonic>>,
     auth: OnceLock<Arc<Auth>>,
+    admin: OnceLock<Arc<Admin>>,
     connect: OnceLock<Connect>,
     library: OnceLock<Arc<Library>>,
 }
@@ -98,6 +100,7 @@ impl Gateway {
                 ready,
                 subsonic: OnceLock::new(),
                 auth: OnceLock::new(),
+                admin: OnceLock::new(),
                 connect: OnceLock::new(),
                 library: OnceLock::new(),
             }),
@@ -111,8 +114,13 @@ impl Gateway {
     }
 
     /// Gives the gateway what it answers the `/auth` routes with. Once: a second call changes nothing.
-    pub fn set_auth(&self, auth: Auth) {
-        let _ = self.inner.auth.set(Arc::new(auth));
+    pub fn set_auth(&self, auth: impl Into<Arc<Auth>>) {
+        let _ = self.inner.auth.set(auth.into());
+    }
+
+    /// Gives the gateway what it answers `/sonus/v1` with. Once: a second call changes nothing.
+    pub fn set_admin(&self, admin: Admin) {
+        let _ = self.inner.admin.set(Arc::new(admin));
     }
 
     /// Gives the gateway Sonus Connect version 2: from then on it answers `rest/connect?protocol=2` itself and says so
@@ -220,6 +228,14 @@ impl Gateway {
                     proxy_user: user.as_ref().map(|name| name.as_bytes()),
                 };
                 let response = auth.handle(request, body).await;
+                debug!(%method, path, status = response.status().as_u16(), ms = started.elapsed().as_millis() as u64, %client, "answered here");
+                return response;
+            }
+            Some(Local::Admin(rest)) => {
+                let Some(admin) = self.inner.admin.get() else { return starting() };
+                // no trusted proxy's user here: `/sonus/v1` takes its identity from the session token alone
+                let request = admin::Request { method: &parts.method, path: &rest, query: parts.uri.query(), headers: &headers, client };
+                let response = admin.handle(request, body).await;
                 debug!(%method, path, status = response.status().as_u16(), ms = started.elapsed().as_millis() as u64, %client, "answered here");
                 return response;
             }

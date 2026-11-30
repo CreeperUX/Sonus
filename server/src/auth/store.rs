@@ -77,12 +77,19 @@ pub struct User {
 
 /// Navidrome's `FindByUsernameWithPassword`: the user by name, in any (ASCII) case.
 pub fn find_user(db: &Db, keys: &Keys, username: &str) -> Result<Option<User>, DbError> {
+    find_user_where(db, keys, "user_name = ?1 COLLATE NOCASE ORDER BY id LIMIT 1", username)
+}
+
+/// The user a session token's `uid` names: one who renamed themself is still found by a token made before.
+pub fn find_user_by_id(db: &Db, keys: &Keys, user_id: &str) -> Result<Option<User>, DbError> {
+    find_user_where(db, keys, "id = ?1", user_id)
+}
+
+fn find_user_where(db: &Db, keys: &Keys, condition: &'static str, value: &str) -> Result<Option<User>, DbError> {
     let row = db.read_blocking(|conn| {
-        conn.query_row(
-            "SELECT id, user_name, name, email, is_admin, token_epoch, password FROM user WHERE user_name = ?1 COLLATE NOCASE ORDER BY id LIMIT 1",
-            [username],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, bool>(4)?, r.get(5)?, r.get::<_, String>(6)?)),
-        )
+        conn.query_row(&format!("SELECT id, user_name, name, email, is_admin, token_epoch, password FROM user WHERE {condition}"), [value], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, bool>(4)?, r.get(5)?, r.get::<_, String>(6)?))
+        })
         .optional()
     })?;
     Ok(row.map(|(id, user_name, name, email, is_admin, token_epoch, sealed)| User {
@@ -103,7 +110,7 @@ pub fn touch_last_login(db: &Db, user_id: &str) -> Result<(), DbError> {
 }
 
 /// Go's `cases.Title(language.Und)` for a user name: each word's first letter in capitals, the rest small.
-fn title_case(text: &str) -> String {
+pub(crate) fn title_case(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut start = true;
     for c in text.chars() {
@@ -361,23 +368,53 @@ pub enum Issued {
 /// first set-up of the account takes it, so the password alone does not enrol an authenticator. A code made before
 /// stops working. `by`: who made it.
 pub fn issue_enrolment_code(db: &Db, user_id: &str, by: &str, now: DateTime<Utc>) -> Result<Issued, StoreError> {
-    let code = id::readable(12, 4)?;
-    // whole seconds, as it is stored: what is answered now is what is read back later
-    let expires = DateTime::from_timestamp(now.timestamp() + ENROLMENT_CODE_SECONDS, 0).unwrap_or(now);
-    let row = (user_id.to_string(), recovery_hash(&code), expires.timestamp(), now.timestamp(), by.to_string());
+    let made = new_enrolment_code(now)?;
+    let user = user_id.to_string();
+    let by = by.to_string();
+    let stored = made.clone();
     let outcome = db.write_blocking(move |tx| {
-        let known: i64 = tx.query_row("SELECT count(*) FROM user WHERE id = ?1", [&row.0], |r| r.get(0))?;
+        let known: i64 = tx.query_row("SELECT count(*) FROM user WHERE id = ?1", [&user], |r| r.get(0))?;
         if known == 0 {
             return Ok(Some(Issued::NoSuchUser));
         }
-        if confirmed(tx, &row.0)? {
+        if confirmed(tx, &user)? {
             return Ok(Some(Issued::AlreadySetUp));
         }
-        tx.execute("DELETE FROM sonus_enrolment_code WHERE expires_at <= ?1", [row.3])?;
-        tx.execute("INSERT OR REPLACE INTO sonus_enrolment_code (user_id, code_hash, expires_at, created_at, created_by) VALUES (?1, ?2, ?3, ?4, ?5)", row)?;
+        stored.store(tx, &user, &by)?;
         Ok(None)
     })?;
-    Ok(outcome.unwrap_or(Issued::Code(code, expires)))
+    Ok(outcome.unwrap_or(Issued::Code(made.code, made.expires)))
+}
+
+/// An enrolment code made and not yet stored: what `issue_enrolment_code` stores, for a caller that stores it in a
+/// transaction of its own (`POST /sonus/v1/users` creates the user and its code together, or neither).
+#[derive(Clone)]
+pub struct NewEnrolmentCode {
+    /// The code, shown this once.
+    pub code: String,
+    /// When it stops working: whole seconds, as it is stored (what is answered now is what is read back later).
+    pub expires: DateTime<Utc>,
+    hash: String,
+    created: i64,
+}
+
+pub fn new_enrolment_code(now: DateTime<Utc>) -> Result<NewEnrolmentCode, StoreError> {
+    let code = id::readable(12, 4)?;
+    let expires = DateTime::from_timestamp(now.timestamp() + ENROLMENT_CODE_SECONDS, 0).unwrap_or(now);
+    let hash = recovery_hash(&code);
+    Ok(NewEnrolmentCode { code, expires, hash, created: now.timestamp() })
+}
+
+impl NewEnrolmentCode {
+    /// Stores it for `user_id` (replacing one that waited), issued by `by`; expired codes of anyone go.
+    pub fn store(&self, tx: &rusqlite::Connection, user_id: &str, by: &str) -> rusqlite::Result<()> {
+        tx.execute("DELETE FROM sonus_enrolment_code WHERE expires_at <= ?1", [self.created])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO sonus_enrolment_code (user_id, code_hash, expires_at, created_at, created_by) VALUES (?1, ?2, ?3, ?4, ?5)",
+            (user_id, &self.hash, self.expires.timestamp(), self.created, by),
+        )?;
+        Ok(())
+    }
 }
 
 /// Whether this is the user's enrolment code, still good. It is used up when the set-up is confirmed (`confirm_setup`).

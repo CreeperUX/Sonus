@@ -150,6 +150,23 @@ async function ping(next) {
   if (!body) throw new Error(`${base} 不像是 Navidrome（没有 Subsonic API 的回应）。`);
   if (body.status !== 'ok') throw failure(body.error);
 }
+/**
+ * After this account's own password changed (views/account.js): a sign-in kept as md5(password + salt) stops working,
+ * so it is made again from the new password, in place (the running client reads the same object); one kept with an
+ * app password or an API key (two-step verification, the browser sign-in) still works and stays as it is.
+ * Resolves true when the sign-in was made again.
+ */
+export async function refreshLoginAfterPasswordChange(newPassword) {
+  const kept = login;
+  if (!kept?.token || !kept?.salt || !newPassword) return false;
+  try { await ping(kept); return false; } catch { /* the old password's: made again below */ }
+  const salt = Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toString(16).padStart(2, '0')).join('');
+  const next = { ...kept, salt, token: md5(`${newPassword}${salt}`) };
+  await ping(next);
+  Object.assign(kept, { salt: next.salt, token: next.token });
+  await keepLogin(kept);
+  return true;
+}
 /** Keeps an API key the server handed this browser (the browser sign-in), after checking it works. */
 export async function signInWithKey({ server, user, apiKey }) {
   const next = { server: normalizeServer(server), user: String(user ?? '').trim(), apiKey };

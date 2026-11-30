@@ -23,6 +23,7 @@ use hyper::header::HeaderName;
 use hyper::service::service_fn;
 use hyper::{Request, Response, Uri};
 use hyper_util::rt::TokioIo;
+use sonus_server::admin::Admin;
 use sonus_server::auth::Auth;
 use sonus_server::connect::Connect;
 use sonus_server::gateway::{self, Gateway, Settings};
@@ -75,7 +76,9 @@ pub struct GatewaySetup<'a> {
     pub checks_sign_ins: bool,
     pub subsonic: Option<Subsonic>,
     /// What the gateway answers `/auth` with.
-    pub auth: Option<Auth>,
+    pub auth: Option<Arc<Auth>>,
+    /// What the gateway answers `/sonus/v1` with.
+    pub admin: Option<Admin>,
     /// What the gateway answers Sonus Connect version 2 with.
     pub connect: Option<Connect>,
     /// What the gateway answers the library's reads with.
@@ -93,6 +96,7 @@ impl Default for GatewaySetup<'_> {
             checks_sign_ins: false,
             subsonic: None,
             auth: None,
+            admin: None,
             connect: None,
             library: None,
         }
@@ -118,6 +122,9 @@ pub async fn gateway(upstream: SocketAddr, setup: GatewaySetup<'_>) -> (SocketAd
     }
     if let Some(auth) = setup.auth {
         gateway.set_auth(auth);
+    }
+    if let Some(admin) = setup.admin {
+        gateway.set_admin(admin);
     }
     if let Some(connect) = setup.connect {
         gateway.set_connect(connect);
