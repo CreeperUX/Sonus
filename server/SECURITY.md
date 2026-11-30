@@ -632,6 +632,70 @@ place.
 Failing files back off, and after 5 failures wait for the daily check. A refusal (401/403) stops everything until the
 health check passes again.
 
+## The playback library (renditions)
+
+`src/renditions/`, protocol in `docs/protocol/renditions.md`. Pre-generates clean, seekable FLAC (1-second `SEEKTABLE`)
+and Opus (256 / 160 / 96 kbps in Ogg) renditions plus EBU R128 loudness measurements in the server's own folder and
+ledger (`sonus-renditions.db`), without touching original files or Navidrome's database.
+
+**Off by default.** Unless `SONUS_RENDITIONS_ENABLED=true`, no background worker runs, `sonusRenditions` is not
+advertised in `getOpenSubsonicExtensions`, and requests without `sonusQuality` execute the exact unchanged path.
+
+**What runs.** Only the same ffmpeg binary resolved for on-demand transcoding (`FFmpegPath`, else `ffmpeg` on `PATH`),
+started directly (never through a shell; on Unix probed at startup for `ionice -t -c 2 -n 7`, falling back to `ionice -c 2 -n 7`
+for BusyBox/Alpine, then `nice -n 10`, or direct ffmpeg; on Windows created with `BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW`). Arguments are completely fixed constants per tier; no
+client input ever reaches ffmpeg. Source paths come from Navidrome's `media_file` + `library` rows, checked with
+`inside_library`, and passed as `file:<absolute path>` with `-nostdin -protocol_whitelist file`.
+
+**Expanded parser attack surface.** Unlike on-demand transcoding (which only invokes ffmpeg when a client requests a
+transcoded stream), turning on `SONUS_RENDITIONS_ENABLED` causes background ffmpeg workers to automatically parse and
+decode **every** file in the music library (including newly added or damaged files that no client has played). To bound
+the blast radius of malformed library files: ffmpeg runs with fixed arguments, no shell, `-protocol_whitelist file` (so
+no network URLs or playlist indirections can be opened), `-nostdin`, low CPU and I/O priority, bounded concurrency
+(`SONUS_RENDITIONS_CONCURRENCY`, default 8, max 32), a 4 GiB per-output cap, a minimum free disk space guard
+(`SONUS_RENDITIONS_MIN_FREE`, default 5 GB, pausing generation before the shared volume can fill and disrupt
+`navidrome.db`), and `kill_on_drop`. While live on-demand transcodes are active, background concurrency throttles to 1;
+when a client requests a pending song mid-batch, the worker stops dispatching the remainder of the current batch and puts
+that song first on the next round (after already-in-flight jobs finish), with wakeups rate-limited and HEAD probes excluded.
+
+**Stall timeout and runtime ceiling.** Each background ffmpeg invocation (encoding, EBU R128 loudness measurement, and
+end-to-end decode verification) emits `-progress pipe:1`. The 120 s `STALL_TIMEOUT` resets only when parsed progress
+strictly advances (`out_time_us`/`out_time_ms` or `total_size` increases, or `progress=end` arrives) or when the output
+file grows on disk—stderr output and repeated unchanged heartbeats (emitted every 0.5 s by ffmpeg 7) do not refresh the
+timer. Every job also has an absolute wall-clock ceiling (`max(3 × track duration + 5 min, 10 min)`, or 60 min when
+duration is unknown). Legitimate long tracks run to completion while hung or runaway processes are killed. Non-deterministic
+failures (process/wrapper errors, OOM kills, disk-full or I/O errors) retry with backoff up to 3 attempts instead of failing
+permanently on attempt 1; permanently failed entries can be requeued with `sonus-server renditions-retry-failed`, and
+are requeued once by themselves when a new server makes or checks renditions differently (the ledger's `recipe` note),
+which also makes again the ready renditions the change touches (each replaced atomically when its new file is ready).
+
+**Disk free-space FFI.** `available_disk_bytes` uses two narrow `#[allow(unsafe_code)]` platform FFI calls (`libc::statvfs`
+on Unix and `GetDiskFreeSpaceExW` on Windows, with no pointer arithmetic beyond NUL-terminated paths and stack-allocated
+out-parameters) so `SONUS_RENDITIONS_MIN_FREE` can pause generation before a shared volume fills.
+
+**Files and names.** Rendition filenames are built strictly from validated `song_id` (ASCII letters, digits, `-`, `_`),
+the 16-hex-digit file stamp version, and the fixed tier name (`<root>/<2-char shard>/<id>_<version>_<tier>.<ext>`): no
+song title, original path, or client string ever enters a filename. Files are written to random `.part` paths,
+fsynced, verified end-to-end (source decode errors flagged, full rendition decode check, duration diff <= 0.1 s, or
+<= 1 s for a lossy source whose library duration is an estimate, non-zero verified length, and source stamp unchanged),
+and atomically renamed into place.
+
+**Deletions.** Same 7-day grace period and deletion brake (`SONUS_RENDITIONS_DELETE_BRAKE`, default `10%`, minimum 20
+songs) as the R2 mirror: if a disk unmounts, renditions stay until the owner runs `sonus-server
+renditions-allow-deletions`. Untracked orphan cleanup only touches regular (non-symlink) files at exact depth 2 whose
+names strictly match `<song_id>_<16 lower hex>_<tier>.<ext>` in their expected shard directory, compared using the
+platform's filesystem case rules, and obeys the same 7-day grace period and deletion brake. Startup `.part` cleanup
+likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Original files are never written or deleted.
+
+**Endpoints and authorization.**
+- `stream?sonusQuality=...`: runs after Subsonic authentication and `Viewer` library filtering, identical to `stream`.
+  Invalid values answer Subsonic error `0`; unauthorized songs answer `70`.
+- `getSonusRenditions`: behind Subsonic authentication, capped at 500 song IDs per request, filtered through
+  `query::songs` so users only learn rendition/loudness metadata for songs in libraries granted to them.
+- `getSonusLibraryHealth`: behind Subsonic authentication and restricted strictly to admins (`viewer.is_admin`);
+  non-admins receive Subsonic error `50`. Issues are paginated (`limit` capped at 1000).
+
+
 
 ## Secrets
 
