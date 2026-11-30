@@ -500,7 +500,8 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
                     rel_path: entry_rel,
                     fs_path: resolved_path,
                     name,
-                    meta: FileMeta { size: sz as i64, mod_time: mod_t, birth_time: birth_t.unwrap_or(mod_t), birth_time_known: birth_t.is_some() },
+                    // No birth time on disk: Go writes the time it reads the file (`local.go::BirthTime`).
+                    meta: FileMeta { size: sz as i64, mod_time: mod_t, birth_time: birth_t.unwrap_or_else(Local::now), birth_time_known: birth_t.is_some() },
                     import: ctx.policy.imports_ext(&ext),
                 });
             } else if is_valid_playlist(&classify_name) {

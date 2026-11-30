@@ -719,6 +719,11 @@ likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Origi
   `PRAGMA quick_check` before it is compared. Safest is still to stop Navidrome or copy the database with
   `sqlite3 navidrome.db ".backup copy.db"` first. A symbolically linked or relative `--db` is resolved first, so the
   `-wal` beside the real file is the one found.
+- **What is taken from the input database.** Besides the rows it compares, `scan-compare` reads, through the same
+  read-only handle, the path, `birth_time` and `created_at` of every track in the library (Go writes those two only
+  on the first insert; the Rust result carries Go's text for each track Go has, `tempdb::go_insert_only_times`).
+  They are written only into the temporary database. Paths and times are read lossily (Go stores Linux names as
+  bytes); a time that does not parse is not carried, but reported as a warning and as a difference.
 - **The temporary directory** must not be inside the input database's folder or the music folder (refused
   otherwise; point `TMPDIR`/`TEMP` elsewhere). The Rust scan result is written only there.
 - **`--keep-temp-db`** is the only path the user names for writing: it is created with `create_new` (an existing

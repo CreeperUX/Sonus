@@ -1,5 +1,5 @@
 //! CLI subcommands for `sonus-server`:
-//! - `sonus-server scan-compare --db <navidrome.db> --music <dir> [--config <navidrome.toml>] [--library-id <1>] [--path-sep auto|unix|windows] [--threads <N>] [--json] [--lenient] [--go-formats-only] [--with-tak-tta] [--go-reads-dff] [--allow-stale-codec] [--max-diffs <N>] [--keep-temp-db <new-file>]`
+//! - `sonus-server scan-compare --db <navidrome.db> --music <dir> [--config <navidrome.toml>] [--library-id <1>] [--path-sep auto|unix|windows] [--threads <N>] [--json] [--lenient] [--go-formats-only] [--with-tak-tta] [--go-reads-dff] [--max-diffs <N>] [--keep-temp-db <new-file>]`
 //! - `sonus-server inspect-tags <audio-file> [--config <navidrome.toml>] [--library-id <1>]`
 //!
 //! Both subcommands are strictly read-only on their inputs (database and music folder). The only file
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::json;
 
-use super::compare::{CompareOptions, ExitPolicy, compare_databases};
+use super::compare::{ExitPolicy, compare_databases};
 use super::config::{FolderIdStyle, ScannerConfig};
 use super::mappings::TagMappings;
 use super::metadata::{FileMeta, Metadata, folder_id};
@@ -42,7 +42,8 @@ pub fn run(command: &OsString, args: Vec<OsString>, env: &dyn Fn(&str) -> Option
 fn scan_compare_usage() -> String {
     "Usage: sonus-server scan-compare --db <navidrome.db> --music <music-dir> [options]\n\
      Options:\n\
-       --db <path>             Path to a copy of the Navidrome SQLite database (read-only)\n\
+       --db <path>             Path to a copy of the Navidrome SQLite database (read-only); for a real library, a copy the\n\
+                               frozen Go has just fully rescanned (docs/scanner.md 4.7): every column, codec included, must match\n\
        --music <dir>           Path to the corresponding music folder (read-only)\n\
        --config <toml>         Optional Navidrome TOML config file\n\
        --library-id <id>       Library ID in DB to compare (default: 1)\n\
@@ -54,7 +55,6 @@ fn scan_compare_usage() -> String {
        --go-formats-only       Walk only what the frozen Go walks (no .dff), so zero differences can be required\n\
        --with-tak-tta          Also import .tak and walk/import .tta (not yet decided by the owner; off by default)\n\
        --go-reads-dff          The Go DB comes from a Navidrome that reads .dff (mime_types.yaml overlay): hold DFF to Go\n\
-       --allow-stale-codec     Accept an empty Go codec on rows older than Go's codec column (checked per row; not yet decided by the owner)\n\
        --max-diffs <n>         Max detailed diffs to print in text mode (default: 100)\n\
        --keep-temp-db <path>   Keep the Rust scan database at <path>: a new file, outside the input DB's folder and --music\n\
        --help, -h              Show this help message\n\
@@ -74,7 +74,6 @@ fn run_scan_compare(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -
     let mut policy = FormatPolicy::default();
     let mut max_diffs: usize = 100;
     let mut keep_temp_db: Option<PathBuf> = None;
-    let mut options = CompareOptions::default();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -119,7 +118,6 @@ fn run_scan_compare(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -
             "--go-formats-only" => policy.go_formats_only = true,
             "--with-tak-tta" => policy.with_tak_tta = true,
             "--go-reads-dff" => policy.go_reads_dff = true,
-            "--allow-stale-codec" => options.allow_stale_codec = true,
             "--max-diffs" => {
                 i += 1;
                 let v = args.get(i).ok_or("--max-diffs requires an integer")?.to_string_lossy();
@@ -185,7 +183,7 @@ fn run_scan_compare(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -
     let mut temp_conn = Connection::open(&temp_db_path).map_err(|e| format!("create temp DB {}: {e}", temp_db_path.display()))?;
 
     let stats = scan_into_temp_db(&input_db.conn, &mut temp_conn, &music_path, library_id, &cfg, threads, policy)?;
-    let report = compare_databases(&input_db.conn, &temp_conn, stats, options)?;
+    let report = compare_databases(&input_db.conn, &temp_conn, stats)?;
 
     let exit_code = if report.passes(exit_policy) { 0 } else { 1 };
 
@@ -284,7 +282,8 @@ fn run_inspect_tags(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -
     let fs_meta = fs::metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     let mod_t = fs_meta.modified().ok().map(chrono::DateTime::<chrono::Local>::from).unwrap_or_else(chrono::Local::now);
     let birth = fs_meta.created().ok().map(chrono::DateTime::<chrono::Local>::from);
-    let file_meta = FileMeta { size: fs_meta.len() as i64, mod_time: mod_t, birth_time: birth.unwrap_or(mod_t), birth_time_known: birth.is_some() };
+    let file_meta =
+        FileMeta { size: fs_meta.len() as i64, mod_time: mod_t, birth_time: birth.unwrap_or_else(chrono::Local::now), birth_time_known: birth.is_some() };
 
     let rel = rel_override.unwrap_or_else(|| Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("track").to_string());
     let dir_rel = match rel.rfind('/') {
