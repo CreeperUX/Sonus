@@ -677,7 +677,7 @@ sonus-server inspect-tags /music/path/to/song.dff
 
 ### 5.3 扫描控制接口：实现阶段 6 的 `ScanController`
 
-阶段 7 **不定义自己的接口**，直接实现阶段 6 在 `server/src/scan.rs` 定的 `ScanController`。最终形状如下（阶段 6 的 `docs/sonus-admin.md` §4.1 写的是同一份，那份文件随阶段 6 的 PR #64 合入 main；字段类型和 `derive` 以那份为准）：
+阶段 7 **不定义自己的接口**，直接实现阶段 6 在 `server/src/scan.rs` 定的 `ScanController`。最终形状如下（阶段 6 的 `docs/sonus-admin.md` §4.1 写的是同一份，已在 main 上；字段类型和 `derive` 以那份为准）：
 
 ```rust
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
