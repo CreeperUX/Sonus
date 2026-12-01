@@ -425,6 +425,11 @@ pub fn compare_copies(source: &Path, left: &Path, right: &Path, mode: Mode) -> R
     let s = ReadOnlyInputDb::open(source, &folders)?;
     let l = ReadOnlyInputDb::open(left, &folders)?;
     let r = ReadOnlyInputDb::open(right, &folders)?;
+    // The stamps' offsets are judged by this process's time zone (`written_alike`): it must be the one the scans ran
+    // in, as each copy's last scan time says (the scan's own check), or a daylight-saving offset would read as wrong.
+    for (name, db) in [("the source", &s), ("the left copy", &l), ("the right copy", &r)] {
+        super::write::check_timezone(&db.conn).map_err(|e| format!("{name}: {e}"))?;
+    }
     let lw = if mode == Mode::Before { None } else { scan_window(&l.conn) };
     let rw = scan_window(&r.conn);
     let mut report = CopiesReport {

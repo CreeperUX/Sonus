@@ -754,10 +754,11 @@ likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Origi
   For MP3, ADTS and FLAC, `lofty` then reads only the stream after the leading tag (a bounded window of the same
   file); for WAV and AIFF it reads the properties with its tag reading off.
 
-## The full scan into a copy (phase 7, step 7b)
+## Scans into a copy (phase 7, steps 7b and 7c)
 
 `sonus-server scan-copy`, `scan`, `scan-compare-copies` (`src/scanner/scancmd.rs`, `copydb.rs`, `write.rs`,
-`dbcompare.rs`; `docs/scanner.md` §4.9). Command line only; nothing in the server runs them.
+`dbcompare.rs`; `docs/scanner.md` §4.9, §4.10). Command line only; nothing in the server runs them. Full, quick and
+selective scans go through the same guard; `Scanner.PurgeMissing` deletes missing tracks from the copy only.
 
 - **Only a copy is ever written.** `scan-copy` reads its source as `scan-compare` reads its input (above) and copies
   it with SQLite's backup API into a file it creates (`create_new`: never over an existing file), outside the source's

@@ -1,7 +1,10 @@
-// Step 7b's verification (docs/scanner.md §4.9): the frozen Go's full rescan and the Rust full scan of two copies of the
-// same database, compared table by table; and each copy before and after its scan (the zero-change runs).
+// Steps 7b and 7c's verification (docs/scanner.md §4.9, §4.10): the frozen Go's scan and the Rust scan of two copies of
+// the same database, compared table by table; and each copy before and after its scan (the zero-change runs). Full by
+// default; --quick for Go's quick scan (`navidrome scan`), --target <folder> (repeatable) for a selective one
+// (`navidrome scan --target 1:<folder>`), --purge <never|always|full> for Scanner.PurgeMissing (both sides).
 //
 //   node tools/scanner/verify-7b.mjs --source <navidrome.db> --music <dir> --out <new dir> [--go-reads-dff]
+//        [--quick] [--target <folder>]... [--purge <mode>]
 //        [--key <ND_PASSWORDENCRYPTIONKEY>] [--sonus <sonus-server>] [--navidrome <navidrome>] [--prep <module.mjs>]
 //
 // Copies are made with `sonus-server scan-copy` (the source and the music folder are only read; their hashes are taken
@@ -21,6 +24,7 @@ const { values: o } = parseArgs({
   options: {
     source: { type: 'string' }, music: { type: 'string' }, out: { type: 'string' }, 'go-reads-dff': { type: 'boolean' },
     key: { type: 'string' }, sonus: { type: 'string' }, navidrome: { type: 'string' }, prep: { type: 'string' },
+    quick: { type: 'boolean' }, target: { type: 'string', multiple: true }, purge: { type: 'string' },
   },
 });
 if (!o.source || !o.music || !o.out) throw new Error('usage: verify-7b.mjs --source <db> --music <dir> --out <new dir> [...]');
@@ -75,15 +79,20 @@ if (o['go-reads-dff']) {
   mkdirSync(join(goData, 'resources'), { recursive: true });
   cpSync(join(ROOT, 'server', 'navidrome-overlay', 'resources', 'mime_types.yaml'), join(goData, 'resources', 'mime_types.yaml'));
 }
-const go = must(run(ND, ['scan', '--full'], {
+const full = o.quick ? [] : ['--full'];
+const targets = o.target ?? [];
+const purge = o.purge ? { ND_SCANNER_PURGEMISSING: o.purge } : {};
+const go = must(run(ND, ['scan', ...full, ...targets.flatMap(t => ['--target', `1:${t}`])], {
+  ...purge,
   ND_DATAFOLDER: goData, ND_MUSICFOLDER: o.music, ND_CACHEFOLDER: join(goData, 'cache'), ND_LOGLEVEL: 'info',
   ND_PASSWORDENCRYPTIONKEY: o.key ?? 'a'.repeat(64), ND_ENABLEEXTERNALSERVICES: 'false', ND_ENABLEINSIGHTSCOLLECTOR: 'false',
   ND_SCANNER_SCHEDULE: '0', ND_ENABLEARTWORKPRECACHE: 'false',
-}, goData), 'the frozen Go full scan');
+}, goData), 'the frozen Go scan');
 writeFileSync(join(out, 'go-scan.log'), go.stdout + go.stderr);
 // exit 1: scanned, with files the database has rows for that could not be read (listed in the report)
-const rust = run(SONUS, ['scan', '--db', B, '--music', o.music, '--full', ...(o['go-reads-dff'] ? ['--go-reads-dff'] : [])]);
-if (rust.status !== 0 && rust.status !== 1) must(rust, 'the Rust full scan');
+const rust = run(SONUS, ['scan', '--db', B, '--music', o.music, ...full, ...targets.flatMap(t => ['--target', t]),
+  ...(o['go-reads-dff'] ? ['--go-reads-dff'] : [])], purge);
+if (rust.status !== 0 && rust.status !== 1) must(rust, 'the Rust scan');
 writeFileSync(join(out, 'rust-scan.txt'), rust.stdout);
 
 const compare = (name, args) => {

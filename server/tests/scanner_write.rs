@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use sonus_server::scanner::config::ScannerConfig;
 use sonus_server::scanner::copydb::{MARKER_TABLE, make_copy, open_for_scan, take_folder_hashes_from_go};
 use sonus_server::scanner::dbcompare::{Mode, compare_copies};
-use sonus_server::scanner::write::{FullScanOptions, FullScanReport, full_scan};
+use sonus_server::scanner::write::{ScanOptions, ScanReport, scan as run_scan};
 
 fn tmp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sonus-7b-{name}-{}", sonus_server::id::random_hex(6).unwrap()));
@@ -103,11 +103,17 @@ fn no_env(_: &str) -> Option<String> {
     None
 }
 
-fn scan(s: &Setup) -> FullScanReport {
-    let cfg = ScannerConfig::default();
+fn scan(s: &Setup) -> ScanReport {
+    scan_with(s, true, &[], &ScannerConfig::default())
+}
+
+/// A scan through the guard (full or quick, of the whole library or of target folders), as the command runs it.
+fn scan_with(s: &Setup, full: bool, targets: &[&str], cfg: &ScannerConfig) -> ScanReport {
+    let targets: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
     let mut conn = open_for_scan(&s.copy, &no_env).unwrap();
     let folder_hashes_from_go = take_folder_hashes_from_go(&conn).unwrap();
-    let report = full_scan(&mut conn, &FullScanOptions { music: &s.music, cfg: &cfg, threads: 2, go_reads_dff: false, folder_hashes_from_go }).unwrap();
+    let report =
+        run_scan(&mut conn, &ScanOptions { music: &s.music, full, targets: &targets, cfg, threads: 2, go_reads_dff: false, folder_hashes_from_go }).unwrap();
     conn.close().unwrap();
     report
 }
@@ -482,13 +488,21 @@ fn a_refused_scan_writes_nothing_not_even_the_mark() {
     let s = setup("refused-unmarked");
     let (db, music) = (s.copy.to_string_lossy().into_owned(), s.music.to_string_lossy().into_owned());
     let toml = s.dir.join("navidrome.toml");
+    // a second library (the command reads the first one's path; the scan supports exactly one)
+    exec(
+        &s.copy,
+        "INSERT INTO library (id, name, path, remote_path, last_scan_at, updated_at, created_at) VALUES (2, 'Other', 'other', '', '0000-00-00 00:00:00', '2026-01-01 00:00:00+00:00', '2026-01-01 00:00:00+00:00')",
+    );
     let before = fs::read(&s.copy).unwrap();
-    for (settings, refusal) in [("[Scanner]\nPurgeMissing = \"always\"\n", "PurgeMissing"), ("PlaylistsPath = \"lists/**\"\n", "PlaylistsPath")] {
-        fs::write(&toml, settings).unwrap();
-        let err = cli(&["--db", &db, "--music", &music, "--full", "--config", &toml.to_string_lossy()]).unwrap_err();
-        assert!(err.contains(refusal), "{err}");
-        assert_eq!(fs::read(&s.copy).unwrap(), before, "{refusal}: nothing written");
-    }
+    let err = cli(&["--db", &db, "--music", &music, "--full"]).unwrap_err();
+    assert!(err.contains("2 libraries"), "{err}");
+    assert_eq!(fs::read(&s.copy).unwrap(), before, "two libraries: nothing written");
+    exec(&s.copy, "DELETE FROM library WHERE id = 2");
+    let before = fs::read(&s.copy).unwrap();
+    fs::write(&toml, "PlaylistsPath = \"lists/**\"\n").unwrap();
+    let err = cli(&["--db", &db, "--music", &music, "--full", "--config", &toml.to_string_lossy()]).unwrap_err();
+    assert!(err.contains("PlaylistsPath"), "{err}");
+    assert_eq!(fs::read(&s.copy).unwrap(), before, "PlaylistsPath: nothing written");
     assert_eq!(read::<i64>(&s.copy, &format!("SELECT rust_scanned FROM {MARKER_TABLE}")), 0);
     // an empty variable Navidrome would take as unset (the file's value standing) is refused
     let env = |k: &str| (k == "ND_PLAYLISTSPATH").then(String::new);
@@ -497,16 +511,39 @@ fn a_refused_scan_writes_nothing_not_even_the_mark() {
     fs::remove_dir_all(&s.dir).ok();
 }
 
+/// `Scanner.PurgeMissing`: missing tracks deleted after phase 2 (`full` on a full scan only, `always` on any), and the
+/// garbage collector then removes what pointed at them: annotations, bookmarks, playlist entries, the empty album.
 #[test]
-fn purging_missing_tracks_is_refused_for_now() {
+fn purging_missing_tracks_deletes_them_and_what_pointed_at_them() {
     let s = setup("purge");
-    let cfg = ScannerConfig { purge_missing: "always".into(), ..ScannerConfig::default() };
-    let mut conn = open_for_scan(&s.copy, &no_env).unwrap();
-    let err = full_scan(&mut conn, &FullScanOptions { music: &s.music, cfg: &cfg, threads: 1, go_reads_dff: false, folder_hashes_from_go: false }).unwrap_err();
-    assert!(err.contains("PurgeMissing"), "{err}");
-    drop(conn);
-    // nothing was written
-    assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM media_file"), 0);
+    scan(&s);
+    let db = &s.copy;
+    let id: String = read(db, "SELECT id FROM media_file WHERE title = 'Three'");
+    exec(db, &format!("INSERT INTO annotation (user_id, item_id, item_type, play_count, starred) VALUES ('u1', '{id}', 'media_file', 3, 1)"));
+    exec(db, &format!("INSERT INTO bookmark (user_id, item_id, item_type, position) VALUES ('u1', '{id}', 'media_file', 1000)"));
+    exec(db, "INSERT INTO playlist (id, name, owner_id, song_count) VALUES ('pl1', 'Mix', 'u1', 2)");
+    let one: String = read(db, "SELECT id FROM media_file WHERE title = 'One'");
+    exec(db, &format!("INSERT INTO playlist_tracks (id, playlist_id, media_file_id) VALUES (1, 'pl1', '{id}'), (2, 'pl1', '{one}')"));
+    fs::remove_file(s.music.join("Bob/Second/01 - Three.mp3")).unwrap();
+    let cfg = |purge: &str| ScannerConfig { purge_missing: purge.into(), ..ScannerConfig::default() };
+    // `full` keeps it on a quick scan
+    let r = scan_with(&s, false, &[], &cfg("full"));
+    assert_eq!(r.purged_missing, 0);
+    assert_eq!(read::<i64>(db, &format!("SELECT missing FROM media_file WHERE id = '{id}'")), 1);
+    // and deletes it on a full one, with everything that pointed at it
+    let r = scan_with(&s, true, &[], &cfg("full"));
+    assert_eq!(r.purged_missing, 1);
+    assert_eq!(read::<i64>(db, &format!("SELECT count(*) FROM media_file WHERE id = '{id}'")), 0);
+    assert_eq!(read::<i64>(db, &format!("SELECT count(*) FROM annotation WHERE item_id = '{id}'")), 0);
+    assert_eq!(read::<i64>(db, &format!("SELECT count(*) FROM bookmark WHERE item_id = '{id}'")), 0);
+    assert_eq!(read::<String>(db, "SELECT group_concat(id || ':' || media_file_id) FROM playlist_tracks"), format!("1:{one}"), "renumbered");
+    assert_eq!(read::<i64>(db, "SELECT song_count FROM playlist WHERE id = 'pl1'"), 1);
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM album WHERE name = 'Second'"), 0, "the empty album is collected");
+    // `always` deletes on a quick scan too
+    fs::remove_file(s.music.join("Ann/First/02 - Two.mp3")).unwrap();
+    let r = scan_with(&s, false, &[], &cfg("always"));
+    assert_eq!(r.purged_missing, 1);
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM media_file WHERE title = 'Two'"), 0);
     fs::remove_dir_all(&s.dir).ok();
 }
 
@@ -635,8 +672,15 @@ fn the_command_refuses_another_music_folder_and_other_pid_settings() {
     fs::write(&toml, "[PID]\nAlbum = \"album_legacy\"\n").unwrap();
     let err = cli(&["--db", &db, "--music", &music, "--full", "--config", &toml.to_string_lossy()]).unwrap_err();
     assert!(err.contains("PIDAlbum") && err.contains("--allow-pid-change"), "{err}");
-    let err = cli(&["--db", &db, "--music", &music]).unwrap_err();
-    assert!(err.contains("--full"), "{err}");
+    // targets Navidrome would take otherwise than as written: refused
+    for target in ["../elsewhere", "Ann/", "./Ann", "Ann//First"] {
+        let err = cli(&["--db", &db, "--music", &music, "--target", target]).unwrap_err();
+        assert!(err.contains("give the folder as Navidrome takes it"), "{target}: {err}");
+    }
+    // an invalid PurgeMissing, with which Navidrome does not start
+    fs::write(&toml, "[Scanner]\nPurgeMissing = \"Always\"\n").unwrap();
+    let err = cli(&["--db", &db, "--music", &music, "--config", &toml.to_string_lossy()]).unwrap_err();
+    assert!(err.contains("invalid Scanner.PurgeMissing"), "{err}");
     // no copy is made in the music folder, and a copy moved there is not scanned (its -wal and -shm would change it)
     let inside = s.music.join("copy.db");
     assert!(make_copy(&s.source, &inside).unwrap_err().contains("music folder"));
@@ -804,5 +848,284 @@ fn a_dangling_link_is_skipped_as_go_skips_it_and_a_link_out_of_the_library_is_no
     let out = cli(&["--db", &db, "--music", &music, "--full"]).unwrap();
     assert_eq!(out.1, 1, "{}", out.0);
     assert!(out.0.contains("not followed"), "{}", out.0);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// Every column of a table's rows, in a stable order: what a scan that changes nothing must leave as it was.
+fn dump(db: &Path, table: &str, order: &str) -> Vec<String> {
+    let conn = Connection::open(db).unwrap();
+    let mut stmt = conn.prepare(&format!("SELECT * FROM {table} ORDER BY {order}")).unwrap();
+    let n = stmt.column_count();
+    let rows = stmt
+        .query_map([], |r| {
+            let cells: Vec<String> = (0..n).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect();
+            Ok(cells.join("|"))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    drop(stmt);
+    conn.close().unwrap();
+    rows
+}
+
+fn set_mtime(path: &Path, t: std::time::SystemTime) {
+    fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(t).unwrap();
+}
+
+/// A quick scan of a library that did not change writes the scan's own bookkeeping only: no folder, track, album or
+/// artist row changes, and no garbage collection, statistics or totals (Go's `changesDetected` stays false).
+#[test]
+fn a_quick_scan_of_an_unchanged_library_changes_nothing_else() {
+    let s = setup("quick-unchanged");
+    scan(&s);
+    let db = &s.copy;
+    exec(db, "UPDATE property SET value = '0' WHERE id = 'DBAnalyzePending'; UPDATE library SET total_songs = 999");
+    let tables =
+        [("folder", "id"), ("media_file", "id"), ("album", "id"), ("artist", "id"), ("library_artist", "artist_id"), ("artwork_queue", "item_kind, item_id")];
+    let before: Vec<Vec<String>> = tables.iter().map(|(t, o)| dump(db, t, o)).collect();
+    let r = scan_with(&s, false, &[], &ScannerConfig::default());
+    assert!(!r.changes_detected && !r.full);
+    assert_eq!((r.folders_scanned, r.tracks_updated, r.tracks_inserted), (0, 0, 0));
+    let after: Vec<Vec<String>> = tables.iter().map(|(t, o)| dump(db, t, o)).collect();
+    assert_eq!(before, after);
+    assert_eq!(read::<String>(db, "SELECT value FROM property WHERE id = 'LastScanType'"), "quick");
+    assert_eq!(read::<String>(db, "SELECT value FROM property WHERE id = 'DBAnalyzePending'"), "0", "no changes: ANALYZE is not marked pending");
+    assert_eq!(read::<i64>(db, "SELECT total_songs FROM library"), 999, "no changes: the totals are not refreshed");
+    assert_eq!(read::<String>(db, "SELECT last_scan_started_at FROM library"), sonus_server::gotime::ZERO);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// In a folder whose hash changed, a quick scan reads only the files not stored, newer than their row, or missing: a
+/// file whose tags changed but whose time did not keeps its row, as in Go.
+#[test]
+fn a_quick_scan_reads_only_new_newer_or_missing_files() {
+    let s = setup("quick-files");
+    scan(&s);
+    let db = &s.copy;
+    let one = s.music.join("Ann/First/01 - One.mp3");
+    let kept = fs::metadata(&one).unwrap().modified().unwrap();
+    put(&s.music, "Ann/First/01 - One.mp3", &mp3("One (new tags)", "Ann", "First", "1"));
+    set_mtime(&one, kept);
+    let two = s.music.join("Ann/First/02 - Two.mp3");
+    put(&s.music, "Ann/First/02 - Two.mp3", &mp3("Two (new tags)", "Ann", "First", "2"));
+    set_mtime(&two, fs::metadata(&two).unwrap().modified().unwrap() + std::time::Duration::from_secs(5));
+    put(&s.music, "Ann/First/03 - Four.mp3", &mp3("Four", "Ann", "First", "3"));
+    exec(db, "UPDATE property SET value = '0' WHERE id = 'DBAnalyzePending'");
+    let r = scan_with(&s, false, &[], &ScannerConfig::default());
+    assert!(r.changes_detected);
+    assert_eq!((r.folders_scanned, r.files_unchanged, r.tracks_updated, r.tracks_inserted), (1, 1, 1, 1), "{r:?}");
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM media_file WHERE title = 'One'"), 1, "not read again: same time");
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM media_file WHERE title = 'Two (new tags)'"), 1);
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM media_file WHERE title = 'Four'"), 1);
+    assert_eq!(read::<String>(db, "SELECT value FROM property WHERE id = 'DBAnalyzePending'"), "1", "changes mark ANALYZE pending");
+    // a full scan reads it all
+    scan(&s);
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM media_file WHERE title = 'One (new tags)'"), 1);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// A quick scan does not store a new empty folder (Go: "Skipping new empty folder"); its parent, no longer anyone's
+/// parent, is then collected. A full scan stores both, and the collector removes only the last link.
+#[test]
+fn a_quick_scan_does_not_store_a_new_empty_folder() {
+    let s = setup("quick-empty");
+    scan(&s);
+    let db = &s.copy;
+    fs::create_dir_all(s.music.join("Ann/E1/E2")).unwrap();
+    let r = scan_with(&s, false, &[], &ScannerConfig::default());
+    assert_eq!(r.folders_new_empty_skipped, 1);
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM folder WHERE name IN ('E1', 'E2')"), 0);
+    scan(&s);
+    assert_eq!(read::<String>(db, "SELECT group_concat(name) FROM folder WHERE name IN ('E1', 'E2')"), "E1");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// A quick scan queues what it read afresh (`Enqueue`: a queued item's retries start over); a full scan only fills
+/// gaps (`EnqueueIfMissing`).
+#[test]
+fn a_quick_scan_queues_artwork_afresh_where_a_full_scan_fills_gaps() {
+    let s = setup("quick-queue");
+    scan(&s);
+    let db = &s.copy;
+    let album: String = read(db, "SELECT id FROM album WHERE name = 'First'");
+    exec(db, "UPDATE artwork_queue SET attempts = 3");
+    put(&s.music, "Ann/First/03 - Four.mp3", &mp3("Four", "Ann", "First", "3"));
+    scan_with(&s, false, &[], &ScannerConfig::default());
+    let attempts = |id: &str| -> i64 { read(db, &format!("SELECT attempts FROM artwork_queue WHERE item_kind = 'al' AND item_id = '{id}'")) };
+    assert_eq!(attempts(&album), 0, "queued afresh");
+    let other: String = read(db, "SELECT id FROM album WHERE name = 'Second'");
+    assert_eq!(attempts(&other), 3, "a folder the quick scan did not read");
+    exec(db, "UPDATE artwork_queue SET attempts = 3");
+    scan(&s);
+    assert_eq!(attempts(&album), 3, "a full scan does not reset a queued item");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// A selective scan walks its targets only: changes elsewhere wait, and only folders in the targets are marked missing.
+#[test]
+fn a_selective_scan_only_sees_its_targets() {
+    let s = setup("selective");
+    scan(&s);
+    let db = &s.copy;
+    fs::remove_file(s.music.join("Bob/Second/01 - Three.mp3")).unwrap();
+    put(&s.music, "Ann/First/03 - Four.mp3", &mp3("Four", "Ann", "First", "3"));
+    let r = scan_with(&s, false, &["Ann"], &ScannerConfig::default());
+    assert_eq!(read::<String>(db, "SELECT value FROM property WHERE id = 'LastScanType'"), "quick-selective");
+    assert_eq!(r.scan_type, "quick-selective");
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM media_file WHERE title = 'Four'"), 1);
+    assert_eq!(read::<i64>(db, "SELECT missing FROM media_file WHERE title = 'Three'"), 0, "outside the target: not seen yet");
+    scan_with(&s, false, &["Bob/Second"], &ScannerConfig::default());
+    assert_eq!(read::<i64>(db, "SELECT missing FROM media_file WHERE title = 'Three'"), 1);
+    // a target folder that is gone: it and the folders below it are marked missing
+    fs::remove_dir_all(s.music.join("Bob")).unwrap();
+    let r = scan_with(&s, false, &["Bob"], &ScannerConfig::default());
+    assert_eq!(r.folders_marked_missing, 2, "{r:?}");
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM folder WHERE missing = 1"), 2);
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM folder WHERE missing = 0 AND name = 'Ann'"), 1);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// A quick scan asked while a full scan is unfinished resumes it as a full one, ANALYZE marked pending first.
+#[test]
+fn a_quick_scan_resumes_an_interrupted_full_scan_as_full() {
+    let s = setup("quick-resume");
+    scan(&s);
+    let db = &s.copy;
+    exec(
+        db,
+        "UPDATE library SET full_scan_in_progress = 1, last_scan_started_at = '2000-01-01 00:00:00+00:00'; UPDATE property SET value = '0' WHERE id = 'DBAnalyzePending'",
+    );
+    let r = scan_with(&s, false, &[], &ScannerConfig::default());
+    assert!(r.full && r.resumed, "{r:?}");
+    assert!(!r.changes_detected, "nothing to redo: the pending mark below is the one made before the scan");
+    assert_eq!(read::<String>(db, "SELECT value FROM property WHERE id = 'LastScanType'"), "full");
+    assert_eq!(read::<String>(db, "SELECT value FROM property WHERE id = 'DBAnalyzePending'"), "1");
+    assert_eq!(read::<i64>(db, "SELECT full_scan_in_progress FROM library"), 0);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// A quick scan refreshes the statistics of the artists it wrote only (`RefreshStats(false)`); a full one all of them.
+#[test]
+fn a_quick_scan_refreshes_the_statistics_of_the_artists_it_wrote() {
+    let s = setup("quick-stats");
+    scan(&s);
+    let db = &s.copy;
+    let bob: String = read(db, "SELECT id FROM artist WHERE name = 'Bob'");
+    let ann: String = read(db, "SELECT id FROM artist WHERE name = 'Ann'");
+    exec(db, &format!("UPDATE library_artist SET stats = '{{\"stale\":1}}' WHERE artist_id IN ('{bob}', '{ann}')"));
+    put(&s.music, "Ann/First/03 - Four.mp3", &mp3("Four", "Ann", "First", "3"));
+    scan_with(&s, false, &[], &ScannerConfig::default());
+    let stats = |id: &str| -> String { read(db, &format!("SELECT stats FROM library_artist WHERE artist_id = '{id}'")) };
+    assert_ne!(stats(&ann), "{\"stale\":1}");
+    assert_eq!(stats(&bob), "{\"stale\":1}", "not written by this quick scan");
+    scan(&s);
+    assert_ne!(stats(&bob), "{\"stale\":1}");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// Go's artwork prune (`core/artwork/prune.go`: `PurgeDanglingItems`, `PurgeDangling`) deletes the artwork state of
+/// entities it cannot find. Running it over and over while a Rust scan writes (as Go's worker does, not knowing a Rust
+/// scan runs: `docs/scanner.md` §5.2), no album or artist that exists before and after the scan loses its state: the
+/// scan never leaves one absent between its transactions.
+#[test]
+fn artwork_prune_during_a_scan_never_loses_a_present_album_s_state() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let s = setup("prune");
+    for i in 0..40 {
+        put(&s.music, &format!("Cara/Album {i:02}/01 - Song.mp3"), &mp3("Song", "Cara", &format!("Album {i:02}"), "1"));
+    }
+    scan(&s);
+    let db = s.copy.clone();
+    // Go's worker has resolved every album, artist and track
+    for (kind, table) in [("al", "album"), ("ar", "artist"), ("mf", "media_file")] {
+        exec(
+            &db,
+            &format!(
+                "INSERT INTO item_artwork (item_kind, item_id, image_type, hash, attempted_at, updated_at) SELECT '{kind}', id, 'primary', 'h', '2026-01-01', '2026-01-01' FROM {table}"
+            ),
+        );
+    }
+    let ids = |table: &str| -> Vec<String> { dump(&db, &format!("(SELECT id FROM {table})"), "id") };
+    let (albums_before, artists_before) = (ids("album"), ids("artist"));
+    // the library changes: an album renamed (a new id), tracks moved, one removed, every folder read again (full)
+    put(&s.music, "Ann/First/01 - One.mp3", &mp3("One", "Ann", "First (Deluxe)", "1"));
+    put(&s.music, "Cara/Album 02/01 - Song.mp3", &mp3("Song", "Cara", "Album 02 (Remastered)", "1"));
+    fs::rename(s.music.join("Cara/Album 00/01 - Song.mp3"), s.music.join("Cara/Album 01/02 - Song.mp3")).unwrap();
+    fs::remove_file(s.music.join("Bob/Second/01 - Three.mp3")).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let prunes = Arc::new(AtomicUsize::new(0));
+    let pruner = {
+        let (db, stop, prunes) = (db.clone(), stop.clone(), prunes.clone());
+        std::thread::spawn(move || {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("PRAGMA busy_timeout = 10000;").unwrap();
+            while !stop.load(Ordering::SeqCst) {
+                for table in ["item_artwork", "artwork_queue"] {
+                    for (kind, owner) in [("al", "album"), ("ar", "artist"), ("pl", "playlist"), ("mf", "media_file")] {
+                        conn.execute(&format!("DELETE FROM {table} WHERE (item_kind = ?1 AND item_id NOT IN (SELECT id FROM {owner}))"), [kind]).unwrap();
+                    }
+                }
+                prunes.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    };
+    // the scan on its own connection (the guard's exclusive lock would keep the pruner out), in WAL mode as Go keeps it
+    let mut conn = Connection::open(&db).unwrap();
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000;").unwrap();
+    let during = prunes.load(Ordering::SeqCst);
+    let cfg = ScannerConfig::default();
+    run_scan(&mut conn, &ScanOptions { music: &s.music, full: true, targets: &[], cfg: &cfg, threads: 2, go_reads_dff: false, folder_hashes_from_go: false })
+        .unwrap();
+    let ran = prunes.load(Ordering::SeqCst) - during;
+    stop.store(true, Ordering::SeqCst);
+    pruner.join().unwrap();
+    conn.close().unwrap();
+    assert!(ran > 0, "the prune ran while the scan did");
+
+    let (albums_after, artists_after) = (ids("album"), ids("artist"));
+    let with_state = |kind: &str| -> Vec<String> { dump(&db, &format!("(SELECT item_id AS id FROM item_artwork WHERE item_kind = '{kind}')"), "id") };
+    let (album_state, artist_state) = (with_state("al"), with_state("ar"));
+    for id in albums_before.iter().filter(|a| albums_after.contains(a)) {
+        assert!(album_state.contains(id), "album {id} lost its artwork state");
+    }
+    for id in artists_before.iter().filter(|a| artists_after.contains(a)) {
+        assert!(artist_state.contains(id), "artist {id} lost its artwork state");
+    }
+    assert!(albums_before.iter().any(|a| !albums_after.contains(a)), "an album went away (its state may go too)");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// A stored path that is not UTF-8 (Go stores the bytes of such a name) never stops a quick scan of its folder.
+#[test]
+fn a_quick_scan_reads_a_stored_path_that_is_not_utf8() {
+    let s = setup("quick-bytes");
+    scan(&s);
+    let db = &s.copy;
+    exec(
+        db,
+        "CREATE TEMP TABLE t AS SELECT * FROM media_file WHERE title = 'One';
+         UPDATE t SET id = 'bytes00000000000000001', path = CAST(X'416E6E2F46697273742FFF2E6D7033' AS TEXT), title = 'Bytes';
+         INSERT INTO media_file SELECT * FROM t;",
+    );
+    put(&s.music, "Ann/First/03 - Four.mp3", &mp3("Four", "Ann", "First", "3"));
+    let r = scan_with(&s, false, &[], &ScannerConfig::default());
+    assert_eq!(r.tracks_inserted, 1);
+    assert_eq!(read::<i64>(db, "SELECT missing FROM media_file WHERE id = 'bytes00000000000000001'"), 1, "not on disk under that name");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// An absolute target is made relative to the music folder as written, so a folder deleted since is still a target.
+#[test]
+fn an_absolute_target_to_a_deleted_folder_marks_it_missing() {
+    let s = setup("target-gone");
+    scan(&s);
+    fs::remove_dir_all(s.music.join("Bob")).unwrap();
+    let gone = s.music.join("Bob");
+    let out = cli(&["--db", &s.copy.to_string_lossy(), "--music", &s.music.to_string_lossy(), "--target", &gone.to_string_lossy()]).unwrap();
+    assert_eq!(out.1, 0, "{}", out.0);
+    assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM folder WHERE missing = 1"), 2);
     fs::remove_dir_all(&s.dir).ok();
 }

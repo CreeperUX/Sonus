@@ -175,7 +175,7 @@ fn dispatch_by_ext<R: Read + Seek>(reader: &mut R, ext: &str, file_len: u64) -> 
         "spx" => lofty_reader::parse_speex(reader),
         "wav" => lofty_reader::parse_wav(reader, file_len),
         "aiff" | "aif" | "aifc" => lofty_reader::parse_aiff(reader, file_len),
-        "ape" => lofty_reader::parse_ape(reader),
+        "ape" => lofty_reader::parse_ape(reader, file_len),
         "wv" | "wvp" => lofty_reader::parse_wavpack(reader),
         "mpc" => lofty_reader::parse_mpc(reader),
         "aac" => lofty_reader::parse_aac(reader, file_len),
@@ -220,7 +220,7 @@ fn sniff_and_parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Extr
         return lofty_reader::parse_aiff(reader, file_len).ok();
     }
     if head.len() >= 4 && &head[0..4] == b"MAC " {
-        return lofty_reader::parse_ape(reader).ok();
+        return lofty_reader::parse_ape(reader, file_len).ok();
     }
     if head.len() >= 4 && &head[0..4] == b"wvpk" {
         return lofty_reader::parse_wavpack(reader).ok();
@@ -552,9 +552,9 @@ pub fn read_trailing_ape_and_id3v1<R: Read + Seek>(reader: &mut R, file_len: u64
             let flags = u32::from_le_bytes([footer[20], footer[21], footer[22], footer[23]]);
             let has_header = (flags & (1 << 31)) != 0;
 
-            if tag_size >= 32 && tag_size <= audio_end && tag_size as usize <= MAX_TAG_ALLOCATION && item_count as usize <= MAX_CHUNKS {
+            if tag_size >= 32 && tag_size <= audio_end && item_count as usize <= MAX_CHUNKS {
                 let items_start = audio_end - tag_size;
-                let items_len = (tag_size - 32) as usize;
+                let items_len = tag_size - 32;
                 let total_ape_len = tag_size + if has_header { 32 } else { 0 };
                 if total_ape_len <= audio_end {
                     audio_end -= total_ape_len;
@@ -562,11 +562,7 @@ pub fn read_trailing_ape_and_id3v1<R: Read + Seek>(reader: &mut R, file_len: u64
                     audio_end = items_start;
                 }
                 if reader.seek(SeekFrom::Start(items_start)).is_ok() {
-                    let mut buf = vec![0u8; items_len];
-                    if reader.read_exact(&mut buf).is_ok() {
-                        ape_items = item_count > 0;
-                        parse_ape_items(&buf, item_count, tags, has_picture);
-                    }
+                    ape_items = stream_ape_items(reader, items_start, items_len, item_count, tags, has_picture) > 0;
                 }
             }
         }
@@ -580,44 +576,97 @@ pub fn read_trailing_ape_and_id3v1<R: Read + Seek>(reader: &mut R, file_len: u64
     audio_end
 }
 
-fn parse_ape_items(buf: &[u8], item_count: u32, tags: &mut RawTags, has_picture: &mut bool) {
-    let mut pos = 0usize;
+/// The items of an APEv2 tag (`len` bytes from `start`), read one by one. A binary item is never read: a picture's
+/// presence is noted (TagLib reads it whole, Go stores only that it is there, `has_cover_art`). Text values are read
+/// while they fit within `MAX_TAG_ALLOCATION` together (the limit, decision 6e). An item whose key TagLib refuses
+/// (`isKeyValid`: 2 to 255 printable ASCII characters, not `ID3`, `TAG`, `OGGS` or `MP+`) is skipped and does not count.
+/// How many items TagLib keeps (none: its tag is empty, and its ID3v1 fallback applies).
+fn stream_ape_items<R: Read + Seek>(reader: &mut R, start: u64, len: u64, item_count: u32, tags: &mut RawTags, has_picture: &mut bool) -> u32 {
+    let end = start.saturating_add(len);
+    let mut pos = start;
+    let mut held = 0usize;
+    let mut seen = 0u32;
     for _ in 0..item_count {
-        if pos + 9 > buf.len() {
+        if pos + 9 > end {
             break;
         }
-        let val_size = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
-        let flags = u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
+        let mut head = [0u8; 8];
+        if reader.read_exact(&mut head).is_err() {
+            break;
+        }
+        let val_size = u64::from(u32::from_le_bytes([head[0], head[1], head[2], head[3]]));
+        let flags = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
         pos += 8;
-        let Some(nul_rel) = buf[pos..].iter().position(|&b| b == 0) else {
-            break;
-        };
-        let key_bytes = &buf[pos..pos + nul_rel];
-        pos += nul_rel + 1;
-        if pos.saturating_add(val_size) > buf.len() {
+        // the key, up to its NUL
+        let mut key = Vec::new();
+        loop {
+            let mut b = [0u8; 1];
+            if pos >= end || reader.read_exact(&mut b).is_err() {
+                return seen;
+            }
+            pos += 1;
+            if b[0] == 0 {
+                break;
+            }
+            if key.len() < 256 {
+                key.push(b[0]);
+            }
+        }
+        if pos.saturating_add(val_size) > end {
             break;
         }
-        let val_bytes = &buf[pos..pos + val_size];
-        pos += val_size;
-
-        let Ok(key_str) = std::str::from_utf8(key_bytes) else {
-            continue;
-        };
-        let key_lower = key_str.to_lowercase();
-        let item_type = (flags >> 1) & 3;
-        if item_type == 1 {
-            // Binary item
-            if key_lower.starts_with("cover art") && !val_bytes.is_empty() {
+        let valid_key = ape_key_valid(&key);
+        if valid_key {
+            seen += 1;
+        }
+        let binary = (flags >> 1) & 3 == 1;
+        if valid_key && !binary && held.saturating_add(val_size as usize) <= MAX_TAG_ALLOCATION {
+            let mut val = vec![0u8; val_size as usize];
+            if reader.read_exact(&mut val).is_err() {
+                break;
+            }
+            held += val.len();
+            apply_ape_item(&key, flags, &val, tags, has_picture);
+        } else {
+            if valid_key && binary && val_size > 0 && String::from_utf8_lossy(&key).to_lowercase().starts_with("cover art") {
                 *has_picture = true;
             }
-            continue;
+            if reader.seek(SeekFrom::Current(val_size as i64)).is_err() {
+                break;
+            }
         }
-        if item_type == 0 || item_type == 2 {
-            let text = String::from_utf8_lossy(val_bytes);
-            for part in text.split('\0') {
-                if !part.is_empty() {
-                    emit_ape_key_value(&key_lower, part, tags);
-                }
+        pos += val_size;
+    }
+    seen
+}
+
+/// TagLib's `APE::Item::isKeyValid` with the tag's length check: 2 to 255 characters, each printable ASCII (space to
+/// `~`), and none of `ID3`, `TAG`, `OGGS`, `MP+` (any case).
+fn ape_key_valid(key: &[u8]) -> bool {
+    (2..=255).contains(&key.len())
+        && key.iter().all(|b| (0x20..=0x7e).contains(b))
+        && !["ID3", "TAG", "OGGS", "MP+"].iter().any(|k| key.eq_ignore_ascii_case(k.as_bytes()))
+}
+
+/// One APEv2 item: a picture's presence, or a text item's values as TagLib's property map has them.
+fn apply_ape_item(key_bytes: &[u8], flags: u32, val_bytes: &[u8], tags: &mut RawTags, has_picture: &mut bool) {
+    let Ok(key_str) = std::str::from_utf8(key_bytes) else {
+        return;
+    };
+    let key_lower = key_str.to_lowercase();
+    let item_type = (flags >> 1) & 3;
+    if item_type == 1 {
+        // Binary item
+        if key_lower.starts_with("cover art") && !val_bytes.is_empty() {
+            *has_picture = true;
+        }
+        return;
+    }
+    if item_type == 0 || item_type == 2 {
+        let text = String::from_utf8_lossy(val_bytes);
+        for part in text.split('\0') {
+            if !part.is_empty() {
+                emit_ape_key_value(&key_lower, part, tags);
             }
         }
     }
@@ -638,6 +687,19 @@ pub fn emit_ape_key_value(key_lower: &str, value: &str, tags: &mut RawTags) {
     }
 }
 
+/// `wcstol(text, 10)` of the year field: leading white space, an optional sign, the digits up to the first other
+/// character; 0 when there are none.
+fn id3v1_year(text: &str) -> i64 {
+    let t = text.trim_start();
+    let (sign, digits) = match t.as_bytes().first() {
+        Some(b'-') => (-1, &t[1..]),
+        Some(b'+') => (1, &t[1..]),
+        _ => (1, t),
+    };
+    let n: i64 = digits.bytes().take_while(u8::is_ascii_digit).fold(0, |acc, d| acc * 10 + i64::from(d - b'0'));
+    sign * n
+}
+
 fn apply_raw_id3v1(buf: &[u8; 128], tags: &mut RawTags) {
     let trim_latin1 = |slice: &[u8]| -> String {
         let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
@@ -654,7 +716,12 @@ fn apply_raw_id3v1(buf: &[u8; 128], tags: &mut RawTags) {
     set_if_absent(tags, &["title", "tit2"], "title", trim_latin1(&buf[3..33]));
     set_if_absent(tags, &["artist", "tpe1"], "artist", trim_latin1(&buf[33..63]));
     set_if_absent(tags, &["album", "talb"], "album", trim_latin1(&buf[63..93]));
-    set_if_absent(tags, &["date", "tdrc", "year", "releasedate"], "date", trim_latin1(&buf[93..97]));
+    // TagLib's year is an int (`String::toInt`, as `wcstol`: leading digits after an optional sign), and
+    // `Tag::properties` writes DATE only when it is not 0, as that number: "0000" gives none, "0099" gives "99".
+    let year = id3v1_year(&trim_latin1(&buf[93..97]));
+    if year != 0 {
+        set_if_absent(tags, &["date", "tdrc", "year", "releasedate"], "date", year.to_string());
+    }
     let comment_end = if buf[125] == 0 && buf[126] != 0 {
         set_if_absent(tags, &["tracknumber", "trck", "track"], "tracknumber", buf[126].to_string());
         125

@@ -193,8 +193,9 @@ fn affected_album_ids(conn: &Connection, ids: Option<&[String]>) -> rusqlite::Re
     Ok(found)
 }
 
-/// `DeleteAllMissing` / `DeleteMissing`: only rows marked missing, whatever the ids name.
-fn delete_missing_rows(tx: &Transaction, ids: Option<&[String]>) -> rusqlite::Result<u64> {
+/// `DeleteAllMissing` / `DeleteMissing`: only rows marked missing, whatever the ids name (the scanner's
+/// `Scanner.PurgeMissing` deletes them all, as Go's phase 2 does).
+pub(crate) fn delete_missing_rows(tx: &Transaction, ids: Option<&[String]>) -> rusqlite::Result<u64> {
     match ids {
         None => Ok(tx.execute("DELETE FROM media_file WHERE missing = 1", [])? as u64),
         Some(ids) => {
@@ -210,33 +211,67 @@ fn delete_missing_rows(tx: &Transaction, ids: Option<&[String]>) -> rusqlite::Re
 
 // ------------------------------------------------------------ GC
 
+/// Where the GC runs its statements: the server's pool, each `write` its own `BEGIN IMMEDIATE` transaction; or a
+/// scan's one transaction, every `write` inside it (`scanner::write::InOne`).
+pub trait Store {
+    fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, DbError>;
+    fn write<T>(&self, f: impl FnOnce(&Transaction) -> rusqlite::Result<T>) -> Result<T, DbError>;
+}
+
+impl Store for Db {
+    fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, DbError> {
+        self.read_blocking(f)
+    }
+
+    fn write<T>(&self, f: impl FnOnce(&Transaction) -> rusqlite::Result<T>) -> Result<T, DbError> {
+        self.write_blocking(f)
+    }
+}
+
+/// What the GC removed: rows deleted per step, and the playlists that lost tracks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcCounts {
+    pub albums: usize,
+    pub artists: usize,
+    pub folders: usize,
+    pub annotations: usize,
+    pub bookmarks: usize,
+    pub tags: usize,
+    pub playlists: usize,
+}
+
 /// `SQLStore.GC` without library scoping, in its order; the first failing step ends it.
 fn gc(db: &Db, data_folder: &Path) -> Result<(), DbError> {
-    step("purge empty albums", || db.write_blocking(|tx| exec(tx, "DELETE FROM album WHERE id not in (select distinct(album_id) from media_file)")))?;
-    let images = step("purge empty artists", || db.write_blocking(purge_empty_artists))?;
+    gc_with(db, &mut |filename| remove_artist_image(data_folder, filename)).map(|_| ())
+}
+
+/// `SQLStore.GC` in its order, each step its own transaction; the first failing step ends it. `artist_image` gets the
+/// uploaded image of each artist purged, once its row is gone: the server removes the file, a scan into a copy only
+/// lists it. (Go's scanner runs the same steps inside one transaction: the scan's store gives every step that one.)
+pub fn gc_with<S: Store>(store: &S, artist_image: &mut dyn FnMut(&str)) -> Result<GcCounts, DbError> {
+    let albums =
+        step("purge empty albums", || store.write(|tx| tx.execute("DELETE FROM album WHERE id not in (select distinct(album_id) from media_file)", [])))?;
+    let (images, artists) = step("purge empty artists", || store.write(purge_empty_artists))?;
     if !images.is_empty() {
         debug!(total_images = images.len(), "Cleaning up artist images");
         for filename in &images {
-            remove_artist_image(data_folder, filename);
+            artist_image(filename);
         }
     }
-    step("mark missing artists", || db.write_blocking(|tx| exec(tx, MARK_MISSING_ARTISTS)))?;
-    step("purge empty folders", || db.write_blocking(|tx| exec(tx, PURGE_EMPTY_FOLDERS)))?;
+    step("mark missing artists", || store.write(|tx| exec(tx, MARK_MISSING_ARTISTS)))?;
+    let folders = step("purge empty folders", || store.write(|tx| tx.execute(PURGE_EMPTY_FOLDERS, [])))?;
+    let mut annotations = 0;
     for table in ["album", "artist", "media_file", "playlist"] {
-        step(&format!("clean {table} annotations"), || {
-            db.write_blocking(|tx| {
-                tx.execute(&format!("DELETE FROM annotation WHERE item_type = ?1 AND item_id not in (select id from {table})"), [table]).map(|_| ())
-            })
+        annotations += step(&format!("clean {table} annotations"), || {
+            store.write(|tx| tx.execute(&format!("DELETE FROM annotation WHERE item_type = ?1 AND item_id not in (select id from {table})"), [table]))
         })?;
     }
-    step("clean media file bookmarks", || {
-        db.write_blocking(|tx| {
-            tx.execute("DELETE FROM bookmark WHERE item_type = ?1 AND item_id not in (select id from media_file)", ["media_file"]).map(|_| ())
-        })
+    let bookmarks = step("clean media file bookmarks", || {
+        store.write(|tx| tx.execute("DELETE FROM bookmark WHERE item_type = ?1 AND item_id not in (select id from media_file)", ["media_file"]))
     })?;
-    step("purge non used tags", || db.write_blocking(|tx| exec(tx, PURGE_UNUSED_TAGS)))?;
-    step("remove orphan playlist tracks", || remove_orphan_playlist_tracks(db))?;
-    Ok(())
+    let tags = step("purge non used tags", || store.write(|tx| tx.execute(PURGE_UNUSED_TAGS, [])))?;
+    let playlists = step("remove orphan playlist tracks", || remove_orphan_playlist_tracks(store))?;
+    Ok(GcCounts { albums, artists, folders, annotations, bookmarks, tags, playlists })
 }
 
 /// One GC step, timed and logged as Navidrome's `trace` does.
@@ -282,8 +317,8 @@ const PURGE_UNUSED_TAGS: &str = "DELETE FROM tag WHERE
 	  and key = 'id')";
 
 /// `artistRepository.purgeEmpty`: the artists no album credits any more, deleted; their uploaded images' names, for
-/// the files to be removed once the rows are gone.
-fn purge_empty_artists(tx: &Transaction) -> rusqlite::Result<Vec<String>> {
+/// the files to be removed once the rows are gone, and how many were deleted.
+fn purge_empty_artists(tx: &Transaction) -> rusqlite::Result<(Vec<String>, usize)> {
     const ORPHAN: &str = "id not in (select artist_id from album_artists)";
     let images: Vec<String> = tx
         .prepare(&format!("SELECT uploaded_image FROM artist WHERE {ORPHAN} AND uploaded_image != ''"))?
@@ -293,7 +328,7 @@ fn purge_empty_artists(tx: &Transaction) -> rusqlite::Result<Vec<String>> {
     if purged > 0 {
         debug!(total_deleted = purged, "Purged empty artists");
     }
-    Ok(images)
+    Ok((images, purged))
 }
 
 /// Best-effort removal of a purged artist's uploaded image, `model.UploadedImagePath(consts.EntityArtist, filename)`:
@@ -350,9 +385,9 @@ fn is_plain_file_name(name: &str) -> bool {
 
 /// `playlistRepository.removeOrphans`: each playlist that holds tracks no longer in `media_file` loses them, is
 /// renumbered, has its cover queued and its counters refreshed (one transaction per playlist; Navidrome stops at the
-/// first playlist that fails, keeping the ones done before it).
-fn remove_orphan_playlist_tracks(db: &Db) -> Result<(), DbError> {
-    let playlists: Vec<(String, String)> = db.read_blocking(|conn| {
+/// first playlist that fails, keeping the ones done before it). How many playlists lost tracks.
+fn remove_orphan_playlist_tracks<S: Store>(store: &S) -> Result<usize, DbError> {
+    let playlists: Vec<(String, String)> = store.read(|conn| {
         conn.prepare(
             "SELECT playlist_tracks.playlist_id AS id, p.name FROM playlist_tracks JOIN playlist p ON playlist_tracks.playlist_id = p.id \
              LEFT JOIN media_file mf ON playlist_tracks.media_file_id = mf.id WHERE mf.id IS NULL GROUP BY playlist_tracks.playlist_id",
@@ -360,9 +395,10 @@ fn remove_orphan_playlist_tracks(db: &Db) -> Result<(), DbError> {
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect()
     })?;
+    let count = playlists.len();
     for (id, name) in playlists {
         debug!(id, name, "Cleaning-up orphan tracks from playlist");
-        db.write_blocking(|tx| {
+        store.write(|tx| {
             let deleted = tx.execute("DELETE FROM playlist_tracks WHERE (media_file_id not in (select id from media_file) AND playlist_id = ?1)", [&id])?;
             if deleted == 0 {
                 return Err(failure(format!("deleting orphan tracks from playlist {name}: none deleted")));
@@ -371,7 +407,7 @@ fn remove_orphan_playlist_tracks(db: &Db) -> Result<(), DbError> {
             renumber(tx, &id)
         })?;
     }
-    Ok(())
+    Ok(count)
 }
 
 /// `playlistRepository.renumber`: positions 1, 2, … in their order (through negative numbers, so no two rows share
