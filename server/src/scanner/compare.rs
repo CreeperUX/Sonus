@@ -1766,7 +1766,7 @@ mod tests {
             "Album created_at: 3 carried from Go's database, 1 derived (new to Go, or Go's value did not parse); 1 carried values differ from the derivation (not a failure, listed below)"
         ));
         assert!(text.contains("  al1 (Copied) | stored=2001-01-01 00:00:00+00:00 | derived=2002-01-01 00:00:00+00:00"));
-        assert!(text.contains("--- Warnings about Go's database ---\n  X/01.mp3: Go's birth_time"), "{text}");
+        assert!(text.contains("--- Warnings about Go's database (showing up to 10 of 1) ---\n  X/01.mp3: Go's birth_time"), "{text}");
         assert!(!text.contains("--- Walk warnings ---"), "{text}");
         let json = report.to_json(ExitPolicy::Strict);
         assert_eq!((json["summary"]["times_carried_from_go"].as_u64(), json["summary"]["times_computed"].as_u64()), (Some(3), Some(2)));

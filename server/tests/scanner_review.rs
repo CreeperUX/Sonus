@@ -1762,15 +1762,18 @@ fn a_missing_row_and_a_duplicated_path_carry_as_go_matches_them() {
     assert_eq!((track_text(&keep, "Other/03.mp3", "birth_time"), track_text(&keep, "Other/03.mp3", "created_at")), (m1.into(), m2.into()));
     assert!(r["diffs"].as_array().unwrap().iter().any(|d| d["table"] == "media_file" && d["row"] == "Other/03.mp3" && d["severity"] == "FATAL"), "{r}");
     assert_eq!((track_text(&keep, "Album/01.dsf", "birth_time"), track_text(&keep, "Album/01.dsf", "created_at")), (first_birth, first_created));
-    // the times carried are the first row's, not the second's, and the duplicated path is itself a failure
-    assert_ne!(track_text(&keep, "Album/01.dsf", "created_at"), "2003-03-04 03:03:03+00:00");
-    assert!(
-        r["diffs"].as_array().unwrap().iter().any(|d| d["table"] == "media_file"
-            && d["row"].as_str().is_some_and(|row| row.contains("Album/01.dsf"))
-            && d["severity"] == "FATAL"
-            && d.to_string().contains("DUPLICATE")),
-        "{r}"
-    );
+    // the times carried are the first row's (the missing one), so the comparison shows the difference with Go's present
+    // row, whose times are the second's
+    for (column, go_value) in [("birth_time", "2003-03-03 03:03:03+00:00"), ("created_at", "2003-03-04 03:03:03+00:00")] {
+        assert!(
+            r["diffs"].as_array().unwrap().iter().any(|d| d["table"] == "media_file"
+                && d["row"] == "Album/01.dsf"
+                && d["column"] == column
+                && d["go"] == go_value
+                && d["severity"] == "COLUMN_DIFF"),
+            "{column}: {r}"
+        );
+    }
     let _ = fs::remove_dir_all(&root);
 }
 
