@@ -58,6 +58,26 @@ test('an expected difference is applied to A, and everything else still has to b
   EXPECTED.connectVersion2.apply({ status: 200, sha256: 'x' });
 });
 
+test('the admin API is expected at the end of the list, once, and nothing else is', () => {
+  const answer = (...more) => ({ status: 200, json: { 'subsonic-response': { status: 'ok', openSubsonicExtensions: [{ name: 'formPost', versions: [1] }, ...more] } } });
+  const go = answer(), rust = answer({ name: 'sonusAdmin', versions: [1] });
+  assert.equal(compare(go, rust, []).length, 1, 'without it, the lists differ');
+  EXPECTED.adminApi.apply(go);
+  assert.deepEqual(compare(go, rust, []), []);
+  EXPECTED.adminApi.apply(go);
+  assert.equal(go.json['subsonic-response'].openSubsonicExtensions.length, 2, 'added once');
+  // another version, or the extension in another place, still shows
+  const v2 = answer({ name: 'sonusAdmin', versions: [1, 2] }), first = answer();
+  first.json['subsonic-response'].openSubsonicExtensions.unshift({ name: 'sonusAdmin', versions: [1] });
+  assert.equal(compare(go, v2, []).length, 1);
+  assert.ok(compare(go, first, []).length > 0);
+  // answers without the list are left as they are
+  const error = { status: 200, json: { 'subsonic-response': { status: 'failed', error: { code: 40 } } } };
+  EXPECTED.adminApi.apply(error);
+  assert.deepEqual(error.json['subsonic-response'], { status: 'failed', error: { code: 40 } });
+  EXPECTED.adminApi.apply({ status: 200, sha256: 'x' });
+});
+
 test('who must answer: the Rust server for the methods it has taken over, in JSON, past the sign-in', () => {
   const ok = { json: { 'subsonic-response': { status: 'ok' } } };
   const failed = (code, message) => ({ json: { 'subsonic-response': { status: 'failed', error: { code, message } } } });

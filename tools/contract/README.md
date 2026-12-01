@@ -93,7 +93,7 @@ the Rust server running its own Navidrome, with the same settings.
 | the library's reads are answered by the Rust server | with Navidrome's log at debug level: nineteen requests to the eleven methods the Rust server has taken over (`ANSWERED_BY_RUST` in `diff.mjs`; errors and a random list among them) carry its mark (`X-Sonus-Answered: rust`, debug builds), Navidrome's bytes and the same player cookie name, and are not in the log of the Navidrome behind it, which shows one `ping` for the client (the player's registration) and the eight requests left to it (XML, `musicFolderId`, another method, a lyrics file beside the song, a disc's cover, the scan's status); the player's row is the same as the one Navidrome alone makes; the last access is written |
 | a player's settings count for the answers the Rust server gives | `ReportRealPath` turned on in the database while the servers run: the next `getSong` has the file's path on both, and the made-up path again when it is off (on Windows the Rust server leaves such a player's songs to Navidrome: checked that it does) |
 | signed in by the gateway, a request is to Navidrome what it was with credentials | the player cookie's name (after the user name as typed) and attributes, the player in `getNowPlaying`, the user's last access written, no user created by an unknown name |
-| Sonus Connect version 2: the session is kept across a restart | the extensions answer in JSON, JSONP and XML is Navidrome's but for `sonusConnect`'s version 2; two users' sessions are in the Rust server's own table 1.5 s after their last change (the server is then killed, so nothing is written at its end); the Rust server and Navidrome start again on the same data folder, tables included, without errors; both sessions are back with no active device, paused at their position, and play on from there |
+| Sonus Connect version 2: the session is kept across a restart | the extensions answer in JSON, JSONP and XML is Navidrome's but for `sonusConnect`'s version 2 and `sonusAdmin` at the end; two users' sessions are in the Rust server's own table 1.5 s after their last change (the server is then killed, so nothing is written at its end); the Rust server and Navidrome start again on the same data folder, tables included, without errors; both sessions are back with no active device, paused at their position, and play on from there |
 | a client cannot name itself a user | `Remote-User`, `X-Sonus-User`, `X-Sonus-User-000…` sent by a client: 10 without credentials, 40 with a wrong password, and beside the listener's own sign-in the request is still the listener's; the web UI's page signs nobody in |
 
 ## `/auth` on servers of their own: `auth-routes.test.mjs`
@@ -245,8 +245,9 @@ request again, later, is the one the Rust server answers from that cache.
 **Expected differences.** Where the Rust server is meant to answer differently from Navidrome alone, the difference
 is written down in `diff.mjs` (`EXPECTED`) and applied to Navidrome's answer before the comparison, so the two must
 then be the same and nothing else about that answer is hidden. `--go-vs-gateway` applies them and says so at the
-top of its output; `--go-vs-go` and `--a/--b` apply none. So far one: `getOpenSubsonicExtensions` lists
-`sonusConnect` as `[1, 2]` from the Rust server (it speaks version 2 itself), `[1]` from Navidrome alone.
+top of its output; `--go-vs-go` and `--a/--b` apply none. So far two, both in `getOpenSubsonicExtensions`: it lists
+`sonusConnect` as `[1, 2]` from the Rust server (it speaks version 2 itself), `[1]` from Navidrome alone; and the Rust
+server adds `sonusAdmin` `[1]` (the admin API, `/sonus/v1`) at the end of the list.
 
 `--go-vs-gateway` and `--through-gateway` run the Rust server as its image runs it (`startGatewayOnGolden` in
 `diff.mjs`): `cargo run`, which starts Navidrome itself (`SONUS_NAVIDROME_BIN`) with the golden settings, so Navidrome

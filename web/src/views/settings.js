@@ -81,8 +81,13 @@ export function settingsView(holder, route, ctx) {
   if (a.extensions?.().has('sonusDeviceLogin')) {
     const links = row(accSec, 'cm-set-buttons');
     links.append(h('a', { class: 'cm-linkbtn', href: '#/account' }, ic('lock'), h('span', {}, t.account)));
-    if (createAuthApi(acc.server).session?.isAdmin) {
-      links.append(h('a', { class: 'cm-linkbtn', href: '#/admin/users' }, ic('settings'), h('span', {}, t.admin.title)));
+    // the way to the admin area, for an admin on a server that has one (docs/sonus-admin.md 6.2): the web session says so
+    // once it is open; before, the Subsonic API's word is taken for showing the link (the area checks again). A server
+    // of phase 6 step 1 only (`sonusDeviceLogin`, no `sonusAdmin`) has its users page there
+    if (a.extensions().has('sonusAdmin') || a.extensions().has('sonusDeviceLogin')) {
+      const adminLink = () => { if (!links.querySelector('a[href="#/admin/overview"]')) links.append(h('a', { class: 'cm-linkbtn', href: '#/admin/overview' }, ic('settings'), h('span', {}, t.admin.title))); };
+      if (createAuthApi(acc.server).session?.isAdmin) adminLink();
+      else a.isAdmin?.().then(yes => { if (yes) adminLink(); });
     }
   }
   bag.add(UI.createButton(row(accSec), { label: s.signOut, icon: 'logout', variant: 'secondary', onClick: async () => { await a.signOut(); location.replace(`${location.pathname}#/`); location.reload(); } }, ctx.S));

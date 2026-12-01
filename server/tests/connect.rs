@@ -553,11 +553,13 @@ async fn without_protocol_2_the_request_is_version_1s_and_navidromes() {
 #[tokio::test]
 async fn the_extensions_list_gains_version_2_only_when_the_server_speaks_it() {
     let world = world(Options::default()).await;
-    let expect = EXTENSIONS.replace(r#"{"name":"sonusConnect","versions":[1]}"#, r#"{"name":"sonusConnect","versions":[1,2]}"#);
+    let expect = EXTENSIONS
+        .replace(r#"{"name":"sonusConnect","versions":[1]}"#, r#"{"name":"sonusConnect","versions":[1,2]}"#)
+        .replace(r#"{"name":"sonusDeviceLogin","versions":[1]}]"#, r#"{"name":"sonusDeviceLogin","versions":[1]},{"name":"sonusAdmin","versions":[1]}]"#);
     for path in ["/rest/getOpenSubsonicExtensions", "/rest/getOpenSubsonicExtensions.view?f=json"] {
         let (status, headers, body) = world.get(path).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, expect, "Navidrome's answer, with version 2 beside version 1");
+        assert_eq!(body, expect, "Navidrome's answer, with version 2 beside version 1 and the admin API at the end");
         assert_eq!(headers["content-length"], expect.len().to_string().as_str());
         assert_eq!(headers["content-type"], "application/json");
     }

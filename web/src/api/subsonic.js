@@ -1102,6 +1102,11 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     account: () => ({ server: base, user: login.user, client: clientName(), kind: login.apiKey ? 'key' : 'token' }),
     /** The server's OpenSubsonic extensions by name (known after connect). */
     extensions: () => new Set(extensions),
+    /**
+     * Whether this account is an admin, as the Subsonic API says (`getUser`'s `adminRole`): only to show the way to the
+     * admin area before the web session is opened, which checks it again (docs/sonus-admin.md 6.2). False when unknown.
+     */
+    isAdmin: () => call('getUser', { username: login.user }).then(r => r?.user?.adminRole === true).catch(() => false),
     async signOut() { if (sess) { sess.close(); sess = null; } renditionsCache.clear(); renditionsLoading.clear(); requestedTiers.clear(); transcodeOffsetSec = 0; unload(audio[0]); unload(audio[1]); await signOut(); },
     loginStorage,
     refresh,
