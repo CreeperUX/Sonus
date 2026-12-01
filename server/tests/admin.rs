@@ -1927,8 +1927,10 @@ async fn every_missing_file_delete_waits_for_a_scan_and_takes_the_admins_code() 
         let (status, _, res) = w.call(method.clone(), path, body, &root).await;
         assert_eq!((status, res["code"].as_str()), (StatusCode::CONFLICT, Some("scan_in_progress")), "{method} {path}");
     }
-    let (status, _, res) = w.send(delete_one("m-1", Some(early.clone()))).await;
-    assert_eq!((status, res["code"].as_str()), (StatusCode::CONFLICT, Some("scan_in_progress")));
+    for id in ["m-1", "nope"] {
+        let (status, _, res) = w.send(delete_one(id, Some(early.clone()))).await;
+        assert_eq!((status, res["code"].as_str()), (StatusCode::CONFLICT, Some("scan_in_progress")), "{id}: the scan is checked before the target");
+    }
     assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2);
     w.scanner.scanning.store(false, Ordering::SeqCst);
 
@@ -1955,29 +1957,42 @@ async fn every_missing_file_delete_waits_for_a_scan_and_takes_the_admins_code() 
     assert_eq!(status, StatusCode::NOT_FOUND, "no such song");
 
     // a DELETE's body refused (a field it does not take, not JSON, too large): the code in it is not spent
-    let delete_with_body = |content_type: &str, body: String| {
-        Request::builder()
+    let delete_with_body = |content_type: &str, body: String, header_code: Option<&str>| {
+        let mut req = Request::builder()
             .method(Method::DELETE)
             .uri("/sonus/v1/missing/m-1")
             .header("X-ND-Authorization", format!("Bearer {root}"))
-            .header(header::CONTENT_TYPE, content_type)
-            .body(full(body))
-            .unwrap()
+            .header(header::CONTENT_TYPE, content_type);
+        if let Some(code) = header_code {
+            req = req.header("X-Sonus-OTP", code);
+        }
+        req.body(full(body)).unwrap()
     };
+    let padded = format!("{}{}", json!({ "code": early }), " ".repeat(admin::MAX_BODY_BYTES));
     for (request, want) in [
-        (delete_with_body("application/json", json!({ "code": early, "force": true }).to_string()), StatusCode::BAD_REQUEST),
-        (delete_with_body("text/plain", json!({ "code": early }).to_string()), StatusCode::UNSUPPORTED_MEDIA_TYPE),
-        (delete_with_body("application/json", json!({ "code": early, "pad": "x".repeat(admin::MAX_BODY_BYTES) }).to_string()), StatusCode::PAYLOAD_TOO_LARGE),
+        (delete_with_body("application/json", json!({ "code": early, "force": true }).to_string(), None), StatusCode::BAD_REQUEST),
+        (delete_with_body("text/plain", json!({ "code": early }).to_string(), Some(&early)), StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        (delete_with_body("application/json", padded, Some(&early)), StatusCode::PAYLOAD_TOO_LARGE),
     ] {
         assert_eq!(w.send(request).await.0, want);
     }
     assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2);
 
     // with the code: in a DELETE's body, and the ones the refusals above did not spend; in X-Sonus-OTP for a POST
-    let (status, _, _) = w.send(delete_with_body("application/json", json!({ "code": early }).to_string())).await;
+    let (status, _, _) = w.send(delete_with_body("application/json", json!({ "code": early }).to_string(), None)).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "the code the scan's and the bodies' refusals did not spend, in the body");
     let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "ids": ["m-2"], "code": code })), &root).await;
     assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(1)), "the code the bad requests did not spend: {res}");
+    // ids that name no missing file: not refused, the code taken (it is no good a second time)
+    let spent = codes.pop().unwrap();
+    let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "ids": ["s-1"], "code": spent })), &root).await;
+    assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(0)));
+    let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "ids": ["s-1"], "code": spent })), &root).await;
+    assert_eq!((status, res["code"].as_str()), (StatusCode::FORBIDDEN, Some("invalid_code")), "the code was spent");
+    // a single delete with the code in X-Sonus-OTP
+    w.conn().execute("UPDATE media_file SET missing = 1 WHERE id = 's-2'", []).unwrap();
+    let (status, _, _) = w.send(delete_one("s-2", Some(codes.pop().unwrap()))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "the code in X-Sonus-OTP");
     let last = codes.pop().unwrap();
     let all = Request::builder()
         .method(Method::POST)
@@ -1999,6 +2014,7 @@ async fn without_scan_control_missing_files_are_not_deleted() {
     let root = w.token_for("root", "toor").await;
     for (method, path, body) in [
         (Method::DELETE, "/missing/m-1", None),
+        (Method::DELETE, "/missing/nope", None),
         (Method::POST, "/missing/delete", Some(json!({ "ids": ["m-1"] }))),
         (Method::POST, "/missing/delete", Some(json!({ "all": true }))),
     ] {
