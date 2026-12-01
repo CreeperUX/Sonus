@@ -765,9 +765,15 @@ likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Origi
   `scan` refuses, before it writes anything: a file named `navidrome.db`; the database `ND_DBPATH`/`ND_DATAFOLDER`
   give Navidrome; a database with a `-wal`, `-shm` or `-journal` beside it; one without the mark or whose mark names
   another path (a copy moved or restored elsewhere); a schema it does not know. It reads the mark through an
-  immutable read-only handle, then takes SQLite's exclusive lock (refused if any other connection has the file open)
-  and holds it for the whole scan, so nothing else can read or write the copy meanwhile.
-- **What a scan refuses besides**: a copy inside `--music` (its sidecars would change the music folder); a `--music`
+  immutable read-only handle, refuses a file with more than one name (Unix `nlink`), the same file as the live database
+  or the copy's source (device and inode on Unix), and a copy beside a `navidrome.db`; then takes SQLite's exclusive lock
+  and holds it for the scan. The lock is advisory: it refuses and keeps out WAL connections (Navidrome's pool, the
+  gateway), not an idle rollback-journal connection, an `immutable=1` reader, SMB/NFS access or the same file reached by
+  another path (Unraid's `/mnt/user` and `/mnt/cache-a`). The barrier is the name and the mark; path-prefix checks
+  (not in the music folder, not in the source's folder) miss such aliases too. Never run `scan` in the production
+  container.
+- **What a scan refuses besides**: a copy inside `--music` (its sidecars would change the music folder; `scan-copy`
+  never writes one there, nor its snapshot); a `--music`
   that is not the library's stored path (`--allow-other-music` to override); PID settings other than the stored ones
   (`--allow-pid-change`); a process timezone other than the one Go wrote its last scan time in (Go compares stored
   times as text). The name check applies to the path given and to where it resolves.
@@ -776,6 +782,9 @@ likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Origi
   the report, never deleted: those files belong to the server the copy came from.
 - `scan-compare-copies` opens every database it compares through `ReadOnlyInputDb` (read-only, private snapshot when
   there is a `-wal`); its only writes are temporary `fts5vocab` tables in SQLite's temp schema.
+- **Temporary files**: the private snapshot of a database with a `-wal` (`scan-copy`, `scan-compare-copies`) and SQLite's
+  own temporary files during the scan go to the system temporary folder (`TMPDIR`, `TEMP` on Windows), never into an
+  input's folder.
 
 
 ## Secrets

@@ -11,9 +11,11 @@
 //!   a file named `navidrome.db`; the database the environment points Navidrome at (`ND_DBPATH`, `ND_DATAFOLDER`);
 //!   a database with a `-wal`, `-shm` or `-journal` beside it (open somewhere, or not closed cleanly); a database
 //!   without the mark, or whose mark names another path (a copy moved or restored somewhere is not the copy that was
-//!   made); a schema other than the one this server knows. It then takes SQLite's exclusive lock and keeps it while
-//!   the scan runs: if anything has the file open the lock fails and the scan is refused, and nothing can open it
-//!   until the scan ends.
+//!   made); a schema other than the one this server knows; a file with more than one name, the live database or the
+//!   copy's source reached by another name (device and inode on Unix); a copy beside a `navidrome.db`. It then takes
+//!   SQLite's exclusive lock and keeps it while the scan runs. The lock is advisory: it refuses, and keeps out, WAL
+//!   connections (Navidrome's pool, the gateway), not an idle rollback-journal connection, an `immutable=1` reader or
+//!   the file reached over SMB/NFS or another mount path. The barrier is the name and the mark.
 //!
 //! The mark is a table Navidrome never reads (the fork's own tables are `sonus_*` too); the frozen Go starts on a
 //! marked copy as on any other database.
