@@ -576,10 +576,11 @@ pub fn read_trailing_ape_and_id3v1<R: Read + Seek>(reader: &mut R, file_len: u64
     audio_end
 }
 
-/// The items of an APEv2 tag (`len` bytes from `start`), read one by one: values are read while they fit within
-/// `MAX_TAG_ALLOCATION` together (the limit, decision 6e); one that does not is skipped, never read, a picture's
-/// presence still noted, as TagLib reads it whole and Go stores only that it is there (`has_cover_art`). An item whose
-/// key is not 2 to 255 characters is skipped, as TagLib and `lofty` skip it. How many items were gone through.
+/// The items of an APEv2 tag (`len` bytes from `start`), read one by one. A binary item is never read: a picture's
+/// presence is noted (TagLib reads it whole, Go stores only that it is there, `has_cover_art`). Text values are read
+/// while they fit within `MAX_TAG_ALLOCATION` together (the limit, decision 6e). An item whose key TagLib refuses
+/// (`isKeyValid`: 2 to 255 printable ASCII characters, not `ID3`, `TAG`, `OGGS` or `MP+`) is skipped and does not count.
+/// How many items TagLib keeps (none: its tag is empty, and its ID3v1 fallback applies).
 fn stream_ape_items<R: Read + Seek>(reader: &mut R, start: u64, len: u64, item_count: u32, tags: &mut RawTags, has_picture: &mut bool) -> u32 {
     let end = start.saturating_add(len);
     let mut pos = start;
@@ -614,9 +615,12 @@ fn stream_ape_items<R: Read + Seek>(reader: &mut R, start: u64, len: u64, item_c
         if pos.saturating_add(val_size) > end {
             break;
         }
-        seen += 1;
-        let usable_key = (2..=255).contains(&key.len());
-        if usable_key && held.saturating_add(val_size as usize) <= MAX_TAG_ALLOCATION {
+        let valid_key = ape_key_valid(&key);
+        if valid_key {
+            seen += 1;
+        }
+        let binary = (flags >> 1) & 3 == 1;
+        if valid_key && !binary && held.saturating_add(val_size as usize) <= MAX_TAG_ALLOCATION {
             let mut val = vec![0u8; val_size as usize];
             if reader.read_exact(&mut val).is_err() {
                 break;
@@ -624,7 +628,7 @@ fn stream_ape_items<R: Read + Seek>(reader: &mut R, start: u64, len: u64, item_c
             held += val.len();
             apply_ape_item(&key, flags, &val, tags, has_picture);
         } else {
-            if usable_key && val_size > 0 && (flags >> 1) & 3 == 1 && String::from_utf8_lossy(&key).to_lowercase().starts_with("cover art") {
+            if valid_key && binary && val_size > 0 && String::from_utf8_lossy(&key).to_lowercase().starts_with("cover art") {
                 *has_picture = true;
             }
             if reader.seek(SeekFrom::Current(val_size as i64)).is_err() {
@@ -634,6 +638,14 @@ fn stream_ape_items<R: Read + Seek>(reader: &mut R, start: u64, len: u64, item_c
         pos += val_size;
     }
     seen
+}
+
+/// TagLib's `APE::Item::isKeyValid` with the tag's length check: 2 to 255 characters, each printable ASCII (space to
+/// `~`), and none of `ID3`, `TAG`, `OGGS`, `MP+` (any case).
+fn ape_key_valid(key: &[u8]) -> bool {
+    (2..=255).contains(&key.len())
+        && key.iter().all(|b| (0x20..=0x7e).contains(b))
+        && !["ID3", "TAG", "OGGS", "MP+"].iter().any(|k| key.eq_ignore_ascii_case(k.as_bytes()))
 }
 
 /// One APEv2 item: a picture's presence, or a text item's values as TagLib's property map has them.

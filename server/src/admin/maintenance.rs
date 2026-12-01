@@ -210,8 +210,8 @@ pub(crate) fn delete_missing_rows(tx: &Transaction, ids: Option<&[String]>) -> r
 
 // ------------------------------------------------------------ GC
 
-/// Where the GC runs its statements: the server's pool, or the connection a scan holds. Each `write` is one
-/// `BEGIN IMMEDIATE` transaction.
+/// Where the GC runs its statements: the server's pool, each `write` its own `BEGIN IMMEDIATE` transaction; or a
+/// scan's one transaction, every `write` inside it (`scanner::write::InOne`).
 pub trait Store {
     fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, DbError>;
     fn write<T>(&self, f: impl FnOnce(&Transaction) -> rusqlite::Result<T>) -> Result<T, DbError>;

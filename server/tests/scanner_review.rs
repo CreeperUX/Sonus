@@ -2183,3 +2183,56 @@ fn an_m4a_with_a_picture_over_the_limit_keeps_its_tags_and_properties() {
     assert!((2000..=2100).contains(&p.duration_ms), "{}", p.duration_ms);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn ape_pictures_do_not_crowd_out_text_and_items_taglib_refuses_do_not_count() {
+    // two pictures of nearly 10 MiB each, then a comment: the comment is read (pictures are never held)
+    let le32 = |n: u32| n.to_le_bytes().to_vec();
+    let tag = |items: &[(&str, u32, Vec<u8>)]| {
+        let mut body = Vec::new();
+        for (key, flags, value) in items {
+            body.extend(le32(value.len() as u32));
+            body.extend(le32(*flags));
+            body.extend(key.as_bytes());
+            body.push(0);
+            body.extend(value);
+        }
+        let header = |is_header: bool| {
+            let mut h = b"APETAGEX".to_vec();
+            h.extend(le32(2000));
+            h.extend(le32(body.len() as u32 + 32));
+            h.extend(le32(items.len() as u32));
+            h.extend(le32(0x8000_0000 | if is_header { 0x2000_0000 } else { 0 }));
+            h.extend([0u8; 8]);
+            h
+        };
+        let mut out = vec![0u8; 512];
+        out.extend(header(true));
+        out.extend(&body);
+        out.extend(header(false));
+        out
+    };
+    let picture = vec![0x5au8; 10 * 1024 * 1024 - 100];
+    let bytes = tag(&[
+        ("Cover Art (Front)", 1 << 1, picture.clone()),
+        ("Cover Art (Back)", 1 << 1, picture),
+        ("Comment", 0, vec![b'c'; 300]),
+        ("Title", 0, b"Kept".to_vec()),
+    ]);
+    let len = bytes.len() as u64;
+    let (mut tags, mut picture) = (RawTags::new(), false);
+    sonus_server::scanner::tags::read_trailing_ape_and_id3v1(&mut Cursor::new(bytes), len, &mut tags, &mut picture);
+    assert_eq!(tags.get("comment").map(|v| v[0].len()), Some(300));
+    assert_eq!(tags.get("title").map(|v| v[0].as_str()), Some("Kept"));
+    assert!(picture);
+    // an APE tag whose only item TagLib refuses (a one-letter key) is empty: the ID3v1 tag behind it is read
+    let mut bytes = tag(&[("T", 0, b"Refused".to_vec())]);
+    let mut id3v1 = [0u8; 128];
+    id3v1[..3].copy_from_slice(b"TAG");
+    id3v1[3..12].copy_from_slice(b"From ID3v");
+    bytes.extend(id3v1);
+    let len = bytes.len() as u64;
+    let (mut tags, mut picture) = (RawTags::new(), false);
+    sonus_server::scanner::tags::read_trailing_ape_and_id3v1(&mut Cursor::new(bytes), len, &mut tags, &mut picture);
+    assert_eq!(tags.get("title").map(|v| v[0].as_str()), Some("From ID3v"), "{tags:?}");
+}

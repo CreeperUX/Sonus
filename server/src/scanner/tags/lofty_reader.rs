@@ -157,14 +157,24 @@ mod tests {
         out
     }
 
-    /// Every atom on the way to `ilst` is as long as it says, and no `covr` is left.
-    fn check(out: &[u8]) {
+    /// Every atom on the way to `ilst` is as long as it says (its children fill it exactly), and no `covr` is left.
+    fn check(out: &[u8], full_meta: bool) {
+        use super::super::taglib_props::{Atom, mp4_children};
         let len = out.len() as u64;
         let mut r = std::io::Cursor::new(out.to_vec());
-        use super::super::taglib_props::mp4_children;
-        let top = mp4_children(&mut r, 0, len);
-        assert_eq!(top.iter().map(|a| a.length).sum::<u64>(), len, "the top atoms fill the copy");
-        assert!(!out.windows(4).any(|w| w == b"covr"));
+        let fills = |r: &mut std::io::Cursor<Vec<u8>>, start: u64, end: u64| -> Vec<Atom> {
+            let kids = mp4_children(r, start, end);
+            assert_eq!(kids.iter().map(|a| a.length).sum::<u64>(), end - start, "children fill {start}..{end}");
+            kids
+        };
+        let top = fills(&mut r, 0, len);
+        let moov = *top.iter().find(|a| &a.name == b"moov").unwrap();
+        let udta = *fills(&mut r, moov.offset + moov.header, moov.offset + moov.length).iter().find(|a| &a.name == b"udta").unwrap();
+        let meta = *fills(&mut r, udta.offset + udta.header, udta.offset + udta.length).iter().find(|a| &a.name == b"meta").unwrap();
+        let start = meta.offset + meta.header + if full_meta { 4 } else { 0 };
+        let ilst = *fills(&mut r, start, meta.offset + meta.length).iter().find(|a| &a.name == b"ilst").unwrap();
+        let items = fills(&mut r, ilst.offset + ilst.header, ilst.offset + ilst.length);
+        assert_eq!(items.iter().map(|a| a.name).collect::<Vec<_>>(), vec![*b"\xa9nam"], "only the title is left");
         assert!(out.windows(5).any(|w| w == b"Title"));
     }
 
@@ -174,7 +184,7 @@ mod tests {
         for (wide, full) in [(false, true), (true, true), (false, false)] {
             let file = mp4(&[cover(1000), cover(3000)], wide, full);
             let out = mp4_without_covr(&mut std::io::Cursor::new(file.clone()), file.len() as u64).expect("a copy");
-            check(&out);
+            check(&out, full);
             assert_eq!(out.len(), file.len() - 64 - 8 - (1000 + 16) - (3000 + 16), "ftyp and moov, less the two covrs");
         }
         // no covr: nothing to leave out

@@ -118,7 +118,6 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     let music = music.ok_or_else(|| format!("missing --music\n\n{SCAN_USAGE}"))?;
     let given_music = std::path::absolute(&music).unwrap_or_else(|_| music.clone());
     let music = std::fs::canonicalize(&music).map_err(|e| format!("--music {}: {e}", music.display()))?;
-    let targets = targets.iter().map(|t| library_relative(&[&given_music, &music], t)).collect::<Result<Vec<String>, String>>()?;
     // Without --config, Navidrome's own file as Navidrome finds it (ND_CONFIGFILE, ./navidrome.toml): its scanner
     // settings must not be skipped (PurgeMissing, PlaylistsPath, FollowSymlinks, the PIDs).
     let config = config.or_else(|| ScannerConfig::navidrome_file(env));
@@ -137,6 +136,11 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     let mut conn = open_for_scan_with(&db, env, config.as_slice())?;
     // The library Go scans is the one its database names: another folder would mark the library missing and re-key it.
     let library_path: String = conn.query_row("SELECT path FROM library", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    // an absolute target is rebased on the library's path as the database has it (Go's `libraryRelativePath`), or, when
+    // the library is scanned from elsewhere (--allow-other-music), on --music
+    let library_base = std::path::absolute(&library_path).unwrap_or_else(|_| PathBuf::from(&library_path));
+    let bases: Vec<&Path> = if allow_other_music { vec![&library_base, &given_music, &music] } else { vec![&library_base] };
+    let targets = targets.iter().map(|t| library_relative(&bases, t)).collect::<Result<Vec<String>, String>>()?;
     if !allow_other_music && std::fs::canonicalize(&library_path).ok().as_ref() != Some(&music) {
         return Err(format!(
             "--music {} is not the library's path in the database ({library_path}): scan the folder the database describes, or pass \
@@ -194,8 +198,14 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
 /// else refused rather than scanned otherwise than Go would.
 fn library_relative(musics: &[&Path], target: &Path) -> Result<String, String> {
     use std::path::Component;
+    // Go's `ParseTargets` trims the white space around `<library id>:<folder>`
+    let trimmed = target.to_str().ok_or_else(|| format!("--target {}: not valid UTF-8", target.display()))?.trim_end();
+    let target = Path::new(trimmed);
     if target.is_absolute() {
-        let relative = musics.iter().find_map(|m| target.strip_prefix(m).ok()).ok_or_else(|| format!("--target {} is not inside --music", target.display()))?;
+        let relative = musics
+            .iter()
+            .find_map(|m| target.strip_prefix(m).ok())
+            .ok_or_else(|| format!("--target {} is not inside the library's folder", target.display()))?;
         let mut parts = Vec::new();
         for c in relative.components() {
             match c {

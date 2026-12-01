@@ -766,7 +766,7 @@ sonus-server scan --db <副本> --music <曲库> [--full] [--target <文件夹>]
 #  不加 --full 是快速扫描；--target 可以给多个（曲库里的相对路径，或 --music 里面的绝对路径；"." 是整个曲库）
 ```
 
-`--target` 照 Go 的取法：绝对路径按文字去掉 `--music` 的前缀（`filepath.Rel`，所以已经删掉的文件夹照样能当目标，它和下面的文件夹会被标缺失）；相对路径 Go 原样拿去遍历、却在查库时先清理一遍，两边对不上，所以这里只接受干净的写法（`歌手/专辑`，没有 `.`、`..`、空段、结尾的 `/`、反斜杠；`.` 是整个曲库），别的直接拒绝，免得悄悄和 Go 扫得不一样。`Scanner.PurgeMissing` 不是 `never`、`always`、`full` 之一时拒绝（Go 遇到这种值不启动）。
+`--target` 照 Go 的取法：绝对路径按文字去掉库里记的媒体库路径（`libraryRelativePath` 的 `filepath.Rel`；加了 `--allow-other-music` 时也可以是 `--music`），所以已经删掉的文件夹照样能当目标，它和下面的文件夹会被标缺失；首尾的空白照 Go 的 `ParseTargets` 去掉，不是 UTF-8 的拒绝；相对路径 Go 原样拿去遍历、却在查库时先清理一遍，两边对不上，所以这里只接受干净的写法（`歌手/专辑`，没有 `.`、`..`、空段、结尾的 `/`、反斜杠；`.` 是整个曲库），别的直接拒绝，免得悄悄和 Go 扫得不一样。`Scanner.PurgeMissing` 不是 `never`、`always`、`full` 之一时拒绝（Go 遇到这种值不启动）。
 
 **和 Go 一样的每一处不同**（`server/src/scanner/write.rs::scan`，照 `scanner/scanner.go`、`phase_1_folders.go`、`phase_2_missing_tracks.go`、`cmd/scan.go` 写）：
 
@@ -793,7 +793,7 @@ sonus-server scan --db <副本> --music <曲库> [--full] [--target <文件夹>]
 
 **7c 一并做的遗留问题**：检查拒绝的地方都在写任何东西之前（包括「库里不止一个媒体库」，原来要到标记都改了之后才报）；比对工具要求本进程的时区就是各副本上次扫描写的时区（不然会把夏令时的时差当成错）；`ENV_KEYS` 覆盖 `apply_env` 读的每个变量（有测试）；只读的工具（`scan-compare`、`inspect-tags`）同样拒绝设了但为空的扫描变量；ID3v1 的年份照 TagLib 取整数（`0000` 没有日期，`0099` 写 `99`）；去掉没用到的 `media_file_path_to_id`；7a 比对工具文本报告里的几个列表也按 `--max-diffs` 截断，非文字的 `created_at` 照原样显示；重复路径的测试断言了那条重复。
 
-**超过 20 MiB 的封面（APE、MP4、Ogg）**：冻结版 Go 用 TagLib 整个读进来，`has_cover_art` 写 1，其余照常。这里每块最多 20 MiB（决策 6e）。原来 APE 文件整个标签丢掉、音频属性是 0（悄悄写错，最糟），MP4、Ogg 整个读失败。现在：APE 的标签一项一项读，读进来的加起来不超过上限，放不下的那项跳过（是图片就记下有图），键长不在 2 到 255 之间的那项也跳过（TagLib、`lofty` 都这样）；`lofty` 拒绝时再读一遍、不读图片；MP4 从文件的 `ftyp`、`moov` 里拿掉 `covr` 原子（图片数据从不读，外层原子的大小改小；QuickTime 式的 `meta` 照 `lofty` 的判断）交给 `lofty` 读标签，音频属性照旧从文件自己读（我们自己的读取器读不出码率时，这种文件的码率是 0）。在 Go 上量过（造的 24 MiB 封面）：APE、M4A 两行和 Go 逐列一样。**Ogg Vorbis/Opus 还没做**（`lofty` 会先把整条注释读进内存；要自己写一个按页流式读注释的读取器）：这种文件照旧读失败，`scan` 列出来、退出码 1，不会悄悄写错。
+**超过 20 MiB 的封面（APE、MP4、Ogg）**：冻结版 Go 用 TagLib 整个读进来，`has_cover_art` 写 1，其余照常。这里每块最多 20 MiB（决策 6e）。原来 APE 文件整个标签丢掉、音频属性是 0（悄悄写错，最糟），MP4、Ogg 整个读失败。现在：APE 的标签一项一项读：图片从来不读、只记下有图，文字读进来的加起来不超过上限，放不下的那项跳过；TagLib 不收的键（`isKeyValid`：2 到 255 个可打印 ASCII 字符，不是 `ID3`、`TAG`、`OGGS`、`MP+`）那一项跳过、也不算数（APE 标签只剩这种项时照 TagLib 改读 ID3v1）；`lofty` 拒绝时再读一遍、不读图片；MP4 从文件的 `ftyp`、`moov` 里拿掉 `covr` 原子（图片数据从不读，外层原子的大小改小；QuickTime 式的 `meta` 照 `lofty` 的判断）交给 `lofty` 读标签，音频属性照旧从文件自己读（我们自己的读取器读不出码率时，这种文件的码率是 0）。在 Go 上量过（造的 24 MiB 封面）：APE、M4A 两行和 Go 逐列一样。**Ogg Vorbis/Opus 还没做**（`lofty` 会先把整条注释读进内存；要自己写一个按页流式读注释的读取器）：这种文件照旧读失败，`scan` 列出来、退出码 1，不会悄悄写错。
 
 **实测（2026-12-01，开发机，冻结版 `navidrome.exe` 0.64.2-sonus.10）**：每一份都是从同一个源库做三份副本，Go 用命令行扫描（`navidrome scan` 加相同的参数），Rust 用 `sonus-server scan`，再逐表比（`tools/scanner/verify-7b.mjs --quick / --target / --purge`）：
 

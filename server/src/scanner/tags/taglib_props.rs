@@ -232,7 +232,8 @@ pub(crate) fn mp4_children<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> V
         } else if length == 0 {
             length = end - pos;
         }
-        if length < header || pos.saturating_add(length) > end {
+        // TagLib refuses an atom shorter than 8 bytes (a 64-bit one shorter than its header has no children)
+        if length < 8 || pos.saturating_add(length) > end {
             break;
         }
         out.push(Atom { offset: pos, length, name, header });
@@ -245,9 +246,9 @@ fn mp4_find<'a>(atoms: &'a [Atom], name: &[u8; 4]) -> Option<&'a Atom> {
     atoms.iter().find(|a| &a.name == name)
 }
 
-/// Header size of an atom's children: 8, plus 4 for `meta`-style full boxes is not needed on this path.
+/// An atom's children, from the end of its header (8 bytes, 16 with a 64-bit size; no full box on this path).
 fn kids<R: Read + Seek>(r: &mut R, a: &Atom) -> Vec<Atom> {
-    mp4_children(r, a.offset + 8, a.offset + a.length)
+    mp4_children(r, a.offset + a.header, a.offset + a.length)
 }
 
 pub fn mp4_props<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<Mp4Props> {
