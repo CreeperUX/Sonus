@@ -639,6 +639,15 @@ for (const [engine, launch] of engines) {
         });
         const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': '*', 'Access-Control-Expose-Headers': 'X-ND-Authorization' };
         const replyJson = (route, status, data, extra = {}) => route.fulfill({ status, headers: { ...cors, ...extra }, contentType: 'application/json', body: data === undefined ? '' : JSON.stringify(data) });
+        // the stand-in answers /sonus/v1 (below), so the demo server's list of extensions gets the admin API, as the
+        // Rust server's has it
+        await p.route(u => u.href.startsWith(`${server}/rest/getOpenSubsonicExtensions`), async route => {
+          const res = await route.fetch(), answer = await res.json(), list = answer['subsonic-response']?.openSubsonicExtensions;
+          if (Array.isArray(list) && !list.some(e => e.name === 'sonusAdmin')) list.push({ name: 'sonusAdmin', versions: [1] });
+          const headers = { ...res.headers() }; // its own (CORS among them), but for the length and encoding of the body it had
+          delete headers['content-length']; delete headers['content-encoding'];
+          return route.fulfill({ status: res.status(), headers, contentType: 'application/json', body: JSON.stringify(answer) });
+        });
         await p.route(u => u.href.startsWith(`${server}/auth/`), async route => {
           const req = route.request(), path = new URL(req.url()).pathname.slice('/auth'.length), m = req.method();
           if (/^\/device\/(start|poll|revoke)$/.test(path)) return route.fallback(); // the demo server's own

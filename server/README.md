@@ -808,7 +808,7 @@ moved: the two do not see each other.
 |---|---|
 | `rest/connect?protocol=2`, `rest/connect.view?protocol=2` (a WebSocket) | answered here |
 | `rest/connect` without `protocol=2` | version 1: the sign-in is checked here, Navidrome answers, as any Subsonic method |
-| `rest/getOpenSubsonicExtensions` | Navidrome's answer with this server's extensions merged in: `sonusConnect` is `[1, 2]`. Only that changes: the rest of the answer is Navidrome's bytes, in JSON, JSONP and XML (asked of Navidrome uncompressed, and answered uncompressed) |
+| `rest/getOpenSubsonicExtensions` | Navidrome's answer with this server's extensions merged in: `sonusConnect` is `[1, 2]`, and `sonusAdmin` `[1]` (the admin API, `/sonus/v1`) is added at the end (`sonusRenditions` after it when the playback library is on). Only that changes: the rest of the answer is Navidrome's bytes, in JSON, JSONP and XML (asked of Navidrome uncompressed, and answered uncompressed) |
 
 - **The sign-in** is a Subsonic request's, in the query: `u` with `t`/`s` or `p`, or `apiKey`, plus `v` and `c`,
   checked by the same code as every Subsonic request (`Subsonic::sign_in`): app passwords, the two-step rule, the

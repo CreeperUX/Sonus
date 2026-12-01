@@ -30,7 +30,11 @@ test('getOpenSubsonicExtensions needs no sign-in and lists what Sonus looks for'
   }
   const names = new Set(list.map(e => e.name));
   for (const n of ['formPost', 'songLyrics', 'apiKeyAuthentication', 'sonusDeviceLogin', 'sonusConnect']) assert.ok(names.has(n), `missing ${n}`);
-  if (manifest.server?.openSubsonicExtensions) assert.deepEqual([...names].sort(), manifest.server.openSubsonicExtensions);
+  // the Rust server (the one that speaks Connect version 2) adds its admin API, /sonus/v1, to Navidrome's list
+  const rust = list.find(e => e.name === 'sonusConnect')?.versions.includes(2);
+  if (rust) assert.deepEqual(list.find(e => e.name === 'sonusAdmin')?.versions, [1], 'the Rust server lists sonusAdmin [1]');
+  const navidromes = [...names].filter(n => !(rust && n === 'sonusAdmin')).sort();
+  if (manifest.server?.openSubsonicExtensions) assert.deepEqual(navidromes, manifest.server.openSubsonicExtensions);
 });
 
 const origin = 'https://sonus.example';

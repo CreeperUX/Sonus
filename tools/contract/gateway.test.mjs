@@ -350,16 +350,22 @@ test('Sonus Connect version 2: the session is kept across a restart, in tables o
     } finally { db.close(); }
   };
 
-  // the list of extensions: Navidrome's own, in each format, with version 2 beside sonusConnect's version 1
-  for (const [format, version1, both] of [
-    ['f=json', '{"name":"sonusConnect","versions":[1]}', '{"name":"sonusConnect","versions":[1,2]}'],
-    ['f=jsonp&callback=cb', '{"name":"sonusConnect","versions":[1]}', '{"name":"sonusConnect","versions":[1,2]}'],
-    ['f=xml', '<openSubsonicExtensions name="sonusConnect"><versions>1</versions></openSubsonicExtensions>', '<openSubsonicExtensions name="sonusConnect"><versions>1</versions><versions>2</versions></openSubsonicExtensions>'],
+  // the list of extensions: Navidrome's own, in each format, with version 2 beside sonusConnect's version 1, and the
+  // admin API (sonusAdmin, which Navidrome does not know) after the list's last extension
+  const insert = (text, at, added) => text.slice(0, at) + added + text.slice(at);
+  const lastJson = t => insert(t, t.lastIndexOf(']}}'), ',{"name":"sonusAdmin","versions":[1]}'); // the list ends the answer
+  const END = '</openSubsonicExtensions>';
+  const lastXml = t => insert(t, t.lastIndexOf(END) + END.length, '<openSubsonicExtensions name="sonusAdmin"><versions>1</versions></openSubsonicExtensions>');
+  for (const [format, version1, both, admin] of [
+    ['f=json', '{"name":"sonusConnect","versions":[1]}', '{"name":"sonusConnect","versions":[1,2]}', lastJson],
+    ['f=jsonp&callback=cb', '{"name":"sonusConnect","versions":[1]}', '{"name":"sonusConnect","versions":[1,2]}', lastJson],
+    ['f=xml', '<openSubsonicExtensions name="sonusConnect"><versions>1</versions></openSubsonicExtensions>', '<openSubsonicExtensions name="sonusConnect"><versions>1</versions><versions>2</versions></openSubsonicExtensions>', lastXml],
   ]) {
     const [fromGo, fromRust] = await Promise.all([go, rust].map(s => fetch(`${s.url}/rest/getOpenSubsonicExtensions.view?${format}`, { headers: { 'Accept-Encoding': 'identity' } })));
     const [textGo, textRust] = [await fromGo.text(), await fromRust.text()];
     assert.ok(textGo.includes(version1), `${format}: Navidrome alone lists version 1`);
-    assert.equal(textRust, textGo.replace(version1, both), `${format}: the same answer, but for the version`);
+    assert.ok(!textGo.includes('sonusAdmin'), `${format}: Navidrome alone does not list the admin API`);
+    assert.equal(textRust, admin(textGo.replace(version1, both)), `${format}: the same answer, but for the version and the admin API`);
     assert.equal(fromRust.headers.get('content-type'), fromGo.headers.get('content-type'));
     assert.equal(fromRust.headers.get('content-length'), String(Buffer.byteLength(textRust)));
   }

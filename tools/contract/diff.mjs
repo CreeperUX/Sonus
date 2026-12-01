@@ -245,6 +245,14 @@ export const EXPECTED = {
       if (connect && Array.isArray(connect.versions) && !connect.versions.includes(2)) connect.versions = [...connect.versions, 2].sort((x, y) => x - y);
     },
   },
+  /** The Rust server answers the admin API (/sonus/v1) itself and adds it at the end of Navidrome's list. */
+  adminApi: {
+    what: 'getOpenSubsonicExtensions: sonusAdmin [1] at the end, from the Rust server only',
+    apply(answerOfA) {
+      const list = answerOfA.json?.['subsonic-response']?.openSubsonicExtensions;
+      if (Array.isArray(list) && !list.some(e => e.name === 'sonusAdmin')) list.push({ name: 'sonusAdmin', versions: [1] });
+    },
+  },
 };
 
 /**
@@ -527,7 +535,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         const gw = await startGatewayOnGolden(); stops.push(gw.stop);
         files.push(join(gw.data, 'navidrome.db'));
         b = gw.url;
-        expected = [EXPECTED.connectVersion2];
+        expected = [EXPECTED.connectVersion2, EXPECTED.adminApi];
         whoAnswered = true;
         console.log(`A: Navidrome ${manifest.server.serverVersion} at ${a}\nB: the Rust server at ${b}, running its own Navidrome on another copy of the golden database\n`);
       } else {

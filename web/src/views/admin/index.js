@@ -37,7 +37,8 @@ export function adminView(holder, route, ctx) {
   function start() {
     clearPanel();
     area.replaceChildren();
-    if (!ctx.adapter.extensions?.().has('sonusDeviceLogin')) {
+    // a server that speaks /sonus/v1 says so (docs/sonus-admin.md 3.1); any other gets no admin area
+    if (!ctx.adapter.extensions?.().has('sonusAdmin')) {
       area.append(h('section', { class: 'cm-set' }, h('h2', { class: 'cm-set-title' }, M.title), h('p', { class: 'cm-set-status' }, M.unsupported)));
       return;
     }

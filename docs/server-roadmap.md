@@ -85,7 +85,7 @@
   - Go 的第 1 版在所有客户端都换到新版之前继续保留：不带 `protocol=2` 的请求照旧转给 Go。
   - Windows 客户端已对着 Rust 服务器实测：两台静默的程序实例共用一个账号，验收的登录和 Connect 两轮 20 项全部通过（1 项跳过：要靠演示服务器的测试钩子单独切断一台设备）。
   - 还没做的：Android 客户端对着 Rust 服务器的实测；正式服务器换上新镜像。
-- **扩展列表**：`getOpenSubsonicExtensions` 由网关合并 Go 和 Rust 两边的列表。（已完成：`sonusConnect` 的版本现在是 `[1, 2]`；回复的其余部分和格式保持 Go 的原样，JSON、JSONP、XML 都是。）
+- **扩展列表**：`getOpenSubsonicExtensions` 由网关合并 Go 和 Rust 两边的列表。（已完成：`sonusConnect` 的版本现在是 `[1, 2]`；阶段 6 在末尾加了 `sonusAdmin` `[1]`；回复的其余部分和格式保持 Go 的原样，JSON、JSONP、XML 都是。）
 - **请求体上限**：搬到网关（已在阶段 2 完成）。
 
 ### 阶段 2：身份与鉴权（M）

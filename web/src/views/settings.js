@@ -81,7 +81,7 @@ export function settingsView(holder, route, ctx) {
   if (a.extensions?.().has('sonusDeviceLogin')) {
     const links = row(accSec, 'cm-set-buttons');
     links.append(h('a', { class: 'cm-linkbtn', href: '#/account' }, ic('lock'), h('span', {}, t.account)));
-    if (createAuthApi(acc.server).session?.isAdmin) {
+    if (a.extensions().has('sonusAdmin') && createAuthApi(acc.server).session?.isAdmin) {
       links.append(h('a', { class: 'cm-linkbtn', href: '#/admin/users' }, ic('settings'), h('span', {}, t.admin.title)));
     }
   }

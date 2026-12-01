@@ -79,7 +79,7 @@
 
 - **路径前缀**：`{base_path}/sonus/v1/...`（遵循 `BaseURL` 路径前缀，与 `/auth`、`/rest` 一致；严格字面大小写匹配，参考 `server/src/routes.rs`）。
 - **未知路径与方法**：`{base_path}/sonus/v1` 及其下任意路径（含未知子路径）全部由 Rust 网关在本地接管，绝不透传给 Go，返回标准 JSON `404` / `405`。
-- **能力声明**：在 `getOpenSubsonicExtensions` 中追加 `{ "name": "sonusAdmin", "versions": [1] }`（紧邻现有 `sonusConnect`），网页版借此判断当前连接的服务器是否支持 `/sonus/v1`（连到普通 Navidrome 或其他 Subsonic 服务器时不展示管理入口）。
+- **能力声明**：在 `getOpenSubsonicExtensions` 中追加 `{ "name": "sonusAdmin", "versions": [1] }`（网关加在列表末尾：Go 不认识的扩展都加在末尾，`server/src/connect/extensions.rs`），网页版借此判断当前连接的服务器是否支持 `/sonus/v1`（连到普通 Navidrome 或其他 Subsonic 服务器时不展示管理入口）。
 - **字段命名**：JSON 字段统一使用 `camelCase`，与 `/auth/*` 和 `web/` 现有约定一致；时间字段统一输出 RFC 3339（经 `gotime::stored_to_json` / `gotime::to_json` 转换，与 `server/src/auth/store.rs` 一致）。
 
 ### 3.2 鉴权、会话续期与安全边界
