@@ -11,7 +11,6 @@ use std::sync::LazyLock;
 use chrono::{DateTime, Local, NaiveDate};
 use md5::{Digest, Md5};
 use regex::Regex;
-use serde_json::{Map, Value};
 
 use super::config::{FolderIdStyle, ScannerConfig};
 use super::lyrics::{parse_lyrics, serialize_lyrics_json};
@@ -165,19 +164,9 @@ impl Tags {
         out
     }
 
+    /// The `tags` column as Go writes it (`gojson::tags`).
     pub fn to_db_json(&self) -> String {
-        let mut map = Map::new();
-        for (name, vals) in &self.0 {
-            let arr: Vec<Value> = vals
-                .iter()
-                .map(|v| {
-                    let t = Tag::new(name, v);
-                    serde_json::json!({"id": t.id, "value": t.tag_value})
-                })
-                .collect();
-            map.insert(name.clone(), Value::Array(arr));
-        }
-        serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".to_string())
+        super::gojson::tags(self)
     }
 }
 
@@ -299,24 +288,9 @@ impl Participants {
         out
     }
 
+    /// The `participants` column as Go writes it (`gojson::participants`).
     pub fn to_db_json(&self) -> String {
-        let mut map = Map::new();
-        for (role, list) in &self.0 {
-            let arr: Vec<Value> = list
-                .iter()
-                .map(|p| {
-                    let mut obj = Map::new();
-                    obj.insert("id".into(), Value::String(p.artist.id.clone()));
-                    obj.insert("name".into(), Value::String(p.artist.name.clone()));
-                    if !p.sub_role.is_empty() {
-                        obj.insert("subRole".into(), Value::String(p.sub_role.clone()));
-                    }
-                    Value::Object(obj)
-                })
-                .collect();
-            map.insert(role.clone(), Value::Array(arr));
-        }
-        serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".to_string())
+        super::gojson::participants(self)
     }
 }
 

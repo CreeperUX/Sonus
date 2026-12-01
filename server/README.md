@@ -931,6 +931,26 @@ sonus-server inspect-tags <audio-file> [--config <navidrome.toml>] [--rel-path <
 - **`inspect-tags`**: prints JSON with extracted raw tags, audio properties, mapped `media_file` columns, and
   deterministic Option A IDs for a single audio file.
 
+## The full scan into a copy of Go's database (phase 7, step 7b)
+
+```sh
+sonus-server scan-copy --from <navidrome.db> --to <new file>       # a marked copy (the source is only read)
+sonus-server scan --db <copy> --music <music-dir> --full [--go-reads-dff] [--config <navidrome.toml>] [--json]
+sonus-server scan-compare-copies --source <db> --go <copy> --rust <copy>   # or --before <db> --after <copy>
+```
+
+`scan` writes a full scan into the copy exactly as the frozen Navidrome's `navidrome scan --full` does (`src/scanner/
+write.rs`, step by step, Go's SQL): rows updated in place by path (ids, rowids and insert-only times kept), album id
+changes carrying their annotations and `created_at`, moves found by PID, the albums refreshed, the garbage collector,
+the statistics. It leaves `ANALYZE` to Go (`DBAnalyzePending = 1`), does not import playlists (step 7d) and refuses a
+`Scanner.PurgeMissing` other than `never`. It writes only into a copy `scan-copy` made, never a file named
+`navidrome.db`, never the live database however it is reached, and takes an (advisory) exclusive lock while it runs;
+exit 1 or 2 when its result may not be Go's (`SECURITY.md`, `docs/scanner.md` §4.9). Without `--config` it reads
+Navidrome's own config file as Navidrome finds it (`ND_CONFIGFILE`, else `./navidrome.<ext>`; TOML only).
+`scan-compare-copies` compares two databases table by table, the search index by its token instances; times the scan
+stamps, `ANALYZE`'s state and what the frozen Go itself leaves to chance are listed apart (§4.8). Measured against the
+frozen Go on the fixture and crafted libraries: no differences (§4.9). Nothing in the server runs this scan yet.
+
 ## The image
 
 `Dockerfile` (build context `server/`) starts from `ARG NAVIDROME_IMAGE=ghcr.io/creeperux/navidrome:latest` and adds

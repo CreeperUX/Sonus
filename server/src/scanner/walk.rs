@@ -178,6 +178,14 @@ pub struct WalkResult {
     pub skipped_symlinks: usize,
     /// Directory entries whose names are not valid Unicode (Go reads them; this scan cannot yet).
     pub non_utf8_names: usize,
+    /// Entries that could not be stat-ed: this walk skips the entry, Go skips its whole folder (and so the folders below
+    /// it, which its scan then marks missing: `walk_dir_tree.go::loadDir`).
+    pub unreadable_entries: usize,
+    /// Symbolic links Go follows and this walk does not: with `FollowSymlinks` on, a target outside the library root or a
+    /// directory cycle; with it off, a directory link on Windows (it may be a junction, which Go walks as a folder). A
+    /// dangling link, a link loop or too many hops Go skips too (`isDirOrSymlinkToDir`, `resolveEntryName`): those are
+    /// only in `skipped_symlinks`.
+    pub symlinks_not_followed: usize,
     /// Folders the frozen Go's garbage collector would delete after its full scan.
     pub purged_empty_folders: usize,
     /// Audio files found, by lowercase extension.
@@ -320,6 +328,17 @@ pub fn walk_library(library_root: &Path, library_id: i32, cfg: &ScannerConfig, s
 
 /// [`walk_library`] with an explicit [`FormatPolicy`].
 pub fn walk_library_with(library_root: &Path, library_id: i32, cfg: &ScannerConfig, style: FolderIdStyle, policy: FormatPolicy) -> Result<WalkResult, String> {
+    let mut result = walk_library_all(library_root, library_id, cfg, style, policy)?;
+    let before = result.folders.len();
+    // A fresh scan: no `media_file` row points at a folder without audio files yet.
+    result.folders = purge_empty_folders(std::mem::take(&mut result.folders), &HashSet::new());
+    result.purged_empty_folders = before - result.folders.len();
+    Ok(result)
+}
+
+/// The walk without the garbage collector's pass: every folder Go's full scan stores, empty ones included (a scan
+/// into Go's database stores them and then runs the collector in SQL, `scanner::write`).
+pub fn walk_library_all(library_root: &Path, library_id: i32, cfg: &ScannerConfig, style: FolderIdStyle, policy: FormatPolicy) -> Result<WalkResult, String> {
     let canonical_root = fs::canonicalize(library_root).map_err(|e| format!("cannot canonicalize music folder {}: {e}", library_root.display()))?;
     if !canonical_root.is_dir() {
         return Err(format!("music folder is not a directory: {}", library_root.display()));
@@ -332,11 +351,6 @@ pub fn walk_library_with(library_root: &Path, library_id: i32, cfg: &ScannerConf
     let ctx = WalkCtx { canonical_root: &canonical_root, library_id, cfg, style, policy };
 
     walk_dir(&ctx, library_root, ".", &mut visited_dirs, &mut ignore, &mut result);
-
-    let before = result.folders.len();
-    // A fresh scan: no `media_file` row points at a folder without audio files yet.
-    result.folders = purge_empty_folders(std::mem::take(&mut result.folders), &HashSet::new());
-    result.purged_empty_folders = before - result.folders.len();
     Ok(result)
 }
 
@@ -390,7 +404,15 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
 
     let mut entries: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
     for entry_res in read_dir {
-        let Ok(entry) = entry_res else { continue };
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                // Stop at the first error: on Windows the iterator may return it for ever (Go retries, then bails).
+                result.unreadable_entries += 1;
+                result.warnings.push(format!("read the entries of {rel_path}: {e}"));
+                break;
+            }
+        };
         let name = match entry.file_name().into_string() {
             Ok(n) => n,
             Err(raw) => {
@@ -399,7 +421,14 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
                 continue;
             }
         };
-        let Ok(ft) = entry.file_type() else { continue };
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) => {
+                result.unreadable_entries += 1;
+                result.warnings.push(format!("type of {rel_path}/{name}: {e}"));
+                continue;
+            }
+        };
         entries.push((name, entry.path(), ft));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -424,6 +453,11 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
         let (resolved_path, target_meta, is_dir) = if is_symlink {
             if !ctx.cfg.follow_symlinks {
                 result.skipped_symlinks += 1;
+                // A Windows junction (std cannot tell it from a directory link) Go walks as a folder even then.
+                #[cfg(windows)]
+                if std::os::windows::fs::FileTypeExt::is_symlink_dir(&ft) {
+                    result.symlinks_not_followed += 1;
+                }
                 continue;
             }
             match resolve_safe_symlink(&full_path, ctx.canonical_root) {
@@ -433,6 +467,9 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
                 }
                 Err(reason) => {
                     result.skipped_symlinks += 1;
+                    if reason == ESCAPES_ROOT {
+                        result.symlinks_not_followed += 1;
+                    }
                     result.warnings.push(format!("skipping symlink {entry_rel}: {reason}"));
                     continue;
                 }
@@ -440,6 +477,7 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
         } else {
             let Ok(meta) = fs::metadata(&full_path) else {
                 result.warnings.push(format!("stat {entry_rel}: unreadable"));
+                result.unreadable_entries += 1;
                 continue;
             };
             let is_d = meta.is_dir();
@@ -453,20 +491,30 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
         if is_dir {
             let canon_dir = match fs::canonicalize(&resolved_path) {
                 Ok(c) => c,
-                Err(_) => continue,
+                Err(e) => {
+                    result.unreadable_entries += 1;
+                    result.warnings.push(format!("resolve {entry_rel}: {e}"));
+                    continue;
+                }
             };
             if !canon_dir.starts_with(ctx.canonical_root) {
                 result.skipped_symlinks += 1;
+                result.symlinks_not_followed += 1;
                 result.warnings.push(format!("skipping directory outside library root: {entry_rel}"));
                 continue;
             }
             if !visited_dirs.insert(canon_dir) {
                 result.skipped_symlinks += 1;
+                result.symlinks_not_followed += 1;
                 result.warnings.push(format!("skipping symlink directory cycle: {entry_rel}"));
                 continue;
             }
             if fs::read_dir(&resolved_path).is_ok() {
                 children.push((entry_rel, resolved_path));
+            } else {
+                // Go takes a folder it cannot open as a file of its parent (its time counts in the parent's hash)
+                result.unreadable_entries += 1;
+                result.warnings.push(format!("open folder {entry_rel}: unreadable"));
             }
         } else {
             // The track itself (size, mtime, birth time in media_file) is the link's target: Go reads it with
@@ -568,6 +616,9 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
     });
 }
 
+/// Why [`resolve_safe_symlink`] refuses a link whose target is outside the library root (Go follows it).
+const ESCAPES_ROOT: &str = "symlink escapes library root";
+
 /// Resolves a symlink chain with hop limit `MAX_SYMLINK_HOPS` and verifies the canonical target
 /// stays strictly inside `canonical_root` (preventing symlink-escape reads).
 fn resolve_safe_symlink(path: &Path, canonical_root: &Path) -> Result<(PathBuf, fs::Metadata), String> {
@@ -586,7 +637,7 @@ fn resolve_safe_symlink(path: &Path, canonical_root: &Path) -> Result<(PathBuf, 
     }
     let canon = fs::canonicalize(&cur).map_err(|e| format!("canonicalize target failed: {e}"))?;
     if !canon.starts_with(canonical_root) {
-        return Err("symlink escapes library root".to_string());
+        return Err(ESCAPES_ROOT.to_string());
     }
     let meta = fs::metadata(&canon).map_err(|e| format!("stat target failed: {e}"))?;
     Ok((canon, meta))

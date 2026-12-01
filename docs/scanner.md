@@ -581,7 +581,7 @@ sonus-server inspect-tags /music/path/to/song.dff
 1. **输入数据库强制只读**：没有 `-wal` 时以只读 URI（`mode=ro&immutable=1`）加 `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` 打开，不创建 `-wal`/`-shm`。
 2. **有 `-wal` 时做快照**：把数据库和 `-wal` 复制进私有临时目录（**不复制 `-shm`**：那是正在用的共享内存索引，SQLite 会按 `-wal` 重建），复制前后各看一次两个文件的大小和修改时间、数据库头的修改计数和 `-wal` 头的 checkpoint 序号与两个 salt（第 12–24 字节；SQLite 重开日志时它们会变，大小和时间却可能不变），变了就重试、几次仍变就拒绝。`--db` 先解析成真实路径（跟随符号链接），在真实文件旁边找 `-wal`；快照打开后先跑 `PRAGMA quick_check`。最稳妥的做法仍然是先停 Navidrome，或者用 SQLite 的 `.backup` 做一份副本再交给工具。
 3. **音乐目录绝对只读**：仅调用只读 `open`/`read_dir`/`symlink_metadata`，绝不写入、修改或删除音乐目录内任何文件。
-4. **临时库完全隔离**：Rust 扫描结果写入独立的临时 SQLite，临时目录不能在输入数据库所在目录或音乐目录里面，退出时自动清理。
+4. **临时库完全隔离**：Rust 扫描结果写入独立的临时 SQLite，临时目录不能在输入数据库所在目录或音乐目录里面，退出时自动清理。（`scan-compare-copies` 也这样：输入有 `-wal` 要做快照时，它所在的文件夹就是临时目录或临时目录的上层，比对会拒绝，换个地方放输入即可。）
 5. **唯一的写路径 `--keep-temp-db <路径>`**（把结果库留下来事后抽查）：以 `create_new` 打开，**文件已存在就报错，绝不删除或覆盖**；拒绝等于输入数据库或它的 `-wal`/`-shm`/`-journal`、位于输入数据库所在目录、或位于音乐目录下的路径；Windows 上拒绝文件名里有 `:` 的路径（`已有文件.db:流` 会写进已有文件的备用数据流）。所在目录先解析成真实路径（跟随 junction 和符号链接）再检查。
 6. **自动化只读断言**：集成测试在运行 `scan-compare` 前后校验输入 DB（含 `-wal`/`-shm`）和音乐目录树全部文件的 SHA-256，断言 0 字节写入、不多出 `-wal`/`-shm`。
 
@@ -668,6 +668,90 @@ sonus-server inspect-tags /music/path/to/song.dff
    - **怎么算做完**：命令行 `navidrome scan --full` 做完时日志是 `Finished full rescan`（`cmd/scan.go`）；管理界面触发的完整扫描是 `Scanner: Finished scanning all libraries`（`scanner/scanner.go`）。两种都要再看 `library.full_scan_in_progress` 回到 0。
 3. 停掉试用容器里的 Go（或再用 `.backup` 取一份），然后跑 `sonus-server scan-compare --db 重扫后的副本 --music <曲库>`（默认严格；Go 已收 DFF 时加 `--go-reads-dff`）。完整扫描不改 `media_file.birth_time`、`created_at` 和 `album.created_at`，所以入库时间照样是正式库原来的值，比对工具原样沿用。
 4. 记下重扫后那 46 首的 `codec`：变成 `MP3` 的是成因 A（只是从迁移之后没重扫过），仍为空的是成因 B（TagLib 真读不出）。原来要核实的迁移时间（`goose_db_version` 里 `20260307175815` 的 `tstamp`）和上一次全量扫描的时间（`property` 的 `LastScanType`、`LastScanStartTime`）都不用再查。
+
+### 4.8 冻结版 Go 自己也不确定的地方
+
+同一个库、同一批文件，冻结版 Go 跑两次完整扫描，下面这些会不一样（2026-12-01 实测：Go 在同一份库上重扫，和原来的库比就有这些差异）。Rust 照 Go 的遍历顺序和排好序的键写，结果固定；数据库对数据库的比对（4.9 节的 `scan-compare-copies`）对这几列按「无序」比，不算差异：
+
+- `media_file.search_participants`、`album.search_participants`：Go 按它的 map（角色 → 艺人）的随机顺序把名字连起来。比对按词比（全文索引里只比这些词出现几次，不比位置）。
+- 一首歌有好几段歌词（如 FLAC 的 `LYRICS` 和 `LYRICS:ENG`）时 `media_file.lyrics` 数组的先后：Go 从 map 里收集（实测 Go 两次扫描的顺序不同）。比对按无序数组比。
+- `folder.image_files` 的先后：Go 从 map 里取文件名。比对按集合比。
+- 一首歌（和它的专辑）的演奏者（`participants` 里的 `performer`，来自 `performer:<乐器>` 这些键）的先后：Go 从 map 里收集（实测 Go 两次扫描的顺序不同）。比对时只把 `performer` 排好序再比，其余角色照原顺序逐字比。
+- 扫描时新插入的歌的 `media_file.id`（Go 随机生成，`id.NewRandom()`）和它在 `media_file_artists`、`media_file_tags` 里的 id：两边都必须是源库里没有的新 id。
+- 「扫描的时刻」（Go 的 `time.Now()`）：`folder.updated_at`/`created_at`、`album.imported_at`、`artist.updated_at`/`created_at`、新歌的 `created_at`、标成缺失的歌的 `updated_at`（以及由它算出的专辑 `updated_at`）、`library.last_scan_at`/`updated_at`、`LastScanStartTime`、`artwork_queue` 的两个时间：每个格子要么和源库一样，要么是这一份副本自己扫描期间的时刻，两边必须同类。
+
+另有几处 Go 结果取决于并发顺序，正常曲库碰不到，Rust 取固定的一种，比对照常严格比、碰到会报出来：同一位艺人在不同文件夹的歌里写了不同的排序名或 MusicBrainz ID（Go 是最后处理的那个文件夹的值，Rust 是遍历顺序里最后一个）；同一张新专辑的曲目来自不同的旧专辑（Go 按随机的文件顺序记下第一个旧 ID，Rust 按路径顺序）；同一个 PID 下有好几首新歌、好几首缺失、又都不是内容一样或同名（谁配谁取决于新行的插入顺序）；一个文件夹的图片变了、要给子树里「只有一位专辑艺人」的专辑的艺人重新排封面时，看的是 Phase 1 刚结束时专辑的 `folder_ids`，而跨几个文件夹的专辑这时只记着最后存的那个文件夹（Phase 3 才合起来），所以算不算在子树里取决于 Go 先存哪个文件夹（实测：同一个改过的曲库，Go 两次完整扫描一次和 Rust 一样，一次少一行艺人的 `artwork_queue`；这一行只是让 Go 重新找一次艺人图片）；只差大小写的两个标签值（如流派 `Rock` 和 `rock`）`tag.id` 相同（ID 按小写算），`tag` 表里存的是先存进去的那个写法（Go 取决于文件夹顺序，Rust 按遍历顺序）；同一个文件夹里也有：Go 的 `AllArtists` 对每个艺人 ID 保留它随机顺序里碰到的第一份（`model/participants.go`），所以同一 ID 的艺人名字大小写、排序名取哪一份不固定（Rust 按路径、角色名顺序取第一份）；一个文件夹里一张旧专辑分成了两张新专辑时，收藏评分跟哪一张走取决于 `slice.Group` 的 map 顺序（Rust 按专辑 ID 顺序）；一张新的、跨几个文件夹的专辑，`created_at` 取 Go 先存的那个文件夹（Rust 按遍历的后序）。
+
+比对工具比的是存的字节，不解析再写一遍：JSON 列（`participants`、`lyrics`、`image_files`）按原文切成元素，只有上面说的那些地方不论先后，每个元素逐字节比（转义、键的顺序都算）；「扫描时刻」除了要落在那份副本的扫描期间，两边的写法（格式、小数位之外的形状）和时差后缀也必须一样（Go 按文字比这些列）；全文索引比每个词的出现次数和每一行的 `_docsize`（各列的词数）。放宽的代价：`search_participants` 按词比，看不出同一角色里名字的先后、也看不出名字从哪里断开（参与者 JSON 是逐字节比的，能兜住）；扫描期间被改过的文件，修改时间也可能被当成扫描时刻。
+
+**全文索引的分词**：Rust 用的 rusqlite 自带 SQLite（3.53.2），冻结版 Go 的 go-sqlite3 是 3.53.4，两边 FTS5 `unicode61` 分词一样（无内容表靠触发器按同样的列写，实测索引逐词相同）。升级 rusqlite 时要再跑一次 `scan-compare-copies`，全文索引的差异会直接报出来。
+
+**没有出生时间的文件系统**（NAS 上 Unraid 的 FUSE 共享很可能是）：Go 这时用读文件的时刻（`core/storage/local/local.go`），所以新歌的 `birth_time` 和新专辑的 `created_at` 也成了扫描时刻；比对工具已把这两列当作可以是时刻的列。
+
+### 4.9 第 2 步（7b）：完整扫描写进 Go 数据库的副本
+
+7b 做的是：Rust 把一次**完整扫描**写进冻结版 Go 数据库的一份**副本**，每张表、每一列、每个值都和冻结版 Go 自己的完整扫描（`navidrome scan --full`）写的一样（A1，第 0 节）。正式库不碰；服务器里没有任何地方会跑这个扫描，切换开关在 7e 才有，默认关。
+
+**三个命令**（都在 `sonus-server` 里，`server/src/scanner/scancmd.rs`）：
+
+```bash
+# 1. 做一份副本（源库只读：有 -wal 时先拷一份私有快照；用 SQLite backup API 逐页拷，rowid 不变，全文索引照样对得上）
+sonus-server scan-copy --from /path/to/navidrome.db --to /elsewhere/copy.db
+# 2. 在副本上做 Go 的完整扫描（音乐目录只读）；Go 收 DFF 时（决策 7 的覆盖文件）加 --go-reads-dff
+#    --music 必须是库里记的媒体库路径；--config 给 Go 的配置，不给时读 Navidrome 自己找到的那个（ND_CONFIGFILE，
+#    否则当前目录的 navidrome.<扩展名>；只读 TOML），PID 设置要和库里记的一样；退出码 0 = 扫完，就是 Go 会写的；1 = 扫完了，
+#    但结果可能不是 Go 的（原因列在报告里）；2 = 拒绝、失败，或库里有行的文件改过又读不了（见下面「退出码」）
+sonus-server scan --db /elsewhere/copy.db --music /music --full [--go-reads-dff] [--config navidrome.toml] [--json]
+# 3. 两份副本逐表比（只读）：Go 完整重扫的一份对 Rust 扫的一份；或者扫描前对扫描后
+sonus-server scan-compare-copies --source 源副本 --go Go扫过的副本 --rust Rust扫过的副本
+sonus-server scan-compare-copies --before 扫描前 --after 扫描后
+```
+
+**防线：`scan` 只写 `scan-copy` 做出来的副本，绝不碰正式库**（`server/src/scanner/copydb.rs`）：
+
+- `scan-copy` 只建新文件（已存在就报错，从不覆盖），不在源库所在的文件夹里，不在源库记的任何一个媒体库目录（音乐目录）里，文件名不能是 `navidrome.db`，不在 Windows 的网络路径上；源库记的媒体库目录在这台机器上找不到时拒绝（那样没法保证副本不落进音乐目录：要在音乐按库里记的路径挂着的地方做副本，比如试用容器里），读不出源库的媒体库路径也拒绝；做完快照后再按快照（含 `-wal` 里的改动）查一遍；源库有 `-wal` 时的私有快照放在临时目录（`TMPDIR`，Windows 上 `TEMP`），临时目录在音乐目录里时拒绝；在副本里加一张标记表 `sonus_scan_copy`，记下副本自己的完整路径。Navidrome 不读这张表（和本分支的其他 `sonus_*` 表一样），冻结版 Go 照样能在副本上启动。
+- `scan` 在写任何东西之前拒绝：名字是 `navidrome.db` 的文件；环境变量（`ND_DBPATH`、`ND_DATAFOLDER`）指给 Navidrome 的那个库；旁边有 `-wal`、`-shm`、`-journal` 的库（有程序开着它，或者没正常关闭）；没有标记的库，或者标记里的路径不是它自己（拷走或恢复到别处的副本不算，要重新做一份）；表结构不是这个服务器认识的版本（`db::check_schema`）。检查标记时用只读、不加锁的方式打开（`immutable=1`），什么都不写。不给 `--config` 时 `scan` 读 Navidrome 自己会找到的配置文件（`ND_CONFIGFILE`，没有就按 Navidrome 的顺序找当前目录的 `navidrome.<扩展名>`，`json` 在前，和网关找的办法一样；不是 `.toml` 的拒绝，扫描只读 TOML），这样 `PurgeMissing`、`PlaylistsPath`、`FollowSymlinks`、PID 这些设置不会被漏掉；报告第一行写着用的是哪个文件。
+- `scan` 还拒绝：放在 `--music` 里面的副本（它的 `-wal`、`-shm` 会改动音乐目录）；SQLite 自己的临时文件目录（`SQLITE_TMPDIR`、`TMPDIR`，Windows 上 `TEMP`）在 `--music` 里（排序、临时索引的文件会改动目录的修改时间，那是 Go 文件夹哈希的一部分）；`--music` 不是库里记的媒体库路径（扫错文件夹会把整个库标成缺失；确实是同一个库换了挂载点时加 `--allow-other-music`）；`PIDTrack`/`PIDAlbum` 和库里记的不一样（等于换 PID 设置，所有 ID 重算；真要这样才加 `--allow-pid-change`）；这个进程的时区和 Go 写上次扫描时间时用的不一样（Go 把时间按文字比，`album.imported_at > library.last_scan_at`，时区不同会比错，所以库里 `library.last_scan_at` 的时差必须等于本进程时区在那一刻的时差，夏令时也算进去）。
+- 还拒绝：有不止一个名字的文件（硬链接，Unix 上查 `nlink`；Windows 的这个数字只有不稳定的接口能读，没查）；和环境、配置里正式库是同一个文件的（Unix 比设备号和 inode，所以别的名字、bind mount 指向同一个文件也拦得住；Windows 比解析后的路径）；和副本标记里记的源库是同一个文件的；旁边有 `navidrome.db` 的。正式库的位置照网关的办法找：`ND_DATAFOLDER`、`ND_DBPATH`、`ND_CONFIGFILE` 及其中的 `DataFolder`/`DbPath`，加上 `--config` 给的文件；配置文件里的 `DataFolder`/`DbPath` 也直接读一遍（网关的加载器因为别的设置报错、什么都不给时，它们照样算数）；相对的 `DbPath` 同时按当前目录和数据目录试（Go 按它自己的工作目录解析，这里不知道）。名字检查对给的路径和解析后的路径都做，旁边有没有 `navidrome.db` 不分大小写（列不出那个文件夹时拒绝）。Windows 的网络路径（UNC `\\server\share\…`，以及解析成 UNC 的映射网络驱动器）直接拒绝：SQLite 的锁在那里不可靠。Windows 上文件的「身份」是解析后的路径；SQLite 打开文件时不允许别人删除或改名（不带 `FILE_SHARE_DELETE`），所以扫描开着它的时候，别的文件占不了这个名字。
+- 通过之后 `scan` 拿 SQLite 的**独占锁**（`locking_mode=EXCLUSIVE` + `BEGIN EXCLUSIVE`，以不跟随符号链接的方式打开）：别的 WAL 连接（Go 的连接池、网关）开着这个库时加锁失败、扫描被拒绝；扫描期间它们读写都打不开（测试 `while_a_scan_holds_a_wal_copy_nothing_else_reads_or_writes_it`）。拿到锁之后再查一次：还是同一个文件、标记不变、旁边没有别的 `-shm`/`-journal`。**但锁只是建议性的**：空闲的回滚日志连接、`immutable=1` 的只读打开、SMB/NFS 上的访问、Unraid 上 `/mnt/user` 和 `/mnt/cache-a` 这样的不同路径，它都拦不住。真正的屏障是名字和标记：正式库叫 `navidrome.db`、没有标记，而副本必须有标记、标记里是它自己的路径。按路径前缀做的检查（副本不在音乐目录里、不在源库的文件夹里）同样认不出 Unraid 的别名路径。
+
+**和 Go 一样写的每一步**（`server/src/scanner/write.rs`，每一步一个函数，SQL 照抄 Go）：
+
+1. `DBAnalyzePending = 1`（Go 的完整扫描开始前也这样写；`ANALYZE` 留给 Go 自己的进程做，1.1 节）、`LastScanType`、`LastScanStartTime`；没有进行中的扫描时 `ScanBegin`。
+2. Phase 1：按遍历的后序，每个文件夹一个短事务（决策 6d）：文件夹（`created_at` 只在插入时写）、标签和 `library_tag`、艺人（排序名和 MusicBrainz ID 为空时不写）和 `library_artist`、专辑（专辑 ID 变了时照 Go 把旧专辑的收藏评分挪过来、`CopyAttributes` 把旧专辑的 `created_at` 抄过来，**包括抄到一张已经存在的专辑上**）、歌曲（按路径找到原来那一行**原地更新**，`id`、`rowid`、`birth_time`、`created_at` 不变，`probe_data` 清空，和 Go 重新导入一样）、这些歌的 `item_artwork` 作废、文件夹里消失的歌标成缺失、没有封面状态的专辑和艺人进 `artwork_queue`。之后：没遍历到的文件夹和其中的歌标成缺失，图片有变化的文件夹重新排封面。
+3. Phase 2：缺失的歌和本次新插入的歌按 PID 配对（内容一样 → 同一个 PID 下正好一对 → 去掉扩展名的文件名相同），配上的旧行搬到新路径、换成新值，保留 `id` 和入库时间，新行删掉；专辑 ID 变了时同样挪收藏、抄 `created_at`。
+4. Phase 3：本次碰过的专辑从它的全部歌曲（**按 Go 从库里读回来的样子**：参与者只有 ID 和名字、`genre` 取自标签、时间按 go-sqlite3 读回再写）重新汇总，和库里的不同（`Album.Equals` 比的那些字段）才写；然后刷新专辑和艺人的播放次数。
+5. 收尾：垃圾回收（完整扫描总会跑，和 Go 的 11 步一样；被删艺人上传过的图片文件**只列出来不删**，它们在原服务器的数据目录里）、补排封面、艺人统计和流派计数、`ScanEnd`、`PIDTrack`/`PIDAlbum`、媒体库汇总、`LastScanError`。
+6. JSON 列（`tags`、`participants`、`discs`、`folder_ids`、`image_files`、`lyrics`）按 Go 的 `encoding/json` 逐字节写：`<`、`>`、`&` 转义成反斜杠、`u` 加四位十六进制（`&` 是 `0026`），歌词的字段按 Go 结构体的顺序（`server/src/scanner/gojson.rs`）。这一条也改了第 1 步临时库的写法。
+
+**退出码**：0 = 扫完，结果就是 Go 会写的；1 = 扫完了，但结果可能不是 Go 的，原因都列在报告里：读的时候崩溃；库里有行、这次读不了的文件（行原样留着）；不是 UTF-8 的名字（Go 读，这里跳过）；Go 会跟、这里没跟的符号链接（`FollowSymlinks` 开着时指向媒体库外的、目录绕回自己上层的；关着时 Windows 上的目录链接，它可能是 junction，Go 当文件夹走；断了的链接、互相绕圈的链接 Go 也跳过，不算）；`stat` 不了、读不出类型、打不开的条目（这里只跳过那一项，Go 跳过整个文件夹和它下面的，或把打不开的子文件夹当成文件算进上层的哈希）；读不了的新文件（TagLib 读得了时 Go 会插入），除非它所在文件夹在库里存的哈希是 **Go 写的**、而且就是现在的（哈希包含每个音频文件的名字、大小、修改时间：Go 上次处理这个文件夹时已经读过这个文件、没插入，这次也一样，只记一条警告）。哈希是不是 Go 写的，记在副本的标记里（`rust_scanned`：从 Go 自己的库做的副本是 0，Rust 扫过一次就变成 1，再从它拷的副本也是 1），所以同一份副本扫第二遍不会把 1 变成 0；符号链接的文件也不豁免（哈希里是链接自己的时间，不是指向的文件的）；2 = 被拒或失败，或者库里有行、读不了的文件和那一行的大小或修改时刻不一样了（按时刻比，不管那一行写的时候用的哪个时区；文件改过，TagLib 读得了时 Go 会写新值，这里的行成了旧的）。**7g 切换时 1 和 2 都是硬停**：查清楚之前不切。
+
+Go 在 Phase 1 出错时照样执行它延后的「图片变化排封面」（某个文件夹的事务失败、收尾的事务失败都一样），Rust 也一样。读标签：所有要扫的文件夹的标签先读完再开始写（2400 首没问题；7c 改成边读边写）。
+
+**不在 7b**：歌单导入（Phase 4，7d）；设了 `PlaylistsPath`（Go 只在匹配的文件夹里算歌单，用 doublestar 匹配，这里没做，直接拒绝）；增量扫描和指定文件夹的扫描（7c）；`Scanner.PurgeMissing` 不是默认的 `never` 时清掉缺失的歌（会连带删掉歌单里的歌和播放记录，7c 再做，现在直接拒绝）；删除上传的艺人图片文件；`ANALYZE`。
+
+**跳过 Phase 4 不会自己补上**：Rust 扫完之后每个文件夹的 `updated_at` 都早于 `library.last_scan_at`，Go 之后的快速扫描只重新导入「`updated_at` 晚于上次扫描」的文件夹里的歌单，所以 `.m3u` 的改动不会再被 Go 导入。**7b 扫过的副本在 7d 之前绝不能拿去当正式库用**。（Go 自己有个 `PlaylistsImportPending` 属性，没有管理员时用它把歌单导入推迟到下次；写成 `1` 可以让 Go 下次全部重新导入，但这和 Go 的完整扫描写的不一样，只列为一个选项，没有做。）
+
+**以后切换（7e/7g）时**：在正式库上做的扫描不经过 `scan-copy`，标记表 `sonus_scan_copy` 不会出现在正式库里；拿副本当正式库用（只有 7d 之后才可能）之前要先删掉这张表。
+
+**实测（2026-12-01，开发机，冻结版 `navidrome.exe` 0.64.2-sonus.10）**。每一份：从同一个源库做三份副本（源、Go、Rust），Go 用 `navidrome scan --full`（命令行；它在数据目录里找 `navidrome.db`，本分支不认 `ND_DBPATH`），Rust 用 `sonus-server scan --full`，然后逐表比：
+
+| 曲库 | Go 对 Rust | Rust 扫描前对后 | Go 扫描前对后 |
+|---|---|---|---|
+| 测试曲库（`tools/fixtures`，27 首，有用户、收藏、歌单、播放队列；2026-11-25 那份和当天重建的一份） | 0 / 0 | 0 / 0 | 0 / 0 |
+| 第 1 轮难例（不收 DFF / 收 DFF，`--go-reads-dff`；两个乱码 `.mpc` Go 收了、Rust 读不了，行原样留着，`scan` 退出码 1 并列出） | 0 / 0 | 0 / 0 | 0 / 0 |
+| 第 2、3 轮难例（7 份） | 全部 0 | 全部 0 | 全部 0 |
+| 改过的测试曲库（下面 8 种情况，跑了 6 次） | 4 次 0；2 次 1（Go 少一行艺人的 `artwork_queue`：Go 自己 6 次里 4 次有、2 次没有；2026-12-01 前后三批共 18 次，Go 9 次有、9 次没有，Rust 每次都有；Go 的两次互相比也正好差这一行，4.8 节） | 曲库变了：Rust 改了 342 处，Go 342 处（少那一行时 341） | （同左） |
+
+改过的曲库（从测试曲库拷一份再改，Go 和 Rust 都对照测试曲库原来的库）：一张有评分的专辑改名（新专辑 ID，评分和 `created_at` 跟过去，旧专辑被回收）；一首歌改成另一位艺人的、专辑 ID 变成**一张已有专辑**的（`CopyAttributes` 把旧专辑的 `created_at` 抄到那张已有专辑上，Go 和 Rust 一样）；一首歌原样挪到别的文件夹（内容一样的配对，ID 不变）；一首歌挪走、改名、改注释（同一 PID 下唯一的一对）；删掉一个文件夹（文件夹、歌、专辑、艺人标成缺失）；一串空文件夹（只回收最末一层）；一个已有文件夹里新加 `artist.jpg`（专辑和艺人重新排封面）；一位新艺人的新专辑（带 MusicBrainz 专辑 ID，和原来的专辑合成一张，Go 也这样）。
+
+两边数据库只有两类不同，都不算差异、单独列出：`ANALYZE` 的状态（Go 的命令行扫描完自己跑 `ANALYZE`，Rust 只写 `DBAnalyzePending = 1` 留给 Go 的进程）和 4.8 节那些 Go 自己就不固定的地方。比对前后源库（含 `-wal`、`-shm`）和音乐文件的哈希、修改时间都不变。
+
+**冻结版 Go 读 Rust 写的库**：Go 以 Rust 扫过的测试曲库副本启动，契约测试 132 项全部不失败（2026-11-25 那份：123 过、9 跳过；重建的一份：124 过、8 跳过；都和 Go 在原库上一样）；Go 在同一份库上再做一次自己的快速扫描，所有文件夹的哈希都对得上、一个文件夹都没重读，只改了 `LastScanType`（`full` → `quick`）和扫描时刻。
+
+**自动测试**（CI 没有 Go，`server/tests/scanner_write.rs`，用冻结版 Go 库的完整表结构 `scanner_write_schema.sql`）：防线的拒绝（文件名、解析后的名字、正式库的环境变量和相对 `DbPath`、旁边的 `-wal`/`-shm`/`-journal`、没有标记、拷走的副本、两行的标记、不认识的表结构、旁边有 `navidrome.db`、硬链接加别的连接开着、Unix 上的符号链接）、独占锁、音乐目录逐项不变（列表、目录和文件的修改时间、内容）；导入后再扫一次零变化；原地更新保留行和入库时间、清空 `probe_data`；挪动的歌保留 ID、时间和收藏；专辑 ID 变化带走 `created_at` 和评分、旧专辑被回收；跨两个文件夹的专辑；读不了的文件保留原行、命令退出码 1（行的时间换个时区写、时刻一样时还是 1），文件改过后退出码 2；读不了的新文件退出码 1，再扫一遍、再拷一份都还是 1，只有哈希是 Go 写的、文件夹没变时才是 0；配置文件不是 TOML 时拒绝；断了的符号链接退出码 0、指到媒体库外的退出码 1（能建链接的机器上）；Unix 上不是 UTF-8 的名字退出码 1；图片变化后专辑和艺人重新排封面；中断的扫描接着做；消失的文件夹；空文件夹一次只回收一层；`PurgeMissing`、`PlaylistsPath`（`--config` 给的和 `ND_CONFIGFILE` 给的）、别的音乐目录、别的 PID 设置、别的时区、音乐目录里的副本、音乐目录里的临时文件目录被拒；音乐目录不在本机的源库不做副本；`ND_CONFIGFILE` 里 `DbPath` 指的库被拒；Windows 网络路径的判断；比对工具查得出改动的格子、变了的 rowid 和全文索引。复现用的脚本在 `tools/scanner/`（`verify-7b.mjs` 跑一份对照，`craft-7b-edges.mjs` 做改过的曲库）。
+
+**以后在 NAS 上跑**（要先问主人，由协调会话做）：试用容器里把正式的 appdata **只读**挂载；副本和工具都放在同一个路径下（别让同一个文件有两个路径）；**绝不在正式容器里跑 `scan`**（那里也有这个程序，而能挡住它的环境变量只有 `ND_DATAFOLDER=/data` 一个，靠的还是名字和标记）。正式曲库有 17 个 `.m3u` 歌单，Go 的完整扫描会把它们重新导入（Phase 4），Rust 的 7b 不导入（报告里有一条提醒），所以和 Go 重扫的副本比时 `playlist`、`playlist_tracks` 会有差异，要等 7d。在试用容器里，`scan-copy` 从正式库做副本，`scan --full` 写进副本（正式容器加了 DFF 覆盖文件就加 `--go-reads-dff`），再和冻结版 Go 完整重扫的另一份副本比（`scan-compare-copies`）。`scan` 期间副本被独占，试用容器的 Go 不能同时开着它。
 
 ---
 
@@ -1050,4 +1134,5 @@ pub trait ScanController: Send + Sync {
 - 7g：切换：正式库副本上的零变化运行（4.5 节）、冷备（4.6 节）、打开开关。
 - **要主人定的**：按这个顺序做，还是调整（例如 7d 的监视提前，或 7f 推到阶段 8）。
 - **已定（2026-11-30）**：按这个顺序；7f 合并前单独再问主人。
+- **7b 已做（2026-12-01）**：完整扫描写进数据库副本，和冻结版 Go 的完整扫描逐表一致，做法、防线和实测见 4.9 节。
 

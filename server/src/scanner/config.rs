@@ -4,7 +4,7 @@
 //! TOML config file (`navidrome.toml`), and `ND_*` environment overrides.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Per-tag override from `[Tags.<name>]` in `navidrome.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -49,6 +49,12 @@ pub struct ScannerConfig {
     pub append_subtitle: bool,
     pub tags: BTreeMap<String, TagOverride>,
     pub folder_id_style: FolderIdStyle,
+    /// `Scanner.PurgeMissing`: `never` (the default), `always` or `full`; anything else is `never`, as Go resets it.
+    pub purge_missing: String,
+    /// `ArtistArtPriority`: which image files are artist images (a scan re-queues artist artwork when one changes).
+    pub artist_art_priority: String,
+    /// `PlaylistsPath`: where playlists count in a folder (empty: everywhere, the default).
+    pub playlists_path: String,
 }
 
 impl Default for ScannerConfig {
@@ -66,16 +72,40 @@ impl Default for ScannerConfig {
             append_subtitle: true,
             tags: BTreeMap::new(),
             folder_id_style: FolderIdStyle::Auto,
+            purge_missing: "never".to_string(),
+            artist_art_priority: "artist.*, album/artist.*, external".to_string(),
+            playlists_path: String::new(),
         }
     }
 }
 
+/// Go's `validatePurgeMissingOption`: an unknown value falls back to `never`.
+fn purge_missing_value(v: &str) -> String {
+    match v {
+        "never" | "always" | "full" => v.to_string(),
+        _ => "never".to_string(),
+    }
+}
+
 impl ScannerConfig {
-    /// Loads scanner settings from an optional `navidrome.toml` file plus `ND_*` environment lookup.
+    /// Navidrome's config file as Navidrome finds it without `--configfile` (`config::file::locate`): `ND_CONFIGFILE` when
+    /// something is there, else the first `navidrome.<ext>` in the working directory, in viper's order (json first).
+    pub fn navidrome_file(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+        crate::config::locate_config_file(None, env("ND_CONFIGFILE"), &crate::config::RealFiles)
+    }
+
+    /// Loads scanner settings from an optional `navidrome.toml` file plus `ND_*` environment lookup. Another format is
+    /// refused (Navidrome decides the format by the extension; the scanner reads TOML only).
     pub fn load(config_path: Option<&Path>, env: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
         let mut cfg = Self::default();
 
         if let Some(path) = config_path {
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                return Err(format!(
+                    "Navidrome config {} is not a .toml file: the scanner reads TOML only; pass --config with a TOML file holding the same settings",
+                    path.display()
+                ));
+            }
             let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read Navidrome config {}: {e}", path.display()))?;
             cfg.apply_toml(&text, path)?;
         }
@@ -144,6 +174,15 @@ impl ScannerConfig {
         if let Some(v) = get_bool("subsonic.appendsubtitle").or_else(|| get_bool("nd_subsonic_appendsubtitle")) {
             self.append_subtitle = v;
         }
+        if let Some(v) = get_str("scanner.purgemissing").or_else(|| get_str("nd_scanner_purgemissing")) {
+            self.purge_missing = purge_missing_value(&v);
+        }
+        if let Some(v) = get_str("artistartpriority").or_else(|| get_str("nd_artistartpriority")) {
+            self.artist_art_priority = v;
+        }
+        if let Some(v) = get_str("playlistspath").or_else(|| get_str("nd_playlistspath")) {
+            self.playlists_path = v;
+        }
 
         // `[Tags.<name>]` table overrides
         for (key, val) in &table {
@@ -193,6 +232,15 @@ impl ScannerConfig {
         }
         if let Some(v) = env("ND_SUBSONIC_APPENDSUBTITLE").and_then(|s| parse_bool_loose(&s)) {
             self.append_subtitle = v;
+        }
+        if let Some(v) = env("ND_SCANNER_PURGEMISSING") {
+            self.purge_missing = purge_missing_value(&v);
+        }
+        if let Some(v) = env("ND_ARTISTARTPRIORITY") {
+            self.artist_art_priority = v;
+        }
+        if let Some(v) = env("ND_PLAYLISTSPATH") {
+            self.playlists_path = v;
         }
     }
 }
