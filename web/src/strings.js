@@ -104,7 +104,9 @@ const zh = {
     legacyUi: '打开旧界面', updates: '有更新，点此刷新',
     // deleting a user with playlists (decision 9, option a)
     userHasPlaylists: (u, n) => `${u} 有 ${n} 个歌单，删除用户时会一起删除。可以先转给：`, transferTo: '接收歌单的用户', transferNone: '不转，一起删除',
-    transferred: (n, u) => `已把 ${n} 个歌单转给“${u}”`,
+    transferred: (n, u) => `已把 ${n} 个歌单转给“${u}”`, transferring: (i, n) => `正在转歌单：${i} / ${n}`,
+    transferStopped: (n, u) => `已把 ${n} 个歌单转给“${u}”，用户还没删除。`,
+    transferSkipped: k => `有 ${k} 个智能歌单的规则读不出来，转不过去，删除用户时会一起删除。再点一次“删除”就删除。`,
     // the overview
     library: '曲库', libraryName: '媒体库名称', libraryPath: '路径', rename: '改名', libraryRenamed: n => `媒体库已改名为“${n}”`, nameRequired: '名称不能为空。',
     lastScan: '上次扫描', neverScanned: '从未扫描', quickScan: '快速扫描', fullScan: '全量扫描',
@@ -286,7 +288,9 @@ const en = {
     overview: 'Overview', missing: 'Missing files', players: 'Players', playlists: 'Playlists', settings: 'Settings',
     legacyUi: 'Open the old interface', updates: 'There are updates: select to refresh',
     userHasPlaylists: (u, n) => `${u} has ${n} ${n === 1 ? 'playlist' : 'playlists'}, deleted with the user. You can give them to someone first:`, transferTo: 'Give the playlists to', transferNone: 'Nobody: delete them too',
-    transferred: (n, u) => `Gave ${n} ${n === 1 ? 'playlist' : 'playlists'} to “${u}”`,
+    transferred: (n, u) => `Gave ${n} ${n === 1 ? 'playlist' : 'playlists'} to “${u}”`, transferring: (i, n) => `Giving playlists away: ${i} of ${n}`,
+    transferStopped: (n, u) => `Gave ${n} ${n === 1 ? 'playlist' : 'playlists'} to “${u}”; the user is not deleted yet. `,
+    transferSkipped: k => `${k} smart ${k === 1 ? 'playlist has' : 'playlists have'} rules that cannot be read, so cannot be given away; ${k === 1 ? 'it goes' : 'they go'} with the user. Choose Delete again to delete.`,
     library: 'Library', libraryName: 'Library name', libraryPath: 'Path', rename: 'Rename', libraryRenamed: n => `The library is now “${n}”`, nameRequired: 'Enter a name.',
     lastScan: 'Last scan', neverScanned: 'Never scanned', quickScan: 'Quick scan', fullScan: 'Full scan',
     fullScanConfirm: 'A full scan reads the tags of every song again, which takes long in a large library. Start it?', fullScanStart: 'Start a full scan', scanStarted: 'Scan started',

@@ -59,15 +59,18 @@ export function accountView(holder, route, ctx) {
     if (me.isAdmin && !topActions.querySelector('a[href="#/admin/overview"]')) {
       topActions.prepend(h('a', { class: 'cm-linkbtn', href: '#/admin/overview' }, h('span', {}, t.admin.title)));
     }
-    // one's own players (docs/sonus-admin.md 6.2): as on the admin page, without the user (decided 2026-12-01)
-    const players = h('section', { class: 'cm-set cm-account-players', 'aria-label': A.myPlayers },
-      h('h2', { class: 'cm-set-title' }, A.myPlayers), h('p', { class: 'cm-set-intro' }, A.myPlayersIntro));
-    const listed = playersList(players, { UI, S, t, admin, guard, alive: () => alive, own: true, userId: me.id });
-    bag.add(listed);
+    // one's own players (docs/sonus-admin.md 6.2): as on the admin page, without the user (decided 2026-12-01); on a
+    // server with /sonus/v1's players (`sonusAdmin`) only
+    let players = null;
+    if (ctx.adapter.extensions?.().has('sonusAdmin')) {
+      players = h('section', { class: 'cm-set cm-account-players', 'aria-label': A.myPlayers },
+        h('h2', { class: 'cm-set-title' }, A.myPlayers), h('p', { class: 'cm-set-intro' }, A.myPlayersIntro));
+      bag.add(playersList(players, { UI, S, t, admin, guard, alive: () => alive, own: true, userId: me.id }));
+    }
     const sec = h('section', { class: 'cm-set', 'aria-label': A.profile },
       h('h2', { class: 'cm-set-title' }, A.profile),
       h('p', { class: 'cm-set-intro' }, me.canEditProfile ? A.profileIntro : A.profileReadOnly));
-    slot.replaceChildren(sec, players);
+    slot.replaceChildren(...[sec, players].filter(Boolean));
     if (!me.canEditProfile) return;
 
     const pForm = h('form', { class: 'cm-login-form cm-admin-form', novalidate: '' });

@@ -30,8 +30,13 @@ export function adminView(holder, route, ctx) {
   const acc = ctx.adapter.account();
   const auth = createAuthApi(acc.server);
   const admin = createAdminApi(acc.server);
+  // a server of phase 6 step 1 only (users, no `sonusAdmin` yet; the account routes say `sonusDeviceLogin`) keeps the
+  // users page it had: the other sections, the scans and the event stream need step 2's routes (web/README.md)
+  const extensions = ctx.adapter.extensions?.() ?? new Set();
+  const full = extensions.has('sonusAdmin'), usersOnly = !full && extensions.has('sonusDeviceLogin');
+  const sections = full ? SECTIONS : SECTIONS.filter(([id]) => id === 'users');
   const asked = (route.id || '').split('/')[0];
-  const section = SECTIONS.some(([id]) => id === asked) ? asked : 'overview';
+  const section = sections.some(([id]) => id === asked) ? asked : sections[0][0];
 
   holder.classList.add('cm-settings', 'cm-admin');
   const body = h('div', { class: 'cm-pad' }, h('h1', { class: 'cm-greeting' }, M.title), h('p', { class: 'cm-set-intro' }, M.intro));
@@ -71,8 +76,15 @@ export function adminView(holder, route, ctx) {
       try { fn(name, data); } catch (e) { console.error(e); }
     }
   }
-  function setScan(status) {
+  /**
+   * The scan's state. `askedAt`: when a state from a request (`GET /scan`, the answer to `POST /scan`) was asked for;
+   * the stream's word, when it came after that, is the newer one and stays.
+   */
+  let streamSaidAt = 0;
+  function setScan(status, askedAt) {
     if (!status || typeof status !== 'object') return;
+    if (askedAt === undefined) streamSaidAt = Date.now();
+    else if (streamSaidAt > askedAt) return;
     scanState = status;
     drawScanBar();
     for (const fn of [...scanListeners]) {
@@ -92,7 +104,8 @@ export function adminView(holder, route, ctx) {
         else if (name === 'scanStatus') setScan(data);
         else if (name === 'resync') {
           // events were lost, the scan's end perhaps among them: its state is asked for again
-          guard(admin.scanStatus)().then(s => { if (alive && s) setScan(s); }).catch(() => {});
+          const askedAt = Date.now();
+          guard(admin.scanStatus)().then(s => { if (alive && s) setScan(s, askedAt); }).catch(() => {});
         } else if (name === 'sessionRevoked') {
           // the stream outlived the token it opened with: it opens again with the session as it is now (api/sonus.js)
           if (data?.reason === 'expired') return;
@@ -141,8 +154,9 @@ export function adminView(holder, route, ctx) {
     area.replaceChildren();
     scanProgress = null;
     scanBar.replaceChildren();
+    scanBar.hidden = true;
     // a server that speaks /sonus/v1 says so (docs/sonus-admin.md 3.1); any other gets no admin area
-    if (!ctx.adapter.extensions?.().has('sonusAdmin')) {
+    if (!full && !usersOnly) {
       area.append(h('section', { class: 'cm-set' }, h('h2', { class: 'cm-set-title' }, M.title), h('p', { class: 'cm-set-status' }, M.unsupported)));
       return;
     }
@@ -188,14 +202,17 @@ export function adminView(holder, route, ctx) {
     }
 
     const nav = h('nav', { class: 'cm-admin-nav', 'aria-label': M.nav },
-      SECTIONS.map(([id]) => h('a', { class: 'cm-admin-tab', href: `#/admin/${id}`, 'aria-current': id === section ? 'page' : null }, M[id])));
+      sections.map(([id]) => h('a', { class: 'cm-admin-tab', href: `#/admin/${id}`, 'aria-current': id === section ? 'page' : null }, M[id])));
     const stage = h('div', { class: 'cm-admin-stage' });
     area.append(nav, scanSaid, scanBar, stage);
-    openStream();
-    // the scan's state before the stream's first word (and on a server whose stream is slow to come)
-    guard(admin.scanStatus)().then(s => { if (alive && s && !scanState) setScan(s); }).catch(() => {});
+    if (full) {
+      openStream();
+      // the scan's state before the stream's first word (and on a server whose stream is slow to come)
+      const askedAt = Date.now();
+      guard(admin.scanStatus)().then(s => { if (alive && s) setScan(s, askedAt); }).catch(() => {});
+    }
 
-    const panel = SECTIONS.find(([id]) => id === section)[1];
+    const panel = sections.find(([id]) => id === section)[1];
     const seq = ++panelSeq;
     const mounted = panel(stage, { UI, S, t, ctx, auth, admin, me, boot, guard, alive: () => alive && seq === panelSeq, hub });
     panelCleanup = mounted?.destroy ?? null;

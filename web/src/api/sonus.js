@@ -65,6 +65,8 @@ const CODE_MESSAGES = {
   rate_limited: '请求太频繁，请稍后再试。',
   validation_failed: '输入的内容不符合要求，请检查后再试。',
   invalid_request: '请求参数无效。',
+  internal_error: '服务器出错了，请稍后再试。',
+  conflict: '这项内容刚被改过，刷新后再试。',
   code_required: '请输入验证码。',
   invalid_code: '验证码不正确，或已经用过。',
   too_many_codes: '错误的验证码太多了：这个账号在最多一小时内不再接受验证码。',
@@ -78,6 +80,9 @@ const CODE_MESSAGES = {
 function normalizeBase(server) {
   return String(server ?? '').replace(/\/+$/, '');
 }
+
+/** What an error code says, in words (for a refusal the page sees coming, before asking). */
+export const errorText = code => CODE_MESSAGES[code] ?? code;
 
 function errorMessage(res, data) {
   const code = typeof data?.code === 'string' ? data.code : null;
@@ -127,6 +132,8 @@ export function createAuthApi(server) {
     }
     return data;
   }
+  /** `held`: the session a request was sent with; its answer's session is kept only while that is still the one held. */
+  const keepFor = held => payload => (held && sessions.get(base) !== held ? payload : keep(payload));
   const keep = payload => {
     if (payload?.token) {
       // a payload without an id (none does now) keeps the id of the session it replaces, never another account's
@@ -151,8 +158,11 @@ export function createAuthApi(server) {
       call('POST', '/login', { username, password, ...(otp ? { otp } : {}), ...(appPassword ? { appPassword } : {}) }, { token: '' }).then(keep),
     setupBegin: ({ token, code, enrolmentCode } = {}) =>
       call('POST', '/2fa/setup', { ...(token ? { token } : {}), ...(code ? { code } : {}), ...(enrolmentCode ? { enrolmentCode } : {}) }, token ? { token } : {}),
-    setupConfirm: ({ token, code, enrolmentCode, appPassword }) =>
-      call('POST', '/2fa/confirm', { ...(token ? { token } : {}), code, ...(enrolmentCode ? { enrolmentCode } : {}), ...(appPassword ? { appPassword } : {}) }, token ? { token } : {}).then(keep),
+    setupConfirm: ({ token, code, enrolmentCode, appPassword }) => {
+      // with a setup token it is a sign-in; without, it is the session in hand's
+      const held = token ? undefined : sessions.get(base);
+      return call('POST', '/2fa/confirm', { ...(token ? { token } : {}), code, ...(enrolmentCode ? { enrolmentCode } : {}), ...(appPassword ? { appPassword } : {}) }, token ? { token } : {}).then(keepFor(held));
+    },
     status: () => call('GET', '/2fa'),
     newRecoveryCodes: code => call('POST', '/2fa/recovery-codes', { code }),
     disable: code => call('POST', '/2fa/disable', { code }),
@@ -225,7 +235,7 @@ function tokenClaims(token) {
     const part = String(token).split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
     const c = JSON.parse(atob(part + '='.repeat((4 - (part.length % 4)) % 4)));
     const iat = Number(c.iat) || 0;
-    return iat ? { ep: Number(c.ep) || 0, iat } : null;
+    return iat ? { ep: Number(c.ep) || 0, iat, uid: typeof c.uid === 'string' ? c.uid : '' } : null;
   } catch {
     return null;
   }
@@ -234,13 +244,14 @@ function tokenClaims(token) {
 /**
  * Whether a renewed session token replaces the one in hand. A slow answer to an earlier request can bring back an
  * older renewal: one from before a password change (an older epoch, which the server no longer takes), or one issued
- * earlier. The name in it does not matter: the server finds a session's user by its id (an admin who renamed themself
- * is still found by a token made before, and the next renewal carries the new name). A token that cannot be read is
- * taken.
+ * earlier; or another account's, when the page was locked and someone else unlocked it meanwhile (`uid`: never taken).
+ * The name in it does not matter: the server finds a session's user by its id (an admin who renamed themself is still
+ * found by a token made before, and the next renewal carries the new name). A token that cannot be read is taken.
  */
 function replacesHeld(renewed, held) {
   const r = tokenClaims(renewed), h = tokenClaims(held);
   if (!r || !h) return true;
+  if (r.uid && h.uid && r.uid !== h.uid) return false;
   if (r.ep !== h.ep) return r.ep > h.ep;
   return r.iat > h.iat;
 }
@@ -284,15 +295,17 @@ export const eventsBackoff = tries => Math.min(30_000, 1000 * 2 ** Math.max(0, t
  */
 export function createAdminApi(server) {
   const base = normalizeBase(server);
-  const renew = res => {
+  /**
+   * A renewal goes to the session the request was sent with, and only while it is still the one held: one locked and
+   * replaced by another account's meanwhile never gets it (the late answer would make every later call that account's).
+   */
+  const renew = (res, held) => {
     const renewed = res.headers?.get?.('X-ND-Authorization');
-    if (renewed && sessions.has(base)) {
-      const s = sessions.get(base);
-      if (replacesHeld(renewed, s.token)) s.token = renewed;
-    }
+    if (renewed && held && sessions.get(base) === held && replacesHeld(renewed, held.token)) held.token = renewed;
   };
   async function send(method, path, body, { auth = true, headers: extra = {}, signal } = {}) {
-    const bearer = auth ? sessions.get(base)?.token : '';
+    const held = auth ? sessions.get(base) : undefined;
+    const bearer = held?.token ?? '';
     const headers = { ...extra };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (bearer) headers['X-ND-Authorization'] = `Bearer ${bearer}`;
@@ -308,8 +321,8 @@ export function createAdminApi(server) {
       if (err?.name === 'AbortError') throw err;
       throw new ServerError(`连不上 ${base}。检查地址和网络。`);
     }
-    renew(res);
-    return { res, bearer };
+    renew(res, held);
+    return { res, bearer, held };
   }
   async function failure(res, bearer, auth) {
     let data = null;
@@ -329,8 +342,9 @@ export function createAdminApi(server) {
     if (!res.ok) throw await failure(res, bearer, true);
     return res.text();
   }
-  async function call(method, path, body, { auth = true, headers: extra = {} } = {}) {
-    const { res, bearer } = await send(method, path, body, { auth, headers: extra });
+  /** The answer, and the session it was asked with (`held`, to change only that one). */
+  async function exchange(method, path, body, { auth = true, headers: extra = {} } = {}) {
+    const { res, bearer, held } = await send(method, path, body, { auth, headers: extra });
     let data = null;
     try { data = await res.json(); } catch { /* 204, or not JSON */ }
     if (!res.ok) {
@@ -343,8 +357,9 @@ export function createAdminApi(server) {
         twoFactor: data?.twoFactor ?? null,
       });
     }
-    return data;
+    return { data, held };
   }
+  const call = (method, path, body, options) => exchange(method, path, body, options).then(r => r.data);
 
   return {
     server: base,
@@ -352,12 +367,12 @@ export function createAdminApi(server) {
     forget() { sessions.delete(base); },
 
     bootstrap: () => call('GET', '/bootstrap', undefined, { auth: false }),
-    me: () => call('GET', '/me').then(me => {
-      if (me && sessions.has(base)) {
-        const s = sessions.get(base);
-        s.id = me.id ?? s.id;
-        s.username = me.userName ?? s.username;
-        s.isAdmin = !!me.isAdmin;
+    me: () => exchange('GET', '/me').then(({ data: me, held }) => {
+      // what /me says goes to the session it was asked with, if that is still the one held
+      if (me && held && sessions.get(base) === held) {
+        held.id = me.id ?? held.id;
+        held.username = me.userName ?? held.username;
+        held.isAdmin = !!me.isAdmin;
       }
       return me;
     }),
@@ -366,8 +381,8 @@ export function createAdminApi(server) {
       ...(email !== undefined ? { email } : {}),
     }),
     changePassword: ({ currentPassword, newPassword }) =>
-      call('PUT', '/me/password', { currentPassword, newPassword }).then(res => {
-        if (res?.token && sessions.has(base)) sessions.get(base).token = res.token;
+      exchange('PUT', '/me/password', { currentPassword, newPassword }).then(({ data: res, held }) => {
+        if (res?.token && held && sessions.get(base) === held) held.token = res.token;
         return res;
       }),
 
@@ -424,19 +439,29 @@ export function createAdminApi(server) {
      * The admin event stream (`GET /sonus/v1/events`, docs/sonus-admin.md 5): read with `fetch`, the session token
      * in the header (never in the address, which `EventSource` would need). Connects again after a break, waiting
      * longer each time (1 s … 30 s); a 401 or 403 ends it (`onAuthError`), as the session is gone or no admin's.
-     * @param {{ onEvent: (name: string, data: any) => void, onAuthError?: (err: ServerError) => void, onOpen?: () => void }} handlers
+     * The server says something at least every 20 s (a keepalive); a stream silent for `idleMs` (a computer that slept,
+     * a connection a router forgot) is given up and opened again, rather than left to wait for ever.
+     * @param {{ onEvent: (name: string, data: any) => void, onAuthError?: (err: ServerError) => void, onOpen?: () => void, idleMs?: number }} handlers
      * @returns {{ close: () => void }}
      */
-    events({ onEvent, onAuthError, onOpen } = {}) {
-      let closed = false, tries = 0, timer = 0, controller = null;
+    events({ onEvent, onAuthError, onOpen, idleMs = 45_000 } = {}) {
+      let closed = false, tries = 0, timer = 0, idle = 0, controller = null;
       const again = () => {
+        clearTimeout(idle);
         if (closed) return;
         timer = setTimeout(run, eventsBackoff(tries++));
+      };
+      /** (Again) the time the stream has to say something before it is given up. */
+      const watch = () => {
+        clearTimeout(idle);
+        const mine = controller;
+        idle = setTimeout(() => { try { mine?.abort(); } catch { /* over */ } }, idleMs);
       };
       async function run() {
         if (closed) return;
         controller = new AbortController();
         let res, bearer;
+        watch();
         try {
           ({ res, bearer } = await send('GET', '/events', undefined, { headers: { Accept: 'text/event-stream' }, signal: controller.signal }));
         } catch {
@@ -444,6 +469,7 @@ export function createAdminApi(server) {
           return;
         }
         if (!res.ok) {
+          clearTimeout(idle);
           const err = await failure(res, bearer, true);
           if (res.status === 401 || res.status === 403) { closed = true; onAuthError?.(err); return; }
           again();
@@ -458,6 +484,7 @@ export function createAdminApi(server) {
           for (;;) {
             const { done, value } = await reader.read();
             if (done || closed) break;
+            watch(); // anything, a keepalive comment too, is a sign of life
             const { events, rest } = parseEvents(held + decoder.decode(value, { stream: true }));
             held = rest;
             for (const { event, data } of events) {
@@ -478,6 +505,7 @@ export function createAdminApi(server) {
         close() {
           closed = true;
           clearTimeout(timer);
+          clearTimeout(idle);
           try { controller?.abort(); } catch { /* already over */ }
         },
       };

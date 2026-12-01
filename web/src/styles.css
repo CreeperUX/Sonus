@@ -499,6 +499,11 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 .cm-admin-confirm { margin: 0 0 8px; color: var(--cx-text); }
 .cm-admin-transfer { display: grid; gap: 8px; max-width: 30rem; }
 .cm-admin-transfer .cm-set-intro { margin: 0; }
+/* everything to press in the admin area is 44 px high to touch (docs/sonus-admin.md 6.4) */
+@media (max-width: 600px), (pointer: coarse) {
+  :is(.cm-admin, .cm-account-players) :is(.ui-button, .cm-linkbtn, .cm-admin-tab, .ui-select-trigger, .ui-search input, .ui-field input) { min-height: 44px; }
+  :is(.cm-admin, .cm-account-players) .ui-check { min-height: 44px; align-items: center; }
+}
 /* the settings */
 .cm-admin-setlist { margin-top: 4px; }
 .cm-admin-setting { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; padding: 10px 0; border-top: 1px solid var(--cx-faint); }
@@ -603,7 +608,7 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
   .cm-admin-search, .cm-admin-sort { width: 100%; min-width: 0; flex-basis: auto; }
   .cm-admin-row-top { flex-direction: column; align-items: stretch; }
   .cm-admin-row-actions { width: 100%; }
-  .cm-admin-row-actions .ui-button { flex: 1 1 auto; min-height: 44px; }
+  .cm-admin-row-actions .ui-button { flex: 1 1 auto; }
   .cm-admin-row-check .cm-admin-row-top { flex-direction: row; flex-wrap: wrap; }
   .cm-admin-row-check .cm-admin-main { flex: 1 1 0; }
   .cm-admin-row-check .cm-admin-row-actions { flex-basis: 100%; }

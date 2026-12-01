@@ -158,6 +158,7 @@ export function missingPanel(container, { UI, S, t, admin, me, guard, alive, hub
     const open = state.open === x.id;
     const del = UI.createButton(btns, { label: M.delete, variant: open ? 'primary' : 'danger', disabled: scanning(), onClick: () => {
       state.open = open ? null : x.id;
+      if (!open) closeBulk(); // one delete panel at a time
       // closed: back to its button; opened: the panel takes the focus (confirmForm)
       renderList(open ? () => list.querySelector(`li[data-id="${CSS.escape(x.id)}"] .cm-admin-row-actions button`)?.focus() : null);
     } }, S);
@@ -220,13 +221,23 @@ export function missingPanel(container, { UI, S, t, admin, me, guard, alive, hub
   }
 
   // ------------------------------------------------ deleting the ticked ones, or all
-  function openBulk(kind) {
+  async function openBulk(kind) {
     state.open = null;
     state.bulk = kind;
     renderList();
     bulkBox.hidden = false;
-    bulkBox.replaceChildren();
+    bulkBox.replaceChildren(h('p', { class: 'cm-set-status', role: 'status' }, M.loading));
     const ids = [...state.selected];
+    if (kind === 'all') {
+      // what "all" is now, not at the last load
+      let now;
+      try { now = await guard(admin.missing)({ limit: 1 }); } catch (err) { if (state.bulk === kind) bulkBox.replaceChildren(h('p', { class: 'cm-login-error', role: 'alert' }, err.message)); return; }
+      if (!now || state.bulk !== kind || !alive()) return;
+      state.all = now.total ?? state.all;
+      drawControls();
+      if (!state.all) { closeBulk(); return; }
+    }
+    bulkBox.replaceChildren();
     const back = kind === 'all' ? allBtn : selectedBtn;
     confirmForm(bulkBox, kind === 'all'
       ? { message: M.deleteMissingAll(state.all), run: code => guard(admin.deleteMissingMany)({ all: true, code }), onCancel: () => { closeBulk(); back.focus?.(); } }

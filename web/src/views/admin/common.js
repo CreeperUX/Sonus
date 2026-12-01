@@ -41,11 +41,23 @@ export function updatesBar(container, { UI, S, M, onRefresh }) {
       if (Date.now() < quietUntil || !box.hidden) return;
       box.hidden = false;
     },
-    quiet(ms = 3000) { quietUntil = Date.now() + ms; hide(); },
+    /** The events of the page's own write that follow are not news; one shown already stays until a load. */
+    quiet(ms = 3000) { quietUntil = Date.now() + ms; },
     hide,
     get shown() { return !box.hidden; },
     focus: () => button.focus?.(),
   };
+}
+
+/** Every user (the server lists at most 200 at once), by user name; null when the session ran out. */
+export async function everyone(admin, guard) {
+  const all = [];
+  for (let offset = 0; ; offset += 200) {
+    const page = await guard(admin.users)({ limit: 200, offset, sort: 'userName', order: 'asc' });
+    if (!page) return null;
+    all.push(...(page.items ?? []));
+    if (!page.items?.length || offset + 200 >= (page.total ?? 0)) return all;
+  }
 }
 
 /** A local date as YYYY-MM-DD, and with the time as YYYY-MM-DD HH:mm. */
@@ -68,7 +80,8 @@ export function localDateTime(text) {
 export function csvField(value) {
   let text = value == null ? '' : String(value);
   if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
-  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  // a ; too: where it separates fields (a locale's list separator), a=1;=SUM(…) would start a cell with a formula
+  return /[",;\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
 /** Rows as CSV, with a byte order mark so a spreadsheet reads the Chinese in it as UTF-8. */
@@ -88,7 +101,8 @@ export function download(name, text, type) {
 
 /** A file name from something a user typed: no path separators or characters Windows refuses. */
 export function safeFileName(name, fallback = 'playlist') {
-  const clean = String(name ?? '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/^[\s.]+|[\s.]+$/g, '').slice(0, 120);
+  // and no direction marks (U+200E/F, U+202A–202E, U+2066–2069), which can make a name read as another type of file
+  const clean = String(name ?? '').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\u007f]/g, '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/^[\s.]+|[\s.]+$/g, '').slice(0, 120);
   return clean || fallback;
 }
 

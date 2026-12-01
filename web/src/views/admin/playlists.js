@@ -3,7 +3,7 @@
 // 6.3; what a row shows decided 2026-12-01).
 import { h, longDuration } from '../../dom.js';
 import { scope } from '../common.js';
-import { PAGE_SIZE, renderPager, updatesBar, rowHead, badge, download, safeFileName } from './common.js';
+import { PAGE_SIZE, renderPager, updatesBar, rowHead, badge, download, safeFileName, everyone } from './common.js';
 
 export function playlistsPanel(container, { UI, S, t, admin, guard, alive, hub }) {
   const M = t.admin, L = t.login, bag = scope();
@@ -77,8 +77,7 @@ export function playlistsPanel(container, { UI, S, t, admin, guard, alive, hub }
   /** The users a playlist can be given to, asked for once. */
   async function users() {
     if (state.users) return state.users;
-    const res = await guard(admin.users)({ limit: 200, sort: 'userName', order: 'asc' });
-    state.users = res?.items ?? [];
+    state.users = (await everyone(admin, guard)) ?? [];
     return state.users;
   }
 
@@ -144,7 +143,8 @@ export function playlistsPanel(container, { UI, S, t, admin, guard, alive, hub }
     const form = h('form', { class: 'cm-login-form cm-admin-form', novalidate: '' });
     drawer.append(form);
     const fName = UI.createTextField(form, { label: t.name, value: p.name, name: 'playlist-name', autocomplete: 'off', maxLength: 255 }, S);
-    const fComment = UI.createTextField(form, { label: M.comment, value: p.comment ?? '', name: 'playlist-comment', autocomplete: 'off', maxLength: 1000 }, S);
+    // several lines, as a comment can have (a one-line field would join them on any save)
+    const fComment = UI.createTextArea(form, { label: M.comment, value: p.comment ?? '', name: 'playlist-comment', rows: 2, maxLength: 1000 }, S);
     let isPublic = !!p.public, sync = !!p.sync;
     UI.createSwitch(form, { label: M.publicPlaylist, checked: isPublic, onChange: e => { isPublic = e.checked; } }, S);
     // only a playlist that comes from a file can follow it
@@ -233,7 +233,7 @@ export function playlistsPanel(container, { UI, S, t, admin, guard, alive, hub }
     named();
     try {
       const text = await guard(admin.exportPlaylist)(p.id);
-      if (text != null && alive()) download(`${safeFileName(p.name)}.m3u8`, text, 'audio/x-mpegurl;charset=utf-8');
+      if (text != null && alive()) download(`${safeFileName(p.name, M.playlists)}.m3u8`, text, 'audio/x-mpegurl;charset=utf-8');
     } catch (err) {
       if (alive()) UI.toast({ kind: 'fail', message: err.message }, S);
     }

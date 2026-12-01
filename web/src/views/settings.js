@@ -82,8 +82,9 @@ export function settingsView(holder, route, ctx) {
     const links = row(accSec, 'cm-set-buttons');
     links.append(h('a', { class: 'cm-linkbtn', href: '#/account' }, ic('lock'), h('span', {}, t.account)));
     // the way to the admin area, for an admin on a server that has one (docs/sonus-admin.md 6.2): the web session says so
-    // once it is open; before, the Subsonic API's word is taken for showing the link (the area checks again)
-    if (a.extensions().has('sonusAdmin')) {
+    // once it is open; before, the Subsonic API's word is taken for showing the link (the area checks again). A server
+    // of phase 6 step 1 only (`sonusDeviceLogin`, no `sonusAdmin`) has its users page there
+    if (a.extensions().has('sonusAdmin') || a.extensions().has('sonusDeviceLogin')) {
       const adminLink = () => { if (!links.querySelector('a[href="#/admin/overview"]')) links.append(h('a', { class: 'cm-linkbtn', href: '#/admin/overview' }, ic('settings'), h('span', {}, t.admin.title))); };
       if (createAuthApi(acc.server).session?.isAdmin) adminLink();
       else a.isAdmin?.().then(yes => { if (yes) adminLink(); });

@@ -4,10 +4,13 @@
 import { h } from '../../dom.js';
 import { scope } from '../common.js';
 import { codeField, copyButton } from '../twostep.js';
-import { PAGE_SIZE, freshCode, updatesBar } from './common.js';
+import { PAGE_SIZE, freshCode, updatesBar, everyone } from './common.js';
+import { errorText } from '../../api/sonus.js';
 
 /** The most a list gives at once (the server's `MAX_LIMIT`). */
 const ALL = 200;
+/** Past this many playlists to give away, one a little more than a second apart: the server takes 60 writes a minute. */
+const PACE_AFTER = 40, PACE_MS = 1100;
 
 export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, alive, hub }) {
   const M = t.admin, L = t.login, A = t.acc, bag = scope();
@@ -359,71 +362,114 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
     drawer.append(h('h3', { class: 'cm-admin-sub' }, M.deleteConfirm(u.userName)), h('p', { class: 'cm-set-intro' }, M.deleteMsg), form);
     // their playlists can go to someone else first (decision 1; option a, decided 2026-12-01): one picker, all of them
     const transferBox = h('div', { class: 'cm-admin-transfer', hidden: '' });
+    const transferText = h('p', { class: 'cm-set-intro' });
+    transferBox.append(transferText);
     form.append(transferBox);
     let recipient = '', recipientName = '';
+    /** Says how many of their playlists are left to give away; none: the picker goes. */
+    async function count() {
+      const owned = await guard(admin.playlists)({ ownerId: u.id, limit: 1 });
+      if (!owned || !form.isConnected) return;
+      transferText.textContent = M.userHasPlaylists(u.userName, owned.total ?? 0);
+      transferBox.hidden = !owned.total;
+      if (!owned.total) recipient = '';
+    }
     (async () => {
-      let owned, people;
+      let people;
       try {
-        [owned, people] = await Promise.all([
-          guard(admin.playlists)({ ownerId: u.id, limit: 1 }),
-          guard(admin.users)({ limit: ALL, sort: 'userName', order: 'asc' }),
-        ]);
+        [people] = await Promise.all([everyone(admin, guard), count()]);
       } catch { return; } // the delete still says that they go with the user
-      if (!owned?.total || !people || !form.isConnected) return;
-      transferBox.append(h('p', { class: 'cm-set-intro' }, M.userHasPlaylists(u.userName, owned.total)));
+      if (!people || !form.isConnected || transferBox.hidden) return;
       const options = [{ value: 'none', label: M.transferNone },
-        ...(people.items ?? []).filter(x => x.id !== u.id).map(x => ({ value: x.id, label: x.name && x.name !== x.userName ? `${x.name} (@${x.userName})` : x.userName }))];
+        ...people.filter(x => x.id !== u.id).map(x => ({ value: x.id, label: x.name && x.name !== x.userName ? `${x.name} (@${x.userName})` : x.userName }))];
       const names = new Map(options.map(o => [o.value, o.label]));
       UI.createSelect(transferBox, { label: M.transferTo, value: 'none', options, presentation: 'popup', onChange: e => {
         recipient = e.value && e.value !== 'none' ? e.value : '';
         recipientName = names.get(recipient) ?? '';
       } }, S);
-      transferBox.hidden = false;
     })();
-    /** Gives every playlist of `u` to the one picked; how many went. */
+
+    // what was given away so far, kept across tries: a delete refused after it (a wrong code) leaves them given
+    let moved = 0, movedTo = '', skippedSeen = false;
+    /**
+     * Gives every playlist of `u` to the one picked; { skipped } when it got through them, null when the session ran
+     * out. A smart playlist whose rules cannot be read cannot be given (409 `unreadable_rules`): it is left, and goes
+     * with the user. Writes are paced past a few dozen, as the server takes 60 a minute.
+     */
     async function transfer() {
-      let moved = 0;
-      // the list shrinks as they go: ask for the first page again until none is left (with a bound, should one stay)
-      for (let round = 0; round < 100; round++) {
-        const page = await guard(admin.playlists)({ ownerId: u.id, limit: ALL, offset: 0 });
+      const ids = [];
+      for (let offset = 0; ; offset += ALL) {
+        const page = await guard(admin.playlists)({ ownerId: u.id, limit: ALL, offset, sort: 'name', order: 'asc' });
         if (!page) return null;
-        if (!page.items?.length) break;
-        for (const p of page.items) {
-          if (!await guard(admin.updatePlaylist)(p.id, { ownerId: recipient })) return null;
+        ids.push(...(page.items ?? []).map(p => p.id));
+        if (!page.items?.length || offset + ALL >= (page.total ?? 0)) break;
+      }
+      const paced = ids.length > PACE_AFTER;
+      let skipped = 0;
+      for (const [i, id] of ids.entries()) {
+        progress.textContent = M.transferring(i + 1, ids.length);
+        if (paced && i) await new Promise(resolve => setTimeout(resolve, PACE_MS));
+        if (!alive()) return null;
+        try {
+          if (!await guard(admin.updatePlaylist)(id, { ownerId: recipient })) return null;
           moved++;
+          movedTo = recipientName || recipient;
+        } catch (err) {
+          if (err.code !== 'unreadable_rules') throw err;
+          skipped++;
         }
       }
-      return moved;
+      progress.textContent = '';
+      return { skipped };
     }
     const fCode = me.twoFactorEnabled ? codeField(form, { UI, S, label: L.code, description: M.adminCodeForDelete }) : null;
+    const progress = h('p', { class: 'cm-set-status', role: 'status' });
+    // a lasting line once playlists have gone and the user has not (a refusal, a stop part-way)
+    const note = h('p', { class: 'cm-set-status cm-admin-transfer-note', hidden: '' });
     const alert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
     const btns = h('div', { class: 'cm-login-actions' });
-    form.append(alert, btns);
+    form.append(progress, note, alert, btns);
     const submit = UI.createButton(btns, { label: M.delete, variant: 'danger', type: 'submit' }, S);
     UI.createButton(btns, { label: L.cancel, variant: 'ghost', onClick: () => { state.open = null; renderList(); } }, S);
+    const say = (text, field) => { alert.textContent = text; alert.hidden = false; field?.input.focus(); };
     form.addEventListener('submit', async e => {
       e.preventDefault();
       alert.hidden = true;
-      // giving the playlists away comes before the delete, which then checks the code: not without one to try
-      if (recipient && fCode && !fCode.value.trim()) { alert.textContent = M.codePrompt; alert.hidden = false; fCode.input.focus(); return; }
+      // nothing is given away for a delete the server would refuse anyway: one that takes a code needs one typed, and
+      // under required two-step verification an admin without it can do none (two_factor_setup_required)
+      if (boot?.twoFactorMode === 'required' && !me.twoFactorEnabled) { say(errorText('two_factor_setup_required')); return; }
+      if (fCode && !fCode.value.trim()) { say(M.codePrompt, fCode); return; }
       submit.update({ busy: true });
       try {
         if (recipient) {
-          const moved = await transfer();
-          if (moved === null || !alive()) return;
-          if (moved) UI.toast({ kind: 'ok', message: M.transferred(moved, recipientName || recipient) }, S);
+          const done = await transfer();
+          if (done === null || !alive()) return;
+          if (done.skipped && !skippedSeen) {
+            // said once; the next 删除 deletes them with the user
+            skippedSeen = true;
+            note.textContent = `${moved ? M.transferStopped(moved, movedTo) : ''}${M.transferSkipped(done.skipped)}`;
+            note.hidden = false;
+            submit.update({ busy: false });
+            await count();
+            return;
+          }
         }
         updates.quiet();
         // undefined: the session ran out, and the password is asked again; nothing was deleted
         if ((await guard(admin.deleteUser)(u.id, fCode?.value.trim() || undefined)) === undefined || !alive()) return;
         state.open = null;
+        if (moved) UI.toast({ kind: 'ok', message: M.transferred(moved, movedTo) }, S);
         UI.toast({ kind: 'ok', message: M.userDeleted(u.userName) }, S);
-        if (state.items.length === 1 && state.offset > 0) state.offset = Math.max(0, state.offset - PAGE_SIZE);
         await load();
       } catch (err) {
         if (!form.isConnected) return;
-        alert.textContent = err.message;
-        alert.hidden = false;
+        progress.textContent = '';
+        if (moved) {
+          note.textContent = M.transferStopped(moved, movedTo);
+          note.hidden = false;
+          count().catch(() => {});
+        }
+        say(err.message);
         submit.update({ busy: false });
         freshCode(fCode);
         fCode?.input.focus();

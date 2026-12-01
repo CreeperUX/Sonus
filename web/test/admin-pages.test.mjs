@@ -192,11 +192,63 @@ test('the event stream: one that outlived its token (expired) is opened again, w
   assert.equal(admin.session?.token, 'jwt-1', 'the session is kept');
 });
 
+test('the event stream: one silent for longer than it may be is given up and opened again', async () => {
+  const admin = await signedIn();
+  // the first stream says its first word, then nothing (a computer that slept); its read ends only when aborted
+  let opened = 0;
+  nextResponder = (url, init) => {
+    opened++;
+    const encoder = new TextEncoder();
+    let first = true;
+    return {
+      ok: true, status: 200, headers: { get: () => null },
+      body: { getReader: () => ({ read: () => (first ? (first = false, Promise.resolve({ done: false, value: encoder.encode('event: serverInfo\ndata: {}\n\n') }))
+        : new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))))) }) },
+    };
+  };
+  const stream = admin.events({ onEvent: () => {}, idleMs: 60 });
+  await new Promise(resolve => setTimeout(resolve, 1300));
+  stream.close();
+  assert.ok(opened >= 2, `opened again after the silence: ${opened}`);
+});
+
+/** A token the client can read (it never checks the signature): `uid`, `iat` and `ep`. */
+const jwt = claims => `h.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.s`;
+
+test('a late answer for an account locked meanwhile renews nothing of the next account to unlock the page', async () => {
+  const auth = createAuthApi(SERVER), admin = createAdminApi(SERVER);
+  const tokenA = jwt({ uid: 'u-a', iat: 100, ep: 0 }), tokenB = jwt({ uid: 'u-b', iat: 150, ep: 0 });
+  nextResponder = () => answer(200, { id: 'u-a', username: 'alice', isAdmin: true, token: tokenA });
+  await auth.login({ username: 'alice', password: 'pw' });
+  // alice's slow request, answered later with her renewed token (newer than bob's)
+  let release;
+  nextResponder = () => new Promise(resolve => { release = () => resolve(answer(200, { id: 'u-a', userName: 'alice', isAdmin: true }, { headers: { 'X-ND-Authorization': jwt({ uid: 'u-a', iat: 300, ep: 0 }) } })); });
+  const late = admin.me();
+  await new Promise(resolve => setTimeout(resolve, 5));
+  // alice locks the page; bob unlocks it
+  auth.forget();
+  nextResponder = () => answer(200, { id: 'u-b', username: 'bob', isAdmin: false, token: tokenB });
+  await auth.login({ username: 'bob', password: 'pw' });
+  release();
+  await late;
+  assert.deepEqual(admin.session, { token: tokenB, id: 'u-b', username: 'bob', isAdmin: false }, 'bob\'s session, untouched');
+  // even in the same session object, another account's token is never taken
+  nextResponder = () => answer(200, {}, { headers: { 'X-ND-Authorization': jwt({ uid: 'u-a', iat: 400, ep: 0 }) } });
+  await admin.system();
+  assert.equal(admin.session.token, tokenB);
+  // and bob's own renewal is
+  const renewed = jwt({ uid: 'u-b', iat: 500, ep: 0 });
+  nextResponder = () => answer(200, {}, { headers: { 'X-ND-Authorization': renewed } });
+  await admin.system();
+  assert.equal(admin.session.token, renewed);
+});
+
 test('CSV: quoted where needed, formulas kept as text, and marked as UTF-8', () => {
   assert.equal(csvField('plain'), 'plain');
   assert.equal(csvField('a,b'), '"a,b"');
   assert.equal(csvField('say "hi"'), '"say ""hi"""');
   assert.equal(csvField('two\nlines'), '"two\nlines"');
+  assert.equal(csvField('a;=SUM(1)'), '"a;=SUM(1)"', 'a ; separates fields in some locales');
   for (const formula of ['=HYPERLINK("x")', '+1', '-1', '@SUM(A1)']) assert.ok(csvField(formula).replace(/^"/, '').startsWith("'"), formula);
   assert.equal(csvField(null), '');
   assert.equal(csvField(12), '12');
@@ -206,6 +258,8 @@ test('CSV: quoted where needed, formulas kept as text, and marked as UTF-8', () 
 test('names: files, days, and the variable a setting is set with', () => {
   assert.equal(safeFileName('Rock/Pop: "best"?'), 'Rock_Pop_ _best__');
   assert.equal(safeFileName('  .. '), 'playlist');
+  assert.equal(safeFileName('song‮gpj.exe'), 'songgpj.exe', 'no direction marks');
+  assert.equal(safeFileName('', '歌单'), '歌单');
   assert.equal(localDay(new Date(2026, 11, 1, 23, 59)), '2026-12-01');
   assert.equal(localDateTime(''), '');
   assert.equal(localDateTime('not a date'), '');

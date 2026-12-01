@@ -3,7 +3,7 @@
 // here (decision 1); its transcoding is only shown, with a button that clears an old limit (decision 4).
 import { h } from '../../dom.js';
 import { scope } from '../common.js';
-import { PAGE_SIZE, renderPager, updatesBar, rowHead } from './common.js';
+import { PAGE_SIZE, renderPager, updatesBar, rowHead, everyone } from './common.js';
 
 /** Whether a player still has a transcoding limit set the old way (Navidrome's per-player transcoding). */
 const limited = p => !!p.transcodingId || (p.maxBitRate ?? 0) > 0;
@@ -42,9 +42,9 @@ export function playersList(container, { UI, S, t, admin, guard, alive, hub = nu
       label: M.byUser, value: 'all', presentation: 'popup', options: [{ value: 'all', label: M.allUsers }],
       onChange: e => { state.userId = e.value && e.value !== 'all' ? e.value : ''; state.offset = 0; load(); },
     }, S));
-    guard(admin.users)({ limit: 200, sort: 'userName', order: 'asc' }).then(res => {
-      if (!res || !alive()) return;
-      userSelect.update({ options: [{ value: 'all', label: M.allUsers }, ...(res.items ?? []).map(u => ({ value: u.id, label: u.name && u.name !== u.userName ? `${u.name} (@${u.userName})` : u.userName }))] });
+    everyone(admin, guard).then(people => {
+      if (!people || !alive()) return;
+      userSelect.update({ options: [{ value: 'all', label: M.allUsers }, ...people.map(u => ({ value: u.id, label: u.name && u.name !== u.userName ? `${u.name} (@${u.userName})` : u.userName }))] });
     }).catch(() => {});
     bag.add(UI.createSelect(sortWrap, {
       label: t.sort, value: 'lastSeen:desc', presentation: 'popup',

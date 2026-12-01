@@ -100,7 +100,7 @@ export function overviewPanel(container, { UI, S, t, admin, guard, alive, hub })
   }
 
   async function load() {
-    const seq = ++loadToken;
+    const seq = ++loadToken, askedAt = Date.now();
     let system, library, playing;
     try {
       [system, library, playing] = await Promise.all([guard(admin.system)(), guard(admin.library)(), guard(admin.nowPlaying)()]);
@@ -112,7 +112,7 @@ export function overviewPanel(container, { UI, S, t, admin, guard, alive, hub })
     }
     if (seq !== loadToken || !alive() || !system || !library) return;
     Object.assign(state, { system, library, playing: playing?.items ?? [], loadedAt: Date.now() });
-    if (system.scan && !hub.scan) hub.setScan(system.scan);
+    if (system.scan) hub.setScan(system.scan, askedAt);
     drawLibrary();
     drawCounts();
     drawServer();
@@ -140,10 +140,11 @@ export function overviewPanel(container, { UI, S, t, admin, guard, alive, hub })
     if (isFull && !await UI.confirm({ title: M.fullScan, message: M.fullScanConfirm, confirmLabel: M.fullScanStart }, S)) return;
     const button = isFull ? full : quick;
     button.update({ busy: true });
+    const askedAt = Date.now();
     try {
       const status = await guard(admin.startScan)({ full: isFull });
       if (!alive()) return;
-      if (status) hub.setScan(status);
+      if (status) hub.setScan(status, askedAt);
       UI.toast({ kind: 'ok', message: M.scanStarted }, S);
     } catch (err) {
       if (alive()) UI.toast({ kind: 'fail', message: err.message }, S);
