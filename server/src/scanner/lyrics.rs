@@ -6,7 +6,6 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cue {
@@ -49,89 +48,11 @@ impl Lyrics {
     pub fn is_empty(&self) -> bool {
         self.line.is_empty()
     }
-
-    pub fn to_json_value(&self) -> Value {
-        let mut obj = Map::new();
-        if !self.display_artist.is_empty() {
-            obj.insert("displayArtist".into(), Value::String(self.display_artist.clone()));
-        }
-        if !self.display_title.is_empty() {
-            obj.insert("displayTitle".into(), Value::String(self.display_title.clone()));
-        }
-        if !self.kind.is_empty() {
-            obj.insert("kind".into(), Value::String(self.kind.clone()));
-        }
-        obj.insert("lang".into(), Value::String(self.lang.clone()));
-        if !self.agents.is_empty() {
-            let agents: Vec<Value> = self
-                .agents
-                .iter()
-                .map(|a| {
-                    let mut ao = Map::new();
-                    ao.insert("id".into(), Value::String(a.id.clone()));
-                    ao.insert("role".into(), Value::String(a.role.clone()));
-                    if !a.name.is_empty() {
-                        ao.insert("name".into(), Value::String(a.name.clone()));
-                    }
-                    Value::Object(ao)
-                })
-                .collect();
-            obj.insert("agents".into(), Value::Array(agents));
-        }
-        let lines: Vec<Value> = self
-            .line
-            .iter()
-            .map(|l| {
-                let mut lo = Map::new();
-                if let Some(s) = l.start {
-                    lo.insert("start".into(), Value::from(s));
-                }
-                if let Some(e) = l.end {
-                    lo.insert("end".into(), Value::from(e));
-                }
-                lo.insert("value".into(), Value::String(l.value.clone()));
-                if !l.cue.is_empty() {
-                    let cues: Vec<Value> = l
-                        .cue
-                        .iter()
-                        .map(|c| {
-                            let mut co = Map::new();
-                            if let Some(s) = c.start {
-                                co.insert("start".into(), Value::from(s));
-                            }
-                            if let Some(e) = c.end {
-                                co.insert("end".into(), Value::from(e));
-                            }
-                            co.insert("value".into(), Value::String(c.value.clone()));
-                            co.insert("byteStart".into(), Value::from(c.byte_start));
-                            co.insert("byteEnd".into(), Value::from(c.byte_end));
-                            if !c.agent_id.is_empty() {
-                                co.insert("agentId".into(), Value::String(c.agent_id.clone()));
-                            }
-                            Value::Object(co)
-                        })
-                        .collect();
-                    lo.insert("cue".into(), Value::Array(cues));
-                }
-                Value::Object(lo)
-            })
-            .collect();
-        obj.insert("line".into(), Value::Array(lines));
-        if let Some(off) = self.offset {
-            obj.insert("offset".into(), Value::from(off));
-        }
-        obj.insert("synced".into(), Value::Bool(self.synced));
-        Value::Object(obj)
-    }
 }
 
 /// Serializes a list of `Lyrics` matching Navidrome's `LyricList.MarshalJSON` (`[]` when empty).
 pub fn serialize_lyrics_json(list: &[Lyrics]) -> String {
-    if list.is_empty() {
-        return "[]".to_string();
-    }
-    let arr: Vec<Value> = list.iter().map(Lyrics::to_json_value).collect();
-    serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string())
+    super::gojson::lyrics(list)
 }
 
 const TIME_RX_STR: &str = r"\[([0-9]{1,2}:)?([0-9]{1,2}):([0-9]{1,2})(\.[0-9]{1,3})?\]";

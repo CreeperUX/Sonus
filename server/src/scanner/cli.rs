@@ -1,6 +1,7 @@
 //! CLI subcommands for `sonus-server`:
 //! - `sonus-server scan-compare --db <navidrome.db> --music <dir> [--config <navidrome.toml>] [--library-id <1>] [--path-sep auto|unix|windows] [--threads <N>] [--json] [--lenient] [--go-formats-only] [--with-tak-tta] [--go-reads-dff] [--max-diffs <N>] [--keep-temp-db <new-file>]`
 //! - `sonus-server inspect-tags <audio-file> [--config <navidrome.toml>] [--library-id <1>]`
+//! - `sonus-server scan-copy`, `scan`, `scan-compare-copies`: step 7b's full scan into a copy (`scancmd`).
 //!
 //! Both subcommands are strictly read-only on their inputs (database and music folder). The only file
 //! `scan-compare` ever creates outside its private temporary directory is `--keep-temp-db`, which must be
@@ -25,7 +26,7 @@ pub const CMD_SCAN_COMPARE: &str = "scan-compare";
 pub const CMD_INSPECT_TAGS: &str = "inspect-tags";
 
 pub fn is_command(arg: &OsString) -> bool {
-    arg == CMD_SCAN_COMPARE || arg == CMD_INSPECT_TAGS
+    arg == CMD_SCAN_COMPARE || arg == CMD_INSPECT_TAGS || super::scancmd::is_command(arg)
 }
 
 /// Runs a scanner CLI subcommand. Returns `Ok((stdout, exit_code))` or `Err(stderr_message)`.
@@ -34,6 +35,8 @@ pub fn run(command: &OsString, args: Vec<OsString>, env: &dyn Fn(&str) -> Option
         run_scan_compare(args, env)
     } else if command == CMD_INSPECT_TAGS {
         run_inspect_tags(args, env)
+    } else if super::scancmd::is_command(command) {
+        super::scancmd::run(command, args, env)
     } else {
         Err(format!("unknown scanner subcommand: {}", command.to_string_lossy()))
     }
