@@ -389,41 +389,50 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
       } }, S);
     })();
 
-    // what was given away so far, kept across tries: a delete refused after it (a wrong code) leaves them given
-    let moved = 0, movedTo = '', skippedSeen = false;
+    // what was given away so far, to whom, kept across tries: a delete refused after it (a wrong code) leaves them given
+    const given = new Map();
+    const givenList = () => [...given].map(([to, n]) => [n, to]);
+    let skippedSeen = false;
+    /** Whether this panel is still the one shown: closed (取消, a refresh, another row's panel), its work stops. */
+    const shown = () => alive() && form.isConnected;
     /**
-     * Gives every playlist of `u` to the one picked; { skipped } when it got through them, null when the session ran
-     * out. A smart playlist whose rules cannot be read cannot be given (409 `unreadable_rules`): it is left, and goes
-     * with the user. Writes are paced past a few dozen, as the server takes 60 a minute.
+     * Gives every playlist of `u` to the one picked: { skipped } when it got through them, null when the session ran
+     * out, 'closed' when the panel was closed meanwhile. A smart playlist whose rules cannot be read cannot be given
+     * (409 `unreadable_rules`): it is left, and goes with the user. Writes are paced past a few dozen, as the server
+     * takes 60 a minute.
      */
     async function transfer() {
       const ids = [];
       for (let offset = 0; ; offset += ALL) {
         const page = await guard(admin.playlists)({ ownerId: u.id, limit: ALL, offset, sort: 'name', order: 'asc' });
         if (!page) return null;
+        if (!shown()) return 'closed';
         ids.push(...(page.items ?? []).map(p => p.id));
         if (!page.items?.length || offset + ALL >= (page.total ?? 0)) break;
       }
       const paced = ids.length > PACE_AFTER;
       let skipped = 0;
+      const to = recipientName || recipient;
       for (const [i, id] of ids.entries()) {
-        progress.textContent = M.transferring(i + 1, ids.length);
+        // said now and then, not at each one (a screen reader reads each change of it)
+        if (i === 0 || (i + 1) % 10 === 0 || i === ids.length - 1) progress.textContent = M.transferring(i + 1, ids.length);
         if (paced && i) await new Promise(resolve => setTimeout(resolve, PACE_MS));
-        if (!alive()) return null;
+        if (!shown()) return 'closed';
         try {
           if (!await guard(admin.updatePlaylist)(id, { ownerId: recipient })) return null;
-          moved++;
-          movedTo = recipientName || recipient;
+          given.set(to, (given.get(to) ?? 0) + 1);
         } catch (err) {
           if (err.code !== 'unreadable_rules') throw err;
           skipped++;
         }
       }
       progress.textContent = '';
-      return { skipped };
+      return shown() ? { skipped } : 'closed';
     }
+    /** The panel was closed while it worked: the user is not deleted, and what went is said. */
+    const closed = () => { if (given.size) UI.toast({ kind: 'info', message: M.transferCancelled(givenList()) }, S); };
     const fCode = me.twoFactorEnabled ? codeField(form, { UI, S, label: L.code, description: M.adminCodeForDelete }) : null;
-    const progress = h('p', { class: 'cm-set-status', role: 'status' });
+    const progress = h('p', { class: 'cm-set-status', 'aria-live': 'polite' });
     // a lasting line once playlists have gone and the user has not (a refusal, a stop part-way)
     const note = h('p', { class: 'cm-set-status cm-admin-transfer-note', hidden: '' });
     const alert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
@@ -443,29 +452,32 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
       try {
         if (recipient) {
           const done = await transfer();
-          if (done === null || !alive()) return;
+          if (done === null) return;
+          if (done === 'closed') { closed(); return; }
           if (done.skipped && !skippedSeen) {
             // said once; the next 删除 deletes them with the user
             skippedSeen = true;
-            note.textContent = `${moved ? M.transferStopped(moved, movedTo) : ''}${M.transferSkipped(done.skipped)}`;
+            note.textContent = `${given.size ? M.transferStopped(givenList()) : ''}${M.transferSkipped(done.skipped)}`;
             note.hidden = false;
             submit.update({ busy: false });
             await count();
             return;
           }
         }
+        // closed between the transfer and here: no delete
+        if (!shown()) { closed(); return; }
         updates.quiet();
         // undefined: the session ran out, and the password is asked again; nothing was deleted
         if ((await guard(admin.deleteUser)(u.id, fCode?.value.trim() || undefined)) === undefined || !alive()) return;
         state.open = null;
-        if (moved) UI.toast({ kind: 'ok', message: M.transferred(moved, movedTo) }, S);
+        if (given.size) UI.toast({ kind: 'ok', message: M.transferred(givenList()) }, S);
         UI.toast({ kind: 'ok', message: M.userDeleted(u.userName) }, S);
         await load();
       } catch (err) {
-        if (!form.isConnected) return;
+        if (!form.isConnected) { closed(); return; }
         progress.textContent = '';
-        if (moved) {
-          note.textContent = M.transferStopped(moved, movedTo);
+        if (given.size) {
+          note.textContent = M.transferStopped(givenList());
           note.hidden = false;
           count().catch(() => {});
         }

@@ -39,7 +39,7 @@ export function adminView(holder, route, ctx) {
   const section = sections.some(([id]) => id === asked) ? asked : sections[0][0];
 
   holder.classList.add('cm-settings', 'cm-admin');
-  const body = h('div', { class: 'cm-pad' }, h('h1', { class: 'cm-greeting' }, M.title), h('p', { class: 'cm-set-intro' }, M.intro));
+  const body = h('div', { class: 'cm-pad' }, h('h1', { class: 'cm-greeting' }, M.title), h('p', { class: 'cm-set-intro' }, full ? M.intro : M.introUsers));
   holder.append(body);
   const area = h('div', { class: 'cm-account' });
   body.append(area);

@@ -231,7 +231,13 @@ export function missingPanel(container, { UI, S, t, admin, me, guard, alive, hub
     if (kind === 'all') {
       // what "all" is now, not at the last load
       let now;
-      try { now = await guard(admin.missing)({ limit: 1 }); } catch (err) { if (state.bulk === kind) bulkBox.replaceChildren(h('p', { class: 'cm-login-error', role: 'alert' }, err.message)); return; }
+      try { now = await guard(admin.missing)({ limit: 1 }); } catch (err) {
+        if (state.bulk !== kind) return;
+        const btns = h('div', { class: 'cm-login-actions' });
+        bulkBox.replaceChildren(h('p', { class: 'cm-login-error', role: 'alert' }, err.message), btns);
+        UI.createButton(btns, { label: L.cancel, variant: 'ghost', onClick: () => { closeBulk(); allBtn.focus?.(); } }, S);
+        return;
+      }
       if (!now || state.bulk !== kind || !alive()) return;
       state.all = now.total ?? state.all;
       drawControls();
@@ -250,6 +256,8 @@ export function missingPanel(container, { UI, S, t, admin, me, guard, alive, hub
   }
 
   // ------------------------------------------------ CSV: every missing file, not only this search (decided)
+  // (one read per 200 files, not paced: past about 48,000 files the server's 240 reads a minute would stop it with a 429;
+  // far beyond this library's size)
   async function exportAll() {
     exportBtn.update({ busy: true, label: M.exporting });
     try {

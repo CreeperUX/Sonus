@@ -144,7 +144,7 @@ export function playlistsPanel(container, { UI, S, t, admin, guard, alive, hub }
     drawer.append(form);
     const fName = UI.createTextField(form, { label: t.name, value: p.name, name: 'playlist-name', autocomplete: 'off', maxLength: 255 }, S);
     // several lines, as a comment can have (a one-line field would join them on any save)
-    const fComment = UI.createTextArea(form, { label: M.comment, value: p.comment ?? '', name: 'playlist-comment', rows: 2, maxLength: 1000 }, S);
+    const fComment = UI.createTextArea(form, { label: M.comment, value: p.comment ?? '', name: 'playlist-comment', rows: 2, maxLength: 4096 }, S);
     let isPublic = !!p.public, sync = !!p.sync;
     UI.createSwitch(form, { label: M.publicPlaylist, checked: isPublic, onChange: e => { isPublic = e.checked; } }, S);
     // only a playlist that comes from a file can follow it

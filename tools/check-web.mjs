@@ -838,8 +838,12 @@ for (const [engine, launch] of engines) {
             if (!pl) return json(404, { error: 'Playlist not found', code: 'not_found' }, renew);
             if (plMatch[2] && m === 'GET') return route.fulfill({ status: 200, headers: { ...cors, ...renew }, contentType: 'audio/x-mpegurl; charset=utf-8', body: `#EXTM3U\n#PLAYLIST:${pl.name}\n#EXTINF:200,Artist - Song\n/music/a.flac\n` });
             if (m === 'PATCH') {
+              // held back while a check acts during a transfer
+              if (st.patchGate) await st.patchGate;
               // the server's 60 writes a minute, when a check sets how many are left
               if (st.patchBudget !== undefined && st.patchBudget-- <= 0) return json(429, { error: 'Too many requests', code: 'rate_limited' }, { ...renew, 'Retry-After': '60' });
+              // as playlists.rs: no change to a smart playlist whose rules it cannot read
+              if (pl.unreadable) return json(409, { error: 'The playlist rules cannot be read', code: 'unreadable_rules' }, renew);
               if (body.ownerId !== undefined) {
                 const owner = st.users.find(u => u.id === body.ownerId);
                 if (!owner) return json(400, { error: 'No such user', code: 'validation_failed', field: 'ownerId' }, renew);
@@ -1033,6 +1037,20 @@ for (const [engine, launch] of engines) {
         await until(async () => (await p2.locator('.cm-state[data-on]').count()) === 1, 'two-step verification is on');
         assert(!(await p2.getByRole('button', { name: '关闭两步验证' }).count()), 'a required two-step verification cannot be turned off');
       });
+      const phoneFits = async (what) => {
+        await p2.setViewportSize({ width: 390, height: 844 });
+        await sleep(450); await settle(p2);
+        const overflow = await p2.evaluate(() => Math.max(...[document.documentElement, document.querySelector('.ui-ws-main')].filter(Boolean).map(e => e.scrollWidth - e.clientWidth)));
+        assert(overflow <= 0, `phone ${what} overflows by ${overflow}px`);
+        // docs/sonus-admin.md 6.4: 44 px to touch (a switch is its own row; a search field's clear button is inside it)
+        const small = await p2.evaluate(() => [...document.querySelectorAll('.cm-admin :is(button, a.cm-linkbtn, a.cm-admin-tab, [role="combobox"]), .cm-account-players button')]
+          .filter(e => e.offsetParent !== null && e.getAttribute('role') !== 'switch' && !e.closest('.ui-search, .ui-field-affix, .ui-input-wrap'))
+          .map(e => [(e.getAttribute('aria-label') || e.textContent || e.className).trim().slice(0, 30), Math.round(e.getBoundingClientRect().height)])
+          .filter(([, height]) => height < 44));
+        assert(!small.length, `phone ${what}: under 44 px to touch: ${JSON.stringify(small.slice(0, 6))}`);
+        const v = await axe(p2); assert(!v.length, `phone ${what}: ${v.join(' | ')}`);
+        await p2.setViewportSize({ width: 1280, height: 800 });
+      };
       await check('admin users page: non-admin is refused; admin creates, edits, resets password, checks 2FA, and deletes a user (desktop & phone, 0 axe violations)', async () => {
         // 1. Non-admin sees refusal, no user list or create button
         st.isAdmin = false;
@@ -1087,13 +1105,8 @@ for (const [engine, launch] of engines) {
         await p2.locator('.cm-admin-drawer').getByRole('button', { name: '重设密码', exact: true }).click();
         await until(async () => (await p2.locator('.cm-admin-drawer').count()) === 0, 'password drawer closed');
 
-        // Phone width layout & axe check while users are listed
-        await p2.setViewportSize({ width: 390, height: 844 });
-        await sleep(450); await settle(p2);
-        const phoneOverflow = await p2.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-        assert(phoneOverflow <= 0, `phone admin users overflows by ${phoneOverflow}px`);
-        const phoneAxe = await axe(p2); assert(!phoneAxe.length, phoneAxe.join(' | '));
-        await p2.setViewportSize({ width: 1280, height: 800 });
+        // Phone width layout, 44 px to touch & axe check while users are listed
+        await phoneFits('admin users');
 
         // An enrolment code from bob's two-step verification: the admin's own code first
         await p2.getByRole('button', { name: 'bob 的两步验证' }).click();
@@ -1112,20 +1125,6 @@ for (const [engine, launch] of engines) {
         await p2.locator('.cm-admin-drawer').getByRole('button', { name: '删除', exact: true }).click();
         await until(async () => (await p2.locator('.cm-admin-row').count()) === 1, 'deleted user removed');
       });
-      const phoneFits = async (what) => {
-        await p2.setViewportSize({ width: 390, height: 844 });
-        await sleep(450); await settle(p2);
-        const overflow = await p2.evaluate(() => Math.max(...[document.documentElement, document.querySelector('.ui-ws-main')].filter(Boolean).map(e => e.scrollWidth - e.clientWidth)));
-        assert(overflow <= 0, `phone ${what} overflows by ${overflow}px`);
-        // docs/sonus-admin.md 6.4: 44 px to touch (a switch is its own row; a search field's clear button is inside it)
-        const small = await p2.evaluate(() => [...document.querySelectorAll('.cm-admin :is(button, a.cm-linkbtn, a.cm-admin-tab, [role="combobox"]), .cm-account-players button')]
-          .filter(e => e.offsetParent !== null && e.getAttribute('role') !== 'switch' && !e.closest('.ui-search, .ui-field-affix, .ui-input-wrap'))
-          .map(e => [(e.getAttribute('aria-label') || e.textContent || e.className).trim().slice(0, 30), Math.round(e.getBoundingClientRect().height)])
-          .filter(([, height]) => height < 44));
-        assert(!small.length, `phone ${what}: under 44 px to touch: ${JSON.stringify(small.slice(0, 6))}`);
-        const v = await axe(p2); assert(!v.length, `phone ${what}: ${v.join(' | ')}`);
-        await p2.setViewportSize({ width: 1280, height: 800 });
-      };
       const tab = name => p2.locator('.cm-admin-nav').getByRole('link', { name, exact: true }).click();
       const endScan = () => { st.scan = { ...st.scan, scanning: false }; st.events.push({ event: 'scanStatus', data: st.scan }); };
       await check('admin overview: six counts, the server, now playing; the tabs in order; a full scan asks first, a quick one does not; the scan bar while it runs (desktop & phone, 0 axe violations)', async () => {
@@ -1329,34 +1328,86 @@ for (const [engine, launch] of engines) {
         await p2.locator('.cm-admin-playlists .cm-admin-drawer').getByRole('button', { name: '删除', exact: true }).click();
         await until(async () => !st.playlists.some(x => x.id === 'pl3'), 'deleted');
         await phoneFits('admin playlists');
-        // carol, who now has two playlists: her delete offers to give them to someone first, and they go to that one
-        st.playlists.push({ id: 'pl4', name: 'Carol mix', comment: '', ownerId: 'u9', ownerName: 'carol', public: false, songCount: 3, duration: 600, size: 1, path: '', sync: false, isSmart: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
-        await tab('用户');
-        await p2.getByRole('button', { name: '删除 carol' }).click();
+        // carol, who now has five playlists: four to give away, and a smart one whose rules cannot be read
+        const day = new Date().toISOString(), mine = (id, name, extra = {}) => ({ id, name, comment: '', ownerId: 'u9', ownerName: 'carol', public: false, songCount: 3, duration: 600, size: 1, path: '', sync: false, isSmart: false, createdAt: day, updatedAt: day, ...extra });
+        st.playlists.push(mine('pl4', 'Carol mix 1'), mine('pl6', 'Carol mix 2'), mine('pl7', 'Carol mix 3'), mine('pl5', 'Carol smart', { isSmart: true, unreadable: true }));
+        const owned = () => st.playlists.filter(x => x.ownerId === 'u9').length;
+        const carolThere = () => st.users.some(u => u.id === 'u9');
         const userDrawer = p2.locator('.cm-admin-users .cm-admin-drawer');
-        await until(async () => (await userDrawer.textContent()).includes('carol 有 2 个歌单，删除用户时会一起删除。可以先转给：'), 'her playlists are counted');
-        await userDrawer.getByRole('combobox', { name: '接收歌单的用户' }).click();
-        await p2.getByRole('option', { name: account.user, exact: true }).click();
+        const toastSays = text => until(async () => (await p2.locator('.ui-toast').filter({ hasText: text }).count()) > 0, `a toast says ${text}`, 8000);
+        const openCarol = async n => {
+          await p2.getByRole('button', { name: '删除 carol' }).click();
+          await until(async () => (await userDrawer.textContent()).includes(`carol 有 ${n} 个歌单，删除用户时会一起删除。可以先转给：`), `her ${n} playlists counted`);
+          await userDrawer.getByRole('combobox', { name: '接收歌单的用户' }).click();
+          await p2.getByRole('option', { name: account.user, exact: true }).click();
+          if (st.enabled) await userDrawer.getByLabel('验证码').fill(CODE);
+        };
+        let release = null;
+        const hold = () => { st.patchGate = new Promise(resolve => { release = resolve; }); };
+        const letGo = () => { st.patchGate = null; release?.(); };
+        // an admin without two-step verification, where it is required: nothing is given away for a delete that will be refused
+        st.enabled = false;
+        await tab('概览'); await p2.locator('.cm-admin-overview').waitFor();
+        await tab('用户'); await p2.locator('.cm-admin-users').waitFor();
+        await openCarol(5);
+        await userDrawer.getByRole('button', { name: '删除', exact: true }).click();
+        await until(async () => (await userDrawer.locator('.cm-login-error').textContent()).includes('这个服务器要求两步验证，你的账号还没有设置'), 'the delete is refused before anything is given away');
+        assert(owned() === 5 && carolThere(), 'nothing given away');
+        st.enabled = true;
+        await tab('概览'); await p2.locator('.cm-admin-overview').waitFor();
+        await tab('用户'); await p2.locator('.cm-admin-users').waitFor();
+        // 取消 part-way: the one on its way goes, the rest stay, carol stays, and the toast says how many went
+        hold();
+        await openCarol(5);
+        await userDrawer.getByRole('button', { name: '删除', exact: true }).click();
+        await until(async () => (await userDrawer.textContent()).includes('正在转歌单：1 / 5'), 'the transfer under way');
+        await userDrawer.getByRole('button', { name: '取消' }).click();
+        letGo();
+        await toastSays(`已把 1 个歌单转给“${account.user}”，用户没有删除。`);
+        await sleep(1500);
+        assert(owned() === 4 && carolThere(), `cancelled: one went (${5 - owned()}), carol stays`);
+        // the updates bar during a transfer: the refreshed list's panel is a new one, and the old one stops (the first
+        // toast gone first, so the second is told apart)
+        await until(async () => !(await p2.locator('.ui-toast').filter({ hasText: '用户没有删除' }).count()), 'the first toast gone', 12000);
+        hold();
+        await openCarol(4);
+        await userDrawer.getByRole('button', { name: '删除', exact: true }).click();
+        await until(async () => (await userDrawer.textContent()).includes('正在转歌单：1 / 4'), 'the transfer under way again');
+        st.events.push({ event: 'resourceChanged', data: { resource: 'users', action: 'updated', id: 'u1' } });
+        const bar = p2.getByRole('button', { name: '有更新，点此刷新' });
+        await until(async () => bar.isVisible(), 'the bar shows during the transfer', 8000);
+        await bar.click();
+        letGo();
+        await until(async () => (await p2.locator('.ui-toast').filter({ hasText: `已把 1 个歌单转给“${account.user}”，用户没有删除。` }).count()) >= 1, 'the second stop is said too', 8000);
+        await sleep(1500);
+        assert(owned() === 3 && carolThere(), `refreshed: one went (${4 - owned()}), carol stays`);
+        await userDrawer.getByRole('button', { name: '取消' }).click();
+        // the write limit stops it after one: said, lastingly, with what is left (measured at phone width, picker and all)
+        await openCarol(3);
+        await phoneFits('the users page with a delete panel and its picker');
         const note = userDrawer.locator('.cm-admin-transfer-note');
-        // the write limit stops it after one: said, lastingly, with what is left
         st.patchBudget = 1;
-        await userDrawer.getByLabel('验证码').fill(CODE);
         await userDrawer.getByRole('button', { name: '删除', exact: true }).click();
         await until(async () => (await note.isVisible()) && (await note.textContent()) === `已把 1 个歌单转给“${account.user}”，用户还没删除。`, 'a stop part-way says how many went');
         assert((await userDrawer.locator('.cm-login-error').textContent()).includes('请求太频繁'), 'and why it stopped');
-        assert(st.users.some(u => u.id === 'u9'), 'carol is not deleted');
-        await until(async () => (await userDrawer.textContent()).includes('carol 有 1 个歌单'), 'what is left is counted again');
+        assert(carolThere(), 'carol is not deleted');
+        await until(async () => (await userDrawer.textContent()).includes('carol 有 2 个歌单'), 'what is left is counted again');
         delete st.patchBudget;
-        // a wrong code: the rest go, the user stays, and the line says so
+        // the smart one whose rules cannot be read: the last one that can goes, it stays, and that is said once
+        await userDrawer.getByLabel('验证码').fill(CODE);
+        await userDrawer.getByRole('button', { name: '删除', exact: true }).click();
+        await until(async () => (await note.textContent()) === `已把 2 个歌单转给“${account.user}”，用户还没删除。有 1 个智能歌单的规则读不出来，转不过去，删除用户时会一起删除。再点一次“删除”就删除。`, 'an unreadable smart playlist is said, and nothing deleted yet');
+        assert(carolThere() && owned() === 1, 'carol and her unreadable playlist stay');
+        // a wrong code: the user stays, and the line says what went
         await userDrawer.getByLabel('验证码').fill('000000');
         await userDrawer.getByRole('button', { name: '删除', exact: true }).click();
         await until(async () => (await note.textContent()) === `已把 2 个歌单转给“${account.user}”，用户还没删除。` && (await userDrawer.locator('.cm-login-error').textContent()).includes('验证码不正确'), 'a wrong code after the transfer is said, with the count');
-        assert(st.users.some(u => u.id === 'u9'), 'carol is not deleted with a wrong code');
-        await until(async () => !(await userDrawer.locator('.cm-admin-transfer:not([hidden])').count()), 'nothing left to give away');
+        assert(carolThere(), 'carol is not deleted with a wrong code');
         await userDrawer.getByLabel('验证码').fill(CODE);
         await userDrawer.getByRole('button', { name: '删除', exact: true }).click();
-        await until(async () => !st.users.some(u => u.id === 'u9'), 'carol deleted');
-        assert(['pl2', 'pl4'].every(id => st.playlists.find(x => x.id === id)?.ownerId === 'u1'), 'her playlists were given away first, and stayed');
+        await until(async () => !carolThere(), 'carol deleted');
+        assert(['pl2', 'pl4', 'pl6', 'pl7'].every(id => st.playlists.find(x => x.id === id)?.ownerId === 'u1'), 'her playlists were given away first, and stayed');
+        assert(!st.playlists.some(x => x.id === 'pl5'), 'the unreadable one went with her');
       });
       await check('admin settings: everything, or the changed only; each with its variable; secrets only set or not (desktop & phone, 0 axe violations)', async () => {
         await tab('设置');
