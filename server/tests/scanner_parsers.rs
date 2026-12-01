@@ -365,7 +365,8 @@ fn gotaglib_parse_tipl_tuple_lyrics_and_genre() {
     assert_eq!(expand_id3_genre("(17)"), vec!["Rock"]);
     assert_eq!(expand_id3_genre("8"), vec!["Jazz"]);
     assert_eq!(expand_id3_genre("(17)Rock"), vec!["Rock"]);
-    assert_eq!(expand_id3_genre("(RX)Synthwave"), vec!["Remix", "Synthwave"]);
+    // TagLib keeps RX and CR as they are (updateGenre, asProperties).
+    assert_eq!(expand_id3_genre("(RX)Synthwave"), vec!["RX", "Synthwave"]);
 
     // Non-existent file returns error
     assert!(extract_from_path(Path::new("non_existent_sonus_scanner_file.ogg")).is_err());

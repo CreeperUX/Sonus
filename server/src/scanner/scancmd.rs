@@ -195,7 +195,10 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
 /// `libraryRelativePath` does (`filepath.Rel`: a folder deleted since is still a target, its folders then marked
 /// missing). A relative one Go takes as written, its walk (`fs.Stat` on an `os.DirFS`) refusing what is not a clean,
 /// `/`-separated path while its folder lookup cleans it: so only a clean one is taken here (`"."` the root), anything
-/// else refused rather than scanned otherwise than Go would.
+/// else refused rather than scanned otherwise than Go would. Two refusals where Go goes on, kept as refusals: an empty
+/// target (Go's `filepath.Clean` makes it `"."`, the whole library: more likely a mistake than a wish here) and an
+/// absolute target with `.` or `..` in it (Go cleans it first). On Windows a relative target must be plain names only:
+/// `C:foo` or `D:` (a drive prefix, not absolute) is refused too.
 fn library_relative(musics: &[&Path], target: &Path) -> Result<String, String> {
     use std::path::Component;
     // Go's `ParseTargets` trims the white space around `<library id>:<folder>`
@@ -219,7 +222,8 @@ fn library_relative(musics: &[&Path], target: &Path) -> Result<String, String> {
     if text == "." {
         return Ok(".".to_string());
     }
-    if text.is_empty() || text.contains('\\') || text.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+    let plain = target.components().all(|c| matches!(c, Component::Normal(_)));
+    if !plain || text.is_empty() || text.contains('\\') || text.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
         return Err(format!(
             "--target {text}: give the folder as Navidrome takes it, relative to the library and clean ('Artist/Album': no '.', '..', \
              empty or trailing parts, no backslash), or '.' for the whole library"

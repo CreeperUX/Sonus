@@ -339,7 +339,7 @@ fn parse_id3v2_bytes(
     }
     let id3v2 = lofty_id3v2(bytes)?;
     lofty_reader::extract_id3v2_tag_checked(&id3v2, tags, has_picture, lyrics, involved);
-    Some(!lofty::tag::TagExt::is_empty(&id3v2))
+    Some(lofty_reader::id3v2_not_empty(&id3v2, involved))
 }
 
 /// `lofty`'s reading of a standalone ID3v2 tag, if it can read it.
@@ -530,63 +530,72 @@ pub fn read_id3v2_at_current<R: Read + Seek>(reader: &mut R, max_len: u64, tags:
 /// tag that is not empty and never merges them (measured). Returns the byte offset where trailing tags begin (so
 /// callers know audio payload size).
 pub fn read_trailing_ape_and_id3v1<R: Read + Seek>(reader: &mut R, file_len: u64, tags: &mut RawTags, has_picture: &mut bool) -> u64 {
-    let mut audio_end = file_len;
-
-    // 1. Check ID3v1 (last 128 bytes starting with "TAG")
-    let mut id3v1_buf: Option<[u8; 128]> = None;
-    if file_len >= 128 && reader.seek(SeekFrom::Start(file_len - 128)).is_ok() {
-        let mut buf = [0u8; 128];
-        if reader.read_exact(&mut buf).is_ok() && &buf[0..3] == b"TAG" {
-            id3v1_buf = Some(buf);
-            audio_end = file_len - 128;
+    let id3v1 = read_trailing_id3v1(reader, file_len);
+    let (ape, audio_end) = read_trailing_ape(reader, file_len, id3v1.is_some());
+    match ape {
+        Some(ape) if ape.kept > 0 => {
+            for (key, values) in ape.tags {
+                tags.entry(key).or_default().extend(values);
+            }
+            *has_picture |= ape.has_picture;
         }
-    }
-
-    // 2. Check APEv2 footer immediately before `audio_end`
-    let mut ape_items = false;
-    if audio_end >= 32 && reader.seek(SeekFrom::Start(audio_end - 32)).is_ok() {
-        let mut footer = [0u8; 32];
-        if reader.read_exact(&mut footer).is_ok() && &footer[0..8] == b"APETAGEX" {
-            let tag_size = u32::from_le_bytes([footer[12], footer[13], footer[14], footer[15]]) as u64;
-            let item_count = u32::from_le_bytes([footer[16], footer[17], footer[18], footer[19]]);
-            let flags = u32::from_le_bytes([footer[20], footer[21], footer[22], footer[23]]);
-            let has_header = (flags & (1 << 31)) != 0;
-
-            if tag_size >= 32 && tag_size <= audio_end && item_count as usize <= MAX_CHUNKS {
-                let items_start = audio_end - tag_size;
-                let items_len = tag_size - 32;
-                let total_ape_len = tag_size + if has_header { 32 } else { 0 };
-                if total_ape_len <= audio_end {
-                    audio_end -= total_ape_len;
-                } else {
-                    audio_end = items_start;
-                }
-                if reader.seek(SeekFrom::Start(items_start)).is_ok() {
-                    ape_items = stream_ape_items(reader, items_start, items_len, item_count, tags, has_picture) > 0;
-                }
+        _ => {
+            if let Some(buf) = id3v1 {
+                apply_raw_id3v1(&buf, tags);
             }
         }
     }
-
-    // 3. The ID3v1 tag only when the APE tag is absent or empty.
-    if let Some(buf) = id3v1_buf.filter(|_| !ape_items) {
-        apply_raw_id3v1(&buf, tags);
-    }
-
     audio_end
 }
 
-/// The items of an APEv2 tag (`len` bytes from `start`), read one by one. A binary item is never read: a picture's
-/// presence is noted (TagLib reads it whole, Go stores only that it is there, `has_cover_art`). Text values are read
-/// while they fit within `MAX_TAG_ALLOCATION` together (the limit, decision 6e). An item whose key TagLib refuses
-/// (`isKeyValid`: 2 to 255 printable ASCII characters, not `ID3`, `TAG`, `OGGS` or `MP+`) is skipped and does not count.
-/// How many items TagLib keeps (none: its tag is empty, and its ID3v1 fallback applies).
+/// An APEv2 tag's items as TagLib keeps them ([`stream_ape_items`]): how many (none: TagLib's tag is empty), their
+/// properties, and whether a picture item is there.
+#[derive(Debug, Default)]
+pub struct TrailingApe {
+    pub kept: u32,
+    pub tags: RawTags,
+    pub has_picture: bool,
+}
+
+/// The APEv2 tag that ends a file, or ends it before its ID3v1 tag (`id3v1`: one is there, [`read_trailing_id3v1`]),
+/// where TagLib's MPEG, APE, WavPack and Musepack readers look for it; and where the trailing tags begin. Read with
+/// [`stream_ape_items`]: `lofty`'s `ApeTag` drops every empty item, which TagLib keeps (an empty `COVER ART (FRONT)`
+/// is a picture; an empty item replaces an earlier one of its key).
+pub fn read_trailing_ape<R: Read + Seek>(reader: &mut R, file_len: u64, id3v1: bool) -> (Option<TrailingApe>, u64) {
+    let mut audio_end = if id3v1 { file_len - 128 } else { file_len };
+    let mut footer = [0u8; 32];
+    if audio_end < 32 || reader.seek(SeekFrom::Start(audio_end - 32)).is_err() || reader.read_exact(&mut footer).is_err() || &footer[0..8] != b"APETAGEX" {
+        return (None, audio_end);
+    }
+    let tag_size = u64::from(u32::from_le_bytes([footer[12], footer[13], footer[14], footer[15]]));
+    let item_count = u32::from_le_bytes([footer[16], footer[17], footer[18], footer[19]]);
+    let flags = u32::from_le_bytes([footer[20], footer[21], footer[22], footer[23]]);
+    let has_header = (flags & (1 << 31)) != 0;
+    if tag_size < 32 || tag_size > audio_end || item_count as usize > MAX_CHUNKS {
+        return (None, audio_end);
+    }
+    let items_start = audio_end - tag_size;
+    let total_ape_len = tag_size + if has_header { 32 } else { 0 };
+    audio_end = if total_ape_len <= audio_end { audio_end - total_ape_len } else { items_start };
+    let mut ape = TrailingApe::default();
+    if reader.seek(SeekFrom::Start(items_start)).is_ok() {
+        ape.kept = stream_ape_items(reader, items_start, tag_size - 32, item_count, &mut ape.tags, &mut ape.has_picture);
+    }
+    (Some(ape), audio_end)
+}
+
+/// The items of an APEv2 tag (`len` bytes from `start`), read one by one as TagLib's `APE::Tag::parse` keeps them:
+/// under the upper-cased key, the last of a key winning. A binary item is never read: whether it is a picture is all
+/// that counts (TagLib reads it whole, Go stores only that it is there, `has_cover_art`). Text values are read while
+/// they fit within `MAX_TAG_ALLOCATION` together (the limit, decision 6e). An item whose key TagLib refuses
+/// (`isKeyValid`: 2 to 255 printable ASCII characters, not `ID3`, `TAG`, `OGGS` or `MP+`) is skipped and does not
+/// count. Then [`apply_ape_items`]. How many items TagLib keeps (none: its tag is empty, its ID3v1 fallback applies).
 fn stream_ape_items<R: Read + Seek>(reader: &mut R, start: u64, len: u64, item_count: u32, tags: &mut RawTags, has_picture: &mut bool) -> u32 {
     let end = start.saturating_add(len);
     let mut pos = start;
     let mut held = 0usize;
-    let mut seen = 0u32;
-    for _ in 0..item_count {
+    let mut items: BTreeMap<String, ApeValue> = BTreeMap::new();
+    'items: for _ in 0..item_count {
         if pos + 9 > end {
             break;
         }
@@ -602,7 +611,7 @@ fn stream_ape_items<R: Read + Seek>(reader: &mut R, start: u64, len: u64, item_c
         loop {
             let mut b = [0u8; 1];
             if pos >= end || reader.read_exact(&mut b).is_err() {
-                return seen;
+                break 'items;
             }
             pos += 1;
             if b[0] == 0 {
@@ -615,29 +624,64 @@ fn stream_ape_items<R: Read + Seek>(reader: &mut R, start: u64, len: u64, item_c
         if pos.saturating_add(val_size) > end {
             break;
         }
-        let valid_key = ape_key_valid(&key);
-        if valid_key {
-            seen += 1;
-        }
-        let binary = (flags >> 1) & 3 == 1;
-        if valid_key && !binary && held.saturating_add(val_size as usize) <= MAX_TAG_ALLOCATION {
+        let item_type = (flags >> 1) & 3;
+        let value = if !ape_key_valid(&key) {
+            None
+        } else if item_type == 0 && held.saturating_add(val_size as usize) <= MAX_TAG_ALLOCATION {
             let mut val = vec![0u8; val_size as usize];
             if reader.read_exact(&mut val).is_err() {
                 break;
             }
             held += val.len();
-            apply_ape_item(&key, flags, &val, tags, has_picture);
+            Some(ApeValue::Text(val))
         } else {
-            if valid_key && binary && val_size > 0 && String::from_utf8_lossy(&key).to_lowercase().starts_with("cover art") {
-                *has_picture = true;
-            }
             if reader.seek(SeekFrom::Current(val_size as i64)).is_err() {
                 break;
             }
+            Some(if item_type == 1 { ApeValue::Binary } else { ApeValue::Other })
+        };
+        if let Some(value) = value {
+            // the key is printable ASCII (`ape_key_valid`)
+            items.insert(String::from_utf8_lossy(&key).to_ascii_uppercase(), value);
         }
         pos += val_size;
     }
-    seen
+    let kept = items.len() as u32;
+    apply_ape_items(items, tags, has_picture);
+    kept
+}
+
+/// An APE item as [`stream_ape_items`] keeps it: a text item's value, a binary item (never read), or another kind
+/// (a locator, type 3, or a text value over the limit).
+enum ApeValue {
+    Text(Vec<u8>),
+    Binary,
+    Other,
+}
+
+/// Whether an APE item key is one of TagLib's picture items (`APE::Tag::complexProperties("PICTURE")` looks up
+/// exactly `COVER ART (FRONT)` and `COVER ART (BACK)` in its upper-cased keys; a binary one counts even empty).
+pub fn ape_picture_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("COVER ART (FRONT)") || key.eq_ignore_ascii_case("COVER ART (BACK)")
+}
+
+/// The kept items as TagLib's `APE::Tag::properties` has them, in its key order: text items only (a locator is not
+/// one), split at NULs; and whether a picture item is there.
+fn apply_ape_items(items: BTreeMap<String, ApeValue>, tags: &mut RawTags, has_picture: &mut bool) {
+    for (key, value) in items {
+        match value {
+            ApeValue::Text(bytes) => {
+                let key_lower = key.to_ascii_lowercase();
+                for part in String::from_utf8_lossy(&bytes).split('\0') {
+                    if !part.is_empty() {
+                        emit_ape_key_value(&key_lower, part, tags);
+                    }
+                }
+            }
+            ApeValue::Binary if ape_picture_key(&key) => *has_picture = true,
+            ApeValue::Binary | ApeValue::Other => {}
+        }
+    }
 }
 
 /// TagLib's `APE::Item::isKeyValid` with the tag's length check: 2 to 255 characters, each printable ASCII (space to
@@ -646,30 +690,6 @@ fn ape_key_valid(key: &[u8]) -> bool {
     (2..=255).contains(&key.len())
         && key.iter().all(|b| (0x20..=0x7e).contains(b))
         && !["ID3", "TAG", "OGGS", "MP+"].iter().any(|k| key.eq_ignore_ascii_case(k.as_bytes()))
-}
-
-/// One APEv2 item: a picture's presence, or a text item's values as TagLib's property map has them.
-fn apply_ape_item(key_bytes: &[u8], flags: u32, val_bytes: &[u8], tags: &mut RawTags, has_picture: &mut bool) {
-    let Ok(key_str) = std::str::from_utf8(key_bytes) else {
-        return;
-    };
-    let key_lower = key_str.to_lowercase();
-    let item_type = (flags >> 1) & 3;
-    if item_type == 1 {
-        // Binary item
-        if key_lower.starts_with("cover art") && !val_bytes.is_empty() {
-            *has_picture = true;
-        }
-        return;
-    }
-    if item_type == 0 || item_type == 2 {
-        let text = String::from_utf8_lossy(val_bytes);
-        for part in text.split('\0') {
-            if !part.is_empty() {
-                emit_ape_key_value(&key_lower, part, tags);
-            }
-        }
-    }
 }
 
 /// Maps APEv2 keys to match TagLib's PropertyMap conventions (shared by `lofty_reader` and `parse_ape_items`).
@@ -687,107 +707,156 @@ pub fn emit_ape_key_value(key_lower: &str, value: &str, tags: &mut RawTags) {
     }
 }
 
-/// `wcstol(text, 10)` of the year field: leading white space, an optional sign, the digits up to the first other
-/// character; 0 when there are none.
-fn id3v1_year(text: &str) -> i64 {
-    let t = text.trim_start();
-    let (sign, digits) = match t.as_bytes().first() {
-        Some(b'-') => (-1, &t[1..]),
-        Some(b'+') => (1, &t[1..]),
-        _ => (1, t),
-    };
-    let n: i64 = digits.bytes().take_while(u8::is_ascii_digit).fold(0, |acc, d| acc * 10 + i64::from(d - b'0'));
-    sign * n
+/// TagLib's `String::stripWhiteSpace`: tab, newline, form feed, carriage return and space only.
+fn taglib_strip(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, '\t' | '\n' | '\u{c}' | '\r' | ' '))
 }
 
+/// TagLib's `String(ByteVector, Latin1)`: Latin-1, cut at the first NUL.
+fn latin1_to_nul(bytes: &[u8]) -> String {
+    bytes.iter().take_while(|&&b| b != 0).map(|&b| char::from(b)).collect()
+}
+
+/// TagLib 2's `String::toInt()` without `ok`: `wcstol(s, 10)` (wasi-libc: musl's white space, an optional sign,
+/// the digits up to the first other character; 0 when there are none), as an `int`.
+fn taglib_int_prefix(s: &str) -> i32 {
+    let t = s.trim_start_matches(|c: char| TAGLIB_SPACES.contains(&c));
+    let (negative, digits) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let n = digits.bytes().take_while(u8::is_ascii_digit).fold(0i64, |acc, d| (acc * 10 + i64::from(d - b'0')).min(i64::from(i32::MAX)));
+    (if negative { -n } else { n }) as i32
+}
+
+/// The properties of an ID3v1 tag (128 bytes from `TAG`) as TagLib 2 (deadc29) has them, under the keys the raw
+/// tags use; `None` for a tag TagLib finds empty (`Tag::isEmpty`: all of these empty or 0), which hides nothing.
+/// - `ID3v1::Tag::parse`: title, artist, album and year are Latin-1 cut at the first NUL, then stripped
+///   (`StringHandler::parse`); the year is `toInt()` as an unsigned int (`0000` none, `0099` 99, `1999xy` 1999).
+///   ID3v1.1 (byte 125 zero, byte 126 not): a 28-byte stripped comment and the track; else the 30 bytes, cut at
+///   the first NUL but not stripped.
+/// - `Tag::properties`: each non-empty one; the genre by name (none past the table), date and track when not 0.
+pub fn taglib_id3v1(buf: &[u8; 128]) -> Option<Vec<(&'static str, String)>> {
+    let field = |b: &[u8]| taglib_strip(&latin1_to_nul(b)).to_string();
+    let year = taglib_int_prefix(&field(&buf[93..97])) as u32;
+    let (comment, track) = if buf[125] == 0 && buf[126] != 0 { (field(&buf[97..125]), buf[126]) } else { (latin1_to_nul(&buf[97..127]), 0) };
+    let props = [
+        ("title", field(&buf[3..33])),
+        ("artist", field(&buf[33..63])),
+        ("album", field(&buf[63..93])),
+        ("comment", comment),
+        ("genre", taglib_genre(i32::from(buf[127])).to_string()),
+        ("date", if year == 0 { String::new() } else { year.to_string() }),
+        ("tracknumber", if track == 0 { String::new() } else { track.to_string() }),
+    ];
+    let out: Vec<(&'static str, String)> = props.into_iter().filter(|(_, v)| !v.is_empty()).collect();
+    (!out.is_empty()).then_some(out)
+}
+
+/// An ID3v1 tag's properties ([`taglib_id3v1`]) under keys nothing else set (see `read_trailing_ape_and_id3v1`).
 fn apply_raw_id3v1(buf: &[u8; 128], tags: &mut RawTags) {
-    let trim_latin1 = |slice: &[u8]| -> String {
-        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-        slice[..end].iter().map(|&b| b as char).collect::<String>().trim().to_string()
-    };
-    let set_if_absent = |tags: &mut RawTags, keys: &[&str], target: &str, val: String| {
-        if val.is_empty() {
-            return;
+    for (key, value) in taglib_id3v1(buf).unwrap_or_default() {
+        let aliases: &[&str] = match key {
+            "title" => &["title", "tit2"],
+            "artist" => &["artist", "tpe1"],
+            "album" => &["album", "talb"],
+            "date" => &["date", "tdrc", "year", "releasedate"],
+            "tracknumber" => &["tracknumber", "trck", "track"],
+            "comment" => &["comment", "comm:description"],
+            _ => &["genre", "tcon"],
+        };
+        if aliases.iter().all(|k| !tags.contains_key(*k)) {
+            push_tag(tags, key, value);
         }
-        if keys.iter().all(|k| !tags.contains_key(*k)) {
-            push_tag(tags, target, val);
-        }
-    };
-    set_if_absent(tags, &["title", "tit2"], "title", trim_latin1(&buf[3..33]));
-    set_if_absent(tags, &["artist", "tpe1"], "artist", trim_latin1(&buf[33..63]));
-    set_if_absent(tags, &["album", "talb"], "album", trim_latin1(&buf[63..93]));
-    // TagLib's year is an int (`String::toInt`, as `wcstol`: leading digits after an optional sign), and
-    // `Tag::properties` writes DATE only when it is not 0, as that number: "0000" gives none, "0099" gives "99".
-    let year = id3v1_year(&trim_latin1(&buf[93..97]));
-    if year != 0 {
-        set_if_absent(tags, &["date", "tdrc", "year", "releasedate"], "date", year.to_string());
-    }
-    let comment_end = if buf[125] == 0 && buf[126] != 0 {
-        set_if_absent(tags, &["tracknumber", "trck", "track"], "tracknumber", buf[126].to_string());
-        125
-    } else {
-        127
-    };
-    set_if_absent(tags, &["comment", "comm:description"], "comment", trim_latin1(&buf[97..comment_end]));
-    if let Some(g) = id3v1_genre(buf[127]) {
-        set_if_absent(tags, &["genre", "tcon"], "genre", g.to_string());
     }
 }
 
-/// Standard 192 ID3v1 / Winamp genre names (index 0..=191).
+/// The last 128 bytes of a file when they are an ID3v1 tag, found as TagLib's `Utils::findID3v1` finds one (every
+/// format): from 131 bytes on, `TAG` 128 bytes before the end, unless the 8 bytes from 131 before it are `APETAGEX`
+/// (an APE footer ending the file); a file of 128 to 130 bytes, `TAG` at its start.
+pub fn read_trailing_id3v1<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<[u8; 128]> {
+    let back = file_len.min(131);
+    if back < 128 {
+        return None;
+    }
+    let mut buf = vec![0u8; back as usize];
+    reader.seek(SeekFrom::Start(file_len - back)).ok()?;
+    reader.read_exact(&mut buf).ok()?;
+    let skip = (back - 128) as usize;
+    if &buf[skip..skip + 3] != b"TAG" || (back == 131 && &buf[..8] == b"APETAGEX") {
+        return None;
+    }
+    let mut tag = [0u8; 128];
+    tag.copy_from_slice(&buf[skip..]);
+    Some(tag)
+}
+
+/// TagLib's ID3v1 genre names (`id3v1genres.cpp`, index 0..=191), as the frozen Go's go-taglib bundles them.
 pub fn id3v1_genre(code: u8) -> Option<&'static str> {
     ID3V1_GENRES.get(usize::from(code)).copied()
 }
 
-/// Expands ID3v2 `TCON` numeric genre references like `"(17)"`, `"17"`, `"(17)Rock"`, `"(RX)"`, `"(CR)"`.
-pub fn expand_id3_genre(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
+/// TagLib's `ID3v1::genre(int)`: the name, or an empty string outside the table.
+pub fn taglib_genre(index: i32) -> &'static str {
+    usize::try_from(index).ok().and_then(|i| ID3V1_GENRES.get(i)).copied().unwrap_or("")
+}
+
+/// musl's `iswspace`, which its `wcstol` skips (go-taglib's TagLib runs on wasi-libc).
+const TAGLIB_SPACES: [char; 21] = [
+    ' ', '\t', '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2008}',
+    '\u{2009}', '\u{200a}', '\u{2028}', '\u{2029}', '\u{205f}', '\u{3000}',
+];
+
+/// TagLib 2's `String::toInt(&ok)` (`tstring.cpp`): `wcstol(s, 10)` must take the whole string (leading white
+/// space and a sign allowed, nothing after the digits) without overflow, and the value must lie strictly between
+/// `INT_MIN` and `INT_MAX`. The white space is musl's `iswspace` (go-taglib's TagLib runs on wasi-libc).
+pub fn taglib_to_int(s: &str) -> Option<i32> {
+    let t = s.trim_start_matches(|c: char| TAGLIB_SPACES.contains(&c));
+    let (negative, digits) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    // Pure integer (ID3v2.4 allows "17")
-    if let Ok(num) = trimmed.parse::<u8>() {
-        if let Some(g) = id3v1_genre(num) {
-            return vec![g.to_string()];
+    let mut n: i64 = 0;
+    for d in digits.bytes() {
+        n = n * 10 + i64::from(d - b'0');
+        if n > i64::from(i32::MAX) {
+            return None;
         }
     }
-    if !trimmed.starts_with('(') {
-        return vec![trimmed.to_string()];
-    }
-    let mut out = Vec::new();
-    let mut rest = trimmed;
-    while rest.starts_with('(') {
-        if rest.starts_with("((") {
-            // Escaped literal '('
-            rest = &rest[1..];
-            break;
+    let n = if negative { -n } else { n };
+    i32::try_from(n).ok().filter(|&n| n > i32::MIN && n < i32::MAX)
+}
+
+/// The genres of one ID3v2 `TCON` field as the frozen Go gets them from TagLib (deadc29):
+/// - `FrameFactory::updateGenre` (`id3v2framefactory.cpp`, every ID3v2 version) takes each leading `(code)`: it
+///   keeps `code` when it is a number in 0..=255 whose name is not the rest of the field, or `RX`/`CR`; then the
+///   rest of the field, when not empty. So `(17)Rock` is `Rock`, `(255)` is nothing, `(17)(255)Rock` is `17`,
+///   `255`, `Rock`, and `((Foo)` is nothing.
+/// - `TextIdentificationFrame::asProperties` turns a field that is a whole number ([`taglib_to_int`]) into its
+///   ID3v1 name ([`taglib_genre`]), empty outside the table. `RX` and `CR` stay as they are; nothing is trimmed.
+///
+/// Empty names are left out here: Go drops them (`filterDuplicatedOrEmptyValues`).
+pub fn expand_id3_genre(field: &str) -> Vec<String> {
+    let mut fields: Vec<&str> = Vec::new();
+    let mut s = field;
+    while s.starts_with('(') {
+        let Some(end) = s[1..].find(')').map(|i| i + 1) else { break };
+        let code = &s[1..end];
+        s = &s[end + 1..];
+        let number = taglib_to_int(code).filter(|n| (0..=255).contains(n));
+        if number.is_some_and(|n| taglib_genre(n) != s) || code == "RX" || code == "CR" {
+            fields.push(code);
         }
-        let Some(close) = rest.find(')') else {
-            break;
-        };
-        let inside = &rest[1..close];
-        if inside == "RX" {
-            out.push("Remix".to_string());
-        } else if inside == "CR" {
-            out.push("Cover".to_string());
-        } else if let Ok(num) = inside.parse::<u8>() {
-            if let Some(g) = id3v1_genre(num) {
-                out.push(g.to_string());
-            }
-        } else {
-            // Not a genre ref; treat whole remainder as literal
-            break;
-        }
-        rest = &rest[close + 1..];
     }
-    let tail = rest.trim();
-    if !tail.is_empty() && out.last().map(|s| s.as_str()) != Some(tail) {
-        out.push(tail.to_string());
+    if !s.is_empty() {
+        fields.push(s);
     }
-    if out.is_empty() {
-        out.push(trimmed.to_string());
-    }
-    out
+    fields.into_iter().map(|f| taglib_to_int(f).map_or_else(|| f.to_string(), |n| taglib_genre(n).to_string())).filter(|g| !g.is_empty()).collect()
 }
 
 const ID3V1_GENRES: [&str; 192] = [
@@ -820,7 +889,7 @@ const ID3V1_GENRES: [&str; 192] = [
     "Ambient",
     "Trip-Hop",
     "Vocal",
-    "Jazz+Funk",
+    "Jazz-Funk",
     "Fusion",
     "Trance",
     "Classical",
@@ -872,7 +941,7 @@ const ID3V1_GENRES: [&str; 192] = [
     "Rock & Roll",
     "Hard Rock",
     "Folk",
-    "Folk-Rock",
+    "Folk Rock",
     "National Folk",
     "Swing",
     "Fast Fusion",
@@ -881,7 +950,7 @@ const ID3V1_GENRES: [&str; 192] = [
     "Revival",
     "Celtic",
     "Bluegrass",
-    "Avantgarde",
+    "Avant-garde",
     "Gothic Rock",
     "Progressive Rock",
     "Psychedelic Rock",
@@ -916,15 +985,15 @@ const ID3V1_GENRES: [&str; 192] = [
     "Drum Solo",
     "A Cappella",
     "Euro-House",
-    "Dance Hall",
+    "Dancehall",
     "Goa",
     "Drum & Bass",
     "Club-House",
     "Hardcore Techno",
     "Terror",
     "Indie",
-    "BritPop",
-    "Negerpunk",
+    "Britpop",
+    "Worldbeat",
     "Polsk Punk",
     "Beat",
     "Christian Gangsta Rap",

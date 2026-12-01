@@ -297,7 +297,8 @@ struct ReadTrack {
 }
 
 /// Runs a scan into `conn`, which must be a guarded copy (`copydb::open_for_scan`): full or quick, of the whole
-/// library or of target folders (`scanner.go::scanFolders`, and what `cmd/scan.go` does around it).
+/// library or of target folders (`scanner.go::scanFolders`, and what `cmd/scan.go` does around it). It does no guard
+/// checks of its own (as `full_scan` before it): every caller, the 7e ones too, goes through the guard first.
 pub fn scan(conn: &mut Connection, opts: &ScanOptions<'_>) -> Result<ScanReport, String> {
     let total = Instant::now();
     let mut report = ScanReport::default();
@@ -1881,6 +1882,11 @@ impl maintenance::Store for InOne<'_, '_> {
 /// on no album (their uploaded images listed, not deleted: they belong to the server the copy came from), artists whose
 /// albums are all missing, empty folders, orphan annotations and bookmarks, unused tags, playlist entries whose track
 /// is gone (those playlists renumbered, recounted, their covers queued).
+///
+/// Not scoped to a library: Go's selective scan scopes it (`SQLStore.GC(libraryIDs...)` adds `library_id IN (...)` to
+/// the empty-album and empty-folder purges only), but a database scanned here has one library (`check_before_scan`
+/// refuses more), so every album and folder is in it and the same rows go. For 7e: on the live database the artist
+/// images must be deleted (`maintenance::remove_artist_image`), not listed.
 fn garbage_collect(conn: &mut Connection, report: &mut ScanReport) -> Result<(), String> {
     let t = tx(conn)?;
     let mut images: Vec<String> = Vec::new();

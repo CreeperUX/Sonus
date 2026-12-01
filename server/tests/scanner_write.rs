@@ -1129,3 +1129,134 @@ fn an_absolute_target_to_a_deleted_folder_marks_it_missing() {
     assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM folder WHERE missing = 1"), 2);
     fs::remove_dir_all(&s.dir).ok();
 }
+
+// ------------------------------------------------------------------------------------------------- #79 review items
+
+/// A symbolic link to a folder (Windows needs the privilege or developer mode).
+fn symlink_dir(target: &Path, at: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, at)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(target, at)
+    }
+}
+
+#[test]
+fn the_copy_comparison_refuses_a_copy_scanned_in_another_time_zone() {
+    use chrono::{Local, Offset, TimeZone, Utc};
+    let s = setup("compare-tz");
+    scan(&s);
+    let same = s.dir.join("same.db");
+    snapshot(&s.copy, &same);
+    let other = s.dir.join("other.db");
+    snapshot(&s.copy, &other);
+    // the same instant written with another offset than this process's zone has then
+    let at = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).single().unwrap();
+    let here = Local.offset_from_utc_datetime(&at.naive_utc()).fix().local_minus_utc();
+    let text = sonus_server::gotime::format(&at.with_timezone(&chrono::FixedOffset::east_opt(here + 3600).unwrap()));
+    exec(&other, &format!("UPDATE library SET last_scan_at = '{text}'"));
+    for (source, left, right, which) in
+        [(&same, &same, &other, "the right copy"), (&same, &other, &same, "the left copy"), (&other, &same, &same, "the source")]
+    {
+        let err = compare_copies(source, left, right, Mode::Pair).unwrap_err();
+        assert!(err.starts_with(which) && err.contains("timezone"), "{which}: {err}");
+    }
+    assert!(compare_copies(&same, &same, &same, Mode::Pair).is_ok());
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn a_folder_stored_with_gos_zero_time_is_new_so_its_images_are_not_diffed() {
+    let s = setup("images-zero");
+    scan(&s);
+    let db = &s.copy;
+    let album: String = read(db, "SELECT id FROM album WHERE name = 'First'");
+    exec(db, "UPDATE artwork_queue SET attempts = 3");
+    // Go's isNew(): a folder whose stored updated_at is the zero time has no image state to compare with
+    exec(db, &format!("UPDATE folder SET updated_at = '{}' WHERE name = 'First'", sonus_server::gotime::ZERO));
+    put(&s.music, "Ann/First/cover.jpg", b"jpeg");
+    let r = scan(&s);
+    assert!(r.folders_new >= 1, "{r:?}");
+    let attempts: i64 = read(db, &format!("SELECT attempts FROM artwork_queue WHERE item_kind = 'al' AND item_id = '{album}'"));
+    assert_eq!(attempts, 3, "no image-change enqueue (it would reset the attempts), only the full scan's EnqueueIfMissing");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn refused_targets_leave_the_copy_byte_for_byte() {
+    let s = setup("target-refusals");
+    scan(&s);
+    let db = s.copy.to_string_lossy().into_owned();
+    let music = s.music.to_string_lossy().into_owned();
+    let before = fs::read(&s.copy).unwrap();
+    let elsewhere = s.dir.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let dotted = format!("{}/Ann/../Bob", music);
+    let cases: Vec<(String, &str)> = vec![
+        (elsewhere.to_string_lossy().into_owned(), "not inside the library's folder"),
+        (dotted, "no '.' or '..'"),
+        (String::new(), "give the folder as Navidrome takes it"),
+    ];
+    for (target, want) in &cases {
+        let err = cli(&["--db", &db, "--music", &music, "--target", target]).unwrap_err();
+        assert!(err.contains(want), "{target:?}: {err}");
+        assert_eq!(fs::read(&s.copy).unwrap(), before, "{target:?}: refused before anything was written");
+    }
+    // a drive prefix is not a plain relative path on Windows (on Unix `C:foo` is a folder name)
+    #[cfg(windows)]
+    for target in ["C:foo", "D:"] {
+        let err = cli(&["--db", &db, "--music", &music, "--target", target]).unwrap_err();
+        assert!(err.contains("give the folder as Navidrome takes it"), "{target}: {err}");
+        assert_eq!(fs::read(&s.copy).unwrap(), before);
+    }
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn a_target_that_leads_out_of_the_library_through_a_link_is_skipped_and_exits_1() {
+    let s = setup("target-link");
+    let outside = s.dir.join("outside");
+    put(&outside, "Elsewhere/01 - Far.mp3", &mp3("Far", "Cy", "Elsewhere", "1"));
+    if let Err(e) = symlink_dir(&outside, &s.music.join("Linked")) {
+        eprintln!("skipped: cannot make a folder link here ({e})");
+        fs::remove_dir_all(&s.dir).ok();
+        return;
+    }
+    scan(&s);
+    let db = s.copy.to_string_lossy().into_owned();
+    let out = cli(&["--db", &db, "--music", &s.music.to_string_lossy(), "--target", "Linked"]).unwrap();
+    // Go walks a target whatever it resolves to; this scan keeps to the library, so the result may not be Go's
+    assert_eq!(out.1, 1, "{}", out.0);
+    assert!(out.0.contains("symbolic links not followed"), "{}", out.0);
+    assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM media_file WHERE title = 'Far'"), 0, "nothing read from outside the library");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn a_gc_step_that_fails_in_a_scan_takes_the_steps_before_it_back() {
+    let s = setup("gc-rollback");
+    scan(&s);
+    let db = &s.copy;
+    // an album no track points at (the first GC step deletes it) and an orphan annotation (a later step deletes it,
+    // and a trigger makes that step fail)
+    exec(
+        db,
+        "INSERT INTO album (id, name, library_id) VALUES ('al-empty', 'Empty', 1);
+         INSERT INTO annotation (user_id, item_id, item_type, play_count) VALUES ('u1', 'al-gone', 'album', 1);
+         CREATE TRIGGER gc_fails BEFORE DELETE ON annotation BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+    );
+    let mut conn = open_for_scan(&s.copy, &no_env).unwrap();
+    let folder_hashes_from_go = take_folder_hashes_from_go(&conn).unwrap();
+    let cfg = ScannerConfig::default();
+    let err =
+        run_scan(&mut conn, &ScanOptions { music: &s.music, full: true, targets: &[], cfg: &cfg, threads: 2, go_reads_dff: false, folder_hashes_from_go })
+            .unwrap_err();
+    conn.close().unwrap();
+    assert!(err.contains("GC"), "{err}");
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM album WHERE id = 'al-empty'"), 1, "the album purge went back with the failing step");
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM annotation WHERE item_id = 'al-gone'"), 1);
+    fs::remove_dir_all(&s.dir).ok();
+}
