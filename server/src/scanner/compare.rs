@@ -407,30 +407,23 @@ impl CompareReport {
             }
         }
 
-        if !self.stats.failed_files.is_empty() {
-            out.push_str("\n--- Files whose tags could not be read ---\n");
-            for (p, err) in &self.stats.failed_files {
-                out.push_str(&format!("  {p}: {err}\n"));
+        // every list capped as the differences are (the JSON report has them whole)
+        let list = |out: &mut String, title: &str, lines: Vec<String>| {
+            if lines.is_empty() {
+                return;
             }
-        }
-        if !self.stats.not_imported.is_empty() {
-            out.push_str("\n--- Audio files counted but not imported (as Go does) ---\n");
-            for p in &self.stats.not_imported {
-                out.push_str(&format!("  {p}\n"));
+            out.push_str(&format!("\n--- {title} (showing up to {max_diffs} of {}) ---\n", lines.len()));
+            for line in lines.iter().take(max_diffs) {
+                out.push_str(&format!("  {line}\n"));
             }
-        }
-        if !self.stats.warnings.is_empty() {
-            out.push_str("\n--- Walk warnings ---\n");
-            for w in &self.stats.warnings {
-                out.push_str(&format!("  {w}\n"));
+            if lines.len() > max_diffs {
+                out.push_str(&format!("  ... ({} more omitted)\n", lines.len() - max_diffs));
             }
-        }
-        if !self.stats.db_warnings.is_empty() {
-            out.push_str("\n--- Warnings about Go's database ---\n");
-            for w in &self.stats.db_warnings {
-                out.push_str(&format!("  {w}\n"));
-            }
-        }
+        };
+        list(&mut out, "Files whose tags could not be read", self.stats.failed_files.iter().map(|(p, err)| format!("{p}: {err}")).collect());
+        list(&mut out, "Audio files counted but not imported (as Go does)", self.stats.not_imported.clone());
+        list(&mut out, "Walk warnings", self.stats.warnings.clone());
+        list(&mut out, "Warnings about Go's database", self.stats.db_warnings.clone());
         let differs = &self.stats.album_created_at_differs;
         if !differs.is_empty() {
             out.push_str(&format!(
@@ -1773,7 +1766,7 @@ mod tests {
             "Album created_at: 3 carried from Go's database, 1 derived (new to Go, or Go's value did not parse); 1 carried values differ from the derivation (not a failure, listed below)"
         ));
         assert!(text.contains("  al1 (Copied) | stored=2001-01-01 00:00:00+00:00 | derived=2002-01-01 00:00:00+00:00"));
-        assert!(text.contains("--- Warnings about Go's database ---\n  X/01.mp3: Go's birth_time"), "{text}");
+        assert!(text.contains("--- Warnings about Go's database (showing up to 10 of 1) ---\n  X/01.mp3: Go's birth_time"), "{text}");
         assert!(!text.contains("--- Walk warnings ---"), "{text}");
         let json = report.to_json(ExitPolicy::Strict);
         assert_eq!((json["summary"]["times_carried_from_go"].as_u64(), json["summary"]["times_computed"].as_u64()), (Some(3), Some(2)));

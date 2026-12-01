@@ -1,35 +1,44 @@
-//! Ported from Navidrome (GPL-3.0), © the Navidrome authors: the full scan of `scanner/scanner.go`,
+//! Ported from Navidrome (GPL-3.0), © the Navidrome authors: the scan of `scanner/scanner.go`,
 //! `phase_1_folders.go`, `folder_entry.go`, `image_changes.go`, `phase_2_missing_tracks.go`,
-//! `phase_3_refresh_albums.go`, and the SQL their repositories run (`persistence/*_repository.go`, `sql_*.go`,
-//! `persistence.go::GC`).
+//! `phase_3_refresh_albums.go`, what `cmd/scan.go` does around it, and the SQL their repositories run
+//! (`persistence/*_repository.go`, `sql_*.go`, `persistence.go::GC`).
 //!
-//! Step 7b (`docs/scanner.md` §7, decision 10): a full scan written into a **copy** of the frozen Go's database,
-//! exactly as Go's own full scan (`navidrome scan --full`) writes it (ID scheme A1, §0). The copy is guarded by
+//! Steps 7b and 7c (`docs/scanner.md` §7, decision 10): a scan written into a **copy** of the frozen Go's database,
+//! exactly as Go's own scan (`navidrome scan [--full] [--target …]`) writes it (ID scheme A1, §0): full or quick
+//! (Go's `full=false`), of the whole library or of target folders (a selective scan). The copy is guarded by
 //! `scanner::copydb`; nothing here ever touches the music folder (it is only read) or a live database.
 //!
 //! The order of the writes, their transactions and their SQL are Go's, one Rust function per Go step:
-//! 1. `DBAnalyzePending`, `LastScanType`, `LastScanStartTime`; `ScanBegin` when no scan is in progress;
-//! 2. phase 1, folder by folder in the walk's post-order, one short transaction per folder (decision 6d):
-//!    the folder, its tags, artists (and `library_artist`), albums (with `CopyAttributes` and the annotations when an
-//!    album id changed), tracks (updated in place by path, keeping `id`, `rowid`, `birth_time`, `created_at`), the
-//!    tracks' `item_artwork` invalidated, the folder's vanished tracks marked missing, artwork queued if missing;
-//!    then the folders not seen marked missing with their tracks, and artwork re-queued for changed images;
+//! 1. `DBAnalyzePending` (a full scan, or one that resumes an interrupted full scan), `LastScanType`,
+//!    `LastScanStartTime`; `ScanBegin` when no scan is in progress;
+//! 2. phase 1, folder by folder in the walk's post-order, one short transaction per folder (decision 6d), the tags
+//!    read a batch of folders at a time (memory stays bounded): the folders whose hash changed (all of them on a
+//!    full scan or a resumed one; a quick scan skips a new empty folder), and in each, the files to read (all on a
+//!    full scan; on a quick one those not stored, newer than their row, or missing): the folder, its tags, artists
+//!    (and `library_artist`), albums (with `CopyAttributes` and the annotations when an album id changed), tracks
+//!    (updated in place by path, keeping `id`, `rowid`, `birth_time`, `created_at`), the tracks' `item_artwork`
+//!    invalidated, the folder's vanished tracks marked missing, artwork queued (`Enqueue` on a quick scan,
+//!    `EnqueueIfMissing` on a full one); then the folders not seen (in the targets, for a selective scan) marked
+//!    missing with their tracks, and artwork re-queued for changed images;
 //! 3. phase 2: missing tracks matched to this scan's new rows by PID (exact content, a single pair, or the same
-//!    file name), the old row taking the new path and values and keeping its id and times;
+//!    file name), the old row taking the new path and values and keeping its id and times; then, with
+//!    `Scanner.PurgeMissing` `always` (or `full` on a full scan), every missing track deleted;
 //! 4. phase 3: every album touched in this scan aggregated again from its tracks as loaded, written when it
-//!    differs (`Album.Equals`); then the album and artist play counts;
-//! 5. the garbage collector (a full scan always runs it), the missing-artwork safety net, the artist and tag
-//!    statistics, `ScanEnd`, `PIDTrack`/`PIDAlbum`, the library's totals, `LastScanError`.
+//!    differs (`Album.Equals`); then, when anything changed, the album and artist play counts;
+//! 5. when anything changed (Go's `changesDetected`; a full scan always counts as changed): the garbage collector
+//!    (`admin::maintenance::gc_with`, the code the server's missing-file delete runs too), the missing-artwork
+//!    safety net, the artist (all of them on a full scan, those written since the last scan on a quick one) and tag
+//!    statistics; always `ScanEnd`, `PIDTrack`/`PIDAlbum`; the library's totals when anything changed;
+//!    `LastScanError`; `DBAnalyzePending` again when anything changed.
 //!
-//! Not here: phase 4 (playlist import, step 7d), incremental and selective scans (7c), purging missing tracks
-//! (`Scanner.PurgeMissing` other than `never` is refused, 7c), deleting uploaded artist images (the garbage collector
-//! deletes the artist rows; their image files belong to the server whose data folder they are in, so they are only
-//! listed), and `ANALYZE` (left to Go, as the pending flag says: `docs/scanner.md` §1.1).
+//! Not here: phase 4 (playlist import, step 7d), deleting uploaded artist images (the garbage collector deletes the
+//! artist rows; their image files belong to the server whose data folder they are in, so they are only listed), and
+//! `ANALYZE` (left to Go, as the pending flag says: `docs/scanner.md` §1.1).
 //!
 //! Where Go itself is not deterministic (its folders are read concurrently, maps iterate at random), this follows
 //! Go's walk order and sorted keys; `docs/scanner.md` §4.8 lists the cases.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -44,7 +53,9 @@ use super::mappings::TagMappings;
 use super::metadata::{Artist, MediaFile, Metadata, Participants, Tag, Tags};
 use super::tags::extract_from_path;
 use super::tempdb::{detect_folder_id_style, is_panic_failure, push_warnings, read_tracks, take_warnings};
-use super::walk::{FormatPolicy, WalkedAudioFile, WalkedFolder, walk_library_all};
+use super::walk::{FormatPolicy, WalkedAudioFile, WalkedFolder, walk_library_all, walk_library_targets};
+use crate::admin::maintenance;
+use crate::db::DbError;
 use crate::gotime;
 
 const UNKNOWN_ALBUM: &str = "[Unknown Album]";
@@ -60,8 +71,14 @@ const PRIORITY_SCAN: i64 = 50;
 const CHUNK: usize = 200;
 
 /// What to scan and how.
-pub struct FullScanOptions<'a> {
+pub struct ScanOptions<'a> {
     pub music: &'a Path,
+    /// A full scan (`--full`): every folder and every file read again. Otherwise a quick one (Go's `full=false`):
+    /// only the folders whose hash changed, and in them only the files not stored, newer than their row, or missing.
+    pub full: bool,
+    /// The folders to scan, library-relative and `/`-separated (`"."` the root): a selective scan (`ScanFolders`).
+    /// Empty: the whole library.
+    pub targets: &'a [String],
     pub cfg: &'a ScannerConfig,
     pub threads: usize,
     /// The Go this database belongs to reads `.dff` (the `mime_types.yaml` overlay of decision 7): DFF files are
@@ -83,15 +100,28 @@ pub struct Move {
     pub how: &'static str,
 }
 
-/// What a full scan did.
+/// What a scan did.
 #[derive(Debug, Default)]
-pub struct FullScanReport {
+pub struct ScanReport {
     pub library_id: i32,
+    /// `LastScanType` as the scan left it: `full` or `quick`, `-selective` with targets.
+    pub scan_type: String,
+    /// Whether the scan was full: asked, or a quick one that resumed an interrupted full scan.
+    pub full: bool,
+    /// Go's `changesDetected`: a folder written, a track moved or purged, an album refreshed (a full scan always). Only
+    /// then do the garbage collector, the statistics and the library's totals run.
+    pub changes_detected: bool,
     pub resumed: bool,
     pub folders_walked: usize,
     pub folders_scanned: usize,
     pub folders_new: usize,
     pub folders_marked_missing: usize,
+    /// New empty folders a quick scan does not store (Go: "Skipping new empty folder").
+    pub folders_new_empty_skipped: usize,
+    /// Files of changed folders a quick scan does not read again (not newer than their rows, not missing).
+    pub files_unchanged: usize,
+    /// Missing tracks deleted (`Scanner.PurgeMissing`).
+    pub purged_missing: usize,
     pub tracks_updated: usize,
     pub tracks_inserted: usize,
     pub tracks_marked_missing: usize,
@@ -198,13 +228,44 @@ struct FolderInfo {
     images_updated_at: StoredTime,
 }
 
-/// `folderRepository.getFolderUpdateInfoAll`: every folder of the library not marked missing.
-fn folder_update_info(conn: &Connection, lib_id: i32) -> Result<HashMap<String, FolderInfo>, String> {
-    let mut stmt = conn
-        .prepare("SELECT id, updated_at, hash, image_files, images_updated_at FROM folder WHERE library_id = ?1 AND missing = 0")
-        .map_err(sql("read the folders"))?;
+/// `folderRepository.GetFolderUpdateInfo`: every folder of the library not marked missing; or, for a selective scan,
+/// the target folders (by id) and every folder below them (`path = target OR path LIKE 'target/%'`, as Go matches
+/// them, its `LIKE` case-insensitive for ASCII and taking `_` and `%` in a target as wildcards), a hundred targets per
+/// query. A target `"."` is the whole library.
+fn folder_update_info(conn: &Connection, lib_id: i32, style: super::config::FolderIdStyle, targets: &[String]) -> Result<HashMap<String, FolderInfo>, String> {
+    const BASE: &str = "SELECT id, updated_at, hash, image_files, images_updated_at FROM folder WHERE library_id = ?1 AND missing = 0";
+    if targets.is_empty() || targets.iter().any(|t| t.is_empty() || t == ".") {
+        return query_folder_update_info(conn, BASE, &[&lib_id]);
+    }
+    let mut all = HashMap::new();
+    for batch in targets.chunks(100) {
+        let ids: Vec<String> = batch.iter().map(|t| super::metadata::folder_id(lib_id, t, style)).collect();
+        let likes: Vec<String> = batch.iter().map(|t| format!("{t}/%")).collect();
+        let mut params: Vec<&dyn rusqlite::ToSql> = vec![&lib_id];
+        let mut terms: Vec<String> = Vec::new();
+        let id_marks: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                params.push(id);
+                format!("?{}", params.len())
+            })
+            .collect();
+        terms.push(format!("id IN ({})", id_marks.join(",")));
+        for (t, like) in batch.iter().zip(&likes) {
+            params.push(t);
+            terms.push(format!("path = ?{}", params.len()));
+            params.push(like);
+            terms.push(format!("path LIKE ?{}", params.len()));
+        }
+        all.extend(query_folder_update_info(conn, &format!("{BASE} AND ({})", terms.join(" OR ")), &params)?);
+    }
+    Ok(all)
+}
+
+fn query_folder_update_info(conn: &Connection, text: &str, params: &[&dyn rusqlite::ToSql]) -> Result<HashMap<String, FolderInfo>, String> {
+    let mut stmt = conn.prepare(text).map_err(sql("read the folders"))?;
     let rows = stmt
-        .query_map([lib_id], |r| {
+        .query_map(params, |r| {
             let image_files: Option<String> = r.get(3)?;
             Ok((
                 r.get::<_, String>(0)?,
@@ -235,44 +296,65 @@ struct ReadTrack {
     album_id_by_prev_conf: String,
 }
 
-/// Runs a full scan into `conn`, which must be a guarded copy (`copydb::open_for_scan`).
-pub fn full_scan(conn: &mut Connection, opts: &FullScanOptions<'_>) -> Result<FullScanReport, String> {
+/// Runs a scan into `conn`, which must be a guarded copy (`copydb::open_for_scan`): full or quick, of the whole
+/// library or of target folders (`scanner.go::scanFolders`, and what `cmd/scan.go` does around it).
+pub fn scan(conn: &mut Connection, opts: &ScanOptions<'_>) -> Result<ScanReport, String> {
     let total = Instant::now();
-    let mut report = FullScanReport::default();
+    let mut report = ScanReport::default();
     check_before_scan(conn, opts.cfg)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(sql("enable foreign keys"))?;
-
-    // controller.go / cmd/scan.go: a full scan marks ANALYZE pending before it starts (db.MarkOptimizePending).
-    conn.execute("INSERT INTO property(id, value) VALUES(?1, ?2) ON CONFLICT(id) DO UPDATE SET value=excluded.value", params!["DBAnalyzePending", "1"])
-        .map_err(sql("mark ANALYZE pending"))?;
-
-    // scanner.go::scanFolders
-    let start = Local::now();
-    property_put(conn, "LastScanType", "full")?;
-    property_put(conn, "LastScanStartTime", &rfc3339(&start))?;
     let mut lib = load_library(conn)?;
     report.library_id = lib.id;
+
+    // cmd/scan.go: a full scan, or a quick one that resumes an interrupted full one (EffectiveFullScan), marks ANALYZE
+    // pending before it starts (db.MarkOptimizePending).
+    if opts.full || lib.full_scan_in_progress {
+        mark_analyze_pending(conn)?;
+    }
+
+    // scanner.go::scanFolders: a full scan always counts as changed
+    report.changes_detected = opts.full;
+    let selective = if opts.targets.is_empty() { "" } else { "-selective" };
+    let start = Local::now();
+    property_put(conn, "LastScanType", &format!("{}{selective}", if opts.full { "full" } else { "quick" }))?;
+    property_put(conn, "LastScanStartTime", &rfc3339(&start))?;
+    let mut full = opts.full;
+    if !full && lib.full_scan_in_progress {
+        // an interrupted full scan is resumed as one
+        full = true;
+        property_put(conn, "LastScanType", &format!("full{selective}"))?;
+    }
+    report.full = full;
+    report.scan_type = format!("{}{selective}", if full { "full" } else { "quick" });
+    // prepareLibrariesForScan: ScanBegin, unless a scan is in progress (it is resumed)
     if lib.last_scan_started_at.is_zero() {
         let t = tx(conn)?;
-        t.execute("UPDATE library SET last_scan_started_at = ?1, full_scan_in_progress = ?2 WHERE id = ?3", params![now(), true, lib.id])
+        t.execute("UPDATE library SET last_scan_started_at = ?1, full_scan_in_progress = ?2 WHERE id = ?3", params![now(), full, lib.id])
             .map_err(sql("begin the library scan"))?;
         t.commit().map_err(sql("begin the library scan"))?;
         lib = load_library(conn)?;
     } else {
         report.resumed = true;
     }
-    // newScanJob: a full scan counts as one in progress whatever the row says.
-    lib.full_scan_in_progress = true;
+    // newScanJob: a full scan counts as one in progress whatever the row says
+    lib.full_scan_in_progress = lib.full_scan_in_progress || full;
 
     // The phases and final steps, as `run.Sequentially`: a failure stops them and is recorded in `LastScanError`, the
-    // library left with its scan in progress (Go's next scan resumes it as a full one).
-    let run = |conn: &mut Connection, report: &mut FullScanReport| -> Result<(), String> {
+    // library left with its scan in progress (Go's next scan resumes it).
+    let run = |conn: &mut Connection, report: &mut ScanReport| -> Result<(), String> {
         let phase = Instant::now();
-        phase_folders(conn, opts, &lib, report)?;
+        phase_folders(conn, opts, &lib, full, report)?;
         report.elapsed.push(("phase 1 (folders)", phase.elapsed()));
 
         let phase = Instant::now();
         phase_missing(conn, &lib, opts.cfg.append_subtitle, report)?;
+        if !report.moves.is_empty() {
+            report.changes_detected = true;
+        }
+        // phaseMissingTracks.finalize
+        if opts.cfg.purge_missing == "always" || (opts.cfg.purge_missing == "full" && full) {
+            purge_missing(conn, report)?;
+        }
         report.elapsed.push(("phase 2 (moves)", phase.elapsed()));
 
         let phase = Instant::now();
@@ -280,10 +362,12 @@ pub fn full_scan(conn: &mut Connection, opts: &FullScanOptions<'_>) -> Result<Fu
         report.elapsed.push(("phase 3 (albums)", phase.elapsed()));
 
         let phase = Instant::now();
-        garbage_collect(conn, report)?;
-        enqueue_missing_artwork(conn, report)?;
-        refresh_stats(conn, &mut report.warnings)?;
-        update_library(conn, opts.cfg, &lib)?;
+        if report.changes_detected {
+            garbage_collect(conn, report)?;
+            enqueue_missing_artwork(conn, report)?;
+            refresh_stats(conn, full, &mut report.warnings)?;
+        }
+        update_library(conn, opts.cfg, &lib, report.changes_detected)?;
         report.elapsed.push(("final steps", phase.elapsed()));
         Ok(())
     };
@@ -292,20 +376,32 @@ pub fn full_scan(conn: &mut Connection, opts: &FullScanOptions<'_>) -> Result<Fu
         return Err(e);
     }
     property_put(conn, "LastScanError", "")?;
+    // cmd/scan.go::runPostScanAnalysis: changes mark ANALYZE pending (Go's command then analyzes after a full scan;
+    // this one leaves that to Go's own process)
+    if report.changes_detected {
+        mark_analyze_pending(conn)?;
+    }
     report.total_elapsed = total.elapsed();
     Ok(report)
 }
 
-/// Go compares the times it stores as text (`album.imported_at > library.last_scan_at`, a new track's `created_at` >
-/// `last_scan_started_at`), each written in its process's local offset. Times written here in another offset would not
-/// compare as Go's do, so a scan in a timezone other than the one Go wrote its last scan time in is refused: the offset
-/// stored with `library.last_scan_at` must be the one this process's timezone gives for that moment (daylight saving
-/// time included).
-/// What refuses a scan before it writes anything (the command checks it before it takes the copy's mark too).
+/// `db.MarkOptimizePending`.
+fn mark_analyze_pending(conn: &Connection) -> Result<(), String> {
+    conn.execute("INSERT INTO property(id, value) VALUES(?1, ?2) ON CONFLICT(id) DO UPDATE SET value=excluded.value", params!["DBAnalyzePending", "1"])
+        .map(|_| ())
+        .map_err(sql("mark ANALYZE pending"))
+}
+
+/// What refuses a scan before it writes anything (the command checks it before it takes the copy's mark too): a
+/// database with other than one library, a `PurgeMissing` Go refuses, `PlaylistsPath`, another time zone than Go's.
 pub fn check_before_scan(conn: &Connection, cfg: &ScannerConfig) -> Result<(), String> {
-    if cfg.purge_missing != "never" {
+    let libraries: i64 = conn.query_row("SELECT count(*) FROM library", [], |r| r.get(0)).map_err(sql("count the libraries"))?;
+    if libraries != 1 {
+        return Err(format!("the database has {libraries} libraries; the Sonus scanner supports exactly one (docs/server-roadmap.md, decision 4)"));
+    }
+    if !["never", "always", "full"].contains(&cfg.purge_missing.as_str()) {
         return Err(format!(
-            "Scanner.PurgeMissing is {:?}: purging missing tracks is step 7c; this scan only does what Go's full scan does with the default \"never\"",
+            "invalid Scanner.PurgeMissing value: {:?}: must be one of never, always, full (Navidrome does not start with it)",
             cfg.purge_missing
         ));
     }
@@ -318,7 +414,12 @@ pub fn check_before_scan(conn: &Connection, cfg: &ScannerConfig) -> Result<(), S
     check_timezone(conn)
 }
 
-fn check_timezone(conn: &Connection) -> Result<(), String> {
+/// Go compares the times it stores as text (`album.imported_at > library.last_scan_at`, a new track's `created_at` >
+/// `last_scan_started_at`), each written in its process's local offset. Times written here in another offset would not
+/// compare as Go's do, so a scan in a timezone other than the one Go wrote its last scan time in is refused: the offset
+/// stored with `library.last_scan_at` must be the one this process's timezone gives for that moment (daylight saving
+/// time included).
+pub(crate) fn check_timezone(conn: &Connection) -> Result<(), String> {
     use chrono::{Offset, TimeZone};
     let stored: Option<String> = conn.query_row("SELECT last_scan_at FROM library", [], |r| r.get(0)).optional().map_err(sql("read the library"))?.flatten();
     let stored = StoredTime::new(stored.unwrap_or_default());
@@ -344,12 +445,16 @@ struct ImageChange {
     artist_image: bool,
 }
 
-fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Library, report: &mut FullScanReport) -> Result<(), String> {
+/// How many files one batch of folders reads before its folders are written (Go reads and writes folder by folder, a
+/// few at a time): memory stays bounded however large the library or the change.
+const READ_BATCH_FILES: usize = 500;
+const READ_BATCH_FOLDERS: usize = 100;
+
+fn phase_folders(conn: &mut Connection, opts: &ScanOptions<'_>, lib: &Library, full: bool, report: &mut ScanReport) -> Result<(), String> {
     let prev_album_pid_conf: String =
         conn.query_row("SELECT value FROM property WHERE id = 'PIDAlbum'", [], |r| r.get(0)).optional().map_err(sql("read PIDAlbum"))?.unwrap_or_default();
-    let mut last_updates = folder_update_info(conn, lib.id)?;
-
     let style = detect_folder_id_style(conn, lib.id, opts.cfg.folder_id_style);
+    let mut last_updates = folder_update_info(conn, lib.id, style, opts.targets)?;
     let mut cfg = opts.cfg.clone();
     cfg.folder_id_style = style;
     let mappings = TagMappings::from_config(&cfg);
@@ -358,7 +463,11 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
     } else {
         FormatPolicy { go_formats_only: true, ..FormatPolicy::default() }
     };
-    let walk = walk_library_all(opts.music, lib.id, &cfg, style, policy)?;
+    let walk = if opts.targets.is_empty() {
+        walk_library_all(opts.music, lib.id, &cfg, style, policy)?
+    } else {
+        walk_library_targets(opts.music, lib.id, &cfg, style, policy, opts.targets)?
+    };
     report.folders_walked = walk.folders.len();
     if walk.non_utf8_names > 0 {
         report.differs_from_go.push(format!("{} names are not valid UTF-8: Go reads them, this scan skips them", walk.non_utf8_names));
@@ -375,120 +484,163 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
             walk.unreadable_entries
         ));
     }
-    let with_playlists = walk.folders.iter().filter(|f| f.num_playlists > 0).count();
-    if with_playlists > 0 {
-        report.warnings.push(format!(
-            "{with_playlists} folders hold playlists: Go's full scan would import them again (phase 4, step 7d); this scan leaves the playlists as they are"
-        ));
-    }
     report.warnings.extend(walk.warnings.iter().cloned());
 
-    // isOutdated, in walk order, taking each folder's stored state out as Go's popLastUpdate does.
+    // isOutdated, in walk order, taking each folder's stored state out as Go's popLastUpdate does; a quick scan does
+    // not store a new folder that is empty (Go: "Skipping new empty folder")
     let mut outdated: Vec<(usize, Option<FolderInfo>)> = Vec::new();
     for (i, f) in walk.folders.iter().enumerate() {
         let info = last_updates.remove(&f.id);
         let upd = info.as_ref().map(|i| instant_or_zero(&i.updated_at)).unwrap_or(DateTime::<chrono::Utc>::MIN_UTC);
         let stale = lib.full_scan_in_progress && upd < instant_or_zero(&lib.last_scan_started_at);
         let hash_changed = info.as_ref().map(|i| i.hash.as_str()) != Some(f.hash.as_str());
-        if stale || hash_changed {
-            outdated.push((i, info));
+        if !(stale || hash_changed) {
+            continue;
         }
+        if !full && f.is_empty() && info.as_ref().is_none_or(|i| i.updated_at.is_zero()) {
+            report.folders_new_empty_skipped += 1;
+            continue;
+        }
+        outdated.push((i, info));
     }
     report.folders_scanned = outdated.len();
+    if !outdated.is_empty() {
+        // persistChanges
+        report.changes_detected = true;
+    }
+    let with_playlists = outdated.iter().filter(|(fi, _)| walk.folders[*fi].num_playlists > 0).count();
+    if with_playlists > 0 {
+        report.warnings.push(format!(
+            "{with_playlists} folders this scan wrote hold playlists: Go's scan would import them (phase 4, step 7d); this scan leaves the playlists as they are"
+        ));
+    }
 
-    // Read the tags of every file of every outdated folder (Go: per folder, five folders at a time).
-    let items: Vec<(usize, &WalkedAudioFile)> =
-        outdated.iter().flat_map(|(fi, _)| walk.folders[*fi].audio_files.iter().filter(|a| a.import).map(move |a| (*fi, a))).collect();
-    report.not_imported = outdated.iter().flat_map(|(fi, _)| walk.folders[*fi].audio_files.iter().filter(|a| !a.import).map(|a| a.rel_path.clone())).collect();
-    let read_warnings = std::sync::Mutex::new(Vec::<String>::new());
-    let (read, failed) = read_tracks(&items, opts.threads, |folder_idx, af| {
-        let info = extract_from_path(&af.fs_path)?;
-        push_warnings(&read_warnings, &af.rel_path, &info.warnings);
-        let md = Metadata::new(&af.rel_path, &info, af.meta.clone(), &mappings);
-        Ok(md.to_media_file(lib.id, &walk.folders[folder_idx].id, &cfg, &mappings))
-    });
-    report.warnings.extend(take_warnings(read_warnings));
-    report.panicked_files = failed.iter().filter(|(_, why)| is_panic_failure(why)).count();
-    let metas: HashMap<&str, (usize, &super::metadata::FileMeta)> = items.iter().map(|(fi, af)| (af.rel_path.as_str(), (*fi, &af.meta))).collect();
     // A folder whose stored hash, written by Go, is the one it has now was last processed by Go with these very files
     // (names, sizes, modification times): a file there without a row is one Go read then and did not insert. Not so
     // for hashes a Rust scan wrote, nor for a symbolic link (the hash has the link's times, not its target's).
-    let unchanged_since_go: std::collections::HashSet<usize> = if opts.folder_hashes_from_go {
+    let unchanged_since_go: HashSet<usize> = if opts.folder_hashes_from_go {
         outdated.iter().filter(|(fi, info)| info.as_ref().is_some_and(|i| i.hash == walk.folders[*fi].hash)).map(|(fi, _)| *fi).collect()
     } else {
-        std::collections::HashSet::new()
+        HashSet::new()
     };
     let is_plain_file = |rel: &str| std::fs::symlink_metadata(opts.music.join(rel)).is_ok_and(|m| m.file_type().is_file());
-    for (path, _) in &failed {
-        let row: Option<(i64, String, bool)> = conn
-            .query_row(
-                "SELECT size, updated_at, missing FROM media_file WHERE library_id = ?1 AND path = ?2 ORDER BY rowid LIMIT 1",
-                params![lib.id, path],
-                |r| {
-                    Ok((
-                        r.get::<_, Option<i64>>(0)?.unwrap_or(0),
-                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                        r.get::<_, Option<bool>>(2)?.unwrap_or(false),
-                    ))
-                },
-            )
-            .optional()
-            .map_err(sql("look up a failed file"))?;
-        let entry = metas.get(path.as_str());
-        match row {
-            Some((size, updated, missing)) => {
-                report.failed_with_rows.push(path.clone());
-                // the same instant, whatever offset the row was written with
-                let same = entry.is_some_and(|(_, m)| m.size == size && StoredTime::new(updated).at == Some(m.mod_time.with_timezone(&chrono::Utc)));
-                if missing {
-                    // a missing row's time is when a scan marked it missing, not the file's
-                    report.failed_changed.push(format!("{path}: its row is marked missing, so whether the file changed cannot be told"));
-                } else if !same {
-                    report.failed_changed.push(format!("{path}: its size or modification time is not its row's"));
-                }
-            }
-            None if entry.is_some_and(|(fi, _)| unchanged_since_go.contains(fi)) && is_plain_file(path) => {
-                report.warnings.push(format!("{path}: could not be read; Go's last scan of its folder, unchanged since, did not insert it either"));
-            }
-            None => {
-                report.differs_from_go.push(format!("{path}: a new file that could not be read: Go inserts it if TagLib reads it"));
-            }
-        }
-    }
-    report.failed_files = failed;
-    // The album id under the previous PID setting needs the metadata again only when that setting changed. With none
-    // stored (no scan has finished yet) Go computes it from an empty setting: no attribute, so the same id for every
-    // track (the library id alone, hashed), which no album has; its reassignment then only recomputes the new album's
-    // average rating, and CopyAttributes finds nothing.
-    let mut by_folder: HashMap<usize, Vec<ReadTrack>> = HashMap::new();
-    for (fi, mf) in read {
-        let album_id_by_prev_conf = if prev_album_pid_conf == cfg.pid_album {
-            mf.album_id.clone()
-        } else if prev_album_pid_conf.is_empty() {
-            super::metadata::new_hash(&[&format!("{}\\", lib.id)])
-        } else {
-            album_id_under(&mf, &prev_album_pid_conf, opts, &cfg, &mappings)
-        };
-        by_folder.entry(fi).or_default().push(ReadTrack { mf, album_id_by_prev_conf });
-    }
 
     let mut image_changes: Vec<ImageChange> = Vec::new();
-    for (fi, info) in &outdated {
-        let folder = &walk.folders[*fi];
-        let mut tracks = by_folder.remove(fi).unwrap_or_default();
-        tracks.sort_by(|a, b| a.mf.path.cmp(&b.mf.path));
-        if let Err(e) = persist_folder(conn, lib, folder, tracks, &cfg, &mappings, report) {
-            // Go's finalize still runs its deferred image-change enqueue after a failed folder
-            enqueue_image_changes(conn, lib, style, &image_changes, report);
-            return Err(e);
-        }
-        if let Some(info) = info {
-            if let Some(artist_image) = images_changed(folder, info, &cfg.artist_art_priority) {
-                image_changes.push(ImageChange { id: folder.id.clone(), path: folder.rel_path.clone(), artist_image });
+    let result = (|| -> Result<(), String> {
+        let mut start = 0;
+        while start < outdated.len() {
+            // processFolder, for a batch of folders: the files each needs read. All of them on a full scan; on a
+            // quick one those not stored, newer than their row (by the directory entry's own time, Go's `af.Info()`),
+            // or stored as missing.
+            let mut items: Vec<(usize, &WalkedAudioFile)> = Vec::new();
+            let mut end = start;
+            while end < outdated.len() && end - start < READ_BATCH_FOLDERS && items.len() < READ_BATCH_FILES {
+                let fi = outdated[end].0;
+                let stored = if full { HashMap::new() } else { stored_file_times(conn, &walk.folders[fi].id)? };
+                for af in &walk.folders[fi].audio_files {
+                    if !af.import {
+                        report.not_imported.push(af.rel_path.clone());
+                    } else if full
+                        || stored
+                            .get(&af.rel_path)
+                            .is_none_or(|(updated, missing)| *missing || updated.is_none_or(|u| af.entry_mod_time.with_timezone(&chrono::Utc) > u))
+                    {
+                        items.push((fi, af));
+                    } else {
+                        report.files_unchanged += 1;
+                    }
+                }
+                end += 1;
             }
-        } else {
-            report.folders_new += 1;
+
+            // loadTagsFromFiles, for the batch (Go: per folder, five folders at a time)
+            let read_warnings = std::sync::Mutex::new(Vec::<String>::new());
+            let (read, failed) = read_tracks(&items, opts.threads, |folder_idx, af| {
+                let info = extract_from_path(&af.fs_path)?;
+                push_warnings(&read_warnings, &af.rel_path, &info.warnings);
+                let md = Metadata::new(&af.rel_path, &info, af.meta.clone(), &mappings);
+                Ok(md.to_media_file(lib.id, &walk.folders[folder_idx].id, &cfg, &mappings))
+            });
+            report.warnings.extend(take_warnings(read_warnings));
+            report.panicked_files += failed.iter().filter(|(_, why)| is_panic_failure(why)).count();
+            let metas: HashMap<&str, (usize, &super::metadata::FileMeta)> = items.iter().map(|(fi, af)| (af.rel_path.as_str(), (*fi, &af.meta))).collect();
+            for (path, _) in &failed {
+                let row: Option<(i64, String, bool)> = conn
+                    .query_row(
+                        "SELECT size, updated_at, missing FROM media_file WHERE library_id = ?1 AND path = ?2 ORDER BY rowid LIMIT 1",
+                        params![lib.id, path],
+                        |r| {
+                            Ok((
+                                r.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                                r.get::<_, Option<bool>>(2)?.unwrap_or(false),
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(sql("look up a failed file"))?;
+                let entry = metas.get(path.as_str());
+                match row {
+                    Some((size, updated, missing)) => {
+                        report.failed_with_rows.push(path.clone());
+                        // the same instant, whatever offset the row was written with
+                        let same = entry.is_some_and(|(_, m)| m.size == size && StoredTime::new(updated).at == Some(m.mod_time.with_timezone(&chrono::Utc)));
+                        if missing {
+                            // a missing row's time is when a scan marked it missing, not the file's
+                            report.failed_changed.push(format!("{path}: its row is marked missing, so whether the file changed cannot be told"));
+                        } else if !same {
+                            report.failed_changed.push(format!("{path}: its size or modification time is not its row's"));
+                        }
+                    }
+                    None if entry.is_some_and(|(fi, _)| unchanged_since_go.contains(fi)) && is_plain_file(path) => {
+                        report.warnings.push(format!("{path}: could not be read; Go's last scan of its folder, unchanged since, did not insert it either"));
+                    }
+                    None => {
+                        report.differs_from_go.push(format!("{path}: a new file that could not be read: Go inserts it if TagLib reads it"));
+                    }
+                }
+            }
+            report.failed_files.extend(failed);
+            // The album id under the previous PID setting needs the metadata again only when that setting changed.
+            // With none stored (no scan has finished yet) Go computes it from an empty setting: no attribute, so the
+            // same id for every track (the library id alone, hashed), which no album has; its reassignment then only
+            // recomputes the new album's average rating, and CopyAttributes finds nothing.
+            let mut by_folder: HashMap<usize, Vec<ReadTrack>> = HashMap::new();
+            for (fi, mf) in read {
+                let album_id_by_prev_conf = if prev_album_pid_conf == cfg.pid_album {
+                    mf.album_id.clone()
+                } else if prev_album_pid_conf.is_empty() {
+                    super::metadata::new_hash(&[&format!("{}\\", lib.id)])
+                } else {
+                    album_id_under(&mf, &prev_album_pid_conf, opts, &cfg, &mappings)
+                };
+                by_folder.entry(fi).or_default().push(ReadTrack { mf, album_id_by_prev_conf });
+            }
+
+            // persistChanges, folder by folder in walk order
+            for (fi, info) in &outdated[start..end] {
+                let folder = &walk.folders[*fi];
+                let mut tracks = by_folder.remove(fi).unwrap_or_default();
+                tracks.sort_by(|a, b| a.mf.path.cmp(&b.mf.path));
+                persist_folder(conn, lib, folder, tracks, &cfg, &mappings, full, report)?;
+                // a new folder's albums and artists were queued with it; only one Go has (`!isNew()`) needs the diff
+                match info {
+                    Some(info) if !info.updated_at.is_zero() => {
+                        if let Some(artist_image) = images_changed(folder, info, &cfg.artist_art_priority) {
+                            image_changes.push(ImageChange { id: folder.id.clone(), path: folder.rel_path.clone(), artist_image });
+                        }
+                    }
+                    _ => report.folders_new += 1,
+                }
+            }
+            start = end;
         }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        // Go's finalize still runs its deferred image-change enqueue after a failed folder
+        enqueue_image_changes(conn, lib, style, &image_changes, report);
+        return Err(e);
     }
 
     // finalize: folders not seen are missing, and so are their tracks; their albums are touched. Go's deferred
@@ -514,10 +666,10 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
                 report.tracks_marked_missing += n;
             }
             t.execute(
-            "UPDATE album SET imported_at = ?1 WHERE folder_ids IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(folder_ids) AS je JOIN main.folder AS f ON je.value = f.id WHERE f.missing = true)",
-            [now()],
-        )
-        .map_err(sql("touch albums of missing folders"))?;
+                "UPDATE album SET imported_at = ?1 WHERE folder_ids IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(folder_ids) AS je JOIN main.folder AS f ON je.value = f.id WHERE f.missing = true)",
+                [now()],
+            )
+            .map_err(sql("touch albums of missing folders"))?;
         }
         t.commit().map_err(sql("mark missing folders"))
     })();
@@ -525,8 +677,27 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
     finalize
 }
 
+/// `processFolder`'s rows of a folder, by path (a later row wins, as in Go's map): when each was last written (the
+/// instant; None when unset or zero) and whether it is missing.
+/// A folder's stored files: by path, when last written and whether missing.
+type StoredFiles = HashMap<String, (Option<DateTime<chrono::Utc>>, bool)>;
+
+fn stored_file_times(conn: &Connection, folder_id: &str) -> Result<StoredFiles, String> {
+    let mut stmt =
+        conn.prepare("SELECT path, updated_at, missing FROM media_file WHERE folder_id = ?1 ORDER BY rowid").map_err(sql("load the folder's tracks"))?;
+    let rows = stmt
+        .query_map([folder_id], |r| {
+            let updated = StoredTime::new(r.get::<_, Option<String>>(1)?.unwrap_or_default());
+            // read lossily, as `gorow::load_tracks` does: Go may have stored a name that is not UTF-8 (the walk skips it)
+            let path = r.get_ref(0)?.as_bytes().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+            Ok((path, (updated.at.filter(|_| !updated.is_zero()), r.get::<_, Option<bool>>(2)?.unwrap_or(false))))
+        })
+        .map_err(sql("load the folder's tracks"))?;
+    rows.collect::<Result<_, _>>().map_err(sql("load the folder's tracks"))
+}
+
 /// `md.AlbumID(track, prevAlbumPIDConf)`: the album id the previous `PIDAlbum` setting gives this track.
-fn album_id_under(mf: &MediaFile, spec: &str, opts: &FullScanOptions<'_>, cfg: &ScannerConfig, mappings: &TagMappings) -> String {
+fn album_id_under(mf: &MediaFile, spec: &str, opts: &ScanOptions<'_>, cfg: &ScannerConfig, mappings: &TagMappings) -> String {
     // The metadata is read again for the rare scan whose PID setting changed; a file that cannot be read now keeps
     // the current id (no reassignment), which is what Go does when the previous id is the same.
     let path = opts.music.join(&mf.path);
@@ -602,7 +773,8 @@ fn persist_folder(
     tracks: Vec<ReadTrack>,
     cfg: &ScannerConfig,
     mappings: &TagMappings,
-    report: &mut FullScanReport,
+    full: bool,
+    report: &mut ScanReport,
 ) -> Result<(), String> {
     let t = tx(conn)?;
     // processFolder: the folder's rows as stored, by path (a later row wins, as in Go's map).
@@ -716,8 +888,10 @@ fn persist_folder(
             exec_in(&t, "UPDATE album SET imported_at = ?1 WHERE id IN ({})", &[&stamp], chunk)?;
         }
     }
-    // 7. artwork, queued only where none is stored (a full scan: EnqueueIfMissing)
-    if let Err(e) = enqueue_if_missing(&t, &queue) {
+    // 7. artwork: a quick scan queues what it read afresh (Enqueue); a full one re-imports everything, which is no
+    // evidence the art changed, so only where nothing is stored (EnqueueIfMissing)
+    let queued = if full { enqueue_if_missing(&t, &queue) } else { enqueue(&t, &queue) };
+    if let Err(e) = queued {
         report.warnings.push(format!("{}: could not enqueue artwork resolution: {e}", folder.rel_path));
     }
     t.commit().map_err(sql("commit the folder"))?;
@@ -1351,7 +1525,7 @@ fn enqueue(conn: &Connection, items: &[(&'static str, String)]) -> Result<(), St
 
 /// `imageChangeCollector.enqueue`: albums with tracks in (or right below) folders whose images changed, and the sole
 /// album artist of albums in the subtree of folders whose artist image changed. Best effort, as in Go.
-fn enqueue_image_changes(conn: &Connection, lib: &Library, style: super::config::FolderIdStyle, changes: &[ImageChange], report: &mut FullScanReport) {
+fn enqueue_image_changes(conn: &Connection, lib: &Library, style: super::config::FolderIdStyle, changes: &[ImageChange], report: &mut ScanReport) {
     if changes.is_empty() {
         return;
     }
@@ -1446,7 +1620,7 @@ fn escape_like(s: &str) -> String {
 
 // ------------------------------------------------------------------------------------------------- phase 2
 
-fn phase_missing(conn: &mut Connection, lib: &Library, append_subtitle: bool, report: &mut FullScanReport) -> Result<(), String> {
+fn phase_missing(conn: &mut Connection, lib: &Library, append_subtitle: bool, report: &mut ScanReport) -> Result<(), String> {
     // GetMissingAndMatching: every row whose PID a missing row has, missing or added in this scan, by PID.
     let rows = load_tracks(
         conn,
@@ -1545,9 +1719,23 @@ fn move_matched(
     Ok(())
 }
 
+/// `phaseMissingTracks.purgeMissing` (`Scanner.PurgeMissing`): every missing track deleted (`DeleteAllMissing`, the
+/// delete the server's missing-file endpoint runs), in one transaction; the garbage collector that follows removes
+/// what pointed at them (annotations, bookmarks, playlist entries, empty albums).
+fn purge_missing(conn: &mut Connection, report: &mut ScanReport) -> Result<(), String> {
+    let t = tx(conn)?;
+    let deleted = maintenance::delete_missing_rows(&t, None).map_err(|e| format!("error deleting missing files: {e}"))?;
+    t.commit().map_err(|e| format!("error deleting missing files: {e}"))?;
+    report.purged_missing = deleted as usize;
+    if deleted > 0 {
+        report.changes_detected = true;
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------------------------------------- phase 3
 
-fn phase_albums(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Library, report: &mut FullScanReport) -> Result<(), String> {
+fn phase_albums(conn: &mut Connection, opts: &ScanOptions<'_>, lib: &Library, report: &mut ScanReport) -> Result<(), String> {
     let mappings = TagMappings::from_config(opts.cfg);
     // GetTouchedAlbums: imported (or touched) since the last scan ended, compared as text as Go's SQL does.
     let ids: Vec<String> = {
@@ -1581,7 +1769,13 @@ fn phase_albums(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Library
         t.commit().map_err(sql("refresh an album"))?;
         report.albums_refreshed += 1;
     }
-    // finalize: a full scan always counts as changed.
+    if report.albums_refreshed > 0 {
+        report.changes_detected = true;
+    }
+    // finalize: the play counts only when something changed (a full scan always counts as changed)
+    if !report.changes_detected {
+        return Ok(());
+    }
     for (what, text) in [
         (
             "album",
@@ -1669,112 +1863,42 @@ fn album_key(al: &Album, created: Option<&StoredTime>, updated: Option<&StoredTi
 
 // ------------------------------------------------------------------------------------------------- final steps
 
-/// `SQLStore.GC` (one transaction): empty albums, artists on no album (their uploaded images listed, not deleted),
-/// artists whose albums are all missing, empty folders, orphan annotations and bookmarks, unused tags, playlist
-/// entries whose track is gone.
-fn garbage_collect(conn: &mut Connection, report: &mut FullScanReport) -> Result<(), String> {
+/// One transaction as the store the garbage collector runs on (`maintenance::Store`): every step inside it, as Go's
+/// `runGC` runs `SQLStore.GC` in one `WithTxRetry`, so a step that fails takes the ones before it back too.
+struct InOne<'a, 'c>(&'a Transaction<'c>);
+
+impl maintenance::Store for InOne<'_, '_> {
+    fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, DbError> {
+        f(self.0).map_err(DbError::Sqlite)
+    }
+
+    fn write<T>(&self, f: impl FnOnce(&Transaction) -> rusqlite::Result<T>) -> Result<T, DbError> {
+        f(self.0).map_err(DbError::Sqlite)
+    }
+}
+
+/// `SQLStore.GC` (`maintenance::gc_with`, the code the server's missing-file delete runs too): empty albums, artists
+/// on no album (their uploaded images listed, not deleted: they belong to the server the copy came from), artists whose
+/// albums are all missing, empty folders, orphan annotations and bookmarks, unused tags, playlist entries whose track
+/// is gone (those playlists renumbered, recounted, their covers queued).
+fn garbage_collect(conn: &mut Connection, report: &mut ScanReport) -> Result<(), String> {
     let t = tx(conn)?;
-    report.gc_albums = t.execute("DELETE FROM album WHERE id not in (select distinct(album_id) from media_file)", []).map_err(sql("purge empty albums"))?;
-    {
-        let mut stmt = t
-            .prepare("SELECT uploaded_image FROM artist WHERE id not in (select artist_id from album_artists) AND uploaded_image != ''")
-            .map_err(sql("collect artist images"))?;
-        let images = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(sql("collect artist images"))?;
-        for image in images {
-            report.artist_images_left.push(image.map_err(sql("collect artist images"))?);
-        }
-    }
-    report.gc_artists = t.execute("DELETE FROM artist WHERE id not in (select artist_id from album_artists)", []).map_err(sql("purge empty artists"))?;
-    t.execute_batch(
-        "with artists_with_non_missing_albums as (
-    select distinct aa.artist_id
-    from album_artists aa
-    join album a on aa.album_id = a.id
-    where a.missing = false
-)
-update artist
-set missing = (artist.id not in (select artist_id from artists_with_non_missing_albums));",
-    )
-    .map_err(sql("mark missing artists"))?;
-    report.gc_folders = t
-        .execute(
-            "DELETE FROM folder WHERE (num_audio_files = ?1 AND num_playlists = ?2 AND image_files = ?3 AND id not in (select parent_id from folder) AND id not in (select folder_id from media_file))",
-            params![0, 0, "[]"],
-        )
-        .map_err(sql("purge empty folders"))?;
-    for table in ["album", "artist", "media_file", "playlist"] {
-        report.gc_annotations += t
-            .execute(&format!("DELETE FROM annotation WHERE item_type = ?1 AND item_id not in (select id from {table})"), [table])
-            .map_err(sql("clean annotations"))?;
-    }
-    report.gc_bookmarks = t
-        .execute("DELETE FROM bookmark WHERE item_type = ?1 AND item_id not in (select id from media_file)", ["media_file"])
-        .map_err(sql("clean bookmarks"))?;
-    report.gc_tags = t
-        .execute(
-            "DELETE FROM tag WHERE
-	id not in (select jt.value
-	from album left join json_tree(album.tags, '$') as jt
-	where atom is not null
-	  and key = 'id'
-	UNION
-	select jt.value
-	from media_file left join json_tree(media_file.tags, '$') as jt
-	where atom is not null
-	  and key = 'id')
-",
-            [],
-        )
-        .map_err(sql("purge unused tags"))?;
-    // playlistRepository.removeOrphans
-    let playlists: Vec<String> = {
-        let mut stmt = t
-            .prepare(
-                "SELECT playlist_tracks.playlist_id as id, p.name FROM playlist_tracks JOIN playlist p on playlist_tracks.playlist_id = p.id LEFT JOIN media_file mf on playlist_tracks.media_file_id = mf.id WHERE mf.id IS NULL GROUP BY playlist_tracks.playlist_id",
-            )
-            .map_err(sql("find orphan playlist tracks"))?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(sql("find orphan playlist tracks"))?;
-        rows.collect::<Result<_, _>>().map_err(sql("find orphan playlist tracks"))?
-    };
-    for pl in playlists {
-        let n = t
-            .execute("DELETE FROM playlist_tracks WHERE (media_file_id not in (select id from media_file) AND playlist_id = ?1)", [&pl])
-            .map_err(sql("delete orphan playlist tracks"))?;
-        if n == 0 {
-            return Err(format!("deleting orphan tracks from playlist {pl}: none deleted"));
-        }
-        t.execute("UPDATE playlist_tracks SET id = -id WHERE playlist_id = ?1 AND id > 0", [&pl]).map_err(sql("renumber a playlist"))?;
-        t.execute(
-            "WITH new_ids AS (
-			SELECT rowid as rid, ROW_NUMBER() OVER (ORDER BY id DESC) as new_id
-			FROM playlist_tracks WHERE playlist_id = ?1
-		)
-		UPDATE playlist_tracks SET id = new_ids.new_id
-		FROM new_ids
-		WHERE playlist_tracks.rowid = new_ids.rid AND playlist_tracks.playlist_id = ?2",
-            params![pl, pl],
-        )
-        .map_err(sql("renumber a playlist"))?;
-        let _ = enqueue(&t, &[("pl", pl.clone())]);
-        let (duration, size, count): (f64, f64, f64) = t
-            .query_row(
-                "SELECT coalesce(sum(duration), 0) as duration, coalesce(sum(size), 0) as size, count(*) as count FROM media_file JOIN playlist_tracks f on f.media_file_id = media_file.id WHERE playlist_id = ?1",
-                [&pl],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .map_err(sql("count a playlist"))?;
-        // Go scans the three into float32 fields and writes them back as such.
-        let (duration, size, count) = (f64::from(duration as f32), f64::from(size as f32), f64::from(count as f32));
-        t.execute("UPDATE playlist SET duration = ?1, size = ?2, song_count = ?3, updated_at = ?4 WHERE id = ?5", params![duration, size, count, now(), pl])
-            .map_err(sql("refresh a playlist"))?;
-        report.gc_playlists_renumbered += 1;
-    }
-    t.commit().map_err(sql("garbage collection"))?;
+    let mut images: Vec<String> = Vec::new();
+    let counts = maintenance::gc_with(&InOne(&t), &mut |name| images.push(name.to_string())).map_err(|e| format!("running GC: tidying up database: {e}"))?;
+    t.commit().map_err(sql("running GC"))?;
+    report.artist_images_left.extend(images);
+    report.gc_albums = counts.albums;
+    report.gc_artists = counts.artists;
+    report.gc_folders = counts.folders;
+    report.gc_annotations = counts.annotations;
+    report.gc_bookmarks = counts.bookmarks;
+    report.gc_tags = counts.tags;
+    report.gc_playlists_renumbered = counts.playlists;
     Ok(())
 }
 
 /// `runEnqueueMissingArtwork`: albums and artists with no stored artwork state, queued unless already queued.
-fn enqueue_missing_artwork(conn: &mut Connection, report: &mut FullScanReport) -> Result<(), String> {
+fn enqueue_missing_artwork(conn: &mut Connection, report: &mut ScanReport) -> Result<(), String> {
     for (kind, table) in [("al", "album"), ("ar", "artist")] {
         let t = tx(conn)?;
         let stamp = now();
@@ -1794,11 +1918,18 @@ fn enqueue_missing_artwork(conn: &mut Connection, report: &mut FullScanReport) -
     Ok(())
 }
 
-/// `runRefreshStats`: every artist's `library_artist.stats` (outside a transaction, as Go runs it), empty rows
-/// dropped and their artists marked missing; then the genre counts of `library_tag`.
-fn refresh_stats(conn: &mut Connection, warnings: &mut Vec<String>) -> Result<(), String> {
+/// `runRefreshStats`: `library_artist.stats` (outside a transaction, as Go runs it) of every artist on a full scan, of
+/// the artists written since the last scan on a quick one (`RefreshStats(fullScan)`), empty rows dropped and their
+/// artists marked missing; then the genre counts of `library_tag`.
+fn refresh_stats(conn: &mut Connection, all: bool, warnings: &mut Vec<String>) -> Result<(), String> {
     let ids: Vec<String> = {
-        let mut stmt = conn.prepare("SELECT DISTINCT id FROM artist WHERE id <> ''").map_err(sql("list artists"))?;
+        // compared as text, as Go's SQL does
+        let text = if all {
+            "SELECT DISTINCT id FROM artist WHERE id <> ''"
+        } else {
+            "SELECT DISTINCT id FROM artist WHERE updated_at > (SELECT last_scan_at FROM library ORDER BY last_scan_at ASC LIMIT 1)"
+        };
+        let mut stmt = conn.prepare(text).map_err(sql("list artists"))?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(sql("list artists"))?;
         rows.collect::<Result<_, _>>().map_err(sql("list artists"))?
     };
@@ -1849,10 +1980,13 @@ fn refresh_stats(conn: &mut Connection, warnings: &mut Vec<String>) -> Result<()
         let params: Vec<&dyn rusqlite::ToSql> = batch.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
         conn.execute(&text, params.as_slice()).map_err(sql("refresh artist stats"))?;
     }
-    // Go only warns when these fail (and marks orphans after a full refresh only when the cleanup worked)
-    match conn.execute("DELETE FROM library_artist WHERE stats = '{}'", []) {
-        Err(e) => warnings.push(format!("Failed to cleanup empty library_artist entries: {e}")),
-        Ok(_) => {
+    // Go only warns when these fail, and returns before them when no artist was to refresh
+    let cleanup = if ids.is_empty() { None } else { Some(conn.execute("DELETE FROM library_artist WHERE stats = '{}'", [])) };
+    match cleanup {
+        None => {}
+        Some(Err(e)) => warnings.push(format!("Failed to cleanup empty library_artist entries: {e}")),
+        // the orphans reconciled when the cleanup removed rows, and on a full refresh
+        Some(Ok(cleaned)) if cleaned > 0 || all => {
             if let Err(e) = conn.execute(
                 "update artist set missing = true where missing = false and not exists (select 1 from library_artist where library_artist.artist_id = artist.id)",
                 [],
@@ -1860,6 +1994,7 @@ fn refresh_stats(conn: &mut Connection, warnings: &mut Vec<String>) -> Result<()
                 warnings.push(format!("Failed to mark orphaned artists missing after library_artist cleanup: {e}"));
             }
         }
+        Some(Ok(_)) => {}
     }
     let t = tx(conn)?;
     for table in ["album", "media_file"] {
@@ -1879,8 +2014,10 @@ DO UPDATE SET {table}_count = excluded.{table}_count;"
     Ok(())
 }
 
-/// `runUpdateLibraries`: `ScanEnd`, the PID settings, and the library's totals (one transaction).
-fn update_library(conn: &mut Connection, cfg: &ScannerConfig, lib: &Library) -> Result<(), String> {
+/// `runUpdateLibraries`: `ScanEnd` (`last_scan_started_at` back to Go's zero, `gotime::ZERO`, which the server's
+/// `maintenance::scan_in_progress` reads), the PID settings, and, when anything changed, the library's totals (one
+/// transaction).
+fn update_library(conn: &mut Connection, cfg: &ScannerConfig, lib: &Library, changes: bool) -> Result<(), String> {
     let t = tx(conn)?;
     t.execute(
         "UPDATE library SET last_scan_at = ?1, full_scan_in_progress = ?2, last_scan_started_at = ?3 WHERE id = ?4",
@@ -1889,25 +2026,27 @@ fn update_library(conn: &mut Connection, cfg: &ScannerConfig, lib: &Library) -> 
     .map_err(sql("end the library scan"))?;
     property_put(&t, "PIDTrack", &cfg.pid_track)?;
     property_put(&t, "PIDAlbum", &cfg.pid_album)?;
-    let one = |text: &str| -> Result<i64, String> { t.query_row(text, [lib.id], |r| r.get(0)).map_err(sql("count the library")) };
-    let songs = one("SELECT count(*) as count FROM media_file WHERE (library_id = ?1 AND missing = 0)")?;
-    let albums = one("SELECT count(*) as count FROM album WHERE (library_id = ?1 AND missing = 0)")?;
-    let artists = one("SELECT count(*) as count FROM library_artist la JOIN artist a on la.artist_id = a.id WHERE (la.library_id = ?1 AND a.missing = 0)")?;
-    let folders = one("SELECT count(*) as count FROM folder WHERE (library_id = ?1 AND missing = 0 AND num_audio_files > 0)")?;
-    let files = one(
-        "SELECT ifnull(sum(num_audio_files + num_playlists + json_array_length(image_files)),0) as count FROM folder WHERE (library_id = ?1 AND missing = 0)",
-    )?;
-    let missing = one("SELECT count(*) as count FROM media_file WHERE (library_id = ?1 AND missing = 1)")?;
-    let size = one("SELECT ifnull(sum(size),0) as sum FROM album WHERE (library_id = ?1 AND missing = 0)")?;
-    let duration: f64 = t
-        .query_row("SELECT ifnull(sum(duration),0) as sum FROM album WHERE (library_id = ?1 AND missing = 0)", [lib.id], |r| r.get(0))
-        .map_err(sql("count the library"))?;
-    t.execute(
-        "UPDATE library SET total_songs = ?1, total_albums = ?2, total_artists = ?3, total_folders = ?4, total_files = ?5, total_missing_files = ?6,
+    if changes {
+        let one = |text: &str| -> Result<i64, String> { t.query_row(text, [lib.id], |r| r.get(0)).map_err(sql("count the library")) };
+        let songs = one("SELECT count(*) as count FROM media_file WHERE (library_id = ?1 AND missing = 0)")?;
+        let albums = one("SELECT count(*) as count FROM album WHERE (library_id = ?1 AND missing = 0)")?;
+        let artists = one("SELECT count(*) as count FROM library_artist la JOIN artist a on la.artist_id = a.id WHERE (la.library_id = ?1 AND a.missing = 0)")?;
+        let folders = one("SELECT count(*) as count FROM folder WHERE (library_id = ?1 AND missing = 0 AND num_audio_files > 0)")?;
+        let files = one(
+            "SELECT ifnull(sum(num_audio_files + num_playlists + json_array_length(image_files)),0) as count FROM folder WHERE (library_id = ?1 AND missing = 0)",
+        )?;
+        let missing = one("SELECT count(*) as count FROM media_file WHERE (library_id = ?1 AND missing = 1)")?;
+        let size = one("SELECT ifnull(sum(size),0) as sum FROM album WHERE (library_id = ?1 AND missing = 0)")?;
+        let duration: f64 = t
+            .query_row("SELECT ifnull(sum(duration),0) as sum FROM album WHERE (library_id = ?1 AND missing = 0)", [lib.id], |r| r.get(0))
+            .map_err(sql("count the library"))?;
+        t.execute(
+            "UPDATE library SET total_songs = ?1, total_albums = ?2, total_artists = ?3, total_folders = ?4, total_files = ?5, total_missing_files = ?6,
                 total_size = ?7, total_duration = ?8, updated_at = ?9 WHERE id = ?10",
-        params![songs, albums, artists, folders, files, missing, size, duration, now(), lib.id],
-    )
-    .map_err(sql("refresh the library's totals"))?;
+            params![songs, albums, artists, folders, files, missing, size, duration, now(), lib.id],
+        )
+        .map_err(sql("refresh the library's totals"))?;
+    }
     t.commit().map_err(sql("update the library"))?;
     Ok(())
 }

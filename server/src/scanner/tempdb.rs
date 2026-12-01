@@ -127,13 +127,19 @@ pub struct InsertOnlyTimes {
 /// missing, and a moved track keeps the old row's id and both times (`phase_2_missing_tracks.go::moveMatched`), so
 /// Go's row at the path is the one whose times a scan keeps. Paths are read lossily: Go stores Linux names as bytes,
 /// and one that is not UTF-8 never matches a walked file (the walk skips such names).
-pub fn go_insert_only_times(input_conn: &Connection, library_id: i32) -> Result<(HashMap<String, InsertOnlyTimes>, Vec<String>), String> {
-    let text = |v: rusqlite::types::ValueRef<'_>| match v {
+/// A cell as text, whatever SQLite stores it as (an integer or a real written out, NULL empty): a value that is not
+/// a time then shows as it is in the warnings.
+fn cell_text(v: rusqlite::types::ValueRef<'_>) -> String {
+    match v {
         rusqlite::types::ValueRef::Text(t) | rusqlite::types::ValueRef::Blob(t) => String::from_utf8_lossy(t).into_owned(),
         rusqlite::types::ValueRef::Integer(i) => i.to_string(),
         rusqlite::types::ValueRef::Real(f) => f.to_string(),
         rusqlite::types::ValueRef::Null => String::new(),
-    };
+    }
+}
+
+pub fn go_insert_only_times(input_conn: &Connection, library_id: i32) -> Result<(HashMap<String, InsertOnlyTimes>, Vec<String>), String> {
+    let text = cell_text;
     // Should a path occur twice (the comparison reports duplicate paths on its own), the first row by rowid, as Go's
     // unordered `SELECT id ... WHERE path = ? AND library_id = ?` returns it through the `media_file_path` index.
     let mut stmt = input_conn
@@ -183,7 +189,7 @@ pub fn go_album_created_at(input_conn: &Connection, library_id: i32) -> Result<(
     let mut stmt = input_conn.prepare("SELECT id, created_at FROM album WHERE library_id = ?1").map_err(|e| format!("read Go's album created_at: {e}"))?;
     let rows = stmt
         .query_map([library_id], |r| {
-            let text = |i: usize| r.get_ref(i).map(|v| v.as_bytes().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default());
+            let text = |i: usize| r.get_ref(i).map(cell_text);
             Ok((text(0)?, text(1)?))
         })
         .map_err(|e| format!("read Go's album created_at: {e}"))?;
@@ -1170,18 +1176,6 @@ fn persist_all(conn: &mut Connection, library_id: i32, rows: &ScanRows<'_>, appe
 
     tx.commit().map_err(|e| format!("commit temp DB tx: {e}"))?;
     Ok(())
-}
-
-/// Helper to load `path -> id` map from `media_file` for a given library.
-pub fn media_file_path_to_id(conn: &Connection, library_id: i32) -> Result<HashMap<String, String>, String> {
-    let mut stmt = conn.prepare("SELECT path, id FROM media_file WHERE library_id = ?1 AND missing = 0").map_err(|e| format!("prepare path->id query: {e}"))?;
-    let rows = stmt.query_map([library_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| format!("query path->id: {e}"))?;
-    let mut map = HashMap::new();
-    for r in rows {
-        let (p, id) = r.map_err(|e| e.to_string())?;
-        map.insert(p, id);
-    }
-    Ok(map)
 }
 
 #[cfg(test)]
