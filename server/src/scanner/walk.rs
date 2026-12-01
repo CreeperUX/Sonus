@@ -320,6 +320,17 @@ pub fn walk_library(library_root: &Path, library_id: i32, cfg: &ScannerConfig, s
 
 /// [`walk_library`] with an explicit [`FormatPolicy`].
 pub fn walk_library_with(library_root: &Path, library_id: i32, cfg: &ScannerConfig, style: FolderIdStyle, policy: FormatPolicy) -> Result<WalkResult, String> {
+    let mut result = walk_library_all(library_root, library_id, cfg, style, policy)?;
+    let before = result.folders.len();
+    // A fresh scan: no `media_file` row points at a folder without audio files yet.
+    result.folders = purge_empty_folders(std::mem::take(&mut result.folders), &HashSet::new());
+    result.purged_empty_folders = before - result.folders.len();
+    Ok(result)
+}
+
+/// The walk without the garbage collector's pass: every folder Go's full scan stores, empty ones included (a scan
+/// into Go's database stores them and then runs the collector in SQL, `scanner::write`).
+pub fn walk_library_all(library_root: &Path, library_id: i32, cfg: &ScannerConfig, style: FolderIdStyle, policy: FormatPolicy) -> Result<WalkResult, String> {
     let canonical_root = fs::canonicalize(library_root).map_err(|e| format!("cannot canonicalize music folder {}: {e}", library_root.display()))?;
     if !canonical_root.is_dir() {
         return Err(format!("music folder is not a directory: {}", library_root.display()));
@@ -332,11 +343,6 @@ pub fn walk_library_with(library_root: &Path, library_id: i32, cfg: &ScannerConf
     let ctx = WalkCtx { canonical_root: &canonical_root, library_id, cfg, style, policy };
 
     walk_dir(&ctx, library_root, ".", &mut visited_dirs, &mut ignore, &mut result);
-
-    let before = result.folders.len();
-    // A fresh scan: no `media_file` row points at a folder without audio files yet.
-    result.folders = purge_empty_folders(std::mem::take(&mut result.folders), &HashSet::new());
-    result.purged_empty_folders = before - result.folders.len();
     Ok(result)
 }
 

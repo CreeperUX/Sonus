@@ -6,7 +6,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Local};
-use serde_json::{Map, Value};
 
 use super::metadata::{MediaFile, Participants, Tag, Tags, VARIOUS_ARTISTS, various_artists_id};
 use super::text::{format_full_text, normalize_for_fts};
@@ -83,15 +82,11 @@ impl Album {
     }
 
     pub fn discs_json(&self) -> String {
-        let mut map = Map::new();
-        for (k, v) in &self.discs {
-            map.insert(k.to_string(), Value::String(v.clone()));
-        }
-        serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{\"1\":\"\"}".to_string())
+        super::gojson::int_string_map(&self.discs)
     }
 
     pub fn folder_ids_json(&self) -> String {
-        serde_json::to_string(&self.folder_ids).unwrap_or_else(|_| "[]".to_string())
+        super::gojson::string_array(&self.folder_ids)
     }
 }
 

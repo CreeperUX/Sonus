@@ -49,6 +49,10 @@ pub struct ScannerConfig {
     pub append_subtitle: bool,
     pub tags: BTreeMap<String, TagOverride>,
     pub folder_id_style: FolderIdStyle,
+    /// `Scanner.PurgeMissing`: `never` (the default), `always` or `full`; anything else is `never`, as Go resets it.
+    pub purge_missing: String,
+    /// `ArtistArtPriority`: which image files are artist images (a scan re-queues artist artwork when one changes).
+    pub artist_art_priority: String,
 }
 
 impl Default for ScannerConfig {
@@ -66,7 +70,17 @@ impl Default for ScannerConfig {
             append_subtitle: true,
             tags: BTreeMap::new(),
             folder_id_style: FolderIdStyle::Auto,
+            purge_missing: "never".to_string(),
+            artist_art_priority: "artist.*, album/artist.*, external".to_string(),
         }
+    }
+}
+
+/// Go's `validatePurgeMissingOption`: an unknown value falls back to `never`.
+fn purge_missing_value(v: &str) -> String {
+    match v {
+        "never" | "always" | "full" => v.to_string(),
+        _ => "never".to_string(),
     }
 }
 
@@ -144,6 +158,12 @@ impl ScannerConfig {
         if let Some(v) = get_bool("subsonic.appendsubtitle").or_else(|| get_bool("nd_subsonic_appendsubtitle")) {
             self.append_subtitle = v;
         }
+        if let Some(v) = get_str("scanner.purgemissing").or_else(|| get_str("nd_scanner_purgemissing")) {
+            self.purge_missing = purge_missing_value(&v);
+        }
+        if let Some(v) = get_str("artistartpriority").or_else(|| get_str("nd_artistartpriority")) {
+            self.artist_art_priority = v;
+        }
 
         // `[Tags.<name>]` table overrides
         for (key, val) in &table {
@@ -193,6 +213,12 @@ impl ScannerConfig {
         }
         if let Some(v) = env("ND_SUBSONIC_APPENDSUBTITLE").and_then(|s| parse_bool_loose(&s)) {
             self.append_subtitle = v;
+        }
+        if let Some(v) = env("ND_SCANNER_PURGEMISSING") {
+            self.purge_missing = purge_missing_value(&v);
+        }
+        if let Some(v) = env("ND_ARTISTARTPRIORITY") {
+            self.artist_art_priority = v;
         }
     }
 }

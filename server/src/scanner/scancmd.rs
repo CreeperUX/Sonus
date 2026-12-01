@@ -1,0 +1,234 @@
+//! The step 7b commands of `sonus-server` (`docs/scanner.md` §4.9):
+//! - `scan-copy --from <navidrome.db> --to <new file>`: a marked copy to scan (`copydb::make_copy`);
+//! - `scan --db <copy> --music <dir> --full [--go-reads-dff] [--config <toml>] [--threads <n>] [--json]`: Go's full scan
+//!   written into that copy (`write::full_scan`), never into anything else (`copydb::open_for_scan`);
+//! - `scan-compare-copies --source <db> --go <copy> --rust <copy>` (or `--before <db> --after <copy>`): two copies
+//!   compared table by table (`dbcompare`).
+//!
+//! The production switch is not here: nothing in the server runs this scan (that is step 7e, off by default).
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use serde_json::json;
+
+use super::config::ScannerConfig;
+use super::copydb::{make_copy, open_for_scan};
+use super::dbcompare::{Mode, compare_copies, render, to_json};
+use super::write::{FullScanOptions, FullScanReport, full_scan};
+
+pub const CMD_SCAN_COPY: &str = "scan-copy";
+pub const CMD_SCAN: &str = "scan";
+pub const CMD_SCAN_COMPARE_COPIES: &str = "scan-compare-copies";
+
+pub fn is_command(arg: &OsString) -> bool {
+    arg == CMD_SCAN_COPY || arg == CMD_SCAN || arg == CMD_SCAN_COMPARE_COPIES
+}
+
+/// Runs one of these commands: `Ok((stdout, exit code))` or `Err(message)` (exit code 2).
+pub fn run(command: &OsString, args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result<(String, u8), String> {
+    if command == CMD_SCAN_COPY {
+        run_copy(args)
+    } else if command == CMD_SCAN {
+        run_scan(args, env)
+    } else {
+        run_compare(args)
+    }
+}
+
+fn value(args: &[OsString], i: &mut usize, flag: &str) -> Result<OsString, String> {
+    *i += 1;
+    args.get(*i).cloned().ok_or_else(|| format!("{flag} requires a value"))
+}
+
+const COPY_USAGE: &str = "Usage: sonus-server scan-copy --from <navidrome.db> --to <new file>\n\
+    Copies the database (read-only, with SQLite's backup API) into a new file outside its folder, not named navidrome.db,\n\
+    and marks the copy as one `sonus-server scan` may write into. The source is never written.";
+
+fn run_copy(args: Vec<OsString>) -> Result<(String, u8), String> {
+    let (mut from, mut to) = (None, None);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_string_lossy().as_ref() {
+            "--help" | "-h" => return Ok((COPY_USAGE.to_string(), 0)),
+            "--from" => from = Some(PathBuf::from(value(&args, &mut i, "--from")?)),
+            "--to" => to = Some(PathBuf::from(value(&args, &mut i, "--to")?)),
+            other => return Err(format!("unknown argument: {other}\n\n{COPY_USAGE}")),
+        }
+        i += 1;
+    }
+    let from = from.ok_or_else(|| format!("missing --from\n\n{COPY_USAGE}"))?;
+    let to = to.ok_or_else(|| format!("missing --to\n\n{COPY_USAGE}"))?;
+    let info = make_copy(&from, &to)?;
+    Ok((format!("copied {} to {} ({} bytes), marked for `sonus-server scan`", info.source.display(), info.copy.display(), info.bytes), 0))
+}
+
+const SCAN_USAGE: &str = "Usage: sonus-server scan --db <copy> --music <music-dir> --full [options]\n\
+    Writes a full scan of <music-dir> into <copy>, exactly as the frozen Navidrome's full scan writes it (step 7b).\n\
+    <copy> must be a copy made by `sonus-server scan-copy`, not open anywhere, not navidrome.db: the live database is\n\
+    always refused. The music folder is only read.\n\
+    Options:\n\
+      --full              Required: only full scans exist so far (quick and folder scans are step 7c)\n\
+      --go-reads-dff      The Navidrome this database belongs to reads .dff (decision 7's mime_types.yaml overlay)\n\
+      --config <toml>     Navidrome's config file (PID, tag and scanner settings); ND_* variables apply on top\n\
+      --threads <n>       Threads reading tags (default: CPU count)\n\
+      --json              Machine-readable report\n\
+    Exit codes: 0 = scanned; 2 = refused or failed (the copy may be half-written then: make a new one).";
+
+fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result<(String, u8), String> {
+    let (mut db, mut music, mut config) = (None, None, None);
+    let (mut full, mut go_reads_dff, mut json_mode) = (false, false, false);
+    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_string_lossy().as_ref() {
+            "--help" | "-h" => return Ok((SCAN_USAGE.to_string(), 0)),
+            "--db" => db = Some(PathBuf::from(value(&args, &mut i, "--db")?)),
+            "--music" => music = Some(PathBuf::from(value(&args, &mut i, "--music")?)),
+            "--config" => config = Some(PathBuf::from(value(&args, &mut i, "--config")?)),
+            "--threads" => {
+                let v = value(&args, &mut i, "--threads")?.to_string_lossy().into_owned();
+                threads = v.parse::<usize>().map_err(|_| format!("invalid --threads: {v}"))?.max(1);
+            }
+            "--full" => full = true,
+            "--go-reads-dff" => go_reads_dff = true,
+            "--json" => json_mode = true,
+            other => return Err(format!("unknown argument: {other}\n\n{SCAN_USAGE}")),
+        }
+        i += 1;
+    }
+    let db = db.ok_or_else(|| format!("missing --db\n\n{SCAN_USAGE}"))?;
+    let music = music.ok_or_else(|| format!("missing --music\n\n{SCAN_USAGE}"))?;
+    if !full {
+        return Err(format!("only full scans exist so far: pass --full (quick and folder scans are step 7c)\n\n{SCAN_USAGE}"));
+    }
+    let music = std::fs::canonicalize(&music).map_err(|e| format!("--music {}: {e}", music.display()))?;
+    let cfg = ScannerConfig::load(config.as_deref(), env)?;
+    let mut conn = open_for_scan(&db, env)?;
+    // A database whose Go read DFF must be scanned with --go-reads-dff, or its DFF tracks would be marked missing.
+    let dff_rows: i64 = conn.query_row("SELECT count(*) FROM media_file WHERE lower(suffix) = 'dff'", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if dff_rows > 0 && !go_reads_dff {
+        return Err(format!(
+            "the database has {dff_rows} DFF tracks, so its Navidrome reads .dff (decision 7): pass --go-reads-dff, or they would be marked missing"
+        ));
+    }
+    let report = full_scan(&mut conn, &FullScanOptions { music: &music, cfg: &cfg, threads, go_reads_dff })?;
+    conn.close().map_err(|(_, e)| format!("close {}: {e}", db.display()))?;
+    let out = if json_mode { serde_json::to_string_pretty(&report_json(&report)).map_err(|e| e.to_string())? } else { report_text(&report) };
+    Ok((out, 0))
+}
+
+fn report_json(r: &FullScanReport) -> serde_json::Value {
+    json!({
+        "libraryId": r.library_id,
+        "resumed": r.resumed,
+        "folders": { "walked": r.folders_walked, "scanned": r.folders_scanned, "new": r.folders_new, "markedMissing": r.folders_marked_missing },
+        "tracks": { "updated": r.tracks_updated, "inserted": r.tracks_inserted, "markedMissing": r.tracks_marked_missing,
+                    "failed": r.failed_files.iter().map(|(p, why)| json!({"path": p, "why": why})).collect::<Vec<_>>(),
+                    "panicked": r.panicked_files, "notImported": r.not_imported },
+        "moves": r.moves.iter().map(|m| json!({"id": m.id, "from": m.from, "to": m.to, "how": m.how})).collect::<Vec<_>>(),
+        "albums": { "inserted": r.albums_inserted, "updated": r.albums_updated, "idChanged": r.album_ids_changed,
+                    "refreshed": r.albums_refreshed, "unchanged": r.albums_unchanged },
+        "artists": { "inserted": r.artists_inserted, "updated": r.artists_updated },
+        "gc": { "albums": r.gc_albums, "artists": r.gc_artists, "folders": r.gc_folders, "tags": r.gc_tags,
+                "annotations": r.gc_annotations, "bookmarks": r.gc_bookmarks, "playlistsRenumbered": r.gc_playlists_renumbered,
+                "artistImagesLeft": r.artist_images_left },
+        "artworkEnqueuedMissing": r.artwork_enqueued_missing,
+        "warnings": r.warnings,
+        "elapsedMs": r.elapsed.iter().map(|(k, d)| json!({"phase": k, "ms": d.as_millis()})).collect::<Vec<_>>(),
+        "totalMs": r.total_elapsed.as_millis(),
+    })
+}
+
+fn report_text(r: &FullScanReport) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("Full scan of library {}{}\n", r.library_id, if r.resumed { " (resuming an interrupted scan)" } else { "" }));
+    s.push_str(&format!(
+        "folders: {} walked, {} scanned, {} new, {} marked missing\n",
+        r.folders_walked, r.folders_scanned, r.folders_new, r.folders_marked_missing
+    ));
+    s.push_str(&format!(
+        "tracks: {} updated in place, {} inserted, {} marked missing, {} failed to read ({} panicked), {} counted but not imported\n",
+        r.tracks_updated,
+        r.tracks_inserted,
+        r.tracks_marked_missing,
+        r.failed_files.len(),
+        r.panicked_files,
+        r.not_imported.len()
+    ));
+    for (p, why) in &r.failed_files {
+        s.push_str(&format!("  failed: {p}: {why}\n"));
+    }
+    s.push_str(&format!("moves: {}\n", r.moves.len()));
+    for m in &r.moves {
+        s.push_str(&format!("  {} ({}): {} -> {}\n", m.id, m.how, m.from, m.to));
+    }
+    s.push_str(&format!(
+        "albums: {} inserted, {} updated in phase 1 ({} with a changed id), {} refreshed and {} unchanged in phase 3\n",
+        r.albums_inserted, r.albums_updated, r.album_ids_changed, r.albums_refreshed, r.albums_unchanged
+    ));
+    s.push_str(&format!("artists: {} inserted, {} updated\n", r.artists_inserted, r.artists_updated));
+    s.push_str(&format!(
+        "garbage collection: {} albums, {} artists, {} folders, {} tags, {} annotations, {} bookmarks, {} playlists renumbered\n",
+        r.gc_albums, r.gc_artists, r.gc_folders, r.gc_tags, r.gc_annotations, r.gc_bookmarks, r.gc_playlists_renumbered
+    ));
+    if !r.artist_images_left.is_empty() {
+        s.push_str(&format!("uploaded images of deleted artists, left in place (Go would delete them): {}\n", r.artist_images_left.join(", ")));
+    }
+    s.push_str(&format!("artwork queued for items without any: {}\n", r.artwork_enqueued_missing));
+    for (k, d) in &r.elapsed {
+        s.push_str(&format!("{k}: {} ms\n", d.as_millis()));
+    }
+    s.push_str(&format!("total: {} ms\n", r.total_elapsed.as_millis()));
+    if !r.warnings.is_empty() {
+        s.push_str(&format!("warnings ({}):\n", r.warnings.len()));
+        for w in &r.warnings {
+            s.push_str(&format!("  {w}\n"));
+        }
+    }
+    s
+}
+
+const COMPARE_USAGE: &str = "Usage: sonus-server scan-compare-copies --source <db> --go <copy> --rust <copy> [--json] [--max-diffs <n>]\n\
+           sonus-server scan-compare-copies --before <db> --after <copy> [--json] [--max-diffs <n>]\n\
+    Compares two copies of Navidrome's database table by table (only reading them): the copy the frozen Go fully\n\
+    rescanned and the copy `sonus-server scan` fully scanned, both made from <source>; or a database before and after\n\
+    a scan (times the scan stamps aside, everything must be unchanged).\n\
+    Exit codes: 0 = no differences; 1 = differences; 2 = could not compare.";
+
+fn run_compare(args: Vec<OsString>) -> Result<(String, u8), String> {
+    let (mut source, mut go, mut rust, mut before, mut after) = (None, None, None, None, None);
+    let mut json_mode = false;
+    let mut max_diffs = 200usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_string_lossy().as_ref() {
+            "--help" | "-h" => return Ok((COMPARE_USAGE.to_string(), 0)),
+            "--source" => source = Some(PathBuf::from(value(&args, &mut i, "--source")?)),
+            "--go" => go = Some(PathBuf::from(value(&args, &mut i, "--go")?)),
+            "--rust" => rust = Some(PathBuf::from(value(&args, &mut i, "--rust")?)),
+            "--before" => before = Some(PathBuf::from(value(&args, &mut i, "--before")?)),
+            "--after" => after = Some(PathBuf::from(value(&args, &mut i, "--after")?)),
+            "--json" => json_mode = true,
+            "--max-diffs" => {
+                let v = value(&args, &mut i, "--max-diffs")?.to_string_lossy().into_owned();
+                max_diffs = v.parse().map_err(|_| format!("invalid --max-diffs: {v}"))?;
+            }
+            other => return Err(format!("unknown argument: {other}\n\n{COMPARE_USAGE}")),
+        }
+        i += 1;
+    }
+    let (source, left, right, mode) = match (source, go, rust, before, after) {
+        (Some(s), Some(g), Some(r), None, None) => (s, g, r, Mode::Pair),
+        (None, None, None, Some(b), Some(a)) => (b.clone(), b, a, Mode::Before),
+        _ => return Err(format!("give --source, --go and --rust, or --before and --after\n\n{COMPARE_USAGE}")),
+    };
+    let report = compare_copies(&source, &left, &right, mode)?;
+    let code = u8::from(report.total_differences() > 0);
+    let out = if json_mode {
+        serde_json::to_string_pretty(&to_json(&report)).map_err(|e| e.to_string())?
+    } else {
+        render(&report, &left.display().to_string(), &right.display().to_string(), max_diffs)
+    };
+    Ok((out, code))
+}
