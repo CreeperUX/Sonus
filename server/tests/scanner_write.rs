@@ -128,6 +128,27 @@ fn sha(p: &Path) -> Vec<u8> {
     Sha256::digest(fs::read(p).unwrap()).to_vec()
 }
 
+/// Every entry under `dir`: its path, whether a folder, its modification time, and a file's size and content hash.
+fn tree_state(dir: &Path) -> Vec<(PathBuf, bool, std::time::SystemTime, u64, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let m = fs::metadata(&d).unwrap();
+        out.push((d.clone(), true, m.modified().unwrap(), 0, Vec::new()));
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let m = fs::metadata(&p).unwrap();
+                out.push((p.clone(), false, m.modified().unwrap(), m.len(), sha(&p)));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// A closed copy of `db` at `to` (a plain file copy: the scan left no `-wal`).
 fn snapshot(db: &Path, to: &Path) {
     assert!(!PathBuf::from(format!("{}-wal", db.display())).exists());
@@ -154,15 +175,24 @@ fn only_a_marked_copy_in_its_own_place_is_ever_scanned() {
     let err = open_for_scan(&moved, &no_env).unwrap_err();
     assert!(err.contains("was made as a copy at"), "{err}");
     fs::rename(&moved, &s.copy).unwrap();
-    // never a file named navidrome.db, the live database's name
+    // never a file named navidrome.db, the live database's name, even one whose mark names it
     fs::create_dir_all(s.dir.join("data")).unwrap();
     let live = s.dir.join("data").join("navidrome.db");
     fs::copy(&s.copy, &live).unwrap();
-    assert!(open_for_scan(&live, &no_env).unwrap_err().contains("navidrome.db"));
-    // never the database this environment gives Navidrome
+    exec(&live, &format!("UPDATE {MARKER_TABLE} SET copy_path = '{}'", fs::canonicalize(&live).unwrap().to_string_lossy()));
+    let err = open_for_scan(&live, &no_env).unwrap_err();
+    assert!(err.contains("refusing a file named navidrome.db"), "{err}");
+    // never the database this environment gives Navidrome, absolute or relative to its data folder
     let path = s.copy.to_string_lossy().into_owned();
     let env = move |k: &str| (k == "ND_DBPATH").then(|| path.clone());
-    assert!(open_for_scan(&s.copy, &env).unwrap_err().contains("ND_DBPATH"));
+    assert!(open_for_scan(&s.copy, &env).unwrap_err().contains("Navidrome is given"));
+    let folder = s.dir.join("copies").to_string_lossy().into_owned();
+    let env = move |k: &str| match k {
+        "ND_DATAFOLDER" => Some(folder.clone()),
+        "ND_DBPATH" => Some("scan.db".to_string()),
+        _ => None,
+    };
+    assert!(open_for_scan(&s.copy, &env).unwrap_err().contains("Navidrome is given"), "a relative DbPath, against the data folder");
     // never one with a -wal, -shm or -journal beside it
     for suffix in ["-wal", "-shm", "-journal"] {
         let side = PathBuf::from(format!("{}{suffix}", s.copy.display()));
@@ -186,6 +216,63 @@ fn only_a_marked_copy_in_its_own_place_is_ever_scanned() {
     assert!(intruder.query_row("SELECT count(*) FROM library", [], |r| r.get::<_, i64>(0)).is_err(), "the scan's exclusive lock keeps others out");
     drop(intruder);
     drop(held);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn other_names_schemas_and_marks_are_refused_too() {
+    let s = setup("guard-more");
+    // a symbolic link named like a copy, leading to a navidrome.db
+    fs::create_dir_all(s.dir.join("data")).unwrap();
+    let live = s.dir.join("data").join("navidrome.db");
+    fs::copy(&s.copy, &live).unwrap();
+    let link = s.dir.join("copies").join("x.db");
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&live, &link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&live, &link);
+    match made {
+        Ok(()) => {
+            let err = open_for_scan(&link, &no_env).unwrap_err();
+            assert!(err.contains("leads to") && err.contains("navidrome.db"), "{err}");
+            fs::remove_file(&link).unwrap();
+        }
+        Err(e) => eprintln!("skipped: cannot make a symbolic link here ({e})"),
+    }
+    // a copy beside a navidrome.db
+    let beside = s.dir.join("data").join("beside.db");
+    make_copy(&s.copy, &beside).unwrap();
+    assert!(open_for_scan(&beside, &no_env).unwrap_err().contains("beside a navidrome.db"));
+    // a schema this server does not know
+    fs::create_dir_all(s.dir.join("schema")).unwrap();
+    let newer = s.dir.join("schema").join("newer.db");
+    make_copy(&s.copy, &newer).unwrap();
+    exec(&newer, "INSERT INTO goose_db_version (version_id, is_applied) VALUES (20990101000000, 1)");
+    assert!(open_for_scan(&newer, &no_env).unwrap_err().contains("schema version 20990101000000"));
+    // a mark of two rows
+    fs::create_dir_all(s.dir.join("two")).unwrap();
+    let two = s.dir.join("two").join("two.db");
+    make_copy(&s.copy, &two).unwrap();
+    exec(
+        &two,
+        &format!(
+            "CREATE TABLE m AS SELECT * FROM {MARKER_TABLE}; DROP TABLE {MARKER_TABLE}; CREATE TABLE {MARKER_TABLE} (id INTEGER, copy_path TEXT, source_path TEXT, made_at TEXT);              INSERT INTO {MARKER_TABLE} SELECT * FROM m; INSERT INTO {MARKER_TABLE} SELECT 2, copy_path, source_path, made_at FROM m; DROP TABLE m;"
+        ),
+    );
+    assert!(open_for_scan(&two, &no_env).unwrap_err().contains("exactly one row"));
+    // a hard link to a copy another connection holds open (its mark names the link)
+    fs::create_dir_all(s.dir.join("held")).unwrap();
+    let original = s.dir.join("held").join("original.db");
+    make_copy(&s.copy, &original).unwrap();
+    let hard = s.dir.join("held").join("alias.db");
+    fs::hard_link(&original, &hard).unwrap();
+    exec(&original, &format!("UPDATE {MARKER_TABLE} SET copy_path = '{}'", fs::canonicalize(&hard).unwrap().to_string_lossy()));
+    let other = Connection::open(&original).unwrap();
+    other.execute_batch("PRAGMA journal_mode = WAL; BEGIN; SELECT count(*) FROM library;").unwrap();
+    let err = open_for_scan(&hard, &no_env).unwrap_err();
+    assert!(err.contains("hard link") || err.contains("open in another process"), "{err}");
+    other.execute_batch("COMMIT;").unwrap();
+    drop(other);
     fs::remove_dir_all(&s.dir).ok();
 }
 
@@ -232,8 +319,7 @@ fn a_copy_is_made_new_away_from_its_source_which_is_never_written() {
 #[test]
 fn a_full_scan_imports_the_library_and_a_second_one_changes_nothing() {
     let s = setup("twice");
-    let music_before: Vec<Vec<u8>> =
-        ["Ann/First/01 - One.mp3", "Ann/First/02 - Two.mp3", "Bob/Second/01 - Three.mp3"].iter().map(|r| sha(&s.music.join(r))).collect();
+    let music_before = tree_state(&s.music);
     let r = scan(&s);
     assert_eq!((r.tracks_inserted, r.tracks_updated, r.albums_inserted, r.folders_walked), (3, 0, 2, 5));
     let db = &s.copy;
@@ -256,9 +342,7 @@ fn a_full_scan_imports_the_library_and_a_second_one_changes_nothing() {
     let report = compare_copies(&before, &before, db, Mode::Before).unwrap();
     assert_eq!(report.total_differences(), 0, "{:#?}", report.diffs);
     assert!(report.tables.iter().any(|t| t.table == "folder" && t.stamped > 0), "the scan stamps its folders");
-    let music_after: Vec<Vec<u8>> =
-        ["Ann/First/01 - One.mp3", "Ann/First/02 - Two.mp3", "Bob/Second/01 - Three.mp3"].iter().map(|r| sha(&s.music.join(r))).collect();
-    assert_eq!(music_before, music_after, "the music is only read");
+    assert_eq!(music_before, tree_state(&s.music), "the music is only read: same entries, times and contents");
     fs::remove_dir_all(&s.dir).ok();
 }
 
@@ -415,19 +499,29 @@ fn a_file_that_cannot_be_read_keeps_its_row_and_the_command_says_so() {
     let s = setup("unreadable");
     scan(&s);
     let db = &s.copy;
-    // A row Go once wrote for a FLAC file that no longer reads (TagLib skips such a file, as this scan does)
+    // A row Go once wrote for a FLAC file that no longer reads (TagLib skips such a file, as this scan does), with the
+    // file's size and modification time as Go wrote them
+    put(&s.music, "Bob/Second/broken.flac", b"not a flac file");
+    let file = s.music.join("Bob/Second/broken.flac");
+    let mtime = sonus_server::gotime::format(&chrono::DateTime::<chrono::Local>::from(fs::metadata(&file).unwrap().modified().unwrap()));
     let folder: String = read(db, "SELECT folder_id FROM media_file WHERE title = 'Three'");
     exec(
         db,
         &format!(
-            "INSERT INTO media_file (id, path, title, library_id, folder_id, size) VALUES ('broken0000000000000001', 'Bob/Second/broken.flac', 'Broken', 1, '{folder}', 7)"
+            "INSERT INTO media_file (id, path, title, library_id, folder_id, size, updated_at) VALUES ('broken0000000000000001', 'Bob/Second/broken.flac', 'Broken', 1, '{folder}', 15, '{mtime}')"
         ),
     );
-    put(&s.music, "Bob/Second/broken.flac", b"not a flac file");
-    let out = cli(&["--db", &s.copy.to_string_lossy(), "--music", &s.music.to_string_lossy(), "--full"]).unwrap();
+    let args = |s: &Setup| vec![s.copy.to_string_lossy().into_owned(), s.music.to_string_lossy().into_owned()];
+    let a = args(&s);
+    let out = cli(&["--db", &a[0], "--music", &a[1], "--full"]).unwrap();
     assert_eq!(out.1, 1, "{}", out.0);
     assert!(out.0.contains("Bob/Second/broken.flac"), "{}", out.0);
-    assert_eq!(read::<String>(db, "SELECT title || ' ' || missing || ' ' || size FROM media_file WHERE id = 'broken0000000000000001'"), "Broken 0 7");
+    assert_eq!(read::<String>(db, "SELECT title || ' ' || missing || ' ' || size FROM media_file WHERE id = 'broken0000000000000001'"), "Broken 0 15");
+    // the file changed since its row was written (its size is not the row's): the row is stale, a hard stop
+    put(&s.music, "Bob/Second/broken.flac", b"still not a flac file");
+    let out = cli(&["--db", &a[0], "--music", &a[1], "--full"]).unwrap();
+    assert_eq!(out.1, 2, "{}", out.0);
+    assert!(out.0.contains("changed and could not be read"), "{}", out.0);
     fs::remove_dir_all(&s.dir).ok();
 }
 
@@ -480,11 +574,21 @@ fn the_command_refuses_another_music_folder_and_other_pid_settings() {
     assert!(err.contains("PIDAlbum") && err.contains("--allow-pid-change"), "{err}");
     let err = cli(&["--db", &db, "--music", &music]).unwrap_err();
     assert!(err.contains("--full"), "{err}");
-    // a copy inside the music folder is refused (its -wal and -shm would change the folder)
+    // no copy is made in the music folder, and a copy moved there is not scanned (its -wal and -shm would change it)
     let inside = s.music.join("copy.db");
-    make_copy(&s.source, &inside).unwrap();
+    assert!(make_copy(&s.source, &inside).unwrap_err().contains("music folder"));
+    assert!(!inside.exists());
+    fs::copy(&s.copy, &inside).unwrap();
     let err = cli(&["--db", &inside.to_string_lossy(), "--music", &music, "--full"]).unwrap_err();
     assert!(err.contains("inside --music"), "{err}");
+    fs::remove_file(&inside).unwrap();
+    // PlaylistsPath, which this scan does not apply yet
+    let err = cli(&["--db", &db, "--music", &music, "--full", "--config", &{
+        fs::write(&toml, "PlaylistsPath = \"playlists/**\"\n").unwrap();
+        toml.to_string_lossy().into_owned()
+    }])
+    .unwrap_err();
+    assert!(err.contains("PlaylistsPath"), "{err}");
     fs::remove_dir_all(&s.dir).ok();
 }
 
@@ -529,5 +633,19 @@ fn the_copy_comparison_sees_a_changed_cell_a_moved_rowid_and_the_search_index() 
     let r = compare_copies(&before, &before, &moved, Mode::Before).unwrap();
     assert!(r.diffs.iter().any(|d| d.table == "media_file" && d.column == "rowid"), "{:#?}", r.diffs);
     assert!(r.total_differences() > 0);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// A name that is not UTF-8 (Go reads it, this scan cannot): the result may not be Go's, and the command says so.
+#[cfg(unix)]
+#[test]
+fn a_name_that_is_not_utf8_makes_the_command_exit_1() {
+    use std::os::unix::ffi::OsStrExt;
+    let s = setup("non-utf8");
+    let name = std::ffi::OsStr::from_bytes(b"Bob/Second/\xff.mp3");
+    fs::write(s.music.join(name), mp3("Odd", "Bob", "Second", "9")).unwrap();
+    let out = cli(&["--db", &s.copy.to_string_lossy(), "--music", &s.music.to_string_lossy(), "--full"]).unwrap();
+    assert_eq!(out.1, 1, "{}", out.0);
+    assert!(out.0.contains("not valid UTF-8"), "{}", out.0);
     fs::remove_dir_all(&s.dir).ok();
 }

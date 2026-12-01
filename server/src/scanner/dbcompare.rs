@@ -205,7 +205,10 @@ enum Class {
 /// compares these columns as text, so two stamps must share both, not only fall in the window.
 fn stamp_shape(cell: &str) -> (String, String) {
     let text = cell.get(2..).unwrap_or("");
-    let offset = text.rfind(['+', '-']).filter(|at| *at > 10).map_or_else(|| if text.ends_with('Z') { "Z".to_string() } else { String::new() }, |at| text[at..].to_string());
+    let offset = text
+        .rfind(['+', '-'])
+        .filter(|at| *at > 10)
+        .map_or_else(|| if text.ends_with('Z') { "Z".to_string() } else { String::new() }, |at| text[at..].to_string());
     let mut shape = String::with_capacity(text.len());
     let mut in_fraction = false;
     for c in text.chars() {

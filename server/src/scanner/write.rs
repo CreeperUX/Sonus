@@ -95,6 +95,13 @@ pub struct FullScanReport {
     /// Of `failed_files`, those the database has a row for (Go read them once): their rows are left as they were,
     /// where Go, reading them, would update them. The command exits 1 when there is any.
     pub failed_with_rows: Vec<String>,
+    /// Of `failed_with_rows`, those whose size or modification time is not the row's: the file changed, Go would write
+    /// its new values, the row stays stale here. The command exits 2.
+    pub failed_changed: Vec<String>,
+    /// Why this scan's result may not be what Go writes (names that are not UTF-8, symbolic links skipped while
+    /// `FollowSymlinks` is on, entries that could not be stat-ed, new files of a format TagLib takes whatever it holds
+    /// that could not be read). The command exits 1 when there is any.
+    pub differs_from_go: Vec<String>,
     pub panicked_files: usize,
     pub not_imported: Vec<String>,
     pub moves: Vec<Move>,
@@ -233,6 +240,12 @@ pub fn full_scan(conn: &mut Connection, opts: &FullScanOptions<'_>) -> Result<Fu
             opts.cfg.purge_missing
         ));
     }
+    if !opts.cfg.playlists_path.is_empty() {
+        return Err(format!(
+            "PlaylistsPath is {:?}: Go counts a folder's playlists only where it matches (doublestar), which this scan does not do yet",
+            opts.cfg.playlists_path
+        ));
+    }
     conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(sql("enable foreign keys"))?;
     check_timezone(conn)?;
 
@@ -337,6 +350,21 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
     };
     let walk = walk_library_all(opts.music, lib.id, &cfg, style, policy)?;
     report.folders_walked = walk.folders.len();
+    if walk.non_utf8_names > 0 {
+        report.differs_from_go.push(format!("{} names are not valid UTF-8: Go reads them, this scan skips them", walk.non_utf8_names));
+    }
+    if cfg.follow_symlinks && walk.skipped_symlinks > 0 {
+        report.differs_from_go.push(format!(
+            "{} symbolic links skipped (out of the library, a loop, or unreadable) while FollowSymlinks is on: Go follows them",
+            walk.skipped_symlinks
+        ));
+    }
+    if walk.unreadable_entries > 0 {
+        report.differs_from_go.push(format!(
+            "{} entries could not be stat-ed: this scan skips the entry, Go skips its whole folder and the folders below it",
+            walk.unreadable_entries
+        ));
+    }
     let with_playlists = walk.folders.iter().filter(|f| f.num_playlists > 0).count();
     if with_playlists > 0 {
         report.warnings.push(format!(
@@ -371,13 +399,29 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
     });
     report.warnings.extend(take_warnings(read_warnings));
     report.panicked_files = failed.iter().filter(|(_, why)| is_panic_failure(why)).count();
+    let metas: HashMap<&str, &super::metadata::FileMeta> = items.iter().map(|(_, af)| (af.rel_path.as_str(), &af.meta)).collect();
     for (path, _) in &failed {
-        let has_row: Option<i64> = conn
-            .query_row("SELECT 1 FROM media_file WHERE library_id = ?1 AND path = ?2 LIMIT 1", params![lib.id, path], |r| r.get(0))
+        let row: Option<(i64, String)> = conn
+            .query_row("SELECT size, updated_at FROM media_file WHERE library_id = ?1 AND path = ?2 ORDER BY rowid LIMIT 1", params![lib.id, path], |r| {
+                Ok((r.get::<_, Option<i64>>(0)?.unwrap_or(0), r.get::<_, Option<String>>(1)?.unwrap_or_default()))
+            })
             .optional()
             .map_err(sql("look up a failed file"))?;
-        if has_row.is_some() {
-            report.failed_with_rows.push(path.clone());
+        let meta = metas.get(path.as_str());
+        match row {
+            Some((size, updated)) => {
+                report.failed_with_rows.push(path.clone());
+                let same = meta.is_some_and(|m| m.size == size && StoredTime::new(updated).canonical() == gotime::format(&m.mod_time));
+                if !same {
+                    report.failed_changed.push(path.clone());
+                }
+            }
+            None => {
+                let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                if super::tags::TAGLIB_LENIENT_EXTENSIONS.contains(&ext.as_str()) {
+                    report.differs_from_go.push(format!("{path}: could not be read, but TagLib takes any .{ext} file: Go would insert it"));
+                }
+            }
         }
     }
     report.failed_files = failed;
@@ -402,7 +446,11 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
         let folder = &walk.folders[*fi];
         let mut tracks = by_folder.remove(fi).unwrap_or_default();
         tracks.sort_by(|a, b| a.mf.path.cmp(&b.mf.path));
-        persist_folder(conn, lib, folder, tracks, &cfg, &mappings, report)?;
+        if let Err(e) = persist_folder(conn, lib, folder, tracks, &cfg, &mappings, report) {
+            // Go's finalize still runs its deferred image-change enqueue after a failed folder
+            enqueue_image_changes(conn, lib, style, &image_changes, report);
+            return Err(e);
+        }
         if let Some(info) = info {
             if let Some(artist_image) = images_changed(folder, info, &cfg.artist_art_priority) {
                 image_changes.push(ImageChange { id: folder.id.clone(), path: folder.rel_path.clone(), artist_image });

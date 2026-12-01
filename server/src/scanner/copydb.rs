@@ -70,6 +70,17 @@ pub fn make_copy(from: &Path, to: &Path) -> Result<CopyInfo, String> {
         return Err(format!("--to {} is inside {}, the source database's folder: put the copy somewhere else", to.display(), source_dir.display()));
     }
     let target = canon_parent.join(name);
+    // Never into the music folder the source describes (its library path), and no private snapshot there either. Read
+    // without a lock or a write (immutable): a guard, not the copy.
+    if let Some(music) = source_library_path(&source) {
+        if canon_parent.starts_with(&music) {
+            return Err(format!("--to {} is inside the library's music folder {}: put the copy elsewhere", to.display(), music.display()));
+        }
+        let tmp = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        if tmp.starts_with(&music) {
+            return Err(format!("the temporary folder {} is inside the library's music folder: point TMPDIR (TEMP on Windows) elsewhere", tmp.display()));
+        }
+    }
     for suffix in ["-wal", "-shm", "-journal"] {
         if sidecar(&target, suffix).exists() {
             return Err(format!("{} exists: remove it first", sidecar(&target, suffix).display()));
@@ -118,23 +129,83 @@ pub fn make_copy(from: &Path, to: &Path) -> Result<CopyInfo, String> {
     }
 }
 
+/// The source's library path, resolved, when it can be read and exists here.
+fn source_library_path(source: &Path) -> Option<PathBuf> {
+    let uri = format!("file:{}?mode=ro&immutable=1", uri_path(source));
+    let ro = Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    let path: String = ro.query_row("SELECT path FROM library ORDER BY id LIMIT 1", [], |r| r.get(0)).ok()?;
+    fs::canonicalize(path).ok()
+}
+
 fn path_text(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// The database Navidrome would open with this environment, when it names one (`ND_DBPATH`, or `navidrome.db` in
-/// `ND_DATAFOLDER`).
-fn live_database(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let data = env("ND_DATAFOLDER").filter(|s| !s.is_empty());
-    let db_path = env("ND_DBPATH").filter(|s| !s.is_empty());
-    if data.is_none() && db_path.is_none() {
-        return None;
+/// Every database Navidrome could be opening as its live one, as far as this process can tell: `ND_DATAFOLDER` and
+/// `ND_DBPATH`; what the gateway's own settings resolve to (`ND_CONFIGFILE`, the file's `DataFolder`/`DbPath`); the
+/// `DataFolder`/`DbPath` of each config file given. A relative `DbPath` is tried against this directory and against the
+/// data folder (Go resolves it against its own working directory, which this process cannot know).
+fn live_databases(env: &dyn Fn(&str) -> Option<String>, configs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut add = |data: Option<String>, db_path: Option<String>| {
+        let (data, db_path) = (data.filter(|s| !s.is_empty()), db_path.filter(|s| !s.is_empty()));
+        if data.is_none() && db_path.is_none() {
+            return;
+        }
+        let data = data.unwrap_or_else(|| ".".to_string());
+        if let Ok(p) = crate::db::locate(&data, db_path.as_deref().unwrap_or("")) {
+            if p.is_relative() {
+                out.push(Path::new(&data).join(&p));
+            }
+            out.push(p);
+        }
+    };
+    add(env("ND_DATAFOLDER"), env("ND_DBPATH"));
+    if let Ok(cfg) = crate::config::Config::load(crate::config::Sources { var: env, args: Vec::new(), files: &crate::config::RealFiles }) {
+        add(Some(cfg.shared.data_folder), Some(cfg.shared.db_path));
     }
-    crate::db::locate(data.as_deref().unwrap_or("."), db_path.as_deref().unwrap_or("")).ok()
+    for file in configs {
+        let Ok(text) = fs::read_to_string(file) else { continue };
+        let Ok(table) = text.trim_start_matches('\u{feff}').parse::<toml::Table>() else { continue };
+        let get =
+            |names: &[&str]| table.iter().find(|(k, _)| names.iter().any(|n| k.eq_ignore_ascii_case(n))).and_then(|(_, v)| v.as_str().map(str::to_string));
+        add(get(&["DataFolder", "ND_DATAFOLDER"]), get(&["DbPath", "ND_DBPATH"]));
+    }
+    out
+}
+
+/// A file's identity: device and inode on Unix (a hard link or a bind mount of the same file has the same), its
+/// resolved path elsewhere.
+#[cfg(unix)]
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path).ok()
+}
+
+/// How many names the file has (Unix; elsewhere one is assumed: Windows reports it only through an unstable API).
+#[cfg(unix)]
+fn links(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).map(|m| m.nlink()).unwrap_or(1)
+}
+
+#[cfg(not(unix))]
+fn links(_: &Path) -> u64 {
+    1
 }
 
 /// The guard: opens the copy `db` for a scan, holding SQLite's exclusive lock (see the module documentation).
 pub fn open_for_scan(db: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Connection, String> {
+    open_for_scan_with(db, env, &[])
+}
+
+/// [`open_for_scan`], also refusing the database the given Navidrome config files name.
+pub fn open_for_scan_with(db: &Path, env: &dyn Fn(&str) -> Option<String>, configs: &[PathBuf]) -> Result<Connection, String> {
     if is_live_name(db) {
         return Err(format!("{}: refusing a file named navidrome.db; a scan writes only into a copy made by `sonus-server scan-copy`", db.display()));
     }
@@ -145,9 +216,20 @@ pub fn open_for_scan(db: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<
     if !path.is_file() {
         return Err(format!("--db {} is not a file", db.display()));
     }
-    if let Some(live) = live_database(env) {
-        if fs::canonicalize(&live).is_ok_and(|l| l == path) {
-            return Err(format!("--db {} is the database this environment gives Navidrome (ND_DBPATH / ND_DATAFOLDER): refusing", db.display()));
+    if path.parent().is_some_and(|dir| dir.join("navidrome.db").exists()) {
+        return Err(format!("--db {} is beside a navidrome.db: a copy is kept away from any live database's folder", db.display()));
+    }
+    if links(&path) > 1 {
+        return Err(format!("--db {} has more than one name (a hard link): it may be another database under this name; refusing", db.display()));
+    }
+    let id = identity(&path);
+    for live in live_databases(env, configs) {
+        if identity(&live).is_some_and(|l| Some(l) == id) {
+            return Err(format!(
+                "--db {} is the database Navidrome is given ({}, from ND_DBPATH / ND_DATAFOLDER or its config): refusing",
+                db.display(),
+                live.display()
+            ));
         }
     }
     for suffix in ["-wal", "-shm", "-journal"] {
@@ -165,13 +247,28 @@ pub fn open_for_scan(db: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<
         let ro = Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX)
             .map_err(|e| format!("open {} read-only: {e}", path.display()))?;
         check_mark(&ro, &path)?;
+        // never the source the copy was made from, whatever name it is reached by now
+        let source: Option<String> =
+            ro.query_row(&format!("SELECT source_path FROM {MARKER_TABLE}"), [], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        if source.is_some_and(|src| identity(Path::new(&src)).is_some_and(|s| Some(s) == id)) {
+            return Err(format!("--db {} is the database this copy was made from: refusing", db.display()));
+        }
         crate::db::check_schema(&ro)?;
     }
-    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW)
         .map_err(|e| format!("open {}: {e}", path.display()))?;
     conn.execute_batch("PRAGMA busy_timeout = 0; PRAGMA locking_mode = EXCLUSIVE;").map_err(|e| format!("lock {}: {e}", path.display()))?;
     conn.execute_batch("BEGIN EXCLUSIVE; COMMIT;").map_err(|e| format!("{} is open in another process (could not lock it: {e}): refusing", path.display()))?;
-    // Under the lock, the mark once more: nothing can change it from here on.
+    // Under the lock, once more: the same file, the mark, and no sidecar but this connection's own -wal (in exclusive
+    // mode SQLite keeps no -shm).
+    if identity(&path) != id || links(&path) > 1 {
+        return Err(format!("{} changed while it was being opened: refusing", path.display()));
+    }
+    for suffix in ["-shm", "-journal"] {
+        if sidecar(&path, suffix).exists() {
+            return Err(format!("{} appeared while the copy was being locked: refusing", sidecar(&path, suffix).display()));
+        }
+    }
     check_mark(&conn, &path)?;
     conn.execute_batch("PRAGMA busy_timeout = 15000;").map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(conn)

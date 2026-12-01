@@ -178,6 +178,9 @@ pub struct WalkResult {
     pub skipped_symlinks: usize,
     /// Directory entries whose names are not valid Unicode (Go reads them; this scan cannot yet).
     pub non_utf8_names: usize,
+    /// Entries that could not be stat-ed: this walk skips the entry, Go skips its whole folder (and so the folders below
+    /// it, which its scan then marks missing: `walk_dir_tree.go::loadDir`).
+    pub unreadable_entries: usize,
     /// Folders the frozen Go's garbage collector would delete after its full scan.
     pub purged_empty_folders: usize,
     /// Audio files found, by lowercase extension.
@@ -446,6 +449,7 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
         } else {
             let Ok(meta) = fs::metadata(&full_path) else {
                 result.warnings.push(format!("stat {entry_rel}: unreadable"));
+                result.unreadable_entries += 1;
                 continue;
             };
             let is_d = meta.is_dir();

@@ -14,7 +14,7 @@ use rusqlite::OptionalExtension;
 use serde_json::json;
 
 use super::config::ScannerConfig;
-use super::copydb::{make_copy, open_for_scan};
+use super::copydb::{make_copy, open_for_scan_with};
 use super::dbcompare::{Mode, compare_copies, render, to_json};
 use super::write::{FullScanOptions, FullScanReport, full_scan};
 
@@ -76,8 +76,10 @@ const SCAN_USAGE: &str = "Usage: sonus-server scan --db <copy> --music <music-di
       --allow-pid-change  Scan with PID settings other than the ones the database records (Go then recomputes every id)\n\
       --threads <n>       Threads reading tags (default: CPU count)\n\
       --json              Machine-readable report\n\
-    Exit codes: 0 = scanned; 1 = scanned, but a reader panicked or a file the database has a row for could not be read\n\
-    (its row is left as it was; listed); 2 = refused or failed (the copy may be half-written then: make a new one).";
+    Exit codes: 0 = scanned as Go would; 1 = scanned, but the result may not be Go's (a reader panicked; a file the database\n\
+    has a row for could not be read, its row left as it was; names that are not UTF-8; symbolic links skipped; entries\n\
+    that could not be stat-ed; a new .mp3/.wav/... Go would insert could not be read: all listed); 2 = refused or failed,\n\
+    or such an unreadable file changed since Go wrote its row (the copy may be half-written or stale: make a new one).";
 
 fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result<(String, u8), String> {
     let (mut db, mut music, mut config) = (None, None, None);
@@ -115,7 +117,7 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     if std::fs::canonicalize(&db).is_ok_and(|d| d.starts_with(&music)) {
         return Err(format!("--db {} is inside --music: put the copy outside the music folder, which a scan only reads", db.display()));
     }
-    let mut conn = open_for_scan(&db, env)?;
+    let mut conn = open_for_scan_with(&db, env, config.as_slice())?;
     // The library Go scans is the one its database names: another folder would mark the library missing and re-key it.
     let library_path: String = conn.query_row("SELECT path FROM library", [], |r| r.get(0)).map_err(|e| e.to_string())?;
     if !allow_other_music && std::fs::canonicalize(&library_path).ok().as_ref() != Some(&music) {
@@ -147,7 +149,11 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     let report = full_scan(&mut conn, &FullScanOptions { music: &music, cfg: &cfg, threads, go_reads_dff })?;
     conn.close().map_err(|(_, e)| format!("close {}: {e}", db.display()))?;
     let out = if json_mode { serde_json::to_string_pretty(&report_json(&report)).map_err(|e| e.to_string())? } else { report_text(&report) };
-    let code = u8::from(report.panicked_files > 0 || !report.failed_with_rows.is_empty());
+    let code = if !report.failed_changed.is_empty() {
+        2
+    } else {
+        u8::from(report.panicked_files > 0 || !report.failed_with_rows.is_empty() || !report.differs_from_go.is_empty())
+    };
     Ok((out, code))
 }
 
@@ -158,7 +164,8 @@ fn report_json(r: &FullScanReport) -> serde_json::Value {
         "folders": { "walked": r.folders_walked, "scanned": r.folders_scanned, "new": r.folders_new, "markedMissing": r.folders_marked_missing },
         "tracks": { "updated": r.tracks_updated, "inserted": r.tracks_inserted, "markedMissing": r.tracks_marked_missing,
                     "failed": r.failed_files.iter().map(|(p, why)| json!({"path": p, "why": why})).collect::<Vec<_>>(),
-                    "panicked": r.panicked_files, "notImported": r.not_imported, "failedWithRows": r.failed_with_rows },
+                    "panicked": r.panicked_files, "notImported": r.not_imported, "failedWithRows": r.failed_with_rows, "failedChanged": r.failed_changed },
+        "differsFromGo": r.differs_from_go,
         "moves": r.moves.iter().map(|m| json!({"id": m.id, "from": m.from, "to": m.to, "how": m.how})).collect::<Vec<_>>(),
         "albums": { "inserted": r.albums_inserted, "updated": r.albums_updated, "idChanged": r.album_ids_changed,
                     "refreshed": r.albums_refreshed, "unchanged": r.albums_unchanged },
@@ -191,6 +198,18 @@ fn report_text(r: &FullScanReport) -> String {
     ));
     for (p, why) in &r.failed_files {
         s.push_str(&format!("  failed: {p}: {why}\n"));
+    }
+    if !r.differs_from_go.is_empty() {
+        s.push_str(&format!("this result may not be what Go writes ({}):\n", r.differs_from_go.len()));
+        for d in &r.differs_from_go {
+            s.push_str(&format!("  {d}\n"));
+        }
+    }
+    if !r.failed_changed.is_empty() {
+        s.push_str(&format!("files the database has a row for that changed and could not be read (rows now stale): {}\n", r.failed_changed.len()));
+        for p in &r.failed_changed {
+            s.push_str(&format!("  {p}\n"));
+        }
     }
     if !r.failed_with_rows.is_empty() {
         s.push_str(&format!("files the database has a row for that could not be read (rows left as they were): {}\n", r.failed_with_rows.len()));

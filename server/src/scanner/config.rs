@@ -53,6 +53,8 @@ pub struct ScannerConfig {
     pub purge_missing: String,
     /// `ArtistArtPriority`: which image files are artist images (a scan re-queues artist artwork when one changes).
     pub artist_art_priority: String,
+    /// `PlaylistsPath`: where playlists count in a folder (empty: everywhere, the default).
+    pub playlists_path: String,
 }
 
 impl Default for ScannerConfig {
@@ -72,6 +74,7 @@ impl Default for ScannerConfig {
             folder_id_style: FolderIdStyle::Auto,
             purge_missing: "never".to_string(),
             artist_art_priority: "artist.*, album/artist.*, external".to_string(),
+            playlists_path: String::new(),
         }
     }
 }
@@ -164,6 +167,9 @@ impl ScannerConfig {
         if let Some(v) = get_str("artistartpriority").or_else(|| get_str("nd_artistartpriority")) {
             self.artist_art_priority = v;
         }
+        if let Some(v) = get_str("playlistspath").or_else(|| get_str("nd_playlistspath")) {
+            self.playlists_path = v;
+        }
 
         // `[Tags.<name>]` table overrides
         for (key, val) in &table {
@@ -219,6 +225,9 @@ impl ScannerConfig {
         }
         if let Some(v) = env("ND_ARTISTARTPRIORITY") {
             self.artist_art_priority = v;
+        }
+        if let Some(v) = env("ND_PLAYLISTSPATH") {
+            self.playlists_path = v;
         }
     }
 }
