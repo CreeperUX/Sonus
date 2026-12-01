@@ -249,25 +249,34 @@ pub fn full_scan(conn: &mut Connection, opts: &FullScanOptions<'_>) -> Result<Fu
     // newScanJob: a full scan counts as one in progress whatever the row says.
     lib.full_scan_in_progress = true;
 
-    let phase = Instant::now();
-    phase_folders(conn, opts, &lib, &mut report)?;
-    report.elapsed.push(("phase 1 (folders)", phase.elapsed()));
+    // The phases and final steps, as `run.Sequentially`: a failure stops them and is recorded in `LastScanError`, the
+    // library left with its scan in progress (Go's next scan resumes it as a full one).
+    let run = |conn: &mut Connection, report: &mut FullScanReport| -> Result<(), String> {
+        let phase = Instant::now();
+        phase_folders(conn, opts, &lib, report)?;
+        report.elapsed.push(("phase 1 (folders)", phase.elapsed()));
 
-    let phase = Instant::now();
-    phase_missing(conn, &lib, opts.cfg.append_subtitle, &mut report)?;
-    report.elapsed.push(("phase 2 (moves)", phase.elapsed()));
+        let phase = Instant::now();
+        phase_missing(conn, &lib, opts.cfg.append_subtitle, report)?;
+        report.elapsed.push(("phase 2 (moves)", phase.elapsed()));
 
-    let phase = Instant::now();
-    phase_albums(conn, opts, &lib, &mut report)?;
-    report.elapsed.push(("phase 3 (albums)", phase.elapsed()));
+        let phase = Instant::now();
+        phase_albums(conn, opts, &lib, report)?;
+        report.elapsed.push(("phase 3 (albums)", phase.elapsed()));
 
-    let phase = Instant::now();
-    garbage_collect(conn, &mut report)?;
-    enqueue_missing_artwork(conn, &mut report)?;
-    refresh_stats(conn)?;
-    update_library(conn, opts.cfg, &lib)?;
+        let phase = Instant::now();
+        garbage_collect(conn, report)?;
+        enqueue_missing_artwork(conn, report)?;
+        refresh_stats(conn)?;
+        update_library(conn, opts.cfg, &lib)?;
+        report.elapsed.push(("final steps", phase.elapsed()));
+        Ok(())
+    };
+    if let Err(e) = run(conn, &mut report) {
+        let _ = property_put(conn, "LastScanError", &e);
+        return Err(e);
+    }
     property_put(conn, "LastScanError", "")?;
-    report.elapsed.push(("final steps", phase.elapsed()));
     report.total_elapsed = total.elapsed();
     Ok(report)
 }
@@ -326,11 +335,18 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
     report.warnings.extend(take_warnings(read_warnings));
     report.panicked_files = failed.iter().filter(|(_, why)| is_panic_failure(why)).count();
     report.failed_files = failed;
-    // The album id under the previous PID setting needs the metadata again only when that setting changed.
+    // The album id under the previous PID setting needs the metadata again only when that setting changed. With none
+    // stored (no scan has finished yet) Go computes one from an empty setting: the same id for every track, which no
+    // album has, so its reassignment and CopyAttributes find nothing; `""` stands for it here (and is never used).
     let mut by_folder: HashMap<usize, Vec<ReadTrack>> = HashMap::new();
     for (fi, mf) in read {
-        let album_id_by_prev_conf =
-            if prev_album_pid_conf == cfg.pid_album { mf.album_id.clone() } else { album_id_under(&mf, &prev_album_pid_conf, opts, &cfg, &mappings) };
+        let album_id_by_prev_conf = if prev_album_pid_conf == cfg.pid_album {
+            mf.album_id.clone()
+        } else if prev_album_pid_conf.is_empty() {
+            String::new()
+        } else {
+            album_id_under(&mf, &prev_album_pid_conf, opts, &cfg, &mappings)
+        };
         by_folder.entry(fi).or_default().push(ReadTrack { mf, album_id_by_prev_conf });
     }
 
@@ -517,7 +533,7 @@ fn persist_folder(
         let created = group.iter().map(|m| StoredTime::new(gotime::format(&m.birth_time))).fold(None, |acc, b| StoredTime::older(acc, &b));
         let created_text = created.map_or_else(|| gotime::ZERO.to_string(), |c| c.canonical());
         let updated_text = group.iter().map(|m| m.updated_at).max().map_or_else(|| gotime::ZERO.to_string(), |u| gotime::format(&u));
-        let row = AlbumRow { album: &album, created_at: &created_text, updated_at: &updated_text, append_album_version: false };
+        let row = AlbumRow { album: &album, created_at: &created_text, updated_at: &updated_text };
         if album_put(&t, &row)? {
             report.albums_inserted += 1;
         } else {
@@ -695,8 +711,6 @@ struct AlbumRow<'a> {
     /// Written only when the album is inserted (`selectUpdateColumns` drops it from every update).
     created_at: &'a str,
     updated_at: &'a str,
-    #[allow(dead_code)]
-    append_album_version: bool,
 }
 
 /// `albumRepository.Put`: `imported_at` now, every column of `model.Album` (its external information emptied, as the
@@ -1394,7 +1408,7 @@ fn phase_albums(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Library
             continue;
         }
         let t = tx(conn)?;
-        album_put(&t, &AlbumRow { album: &album, created_at: &created_text, updated_at: &updated_text, append_album_version: false })?;
+        album_put(&t, &AlbumRow { album: &album, created_at: &created_text, updated_at: &updated_text })?;
         t.commit().map_err(sql("refresh an album"))?;
         report.albums_refreshed += 1;
     }

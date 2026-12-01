@@ -226,9 +226,14 @@ mod tests {
     use crate::scanner::lyrics::{Agent, Cue, Line};
     use crate::scanner::metadata::{Artist, Participant};
 
+    /// Go's escape of a character (a backslash, `u`, four hex digits), built here.
+    fn u(c: char) -> String {
+        format!("\\u{:04x}", c as u32)
+    }
+
     #[test]
     fn strings_are_escaped_as_go_escapes_them() {
-        assert_eq!(string("Simon & Garfunkel <live>"), r#""Simon & Garfunkel <live>""#);
+        assert_eq!(string("Simon & Garfunkel <live>"), format!("\"Simon {} Garfunkel {}live{}\"", u('&'), u('<'), u('>')));
         assert_eq!(string("a\"b\\c\nd\te\u{1}\u{8}\u{c}"), r#""a\"b\\c\nd\te\u0001\b\f""#);
         assert_eq!(string("\u{2028}\u{2029}é林"), "\"\\u2028\\u2029é林\"");
     }
@@ -243,7 +248,7 @@ mod tests {
         let mut t = Tags::default();
         t.0.insert("genre".into(), vec!["Rock & Roll".into()]);
         t.0.insert("empty".into(), vec![]);
-        assert_eq!(tags(&t), format!(r#"{{"genre":[{{"id":"{}","value":"Rock & Roll"}}]}}"#, Tag::new("genre", "Rock & Roll").id));
+        assert_eq!(tags(&t), format!(r#"{{"genre":[{{"id":"{}","value":"Rock {} Roll"}}]}}"#, Tag::new("genre", "Rock & Roll").id, u('&')));
         let a = |id: &str, name: &str| Artist {
             id: id.into(),
             name: name.into(),
@@ -277,7 +282,8 @@ mod tests {
         };
         assert_eq!(
             lyrics(&[l]),
-            r#"[{"kind":"main","lang":"eng","agents":[{"id":"main","role":"main"}],"line":[{"start":1000,"end":2000,"value":"a & b","cue":[{"start":1000,"value":"a","byteStart":0,"byteEnd":1,"agentId":"main"}]}],"offset":-250,"synced":true}]"#
+            r#"[{"kind":"main","lang":"eng","agents":[{"id":"main","role":"main"}],"line":[{"start":1000,"end":2000,"value":"a AMP b","cue":[{"start":1000,"value":"a","byteStart":0,"byteEnd":1,"agentId":"main"}]}],"offset":-250,"synced":true}]"#
+                .replace("AMP", &u('&'))
         );
         assert_eq!(lyrics(&[]), "[]");
     }

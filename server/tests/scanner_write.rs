@@ -1,0 +1,394 @@
+//! Step 7b: the full scan written into a copy of the frozen Go's database (`docs/scanner.md` §4.9).
+//!
+//! The guard (`scanner::copydb`): a scan writes only into a copy `scan-copy` made and marked, and refuses anything
+//! else. The full scan (`scanner::write`) on a database with the frozen Go's whole schema (`scanner_write_schema.sql`):
+//! what Go's full scan keeps (ids, rowids, the insert-only times, annotations), moves, an album id change, a vanished
+//! folder, and a second scan that changes nothing. These run without Navidrome; that the values are Go's was measured
+//! against the frozen `navidrome.exe` on the fixture and crafted libraries (the PR and §4.9 list the runs).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+use sonus_server::scanner::config::ScannerConfig;
+use sonus_server::scanner::copydb::{MARKER_TABLE, make_copy, open_for_scan};
+use sonus_server::scanner::dbcompare::{Mode, compare_copies};
+use sonus_server::scanner::write::{FullScanOptions, FullScanReport, full_scan};
+
+fn tmp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sonus-7b-{name}-{}", sonus_server::id::random_hex(6).unwrap()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn syncsafe(n: u32) -> [u8; 4] {
+    [((n >> 21) & 0x7f) as u8, ((n >> 14) & 0x7f) as u8, ((n >> 7) & 0x7f) as u8, (n & 0x7f) as u8]
+}
+
+fn text_frame(id: &[u8; 4], value: &str) -> Vec<u8> {
+    let mut body = vec![3u8];
+    body.extend_from_slice(value.as_bytes());
+    let mut out = id.to_vec();
+    out.extend_from_slice(&syncsafe(body.len() as u32));
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&body);
+    out
+}
+
+/// An MP3: an ID3v2.4 tag and twenty silent MPEG-1 Layer III frames.
+fn mp3(title: &str, artist: &str, album: &str, track: &str) -> Vec<u8> {
+    let frames: Vec<u8> = [text_frame(b"TIT2", title), text_frame(b"TPE1", artist), text_frame(b"TALB", album), text_frame(b"TRCK", track)].concat();
+    let mut out = b"ID3\x04\x00\x00".to_vec();
+    out.extend_from_slice(&syncsafe(frames.len() as u32));
+    out.extend_from_slice(&frames);
+    for _ in 0..20 {
+        let mut f = vec![0u8; 417];
+        f[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        out.extend_from_slice(&f);
+    }
+    out
+}
+
+fn put(music: &Path, rel: &str, bytes: &[u8]) {
+    let p = music.join(rel);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, bytes).unwrap();
+}
+
+/// A database as the frozen Go leaves it before its first scan: its schema, its goose version, one library.
+fn go_database(path: &Path, music: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+    conn.execute_batch(include_str!("scanner_write_schema.sql")).unwrap();
+    conn.execute("INSERT INTO goose_db_version (version_id, is_applied) VALUES (0, 1), (?1, 1)", [sonus_server::db::SCHEMA_VERSION]).unwrap();
+    conn.execute(
+        "INSERT INTO library (id, name, path, remote_path, last_scan_at, updated_at, created_at) VALUES (1, 'Music Library', ?1, '', '0000-00-00 00:00:00', '2026-01-01 00:00:00+00:00', '2026-01-01 00:00:00+00:00')",
+        [music.to_string_lossy()],
+    )
+    .unwrap();
+    // a listener whose stars and plays the scan must keep
+    conn.execute(
+        "INSERT INTO user (id, user_name, name, created_at, updated_at) VALUES ('u1', 'listener', 'Listener', '2026-01-01 00:00:00+00:00', '2026-01-01 00:00:00+00:00')",
+        [],
+    )
+    .unwrap();
+    conn.close().unwrap();
+}
+
+/// A library of three tracks in two albums, a source database, and a marked copy of it to scan.
+struct Setup {
+    dir: PathBuf,
+    music: PathBuf,
+    source: PathBuf,
+    copy: PathBuf,
+}
+
+fn setup(name: &str) -> Setup {
+    let dir = tmp(name);
+    let music = dir.join("music");
+    put(&music, "Ann/First/01 - One.mp3", &mp3("One", "Ann", "First", "1"));
+    put(&music, "Ann/First/02 - Two.mp3", &mp3("Two", "Ann", "First", "2"));
+    put(&music, "Bob/Second/01 - Three.mp3", &mp3("Three", "Bob", "Second", "1"));
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("copies")).unwrap();
+    let source = dir.join("src").join("go.db");
+    go_database(&source, &music);
+    let copy = dir.join("copies").join("scan.db");
+    make_copy(&source, &copy).unwrap();
+    Setup { dir, music, source, copy }
+}
+
+fn no_env(_: &str) -> Option<String> {
+    None
+}
+
+fn scan(s: &Setup) -> FullScanReport {
+    let cfg = ScannerConfig::default();
+    let mut conn = open_for_scan(&s.copy, &no_env).unwrap();
+    let report = full_scan(&mut conn, &FullScanOptions { music: &s.music, cfg: &cfg, threads: 2, go_reads_dff: false }).unwrap();
+    conn.close().unwrap();
+    report
+}
+
+fn read<T: rusqlite::types::FromSql>(db: &Path, sql: &str) -> T {
+    let conn = Connection::open(db).unwrap();
+    let v = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+    conn.close().unwrap();
+    v
+}
+
+fn exec(db: &Path, sql: &str) {
+    let conn = Connection::open(db).unwrap();
+    conn.execute_batch(sql).unwrap();
+    conn.close().unwrap();
+}
+
+fn sha(p: &Path) -> Vec<u8> {
+    Sha256::digest(fs::read(p).unwrap()).to_vec()
+}
+
+/// A closed copy of `db` at `to` (a plain file copy: the scan left no `-wal`).
+fn snapshot(db: &Path, to: &Path) {
+    assert!(!PathBuf::from(format!("{}-wal", db.display())).exists());
+    fs::copy(db, to).unwrap();
+}
+
+// ============================================================================
+// The guard
+// ============================================================================
+
+#[test]
+fn only_a_marked_copy_in_its_own_place_is_ever_scanned() {
+    let s = setup("guard");
+    // the source itself was never marked
+    let err = open_for_scan(&s.source, &no_env).unwrap_err();
+    assert!(err.contains("not a copy made by `sonus-server scan-copy`"), "{err}");
+    // the copy is
+    drop(open_for_scan(&s.copy, &no_env).unwrap());
+    let marked: String = read(&s.copy, &format!("SELECT copy_path FROM {MARKER_TABLE}"));
+    assert_eq!(Path::new(&marked), fs::canonicalize(&s.copy).unwrap());
+    // moved elsewhere (or restored over another database), it is no longer the copy that was made
+    let moved = s.dir.join("copies").join("moved.db");
+    fs::rename(&s.copy, &moved).unwrap();
+    let err = open_for_scan(&moved, &no_env).unwrap_err();
+    assert!(err.contains("was made as a copy at"), "{err}");
+    fs::rename(&moved, &s.copy).unwrap();
+    // never a file named navidrome.db, the live database's name
+    fs::create_dir_all(s.dir.join("data")).unwrap();
+    let live = s.dir.join("data").join("navidrome.db");
+    fs::copy(&s.copy, &live).unwrap();
+    assert!(open_for_scan(&live, &no_env).unwrap_err().contains("navidrome.db"));
+    // never the database this environment gives Navidrome
+    let path = s.copy.to_string_lossy().into_owned();
+    let env = move |k: &str| (k == "ND_DBPATH").then(|| path.clone());
+    assert!(open_for_scan(&s.copy, &env).unwrap_err().contains("ND_DBPATH"));
+    // never one with a -wal, -shm or -journal beside it
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let side = PathBuf::from(format!("{}{suffix}", s.copy.display()));
+        fs::write(&side, b"").unwrap();
+        let err = open_for_scan(&s.copy, &no_env).unwrap_err();
+        assert!(err.contains(&format!("{suffix} exists")), "{err}");
+        fs::remove_file(&side).unwrap();
+    }
+    // never one another connection has open (a rollback-journal database shows no sidecar while it is read)
+    exec(&s.copy, "PRAGMA journal_mode = DELETE;");
+    let other = Connection::open(&s.copy).unwrap();
+    other.execute_batch("BEGIN; SELECT count(*) FROM library;").unwrap();
+    let err = open_for_scan(&s.copy, &no_env).unwrap_err();
+    assert!(err.contains("open in another process"), "{err}");
+    other.execute_batch("COMMIT;").unwrap();
+    drop(other);
+    // and while a scan has it, nothing else can open it
+    let held = open_for_scan(&s.copy, &no_env).unwrap();
+    let intruder = Connection::open(&s.copy).unwrap();
+    intruder.execute_batch("PRAGMA busy_timeout = 0;").unwrap();
+    assert!(intruder.query_row("SELECT count(*) FROM library", [], |r| r.get::<_, i64>(0)).is_err(), "the scan's exclusive lock keeps others out");
+    drop(intruder);
+    drop(held);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn while_a_scan_holds_a_wal_copy_nothing_else_reads_or_writes_it() {
+    let s = setup("wal-lock");
+    let mode: String = read(&s.copy, "PRAGMA journal_mode");
+    assert_eq!(mode, "wal", "copies keep Go's WAL mode");
+    let held = open_for_scan(&s.copy, &no_env).unwrap();
+    let intruder = Connection::open(&s.copy).unwrap();
+    intruder.execute_batch("PRAGMA busy_timeout = 0;").unwrap();
+    assert!(intruder.query_row("SELECT count(*) FROM library", [], |r| r.get::<_, i64>(0)).is_err(), "no reader while the scan runs");
+    assert!(intruder.execute("UPDATE library SET name = 'x'", []).is_err(), "no writer while the scan runs");
+    drop(intruder);
+    held.close().unwrap();
+    for suffix in ["-wal", "-shm"] {
+        assert!(!PathBuf::from(format!("{}{suffix}", s.copy.display())).exists(), "closed cleanly: no {suffix} left");
+    }
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn a_copy_is_made_new_away_from_its_source_which_is_never_written() {
+    let s = setup("copy");
+    let before = sha(&s.source);
+    // never over a file, never beside the source, never named navidrome.db
+    assert!(make_copy(&s.source, &s.copy).unwrap_err().contains("already exists"));
+    assert!(make_copy(&s.source, &s.dir.join("src").join("other.db")).unwrap_err().contains("source database's folder"));
+    assert!(make_copy(&s.source, &s.dir.join("copies").join("navidrome.db")).unwrap_err().contains("navidrome.db"));
+    // a copy of a copy is marked as itself
+    fs::create_dir_all(s.dir.join("again")).unwrap();
+    let again = s.dir.join("again").join("again.db");
+    make_copy(&s.copy, &again).unwrap();
+    let marked: String = read(&again, &format!("SELECT copy_path FROM {MARKER_TABLE}"));
+    assert_eq!(Path::new(&marked), fs::canonicalize(&again).unwrap());
+    assert_eq!(sha(&s.source), before, "the source is only read");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+// ============================================================================
+// The full scan
+// ============================================================================
+
+#[test]
+fn a_full_scan_imports_the_library_and_a_second_one_changes_nothing() {
+    let s = setup("twice");
+    let music_before: Vec<Vec<u8>> =
+        ["Ann/First/01 - One.mp3", "Ann/First/02 - Two.mp3", "Bob/Second/01 - Three.mp3"].iter().map(|r| sha(&s.music.join(r))).collect();
+    let r = scan(&s);
+    assert_eq!((r.tracks_inserted, r.tracks_updated, r.albums_inserted, r.folders_walked), (3, 0, 2, 5));
+    let db = &s.copy;
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM media_file WHERE missing = 0"), 3);
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM album"), 2);
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM artist WHERE name IN ('Ann', 'Bob')"), 2);
+    assert_eq!(read::<i64>(db, "SELECT total_songs FROM library"), 3);
+    assert_eq!(read::<String>(db, "SELECT last_scan_started_at FROM library"), "0001-01-01 00:00:00+00:00");
+    assert_eq!(read::<i64>(db, "SELECT full_scan_in_progress FROM library"), 0);
+    assert_eq!(read::<String>(db, "SELECT value FROM property WHERE id = 'DBAnalyzePending'"), "1", "ANALYZE is left to Go");
+    assert_eq!(read::<String>(db, "SELECT value FROM property WHERE id = 'PIDAlbum'"), ScannerConfig::default().pid_album);
+    assert_eq!(read::<String>(db, "SELECT value FROM property WHERE id = 'LastScanType'"), "full");
+    // the search index follows (Navidrome's triggers)
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM media_file_fts WHERE media_file_fts MATCH 'three'"), 1);
+
+    let before = s.dir.join("before.db");
+    snapshot(db, &before);
+    let r2 = scan(&s);
+    assert_eq!((r2.tracks_inserted, r2.tracks_updated, r2.albums_inserted, r2.moves.len()), (0, 3, 0, 0));
+    let report = compare_copies(&before, &before, db, Mode::Before).unwrap();
+    assert_eq!(report.total_differences(), 0, "{:#?}", report.diffs);
+    assert!(report.tables.iter().any(|t| t.table == "folder" && t.stamped > 0), "the scan stamps its folders");
+    let music_after: Vec<Vec<u8>> =
+        ["Ann/First/01 - One.mp3", "Ann/First/02 - Two.mp3", "Bob/Second/01 - Three.mp3"].iter().map(|r| sha(&s.music.join(r))).collect();
+    assert_eq!(music_before, music_after, "the music is only read");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn an_updated_track_keeps_its_row_and_insert_only_times_and_loses_its_probe_data() {
+    let s = setup("in-place");
+    scan(&s);
+    let db = &s.copy;
+    let (id, rowid): (String, i64) = {
+        let c = Connection::open(db).unwrap();
+        let v = c.query_row("SELECT id, rowid FROM media_file WHERE title = 'One'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        c.close().unwrap();
+        v
+    };
+    exec(
+        db,
+        "UPDATE media_file SET birth_time = '2000-01-01 00:00:00+00:00', created_at = '2000-02-02 00:00:00+00:00', probe_data = '{\"x\":1}' WHERE title = 'One'; PRAGMA journal_mode = WAL;",
+    );
+    scan(&s);
+    let c = Connection::open(db).unwrap();
+    let row: (String, i64, String, String, String) = c
+        .query_row("SELECT id, rowid, birth_time, created_at, probe_data FROM media_file WHERE title = 'One'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap();
+    assert_eq!(row, (id, rowid, "2000-01-01 00:00:00+00:00".into(), "2000-02-02 00:00:00+00:00".into(), String::new()), "Go clears probe_data on a re-import");
+    c.close().unwrap();
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn a_moved_track_keeps_its_id_its_times_and_what_users_did_with_it() {
+    let s = setup("move");
+    scan(&s);
+    let db = &s.copy;
+    let (id, created): (String, String) = {
+        let c = Connection::open(db).unwrap();
+        let v: (String, String) = c.query_row("SELECT id, created_at FROM media_file WHERE title = 'Two'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        c.execute("INSERT INTO annotation (user_id, item_id, item_type, play_count, starred) VALUES ('u1', ?1, 'media_file', 3, 1)", [&v.0]).unwrap();
+        c.close().unwrap();
+        v
+    };
+    fs::create_dir_all(s.music.join("Ann/Elsewhere")).unwrap();
+    fs::rename(s.music.join("Ann/First/02 - Two.mp3"), s.music.join("Ann/Elsewhere/02 - Two.mp3")).unwrap();
+    let r = scan(&s);
+    assert_eq!(r.moves.len(), 1, "{:?}", r.moves);
+    assert_eq!((r.moves[0].id.as_str(), r.moves[0].how), (id.as_str(), "exact"));
+    let c = Connection::open(db).unwrap();
+    let rows: Vec<(String, String, String, i64)> = c
+        .prepare("SELECT id, path, created_at, missing FROM media_file WHERE title = 'Two'")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows, vec![(id.clone(), "Ann/Elsewhere/02 - Two.mp3".to_string(), created, 0)], "one row: the old one, at the new path");
+    let stars: i64 = c.query_row("SELECT starred FROM annotation WHERE item_id = ?1", [&id], |r| r.get(0)).unwrap();
+    assert_eq!(stars, 1);
+    let links: i64 = c.query_row("SELECT count(*) FROM media_file_artists WHERE media_file_id = ?1", [&id], |r| r.get(0)).unwrap();
+    assert!(links > 0, "the moved row has its participants");
+    c.close().unwrap();
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn an_album_whose_id_changes_takes_the_old_albums_created_at_and_annotations() {
+    let s = setup("album-id");
+    scan(&s);
+    let db = &s.copy;
+    let old: String = read(db, "SELECT id FROM album WHERE name = 'First'");
+    {
+        let c = Connection::open(db).unwrap();
+        c.execute("UPDATE album SET created_at = '2001-01-01 00:00:00+00:00' WHERE id = ?1", [&old]).unwrap();
+        c.execute("INSERT INTO annotation (user_id, item_id, item_type, rating, starred) VALUES ('u1', ?1, 'album', 5, 1)", [&old]).unwrap();
+        c.close().unwrap();
+    }
+    put(&s.music, "Ann/First/01 - One.mp3", &mp3("One", "Ann", "First (Remaster)", "1"));
+    put(&s.music, "Ann/First/02 - Two.mp3", &mp3("Two", "Ann", "First (Remaster)", "2"));
+    let r = scan(&s);
+    assert_eq!(r.album_ids_changed, 1);
+    let c = Connection::open(db).unwrap();
+    let (new, created, rating): (String, String, f64) =
+        c.query_row("SELECT id, created_at, average_rating FROM album WHERE name = 'First (Remaster)'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_ne!(new, old);
+    assert_eq!(created, "2001-01-01 00:00:00+00:00", "CopyAttributes keeps the old album's created_at");
+    assert_eq!(rating, 5.0);
+    let moved: i64 = c.query_row("SELECT count(*) FROM annotation WHERE item_id = ?1 AND item_type = 'album' AND rating = 5", [&new], |r| r.get(0)).unwrap();
+    assert_eq!(moved, 1, "the annotation follows the album");
+    let gone: i64 = c.query_row("SELECT count(*) FROM album WHERE id = ?1", [&old], |r| r.get(0)).unwrap();
+    assert_eq!(gone, 0, "the garbage collector deletes the empty album");
+    c.close().unwrap();
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn a_vanished_folder_is_marked_missing_with_its_tracks_and_album() {
+    let s = setup("vanished");
+    scan(&s);
+    fs::remove_dir_all(s.music.join("Bob/Second")).unwrap();
+    let r = scan(&s);
+    assert_eq!(r.folders_marked_missing, 1);
+    let db = &s.copy;
+    assert_eq!(read::<i64>(db, "SELECT missing FROM folder WHERE name = 'Second'"), 1);
+    assert_eq!(read::<i64>(db, "SELECT missing FROM media_file WHERE title = 'Three'"), 1, "kept, marked missing (PurgeMissing is never)");
+    assert_eq!(read::<i64>(db, "SELECT missing FROM album WHERE name = 'Second'"), 1);
+    assert_eq!(read::<i64>(db, "SELECT missing FROM artist WHERE name = 'Bob'"), 1);
+    assert_eq!(read::<i64>(db, "SELECT total_missing_files FROM library"), 1);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn empty_folders_are_stored_then_collected_one_link_at_a_time() {
+    let s = setup("empty");
+    fs::create_dir_all(s.music.join("Empty/Nested")).unwrap();
+    let r = scan(&s);
+    assert_eq!(r.gc_folders, 1, "only the last link of a chain of empty folders goes in one pass");
+    assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM folder WHERE name = 'Empty'"), 1);
+    assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM folder WHERE name = 'Nested'"), 0);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn purging_missing_tracks_is_refused_for_now() {
+    let s = setup("purge");
+    let cfg = ScannerConfig { purge_missing: "always".into(), ..ScannerConfig::default() };
+    let mut conn = open_for_scan(&s.copy, &no_env).unwrap();
+    let err = full_scan(&mut conn, &FullScanOptions { music: &s.music, cfg: &cfg, threads: 1, go_reads_dff: false }).unwrap_err();
+    assert!(err.contains("PurgeMissing"), "{err}");
+    drop(conn);
+    // nothing was written
+    assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM media_file"), 0);
+    fs::remove_dir_all(&s.dir).ok();
+}
