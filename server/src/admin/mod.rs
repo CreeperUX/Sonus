@@ -124,6 +124,23 @@ pub struct Admin {
     data_folder: PathBuf,
     facts: system::Facts,
     hub: Arc<Hub>,
+    refreshes: Arc<Refreshes>,
+}
+
+/// Navidrome's stats refresh after missing files are deleted (`maintenance::refresh_stats`), in the background and one
+/// at a time: the albums of deletes made while one runs wait for the next, which runs once it ends. (Go starts one per
+/// delete; a page deleting files one by one would otherwise stack full artist refreshes.)
+#[derive(Default)]
+struct Refreshes {
+    state: std::sync::Mutex<RefreshState>,
+}
+
+#[derive(Default)]
+struct RefreshState {
+    running: bool,
+    /// A refresh is owed (its albums may be none: the artists are always refreshed).
+    owed: bool,
+    albums: Vec<String>,
 }
 
 /// A request under `/sonus/v1`.
@@ -661,6 +678,7 @@ impl Admin {
             data_folder: setup.data_folder,
             facts: setup.facts,
             hub: Arc::new(Hub::default()),
+            refreshes: Arc::new(Refreshes::default()),
         }
     }
 
@@ -1267,7 +1285,13 @@ impl Admin {
             now_playing: self.now_playing.clone(),
             version: crate::version(),
         };
-        let body = events::stream(sources, events::Watcher { user_id: actor.id.clone(), token_epoch: actor.token_epoch }, slot);
+        // the stream lives as long as the session its answer renews (`SessionTimeout` from now), no longer
+        let watcher = events::Watcher {
+            user_id: actor.id.clone(),
+            token_epoch: actor.token_epoch,
+            expires_at: Utc::now().timestamp() + self.session_timeout.as_secs() as i64,
+        };
+        let body = events::stream(sources, watcher, slot);
         let mut response = Response::new(body.boxed());
         let h = response.headers_mut();
         self.common_headers(h, headers);
@@ -1333,18 +1357,51 @@ impl Admin {
     fn delete_missing(&self, actor: &User, ids: Option<Vec<String>>) -> Result<u64, Reply> {
         let deleted = maintenance::delete_missing(&self.db, ids.as_deref(), &self.data_folder).map_err(|e| fault_err(Fault::Db(e)))?;
         if deleted.deleted > 0 {
-            let (db, albums) = (self.db.clone(), deleted.album_ids);
-            let refresh = move || maintenance::refresh_stats(&db, &albums);
-            match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => drop(runtime.spawn_blocking(refresh)),
-                Err(_) => drop(std::thread::spawn(refresh)),
-            }
+            self.refresh_in_background(deleted.album_ids);
             info!(actor = %actor.user_name, deleted = deleted.deleted, all = ids.is_none(), "admin deleted missing files");
             let id = ids.filter(|ids| ids.len() == 1).and_then(|mut ids| ids.pop());
             self.hub.send(AdminEvent::Resource { resource: "missing", action: "deleted", id });
             self.hub.send(AdminEvent::LibraryUpdated);
         }
         Ok(deleted.deleted)
+    }
+
+    /// Asks for Navidrome's stats refresh, run by the one background refresh there is (`Refreshes`).
+    fn refresh_in_background(&self, albums: Vec<String>) {
+        {
+            let mut state = self.refreshes.state.lock().expect("the refresh lock");
+            state.albums.extend(albums);
+            state.owed = true;
+            if state.running {
+                return;
+            }
+            state.running = true;
+        }
+        let (db, refreshes) = (self.db.clone(), self.refreshes.clone());
+        let work = move || {
+            loop {
+                let albums = {
+                    let mut state = refreshes.state.lock().expect("the refresh lock");
+                    if !state.owed {
+                        state.running = false;
+                        return;
+                    }
+                    state.owed = false;
+                    let mut albums = std::mem::take(&mut state.albums);
+                    albums.sort();
+                    albums.dedup();
+                    albums
+                };
+                // a refresh that panicked must not leave the next ones waiting for good
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| maintenance::refresh_stats(&db, &albums))).is_err() {
+                    error!("the stats refresh after deleting missing files failed");
+                }
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(work)),
+            Err(_) => drop(std::thread::spawn(work)),
+        }
     }
 
     /// `DELETE /missing/{id}`: 404 when it is not a missing file.

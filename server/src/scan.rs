@@ -26,7 +26,6 @@ use hyper::{Request, Uri};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
-use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Notify, broadcast, watch};
@@ -225,6 +224,8 @@ struct GoInner {
     started: AtomicBool,
     /// Wakes the polling task (a new listener, a scan started).
     wake: Notify,
+    /// Held from the status check through `startScan`: two requests here never both see "idle" and both start.
+    starting: tokio::sync::Mutex<()>,
 }
 
 /// What a scan's end is compared with to tell whether the library changed (§4.2).
@@ -245,7 +246,17 @@ impl GoScanController {
         connector.set_connect_timeout(Some(Duration::from_secs(5)));
         let client = Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build(connector);
         let (events, _) = broadcast::channel(32);
-        let inner = Arc::new(GoInner { client, rest, user_header, db, events, last: Mutex::new(None), started: AtomicBool::new(false), wake: Notify::new() });
+        let inner = Arc::new(GoInner {
+            client,
+            rest,
+            user_header,
+            db,
+            events,
+            last: Mutex::new(None),
+            started: AtomicBool::new(false),
+            wake: Notify::new(),
+            starting: tokio::sync::Mutex::new(()),
+        });
         let (alive, gone) = watch::channel(());
         tokio::spawn(poll(inner.clone(), gone));
         GoScanController { inner, _alive: alive }
@@ -263,8 +274,13 @@ impl ScanController for GoScanController {
 
     fn start(&self, request: ScanRequest) -> BoxFuture<'_, Result<ScanStatus, ScanError>> {
         Box::pin(async move {
-            // one scan at a time, as Go's scanner (it would refuse the second with ErrAlreadyScanning, in its log)
-            let now = self.inner.fetch_status().await?;
+            // one scan at a time, as Go's scanner (it would refuse the second with ErrAlreadyScanning, in its log only)
+            let _one = self.inner.starting.lock().await;
+            let user = match &request.requested_by {
+                Some(name) => name.clone(),
+                None => self.inner.first_admin().await?,
+            };
+            let now = self.inner.fetch_status_as(&user).await?;
             self.inner.observe(&now);
             if now.scanning {
                 return Err(ScanError::AlreadyRunning);
@@ -274,12 +290,15 @@ impl ScanController for GoScanController {
                 query.push_str("&target=");
                 query.push_str(&percent_encode(&format!("{}:{}", target.library_id, target.folder_path)));
             }
-            let user = match request.requested_by {
-                Some(name) => name,
-                None => self.inner.first_admin().await?,
-            };
             let answer = self.inner.call("startScan", &query, &user).await?;
             let status = parse_status(&answer)?;
+            // A scan that began between the check and the request (Navidrome's folder watcher) made Go drop this one
+            // without a word: its answer then shows that other scan. Said so, rather than "started".
+            if status.scanning && !is_the_scan_asked(&status, &request) {
+                warn!(user = %user, asked = ?request.kind, running = ?status.scan_type, "another scan began first; this one was not started");
+                self.inner.observe(&status);
+                return Err(ScanError::AlreadyRunning);
+            }
             info!(user = %user, full = request.kind == ScanKind::Full, targets = request.targets.len(), "scan started (Navidrome)");
             self.inner.started.store(true, Ordering::Relaxed);
             self.inner.observe(&status);
@@ -296,19 +315,28 @@ impl ScanController for GoScanController {
 }
 
 impl GoInner {
-    /// The admin the background requests are made as: the one with the smallest id (§4.2).
+    /// The admin the background requests are made as: the one with the smallest id (§4.2) whose name a header can
+    /// carry (a name made by `/auth/createAdmin` or Go's `/api` is not held to the name rules).
     async fn first_admin(&self) -> Result<String, ScanError> {
-        let found = self
+        let names = self
             .db
-            .read(|conn| conn.query_row("SELECT user_name FROM user WHERE is_admin = 1 ORDER BY id LIMIT 1", [], |r| r.get::<_, String>(0)).optional())
+            .read(|conn| {
+                let mut statement = conn.prepare("SELECT user_name FROM user WHERE is_admin = 1 ORDER BY id")?;
+                let rows = statement.query_map([], |r| r.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
             .await
             .map_err(|e| ScanError::Internal(e.to_string()))?;
-        found.ok_or_else(|| ScanError::Unavailable("no admin user to ask Navidrome as".into()))
+        names.into_iter().find(|name| header_value(name).is_some()).ok_or_else(|| ScanError::Unavailable("no admin user to ask Navidrome as".into()))
     }
 
     async fn fetch_status(&self) -> Result<ScanStatus, ScanError> {
         let user = self.first_admin().await?;
-        let answer = self.call("getScanStatus", &format!("f=json&v=1.16.1&c={ADMIN_CLIENT}"), &user).await?;
+        self.fetch_status_as(&user).await
+    }
+
+    async fn fetch_status_as(&self, user: &str) -> Result<ScanStatus, ScanError> {
+        let answer = self.call("getScanStatus", &format!("f=json&v=1.16.1&c={ADMIN_CLIENT}"), user).await?;
         parse_status(&answer)
     }
 
@@ -445,6 +473,16 @@ async fn poll(inner: Arc<GoInner>, mut alive: watch::Receiver<()>) {
             gone = alive.changed() => if gone.is_err() { return },
         }
     }
+}
+
+/// Whether a running scan's status is the scan asked for: its kind, and whether it covers chosen folders. Go turns a
+/// single empty-path target into a scan of everything when there is one library, so that one may come back not
+/// selective. A scan Go does not name the kind of is taken as the one asked for.
+fn is_the_scan_asked(status: &ScanStatus, request: &ScanRequest) -> bool {
+    let kind = status.scan_type.is_none_or(|kind| kind == request.kind);
+    let whole = request.targets.len() == 1 && request.targets[0].folder_path.is_empty();
+    let selective = status.selective == !request.targets.is_empty() || (whole && !status.selective);
+    kind && selective
 }
 
 /// A user name as a header value Navidrome reads back unchanged (as `subsonic::header_value`): no control
@@ -586,6 +624,22 @@ mod tests {
         assert_eq!(library_changes(&before, &marks("t2", "a2", "u1", 11)), vec![1], "a scan that added a song");
         assert_eq!(library_changes(&before, &marks("t1", "a2", "u2", 10)), vec![1], "seen in the library row alone");
         assert!(library_changes(&before, &marks("t1", "a1", "u2", 11)).is_empty(), "no scan ended: someone else's write");
+    }
+
+    #[test]
+    fn a_scan_begun_by_someone_else_is_not_taken_for_the_one_asked() {
+        let asked = |kind, targets: &[&str]| ScanRequest {
+            kind,
+            targets: targets.iter().map(|path| ScanTarget { library_id: 1, folder_path: path.to_string() }).collect(),
+            requested_by: None,
+        };
+        let running = |kind, selective| ScanStatus { scanning: true, scan_type: Some(kind), selective, ..ScanStatus::default() };
+        assert!(is_the_scan_asked(&running(ScanKind::Full, false), &asked(ScanKind::Full, &[])));
+        assert!(!is_the_scan_asked(&running(ScanKind::Quick, false), &asked(ScanKind::Full, &[])), "the watcher's quick scan");
+        assert!(is_the_scan_asked(&running(ScanKind::Quick, true), &asked(ScanKind::Quick, &["a"])));
+        assert!(!is_the_scan_asked(&running(ScanKind::Quick, false), &asked(ScanKind::Quick, &["a"])), "everything, not the folder");
+        assert!(is_the_scan_asked(&running(ScanKind::Quick, false), &asked(ScanKind::Quick, &[""])), "one library's root: Go scans everything");
+        assert!(is_the_scan_asked(&ScanStatus { scanning: true, ..ScanStatus::default() }, &asked(ScanKind::Full, &[])), "a kind Go does not say");
     }
 
     #[test]

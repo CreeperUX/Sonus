@@ -564,7 +564,15 @@ impl Config {
         };
         let mirror = crate::mirror::Settings::from_env(var)?;
         let renditions = crate::renditions::Settings::from_env(var)?;
-        let mut seen: Vec<Seen> = SHOWN_SETTINGS.iter().map(|name| nd.seen(name)).collect();
+        let mut seen: Vec<Seen> = SHOWN_SETTINGS
+            .iter()
+            .map(|name| match *name {
+                // shown under the current name, read as `get_renamed` reads it (the old name when only it is set)
+                "extauth.trustedsources" => nd.seen_renamed(name, "reverseproxywhitelist"),
+                "extauth.userheader" => nd.seen_renamed(name, "reverseproxyuserheader"),
+                _ => nd.seen(name),
+            })
+            .collect();
         seen.extend(SHOWN_SONUS_SETTINGS.iter().map(|name| match get(var, name) {
             Some(value) => Seen { name, value: (!SECRET_SETTINGS.contains(name)).then_some(value), source: Source::Environment },
             None => Seen { name, value: None, source: Source::Default },
@@ -655,6 +663,17 @@ impl Navidrome<'_> {
         };
         let value = if SECRET_SETTINGS.contains(&name) { None } else { value };
         Seen { name, value, source }
+    }
+
+    /// `seen` of a renamed setting, as `get_renamed` finds it: the old name's when the current one is set nowhere and
+    /// the old one is, under the current name.
+    fn seen_renamed(&self, name: &'static str, old: &'static str) -> Seen {
+        let current = self.seen(name);
+        if current.source != Source::Default {
+            return current;
+        }
+        let before = self.seen(old);
+        if before.source == Source::Default { current } else { Seen { name, ..before } }
     }
 
     /// A yes-or-no setting, as Go's `strconv.ParseBool` reads the environment's text; in the file, a TOML boolean.
@@ -821,6 +840,51 @@ mod tests {
 
     fn env(c: &Config) -> HashMap<String, String> {
         c.navidrome.as_ref().unwrap().env.iter().cloned().collect()
+    }
+
+    #[test]
+    fn the_settings_page_sees_each_value_and_its_source_and_never_a_secret() {
+        let c = load(
+            &[
+                ("ND_PASSWORDENCRYPTIONKEY", "the-key-itself"),
+                ("SONUS_R2_SECRET_ACCESS_KEY", "r2-secret-itself"),
+                ("SONUS_R2_BUCKET", "bucket-name"),
+                ("SONUS_R2_ENDPOINT", "http://127.0.0.1:9000"),
+                ("SONUS_R2_ACCESS_KEY_ID", "key-id-itself"),
+                ("ND_SESSIONTIMEOUT", "24h"),
+                ("ND_REVERSEPROXYUSERHEADER", "X-Old-User"),
+                ("SONUS_RENDITIONS_CONCURRENCY", "4"),
+            ],
+            &["--datafolder", "/flag/data"],
+            Some(
+                "AuthRequestLimit = 9
+Scanner.Schedule = \"@every 1h\"
+EnableUserEditing = false
+",
+            ),
+        )
+        .unwrap();
+        let seen = |name: &str| c.seen.iter().find(|s| s.name == name).cloned().unwrap_or_else(|| panic!("{name}"));
+        let all = format!("{:?}", c.seen);
+        for secret in ["the-key-itself", "r2-secret-itself", "bucket-name", "key-id-itself"] {
+            assert!(!all.contains(secret), "{secret} in {all}");
+        }
+        assert_eq!(seen("passwordencryptionkey"), Seen { name: "passwordencryptionkey", value: None, source: Source::Environment });
+        assert_eq!(seen("SONUS_R2_SECRET_ACCESS_KEY").source, Source::Environment);
+        assert_eq!(seen("SONUS_R2_ACCESS_KEY_ID"), Seen { name: "SONUS_R2_ACCESS_KEY_ID", value: None, source: Source::Environment });
+        assert_eq!(seen("SONUS_R2_UPLOAD_RATE"), Seen { name: "SONUS_R2_UPLOAD_RATE", value: None, source: Source::Default });
+        assert_eq!((seen("sessiontimeout").value.as_deref(), seen("sessiontimeout").source), (Some("24h"), Source::Environment));
+        assert_eq!((seen("authrequestlimit").value.as_deref(), seen("authrequestlimit").source), (Some("9"), Source::File));
+        assert_eq!((seen("scanner.schedule").value.as_deref(), seen("scanner.schedule").source), (Some("@every 1h"), Source::File));
+        assert_eq!((seen("enableuserediting").value.as_deref(), seen("enableuserediting").source), (Some("false"), Source::File));
+        assert_eq!((seen("datafolder").value.as_deref(), seen("datafolder").source), (Some("/flag/data"), Source::CommandLine));
+        assert_eq!(
+            (seen("extauth.userheader").value.as_deref(), seen("extauth.userheader").source),
+            (Some("X-Old-User"), Source::Environment),
+            "the old name, as read"
+        );
+        assert_eq!((seen("SONUS_RENDITIONS_CONCURRENCY").value.as_deref(), seen("SONUS_RENDITIONS_CONCURRENCY").source), (Some("4"), Source::Environment));
+        assert_eq!((seen("loglevel").value, seen("loglevel").source), (None, Source::Default));
     }
 
     #[test]

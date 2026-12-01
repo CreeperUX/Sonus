@@ -12,7 +12,6 @@ use super::Fault;
 use crate::config::{SECRET_SETTINGS, Seen, Source, TwoFactor};
 use crate::db::Db;
 use crate::library::playing::NowPlaying;
-use crate::scan::ADMIN_CLIENT;
 
 /// What the overview says about the server beyond its database.
 #[derive(Debug, Clone)]
@@ -95,7 +94,7 @@ pub fn stats(db: &Db) -> Result<Value, Fault> {
             "artists": count("SELECT count(*) FROM artist WHERE missing = 0")?,
             "playlists": count("SELECT count(*) FROM playlist")?,
             "missingFiles": count("SELECT count(*) FROM media_file WHERE missing = 1")?,
-            "players": conn.query_row("SELECT count(*) FROM player WHERE client != ?1", [ADMIN_CLIENT], |r| r.get::<_, i64>(0))?,
+            "players": count(&format!("SELECT count(*) FROM player AS p WHERE NOT {}", super::players::SCAN_PLAYER))?,
         }))
     })?;
     Ok(stats)

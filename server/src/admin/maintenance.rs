@@ -15,7 +15,6 @@
 //! Deliberate differences from Navidrome, each with its reason:
 //! - `ids` given but empty deletes nothing (Navidrome's service would take an empty list for "all of them"; its HTTP
 //!   handler never passes one);
-//! - when nothing was deleted the GC does not run (the caller's contract);
 //! - an uploaded artist image is removed only when it is a plain file directly inside `<DataFolder>/artwork/artist`
 //!   (Navidrome `os.Remove`s whatever path the stored name makes);
 //! - the album-level tags are the default mappings' (`Tags.*.Album` overrides in Navidrome's config are not read here).
@@ -63,8 +62,8 @@ const ARTIST_BATCH: usize = 1000;
 /// Go's `maintenanceService.deleteMissing` up to the GC: the affected album ids (`getAffectedAlbumIDs`), then the
 /// delete of `media_file` rows with `missing = 1` (all of them when `ids` is None, else `missing = 1 AND id IN ids`)
 /// in one write transaction, then Go's `SQLStore.GC` step by step (each step its own short transaction, as Go runs
-/// them; Go stops at the first failing step and returns its error). When nothing was deleted, return
-/// Ok(Deleted { deleted: 0, .. }) without running the GC.
+/// them; Go stops at the first failing step and returns its error). The GC runs when nothing was deleted too, as in
+/// Go: a request retried after a GC that failed half way finishes it.
 pub fn delete_missing(db: &Db, ids: Option<&[String]>, data_folder: &Path) -> Result<Deleted, DbError> {
     if ids.is_some_and(<[String]>::is_empty) {
         return Ok(Deleted::default());
@@ -78,9 +77,6 @@ pub fn delete_missing(db: &Db, ids: Option<&[String]>, data_folder: &Path) -> Re
         }
     };
     let deleted = db.write_blocking(|tx| delete_missing_rows(tx, ids)).inspect_err(|e| error!(error = %e, ?ids, "Error deleting missing tracks from DB"))?;
-    if deleted == 0 {
-        return Ok(Deleted { deleted: 0, album_ids });
-    }
     gc(db, data_folder).inspect_err(|e| error!(error = %e, "Error running GC after deleting missing tracks"))?;
     Ok(Deleted { deleted, album_ids })
 }
@@ -1326,11 +1322,13 @@ CREATE TRIGGER media_file_fts_au AFTER UPDATE ON media_file WHEN OLD.title IS NO
     }
 
     #[test]
-    fn nothing_deleted_runs_no_gc() {
+    fn nothing_deleted_still_runs_the_gc_as_go_does() {
         let (dir, db) = fixture("nothing");
-        assert_eq!(delete_missing(&db, Some(&ids(&["a2"])), &dir).unwrap(), Deleted::default());
         assert_eq!(delete_missing(&db, Some(&[]), &dir).unwrap(), Deleted::default(), "an empty list is not \"all\"");
-        assert_eq!(one::<i64>(&db, "SELECT count(*) FROM album WHERE id = 'E'"), 1, "the trackless album is still there: no GC ran");
+        assert_eq!(one::<i64>(&db, "SELECT count(*) FROM album WHERE id = 'E'"), 1, "an empty list does nothing at all");
+        let none = delete_missing(&db, Some(&ids(&["a2"])), &dir).unwrap();
+        assert_eq!(none.deleted, 0, "a song that is there is not deleted");
+        assert_eq!(one::<i64>(&db, "SELECT count(*) FROM album WHERE id = 'E'"), 0, "the GC ran all the same: the trackless album is gone");
         assert_eq!(one::<i64>(&db, "SELECT count(*) FROM media_file WHERE missing = 1"), 2);
         let _ = fs::remove_dir_all(&dir);
     }

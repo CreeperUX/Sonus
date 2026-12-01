@@ -176,8 +176,17 @@ test('Rust /sonus/v1 step 2 writes read back identically through Go /api, and no
   assert.equal(goExport.status, 200, goExport.text);
   assert.equal(await ourExport.text(), goExport.text, 'the M3U8 Go exports, byte for byte');
   assert.equal(ourExport.headers.get('content-disposition'), goExport.headers.get('content-disposition'));
+  // a smart playlist renamed: Go still loads it, its rules as they were
   const smart = rust.manifest.ids['playlist.smart'];
-  assert.equal((await sonus(rust.url, 'PATCH', `/playlists/${smart}`, { token: adminToken, body: { name: 'x' } })).status, 409, 'a smart playlist\'s rules are not rewritten');
+  const goSmart0 = await goPl(smart);
+  const renamedSmart = await sonus(rust.url, 'PATCH', `/playlists/${smart}`, { token: adminToken, body: { name: 'Smart renamed', comment: 'by Rust' } });
+  assert.equal(renamedSmart.status, 200, renamedSmart.text);
+  assert.equal(renamedSmart.json.isSmart, true);
+  const goSmart1 = await goPl(smart);
+  assert.equal(goSmart1.name, 'Smart renamed');
+  assert.equal(goSmart1.comment, 'by Rust');
+  assert.deepEqual(goSmart1.rules, goSmart0.rules, 'the rules Go reads are the same');
+  assert.notEqual(goSmart1.updatedAt, goSmart0.updatedAt);
   assert.equal((await sonus(rust.url, 'DELETE', `/playlists/${own}`, { token: adminToken })).status, 204);
   assert.equal((await goApi(rust.navidrome, `/playlist/${own}`, goToken)).status, 404);
 

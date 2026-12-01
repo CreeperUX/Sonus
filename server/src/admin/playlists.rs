@@ -45,7 +45,39 @@ pub const PLAYLIST_SORTS: &[(&str, &str)] = &[
 pub const DEFAULT_PLAYLIST_SORT: &str = "pl.name COLLATE NOCASE";
 
 const COLUMNS: &str = "pl.id, pl.name, pl.comment, pl.owner_id, coalesce(u.user_name, ''), pl.public, pl.song_count, pl.duration, pl.size, \
-                       pl.path, pl.sync, coalesce(length(pl.rules), 0) > 0, pl.created_at, pl.updated_at";
+                       pl.path, pl.sync, CAST(pl.rules AS BLOB), pl.created_at, pl.updated_at";
+
+/// What a playlist's `rules` are, as Navidrome reads them (`dbPlaylist.PostScan`, `criteria.UnmarshalJSON`,
+/// `Playlist.IsSmartPlaylist`). Navidrome writes them as the bytes `json.Marshal` gives (a blob); older rows may hold
+/// text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rules {
+    /// None, empty, or JSON `null`: not a smart playlist.
+    None,
+    /// A top-level `all` or `any` with rules in it: a smart playlist.
+    Smart,
+    /// Something Navidrome cannot read (it fails to load the playlist).
+    Unreadable,
+}
+
+pub fn rules_kind(raw: Option<&[u8]>) -> Rules {
+    let Some(raw) = raw.filter(|r| !r.is_empty()) else { return Rules::None };
+    match serde_json::from_slice::<Value>(raw) {
+        Ok(Value::Null) => Rules::None,
+        Ok(Value::Object(map)) => {
+            let rules = |key: &str| map.get(key).and_then(Value::as_array).is_some_and(|list| !list.is_empty());
+            // both at the top is refused by Go, as is neither with rules
+            if map.contains_key("all") && map.contains_key("any") {
+                Rules::Unreadable
+            } else if rules("any") || rules("all") {
+                Rules::Smart
+            } else {
+                Rules::Unreadable
+            }
+        }
+        _ => Rules::Unreadable,
+    }
+}
 
 const FROM: &str = "FROM playlist pl LEFT JOIN user u ON u.id = pl.owner_id";
 
@@ -62,7 +94,7 @@ fn playlist_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "size": r.get::<_, i64>(8)?,
         "path": r.get::<_, String>(9)?,
         "sync": r.get::<_, bool>(10)?,
-        "isSmart": r.get::<_, bool>(11)?,
+        "isSmart": rules_kind(r.get::<_, Option<Vec<u8>>>(11)?.as_deref()) == Rules::Smart,
         "createdAt": time_json(r.get(12)?),
         "updatedAt": time_json(r.get(13)?),
     }))
@@ -154,8 +186,7 @@ struct Current {
     public: bool,
     path: String,
     sync: bool,
-    /// Its rules: a smart playlist (Navidrome stores them as JSONB, a blob, or as text; none is NULL).
-    smart: bool,
+    rules: Rules,
 }
 
 /// `updatePlaylistEntity` for an admin.
@@ -173,13 +204,13 @@ pub fn update_playlist(db: &Db, id: &str, change: PlaylistChange) -> Result<Valu
         NotFound,
         NoFile,
         NoOwner,
-        Smart,
+        Unreadable,
     }
 
     let outcome = db.write_blocking_if(
         move |tx| {
             let current: Option<Current> = tx
-                .query_row("SELECT name, comment, owner_id, public, path, sync, coalesce(length(rules), 0) > 0 FROM playlist WHERE id = ?1", [&id], |r| {
+                .query_row("SELECT name, comment, owner_id, public, path, sync, CAST(rules AS BLOB) FROM playlist WHERE id = ?1", [&id], |r| {
                     Ok(Current {
                         name: r.get(0)?,
                         comment: r.get(1)?,
@@ -187,11 +218,15 @@ pub fn update_playlist(db: &Db, id: &str, change: PlaylistChange) -> Result<Valu
                         public: r.get(3)?,
                         path: r.get(4)?,
                         sync: r.get(5)?,
-                        smart: r.get(6)?,
+                        rules: rules_kind(r.get::<_, Option<Vec<u8>>>(6)?.as_deref()),
                     })
                 })
                 .optional()?;
             let Some(current) = current else { return Ok(Outcome::NotFound) };
+            // Navidrome cannot load such a playlist at all (its every change fails): nor is it changed here
+            if current.rules == Rules::Unreadable {
+                return Ok(Outcome::Unreadable);
+            }
             // a playlist that is not a file's cannot sync with one (Go would leave it quietly: here it is said)
             if sync == Some(true) && current.path.is_empty() {
                 return Ok(Outcome::NoFile);
@@ -208,16 +243,16 @@ pub fn update_playlist(db: &Db, id: &str, change: PlaylistChange) -> Result<Valu
             let sync_changes = sync.is_some_and(|s| !current.path.is_empty() && s != current.sync);
             if name_changed || comment_changed || owner_changed {
                 // `applyContentUpdate`: the repository's whole Put
-                if current.smart {
-                    // Go's Put writes a smart playlist's rules back as it marshals them: not done here
-                    return Ok(Outcome::Smart);
-                }
                 let next_name = if name_changed { name.clone().unwrap_or_default() } else { current.name.clone() };
                 let next_comment = if comment_changed { comment.clone().unwrap_or_default() } else { current.comment.clone() };
                 let next_owner = if owner_changed { owner_id.clone().unwrap_or_default() } else { current.owner_id.clone() };
                 let next_public = public.unwrap_or(current.public);
                 let next_sync = if sync_changes { sync.unwrap_or(current.sync) } else { current.sync };
-                put_playlist(tx, &id, &next_name, &next_comment, &next_owner, next_public, next_sync)?;
+                if current.rules == Rules::Smart {
+                    put_smart_playlist(tx, &id, &next_name, &next_comment, &next_owner, next_public, next_sync)?;
+                } else {
+                    put_playlist(tx, &id, &next_name, &next_comment, &next_owner, next_public, next_sync)?;
+                }
             } else {
                 // `applyFlagsOnly`: only the flags that change, `updated_at` left alone
                 let mut sets: Vec<&str> = Vec::new();
@@ -244,7 +279,7 @@ pub fn update_playlist(db: &Db, id: &str, change: PlaylistChange) -> Result<Valu
         Outcome::NotFound => Err(Fault::NotFound("Playlist not found")),
         Outcome::NoFile => Err(Fault::Validation("sync", "Only a playlist imported from a file can sync with it".into())),
         Outcome::NoOwner => Err(Fault::Validation("ownerId", "No such user".into())),
-        Outcome::Smart => Err(Fault::Conflict("smart_playlist", "A smart playlist's name, comment and owner are changed in its file".into())),
+        Outcome::Unreadable => Err(Fault::Conflict("unreadable_rules", "This playlist's rules cannot be read (Navidrome cannot load it either)".into())),
     }
 }
 
@@ -290,6 +325,18 @@ fn put_playlist(conn: &Connection, id: &str, name: &str, comment: &str, owner_id
         ],
     )?;
     refresh_counters(conn, id)
+}
+
+/// `playlistRepository.Put` of a smart playlist that is there: every column back but its counters (`PostMapArgs`
+/// drops `song_count`, `duration` and `size`: the evaluation owns them), its rules as they are stored (Go writes them
+/// back as `json.Marshal` gives them, the bytes it stored them as), `updated_at` now; no `refreshCounters` (Go returns
+/// before it for a smart playlist).
+fn put_smart_playlist(conn: &Connection, id: &str, name: &str, comment: &str, owner_id: &str, public: bool, sync: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE playlist SET id = ?1, name = ?2, comment = ?3, owner_id = ?4, public = ?5, sync = ?6, updated_at = ?7 WHERE id = ?1",
+        params![id, name, comment, owner_id, public, sync, gotime::now_local()],
+    )?;
+    Ok(())
 }
 
 /// `refreshCounters`: the playlist's length, size and number of songs from its tracks that are there (Navidrome

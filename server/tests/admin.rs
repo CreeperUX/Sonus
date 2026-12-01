@@ -92,6 +92,10 @@ struct FakeScanner {
     scanning: AtomicBool,
     count: AtomicU64,
     last_scan: Mutex<String>,
+    /// The running (or last) scan's type, as Go words it; "quick" before any.
+    scan_type: Mutex<String>,
+    /// Navidrome's folder watcher starts its own quick scan just before a `startScan` arrives (which Go then drops).
+    watcher_wins: AtomicBool,
     /// Each `/rest` request: its path and query, and the user header the gateway sent with it.
     calls: Mutex<Vec<(String, Option<String>)>>,
 }
@@ -100,7 +104,7 @@ impl FakeScanner {
     fn answer(&self) -> String {
         json!({ "subsonic-response": { "status": "ok", "version": "1.16.1", "type": "navidrome", "serverVersion": "0.64.2", "openSubsonic": true,
             "scanStatus": { "scanning": self.scanning.load(Ordering::SeqCst), "count": self.count.load(Ordering::SeqCst), "folderCount": 2,
-                "lastScan": self.last_scan.lock().unwrap().clone(), "scanType": "quick", "elapsedTime": 1_500_000_000i64 } } })
+                "lastScan": self.last_scan.lock().unwrap().clone(), "scanType": self.scan_type.lock().unwrap().clone(), "elapsedTime": 1_500_000_000i64 } } })
         .to_string()
     }
 
@@ -126,7 +130,7 @@ fn seed(conn: &Connection) {
          INSERT INTO playlist (id, name, comment, duration, song_count, public, created_at, updated_at, path, sync, size, owner_id, imported_hash)
             VALUES ('pl-file', 'Road Trip', 'from a file', 399.9, 2, 0, '2026-11-01 10:00:00+01:00', '2026-11-01 10:00:00+01:00', '/music/Road Trip.m3u', 1, 2000, 'id-alice', 'h1'),
                    ('pl-mine', 'Mine', '', 0, 0, 1, '2026-11-01 10:00:00+01:00', '2026-11-01 10:00:00+01:00', '', 0, 0, 'id-root', '');
-         INSERT INTO playlist (id, name, comment, owner_id, created_at, updated_at, rules) VALUES ('pl-smart', 'Smart', '', 'id-root', '2026-11-01 10:00:00+01:00', '2026-11-01 10:00:00+01:00', CAST('{\"all\":[]}' AS BLOB));
+         INSERT INTO playlist (id, name, comment, owner_id, created_at, updated_at, rules) VALUES ('pl-smart', 'Smart', '', 'id-root', '2026-11-01 10:00:00+01:00', '2026-11-01 10:00:00+01:00', CAST('{\"all\":[{\"is\":{\"loved\":true}}]}' AS BLOB));
          INSERT INTO playlist_tracks (id, playlist_id, media_file_id) VALUES (1, 'pl-file', 's-2'), (2, 'pl-file', 'm-1'), (3, 'pl-file', 's-1');
          INSERT INTO player (id, name, user_agent, user_id, client, ip, last_seen, max_bit_rate, transcoding_id, report_real_path, scrobble_enabled)
             VALUES ('p-alice', 'DSub [Phone]', 'DSub/5', 'id-alice', 'DSub', '10.0.0.2', '2026-11-30 10:00:00+01:00', 128, 'tc-mp3', 0, 1),
@@ -163,6 +167,7 @@ async fn world(options: Options) -> World {
     let reached = Arc::new(AtomicUsize::new(0));
     let scanner = Arc::new(FakeScanner::default());
     *scanner.last_scan.lock().unwrap() = "2026-11-30T09:00:00.5+01:00".into();
+    *scanner.scan_type.lock().unwrap() = "quick".into();
     let (counter, fake) = (reached.clone(), scanner.clone());
     let navidrome = upstream(move |req: Request<Incoming>| {
         let (counter, fake) = (counter.clone(), fake.clone());
@@ -182,6 +187,13 @@ async fn world(options: Options) -> World {
                     let refused = json!({ "subsonic-response": { "status": "failed", "version": "1.16.1", "error": { "code": 70, "message": "Library with ID 99 not found" } } });
                     return Response::new(full(refused.to_string()));
                 }
+                let asked = if fake.watcher_wins.load(Ordering::SeqCst) {
+                    "quick".to_string()
+                } else {
+                    let kind = if path_and_query.contains("fullScan=true") { "full" } else { "quick" };
+                    if path_and_query.contains("target=") { format!("{kind}-selective") } else { kind.to_string() }
+                };
+                *fake.scan_type.lock().unwrap() = asked;
                 fake.scanning.store(true, Ordering::SeqCst);
             }
             Response::new(full(fake.answer()))
@@ -1395,6 +1407,20 @@ async fn scans_are_started_and_watched_through_navidromes_subsonic_methods() {
     assert_eq!(status, StatusCode::ACCEPTED);
     let (path, _) = w.scanner.calls_to("startScan").last().cloned().unwrap();
     assert!(path.contains("fullScan=true") && path.contains("target=1%3AThe%20Artist%2FFirst%20%26%20Co"), "{path}");
+
+    // the folder watcher's quick scan began first and Go dropped the full one asked for: said so, not "started"
+    w.scanner.scanning.store(false, Ordering::SeqCst);
+    w.scanner.watcher_wins.store(true, Ordering::SeqCst);
+    let (status, _, res) = w.call(Method::POST, "/scan", Some(json!({ "full": true })), &root).await;
+    assert_eq!((status, res["code"].as_str()), (StatusCode::CONFLICT, Some("scan_in_progress")), "{res}");
+
+    // two at once: one starts, the other is told one runs
+    w.scanner.scanning.store(false, Ordering::SeqCst);
+    w.scanner.watcher_wins.store(false, Ordering::SeqCst);
+    let (a, b) = tokio::join!(w.call(Method::POST, "/scan", Some(json!({})), &root), w.call(Method::POST, "/scan", Some(json!({})), &root));
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::ACCEPTED, StatusCode::CONFLICT]);
     assert_eq!(w.reached.load(Ordering::SeqCst), 0);
 }
 
@@ -1565,8 +1591,23 @@ async fn playlists_are_listed_changed_exported_and_deleted_as_go_writes_them() {
     assert_eq!((status, res["field"].as_str()), (StatusCode::BAD_REQUEST, Some("sync")));
     let (status, _, res) = w.call(Method::PATCH, "/playlists/pl-mine", Some(json!({ "ownerId": "id-nobody" })), &root).await;
     assert_eq!((status, res["field"].as_str()), (StatusCode::BAD_REQUEST, Some("ownerId")));
-    let (status, _, res) = w.call(Method::PATCH, "/playlists/pl-smart", Some(json!({ "name": "Clever" })), &root).await;
-    assert_eq!((status, res["code"].as_str()), (StatusCode::CONFLICT, Some("smart_playlist")));
+    // a smart playlist: renamed and given away as Go's Put writes it (its counters and rules left as they are)
+    w.conn().execute("UPDATE playlist SET song_count = 7, duration = 70, size = 700 WHERE id = 'pl-smart'", []).unwrap();
+    let smart_before = w.updated_at("playlist", "pl-smart");
+    let (status, _, p) = w.call(Method::PATCH, "/playlists/pl-smart", Some(json!({ "name": "Clever", "ownerId": "id-alice" })), &root).await;
+    assert_eq!(status, StatusCode::OK, "{p}");
+    assert_eq!(
+        (p["name"].as_str(), p["ownerId"].as_str(), p["isSmart"].as_bool(), p["songCount"].as_i64()),
+        (Some("Clever"), Some("id-alice"), Some(true), Some(7))
+    );
+    assert_ne!(w.updated_at("playlist", "pl-smart"), smart_before);
+    let (rules, size): (Vec<u8>, i64) =
+        w.conn().query_row("SELECT rules, size FROM playlist WHERE id = 'pl-smart'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((rules.as_slice(), size), (br#"{"all":[{"is":{"loved":true}}]}"#.as_slice(), 700));
+    // rules Navidrome cannot read: it cannot load the playlist, nor is it changed here
+    w.conn().execute("UPDATE playlist SET rules = 'not json' WHERE id = 'pl-smart'", []).unwrap();
+    let (status, _, res) = w.call(Method::PATCH, "/playlists/pl-smart", Some(json!({ "public": true })), &root).await;
+    assert_eq!((status, res["code"].as_str()), (StatusCode::CONFLICT, Some("unreadable_rules")));
     assert_eq!(w.call(Method::PATCH, "/playlists/nope", Some(json!({ "public": true })), &root).await.0, StatusCode::NOT_FOUND);
 
     // a name and an owner: Go's whole Put, updated_at now and the counters from the tracks (missing ones count, as in Go)

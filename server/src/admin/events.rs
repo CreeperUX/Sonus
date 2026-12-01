@@ -2,13 +2,16 @@
 //! read with `fetch()` and the session token in `X-ND-Authorization` (never `?jwt=`: `EventSource` cannot send the
 //! header, which is the point).
 //!
-//! - First `serverInfo`, then `scanStatus` and `libraryUpdated` from scan control (`scan.rs`), `nowPlaying` when the
+//! - First `serverInfo`, then `scanStatus` and `libraryUpdated` from scan control (`scan.rs`; `libraryUpdated` carries
+//!   the library row's totals, which Navidrome's scans refresh: after missing files are deleted they are the last
+//!   scan's, as `GET /library` shows them; `GET /system` counts live), `nowPlaying` when the
 //!   number of things playing changes (looked at once a second, so at most one a second), `resourceChanged` after
 //!   each admin write, `sessionRevoked` (then the stream ends) when the stream's user is deleted, demoted or has their
 //!   password changed, `resync` when the stream fell behind and events were lost; a `: keepalive` comment after 20 s
 //!   without anything else.
-//! - Every 60 s the user is looked up again (there, still an admin, same `token_epoch`); otherwise `sessionRevoked`
-//!   and the end.
+//! - Every 60 s the user is looked up again (there, still an admin, same `token_epoch`), and the session's time checked
+//!   (a stream lives no longer than the session it opened with, renewed by its answer: `SessionTimeout`); otherwise
+//!   `sessionRevoked` (`deleted`, `demoted`, `password_changed`, `expired`) and the end.
 //! - At most 8 streams per user and 64 in all (429 `too_many_streams`). A client that does not read for 30 s is
 //!   dropped; one that reads slowly loses events (bounded queues) and is told to `resync`.
 
@@ -104,6 +107,8 @@ impl Hub {
 pub struct Watcher {
     pub user_id: String,
     pub token_epoch: i64,
+    /// When the session the stream opened with (renewed by its answer) runs out (Unix seconds): the stream ends then.
+    pub expires_at: i64,
 }
 
 /// What a stream reads from.
@@ -148,8 +153,11 @@ fn library_updated(db: &Db) -> Option<Value> {
     super::library::library_update_json(db).ok()
 }
 
-/// Whether the user may still watch: there, an admin, the token's epoch.
+/// Whether the user may still watch: the session not run out, the user there, an admin, the token's epoch.
 fn still_admin(db: &Db, watcher: &Watcher) -> Option<&'static str> {
+    if chrono::Utc::now().timestamp() >= watcher.expires_at {
+        return Some("expired");
+    }
     let row: Result<Option<(bool, i64)>, _> = db.read_blocking(|conn| {
         conn.query_row("SELECT is_admin, token_epoch FROM user WHERE id = ?1", [&watcher.user_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()
     });
@@ -237,7 +245,7 @@ async fn run(sources: Sources, watcher: Watcher, slot: Slot, tx: mpsc::Sender<By
             }
             _ = recheck.tick() => {
                 let db = sources.db.clone();
-                let who = Watcher { user_id: watcher.user_id.clone(), token_epoch: watcher.token_epoch };
+                let who = Watcher { user_id: watcher.user_id.clone(), token_epoch: watcher.token_epoch, expires_at: watcher.expires_at };
                 match tokio::task::spawn_blocking(move || still_admin(&db, &who)).await.ok().flatten() {
                     Some(reason) => {
                         let _ = put(&tx, frame("sessionRevoked", &json!({ "reason": reason }))).await;

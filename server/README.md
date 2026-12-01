@@ -870,7 +870,7 @@ answers JSON errors as `{ error, code }`; `SECURITY.md` has the rules. Lists tak
 | `GET /now-playing` | admins | what plays now, everyone's |
 | `GET /system` | admins | version, uptime, counts, the scan, the built-in transcodings |
 | `GET /config` | admins | the settings in force and where each came from, read only; secrets only as "set" |
-| `GET /events` | admins | server-sent events: `serverInfo`, `scanStatus`, `libraryUpdated`, `nowPlaying`, `resourceChanged`, `sessionRevoked`, `resync` |
+| `GET /events` | admins | server-sent events: `serverInfo`, `scanStatus`, `libraryUpdated` (the library row's totals, as scans leave them), `nowPlaying`, `resourceChanged`, `sessionRevoked`, `resync` |
 
 Scan control (`src/scan.rs`) is the `ScanController` contract phase 7's scanner implements too. Until then
 `GoScanController` drives Navidrome's own scanner through `/rest/startScan` and `/rest/getScanStatus` on the loopback,
@@ -1055,6 +1055,21 @@ These start this server as its image runs it: `cargo run`, which starts Navidrom
 database.
 
 ## Checked against the real Navidrome
+
+### The management API, step 2 (phase 6, 6b), 2026-12-01
+
+Windows on ARM, Navidrome 0.64.2-sonus.10 on a fresh copy of the golden database, `cargo run` (a debug build) in
+front of it (`tools/contract/admin-step2.test.mjs`): the library renamed here, read back by Navidrome's `/api/library`
+at once with its path untouched; Navidrome's scan status shown as Navidrome's own `getScanStatus` gives it, a scan
+started here run by Navidrome (its `lastScan` then the same on both), its `sonus-admin` player registered and hidden;
+a player's name, `reportRealPath` and an old transcoding cleared, read back by `/api/player` with the rest of the row
+unchanged, then deleted; a playlist's flag changed without its `updatedAt` moving, its name, comment and owner
+changed with it moving, its M3U8 export byte for byte Navidrome's (and its `Content-Disposition`), a smart one
+refused, the playlist deleted; two songs marked missing listed as `/api/missing` lists them, deleted (one by id, one
+with all), the album left empty gone from `/api/album`, the other recomputed by the background refresh to one song
+fewer, `/api/missing` empty; no `/sonus/v1` request in Navidrome's log. Deleting missing files and the clean-up after
+it were also compared table by table with Navidrome's own `DELETE /api/missing` on two copies of the golden database
+(seven files, two albums, a bookmark, annotations, an uploaded artist image): no row differed.
 
 ### Players registered here (phase 5, part 4), 2026-11-26
 

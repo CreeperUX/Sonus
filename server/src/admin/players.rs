@@ -18,9 +18,15 @@ use super::Fault;
 use super::library::time_json;
 use super::query::{Order, Page, like_contains};
 use crate::db::Db;
-use crate::scan::ADMIN_CLIENT;
 
 const MAX_NAME_CHARS: usize = 255;
+
+/// The players the gateway's own scan requests register (`scan.rs`): client `sonus-admin`, no user agent (the
+/// gateway sends none, and Navidrome names a player's browser after it), an admin's. Hidden and not changed here.
+/// Anyone may call their client `sonus-admin`; a player of a non-admin's, or one with a browser, still shows.
+/// (`p`: the `player` table's alias in every statement here.)
+pub const SCAN_PLAYER: &str =
+    "(p.client = 'sonus-admin' AND coalesce(p.user_agent, '') = '' AND EXISTS (SELECT 1 FROM user a WHERE a.id = p.user_id AND a.is_admin))";
 
 pub const PLAYER_SORTS: &[(&str, &str)] = &[
     ("name", "p.name COLLATE NOCASE"),
@@ -83,8 +89,8 @@ pub fn list_players(
             _ => Some(viewer.user_id.to_string()),
         }
     };
-    let mut conditions = vec!["p.client != ?".to_string()];
-    let mut args: Vec<SqlValue> = vec![ADMIN_CLIENT.to_string().into()];
+    let mut conditions = vec![format!("NOT {SCAN_PLAYER}")];
+    let mut args: Vec<SqlValue> = Vec::new();
     if let Some(owner) = owner {
         conditions.push("p.user_id = ?".into());
         args.push(owner.into());
@@ -133,7 +139,7 @@ impl PlayerChange {
 
 /// Whether the player is there, and whose (`sonus-admin` players are not shown, so not there either).
 fn owner_of(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
-    conn.query_row("SELECT user_id FROM player WHERE id = ?1 AND client != ?2", params![id, ADMIN_CLIENT], |r| r.get(0)).optional()
+    conn.query_row(&format!("SELECT p.user_id FROM player AS p WHERE p.id = ?1 AND NOT {SCAN_PLAYER}"), [id], |r| r.get(0)).optional()
 }
 
 /// Navidrome's `updateOwned`: the named columns of the player, by id and, for a non-admin, by owner in the same
@@ -180,18 +186,17 @@ pub fn update_player(db: &Db, viewer: &Viewer, id: &str, change: PlayerChange) -
     let outcome = db.write_blocking_if(
         move |tx| {
             // a non-admin's write is held to their own players in the statement itself
-            let mut filter = "id = ? AND client != ?".to_string();
+            let mut filter = format!("p.id = ? AND NOT {SCAN_PLAYER}");
             args.push(id.clone().into());
-            args.push(ADMIN_CLIENT.to_string().into());
             if !is_admin {
-                filter.push_str(" AND user_id = ?");
+                filter.push_str(" AND p.user_id = ?");
                 args.push(viewer_id.clone().into());
             }
             let changed = if sets.is_empty() {
                 // nothing to change: what there is, under the same rule
-                tx.query_row(&format!("SELECT count(*) FROM player WHERE {filter}"), params_from_iter(args.iter()), |r| r.get::<_, i64>(0))? as usize
+                tx.query_row(&format!("SELECT count(*) FROM player AS p WHERE {filter}"), params_from_iter(args.iter()), |r| r.get::<_, i64>(0))? as usize
             } else {
-                tx.execute(&format!("UPDATE player SET {} WHERE {filter}", sets.join(", ")), params_from_iter(args.iter()))?
+                tx.execute(&format!("UPDATE player AS p SET {} WHERE {filter}", sets.join(", ")), params_from_iter(args.iter()))?
             };
             if changed == 0 {
                 return Ok(if owner_of(tx, &id)?.is_some() { Outcome::NotYours } else { Outcome::NotFound });
@@ -220,9 +225,9 @@ pub fn delete_player(db: &Db, viewer: &Viewer, id: &str) -> Result<(), Fault> {
     let outcome = db.write_blocking_if(
         move |tx| {
             let deleted = if is_admin {
-                tx.execute("DELETE FROM player WHERE id = ?1 AND client != ?2", params![id, ADMIN_CLIENT])?
+                tx.execute(&format!("DELETE FROM player AS p WHERE p.id = ?1 AND NOT {SCAN_PLAYER}"), [&id])?
             } else {
-                tx.execute("DELETE FROM player WHERE id = ?1 AND client != ?2 AND user_id = ?3", params![id, ADMIN_CLIENT, viewer_id])?
+                tx.execute(&format!("DELETE FROM player AS p WHERE p.id = ?1 AND NOT {SCAN_PLAYER} AND p.user_id = ?2"), params![id, viewer_id])?
             };
             if deleted > 0 {
                 return Ok(Outcome::Deleted);
@@ -235,5 +240,15 @@ pub fn delete_player(db: &Db, viewer: &Viewer, id: &str) -> Result<(), Fault> {
         Outcome::Deleted => Ok(()),
         Outcome::NotFound => Err(Fault::NotFound("Player not found")),
         Outcome::NotYours => Err(Fault::Forbidden("forbidden", "This player is another user's".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hidden_players_are_the_scan_requests_client() {
+        assert!(SCAN_PLAYER.contains(&format!("'{}'", crate::scan::ADMIN_CLIENT)));
     }
 }
