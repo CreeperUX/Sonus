@@ -20,6 +20,7 @@
 //! Ported in part from Navidrome (GPL-3.0), © the Navidrome authors (`server/auth.go`: the authenticator and the
 //! `JWTRefresher`, by way of `auth/mod.rs`).
 
+pub mod maintenance;
 pub mod query;
 pub mod users;
 
