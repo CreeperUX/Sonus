@@ -291,7 +291,8 @@ pub const REAL_PATHS: bool = cfg!(unix);
 ///
 /// `.dff` is not in the frozen Navidrome's own list: it is the one line the data folder's overlay adds
 /// (`server/navidrome-overlay/resources/mime_types.yaml`, `docs/scanner.md` §6.1.1, owner's decision 7). A Navidrome
-/// without that overlay never imports a `.dff`, so no song of that suffix reaches this table there.
+/// without that overlay imports no `.dff`; one that had it and lost it keeps those rows, marked missing (the default
+/// `Scanner.PurgeMissing`), and answers their content type from the system's tables, if they hold `.dff` at all.
 pub fn content_type(suffix: &str) -> Option<&'static str> {
     // Go looks the extension up as written, then lowercased
     Some(match suffix.to_ascii_lowercase().as_str() {
