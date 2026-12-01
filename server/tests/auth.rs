@@ -242,9 +242,13 @@ async fn login_fails_for_an_unknown_user_a_wrong_password_and_a_bad_body() {
         let (status, _, body) = w.send(Request::post("/auth/login").body(full(bad)).unwrap()).await;
         assert_eq!((status, error(&body)), (StatusCode::UNPROCESSABLE_ENTITY, "invalid request payload"), "{bad}");
     }
-    // a body larger than the limit (8 KB) is not read whole: the same refusal
-    let padded = json!({ "username": "alice", "password": "sesame", "padding": "x".repeat(8 << 10) });
-    let (status, _, _) = w.post("/login", padded, "").await;
+    // a body larger than the limit (8 KB) is not read whole: the same refusal. Larger by exactly a byte, which the
+    // refusal has read: bytes left unread when the server closes would have the connection reset before the answer is
+    // read (Windows)
+    let head = r#"{"username":"alice","password":"sesame","padding":""#;
+    let padded = format!("{head}{}\"}}", "x".repeat(sonus_server::auth::MAX_BODY_BYTES + 1 - head.len() - 2));
+    assert_eq!(padded.len(), sonus_server::auth::MAX_BODY_BYTES + 1);
+    let (status, _, _) = w.send(Request::post("/auth/login").header(header::CONTENT_TYPE, "application/json").body(full(padded)).unwrap()).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(w.reached.load(Ordering::SeqCst), 0, "Navidrome is never asked");
 }
