@@ -1191,6 +1191,17 @@ fn step2_admin_calls() -> Vec<(Method, &'static str, Option<Value>)> {
 }
 
 impl World {
+    /// An annotation of an album that is not there: Navidrome's clean-up removes it, so it tells whether one ran.
+    fn seed_orphan(&self) {
+        self.conn()
+            .execute("INSERT INTO annotation (user_id, item_id, item_type, play_count, starred) VALUES ('id-root', 'no-such-album', 'album', 1, 1)", [])
+            .unwrap();
+    }
+
+    fn orphans(&self) -> i64 {
+        self.count("SELECT count(*) FROM annotation WHERE item_id = 'no-such-album'")
+    }
+
     /// The `updated_at` text of a row.
     fn updated_at(&self, table: &str, id: &str) -> Option<String> {
         self.conn().query_row(&format!("SELECT updated_at FROM {table} WHERE id = ?1"), [id], |r| r.get(0)).unwrap()
@@ -1905,6 +1916,8 @@ async fn the_event_streams_renewal_keeps_the_tokens_audience() {
 async fn every_missing_file_delete_waits_for_a_scan_and_takes_the_admins_code() {
     let w = world(Options { policy: TwoFactor::Optional, ..Options::default() }).await;
     let root = w.token_for("root", "toor").await;
+    // what the clean-up removes: it must survive every refused request, and go with the first that is not
+    w.seed_orphan();
     // root with two-step verification (an admin without it under `optional` is asked for none: the other tests)
     database::add_two_factor(&w.conn(), "id-root", true);
     let db = Db::open(&w.database).unwrap();
@@ -1934,6 +1947,18 @@ async fn every_missing_file_delete_waits_for_a_scan_and_takes_the_admins_code() 
     assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2);
     w.scanner.scanning.store(false, Ordering::SeqCst);
 
+    // a scan Go began and did not end (interrupted: its memory says idle, its library row does not): refused alike
+    w.conn().execute("UPDATE library SET last_scan_started_at = '2026-12-01 10:00:00+01:00'", []).unwrap();
+    for body in [json!({ "ids": ["m-2"], "code": early }), json!({ "all": true, "code": early })] {
+        let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(body.clone()), &root).await;
+        assert_eq!((status, res["code"].as_str()), (StatusCode::CONFLICT, Some("scan_in_progress")), "{body}");
+    }
+    let (status, _, res) = w.send(delete_one("m-1", Some(early.clone()))).await;
+    assert_eq!((status, res["code"].as_str()), (StatusCode::CONFLICT, Some("scan_in_progress")), "an interrupted scan");
+    assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2);
+    w.conn().execute("UPDATE library SET last_scan_started_at = '0001-01-01 00:00:00+00:00'", []).unwrap();
+    assert_eq!(w.orphans(), 1, "no clean-up ran for a refused delete");
+
     // every kind of delete takes the code: none, or a wrong one, is refused
     for body in [json!({ "ids": ["m-2"] }), json!({ "all": true })] {
         let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(body.clone()), &root).await;
@@ -1946,6 +1971,7 @@ async fn every_missing_file_delete_waits_for_a_scan_and_takes_the_admins_code() 
     let (status, _, res) = w.send(delete_one("m-1", None)).await;
     assert_eq!((status, res["code"].as_str()), (StatusCode::FORBIDDEN, Some("code_required")));
     assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2);
+    assert_eq!(w.orphans(), 1);
 
     // refused for something else before the code is looked at: a bad body, a song that is not missing
     let code = codes.pop().unwrap();
@@ -1955,6 +1981,7 @@ async fn every_missing_file_delete_waits_for_a_scan_and_takes_the_admins_code() 
     assert_eq!(status, StatusCode::NOT_FOUND, "a song that is there");
     let (status, _, _) = w.send(delete_one("nope", Some(code.clone()))).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "no such song");
+    assert_eq!(w.orphans(), 1);
 
     // a DELETE's body refused (a field it does not take, not JSON, too large): the code in it is not spent
     let delete_with_body = |content_type: &str, body: String, header_code: Option<&str>| {
@@ -1977,6 +2004,7 @@ async fn every_missing_file_delete_waits_for_a_scan_and_takes_the_admins_code() 
         assert_eq!(w.send(request).await.0, want);
     }
     assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2);
+    assert_eq!(w.orphans(), 1, "still: no refused request ran the clean-up");
 
     // with the code: in a DELETE's body, and the ones the refusals above did not spend; in X-Sonus-OTP for a POST
     let (status, _, _) = w.send(delete_with_body("application/json", json!({ "code": early }).to_string(), None)).await;
@@ -1987,6 +2015,7 @@ async fn every_missing_file_delete_waits_for_a_scan_and_takes_the_admins_code() 
     let spent = codes.pop().unwrap();
     let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "ids": ["s-1"], "code": spent })), &root).await;
     assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(0)));
+    assert_eq!(w.orphans(), 0, "the clean-up ran though nothing was deleted");
     let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "ids": ["s-1"], "code": spent })), &root).await;
     assert_eq!((status, res["code"].as_str()), (StatusCode::FORBIDDEN, Some("invalid_code")), "the code was spent");
     // a single delete with the code in X-Sonus-OTP
@@ -2012,6 +2041,7 @@ async fn every_missing_file_delete_waits_for_a_scan_and_takes_the_admins_code() 
 async fn without_scan_control_missing_files_are_not_deleted() {
     let w = world(Options { no_scan_control: true, ..Options::default() }).await;
     let root = w.token_for("root", "toor").await;
+    w.seed_orphan();
     for (method, path, body) in [
         (Method::DELETE, "/missing/m-1", None),
         (Method::DELETE, "/missing/nope", None),
@@ -2022,11 +2052,13 @@ async fn without_scan_control_missing_files_are_not_deleted() {
         assert_eq!((status, res["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("upstream_unavailable")), "{method} {path}");
     }
     assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2);
+    assert_eq!(w.orphans(), 1, "no clean-up ran");
 }
 
 #[tokio::test]
 async fn under_required_an_admin_without_two_step_verification_cannot_delete_missing_files() {
     let w = world(Options { policy: TwoFactor::Required, ..Options::default() }).await;
+    w.seed_orphan();
     let now = now_unix();
     let root = w.signer.sign(&Claims {
         issuer: "ND".into(),
@@ -2047,5 +2079,6 @@ async fn under_required_an_admin_without_two_step_verification_cannot_delete_mis
         let (status, _, res) = w.call(method.clone(), path, body, &root).await;
         assert_eq!((status, res["code"].as_str()), (StatusCode::FORBIDDEN, Some("two_factor_setup_required")), "{method} {path}");
     }
+    assert_eq!(w.orphans(), 1, "no clean-up ran");
     assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2);
 }

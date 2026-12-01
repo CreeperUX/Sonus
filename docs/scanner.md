@@ -718,6 +718,7 @@ sonus-server scan-compare-copies --before 扫描前 --after 扫描后
 **和 Go 一样写的每一步**（`server/src/scanner/write.rs`，每一步一个函数，SQL 照抄 Go）：
 
 1. `DBAnalyzePending = 1`（Go 的完整扫描开始前也这样写；`ANALYZE` 留给 Go 自己的进程做，1.1 节）、`LastScanType`、`LastScanStartTime`；没有进行中的扫描时 `ScanBegin`。
+   - `ScanBegin`/`ScanEnd` 必须照 Go 写 `library.last_scan_started_at`（开始写当前时间，结束写 Go 的零时间 `0001-01-01 00:00:00+00:00`）：阶段 6 的 `/sonus/v1` 删除缺失文件前靠它判断扫描是否在进行或被中断（`server/src/admin/maintenance.rs` `scan_in_progress`）。
 2. Phase 1：按遍历的后序，每个文件夹一个短事务（决策 6d）：文件夹（`created_at` 只在插入时写）、标签和 `library_tag`、艺人（排序名和 MusicBrainz ID 为空时不写）和 `library_artist`、专辑（专辑 ID 变了时照 Go 把旧专辑的收藏评分挪过来、`CopyAttributes` 把旧专辑的 `created_at` 抄过来，**包括抄到一张已经存在的专辑上**）、歌曲（按路径找到原来那一行**原地更新**，`id`、`rowid`、`birth_time`、`created_at` 不变，`probe_data` 清空，和 Go 重新导入一样）、这些歌的 `item_artwork` 作废、文件夹里消失的歌标成缺失、没有封面状态的专辑和艺人进 `artwork_queue`。之后：没遍历到的文件夹和其中的歌标成缺失，图片有变化的文件夹重新排封面。
 3. Phase 2：缺失的歌和本次新插入的歌按 PID 配对（内容一样 → 同一个 PID 下正好一对 → 去掉扩展名的文件名相同），配上的旧行搬到新路径、换成新值，保留 `id` 和入库时间，新行删掉；专辑 ID 变了时同样挪收藏、抄 `created_at`。
 4. Phase 3：本次碰过的专辑从它的全部歌曲（**按 Go 从库里读回来的样子**：参与者只有 ID 和名字、`genre` 取自标签、时间按 go-sqlite3 读回再写）重新汇总，和库里的不同（`Album.Equals` 比的那些字段）才写；然后刷新专辑和艺人的播放次数。

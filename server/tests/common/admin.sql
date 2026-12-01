@@ -78,7 +78,8 @@ CREATE TABLE plugin (
     created_at DATETIME NOT NULL,
     updated_at DATETIME NOT NULL
 , allow_write_access BOOL NOT NULL DEFAULT false);
-INSERT INTO library (id, name, path, last_scan_at, updated_at, created_at, total_songs, total_missing_files, default_new_users)
-VALUES (1, 'Music Library', '/music', '2026-11-30 09:00:00.5+01:00', '2026-11-30 09:00:01+01:00', '2026-11-01 08:00:00+01:00', 3, 2, true);
+-- scanned, and no scan begun since (Go's zero time in last_scan_started_at: what ScanEnd leaves)
+INSERT INTO library (id, name, path, last_scan_at, last_scan_started_at, updated_at, created_at, total_songs, total_missing_files, default_new_users)
+VALUES (1, 'Music Library', '/music', '2026-11-30 09:00:00.5+01:00', '0001-01-01 00:00:00+00:00', '2026-11-30 09:00:01+01:00', '2026-11-01 08:00:00+01:00', 3, 2, true);
 INSERT INTO transcoding (id, name, target_format, default_bit_rate, command)
 VALUES ('tc-mp3', 'mp3 audio', 'mp3', 192, 'ffmpeg …'), ('tc-opus', 'opus audio', 'opus', 128, 'ffmpeg …');

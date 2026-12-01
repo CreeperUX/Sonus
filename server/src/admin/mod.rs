@@ -1371,6 +1371,9 @@ impl Admin {
         let deleted = match maintenance::delete_missing(&self.db, ids.as_deref(), &self.data_folder, Some(&actor.id)) {
             Ok(deleted) => deleted,
             Err(maintenance::DeleteError::NotAdmin) => return Err(err(StatusCode::FORBIDDEN, "forbidden", "Admin privileges required")),
+            Err(maintenance::DeleteError::ScanInProgress) => {
+                return Err(err(StatusCode::CONFLICT, "scan_in_progress", "A scan began after the check: delete missing files once it has ended"));
+            }
             Err(maintenance::DeleteError::Db(e)) => return Err(fault_err(Fault::Db(e))),
         };
         // as Go (`core/maintenance.go` deleteMissing): the stats are refreshed after every delete that went through,
@@ -1430,15 +1433,26 @@ impl Admin {
 
     /// Missing files are not deleted while a scan runs (the owner's decision, 2026-12-01): the scan marks files missing
     /// in one phase and brings moved ones back under their old ids in the next, so a delete in between loses their
-    /// history. 503 when scan control cannot say, or there is none.
+    /// history. Asked of scan control (503 when it cannot say, or there is none), and of the library rows: a scan Go
+    /// began and did not end (interrupted by a restart or a failure; Go resumes it at its next start) shows there only
+    /// (Go's `ScanInProgress`). The delete's transaction looks at the rows once more (`maintenance::delete_missing`).
     async fn no_scan_running(&self) -> Result<(), Reply> {
+        let scanning =
+            || err(StatusCode::CONFLICT, "scan_in_progress", "A scan is running, or was interrupted and not finished: delete missing files once it has ended");
         let Some(scan) = &self.scan else {
             return Err(err(StatusCode::SERVICE_UNAVAILABLE, "upstream_unavailable", "Scan control is not available: missing files are not deleted"));
         };
         match scan.status().await {
-            Ok(status) if status.scanning => Err(err(StatusCode::CONFLICT, "scan_in_progress", "A scan is running: delete missing files once it has ended")),
-            Ok(_) => Ok(()),
-            Err(e) => Err(scan_err(e)),
+            Ok(status) if status.scanning => return Err(scanning()),
+            Ok(_) => {}
+            Err(e) => return Err(scan_err(e)),
+        }
+        let db = self.db.clone();
+        match tokio::task::spawn_blocking(move || db.read_blocking(maintenance::scan_in_progress)).await {
+            Ok(Ok(false)) => Ok(()),
+            Ok(Ok(true)) => Err(scanning()),
+            Ok(Err(e)) => Err(fault_err(Fault::Db(e))),
+            Err(_) => Err(err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error")),
         }
     }
 

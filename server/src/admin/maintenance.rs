@@ -64,7 +64,8 @@ const ARTIST_BATCH: usize = 1000;
 /// Go: a request retried after a GC that failed half way finishes it.
 ///
 /// `actor`: the admin asking, read again inside the delete's transaction (one demoted or deleted while the request ran
-/// deletes nothing: `NotAdmin`); None for the server itself (tests).
+/// deletes nothing: `NotAdmin`), where a scan begun and not ended refuses it too (`ScanInProgress`); None for the
+/// server itself (tests), which neither checks.
 pub fn delete_missing(db: &Db, ids: Option<&[String]>, data_folder: &Path, actor: Option<&str>) -> Result<Deleted, DeleteError> {
     if ids.is_some_and(<[String]>::is_empty) {
         return Ok(Deleted::default());
@@ -77,21 +78,34 @@ pub fn delete_missing(db: &Db, ids: Option<&[String]>, data_folder: &Path, actor
             Vec::new()
         }
     };
-    let deleted = db
+    enum Outcome {
+        Deleted(u64),
+        NotAdmin,
+        Scanning,
+    }
+    let outcome = db
         .write_blocking_if(
             |tx| {
                 if let Some(actor) = actor {
                     let admin: Option<bool> = tx.query_row("SELECT is_admin FROM user WHERE id = ?1", [actor], |r| r.get(0)).optional()?;
                     if admin != Some(true) {
-                        return Ok(None);
+                        return Ok(Outcome::NotAdmin);
+                    }
+                    // in the same write transaction as the delete: Go's ScanBegin (a write too) comes before or after
+                    if scan_in_progress(tx)? {
+                        return Ok(Outcome::Scanning);
                     }
                 }
-                delete_missing_rows(tx, ids).map(Some)
+                delete_missing_rows(tx, ids).map(Outcome::Deleted)
             },
-            Option::is_some,
+            |outcome| matches!(outcome, Outcome::Deleted(_)),
         )
-        .inspect_err(|e| error!(error = %e, ?ids, "Error deleting missing tracks from DB"))?
-        .ok_or(DeleteError::NotAdmin)?;
+        .inspect_err(|e| error!(error = %e, ?ids, "Error deleting missing tracks from DB"))?;
+    let deleted = match outcome {
+        Outcome::Deleted(deleted) => deleted,
+        Outcome::NotAdmin => return Err(DeleteError::NotAdmin),
+        Outcome::Scanning => return Err(DeleteError::ScanInProgress),
+    };
     gc(db, data_folder).inspect_err(|e| error!(error = %e, "Error running GC after deleting missing tracks"))?;
     Ok(Deleted { deleted, album_ids })
 }
@@ -101,6 +115,8 @@ pub fn delete_missing(db: &Db, ids: Option<&[String]>, data_folder: &Path, actor
 pub enum DeleteError {
     /// The acting admin is no longer one (demoted or deleted while the request ran): nothing was deleted.
     NotAdmin,
+    /// A scan began and has not ended (`scan_in_progress`): nothing was deleted.
+    ScanInProgress,
     Db(DbError),
 }
 
@@ -114,9 +130,18 @@ impl std::fmt::Display for DeleteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DeleteError::NotAdmin => write!(f, "the acting admin is no longer an admin"),
+            DeleteError::ScanInProgress => write!(f, "a scan began and has not ended"),
             DeleteError::Db(e) => write!(f, "{e}"),
         }
     }
+}
+
+/// Navidrome's `libraryRepository.ScanInProgress`: a library whose `last_scan_started_at` is not Go's zero time, as
+/// go-sqlite3 writes it. `ScanBegin` sets it, `ScanEnd` sets it back to zero: so a scan running now, or one
+/// interrupted (a restart, a failure before its end), which Go resumes at its next start. A never-scanned library's
+/// column default (`0000-00-00 00:00:00`) counts too, as for Go.
+pub fn scan_in_progress(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS (SELECT 1 FROM library WHERE last_scan_started_at != '0001-01-01 00:00:00+00:00')", [], |r| r.get(0))
 }
 
 /// Go's `refreshStatsAsync` body (run by the caller in the background, as Go does): `artist.RefreshStats(true)`,
@@ -1384,7 +1409,15 @@ CREATE TRIGGER media_file_fts_au AFTER UPDATE ON media_file WHEN OLD.title IS NO
         let before = one::<i64>(&db, "SELECT count(*) FROM media_file WHERE missing = 1");
         assert!(matches!(delete_missing(&db, None, &dir, Some("u-was-admin")), Err(DeleteError::NotAdmin)));
         assert!(matches!(delete_missing(&db, None, &dir, Some("u-gone")), Err(DeleteError::NotAdmin)));
+        // a scan begun and not ended (the column's default counts, as for Go): refused in the delete's transaction
+        assert!(matches!(delete_missing(&db, None, &dir, Some("u-admin")), Err(DeleteError::ScanInProgress)));
+        db.write_blocking(|tx| tx.execute("UPDATE library SET last_scan_started_at = '2026-12-01 10:00:00+01:00'", [])).unwrap();
+        assert!(db.read_blocking(scan_in_progress).unwrap());
+        assert!(matches!(delete_missing(&db, None, &dir, Some("u-admin")), Err(DeleteError::ScanInProgress)));
         assert_eq!(one::<i64>(&db, "SELECT count(*) FROM media_file WHERE missing = 1"), before, "nothing deleted");
+        // Go's ScanEnd: its zero time
+        db.write_blocking(|tx| tx.execute("UPDATE library SET last_scan_started_at = '0001-01-01 00:00:00+00:00'", [])).unwrap();
+        assert!(!db.read_blocking(scan_in_progress).unwrap());
         assert_eq!(delete_missing(&db, None, &dir, Some("u-admin")).unwrap().deleted, before as u64);
         let _ = fs::remove_dir_all(&dir);
     }

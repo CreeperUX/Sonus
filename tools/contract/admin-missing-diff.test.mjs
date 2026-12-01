@@ -103,9 +103,11 @@ function pick(file) {
       ?? db.prepare('SELECT id FROM media_file WHERE album_id = ? ORDER BY path LIMIT 1').get(big[0].album_id);
     const loneSongs = db.prepare('SELECT id FROM media_file WHERE album_id = ? ORDER BY path').all(lone.album_id).map(r => r.id);
     const other = db.prepare('SELECT id FROM media_file WHERE album_id = ? ORDER BY path LIMIT 1').get(big[1].album_id).id;
+    assert.ok(big.length >= 3, 'a third album with three songs or more');
+    const single = db.prepare('SELECT id FROM media_file WHERE album_id = ? ORDER BY path LIMIT 1').get(big[2].album_id).id;
     const kept = db.prepare('SELECT id FROM media_file WHERE album_id = ? ORDER BY path DESC LIMIT 1').get(big[1].album_id).id;
     return {
-      byId: [...loneSongs, inPlaylist.id], loneSongs, laterAll: [other], kept,
+      byId: [...loneSongs, inPlaylist.id], loneSongs, single, laterAll: [other], kept,
       loneAlbum: lone.album_id, loneArtist, turningAlbum: turning.album_id, turningArtist: alone(turning.album_id)[0],
     };
   } finally { db.close(); }
@@ -118,7 +120,7 @@ function pick(file) {
 function prepare(folder, songs, user) {
   const db = open(join(folder, 'navidrome.db'), false);
   try {
-    const missing = [...songs.byId, ...songs.laterAll];
+    const missing = [...songs.byId, songs.single, ...songs.laterAll];
     db.exec(`UPDATE media_file SET missing = 1 WHERE id IN (${missing.map(id => `'${id}'`).join(',')})`);
     const bookmark = db.prepare(`INSERT OR REPLACE INTO bookmark (user_id, item_id, item_type, comment, position, changed_by, created_at, updated_at)
       VALUES (?, ?, 'media_file', '', 1000, 'test', '2026-01-01 13:00:00+01:00', '2026-01-01 13:00:00+01:00')`);
@@ -205,10 +207,19 @@ test('deleting missing files leaves the Rust server\'s database as Navidrome lea
   const db = open(fileB);
   try {
     assert.equal(db.prepare('SELECT count(*) AS n FROM media_file WHERE id = ?').get(songs.kept).n, 1, 'the song that is there stays');
-    assert.equal(db.prepare('SELECT count(*) AS n FROM media_file WHERE missing = 1').get().n, 1);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM media_file WHERE missing = 1').get().n, 2, 'the single one and the last one are left');
   } finally { db.close(); }
 
-  // 2. all the rest
+  // 2. one by itself: Navidrome's DELETE /api/missing?id=, the Rust server's DELETE /sonus/v1/missing/{id}
+  const singleGo = await goDelete(`?id=${songs.single}`);
+  assert.equal(singleGo.status, 200, await singleGo.text());
+  const singleRust = await fetch(`${rust.url}/sonus/v1/missing/${songs.single}`, { method: 'DELETE', headers: { 'X-ND-Authorization': `Bearer ${rustToken}` } });
+  assert.equal(singleRust.status, 204, await singleRust.text());
+  await Promise.all([settled(fileA), settled(fileB)]);
+  const one = differences(dump(fileA, since), dump(fileB, since));
+  assert.deepEqual(one, [], `after the single delete:\n${one.join('\n')}`);
+
+  // 3. all the rest
   const [allGo, allRust] = [await goDelete(''), await rustDelete({ all: true })];
   assert.equal(allGo.status, 200, await allGo.text());
   assert.deepEqual([allRust.status, await allRust.json()], [200, { deleted: 1 }]);
