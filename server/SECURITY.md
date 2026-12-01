@@ -843,7 +843,8 @@ selective scans go through the same guard; `Scanner.PurgeMissing` deletes missin
   origin only (no inline script, no `eval`), styles from the origin plus inline ones (the kit sets style attributes),
   images from the origin, `data:` and `blob:`; audio and fetches also over `https:` (the R2 mirror's redirects),
   WebSockets (`ws:`, `wss:`: Sonus Connect); no plugins (`object-src 'none'`), `base-uri 'self'`, and
-  `frame-ancestors` following the frame option. `config.js` is `no-store`, the rest `no-cache` with an ETag, so a
+  `frame-ancestors 'self'` for `SAMEORIGIN`, `'none'` for anything else (an `ALLOW-FROM`, which browsers ignore,
+  frames nowhere). `config.js` is `no-store`, the rest `no-cache` with an ETag, so a
   browser never runs a mix of two versions' modules. The page keeps its session in memory (api/sonus.js), never in a
   cookie or the address, as before.
 - **`config.js`** carries the base path only (`BaseURL`, the owner's setting), JSON-escaped; no secret, nothing from a
@@ -855,7 +856,9 @@ selective scans go through the same guard; `Scanner.PurgeMissing` deletes missin
   everything under it answers `404` here, whatever the method, and never reaches Navidrome (so its `/api` sign-in, its
   JWT checks, its unchecked `DELETE /api/missing` and password changes without a code are gone with it: the
   "whole only once the legacy UI is retired" notes above become whole); `{BaseURL}/app` and `/app/` redirect to
-  `{BaseURL}/`, anything else under `/app/` is `404`. It needs the web client served (the server will not start
+  `{BaseURL}/`, anything else under `/app/` is `404`. A refusal, so the path is also read as another server might
+  read it, decoded and with `//`, `.` and `..` resolved: `//api/user`, `/%61pi/user` or `/rest/../api/song` do not
+  pass either (Navidrome's router reads paths as they come, but the switch does not rely on that). It needs the web client served (the server will not start
   without it: `/app/` would otherwise send browsers to Navidrome's `/`, which sends them back). `/rest`, Connect, the
   scanner and scan control (which use `/rest`) are untouched. It changes no data: `false` and a restart bring the old
   interface back. The old interface's service worker (scoped to `/app/`) stays in browsers that had it; it asks the

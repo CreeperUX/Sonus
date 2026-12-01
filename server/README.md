@@ -893,7 +893,8 @@ The web client (`web/`, docs/sonus-admin.md 7 and 8) is served here, on the serv
 
 - **What**: `{BaseURL}/` and `/index.html` (the page), `/config.js` (made here: `server: 'same-origin'` and the base
   path, so the same image works under any `BaseURL`), and the files under `/src/`, `/vendor/` and `/assets/` (the icons:
-  the folder's own `assets/`, or the repository's beside it when `SONUS_WEB_DIR` is a checkout's `web/`). Nothing else:
+  the folder's own `assets/`, or the repository's beside it when `SONUS_WEB_DIR` is a checkout's `web/`, known by its
+  `icon.svg`, so an unrelated `assets/` next to the folder is never served). Nothing else:
   every other path is Navidrome's as before, or the gateway's (`/rest`, `/auth`, `/sonus/v1`, Connect). No unknown path
   falls back to the page (the page's own routes are after `#`). `{BaseURL}` without its slash goes to `{BaseURL}/`.
 - **Files**: GET and HEAD only (`405` otherwise). A path is made of plain pieces (letters, digits, `-`, `_`, `.`; none
@@ -906,15 +907,16 @@ The web client (`web/`, docs/sonus-admin.md 7 and 8) is served here, on the serv
 - **Headers** on every answer here: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options`
   as `HTTPHeaders.FrameOptions` (default `DENY`), and `Content-Security-Policy: default-src 'self'; script-src 'self';
   style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: https:; connect-src 'self' ws:
-  wss: https:; object-src 'none'; base-uri 'self'` with `frame-ancestors` following the frame option (`'none'` for
-  `DENY`, `'self'` for `SAMEORIGIN`). Audio and connections over `https:` are the R2 mirror's redirects; WebSockets are
+  wss: https:; object-src 'none'; base-uri 'self'` with `frame-ancestors 'self'` when the frame option is
+  `SAMEORIGIN` and `'none'` otherwise (`DENY`, an `ALLOW-FROM` browsers ignore, anything else). Audio and connections over `https:` are the R2 mirror's redirects; WebSockets are
   Sonus Connect.
 - **The browser sign-in** (`/auth/device/start`) sends apps to `{BaseURL}/#/device?code=…`, the web client's approval
   page. With no web client served, Navidrome answers `/` with a redirect to `/app/`, which keeps `#/device`: the old
   page then.
 - **`SONUS_RETIRE_LEGACY_UI=true`**: `{BaseURL}/api` and below answer `404` (`{"error":"Legacy API retired",
   "code":"not_found"}`); `{BaseURL}/app` and `/app/` go to `{BaseURL}/` (`302`, for bookmarks); anything else under
-  `/app/` is `404`. None of it reaches Navidrome. `/rest`, the scanner and everything else are as before. The admin
+  `/app/` is `404`. The path is also read decoded, with `//`, `.` and `..` resolved (`//api/user`, `/%61pi/user`,
+  `/rest/../api/song` are refused too). None of it reaches Navidrome. `/rest`, the scanner and everything else are as before. The admin
   pages are told (`legacyRetired`) and drop their link to the old interface. Off again with `false` and a restart; the
   old interface's service worker (scoped to `/app/`) stays in browsers that had it, harmless (it asks the network
   first, and gets the redirect).

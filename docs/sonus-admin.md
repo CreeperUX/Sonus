@@ -662,10 +662,11 @@ pub trait ScanController: Send + Sync {
 
 - **图标**：网页引用的 `./assets/icon-*.png` 在仓库根目录的 `assets/`，不在 `web/` 里。
   - 镜像把它们复制到 `/app/web/assets/`。
-  - 直接用仓库里的 `web/` 当 `SONUS_WEB_DIR` 时，用旁边的 `assets/`。
+  - 直接用仓库里的 `web/` 当 `SONUS_WEB_DIR` 时，用旁边的 `assets/`。但只有里面有 `icon.svg`（确实是图标文件夹）才用，免得把旁边别的 `assets/` 也放出去。
 - **只伺服这些类型**：`html js css json svg png ico` 和字体。`vendor/` 里的 `README.md`、`.ts`、`VERSION` 等不对外。
 - **没有斜杠的基础路径**：`{base_path}`（例如 `/music`）302 跳到 `{base_path}/`。
-- **frame-ancestors 跟着 `HTTPHeaders.FrameOptions`**：`DENY` 对应 `'none'`，`SAMEORIGIN` 对应 `'self'`；没设就不发。这样两个头不会互相打架。
+- **frame-ancestors 跟着 `HTTPHeaders.FrameOptions`**：`SAMEORIGIN` 对应 `'self'`，其他一律 `'none'`（包括浏览器不认的 `ALLOW-FROM`）。这样两个头不会互相打架，也不会比文档的规定更松。
+- **退役开关也看规整后的路径**：除了 `/api`、`/app` 原样的写法，还会解码、合并 `//`、处理 `.` 和 `..` 再判断一次。所以 `//api/user`、`/%61pi/user`、`/rest/../api/song` 也挡住。Navidrome 的路由本来按原样匹配，这只是多一层保险。
 - **启动时报错退出**：
   - `SONUS_WEB_DIR` 指的文件夹里没有 `index.html`；
   - `SONUS_RETIRE_LEGACY_UI=true`，但没有网页可伺服。否则 `/app/` 会把浏览器送到 Navidrome 的 `/`，又被送回 `/app/`，来回跳。
