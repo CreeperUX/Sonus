@@ -64,8 +64,8 @@ const ARTIST_BATCH: usize = 1000;
 /// Go: a request retried after a GC that failed half way finishes it.
 ///
 /// `actor`: the admin asking, read again inside the delete's transaction (one demoted or deleted while the request ran
-/// deletes nothing: `NotAdmin`), where a scan begun and not ended refuses it too (`ScanInProgress`); None for the
-/// server itself (tests), which neither checks.
+/// deletes nothing: `NotAdmin`); None for the server itself. Whoever asks, a scan begun and not ended refuses it, in
+/// the same transaction (`ScanInProgress`).
 pub fn delete_missing(db: &Db, ids: Option<&[String]>, data_folder: &Path, actor: Option<&str>) -> Result<Deleted, DeleteError> {
     if ids.is_some_and(<[String]>::is_empty) {
         return Ok(Deleted::default());
@@ -91,10 +91,11 @@ pub fn delete_missing(db: &Db, ids: Option<&[String]>, data_folder: &Path, actor
                     if admin != Some(true) {
                         return Ok(Outcome::NotAdmin);
                     }
-                    // in the same write transaction as the delete: Go's ScanBegin (a write too) comes before or after
-                    if scan_in_progress(tx)? {
-                        return Ok(Outcome::Scanning);
-                    }
+                }
+                // whoever asks (an admin, or one day the server itself): in the same write transaction as the delete,
+                // so Go's ScanBegin (a write too) comes before or after it
+                if scan_in_progress(tx)? {
+                    return Ok(Outcome::Scanning);
                 }
                 delete_missing_rows(tx, ids).map(Outcome::Deleted)
             },
@@ -139,9 +140,10 @@ impl std::fmt::Display for DeleteError {
 /// Navidrome's `libraryRepository.ScanInProgress`: a library whose `last_scan_started_at` is not Go's zero time, as
 /// go-sqlite3 writes it. `ScanBegin` sets it, `ScanEnd` sets it back to zero: so a scan running now, or one
 /// interrupted (a restart, a failure before its end), which Go resumes at its next start. A never-scanned library's
-/// column default (`0000-00-00 00:00:00`) counts too, as for Go.
+/// column default (`0000-00-00 00:00:00`) counts too, as for Go. The stored text is compared with Go's zero time as
+/// go-sqlite3 writes it (`gotime::ZERO`, which the Rust scanner's `ScanEnd` writes too), as Go binds `time.Time{}`.
 pub fn scan_in_progress(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.query_row("SELECT EXISTS (SELECT 1 FROM library WHERE last_scan_started_at != '0001-01-01 00:00:00+00:00')", [], |r| r.get(0))
+    conn.query_row("SELECT EXISTS (SELECT 1 FROM library WHERE last_scan_started_at != ?1)", [gotime::ZERO], |r| r.get(0))
 }
 
 /// Go's `refreshStatsAsync` body (run by the caller in the background, as Go does): `artist.RefreshStats(true)`,
@@ -1304,8 +1306,10 @@ CREATE TRIGGER media_file_fts_au AFTER UPDATE ON media_file WHEN OLD.title IS NO
         let conn = Connection::open(&file).unwrap();
         conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
         conn.execute_batch(SCHEMA).unwrap();
+        // no scan begun: Go's zero time, what its ScanEnd leaves
+        let zero = gotime::ZERO;
         conn.execute_batch(&format!(
-            "INSERT INTO library (id, name, path) VALUES (1, 'Music', '/music');
+            "INSERT INTO library (id, name, path, last_scan_started_at) VALUES (1, 'Music', '/music', '{zero}');
              INSERT INTO user (id, user_name, is_admin, created_at, updated_at) VALUES ('u1', 'admin', 1, '{T0}', '{T0}'), ('u2', 'other', 0, '{T0}', '{T0}');
              INSERT INTO folder (id, library_id, path, name, parent_id, num_audio_files, image_files) VALUES
                  ('f-root', 1, '.', '.', '', 0, '[]'), ('f-a', 1, 'A', 'A', 'f-root', 3, '[]'), ('f-b', 1, 'B', 'B', 'f-root', 1, '[]'),
@@ -1409,14 +1413,17 @@ CREATE TRIGGER media_file_fts_au AFTER UPDATE ON media_file WHEN OLD.title IS NO
         let before = one::<i64>(&db, "SELECT count(*) FROM media_file WHERE missing = 1");
         assert!(matches!(delete_missing(&db, None, &dir, Some("u-was-admin")), Err(DeleteError::NotAdmin)));
         assert!(matches!(delete_missing(&db, None, &dir, Some("u-gone")), Err(DeleteError::NotAdmin)));
-        // a scan begun and not ended (the column's default counts, as for Go): refused in the delete's transaction
+        // a scan begun and not ended (the column's default counts, as for Go): refused in the delete's transaction,
+        // for the server itself too
+        db.write_blocking(|tx| tx.execute("UPDATE library SET last_scan_started_at = '0000-00-00 00:00:00'", [])).unwrap();
         assert!(matches!(delete_missing(&db, None, &dir, Some("u-admin")), Err(DeleteError::ScanInProgress)));
+        assert!(matches!(delete_missing(&db, None, &dir, None), Err(DeleteError::ScanInProgress)));
         db.write_blocking(|tx| tx.execute("UPDATE library SET last_scan_started_at = '2026-12-01 10:00:00+01:00'", [])).unwrap();
         assert!(db.read_blocking(scan_in_progress).unwrap());
         assert!(matches!(delete_missing(&db, None, &dir, Some("u-admin")), Err(DeleteError::ScanInProgress)));
         assert_eq!(one::<i64>(&db, "SELECT count(*) FROM media_file WHERE missing = 1"), before, "nothing deleted");
         // Go's ScanEnd: its zero time
-        db.write_blocking(|tx| tx.execute("UPDATE library SET last_scan_started_at = '0001-01-01 00:00:00+00:00'", [])).unwrap();
+        db.write_blocking(|tx| tx.execute("UPDATE library SET last_scan_started_at = ?1", [gotime::ZERO])).unwrap();
         assert!(!db.read_blocking(scan_in_progress).unwrap());
         assert_eq!(delete_missing(&db, None, &dir, Some("u-admin")).unwrap().deleted, before as u64);
         let _ = fs::remove_dir_all(&dir);
