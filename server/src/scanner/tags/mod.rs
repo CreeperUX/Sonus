@@ -638,6 +638,19 @@ pub fn emit_ape_key_value(key_lower: &str, value: &str, tags: &mut RawTags) {
     }
 }
 
+/// `wcstol(text, 10)` of the year field: leading white space, an optional sign, the digits up to the first other
+/// character; 0 when there are none.
+fn id3v1_year(text: &str) -> i64 {
+    let t = text.trim_start();
+    let (sign, digits) = match t.as_bytes().first() {
+        Some(b'-') => (-1, &t[1..]),
+        Some(b'+') => (1, &t[1..]),
+        _ => (1, t),
+    };
+    let n: i64 = digits.bytes().take_while(u8::is_ascii_digit).fold(0, |acc, d| acc * 10 + i64::from(d - b'0'));
+    sign * n
+}
+
 fn apply_raw_id3v1(buf: &[u8; 128], tags: &mut RawTags) {
     let trim_latin1 = |slice: &[u8]| -> String {
         let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
@@ -654,7 +667,12 @@ fn apply_raw_id3v1(buf: &[u8; 128], tags: &mut RawTags) {
     set_if_absent(tags, &["title", "tit2"], "title", trim_latin1(&buf[3..33]));
     set_if_absent(tags, &["artist", "tpe1"], "artist", trim_latin1(&buf[33..63]));
     set_if_absent(tags, &["album", "talb"], "album", trim_latin1(&buf[63..93]));
-    set_if_absent(tags, &["date", "tdrc", "year", "releasedate"], "date", trim_latin1(&buf[93..97]));
+    // TagLib's year is an int (`String::toInt`, as `wcstol`: leading digits after an optional sign), and
+    // `Tag::properties` writes DATE only when it is not 0, as that number: "0000" gives none, "0099" gives "99".
+    let year = id3v1_year(&trim_latin1(&buf[93..97]));
+    if year != 0 {
+        set_if_absent(tags, &["date", "tdrc", "year", "releasedate"], "date", year.to_string());
+    }
     let comment_end = if buf[125] == 0 && buf[126] != 0 {
         set_if_absent(tags, &["tracknumber", "trck", "track"], "tracknumber", buf[126].to_string());
         125

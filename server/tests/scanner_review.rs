@@ -260,7 +260,14 @@ fn flac_streaminfo(total_samples: u64, extra: &[u8]) -> Vec<u8> {
 }
 
 fn mfile(rel: &str) -> WalkedAudioFile {
-    WalkedAudioFile { rel_path: rel.to_string(), fs_path: PathBuf::from(rel), name: rel.to_string(), meta: FileMeta::default(), import: true }
+    WalkedAudioFile {
+        rel_path: rel.to_string(),
+        fs_path: PathBuf::from(rel),
+        name: rel.to_string(),
+        meta: FileMeta::default(),
+        entry_mod_time: chrono::DateTime::default(),
+        import: true,
+    }
 }
 
 fn sha(p: &Path) -> Vec<u8> {
@@ -1755,6 +1762,15 @@ fn a_missing_row_and_a_duplicated_path_carry_as_go_matches_them() {
     assert_eq!((track_text(&keep, "Other/03.mp3", "birth_time"), track_text(&keep, "Other/03.mp3", "created_at")), (m1.into(), m2.into()));
     assert!(r["diffs"].as_array().unwrap().iter().any(|d| d["table"] == "media_file" && d["row"] == "Other/03.mp3" && d["severity"] == "FATAL"), "{r}");
     assert_eq!((track_text(&keep, "Album/01.dsf", "birth_time"), track_text(&keep, "Album/01.dsf", "created_at")), (first_birth, first_created));
+    // the times carried are the first row's, not the second's, and the duplicated path is itself a failure
+    assert_ne!(track_text(&keep, "Album/01.dsf", "created_at"), "2003-03-04 03:03:03+00:00");
+    assert!(
+        r["diffs"].as_array().unwrap().iter().any(|d| d["table"] == "media_file"
+            && d["row"].as_str().is_some_and(|row| row.contains("Album/01.dsf"))
+            && d["severity"] == "FATAL"
+            && d.to_string().contains("DUPLICATE")),
+        "{r}"
+    );
     let _ = fs::remove_dir_all(&root);
 }
 

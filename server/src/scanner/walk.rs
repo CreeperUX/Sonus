@@ -136,6 +136,9 @@ pub struct WalkedAudioFile {
     /// File name inside the folder.
     pub name: String,
     pub meta: FileMeta,
+    /// The directory entry's own modification time (a symbolic link's, not its target's): what Go's quick scan
+    /// compares with the row's `updated_at` to decide whether to read the file again (`af.Info()`).
+    pub entry_mod_time: DateTime<Local>,
     /// False for files Go counts in the folder but never imports (`.tak` unless `with_tak_tta`).
     pub import: bool,
 }
@@ -354,6 +357,52 @@ pub fn walk_library_all(library_root: &Path, library_id: i32, cfg: &ScannerConfi
     Ok(result)
 }
 
+/// Go's `walkDirTree` over target folders (a selective scan, `ScanFolders`), library-relative and `/`-separated: each
+/// target is walked with the `.ndignore` rules of the root and of every folder down to it (`PushAllParents`), its
+/// folders in the same order as a whole walk gives them. A target that is not a folder inside the library is skipped
+/// (its stored folders, not seen, are then marked missing, as in Go); `"."` walks the whole library.
+pub fn walk_library_targets(
+    library_root: &Path,
+    library_id: i32,
+    cfg: &ScannerConfig,
+    style: FolderIdStyle,
+    policy: FormatPolicy,
+    targets: &[String],
+) -> Result<WalkResult, String> {
+    let canonical_root = fs::canonicalize(library_root).map_err(|e| format!("cannot canonicalize music folder {}: {e}", library_root.display()))?;
+    if !canonical_root.is_dir() {
+        return Err(format!("music folder is not a directory: {}", library_root.display()));
+    }
+    let mut result = WalkResult::default();
+    let ctx = WalkCtx { canonical_root: &canonical_root, library_id, cfg, style, policy };
+    for target in targets {
+        let mut visited_dirs = HashSet::<PathBuf>::new();
+        visited_dirs.insert(canonical_root.clone());
+        let mut ignore = IgnoreChecker::default();
+        if target == "." {
+            walk_dir(&ctx, library_root, ".", &mut visited_dirs, &mut ignore, &mut result);
+            continue;
+        }
+        let parts: Vec<&str> = target.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+        let target_fs = parts.iter().fold(library_root.to_path_buf(), |dir, part| dir.join(part));
+        let inside = fs::canonicalize(&target_fs).ok().filter(|c| c.starts_with(&canonical_root) && c.is_dir());
+        let Some(canonical_target) = inside else {
+            result.warnings.push(format!("target folder {target}: not a folder in the library, skipped"));
+            continue;
+        };
+        visited_dirs.insert(canonical_target);
+        // the rules of the root and of each folder above the target (the target's own come with its walk)
+        ignore.push(library_root);
+        let mut dir = library_root.to_path_buf();
+        for part in &parts[..parts.len().saturating_sub(1)] {
+            dir = dir.join(part);
+            ignore.push(&dir);
+        }
+        walk_dir(&ctx, &target_fs, target, &mut visited_dirs, &mut ignore, &mut result);
+    }
+    Ok(result)
+}
+
 /// One pass of Go's `folderRepository.purgeEmpty` over a fresh full scan: drops folders with no audio,
 /// playlist or image files that are nobody's parent and that no track row points at
 /// (`folder_ids_with_tracks`: always empty after a fresh scan; in a database that has been scanned before,
@@ -549,6 +598,7 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
                     fs_path: resolved_path,
                     name,
                     meta: FileMeta { size: sz as i64, mod_time: mod_t, birth_time, birth_time_known },
+                    entry_mod_time: entry_mod_t,
                     import: ctx.policy.imports_ext(&ext),
                 });
             } else if is_valid_playlist(&classify_name) {

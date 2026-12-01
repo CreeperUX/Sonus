@@ -365,3 +365,22 @@ fn parse_bool_loose(s: &str) -> Option<bool> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_variable_apply_env_reads_is_checked_for_emptiness() {
+        let read = std::cell::RefCell::new(Vec::<String>::new());
+        let env = |k: &str| {
+            read.borrow_mut().push(k.to_string());
+            None
+        };
+        ScannerConfig::default().apply_env(&env);
+        assert!(!read.borrow().is_empty());
+        for k in read.borrow().iter() {
+            assert!(ENV_KEYS.contains(&k.as_str()), "{k} is read but not in ENV_KEYS");
+        }
+    }
+}

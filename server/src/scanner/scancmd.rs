@@ -8,7 +8,7 @@
 //! The production switch is not here: nothing in the server runs this scan (that is step 7e, off by default).
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rusqlite::OptionalExtension;
 use serde_json::json;
@@ -16,7 +16,7 @@ use serde_json::json;
 use super::config::ScannerConfig;
 use super::copydb::{make_copy, open_for_scan_with, take_folder_hashes_from_go};
 use super::dbcompare::{Mode, compare_copies, render, to_json};
-use super::write::{FullScanOptions, FullScanReport, full_scan};
+use super::write::{ScanOptions, ScanReport, scan};
 
 pub const CMD_SCAN_COPY: &str = "scan-copy";
 pub const CMD_SCAN: &str = "scan";
@@ -64,12 +64,16 @@ fn run_copy(args: Vec<OsString>) -> Result<(String, u8), String> {
     Ok((format!("copied {} to {} ({} bytes), marked for `sonus-server scan`", info.source.display(), info.copy.display(), info.bytes), 0))
 }
 
-const SCAN_USAGE: &str = "Usage: sonus-server scan --db <copy> --music <music-dir> --full [options]\n\
-    Writes a full scan of <music-dir> into <copy>, exactly as the frozen Navidrome's full scan writes it (step 7b).\n\
+const SCAN_USAGE: &str = "Usage: sonus-server scan --db <copy> --music <music-dir> [--full] [--target <folder>]... [options]\n\
+    Writes a scan of <music-dir> into <copy>, exactly as the frozen Navidrome's `navidrome scan` writes it (steps 7b, 7c):\n\
+    quick by default (folders whose hash changed, and in them files not stored, newer than their row, or missing),\n\
+    full with --full, of the whole library or of the --target folders (a selective scan).\n\
     <copy> must be a copy made by `sonus-server scan-copy`, not open anywhere, not navidrome.db: the live database is\n\
     always refused. The music folder is only read.\n\
     Options:\n\
-      --full              Required: only full scans exist so far (quick and folder scans are step 7c)\n\
+      --full              A full scan: every folder and file read again\n\
+      --target <folder>   Scan only this folder and the ones below it (library-relative, or a path inside --music);\n\
+                          repeatable; Go's `navidrome scan --target 1:<folder>`\n\
       --go-reads-dff      The Navidrome this database belongs to reads .dff (decision 7's mime_types.yaml overlay)\n\
       --config <toml>     Navidrome's config file (PID, tag and scanner settings); ND_* variables apply on top\n\
       --allow-other-music Scan --music although it is not the library's path in the database\n\
@@ -87,6 +91,7 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     let (mut db, mut music, mut config) = (None, None, None);
     let (mut full, mut go_reads_dff, mut json_mode) = (false, false, false);
     let (mut allow_other_music, mut allow_pid_change) = (false, false);
+    let mut targets: Vec<PathBuf> = Vec::new();
     let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut i = 0;
     while i < args.len() {
@@ -100,6 +105,7 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
                 threads = v.parse::<usize>().map_err(|_| format!("invalid --threads: {v}"))?.max(1);
             }
             "--full" => full = true,
+            "--target" => targets.push(PathBuf::from(value(&args, &mut i, "--target")?)),
             "--go-reads-dff" => go_reads_dff = true,
             "--json" => json_mode = true,
             "--allow-other-music" => allow_other_music = true,
@@ -110,10 +116,8 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     }
     let db = db.ok_or_else(|| format!("missing --db\n\n{SCAN_USAGE}"))?;
     let music = music.ok_or_else(|| format!("missing --music\n\n{SCAN_USAGE}"))?;
-    if !full {
-        return Err(format!("only full scans exist so far: pass --full (quick and folder scans are step 7c)\n\n{SCAN_USAGE}"));
-    }
     let music = std::fs::canonicalize(&music).map_err(|e| format!("--music {}: {e}", music.display()))?;
+    let targets = targets.iter().map(|t| library_relative(&music, t)).collect::<Result<Vec<String>, String>>()?;
     // Without --config, Navidrome's own file as Navidrome finds it (ND_CONFIGFILE, ./navidrome.toml): its scanner
     // settings must not be skipped (PurgeMissing, PlaylistsPath, FollowSymlinks, the PIDs).
     let config = config.or_else(|| ScannerConfig::navidrome_file(env));
@@ -161,7 +165,7 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     // every refusal before the mark is taken: a refused scan writes nothing
     super::write::check_before_scan(&conn, &cfg)?;
     let folder_hashes_from_go = take_folder_hashes_from_go(&conn)?;
-    let report = full_scan(&mut conn, &FullScanOptions { music: &music, cfg: &cfg, threads, go_reads_dff, folder_hashes_from_go })?;
+    let report = scan(&mut conn, &ScanOptions { music: &music, full, targets: &targets, cfg: &cfg, threads, go_reads_dff, folder_hashes_from_go })?;
     conn.close().map_err(|(_, e)| format!("close {}: {e}", db.display()))?;
     let config_line = config.as_ref().map_or_else(|| "none (defaults and ND_* variables)".to_string(), |c| c.display().to_string());
     let settings = cfg.summary();
@@ -182,12 +186,37 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     Ok((out, code))
 }
 
-fn report_json(r: &FullScanReport) -> serde_json::Value {
+/// A `--target` as Go's `libraryRelativePath` and `GetFolderUpdateInfo` take it: a path inside the music folder made
+/// relative to it, `/`-separated and cleaned (`"."` for the root); a path that leaves the library is refused.
+fn library_relative(music: &Path, target: &Path) -> Result<String, String> {
+    let relative = if target.is_absolute() {
+        let resolved = std::fs::canonicalize(target).map_err(|e| format!("--target {}: {e}", target.display()))?;
+        resolved.strip_prefix(music).map(Path::to_path_buf).map_err(|_| format!("--target {} is not inside --music", target.display()))?
+    } else {
+        target.to_path_buf()
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for part in relative.to_string_lossy().split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => return Err(format!("--target {}: a folder outside the library", target.display())),
+            p => parts.push(p.to_string()),
+        }
+    }
+    Ok(if parts.is_empty() { ".".to_string() } else { parts.join("/") })
+}
+
+fn report_json(r: &ScanReport) -> serde_json::Value {
     json!({
         "libraryId": r.library_id,
+        "scanType": r.scan_type,
+        "full": r.full,
+        "changesDetected": r.changes_detected,
         "resumed": r.resumed,
-        "folders": { "walked": r.folders_walked, "scanned": r.folders_scanned, "new": r.folders_new, "markedMissing": r.folders_marked_missing },
+        "folders": { "walked": r.folders_walked, "scanned": r.folders_scanned, "new": r.folders_new, "markedMissing": r.folders_marked_missing,
+                     "newEmptySkipped": r.folders_new_empty_skipped },
         "tracks": { "updated": r.tracks_updated, "inserted": r.tracks_inserted, "markedMissing": r.tracks_marked_missing,
+                    "unchanged": r.files_unchanged, "purgedMissing": r.purged_missing,
                     "failed": r.failed_files.iter().map(|(p, why)| json!({"path": p, "why": why})).collect::<Vec<_>>(),
                     "panicked": r.panicked_files, "notImported": r.not_imported, "failedWithRows": r.failed_with_rows, "failedChanged": r.failed_changed },
         "differsFromGo": r.differs_from_go,
@@ -205,18 +234,26 @@ fn report_json(r: &FullScanReport) -> serde_json::Value {
     })
 }
 
-fn report_text(r: &FullScanReport) -> String {
+fn report_text(r: &ScanReport) -> String {
     let mut s = String::new();
-    s.push_str(&format!("Full scan of library {}{}\n", r.library_id, if r.resumed { " (resuming an interrupted scan)" } else { "" }));
     s.push_str(&format!(
-        "folders: {} walked, {} scanned, {} new, {} marked missing\n",
-        r.folders_walked, r.folders_scanned, r.folders_new, r.folders_marked_missing
+        "Scan ({}) of library {}{}; {}\n",
+        r.scan_type,
+        r.library_id,
+        if r.resumed { " (resuming an interrupted scan)" } else { "" },
+        if r.changes_detected { "changes detected" } else { "no changes detected (no garbage collection, statistics or totals)" }
     ));
     s.push_str(&format!(
-        "tracks: {} updated in place, {} inserted, {} marked missing, {} failed to read ({} panicked), {} counted but not imported\n",
+        "folders: {} walked, {} scanned, {} new, {} marked missing, {} new empty ones not stored\n",
+        r.folders_walked, r.folders_scanned, r.folders_new, r.folders_marked_missing, r.folders_new_empty_skipped
+    ));
+    s.push_str(&format!(
+        "tracks: {} updated in place, {} inserted, {} unchanged (not read), {} marked missing, {} purged, {} failed to read ({} panicked), {} counted but not imported\n",
         r.tracks_updated,
         r.tracks_inserted,
+        r.files_unchanged,
         r.tracks_marked_missing,
+        r.purged_missing,
         r.failed_files.len(),
         r.panicked_files,
         r.not_imported.len()
