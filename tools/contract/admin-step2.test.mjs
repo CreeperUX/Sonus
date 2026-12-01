@@ -136,10 +136,12 @@ test('Rust /sonus/v1 step 2 writes read back identically through Go /api, and no
   sql('UPDATE player SET transcoding_id = ?, max_bit_rate = 96 WHERE id = ?', transcoding, player.id);
   const goPlayerBefore = (await goApi(rust.navidrome, `/player/${player.id}`, goToken)).json;
   assert.equal(goPlayerBefore.transcodingId, transcoding);
-  const changed = await sonus(rust.url, 'PATCH', `/players/${player.id}`, { token: listenerToken, body: { name: 'Step 2 phone', reportRealPath: true, clearTranscoding: true } });
+  const renamed2 = await sonus(rust.url, 'PATCH', `/players/${player.id}`, { token: listenerToken, body: { name: 'Step 2 phone' } });
+  assert.equal(renamed2.status, 400, 'no renames: the device's next request would name it again');
+  const changed = await sonus(rust.url, 'PATCH', `/players/${player.id}`, { token: listenerToken, body: { reportRealPath: true, clearTranscoding: true } });
   assert.equal(changed.status, 200, changed.text);
   const goPlayer = (await goApi(rust.navidrome, `/player/${player.id}`, goToken)).json;
-  assert.equal(goPlayer.name, 'Step 2 phone');
+  assert.equal(goPlayer.name, goPlayerBefore.name);
   assert.equal(goPlayer.reportRealPath, true);
   assert.equal(goPlayer.transcodingId, '');
   assert.equal(goPlayer.maxBitRate, 0);
@@ -205,6 +207,7 @@ test('Rust /sonus/v1 step 2 writes read back identically through Go /api, and no
   assert.equal((await sonus(rust.url, 'DELETE', `/missing/${loneSong}`, { token: adminToken })).status, 204);
   assert.equal((await goApi(rust.navidrome, `/song/${loneSong}`, goToken)).status, 404);
   assert.equal((await goApi(rust.navidrome, `/album/${lone.album_id}`, goToken)).status, 404, 'Go no longer has the album the GC purged');
+  // (two-step verification is off on this server: deleting all takes no code)
   const all = await sonus(rust.url, 'POST', '/missing/delete', { token: adminToken, body: { all: true } });
   assert.deepEqual([all.status, all.json], [200, { deleted: 1 }]);
   assert.deepEqual((await goApi(rust.navidrome, '/missing', goToken)).json, [], 'Go lists none');

@@ -19,8 +19,6 @@ use super::library::time_json;
 use super::query::{Order, Page, like_contains};
 use crate::db::Db;
 
-const MAX_NAME_CHARS: usize = 255;
-
 /// The players the gateway's own scan requests register (`scan.rs`): client `sonus-admin`, no user agent (the
 /// gateway sends none, and Navidrome names a player's browser after it), an admin's. Hidden and not changed here.
 /// Anyone may call their client `sonus-admin`; a player of a non-admin's, or one with a browser, still shows.
@@ -122,7 +120,6 @@ fn get_player(conn: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
 /// What a request may change.
 #[derive(Debug, Default)]
 pub struct PlayerChange {
-    pub name: Option<String>,
     pub report_real_path: Option<bool>,
     /// `transcoding_id = ''` and `max_bit_rate = 0`.
     pub clear_transcoding: bool,
@@ -130,11 +127,17 @@ pub struct PlayerChange {
 
 impl PlayerChange {
     pub fn fields(&self) -> Vec<&'static str> {
-        [("name", self.name.is_some()), ("reportRealPath", self.report_real_path.is_some()), ("clearTranscoding", self.clear_transcoding)]
+        [("reportRealPath", self.report_real_path.is_some()), ("clearTranscoding", self.clear_transcoding)]
             .into_iter()
             .filter_map(|(field, sent)| sent.then_some(field))
             .collect()
     }
+}
+
+/// The caller's admin flag as it is now, inside the write (one demoted while the request ran is held to their own
+/// players; one deleted, to none).
+fn still_admin(conn: &Connection, user_id: &str) -> rusqlite::Result<bool> {
+    Ok(conn.query_row("SELECT is_admin FROM user WHERE id = ?1", [user_id], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false))
 }
 
 /// Whether the player is there, and whose (`sonus-admin` players are not shown, so not there either).
@@ -145,28 +148,8 @@ fn owner_of(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
 /// Navidrome's `updateOwned`: the named columns of the player, by id and, for a non-admin, by owner in the same
 /// statement; nothing updated is a 403 for someone else's player and a 404 for none.
 pub fn update_player(db: &Db, viewer: &Viewer, id: &str, change: PlayerChange) -> Result<Value, Fault> {
-    let name = match change.name {
-        Some(raw) => {
-            let name = raw.trim().to_string();
-            if name.is_empty() {
-                return Err(Fault::Validation("name", "Name is required".into()));
-            }
-            if name.chars().count() > MAX_NAME_CHARS {
-                return Err(Fault::Validation("name", format!("Name must be at most {MAX_NAME_CHARS} characters")));
-            }
-            if name.chars().any(char::is_control) {
-                return Err(Fault::Validation("name", "Name must not contain control characters".into()));
-            }
-            Some(name)
-        }
-        None => None,
-    };
     let mut sets: Vec<&str> = Vec::new();
     let mut args: Vec<SqlValue> = Vec::new();
-    if let Some(name) = name {
-        sets.push("name = ?");
-        args.push(name.into());
-    }
     if let Some(report) = change.report_real_path {
         sets.push("report_real_path = ?");
         args.push(report.into());
@@ -175,7 +158,7 @@ pub fn update_player(db: &Db, viewer: &Viewer, id: &str, change: PlayerChange) -
         sets.push("transcoding_id = ''");
         sets.push("max_bit_rate = 0");
     }
-    let (viewer_id, is_admin, id) = (viewer.user_id.to_string(), viewer.is_admin, id.to_string());
+    let (viewer_id, id) = (viewer.user_id.to_string(), id.to_string());
 
     enum Outcome {
         Updated(Value),
@@ -185,6 +168,7 @@ pub fn update_player(db: &Db, viewer: &Viewer, id: &str, change: PlayerChange) -
 
     let outcome = db.write_blocking_if(
         move |tx| {
+            let is_admin = still_admin(tx, &viewer_id)?;
             // a non-admin's write is held to their own players in the statement itself
             let mut filter = format!("p.id = ? AND NOT {SCAN_PLAYER}");
             args.push(id.clone().into());
@@ -214,7 +198,7 @@ pub fn update_player(db: &Db, viewer: &Viewer, id: &str, change: PlayerChange) -
 
 /// Navidrome's `deleteOwned`.
 pub fn delete_player(db: &Db, viewer: &Viewer, id: &str) -> Result<(), Fault> {
-    let (viewer_id, is_admin, id) = (viewer.user_id.to_string(), viewer.is_admin, id.to_string());
+    let (viewer_id, id) = (viewer.user_id.to_string(), id.to_string());
 
     enum Outcome {
         Deleted,
@@ -224,6 +208,7 @@ pub fn delete_player(db: &Db, viewer: &Viewer, id: &str) -> Result<(), Fault> {
 
     let outcome = db.write_blocking_if(
         move |tx| {
+            let is_admin = still_admin(tx, &viewer_id)?;
             let deleted = if is_admin {
                 tx.execute(&format!("DELETE FROM player AS p WHERE p.id = ?1 AND NOT {SCAN_PLAYER}"), [&id])?
             } else {

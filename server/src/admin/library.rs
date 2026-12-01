@@ -82,11 +82,16 @@ pub fn library_id(db: &Db) -> Result<Option<i64>, Fault> {
     Ok(db.read_blocking(|conn| conn.query_row("SELECT id FROM library ORDER BY id LIMIT 1", [], |r| r.get(0)).optional())?)
 }
 
-/// Renames the library: the name (trimmed; not empty, no control characters, unique as the table's constraint
-/// wants it) and `updated_at`; its path never changes here.
-pub fn rename_library(db: &Db, raw: &str) -> Result<Value, Fault> {
-    let name = raw.trim().to_string();
-    if name.is_empty() {
+/// The acting admin, read again inside the write: one demoted or deleted while the request ran writes nothing.
+pub fn actor_still_admin(conn: &Connection, actor_id: &str) -> rusqlite::Result<bool> {
+    Ok(conn.query_row("SELECT is_admin FROM user WHERE id = ?1", [actor_id], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false))
+}
+
+/// Renames the library: the name as sent (as Go stores it: not empty or blank, no control characters, unique as the
+/// table's constraint wants it) and `updated_at`; its path never changes here.
+pub fn rename_library(db: &Db, actor_id: &str, raw: &str) -> Result<Value, Fault> {
+    let name = raw.to_string();
+    if name.trim().is_empty() {
         return Err(Fault::Validation("name", "Name is required".into()));
     }
     if name.chars().count() > MAX_NAME_CHARS {
@@ -101,10 +106,15 @@ pub fn rename_library(db: &Db, raw: &str) -> Result<Value, Fault> {
         Renamed(Value),
         NotFound,
         Taken,
+        NotAdmin,
     }
 
+    let actor = actor_id.to_string();
     let outcome = db.write_blocking_if(
         move |tx| {
+            if !actor_still_admin(tx, &actor)? {
+                return Ok(Outcome::NotAdmin);
+            }
             let Some(id): Option<i64> = tx.query_row("SELECT id FROM library ORDER BY id LIMIT 1", [], |r| r.get(0)).optional()? else {
                 return Ok(Outcome::NotFound);
             };
@@ -121,6 +131,7 @@ pub fn rename_library(db: &Db, raw: &str) -> Result<Value, Fault> {
         Outcome::Renamed(library) => Ok(library),
         Outcome::NotFound => Err(Fault::NotFound("Library not found")),
         Outcome::Taken => Err(Fault::Conflict("conflict", "Another library has this name".into())),
+        Outcome::NotAdmin => Err(Fault::Forbidden("forbidden", "Admin privileges required".into())),
     }
 }
 

@@ -64,19 +64,97 @@ pub fn rules_kind(raw: Option<&[u8]>) -> Rules {
     let Some(raw) = raw.filter(|r| !r.is_empty()) else { return Rules::None };
     match serde_json::from_slice::<Value>(raw) {
         Ok(Value::Null) => Rules::None,
-        Ok(Value::Object(map)) => {
-            let rules = |key: &str| map.get(key).and_then(Value::as_array).is_some_and(|list| !list.is_empty());
-            // both at the top is refused by Go, as is neither with rules
-            if map.contains_key("all") && map.contains_key("any") {
-                Rules::Unreadable
-            } else if rules("any") || rules("all") {
-                Rules::Smart
-            } else {
-                Rules::Unreadable
-            }
-        }
+        Ok(Value::Object(map)) => criteria_kind(&map),
         _ => Rules::Unreadable,
     }
+}
+
+/// `criteria.UnmarshalJSON` at the top level: Go's decoder matches field names without regard to case (the last of
+/// two spellings wins); `all` and `any` both present (even as `[]` or `null`) is refused, and so is neither with rules
+/// in it; `refreshDelay` must be a duration (`utils.ParseDuration`); the other fields must have their types. The
+/// expressions inside are not checked here (Go writes the rules it parsed itself, so a row's are Go's).
+fn criteria_kind(map: &serde_json::Map<String, Value>) -> Rules {
+    let field = |name: &str| map.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value).last();
+    let (all, any) = (field("all"), field("any"));
+    if all.is_some() && any.is_some() {
+        return Rules::Unreadable;
+    }
+    let list = |value: Option<&Value>| match value {
+        None | Some(Value::Null) => Some(0),
+        Some(Value::Array(items)) if items.iter().all(Value::is_object) => Some(items.len()),
+        _ => None,
+    };
+    let (Some(alls), Some(anys)) = (list(all), list(any)) else { return Rules::Unreadable };
+    let texts_ok = ["sort", "order"].iter().all(|name| field(name).is_none_or(|v| v.is_string() || v.is_null()));
+    let numbers_ok = ["limit", "limitPercent", "offset"].iter().all(|name| field(name).is_none_or(|v| v.is_i64() || v.is_null()));
+    let delay_ok = match field("refreshDelay") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(text)) => text.is_empty() || go_duration(text).is_some(),
+        Some(_) => false,
+    };
+    if alls + anys == 0 || !texts_ok || !numbers_ok || !delay_ok { Rules::Unreadable } else { Rules::Smart }
+}
+
+/// `utils.ParseDuration`: Go's `time.ParseDuration` with days (`d`) and weeks (`w`) too, not negative. Some: its
+/// nanoseconds.
+fn go_duration(text: &str) -> Option<f64> {
+    // `-?\d+(?:\.\d+)?[dw]` → hours, as Go expands them
+    let mut expanded = String::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        let mut j = i + usize::from(bytes[i] == b'-');
+        let digits = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > digits && j < bytes.len() && bytes[j] == b'.' && bytes.get(j + 1).is_some_and(u8::is_ascii_digit) {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+        }
+        if j > digits && j < bytes.len() && matches!(bytes[j], b'd' | b'w') {
+            let value: f64 = text[start..j].parse().ok()?;
+            let hours = value * if bytes[j] == b'w' { 24.0 * 7.0 } else { 24.0 };
+            expanded.push_str(&format!("{hours}h"));
+            i = j + 1;
+        } else {
+            let ch = text[start..].chars().next()?;
+            expanded.push(ch);
+            i = start + ch.len_utf8();
+        }
+    }
+    // time.ParseDuration: [-+]?([0-9]*(\.[0-9]*)?[a-z]+)+, or "0"
+    let (negative, rest) = match expanded.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, expanded.strip_prefix('+').unwrap_or(&expanded)),
+    };
+    if rest == "0" {
+        return Some(0.0);
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total = 0f64;
+    let mut rest = rest;
+    while !rest.is_empty() {
+        let number_end = rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
+        let number = &rest[..number_end];
+        if number.is_empty() || number == "." || number.matches('.').count() > 1 {
+            return None;
+        }
+        let value: f64 = if number.starts_with('.') { format!("0{number}").parse().ok()? } else { number.trim_end_matches('.').parse().ok()? };
+        rest = &rest[number_end..];
+        let (unit, scale) = [("ns", 1e0), ("us", 1e3), ("µs", 1e3), ("μs", 1e3), ("ms", 1e6), ("s", 1e9), ("m", 6e10), ("h", 3.6e12)]
+            .into_iter()
+            .filter(|(unit, _)| rest.starts_with(unit))
+            .max_by_key(|(unit, _)| unit.len())?;
+        rest = &rest[unit.len()..];
+        total += value * scale;
+    }
+    if negative && total > 0.0 { None } else { Some(total) }
 }
 
 const FROM: &str = "FROM playlist pl LEFT JOIN user u ON u.id = pl.owner_id";
@@ -167,8 +245,9 @@ impl PlaylistChange {
     }
 }
 
+/// A name or comment as sent (Go stores and compares them as they come: no trimming), checked.
 fn check_text(field: &'static str, raw: &str, most: usize, lines: bool) -> Result<String, Fault> {
-    let text = raw.trim().to_string();
+    let text = raw.to_string();
     if text.chars().count() > most {
         return Err(Fault::Validation(field, format!("{field} must be at most {most} characters")));
     }
@@ -190,17 +269,18 @@ struct Current {
 }
 
 /// `updatePlaylistEntity` for an admin.
-pub fn update_playlist(db: &Db, id: &str, change: PlaylistChange) -> Result<Value, Fault> {
+pub fn update_playlist(db: &Db, actor_id: &str, id: &str, change: PlaylistChange) -> Result<Value, Fault> {
     let name = change.name.as_deref().map(|n| check_text("name", n, MAX_NAME_CHARS, false)).transpose()?;
-    if name.as_deref() == Some("") {
+    if name.as_deref().is_some_and(|n| n.trim().is_empty()) {
         return Err(Fault::Validation("name", "Name is required".into()));
     }
     let comment = change.comment.as_deref().map(|c| check_text("comment", c, MAX_COMMENT_CHARS, true)).transpose()?;
-    let id = id.to_string();
+    let (id, actor) = (id.to_string(), actor_id.to_string());
     let (public, sync, owner_id) = (change.public, change.sync, change.owner_id);
 
     enum Outcome {
         Updated(Value),
+        NotAdmin,
         NotFound,
         NoFile,
         NoOwner,
@@ -209,6 +289,9 @@ pub fn update_playlist(db: &Db, id: &str, change: PlaylistChange) -> Result<Valu
 
     let outcome = db.write_blocking_if(
         move |tx| {
+            if !super::library::actor_still_admin(tx, &actor)? {
+                return Ok(Outcome::NotAdmin);
+            }
             let current: Option<Current> = tx
                 .query_row("SELECT name, comment, owner_id, public, path, sync, CAST(rules AS BLOB) FROM playlist WHERE id = ?1", [&id], |r| {
                     Ok(Current {
@@ -276,6 +359,7 @@ pub fn update_playlist(db: &Db, id: &str, change: PlaylistChange) -> Result<Valu
     )?;
     match outcome {
         Outcome::Updated(playlist) => Ok(playlist),
+        Outcome::NotAdmin => Err(Fault::Forbidden("forbidden", "Admin privileges required".into())),
         Outcome::NotFound => Err(Fault::NotFound("Playlist not found")),
         Outcome::NoFile => Err(Fault::Validation("sync", "Only a playlist imported from a file can sync with it".into())),
         Outcome::NoOwner => Err(Fault::Validation("ownerId", "No such user".into())),
@@ -366,20 +450,24 @@ fn float(value: rusqlite::types::ValueRef) -> f64 {
 
 /// Deletes the playlist (its tracks with it) and its uploaded cover's file, when the file is where Navidrome keeps
 /// them. Ok: the playlist's name, for the log.
-pub fn delete_playlist(db: &Db, id: &str, data_folder: &Path) -> Result<String, Fault> {
-    let id_owned = id.to_string();
+pub fn delete_playlist(db: &Db, actor_id: &str, id: &str, data_folder: &Path) -> Result<String, Fault> {
+    let (id_owned, actor) = (id.to_string(), actor_id.to_string());
     let found = db.write_blocking_if(
         move |tx| {
+            if !super::library::actor_still_admin(tx, &actor)? {
+                return Ok(Err(()));
+            }
             let found: Option<(String, String)> = tx
                 .query_row("SELECT name, coalesce(uploaded_image, '') FROM playlist WHERE id = ?1", [&id_owned], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?;
             if found.is_some() {
                 tx.execute("DELETE FROM playlist WHERE id = ?1", [&id_owned])?;
             }
-            Ok(found)
+            Ok(Ok(found))
         },
-        Option::is_some,
+        |found| matches!(found, Ok(Some(_))),
     )?;
+    let Ok(found) = found else { return Err(Fault::Forbidden("forbidden", "Admin privileges required".into())) };
     let Some((name, image)) = found else { return Err(Fault::NotFound("Playlist not found")) };
     // Navidrome removes the file before the row; here after, so a failed delete leaves the cover (a file left over is
     // the lesser harm), and only a file strictly inside its folder
@@ -491,14 +579,16 @@ fn go_join(base: &str, rest: &str) -> String {
 /// `str.ContentDispositionAttachment`: `attachment; filename="…"` with the name in ASCII, and the name itself as
 /// `filename*` when it is not ASCII; control and bidirectional control characters dropped.
 fn content_disposition_attachment(file: &str) -> String {
-    let name: String = file.chars().filter(|c| !c.is_control() && !is_bidi_control(*c)).collect();
-    let ascii: String = name.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
-    let quoted = ascii.replace('\\', "\\\\").replace('"', "\\\"");
-    let mut header = format!("attachment; filename=\"{quoted}\"");
+    let (stem, ext) = split_filename(file);
+    let ascii = join_filename(&to_ascii(&stem), &to_ascii(&ext));
+    // Go's %q of printable ASCII: quotes and backslashes escaped
+    let mut header = format!("attachment; filename=\"{}\"", ascii.replace('\\', "\\\\").replace('"', "\\\""));
+    let name = join_filename(&stem, &ext);
     if !name.is_ascii() {
+        // mime.FormatMediaType's RFC 2231 form: token characters but `*`, `'` and `%` as they are, the rest %XX
         header.push_str("; filename*=utf-8''");
         for b in name.bytes() {
-            if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
+            if b.is_ascii_alphanumeric() || b"!#$&+-.^_`{|}~".contains(&b) {
                 header.push(b as char);
             } else {
                 header.push_str(&format!("%{b:02X}"));
@@ -506,6 +596,60 @@ fn content_disposition_attachment(file: &str) -> String {
         }
     }
     header
+}
+
+/// `str.SanitizeFilename`: the characters a file name cannot have, as `_`.
+fn sanitize_filename(name: &str) -> String {
+    name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect()
+}
+
+/// `splitFilename`: sanitized, control and bidirectional control characters dropped; the extension (Go's
+/// `path.Ext`, kept only up to 16 bytes) apart; the stem cut to what leaves the whole at most 255 bytes.
+fn split_filename(file: &str) -> (String, String) {
+    let name: String = sanitize_filename(file).chars().filter(|c| !c.is_control() && !is_bidi_control(*c)).collect();
+    let mut ext = name.rfind('.').map(|at| name[at..].to_string()).unwrap_or_default();
+    if ext.len() > 16 {
+        ext.clear();
+    }
+    let mut stem = name[..name.len() - ext.len()].to_string();
+    let limit = 255 - ext.len();
+    if stem.len() > limit {
+        let mut cut = limit;
+        while cut > 0 && !stem.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        stem.truncate(cut);
+    }
+    (stem, ext)
+}
+
+/// `joinFilename`: the stem trimmed (`download` when nothing is left), spaces and dots at the end dropped.
+fn join_filename(stem: &str, ext: &str) -> String {
+    let stem = match stem.trim() {
+        "" => "download",
+        stem => stem,
+    };
+    let joined = format!("{stem}{ext}");
+    match joined.trim_end_matches([' ', '.']) {
+        "" => "download".to_string(),
+        joined => joined.to_string(),
+    }
+}
+
+/// `toASCII`: typographic quotes and dashes as ASCII (`str.Clear`), sanitized, commas as `_`, then printable ASCII
+/// only. Simplified: Go also transliterates accented letters (`sanitize.Accents`: `é` → `e`) where this drops them;
+/// `filename*`, which browsers prefer, carries the name as it is either way.
+fn to_ascii(text: &str) -> String {
+    let cleared: String = text
+        .chars()
+        .map(|c| match c {
+            '‘' | '’' | '‛' | '′' => '\'',
+            '＂' | '〃' | 'ˮ' | 'ײ' | '᳓' | '″' | '‶' | '˶' | 'ʺ' | '“' | '”' | '˝' | '‟' => '"',
+            '‐' | '–' | '—' | '−' | '―' => '-',
+            c => c,
+        })
+        .collect();
+    sanitize_filename(&cleared).chars().filter_map(|c| if c == ',' { Some('_') } else { (' '..='~').contains(&c).then_some(c) }).collect()
 }
 
 fn is_bidi_control(c: char) -> bool {
@@ -540,8 +684,42 @@ mod tests {
     #[test]
     fn the_download_is_named_as_go_names_it() {
         assert_eq!(content_disposition_attachment("Road Trip.m3u"), "attachment; filename=\"Road Trip.m3u\"");
-        assert_eq!(content_disposition_attachment("a\"b\\c.m3u"), "attachment; filename=\"a\\\"b\\\\c.m3u\"");
-        assert_eq!(content_disposition_attachment("夜曲\u{202E}.m3u"), "attachment; filename=\"__.m3u\"; filename*=utf-8''%E5%A4%9C%E6%9B%B2.m3u");
+        assert_eq!(content_disposition_attachment("a\"b\\c.m3u"), "attachment; filename=\"a_b_c.m3u\"", "quotes and backslashes sanitized, as in Go");
+        // the name as Go writes it: no ASCII left of the stem is "download"; sanitized; commas; quotes cleared
+        assert_eq!(content_disposition_attachment("夜曲\u{202E}.m3u"), "attachment; filename=\"download.m3u\"; filename*=utf-8''%E5%A4%9C%E6%9B%B2.m3u");
+        assert_eq!(
+            content_disposition_attachment("AC/DC: “Best”, Vol. 1.m3u"),
+            "attachment; filename=\"AC_DC_ _Best__ Vol. 1.m3u\"; filename*=utf-8''AC_DC_%20%E2%80%9CBest%E2%80%9D%2C%20Vol.%201.m3u"
+        );
+        assert_eq!(content_disposition_attachment("  .m3u"), "attachment; filename=\"download.m3u\"");
+        assert_eq!(content_disposition_attachment(&format!("{}.m3u", "x".repeat(300))).len(), "attachment; filename=\"\"".len() + 255);
+    }
+
+    #[test]
+    fn rules_are_a_smart_playlists_as_go_reads_them() {
+        let kind = |text: &str| rules_kind(Some(text.as_bytes()));
+        assert_eq!(rules_kind(None), Rules::None);
+        assert_eq!(kind(""), Rules::None);
+        assert_eq!(kind("null"), Rules::None);
+        assert_eq!(kind(r#"{"all":[{"is":{"loved":true}}]}"#), Rules::Smart);
+        assert_eq!(kind(r#"{"ANY":[{"is":{"loved":true}}],"Limit":10,"refreshDelay":"1d12h"}"#), Rules::Smart, "names without regard to case");
+        for bad in [
+            r#"{"all":[]}"#,
+            r#"{"all":null}"#,
+            r#"{"all":[{"is":{}}],"Any":[]}"#,
+            r#"{"all":[{"is":{}}],"refreshDelay":"soon"}"#,
+            r#"{"all":[{"is":{}}],"refreshDelay":"-1h"}"#,
+            r#"{"all":[{"is":{}}],"limit":"10"}"#,
+            r#"{"all":"x"}"#,
+            "not json",
+            "[]",
+        ] {
+            assert_eq!(kind(bad), Rules::Unreadable, "{bad}");
+        }
+        assert_eq!(go_duration("1w"), Some(7.0 * 24.0 * 3.6e12));
+        assert_eq!(go_duration("1.5h30m"), Some(1.5 * 3.6e12 + 30.0 * 6e10));
+        assert_eq!(go_duration("0"), Some(0.0));
+        assert_eq!(go_duration("10"), None, "a bare number is no duration");
     }
 
     #[test]

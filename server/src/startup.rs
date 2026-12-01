@@ -72,6 +72,8 @@ pub struct Extras {
     pub seen: Vec<crate::config::Seen>,
     pub mirror_enabled: bool,
     pub renditions_enabled: bool,
+    /// Navidrome's tag mappings as its config has them (`Tags.*`); None: its defaults.
+    pub tag_mappings: Option<Arc<crate::scanner::mappings::TagMappings>>,
 }
 
 /// Opens Navidrome's database and checks it; call when Navidrome answers (it migrates before it listens). The error
@@ -166,6 +168,7 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
             renditions_enabled: extras.renditions_enabled,
             seen: extras.seen,
         },
+        tag_mappings: extras.tag_mappings,
     });
     Ok(Local { subsonic, auth, admin, connect, library, db: opened })
 }

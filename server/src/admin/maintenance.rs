@@ -17,7 +17,6 @@
 //!   handler never passes one);
 //! - an uploaded artist image is removed only when it is a plain file directly inside `<DataFolder>/artwork/artist`
 //!   (Navidrome `os.Remove`s whatever path the stored name makes);
-//! - the album-level tags are the default mappings' (`Tags.*.Album` overrides in Navidrome's config are not read here).
 //!
 //! Ported in part from Navidrome (GPL-3.0), © the Navidrome authors (`core/maintenance.go`, `persistence/persistence.go`,
 //! `persistence/album_repository.go`, `persistence/artist_repository.go`, `persistence/folder_repository.go`,
@@ -29,12 +28,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path};
-use std::sync::OnceLock;
 use std::time::Instant;
 
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, Utc};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, Row, Transaction, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
 use serde_json::Value;
 use tracing::{debug, error, warn};
 
@@ -64,7 +62,10 @@ const ARTIST_BATCH: usize = 1000;
 /// in one write transaction, then Go's `SQLStore.GC` step by step (each step its own short transaction, as Go runs
 /// them; Go stops at the first failing step and returns its error). The GC runs when nothing was deleted too, as in
 /// Go: a request retried after a GC that failed half way finishes it.
-pub fn delete_missing(db: &Db, ids: Option<&[String]>, data_folder: &Path) -> Result<Deleted, DbError> {
+///
+/// `actor`: the admin asking, read again inside the delete's transaction (one demoted or deleted while the request ran
+/// deletes nothing: `NotAdmin`); None for the server itself (tests).
+pub fn delete_missing(db: &Db, ids: Option<&[String]>, data_folder: &Path, actor: Option<&str>) -> Result<Deleted, DeleteError> {
     if ids.is_some_and(<[String]>::is_empty) {
         return Ok(Deleted::default());
     }
@@ -76,20 +77,58 @@ pub fn delete_missing(db: &Db, ids: Option<&[String]>, data_folder: &Path) -> Re
             Vec::new()
         }
     };
-    let deleted = db.write_blocking(|tx| delete_missing_rows(tx, ids)).inspect_err(|e| error!(error = %e, ?ids, "Error deleting missing tracks from DB"))?;
+    let deleted = db
+        .write_blocking_if(
+            |tx| {
+                if let Some(actor) = actor {
+                    let admin: Option<bool> = tx.query_row("SELECT is_admin FROM user WHERE id = ?1", [actor], |r| r.get(0)).optional()?;
+                    if admin != Some(true) {
+                        return Ok(None);
+                    }
+                }
+                delete_missing_rows(tx, ids).map(Some)
+            },
+            Option::is_some,
+        )
+        .inspect_err(|e| error!(error = %e, ?ids, "Error deleting missing tracks from DB"))?
+        .ok_or(DeleteError::NotAdmin)?;
     gc(db, data_folder).inspect_err(|e| error!(error = %e, "Error running GC after deleting missing tracks"))?;
     Ok(Deleted { deleted, album_ids })
 }
 
+/// Why `delete_missing` did not finish.
+#[derive(Debug)]
+pub enum DeleteError {
+    /// The acting admin is no longer one (demoted or deleted while the request ran): nothing was deleted.
+    NotAdmin,
+    Db(DbError),
+}
+
+impl From<DbError> for DeleteError {
+    fn from(e: DbError) -> Self {
+        DeleteError::Db(e)
+    }
+}
+
+impl std::fmt::Display for DeleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeleteError::NotAdmin => write!(f, "the acting admin is no longer an admin"),
+            DeleteError::Db(e) => write!(f, "{e}"),
+        }
+    }
+}
+
 /// Go's `refreshStatsAsync` body (run by the caller in the background, as Go does): `artist.RefreshStats(true)`,
-/// then `refreshAlbums(album_ids)`. Errors are logged with `tracing`, never returned (Go only logs them).
-pub fn refresh_stats(db: &Db, album_ids: &[String]) {
+/// then `refreshAlbums(album_ids)`. Errors are logged with `tracing`, never returned (Go only logs them). `mappings`:
+/// Navidrome's tag mappings as its config has them (`model.AlbumLevelTags()` reads `conf.Server.Tags`).
+pub fn refresh_stats(db: &Db, album_ids: &[String], mappings: &TagMappings) {
     match refresh_artist_stats(db) {
         Ok(_) => debug!("Successfully refreshed artist stats after deleting missing files"),
         Err(e) => error!(error = %e, "Error refreshing artist stats after deleting missing files"),
     }
     if !album_ids.is_empty() {
-        match refresh_albums(db, album_ids) {
+        match refresh_albums(db, album_ids, mappings) {
             Ok(()) => debug!(count = album_ids.len(), "Successfully refreshed album stats after deleting missing files"),
             Err(e) => error!(error = %e, "Error refreshing album stats after deleting missing files"),
         }
@@ -473,10 +512,10 @@ const ARTIST_STATS: &str = "
 // ------------------------------------------------------------ albums
 
 /// `refreshAlbums`: chunks of 100; Navidrome stops at the first chunk that cannot be loaded.
-fn refresh_albums(db: &Db, album_ids: &[String]) -> Result<(), DbError> {
+fn refresh_albums(db: &Db, album_ids: &[String], mappings: &TagMappings) -> Result<(), DbError> {
     debug!(count = album_ids.len(), "Refreshing albums");
     for chunk in album_ids.chunks(ALBUM_CHUNK) {
-        refresh_album_chunk(db, chunk).inspect_err(|e| error!(error = %e, "refreshing album chunk"))?;
+        refresh_album_chunk(db, chunk, mappings).inspect_err(|e| error!(error = %e, "refreshing album chunk"))?;
     }
     debug!(count = album_ids.len(), "Successfully refreshed albums");
     Ok(())
@@ -485,7 +524,7 @@ fn refresh_albums(db: &Db, album_ids: &[String]) -> Result<(), DbError> {
 /// `refreshAlbumChunk`: each album recomputed from all its tracks (`MediaFiles.ToAlbum`), and written back
 /// (`albumRepository.Put`) when `Album.Equals` says it changed; an album that cannot be written is logged and the next
 /// one goes on.
-fn refresh_album_chunk(db: &Db, ids: &[String]) -> Result<(), DbError> {
+fn refresh_album_chunk(db: &Db, ids: &[String], mappings: &TagMappings) -> Result<(), DbError> {
     let (albums, tracks) = db.read_blocking(|conn| Ok((load_albums(conn, ids)?, load_tracks(conn, ids)?)))?;
     let mut by_album: HashMap<&str, Vec<&StoredTrack>> = HashMap::new();
     for track in &tracks {
@@ -497,7 +536,7 @@ fn refresh_album_chunk(db: &Db, ids: &[String]) -> Result<(), DbError> {
             continue;
         };
         let files: Vec<MediaFile> = group.iter().map(|t| t.file.clone()).collect();
-        let Some(new) = to_album(&files, |tag| album_level_tags().is_album_level_tag(tag)) else { continue };
+        let Some(new) = to_album(&files, |tag| mappings.is_album_level_tag(tag)) else { continue };
         let (created_at, updated_at) = album_times(group);
         if old.equals(&new, created_at, updated_at) {
             continue;
@@ -510,10 +549,9 @@ fn refresh_album_chunk(db: &Db, ids: &[String]) -> Result<(), DbError> {
     Ok(())
 }
 
-/// Navidrome's `model.AlbumLevelTags()` with its default tag mappings.
-fn album_level_tags() -> &'static TagMappings {
-    static MAPPINGS: OnceLock<TagMappings> = OnceLock::new();
-    MAPPINGS.get_or_init(|| TagMappings::from_config(&ScannerConfig::default()))
+/// Navidrome's tag mappings without any config (its defaults): for tests, and when the config cannot be read.
+pub fn default_mappings() -> TagMappings {
+    TagMappings::from_config(&ScannerConfig::default())
 }
 
 /// An album row as `albumRepository.GetAll` loads it: the fields `Album.Equals` hashes, plus `created_at`.
@@ -1310,23 +1348,23 @@ CREATE TRIGGER media_file_fts_au AFTER UPDATE ON media_file WHEN OLD.title IS NO
     fn only_missing_files_are_deleted_and_only_those_named() {
         let (dir, db) = fixture("by-id");
         let named = ids(&["a1", "a2", "b1", "nope"]);
-        let done = delete_missing(&db, Some(&named), &dir).unwrap();
+        let done = delete_missing(&db, Some(&named), &dir, None).unwrap();
         assert_eq!(done, Deleted { deleted: 1, album_ids: ids(&["A"]) }, "a2 and b1 are not missing, c1 is not named");
         assert_eq!(strings(&db, "SELECT id FROM media_file ORDER BY id"), ids(&["a2", "a3", "b1", "c1", "d1"]));
 
-        let done = delete_missing(&db, None, &dir).unwrap();
+        let done = delete_missing(&db, None, &dir, None).unwrap();
         assert_eq!(done, Deleted { deleted: 1, album_ids: ids(&["C"]) });
         assert_eq!(strings(&db, "SELECT id FROM media_file ORDER BY id"), ids(&["a2", "a3", "b1", "d1"]));
-        assert_eq!(delete_missing(&db, None, &dir).unwrap().deleted, 0, "nothing missing is left");
+        assert_eq!(delete_missing(&db, None, &dir, None).unwrap().deleted, 0, "nothing missing is left");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn nothing_deleted_still_runs_the_gc_as_go_does() {
         let (dir, db) = fixture("nothing");
-        assert_eq!(delete_missing(&db, Some(&[]), &dir).unwrap(), Deleted::default(), "an empty list is not \"all\"");
+        assert_eq!(delete_missing(&db, Some(&[]), &dir, None).unwrap(), Deleted::default(), "an empty list is not \"all\"");
         assert_eq!(one::<i64>(&db, "SELECT count(*) FROM album WHERE id = 'E'"), 1, "an empty list does nothing at all");
-        let none = delete_missing(&db, Some(&ids(&["a2"])), &dir).unwrap();
+        let none = delete_missing(&db, Some(&ids(&["a2"])), &dir, None).unwrap();
         assert_eq!(none.deleted, 0, "a song that is there is not deleted");
         assert_eq!(one::<i64>(&db, "SELECT count(*) FROM album WHERE id = 'E'"), 0, "the GC ran all the same: the trackless album is gone");
         assert_eq!(one::<i64>(&db, "SELECT count(*) FROM media_file WHERE missing = 1"), 2);
@@ -1334,10 +1372,28 @@ CREATE TRIGGER media_file_fts_au AFTER UPDATE ON media_file WHEN OLD.title IS NO
     }
 
     #[test]
+    fn an_actor_no_longer_an_admin_deletes_nothing() {
+        let (dir, db) = fixture("not-admin");
+        db.write_blocking(|tx| {
+            tx.execute_batch(
+                "INSERT INTO user (id, user_name, is_admin, created_at, updated_at) VALUES ('u-was-admin', 'was', 0, '2026-01-01', '2026-01-01'),
+                                                                                    ('u-admin', 'boss', 1, '2026-01-01', '2026-01-01');",
+            )
+        })
+        .unwrap();
+        let before = one::<i64>(&db, "SELECT count(*) FROM media_file WHERE missing = 1");
+        assert!(matches!(delete_missing(&db, None, &dir, Some("u-was-admin")), Err(DeleteError::NotAdmin)));
+        assert!(matches!(delete_missing(&db, None, &dir, Some("u-gone")), Err(DeleteError::NotAdmin)));
+        assert_eq!(one::<i64>(&db, "SELECT count(*) FROM media_file WHERE missing = 1"), before, "nothing deleted");
+        assert_eq!(delete_missing(&db, None, &dir, Some("u-admin")).unwrap().deleted, before as u64);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_gc_tidies_up_as_navidrome_does() {
         let (dir, db) = fixture("gc");
         let before_p2: String = one(&db, "SELECT updated_at FROM playlist WHERE id = 'p2'");
-        let done = delete_missing(&db, None, &dir).unwrap();
+        let done = delete_missing(&db, None, &dir, None).unwrap();
         assert_eq!(done.deleted, 2);
         let mut affected = done.album_ids.clone();
         affected.sort();
@@ -1389,8 +1445,8 @@ CREATE TRIGGER media_file_fts_au AFTER UPDATE ON media_file WHEN OLD.title IS NO
     #[test]
     fn a_changed_album_is_rewritten_and_artist_stats_refreshed() {
         let (dir, db) = fixture("refresh");
-        let done = delete_missing(&db, None, &dir).unwrap();
-        refresh_stats(&db, &done.album_ids);
+        let done = delete_missing(&db, None, &dir, None).unwrap();
+        refresh_stats(&db, &done.album_ids, &default_mappings());
 
         type Row = (i64, f64, i64, String, String, String, String, String, String, String, String);
         let row: Row = db
@@ -1436,12 +1492,12 @@ CREATE TRIGGER media_file_fts_au AFTER UPDATE ON media_file WHEN OLD.title IS NO
     #[test]
     fn an_album_that_did_not_change_is_left_alone() {
         let (dir, db) = fixture("unchanged");
-        refresh_stats(&db, &ids(&["B"]));
+        refresh_stats(&db, &ids(&["B"]), &default_mappings());
         assert_eq!(one::<String>(&db, "SELECT description || '|' || imported_at FROM album WHERE id = 'B'"), format!("about B|{T0}"));
 
         // the same instant written with another offset is another time to Navidrome's hash
         db.write_blocking(|tx| tx.execute("UPDATE album SET created_at = '2025-11-25 00:22:46.7333809+00:00' WHERE id = 'B'", [])).unwrap();
-        refresh_stats(&db, &ids(&["B"]));
+        refresh_stats(&db, &ids(&["B"]), &default_mappings());
         assert_eq!(one::<String>(&db, "SELECT description FROM album WHERE id = 'B'"), "");
         assert_eq!(one::<String>(&db, "SELECT created_at FROM album WHERE id = 'B'"), "2025-11-25 00:22:46.7333809+00:00");
         let _ = fs::remove_dir_all(&dir);
@@ -1451,7 +1507,7 @@ CREATE TRIGGER media_file_fts_au AFTER UPDATE ON media_file WHEN OLD.title IS NO
     fn an_album_that_cannot_be_read_stops_its_chunk() {
         let (dir, db) = fixture("broken");
         db.write_blocking(|tx| tx.execute("UPDATE media_file SET participants = 'not json' WHERE id = 'b1'", [])).unwrap();
-        assert!(refresh_albums(&db, &ids(&["A", "B"])).is_err());
+        assert!(refresh_albums(&db, &ids(&["A", "B"]), &default_mappings()).is_err());
         assert_eq!(one::<String>(&db, "SELECT imported_at FROM album WHERE id = 'A'"), T0, "the chunk failed to load: nothing written");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1531,13 +1587,13 @@ CREATE TRIGGER media_file_fts_au AFTER UPDATE ON media_file WHEN OLD.title IS NO
         };
         let db = Db::open(Path::new(&file)).unwrap();
         let first: Vec<String> = std::env::var("SONUS_MAINTENANCE_IDS").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
-        let by_id = delete_missing(&db, Some(&first), Path::new(&data)).unwrap();
+        let by_id = delete_missing(&db, Some(&first), Path::new(&data), None).unwrap();
         eprintln!("by id: {by_id:?}");
-        refresh_stats(&db, &by_id.album_ids);
+        refresh_stats(&db, &by_id.album_ids, &default_mappings());
         if std::env::var("SONUS_MAINTENANCE_ALL").is_ok_and(|v| v == "1") {
-            let all = delete_missing(&db, None, Path::new(&data)).unwrap();
+            let all = delete_missing(&db, None, Path::new(&data), None).unwrap();
             eprintln!("all: {all:?}");
-            refresh_stats(&db, &all.album_ids);
+            refresh_stats(&db, &all.album_ids, &default_mappings());
         }
     }
 }

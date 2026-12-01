@@ -852,8 +852,9 @@ Where it knowingly differs from the reference (`connect-session.mjs`), none of i
 
 ## The management API (`/sonus/v1`)
 
-Sonus's own admin API (`src/admin/`, phase 6; the design is `docs/sonus-admin.md`), answered here whole: nothing under
-`/sonus/v1` reaches Navidrome. Every route takes the web session's token in `X-ND-Authorization` only, renews it, and
+Sonus's own admin API (`src/admin/`, phase 6; the design is `docs/sonus-admin.md`), answered here whole when the
+gateway runs Navidrome itself: nothing under `/sonus/v1` reaches Navidrome (with `SONUS_NAVIDROME_URL` everything passes
+through, this too). Every route takes the web session's token in `X-ND-Authorization` only, renews it, and
 answers JSON errors as `{ error, code }`; `SECURITY.md` has the rules. Lists take `limit` (1–200), `offset`, `sort`
 (each route's own list), `order` and `q`, and answer `{ items, total, limit, offset }`.
 
@@ -864,8 +865,8 @@ answers JSON errors as `{ error, code }`; `SECURITY.md` has the rules. Lists tak
 | `/users`, `/users/{id}`, `/users/{id}/password` | admins | users: list, create, change, reset a password, delete (step 1) |
 | `GET/PATCH /library` | admins | the library: its numbers, its path, its name (the name alone changes) |
 | `GET/POST /scan` | admins | the scan's status; start one (`{ full?, targets?: [{ libraryId, folderPath }] }`, 202, 409 while one runs) |
-| `GET /missing`, `DELETE /missing/{id}`, `POST /missing/delete` | admins | songs whose files are gone; delete one, some (`{ ids }`, ≤ 500) or all (`{ all: true }`), then Navidrome's clean-up |
-| `GET /players`, `PATCH/DELETE /players/{id}` | signed in | one's own players (an admin: everyone's): name, `reportRealPath`, `clearTranscoding`; delete |
+| `GET /missing`, `DELETE /missing/{id}`, `POST /missing/delete` | admins | songs whose files are gone; delete one, some (`{ ids }`, ≤ 500) or all (`{ all: true }`, with the admin's own code), then Navidrome's clean-up; refused (409) while a scan runs |
+| `GET /players`, `PATCH/DELETE /players/{id}` | signed in | one's own players (an admin: everyone's): `reportRealPath`, `clearTranscoding`; delete (no renames: a device's next request names it again) |
 | `GET /playlists`, `PATCH/DELETE /playlists/{id}`, `GET /playlists/{id}/export` | admins | every playlist: name, comment, `public`, `sync`, owner; delete; M3U8 |
 | `GET /now-playing` | admins | what plays now, everyone's |
 | `GET /system` | admins | version, uptime, counts, the scan, the built-in transcodings |
@@ -879,7 +880,7 @@ listens or a scan it started runs. Navidrome registers a player for those reques
 player list hides.
 
 Writes go to Navidrome's tables as Navidrome writes them, so its own `/api` and the old web UI read back the same:
-`tools/contract/admin-users.test.mjs` and `admin-step2.test.mjs` check that against the frozen Navidrome. Deleting
+`tools/contract/admin-users.test.mjs`, `admin-step2.test.mjs` and `admin-missing-diff.test.mjs` check that against the frozen Navidrome. Deleting
 missing files runs Navidrome's `SQLStore.GC` step by step and then, in the background, its stats refresh
 (`src/admin/maintenance.rs`), as `core/maintenance.go` does.
 
@@ -985,7 +986,9 @@ pushes linux/amd64 and linux/arm64, tagged `latest`, the Cargo version and `sha-
 - `tests/gateway.rs` also: the 4 MiB limit on bodies to `/api` and `/jellyfin`;
 - `tests/admin.rs`: `/sonus/v1` through the gateway, on a database with Navidrome's own tables (`tests/common/library.sql`
   and `admin.sql`) and a fake Navidrome that plays its scanner and counts anything else that reaches it (nothing may):
-  every route refused without a token, with a cookie or query token, to a plain user, to a demoted admin; bodies JSON
+  every route refused without a token, with a cookie or a query token, with a forged, expired, HS512, unsigned, setup,
+  first-admin, old-epoch or deleted user's token, to a trusted proxy's user and to auto-login, to a plain user, to a
+  demoted admin; deleting missing files refused while a scan runs, and all of them taking the admin's code; bodies JSON
   and at most 64 KiB; the library and its rename; scans started and watched through Navidrome's Subsonic methods (the
   user header, the targets, one at a time); missing files listed and only missing ones deleted, Navidrome's GC after
   them and the album refreshed in the background; players as their users' own; playlists' flags, content, export and
@@ -1062,14 +1065,18 @@ Windows on ARM, Navidrome 0.64.2-sonus.10 on a fresh copy of the golden database
 front of it (`tools/contract/admin-step2.test.mjs`): the library renamed here, read back by Navidrome's `/api/library`
 at once with its path untouched; Navidrome's scan status shown as Navidrome's own `getScanStatus` gives it, a scan
 started here run by Navidrome (its `lastScan` then the same on both), its `sonus-admin` player registered and hidden;
-a player's name, `reportRealPath` and an old transcoding cleared, read back by `/api/player` with the rest of the row
-unchanged, then deleted; a playlist's flag changed without its `updatedAt` moving, its name, comment and owner
+a player's `reportRealPath` and an old transcoding cleared, read back by `/api/player` with the rest of the row
+unchanged (a rename refused), then deleted; a playlist's flag changed without its `updatedAt` moving, its name, comment and owner
 changed with it moving, its M3U8 export byte for byte Navidrome's (and its `Content-Disposition`), a smart one
-refused, the playlist deleted; two songs marked missing listed as `/api/missing` lists them, deleted (one by id, one
+renamed with its rules as Navidrome reads them unchanged, the playlist deleted; two songs marked missing listed as `/api/missing` lists them, deleted (one by id, one
 with all), the album left empty gone from `/api/album`, the other recomputed by the background refresh to one song
 fewer, `/api/missing` empty; no `/sonus/v1` request in Navidrome's log. Deleting missing files and the clean-up after
 it were also compared table by table with Navidrome's own `DELETE /api/missing` on two copies of the golden database
-(seven files, two albums, a bookmark, annotations, an uploaded artist image): no row differed.
+(seven files, two albums, a bookmark, annotations, an uploaded artist image): no row differed. That comparison is a test
+of its own since 2026-12-01 (`tools/contract/admin-missing-diff.test.mjs`): two golden copies, the same songs missing
+with a bookmark, annotations and a scrobble on them, Navidrome's `DELETE /api/missing` on one and `/sonus/v1/missing`
+on the other, by id (one song that is there among them) then all; after each, sixteen tables and the playlists' covers
+queued compared row by row: none differs.
 
 ### Players registered here (phase 5, part 4), 2026-11-26
 

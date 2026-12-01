@@ -79,7 +79,9 @@ pub struct ScanStatus {
     pub scan_type: Option<ScanKind>,
     /// This (or the last) scan covered chosen folders only (Go's "quick-selective" / "full-selective").
     pub selective: bool,
-    /// Time taken (ms): so far while scanning, the last scan's when idle, else 0.
+    /// Time taken (ms): so far while scanning, the last scan's when idle, else 0. Go reports nanoseconds; kept here
+    /// in milliseconds (the shape §4.1 fixed), so `getScanStatus` answered from this (phase 7) says whole milliseconds
+    /// in nanoseconds (`elapsed_nanos`).
     pub elapsed_ms: u64,
     /// Phase 7's finer stage ("folders", "missing", "albums", "playlists"); None from Go.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -396,7 +398,7 @@ impl GoInner {
             .read(|conn| {
                 let mut statement = conn.prepare(
                     "SELECT id, coalesce(last_scan_at, ''), coalesce(updated_at, ''), \
-                            (SELECT count(*) FROM media_file WHERE media_file.library_id = library.id) \
+                            (SELECT count(*) FROM media_file WHERE media_file.library_id = library.id AND media_file.missing = 0) \
                      FROM library ORDER BY id",
                 )?;
                 let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
@@ -408,18 +410,20 @@ impl GoInner {
     }
 }
 
-/// The library changes a scan made, by comparing what is known now with the last poll (§4.2): a scan that took a few
-/// seconds is over before a poll 15 s later sees it run, so its end is told by Go's `lastScan` or the library row's
-/// `last_scan_at` moving; and it changed the library when the song count or `updated_at` moved too.
+/// The library changes since the last poll (§4.2): a scan that took a few seconds is over before a poll 15 s later
+/// sees it run, so it is told by Go's `lastScan`, the library row's `last_scan_at` or its song count (songs that are
+/// there, not missing ones) moving; and the library changed when its song count or `updated_at` moved. So a change of
+/// the song count alone is one (a file the folder watcher saw go).
 fn library_changes(before: &LibraryMarks, now: &LibraryMarks) -> Vec<i64> {
-    let scanned_since = before.go_last_scan != now.go_last_scan || before.libraries.iter().map(|l| &l.1).ne(now.libraries.iter().map(|l| &l.1));
-    if !scanned_since {
-        return Vec::new();
-    }
+    let scan_seen = before.go_last_scan != now.go_last_scan;
     now.libraries
         .iter()
-        .filter(|(id, _, updated_at, songs)| {
-            before.libraries.iter().find(|l| l.0 == *id).is_none_or(|(_, _, old_updated, old_songs)| old_updated != updated_at || old_songs != songs)
+        .filter(|(id, scanned_at, updated_at, songs)| match before.libraries.iter().find(|l| l.0 == *id) {
+            None => true,
+            Some((_, old_scanned, old_updated, old_songs)) => {
+                let something = scan_seen || old_scanned != scanned_at || old_songs != songs;
+                something && (old_songs != songs || old_updated != updated_at)
+            }
         })
         .map(|l| l.0)
         .collect()
@@ -610,7 +614,8 @@ mod tests {
         assert!(library_changes(&before, &marks("t2", "a1", "u1", 10)).is_empty(), "a scan that changed nothing");
         assert_eq!(library_changes(&before, &marks("t2", "a2", "u1", 11)), vec![1], "a scan that added a song");
         assert_eq!(library_changes(&before, &marks("t1", "a2", "u2", 10)), vec![1], "seen in the library row alone");
-        assert!(library_changes(&before, &marks("t1", "a1", "u2", 11)).is_empty(), "no scan ended: someone else's write");
+        assert_eq!(library_changes(&before, &marks("t1", "a1", "u1", 9)), vec![1], "the song count alone");
+        assert!(library_changes(&before, &marks("t1", "a1", "u2", 10)).is_empty(), "updated_at alone, with no scan: someone else's write");
     }
 
     #[test]

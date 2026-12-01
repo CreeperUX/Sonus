@@ -138,7 +138,14 @@ async fn main() -> ExitCode {
         let mirror = config.mirror;
         let renditions_cfg = config.renditions;
         // what the management API needs beyond the shared settings: scan control asks Navidrome with the gateway's header
+        // Navidrome's tag mappings as its config file and environment set them (which tags are an album's)
+        let scanner_config = sonus_server::scanner::config::ScannerConfig::load(config.config_file.as_deref(), &|name| std::env::var(name).ok())
+            .unwrap_or_else(|e| {
+                warn!("{e}: Navidrome's default tag mappings are used");
+                sonus_server::scanner::config::ScannerConfig::default()
+            });
         let extras = startup::Extras {
+            tag_mappings: Some(Arc::new(sonus_server::scanner::mappings::TagMappings::from_config(&scanner_config))),
             upstream_user_header: Some(config.upstream_user_header.clone()),
             seen: config.seen,
             mirror_enabled: mirror.is_some(),
@@ -220,6 +227,8 @@ async fn main() -> ExitCode {
             }
         }
     };
+    // the admin event streams never end on their own: ended here, so the graceful shutdown need not wait for them
+    connect_owner.close_admin_streams();
     let _ = stop_tx.send(true);
     if tokio::time::timeout(Duration::from_secs(12), server).await.is_err() {
         warn!("connections still open: leaving them");

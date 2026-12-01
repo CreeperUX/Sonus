@@ -239,6 +239,7 @@ async fn world(options: Options) -> World {
             ],
             ..Facts::default()
         },
+        tag_mappings: None,
     });
     let setup = GatewaySetup {
         base_path: options.base_path,
@@ -1333,12 +1334,12 @@ async fn the_library_is_shown_and_renamed_as_go_writes_it() {
     assert_eq!(library["fullScanInProgress"], false);
 
     let before = w.updated_at("library", "1");
-    let (status, _, renamed) = w.call(Method::PATCH, "/library", Some(json!({ "name": "  夜曲 Library  " })), &root).await;
+    let (status, _, renamed) = w.call(Method::PATCH, "/library", Some(json!({ "name": " 夜曲 Library " })), &root).await;
     assert_eq!(status, StatusCode::OK, "{renamed}");
-    assert_eq!(renamed["name"], "夜曲 Library", "trimmed");
+    assert_eq!(renamed["name"], " 夜曲 Library ", "as sent, as Go stores it");
     let (name, path, updated): (String, String, String) =
         w.conn().query_row("SELECT name, path, updated_at FROM library WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
-    assert_eq!((name.as_str(), path.as_str()), ("夜曲 Library", "/music"), "the path never changes");
+    assert_eq!((name.as_str(), path.as_str()), (" 夜曲 Library ", "/music"), "the path never changes");
     assert_ne!(Some(updated.clone()), before);
     assert!(sonus_server::gotime::parse(&updated).is_some(), "Go's time text: {updated}");
     for bad in [json!({ "name": "" }), json!({ "name": "  " }), json!({ "name": "a\u{0007}b" }), json!({ "name": 3 }), json!({})] {
@@ -1500,19 +1501,20 @@ async fn players_are_their_users_own_and_an_admins_all_and_transcoding_is_only_c
     assert_eq!(hers["total"], 1);
 
     // someone else's: 403; nobody's, or the hidden one: 404
-    let (status, _, _) = w.call(Method::PATCH, "/players/p-root", Some(json!({ "name": "mine now" })), &alice).await;
+    let (status, _, _) = w.call(Method::PATCH, "/players/p-root", Some(json!({ "reportRealPath": true })), &alice).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _, _) = w.call(Method::DELETE, "/players/p-root", None, &alice).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     for (method, path) in
         [(Method::PATCH, "/players/nope"), (Method::DELETE, "/players/nope"), (Method::DELETE, "/players/p-scan"), (Method::PATCH, "/players/p-scan")]
     {
-        let body = (method == Method::PATCH).then(|| json!({ "name": "x" }));
+        let body = (method == Method::PATCH).then(|| json!({ "reportRealPath": true }));
         assert_eq!(w.call(method.clone(), path, body, &root).await.0, StatusCode::NOT_FOUND, "{method} {path}");
     }
-    assert_eq!(w.conn().query_row("SELECT name FROM player WHERE id = 'p-root'", [], |r| r.get::<_, String>(0)).unwrap(), "Sonus [Windows]");
+    assert!(!w.conn().query_row("SELECT report_real_path FROM player WHERE id = 'p-root'", [], |r| r.get::<_, bool>(0)).unwrap());
 
-    // her own: renamed, real paths on, the old limit cleared; nothing else written
+    // her own: real paths on, the old limit cleared; nothing else written (a name is not: the device's next request
+    // would write its own again, the owner's decision)
     let before: (String, String, String, String, bool) = w
         .conn()
         .query_row("SELECT user_id, client, user_agent, ip, scrobble_enabled FROM player WHERE id = 'p-alice'", [], |r| {
@@ -1520,12 +1522,11 @@ async fn players_are_their_users_own_and_an_admins_all_and_transcoding_is_only_c
         })
         .unwrap();
     let last_seen = w.conn().query_row("SELECT last_seen FROM player WHERE id = 'p-alice'", [], |r| r.get::<_, String>(0)).unwrap();
-    let (status, _, p) =
-        w.call(Method::PATCH, "/players/p-alice", Some(json!({ "name": " Phone ", "reportRealPath": true, "clearTranscoding": true })), &alice).await;
+    let (status, _, p) = w.call(Method::PATCH, "/players/p-alice", Some(json!({ "reportRealPath": true, "clearTranscoding": true })), &alice).await;
     assert_eq!(status, StatusCode::OK, "{p}");
     assert_eq!(
         (p["name"].as_str(), p["reportRealPath"].as_bool(), p["transcodingId"].as_str(), p["maxBitRate"].as_i64()),
-        (Some("Phone"), Some(true), Some(""), Some(0))
+        (Some("DSub [Phone]"), Some(true), Some(""), Some(0))
     );
     let after: (String, String, String, String, bool) = w
         .conn()
@@ -1535,8 +1536,8 @@ async fn players_are_their_users_own_and_an_admins_all_and_transcoding_is_only_c
         .unwrap();
     assert_eq!(before, after);
     assert_eq!(w.conn().query_row("SELECT last_seen FROM player WHERE id = 'p-alice'", [], |r| r.get::<_, String>(0)).unwrap(), last_seen);
-    let (status, _, _) = w.call(Method::PATCH, "/players/p-alice", Some(json!({ "name": "" })), &alice).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, res) = w.call(Method::PATCH, "/players/p-alice", Some(json!({ "name": "Phone" })), &alice).await;
+    assert_eq!((status, res["code"].as_str()), (StatusCode::BAD_REQUEST, Some("validation_failed")), "no renames");
     let (status, _, _) = w.call(Method::PATCH, "/players/p-alice", Some(json!({ "clearTranscoding": "yes" })), &alice).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
@@ -1758,4 +1759,194 @@ async fn the_event_stream_tells_admins_what_changed_and_ends_when_their_session_
     assert_eq!(res["code"], "too_many_streams");
     drop(open);
     assert_eq!(w.reached.load(Ordering::SeqCst), 0);
+}
+
+/// Every step 2 route, the players' included.
+fn step2_all_calls() -> Vec<(Method, &'static str, Option<Value>)> {
+    let mut calls = step2_admin_calls();
+    calls.extend([
+        (Method::GET, "/players", None),
+        (Method::PATCH, "/players/p-alice", Some(json!({ "reportRealPath": true }))),
+        (Method::DELETE, "/players/p-alice", None),
+    ]);
+    calls
+}
+
+#[tokio::test]
+async fn step2_routes_take_a_live_session_token_in_the_header_and_nothing_else() {
+    use base64::Engine;
+    let w = world(Options::default()).await;
+    let now = now_unix();
+    let claims = |audience: &[&str], epoch: i64, issued_at: i64, expires_at: i64, user: &str| Claims {
+        issuer: "ND".into(),
+        subject: user.into(),
+        audience: audience.iter().map(|a| a.to_string()).collect(),
+        issued_at,
+        expires_at,
+        user_id: format!("id-{user}"),
+        is_admin: true,
+        epoch,
+        id: String::new(),
+    };
+    let valid = w.signer.sign(&claims(&[], 0, now, now + 600, "root"));
+    // a token not of this server, or not a session's
+    let forged = Signer::new(b"another secret").sign(&claims(&[], 0, now, now + 600, "root"));
+    let expired = w.signer.sign(&claims(&[], 0, now - 7200, now - 3600, "root"));
+    let setup = w.signer.sign(&claims(&["sonus-2fa-setup"], 0, now, now + 600, "root"));
+    let first_admin = w.signer.sign(&claims(&["sonus-2fa-first-admin"], 0, now, now + 600, "root"));
+    let parts: Vec<&str> = valid.split('.').collect();
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let hs512 = format!("{}.{}.{}", b64.encode(br#"{"alg":"HS512","typ":"JWT"}"#), parts[1], parts[2]);
+    let unsigned = format!("{}.{}.", b64.encode(br#"{"alg":"none","typ":"JWT"}"#), parts[1]);
+    // a user deleted since, and a password changed since (an older epoch)
+    let (status, _, made) = w.call(Method::POST, "/users", Some(json!({ "userName": "gone", "password": "pw", "isAdmin": true })), &valid).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let gone_id = made["user"]["id"].as_str().unwrap().to_string();
+    let gone = w.signer.sign(&Claims { user_id: gone_id.clone(), ..claims(&[], 0, now, now + 600, "gone") });
+    w.conn().execute("DELETE FROM user WHERE id = ?1", [&gone_id]).unwrap();
+    let old_epoch = w.signer.sign(&claims(&[], 0, now, now + 600, "root"));
+    w.conn().execute("UPDATE user SET token_epoch = 1 WHERE id = 'id-root'", []).unwrap();
+    for (what, token) in [
+        ("forged", &forged),
+        ("expired", &expired),
+        ("setup", &setup),
+        ("first admin", &first_admin),
+        ("HS512", &hs512),
+        ("unsigned", &unsigned),
+        ("deleted user", &gone),
+        ("old epoch", &old_epoch),
+    ] {
+        for (method, path, body) in step2_all_calls() {
+            let (status, headers, res) = w.call(method.clone(), path, body, token).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}: {method} {path}: {res}");
+            assert!(headers.get("x-nd-authorization").is_none(), "{what}: nothing renewed");
+        }
+    }
+    // the same token in a cookie or the query is no token, on every route
+    let fresh = w.signer.sign(&claims(&[], 1, now, now + 600, "root"));
+    for (method, path, body) in step2_all_calls() {
+        for how in ["cookie", "query"] {
+            let uri = if how == "query" { format!("/sonus/v1{path}?jwt={fresh}") } else { format!("/sonus/v1{path}") };
+            let mut req = Request::builder().method(method.clone()).uri(uri);
+            if how == "cookie" {
+                req = req.header(header::COOKIE, format!("jwt={fresh}"));
+            }
+            let payload = match &body {
+                Some(v) => {
+                    req = req.header(header::CONTENT_TYPE, "application/json");
+                    full(v.to_string())
+                }
+                None => empty(),
+            };
+            let (status, _, res) = w.send(req.body(payload).unwrap()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{how}: {method} {path}: {res}");
+        }
+    }
+    assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2, "nothing was deleted");
+    assert_eq!(w.reached.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn step2_routes_take_no_proxy_user_and_no_auto_login() {
+    for (options, proxy_user) in [(Options { trusted_proxy: true, ..Options::default() }, "root"), (Options { auto_login: "root", ..Options::default() }, "")] {
+        let w = world(options).await;
+        for (method, path, body) in step2_all_calls() {
+            let mut req = Request::builder().method(method.clone()).uri(format!("/sonus/v1{path}"));
+            if !proxy_user.is_empty() {
+                req = req.header("Remote-User", proxy_user);
+            }
+            let payload = match &body {
+                Some(v) => {
+                    req = req.header(header::CONTENT_TYPE, "application/json");
+                    full(v.to_string())
+                }
+                None => empty(),
+            };
+            let (status, _, res) = w.send(req.body(payload).unwrap()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "proxy {proxy_user:?}: {method} {path}: {res}");
+        }
+        assert_eq!(w.reached.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn the_event_streams_renewal_keeps_the_tokens_audience() {
+    let w = world(Options::default()).await;
+    let now = now_unix();
+    let scoped = w.signer.sign(&Claims {
+        issuer: "ND".into(),
+        subject: "root".into(),
+        audience: vec!["other".into(), "native".into()],
+        issued_at: now,
+        expires_at: now + 600,
+        user_id: "id-root".into(),
+        is_admin: true,
+        epoch: 0,
+        id: String::new(),
+    });
+    let response = w.events(&scoped).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let renewed = response.headers()["x-nd-authorization"].to_str().unwrap().to_string();
+    let claims = w.signer.verify(&renewed, now_unix()).unwrap();
+    assert_eq!(claims.audience, vec!["other".to_string(), "native".to_string()]);
+    assert!(claims.expires_at > now + 600);
+}
+
+#[tokio::test]
+async fn deleting_missing_files_waits_for_a_scan_and_all_of_them_takes_the_admins_code() {
+    let w = world(Options { policy: TwoFactor::Optional, ..Options::default() }).await;
+    let root = w.token_for("root", "toor").await;
+    // while a scan runs: every delete refused, nothing deleted
+    w.scanner.scanning.store(true, Ordering::SeqCst);
+    for (method, path, body) in [
+        (Method::DELETE, "/missing/m-1", None),
+        (Method::POST, "/missing/delete", Some(json!({ "ids": ["m-1"] }))),
+        (Method::POST, "/missing/delete", Some(json!({ "all": true }))),
+    ] {
+        let (status, _, res) = w.call(method.clone(), path, body, &root).await;
+        assert_eq!((status, res["code"].as_str()), (StatusCode::CONFLICT, Some("scan_in_progress")), "{method} {path}");
+    }
+    assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2);
+    w.scanner.scanning.store(false, Ordering::SeqCst);
+
+    // root without two-step verification (optional): no code asked; with it, all of them takes one, checked last
+    database::add_two_factor(&w.conn(), "id-root", true);
+    let db = Db::open(&w.database).unwrap();
+    let mut codes = auth::store::new_recovery_codes(&db, "id-root").unwrap();
+    let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "all": true })), &root).await;
+    assert_eq!((status, res["code"].as_str(), res["twoFactor"].as_str()), (StatusCode::FORBIDDEN, Some("code_required"), Some("code")));
+    let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "all": true, "code": "000000" })), &root).await;
+    assert_eq!((status, res["code"].as_str()), (StatusCode::FORBIDDEN, Some("invalid_code")));
+    // a bad request is refused before the code is looked at (the code is not spent)
+    let code = codes.pop().unwrap();
+    let (status, _, _) = w.call(Method::POST, "/missing/delete", Some(json!({ "all": true, "ids": ["m-1"], "code": code })), &root).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2);
+    // ids alone take no code
+    let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "ids": ["m-2"] })), &root).await;
+    assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(1)));
+    let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "all": true, "code": code })), &root).await;
+    assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(1)), "{res}");
+    assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 0);
+    assert_eq!(w.reached.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn under_required_an_admin_without_two_step_verification_cannot_delete_all_missing_files() {
+    let w = world(Options { policy: TwoFactor::Required, ..Options::default() }).await;
+    let now = now_unix();
+    let root = w.signer.sign(&Claims {
+        issuer: "ND".into(),
+        subject: "root".into(),
+        audience: Vec::new(),
+        issued_at: now,
+        expires_at: now + 600,
+        user_id: "id-root".into(),
+        is_admin: true,
+        epoch: 0,
+        id: String::new(),
+    });
+    let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "all": true })), &root).await;
+    assert_eq!((status, res["code"].as_str()), (StatusCode::FORBIDDEN, Some("two_factor_setup_required")));
+    assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2);
 }

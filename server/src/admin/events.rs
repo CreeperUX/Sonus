@@ -54,11 +54,13 @@ pub enum AdminEvent {
 pub struct Hub {
     events: broadcast::Sender<AdminEvent>,
     streams: Mutex<HashMap<String, usize>>,
+    /// True once the server stops: every stream ends.
+    closing: tokio::sync::watch::Sender<bool>,
 }
 
 impl Default for Hub {
     fn default() -> Self {
-        Hub { events: broadcast::channel(64).0, streams: Mutex::new(HashMap::new()) }
+        Hub { events: broadcast::channel(64).0, streams: Mutex::new(HashMap::new()), closing: tokio::sync::watch::channel(false).0 }
     }
 }
 
@@ -83,6 +85,11 @@ impl Drop for Slot {
 impl Hub {
     pub fn send(&self, event: AdminEvent) {
         let _ = self.events.send(event);
+    }
+
+    /// Ends every stream (the server is stopping).
+    pub fn close(&self) {
+        self.closing.send_replace(true);
     }
 
     /// A place for one more stream of the user's, None when the user or the server has as many as allowed.
@@ -173,6 +180,10 @@ fn still_admin(db: &Db, watcher: &Watcher) -> Option<&'static str> {
 async fn run(sources: Sources, watcher: Watcher, slot: Slot, tx: mpsc::Sender<Bytes>) {
     let _slot = slot;
     let mut admin_rx = sources.hub.events.subscribe();
+    let mut closing = sources.hub.closing.subscribe();
+    if *closing.borrow() {
+        return;
+    }
     let mut scan_rx = sources.scan.as_ref().map(|scan| scan.subscribe());
     let playing = |np: &Option<Arc<NowPlaying>>| np.as_ref().map(|n| n.len()).unwrap_or(0);
     let mut playing_count = playing(&sources.now_playing);
@@ -192,6 +203,8 @@ async fn run(sources: Sources, watcher: Watcher, slot: Slot, tx: mpsc::Sender<By
     loop {
         let chunk = tokio::select! {
             () = tx.closed() => return,
+            // (the only change it ever makes is to true)
+            _ = closing.changed() => return,
             event = admin_rx.recv() => match event {
                 Ok(AdminEvent::Resource { resource, action, id }) => {
                     let mut data = json!({ "resource": resource, "action": action });
@@ -282,6 +295,31 @@ mod tests {
         drop(mine);
         assert_eq!(hub.open_count(), ALL_STREAMS - PER_USER_STREAMS);
         assert!(hub.open("u1").is_some(), "closed streams give their places back");
+    }
+
+    #[test]
+    fn a_stream_ends_when_its_session_does() {
+        let dir = std::env::temp_dir().join(format!("sonus-events-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("navidrome.db");
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE user (id TEXT PRIMARY KEY, is_admin BOOL NOT NULL, token_epoch INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO user VALUES ('admin', 1, 3), ('plain', 0, 0);",
+        )
+        .unwrap();
+        drop(conn);
+        let db = crate::db::Db::open(&file).unwrap();
+        let later = chrono::Utc::now().timestamp() + 3600;
+        let watcher = |user: &str, epoch: i64, expires_at: i64| Watcher { user_id: user.into(), token_epoch: epoch, expires_at };
+        assert_eq!(still_admin(&db, &watcher("admin", 3, later)), None, "all is well");
+        assert_eq!(still_admin(&db, &watcher("admin", 3, chrono::Utc::now().timestamp() - 1)), Some("expired"));
+        assert_eq!(still_admin(&db, &watcher("admin", 2, later)), Some("password_changed"), "any newer epoch");
+        assert_eq!(still_admin(&db, &watcher("plain", 0, later)), Some("demoted"));
+        assert_eq!(still_admin(&db, &watcher("gone", 0, later)), Some("deleted"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

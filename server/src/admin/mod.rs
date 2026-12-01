@@ -104,6 +104,9 @@ pub struct Setup {
     pub data_folder: PathBuf,
     /// What the overview and the settings page say beyond the database.
     pub facts: system::Facts,
+    /// Navidrome's tag mappings as its config has them (`Tags.*`): which tags are an album's, for the stats refresh
+    /// after missing files are deleted. None: Navidrome's defaults.
+    pub tag_mappings: Option<Arc<crate::scanner::mappings::TagMappings>>,
 }
 
 pub struct Admin {
@@ -125,6 +128,7 @@ pub struct Admin {
     facts: system::Facts,
     hub: Arc<Hub>,
     refreshes: Arc<Refreshes>,
+    tag_mappings: Arc<crate::scanner::mappings::TagMappings>,
 }
 
 /// Navidrome's stats refresh after missing files are deleted (`maintenance::refresh_stats`), in the background and one
@@ -251,9 +255,10 @@ impl Route {
         )
     }
 
-    /// Routes answered with async work (scan control, the event stream) rather than on a blocking thread.
+    /// Routes answered with async work (scan control, the event stream; missing-file deletes, which ask scan control
+    /// first) rather than on a blocking thread.
     fn is_async(&self) -> bool {
-        matches!(self, Route::ScanGet | Route::ScanStart | Route::System | Route::Events)
+        matches!(self, Route::ScanGet | Route::ScanStart | Route::System | Route::Events | Route::MissingDelete(_) | Route::MissingDeleteMany)
     }
 }
 
@@ -540,7 +545,13 @@ fn scan_err(e: ScanError) -> Reply {
             error!(why, "/sonus/v1 scan control failed");
             err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error")
         }
-        ScanError::InvalidTarget(why) => field_err(StatusCode::BAD_REQUEST, "invalid_request", "targets", format!("Invalid target parameter: {why}")),
+        // the code this server's own target checks answer with too
+        ScanError::InvalidTarget(why) => field_err(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            "targets",
+            if why.starts_with("Invalid target parameter") { why } else { format!("Invalid target parameter: {why}") },
+        ),
         ScanError::UnknownLibrary(id) => err(StatusCode::NOT_FOUND, "not_found", format!("Library with ID {id} not found")),
     }
 }
@@ -679,6 +690,7 @@ impl Admin {
             facts: setup.facts,
             hub: Arc::new(Hub::default()),
             refreshes: Arc::new(Refreshes::default()),
+            tag_mappings: setup.tag_mappings.unwrap_or_else(|| Arc::new(maintenance::default_mappings())),
         }
     }
 
@@ -872,8 +884,6 @@ impl Admin {
             Route::LibraryGet => library::get_library(&self.db).map_or_else(fault_err, ok),
             Route::LibraryPatch => self.library_patch(admin_of(&actor), sent),
             Route::MissingList => self.missing_list(sent),
-            Route::MissingDelete(id) => self.missing_delete_one(admin_of(&actor), id),
-            Route::MissingDeleteMany => self.missing_delete_many(admin_of(&actor), sent),
             Route::PlayersList => self.players_list(admin_of(&actor), sent),
             Route::PlayerPatch(id) => self.player_patch(admin_of(&actor), &id, sent),
             Route::PlayerDelete(id) => self.player_delete(admin_of(&actor), &id),
@@ -884,7 +894,7 @@ impl Admin {
             Route::NowPlaying => self.now_playing_list(),
             Route::Config => ok(system::config(&self.facts)),
             // answered by `answer_async`
-            Route::ScanGet | Route::ScanStart | Route::System | Route::Events => {
+            Route::ScanGet | Route::ScanStart | Route::System | Route::Events | Route::MissingDelete(_) | Route::MissingDeleteMany => {
                 err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error")
             }
         };
@@ -1179,6 +1189,8 @@ impl Admin {
             Route::ScanGet => self.scan_get().await,
             Route::ScanStart => self.scan_start(admin_of(&admitted.actor), &sent).await,
             Route::System => self.system().await,
+            Route::MissingDelete(id) => self.missing_delete_one(admin_of(&admitted.actor).clone(), id).await,
+            Route::MissingDeleteMany => self.missing_delete_many(admin_of(&admitted.actor).clone(), sent).await,
             _ => err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"),
         };
         reply.renewed_token = admitted.actor.as_ref().map(|u| self.sign_session(&u.id, &u.user_name, u.is_admin, u.token_epoch, &admitted.audience));
@@ -1321,7 +1333,7 @@ impl Admin {
             Ok(name) => name,
             Err(reply) => return reply,
         };
-        match library::rename_library(&self.db, &name) {
+        match library::rename_library(&self.db, &actor.id, &name) {
             Ok(library) => {
                 info!(actor = %actor.user_name, fields = ?["name"], "admin renamed the library");
                 self.hub.send(AdminEvent::Resource { resource: "library", action: "updated", id: library["id"].as_i64().map(|id| id.to_string()) });
@@ -1355,15 +1367,26 @@ impl Admin {
     /// Deletes missing files (`ids`, or every one when None), then Go's GC; the stats are refreshed in the
     /// background, as Go does (`core/maintenance.go` `deleteMissing`). Ok: how many were deleted.
     fn delete_missing(&self, actor: &User, ids: Option<Vec<String>>) -> Result<u64, Reply> {
-        let deleted = maintenance::delete_missing(&self.db, ids.as_deref(), &self.data_folder).map_err(|e| fault_err(Fault::Db(e)))?;
+        let deleted = match maintenance::delete_missing(&self.db, ids.as_deref(), &self.data_folder, Some(&actor.id)) {
+            Ok(deleted) => deleted,
+            Err(maintenance::DeleteError::NotAdmin) => return Err(err(StatusCode::FORBIDDEN, "forbidden", "Admin privileges required")),
+            Err(maintenance::DeleteError::Db(e)) => return Err(fault_err(Fault::Db(e))),
+        };
+        // as Go (`core/maintenance.go` deleteMissing): the stats are refreshed after every delete that went through,
+        // whatever it deleted
+        self.refresh_in_background(deleted.album_ids);
         if deleted.deleted > 0 {
-            self.refresh_in_background(deleted.album_ids);
             info!(actor = %actor.user_name, deleted = deleted.deleted, all = ids.is_none(), "admin deleted missing files");
             let id = ids.filter(|ids| ids.len() == 1).and_then(|mut ids| ids.pop());
             self.hub.send(AdminEvent::Resource { resource: "missing", action: "deleted", id });
             self.hub.send(AdminEvent::LibraryUpdated);
         }
         Ok(deleted.deleted)
+    }
+
+    /// Ends every admin event stream (the server is stopping).
+    pub fn close_streams(&self) {
+        self.hub.close();
     }
 
     /// Asks for Navidrome's stats refresh, run by the one background refresh there is (`Refreshes`).
@@ -1377,7 +1400,7 @@ impl Admin {
             }
             state.running = true;
         }
-        let (db, refreshes) = (self.db.clone(), self.refreshes.clone());
+        let (db, refreshes, mappings) = (self.db.clone(), self.refreshes.clone(), self.tag_mappings.clone());
         let work = move || {
             loop {
                 let albums = {
@@ -1393,7 +1416,7 @@ impl Admin {
                     albums
                 };
                 // a refresh that panicked must not leave the next ones waiting for good
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| maintenance::refresh_stats(&db, &albums))).is_err() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| maintenance::refresh_stats(&db, &albums, &mappings))).is_err() {
                     error!("the stats refresh after deleting missing files failed");
                 }
             }
@@ -1404,22 +1427,43 @@ impl Admin {
         }
     }
 
-    /// `DELETE /missing/{id}`: 404 when it is not a missing file.
-    fn missing_delete_one(&self, actor: &User, id: String) -> Reply {
-        match self.delete_missing(actor, Some(vec![id])) {
-            Ok(0) => err(StatusCode::NOT_FOUND, "not_found", "Missing file not found"),
-            Ok(_) => no_content(),
-            Err(reply) => reply,
+    /// Missing files are not deleted while a scan runs (the owner's decision, 2026-12-01): the scan marks files missing
+    /// in one phase and brings moved ones back under their old ids in the next, so a delete in between loses their
+    /// history. 503 when scan control cannot say.
+    async fn no_scan_running(&self) -> Result<(), Reply> {
+        let Some(scan) = &self.scan else { return Ok(()) };
+        match scan.status().await {
+            Ok(status) if status.scanning => Err(err(StatusCode::CONFLICT, "scan_in_progress", "A scan is running: delete missing files once it has ended")),
+            Ok(_) => Ok(()),
+            Err(e) => Err(scan_err(e)),
         }
     }
 
-    /// `POST /missing/delete`: `{ all: true }` or `{ ids: [...] }` (at most 500), answered with how many went.
-    fn missing_delete_many(&self, actor: &User, sent: &Sent) -> Reply {
+    /// `DELETE /missing/{id}`: 404 when it is not a missing file (Navidrome's clean-up runs all the same, as in Go).
+    async fn missing_delete_one(self: &Arc<Self>, actor: User, id: String) -> Reply {
+        if let Err(reply) = self.no_scan_running().await {
+            return reply;
+        }
+        let admin = self.clone();
+        blocking(move || match admin.delete_missing(&actor, Some(vec![id.clone()])) {
+            Ok(0) => {
+                info!(actor = %actor.user_name, id, "asked to delete a file that is not missing: nothing deleted, the clean-up run");
+                err(StatusCode::NOT_FOUND, "not_found", "Missing file not found")
+            }
+            Ok(_) => no_content(),
+            Err(reply) => reply,
+        })
+        .await
+    }
+
+    /// `POST /missing/delete`: `{ all: true }` or `{ ids: [...] }` (at most 500), answered with how many went. Deleting
+    /// all of them takes the acting admin's own code (the owner's decision, 2026-12-01, as decision 5), checked last.
+    async fn missing_delete_many(self: &Arc<Self>, actor: User, sent: Sent) -> Reply {
         let map = match sent.json_object() {
             Ok(map) => map,
             Err(reply) => return reply,
         };
-        if let Err(reply) = only_keys(&map, &["all", "ids"]) {
+        if let Err(reply) = only_keys(&map, &["all", "ids", "code"]) {
             return reply;
         }
         let all = match opt_bool(&map, "all") {
@@ -1450,10 +1494,25 @@ impl Admin {
             (false, Some(ids)) if !ids.is_empty() => Some(ids),
             _ => return err(StatusCode::BAD_REQUEST, "validation_failed", "Send { \"all\": true } or { \"ids\": [...] }"),
         };
-        match self.delete_missing(actor, which) {
-            Ok(deleted) => ok(json!({ "deleted": deleted })),
-            Err(reply) => reply,
+        if which.is_some() && map.contains_key("code") {
+            return field_err(StatusCode::BAD_REQUEST, "validation_failed", "code", "A code is taken with { \"all\": true } only");
         }
+        if let Err(reply) = self.no_scan_running().await {
+            return reply;
+        }
+        let admin = self.clone();
+        blocking(move || {
+            if which.is_none() {
+                if let Err(reply) = admin.require_code(&actor, &sent, Some(&map)) {
+                    return reply;
+                }
+            }
+            match admin.delete_missing(&actor, which) {
+                Ok(deleted) => ok(json!({ "deleted": deleted })),
+                Err(reply) => reply,
+            }
+        })
+        .await
     }
 
     // ------------------------------------------------------------ step 2: players
@@ -1483,19 +1542,20 @@ impl Admin {
         }
     }
 
-    /// `PATCH /players/{id}`: `{ name?, reportRealPath?, clearTranscoding? }` (decision 4: a transcoding is cleared,
-    /// never set).
+    /// `PATCH /players/{id}`: `{ reportRealPath?, clearTranscoding? }` (decision 4: a transcoding is cleared, never
+    /// set).
     fn player_patch(&self, actor: &User, id: &str, sent: &Sent) -> Reply {
         let map = match sent.json_object() {
             Ok(map) => map,
             Err(reply) => return reply,
         };
-        if let Err(reply) = only_keys(&map, &["name", "reportRealPath", "clearTranscoding"]) {
+        // no `name`: Navidrome (and this server's own registration, `library/player.rs`) writes a player's name anew from
+        // its client and browser at its next request, so a new one would not stay (the owner's decision, 2026-12-01)
+        if let Err(reply) = only_keys(&map, &["reportRealPath", "clearTranscoding"]) {
             return reply;
         }
         let change = (|| {
             Ok::<_, Reply>(players::PlayerChange {
-                name: opt_str(&map, "name")?,
                 report_real_path: opt_bool(&map, "reportRealPath")?,
                 clear_transcoding: opt_bool(&map, "clearTranscoding")?.unwrap_or(false),
             })
@@ -1581,7 +1641,7 @@ impl Admin {
             Err(reply) => return reply,
         };
         let fields = change.fields();
-        match playlists::update_playlist(&self.db, id, change) {
+        match playlists::update_playlist(&self.db, &actor.id, id, change) {
             Ok(playlist) => {
                 info!(actor = %actor.user_name, playlist_id = id, fields = ?fields, "admin updated playlist");
                 self.hub.send(AdminEvent::Resource { resource: "playlists", action: "updated", id: Some(id.to_string()) });
@@ -1592,7 +1652,7 @@ impl Admin {
     }
 
     fn playlist_delete(&self, actor: &User, id: &str) -> Reply {
-        match playlists::delete_playlist(&self.db, id, &self.data_folder) {
+        match playlists::delete_playlist(&self.db, &actor.id, id, &self.data_folder) {
             Ok(name) => {
                 info!(actor = %actor.user_name, playlist_id = id, playlist = %name, "admin deleted playlist");
                 self.hub.send(AdminEvent::Resource { resource: "playlists", action: "deleted", id: Some(id.to_string()) });
@@ -1689,6 +1749,11 @@ impl Admin {
         h.insert(header::X_FRAME_OPTIONS, self.frame_options.clone());
         h.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
     }
+}
+
+/// Runs a request's database work on a blocking thread.
+async fn blocking(work: impl FnOnce() -> Reply + Send + 'static) -> Reply {
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"))
 }
 
 fn full(bytes: Bytes) -> Body {

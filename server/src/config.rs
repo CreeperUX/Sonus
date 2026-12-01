@@ -575,6 +575,10 @@ impl Config {
             .collect();
         seen.extend(SHOWN_SONUS_SETTINGS.iter().map(|name| match get(var, name) {
             Some(value) => Seen { name, value: (!SECRET_SETTINGS.contains(name)).then_some(value), source: Source::Environment },
+            // the R2 secret may come from a file instead (`SONUS_R2_SECRET_ACCESS_KEY_FILE`): set all the same
+            None if *name == "SONUS_R2_SECRET_ACCESS_KEY" && get(var, "SONUS_R2_SECRET_ACCESS_KEY_FILE").is_some() => {
+                Seen { name, value: None, source: Source::Environment }
+            }
             None => Seen { name, value: None, source: Source::Default },
         }));
         Ok(Config {
@@ -885,6 +889,26 @@ EnableUserEditing = false
         );
         assert_eq!((seen("SONUS_RENDITIONS_CONCURRENCY").value.as_deref(), seen("SONUS_RENDITIONS_CONCURRENCY").source), (Some("4"), Source::Environment));
         assert_eq!((seen("loglevel").value, seen("loglevel").source), (None, Source::Default));
+
+        // the R2 secret from a file: set, and still not kept
+        let file = std::env::temp_dir().join(format!("sonus-config-test-r2-{}", std::process::id()));
+        std::fs::write(&file, "secret-from-file").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let c = load(
+            &[
+                ("SONUS_R2_SECRET_ACCESS_KEY_FILE", path.as_str()),
+                ("SONUS_R2_BUCKET", "bucket-name"),
+                ("SONUS_R2_ENDPOINT", "http://127.0.0.1:9000"),
+                ("SONUS_R2_ACCESS_KEY_ID", "key-id-itself"),
+            ],
+            &[],
+            None,
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&file);
+        let secret = c.seen.iter().find(|s| s.name == "SONUS_R2_SECRET_ACCESS_KEY").unwrap();
+        assert_eq!((secret.value.clone(), secret.source), (None, Source::Environment));
+        assert!(!format!("{:?}", c.seen).contains("secret-from-file"));
     }
 
     #[test]
