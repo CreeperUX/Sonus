@@ -464,8 +464,10 @@ export function createAdminApi(server) {
               if (closed) break;
               tries = 0; // a stream that said something: the next break waits the shortest time again
               onEvent?.(event, data);
-              // the stream's user was deleted, demoted or signed out elsewhere: the server ends it, and it is not opened again
-              if (event === 'sessionRevoked') closed = true;
+              // the stream's user was deleted, demoted or signed out elsewhere: the server ends it, and it is not opened
+              // again. One that ran out (`expired`) lived as long as the token it opened with; the session may have been
+              // renewed since by other requests, so it is opened again with that (a 401 then if it really ran out)
+              if (event === 'sessionRevoked' && data?.reason !== 'expired') closed = true;
             }
           }
         } catch { /* aborted, or the connection broke */ }

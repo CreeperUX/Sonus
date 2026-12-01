@@ -31,7 +31,7 @@ export function renderPager(pager, { UI, S, M, total, offset, size = PAGE_SIZE, 
  * them anyway, so the events they cause are let through quietly for a few seconds (`quiet`).
  */
 export function updatesBar(container, { UI, S, M, onRefresh }) {
-  const box = h('div', { class: 'cm-admin-updates', hidden: '' });
+  const box = h('div', { class: 'cm-admin-updates', role: 'status', hidden: '' });
   container.append(box);
   let quietUntil = 0;
   const button = UI.createButton(box, { label: M.updates, icon: 'refresh', variant: 'secondary', onClick: () => { hide(); onRefresh(); } }, S);

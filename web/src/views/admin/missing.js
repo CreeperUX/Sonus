@@ -13,10 +13,13 @@ const EXPORT_PAGE = 200;
 
 export function missingPanel(container, { UI, S, t, admin, me, guard, alive, hub }) {
   const M = t.admin, L = t.login, bag = scope();
-  const state = { q: '', sort: 'path', order: 'asc', offset: 0, total: 0, items: [], selected: new Set(), open: null, bulk: null };
+  // `all`: every missing file, whatever is searched for (what "delete all" deletes, and what it says)
+  const state = { q: '', sort: 'path', order: 'asc', offset: 0, total: 0, all: 0, items: [], selected: new Set(), open: null, bulk: null };
   let searchTimer = 0, loadToken = 0;
   bag.add(() => clearTimeout(searchTimer));
   const scanning = () => !!hub.scan?.scanning;
+  /** The rows' tick boxes, by file, to follow "select this page" without drawing the rows again. */
+  const boxes = new Map();
 
   const sec = h('section', { class: 'cm-set cm-admin-missing', 'aria-label': M.missing });
   const countEl = h('span', { class: 'cm-set-status cm-admin-count', role: 'status' });
@@ -63,8 +66,9 @@ export function missingPanel(container, { UI, S, t, admin, me, guard, alive, hub
   // ------------------------------------------------ ticking this page's files (decided: the page only)
   const pageBox = UI.createCheckbox(selectRow, { label: M.selectPage, onChange: e => {
     state.selected = e.checked ? new Set(state.items.map(x => x.id)) : new Set();
-    if (state.bulk === 'selected') closeBulk();
-    renderList();
+    for (const [id, box] of boxes) box.update({ checked: state.selected.has(id) });
+    if (state.bulk === 'selected') closeBulk(); // its count is no longer what is ticked
+    drawControls();
   } }, S);
   const selectedBtn = UI.createButton(selectRow, { label: M.deleteSelected(0), variant: 'danger', onClick: () => openBulk('selected') }, S);
 
@@ -73,20 +77,26 @@ export function missingPanel(container, { UI, S, t, admin, me, guard, alive, hub
     const n = state.selected.size;
     pageBox.update({ checked: n > 0 && n === state.items.length, indeterminate: n > 0 && n < state.items.length, disabled: !state.items.length });
     selectedBtn.update({ label: M.deleteSelected(n), disabled: busy || n === 0 });
-    allBtn.update({ disabled: busy || state.total === 0 });
-    exportBtn.update({ disabled: state.total === 0 && !state.q });
+    allBtn.update({ disabled: busy || state.all === 0 });
+    exportBtn.update({ disabled: state.all === 0 });
     scanNote.textContent = busy ? M.scanBlocksDelete : '';
     scanNote.hidden = !busy;
     selectRow.hidden = !state.items.length;
+    // the open panels' delete buttons follow the scan too (their handlers look again before they send)
+    for (const b of sec.querySelectorAll('.cm-admin-drawer button[type="submit"], .cm-admin-editor button[type="submit"], .cm-admin-row-actions button')) b.disabled = busy;
   }
 
   // ------------------------------------------------ list & pagination
   async function load() {
     const seq = ++loadToken;
     list.setAttribute('aria-busy', 'true');
-    let res;
+    let res, everything;
     try {
-      res = await guard(admin.missing)({ limit: PAGE_SIZE, offset: state.offset, sort: state.sort, order: state.order, q: state.q });
+      [res, everything] = await Promise.all([
+        guard(admin.missing)({ limit: PAGE_SIZE, offset: state.offset, sort: state.sort, order: state.order, q: state.q }),
+        // a search narrows the list; "delete all" counts every missing file
+        state.q ? guard(admin.missing)({ limit: 1 }) : null,
+      ]);
     } catch (err) {
       if (seq !== loadToken || !alive()) return;
       list.removeAttribute('aria-busy');
@@ -95,10 +105,16 @@ export function missingPanel(container, { UI, S, t, admin, me, guard, alive, hub
       return;
     }
     if (!res || seq !== loadToken || !alive()) return;
+    // a page past the end (the list shrank: deleted here or elsewhere): the last one there is
+    if (!res.items?.length && res.total > 0 && state.offset > 0) {
+      state.offset = Math.floor((res.total - 1) / PAGE_SIZE) * PAGE_SIZE;
+      return load();
+    }
     list.removeAttribute('aria-busy');
     updates.hide();
     state.items = res.items ?? [];
     state.total = res.total ?? state.items.length;
+    state.all = state.q ? everything?.total ?? state.total : state.total;
     // the page changed: what was ticked on it goes (decided 2026-12-01), and an open delete counted the list before
     state.selected = new Set();
     state.open = null;
@@ -110,43 +126,52 @@ export function missingPanel(container, { UI, S, t, admin, me, guard, alive, hub
 
   const label = x => x.title || x.path.split(/[\\/]/).pop() || x.path;
 
-  function renderList() {
-    drawControls();
+  /** Draws the rows; `focus` (after they are in the page) puts the focus where the change left it. */
+  function renderList(focus) {
+    boxes.clear();
     if (!state.items.length) {
       list.replaceChildren(h('li', { class: 'cm-set-status cm-admin-empty' }, state.q ? M.noMissingMatch : M.noMissing));
-      return;
+    } else {
+      list.replaceChildren(...state.items.map(renderRow));
     }
-    list.replaceChildren(...state.items.map(renderRow));
+    drawControls();
+    focus?.();
   }
 
   function renderRow(x) {
-    const li = h('li', { class: 'cm-admin-row cm-admin-row-check' });
+    const li = h('li', { class: 'cm-admin-row cm-admin-row-check', 'data-id': x.id });
     const tick = h('div', { class: 'cm-admin-tick' });
-    UI.createCheckbox(tick, { checked: state.selected.has(x.id), ariaLabel: M.selectX(label(x)), onChange: e => {
+    boxes.set(x.id, UI.createCheckbox(tick, { checked: state.selected.has(x.id), ariaLabel: M.selectX(label(x)), onChange: e => {
       if (e.checked) state.selected.add(x.id); else state.selected.delete(x.id);
       if (state.bulk === 'selected') closeBulk(); // its count is no longer what is ticked
       drawControls();
-    } }, S);
-    // as decided 2026-12-01: path, title, artist, album, size, last updated
+    } }, S));
+    // as decided 2026-12-01: path, title, artist, album, size, last updated (one line of small text under the title)
     const head = rowHead({
       title: label(x),
-      meta: [
+      meta: [[
         h('span', { dir: 'ltr', class: 'cm-admin-path' }, x.path),
-        [x.artist, x.album, S.format.bytes(x.size ?? 0), x.updatedAt ? `${M.updated} ${S.format.relative(Date.parse(x.updatedAt))}` : null].filter(Boolean).join(' · '),
-      ],
+        ...[x.artist, x.album, S.format.bytes(x.size ?? 0), x.updatedAt ? `${M.updated} ${S.format.relative(Date.parse(x.updatedAt))}` : null].filter(Boolean).flatMap(part => [' · ', part]),
+      ]],
     });
     const btns = h('div', { class: 'cm-admin-row-actions' });
     const open = state.open === x.id;
-    const del = UI.createButton(btns, { label: M.delete, variant: open ? 'primary' : 'danger', disabled: scanning(), onClick: () => { state.open = open ? null : x.id; renderList(); } }, S);
+    const del = UI.createButton(btns, { label: M.delete, variant: open ? 'primary' : 'danger', disabled: scanning(), onClick: () => {
+      state.open = open ? null : x.id;
+      // closed: back to its button; opened: the panel takes the focus (confirmForm)
+      renderList(open ? () => list.querySelector(`li[data-id="${CSS.escape(x.id)}"] .cm-admin-row-actions button`)?.focus() : null);
+    } }, S);
     del.element.setAttribute('aria-label', M.deleteX(label(x)));
+    del.element.setAttribute('aria-expanded', String(open));
     li.append(h('div', { class: 'cm-admin-row-top' }, tick, head, btns));
     if (open) {
       const drawer = h('div', { class: 'cm-admin-drawer' });
       li.append(drawer);
       confirmForm(drawer, {
         message: M.deleteMissingOne(label(x)),
-        run: code => guard(admin.deleteMissing)(x.id, code).then(() => ({ deleted: 1 })),
-        onCancel: () => { state.open = null; renderList(); },
+        // the guard answers undefined when the session ran out (the password is asked again): nothing was deleted
+        run: code => guard(admin.deleteMissing)(x.id, code).then(r => (r === undefined ? undefined : { deleted: 1 })),
+        onCancel: () => { state.open = null; renderList(() => list.querySelector(`li[data-id="${CSS.escape(x.id)}"] .cm-admin-row-actions button`)?.focus()); },
       });
     }
     return li;
@@ -159,7 +184,10 @@ export function missingPanel(container, { UI, S, t, admin, me, guard, alive, hub
   function confirmForm(box, { message, run, onCancel }) {
     const form = h('form', { class: 'cm-login-form cm-admin-form', novalidate: '' });
     box.append(h('p', { class: 'cm-set-intro cm-admin-confirm' }, message), form);
-    const fCode = me.twoFactorEnabled ? codeField(form, { UI, S, label: L.code, description: M.codePrompt }) : null;
+    const codeSlot = h('div');
+    form.append(codeSlot);
+    // asked for when the admin has two-step verification; and if the server asks for one anyway (turned on elsewhere)
+    let fCode = me.twoFactorEnabled ? codeField(codeSlot, { UI, S, label: L.code, description: M.codePrompt }) : null;
     const alert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
     const btns = h('div', { class: 'cm-login-actions' });
     form.append(alert, btns);
@@ -176,10 +204,10 @@ export function missingPanel(container, { UI, S, t, admin, me, guard, alive, hub
         if (!res || !alive()) return;
         UI.toast({ kind: 'ok', message: M.missingDeleted(res.deleted ?? 0) }, S);
         closeBulk();
-        if (state.items.length <= (res.deleted ?? 0) && state.offset > 0) state.offset = Math.max(0, state.offset - PAGE_SIZE);
         await load();
       } catch (err) {
         if (!form.isConnected) return;
+        if (err.code === 'code_required' && !fCode) fCode = codeField(codeSlot, { UI, S, label: L.code, description: M.codePrompt });
         alert.textContent = err.code === 'scan_in_progress' ? M.scanBlocksDelete : err.message;
         alert.hidden = false;
         submit.update({ busy: false });
@@ -187,7 +215,8 @@ export function missingPanel(container, { UI, S, t, admin, me, guard, alive, hub
         fCode?.input.focus();
       }
     });
-    (fCode?.input ?? submit.element).focus();
+    // the panel is put in the page after this returns: the focus goes to it then
+    queueMicrotask(() => (fCode?.input ?? submit.element).focus());
   }
 
   // ------------------------------------------------ deleting the ticked ones, or all
@@ -198,9 +227,10 @@ export function missingPanel(container, { UI, S, t, admin, me, guard, alive, hub
     bulkBox.hidden = false;
     bulkBox.replaceChildren();
     const ids = [...state.selected];
+    const back = kind === 'all' ? allBtn : selectedBtn;
     confirmForm(bulkBox, kind === 'all'
-      ? { message: M.deleteMissingAll(state.total), run: code => guard(admin.deleteMissingMany)({ all: true, code }), onCancel: closeBulk }
-      : { message: M.deleteMissingSelected(ids.length), run: code => guard(admin.deleteMissingMany)({ ids, code }), onCancel: closeBulk });
+      ? { message: M.deleteMissingAll(state.all), run: code => guard(admin.deleteMissingMany)({ all: true, code }), onCancel: () => { closeBulk(); back.focus?.(); } }
+      : { message: M.deleteMissingSelected(ids.length), run: code => guard(admin.deleteMissingMany)({ ids, code }), onCancel: () => { closeBulk(); back.focus?.(); } });
   }
   function closeBulk() {
     state.bulk = null;
@@ -236,9 +266,6 @@ export function missingPanel(container, { UI, S, t, admin, me, guard, alive, hub
   let wasScanning = scanning();
   bag.add(hub.onScan(s => {
     drawControls();
-    // the open panels' delete buttons follow the scan too
-    for (const b of sec.querySelectorAll('.cm-admin-drawer button[type="submit"], .cm-admin-editor button[type="submit"]')) b.disabled = !!s.scanning;
-    for (const b of list.querySelectorAll('.cm-admin-row-actions button')) b.disabled = !!s.scanning;
     // a scan that ended may have found files again, or lost more
     if (wasScanning && !s.scanning) updates.notice();
     wasScanning = !!s.scanning;

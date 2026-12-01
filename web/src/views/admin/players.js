@@ -75,6 +75,11 @@ export function playersList(container, { UI, S, t, admin, guard, alive, hub = nu
       return;
     }
     if (!res || seq !== loadToken || !alive()) return;
+    // a page past the end (the list shrank: deleted here or elsewhere): the last one there is
+    if (!res.items?.length && res.total > 0 && state.offset > 0) {
+      state.offset = Math.floor((res.total - 1) / PAGE_SIZE) * PAGE_SIZE;
+      return load();
+    }
     list.removeAttribute('aria-busy');
     updates?.hide();
     state.items = res.items ?? [];
@@ -90,13 +95,16 @@ export function playersList(container, { UI, S, t, admin, guard, alive, hub = nu
     return M.noTranscoding;
   };
 
-  function renderList() {
+  /** Draws the rows; `focus` (after they are in the page) puts the focus where the change left it. */
+  function renderList(focus) {
     if (!state.items.length) {
       list.replaceChildren(h('li', { class: 'cm-set-status cm-admin-empty' }, state.q || state.userId && !own ? M.noPlayersMatch : M.noPlayers));
       return;
     }
     list.replaceChildren(...state.items.map(renderRow));
+    focus?.();
   }
+  const buttonOf = (id, mode) => () => list.querySelector(`li[data-id="${CSS.escape(id)}"] button[data-mode="${mode}"]`)?.focus();
 
   function renderRow(p) {
     const name = p.name || p.client || p.id;
@@ -107,17 +115,22 @@ export function playersList(container, { UI, S, t, admin, guard, alive, hub = nu
       meta: [[p.client, `${M.lastActive} ${p.lastSeen ? S.format.relative(Date.parse(p.lastSeen)) : t.never}`, M.transcodingLine(transcoding(p))].filter(Boolean).join(' · ')],
     });
     const btns = h('div', { class: 'cm-admin-row-actions' });
-    const toggle = mode => {
-      state.open = state.open?.id === p.id && state.open?.mode === mode ? null : { id: p.id, mode };
-      renderList();
-    };
     const isOpen = mode => state.open?.id === p.id && state.open?.mode === mode;
+    const toggle = mode => {
+      const closing = isOpen(mode);
+      state.open = closing ? null : { id: p.id, mode };
+      // closed: back to its button; opened: the panel takes the focus
+      renderList(closing ? buttonOf(p.id, mode) : null);
+    };
     const bDetails = UI.createButton(btns, { label: M.details, variant: isOpen('details') ? 'primary' : 'secondary', onClick: () => toggle('details') }, S);
     bDetails.element.setAttribute('aria-label', M.detailsX(name));
     bDetails.element.setAttribute('aria-expanded', String(isOpen('details')));
+    bDetails.element.dataset.mode = 'details';
     const bDel = UI.createButton(btns, { label: M.delete, variant: isOpen('delete') ? 'primary' : 'danger', onClick: () => toggle('delete') }, S);
     bDel.element.setAttribute('aria-label', M.deleteX(name));
-    const li = h('li', { class: 'cm-admin-row' }, h('div', { class: 'cm-admin-row-top' }, head, btns));
+    bDel.element.setAttribute('aria-expanded', String(isOpen('delete')));
+    bDel.element.dataset.mode = 'delete';
+    const li = h('li', { class: 'cm-admin-row', 'data-id': p.id }, h('div', { class: 'cm-admin-row-top' }, head, btns));
     if (state.open?.id === p.id) {
       const drawer = h('div', { class: 'cm-admin-drawer' });
       li.append(drawer);
@@ -133,7 +146,7 @@ export function playersList(container, { UI, S, t, admin, guard, alive, hub = nu
       h('div', { 'data-wide': '' }, h('dt', {}, M.userAgent), h('dd', { dir: 'ltr' }, p.userAgent || '—'))));
     const row = h('div', { class: 'cm-set-row' });
     drawer.append(row);
-    UI.createSwitch(row, {
+    const realPath = UI.createSwitch(row, {
       label: M.reportRealPath, checked: !!p.reportRealPath,
       action: async next => {
         updates?.quiet();
@@ -142,6 +155,7 @@ export function playersList(container, { UI, S, t, admin, guard, alive, hub = nu
         Object.assign(p, updated);
       },
     }, S);
+    queueMicrotask(() => realPath.focus());
     if (limited(p)) {
       // no second question for this one (decided 2026-12-01): it only lifts a limit
       const btns = h('div', { class: 'cm-login-actions' });
@@ -154,7 +168,8 @@ export function playersList(container, { UI, S, t, admin, guard, alive, hub = nu
           if (!updated || !alive()) return;
           Object.assign(p, updated);
           UI.toast({ kind: 'ok', message: M.transcodingCleared(name) }, S);
-          renderList();
+          // the button is gone with the limit: the focus goes back to the details button
+          renderList(buttonOf(p.id, 'details'));
         } catch (err) {
           if (alive()) UI.toast({ kind: 'fail', message: err.message }, S);
           if (clear.element.isConnected) clear.update({ busy: false });
@@ -172,8 +187,8 @@ export function playersList(container, { UI, S, t, admin, guard, alive, hub = nu
       submit.update({ busy: true });
       updates?.quiet();
       try {
-        await guard(admin.deletePlayer)(p.id);
-        if (!alive()) return;
+        // undefined: the session ran out, and the password is asked again; nothing was deleted
+        if ((await guard(admin.deletePlayer)(p.id)) === undefined || !alive()) return;
         state.open = null;
         UI.toast({ kind: 'ok', message: M.playerDeleted(name) }, S);
         if (state.items.length === 1 && state.offset > 0) state.offset = Math.max(0, state.offset - PAGE_SIZE);
@@ -185,8 +200,8 @@ export function playersList(container, { UI, S, t, admin, guard, alive, hub = nu
         submit.update({ busy: false });
       }
     } }, S);
-    UI.createButton(btns, { label: L.cancel, variant: 'ghost', onClick: () => { state.open = null; renderList(); } }, S);
-    submit.element.focus();
+    UI.createButton(btns, { label: L.cancel, variant: 'ghost', onClick: () => { state.open = null; renderList(buttonOf(p.id, 'delete')); } }, S);
+    queueMicrotask(() => submit.element.focus()); // once the panel is in the page
   }
 
   if (hub) {

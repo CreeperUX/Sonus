@@ -177,6 +177,21 @@ test('the event stream: read across pieces, with the token in the header, and no
   assert.equal(admin.session, null, 'the session it was sent with is gone');
 });
 
+test('the event stream: one that outlived its token (expired) is opened again, with the session as it is now', async () => {
+  const admin = await signedIn();
+  let n = 0;
+  nextResponder = () => (++n === 1
+    ? answer(200, undefined, { chunks: ['event: serverInfo\ndata: {}\n\n', 'event: sessionRevoked\ndata: {"reason":"expired"}\n\n'] })
+    : answer(200, undefined, { chunks: ['event: serverInfo\ndata: {}\n\n'] }));
+  const seen = [];
+  const stream = admin.events({ onEvent: name => seen.push(name) });
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  stream.close();
+  assert.ok(calls.filter(x => x.url.endsWith('/events')).length >= 2, 'opened again after the token it opened with ran out');
+  assert.deepEqual(seen.slice(0, 3), ['serverInfo', 'sessionRevoked', 'serverInfo']);
+  assert.equal(admin.session?.token, 'jwt-1', 'the session is kept');
+});
+
 test('CSV: quoted where needed, formulas kept as text, and marked as UTF-8', () => {
   assert.equal(csvField('plain'), 'plain');
   assert.equal(csvField('a,b'), '"a,b"');

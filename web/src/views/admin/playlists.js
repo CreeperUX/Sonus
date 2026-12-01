@@ -60,6 +60,11 @@ export function playlistsPanel(container, { UI, S, t, admin, guard, alive, hub }
       return;
     }
     if (!res || seq !== loadToken || !alive()) return;
+    // a page past the end (the list shrank: deleted here or elsewhere): the last one there is
+    if (!res.items?.length && res.total > 0 && state.offset > 0) {
+      state.offset = Math.floor((res.total - 1) / PAGE_SIZE) * PAGE_SIZE;
+      return load();
+    }
     list.removeAttribute('aria-busy');
     updates.hide();
     state.items = res.items ?? [];
@@ -77,13 +82,16 @@ export function playlistsPanel(container, { UI, S, t, admin, guard, alive, hub }
     return state.users;
   }
 
-  function renderList() {
+  /** Draws the rows; `focus` (after they are in the page) puts the focus where the change left it. */
+  function renderList(focus) {
     if (!state.items.length) {
       list.replaceChildren(h('li', { class: 'cm-set-status cm-admin-empty' }, state.q ? M.noPlaylistsMatch : M.noPlaylists));
       return;
     }
     list.replaceChildren(...state.items.map(renderRow));
+    focus?.();
   }
+  const buttonOf = (id, mode) => () => list.querySelector(`li[data-id="${CSS.escape(id)}"] button[data-mode="${mode}"]`)?.focus();
 
   function renderRow(p) {
     // as decided 2026-12-01: name, owner, song count, duration, public, sync, updated; the file path in the panel
@@ -104,16 +112,24 @@ export function playlistsPanel(container, { UI, S, t, admin, guard, alive, hub }
     const btns = h('div', { class: 'cm-admin-row-actions' });
     const isOpen = mode => state.open?.id === p.id && state.open?.mode === mode;
     const toggle = mode => {
-      state.open = isOpen(mode) ? null : { id: p.id, mode };
-      renderList();
+      const closing = isOpen(mode);
+      state.open = closing ? null : { id: p.id, mode };
+      // closed: back to its button; opened: the panel takes the focus
+      renderList(closing ? buttonOf(p.id, mode) : null);
     };
     const bEdit = UI.createButton(btns, { label: M.edit, variant: isOpen('edit') ? 'primary' : 'secondary', onClick: () => toggle('edit') }, S);
     bEdit.element.setAttribute('aria-label', M.editX(p.name));
+    bEdit.element.setAttribute('aria-expanded', String(isOpen('edit')));
+    bEdit.element.dataset.mode = 'edit';
     const bExport = UI.createButton(btns, { label: M.exportM3u, icon: 'download', variant: 'secondary', onClick: () => exportOne(p, bExport) }, S);
-    bExport.element.setAttribute('aria-label', `${M.exportM3u} · ${p.name}`);
+    const exportName = `${M.exportM3u} · ${p.name}`;
+    bExport.element.setAttribute('aria-label', exportName);
+    bExport.element.dataset.name = exportName;
     const bDel = UI.createButton(btns, { label: M.delete, variant: isOpen('delete') ? 'primary' : 'danger', onClick: () => toggle('delete') }, S);
     bDel.element.setAttribute('aria-label', M.deleteX(p.name));
-    const li = h('li', { class: 'cm-admin-row' }, h('div', { class: 'cm-admin-row-top' }, head, btns));
+    bDel.element.setAttribute('aria-expanded', String(isOpen('delete')));
+    bDel.element.dataset.mode = 'delete';
+    const li = h('li', { class: 'cm-admin-row', 'data-id': p.id }, h('div', { class: 'cm-admin-row-top' }, head, btns));
     if (state.open?.id === p.id) {
       const drawer = h('div', { class: 'cm-admin-drawer' });
       li.append(drawer);
@@ -146,12 +162,13 @@ export function playlistsPanel(container, { UI, S, t, admin, guard, alive, hub }
     const btns = h('div', { class: 'cm-login-actions' });
     form.append(alert, btns);
     const save = UI.createButton(btns, { label: M.save, variant: 'primary', type: 'submit' }, S);
-    UI.createButton(btns, { label: L.cancel, variant: 'ghost', onClick: () => { state.open = null; renderList(); } }, S);
+    UI.createButton(btns, { label: L.cancel, variant: 'ghost', onClick: () => { state.open = null; renderList(buttonOf(p.id, 'edit')); } }, S);
     form.addEventListener('submit', async e => {
       e.preventDefault();
       alert.hidden = true;
-      const name = fName.value.trim();
-      if (!name) { alert.textContent = M.nameRequired; alert.hidden = false; fName.input.focus(); return; }
+      // a name is kept as it was typed (the server stores it as sent), but not an empty one
+      const name = fName.value;
+      if (!name.trim()) { alert.textContent = M.nameRequired; alert.hidden = false; fName.input.focus(); return; }
       // only what changed
       const patch = {};
       if (name !== p.name) patch.name = name;
@@ -159,7 +176,7 @@ export function playlistsPanel(container, { UI, S, t, admin, guard, alive, hub }
       if (isPublic !== !!p.public) patch.public = isPublic;
       if (p.path && sync !== !!p.sync) patch.sync = sync;
       if (ownerId && ownerId !== p.ownerId) patch.ownerId = ownerId;
-      if (!Object.keys(patch).length) { state.open = null; renderList(); return; }
+      if (!Object.keys(patch).length) { state.open = null; renderList(buttonOf(p.id, 'edit')); return; }
       save.update({ busy: true });
       updates.quiet();
       try {
@@ -168,6 +185,7 @@ export function playlistsPanel(container, { UI, S, t, admin, guard, alive, hub }
         state.open = null;
         UI.toast({ kind: 'ok', message: M.playlistSaved(updated.name) }, S);
         await load();
+        buttonOf(p.id, 'edit')();
       } catch (err) {
         if (!form.isConnected) return;
         alert.textContent = err.message;
@@ -175,7 +193,7 @@ export function playlistsPanel(container, { UI, S, t, admin, guard, alive, hub }
         save.update({ busy: false });
       }
     });
-    fName.input.focus();
+    queueMicrotask(() => fName.input.focus()); // once the panel is in the page
   }
 
   function mountDelete(drawer, p) {
@@ -191,8 +209,8 @@ export function playlistsPanel(container, { UI, S, t, admin, guard, alive, hub }
       submit.update({ busy: true });
       updates.quiet();
       try {
-        await guard(admin.deletePlaylist)(p.id);
-        if (!alive()) return;
+        // undefined: the session ran out, and the password is asked again; nothing was deleted
+        if ((await guard(admin.deletePlaylist)(p.id)) === undefined || !alive()) return;
         state.open = null;
         UI.toast({ kind: 'ok', message: M.playlistDeleted(p.name) }, S);
         if (state.items.length === 1 && state.offset > 0) state.offset = Math.max(0, state.offset - PAGE_SIZE);
@@ -204,19 +222,22 @@ export function playlistsPanel(container, { UI, S, t, admin, guard, alive, hub }
         submit.update({ busy: false });
       }
     } }, S);
-    UI.createButton(btns, { label: L.cancel, variant: 'ghost', onClick: () => { state.open = null; renderList(); } }, S);
-    submit.element.focus();
+    UI.createButton(btns, { label: L.cancel, variant: 'ghost', onClick: () => { state.open = null; renderList(buttonOf(p.id, 'delete')); } }, S);
+    queueMicrotask(() => submit.element.focus()); // once the panel is in the page
   }
 
   async function exportOne(p, button) {
+    // the kit drops a text button's own name when it is updated: it is put back each time
+    const named = () => button.element.setAttribute('aria-label', button.element.dataset.name);
     button.update({ busy: true });
+    named();
     try {
       const text = await guard(admin.exportPlaylist)(p.id);
       if (text != null && alive()) download(`${safeFileName(p.name)}.m3u8`, text, 'audio/x-mpegurl;charset=utf-8');
     } catch (err) {
       if (alive()) UI.toast({ kind: 'fail', message: err.message }, S);
     }
-    if (button.element.isConnected) button.update({ busy: false });
+    if (button.element.isConnected) { button.update({ busy: false }); named(); }
   }
 
   bag.add(hub.on((name, data) => {

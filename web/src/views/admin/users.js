@@ -182,6 +182,11 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
       return;
     }
     if (!res || seq !== loadToken || !alive()) return;
+    // a page past the end (the list shrank: deleted here or elsewhere): the last one there is
+    if (!res.items?.length && res.total > 0 && state.offset > 0) {
+      state.offset = Math.floor((res.total - 1) / PAGE_SIZE) * PAGE_SIZE;
+      return load();
+    }
     list.removeAttribute('aria-busy');
     updates.hide();
     state.items = res.items ?? [];
@@ -226,26 +231,33 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
 
     const btns = h('div', { class: 'cm-admin-row-actions' });
     const toggle = mode => {
-      state.open = state.open?.id === u.id && state.open?.mode === mode ? null : { id: u.id, mode };
+      const closing = state.open?.id === u.id && state.open?.mode === mode;
+      state.open = closing ? null : { id: u.id, mode };
       renderList();
+      if (closing) list.querySelector(`li[data-id="${CSS.escape(u.id)}"] button[data-mode="${mode}"]`)?.focus();
     };
+    const mark = (b, mode) => { b.element.dataset.mode = mode; b.element.setAttribute('aria-expanded', String(state.open?.id === u.id && state.open?.mode === mode)); };
     const bEdit = UI.createButton(btns, { label: M.edit, variant: state.open?.id === u.id && state.open?.mode === 'edit' ? 'primary' : 'secondary', onClick: () => toggle('edit') }, S);
     bEdit.element.setAttribute('aria-label', M.editX(u.userName));
+    mark(bEdit, 'edit');
     // one's own password is changed on the account page, with the current one
     if (!isSelf) {
       const bPw = UI.createButton(btns, { label: M.resetPassword, variant: state.open?.id === u.id && state.open?.mode === 'password' ? 'primary' : 'secondary', onClick: () => toggle('password') }, S);
       bPw.element.setAttribute('aria-label', M.resetPasswordX(u.userName));
+      mark(bPw, 'password');
     }
     const b2fa = UI.createButton(btns, { label: A.twoStep, variant: state.open?.id === u.id && state.open?.mode === '2fa' ? 'primary' : 'secondary', onClick: () => toggle('2fa') }, S);
     b2fa.element.setAttribute('aria-label', M.twoFactorX(u.userName));
+    mark(b2fa, '2fa');
     if (!isSelf) {
       // deleting is confirmed in the row's drawer, where your own code is asked for
       const bDel = UI.createButton(btns, { label: M.delete, variant: 'danger', onClick: () => toggle('delete') }, S);
       bDel.element.setAttribute('aria-label', M.deleteX(u.userName));
+      mark(bDel, 'delete');
     }
 
     const top = h('div', { class: 'cm-admin-row-top' }, head, btns);
-    const li = h('li', { class: 'cm-admin-row' }, top);
+    const li = h('li', { class: 'cm-admin-row', 'data-id': u.id }, top);
     if (state.open?.id === u.id) {
       const drawer = h('div', { class: 'cm-admin-drawer' });
       li.append(drawer);
@@ -306,7 +318,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
         freshCode(fCode);
       }
     });
-    fName.input.focus();
+    queueMicrotask(() => fName.input.focus()); // once the panel is in the page
   }
 
   function mountPassword(drawer, u) {
@@ -339,7 +351,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
         freshCode(fCode);
       }
     });
-    fPass.input.focus();
+    queueMicrotask(() => fPass.input.focus()); // once the panel is in the page
   }
 
   function mountDelete(drawer, u) {
@@ -392,6 +404,8 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
     form.addEventListener('submit', async e => {
       e.preventDefault();
       alert.hidden = true;
+      // giving the playlists away comes before the delete, which then checks the code: not without one to try
+      if (recipient && fCode && !fCode.value.trim()) { alert.textContent = M.codePrompt; alert.hidden = false; fCode.input.focus(); return; }
       submit.update({ busy: true });
       try {
         if (recipient) {
@@ -400,8 +414,8 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
           if (moved) UI.toast({ kind: 'ok', message: M.transferred(moved, recipientName || recipient) }, S);
         }
         updates.quiet();
-        await guard(admin.deleteUser)(u.id, fCode?.value.trim() || undefined);
-        if (!alive()) return;
+        // undefined: the session ran out, and the password is asked again; nothing was deleted
+        if ((await guard(admin.deleteUser)(u.id, fCode?.value.trim() || undefined)) === undefined || !alive()) return;
         state.open = null;
         UI.toast({ kind: 'ok', message: M.userDeleted(u.userName) }, S);
         if (state.items.length === 1 && state.offset > 0) state.offset = Math.max(0, state.offset - PAGE_SIZE);
@@ -415,7 +429,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
         fCode?.input.focus();
       }
     });
-    (fCode?.input ?? submit.element).focus();
+    queueMicrotask(() => (fCode?.input ?? submit.element).focus()); // once the panel is in the page
   }
 
   function mountTwoFactor(drawer, u) {

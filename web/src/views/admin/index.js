@@ -42,6 +42,9 @@ export function adminView(holder, route, ctx) {
   let alive = true;
   let panelCleanup = null;
   let stream = null;
+  // each mounted section's own life: over when it is swapped out (another gate, the password asked again), so an answer
+  // that comes after says nothing on a page no longer there
+  let panelSeq = 0;
   bag.add(() => {
     alive = false;
     closeStream();
@@ -87,8 +90,13 @@ export function adminView(holder, route, ctx) {
         if (!alive) return;
         if (name === 'serverInfo') setScan(data?.scan);
         else if (name === 'scanStatus') setScan(data);
-        else if (name === 'sessionRevoked') {
-          // deleted, demoted, signed out by a password change, or the session ran out: ask again
+        else if (name === 'resync') {
+          // events were lost, the scan's end perhaps among them: its state is asked for again
+          guard(admin.scanStatus)().then(s => { if (alive && s) setScan(s); }).catch(() => {});
+        } else if (name === 'sessionRevoked') {
+          // the stream outlived the token it opened with: it opens again with the session as it is now (api/sonus.js)
+          if (data?.reason === 'expired') return;
+          // deleted, demoted, or signed out by a password change: ask again
           closeStream();
           auth.forget();
           start();
@@ -101,12 +109,17 @@ export function adminView(holder, route, ctx) {
     });
   }
 
-  // a line at the top while a scan runs (docs/sonus-admin.md 6.4): what it has done so far, gone when it ends
+  // a line at the top while a scan runs (docs/sonus-admin.md 6.4): what it has done so far, gone when it ends. Its start
+  // and end are said once to a screen reader (the counts as they go are not)
   const scanBar = h('div', { class: 'cm-admin-scanbar', hidden: '' });
-  let scanProgress = null;
+  const scanSaid = h('p', { class: 'ui-visually-hidden', role: 'status' });
+  let scanProgress = null, scanWas = null;
   function drawScanBar() {
     const s = scanState;
-    if (!s?.scanning) {
+    const running = !!s?.scanning;
+    if (scanWas !== null && running !== scanWas) scanSaid.textContent = running ? (s.scanType === 'full' ? M.scanningFull : M.scanning) : M.scanEnded;
+    scanWas = running;
+    if (!running) {
       scanBar.hidden = true;
       return;
     }
@@ -117,6 +130,7 @@ export function adminView(holder, route, ctx) {
   }
 
   function clearPanel() {
+    panelSeq++;
     panelCleanup?.();
     panelCleanup = null;
   }
@@ -176,13 +190,14 @@ export function adminView(holder, route, ctx) {
     const nav = h('nav', { class: 'cm-admin-nav', 'aria-label': M.nav },
       SECTIONS.map(([id]) => h('a', { class: 'cm-admin-tab', href: `#/admin/${id}`, 'aria-current': id === section ? 'page' : null }, M[id])));
     const stage = h('div', { class: 'cm-admin-stage' });
-    area.append(nav, scanBar, stage);
+    area.append(nav, scanSaid, scanBar, stage);
     openStream();
     // the scan's state before the stream's first word (and on a server whose stream is slow to come)
     guard(admin.scanStatus)().then(s => { if (alive && s && !scanState) setScan(s); }).catch(() => {});
 
     const panel = SECTIONS.find(([id]) => id === section)[1];
-    const mounted = panel(stage, { UI, S, t, ctx, auth, admin, me, boot, guard, alive: () => alive, hub });
+    const seq = ++panelSeq;
+    const mounted = panel(stage, { UI, S, t, ctx, auth, admin, me, boot, guard, alive: () => alive && seq === panelSeq, hub });
     panelCleanup = mounted?.destroy ?? null;
   }
 

@@ -37,7 +37,8 @@ export function mountLogin(root, { UI, S, t, server = '', demo = null, error = '
   const done = () => { history.replaceState(null, '', `${location.pathname}${location.hash.startsWith('#/device') ? location.hash : '#/'}`); location.reload(); };
 
   // ------------------------------------------------ the password
-  function passwordStep(message = '') {
+  /** `askFirst`: whether a server without accounts turns this into its first admin (not when the user came back from there). */
+  function passwordStep(message = '', { askFirst = true } = {}) {
     frame(L.title, fixed ? L.fixedIntro : L.intro);
     const form = h('form', { class: 'cm-login-form', novalidate: '' });
     card.append(form);
@@ -75,7 +76,7 @@ export function mountLogin(root, { UI, S, t, server = '', demo = null, error = '
     form.addEventListener('submit', e => { e.preventDefault(); go(address(), fUser.value, fPass.value); });
     (!fServer || fServer.value ? (fUser.value ? fPass : fUser) : fServer).input.focus();
     // a server with no account yet: the first one is made here
-    firstTime(address(), form);
+    if (askFirst) firstTime(address(), form);
     fServer?.input.addEventListener('change', () => firstTime(address(), form));
   }
 
@@ -105,7 +106,7 @@ export function mountLogin(root, { UI, S, t, server = '', demo = null, error = '
     const actions = h('div', { class: 'cm-login-actions' });
     form.append(alert, actions);
     const submit = UI.createButton(actions, { label: L.firstSubmit, variant: 'primary', type: 'submit' }, S);
-    UI.createButton(actions, { label: L.back, variant: 'ghost', onClick: () => passwordStep() }, S);
+    UI.createButton(actions, { label: L.back, variant: 'ghost', onClick: () => passwordStep('', { askFirst: false }) }, S);
     const show = (msg, field) => { alert.textContent = msg; alert.hidden = !msg; field?.input.focus(); };
     form.addEventListener('submit', async e => {
       e.preventDefault();

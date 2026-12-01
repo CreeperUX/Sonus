@@ -12,11 +12,12 @@ export function overviewPanel(container, { UI, S, t, admin, guard, alive, hub })
 
   // ------------------------------------------------ the library and its scans
   const libSec = h('section', { class: 'cm-set cm-admin-overview', 'aria-label': M.library });
-  const libHead = h('div', { class: 'cm-admin-head' });
+  const libTitle = h('h2', { class: 'cm-set-title' }, M.library);
+  const libHead = h('div', { class: 'cm-admin-head' }, libTitle);
   const libFacts = h('dl', { class: 'cm-facts cm-admin-libfacts' });
   const renameBox = h('div', { class: 'cm-admin-editor', hidden: '' });
   const scanRow = h('div', { class: 'cm-set-row cm-set-buttons cm-admin-scan' });
-  const scanNote = h('p', { class: 'cm-set-status', hidden: '' });
+  const scanNote = h('p', { class: 'cm-set-status', role: 'status', hidden: '' });
   const cards = h('dl', { class: 'cm-admin-cards' });
   const totals = h('p', { class: 'cm-set-status cm-admin-totals' });
   libSec.append(libHead, libFacts, renameBox, scanRow, scanNote, cards, totals);
@@ -30,6 +31,8 @@ export function overviewPanel(container, { UI, S, t, admin, guard, alive, hub })
   playingSec.append(playingList);
   container.append(libSec, serverSec, playingSec);
 
+  // made once, so a refresh (they follow the events) does not take the focus from it
+  const renameBtn = UI.createButton(libHead, { label: M.rename, icon: 'edit', variant: 'ghost', onClick: () => openRename() }, S);
   const quick = UI.createButton(scanRow, { label: M.quickScan, icon: 'refresh', variant: 'primary', onClick: () => scan(false) }, S);
   const full = UI.createButton(scanRow, { label: M.fullScan, variant: 'secondary', onClick: () => scan(true) }, S);
 
@@ -38,8 +41,8 @@ export function overviewPanel(container, { UI, S, t, admin, guard, alive, hub })
 
   function drawLibrary() {
     const lib = state.library;
-    libHead.replaceChildren(h('h2', { class: 'cm-set-title' }, lib?.name || M.library));
-    if (lib && !state.renaming) UI.createButton(libHead, { label: M.rename, icon: 'edit', variant: 'ghost', onClick: () => openRename() }, S);
+    libTitle.textContent = lib?.name || M.library;
+    renameBtn.element.hidden = !lib || state.renaming;
     libFacts.replaceChildren(
       fact(M.libraryPath, h('span', { dir: 'ltr' }, lib?.path ?? '—')),
       fact(M.lastScan, lib ? rel(lib.lastScanAt) : '—'));
@@ -187,6 +190,7 @@ export function overviewPanel(container, { UI, S, t, admin, guard, alive, hub })
     renameBox.hidden = true;
     renameBox.replaceChildren();
     drawLibrary();
+    renameBtn.focus();
   }
 
   drawLibrary();

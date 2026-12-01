@@ -439,9 +439,9 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 
 /* ---------------------------------------------------------------- admin area (#/admin/*) */
 .cm-admin-top-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.cm-admin-nav { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; margin-bottom: 14px; padding-bottom: 2px; }
+.cm-admin-nav { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; scroll-snap-type: x proximity; margin-bottom: 14px; padding-bottom: 2px; }
 .cm-admin-nav::-webkit-scrollbar { display: none; }
-.cm-admin-tab { flex: none; display: inline-flex; align-items: center; min-height: var(--cx-hit); padding: 0 16px; border: 1px solid var(--cx-boundary); border-radius: 999px; color: var(--cx-muted); font: 600 var(--cx-fs)/1 var(--cx-font-sans); text-decoration: none; }
+.cm-admin-tab { flex: none; scroll-snap-align: start; display: inline-flex; align-items: center; min-height: var(--cx-hit); padding: 0 16px; border: 1px solid var(--cx-boundary); border-radius: 999px; color: var(--cx-muted); font: 600 var(--cx-fs)/1 var(--cx-font-sans); text-decoration: none; }
 .cm-admin-tab:hover { color: var(--cx-text); background: var(--cm-hover); }
 .cm-admin-tab[aria-current="page"] { color: var(--cx-text); background: var(--cm-raise); border-color: var(--cx-accent-text); }
 .cm-admin-tab:focus-visible { outline: 2px solid var(--cx-focus); outline-offset: 2px; }

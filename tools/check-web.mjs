@@ -746,6 +746,7 @@ for (const [engine, launch] of engines) {
           if (req.headers()['x-nd-authorization'] !== `Bearer ${JWT}`) return json(401, { error: 'Authentication required', code: 'unauthenticated' });
           const me = st.users[0]; me.isAdmin = !!st.isAdmin; me.twoFactorEnabled = !!st.enabled;
           const renew = { 'X-ND-Authorization': JWT };
+          const changed = (resource, action, id) => st.events?.push({ event: 'resourceChanged', data: { resource, action, ...(id ? { id } : {}) } });
           // as the server (docs/sonus-admin.md 3.2, decision 5): the acting admin's own code, from X-Sonus-OTP or the
           // body, for an account with two-step verification; 403 with twoFactor when it is missing or wrong
           const otp = req.headers()['x-sonus-otp'] || body.code;
@@ -777,9 +778,10 @@ for (const [engine, launch] of engines) {
               if ('name' in body) return json(400, { error: 'A player is not renamed', code: 'validation_failed', field: 'name' }, renew);
               if (typeof body.reportRealPath === 'boolean') player.reportRealPath = body.reportRealPath;
               if (body.clearTranscoding === true) Object.assign(player, { transcodingId: '', maxBitRate: 0, transcodingName: null, transcodingFormat: null });
+              changed('players', 'updated', player.id);
               return json(200, player, renew);
             }
-            if (m === 'DELETE') { st.players.splice(st.players.indexOf(player), 1); return json(204, undefined, renew); }
+            if (m === 'DELETE') { st.players.splice(st.players.indexOf(player), 1); changed('players', 'deleted', player.id); return json(204, undefined, renew); }
           }
           if (!st.isAdmin) return json(403, { error: 'Admin privileges required', code: 'forbidden' }, renew);
           // the event stream: what is queued, after the first word; the page reads it and asks again a second later
@@ -788,7 +790,7 @@ for (const [engine, launch] of engines) {
             return route.fulfill({ status: 200, headers: { ...cors, ...renew, 'Cache-Control': 'no-cache' }, contentType: 'text/event-stream', body: frames.map(f => `event: ${f.event}\ndata: ${JSON.stringify(f.data)}\n\n`).join('') });
           }
           if (path === '/library' && m === 'GET') return json(200, st.library, renew);
-          if (path === '/library' && m === 'PATCH') { st.library.name = body.name; return json(200, st.library, renew); }
+          if (path === '/library' && m === 'PATCH') { st.library.name = body.name; changed('library', 'updated', '1'); return json(200, st.library, renew); }
           if (path === '/scan' && m === 'GET') return json(200, st.scan, renew);
           if (path === '/scan' && m === 'POST') {
             if (st.scan.scanning) return json(409, { error: 'A scan is already running', code: 'scan_in_progress' }, renew);
@@ -818,6 +820,7 @@ for (const [engine, launch] of engines) {
             const gone = mOne ? [decodeURIComponent(mOne[1])] : body.all ? st.missing.map(x => x.id) : (body.ids ?? []);
             const before = st.missing.length;
             st.missing = st.missing.filter(x => !gone.includes(x.id));
+            changed('missing', 'deleted'); st.events.push({ event: 'libraryUpdated', data: { totalMissingFiles: st.missing.length } });
             return mOne ? json(204, undefined, renew) : json(200, { deleted: before - st.missing.length }, renew);
           }
           if (path === '/playlists' && m === 'GET') {
@@ -836,9 +839,10 @@ for (const [engine, launch] of engines) {
                 Object.assign(pl, { ownerId: owner.id, ownerName: owner.userName });
               }
               for (const k of ['name', 'comment', 'public', 'sync']) if (body[k] !== undefined) pl[k] = body[k];
+              changed('playlists', 'updated', pl.id);
               return json(200, pl, renew);
             }
-            if (m === 'DELETE') { st.playlists.splice(st.playlists.indexOf(pl), 1); return json(204, undefined, renew); }
+            if (m === 'DELETE') { st.playlists.splice(st.playlists.indexOf(pl), 1); changed('playlists', 'deleted', pl.id); return json(204, undefined, renew); }
           }
           if (path === '/users' && m === 'GET') {
             const filtered = q ? st.users.filter(u => `${u.userName} ${u.name} ${u.email}`.toLowerCase().includes(q)) : st.users;
@@ -849,6 +853,7 @@ for (const [engine, launch] of engines) {
             if (body.isAdmin || body.issueEnrolmentCode) { const refused = ownCode(); if (refused) return refused; }
             const made = { id: `u${++st.userSeq}`, userName: body.userName, name: body.name || body.userName, email: body.email || '', isAdmin: !!body.isAdmin, lastLoginAt: null, lastAccessAt: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), twoFactorEnabled: false, hasPendingEnrolment: !!(body.issueEnrolmentCode && st.mode === 'required'), appPasswordCount: 0, playerCount: 0 };
             st.users.push(made);
+            changed('users', 'created', made.id);
             return json(201, { user: made, ...(made.hasPendingEnrolment ? { enrolmentCode: 'abcd-efgh-jkmn', enrolmentExpiresAt: new Date(Date.now() + 7 * 86400e3).toISOString() } : {}) }, renew);
           }
           const uMatch = /^\/users\/([^/]+)(\/password)?$/.exec(path);
@@ -863,6 +868,7 @@ for (const [engine, launch] of engines) {
               if (body.name !== undefined) target.name = body.name;
               if (body.email !== undefined) target.email = body.email;
               if (body.isAdmin !== undefined) target.isAdmin = !!body.isAdmin;
+              changed('users', 'updated', target.id);
               return json(200, target, renew);
             }
             if (uMatch[2] === '/password' && m === 'PUT') {
@@ -875,6 +881,7 @@ for (const [engine, launch] of engines) {
               const refused = ownCode(); if (refused) return refused;
               st.users.splice(idx, 1);
               st.playlists = st.playlists.filter(x => x.ownerId !== uid); // theirs go with them
+              changed('users', 'deleted', uid);
               return json(204, undefined, renew);
             }
           }
@@ -1178,6 +1185,16 @@ for (const [engine, launch] of engines) {
         await editor.getByRole('button', { name: '删除', exact: true }).click();
         await until(async () => st.missing.length === 28 && !st.missing.some(x => x.id === 'm1' || x.id === 'm2'), 'the two ticked deleted');
         await until(async () => (await p2.locator('.cm-admin-missing .cm-admin-count').textContent()) === '共 28 个缺失文件', 'the count follows');
+        await sleep(2000); // the stream (asked again each second here) has brought the events of that delete
+        assert(!(await p2.getByRole('button', { name: '有更新，点此刷新' }).isVisible()), 'the page\'s own delete raises no updates bar');
+        // a search narrows the list, not what "delete all" counts (and deletes)
+        await p2.getByRole('searchbox', { name: '搜索路径、标题、艺人或专辑' }).fill('Artist 0');
+        await until(async () => (await p2.locator('.cm-admin-missing .cm-admin-count').textContent()) === '共 9 个缺失文件', 'the search narrows the list');
+        await p2.getByRole('button', { name: '全部删除' }).click();
+        assert((await p2.locator('.cm-admin-missing .cm-admin-editor').textContent()).includes('删除全部 28 条缺失记录？'), 'delete all counts all of them, not the search');
+        await p2.locator('.cm-admin-missing .cm-admin-editor').getByRole('button', { name: '取消' }).click();
+        await p2.getByRole('searchbox', { name: '搜索路径、标题、艺人或专辑' }).fill('');
+        await until(async () => (await p2.locator('.cm-admin-missing .cm-admin-count').textContent()) === '共 28 个缺失文件', 'the whole list again');
         // one, from its row
         await p2.getByRole('button', { name: '删除 Song 03' }).click();
         const drawer = p2.locator('.cm-admin-missing .cm-admin-drawer');
@@ -1297,15 +1314,25 @@ for (const [engine, launch] of engines) {
         const { cx, p } = await fresh();
         const st4 = { firstTime: true, enabled: false, mode: 'optional' };
         await standIn(p, st4);
-        await p.goto(`${site}/?theme=dark#/`);
-        await p.locator('.cm-login').waitFor();
         const first = p.getByRole('heading', { name: '初始化服务器' });
-        // a page that knows its server asks it at once; otherwise once the address is typed
-        if (!(await first.waitFor({ timeout: 3000 }).then(() => true, () => false))) {
-          await p.getByLabel('服务器地址').fill(server);
-          await p.getByLabel('服务器地址').press('Tab');
-          await first.waitFor({ timeout: 10000 });
-        }
+        const reachFirst = async () => {
+          await p.locator('.cm-login').waitFor();
+          // a page that knows its server asks it at once; otherwise once the address is typed
+          if (!(await first.waitFor({ timeout: 3000 }).then(() => true, () => false))) {
+            await p.getByLabel('服务器地址').fill(server);
+            await p.getByLabel('服务器地址').press('Tab');
+            await first.waitFor({ timeout: 10000 });
+          }
+        };
+        await p.goto(`${site}/?theme=dark#/`);
+        await reachFirst();
+        // back is back: the sign-in form, not the first admin's again
+        await p.getByRole('button', { name: '返回' }).click();
+        await p.getByRole('heading', { name: '连接你的音乐服务器' }).waitFor();
+        await sleep(1500);
+        assert(!(await first.count()), 'back to the sign-in form, it stays there');
+        await p.reload();
+        await reachFirst();
         assert((await p.locator('.cm-login').textContent()).includes('这台服务器还没有账号。先创建一个管理员账号。'), 'the drafted words');
         const v = await axe(p); assert(!v.length, v.join(' | '));
         await snap(p, 'first-admin');
