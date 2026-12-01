@@ -207,7 +207,8 @@ test('Rust /sonus/v1 step 2 writes read back identically through Go /api, and no
   assert.equal((await sonus(rust.url, 'DELETE', `/missing/${loneSong}`, { token: adminToken })).status, 204);
   assert.equal((await goApi(rust.navidrome, `/song/${loneSong}`, goToken)).status, 404);
   assert.equal((await goApi(rust.navidrome, `/album/${lone.album_id}`, goToken)).status, 404, 'Go no longer has the album the GC purged');
-  // (two-step verification is off on this server: deleting all takes no code)
+  // (every missing-file delete takes the admin's own code; two-step verification is off on this server, so none is
+  // asked: server/tests/admin.rs checks the codes)
   const all = await sonus(rust.url, 'POST', '/missing/delete', { token: adminToken, body: { all: true } });
   assert.deepEqual([all.status, all.json], [200, { deleted: 1 }]);
   assert.deepEqual((await goApi(rust.navidrome, '/missing', goToken)).json, [], 'Go lists none');

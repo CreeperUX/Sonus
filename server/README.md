@@ -865,7 +865,7 @@ answers JSON errors as `{ error, code }`; `SECURITY.md` has the rules. Lists tak
 | `/users`, `/users/{id}`, `/users/{id}/password` | admins | users: list, create, change, reset a password, delete (step 1) |
 | `GET/PATCH /library` | admins | the library: its numbers, its path, its name (the name alone changes) |
 | `GET/POST /scan` | admins | the scan's status; start one (`{ full?, targets?: [{ libraryId, folderPath }] }`, 202, 409 while one runs) |
-| `GET /missing`, `DELETE /missing/{id}`, `POST /missing/delete` | admins | songs whose files are gone; delete one, some (`{ ids }`, ≤ 500) or all (`{ all: true }`, with the admin's own code), then Navidrome's clean-up; refused (409) while a scan runs |
+| `GET /missing`, `DELETE /missing/{id}`, `POST /missing/delete` | admins | songs whose files are gone; delete one, some (`{ ids }`, ≤ 500) or all (`{ all: true }`), each with the admin's own code, then Navidrome's clean-up; refused (409) while a scan runs |
 | `GET /players`, `PATCH/DELETE /players/{id}` | signed in | one's own players (an admin: everyone's): `reportRealPath`, `clearTranscoding`; delete (no renames: a device's next request names it again) |
 | `GET /playlists`, `PATCH/DELETE /playlists/{id}`, `GET /playlists/{id}/export` | admins | every playlist: name, comment, `public`, `sync`, owner; delete; M3U8 |
 | `GET /now-playing` | admins | what plays now, everyone's |
@@ -988,7 +988,7 @@ pushes linux/amd64 and linux/arm64, tagged `latest`, the Cargo version and `sha-
   and `admin.sql`) and a fake Navidrome that plays its scanner and counts anything else that reaches it (nothing may):
   every route refused without a token, with a cookie or a query token, with a forged, expired, HS512, unsigned, setup,
   first-admin, old-epoch or deleted user's token, to a trusted proxy's user and to auto-login, to a plain user, to a
-  demoted admin; deleting missing files refused while a scan runs, and all of them taking the admin's code; bodies JSON
+  demoted admin; deleting missing files refused while a scan runs (or without scan control), and every delete taking the admin's code; bodies JSON
   and at most 64 KiB; the library and its rename; scans started and watched through Navidrome's Subsonic methods (the
   user header, the targets, one at a time); missing files listed and only missing ones deleted, Navidrome's GC after
   them and the album refreshed in the background; players as their users' own; playlists' flags, content, export and

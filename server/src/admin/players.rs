@@ -1,6 +1,7 @@
 //! Players (`/sonus/v1/players`): the devices and browsers Navidrome registers for each user's Subsonic requests.
-//! An admin sees and changes every one, any other user their own. The name and `reportRealPath` can change; a player's
-//! transcoding is shown only, and an old limit can be cleared (`docs/sonus-admin.md` §10, decision 4). The players
+//! An admin sees and changes every one, any other user their own. `reportRealPath` can change; a player's transcoding
+//! is shown only, and an old limit can be cleared (`docs/sonus-admin.md` §10, decision 4); the name cannot (Navidrome,
+//! and this server's own registration, write it anew from the client and browser at the device's next request). The players
 //! the gateway's own scan requests register (client `sonus-admin`, `scan.rs`) are not shown, nor changed here.
 //!
 //! Writes to Navidrome's `player` table as its `playerRepository.Update`/`Delete` do for the owner (`updateOwned`,

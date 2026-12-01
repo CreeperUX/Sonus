@@ -9,6 +9,7 @@
 //   node --test tools/contract/admin-missing-diff.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { startGatewayOnGolden } from './diff.mjs';
@@ -81,27 +82,41 @@ function differences(a, b) {
   return out;
 }
 
-/** The songs this test marks missing, picked the same way on any golden database. */
+/** The songs this test marks missing, picked the same way on any golden database, so that every step of the clean-up
+ * has something to do: every song of an album whose album artists have no other album (album and artist purged, with
+ * their annotations and the artist's uploaded image), and another artist whose only album is marked missing (that
+ * artist turns missing). */
 function pick(file) {
   const db = open(file);
   try {
     const albums = db.prepare("SELECT album_id, count(*) AS n FROM media_file WHERE album_id != '' GROUP BY album_id ORDER BY album_id").all();
-    const lone = albums.find(a => a.n === 1);
-    const big = albums.filter(a => a.n >= 3);
-    assert.ok(lone && big.length >= 2, 'an album with one song and two with three or more');
+    const albumsOf = db.prepare('SELECT count(DISTINCT album_id) AS n FROM album_artists WHERE artist_id = ?');
+    const artistsOf = db.prepare('SELECT DISTINCT artist_id FROM album_artists WHERE album_id = ? ORDER BY artist_id');
+    const alone = albumId => artistsOf.all(albumId).map(r => r.artist_id).filter(id => albumsOf.get(id).n === 1);
+    const own = albums.filter(a => artistsOf.all(a.album_id).length > 0 && alone(a.album_id).length === artistsOf.all(a.album_id).length);
+    const [lone, turning] = own;
+    const big = albums.filter(a => a.n >= 3 && ![lone?.album_id, turning?.album_id].includes(a.album_id));
+    assert.ok(lone && turning && big.length >= 2, 'two albums whose album artists have no other, and two more with three songs or more');
+    const loneArtist = alone(lone.album_id)[0];
     const inPlaylist = db.prepare(`SELECT mf.id FROM media_file mf JOIN playlist_tracks pt ON pt.media_file_id = mf.id
       WHERE mf.album_id = ? ORDER BY mf.path LIMIT 1`).get(big[0].album_id)
       ?? db.prepare('SELECT id FROM media_file WHERE album_id = ? ORDER BY path LIMIT 1').get(big[0].album_id);
-    const loneSong = db.prepare('SELECT id FROM media_file WHERE album_id = ?').get(lone.album_id).id;
+    const loneSongs = db.prepare('SELECT id FROM media_file WHERE album_id = ? ORDER BY path').all(lone.album_id).map(r => r.id);
     const other = db.prepare('SELECT id FROM media_file WHERE album_id = ? ORDER BY path LIMIT 1').get(big[1].album_id).id;
     const kept = db.prepare('SELECT id FROM media_file WHERE album_id = ? ORDER BY path DESC LIMIT 1').get(big[1].album_id).id;
-    return { byId: [loneSong, inPlaylist.id], laterAll: [other], kept };
+    return {
+      byId: [...loneSongs, inPlaylist.id], loneSongs, laterAll: [other], kept,
+      loneAlbum: lone.album_id, loneArtist, turningAlbum: turning.album_id, turningArtist: alone(turning.album_id)[0],
+    };
   } finally { db.close(); }
 }
 
-/** The same state on a copy before any server opens it: songs missing, a bookmark, annotations and a scrobble on them. */
-function prepare(file, songs, user) {
-  const db = open(file, false);
+/** The same state on a copy before any server opens it: songs missing, a bookmark, annotations (on songs, the lone
+ * album and its artist) and a scrobble on them; a tag only one of the lone album's songs carries; its songs in a
+ * folder of their own that holds nothing else; an uploaded image of the lone artist's; the other artist's only album
+ * marked missing. */
+function prepare(folder, songs, user) {
+  const db = open(join(folder, 'navidrome.db'), false);
   try {
     const missing = [...songs.byId, ...songs.laterAll];
     db.exec(`UPDATE media_file SET missing = 1 WHERE id IN (${missing.map(id => `'${id}'`).join(',')})`);
@@ -109,9 +124,39 @@ function prepare(file, songs, user) {
       VALUES (?, ?, 'media_file', '', 1000, 'test', '2026-01-01 13:00:00+01:00', '2026-01-01 13:00:00+01:00')`);
     bookmark.run(user, songs.byId[0]);
     bookmark.run(user, songs.kept);
-    const annotation = db.prepare("INSERT OR REPLACE INTO annotation (user_id, item_id, item_type, play_count, starred) VALUES (?, ?, 'media_file', 2, 1)");
-    for (const id of missing) annotation.run(user, id);
+    const annotation = db.prepare('INSERT OR REPLACE INTO annotation (user_id, item_id, item_type, play_count, starred) VALUES (?, ?, ?, 2, 1)');
+    for (const id of missing) annotation.run(user, id, 'media_file');
+    annotation.run(user, songs.loneAlbum, 'album');
+    annotation.run(user, songs.loneArtist, 'artist');
     db.prepare('INSERT INTO scrobbles (media_file_id, user_id, submission_time) VALUES (?, ?, 1767268800)').run(songs.byId[1], user);
+    db.prepare("INSERT INTO tag (id, tag_name, tag_value) VALUES ('tg-step2-only-lone', 'genre', 'Only The Lone Song')").run();
+    db.prepare(`UPDATE media_file SET tags = json_set(tags, '$.genre', json('[{"id":"tg-step2-only-lone","value":"Only The Lone Song"}]'))
+      WHERE id = ?`).run(songs.byId[0]);
+    const parent = db.prepare("SELECT id, library_id FROM folder WHERE parent_id = '' ORDER BY id LIMIT 1").get();
+    db.prepare(`INSERT INTO folder (id, library_id, path, name, parent_id, num_audio_files, num_playlists, image_files)
+      VALUES ('fd-step2-lone', ?, '.', 'Step 2 lone', ?, 0, 0, '[]')`).run(parent.library_id, parent.id);
+    for (const id of songs.loneSongs) db.prepare("UPDATE media_file SET folder_id = 'fd-step2-lone' WHERE id = ?").run(id);
+    db.prepare("UPDATE artist SET uploaded_image = 'step2-lone.jpg' WHERE id = ?").run(songs.loneArtist);
+    db.prepare('UPDATE album SET missing = 1 WHERE id = ?').run(songs.turningAlbum);
+  } finally { db.close(); }
+  mkdirSync(join(folder, 'artwork', 'artist'), { recursive: true });
+  writeFileSync(join(folder, 'artwork', 'artist', 'step2-lone.jpg'), 'lone');
+}
+
+/** What the clean-up after the first delete must have done, in one database: so the comparison is not vacuous. */
+function cleanedUp(folder, songs) {
+  const db = open(join(folder, 'navidrome.db'));
+  try {
+    const count = (sql, ...args) => db.prepare(sql).get(...args).n;
+    return {
+      loneAlbum: count('SELECT count(*) AS n FROM album WHERE id = ?', songs.loneAlbum),
+      loneArtist: count('SELECT count(*) AS n FROM artist WHERE id = ?', songs.loneArtist),
+      annotations: count("SELECT count(*) AS n FROM annotation WHERE (item_type = 'album' AND item_id = ?) OR (item_type = 'artist' AND item_id = ?)", songs.loneAlbum, songs.loneArtist),
+      tag: count("SELECT count(*) AS n FROM tag WHERE id = 'tg-step2-only-lone'"),
+      folder: count("SELECT count(*) AS n FROM folder WHERE id = 'fd-step2-lone'"),
+      turningArtistMissing: count('SELECT missing AS n FROM artist WHERE id = ?', songs.turningArtist),
+      image: existsSync(join(folder, 'artwork', 'artist', 'step2-lone.jpg')),
+    };
   } finally { db.close(); }
 }
 
@@ -120,7 +165,9 @@ test('deleting missing files leaves the Rust server\'s database as Navidrome lea
   const [copyA, copyB] = [await goldenCopy(), await goldenCopy()];
   const songs = pick(join(copyA.folder, 'navidrome.db'));
   const { admin, listener } = copyA.manifest.users;
-  for (const copy of [copyA, copyB]) prepare(join(copy.folder, 'navidrome.db'), songs, listener.id);
+  for (const copy of [copyA, copyB]) prepare(copy.folder, songs, listener.id);
+  const before = { loneAlbum: 1, loneArtist: 1, annotations: 2, tag: 1, folder: 1, turningArtistMissing: 0, image: true };
+  for (const copy of [copyA, copyB]) assert.deepEqual(cleanedUp(copy.folder, songs), before, 'what the clean-up has to do is there');
 
   const go = await startNavidrome(copyA.manifest.server.navidrome, { ...copyA.env, ...env, ND_PORT: String(await freePort()) });
   t.after(async () => { await go.stop(); await copyA.remove(); });
@@ -145,10 +192,14 @@ test('deleting missing files leaves the Rust server\'s database as Navidrome lea
   const ids = [...songs.byId, songs.kept];
   const [byIdGo, byIdRust] = [await goDelete(`?${ids.map(id => `id=${id}`).join('&')}`), await rustDelete({ ids })];
   assert.equal(byIdGo.status, 200, await byIdGo.text());
-  assert.deepEqual([byIdRust.status, await byIdRust.json()], [200, { deleted: 2 }]);
+  assert.deepEqual([byIdRust.status, await byIdRust.json()], [200, { deleted: songs.byId.length }]);
   await Promise.all([settled(fileA), settled(fileB)]);
   const first = differences(dump(fileA, since), dump(fileB, since));
   assert.deepEqual(first, [], `after the delete by id:\n${first.join('\n')}`);
+  // and the clean-up did it, on both sides: not a comparison of two databases where nothing happened
+  const after = { loneAlbum: 0, loneArtist: 0, annotations: 0, tag: 0, folder: 0, turningArtistMissing: 1, image: false };
+  assert.deepEqual(cleanedUp(copyA.folder, songs), after, 'Navidrome');
+  assert.deepEqual(cleanedUp(copyB.folder, songs), after, 'the Rust server');
   const db = open(fileB);
   try {
     assert.equal(db.prepare('SELECT count(*) AS n FROM media_file WHERE id = ?').get(songs.kept).n, 1, 'the song that is there stays');

@@ -69,10 +69,12 @@ pub fn rules_kind(raw: Option<&[u8]>) -> Rules {
     }
 }
 
-/// `criteria.UnmarshalJSON` at the top level: Go's decoder matches field names without regard to case (of two spellings
-/// of one name Go takes the later; here one of them); `all` and `any` both present (even as `[]` or `null`) is refused, and so is neither with rules
-/// in it; `refreshDelay` must be a duration (`utils.ParseDuration`); the other fields must have their types. The
-/// expressions inside are not checked here (Go writes the rules it parsed itself, so a row's are Go's).
+/// `criteria.UnmarshalJSON`: Go's decoder matches field names without regard to case; `all` and `any` both present
+/// (even as `[]` or `null`) is refused, and so is neither with an expression in it (`expressions` checks them as
+/// `unmarshalConjunctionType` does); `refreshDelay` must be a duration (`utils.ParseDuration`); the other fields must
+/// have their types. One difference: of two spellings of one name (`"all"` and `"ALL"` in one object) Go takes the
+/// later in the text, this the one that sorts last (serde_json keeps an object's keys sorted). Go writes the rules it
+/// parsed itself, with one spelling each, so only a row written by hand can tell.
 fn criteria_kind(map: &serde_json::Map<String, Value>) -> Rules {
     let field = |name: &str| map.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value).next_back();
     let (all, any) = (field("all"), field("any"));

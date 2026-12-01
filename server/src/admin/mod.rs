@@ -236,8 +236,8 @@ impl Route {
         }
     }
 
-    /// Routes whose body is read: all but `DELETE` need one; a user's `DELETE` may carry `{ code }`; a scan's body is
-    /// optional.
+    /// Routes whose body is read: all but `DELETE` need one; a user's or a missing file's `DELETE` may carry `{ code }`;
+    /// a scan's body is optional.
     fn reads_body(&self) -> bool {
         matches!(
             self,
@@ -247,6 +247,7 @@ impl Route {
                 | Route::UserPatch(_)
                 | Route::UserPassword(_)
                 | Route::UserDelete(_)
+                | Route::MissingDelete(_)
                 | Route::LibraryPatch
                 | Route::ScanStart
                 | Route::MissingDeleteMany
@@ -1189,7 +1190,7 @@ impl Admin {
             Route::ScanGet => self.scan_get().await,
             Route::ScanStart => self.scan_start(admin_of(&admitted.actor), &sent).await,
             Route::System => self.system().await,
-            Route::MissingDelete(id) => self.missing_delete_one(admin_of(&admitted.actor).clone(), id).await,
+            Route::MissingDelete(id) => self.missing_delete_one(admin_of(&admitted.actor).clone(), id, sent).await,
             Route::MissingDeleteMany => self.missing_delete_many(admin_of(&admitted.actor).clone(), sent).await,
             _ => err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"),
         };
@@ -1429,9 +1430,11 @@ impl Admin {
 
     /// Missing files are not deleted while a scan runs (the owner's decision, 2026-12-01): the scan marks files missing
     /// in one phase and brings moved ones back under their old ids in the next, so a delete in between loses their
-    /// history. 503 when scan control cannot say.
+    /// history. 503 when scan control cannot say, or there is none.
     async fn no_scan_running(&self) -> Result<(), Reply> {
-        let Some(scan) = &self.scan else { return Ok(()) };
+        let Some(scan) = &self.scan else {
+            return Err(err(StatusCode::SERVICE_UNAVAILABLE, "upstream_unavailable", "Scan control is not available: missing files are not deleted"));
+        };
         match scan.status().await {
             Ok(status) if status.scanning => Err(err(StatusCode::CONFLICT, "scan_in_progress", "A scan is running: delete missing files once it has ended")),
             Ok(_) => Ok(()),
@@ -1439,25 +1442,54 @@ impl Admin {
         }
     }
 
-    /// `DELETE /missing/{id}`: 404 when it is not a missing file (Navidrome's clean-up runs all the same, as in Go).
-    async fn missing_delete_one(self: &Arc<Self>, actor: User, id: String) -> Reply {
+    /// `DELETE /missing/{id}`: 404 when it is not a missing file; the acting admin's own code (`X-Sonus-OTP`, or a
+    /// body `{ code }`), as every missing-file delete takes (the owner's decision, 2026-12-01, as decision 5), checked
+    /// last: after the body, the target and the scan.
+    async fn missing_delete_one(self: &Arc<Self>, actor: User, id: String, sent: Sent) -> Reply {
+        let map = match sent.optional_json_object() {
+            Ok(map) => map,
+            Err(reply) => return reply,
+        };
+        if let Some(map) = &map {
+            if let Err(reply) = only_keys(map, &["code"]) {
+                return reply;
+            }
+        }
+        let (db, target) = (self.db.clone(), id.clone());
+        let is_missing = tokio::task::spawn_blocking(move || {
+            db.read_blocking(|conn| conn.query_row("SELECT EXISTS(SELECT 1 FROM media_file WHERE id = ?1 AND missing = 1)", [&target], |r| r.get::<_, bool>(0)))
+        })
+        .await;
+        match is_missing {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return err(StatusCode::NOT_FOUND, "not_found", "Missing file not found"),
+            Ok(Err(e)) => return fault_err(Fault::Db(e)),
+            Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"),
+        }
         if let Err(reply) = self.no_scan_running().await {
             return reply;
         }
         let admin = self.clone();
-        blocking(move || match admin.delete_missing(&actor, Some(vec![id.clone()])) {
-            Ok(0) => {
-                info!(actor = %actor.user_name, id, "asked to delete a file that is not missing: nothing deleted, the clean-up run");
-                err(StatusCode::NOT_FOUND, "not_found", "Missing file not found")
+        blocking(move || {
+            if let Err(reply) = admin.require_code(&actor, &sent, map.as_ref()) {
+                return reply;
             }
-            Ok(_) => no_content(),
-            Err(reply) => reply,
+            match admin.delete_missing(&actor, Some(vec![id.clone()])) {
+                Ok(0) => {
+                    // found again since the check (a scan brought it back): nothing deleted, the clean-up run
+                    info!(actor = %actor.user_name, id, "a file no longer missing: nothing deleted, the clean-up run");
+                    err(StatusCode::NOT_FOUND, "not_found", "Missing file not found")
+                }
+                Ok(_) => no_content(),
+                Err(reply) => reply,
+            }
         })
         .await
     }
 
-    /// `POST /missing/delete`: `{ all: true }` or `{ ids: [...] }` (at most 500), answered with how many went. Deleting
-    /// all of them takes the acting admin's own code (the owner's decision, 2026-12-01, as decision 5), checked last.
+    /// `POST /missing/delete`: `{ all: true }` or `{ ids: [...] }` (at most 500), answered with how many went. Every
+    /// missing-file delete takes the acting admin's own code (`code`, or `X-Sonus-OTP`; the owner's decision, 2026-12-01,
+    /// as decision 5), checked last: after the body and the scan.
     async fn missing_delete_many(self: &Arc<Self>, actor: User, sent: Sent) -> Reply {
         let map = match sent.json_object() {
             Ok(map) => map,
@@ -1494,21 +1526,22 @@ impl Admin {
             (false, Some(ids)) if !ids.is_empty() => Some(ids),
             _ => return err(StatusCode::BAD_REQUEST, "validation_failed", "Send { \"all\": true } or { \"ids\": [...] }"),
         };
-        if which.is_some() && map.contains_key("code") {
-            return field_err(StatusCode::BAD_REQUEST, "validation_failed", "code", "A code is taken with { \"all\": true } only");
-        }
         if let Err(reply) = self.no_scan_running().await {
             return reply;
         }
         let admin = self.clone();
         blocking(move || {
-            if which.is_none() {
-                if let Err(reply) = admin.require_code(&actor, &sent, Some(&map)) {
-                    return reply;
-                }
+            if let Err(reply) = admin.require_code(&actor, &sent, Some(&map)) {
+                return reply;
             }
+            let asked = which.as_ref().map(Vec::len);
             match admin.delete_missing(&actor, which) {
-                Ok(deleted) => ok(json!({ "deleted": deleted })),
+                Ok(deleted) => {
+                    if deleted == 0 {
+                        info!(actor = %actor.user_name, asked, "no missing file among those named: nothing deleted, the clean-up run");
+                    }
+                    ok(json!({ "deleted": deleted }))
+                }
                 Err(reply) => reply,
             }
         })
@@ -1833,7 +1866,8 @@ mod tests {
         for route in [Route::Events, Route::System, Route::PlaylistExport("x".into())] {
             assert_eq!(route.rate_kind(), RateKind::Read, "{route:?}");
         }
-        assert!(!Route::MissingDelete("x".into()).reads_body() && !Route::PlayerDelete("x".into()).reads_body());
+        assert!(Route::MissingDelete("x".into()).reads_body(), "a code may come in the body");
+        assert!(!Route::PlayerDelete("x".into()).reads_body());
     }
 
     #[test]

@@ -130,7 +130,7 @@
    - 要求管理员输入两步验证码的高危接口：共享 `Auth` 内全局「每账号每小时最多 10 次错误验证码」锁定窗口（`wrong_codes`），防止通过管理接口绕过爆破限制；
    - SSE 连接：每用户最多 **8** 条、全局最多 **64** 条，超出返回 `429`。
 8. **高危用户管理操作要新的验证码（第 10 节决定 5，主人已定）**：
-   - 五种操作要操作者本人的 6 位验证码（2026-12-01 追加第六种：清空全部缺失文件，`POST /missing/delete {all:true}`，规则相同）：
+   - 五种操作要操作者本人的 6 位验证码（2026-12-01 追加：**删除缺失文件**，单个、按 id、全部都要，规则相同）：
      - **删除用户**；
      - **重设别人的密码**；
      - **把人升为管理员**（`PATCH {isAdmin:true}`）；
@@ -246,8 +246,8 @@
 | 方法与路径 | 权限 | 请求 | 成功回复 | 说明 |
 |---|---|---|---|---|
 | `GET /sonus/v1/missing` | 管理员 | `?limit&offset&sort(path\|title\|album\|artist\|updatedAt\|size)&order&q` | 分页列表，每项 `{ id, path, title, album, artist, size, duration, suffix, bitRate, updatedAt }` | 仅查询 `media_file.missing = 1`。 |
-| `DELETE /sonus/v1/missing/{id}` | 管理员 | 无 | `204 No Content` | 删除单条缺失记录（仅当 `missing = 1`），并执行等价 `SQLStore.GC` 清理与统计刷新。 |
-| `POST /sonus/v1/missing/delete` | 管理员 | `{ all: true, code? }` 或 `{ ids: string[] }`（上限 500 个/次） | `{ deleted: i64 }` | 批量或清空全部 `missing = 1` 记录（用 `POST` 避免代理丢弃 `DELETE` 请求体），随后执行等价 `SQLStore.GC` 清理与统计刷新；推 `resourceChanged("missing")` 与 `libraryUpdated`。**清空全部要操作者的验证码**（决定 5 的延伸，2026-12-01 定，规则同 3.2 第 8 条）。 |
+| `DELETE /sonus/v1/missing/{id}` | 管理员 | 无（验证码经请求头 `X-Sonus-OTP`，兼容 JSON 体 `{ code? }`） | `204 No Content` | 删除单条缺失记录（仅当 `missing = 1`，否则 `404`，不耗验证码），并执行等价 `SQLStore.GC` 清理与统计刷新。要操作者的验证码（决定 5 的延伸，2026-12-01 定）。 |
+| `POST /sonus/v1/missing/delete` | 管理员 | `{ all: true, code? }` 或 `{ ids: string[], code? }`（上限 500 个/次） | `{ deleted: i64 }` | 批量或清空全部 `missing = 1` 记录（用 `POST` 避免代理丢弃 `DELETE` 请求体），随后执行等价 `SQLStore.GC` 清理与统计刷新；推 `resourceChanged("missing")` 与 `libraryUpdated`。**要操作者的验证码**（决定 5 的延伸，2026-12-01 定，规则同 3.2 第 8 条）。 |
 
 扫描进行中，所有删除缺失文件的请求（单个、按 id、全部）都回 `409 scan_in_progress`（2026-12-01 定；扫描控制查不到状态时，比如 Go 正在重启，回 `503 upstream_unavailable`）：扫描先在一个阶段把文件标成缺失，下一阶段才把移动过的歌按旧 id 认回来，中间删掉会丢掉它们的播放记录和收藏。检查之后才开始的扫描拦不住。
 
@@ -715,7 +715,7 @@ pub trait ScanController: Send + Sync {
 4. **播放器的转码设置只显示，有旧限制时给「清除」按钮（A）。**
 5. **高危操作再输一次验证码（A）。**
    - 适用于：删用户、重设别人密码、把人升为管理员，加上「新建管理员」和「新建时生成绑定码」。
-   - 2026-12-01 追加：「清空全部缺失文件」也要验证码，规则相同（验证码最后核对；两步验证为必须时，没开两步验证的管理员一律拒绝）。扫描进行中，所有删除缺失文件的请求都回 `409 scan_in_progress`。
+   - 2026-12-01 追加：**删除缺失文件**（单个、按 id、全部）也要验证码，规则相同（验证码最后核对，在请求体、目标和扫描检查之后；两步验证为必须时，没开两步验证的管理员一律拒绝；错码和 `/auth` 的一起计数）。只给「全部」加码不够：偷来的会话可以分页列出缺失文件，再按 id 每次 500 个、每分钟 60 次地删光。扫描进行中，所有删除缺失文件的请求都回 `409 scan_in_progress`。
    - 规则见 3.2 第 8 条。
    - `/api` 还开着时，管理员在旧界面改任何人密码都不用输码（`server/SECURITY.md:208`），这层保护要等旧界面退役才完整。
 6. **阶段 6 验收后由主人手动退役旧界面（A）。** 下面四条标准之外再加两条：
