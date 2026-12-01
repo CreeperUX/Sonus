@@ -67,6 +67,10 @@ pub struct FullScanOptions<'a> {
     /// The Go this database belongs to reads `.dff` (the `mime_types.yaml` overlay of decision 7): DFF files are
     /// imported like any other format. Without it the scan walks exactly what a stock Go walks.
     pub go_reads_dff: bool,
+    /// The stored folder hashes are Go's: no Rust scan has written into this copy since it was made from Go's database
+    /// (`copydb::take_folder_hashes_from_go`). Only then does an unchanged hash say Go read the folder's files as they
+    /// are now.
+    pub folder_hashes_from_go: bool,
 }
 
 /// A track moved by phase 2: the missing row that took the new file's place.
@@ -353,9 +357,9 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
     if walk.non_utf8_names > 0 {
         report.differs_from_go.push(format!("{} names are not valid UTF-8: Go reads them, this scan skips them", walk.non_utf8_names));
     }
-    if cfg.follow_symlinks && walk.symlinks_not_followed > 0 {
+    if walk.symlinks_not_followed > 0 {
         report.differs_from_go.push(format!(
-            "{} symbolic links not followed (a target outside the library, or a directory cycle) while FollowSymlinks is on: Go follows them",
+            "{} symbolic links not followed where Go follows them (a target outside the library, a directory cycle; a Windows junction)",
             walk.symlinks_not_followed
         ));
     }
@@ -400,10 +404,15 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
     report.warnings.extend(take_warnings(read_warnings));
     report.panicked_files = failed.iter().filter(|(_, why)| is_panic_failure(why)).count();
     let metas: HashMap<&str, (usize, &super::metadata::FileMeta)> = items.iter().map(|(fi, af)| (af.rel_path.as_str(), (*fi, &af.meta))).collect();
-    // A folder whose stored hash is the one it has now was last processed by Go with these very files (names, sizes,
-    // modification times): a file there without a row is one Go read then and did not insert.
-    let unchanged_since_go: std::collections::HashSet<usize> =
-        outdated.iter().filter(|(fi, info)| info.as_ref().is_some_and(|i| i.hash == walk.folders[*fi].hash)).map(|(fi, _)| *fi).collect();
+    // A folder whose stored hash, written by Go, is the one it has now was last processed by Go with these very files
+    // (names, sizes, modification times): a file there without a row is one Go read then and did not insert. Not so
+    // for hashes a Rust scan wrote, nor for a symbolic link (the hash has the link's times, not its target's).
+    let unchanged_since_go: std::collections::HashSet<usize> = if opts.folder_hashes_from_go {
+        outdated.iter().filter(|(fi, info)| info.as_ref().is_some_and(|i| i.hash == walk.folders[*fi].hash)).map(|(fi, _)| *fi).collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let is_plain_file = |rel: &str| std::fs::symlink_metadata(opts.music.join(rel)).is_ok_and(|m| m.file_type().is_file());
     for (path, _) in &failed {
         let row: Option<(i64, String)> = conn
             .query_row("SELECT size, updated_at FROM media_file WHERE library_id = ?1 AND path = ?2 ORDER BY rowid LIMIT 1", params![lib.id, path], |r| {
@@ -421,7 +430,7 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
                     report.failed_changed.push(path.clone());
                 }
             }
-            None if entry.is_some_and(|(fi, _)| unchanged_since_go.contains(fi)) => {
+            None if entry.is_some_and(|(fi, _)| unchanged_since_go.contains(fi)) && is_plain_file(path) => {
                 report.warnings.push(format!("{path}: could not be read; Go's last scan of its folder, unchanged since, did not insert it either"));
             }
             None => {

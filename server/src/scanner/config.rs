@@ -88,22 +88,24 @@ fn purge_missing_value(v: &str) -> String {
 }
 
 impl ScannerConfig {
-    /// Loads scanner settings from an optional `navidrome.toml` file plus `ND_*` environment lookup.
     /// Navidrome's config file as Navidrome finds it without `--configfile` (`config::file::locate`): `ND_CONFIGFILE` when
-    /// something is there, else `navidrome.toml` in the working directory. TOML only: the scanner reads no other format.
+    /// something is there, else the first `navidrome.<ext>` in the working directory, in viper's order (json first).
     pub fn navidrome_file(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-        if let Some(p) = env("ND_CONFIGFILE").filter(|s| !s.is_empty()).map(PathBuf::from) {
-            if p.exists() {
-                return Some(p);
-            }
-        }
-        Some(PathBuf::from("navidrome.toml")).filter(|p| p.is_file())
+        crate::config::locate_config_file(None, env("ND_CONFIGFILE"), &crate::config::RealFiles)
     }
 
+    /// Loads scanner settings from an optional `navidrome.toml` file plus `ND_*` environment lookup. Another format is
+    /// refused (Navidrome decides the format by the extension; the scanner reads TOML only).
     pub fn load(config_path: Option<&Path>, env: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
         let mut cfg = Self::default();
 
         if let Some(path) = config_path {
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                return Err(format!(
+                    "Navidrome config {} is not a .toml file: the scanner reads TOML only; pass --config with a TOML file holding the same settings",
+                    path.display()
+                ));
+            }
             let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read Navidrome config {}: {e}", path.display()))?;
             cfg.apply_toml(&text, path)?;
         }

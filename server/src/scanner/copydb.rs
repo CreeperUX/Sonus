@@ -116,24 +116,33 @@ pub fn make_copy(from: &Path, to: &Path) -> Result<CopyInfo, String> {
         }
     })?;
     let result = (|| -> Result<u64, String> {
-        {
+        let rust_hashes = {
             let forbidden: Vec<PathBuf> = std::iter::once(source_dir.clone()).chain(musics.iter().cloned()).collect();
             let src = ReadOnlyInputDb::open(&source, &forbidden)?;
+            // the library paths once more, now with what the source's -wal holds
+            for music in library_paths(&src.conn, &source)? {
+                if canon_parent.starts_with(&music) {
+                    return Err(format!("--to {} is inside the library's music folder {}: put the copy elsewhere", to.display(), music.display()));
+                }
+            }
+            let by_rust = hashes_by_rust(&src.conn)?;
             src.conn.backup(MAIN_DB, &target, None).map_err(|e| format!("copy {} with the backup API: {e}", source.display()))?;
-        }
+            by_rust
+        };
         let conn = Connection::open_with_flags(&target, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
             .map_err(|e| format!("open the copy {}: {e}", target.display()))?;
         quick_check(&conn)?;
         crate::db::check_schema(&conn)?;
-        // A copy of a copy is marked afresh: the mark names this file.
+        // A copy of a copy is marked afresh: the mark names this file. Whether a Rust scan wrote its folder hashes carries
+        // over from the source's mark.
         conn.execute_batch(&format!(
-            "CREATE TABLE IF NOT EXISTS {MARKER_TABLE} (id INTEGER PRIMARY KEY CHECK (id = 1), copy_path TEXT NOT NULL, source_path TEXT NOT NULL, made_at TEXT NOT NULL);
-             DELETE FROM {MARKER_TABLE};"
+            "DROP TABLE IF EXISTS {MARKER_TABLE};
+             CREATE TABLE {MARKER_TABLE} (id INTEGER PRIMARY KEY CHECK (id = 1), copy_path TEXT NOT NULL, source_path TEXT NOT NULL, made_at TEXT NOT NULL, rust_scanned INTEGER NOT NULL);"
         ))
         .map_err(|e| format!("mark the copy: {e}"))?;
         conn.execute(
-            &format!("INSERT INTO {MARKER_TABLE} (id, copy_path, source_path, made_at) VALUES (1, ?1, ?2, ?3)"),
-            params![path_text(&target), path_text(&source), gotime::now_local()],
+            &format!("INSERT INTO {MARKER_TABLE} (id, copy_path, source_path, made_at, rust_scanned) VALUES (1, ?1, ?2, ?3, ?4)"),
+            params![path_text(&target), path_text(&source), gotime::now_local(), rust_hashes],
         )
         .map_err(|e| format!("mark the copy: {e}"))?;
         conn.close().map_err(|(_, e)| format!("close the copy: {e}"))?;
@@ -153,12 +162,20 @@ pub fn make_copy(from: &Path, to: &Path) -> Result<CopyInfo, String> {
 
 /// Every library path the source names, resolved. Refused when one does not exist here (the copy could not be kept out
 /// of it: run `scan-copy` where the music is mounted at the path the database names) or the source cannot be read.
+/// Read from the main file alone (immutable), before any snapshot is made; [`library_paths`] reads them again from the
+/// snapshot.
 fn source_library_paths(source: &Path) -> Result<Vec<PathBuf>, String> {
     let uri = format!("file:{}?mode=ro&immutable=1", uri_path(source));
+    let ro = Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|e| format!("read the library paths of {}: {e}", source.display()))?;
+    library_paths(&ro, source)
+}
+
+/// The library paths `conn` names, resolved (see [`source_library_paths`]).
+fn library_paths(conn: &Connection, source: &Path) -> Result<Vec<PathBuf>, String> {
     let read = |e: rusqlite::Error| format!("read the library paths of {}: {e}", source.display());
-    let ro = Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(read)?;
     let paths: Vec<String> = {
-        let mut stmt = ro.prepare("SELECT path FROM library ORDER BY id").map_err(read)?;
+        let mut stmt = conn.prepare("SELECT path FROM library ORDER BY id").map_err(read)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(read)?;
         rows.collect::<Result<_, _>>().map_err(read)?
     };
@@ -256,8 +273,15 @@ pub fn open_for_scan_with(db: &Path, env: &dyn Fn(&str) -> Option<String>, confi
     }
     refuse_unc(db, "--db")?;
     refuse_unc(&path, "--db")?;
-    if path.parent().and_then(|dir| fs::read_dir(dir).ok()).is_some_and(|mut entries| entries.any(|e| e.is_ok_and(|e| is_live_name(&e.path())))) {
-        return Err(format!("--db {} is beside a navidrome.db: a copy is kept away from any live database's folder", db.display()));
+    if let Some(dir) = path.parent() {
+        let listed = |e: std::io::Error| format!("list {}: {e}: cannot tell whether a navidrome.db is beside the copy; refusing", dir.display());
+        let mut beside = dir.join("navidrome.db").exists();
+        for entry in fs::read_dir(dir).map_err(listed)? {
+            beside |= is_live_name(&entry.map_err(listed)?.path());
+        }
+        if beside {
+            return Err(format!("--db {} is beside a navidrome.db: a copy is kept away from any live database's folder", db.display()));
+        }
     }
     if links(&path) > 1 {
         return Err(format!("--db {} has more than one name (a hard link): it may be another database under this name; refusing", db.display()));
@@ -312,6 +336,33 @@ pub fn open_for_scan_with(db: &Path, env: &dyn Fn(&str) -> Option<String>, confi
     check_mark(&conn, &path)?;
     conn.execute_batch("PRAGMA busy_timeout = 15000;").map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(conn)
+}
+
+/// Whether a Rust scan wrote the folder hashes of the database `conn` reads: a marked copy says so in its mark (a mark
+/// without the column, from before it existed, cannot tell: yes); Go's own database (no mark) has Go's hashes.
+fn hashes_by_rust(conn: &Connection) -> Result<bool, String> {
+    let marked: Option<String> = conn
+        .query_row("SELECT name FROM sqlite_master WHERE type='table' AND name=?1", [MARKER_TABLE], |r| r.get(0))
+        .optional()
+        .map_err(|e| format!("read the source's mark: {e}"))?;
+    if marked.is_none() {
+        return Ok(false);
+    }
+    Ok(conn.query_row(&format!("SELECT rust_scanned FROM {MARKER_TABLE}"), [], |r| r.get::<_, bool>(0)).unwrap_or(true))
+}
+
+/// For a scan, under its lock: whether the copy's folder hashes are still Go's (no Rust scan wrote into it since it was
+/// made from Go's database); from now on they are not. A mark from before the flag existed cannot tell: no.
+pub fn take_folder_hashes_from_go(conn: &Connection) -> Result<bool, String> {
+    let by_rust = hashes_by_rust(conn)?;
+    let has_column = conn.prepare(&format!("SELECT rust_scanned FROM {MARKER_TABLE}")).is_ok();
+    let sql = if has_column {
+        format!("UPDATE {MARKER_TABLE} SET rust_scanned = 1")
+    } else {
+        format!("ALTER TABLE {MARKER_TABLE} ADD COLUMN rust_scanned INTEGER NOT NULL DEFAULT 1")
+    };
+    conn.execute_batch(&sql).map_err(|e| format!("mark the copy as scanned: {e}"))?;
+    Ok(!by_rust)
 }
 
 /// The copy's mark must name this very file.

@@ -15,6 +15,8 @@ use std::time::Duration;
 use hyper::Uri;
 use hyper::header::HeaderName;
 
+/// Where Navidrome finds its config file (also what the scanner reads, `scanner::config`).
+pub use file::locate as locate_config_file;
 pub use file::{ConfigFile, Files, Kind, RealFiles, Value};
 
 use crate::trust::TrustList;

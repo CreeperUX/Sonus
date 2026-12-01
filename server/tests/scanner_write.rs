@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use sonus_server::scanner::config::ScannerConfig;
-use sonus_server::scanner::copydb::{MARKER_TABLE, make_copy, open_for_scan};
+use sonus_server::scanner::copydb::{MARKER_TABLE, make_copy, open_for_scan, take_folder_hashes_from_go};
 use sonus_server::scanner::dbcompare::{Mode, compare_copies};
 use sonus_server::scanner::write::{FullScanOptions, FullScanReport, full_scan};
 
@@ -106,7 +106,8 @@ fn no_env(_: &str) -> Option<String> {
 fn scan(s: &Setup) -> FullScanReport {
     let cfg = ScannerConfig::default();
     let mut conn = open_for_scan(&s.copy, &no_env).unwrap();
-    let report = full_scan(&mut conn, &FullScanOptions { music: &s.music, cfg: &cfg, threads: 2, go_reads_dff: false }).unwrap();
+    let folder_hashes_from_go = take_folder_hashes_from_go(&conn).unwrap();
+    let report = full_scan(&mut conn, &FullScanOptions { music: &s.music, cfg: &cfg, threads: 2, go_reads_dff: false, folder_hashes_from_go }).unwrap();
     conn.close().unwrap();
     report
 }
@@ -195,10 +196,10 @@ fn only_a_marked_copy_in_its_own_place_is_ever_scanned() {
     assert!(open_for_scan(&s.copy, &env).unwrap_err().contains("Navidrome is given"), "a relative DbPath, against the data folder");
     // the DbPath of Navidrome's config file (ND_CONFIGFILE)
     let toml = s.dir.join("nd.toml");
-    fs::write(&toml, format!("DbPath = '{}'\n", s.copy.to_string_lossy())).unwrap();
+    fs::write(&toml, format!("DbPath = '{}'\nTLSCert = 'cert.pem'\n", s.copy.to_string_lossy())).unwrap();
     let file = toml.to_string_lossy().into_owned();
     let env = move |k: &str| (k == "ND_CONFIGFILE").then(|| file.clone());
-    assert!(open_for_scan(&s.copy, &env).unwrap_err().contains("Navidrome is given"), "ND_CONFIGFILE's DbPath");
+    assert!(open_for_scan(&s.copy, &env).unwrap_err().contains("Navidrome is given"), "ND_CONFIGFILE's DbPath, though the gateway refuses the file");
     // never one with a -wal, -shm or -journal beside it
     for suffix in ["-wal", "-shm", "-journal"] {
         let side = PathBuf::from(format!("{}{suffix}", s.copy.display()));
@@ -262,7 +263,7 @@ fn other_names_schemas_and_marks_are_refused_too() {
     exec(
         &two,
         &format!(
-            "CREATE TABLE m AS SELECT * FROM {MARKER_TABLE}; DROP TABLE {MARKER_TABLE}; CREATE TABLE {MARKER_TABLE} (id INTEGER, copy_path TEXT, source_path TEXT, made_at TEXT);              INSERT INTO {MARKER_TABLE} SELECT * FROM m; INSERT INTO {MARKER_TABLE} SELECT 2, copy_path, source_path, made_at FROM m; DROP TABLE m;"
+            "CREATE TABLE m AS SELECT * FROM {MARKER_TABLE}; DROP TABLE {MARKER_TABLE}; CREATE TABLE {MARKER_TABLE} (id INTEGER, copy_path TEXT, source_path TEXT, made_at TEXT, rust_scanned INTEGER);              INSERT INTO {MARKER_TABLE} SELECT * FROM m; INSERT INTO {MARKER_TABLE} SELECT 2, copy_path, source_path, made_at, rust_scanned FROM m; DROP TABLE m;"
         ),
     );
     assert!(open_for_scan(&two, &no_env).unwrap_err().contains("exactly one row"));
@@ -475,7 +476,7 @@ fn purging_missing_tracks_is_refused_for_now() {
     let s = setup("purge");
     let cfg = ScannerConfig { purge_missing: "always".into(), ..ScannerConfig::default() };
     let mut conn = open_for_scan(&s.copy, &no_env).unwrap();
-    let err = full_scan(&mut conn, &FullScanOptions { music: &s.music, cfg: &cfg, threads: 1, go_reads_dff: false }).unwrap_err();
+    let err = full_scan(&mut conn, &FullScanOptions { music: &s.music, cfg: &cfg, threads: 1, go_reads_dff: false, folder_hashes_from_go: false }).unwrap_err();
     assert!(err.contains("PurgeMissing"), "{err}");
     drop(conn);
     // nothing was written
@@ -619,6 +620,13 @@ fn the_command_refuses_another_music_folder_and_other_pid_settings() {
     }])
     .unwrap_err();
     assert!(err.contains("PlaylistsPath"), "{err}");
+    // a config file in another format than TOML is refused (Navidrome would read it; the scanner cannot)
+    let yaml = s.dir.join("navidrome.yaml");
+    fs::write(&yaml, "Scanner:\n  FollowSymlinks: false\n").unwrap();
+    let file = yaml.to_string_lossy().into_owned();
+    let env = move |k: &str| (k == "ND_CONFIGFILE").then(|| file.clone());
+    let err = cli_env(&["--db", &db, "--music", &music, "--full"], &env).unwrap_err();
+    assert!(err.contains("not a .toml file"), "{err}");
     // without --config, Navidrome's own file (ND_CONFIGFILE) is read
     let file = toml.to_string_lossy().into_owned();
     let env = move |k: &str| (k == "ND_CONFIGFILE").then(|| file.clone());
@@ -654,7 +662,11 @@ fn a_scan_in_another_timezone_than_gos_is_refused() {
     let text = sonus_server::gotime::format(&at.with_timezone(&other));
     exec(&s.copy, &format!("UPDATE library SET last_scan_at = '{text}'"));
     let mut conn = open_for_scan(&s.copy, &no_env).unwrap();
-    let err = full_scan(&mut conn, &FullScanOptions { music: &s.music, cfg: &ScannerConfig::default(), threads: 1, go_reads_dff: false }).unwrap_err();
+    let err = full_scan(
+        &mut conn,
+        &FullScanOptions { music: &s.music, cfg: &ScannerConfig::default(), threads: 1, go_reads_dff: false, folder_hashes_from_go: false },
+    )
+    .unwrap_err();
     assert!(err.contains("timezone"), "{err}");
     drop(conn);
     assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM media_file"), 0, "refused before anything was written");
@@ -706,19 +718,33 @@ fn a_name_that_is_not_utf8_makes_the_command_exit_1() {
     fs::remove_dir_all(&s.dir).ok();
 }
 
-/// A new file that cannot be read: Go inserts it if TagLib reads it, so the result may not be Go's, until a scan of its
-/// folder as it is now did not insert it either (Go read it then and refused it).
+/// A new file that cannot be read: Go inserts it if TagLib reads it, so the result may not be Go's. Only a folder Go
+/// itself last processed as it is now (its stored hash, written by Go, unchanged) shows Go read the file and refused it;
+/// a hash a Rust scan wrote shows nothing, so running the scan again never clears it.
 #[test]
-fn a_new_file_that_cannot_be_read_exits_1_until_its_folder_was_scanned_with_it() {
+fn a_new_file_that_cannot_be_read_exits_1_unless_go_read_its_folder_as_it_is() {
     let s = setup("new-unreadable");
-    scan(&s);
     put(&s.music, "Bob/Second/new.flac", b"not a flac file either");
+    scan(&s);
     let (db, music) = (s.copy.to_string_lossy().into_owned(), s.music.to_string_lossy().into_owned());
-    let out = cli(&["--db", &db, "--music", &music, "--full"]).unwrap();
+    for _ in 0..2 {
+        let out = cli(&["--db", &db, "--music", &music, "--full"]).unwrap();
+        assert_eq!(out.1, 1, "the folder's hash is this scan's own: {}", out.0);
+        assert!(out.0.contains("Bob/Second/new.flac: a new file that could not be read"), "{}", out.0);
+    }
+    // a copy of it is still one whose hashes a Rust scan wrote
+    fs::create_dir_all(s.dir.join("again")).unwrap();
+    let again = s.dir.join("again").join("again.db");
+    make_copy(&s.copy, &again).unwrap();
+    let out = cli(&["--db", &again.to_string_lossy(), "--music", &music, "--full"]).unwrap();
     assert_eq!(out.1, 1, "{}", out.0);
-    assert!(out.0.contains("Bob/Second/new.flac: a new file that could not be read"), "{}", out.0);
+    // a copy whose hashes Go wrote (as a fresh copy of Go's own database), the folder as Go last processed it
+    exec(&s.copy, &format!("UPDATE {MARKER_TABLE} SET rust_scanned = 0"));
     let out = cli(&["--db", &db, "--music", &music, "--full"]).unwrap();
-    assert_eq!(out.1, 0, "the folder's stored hash covers the file now: {}", out.0);
+    assert_eq!(out.1, 0, "Go read the file then and did not insert it: {}", out.0);
+    assert!(out.0.contains("did not insert it either"), "{}", out.0);
+    let out = cli(&["--db", &db, "--music", &music, "--full"]).unwrap();
+    assert_eq!(out.1, 1, "after that scan the hashes are Rust's: {}", out.0);
     fs::remove_dir_all(&s.dir).ok();
 }
 

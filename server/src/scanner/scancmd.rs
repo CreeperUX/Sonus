@@ -14,7 +14,7 @@ use rusqlite::OptionalExtension;
 use serde_json::json;
 
 use super::config::ScannerConfig;
-use super::copydb::{make_copy, open_for_scan_with};
+use super::copydb::{make_copy, open_for_scan_with, take_folder_hashes_from_go};
 use super::dbcompare::{Mode, compare_copies, render, to_json};
 use super::write::{FullScanOptions, FullScanReport, full_scan};
 
@@ -76,10 +76,12 @@ const SCAN_USAGE: &str = "Usage: sonus-server scan --db <copy> --music <music-di
       --allow-pid-change  Scan with PID settings other than the ones the database records (Go then recomputes every id)\n\
       --threads <n>       Threads reading tags (default: CPU count)\n\
       --json              Machine-readable report\n\
+    Without --config, Navidrome's own config file is read (ND_CONFIGFILE, else ./navidrome.<ext>; TOML only).\n\
     Exit codes: 0 = scanned as Go would; 1 = scanned, but the result may not be Go's (a reader panicked; a file the database\n\
-    has a row for could not be read, its row left as it was; names that are not UTF-8; symbolic links skipped; entries\n\
-    that could not be stat-ed; a new .mp3/.wav/... Go would insert could not be read: all listed); 2 = refused or failed,\n\
-    or such an unreadable file changed since Go wrote its row (the copy may be half-written or stale: make a new one).";
+    has a row for could not be read, its row left as it was; names that are not UTF-8; symbolic links Go follows and this\n\
+    scan does not; entries that could not be read; a new file that could not be read, unless Go's own last scan of its\n\
+    folder, unchanged since, did not insert it either: all listed); 2 = refused or failed, or such an unreadable file\n\
+    changed since its row was written (the copy may be half-written or stale: make a new one).";
 
 fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result<(String, u8), String> {
     let (mut db, mut music, mut config) = (None, None, None);
@@ -156,7 +158,8 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
             "the database has {dff_rows} DFF tracks, so its Navidrome reads .dff (decision 7): pass --go-reads-dff, or they would be marked missing"
         ));
     }
-    let report = full_scan(&mut conn, &FullScanOptions { music: &music, cfg: &cfg, threads, go_reads_dff })?;
+    let folder_hashes_from_go = take_folder_hashes_from_go(&conn)?;
+    let report = full_scan(&mut conn, &FullScanOptions { music: &music, cfg: &cfg, threads, go_reads_dff, folder_hashes_from_go })?;
     conn.close().map_err(|(_, e)| format!("close {}: {e}", db.display()))?;
     let config_line = config.as_ref().map_or_else(|| "none (defaults and ND_* variables)".to_string(), |c| c.display().to_string());
     let out = if json_mode {

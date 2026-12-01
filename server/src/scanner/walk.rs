@@ -181,9 +181,10 @@ pub struct WalkResult {
     /// Entries that could not be stat-ed: this walk skips the entry, Go skips its whole folder (and so the folders below
     /// it, which its scan then marks missing: `walk_dir_tree.go::loadDir`).
     pub unreadable_entries: usize,
-    /// Symbolic links Go follows and this walk does not (`FollowSymlinks` on): a target outside the library root, a
-    /// directory cycle. A dangling link, a link loop or too many hops Go skips too (`isDirOrSymlinkToDir`,
-    /// `resolveEntryName`): those are only in `skipped_symlinks`.
+    /// Symbolic links Go follows and this walk does not: with `FollowSymlinks` on, a target outside the library root or a
+    /// directory cycle; with it off, a directory link on Windows (it may be a junction, which Go walks as a folder). A
+    /// dangling link, a link loop or too many hops Go skips too (`isDirOrSymlinkToDir`, `resolveEntryName`): those are
+    /// only in `skipped_symlinks`.
     pub symlinks_not_followed: usize,
     /// Folders the frozen Go's garbage collector would delete after its full scan.
     pub purged_empty_folders: usize,
@@ -406,9 +407,10 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
         let entry = match entry_res {
             Ok(e) => e,
             Err(e) => {
+                // Stop at the first error: on Windows the iterator may return it for ever (Go retries, then bails).
                 result.unreadable_entries += 1;
-                result.warnings.push(format!("read an entry of {rel_path}: {e}"));
-                continue;
+                result.warnings.push(format!("read the entries of {rel_path}: {e}"));
+                break;
             }
         };
         let name = match entry.file_name().into_string() {
@@ -451,6 +453,11 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
         let (resolved_path, target_meta, is_dir) = if is_symlink {
             if !ctx.cfg.follow_symlinks {
                 result.skipped_symlinks += 1;
+                // A Windows junction (std cannot tell it from a directory link) Go walks as a folder even then.
+                #[cfg(windows)]
+                if std::os::windows::fs::FileTypeExt::is_symlink_dir(&ft) {
+                    result.symlinks_not_followed += 1;
+                }
                 continue;
             }
             match resolve_safe_symlink(&full_path, ctx.canonical_root) {
@@ -484,7 +491,11 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
         if is_dir {
             let canon_dir = match fs::canonicalize(&resolved_path) {
                 Ok(c) => c,
-                Err(_) => continue,
+                Err(e) => {
+                    result.unreadable_entries += 1;
+                    result.warnings.push(format!("resolve {entry_rel}: {e}"));
+                    continue;
+                }
             };
             if !canon_dir.starts_with(ctx.canonical_root) {
                 result.skipped_symlinks += 1;
@@ -500,6 +511,10 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
             }
             if fs::read_dir(&resolved_path).is_ok() {
                 children.push((entry_rel, resolved_path));
+            } else {
+                // Go takes a folder it cannot open as a file of its parent (its time counts in the parent's hash)
+                result.unreadable_entries += 1;
+                result.warnings.push(format!("open folder {entry_rel}: unreadable"));
             }
         } else {
             // The track itself (size, mtime, birth time in media_file) is the link's target: Go reads it with
@@ -601,11 +616,11 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
     });
 }
 
-/// Resolves a symlink chain with hop limit `MAX_SYMLINK_HOPS` and verifies the canonical target
-/// stays strictly inside `canonical_root` (preventing symlink-escape reads).
 /// Why [`resolve_safe_symlink`] refuses a link whose target is outside the library root (Go follows it).
 const ESCAPES_ROOT: &str = "symlink escapes library root";
 
+/// Resolves a symlink chain with hop limit `MAX_SYMLINK_HOPS` and verifies the canonical target
+/// stays strictly inside `canonical_root` (preventing symlink-escape reads).
 fn resolve_safe_symlink(path: &Path, canonical_root: &Path) -> Result<(PathBuf, fs::Metadata), String> {
     let mut cur = path.to_path_buf();
     for _ in 0..MAX_SYMLINK_HOPS {
