@@ -776,6 +776,11 @@ Go 在 Phase 1 出错时照样执行它延后的「图片变化排封面」（�
   - 和 DFF 无关、修正后会剩下的：3 位艺人（1 位的 `sort_artist_name`、2 位的 `full_text`，全角排序名）。它们在几个文件夹里的排序名不同，Go 取哪个看并发的先后（4.8 节），Rust 取遍历顺序里最后一个；证据里这 3 位不和任何一首 DFF 相连。
   - 其余是 7d 的预期差异：`playlist.updated_at`（17）、`size`（3），Go 歌单导入排进 `artwork_queue` 的 `'pl'` 行（17）。不认的 RIFF INFO 键让 Rust 改走后备读法的 WAV 没有差异。
   - 修正之后在开发机上核对（冻结版 `navidrome.exe` 0.64.2-sonus.10，Go 认 DFF）：`tools/scanner/craft-reader-edges.mjs` 造的难例曲库（48 个文件，全是手写字节和 ffmpeg 的 AAC，没有用正式曲库的文件：DFF 的 14 种块和标签情况、一个 TagLib 认为无效的 DFF、6 种格式里 ID3v2.3 的日期、13 种 `TCON`、6 个 ID3v1 流派、6 个带 `gnre`/`©gen` 的 M4A），Go 对 Rust **0 处**；无效的 DFF 两边都不收（Rust 列出来，退出码 1）。7b、7c 的对照批次全部重跑，见 PR。修正后的 NAS 对照由协调会话重跑。
+- **修正之后重跑（2026-12-01 22:14 UTC，main c07ab12，做法同上，正式库不动，跑完删掉工作目录）**：Go 对 Rust 从 3117 处降到 **43 处**，全部有解释。
+  - `media_file`、`album`、`album_artists`、`album_tags`、`media_file_artists`、`media_file_tags`、`tag`/`library_tag`、`library`、`library_artist` 和全部全文索引：**0**。45 个 DFF、那张 DSF 专辑、`(255)` 的 MP3 都对上了。
+  - 37 处是预期的（Phase 4，7d）：`artwork_queue` 里 17 行 `'pl'`，`playlist` 20 格。
+  - 6 处是 Go 碰运气的那一类（4.8 节）：5 位艺人的 `full_text`、1 位的 `sort_artist_name`（全角排序名）。上次是 1 + 2，这次 1 + 5：每次跑的顺序是随机的。
+  - 对正式库的扫描前对后：Rust 3566 处、Go 3588 处。Rust 退出码 0；1371 个文件夹、2424 首；35 张专辑换了 ID；垃圾回收清掉 24 条收藏或播放记录（和 Go 一样）。
 - **Go 自己的完整重扫也会改正式库**：同一次运行里，冻结版 Go 的 `scan --full` 和正式库本身差 **3593 处**。正式库是早先的扫描留下的，分组和现在的 Go 算的不一样：专辑 877 → 842，**35 张专辑被删掉或重建**；**70 处专辑的收藏和播放次数（`annotation`）被挪走或合并**（只在正式库的 35 行、只在重扫后的 11 行、改了的 24 格）；`album_artists` 少 88 行、`album_tags` 少 46 行、`item_artwork` 少 373 行，`media_file` 846 格。**这是 7e/7g 切换必须计划的事实**：第一次完整扫描，不管是 Go 的还是 Rust 的，都会这样改写正式库、挪动或合并播放次数。切换前要让主人知道并决定怎么做（比如先由 Go 做一次完整扫描、确认结果，再切换），不能把它当成 Rust 的差异，也不能指望 Rust 的第一次扫描不改正式库。
 
 **以后在 NAS 上跑**（要先问主人，由协调会话做）：试用容器里把正式的 appdata **只读**挂载；副本和工具都放在同一个路径下（别让同一个文件有两个路径）；**绝不在正式容器里跑 `scan`**（那里也有这个程序，而能挡住它的环境变量只有 `ND_DATAFOLDER=/data` 一个，靠的还是名字和标记）。正式曲库有 17 个 `.m3u` 歌单，Go 的完整扫描会把它们重新导入（Phase 4），Rust 的 7b 不导入（报告里有一条提醒），所以和 Go 重扫的副本比时 `playlist`、`playlist_tracks` 会有差异，要等 7d。在试用容器里，`scan-copy` 从正式库做副本，`scan --full` 写进副本（正式容器加了 DFF 覆盖文件就加 `--go-reads-dff`），再和冻结版 Go 完整重扫的另一份副本比（`scan-compare-copies`）。**试用容器的 `ND_*` 环境变量和配置文件必须和正式容器的一样**（扫描设置、PID、`TZ`）：`scan` 报告的第二行 `settings:` 列出它实际用的扫描设置，拿来和正式容器的设置逐项对；设了但为空的扫描变量（比如 `ND_PLAYLISTSPATH=""`）直接拒绝，因为 Navidrome 把空值当没设、用配置文件里的值。比对也在同一个时区里跑。`scan` 期间副本被独占，试用容器的 Go 不能同时开着它。
