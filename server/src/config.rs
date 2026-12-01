@@ -52,7 +52,103 @@ pub struct Config {
     pub mirror: Option<crate::mirror::Settings>,
     /// The playback library (SONUS_RENDITIONS_*); none: off, the default.
     pub renditions: Option<crate::renditions::Settings>,
+    /// The settings the admin settings page shows (`SHOWN_SETTINGS`, `SHOWN_SONUS_SETTINGS`), with where each came
+    /// from; secrets are never kept here.
+    pub seen: Vec<Seen>,
 }
+
+/// Where a setting's value came from, as the admin settings page shows it (read only: `docs/sonus-admin.md` §10,
+/// decision 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// Not set anywhere: the default.
+    Default,
+    /// Navidrome's config file.
+    File,
+    /// The command line (`--baseurl`, `--datafolder`, `--sessiontimeout`).
+    CommandLine,
+    /// An environment variable.
+    Environment,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Source::Default => "default",
+            Source::File => "file",
+            Source::CommandLine => "commandLine",
+            Source::Environment => "environment",
+        }
+    }
+}
+
+/// One setting as the server read it, for the admin settings page: Navidrome's by its lowercase dotted name, the
+/// server's own by its variable. `value` is the text as written; None when unset, and always for a secret.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub name: &'static str,
+    pub value: Option<String>,
+    pub source: Source,
+}
+
+/// Navidrome's settings the admin settings page shows (lowercase dotted names, as `Navidrome::get` takes them). No
+/// secret is among them but `passwordencryptionkey`, whose value is never kept (`SECRET_SETTINGS`).
+pub const SHOWN_SETTINGS: &[&str] = &[
+    "baseurl",
+    "address",
+    "port",
+    "datafolder",
+    "musicfolder",
+    "cachefolder",
+    "dbpath",
+    "loglevel",
+    "scanner.enabled",
+    "scanner.schedule",
+    "scanner.watcherwait",
+    "scanner.scanonstartup",
+    "sonus.twofactor",
+    "sessiontimeout",
+    "authrequestlimit",
+    "authwindowlength",
+    "enableuserediting",
+    "extauth.trustedsources",
+    "extauth.userheader",
+    "passwordencryptionkey",
+    "devautologinusername",
+    "httpheaders.frameoptions",
+    "defaultdownsamplingformat",
+    "transcodingcachesize",
+    "imagecachesize",
+    "ffmpegpath",
+    "transcoding.maxconcurrent",
+    "enablescrobblehistory",
+    "search.backend",
+    "subsonic.defaultreportrealpath",
+];
+
+/// The server's own settings the admin settings page shows (environment only).
+pub const SHOWN_SONUS_SETTINGS: &[&str] = &[
+    "SONUS_LOG",
+    "SONUS_RENDITIONS_ENABLED",
+    "SONUS_RENDITIONS_DIR",
+    "SONUS_RENDITIONS_CONCURRENCY",
+    "SONUS_RENDITIONS_HOURS",
+    "SONUS_RENDITIONS_DELETE_BRAKE",
+    "SONUS_RENDITIONS_MIN_FREE",
+    "SONUS_R2_ACCOUNT_ID",
+    "SONUS_R2_BUCKET",
+    "SONUS_R2_ACCESS_KEY_ID",
+    "SONUS_R2_SECRET_ACCESS_KEY",
+    "SONUS_R2_UPLOAD_RATE",
+    "SONUS_R2_UPLOAD_HOURS",
+    "SONUS_R2_DAILY_UPLOAD",
+    "SONUS_R2_REDIRECT",
+    "SONUS_R2_DELETE_BRAKE",
+];
+
+/// Settings whose value is never kept nor shown: only whether they are set.
+pub const SECRET_SETTINGS: &[&str] =
+    &["passwordencryptionkey", "SONUS_R2_ACCOUNT_ID", "SONUS_R2_BUCKET", "SONUS_R2_ACCESS_KEY_ID", "SONUS_R2_SECRET_ACCESS_KEY"];
 
 /// Navidrome's settings that the parts of the server answered here need too, read as Navidrome reads them.
 #[derive(Clone, PartialEq)]
@@ -470,6 +566,23 @@ impl Config {
         };
         let mirror = crate::mirror::Settings::from_env(var)?;
         let renditions = crate::renditions::Settings::from_env(var)?;
+        let mut seen: Vec<Seen> = SHOWN_SETTINGS
+            .iter()
+            .map(|name| match *name {
+                // shown under the current name, read as `get_renamed` reads it (the old name when only it is set)
+                "extauth.trustedsources" => nd.seen_renamed(name, "reverseproxywhitelist"),
+                "extauth.userheader" => nd.seen_renamed(name, "reverseproxyuserheader"),
+                _ => nd.seen(name),
+            })
+            .collect();
+        seen.extend(SHOWN_SONUS_SETTINGS.iter().map(|name| match get(var, name) {
+            Some(value) => Seen { name, value: (!SECRET_SETTINGS.contains(name)).then_some(value), source: Source::Environment },
+            // the R2 secret may come from a file instead (`SONUS_R2_SECRET_ACCESS_KEY_FILE`): set all the same
+            None if *name == "SONUS_R2_SECRET_ACCESS_KEY" && get(var, "SONUS_R2_SECRET_ACCESS_KEY_FILE").is_some() => {
+                Seen { name, value: None, source: Source::Environment }
+            }
+            None => Seen { name, value: None, source: Source::Default },
+        }));
         Ok(Config {
             listen,
             upstream,
@@ -482,6 +595,7 @@ impl Config {
             shared,
             mirror,
             renditions,
+            seen,
         })
     }
 }
@@ -524,6 +638,48 @@ impl Navidrome<'_> {
             Some(value) => self.text(name, value).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// Where `get` finds a setting, and its text as written there (None for a secret, and for a value that is not
+    /// text, which `get` refuses anyway): for the admin settings page.
+    fn seen(&self, name: &'static str) -> Seen {
+        let shown = |value: &Value| match value {
+            Value::Text(text) => Some(text.clone()),
+            Value::Bool(b) => Some(b.to_string()),
+            Value::Other(_) => None,
+        };
+        let flag = match name {
+            "baseurl" => &self.base_url_flag,
+            "datafolder" => &self.data_folder_flag,
+            "sessiontimeout" => &self.session_timeout_flag,
+            _ => &None,
+        };
+        let (value, source) = if let Some(value) = self.file.and_then(|f| f.get_env_named(name)) {
+            (shown(value), Source::File)
+        } else if let Some(flag) = flag {
+            (Some(flag.clone()), Source::CommandLine)
+        } else if let Some(value) = (self.var)(&env_name(name)).filter(|v| !v.is_empty()) {
+            (Some(value), Source::Environment)
+        } else if let Some(value) = (name == "port").then(|| (self.var)("PORT").filter(|v| !v.is_empty())).flatten() {
+            (Some(value), Source::Environment)
+        } else if let Some(value) = self.file.and_then(|f| f.get(name)) {
+            (shown(value), Source::File)
+        } else {
+            (None, Source::Default)
+        };
+        let value = if SECRET_SETTINGS.contains(&name) { None } else { value };
+        Seen { name, value, source }
+    }
+
+    /// `seen` of a renamed setting, as `get_renamed` finds it: the old name's when the current one is set nowhere and
+    /// the old one is, under the current name.
+    fn seen_renamed(&self, name: &'static str, old: &'static str) -> Seen {
+        let current = self.seen(name);
+        if current.source != Source::Default {
+            return current;
+        }
+        let before = self.seen(old);
+        if before.source == Source::Default { current } else { Seen { name, ..before } }
     }
 
     /// A yes-or-no setting, as Go's `strconv.ParseBool` reads the environment's text; in the file, a TOML boolean.
@@ -690,6 +846,71 @@ mod tests {
 
     fn env(c: &Config) -> HashMap<String, String> {
         c.navidrome.as_ref().unwrap().env.iter().cloned().collect()
+    }
+
+    #[test]
+    fn the_settings_page_sees_each_value_and_its_source_and_never_a_secret() {
+        let c = load(
+            &[
+                ("ND_PASSWORDENCRYPTIONKEY", "the-key-itself"),
+                ("SONUS_R2_SECRET_ACCESS_KEY", "r2-secret-itself"),
+                ("SONUS_R2_BUCKET", "bucket-name"),
+                ("SONUS_R2_ENDPOINT", "http://127.0.0.1:9000"),
+                ("SONUS_R2_ACCESS_KEY_ID", "key-id-itself"),
+                ("ND_SESSIONTIMEOUT", "24h"),
+                ("ND_REVERSEPROXYUSERHEADER", "X-Old-User"),
+                ("SONUS_RENDITIONS_CONCURRENCY", "4"),
+            ],
+            &["--datafolder", "/flag/data"],
+            Some(
+                "AuthRequestLimit = 9
+Scanner.Schedule = \"@every 1h\"
+EnableUserEditing = false
+",
+            ),
+        )
+        .unwrap();
+        let seen = |name: &str| c.seen.iter().find(|s| s.name == name).cloned().unwrap_or_else(|| panic!("{name}"));
+        let all = format!("{:?}", c.seen);
+        for secret in ["the-key-itself", "r2-secret-itself", "bucket-name", "key-id-itself"] {
+            assert!(!all.contains(secret), "{secret} in {all}");
+        }
+        assert_eq!(seen("passwordencryptionkey"), Seen { name: "passwordencryptionkey", value: None, source: Source::Environment });
+        assert_eq!(seen("SONUS_R2_SECRET_ACCESS_KEY").source, Source::Environment);
+        assert_eq!(seen("SONUS_R2_ACCESS_KEY_ID"), Seen { name: "SONUS_R2_ACCESS_KEY_ID", value: None, source: Source::Environment });
+        assert_eq!(seen("SONUS_R2_UPLOAD_RATE"), Seen { name: "SONUS_R2_UPLOAD_RATE", value: None, source: Source::Default });
+        assert_eq!((seen("sessiontimeout").value.as_deref(), seen("sessiontimeout").source), (Some("24h"), Source::Environment));
+        assert_eq!((seen("authrequestlimit").value.as_deref(), seen("authrequestlimit").source), (Some("9"), Source::File));
+        assert_eq!((seen("scanner.schedule").value.as_deref(), seen("scanner.schedule").source), (Some("@every 1h"), Source::File));
+        assert_eq!((seen("enableuserediting").value.as_deref(), seen("enableuserediting").source), (Some("false"), Source::File));
+        assert_eq!((seen("datafolder").value.as_deref(), seen("datafolder").source), (Some("/flag/data"), Source::CommandLine));
+        assert_eq!(
+            (seen("extauth.userheader").value.as_deref(), seen("extauth.userheader").source),
+            (Some("X-Old-User"), Source::Environment),
+            "the old name, as read"
+        );
+        assert_eq!((seen("SONUS_RENDITIONS_CONCURRENCY").value.as_deref(), seen("SONUS_RENDITIONS_CONCURRENCY").source), (Some("4"), Source::Environment));
+        assert_eq!((seen("loglevel").value, seen("loglevel").source), (None, Source::Default));
+
+        // the R2 secret from a file: set, and still not kept
+        let file = std::env::temp_dir().join(format!("sonus-config-test-r2-{}", std::process::id()));
+        std::fs::write(&file, "secret-from-file").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let c = load(
+            &[
+                ("SONUS_R2_SECRET_ACCESS_KEY_FILE", path.as_str()),
+                ("SONUS_R2_BUCKET", "bucket-name"),
+                ("SONUS_R2_ENDPOINT", "http://127.0.0.1:9000"),
+                ("SONUS_R2_ACCESS_KEY_ID", "key-id-itself"),
+            ],
+            &[],
+            None,
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&file);
+        let secret = c.seen.iter().find(|s| s.name == "SONUS_R2_SECRET_ACCESS_KEY").unwrap();
+        assert_eq!((secret.value.clone(), secret.source), (None, Source::Environment));
+        assert!(!format!("{:?}", c.seen).contains("secret-from-file"));
     }
 
     #[test]

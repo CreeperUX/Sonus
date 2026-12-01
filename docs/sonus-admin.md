@@ -56,7 +56,7 @@
 | 7 | 用户-媒体库授权矩阵（`UserEdit` 内勾选库） | `GET/PUT /api/user/{id}/library` | `user_library` | **砍** | 路线图**决定 4**（单媒体库）。新建管理员与普通用户时自动写入唯一的 `user_library` 关联即可，无需界面矩阵。 |
 | 8 | 触发扫描与查看扫描进度（`LibraryScanButton`、`ActivityPanel`） | Subsonic `/rest/startScan`、`/rest/getScanStatus`（旧界面的扫描按钮调的就是 `startScan`：`ui/src/library/LibraryScanButton.jsx:35`、`ActivityPanel.jsx:100`；没有 `/api/library/{id}/scan`）、SSE `scanStatus` | 扫描器内存状态 + `library` | **搬** | `GET/POST /sonus/v1/scan`（支持增量/全量和指定文件夹）+ SSE `scanStatus`。经 `ScanController` trait 对接阶段 6 Go 代理与阶段 7 Rust 扫描器。 |
 | 9 | 缺失文件列表与清理（`#/missing`） | `GET /api/missing`、`DELETE /api/missing`（按 id 列表或全部） | `media_file` + `SQLStore.GC` 清理表（`album`、`artist`、`library_artist`、`folder`、`annotation`、`bookmark`、`tag`、`playlist_tracks`、`playlist`、`artwork_queue`） | **搬** | 落到 `GET /sonus/v1/missing`、`DELETE /sonus/v1/missing/{id}`、`POST /sonus/v1/missing/delete`，删除后在 Rust 执行与 Go `SQLStore.GC` 等价的清理和统计刷新；CSV 导出由浏览器直接生成，不需后端接口。Navidrome 的 `RemapMissingFile` 仅在 CLI、旧界面本就没有，首版不做。 |
-| 10 | 播放器列表、改名、删除与转码绑定（`#/player`） | `GET/PUT/DELETE /api/player` | `player` | **搬** | 落到 `/sonus/v1/players*`。管理员看全部、普通用户仅看/改/删自己的。转码设置只显示、有旧限制时给「清除」按钮（第 10 节决定 4）。旧界面还能改 `reportRealPath`（`ui/src/player/PlayerEdit.jsx:34`）：**搬**，就是一个开关（决定 1）。 |
+| 10 | 播放器列表、改名、删除与转码绑定（`#/player`） | `GET/PUT/DELETE /api/player` | `player` | **搬（不含改名）** | 落到 `/sonus/v1/players*`。管理员看全部、普通用户仅看/改/删自己的。转码设置只显示、有旧限制时给「清除」按钮（第 10 节决定 4）。旧界面还能改 `reportRealPath`（`ui/src/player/PlayerEdit.jsx:34`）：**搬**，就是一个开关（决定 1）。改名**不搬**（2026-12-01 定）：设备下次请求时，Go 和 Rust 自己的播放器登记（`server/src/library/player.rs`）都会把名字改回「客户端 [浏览器]」，改了也留不住。 |
 | 11 | 歌单管理（`#/playlist`：跨用户查看、改同步开关、改拥有者、导出 M3U、删除） | `GET/POST/PUT/DELETE /api/playlist`、`GET /api/playlist/{id}/tracks` | `playlist`、`playlist_tracks`、`artwork_queue` | **改做法** | 日常听歌与自建歌单已走 Subsonic；管理区提供管理员歌单视图（`/sonus/v1/playlists*`），可跨用户查看所有歌单（含 `.m3u` 来源路径与 `sync` 状态——正式库 17 个歌单全部来自 `.m3u`，很实用）、改名称/备注/`public`/`sync`/`ownerId`、导出 M3U8、删除。智能歌单规则编辑器与 `.m3u` 上传延后。 |
 | 12 | 正在播放监控（`NowPlayingPanel`） | Subsonic `getNowPlaying` + SSE `nowPlayingCount` | Rust 内存 `library/playing.rs` | **搬** | 状态本就在 Rust 内存中；新增 `GET /sonus/v1/now-playing` 并经 SSE 推变化，在管理「概览」页展示。 |
 | 13 | 关于 / 生效配置查看（`AboutDialog`、`/api/config`） | `GET /api/config`（只在打开 `DevUIShowConfig` 时才有：`server/nativeapi/native_api.go:237`）、`GET /api/keepalive` | 内存配置与表计数 | **搬（白名单只读）** | 拆为 `GET /sonus/v1/system`（版本、运行时长、计数、内置格式、开关状态）与 `GET /sonus/v1/config`（白名单生效配置与来源，严格脱敏）。设置页只读（第 10 节决定 3）。 |
@@ -130,7 +130,7 @@
    - 要求管理员输入两步验证码的高危接口：共享 `Auth` 内全局「每账号每小时最多 10 次错误验证码」锁定窗口（`wrong_codes`），防止通过管理接口绕过爆破限制；
    - SSE 连接：每用户最多 **8** 条、全局最多 **64** 条，超出返回 `429`。
 8. **高危用户管理操作要新的验证码（第 10 节决定 5，主人已定）**：
-   - 五种操作要操作者本人的 6 位验证码：
+   - 五种操作要操作者本人的 6 位验证码（2026-12-01 追加：**删除缺失文件**，单个、按 id、全部都要，规则相同）：
      - **删除用户**；
      - **重设别人的密码**；
      - **把人升为管理员**（`PATCH {isAdmin:true}`）；
@@ -141,7 +141,7 @@
      - 操作者没开（两步验证为可选且他没开），就不要求；
      - 错码计入同一个「每账号每小时 10 次」的锁定窗口。
      - 验证码在其余检查都通过之后才核对：输入格式、目标是否存在、用户名是否重名。验证码是一次性的，免得被一个之后才被拒绝的请求白白用掉。
-     - 两步验证为必须时，操作者没开两步验证的，这五种操作一律拒绝（`403 two_factor_setup_required`）。
+     - 两步验证为必须时，操作者没开两步验证的，这些操作一律拒绝（`403 two_factor_setup_required`）。
        - 这样的会话来自策略改成必须之前的登录，或者在他自己的两步验证被重置之后仍然留着（重置不结束会话）。
        - 会话在使用中会不断续期，不拒绝的话它可以一直不用验证码。
        - `/auth` 自己要验证码的操作（应用专用密码、批准设备登录、重置别人的两步验证、签绑定码）仍然放行这样的账号，好让这位管理员给自己签绑定码、在账号页设置两步验证。给自己签绑定码、重置自己的两步验证（它也会给出绑定码），还要输入账号密码，先于验证码核对：会话可能是被偷的，光凭会话不能给账号绑上别人的验证器。旧界面的 `/api` 退役之前这一条还不完整：偷来的会话可以经 `/api` 新建一个管理员，再给那个账号签绑定码。`/auth` 要不要也收紧，交给 `/auth` 的后续安全审查。
@@ -246,15 +246,17 @@
 | 方法与路径 | 权限 | 请求 | 成功回复 | 说明 |
 |---|---|---|---|---|
 | `GET /sonus/v1/missing` | 管理员 | `?limit&offset&sort(path\|title\|album\|artist\|updatedAt\|size)&order&q` | 分页列表，每项 `{ id, path, title, album, artist, size, duration, suffix, bitRate, updatedAt }` | 仅查询 `media_file.missing = 1`。 |
-| `DELETE /sonus/v1/missing/{id}` | 管理员 | 无 | `204 No Content` | 删除单条缺失记录（仅当 `missing = 1`），并执行等价 `SQLStore.GC` 清理与统计刷新。 |
-| `POST /sonus/v1/missing/delete` | 管理员 | `{ all: true }` 或 `{ ids: string[] }`（上限 500 个/次） | `{ deleted: i64 }` | 批量或清空全部 `missing = 1` 记录（用 `POST` 避免代理丢弃 `DELETE` 请求体），随后执行等价 `SQLStore.GC` 清理与统计刷新；推 `resourceChanged("missing")` 与 `libraryUpdated`。 |
+| `DELETE /sonus/v1/missing/{id}` | 管理员 | 无（验证码经请求头 `X-Sonus-OTP`，兼容 JSON 体 `{ code? }`） | `204 No Content` | 删除单条缺失记录（仅当 `missing = 1`，否则 `404`，不耗验证码），并执行等价 `SQLStore.GC` 清理与统计刷新。要操作者的验证码（决定 5 的延伸，2026-12-01 定）。 |
+| `POST /sonus/v1/missing/delete` | 管理员 | `{ all: true, code? }` 或 `{ ids: string[], code? }`（上限 500 个/次） | `{ deleted: i64 }` | 批量或清空全部 `missing = 1` 记录（用 `POST` 避免代理丢弃 `DELETE` 请求体），随后执行等价 `SQLStore.GC` 清理与统计刷新；推 `resourceChanged("missing")` 与 `libraryUpdated`。**要操作者的验证码**（决定 5 的延伸，2026-12-01 定，规则同 3.2 第 8 条）。`ids` 里没有一个是缺失文件时不算被拒绝：照样核对验证码、执行清理，回 `{ deleted: 0 }`。 |
+
+扫描进行中，所有删除缺失文件的请求（单个、按 id、全部）都回 `409 scan_in_progress`（2026-12-01 定；扫描控制查不到状态时，比如 Go 正在重启，或者没有扫描控制，回 `503 upstream_unavailable`）：扫描先在一个阶段把文件标成缺失，下一阶段才把移动过的歌按旧 id 认回来，中间删掉会丢掉它们的播放记录和收藏。是否在扫描看两处：Go 内存里的状态，和媒体库表（Go 的 `ScanInProgress`：`last_scan_started_at` 不是 Go 的零时间；`ScanBegin` 写入、`ScanEnd` 清零）。扫描被中断（容器重启、扫描半途失败）后 Go 内存里显示空闲，但表里还记着，Go 下次启动会接着扫，这时也拒绝。删除的写事务里再看一次表，所以检查之后才开始的扫描要么在删除之前（删除被拒，验证码已用），要么在删除之后。
 
 #### E. 播放器管理
 
 | 方法与路径 | 权限 | 请求 | 成功回复 | 说明 |
 |---|---|---|---|---|
 | `GET /sonus/v1/players` | 已登录 | `?limit&offset&sort(name\|userName\|client\|lastSeen\|ip)&order&q&userId` | 分页列表，每项 `{ id, name, userId, userName, client, userAgent, ip, lastSeen, transcodingId, maxBitRate, reportRealPath, scrobbleEnabled }` | 管理员可见全部（可按 `userId` 筛选）；普通用户强制过滤 `user_id = 当前用户`，忽略或拒绝他人 `userId`。 |
-| `PATCH /sonus/v1/players/{id}` | 已登录 | `{ name?, reportRealPath?: bool, clearTranscoding?: bool }` | 更新后的播放器对象 | 普通用户仅可改自己的（存在但属他人返回 `403`，不存在返回 `404`）；`userId` 不可变。转码只显示，`clearTranscoding: true` 清掉旧限制（置空 `transcoding_id`、`max_bit_rate = 0`），不能新配转码（决定 4）。 |
+| `PATCH /sonus/v1/players/{id}` | 已登录 | `{ reportRealPath?: bool, clearTranscoding?: bool }` | 更新后的播放器对象 | 普通用户仅可改自己的（存在但属他人返回 `403`，不存在返回 `404`）；`userId` 不可变；不能改名（见第 2 节第 10 行）。转码只显示，`clearTranscoding: true` 清掉旧限制（置空 `transcoding_id`、`max_bit_rate = 0`），不能新配转码（决定 4）。 |
 | `DELETE /sonus/v1/players/{id}` | 已登录 | 无 | `204 No Content` | 普通用户仅可删自己的，管理员可删全部。 |
 
 #### F. 歌单管理（管理员视图）
@@ -459,7 +461,7 @@ pub trait ScanController: Send + Sync {
   - 在第一个冒号处切开，库 id 要能解析且大于 0；
   - 只有一个目标、路径为空、库也只有一个时，等于扫全部（同 `library_scanning.go`）。
 - `getScanStatus` 的 `scanType` 照 Go 的字符串回：`quick` / `full`，`selective` 时加 `-selective`。
-- `getScanStatus` 的 `elapsedTime` 是纳秒（Go 发的是 `int64(time.Duration)`），由 `elapsed_ms` 换算。
+- `getScanStatus` 的 `elapsedTime` 是纳秒（Go 发的是 `int64(time.Duration)`），由 `elapsed_ms` 换算，所以只精确到毫秒。
 
 ### 4.2 阶段 6 实现：`GoScanController`
 
@@ -555,8 +557,8 @@ pub trait ScanController: Send + Sync {
 |---|---|---|---|
 | `#/admin` / `#/admin/overview` | `views/admin/overview.js` | 概览、媒体库与扫描 | 曲库/用户/播放器计数卡、媒体库路径展示与改名、增量扫描/全量扫描按钮与实时进度条、当前正在播放列表 |
 | `#/admin/users` | `views/admin/users.js` | 用户管理（**6a 先行**） | 搜索与分页列表；新建用户（可勾选同时生成 2FA 绑定码）；编辑用户名/显示名/邮箱/管理员开关；重设密码；删除用户；集成单用户 2FA 状态、签发绑定码与重置（调用 `/auth/2fa/users/{id}*`） |
-| `#/admin/missing` | `views/admin/missing.js` | 缺失文件 | 按路径/标题搜索分页列表；勾选批量删除；一键清空全部缺失记录（带二次确认）；前端导出 CSV |
-| `#/admin/players` | `views/admin/players.js` | 播放器管理 | 全站播放器列表（按用户/客户端筛选）；改名、`reportRealPath` 开关、删除；转码设置只显示，有旧限制时给「清除」按钮（决定 4）；不显示扫描用的 `sonus-admin` 播放器 |
+| `#/admin/missing` | `views/admin/missing.js` | 缺失文件 | 按路径/标题搜索分页列表；勾选批量删除；一键清空全部缺失记录（带二次确认）；每次删除都要输入管理员的验证码（2026-12-01 定）；扫描进行中删除会回 409，要提示等扫描结束；前端导出 CSV |
+| `#/admin/players` | `views/admin/players.js` | 播放器管理 | 全站播放器列表（按用户/客户端筛选）；`reportRealPath` 开关、删除（不能改名）；转码设置只显示，有旧限制时给「清除」按钮（决定 4）；不显示扫描用的 `sonus-admin` 播放器 |
 | `#/admin/playlists` | `views/admin/playlists.js` | 歌单管理 | 全站歌单列表（突出 `.m3u` 文件路径与 `sync` 标识）；编辑名称/备注/`public`/`sync`/转让拥有者；导出 M3U8；删除 |
 | `#/admin/settings` | `views/admin/settings.js` | 服务器设置 | 分组展示白名单生效配置与来源（默认 / 配置文件 / 环境变量），脱敏项只标「已配置」；只看不改（决定 3） |
 | 公共外壳 | `views/admin/shell.js` | 管理区布局与会话门禁 | 复用 `sessionGate` 解锁网页会话 + 校验 `isAdmin`；渲染管理子导航与顶部实时扫描状态条；统一管理 `/sonus/v1/events` SSE 生命周期（切出 `#/admin/*` 自动断开，不常驻浪费连接） |
@@ -683,7 +685,7 @@ pub trait ScanController: Send + Sync {
   - 普通用户改/删他人播放器返回 `403`；
   - 尝试自删、降自己或降/删最后一个管理员返回 `403`；
   - 用管理员路由改自己的密码返回 `403 use_me_password`。
-- **高危操作的验证码**：决定 5 的五种操作，在操作者开了两步验证时，缺码或错码都返回 `403` 并计入 `wrong_codes` 错码锁定，带对的码才执行；操作者没开两步验证时不要求。
+- **高危操作的验证码**：决定 5 的五种操作和删除缺失文件（2026-12-01 追加），在操作者开了两步验证时，缺码或错码都返回 `403` 并计入 `wrong_codes` 错码锁定，带对的码才执行；操作者没开两步验证时不要求。
 - **输入与资源边界**：超过 64 KiB 请求体返回 `413`；非法 `sort`/`order`/`limit`/`offset` 返回 `400`；静态托管路径穿越（`../`、`%2e%2e`、符号链接逃逸）返回 `404`/`400`；退役开关开启时 `/api/*` 与 `/app/*` 绝不到达 Go。
 
 ### 9.3 兼容性与回归验证
@@ -705,6 +707,7 @@ pub trait ScanController: Send + Sync {
 1. **第一版管理功能：按清单全做（A）。**
    - 删用户前提示「他的歌单会一起删」，并能先把歌单转给别人。
    - 播放器的 `reportRealPath`：搬，就是一个开关。
+   - 播放器不能改名（2026-12-01 定）：设备下次请求时名字会被改回「客户端 [浏览器]」，改了也留不住。
 2. **新网页放在根路径 `/`，旧界面留在 `/app/`（A）。**
    - App 用的「在浏览器中登录」批准链接一上线就指向新网页（`/#/device`，新网页已有批准页），不等退役。
    - 同时改 Android 的 `DemoServerTest` / `RedirectTest` 里对 `/app/#/device` 的断言。
@@ -712,6 +715,9 @@ pub trait ScanController: Send + Sync {
 4. **播放器的转码设置只显示，有旧限制时给「清除」按钮（A）。**
 5. **高危操作再输一次验证码（A）。**
    - 适用于：删用户、重设别人密码、把人升为管理员，加上「新建管理员」和「新建时生成绑定码」。
+   - 2026-12-01 追加：**删除缺失文件**（单个、按 id、全部）也要验证码，规则相同（验证码最后核对，在请求体、扫描和目标检查之后；两步验证为必须时，没开两步验证的管理员一律拒绝；错码和 `/auth` 的一起计数）。只给「全部」加码不够：偷来的会话可以分页列出缺失文件，再按 id 每次 500 个、每分钟 60 次地删光。按 id 删时，id 里没有一个是缺失文件也不算被拒绝：照样核对验证码、执行清理，回 `{ deleted: 0 }`（和 Go 的 `DELETE /api/missing?id=` 一样）；单个删除的目标不是缺失文件则回 `404`，不耗验证码。
+   - 这层保护也要等旧界面退役才完整：`/api` 还开着时，Go 的 `DELETE /api/missing`（不带 id 就是删全部）不要验证码、也不看是否在扫描。
+   - 扫描进行中，所有删除缺失文件的请求都回 `409 scan_in_progress`。
    - 规则见 3.2 第 8 条。
    - `/api` 还开着时，管理员在旧界面改任何人密码都不用输码（`server/SECURITY.md:208`），这层保护要等旧界面退役才完整。
 6. **阶段 6 验收后由主人手动退役旧界面（A）。** 下面四条标准之外再加两条：

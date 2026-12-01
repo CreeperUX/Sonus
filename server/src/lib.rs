@@ -17,6 +17,7 @@ pub mod library;
 pub mod mirror;
 pub mod renditions;
 pub mod routes;
+pub mod scan;
 pub mod scanner;
 pub mod secrets;
 pub mod startup;

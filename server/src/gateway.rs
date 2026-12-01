@@ -145,6 +145,14 @@ impl Gateway {
         self.inner.connect.get()
     }
 
+    /// Ends the admin event streams (at shutdown: they never end on their own, and the graceful shutdown waits for
+    /// open answers).
+    pub fn close_admin_streams(&self) {
+        if let Some(admin) = self.inner.admin.get() {
+            admin.close_streams();
+        }
+    }
+
     pub async fn handle(&self, mut req: Request<Incoming>, peer: IpAddr) -> Response<Body> {
         let started = Instant::now();
         let settings = &self.inner.settings;
@@ -436,6 +444,13 @@ pub async fn serve(listener: TcpListener, gateway: Gateway, shutdown: impl Futur
                     Err(e) => { warn!(error = %e, "accept failed"); tokio::time::sleep(Duration::from_millis(100)).await; continue; }
                 };
                 let _ = stream.set_nodelay(true);
+                // a connection that sends nothing (an idle keep-alive one) whose peer vanished without closing (a laptop
+                // shut, a network gone) is found out and freed; one that keeps writing (an admin event stream's
+                // heartbeats) is ended by TCP's retransmission limit instead (server/SECURITY.md)
+                let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                let keepalive = keepalive.with_interval(Duration::from_secs(15));
+                let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
                 let gateway = gateway.clone();
                 let service = service_fn(move |req| {
                     let gateway = gateway.clone();
