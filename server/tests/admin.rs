@@ -291,6 +291,28 @@ impl World {
         self.send(req.body(payload).unwrap()).await
     }
 
+    /// A request that declares a body over 64 KiB and holds its bytes back. The server refuses it on the declared length
+    /// without reading it, rightly, and closes the connection: a client that had sent the bulk already would race that
+    /// close (on Windows the connection is reset before the 413 is read). hyper's client hands over the answer's head
+    /// while the body is still pending.
+    async fn send_oversized(&self, method: Method, path: &str, token: &str, otp: Option<&str>) -> Answer {
+        use http_body_util::BodyExt;
+        let (tx, body) = channel_body();
+        let mut req = Request::builder()
+            .method(method)
+            .uri(format!("{}/sonus/v1{path}", self.base))
+            .header("X-ND-Authorization", format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, MAX_BODY_BYTES + 1024);
+        if let Some(otp) = otp {
+            req = req.header("X-Sonus-OTP", otp);
+        }
+        tx.send(hyper::body::Bytes::from_static(b"{")).await.unwrap();
+        let answer = self.send(req.body(body.boxed()).unwrap()).await;
+        drop(tx);
+        answer
+    }
+
     async fn auth_login(&self, user: &str, password: &str) -> (StatusCode, Value) {
         let req = Request::builder()
             .method(Method::POST)
@@ -461,15 +483,7 @@ async fn body_limit_rate_limits_and_routing_errors() {
     assert!(headers.get(header::ALLOW).is_some());
 
     // > 64 KiB body returns 413 payload_too_large (does not burn write limiter)
-    let huge = format!("{{\"userName\":\"x\",\"password\":\"{}\"}}", "a".repeat(MAX_BODY_BYTES + 128));
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/sonus/v1/users")
-        .header("X-ND-Authorization", format!("Bearer {root}"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(full(huge))
-        .unwrap();
-    let (status, _, body) = w.send(req).await;
+    let (status, _, body) = w.send_oversized(Method::POST, "/users", &root, None).await;
     assert_eq!((status, body["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("payload_too_large")));
 
     // Read rate limit (3 per window)
@@ -1302,8 +1316,7 @@ async fn step2_bodies_are_json_within_64_kib_and_preflights_are_answered_here() 
         let (status, _, res) = w.send(req).await;
         assert_eq!((status, res["code"].as_str()), (StatusCode::UNSUPPORTED_MEDIA_TYPE, Some("unsupported_media_type")), "{path}");
     }
-    let huge = json!({ "ids": ["x".repeat(admin::MAX_BODY_BYTES)] });
-    let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(huge), &root).await;
+    let (status, _, res) = w.send_oversized(Method::POST, "/missing/delete", &root, None).await;
     assert_eq!((status, res["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("payload_too_large")));
     let preflight = Request::builder()
         .method(Method::OPTIONS)
@@ -1995,14 +2008,14 @@ async fn every_missing_file_delete_waits_for_a_scan_and_takes_the_admins_code() 
         }
         req.body(full(body)).unwrap()
     };
-    let padded = format!("{}{}", json!({ "code": early }), " ".repeat(admin::MAX_BODY_BYTES));
     for (request, want) in [
         (delete_with_body("application/json", json!({ "code": early, "force": true }).to_string(), None), StatusCode::BAD_REQUEST),
         (delete_with_body("text/plain", json!({ "code": early }).to_string(), Some(&early)), StatusCode::UNSUPPORTED_MEDIA_TYPE),
-        (delete_with_body("application/json", padded, Some(&early)), StatusCode::PAYLOAD_TOO_LARGE),
     ] {
         assert_eq!(w.send(request).await.0, want);
     }
+    let (status, _, res) = w.send_oversized(Method::DELETE, "/missing/m-1", &root, Some(&early)).await;
+    assert_eq!((status, res["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("payload_too_large")), "the code in the header");
     assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2);
     assert_eq!(w.orphans(), 1, "still: no refused request ran the clean-up");
 
