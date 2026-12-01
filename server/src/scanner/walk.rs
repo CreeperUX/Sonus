@@ -321,6 +321,24 @@ pub fn ndignore_matches(ndignore_files: &[&str], rel_path: &str) -> bool {
     checker.should_ignore(rel_path)
 }
 
+/// Whether the `.ndignore` files on the way to `rel_path` (library-relative, `/`-separated, clean) ignore it: Go's
+/// `IgnoreChecker.PushAllParents(rel_path)` then `ShouldIgnore(rel_path)`, as the folder watcher asks for each change
+/// (`scanner/watcher.go::shouldIgnoreFolderPath`). The root's file is read, then each folder's on the way down, the
+/// path's own last part included (a file there has no `.ndignore` to read). The root is never ignored.
+pub fn ndignore_ignores(library_root: &Path, rel_path: &str) -> bool {
+    if rel_path.is_empty() || rel_path == "." {
+        return false;
+    }
+    let mut checker = IgnoreChecker::default();
+    checker.push(library_root);
+    let mut current = library_root.to_path_buf();
+    for part in rel_path.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        current.push(part);
+        checker.push(&current);
+    }
+    checker.should_ignore(rel_path)
+}
+
 // ---------------------------------------------------------------- the walk
 
 /// Walks `library_root` read-only in post-order matching Navidrome's `walkDirTree`, enforcing

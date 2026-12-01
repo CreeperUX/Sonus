@@ -12,7 +12,8 @@
 //!   several (Go collects them from a map: its own two runs disagree): compared as unordered lists; and the order of
 //!   the performers in a `participants` column (they come from `performer:<instrument>` keys, also a map);
 //! - **ids Go draws at random**: a track inserted by the scan gets a random id in each copy (in `media_file` and its
-//!   join tables); it must be new in both. An album's `updated_at` is its newest track's, which is a stamp when a
+//!   join tables), and so does a playlist imported from a new file (in `playlist`, `playlist_tracks` and its
+//!   `artwork_queue` row, which go by the playlist's path); it must be new in both. An album's `updated_at` is its newest track's, which is a stamp when a
 //!   track was just marked missing.
 //!
 //! Rows are matched by natural keys (a track by its path, its participants and genres through that path, so the
@@ -61,11 +62,14 @@ fn rule(table: &str, col: &str) -> Rule {
         | ("artist", "updated_at" | "created_at")
         | ("library", "last_scan_at" | "updated_at")
         | ("artwork_queue", "retry_at" | "enqueued_at")
-        | ("playlist", "updated_at")
+        | ("playlist", "updated_at" | "created_at")
         | ("property", "value") => Rule::Stamp,
         ("media_file" | "album", "search_participants") => Rule::Words,
         ("folder", "image_files") | ("media_file", "lyrics") => Rule::JsonSet,
-        ("media_file", "id") | ("media_file_artists" | "media_file_tags", "media_file_id") => Rule::NewId,
+        ("media_file" | "playlist", "id")
+        | ("media_file_artists" | "media_file_tags", "media_file_id")
+        | ("playlist_tracks", "playlist_id" | "media_file_id")
+        | ("artwork_queue", "item_id") => Rule::NewId,
         ("media_file" | "album", "participants") => Rule::Participants,
         _ => Rule::Exact,
     }
@@ -83,13 +87,24 @@ fn key_sql(table: &str, cols: &[String]) -> Option<String> {
         "album_artists" => "quote(album_id) || '|' || quote(artist_id) || '|' || quote(role) || '|' || quote(sub_role)".to_string(),
         "album_tags" => "quote(album_id) || '|' || quote(tag_id)".to_string(),
         "annotation" | "bookmark" => "quote(user_id) || '|' || quote(item_id) || '|' || quote(item_type)".to_string(),
-        "item_artwork" | "artwork_queue" => "quote(item_kind) || '|' || quote(item_id) || '|' || quote(image_type)".to_string(),
-        "playlist_tracks" => "quote(playlist_id) || '|' || quote(id)".to_string(),
+        "item_artwork" => "quote(item_kind) || '|' || quote(item_id) || '|' || quote(image_type)".to_string(),
+        // a playlist imported by the scan has a random id in each copy: its queue row goes by the playlist's path
+        "artwork_queue" => format!(
+            "quote(item_kind) || '|' || CASE WHEN item_kind = 'pl' THEN coalesce((SELECT {PLAYLIST_KEY_P} FROM playlist p WHERE p.id = artwork_queue.item_id AND p.path != ''), quote(item_id)) ELSE quote(item_id) END || '|' || quote(image_type)"
+        ),
+        "playlist" => "CASE WHEN path != '' THEN 'path:' || quote(path) ELSE 'id:' || quote(id) END".to_string(),
+        "playlist_tracks" => format!(
+            "coalesce((SELECT CASE WHEN p.path != '' THEN {PLAYLIST_KEY_P} ELSE 'id:' || quote(p.id) END FROM playlist p WHERE p.id = playlist_tracks.playlist_id), 'id:' || quote(playlist_id)) || '|' || quote(id)"
+        ),
         "user_props" => "quote(user_id) || '|' || quote(key)".to_string(),
         _ if cols.iter().any(|c| c == "id") => "quote(id)".to_string(),
         _ => return None,
     })
 }
+
+/// A playlist's key by its path, for a row `p` of `playlist` (a playlist imported from a file has a random id in each
+/// copy; one made in a client has no path and keeps its id).
+const PLAYLIST_KEY_P: &str = "'path:' || quote(p.path)";
 
 /// Tables whose rowid a scan must keep (their FTS index is keyed by it).
 const ROWID_TABLES: &[&str] = &["media_file", "album", "artist"];
@@ -439,8 +454,9 @@ pub fn compare_copies(source: &Path, left: &Path, right: &Path, mode: Mode) -> R
     };
     let all: BTreeSet<String> = tables(&l.conn)?.union(&tables(&r.conn)?).cloned().collect();
     let source_tables = tables(&s.conn)?;
+    // the ids the source has: a track's or a playlist's id the scan drew at random is in neither
     let source_track_ids: BTreeSet<String> = {
-        let mut stmt = s.conn.prepare("SELECT id FROM media_file").map_err(|e| format!("source tracks: {e}"))?;
+        let mut stmt = s.conn.prepare("SELECT id FROM media_file UNION SELECT id FROM playlist").map_err(|e| format!("source tracks: {e}"))?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| format!("source tracks: {e}"))?;
         rows.collect::<Result<_, _>>().map_err(|e| format!("source tracks: {e}"))?
     };

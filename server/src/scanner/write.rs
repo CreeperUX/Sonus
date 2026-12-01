@@ -31,7 +31,7 @@
 //!    statistics; always `ScanEnd`, `PIDTrack`/`PIDAlbum`; the library's totals when anything changed;
 //!    `LastScanError`; `DBAnalyzePending` again when anything changed.
 //!
-//! Not here: phase 4 (playlist import, step 7d), deleting uploaded artist images (the garbage collector deletes the
+//! Phase 4 (playlist files, step 7d) is `super::playlists`. Not here: deleting uploaded artist images (the garbage collector deletes the
 //! artist rows; their image files belong to the server whose data folder they are in, so they are only listed), and
 //! `ANALYZE` (left to Go, as the pending flag says: `docs/scanner.md` §1.1).
 //!
@@ -158,16 +158,18 @@ pub struct ScanReport {
     /// into a copy leaves them (they belong to the server the copy came from) and lists them.
     pub artist_images_left: Vec<String>,
     pub artwork_enqueued_missing: usize,
+    /// Phase 4 (playlist files).
+    pub playlists: super::playlists::PlaylistsReport,
     pub warnings: Vec<String>,
     pub elapsed: Vec<(&'static str, Duration)>,
     pub total_elapsed: Duration,
 }
 
-fn sql(context: &str) -> impl Fn(rusqlite::Error) -> String + '_ {
+pub(crate) fn sql(context: &str) -> impl Fn(rusqlite::Error) -> String + '_ {
     move |e| format!("{context}: {e}")
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     gotime::now_local()
 }
 
@@ -178,12 +180,12 @@ fn rfc3339(t: &DateTime<Local>) -> String {
 
 /// `BEGIN IMMEDIATE`: Go's write transactions take the write lock up front (`_txlock=immediate` is not Go's DSN, but a
 /// transaction that only reads first and writes later would deadlock against a concurrent writer; decision 6d).
-fn tx(conn: &mut Connection) -> Result<Transaction<'_>, String> {
+pub(crate) fn tx(conn: &mut Connection) -> Result<Transaction<'_>, String> {
     conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql("begin a transaction"))
 }
 
 /// `propertyRepository.Put`: update, else insert.
-fn property_put(conn: &Connection, id: &str, value: &str) -> Result<(), String> {
+pub(crate) fn property_put(conn: &Connection, id: &str, value: &str) -> Result<(), String> {
     let n = conn.execute("UPDATE property SET value = ?1 WHERE id = ?2", params![value, id]).map_err(sql("write a property"))?;
     if n == 0 {
         conn.execute("INSERT INTO property (id, value) VALUES (?1, ?2)", params![id, value]).map_err(sql("write a property"))?;
@@ -362,6 +364,11 @@ pub fn scan(conn: &mut Connection, opts: &ScanOptions<'_>) -> Result<ScanReport,
         phase_albums(conn, opts, &lib, report)?;
         report.elapsed.push(("phase 3 (albums)", phase.elapsed()));
 
+        // phase 4 runs alongside phase 3 in Go, both before the final steps
+        let phase = Instant::now();
+        super::playlists::phase_playlists(conn, opts, report)?;
+        report.elapsed.push(("phase 4 (playlists)", phase.elapsed()));
+
         let phase = Instant::now();
         if report.changes_detected {
             garbage_collect(conn, report)?;
@@ -509,13 +516,6 @@ fn phase_folders(conn: &mut Connection, opts: &ScanOptions<'_>, lib: &Library, f
         // persistChanges
         report.changes_detected = true;
     }
-    let with_playlists = outdated.iter().filter(|(fi, _)| walk.folders[*fi].num_playlists > 0).count();
-    if with_playlists > 0 {
-        report.warnings.push(format!(
-            "{with_playlists} folders this scan wrote hold playlists: Go's scan would import them (phase 4, step 7d); this scan leaves the playlists as they are"
-        ));
-    }
-
     // A folder whose stored hash, written by Go, is the one it has now was last processed by Go with these very files
     // (names, sizes, modification times): a file there without a row is one Go read then and did not insert. Not so
     // for hashes a Rust scan wrote, nor for a symbolic link (the hash has the link's times, not its target's).
@@ -1497,7 +1497,7 @@ fn enqueue_if_missing(t: &Transaction<'_>, items: &[(&'static str, String)]) -> 
 }
 
 /// `artworkQueueRepository.Enqueue`: queue items afresh (a queued one restarts its retries).
-fn enqueue(conn: &Connection, items: &[(&'static str, String)]) -> Result<(), String> {
+pub(crate) fn enqueue(conn: &Connection, items: &[(&'static str, String)]) -> Result<(), String> {
     for chunk in items.chunks(100) {
         let stamp = now();
         let rows: Vec<String> = (0..chunk.len())

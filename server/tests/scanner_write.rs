@@ -1257,3 +1257,146 @@ fn a_gc_step_that_fails_in_a_scan_takes_the_steps_before_it_back() {
     assert_eq!(read::<i64>(db, "SELECT count(*) FROM annotation WHERE item_id = 'al-gone'"), 1);
     fs::remove_dir_all(&s.dir).ok();
 }
+
+// ============================================================================
+// Phase 4: playlist files (step 7d, decision 4)
+// ============================================================================
+
+const SMART_NSP: &str = r#"{
+  // loved and recent
+  "name": "Smart", "comment": "from a file", "public": true,
+  "all": [{"inTheLast": {"dateAdded": 30}}, {"is": {"loved": "true"}}],
+  /* newest first */ "sort": "dateAdded", "order": "desc", "limit": 50
+}"#;
+
+/// The setup's library with its user made an admin and two playlist files in `Lists`: an `.m3u` (a name of its own, a
+/// relative and an absolute entry, a missing one) and an `.nsp`.
+fn setup_playlists(name: &str) -> Setup {
+    let s = setup(name);
+    exec(&s.copy, "UPDATE user SET is_admin = 1 WHERE id = 'u1'");
+    let abs = s.music.join("Bob").join("Second").join("01 - Three.mp3");
+    let m3u = format!("#EXTM3U\n#PLAYLIST:Road Mix\n../Ann/First/01 - One.mp3\n{}\n../Ann/First/09 - Gone.mp3\n", abs.display());
+    put(&s.music, "Lists/mix.m3u", m3u.as_bytes());
+    put(&s.music, "Lists/smart.nsp", SMART_NSP.as_bytes());
+    s
+}
+
+/// The titles of a playlist's tracks, in its order.
+fn playlist_titles(db: &Path, file: &str) -> String {
+    read::<Option<String>>(
+        db,
+        &format!(
+            "SELECT group_concat(title, ',') FROM (SELECT m.title FROM playlist_tracks pt JOIN media_file m ON m.id = pt.media_file_id
+             JOIN playlist p ON p.id = pt.playlist_id WHERE p.path LIKE '%{file}' ORDER BY pt.id)"
+        ),
+    )
+    .unwrap_or_default()
+}
+
+#[test]
+fn phase_4_imports_playlist_files_for_the_first_admin() {
+    let s = setup_playlists("pl-import");
+    let r = scan(&s);
+    assert_eq!((r.playlists.refreshed, r.playlists.written, r.playlists.failed.len(), r.playlists.deferred), (2, 2, 0, false), "{:?}", r.playlists);
+    let db = &s.copy;
+    assert_eq!(
+        read::<String>(
+            db,
+            "SELECT name || '|' || comment || '|' || owner_id || '|' || sync || '|' || public || '|' || song_count FROM playlist WHERE path LIKE '%mix.m3u'"
+        ),
+        "Road Mix|Auto-imported from 'mix.m3u'|u1|1|0|2"
+    );
+    assert_eq!(playlist_titles(db, "mix.m3u"), "One,Three", "the missing entry left out, the absolute one found");
+    // Go's refreshCounters reads the sum into a float32
+    let sum: f64 = read(db, "SELECT sum(duration) FROM media_file WHERE title IN ('One', 'Three')");
+    assert_eq!(read::<f64>(db, "SELECT duration FROM playlist WHERE path LIKE '%mix.m3u'"), f64::from(sum as f32));
+    assert_eq!(
+        read::<String>(db, "SELECT name || '|' || comment || '|' || public || '|' || song_count FROM playlist WHERE path LIKE '%smart.nsp'"),
+        "Smart|from a file|1|0"
+    );
+    assert_eq!(
+        read::<String>(db, "SELECT CAST(rules AS TEXT) FROM playlist WHERE path LIKE '%smart.nsp'"),
+        r#"{"all":[{"inTheLast":{"dateAdded":30}},{"is":{"loved":true}}],"sort":"dateAdded","order":"desc","limit":50}"#
+    );
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM artwork_queue WHERE item_kind = 'pl' AND item_id IN (SELECT id FROM playlist)"), 2);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn phase_4_reimports_an_m3u_keeping_what_users_changed_and_skips_an_unchanged_nsp_or_a_playlist_not_synced() {
+    let s = setup_playlists("pl-again");
+    scan(&s);
+    let db = &s.copy;
+    let smart_at: String = read(db, "SELECT updated_at FROM playlist WHERE path LIKE '%smart.nsp'");
+    let mix_at: String = read(db, "SELECT updated_at FROM playlist WHERE path LIKE '%mix.m3u'");
+    exec(db, "UPDATE playlist SET name = 'Mine', comment = 'my words', public = 1 WHERE path LIKE '%mix.m3u'");
+    put(&s.music, "Lists/mix.m3u", b"#PLAYLIST:Renamed In File\n../Bob/Second/01 - Three.mp3\n");
+    // a full scan touches every folder: the .m3u is read again, the .nsp only when its content changed
+    let r = scan(&s);
+    assert_eq!((r.playlists.refreshed, r.playlists.written), (2, 1), "{:?}", r.playlists);
+    assert_eq!(
+        read::<String>(db, "SELECT name || '|' || comment || '|' || public || '|' || song_count FROM playlist WHERE path LIKE '%mix.m3u'"),
+        "Mine|my words|1|1",
+        "the user's name, comment and visibility kept; the tracks replaced"
+    );
+    assert_eq!(playlist_titles(db, "mix.m3u"), "Three");
+    assert_ne!(read::<String>(db, "SELECT updated_at FROM playlist WHERE path LIKE '%mix.m3u'"), mix_at);
+    assert_eq!(read::<String>(db, "SELECT updated_at FROM playlist WHERE path LIKE '%smart.nsp'"), smart_at, "unchanged: skipped");
+    // sync turned off: the file is left alone
+    exec(db, "UPDATE playlist SET sync = 0 WHERE path LIKE '%mix.m3u'");
+    put(&s.music, "Lists/mix.m3u", b"../Ann/First/02 - Two.mp3\n");
+    let r = scan(&s);
+    assert_eq!((r.playlists.refreshed, r.playlists.written), (2, 0), "{:?}", r.playlists);
+    assert_eq!(playlist_titles(db, "mix.m3u"), "Three");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn without_an_admin_phase_4_waits_and_the_next_scan_takes_every_folder() {
+    let s = setup_playlists("pl-no-admin");
+    let db = &s.copy;
+    exec(db, "UPDATE user SET is_admin = 0");
+    let r = scan(&s);
+    assert!(r.playlists.deferred);
+    assert_eq!(r.playlists.refreshed, 0);
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM playlist"), 0);
+    assert_eq!(read::<String>(db, "SELECT value FROM property WHERE id = 'PlaylistsImportPending'"), "1");
+    // an admin now: a quick scan that finds no folder changed still imports them all, and clears the flag
+    exec(db, "UPDATE user SET is_admin = 1");
+    let r = scan_with(&s, false, &[], &ScannerConfig::default());
+    assert_eq!(r.folders_scanned, 0);
+    assert_eq!((r.playlists.refreshed, r.playlists.deferred), (2, false));
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM property WHERE id = 'PlaylistsImportPending'"), 0);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn with_auto_import_off_phase_4_does_nothing() {
+    let s = setup_playlists("pl-off");
+    let cfg = ScannerConfig { auto_import_playlists: false, ..ScannerConfig::default() };
+    let r = scan_with(&s, true, &[], &cfg);
+    assert_eq!((r.playlists.refreshed, r.playlists.deferred), (0, false));
+    assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM playlist"), 0);
+    assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM property WHERE id = 'PlaylistsImportPending'"), 0);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// Each scan draws new playlist ids (Go's are random too): the comparison keys a playlist, its tracks and its artwork
+/// by the file's path, so two scans of the same files agree.
+#[test]
+fn two_imports_of_the_same_playlists_compare_equal_whatever_ids_they_drew() {
+    let s = setup_playlists("pl-compare");
+    let other = s.dir.join("copies").join("other.db");
+    make_copy(&s.source, &other).unwrap();
+    exec(&other, "UPDATE user SET is_admin = 1 WHERE id = 'u1'");
+    scan(&s);
+    let second = Setup { dir: s.dir.clone(), music: s.music.clone(), source: s.source.clone(), copy: other.clone() };
+    scan(&second);
+    assert_ne!(
+        read::<String>(&s.copy, "SELECT id FROM playlist WHERE path LIKE '%mix.m3u'"),
+        read::<String>(&other, "SELECT id FROM playlist WHERE path LIKE '%mix.m3u'")
+    );
+    let r = compare_copies(&s.source, &s.copy, &other, Mode::Pair).unwrap();
+    assert_eq!(r.total_differences(), 0, "{:#?}", r.diffs);
+    fs::remove_dir_all(&s.dir).ok();
+}

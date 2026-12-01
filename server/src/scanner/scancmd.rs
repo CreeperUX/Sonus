@@ -37,7 +37,7 @@ pub fn run(command: &OsString, args: Vec<OsString>, env: &dyn Fn(&str) -> Option
     }
 }
 
-fn value(args: &[OsString], i: &mut usize, flag: &str) -> Result<OsString, String> {
+pub(crate) fn value(args: &[OsString], i: &mut usize, flag: &str) -> Result<OsString, String> {
     *i += 1;
     args.get(*i).cloned().ok_or_else(|| format!("{flag} requires a value"))
 }
@@ -116,8 +116,63 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     }
     let db = db.ok_or_else(|| format!("missing --db\n\n{SCAN_USAGE}"))?;
     let music = music.ok_or_else(|| format!("missing --music\n\n{SCAN_USAGE}"))?;
-    let given_music = std::path::absolute(&music).unwrap_or_else(|_| music.clone());
-    let music = std::fs::canonicalize(&music).map_err(|e| format!("--music {}: {e}", music.display()))?;
+    let Prepared { mut conn, cfg, config, music, bases } = prepare(&db, &music, config, Checks { go_reads_dff, allow_other_music, allow_pid_change }, env)?;
+    let bases: Vec<&Path> = bases.iter().map(PathBuf::as_path).collect();
+    let targets = targets.iter().map(|t| library_relative(&bases, t)).collect::<Result<Vec<String>, String>>()?;
+    let folder_hashes_from_go = take_folder_hashes_from_go(&conn)?;
+    let report = scan(&mut conn, &ScanOptions { music: &music, full, targets: &targets, cfg: &cfg, threads, go_reads_dff, folder_hashes_from_go })?;
+    conn.close().map_err(|(_, e)| format!("close {}: {e}", db.display()))?;
+    let config_line = config.as_ref().map_or_else(|| "none (defaults and ND_* variables)".to_string(), |c| c.display().to_string());
+    let settings = cfg.summary();
+    let out = if json_mode {
+        let mut v = report_json(&report);
+        v["config"] = json!(config.as_ref().map(|c| c.display().to_string()));
+        v["settings"] = settings.iter().map(|(k, val)| ((*k).to_string(), json!(val))).collect::<serde_json::Map<_, _>>().into();
+        serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
+    } else {
+        let settings = settings.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+        format!("Navidrome config: {config_line}\nsettings: {settings}\n{}", report_text(&report))
+    };
+    Ok((out, exit_code(&report)))
+}
+
+/// `scan`'s exit code for a scan that ran (see its usage).
+pub(crate) fn exit_code(report: &ScanReport) -> u8 {
+    if !report.failed_changed.is_empty() {
+        2
+    } else {
+        u8::from(report.panicked_files > 0 || !report.failed_with_rows.is_empty() || !report.differs_from_go.is_empty())
+    }
+}
+
+/// What `scan` may relax.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Checks {
+    pub go_reads_dff: bool,
+    pub allow_other_music: bool,
+    pub allow_pid_change: bool,
+}
+
+/// A copy opened for a scan of `music`, every refusal of `scan` passed (none of them writes anything).
+pub(crate) struct Prepared {
+    pub conn: rusqlite::Connection,
+    pub cfg: ScannerConfig,
+    /// Navidrome's config file the settings came from.
+    pub config: Option<PathBuf>,
+    /// `--music`, canonical.
+    pub music: PathBuf,
+    /// What an absolute `--target` is made relative to: the library's path as the database has it (and `--music` as
+    /// given and canonical, with `--allow-other-music`).
+    pub bases: Vec<PathBuf>,
+}
+
+/// Opens `db` (a `scan-copy` copy) for a scan of `music` after `scan`'s checks: the settings Navidrome would use, the
+/// temporary folder and the copy outside the music, the library's own folder, the PIDs it records, its DFF tracks,
+/// and `write::check_before_scan`.
+pub(crate) fn prepare(db: &Path, music: &Path, config: Option<PathBuf>, checks: Checks, env: &dyn Fn(&str) -> Option<String>) -> Result<Prepared, String> {
+    let Checks { go_reads_dff, allow_other_music, allow_pid_change } = checks;
+    let given_music = std::path::absolute(music).unwrap_or_else(|_| music.to_path_buf());
+    let music = std::fs::canonicalize(music).map_err(|e| format!("--music {}: {e}", music.display()))?;
     // Without --config, Navidrome's own file as Navidrome finds it (ND_CONFIGFILE, ./navidrome.toml): its scanner
     // settings must not be skipped (PurgeMissing, PlaylistsPath, FollowSymlinks, the PIDs).
     let config = config.or_else(|| ScannerConfig::navidrome_file(env));
@@ -130,17 +185,16 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
         }
     }
     // The copy's own -wal and -shm would change the music folder (its times, Go's folder hashes).
-    if std::fs::canonicalize(&db).is_ok_and(|d| d.starts_with(&music)) {
+    if std::fs::canonicalize(db).is_ok_and(|d| d.starts_with(&music)) {
         return Err(format!("--db {} is inside --music: put the copy outside the music folder, which a scan only reads", db.display()));
     }
-    let mut conn = open_for_scan_with(&db, env, config.as_slice())?;
+    let conn = open_for_scan_with(db, env, config.as_slice())?;
     // The library Go scans is the one its database names: another folder would mark the library missing and re-key it.
     let library_path: String = conn.query_row("SELECT path FROM library", [], |r| r.get(0)).map_err(|e| e.to_string())?;
     // an absolute target is rebased on the library's path as the database has it (Go's `libraryRelativePath`), or, when
     // the library is scanned from elsewhere (--allow-other-music), on --music
     let library_base = std::path::absolute(&library_path).unwrap_or_else(|_| PathBuf::from(&library_path));
-    let bases: Vec<&Path> = if allow_other_music { vec![&library_base, &given_music, &music] } else { vec![&library_base] };
-    let targets = targets.iter().map(|t| library_relative(&bases, t)).collect::<Result<Vec<String>, String>>()?;
+    let bases = if allow_other_music { vec![library_base, given_music, music.clone()] } else { vec![library_base] };
     if !allow_other_music && std::fs::canonicalize(&library_path).ok().as_ref() != Some(&music) {
         return Err(format!(
             "--music {} is not the library's path in the database ({library_path}): scan the folder the database describes, or pass \
@@ -169,26 +223,7 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     }
     // every refusal before the mark is taken: a refused scan writes nothing
     super::write::check_before_scan(&conn, &cfg)?;
-    let folder_hashes_from_go = take_folder_hashes_from_go(&conn)?;
-    let report = scan(&mut conn, &ScanOptions { music: &music, full, targets: &targets, cfg: &cfg, threads, go_reads_dff, folder_hashes_from_go })?;
-    conn.close().map_err(|(_, e)| format!("close {}: {e}", db.display()))?;
-    let config_line = config.as_ref().map_or_else(|| "none (defaults and ND_* variables)".to_string(), |c| c.display().to_string());
-    let settings = cfg.summary();
-    let out = if json_mode {
-        let mut v = report_json(&report);
-        v["config"] = json!(config.as_ref().map(|c| c.display().to_string()));
-        v["settings"] = settings.iter().map(|(k, val)| ((*k).to_string(), json!(val))).collect::<serde_json::Map<_, _>>().into();
-        serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
-    } else {
-        let settings = settings.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
-        format!("Navidrome config: {config_line}\nsettings: {settings}\n{}", report_text(&report))
-    };
-    let code = if !report.failed_changed.is_empty() {
-        2
-    } else {
-        u8::from(report.panicked_files > 0 || !report.failed_with_rows.is_empty() || !report.differs_from_go.is_empty())
-    };
-    Ok((out, code))
+    Ok(Prepared { conn, cfg, config, music, bases })
 }
 
 /// A `--target` as Go takes it. An absolute path is made relative to the music folder lexically, as Go's
@@ -235,7 +270,7 @@ fn library_relative(musics: &[&Path], target: &Path) -> Result<String, String> {
     Ok(text.into_owned())
 }
 
-fn report_json(r: &ScanReport) -> serde_json::Value {
+pub(crate) fn report_json(r: &ScanReport) -> serde_json::Value {
     json!({
         "libraryId": r.library_id,
         "scanType": r.scan_type,
@@ -253,6 +288,8 @@ fn report_json(r: &ScanReport) -> serde_json::Value {
         "albums": { "inserted": r.albums_inserted, "updated": r.albums_updated, "idChanged": r.album_ids_changed,
                     "refreshed": r.albums_refreshed, "unchanged": r.albums_unchanged },
         "artists": { "inserted": r.artists_inserted, "updated": r.artists_updated },
+        "playlists": { "refreshed": r.playlists.refreshed, "written": r.playlists.written, "deferred": r.playlists.deferred,
+                       "failed": r.playlists.failed.iter().map(|(p, why)| json!({"path": p, "why": why})).collect::<Vec<_>>() },
         "gc": { "albums": r.gc_albums, "artists": r.gc_artists, "folders": r.gc_folders, "tags": r.gc_tags,
                 "annotations": r.gc_annotations, "bookmarks": r.gc_bookmarks, "playlistsRenumbered": r.gc_playlists_renumbered,
                 "artistImagesLeft": r.artist_images_left },
@@ -263,7 +300,7 @@ fn report_json(r: &ScanReport) -> serde_json::Value {
     })
 }
 
-fn report_text(r: &ScanReport) -> String {
+pub(crate) fn report_text(r: &ScanReport) -> String {
     let mut s = String::new();
     s.push_str(&format!(
         "Scan ({}) of library {}{}; {}\n",
@@ -317,6 +354,16 @@ fn report_text(r: &ScanReport) -> String {
         r.albums_inserted, r.albums_updated, r.album_ids_changed, r.albums_refreshed, r.albums_unchanged
     ));
     s.push_str(&format!("artists: {} inserted, {} updated\n", r.artists_inserted, r.artists_updated));
+    s.push_str(&format!(
+        "playlists: {} taken, {} written, {} failed{}\n",
+        r.playlists.refreshed,
+        r.playlists.written,
+        r.playlists.failed.len(),
+        if r.playlists.deferred { "; the import waits for an admin user (PlaylistsImportPending)" } else { "" }
+    ));
+    for (p, why) in &r.playlists.failed {
+        s.push_str(&format!("  failed: {p}: {why}\n"));
+    }
     s.push_str(&format!(
         "garbage collection: {} albums, {} artists, {} folders, {} tags, {} annotations, {} bookmarks, {} playlists renumbered\n",
         r.gc_albums, r.gc_artists, r.gc_folders, r.gc_tags, r.gc_annotations, r.gc_bookmarks, r.gc_playlists_renumbered
