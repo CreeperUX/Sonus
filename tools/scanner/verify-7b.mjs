@@ -81,7 +81,9 @@ const go = must(run(ND, ['scan', '--full'], {
   ND_SCANNER_SCHEDULE: '0', ND_ENABLEARTWORKPRECACHE: 'false',
 }, goData), 'the frozen Go full scan');
 writeFileSync(join(out, 'go-scan.log'), go.stdout + go.stderr);
-const rust = must(run(SONUS, ['scan', '--db', B, '--music', o.music, '--full', ...(o['go-reads-dff'] ? ['--go-reads-dff'] : [])]), 'the Rust full scan');
+// exit 1: scanned, with files the database has rows for that could not be read (listed in the report)
+const rust = run(SONUS, ['scan', '--db', B, '--music', o.music, '--full', ...(o['go-reads-dff'] ? ['--go-reads-dff'] : [])]);
+if (rust.status !== 0 && rust.status !== 1) must(rust, 'the Rust full scan');
 writeFileSync(join(out, 'rust-scan.txt'), rust.stdout);
 
 const compare = (name, args) => {
@@ -90,6 +92,7 @@ const compare = (name, args) => {
   return { exit: r.status, differences: Number((r.stdout.match(/^differences: (\d+)/m) || [])[1]) };
 };
 const summary = {
+  rustExit: rust.status,
   goVsRust: compare('compare-go-vs-rust', ['--source', S, '--go', A, '--rust', B]),
   zeroChangeRust: compare('zero-change-rust', ['--before', S, '--after', B]),
   zeroChangeGo: compare('zero-change-go', ['--before', S, '--after', A]),

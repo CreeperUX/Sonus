@@ -9,7 +9,8 @@
 //!   cell the same (and other values must be equal);
 //! - **what Go itself leaves to chance**: `search_participants` (Go joins the names in its map's random role order:
 //!   compared as words), `folder.image_files` (Go lists the names in map order) and a track's `lyrics` when it has
-//!   several (Go collects them from a map: its own two runs disagree): compared as unordered lists;
+//!   several (Go collects them from a map: its own two runs disagree): compared as unordered lists; and the order of
+//!   the performers in a `participants` column (they come from `performer:<instrument>` keys, also a map);
 //! - **ids Go draws at random**: a track inserted by the scan gets a random id in each copy (in `media_file` and its
 //!   join tables); it must be new in both. An album's `updated_at` is its newest track's, which is a stamp when a
 //!   track was just marked missing.
@@ -47,6 +48,8 @@ enum Rule {
     JsonSet,
     /// `media_file.id`: kept when the source has the track, random (and new in both) when the scan inserted it.
     NewId,
+    /// A participants column: exactly, except the performers' order (Go collects them from a map).
+    Participants,
 }
 
 fn rule(table: &str, col: &str) -> Rule {
@@ -62,6 +65,7 @@ fn rule(table: &str, col: &str) -> Rule {
         ("media_file" | "album", "search_participants") => Rule::Words,
         ("folder", "image_files") | ("media_file", "lyrics") => Rule::JsonSet,
         ("media_file", "id") | ("media_file_artists" | "media_file_tags", "media_file_id") => Rule::NewId,
+        ("media_file" | "album", "participants") => Rule::Participants,
         _ => Rule::Exact,
     }
 }
@@ -213,6 +217,15 @@ fn words(c: &str) -> Vec<&str> {
     let mut w: Vec<&str> = c.get(2..).unwrap_or("").split_whitespace().collect();
     w.sort_unstable();
     w
+}
+
+/// A participants column with its performers sorted (by id and sub-role), everything else as it is.
+fn performers_sorted(c: &str) -> Option<String> {
+    let mut v: serde_json::Value = serde_json::from_str(c.get(2..)?).ok()?;
+    if let Some(list) = v.get_mut("performer").and_then(serde_json::Value::as_array_mut) {
+        list.sort_by_key(serde_json::Value::to_string);
+    }
+    Some(v.to_string())
 }
 
 fn json_set(c: &str) -> Option<Vec<String>> {
@@ -382,6 +395,7 @@ fn compare_table(
                 Rule::Exact => false,
                 Rule::Words => words(lc) == words(rc),
                 Rule::JsonSet => json_set(lc).is_some() && json_set(lc) == json_set(rc),
+                Rule::Participants => performers_sorted(lc).is_some() && performers_sorted(lc) == performers_sorted(rc),
                 Rule::NewId => {
                     let (a, b) = (lc.get(2..).unwrap_or(""), rc.get(2..).unwrap_or(""));
                     !source_ids.contains(a) && !source_ids.contains(b) && lc.starts_with("t:") && rc.starts_with("t:")
@@ -563,5 +577,10 @@ mod tests {
         assert_eq!(words("t:b a c"), words("t:c b a"));
         assert_ne!(words("t:a a"), words("t:a"));
         assert_eq!(json_set(r#"t:["b","a"]"#), json_set(r#"t:["a","b"]"#));
+        let a = r#"t:{"artist":[{"id":"1"},{"id":"2"}],"performer":[{"id":"3"},{"id":"4"}]}"#;
+        let b = r#"t:{"artist":[{"id":"1"},{"id":"2"}],"performer":[{"id":"4"},{"id":"3"}]}"#;
+        let c = r#"t:{"artist":[{"id":"2"},{"id":"1"}],"performer":[{"id":"3"},{"id":"4"}]}"#;
+        assert_eq!(performers_sorted(a), performers_sorted(b), "performers in any order");
+        assert_ne!(performers_sorted(a), performers_sorted(c), "every other role in its order");
     }
 }

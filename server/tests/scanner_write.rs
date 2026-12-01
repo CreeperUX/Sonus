@@ -522,7 +522,10 @@ fn the_copy_comparison_sees_a_changed_cell_a_moved_rowid_and_the_search_index() 
     assert!(r.diffs.iter().any(|d| d.table == "media_file_fts" && d.column.contains("uno")), "the index follows the trigger: {:#?}", r.diffs);
     let moved = s.dir.join("moved.db");
     snapshot(&s.copy, &moved);
-    exec(&moved, "CREATE TEMP TABLE t AS SELECT * FROM media_file WHERE title = 'Two'; DELETE FROM media_file WHERE title = 'Two'; INSERT INTO media_file SELECT * FROM t;");
+    exec(
+        &moved,
+        "CREATE TEMP TABLE t AS SELECT * FROM media_file WHERE title = 'Two'; DELETE FROM media_file WHERE title = 'Two'; INSERT INTO media_file SELECT * FROM t;",
+    );
     let r = compare_copies(&before, &before, &moved, Mode::Before).unwrap();
     assert!(r.diffs.iter().any(|d| d.table == "media_file" && d.column == "rowid"), "{:#?}", r.diffs);
     assert!(r.total_differences() > 0);

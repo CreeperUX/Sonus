@@ -676,6 +676,7 @@ sonus-server inspect-tags /music/path/to/song.dff
 - `media_file.search_participants`、`album.search_participants`：Go 按它的 map（角色 → 艺人）的随机顺序把名字连起来。比对按词比（全文索引里只比这些词出现几次，不比位置）。
 - 一首歌有好几段歌词（如 FLAC 的 `LYRICS` 和 `LYRICS:ENG`）时 `media_file.lyrics` 数组的先后：Go 从 map 里收集（实测 Go 两次扫描的顺序不同）。比对按无序数组比。
 - `folder.image_files` 的先后：Go 从 map 里取文件名。比对按集合比。
+- 一首歌（和它的专辑）的演奏者（`participants` 里的 `performer`，来自 `performer:<乐器>` 这些键）的先后：Go 从 map 里收集（实测 Go 两次扫描的顺序不同）。比对时只把 `performer` 排好序再比，其余角色照原顺序逐字比。
 - 扫描时新插入的歌的 `media_file.id`（Go 随机生成，`id.NewRandom()`）和它在 `media_file_artists`、`media_file_tags` 里的 id：两边都必须是源库里没有的新 id。
 - 「扫描的时刻」（Go 的 `time.Now()`）：`folder.updated_at`/`created_at`、`album.imported_at`、`artist.updated_at`/`created_at`、新歌的 `created_at`、标成缺失的歌的 `updated_at`（以及由它算出的专辑 `updated_at`）、`library.last_scan_at`/`updated_at`、`LastScanStartTime`、`artwork_queue` 的两个时间：每个格子要么和源库一样，要么是这一份副本自己扫描期间的时刻，两边必须同类。
 
@@ -723,16 +724,16 @@ sonus-server scan-compare-copies --before 扫描前 --after 扫描后
 
 | 曲库 | Go 对 Rust | Rust 扫描前对后 | Go 扫描前对后 |
 |---|---|---|---|
-| 测试曲库（`tools/fixtures`，27 首，有用户、收藏、歌单、播放队列） | 0 | 0 | 0 |
-| 第 1 轮难例（不收 DFF / 收 DFF，`--go-reads-dff`） | 0 / 0 | 0 / 0 | 0 / 0 |
+| 测试曲库（`tools/fixtures`，27 首，有用户、收藏、歌单、播放队列；2026-11-25 那份和当天重建的一份） | 0 / 0 | 0 / 0 | 0 / 0 |
+| 第 1 轮难例（不收 DFF / 收 DFF，`--go-reads-dff`；两个乱码 `.mpc` Go 收了、Rust 读不了，行原样留着，`scan` 退出码 1 并列出） | 0 / 0 | 0 / 0 | 0 / 0 |
 | 第 2、3 轮难例（7 份） | 全部 0 | 全部 0 | 全部 0 |
-| 改过的测试曲库（下面 8 种情况，跑了 5 次） | 4 次 0；1 次 1（Go 少一行艺人的 `artwork_queue`，4.8 节：Go 自己的文件夹顺序） | （曲库变了，不适用） | （同左） |
+| 改过的测试曲库（下面 8 种情况，跑了 6 次） | 5 次 0；1 次 1（Go 少一行艺人的 `artwork_queue`，4.8 节：Go 自己的文件夹顺序） | 曲库变了：Rust 和 Go 改的一样多（326 处） | （同左） |
 
 改过的曲库（从测试曲库拷一份再改，Go 和 Rust 都对照测试曲库原来的库）：一张有评分的专辑改名（新专辑 ID，评分和 `created_at` 跟过去，旧专辑被回收）；一首歌改成另一位艺人的、专辑 ID 变成**一张已有专辑**的（`CopyAttributes` 把旧专辑的 `created_at` 抄到那张已有专辑上，Go 和 Rust 一样）；一首歌原样挪到别的文件夹（内容一样的配对，ID 不变）；一首歌挪走、改名、改注释（同一 PID 下唯一的一对）；删掉一个文件夹（文件夹、歌、专辑、艺人标成缺失）；一串空文件夹（只回收最末一层）；一个已有文件夹里新加 `artist.jpg`（专辑和艺人重新排封面）；一位新艺人的新专辑（带 MusicBrainz 专辑 ID，和原来的专辑合成一张，Go 也这样）。
 
 两边数据库只有两类不同，都不算差异、单独列出：`ANALYZE` 的状态（Go 的命令行扫描完自己跑 `ANALYZE`，Rust 只写 `DBAnalyzePending = 1` 留给 Go 的进程）和 4.8 节那些 Go 自己就不固定的地方。比对前后源库（含 `-wal`、`-shm`）和音乐文件的哈希、修改时间都不变。
 
-**冻结版 Go 读 Rust 写的库**：Go 以 Rust 扫过的测试曲库副本启动，契约测试 132 项：123 过、9 跳过（和平常一样）、0 失败；Go 在同一份库上再做一次自己的快速扫描，所有文件夹的哈希都对得上、一个文件夹都没重读，只改了 `LastScanType`（`full` → `quick`）和扫描时刻。
+**冻结版 Go 读 Rust 写的库**：Go 以 Rust 扫过的测试曲库副本启动，契约测试 132 项全部不失败（2026-11-25 那份：123 过、9 跳过；重建的一份：124 过、8 跳过；都和 Go 在原库上一样）；Go 在同一份库上再做一次自己的快速扫描，所有文件夹的哈希都对得上、一个文件夹都没重读，只改了 `LastScanType`（`full` → `quick`）和扫描时刻。
 
 **自动测试**（CI 没有 Go，`server/tests/scanner_write.rs`，用冻结版 Go 库的完整表结构 `scanner_write_schema.sql`）：防线的每一条拒绝、独占锁；导入后再扫一次零变化；原地更新保留行和入库时间、清空 `probe_data`；挪动的歌保留 ID、时间和收藏；专辑 ID 变化带走 `created_at` 和评分、旧专辑被回收；跨两个文件夹的专辑；读不了的文件保留原行、命令退出码 1；图片变化后专辑和艺人重新排封面；中断的扫描接着做；消失的文件夹；空文件夹一次只回收一层；`PurgeMissing`、别的音乐目录、别的 PID 设置、别的时区被拒；比对工具查得出改动的格子、变了的 rowid 和全文索引。复现用的脚本在 `tools/scanner/`（`verify-7b.mjs` 跑一份对照，`craft-7b-edges.mjs` 做改过的曲库）。
 
