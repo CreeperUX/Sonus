@@ -17,11 +17,10 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use lofty::ape::{ApeFile, ApeTag};
+use lofty::ape::ApeFile;
 use lofty::config::ParseOptions;
 use lofty::file::AudioFile;
 use lofty::flac::FlacFile;
-use lofty::id3::v1::Id3v1Tag;
 use lofty::id3::v2::{Frame, Id3v2Tag, SyncTextContentType, SynchronizedTextFrame, TimestampFormat};
 use lofty::iff::aiff::AiffFile;
 use lofty::iff::wav::{RiffInfoList, WavFile};
@@ -30,14 +29,11 @@ use lofty::mpeg::{Layer, MpegFile};
 use lofty::musepack::{MpcFile, MpcStreamVersion};
 use lofty::ogg::{OggPictureStorage, OpusFile, SpeexFile, VorbisComments, VorbisFile};
 use lofty::properties::FileProperties;
-use lofty::tag::{ItemValue, TagExt};
+use lofty::tag::TagExt;
 use lofty::wavpack::WavPackFile;
 
 use super::taglib_props::{adts_props, flac_props, mp4_props, mpeg_first_frame_kbps, mpeg_xing_props, ogg_props};
-use super::{
-    AudioProperties, ExtractedInfo, RawTags, default_parse_options, emit_ape_key_value, expand_id3_genre, id3v1_genre, push_tag, read_trailing_ape_and_id3v1,
-    round_10ms, taglib_genre,
-};
+use super::{AudioProperties, ExtractedInfo, RawTags, default_parse_options, expand_id3_genre, push_tag, round_10ms, taglib_genre};
 
 /// What a file read again without its pictures says (`read_or_without_pictures`).
 const BIG_PICTURE: &str = "a picture over 20 MiB: not read (the per-block limit), only its presence kept";
@@ -213,18 +209,6 @@ fn props_from_lofty(p: &FileProperties, codec: &str) -> AudioProperties {
     }
 }
 
-/// TagLib's ID3v1 `isEmpty`: no title, artist, album, comment, genre name, year or track.
-fn id3v1_is_empty(t: &Id3v1Tag) -> bool {
-    let blank = |s: &Option<String>| s.as_deref().is_none_or(|v| v.trim().is_empty());
-    blank(&t.title)
-        && blank(&t.artist)
-        && blank(&t.album)
-        && blank(&t.comment)
-        && t.year.as_deref().is_none_or(|y| y.trim().parse::<u32>().unwrap_or(0) == 0)
-        && t.track_number.is_none_or(|n| n == 0)
-        && t.genre.and_then(id3v1_genre).is_none()
-}
-
 /// Options for re-reading only the tags of a file whose audio `lofty` cannot parse.
 fn tags_only_options() -> ParseOptions {
     default_parse_options().read_properties(false)
@@ -326,6 +310,10 @@ fn read_mpeg<R: Read + Seek>(reader: &mut R, file_len: u64, read_audio: bool) ->
 
     // The first tag that is not empty, never merged: ID3v2, then APE, then ID3v1. A walked ID3v2 tag holding only
     // a skipped picture is not empty either.
+    // The APE and ID3v1 tags are read here, not by `lofty` (`super::read_trailing_ape`, `super::taglib_id3v1`).
+    let id3v1 = super::read_trailing_id3v1(reader, file_len);
+    let (ape, _) = super::read_trailing_ape(reader, file_len, id3v1.is_some());
+    let ape = ape.unwrap_or_default();
     let mut tags = RawTags::new();
     let mut has_picture = false;
     if walked_non_empty == Some(true) {
@@ -334,13 +322,13 @@ fn read_mpeg<R: Read + Seek>(reader: &mut R, file_len: u64, read_audio: bool) ->
     } else if let Some(id3v2) = mpeg.id3v2().filter(|t| !t.is_empty()) {
         let checks = leading_id3v2_bytes(reader, file_len).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw));
         extract_id3v2_tag_checked(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames, &checks);
-    } else if let Some(ape) = mpeg.ape().filter(|t| !t.is_empty()) {
-        extract_ape_tag(ape, &mut tags, &mut has_picture);
-    } else if let Some(id3v1) = mpeg.id3v1().filter(|t| !id3v1_is_empty(t)) {
-        extract_id3v1(id3v1, &mut tags);
+    } else if ape.kept > 0 {
+        tags = ape.tags;
+    } else if let Some(props) = id3v1.as_ref().and_then(super::taglib_id3v1) {
+        push_id3v1(props, &mut tags);
     }
     if !has_picture {
-        has_picture = walked.has_picture || mpeg.id3v2().is_some_and(id3v2_has_picture) || mpeg.ape().is_some_and(ape_has_picture);
+        has_picture = walked.has_picture || mpeg.id3v2().is_some_and(id3v2_has_picture) || ape.has_picture;
     }
 
     Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: walked.warnings })
@@ -494,10 +482,6 @@ fn id3v2_has_picture(tag: &Id3v2Tag) -> bool {
     tag.into_iter().any(|f| matches!(f, Frame::Picture(p) if !p.picture.data().is_empty()))
 }
 
-fn ape_has_picture(tag: &ApeTag) -> bool {
-    tag.into_iter().any(|item| item.key().to_lowercase().starts_with("cover art") && matches!(item.value(), ItemValue::Binary(b) if !b.is_empty()))
-}
-
 pub fn parse_flac<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
     let taglib = flac_props(reader, file_len);
     reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
@@ -529,7 +513,7 @@ pub fn parse_flac<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extra
     let mut tags = RawTags::new();
     let mut has_picture = !flac.pictures().is_empty();
     let mut id3_picture = false;
-    let id3v1 = read_trailing_id3v1(reader, file_len);
+    let id3v1 = super::read_trailing_id3v1(reader, file_len).as_ref().and_then(super::taglib_id3v1);
     if let Some(vc) = flac.vorbis_comments().filter(|vc| vc.items().any(|(_, v)| !v.is_empty())) {
         extract_vorbis_comments(vc, &mut tags, &mut has_picture);
     } else if walked_non_empty == Some(true) {
@@ -537,42 +521,14 @@ pub fn parse_flac<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extra
     } else if let Some(id3v2) = flac.id3v2().filter(|t| !t.is_empty()) {
         let checks = leading_id3v2_bytes(reader, file_len).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw));
         extract_id3v2_tag_checked(id3v2, &mut tags, &mut id3_picture, Id3Lyrics::PropertyMap, &checks);
-    } else if let Some(v1) = id3v1.as_ref().filter(|t| !id3v1_is_empty(t)) {
-        extract_id3v1(v1, &mut tags);
+    } else if let Some(props) = id3v1 {
+        push_id3v1(props, &mut tags);
     }
     if let Some(vc) = flac.vorbis_comments() {
         has_picture |= !vc.pictures().is_empty();
     }
 
     Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: walked.warnings })
-}
-
-/// The ID3v1 tag in a file's last 128 bytes, if any (for formats whose `lofty` reader ignores it).
-fn read_trailing_id3v1<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Id3v1Tag> {
-    if file_len < 128 {
-        return None;
-    }
-    let mut buf = [0u8; 128];
-    reader.seek(SeekFrom::Start(file_len - 128)).ok()?;
-    reader.read_exact(&mut buf).ok()?;
-    if &buf[0..3] != b"TAG" {
-        return None;
-    }
-    let text = |s: &[u8]| -> Option<String> {
-        let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
-        let v: String = s[..end].iter().map(|&b| b as char).collect::<String>().trim().to_string();
-        (!v.is_empty()).then_some(v)
-    };
-    let (comment_end, track) = if buf[125] == 0 && buf[126] != 0 { (125, Some(buf[126])) } else { (127, None) };
-    Some(Id3v1Tag {
-        title: text(&buf[3..33]),
-        artist: text(&buf[33..63]),
-        album: text(&buf[63..93]),
-        year: text(&buf[93..97]),
-        comment: text(&buf[97..comment_end]),
-        track_number: track,
-        genre: Some(buf[127]),
-    })
 }
 
 pub fn parse_mp4<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
@@ -762,27 +718,22 @@ pub fn parse_aiff<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extra
 }
 
 /// TagLib's APE, WavPack and Musepack files: the APE tag if it is not empty, else ID3v1.
-fn ape_or_id3v1(ape: Option<&ApeTag>, id3v1: Option<&Id3v1Tag>, tags: &mut RawTags, has_picture: &mut bool) {
-    if let Some(tag) = ape.filter(|t| !t.is_empty()) {
-        extract_ape_tag(tag, tags, has_picture);
-    } else if let Some(v1) = id3v1.filter(|t| !id3v1_is_empty(t)) {
-        extract_id3v1(v1, tags);
-    }
-    if !*has_picture {
-        *has_picture = ape.is_some_and(ape_has_picture);
-    }
+///
+/// Both read here, not by `lofty` (`super::read_trailing_ape`, `super::taglib_id3v1`): the tags and the picture
+/// are complete whatever the size of a picture.
+fn ape_or_id3v1<R: Read + Seek>(reader: &mut R, tags: &mut RawTags, has_picture: &mut bool) {
+    let Ok(file_len) = reader.seek(SeekFrom::End(0)) else { return };
+    super::read_trailing_ape_and_id3v1(reader, file_len, tags, has_picture);
 }
 
-pub fn parse_ape<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
+pub fn parse_ape<R: Read + Seek>(reader: &mut R, _file_len: u64) -> Result<ExtractedInfo, String> {
     let (ape, without_pictures) = read_or_without_pictures(reader, |r, o| ApeFile::read_from(r, o))?;
     let audio_properties = props_from_lofty(&FileProperties::from(ape.properties().clone()), "");
     let mut tags = RawTags::new();
     let mut has_picture = false;
-    ape_or_id3v1(ape.ape(), ape.id3v1(), &mut tags, &mut has_picture);
+    ape_or_id3v1(reader, &mut tags, &mut has_picture);
     let mut warnings = Vec::new();
     if without_pictures {
-        // the picture's presence, from the tag's items read one by one
-        read_trailing_ape_and_id3v1(reader, file_len, &mut RawTags::new(), &mut has_picture);
         warnings.push(BIG_PICTURE.to_string());
     }
     Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings })
@@ -793,7 +744,7 @@ pub fn parse_wavpack<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, St
     let audio_properties = props_from_lofty(&FileProperties::from(*wv.properties()), "");
     let mut tags = RawTags::new();
     let mut has_picture = false;
-    ape_or_id3v1(wv.ape(), wv.id3v1(), &mut tags, &mut has_picture);
+    ape_or_id3v1(reader, &mut tags, &mut has_picture);
 
     if audio_properties.sample_rate == 0 && audio_properties.channels == 0 && tags.is_empty() {
         return Err("wavpack: missing valid wvpk header".into());
@@ -812,7 +763,7 @@ pub fn parse_mpc<R: Read + Seek>(reader: &mut R) -> Result<ExtractedInfo, String
     let audio_properties = props_from_lofty(&FileProperties::from(mpc.properties().clone()), codec);
     let mut tags = RawTags::new();
     let mut has_picture = false;
-    ape_or_id3v1(mpc.ape(), mpc.id3v1(), &mut tags, &mut has_picture);
+    ape_or_id3v1(reader, &mut tags, &mut has_picture);
     Ok(ExtractedInfo { tags, audio_properties, has_picture, warnings: Vec::new() })
 }
 
@@ -1547,27 +1498,6 @@ fn atom_data_to_string(data: &AtomData) -> Option<String> {
     }
 }
 
-/// Extracts all APEv2 items directly (splitting `\0`-delimited multi-values).
-pub fn extract_ape_tag(ape: &ApeTag, tags: &mut RawTags, has_picture: &mut bool) {
-    for item in ape {
-        let key_lower = item.key().to_lowercase();
-        match item.value() {
-            ItemValue::Binary(b) => {
-                if key_lower.starts_with("cover art") && !b.is_empty() {
-                    *has_picture = true;
-                }
-            }
-            ItemValue::Text(s) | ItemValue::Locator(s) => {
-                for part in s.split('\0') {
-                    if !part.is_empty() {
-                        emit_ape_key_value(&key_lower, part, tags);
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// The RIFF INFO chunks that reach Navidrome, under TagLib's property names, measured with the frozen
 /// Navidrome (a WAV carrying 23 INFO chunks): `IENG` becomes the arranger, `IPRT` the track number; `ITRK`,
 /// `TRCK`, `IPRO`, `IALB`, `IDIT`, `YEAR`, `TORG`, `IKEY`, `ISBJ`, `IENC` and `ISFT` reach no column or tag, so
@@ -1601,22 +1531,9 @@ fn extract_riff_info(info: &RiffInfoList, tags: &mut RawTags) {
     }
 }
 
-/// An ID3v1 tag as TagLib's property map has it (used only when it is the first non-empty tag).
-fn extract_id3v1(id3v1: &Id3v1Tag, tags: &mut RawTags) {
-    let mut put = |key: &str, val: Option<&String>| {
-        if let Some(v) = val.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            push_tag(tags, key, v.to_string());
-        }
-    };
-    put("title", id3v1.title.as_ref());
-    put("artist", id3v1.artist.as_ref());
-    put("album", id3v1.album.as_ref());
-    put("date", id3v1.year.as_ref().filter(|y| y.trim().parse::<u32>().unwrap_or(0) != 0));
-    put("comment", id3v1.comment.as_ref());
-    if let Some(track) = id3v1.track_number.filter(|&t| t > 0) {
-        push_tag(tags, "tracknumber", track.to_string());
-    }
-    if let Some(g) = id3v1.genre.and_then(id3v1_genre) {
-        push_tag(tags, "genre", g.to_string());
+/// An ID3v1 tag's properties (`taglib_id3v1`).
+fn push_id3v1(props: Vec<(&'static str, String)>, tags: &mut RawTags) {
+    for (key, value) in props {
+        push_tag(tags, key, value);
     }
 }

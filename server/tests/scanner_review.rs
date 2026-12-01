@@ -2497,3 +2497,107 @@ fn an_mp4_genre_is_the_first_gnre_or_gen_item_with_taglibs_names() {
         assert_eq!(got, want.to_vec(), "{items:?}");
     }
 }
+
+// ============================================================================
+// #79's review: ID3v1 and APE as TagLib reads them in every reader
+// ============================================================================
+
+/// An ID3v1 tag with raw fields (each padded with NULs).
+fn id3v1_raw(title: &[u8], year: &[u8; 4], comment: &[u8], track: Option<u8>, genre: u8) -> Vec<u8> {
+    let pad = |b: &[u8], n: usize| {
+        let mut v = b.to_vec();
+        v.resize(n, 0);
+        v
+    };
+    let comment = match track {
+        Some(t) => [pad(comment, 28), vec![0, t]].concat(),
+        None => pad(comment, 30),
+    };
+    [b"TAG".to_vec(), pad(title, 30), pad(b"V1 Artist", 30), pad(b"V1 Album", 30), year.to_vec(), comment, vec![genre]].concat()
+}
+
+#[test]
+fn id3v1_fields_are_taglibs_in_every_reader() {
+    // the year is `toInt()` of the stripped field: none for 0, the number otherwise (leading digits)
+    let years: [(&[u8; 4], Option<&str>); 6] =
+        [(b"0000", None), (b"0099", Some("99")), (b"1999", Some("1999")), (b"199x", Some("199")), (b" 42 ", Some("42")), (b"\0\0\0\0", None)];
+    for (year, want) in years {
+        let tag = id3v1_raw(b"Year", year, b"", None, 255);
+        let raw = |bytes: Vec<u8>| {
+            let (mut tags, mut picture) = (RawTags::new(), false);
+            sonus_server::scanner::tags::read_trailing_ape_and_id3v1(&mut Cursor::new(&bytes), bytes.len() as u64, &mut tags, &mut picture);
+            tags
+        };
+        let readers = [
+            ("mp3", read(&[mpeg_frames(20), tag.clone()].concat(), "mp3").tags),
+            ("flac", read(&[flac_with(None), tag.clone()].concat(), "flac").tags),
+            ("raw", raw([vec![0u8; 64], tag.clone()].concat())),
+        ];
+        for (reader, tags) in readers {
+            assert_eq!(tags.get("date").map(|v| v[0].as_str()), want, "{reader} {year:?}: {tags:?}");
+        }
+    }
+    // Latin-1 cut at the first NUL (lofty dropped every NUL: "Abcd"); an ID3v1.0 comment is not stripped, an ID3v1.1
+    // one is; only TagLib's white space (tab, newline, form feed, carriage return, space) is stripped
+    let tag = id3v1_raw(b"Ab\0cd", b"2001", b"  spaced  ", None, 17);
+    let t = read(&[mpeg_frames(20), tag].concat(), "mp3").tags;
+    assert_eq!((t["title"][0].as_str(), t["comment"][0].as_str(), t["genre"][0].as_str()), ("Ab", "  spaced  ", "Rock"));
+    let tag = id3v1_raw(b"\x0bTitle\xa0", b"2001", b"  spaced  ", Some(7), 255);
+    let t = read(&[mpeg_frames(20), tag].concat(), "mp3").tags;
+    assert_eq!((t["title"][0].as_str(), t["comment"][0].as_str(), t["tracknumber"][0].as_str()), ("\u{b}Title\u{a0}", "spaced", "7"));
+    assert!(!t.contains_key("genre"), "{t:?}");
+}
+
+/// An APEv2 tag (header and footer) of `(key, type, value)` items: type 0 text, 1 binary, 2 locator.
+fn ape_items_tag(items: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (k, kind, v) in items {
+        body.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        body.extend_from_slice(&(kind << 1).to_le_bytes());
+        body.extend_from_slice(k.as_bytes());
+        body.push(0);
+        body.extend_from_slice(v);
+    }
+    let footer = |is_header: bool| {
+        let mut f = b"APETAGEX".to_vec();
+        f.extend_from_slice(&2000u32.to_le_bytes());
+        f.extend_from_slice(&((body.len() + 32) as u32).to_le_bytes());
+        f.extend_from_slice(&(items.len() as u32).to_le_bytes());
+        f.extend_from_slice(&((1u32 << 31) | if is_header { 1 << 29 } else { 0 }).to_le_bytes());
+        f.extend_from_slice(&[0u8; 8]);
+        f
+    };
+    [footer(true), body.clone(), footer(false)].concat()
+}
+
+#[test]
+fn ape_items_are_taglibs_last_of_a_key_text_only_and_two_named_pictures() {
+    let items: [(&str, u32, &[u8]); 5] = [
+        ("Title", 0, b"First"),
+        ("TITLE", 0, b"Second"),
+        ("Website", 2, b"http://example.invalid"),
+        ("Cover Art (Front)", 1, b""),
+        ("Cover Art (Other)", 1, b"jpeg"),
+    ];
+    let other_only: [(&str, u32, &[u8]); 2] = [("Cover Art (Other)", 1, b"jpeg"), ("Title", 0, b"T")];
+    for (case, want_picture) in [(&items[..], true), (&other_only[..], false)] {
+        let tag = ape_items_tag(case);
+        let streamed = {
+            let bytes = [vec![0u8; 64], tag.clone()].concat();
+            let (mut tags, mut picture) = (RawTags::new(), false);
+            sonus_server::scanner::tags::read_trailing_ape_and_id3v1(&mut Cursor::new(&bytes), bytes.len() as u64, &mut tags, &mut picture);
+            (tags, picture)
+        };
+        let lofty = {
+            let info = read(&[mpeg_frames(20), tag].concat(), "mp3");
+            (info.tags, info.has_picture)
+        };
+        for (reader, (tags, picture)) in [("streamed", streamed), ("lofty", lofty)] {
+            assert_eq!(picture, want_picture, "{reader}: a binary COVER ART (FRONT)/(BACK) item, even empty");
+            assert!(!tags.contains_key("website"), "{reader}: a locator is no property: {tags:?}");
+            if want_picture {
+                assert_eq!(tags["title"], vec!["Second"], "{reader}: the last item of a key");
+            }
+        }
+    }
+}

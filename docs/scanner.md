@@ -230,10 +230,22 @@ flowchart TD
 | **M4A / ALAC** (`.m4a`/`.m4b`/`.alac`) | 6 | P0 | `lofty::mp4::Mp4File` | 时长从 `mdhd` 计算；**位深差异**：ALAC 均报真实位深（16/24）；**AAC 下 TagLib 报 `16`，`lofty` 报 `None`（`NULL`）**，共存期照 Go 写 `16`（写 `NULL` 是第 7 节决定 6 的 6a，等 Go 退役后再议）；码率照 TagLib 的算法（AAC 取 esds 的平均码率，`(平均 + 500) / 1000` 整数除；ALAC 从 `stsd/alac` 的 magic cookie 读；没有平均码率时 = 全部 `mdat` 原子连 8 字节头 ×8 ÷ 时长，整数除，后面有无效原子也照算）；`codec`：任何 `mp4a` 都是 `AAC`（里面装的是 MP3 也一样），能读的 `alac` 是 `ALAC`，其余（如 MP4 里的 FLAC）为 `""`；TagLib 读不了的 `alac` 项（`stsd` 不是 88 字节，ffmpeg `-f mp4` 写的是 108）只有时长，码率、声道、采样率、位深全是 0；其他采样项（FLAC、Opus）取 AudioSampleEntry 的声道、位深、采样率，码率按 `mdat` 算（都实测） | 直接读 `Ilst` 全部 `Atom` 与多值 `data()`：`©nam`/`©ART`/`aART`/`©alb`/`©day`/`©gen`/`gnre`（`gnre` 照 TagLib 的 `parseGnre` 转成 `©gen`，用 TagLib 的流派表；`MP4::Tag::addItem` 同名的只留第一个，所以 `gnre` 和 `©gen` 谁在前用谁）/`©cmt`/`©lyr`/`trkn`/`disk`/`cpil`/`tmpo`/`rtng`/`covr` 及全部 `----:com.apple.iTunes:*` freeform 原子（ReplayGain、MBID、多艺人等） |
 | **OGG Vorbis / Opus** (`.ogg`/`.oga`/`.opus`) | 0 | P1 | `lofty::ogg::{VorbisFile, OpusFile}` | Vorbis 与 TagLib 一致（位深 `NULL`）；**Opus 采样率必须固定写 `48000`** 覆盖 `lofty` 的 `input_sample_rate`（位深 `NULL`） | `VorbisComments` 原生多值 + `METADATA_BLOCK_PICTURE`；Opus 同步解析 `R128_TRACK_GAIN` / `R128_ALBUM_GAIN`（Q7.8 定点转 dB，加上 RFC 7845 5 dB 偏移对齐 `map_mediafile.go`）；`codec` 为 `""` |
 | **AIFF** (`.aif`/`.aiff`) | 0 | P1 | `lofty::iff::aiff::AiffFile` | `COMM` 块 80-bit 浮点采样率、位深、声道、时长与 TagLib 一致 | 只读内嵌 `ID3 ` chunk（`Id3v2Tag`）；TagLib 不读 `NAME`/`AUTH`/`ANNO` 文本块，Rust 也不读；`ID3 ` chunk 被 `lofty` 拒读或没有 `COMM` 块时同 WAV（实测）；`codec` 为 `""` |
-| **AAC ADTS / WavPack / MPC** (`.aac`/`.wv`/`.wvp`/`.mpc`) | 0 | P1 | `lofty` 对应 `File` 类型 | AAC ADTS：TagLib 2 用 MPEG 读取器读 `.aac`，采样率、声道取第一个 ADTS 头（要有下一个头核对），码率 0、时长 0、位深 NULL（实测；`lofty` 的 AAC 读取器读不了 ffmpeg 写的 ADTS，不用它）；WavPack 读 `wvpk` 块（支持 DSD/多声道）；MPC 支持 SV7/SV8 | AAC `codec = "AAC"`（找不到 ADTS 头时为 `""`），标签照 MPEG：ID3v2 → APE → ID3v1；MPC 按版本写 `MPC7` / `MPC8`（对齐 TagLib）；WavPack/MPC 读 `ApeTag`（`\0` 拆多值）+ `Id3v1Tag` |
+| **AAC ADTS / WavPack / MPC** (`.aac`/`.wv`/`.wvp`/`.mpc`) | 0 | P1 | `lofty` 对应 `File` 类型 | AAC ADTS：TagLib 2 用 MPEG 读取器读 `.aac`，采样率、声道取第一个 ADTS 头（要有下一个头核对），码率 0、时长 0、位深 NULL（实测；`lofty` 的 AAC 读取器读不了 ffmpeg 写的 ADTS，不用它）；WavPack 读 `wvpk` 块（支持 DSD/多声道）；MPC 支持 SV7/SV8 | AAC `codec = "AAC"`（找不到 ADTS 头时为 `""`），标签照 MPEG：ID3v2 → APE → ID3v1；MPC 按版本写 `MPC7` / `MPC8`（对齐 TagLib）；WavPack/MPC 读文件尾的 APE 标签（`\0` 拆多值）和 ID3v1（都用自己的读取器，见表后） |
 | **WMA / ASF** (`.wma`) | 0 | P1 | **自写纯 Rust ASF 解析器** | 见 2.4.3 节：解析 `File Properties` 与 `Stream Properties` 音频流；时长照 TagLib 四舍五入到毫秒 | 解析 `Content Description`、`Extended Content Description`（`WM/*`、`WM/Picture`）与 `Metadata Library`；`codec` 输出 `WMA1`/`WMA2`/`WMA9Pro`/`WMA9Lossless`（对齐 TagLib） |
 | **TAK** (`.tak`) | 0 | P1 | **自写纯 Rust 头 + `lofty` APEv2** | 见 2.4.4 节：`tBaK` StreamInfo 位域解析时长/采样率/位深/声道 | 尾部用自写的 APEv2/ID3v1 读取器（`tags/mod.rs::read_trailing_ape_and_id3v1`）；`codec` 为 `""`。默认不入库（TagLib 打不开 `.tak`，第 7 节决定 8），只在 `--with-tak-tta` 时读 |
 | **TTA / SHN / MKA / Ogg FLAC** | 0 | P2 | 按需小解析器 / 预留接口 | 线上 0 文件。lofty 不支持 TTA；第 1 步自写了 TTA（22 字节头 + ID3v2/APEv2）和 TAK 的小解析器。Go 的 `mime_types.yaml` 里**有 `.tak`、没有 `.tta`**：Go 把 `.tak` 计入文件夹的音频数和哈希，但 TagLib 打不开它，所以不入库（实测）；`.tta` Go 根本不遍历。主人 2026-11-30 定了和 Go 一样不收（第 7 节决定 8）：`.tak` 只计数、`.tta` 不管，只能用比对工具的 `--with-tak-tta` 打开 | 若遇到未实现 P2 格式，记入扫描跳过报告而非静默丢弃或崩溃 |
+
+**ID3v1 和 APE 照 TagLib 读**（7c 审查之后，所有读取器同一套）：
+- ID3v1：每种格式都照 TagLib 的 `Utils::findID3v1` 找：文件最后 128 字节以 `TAG` 开头；文件至少 131 字节时，倒数第 131 字节起的 8 个字节是 `APETAGEX` 就不算。再照 `ID3v1::Tag::parse` 读（`tags/mod.rs::taglib_id3v1`）：
+  - 标题、艺人、专辑、年份按 Latin-1 读到第一个 NUL，再去首尾空白（只去制表、换行、换页、回车、空格）；
+  - 年份是 `toInt()`：`0000` 没有日期，`0099` 是 99，`199x` 是 199；
+  - ID3v1.1 的注释 28 字节、去空白，ID3v1.0 的注释 30 字节、不去空白；
+  - 流派按名字，表外的没有。
+  - `lofty` 的 `Id3v1Tag` 删掉每一个 NUL、年份按文字给，所以不再用它。
+- APE：MPEG、APE、WavPack、MPC 都用自己的逐项读取器读文件尾的 APE 标签（`tags/mod.rs::read_trailing_ape`，二进制项从不读进内存），不用 `lofty` 的 `ApeTag`：它丢掉每一个空项，TagLib 却留着（空的 `COVER ART (FRONT)` 也是封面；空项也会盖掉同一个键前面的项）。
+  - 同一个键（不分大小写）只留最后一项；
+  - 只有文字项算属性，定位项（locator）不算；
+  - 封面只看名字正是 `COVER ART (FRONT)`、`COVER ART (BACK)` 的二进制项，空的也算（`APE::Tag::complexProperties`）。
 
 #### 通用标签映射与派生字段（与 `resources/mappings.yaml` & `model/metadata/map_mediafile.go` 对齐）
 

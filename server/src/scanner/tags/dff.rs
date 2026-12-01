@@ -189,11 +189,11 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
 
     // `DSDIFF::File::read` and `DSDIFF::Properties`.
     if length_samples == 0 {
-        length_samples = if dst_rate > 0 { dst_frames.wrapping_mul(u64::from(sample_rate)) / dst_rate } else { 0 };
+        length_samples = dst_frames.wrapping_mul(u64::from(sample_rate)).checked_div(dst_rate).unwrap_or(0);
     } else if channels > 0 {
         length_samples /= u64::from(channels);
     }
-    let bit_rate = if length_samples > 0 { (audio_bytes.wrapping_mul(8).wrapping_mul(u64::from(sample_rate)) / length_samples / 1000) as i32 } else { 0 };
+    let bit_rate = audio_bytes.wrapping_mul(8).wrapping_mul(u64::from(sample_rate)).checked_div(length_samples).map_or(0, |b| (b / 1000) as i32);
     let mut duration_ms: u64 = 0;
     if sample_rate > 0 && length_samples > 0 {
         let ms = length_samples as f64 * 1000.0 / f64::from(sample_rate) + 0.5;
