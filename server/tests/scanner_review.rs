@@ -2615,7 +2615,9 @@ fn frame23_flagged(id: &[u8; 4], flags: u8, body: &[u8]) -> Vec<u8> {
 fn id3v23_dates_follow_taglibs_frame_parse() {
     let title = text23(b"TIT2", "Dated");
     let utf16le: Vec<u8> = [vec![4u8], "2002".encode_utf16().flat_map(u16::to_le_bytes).collect()].concat();
-    let cases: [(Vec<Vec<u8>>, Vec<&str>, &str); 7] = [
+    /// The frames of a v2.3 tag, the dates TagLib reads, and what the case is.
+    type Case<'a> = (Vec<Vec<u8>>, Vec<&'a str>, &'a str);
+    let cases: [Case; 7] = [
         // iTunes writes ID3v2.2 frames in ID3v2.3 tags: TYE (and TRD) become TDRC (TagLib's prepareFrameHeader)
         (vec![title.clone(), frame23(b"TYE\0", b"\x002002")], vec!["2002"], "iTunes TYE"),
         (vec![title.clone(), frame23(b"TRD ", b"\x002003")], vec!["2003"], "iTunes TRD"),
