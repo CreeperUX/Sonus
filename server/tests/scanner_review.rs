@@ -2370,7 +2370,7 @@ fn an_id3v23_tags_tdrc_and_aggregated_dates_are_read_in_every_format() {
         (vec![title.clone(), text23(b"TYER", "2002"), text23(b"TDAT", "1612"), text23(b"TIME", "1030")], vec!["2002-12-16 10:30"]),
         // TYER and TDRC are two TDRC frames: both values, no TDAT added.
         (vec![title.clone(), text23(b"TYER", "2002"), text23(b"TDRC", "2003-01-02"), text23(b"TDAT", "1612")], vec!["2002", "2003-01-02"]),
-        // A TDAT that is not 4 characters is not added.
+        // A TDAT under 5 bytes (its encoding byte and 4 characters) is not added.
         (vec![title.clone(), text23(b"TYER", "2002"), text23(b"TDAT", "16")], vec!["2002"]),
         (vec![title.clone(), text23(b"TYER", "2002")], vec!["2002"]),
     ];
@@ -2600,4 +2600,99 @@ fn ape_items_are_taglibs_last_of_a_key_text_only_and_two_named_pictures() {
             }
         }
     }
+}
+
+// ============================================================================
+// The independent review of the reader fixes: TagLib's frame parse, DFF lists and audio limits
+// ============================================================================
+
+/// An ID3v2.3 frame with format flags (the second flag byte).
+fn frame23_flagged(id: &[u8; 4], flags: u8, body: &[u8]) -> Vec<u8> {
+    [id.to_vec(), (body.len() as u32).to_be_bytes().to_vec(), vec![0, flags], body.to_vec()].concat()
+}
+
+#[test]
+fn id3v23_dates_follow_taglibs_frame_parse() {
+    let title = text23(b"TIT2", "Dated");
+    let utf16le: Vec<u8> = [vec![4u8], "2002".encode_utf16().flat_map(u16::to_le_bytes).collect()].concat();
+    let cases: [(Vec<Vec<u8>>, Vec<&str>, &str); 7] = [
+        // iTunes writes ID3v2.2 frames in ID3v2.3 tags: TYE (and TRD) become TDRC (TagLib's prepareFrameHeader)
+        (vec![title.clone(), frame23(b"TYE\0", b"\x002002")], vec!["2002"], "iTunes TYE"),
+        (vec![title.clone(), frame23(b"TRD ", b"\x002003")], vec!["2003"], "iTunes TRD"),
+        // an invalid frame ID ends TagLib's parse before rebuildAggregateFrames: no TDAT added
+        (vec![title.clone(), text23(b"TYER", "2002"), text23(b"TDAT", "1612"), text23(b"tit2", "x")], vec!["2002"], "stopped"),
+        // a frame of size zero is dropped, the parse goes on: one TDAT
+        (vec![title.clone(), text23(b"TYER", "2002"), frame23(b"TDAT", b""), text23(b"TDAT", "1612")], vec!["2002-12-16"], "zero-size TDAT"),
+        // a TDAT of 5 bytes or more that is not 4 characters is not added
+        (vec![title.clone(), text23(b"TYER", "2002"), text23(b"TDAT", "16123")], vec!["2002"], "TDAT of 5 characters"),
+        // encoding byte 4 is UTF-16LE (Utils::textEncodingFromByte)
+        (vec![title.clone(), frame23(b"TYER", &utf16le)], vec!["2002"], "UTF-16LE"),
+        // a compressed TYER stays an unknown frame: go-taglib's TagLib has no zlib
+        (vec![title.clone(), frame23_flagged(b"TYER", 0x80, b"\0\0\0\x05\x002002")], vec![], "compressed"),
+    ];
+    for (frames, want, what) in cases {
+        let tag = id3v23(&frames);
+        for (ext, f) in [("mp3", [tag.clone(), mpeg_frames(20)].concat()), ("dsf", dsf(2_822_400, Some(&tag)))] {
+            let info = read(&f, ext);
+            assert_eq!(info.tags.get("tdrc").cloned().unwrap_or_default(), want, "{what} {ext}: {:?}", info.tags);
+        }
+    }
+}
+
+#[test]
+fn a_tag_taglib_keeps_frames_of_is_not_empty_whatever_lofty_drops() {
+    // lofty drops an ID3v2.3 TDRC with a month; TagLib keeps the frame, so the tag is not empty: it hides DIIN (DFF)
+    // and the APE tag (MP3), and its date is read
+    let only_date = id3v23(&[text23(b"TDRC", "2002-12-16")]);
+    let info = read(&dff_of(&[], &[diin((b"DIIN Artist", 11), (b"DIIN Title", 10)), dff_chunk(b"ID3 ", &only_date)], false), "dff");
+    assert_eq!(info.tags.get("tdrc"), Some(&vec!["2002-12-16".to_string()]), "{:?}", info.tags);
+    assert!(!info.tags.contains_key("title") && !info.tags.contains_key("artist"), "{:?}", info.tags);
+    let info = read(&[only_date, mpeg_frames(20), ape_tag(&[("Title", "From APE")])].concat(), "mp3");
+    assert_eq!(info.tags.get("tdrc"), Some(&vec!["2002-12-16".to_string()]), "{:?}", info.tags);
+    assert!(!info.tags.contains_key("title"), "{:?}", info.tags);
+}
+
+#[test]
+fn every_prop_and_diin_chunk_counts_and_a_dst_chunk_is_walked_whole() {
+    // two DIIN chunks: the title from the first, the artist from the second (the last of each)
+    let one = dff_chunk(b"DIIN", &dff_chunk(b"DITI", &[5u32.to_be_bytes().to_vec(), b"Title".to_vec()].concat()));
+    let two = dff_chunk(b"DIIN", &dff_chunk(b"DIAR", &[6u32.to_be_bytes().to_vec(), b"Artist".to_vec()].concat()));
+    let info = read(&dff_of(&[], &[one, two], false), "dff");
+    assert_eq!((info.tags["title"][0].as_str(), info.tags["artist"][0].as_str()), ("Title", "Artist"));
+    // a second PROP chunk: its FS, the last, is the sample rate
+    let prop2 = dff_chunk(b"PROP", &[b"SND ".to_vec(), dff_chunk(b"FS  ", &5_644_800u32.to_be_bytes())].concat());
+    assert_eq!(read(&dff_of(&[], &[prop2], false), "dff").audio_properties.sample_rate, 5_644_800);
+    // a DST chunk with more DSTF chunks than one list's old cap, and no FRTE: TagLib reads the file, no length
+    let mut prop = b"SND ".to_vec();
+    prop.extend(dff_chunk(b"FS  ", &2_822_400u32.to_be_bytes()));
+    prop.extend(dff_chunk(b"CHNL", &[0, 2, b'S', b'L', b'F', b'T', b'S', b'R', b'G', b'T']));
+    let dst: Vec<u8> = (0..5000).flat_map(|_| dff_chunk(b"DSTF", &[0u8; 4])).collect();
+    let kids = [dff_chunk(b"PROP", &prop), dff_chunk(b"DST ", &dst)].concat();
+    let f = [b"FRM8".to_vec(), ((4 + kids.len()) as u64).to_be_bytes().to_vec(), b"DSD ".to_vec(), kids].concat();
+    let p = read(&f, "dff").audio_properties;
+    assert_eq!((p.duration_ms, p.bit_rate), (0, 0));
+    // with FRTE: 300 frames at 75 a second, 4 s; the bit rate from the DST chunk's bytes
+    let dst = [dff_chunk(b"FRTE", &[300u32.to_be_bytes().to_vec(), 75u16.to_be_bytes().to_vec()].concat()), dff_chunk(b"DSTF", &[0u8; 64])].concat();
+    let kids = [dff_chunk(b"PROP", &prop), dff_chunk(b"DST ", &dst)].concat();
+    let f = [b"FRM8".to_vec(), ((4 + kids.len()) as u64).to_be_bytes().to_vec(), b"DSD ".to_vec(), kids].concat();
+    let p = read(&f, "dff").audio_properties;
+    let samples = 300u64 * 2_822_400 / 75;
+    assert_eq!((p.duration_ms, p.bit_rate), (4000, (dst.len() as u64 * 8 * 2_822_400 / samples / 1000) as i32));
+}
+
+#[test]
+fn dff_audio_properties_stay_within_what_go_taglib_reports() {
+    let with = |fs: u32, channels: u16, dsd: usize| {
+        let mut prop = b"SND ".to_vec();
+        prop.extend(dff_chunk(b"FS  ", &fs.to_be_bytes()));
+        prop.extend(dff_chunk(b"CHNL", &channels.to_be_bytes()));
+        let kids = [dff_chunk(b"PROP", &prop), dff_chunk(b"DSD ", &vec![0u8; dsd])].concat();
+        read(&[b"FRM8".to_vec(), ((4 + kids.len()) as u64).to_be_bytes().to_vec(), b"DSD ".to_vec(), kids].concat(), "dff").audio_properties
+    };
+    // a sample rate of 2^31 and more is negative in DSDIFF::Properties: no length, and go-taglib reports 0
+    let p = with(0x8000_0000, 2, 4096);
+    assert_eq!((p.sample_rate, p.duration_ms), (0, 0));
+    // a bit rate past i32 wraps negative in TagLib; go-taglib reports at least 0
+    let p = with(u32::MAX, 1000, 1000);
+    assert!(p.bit_rate >= 0, "{p:?}");
 }

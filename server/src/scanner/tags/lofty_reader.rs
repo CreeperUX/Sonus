@@ -311,6 +311,7 @@ fn read_mpeg<R: Read + Seek>(reader: &mut R, file_len: u64, read_audio: bool) ->
     // The first tag that is not empty, never merged: ID3v2, then APE, then ID3v1. A walked ID3v2 tag holding only
     // a skipped picture is not empty either.
     // The APE and ID3v1 tags are read here, not by `lofty` (`super::read_trailing_ape`, `super::taglib_id3v1`).
+    let checks = leading_id3v2_bytes(reader, file_len).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw));
     let id3v1 = super::read_trailing_id3v1(reader, file_len);
     let (ape, _) = super::read_trailing_ape(reader, file_len, id3v1.is_some());
     let ape = ape.unwrap_or_default();
@@ -319,8 +320,7 @@ fn read_mpeg<R: Read + Seek>(reader: &mut R, file_len: u64, read_audio: bool) ->
     if walked_non_empty == Some(true) {
         tags = std::mem::take(&mut walked.tags);
         has_picture = walked.has_picture;
-    } else if let Some(id3v2) = mpeg.id3v2().filter(|t| !t.is_empty()) {
-        let checks = leading_id3v2_bytes(reader, file_len).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw));
+    } else if let Some(id3v2) = mpeg.id3v2().filter(|t| id3v2_not_empty(t, &checks)) {
         extract_id3v2_tag_checked(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames, &checks);
     } else if ape.kept > 0 {
         tags = ape.tags;
@@ -518,8 +518,11 @@ pub fn parse_flac<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extra
         extract_vorbis_comments(vc, &mut tags, &mut has_picture);
     } else if walked_non_empty == Some(true) {
         tags = std::mem::take(&mut walked.tags);
-    } else if let Some(id3v2) = flac.id3v2().filter(|t| !t.is_empty()) {
-        let checks = leading_id3v2_bytes(reader, file_len).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw));
+    } else if let Some((id3v2, checks)) = flac
+        .id3v2()
+        .map(|t| (t, leading_id3v2_bytes(reader, file_len).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw))))
+        .filter(|(t, checks)| id3v2_not_empty(t, checks))
+    {
         extract_id3v2_tag_checked(id3v2, &mut tags, &mut id3_picture, Id3Lyrics::PropertyMap, &checks);
     } else if let Some(props) = id3v1 {
         push_id3v1(props, &mut tags);
@@ -683,8 +686,8 @@ pub fn parse_wav<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extrac
     let mut has_picture = false;
 
     // TagLib RIFF::WAV::File: ID3v2 if it is not empty, else RIFF INFO.
-    if let Some(id3v2) = wav.id3v2().filter(|t| !t.is_empty()) {
-        let checks = riff_id3_bytes(reader, file_len, false).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw));
+    let checks = riff_id3_bytes(reader, file_len, false).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw));
+    if let Some(id3v2) = wav.id3v2().filter(|t| id3v2_not_empty(t, &checks)) {
         extract_id3v2_tag_checked(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames, &checks);
     } else if let Some(info) = wav.riff_info() {
         extract_riff_info(info, &mut tags);
@@ -787,9 +790,27 @@ pub struct InvolvedFrames {
     pub tipl: Vec<Option<Vec<String>>>,
     /// `TMCL` frames in file order, likewise.
     pub tmcl: Vec<Option<Vec<String>>>,
-    /// An ID3v2.3 tag's `TYER`, `TDRC`, `TDAT` and `TIME` frames in file order, each with its body (`None` for one
-    /// this reader cannot decode, as above), for [`taglib_v3_dates`].
-    pub dates: Vec<([u8; 4], Option<Vec<u8>>)>,
+    /// An ID3v2.3 tag's date frames in file order, as TagLib's frame factory makes them, for [`taglib_v3_dates`].
+    pub dates: Vec<DateFrame>,
+    /// How many frames TagLib keeps (`ID3v2::Tag::parse`: not the zero-size ones): any makes the tag not empty
+    /// (`ID3v2::Tag::isEmpty` looks at the frame list only; `lofty` may drop frames TagLib keeps).
+    pub frames: usize,
+    /// TagLib's parse ended early (a frame past the tag, or an invalid frame ID): it returns before
+    /// `rebuildAggregateFrames`.
+    pub stopped: bool,
+}
+
+/// An ID3v2.3 date frame as TagLib's `FrameFactory` makes it (`prepareFrameHeader`, `updateFrame`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DateFrame {
+    /// `TYER` (or an iTunes ID3v2.2 `TYE`/`TRD`) made `TDRC`, or an ID3v2.4 `TDRC`: its text fields; `None` for one
+    /// TagLib keeps as an unknown frame (compressed or encrypted: go-taglib's TagLib has no zlib), which still counts
+    /// as a `TDRC` frame but has no date.
+    Tdrc(Option<Vec<String>>),
+    /// `TDAT`, an unknown frame: its data (none for a compressed one, which TagLib cannot inflate).
+    Tdat(Vec<u8>),
+    /// `TIME`, likewise.
+    Time(Vec<u8>),
 }
 
 impl InvolvedFrames {
@@ -807,13 +828,15 @@ pub fn taglib_field_pairs(pairs: &[(String, String)]) -> Option<Vec<(&str, &str)
 }
 
 /// A text frame's fields as TagLib 2 decodes them: Latin-1 byte for byte, UTF-8 (invalid bytes replaced),
-/// UTF-16 by each field's byte-order mark, or UTF-16BE. A UTF-16 field without a byte-order mark takes the
+/// UTF-16 by each field's byte-order mark, UTF-16BE, or UTF-16LE (encoding byte 4; above 4 is Latin-1, as
+/// `Utils::textEncodingFromByte` reads it). A UTF-16 field without a byte-order mark takes the
 /// first field's; when the first field has none either it decodes to an empty string, which drops a `TMCL`
 /// or `TIPL` frame (all measured with the frozen Navidrome). Trailing terminators are dropped first; empty
 /// fields are skipped before decoding.
 fn taglib_text_fields(body: &[u8]) -> Vec<String> {
     let Some((&encoding, text)) = body.split_first() else { return Vec::new() };
-    let wide = matches!(encoding, 1 | 2);
+    let encoding = if encoding <= 4 { encoding } else { 0 };
+    let wide = matches!(encoding, 1 | 2 | 4);
     let mut len = text.len();
     while len > 0 && text[len - 1] == 0 {
         len -= 1;
@@ -832,7 +855,7 @@ fn taglib_text_fields(body: &[u8]) -> Vec<String> {
     for (i, piece) in pieces.iter().enumerate() {
         let decoded = match encoding {
             0 => piece.iter().map(|&b| char::from(b)).collect(),
-            1 | 2 => {
+            1 | 2 | 4 => {
                 let (le, units) = match (encoding, piece.get(..2)) {
                     (1, Some([0xFF, 0xFE])) => (true, &piece[2..]),
                     (1, Some([0xFE, 0xFF])) => (false, &piece[2..]),
@@ -843,6 +866,7 @@ fn taglib_text_fields(body: &[u8]) -> Vec<String> {
                             continue;
                         }
                     },
+                    (4, _) => (true, &piece[..]),
                     _ => (false, &piece[..]),
                 };
                 if i == 0 && encoding == 1 {
@@ -857,6 +881,12 @@ fn taglib_text_fields(body: &[u8]) -> Vec<String> {
         out.push(decoded);
     }
     out
+}
+
+/// TagLib's `ID3v2::Tag::isEmpty` negated: any frame TagLib keeps, counted on the raw tag when it could be walked
+/// (`lofty` may drop a frame TagLib keeps: an ID3v2.3 `TDRC` with a month, an empty text frame), else `lofty`'s.
+pub fn id3v2_not_empty(tag: &Id3v2Tag, raw: &InvolvedFrames) -> bool {
+    if raw.read { raw.frames > 0 } else { !tag.is_empty() }
 }
 
 /// [`InvolvedFrames`] of a raw ID3v2 tag (`read` is false for a tag it cannot walk: an unsupported version or
@@ -901,7 +931,24 @@ pub fn involved_frames(raw: &[u8]) -> InvolvedFrames {
                 h[9] & 0x4F != 0,
             ),
         };
-        let Some(body) = raw.get(pos + hdr..pos + hdr + fsize).filter(|_| pos + hdr + fsize <= end) else { break };
+        // TagLib's `prepareFrameHeader`: a frame past the tag, or an ID of other than A-Z and 0-9 (an ID3v2.3 frame
+        // whose ID ends in NUL or a space is an iTunes ID3v2.2 one, its 3 characters checked), ends the parse
+        let itunes = version == 3 && matches!(h[3], 0 | b' ');
+        let checked = if itunes { &id[..3] } else { id };
+        let Some(body) = raw.get(pos + hdr..pos + hdr + fsize).filter(|_| pos + hdr + fsize <= end) else {
+            out.stopped = true;
+            break;
+        };
+        if !checked.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+            out.stopped = true;
+            break;
+        }
+        pos += hdr + fsize;
+        if fsize == 0 {
+            // `parseFrames` drops a frame of size zero and goes on
+            continue;
+        }
+        out.frames += 1;
         let list = if matches!(id, b"TIPL" | b"IPLS" | b"IPL") {
             Some(&mut out.tipl)
         } else if id == b"TMCL" {
@@ -912,10 +959,21 @@ pub fn involved_frames(raw: &[u8]) -> InvolvedFrames {
         if let Some(list) = list {
             list.push((!transformed).then(|| taglib_text_fields(body)));
         }
-        if version == 3 && matches!(id, b"TYER" | b"TDRC" | b"TDAT" | b"TIME") {
-            out.dates.push(([id[0], id[1], id[2], id[3]], (!transformed).then(|| body.to_vec())));
+        if version == 3 {
+            // compressed or encrypted: an unknown frame under the ID it has by then (`updateFrame` not reached)
+            let unknown = h[9] & 0xC0 != 0;
+            let fields = || (!unknown).then(|| taglib_text_fields(body));
+            let data = || if h[9] & 0x80 != 0 { Vec::new() } else { body.to_vec() };
+            let frame = match (itunes, checked) {
+                (true, b"TYE" | b"TRD") => Some(DateFrame::Tdrc(fields())),
+                (false, b"TYER") if !unknown => Some(DateFrame::Tdrc(fields())),
+                (false, b"TDRC") => Some(DateFrame::Tdrc(fields())),
+                (false, b"TDAT") => Some(DateFrame::Tdat(data())),
+                (false, b"TIME") => Some(DateFrame::Time(data())),
+                _ => None,
+            };
+            out.dates.extend(frame);
         }
-        pos += hdr + fsize;
     }
     out
 }
@@ -923,7 +981,7 @@ pub fn involved_frames(raw: &[u8]) -> InvolvedFrames {
 /// The text of an ID3v2 frame TagLib keeps as an unknown frame (`TDAT`, `TIME` in ID3v2.3), as
 /// `rebuildAggregateFrames` decodes it: `String(data.mid(1), Utils::textEncodingFromByte(data[0]))`, cut at the
 /// first NUL. In UTF-16 code units, as TagLib counts a string's length: an unknown encoding byte is Latin-1,
-/// UTF-16 without a byte-order mark is empty, and so is UTF-8 that is not valid (`copyFromUTF8`).
+/// UTF-16 without a byte-order mark is empty, and invalid UTF-8 is replaced (go-taglib's `tstring-wasm.patch`).
 fn taglib_unknown_frame_text(data: &[u8]) -> Vec<u16> {
     let Some((&encoding, bytes)) = data.split_first() else { return Vec::new() };
     let units = |b: &[u8], le: bool| -> Vec<u16> {
@@ -936,7 +994,7 @@ fn taglib_unknown_frame_text(data: &[u8]) -> Vec<u16> {
             _ => Vec::new(),
         },
         2 => units(bytes, false),
-        3 => std::str::from_utf8(bytes).map(|t| t.encode_utf16().collect()).unwrap_or_default(),
+        3 => String::from_utf8_lossy(bytes).encode_utf16().collect(),
         4 => units(bytes, true),
         _ => bytes.iter().map(|&b| u16::from(b)).collect(),
     };
@@ -958,18 +1016,17 @@ pub fn taglib_v3_dates(raw: &InvolvedFrames) -> Option<Vec<String>> {
     if !raw.read || raw.version != 3 {
         return None;
     }
-    let mut tdrc: Vec<Vec<String>> = Vec::new();
+    let mut tdrc: Vec<Option<Vec<String>>> = Vec::new();
     let mut tdat: Vec<&[u8]> = Vec::new();
     let mut time: Vec<&[u8]> = Vec::new();
-    for (id, body) in &raw.dates {
-        let body = body.as_deref()?;
-        match id {
-            b"TYER" | b"TDRC" => tdrc.push(taglib_text_fields(body)),
-            b"TDAT" => tdat.push(body),
-            _ => time.push(body),
+    for frame in &raw.dates {
+        match frame {
+            DateFrame::Tdrc(fields) => tdrc.push(fields.clone()),
+            DateFrame::Tdat(data) => tdat.push(data),
+            DateFrame::Time(data) => time.push(data),
         }
     }
-    if let ([fields], [tdat]) = (tdrc.as_mut_slice(), tdat.as_slice()) {
+    if let (false, [Some(fields)], [tdat]) = (raw.stopped, tdrc.as_mut_slice(), tdat.as_slice()) {
         if let [year] = fields.as_mut_slice() {
             let date = taglib_unknown_frame_text(tdat);
             if year.encode_utf16().count() == 4 && tdat.len() >= 5 && date.len() == 4 {
@@ -984,7 +1041,7 @@ pub fn taglib_v3_dates(raw: &InvolvedFrames) -> Option<Vec<String>> {
             }
         }
     }
-    Some(tdrc.into_iter().flatten().map(|v| v.replacen('T', " ", 1)).collect())
+    Some(tdrc.into_iter().flatten().flatten().map(|v| v.replacen('T', " ", 1)).collect())
 }
 
 /// Tags from the raw involved-people frames; a frame with an odd field count is dropped whole.

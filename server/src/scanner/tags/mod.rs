@@ -339,7 +339,7 @@ fn parse_id3v2_bytes(
     }
     let id3v2 = lofty_id3v2(bytes)?;
     lofty_reader::extract_id3v2_tag_checked(&id3v2, tags, has_picture, lyrics, involved);
-    Some(!lofty::tag::TagExt::is_empty(&id3v2))
+    Some(lofty_reader::id3v2_not_empty(&id3v2, involved))
 }
 
 /// `lofty`'s reading of a standalone ID3v2 tag, if it can read it.

@@ -140,6 +140,32 @@ tcons.forEach((g, i) => put(`Genres/${String(i + 1).padStart(2, '0')}.mp3`, mp3(
 const v1 = (title, genre) => { const t = Buffer.alloc(128); t.write('TAG'); t.write(title, 3, 'latin1'); t.write('V1 Artist', 33); t.write('V1 Album', 63); t[127] = genre; return t; };
 [29, 81, 90, 125, 132, 133].forEach(g => put(`Genres V1/${g}.mp3`, B(mpeg(40), v1(`V1 genre ${g}`, g))));
 
+// ID3v1 as TagLib reads it: the year as toInt(), Latin-1 to the first NUL, a v1.0 comment not stripped.
+const id3v1Raw = (title, year, comment, track, genre) => {
+  const pad = (b, n) => B(b, Buffer.alloc(n - b.length));
+  const c = track ? B(pad(comment, 28), [0, track]) : pad(comment, 30);
+  return B('TAG', pad(title, 30), pad(Buffer.from('V1 Artist'), 30), pad(Buffer.from('V1 Album'), 30), year, c, [genre]);
+};
+const L1 = s => Buffer.from(s, 'latin1');
+put('ID3v1/year-0099.mp3', B(mpeg(40), id3v1Raw(L1('Year 0099'), L1('0099'), L1(''), 0, 255)));
+put('ID3v1/year-0000.mp3', B(mpeg(40), id3v1Raw(L1('Year 0000'), L1('0000'), L1(''), 0, 255)));
+put('ID3v1/year-199x.mp3', B(mpeg(40), id3v1Raw(L1('Year 199x'), L1('199x'), L1(''), 0, 255)));
+put('ID3v1/title-nul.mp3', B(mpeg(40), id3v1Raw(L1('Ab\0cd'), L1('2001'), L1('  spaced  '), 0, 17)));
+put('ID3v1/comment-v11.mp3', B(mpeg(40), id3v1Raw(L1('\x0bTitle\xa0'), L1('2001'), L1('  spaced  '), 7, 255)));
+put('ID3v1/flac-0099.flac', B(flacNoComment(), id3v1Raw(L1('FLAC 0099'), L1('0099'), L1(''), 0, 255)));
+
+// APE tags as TagLib keeps them: the last item of a key, text items only, the two named picture items even empty.
+const apeTag = items => {
+  const body = B(...items.map(([k, kind, v]) => B(u32le(v.length), u32le(kind << 1), k, [0], v)));
+  const footer = header => B('APETAGEX', u32le(2000), u32le(body.length + 32), u32le(items.length), u32le(((1 << 31) | (header ? 1 << 29 : 0)) >>> 0), Buffer.alloc(8));
+  return B(footer(true), body, footer(false));
+};
+put('APE/dup-keys.mp3', B(mpeg(40), apeTag([['Title', 0, L1('First')], ['TITLE', 0, L1('Second')], ['Artist', 0, L1('Ape Artist')], ['Album', 0, L1('Ape Album')]])));
+put('APE/empty-front.mp3', B(mpeg(40), apeTag([['Title', 0, L1('Empty Front')], ['Album', 0, L1('Ape Album')], ['Cover Art (Front)', 1, Buffer.alloc(0)]])));
+put('APE/other-cover.mp3', B(mpeg(40), apeTag([['Title', 0, L1('Other Cover')], ['Album', 0, L1('Ape Album')], ['Cover Art (Other)', 1, L1('jpeg')]])));
+put('APE/locator.mp3', B(mpeg(40), apeTag([['Title', 0, L1('Locator')], ['Album', 0, L1('Ape Album')], ['Website', 2, L1('http://example.invalid')], ['Comment', 2, L1('a locator')]])));
+put('APE/empty-item-hides-id3v1.mp3', B(mpeg(40), apeTag([['Title', 0, Buffer.alloc(0)]]), id3v1Raw(L1('From ID3v1'), L1('2001'), L1(''), 0, 255)));
+
 // MP4 genres: a real AAC M4A from ffmpeg (moov last), with the items added at the end of its ilst.
 const FF = process.env.SONUS_TEST_FFMPEG || 'ffmpeg';
 mkdirSync(OUT, { recursive: true });
