@@ -762,8 +762,9 @@ likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Origi
 - **Only a copy is ever written.** `scan-copy` reads its source as `scan-compare` reads its input (above) and copies
   it with SQLite's backup API into a file it creates (`create_new`: never over an existing file), outside the source's
   folder, never named `navidrome.db`, and marks it (`sonus_scan_copy`, holding the copy's own resolved path).
-  `scan` refuses, before it writes anything: a file named `navidrome.db`; the database `ND_DBPATH`/`ND_DATAFOLDER`
-  give Navidrome; a database with a `-wal`, `-shm` or `-journal` beside it; one without the mark or whose mark names
+  `scan` refuses, before it writes anything: a file named `navidrome.db`; the database Navidrome is given
+  (`ND_DBPATH`/`ND_DATAFOLDER`, the gateway's settings, Navidrome's own config file and a `--config` file, their
+  `DataFolder`/`DbPath`); a database with a `-wal`, `-shm` or `-journal` beside it; one without the mark or whose mark names
   another path (a copy moved or restored elsewhere); a schema it does not know. It reads the mark through an
   immutable read-only handle, refuses a file with more than one name (Unix `nlink`), the same file as the live database
   or the copy's source (device and inode on Unix), and a copy beside a `navidrome.db`; then takes SQLite's exclusive lock

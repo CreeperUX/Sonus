@@ -256,6 +256,12 @@ fn other_names_schemas_and_marks_are_refused_too() {
     make_copy(&s.copy, &newer).unwrap();
     exec(&newer, "INSERT INTO goose_db_version (version_id, is_applied) VALUES (20990101000000, 1)");
     assert!(open_for_scan(&newer, &no_env).unwrap_err().contains("schema version 20990101000000"));
+    // a copy whose mark names it as its own source (the source is never scanned, under any name)
+    fs::create_dir_all(s.dir.join("own")).unwrap();
+    let own = s.dir.join("own").join("own.db");
+    make_copy(&s.copy, &own).unwrap();
+    exec(&own, &format!("UPDATE {MARKER_TABLE} SET source_path = '{}'", fs::canonicalize(&own).unwrap().to_string_lossy()));
+    assert!(open_for_scan(&own, &no_env).unwrap_err().contains("the database this copy was made from"));
     // a mark of two rows
     fs::create_dir_all(s.dir.join("two")).unwrap();
     let two = s.dir.join("two").join("two.db");
@@ -472,6 +478,26 @@ fn empty_folders_are_stored_then_collected_one_link_at_a_time() {
 }
 
 #[test]
+fn a_refused_scan_writes_nothing_not_even_the_mark() {
+    let s = setup("refused-unmarked");
+    let (db, music) = (s.copy.to_string_lossy().into_owned(), s.music.to_string_lossy().into_owned());
+    let toml = s.dir.join("navidrome.toml");
+    let before = fs::read(&s.copy).unwrap();
+    for (settings, refusal) in [("[Scanner]\nPurgeMissing = \"always\"\n", "PurgeMissing"), ("PlaylistsPath = \"lists/**\"\n", "PlaylistsPath")] {
+        fs::write(&toml, settings).unwrap();
+        let err = cli(&["--db", &db, "--music", &music, "--full", "--config", &toml.to_string_lossy()]).unwrap_err();
+        assert!(err.contains(refusal), "{err}");
+        assert_eq!(fs::read(&s.copy).unwrap(), before, "{refusal}: nothing written");
+    }
+    assert_eq!(read::<i64>(&s.copy, &format!("SELECT rust_scanned FROM {MARKER_TABLE}")), 0);
+    // an empty variable Navidrome would take as unset (the file's value standing) is refused
+    let env = |k: &str| (k == "ND_PLAYLISTSPATH").then(String::new);
+    let err = cli_env(&["--db", &db, "--music", &music, "--full"], &env).unwrap_err();
+    assert!(err.contains("ND_PLAYLISTSPATH is set but empty"), "{err}");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
 fn purging_missing_tracks_is_refused_for_now() {
     let s = setup("purge");
     let cfg = ScannerConfig { purge_missing: "always".into(), ..ScannerConfig::default() };
@@ -552,7 +578,13 @@ fn a_file_that_cannot_be_read_keeps_its_row_and_the_command_says_so() {
     put(&s.music, "Bob/Second/broken.flac", b"still not a flac file");
     let out = cli(&["--db", &a[0], "--music", &a[1], "--full"]).unwrap();
     assert_eq!(out.1, 2, "{}", out.0);
-    assert!(out.0.contains("changed and could not be read"), "{}", out.0);
+    assert!(out.0.contains("broken.flac: its size or modification time is not its row's"), "{}", out.0);
+    // a row marked missing: its time is the scan's that marked it, so whether the file changed cannot be told
+    put(&s.music, "Bob/Second/broken.flac", b"not a flac file");
+    exec(db, "UPDATE media_file SET missing = 1 WHERE id = 'broken0000000000000001'");
+    let out = cli(&["--db", &a[0], "--music", &a[1], "--full"]).unwrap();
+    assert_eq!(out.1, 2, "{}", out.0);
+    assert!(out.0.contains("broken.flac: its row is marked missing"), "{}", out.0);
     fs::remove_dir_all(&s.dir).ok();
 }
 
@@ -627,6 +659,11 @@ fn the_command_refuses_another_music_folder_and_other_pid_settings() {
     let env = move |k: &str| (k == "ND_CONFIGFILE").then(|| file.clone());
     let err = cli_env(&["--db", &db, "--music", &music, "--full"], &env).unwrap_err();
     assert!(err.contains("not a .toml file"), "{err}");
+    // the database a --config file names as Navidrome's is refused
+    fs::write(&toml, format!("DbPath = '{db}'\n")).unwrap();
+    let err = cli(&["--db", &db, "--music", &music, "--full", "--config", &toml.to_string_lossy()]).unwrap_err();
+    assert!(err.contains("Navidrome is given"), "{err}");
+    fs::write(&toml, "PlaylistsPath = \"playlists/**\"\n").unwrap();
     // without --config, Navidrome's own file (ND_CONFIGFILE) is read
     let file = toml.to_string_lossy().into_owned();
     let env = move |k: &str| (k == "ND_CONFIGFILE").then(|| file.clone());
@@ -661,15 +698,11 @@ fn a_scan_in_another_timezone_than_gos_is_refused() {
     let other = chrono::FixedOffset::east_opt(here + 3600).unwrap();
     let text = sonus_server::gotime::format(&at.with_timezone(&other));
     exec(&s.copy, &format!("UPDATE library SET last_scan_at = '{text}'"));
-    let mut conn = open_for_scan(&s.copy, &no_env).unwrap();
-    let err = full_scan(
-        &mut conn,
-        &FullScanOptions { music: &s.music, cfg: &ScannerConfig::default(), threads: 1, go_reads_dff: false, folder_hashes_from_go: false },
-    )
-    .unwrap_err();
+    let before = fs::read(&s.copy).unwrap();
+    let err = cli(&["--db", &s.copy.to_string_lossy(), "--music", &s.music.to_string_lossy(), "--full"]).unwrap_err();
     assert!(err.contains("timezone"), "{err}");
-    drop(conn);
-    assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM media_file"), 0, "refused before anything was written");
+    assert_eq!(fs::read(&s.copy).unwrap(), before, "refused before anything was written, the mark included");
+    assert_eq!(read::<i64>(&s.copy, &format!("SELECT rust_scanned FROM {MARKER_TABLE}")), 0);
     let same = sonus_server::gotime::format(&at.with_timezone(&chrono::FixedOffset::east_opt(here).unwrap()));
     exec(&s.copy, &format!("UPDATE library SET last_scan_at = '{same}'"));
     scan(&s);
@@ -730,6 +763,11 @@ fn a_new_file_that_cannot_be_read_exits_1_unless_go_read_its_folder_as_it_is() {
     for _ in 0..2 {
         let out = cli(&["--db", &db, "--music", &music, "--full"]).unwrap();
         assert_eq!(out.1, 1, "the folder's hash is this scan's own: {}", out.0);
+        assert!(
+            out.0.contains("settings: PID.Track=") && out.0.contains("Scanner.PurgeMissing=\"never\"") && out.0.contains("PlaylistsPath=\"\""),
+            "{}",
+            out.0
+        );
         assert!(out.0.contains("Bob/Second/new.flac: a new file that could not be read"), "{}", out.0);
     }
     // a copy of it is still one whose hashes a Rust scan wrote

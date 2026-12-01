@@ -158,16 +158,21 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
             "the database has {dff_rows} DFF tracks, so its Navidrome reads .dff (decision 7): pass --go-reads-dff, or they would be marked missing"
         ));
     }
+    // every refusal before the mark is taken: a refused scan writes nothing
+    super::write::check_before_scan(&conn, &cfg)?;
     let folder_hashes_from_go = take_folder_hashes_from_go(&conn)?;
     let report = full_scan(&mut conn, &FullScanOptions { music: &music, cfg: &cfg, threads, go_reads_dff, folder_hashes_from_go })?;
     conn.close().map_err(|(_, e)| format!("close {}: {e}", db.display()))?;
     let config_line = config.as_ref().map_or_else(|| "none (defaults and ND_* variables)".to_string(), |c| c.display().to_string());
+    let settings = cfg.summary();
     let out = if json_mode {
         let mut v = report_json(&report);
         v["config"] = json!(config.as_ref().map(|c| c.display().to_string()));
+        v["settings"] = settings.iter().map(|(k, val)| ((*k).to_string(), json!(val))).collect::<serde_json::Map<_, _>>().into();
         serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
     } else {
-        format!("Navidrome config: {config_line}\n{}", report_text(&report))
+        let settings = settings.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+        format!("Navidrome config: {config_line}\nsettings: {settings}\n{}", report_text(&report))
     };
     let code = if !report.failed_changed.is_empty() {
         2
@@ -226,7 +231,7 @@ fn report_text(r: &FullScanReport) -> String {
         }
     }
     if !r.failed_changed.is_empty() {
-        s.push_str(&format!("files the database has a row for that changed and could not be read (rows now stale): {}\n", r.failed_changed.len()));
+        s.push_str(&format!("files the database has a row for that could not be read and do not match it (exit 2): {}\n", r.failed_changed.len()));
         for p in &r.failed_changed {
             s.push_str(&format!("  {p}\n"));
         }

@@ -30,7 +30,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDateTime, Offset, TimeZone, Utc};
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
 
@@ -202,27 +202,76 @@ enum Class {
     Value(String),
 }
 
-/// The written form of a time without its digits (fractional seconds of any length as one mark), and its offset: Go
-/// compares these columns as text, so two stamps must share both, not only fall in the window.
-fn stamp_shape(cell: &str) -> (String, String) {
+/// Where a stamp's offset starts (`+hh:mm`, `-hhmm`, `Z`), if it has one.
+fn offset_start(text: &str) -> Option<usize> {
+    if text.ends_with('Z') {
+        return Some(text.len() - 1);
+    }
+    text.rfind(['+', '-']).filter(|at| *at > 10)
+}
+
+/// A stamp's offset in seconds east of UTC.
+fn stamp_offset(text: &str) -> Option<i32> {
+    let off = &text[offset_start(text)?..];
+    if off == "Z" {
+        return Some(0);
+    }
+    let sign = if off.starts_with('-') { -1 } else { 1 };
+    let digits: String = off[1..].chars().filter(char::is_ascii_digit).collect();
+    let (h, m) = (digits.get(..2)?.parse::<i32>().ok()?, digits.get(2..4).map_or(Some(0), |m| m.parse::<i32>().ok())?);
+    Some(sign * (h * 3600 + m * 60))
+}
+
+/// The written form of a time: its digits, its fraction (go-sqlite3 writes none for a whole second) and its offset's
+/// value aside. Go compares these columns as text, so two stamps must share it, not only fall in the window.
+fn stamp_shape(cell: &str) -> String {
     let text = cell.get(2..).unwrap_or("");
-    let offset = text
-        .rfind(['+', '-'])
-        .filter(|at| *at > 10)
-        .map_or_else(|| if text.ends_with('Z') { "Z".to_string() } else { String::new() }, |at| text[at..].to_string());
+    let (body, offset) = offset_start(text).map_or((text, ""), |at| (&text[..at], &text[at..]));
     let mut shape = String::with_capacity(text.len());
     let mut in_fraction = false;
-    for c in text.chars() {
+    for c in body.chars() {
         if c == '.' {
             in_fraction = true;
-            shape.push_str(".f");
         } else if in_fraction && c.is_ascii_digit() {
         } else {
             in_fraction = false;
             shape.push(if c.is_ascii_digit() { '9' } else { c });
         }
     }
-    (shape, offset)
+    shape.push_str(&match offset {
+        "" | "Z" => offset.to_string(),
+        o if o.contains(':') => "±99:99".to_string(),
+        _ => "±9999".to_string(),
+    });
+    shape
+}
+
+/// The offset this process's time zone gives at a UTC instant, in seconds east of UTC.
+fn local_offset(at: &NaiveDateTime) -> i32 {
+    Local.offset_from_utc_datetime(at).fix().local_minus_utc()
+}
+
+/// Whether a stamp's offset is the one `zone` gives at its instant: what Go, writing `time.Now()` in that zone, writes.
+fn offset_of_its_zone(cell: &str, zone: &dyn Fn(&NaiveDateTime) -> i32) -> bool {
+    let text = cell.get(2..).unwrap_or("");
+    parse_any(text).zip(stamp_offset(text)).is_some_and(|(at, off)| zone(&at.naive_utc()) == off)
+}
+
+/// Whether two stamps of a column are written alike: the same form ([`stamp_shape`]) and offsets Go writes: the zone's
+/// at each stamp's instant (Go writes `time.Now()` in its zone, so across a daylight-saving change the offset changes
+/// too), or one other offset kept (a column Go writes in UTC). Two copies' stamps (`Pair`) both follow the zone or both
+/// keep the same other offset; a rescan's stamp (`Before`) follows the zone, or keeps the old one's other offset. Run
+/// the comparison in the scans' time zone.
+fn written_alike(mode: Mode, old: &str, new: &str, zone: &dyn Fn(&NaiveDateTime) -> i32) -> bool {
+    if stamp_shape(old) != stamp_shape(new) {
+        return false;
+    }
+    let same_offset = stamp_offset(old.get(2..).unwrap_or("")) == stamp_offset(new.get(2..).unwrap_or(""));
+    let (old_zoned, new_zoned) = (offset_of_its_zone(old, zone), offset_of_its_zone(new, zone));
+    match mode {
+        Mode::Pair => (old_zoned && new_zoned) || (same_offset && !old_zoned && !new_zoned),
+        Mode::Before => new_zoned || (same_offset && !old_zoned),
+    }
 }
 
 fn class(value: &str, source: Option<&String>, window: Option<(DateTime<Utc>, DateTime<Utc>)>) -> Class {
@@ -483,12 +532,12 @@ fn compare_table(
                     let stamped = match mode {
                         Mode::Pair => {
                             let (a, b) = (class(lc, source_cell, lw), class(rc, source_cell, rw));
-                            a == b && a == Class::Stamped && stamp_shape(lc) == stamp_shape(rc)
+                            a == b && a == Class::Stamped && written_alike(mode, lc, rc, &local_offset)
                         }
-                        // the old value's shape when it was a time Go wrote (not a column default never set)
+                        // the old value's form when it was a time Go wrote (not a column default never set)
                         Mode::Before => {
                             class(rc, Some(lc), rw) == Class::Stamped
-                                && (lc.get(2..).and_then(parse_any).is_none_or(|t| t.timestamp() <= 0) || stamp_shape(lc) == stamp_shape(rc))
+                                && (lc.get(2..).and_then(parse_any).is_none_or(|t| t.timestamp() <= 0) || written_alike(mode, lc, rc, &local_offset))
                         }
                     };
                     if stamped {
@@ -704,10 +753,30 @@ mod tests {
     }
 
     #[test]
-    fn stamps_must_keep_gos_shape_and_offset() {
-        assert_eq!(stamp_shape("t:2026-12-01 10:00:00.1234567+01:00"), stamp_shape("t:2026-12-01 11:59:59.12+01:00"));
-        assert_ne!(stamp_shape("t:2026-12-01 10:00:00+01:00"), stamp_shape("t:2026-12-01 09:00:00+00:00"));
-        assert_ne!(stamp_shape("t:2026-12-01 10:00:00+01:00"), stamp_shape("t:2026-12-01T10:00:00+01:00"));
+    fn stamps_must_keep_gos_form_and_offset() {
+        let cet = |_: &NaiveDateTime| 3600;
+        assert!(written_alike(Mode::Pair, "t:2026-12-01 10:00:00.1234567+01:00", "t:2026-12-01 11:59:59.12+01:00", &cet));
+        assert!(!written_alike(Mode::Pair, "t:2026-12-01 10:00:00+01:00", "t:2026-12-01 09:00:00+00:00", &cet), "another offset");
+        assert!(!written_alike(Mode::Pair, "t:2026-12-01 10:00:00+01:00", "t:2026-12-01T10:00:00+01:00", &cet), "another form");
+        assert!(written_alike(Mode::Pair, "t:2026-12-01 10:00:00+01:00", "t:2026-12-01 10:00:00.5+01:00", &cet), "a whole second has no fraction");
+        assert!(written_alike(Mode::Before, "t:2026-11-01 10:00:00+00:00", "t:2026-12-01 10:00:00+00:00", &cet), "a column Go writes in UTC");
+        assert!(!written_alike(Mode::Before, "t:2026-11-01 10:00:00+01:00", "t:2026-12-01 10:00:00+00:00", &cet), "a local one written in UTC");
+        assert_eq!(stamp_offset("2026-12-01T10:00:00Z"), Some(0));
+        assert_eq!(stamp_offset("2026-12-01 10:00:00-05:30"), Some(-19800));
+    }
+
+    #[test]
+    fn stamps_follow_the_zone_across_a_daylight_saving_change() {
+        // a zone at +02:00 from 29 March 01:00 UTC to 25 October 01:00 UTC 2026, +01:00 otherwise
+        let at = |m, d| chrono::NaiveDate::from_ymd_opt(2026, m, d).unwrap().and_hms_opt(1, 0, 0).unwrap();
+        let (spring, autumn) = (at(3, 29), at(10, 25));
+        let zone = move |t: &NaiveDateTime| if *t >= spring && *t < autumn { 7200 } else { 3600 };
+        // a folder stamped in summer, rescanned in winter
+        assert!(written_alike(Mode::Before, "t:2026-07-01 12:00:00.5+02:00", "t:2026-12-01 12:00:00.25+01:00", &zone));
+        assert!(!written_alike(Mode::Before, "t:2026-07-01 12:00:00.5+02:00", "t:2026-12-01 13:00:00.25+02:00", &zone), "summer time in winter");
+        // two copies scanned on either side of the change (00:59:59 UTC in summer, 01:00:00 UTC in winter)
+        assert!(written_alike(Mode::Pair, "t:2026-10-25 02:59:59.9+02:00", "t:2026-10-25 02:00:00.1+01:00", &zone));
+        assert!(!written_alike(Mode::Pair, "t:2026-10-25 02:59:59.9+02:00", "t:2026-10-25 03:00:00.1+02:00", &zone), "summer time after the change");
     }
 
     #[test]
