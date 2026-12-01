@@ -186,6 +186,8 @@ test('deleting missing files leaves the Rust server\'s database as Navidrome lea
     method: 'POST', headers: { 'X-ND-Authorization': `Bearer ${rustToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
   await Promise.all([settled(fileA), settled(fileB)]);
+  // still there once both servers are up and settled: only the deletes below can clean it up
+  for (const copy of [copyA, copyB]) assert.deepEqual(cleanedUp(copy.folder, songs), before, 'nothing cleaned up before the deletes');
   const since = Date.now();
 
   // 1. by id: two missing songs, and one that is there (which stays)

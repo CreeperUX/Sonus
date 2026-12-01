@@ -1954,14 +1954,41 @@ async fn every_missing_file_delete_waits_for_a_scan_and_takes_the_admins_code() 
     let (status, _, _) = w.send(delete_one("nope", Some(code.clone()))).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "no such song");
 
-    // with the code: the one in the header, and the ones the refusals above did not spend
-    let (status, _, _) = w.send(delete_one("m-1", Some(early))).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "the code the scan's refusal did not spend, in X-Sonus-OTP");
+    // a DELETE's body refused (a field it does not take, not JSON, too large): the code in it is not spent
+    let delete_with_body = |content_type: &str, body: String| {
+        Request::builder()
+            .method(Method::DELETE)
+            .uri("/sonus/v1/missing/m-1")
+            .header("X-ND-Authorization", format!("Bearer {root}"))
+            .header(header::CONTENT_TYPE, content_type)
+            .body(full(body))
+            .unwrap()
+    };
+    for (request, want) in [
+        (delete_with_body("application/json", json!({ "code": early, "force": true }).to_string()), StatusCode::BAD_REQUEST),
+        (delete_with_body("text/plain", json!({ "code": early }).to_string()), StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        (delete_with_body("application/json", json!({ "code": early, "pad": "x".repeat(admin::MAX_BODY_BYTES) }).to_string()), StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        assert_eq!(w.send(request).await.0, want);
+    }
+    assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2);
+
+    // with the code: in a DELETE's body, and the ones the refusals above did not spend; in X-Sonus-OTP for a POST
+    let (status, _, _) = w.send(delete_with_body("application/json", json!({ "code": early }).to_string())).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "the code the scan's and the bodies' refusals did not spend, in the body");
     let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "ids": ["m-2"], "code": code })), &root).await;
     assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(1)), "the code the bad requests did not spend: {res}");
     let last = codes.pop().unwrap();
-    let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "all": true, "code": last })), &root).await;
-    assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(0)));
+    let all = Request::builder()
+        .method(Method::POST)
+        .uri("/sonus/v1/missing/delete")
+        .header("X-ND-Authorization", format!("Bearer {root}"))
+        .header("X-Sonus-OTP", last)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(full(json!({ "all": true }).to_string()))
+        .unwrap();
+    let (status, _, res) = w.send(all).await;
+    assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(0)), "{res}");
     assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 0);
     assert_eq!(w.reached.load(Ordering::SeqCst), 0);
 }

@@ -1444,7 +1444,7 @@ impl Admin {
 
     /// `DELETE /missing/{id}`: 404 when it is not a missing file; the acting admin's own code (`X-Sonus-OTP`, or a
     /// body `{ code }`), as every missing-file delete takes (the owner's decision, 2026-12-01, as decision 5), checked
-    /// last: after the body, the target and the scan.
+    /// last: after the body, the scan and the target.
     async fn missing_delete_one(self: &Arc<Self>, actor: User, id: String, sent: Sent) -> Reply {
         let map = match sent.optional_json_object() {
             Ok(map) => map,
@@ -1455,22 +1455,20 @@ impl Admin {
                 return reply;
             }
         }
-        let (db, target) = (self.db.clone(), id.clone());
-        let is_missing = tokio::task::spawn_blocking(move || {
-            db.read_blocking(|conn| conn.query_row("SELECT EXISTS(SELECT 1 FROM media_file WHERE id = ?1 AND missing = 1)", [&target], |r| r.get::<_, bool>(0)))
-        })
-        .await;
-        match is_missing {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => return err(StatusCode::NOT_FOUND, "not_found", "Missing file not found"),
-            Ok(Err(e)) => return fault_err(Fault::Db(e)),
-            Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"),
-        }
         if let Err(reply) = self.no_scan_running().await {
             return reply;
         }
         let admin = self.clone();
         blocking(move || {
+            // the target, looked at right before the code (not before the scan check's round trip to Navidrome)
+            let is_missing = admin
+                .db
+                .read_blocking(|conn| conn.query_row("SELECT EXISTS(SELECT 1 FROM media_file WHERE id = ?1 AND missing = 1)", [&id], |r| r.get::<_, bool>(0)));
+            match is_missing {
+                Ok(true) => {}
+                Ok(false) => return err(StatusCode::NOT_FOUND, "not_found", "Missing file not found"),
+                Err(e) => return fault_err(Fault::Db(e)),
+            }
             if let Err(reply) = admin.require_code(&actor, &sent, map.as_ref()) {
                 return reply;
             }
@@ -1489,7 +1487,8 @@ impl Admin {
 
     /// `POST /missing/delete`: `{ all: true }` or `{ ids: [...] }` (at most 500), answered with how many went. Every
     /// missing-file delete takes the acting admin's own code (`code`, or `X-Sonus-OTP`; the owner's decision, 2026-12-01,
-    /// as decision 5), checked last: after the body and the scan.
+    /// as decision 5), checked last: after the body and the scan. Ids that name no missing file are not refused: the
+    /// code is taken and the clean-up runs, answered `{ deleted: 0 }` (as Navidrome's `DELETE /api/missing?id=`).
     async fn missing_delete_many(self: &Arc<Self>, actor: User, sent: Sent) -> Reply {
         let map = match sent.json_object() {
             Ok(map) => map,
