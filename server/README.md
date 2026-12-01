@@ -858,7 +858,7 @@ image):
 
 ```sh
 sonus-server scan-compare --db <copy-of-navidrome.db> --music <music-dir> [--config <navidrome.toml>] [--json]
-    [--go-formats-only | --with-tak-tta] [--go-reads-dff] [--allow-stale-codec] [--lenient] [--keep-temp-db <new-file>]
+    [--go-formats-only | --with-tak-tta] [--go-reads-dff] [--lenient] [--keep-temp-db <new-file>]
 sonus-server inspect-tags <audio-file> [--config <navidrome.toml>] [--rel-path <relative/path>]
 ```
 
@@ -868,20 +868,25 @@ sonus-server inspect-tags <audio-file> [--config <navidrome.toml>] [--rel-path <
 - **`scan-compare`**: walks `--music` read-only, extracts tags in parallel, maps metadata and Option A deterministic
   IDs, writes the result to an isolated temporary SQLite database, and compares it table by table, row by row, and
   column by column against `--db` (opened strictly read-only without creating `-wal`/`-shm` sidecars in the input
-  directory). No tolerances: durations, bit rates, bit depths, folder hashes and file timestamps must be what the
-  frozen Go wrote.
+  directory). No tolerances: durations, bit rates, bit depths, codecs, folder hashes and file timestamps must be what
+  the frozen Go wrote.
+  - **Insert-only times are Go's** (`docs/scanner.md` §4.3, owner decision 9): Go writes `media_file.birth_time` and
+    `created_at` only when it first inserts a track, so for every track Go's database has (matched by library and
+    path, as Go's own upsert matches it) the Rust result carries Go's two values over verbatim, and computes them only
+    for tracks new to Go. Both columns compare exactly. An album's `created_at` is insert-only too: for every album
+    Go has (by id) Go's stored value is carried over; only an album new to Go gets it derived as Go derives it, the
+    oldest birth time (Go's zero time skipped) in the album's folder whose tracks Go stored first (tracks Go has before
+    new ones, then the earliest `created_at`, then walk order). The derivation also runs for albums Go has, and where
+    it differs from the stored value the report counts and lists the album without failing.
   - **Strict by default**: exits `0` only when every difference is on the allow-list (`compare.rs::ALLOW_LIST`: a
-    table, a column and a cause, checked per row: rows and aggregates that only files Go never imports (DFF) add; a
-    birth time the filesystem does not keep (Go's must be within minutes of its row's `created_at`) or a file
-    replaced since Go stored it (Go never updates `birth_time`/`created_at`); an album's `created_at` that is the
-    oldest birth time Go stored for one of its folders). An empty Go `codec` on a row older than Go's codec
-    migration (`goose_db_version`) is accepted only with `--allow-stale-codec`, until the owner decides the list,
-    and never when Go's last scan was a full one that began after the migration (`property`) or Go re-read the
-    file's folder since (an older track there has a codec). `1` otherwise, and always when reading a file
-    panicked; `2` when it could not compare. `--lenient` restores the step-1 rule (only ID and row differences
-    fail); `--strict` is accepted and changes nothing. The report counts the audio files by extension, the other
-    files (neither audio, image nor playlist) by extension, and the birth times accepted as replaced since import
-    (also on the verdict line). Text Go stored as bytes that are not UTF-8 (Linux file names) is read lossily.
+    table, a column and a cause, checked per row), which holds only what files Go never imports (DFF) add: their
+    rows, and aggregates that without them equal Go's value. Nothing about a track Go has is excused, its codec
+    included: against a real library, compare a copy of the database the frozen Go has just fully rescanned
+    (`docs/scanner.md` §4.7), which rewrites the codec of rows older than Go's codec column. `1` otherwise, and
+    always when reading a file panicked; `2` when it could not compare. `--lenient` restores the step-1 rule (only ID
+    and row differences fail); `--strict` is accepted and changes nothing. The report counts the audio files by
+    extension, the other files (neither audio, image nor playlist) by extension, and the tracks whose times were
+    carried from Go or computed. Text Go stored as bytes that are not UTF-8 (Linux file names) is read lossily.
   - **Formats**: Go's `mime_types.yaml` list plus `.dff` (`.tak` is counted in its folder but, as in Go, not
     imported). `--go-formats-only` walks exactly Go's list, so a run can require zero differences; `--with-tak-tta`
     imports `.tak` and walks `.tta` (not decided yet, off by default); `--go-reads-dff` compares with a Go that reads
