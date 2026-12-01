@@ -148,16 +148,17 @@ async fn bodies_to_navidromes_api_are_bounded_as_navidrome_bounds_them() {
     }
     assert!(requests.try_recv().is_err(), "none of them reached Navidrome");
 
-    // without a declared length, the body is cut off at the limit and the request refused
+    // without a declared length, the body is cut off at the limit and the request refused. Exactly the limit and a byte
+    // are sent, all of which the gateway reads, and the body is held open until the answer: bytes still on their way
+    // when the gateway closes would have the connection reset before the answer is read (Windows)
     let (chunks, body) = channel_body();
     let response = tokio::spawn(send(gw, Request::put("/api/queue").header(header::HOST, "h").body(body).unwrap()));
-    for _ in 0..5 {
-        if chunks.send(Bytes::from(vec![b'1'; 1 << 20])).await.is_err() {
-            break; // the gateway stopped reading
-        }
+    for _ in 0..4 {
+        within("sending a piece", chunks.send(Bytes::from(vec![b'1'; 1 << 20]))).await.unwrap();
     }
-    drop(chunks);
+    within("sending the byte too many", chunks.send(Bytes::from_static(b"1"))).await.unwrap();
     assert_eq!(within("the response", response).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+    drop(chunks);
     while requests.try_recv().is_ok() {}
 
     // uploads have limits of their own in Navidrome, and other parts of the server are not bounded here
