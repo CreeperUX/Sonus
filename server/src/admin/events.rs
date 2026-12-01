@@ -125,6 +125,8 @@ pub struct Sources {
     pub scan: Option<Arc<dyn ScanController>>,
     pub now_playing: Option<Arc<NowPlaying>>,
     pub version: String,
+    /// `SONUS_RETIRE_LEGACY_UI`, for the first word (`serverInfo`).
+    pub legacy_retired: bool,
 }
 
 /// One server-sent event.
@@ -192,7 +194,7 @@ async fn run(sources: Sources, watcher: Watcher, slot: Slot, tx: mpsc::Sender<By
         Some(scan) => scan.status().await.ok().and_then(|s| serde_json::to_value(s).ok()).unwrap_or(Value::Null),
         None => Value::Null,
     };
-    let info = json!({ "version": sources.version, "legacyRetired": false, "scan": scan_status, "nowPlayingCount": playing_count });
+    let info = json!({ "version": sources.version, "legacyRetired": sources.legacy_retired, "scan": scan_status, "nowPlayingCount": playing_count });
     if !put(&tx, frame("serverInfo", &info)).await {
         return;
     }

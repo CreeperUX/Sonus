@@ -656,6 +656,25 @@ pub trait ScanController: Send + Sync {
 
 退役后，旧界面的 Service Worker（作用域 `/app/`）还留在浏览器里。它先走网络，`/app/` 的 302 照样有效，影响很小。
 
+### 8.3 6d 的实现说明（2026-12-01）
+
+第 7、8 节照做。下面是文档没写到、实现时定下的细节（都是技术细节，不是主人的决定）。代码在 `server/src/web.rs`，说明见 `server/README.md` 的 “The web client” 和 `server/SECURITY.md`。
+
+- **图标**：网页引用的 `./assets/icon-*.png` 在仓库根目录的 `assets/`，不在 `web/` 里。
+  - 镜像把它们复制到 `/app/web/assets/`。
+  - 直接用仓库里的 `web/` 当 `SONUS_WEB_DIR` 时，用旁边的 `assets/`。
+- **只伺服这些类型**：`html js css json svg png ico` 和字体。`vendor/` 里的 `README.md`、`.ts`、`VERSION` 等不对外。
+- **没有斜杠的基础路径**：`{base_path}`（例如 `/music`）302 跳到 `{base_path}/`。
+- **frame-ancestors 跟着 `HTTPHeaders.FrameOptions`**：`DENY` 对应 `'none'`，`SAMEORIGIN` 对应 `'self'`；没设就不发。这样两个头不会互相打架。
+- **启动时报错退出**：
+  - `SONUS_WEB_DIR` 指的文件夹里没有 `index.html`；
+  - `SONUS_RETIRE_LEGACY_UI=true`，但没有网页可伺服。否则 `/app/` 会把浏览器送到 Navidrome 的 `/`，又被送回 `/app/`，来回跳。
+- **批准链接**：`verificationPath` 从 6d 起是 `{base_path}/#/device?code=…`（决定 2）。没伺服网页时（例如开发时直接 `cargo run`），Navidrome 把 `/` 跳到 `/app/`，浏览器保留 `#/device`，落到旧界面的批准页，所以照样能用。
+- **测试**：
+  - `server/tests/web.rs`（路径、缓存头、安全头、退役开关）；
+  - `tools/contract/web-served.test.mjs`：在冻结的 Go 前面真的跑起来，用无头浏览器在同源下登录、播放、进管理区，确认没有 CSP 拦截；
+  - 镜像的冒烟测试 `server/ci/smoke.sh`。
+
 ---
 
 ## 9. 分步实施、安全与测试计划

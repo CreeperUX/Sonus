@@ -433,14 +433,14 @@ fn policy_str(policy: TwoFactor) -> &'static str {
 
 // ---------------------------------------------------------------- bootstrap & me
 
-pub fn bootstrap(db: &Db, policy: TwoFactor, enable_user_editing: bool) -> Result<BootstrapInfo, UserError> {
+pub fn bootstrap(db: &Db, policy: TwoFactor, enable_user_editing: bool, legacy_retired: bool) -> Result<BootstrapInfo, UserError> {
     let count: i64 = db.read_blocking(|conn| conn.query_row("SELECT count(*) FROM user", [], |r| r.get(0)))?;
     Ok(BootstrapInfo {
         first_time: count == 0,
         version: crate::version(),
         two_factor_mode: policy_str(policy),
         allow_user_editing: enable_user_editing,
-        legacy_retired: false,
+        legacy_retired,
     })
 }
 

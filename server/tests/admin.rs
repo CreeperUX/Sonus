@@ -47,6 +47,8 @@ struct Options {
     auto_login: &'static str,
     /// No scan control (as `startup::local` without its extras).
     no_scan_control: bool,
+    /// `SONUS_RETIRE_LEGACY_UI` on, and the web client served (what the pages are told).
+    retired_and_serving: bool,
 }
 
 impl Default for Options {
@@ -63,6 +65,7 @@ impl Default for Options {
             trusted_proxy: false,
             auto_login: "",
             no_scan_control: false,
+            retired_and_serving: false,
         }
     }
 }
@@ -240,6 +243,8 @@ async fn world(options: Options) -> World {
                 Seen { name: "SONUS_R2_SECRET_ACCESS_KEY", value: None, source: Source::Environment },
                 Seen { name: "scanner.schedule", value: None, source: Source::Default },
             ],
+            legacy_retired: options.retired_and_serving,
+            web_serving: options.retired_and_serving,
             ..Facts::default()
         },
         tag_mappings: None,
@@ -1719,6 +1724,13 @@ async fn the_overview_and_settings_say_what_they_should_and_no_secret() {
     assert_eq!(status, StatusCode::OK, "{system}");
     assert_eq!(system["version"], sonus_server::version());
     assert_eq!((system["mode"].as_str(), system["legacyRetired"].as_bool(), system["webServing"].as_bool()), (Some("gateway"), Some(false), Some(false)));
+    // with the web client served and the old interface retired (web.rs), the pages are told so
+    let retired = world(Options { policy: TwoFactor::Optional, retired_and_serving: true, ..Options::default() }).await;
+    let token = retired.token_for("root", "toor").await;
+    let (_, _, system) = retired.call(Method::GET, "/system", None, &token).await;
+    assert_eq!((system["legacyRetired"].as_bool(), system["webServing"].as_bool()), (Some(true), Some(true)), "{system}");
+    let (_, _, boot) = retired.call(Method::GET, "/bootstrap", None, "").await;
+    assert_eq!(boot["legacyRetired"], true, "the admin area hides its link to the old interface");
     assert_eq!(system["stats"], json!({ "users": 2, "songs": 2, "albums": 2, "artists": 0, "playlists": 3, "missingFiles": 2, "players": 2 }));
     assert_eq!(system["scan"]["folderCount"], 2, "from Navidrome");
     assert_eq!(

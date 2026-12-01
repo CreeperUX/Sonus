@@ -1,0 +1,251 @@
+//! The web client served by the gateway (`web.rs`, docs/sonus-admin.md 7 and 8): its files with their caching and
+//! security headers, the paths that never reach a file, the switch that retires Navidrome's own interface, and that
+//! nothing else changes (Navidrome's paths still reach it).
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use common::*;
+use hyper::header::{self, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode};
+use sonus_server::web::Web;
+
+static FOLDERS: AtomicUsize = AtomicUsize::new(0);
+
+/// A web client's folder as the image has it (`index.html`, `src/`, `vendor/`, `assets/`), beside a file it must
+/// never serve. `icons_beside`: the icons in an `assets/` next to the folder instead, as in a checkout.
+fn folder(icons_beside: bool) -> PathBuf {
+    let top = std::env::temp_dir().join(format!("sonus-web-test-{}-{}", std::process::id(), FOLDERS.fetch_add(1, Ordering::Relaxed)));
+    let web = top.join("web");
+    for dir in ["src/views", "vendor/kit", "src/.hidden"] {
+        std::fs::create_dir_all(web.join(dir)).unwrap();
+    }
+    std::fs::write(web.join("index.html"), "<!doctype html><title>Sonus</title>").unwrap();
+    std::fs::write(web.join("config.js"), "window.SONUS_CONFIG = { server: '', base: '' };").unwrap();
+    std::fs::write(web.join("src/app.js"), "export const app = 1;\n").unwrap();
+    std::fs::write(web.join("src/views/home.js"), "export const home = 1;\n").unwrap();
+    std::fs::write(web.join("src/.env"), "SECRET=1").unwrap();
+    std::fs::write(web.join("src/.hidden/x.js"), "hidden").unwrap();
+    std::fs::write(web.join("vendor/kit/ui.css"), "body{}").unwrap();
+    std::fs::write(web.join("vendor/kit/README.md"), "notes").unwrap();
+    let icons = if icons_beside { top.join("assets") } else { web.join("assets") };
+    std::fs::create_dir_all(&icons).unwrap();
+    std::fs::write(icons.join("icon-32.png"), [0x89, b'P', b'N', b'G']).unwrap();
+    std::fs::write(top.join("secret.txt"), "never served").unwrap();
+    web
+}
+
+/// A fake Navidrome that says so, and the paths it was asked for.
+async fn navidrome() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let addr = upstream(move |req: Request<hyper::body::Incoming>| {
+        let log = log.clone();
+        async move {
+            log.lock().unwrap().push(req.uri().path().to_string());
+            Response::new(full("from navidrome"))
+        }
+    })
+    .await;
+    (addr, seen)
+}
+
+async fn served(dir: &Path, base: &str, frame: &str, retired: bool) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let (nd, seen) = navidrome().await;
+    let web = Web::open(dir, base, frame, retired).unwrap();
+    let (gw, _) = gateway_with(nd, GatewaySetup { base_path: base, ..GatewaySetup::default() }, move |g| g.set_web(web)).await;
+    (gw, seen)
+}
+
+async fn ask(gw: std::net::SocketAddr, method: Method, path: &str, headers: &[(&str, &str)]) -> (StatusCode, hyper::HeaderMap, String) {
+    let mut req = Request::builder().method(method).uri(path).header(header::HOST, "music.example");
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let response = send(gw, req.body(empty()).unwrap()).await;
+    let (parts, body) = response.into_parts();
+    (parts.status, parts.headers, String::from_utf8_lossy(&body_bytes(body).await).into_owned())
+}
+
+#[tokio::test]
+async fn the_page_and_its_files_with_their_caching_and_security_headers() {
+    let dir = folder(false);
+    let (gw, seen) = served(&dir, "", "DENY", false).await;
+
+    let (status, headers, body) = ask(gw, Method::GET, "/", &[]).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "<!doctype html><title>Sonus</title>"));
+    assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+    let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    for rule in [
+        "default-src 'self'",
+        "script-src 'self'",
+        "object-src 'none'",
+        "base-uri 'self'",
+        "frame-ancestors 'none'",
+        "connect-src 'self' ws: wss: https:",
+        "media-src 'self' blob: https:",
+        "img-src 'self' data: blob:",
+    ] {
+        assert!(csp.contains(rule), "{rule} in {csp}");
+    }
+    let etag = headers[header::ETAG].to_str().unwrap().to_string();
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "a strong ETag: {etag}");
+    assert_eq!(ask(gw, Method::GET, "/index.html", &[]).await.2, "<!doctype html><title>Sonus</title>");
+
+    // unchanged: 304, nothing sent again
+    let (status, headers, body) = ask(gw, Method::GET, "/", &[("if-none-match", &etag)]).await;
+    assert_eq!((status, body.as_str()), (StatusCode::NOT_MODIFIED, ""));
+    assert_eq!(headers[header::ETAG], etag.as_str());
+    let (status, _, _) = ask(gw, Method::GET, "/", &[("if-none-match", "\"other\"")]).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // the modules, the kit, the icons
+    let (status, headers, body) = ask(gw, Method::GET, "/src/views/home.js", &[]).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "export const home = 1;\n"));
+    assert_eq!(headers[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+    assert_eq!(ask(gw, Method::GET, "/vendor/kit/ui.css", &[]).await.1[header::CONTENT_TYPE], "text/css; charset=utf-8");
+    let (status, headers, _) = ask(gw, Method::GET, "/assets/icon-32.png", &[]).await;
+    assert_eq!((status, &headers[header::CONTENT_TYPE]), (StatusCode::OK, &HeaderValue::from_static("image/png")));
+    // HEAD: the headers, the length, no body
+    let (status, headers, body) = ask(gw, Method::HEAD, "/src/app.js", &[]).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, ""));
+    assert_eq!(headers[header::CONTENT_LENGTH], "22");
+
+    // config.js: made here, never kept
+    let (status, headers, body) = ask(gw, Method::GET, "/config.js", &[]).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "window.SONUS_CONFIG = { server: 'same-origin', base: \"\" };\n"));
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(headers[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+
+    // only reading
+    let (status, headers, _) = ask(gw, Method::POST, "/src/app.js", &[]).await;
+    assert_eq!((status, &headers[header::ALLOW]), (StatusCode::METHOD_NOT_ALLOWED, &HeaderValue::from_static("GET, HEAD")));
+    assert_eq!(ask(gw, Method::DELETE, "/", &[]).await.0, StatusCode::METHOD_NOT_ALLOWED);
+
+    assert!(seen.lock().unwrap().is_empty(), "none of it reached Navidrome: {:?}", seen.lock().unwrap());
+    std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+}
+
+#[tokio::test]
+async fn no_path_reaches_a_file_outside_or_hidden_or_of_another_type() {
+    let dir = folder(false);
+    let (gw, seen) = served(&dir, "", "DENY", false).await;
+    for path in [
+        "/src/../../secret.txt",
+        "/src/%2e%2e/%2e%2e/secret.txt",
+        "/src/..%2f..%2fsecret.txt",
+        "/assets/../../secret.txt",
+        "/src/.env",
+        "/src/.hidden/x.js",
+        "/src//app.js",
+        "/src/",
+        "/vendor/kit/README.md",
+        "/vendor/kit/",
+        "/src/missing.js",
+        "/src/app.js.map",
+    ] {
+        let (status, headers, body) = ask(gw, Method::GET, path, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(!body.contains("never served") && !body.contains("SECRET"), "{path}: {body}");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{path}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "nor did they reach Navidrome: {:?}", seen.lock().unwrap());
+    std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_out_of_the_folder_is_no_file() {
+    let dir = folder(false);
+    std::os::unix::fs::symlink(dir.parent().unwrap().join("secret.txt"), dir.join("src/out.js")).unwrap();
+    std::os::unix::fs::symlink(dir.join("src/app.js"), dir.join("src/in.js")).unwrap();
+    let (gw, _) = served(&dir, "", "DENY", false).await;
+    assert_eq!(ask(gw, Method::GET, "/src/out.js", &[]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(ask(gw, Method::GET, "/src/in.js", &[]).await.0, StatusCode::OK, "a link inside the folder is followed");
+    std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+}
+
+#[tokio::test]
+async fn everything_else_is_navidromes_as_before() {
+    let dir = folder(false);
+    let (gw, seen) = served(&dir, "", "DENY", false).await;
+    for path in ["/app/", "/app", "/app/assets/index.js", "/api/user", "/rest/ping", "/share/abc", "/favicon.ico", "/srcx/a.js"] {
+        let (status, _, body) = ask(gw, Method::GET, path, &[]).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "from navidrome"), "{path}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 8);
+    std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+}
+
+#[tokio::test]
+async fn retired_the_old_interface_and_its_api_never_reach_navidrome() {
+    let dir = folder(false);
+    let (gw, seen) = served(&dir, "", "DENY", true).await;
+    for path in ["/api", "/api/user", "/api/missing?id=x"] {
+        let (status, headers, body) = ask(gw, Method::GET, path, &[]).await;
+        assert_eq!((status, body.as_str()), (StatusCode::NOT_FOUND, r#"{"error":"Legacy API retired","code":"not_found"}"#), "{path}");
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+    }
+    assert_eq!(ask(gw, Method::DELETE, "/api/missing", &[]).await.0, StatusCode::NOT_FOUND, "whatever the method");
+    for path in ["/app", "/app/"] {
+        let (status, headers, _) = ask(gw, Method::GET, path, &[]).await;
+        assert_eq!((status, &headers[header::LOCATION]), (StatusCode::FOUND, &HeaderValue::from_static("/")), "{path}: bookmarks go to the new page");
+    }
+    assert_eq!(ask(gw, Method::GET, "/app/assets/index.js", &[]).await.0, StatusCode::NOT_FOUND);
+    // the new page, Subsonic and the rest as before
+    assert_eq!(ask(gw, Method::GET, "/", &[]).await.0, StatusCode::OK);
+    assert_eq!(ask(gw, Method::GET, "/rest/ping", &[]).await.2, "from navidrome");
+    assert_eq!(ask(gw, Method::GET, "/share/abc", &[]).await.2, "from navidrome");
+    assert_eq!(*seen.lock().unwrap(), vec!["/rest/ping".to_string(), "/share/abc".to_string()], "only those reached Navidrome");
+    std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+}
+
+#[tokio::test]
+async fn under_a_base_path() {
+    let dir = folder(true); // the icons beside the folder, as in a checkout
+    let (gw, seen) = served(&dir, "/music", "DENY", true).await;
+    let (status, headers, _) = ask(gw, Method::GET, "/music", &[]).await;
+    assert_eq!((status, &headers[header::LOCATION]), (StatusCode::FOUND, &HeaderValue::from_static("/music/")));
+    assert_eq!(ask(gw, Method::GET, "/music/", &[]).await.2, "<!doctype html><title>Sonus</title>");
+    assert_eq!(ask(gw, Method::GET, "/music/config.js", &[]).await.2, "window.SONUS_CONFIG = { server: 'same-origin', base: \"/music\" };\n");
+    assert_eq!(ask(gw, Method::GET, "/music/assets/icon-32.png", &[]).await.0, StatusCode::OK);
+    let (status, headers, _) = ask(gw, Method::GET, "/music/app/", &[]).await;
+    assert_eq!((status, &headers[header::LOCATION]), (StatusCode::FOUND, &HeaderValue::from_static("/music/")));
+    assert_eq!(ask(gw, Method::GET, "/music/api/user", &[]).await.0, StatusCode::NOT_FOUND);
+    // outside the base path: not the web client's, nor the switch's
+    assert_eq!(ask(gw, Method::GET, "/", &[]).await.2, "from navidrome");
+    assert_eq!(ask(gw, Method::GET, "/api/user", &[]).await.2, "from navidrome");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+}
+
+#[tokio::test]
+async fn the_frame_rule_follows_navidromes_setting() {
+    let dir = folder(false);
+    let (gw, _) = served(&dir, "", "SAMEORIGIN", false).await;
+    let (_, headers, _) = ask(gw, Method::GET, "/", &[]).await;
+    assert_eq!(headers[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+    assert!(headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().ends_with("frame-ancestors 'self'"));
+    let (gw, _) = served(&dir, "", "", false).await;
+    let (_, headers, _) = ask(gw, Method::GET, "/", &[]).await;
+    assert!(!headers.contains_key(header::X_FRAME_OPTIONS), "none set: none sent");
+    assert!(!headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("frame-ancestors"));
+    std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+}
+
+#[test]
+fn a_folder_without_the_page_is_refused() {
+    let dir = folder(false);
+    std::fs::remove_file(dir.join("index.html")).unwrap();
+    let err = Web::open(&dir, "", "DENY", false).unwrap_err();
+    assert!(err.contains("no index.html"), "{err}");
+    assert!(Web::open(&dir.join("nowhere"), "", "DENY", false).is_err());
+    std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+}

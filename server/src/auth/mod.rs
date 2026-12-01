@@ -1070,7 +1070,9 @@ impl Auth {
             Ok(started) => ok(json!({
                 "deviceCode": started.device_code,
                 "userCode": started.user_code,
-                "verificationPath": format!("{}/app/#/device?code={}", self.base_path, started.user_code),
+                // the web client's approval page (docs/sonus-admin.md 7.3, decision 2); with no web client served here,
+                // Navidrome answers `/` by sending the browser to `/app/`, which keeps `#/device`: the old page then
+                "verificationPath": format!("{}/#/device?code={}", self.base_path, started.user_code),
                 "expiresIn": device::LIFETIME.as_secs(),
                 "interval": device::INTERVAL,
             })),

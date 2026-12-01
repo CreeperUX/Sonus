@@ -560,7 +560,8 @@ async fn an_app_gets_an_api_key_once_its_user_allows_it_only_once() {
     let (status, _, start) = w.post("/device/start", json!({ "client": "Sonus", "device": "书房电脑" }), "").await;
     assert_eq!(status, StatusCode::OK, "{start}");
     let (device, code) = (start["deviceCode"].as_str().unwrap().to_string(), start["userCode"].as_str().unwrap().to_string());
-    assert_eq!(start["verificationPath"], format!("/app/#/device?code={code}"));
+    // the web client's approval page (docs/sonus-admin.md 7.3, decision 2)
+    assert_eq!(start["verificationPath"], format!("/#/device?code={code}"));
     assert_eq!((&start["expiresIn"], &start["interval"]), (&json!(600), &json!(2)));
     let poll = || w.post("/device/poll", json!({ "deviceCode": device }), "");
     assert_eq!(poll().await.2, json!({ "status": "pending", "interval": 2 }));
@@ -602,7 +603,7 @@ async fn an_app_gets_an_api_key_once_its_user_allows_it_only_once() {
 async fn a_refusal_reaches_the_app_and_unknown_codes_are_404() {
     let w = world(Options { policy: TwoFactor::Off, base_path: "/music", ..Options::default() }).await;
     let start = w.post("/device/start", json!({}), "").await.2;
-    assert!(start["verificationPath"].as_str().unwrap().starts_with("/music/app/#/device?code="), "under the base path");
+    assert!(start["verificationPath"].as_str().unwrap().starts_with("/music/#/device?code="), "under the base path");
     let (device, code) = (start["deviceCode"].as_str().unwrap().to_string(), start["userCode"].as_str().unwrap().to_string());
     let session = w.sign_in("alice", "sesame", "").await.2["token"].as_str().unwrap().to_string();
     assert_eq!(w.get(&format!("/device/{code}"), &session).await.2["client"], "App", "an app that does not name itself");

@@ -1,0 +1,152 @@
+// The web client served by the Rust server itself (phase 6 step 4, docs/sonus-admin.md 7 and 8), in front of the
+// frozen Go Navidrome on the golden fixtures: the page at / with its config.js, caching and security headers; in a
+// headless browser it signs in on its own origin (no address to type), lists the library and plays a song, opens the
+// admin area, and the browser reports no Content-Security-Policy violation and no error; the browser sign-in's link
+// goes to the web client's approval page; Navidrome's own interface is still at /app/. Then with
+// SONUS_RETIRE_LEGACY_UI=true: /api and /app no longer reach Navidrome, /app/ goes to /, /rest works, and the admin
+// pages are told.
+//
+// Run after `node tools/fixtures/build.mjs` (SONUS_CARGO_NO_TLS=1 on a machine without clang):
+//   node --test tools/contract/web-served.test.mjs
+// Needs Playwright (the repository's node_modules) and Microsoft Edge (the Chromium Playwright drives); throwaway
+// copies of the golden database, never printed credentials.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { startGatewayOnGolden } from './diff.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const repo = resolve(here, '../..');
+const WEB = join(repo, 'web');
+
+function loadPlaywright() {
+  const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: here }).toString().trim();
+  for (const root of [repo, resolve(common, '..')]) {
+    try { return createRequire(join(root, 'package.json'))('playwright'); } catch { /* not here */ }
+  }
+  throw new Error('Playwright not found: run `npm install` in the repository');
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function until(what, check, ms = 30_000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const got = await check();
+    if (got) return got;
+    if (Date.now() > end) throw new Error(`timed out: ${what}`);
+    await sleep(200);
+  }
+}
+
+test('the web client served by the Rust server: its files and headers, a real browser on its own origin, and the switch that retires the old interface', { timeout: 900_000 }, async t => {
+  const rust = await startGatewayOnGolden({ env: { ND_SONUS_TWOFACTOR: 'off', SONUS_WEB_DIR: WEB } });
+  t.after(() => rust.stop());
+  const base = rust.url;
+  const { admin } = rust.manifest.users;
+  // a Subsonic sign-in (the password: two-step verification is off on these copies)
+  const signedIn = new URLSearchParams({ u: admin.username, p: admin.password, v: '1.16.1', c: 'web-served', f: 'json' }).toString();
+
+  await t.test('the page, config.js, the files, the headers', async () => {
+    const page = await fetch(`${base}/`);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get('content-type'), /^text\/html/);
+    assert.match(await page.text(), /<script type="module" src="\.\/src\/app\.js"><\/script>/);
+    const csp = page.headers.get('content-security-policy');
+    for (const rule of ["default-src 'self'", "script-src 'self'", "object-src 'none'", "frame-ancestors 'none'"]) assert.ok(csp.includes(rule), `${rule} in ${csp}`);
+    assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(page.headers.get('x-frame-options'), 'DENY');
+    assert.equal(page.headers.get('cache-control'), 'no-cache');
+    const etag = page.headers.get('etag');
+    assert.equal((await fetch(`${base}/`, { headers: { 'If-None-Match': etag } })).status, 304);
+    const config = await fetch(`${base}/config.js`);
+    assert.equal(await config.text(), "window.SONUS_CONFIG = { server: 'same-origin', base: \"\" };\n");
+    assert.equal(config.headers.get('cache-control'), 'no-store');
+    for (const path of ['/src/app.js', '/vendor/creeperux-gui/ui/index.js', '/assets/icon-32.png', '/assets/icon.svg']) assert.equal((await fetch(base + path)).status, 200, path);
+    for (const path of ['/src/../../server/Cargo.toml', '/vendor/creeperux-gui/README.md', '/src/', '/test/admin-pages.test.mjs']) {
+      const res = await fetch(base + path);
+      assert.ok(res.status === 404 || res.status === 200 && !(await res.text()).includes('[package]'), `${path}: ${res.status}`);
+    }
+    // the old interface, still Navidrome's, and the APIs as before
+    const old = await fetch(`${base}/app/`);
+    assert.equal(old.status, 200);
+    assert.match(await old.text(), /Navidrome/i);
+    assert.equal((await (await fetch(`${base}/rest/ping?${signedIn}`)).json())['subsonic-response'].status, 'ok');
+    // the browser sign-in sends apps to the web client's approval page
+    const start = await (await fetch(`${base}/auth/device/start`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ client: 'Sonus', device: 'web-served' }) })).json();
+    assert.match(start.verificationPath, /^\/#\/device\?code=[A-Z]{4}-[A-Z]{4}$/);
+    // the admin pages are told the web client is served here, the old interface kept
+    const login = await (await fetch(`${base}/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: admin.username, password: admin.password }) })).json();
+    const system = await (await fetch(`${base}/sonus/v1/system`, { headers: { 'X-ND-Authorization': `Bearer ${login.token}` } })).json();
+    assert.deepEqual([system.webServing, system.legacyRetired], [true, false]);
+  });
+
+  await t.test('a real browser on the server\'s own origin: sign-in, the library, a song playing, the admin area; no policy violation, no error', async () => {
+    const { chromium } = loadPlaywright();
+    const browser = await chromium.launch({ channel: 'msedge', args: ['--autoplay-policy=no-user-gesture-required'] });
+    t.after(() => browser.close());
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    const problems = [];
+    page.on('pageerror', e => problems.push(`page error: ${e.message}`));
+    page.on('console', m => { if (m.type() === 'error' && !/status of 404/.test(m.text())) problems.push(`console: ${m.text()}`); });
+    // what the policy blocks, as the page sees it
+    await context.addInitScript(() => {
+      window.__violations = [];
+      document.addEventListener('securitypolicyviolation', e => window.__violations.push(`${e.violatedDirective} ${e.blockedURI}`));
+    });
+    await page.goto(`${base}/`);
+    await page.locator('.cm-login').waitFor();
+    assert.equal(await page.getByLabel('服务器地址').count(), 0, 'on its own origin the page asks for no address');
+    await page.getByLabel('用户名').fill(admin.username);
+    await page.getByLabel('密码', { exact: true }).fill(admin.password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await page.waitForFunction(() => window.__ready === true, null, { timeout: 60_000 });
+    // the library, and a song from it playing (its file and cover from the same origin)
+    await page.evaluate(() => { location.hash = '#/library/songs'; });
+    const rows = page.locator('.cm-libpage .ui-tracklist .ui-tr:not(.ui-tr-head)');
+    await until('songs listed', async () => (await rows.count()) > 0);
+    const at = await page.evaluate(() => __app.playlist('library').trackIds.findIndex(id => !__app.track(id).unavailable));
+    await rows.nth(at).dblclick();
+    await until('a song playing', () => page.evaluate(() => { const a = __app.adapter.mediaElement(); return !a.paused && a.currentTime > 0; }));
+    await page.evaluate(() => { location.hash = '#/library/albums'; });
+    await until('albums listed, with covers', async () => (await page.locator('.cm-libpage .ui-mcard img').count()) > 0);
+    // the admin area: the session gate (the password again), then the overview with its live stream
+    await page.evaluate(() => { location.hash = '#/admin'; });
+    await page.getByRole('heading', { name: '确认是你' }).waitFor();
+    await page.getByLabel('密码', { exact: true }).fill(admin.password);
+    await page.getByRole('button', { name: '继续', exact: true }).click();
+    await until('the overview', async () => (await page.locator('.cm-admin-card').count()) === 6);
+    assert.equal(await page.getByRole('link', { name: '打开旧界面' }).getAttribute('href'), `${base}/app/`);
+    await sleep(1500);
+    const violations = await page.evaluate(() => window.__violations);
+    assert.deepEqual(violations, [], `the Content-Security-Policy blocked: ${violations.join(' | ')}`);
+    assert.deepEqual(problems, []);
+    // and the policy is in force, and its refusals seen: an inline script is not run
+    await page.evaluate(() => { const s = document.createElement('script'); s.textContent = 'window.__ran = true'; document.body.append(s); });
+    await until('the inline script refused', () => page.evaluate(() => window.__violations.some(v => v.startsWith('script-src'))));
+    assert.equal(await page.evaluate(() => window.__ran), undefined, 'an inline script ran');
+  });
+
+  await t.test('retired: /api and /app never reach Navidrome, /app/ goes to the new page, /rest works, the pages are told', async () => {
+    const retired = await startGatewayOnGolden({ env: { ND_SONUS_TWOFACTOR: 'off', SONUS_WEB_DIR: WEB, SONUS_RETIRE_LEGACY_UI: 'true' } });
+    t.after(() => retired.stop());
+    const r = retired.url;
+    for (const path of ['/api/user', '/api/song?_start=0&_end=1', '/api/missing']) {
+      const res = await fetch(r + path);
+      assert.equal(res.status, 404, path);
+      assert.deepEqual(await res.json(), { error: 'Legacy API retired', code: 'not_found' }, path);
+    }
+    for (const path of ['/app', '/app/']) {
+      const res = await fetch(r + path, { redirect: 'manual' });
+      assert.deepEqual([res.status, res.headers.get('location')], [302, '/'], path);
+    }
+    assert.equal((await fetch(`${r}/app/index.html`)).status, 404);
+    assert.equal((await fetch(`${r}/`)).status, 200);
+    assert.equal((await (await fetch(`${r}/rest/ping?${signedIn}`)).json())['subsonic-response'].status, 'ok');
+    const boot = await (await fetch(`${r}/sonus/v1/bootstrap`)).json();
+    assert.equal(boot.legacyRetired, true);
+  });
+});

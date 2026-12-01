@@ -18,6 +18,7 @@ node tools/contract/diff.mjs --go-vs-gateway  # Navidrome vs the Rust server run
 node --test tools/contract/gateway.test.mjs   # what only the Rust server decides: the sign-in limit, what Navidrome never sees, who answers the library's reads, Connect 2 across a restart
 node --test tools/contract/auth-routes.test.mjs   # /auth on servers of their own: a new server, optional/off, limits
 node tools/contract/web-ui.check.mjs          # the old web UI, headless, through the Rust server (--go: Navidrome alone)
+node --test tools/contract/web-served.test.mjs   # the new web client served by the Rust server: headers, a real browser, the retire switch
 node --test tools/contract/security/findings.test.mjs tools/contract/security/hardening.test.mjs   # the security review's findings and decisions
 ```
 
@@ -158,6 +159,30 @@ reasons.
 - a play counted by the Rust server is seen at once by Navidrome's web UI API, shows in `getNowPlaying`, and leaves no
   trace in Navidrome's debug log nor in its buffer for Last.fm and ListenBrainz (with a control: a play Navidrome does
   get is logged).
+
+## The web client served by the Rust server: `web-served.test.mjs`
+
+```sh
+node --test tools/contract/web-served.test.mjs
+```
+
+The Rust server with `SONUS_WEB_DIR=web/`, in front of the frozen Navidrome on a copy of the golden database
+(two-step verification off):
+- the page at `/`, `config.js` (`same-origin`, `no-store`), the files and icons, `304` on an unchanged ETag, the
+  security headers, no file outside the folder or of another type;
+- Navidrome's interface still at `/app/`, and `/rest` as before;
+- the browser sign-in's link to `/#/device`, and the admin pages told the web client is served here.
+
+Then in Microsoft Edge (Playwright, headless) on the server's own origin:
+- the sign-in page asks for no address, signs in, lists the library, plays a song and shows the album covers;
+- the admin area opens, its overview with its stream, and links to the old interface;
+- the browser reports no Content-Security-Policy violation and no error, and an inline script slipped in on purpose
+  is refused.
+
+Then a second server with `SONUS_RETIRE_LEGACY_UI=true`:
+- `/api/*` answers `404` from the Rust server;
+- `/app` and `/app/` go to `/`, and the rest of `/app/` is `404`;
+- `/rest` works, and `bootstrap` says `legacyRetired`.
 
 ## The old web UI: `web-ui.check.mjs`
 

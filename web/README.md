@@ -14,7 +14,7 @@ npm run check:web         # 验收：Chromium 和 WebKit，无界面
 | `server` | 含义 |
 |---|---|
 | `''`（默认） | 登录页让人填服务器地址。界面和服务器不在一处时用（演示服务器、桌面壳）。 |
-| `'same-origin'` | 界面就是这台服务器发出来的（以后由 Rust 服务器在自己的路径下提供）。服务器不在根路径时，把路径写进 `base`。 |
+| `'same-origin'` | 界面就是这台服务器发出来的。Sonus 服务器的镜像自带网页，在 `/` 提供，并且自己生成 `config.js`（`server: 'same-origin'`，`base` 是它的 `BaseURL`），所以不用改这个文件。见 `server/README.md` 的 “The web client”。 |
 | `'https://…'` | 固定连这台服务器，登录页不再问地址。 |
 
 界面里的所有地址都是相对路径（`./src/…`、`./vendor/…`、`./assets/…`），路由在 `#` 后面，所以放在任何路径下都不用改别的。

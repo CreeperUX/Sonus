@@ -140,7 +140,7 @@ class RedirectTest {
         // started at the redirecting address itself (the POST is sent on as a POST, not turned into a GET: no 401)
         val start = DeviceLogin.start(redirecting, "Sonus", "测试手机", http)
         assertThat(start.server).isEqualTo(base)
-        assertThat(start.verificationUrl).startsWith("$base/app/#/device")
+        assertThat(start.verificationUrl).startsWith("$base/#/device")
         val waiting = async { DeviceLogin.await(start, http) }
         delay(300)
         assertThat(get("/__test/device?code=${start.userCode}&decide=allow")).contains("\"decided\":true")

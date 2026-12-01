@@ -430,7 +430,8 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
       return shown() ? { skipped } : 'closed';
     }
     /** The panel was closed while it worked: the user is not deleted, and what went is said. */
-    const closed = () => { if (given.size) UI.toast({ kind: 'info', message: M.transferCancelled(givenList()) }, S); };
+    // with the panel gone this is the only record of it: a warning, which stays until it is dismissed
+    const closed = () => { if (given.size) UI.toast({ kind: 'warn', message: M.transferCancelled(givenList()) }, S); };
     const fCode = me.twoFactorEnabled ? codeField(form, { UI, S, label: L.code, description: M.adminCodeForDelete }) : null;
     const progress = h('p', { class: 'cm-set-status', 'aria-live': 'polite' });
     // a lasting line once playlists have gone and the user has not (a refusal, a stop part-way)

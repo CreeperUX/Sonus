@@ -597,7 +597,7 @@ for (const [engine, launch] of engines) {
         const { cx, p } = await fresh();
         const code = await startBrowserSignIn(p);
         assert(/^[A-Z]{4}-[A-Z]{4}$/.test(code), code);
-        assert((await p.locator('a.cm-linkbtn').getAttribute('href')) === `${server}/app/#/device?code=${code}`, 'the link to the approval page');
+        assert((await p.locator('a.cm-linkbtn').getAttribute('href')) === `${server}/#/device?code=${code}`, 'the link to the approval page');
         const v = await axe(p); assert(!v.length, v.join(' | '));
         await snap(p, 'sign-in-browser');
         await hook(`?code=${code}&decide=allow&u=${account.user}`);

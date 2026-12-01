@@ -72,6 +72,9 @@ pub struct Extras {
     pub seen: Vec<crate::config::Seen>,
     pub mirror_enabled: bool,
     pub renditions_enabled: bool,
+    /// `SONUS_RETIRE_LEGACY_UI`, and whether the web client is served here (web.rs): what the admin pages are told.
+    pub legacy_retired: bool,
+    pub web_serving: bool,
     /// Navidrome's tag mappings as its config has them (`Tags.*`); None: its defaults.
     pub tag_mappings: Option<Arc<crate::scanner::mappings::TagMappings>>,
 }
@@ -167,6 +170,8 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
             mirror_enabled: extras.mirror_enabled,
             renditions_enabled: extras.renditions_enabled,
             seen: extras.seen,
+            legacy_retired: extras.legacy_retired,
+            web_serving: extras.web_serving,
         },
         tag_mappings: extras.tag_mappings,
     });

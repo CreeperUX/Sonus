@@ -73,6 +73,23 @@ for i in $(seq 1 60); do
 done
 test "$CREATED" -eq 1
 
+# The web client inside the image (docs/sonus-admin.md 7): the page at /, a config.js made for this server, the security
+# headers, its modules and icons, the approval page's link pointing at it; Navidrome's own interface still at /app/
+$C -sf -D "$WORK/web-headers" -o "$WORK/index.html" "http://127.0.0.1:14533/"
+grep -q '<script type="module" src="./src/app.js">' "$WORK/index.html"
+grep -qi '^content-security-policy:.*frame-ancestors' "$WORK/web-headers"
+grep -qi '^x-content-type-options: nosniff' "$WORK/web-headers"
+grep -qi '^cache-control: no-cache' "$WORK/web-headers"
+$C -sf "http://127.0.0.1:14533/config.js" | grep -q "server: 'same-origin'"
+test "$($C -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:14533/src/app.js')" = "200"
+test "$($C -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:14533/vendor/creeperux-gui/ui/index.js')" = "200"
+test "$($C -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:14533/assets/icon-32.png')" = "200"
+test "$($C --path-as-is -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:14533/src/../../../etc/passwd')" = "404"
+test "$($C -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:14533/app/')" = "200"
+$C -sf -X POST 'http://127.0.0.1:14533/auth/device/start' -H 'Content-Type: application/json' -d '{"client":"ci","device":"smoke"}' \
+  | jq -e '.verificationPath | startswith("/#/device?code=")' >/dev/null
+echo "The web client is served"
+
 SALT="smoke123"
 TOK=$(printf '%s%s' "$PASS" "$SALT" | md5sum | awk '{print $1}')
 AUTH="u=ciadmin&t=$TOK&s=$SALT&v=1.16.1&c=ci&f=json"
