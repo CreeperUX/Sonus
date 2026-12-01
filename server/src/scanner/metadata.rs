@@ -326,8 +326,9 @@ pub struct FileMeta {
     pub size: i64,
     pub mod_time: DateTime<Local>,
     pub birth_time: DateTime<Local>,
-    /// False when the filesystem reports no birth time: Go then writes the time of its scan
-    /// (`core/storage/local/local.go:BirthTime` returns `time.Now()`), which no later scan can reproduce.
+    /// False when the filesystem reports no birth time: Go then writes the time it reads the file
+    /// (`core/storage/local/local.go:BirthTime` returns `time.Now()`), and so does `birth_time` here. Only a track new
+    /// to Go keeps it: one Go already has keeps Go's stored value (`tempdb::go_insert_only_times`).
     pub birth_time_known: bool,
 }
 

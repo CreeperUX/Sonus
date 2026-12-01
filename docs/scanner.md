@@ -254,7 +254,7 @@ flowchart TD
 3. **影响与处理建议**：
    - `codec` **不参与任何 ID 计算**；Navidrome 的 `MediaFile.AudioCodec()` 与 Sonus 0.8.0 的 `is_lossless_song()` 在 `codec == ""` 时均已回退到 `suffix`。
    - **第 1 步比对工具**在跑线上副本时会直接分辨出这 46 首属于成因 A（Rust 读出 `MP3`、旧库为 `""`）还是成因 B（文件头确实异常），并在报告中单列核实。
-   - **共存期按 Go 的写法**：Rust 对一首 MP3 读出的 `codec` 和 Go 重扫它时写的一样（成因 A 的文件 Go 重扫也会写 `MP3`；成因 B 写 `""`）。区别只在「什么时候重扫」：增量扫描时 Go 不碰目录哈希没变的这 46 首，Rust 也不应碰。全量扫描或第一次切换时把它们补成 `MP3`，是第 7 节决定 6 的 6b，要主人明确接受。比对工具把这一类差异列进白名单（「Go 的行是旧数据」），但**逐行核实**：Go 那一行的 `created_at`（首次入库的时刻）和 `updated_at`（文件的修改时间）都早于 Go 库 `goose_db_version` 里迁移 `20260307175815` 的 `tstamp`，Rust 读出的 codec 也是 TagLib 对这种后缀会写的；而且只在加 `--allow-stale-codec` 时放过，默认仍算错（第 7 节决定 9 定之前）。另有两条反证，有一条成立就不放过：Go 的最后一次扫描是全量扫描、而且开始于迁移之后（`property` 表的 `LastScanType` 以 `full` 开头、`LastScanStartTime` 晚于 `tstamp`；全量扫描不看修改时间，每个文件都重读，`scanner/phase_1_folders.go` 的 `|| p.state.fullScan`，读完 codec 还为空就是成因 B）；同一个 Go 文件夹里另有一首同样早于迁移的曲目已经有 codec（说明 Go 在迁移后重读过这个文件夹）。`property` 只记最后一次扫描，更早的全量扫描看不出来，所以第 2 步之前要在 NAS 上核实（4.7 节）。
+   - **共存期按 Go 的写法**：Rust 对一首 MP3 读出的 `codec` 和 Go 重扫它时写的一样（成因 A 的文件 Go 重扫也会写 `MP3`；成因 B 写 `""`）。区别只在「什么时候重扫」：增量扫描时 Go 不碰目录哈希没变的这 46 首，Rust 也不应碰。全量扫描或第一次切换时把它们补成 `MP3`，是第 7 节决定 6 的 6b，要主人明确接受。比对工具**不放过**这一类差异，`codec` 逐行严格比（第 7 节决定 9，原来的 `--allow-stale-codec` 开关和「Go 的行是旧数据」那条白名单已去掉）。对照正式曲库之前，先让冻结版 Go 在正式库的**副本**上做一次完整扫描：全量扫描不看修改时间，每个文件都重读（`scanner/phase_1_folders.go` 的 `|| p.state.fullScan`），成因 A 的行会被补成 `MP3`，成因 B 的仍为空；`scan-compare` 再拿这份副本逐列比（做法见 4.7 节）。重扫之后这 46 首各是什么值，也就说明了它们各属哪个成因。正式库不动。
 
 ### 2.4 自写纯 Rust 解析器字节级设计
 
@@ -356,7 +356,7 @@ DSDIFF（Philips 1.5 规范）为大端（Big-Endian）变体 IFF 容器，顶�
 | 空文件夹 | 全量扫描保存所有文件夹，随后垃圾回收删掉一次「没有文件、也不是别人父目录」的 | 跳过所有空叶子 | 同一结果，改成照 Go 的两步显式实现 |
 | `.ndignore` | 所有层的规则摊平，按曲库相对路径匹配（`ign/.ndignore` 里的 `/sub` 不会忽略 `ign/sub`） | 按所在目录重新定基 | 一致（移植 go-gitignore 的正则转换） |
 | `.tak` | 计入文件夹的音频数和哈希，但 TagLib 打不开，不入库 | 用 Rust 解析器入库 | 一致（默认不入库，`--with-tak-tta` 才入库） |
-| 专辑 `created_at` | 第一个存进库的文件夹里那些曲目的最早出生时间（之后从不更新） | 整张专辑的最早出生时间 | 按遍历顺序（后序）取第一个文件夹；Go 的文件夹处理是并发的，偶尔先存的是另一个文件夹，比对工具在核实「等于该专辑某个文件夹的最早出生时间」后列为白名单项 |
+| 专辑 `created_at` | 第一个存进库的文件夹里那些曲目的最早出生时间（之后从不更新） | 整张专辑的最早出生时间 | Go 库里已有的专辑：沿用 Go 存的值（决策 9，Go 从不更新它）。Go 库里没有的专辑：一致。Go 的文件夹处理是并发的，哪个文件夹先存进库不固定；但 Go 在同一个事务里给那个文件夹的曲目写 `created_at`（`time.Now()`，事务一个接一个），所以「专辑里 `created_at` 最早的那首歌所在的文件夹」就是先存的那个；曲目的 `created_at` 沿用 Go 库里的值，按它取文件夹，不再需要「文件夹顺序」白名单（Go 已有的歌排在新歌前面；本次扫描新加的歌共用一个时刻，按遍历顺序（后序））。对 Go 已有的专辑也推算一遍作诊断，和沿用的值不同时单独列出（4.4 节） |
 | ID3v2 后面 3000 字节的垃圾 | 照样读出 MP3 属性 | 读不出 | 一致（`lofty` 的垃圾窗口放宽到 4 MiB） |
 | **第二轮** | | | |
 | ADTS（`.aac`） | 采样率、声道取第一个 ADTS 头（单声道、立体声、5.1 得 1、2、6），码率 0、时长 0、位深 NULL、codec `AAC`；只有一帧时没有属性、codec 为空；没有 ID3v2 时读 APE 或 ID3v1 | `lofty` 读不了 ffmpeg 写的 ADTS，属性全空 | 一致（照 TagLib 2 的 MPEG 读取器） |
@@ -379,7 +379,7 @@ DSDIFF（Philips 1.5 规范）为大端（Big-Endian）变体 IFF 容器，顶�
 | MP4 里的 Opus；ffmpeg `-f mp4` 写的 ALAC（`stsd` 108 字节）、加长的 ALAC 项 | Opus：2 声道、16 位、48000 Hz、108 kbps（`mdat` 算）；ALAC：只有时长 | Opus 的声道等为 0；ALAC 有码率 | 一致 |
 | WAV 的 ID3 小图 | 算封面 | 一致 | 一致 |
 
-在 `tools/fixtures` 的测试曲库上，比对现在是**零差异**（严格模式，没有白名单项）；难例曲库上只剩那两个乱码 `.mpc` 文件及其连带的汇总差异，第二轮的 5 组难例全部严格零差异（只有一个跨文件夹专辑的 `created_at` 按「文件夹顺序」放过），第三轮的两组（21 个文件）也是。
+在 `tools/fixtures` 的测试曲库上，比对现在是**零差异**（严格模式，没有白名单项）；难例曲库上只剩那两个乱码 `.mpc` 文件及其连带的汇总差异，第二轮的 5 组难例全部严格零差异（只有一个跨文件夹专辑的 `created_at` 按「文件夹顺序」放过），第三轮的两组（21 个文件）也是。决策 9 之后（2026-12-01）用新的比对工具在同一批实测的冻结版 Go 库上重跑：第二轮 5 组、第三轮 2 组全部严格零差异，没有白名单项；那张跨文件夹的专辑（第二轮第 5 组，4 个文件夹）Go 先存的是 `created_at` 最早的那个文件夹，不是遍历顺序第一个，按 `created_at` 推算的值和 Go 存的逐字相等（「沿用的值和推算的不同」为 0）；第一轮两份库（不收 DFF、收 DFF）仍然只剩那两个乱码 `.mpc` 文件及其连带的汇总差异。比对前后输入库的哈希、音乐文件的内容和修改时间都不变。
 
 ---
 
@@ -562,14 +562,13 @@ sonus-server scan-compare \
   [--go-formats-only] \
   [--with-tak-tta] \
   [--go-reads-dff] \
-  [--allow-stale-codec] \
   [--lenient] \
   [--keep-temp-db <新文件>]
-# 默认严格：白名单（4.4 节）之外的任何差异都让退出码非零；读某个文件时崩溃也算失败
+# 默认严格：白名单（4.4 节，只剩新格式文件带来的差异）之外的任何差异都让退出码非零；读某个文件时崩溃也算失败
+# 对照正式曲库时，--db 是冻结版 Go 刚完整重扫过的正式库副本（4.7 节）：codec 等每一列都严格比
 # --go-formats-only：只遍历 Go 遍历的（不遍历 .dff、.tta；.tak 和 Go 一样只计数不入库），要求真正的零差异；不能和 --with-tak-tta、--go-reads-dff 同用
 # --with-tak-tta：TAK/TTA 主人定了不收（第 7 节决定 8），这个开关只给比对用，默认关
 # --go-reads-dff：对照的 Go 库来自认 .dff 的 Navidrome（数据目录里的 resources/mime_types.yaml 加 .dff），DFF 按 Go 的值严格比
-# --allow-stale-codec：Go 库里早于 codec 列迁移、从未重扫的行 codec 为空时放过（逐行核实，2.3 节；默认不放，第 7 节决定 9）
 # --lenient：旧行为，只有 ID 差异和缺行算错，列差异不影响退出码
 # --keep-temp-db：只能是还不存在的新文件，且不能在输入数据库的目录或音乐目录里；Windows 上文件名不能含 `:`
 
@@ -598,27 +597,36 @@ sonus-server inspect-tags /music/path/to/song.dff
 | `artist` | 方案 A 按 `id`；方案 B 按规范名 | `id` 零差异；比对 `name`、`sort_artist_name`、`order_artist_name`、`mbz_artist_id`、`full_text`、`search_normalized` | 验证旧 `artist.id` 1-to-1 映射 |
 | `tag` / 关联表 | `(tag_name, tag_value)` 及展开集合 | `tag.id` 零差异；`media_file_artists`、`album_artists`、`media_file_tags`、`album_tags`、`library_artist.stats`、`library_tag` 集合严格一致 | 验证关联关系在映射后集合同构 |
 
-- **时间戳**：「最近添加」排序看 `album.created_at`、`media_file.birth_time` / `created_at`。只读比对工具比**由文件决定**的那部分：`media_file.updated_at`（文件的修改时间）、`media_file.birth_time`（文件的出生时间）、`album.updated_at`（专辑里最新的曲目修改时间，`model/mediafile.go::ToAlbum` 的 `newer`）、`album.created_at`（第一个存进库的文件夹里那些曲目的最早出生时间）。Go 在首次插入后**再不更新** `birth_time` 和 `created_at`（`persistence/sql_base_repository.go::selectUpdateColumns` 在 UPDATE 时去掉这两列）。所以下面几种差异逐行核实后才列为白名单（4.4 节）：文件没有出生时间（Go 用 `time.Now()`，`core/storage/local/local.go`，Unraid 的 shfs 上可能就是这样；Go 的值必须在该行 `created_at` 前后 10 分钟内）；文件在 Go 入库后被替换过（例如标签编辑器写临时文件再改名，出生时间变新；要求 Go 的 `birth_time` 和 `created_at` 都早于文件现在的出生时间）；专辑先存的是另一个文件夹（2.7 节）。
+- **时间戳**：「最近添加」排序看 `album.created_at`、`media_file.birth_time` / `created_at`。
+  - **入库时间沿用 Go 的值（第 7 节决策 9）**：Go 只在第一次插入一行时写 `birth_time` 和 `created_at`，之后**再不更新**（`persistence/sql_base_repository.go::selectUpdateColumns` 在每次 UPDATE 时去掉这两列）。它按 `(library_id, path)` 找到扫描的文件要更新的那一行（`mediaFileRepository.Put` → `putByMatch`，标成缺失的行也算），挪了位置的文件也沿用旧行的 id 和这两个值（`phase_2_missing_tracks.go::moveMatched`）。所以比对工具做第 2 步会做的事：Go 库里已有的歌（同样按 `(library_id, path)` 对上），这两列**原样沿用 Go 库里的文字**（连时区写法也不变，`tempdb.rs::go_insert_only_times`）；只有 Go 库里没有的歌才计算：`birth_time` 取文件自己的出生时间（文件没有出生时间时和 Go 一样取读文件的时刻），`created_at` 取这次扫描的时刻。两列因此和其余列一样**严格比**。Go 库里某一行的时间读不出来时不沿用，按新歌算，差异照常报出来（Go 那一行没有标成缺失时；缺失的行不逐列比），另有一条关于 Go 库的警告。对上靠的是路径：挪了位置、Go 还没扫到的文件，在比对里是一行缺、一行多（行差异），等 Go 扫过（它的第 2 阶段把旧行挪到新路径）才对得上；第 2 步自己认挪位置时也要把旧行的这两个值带过去（Go 是这样做的：`moveMatched` 显式保留 `created_at`，`birth_time` 则因为 UPDATE 从不写这一列而保留下来）。
+  - **`album.created_at` 也沿用 Go 的值**：Go 在第一次插入专辑时写它，之后同样从不更新（`albumRepository.Put` 按 id 更新已有的行，缺失的也算；`selectUpdateColumns` 去掉 `created_at`）；别的写法只有专辑 ID 变了时的 `CopyAttributes` 和两个修补迁移。Rust 写进 Go 的库时也不会改它。所以 Go 库里已有的专辑（按 id 对上），比对工具原样沿用 Go 存的文字（`tempdb.rs::go_album_created_at`），严格比；读不出来的不沿用，按新专辑算，差异照常报出来，另有警告。
+  - **只为 Go 库里没有的专辑推算**，照 Go 的算法：Go 在第一次存进含这张专辑的某个文件夹时写它，取那个文件夹里这张专辑曲目的最早出生时间（跳过 Go 的零时间，`model/mediafile.go::older`）；同一个事务里给这些曲目写 `created_at`（`time.Now()`），而各文件夹的事务一个接一个，所以专辑里 `created_at` 最早的那首歌所在的文件夹，就是 Go 先存的那个（2.7 节）。排序时 Go 已有的歌在前（新歌是现在才插入的），再按 `created_at`，最后按遍历顺序（后序；本次扫描新加的歌共用一个时刻，只靠它分先后）。原来的「文件夹顺序」白名单因此不再需要。
+  - **推算照样对 Go 已有的专辑做一遍，作为诊断**：沿用的值和推算的不同时不算错，报告里单独计数并列出（`albums_created_at_stored_differs_from_derived`，文字报告里也有一节），这样推算对不对一直看得见。会不同的情况见 4.4 节。
+  - 由文件决定的照常严格比：`media_file.updated_at`（文件的修改时间）、`album.updated_at`（专辑里最新的曲目修改时间，`model/mediafile.go::ToAlbum` 的 `newer`）。
+  - 报告摘要列出沿用了 Go 值的曲目数（`times_carried_from_go`）、自己计算的曲目数（`times_computed`：Go 库里没有的，加上 Go 的时间读不出来的，后者另有警告），沿用和推算的专辑数（`albums_created_at_carried_from_go`、`albums_created_at_derived`），以及文件没有出生时间的曲目数（只作诊断，4.7 节第 3 项）。读 Go 库时的警告（时间读不出来）单列一节，原值截到 80 个字符。「Rust 读的出生时间对不对」由新歌和测试来验（`a_walked_birth_time_is_the_files_own`、`a_track_new_to_go_gets_its_files_own_birth_time`）。
 - **重复的键**：Go 库里若有路径或 ID 重复的行（不该有），比对工具要报 FATAL，不能让后一行悄悄覆盖前一行。
-- **比不了的列**：`media_file.created_at`、`album.imported_at`、`folder.updated_at`/`created_at` 都是扫描的时刻，全新扫描不可能一样，只读比对不比（`media_file.created_at` 只用来核实上面的白名单原因）；它们留给 4.5 节的零变化运行。`probe_data` 由 0.8.0 播放库填写，不是扫描结果，也不比。
+- **比不了的列**：`album.imported_at`、`folder.updated_at`/`created_at` 都是扫描的时刻，全新扫描不可能一样，只读比对不比；它们留给 4.5 节的零变化运行。`probe_data` 由 0.8.0 播放库填写，不是扫描结果，也不比。
 - **已知差异（不影响 ID）**：同一位艺人在不同曲目里写了不同的排序名或 MusicBrainz ID 时，Go 的 `artist` 行是「按文件夹处理顺序，最后写入的非空值」（处理是并发的，顺序不固定），Rust 取第一个非空值。比对工具会把这种行报成 `artist` 列差异，不藏起来。
 
 ### 4.4 差异分级与退出码
 
 - **默认严格**：除了白名单里的项，任何差异都让退出码非零。读某个文件时崩溃（解析器的 bug）不管哪种模式都算失败，即使 Go 库里没有那一行。
-- **`EXPECTED` 是显式白名单**，按「表 + 列 + 原因」逐条列出（`server/src/scanner/compare.rs::ALLOW_LIST`），每条原因都**逐行核实**才放过：
-  - 新格式（DFF）带来的行；含新格式曲目的汇总列，去掉新格式曲目后必须正好等于 Go 的值；
-  - `media_file.birth_time`：文件没有出生时间（Go 的值在该行 `created_at` 前后 10 分钟内），或文件在 Go 入库后被替换过（Go 的 `birth_time`、`created_at` 都早于文件现在的出生时间）；
-  - `album.created_at`：Go 的值必须等于 Go 库里这张专辑某个文件夹的曲目最早出生时间；原因按那个文件夹定：Rust 对它算出的也是这个值、专辑跨几个文件夹（文件夹顺序），或那个文件夹里有曲目没有出生时间、被替换过；
-  - `media_file.codec` 为空的旧行：只在加 `--allow-stale-codec` 时放过，Go 在迁移后做过全量扫描或重读过那个文件夹时不放过（2.3 节）。
+- **`EXPECTED` 是显式白名单**，按「表 + 列 + 原因」逐条列出（`server/src/scanner/compare.rs::ALLOW_LIST`），每条原因都**逐行核实**才放过。决策 9 之后只剩 Go 不收的文件带来的两类：
+  - 新格式（DFF；加 `--with-tak-tta` 时还有 TAK/TTA）带来的行；
+  - 含新格式曲目的汇总列，去掉新格式曲目后必须正好等于 Go 的值。
 
-  「入库后被替换」放过的出生时间个数另外报出来（摘要里和结论那一行），因为这一条会放过「Rust 读出的出生时间偏新」：要是扫描器错把 ctime 或扫描时刻当成出生时间，这个数会一下子变大。
-
-  名单交主人过目（第 7 节决定 9）；名单外的差异一律算错。报告里白名单项单独列出、计数，不藏起来。
+  原来的入库时间三条（文件没有出生时间、入库后被替换、文件夹顺序）和空 `codec` 一条都已去掉（第 7 节决策 9）：入库时间沿用 Go 的值（4.3 节），`codec` 和冻结版 Go 完整重扫过的正式库副本比（4.7 节）。Go 已有的曲目，`media_file` 的任何一列都不在名单上（名单上和 `media_file` 有关的只有新格式文件的整行）；名单外的差异一律算错。报告里白名单项单独列出、计数，不藏起来。
 - **DFF 所在的专辑**：DFF 是新收的，Go 库里没有这些曲目，所以含 DFF 的专辑只放过**汇总类的列**（`song_count`、`duration`、`size`、`discs` 等受新增曲目影响的列），`name`、ID、参与者等照常比。
 - **只比 Go 支持的格式的模式**（`--go-formats-only`）：只遍历 Go 遍历的扩展名（不遍历 `.dff` 和 `.tta`；`.tak` 和 Go 一样计入文件夹、不入库），这样同一份 Go 库可以要求**真正的零差异**；它和 `--with-tak-tta`、`--go-reads-dff` 互斥。
 - **统计与诊断**：总耗时和各阶段耗时；按扩展名分的音频文件数，和其余文件（不是音频、图片、歌单的，如 `.ncm`/`.cue`/`.iso`/`.txt`）按扩展名的个数（只计数，不列文件名）；读失败的文件名和原因、读时崩溃的个数；Go 计数但不入库的文件（`.tak`）；非 UTF-8 的文件名个数；以及前 `N` 个差异样例。
 - **已知会报出来的差异**：乱码的 `.mpc`（2.7 节）；超长标签值的截断切开多字节字符（2.6 节）；文件名不是 UTF-8 的曲目（Go 按字节存，Rust 的遍历跳过这种名字并计数，比对把 Go 的行按有损解码报成缺行，不会中断）。
+- **专辑 `created_at`：沿用的值和推算的不同（不算错，单独列出）**。Go 已有的专辑沿用 Go 存的值（4.3 节），但推算照样做一遍，下面几种情况两者会不同，报告里列出来、计数，不影响退出码：
+  - Go 从别的专辑抄来的值：专辑 ID 变了（改了标签，或挪了位置的曲目算出的专辑 ID 和原来的不同）时，Go 用 `CopyAttributes` 把旧专辑的 `created_at` 抄给新专辑（`scanner/phase_1_folders.go::persistAlbum`、`phase_2_missing_tracks.go::moveMatched`；整张专辑挪了位置、ID 没变时不抄，算出来照样相等）；
+  - 第一次存进库的那批曲目里最早出生的那首已经不在了（删了，或改名后 Go 没认出是同一首），或者后来加进那个文件夹的歌出生时间更早（例如用 `mv` 挪进来的文件保留原来的出生时间，或 Go 后来才收的格式）；
+  - 专辑的一部分曲目挪到了别的文件夹：挪过去的曲目保留原来的 `created_at`，最早的那首可能落在一个 Go 从没从它建过这张专辑的文件夹里；
+  - 迁移 `20260410201914_fix_zero_album_created_at` 修补过的专辑（原来是空值或零值的，改成这张专辑全部曲目、包括缺失曲目里的最早出生时间，没有的话用 `updated_at`）。
+
+  推算的核对：开发机上**本来就有**的一份正式库只读副本（`tools/fixtures/.work/prod`，2026-11-25 取的；这次没有从 NAS 拿任何新数据）上按 4.3 节的算法算：877 张专辑里 863 张和 Go 存的值逐字相等，跨几个文件夹的 218 张里 213 张；没有一张专辑的最早 `created_at` 同时落在两个文件夹里（分不出先后的情况没有出现）；剩下 14 张的值都是同一个时间，是别的专辑一首歌的出生时间，属于上面第一种（Go 一路抄过来的）。对正式曲库跑比对时，预计这 14 张出现在「沿用的值和推算的不同」一节里，不算错。另在第 2、3 轮实测的冻结版 Go 库上重跑（2.7 节）：Go 先存的文件夹不是遍历顺序第一个的那张专辑，推算和 Go 存的值逐字相等。
 
 ### 4.5 在正式库副本上的零变化运行（第 2 步之后，切换前必须做）
 
@@ -648,10 +656,18 @@ sonus-server inspect-tags /music/path/to/song.dff
 
 1. 正式容器的系统 MIME 表（`/etc/mime.types` 等）有没有让别的扩展名算音频或图片（1.2 节）。
 2. 曲库里最大的内嵌图片和 ID3v2 标签有多大：有没有超过 20 MiB 的，在哪些格式里（MP3、FLAC、WAV、AIFF、DSF、DFF 都已逐帧读、实测和 Go 一样，2.6 节；还是要知道线上有没有，以及是不是都落在这些已测过的路径上）。
-3. shfs 上的文件有没有出生时间（没有的话 Go 的 `birth_time` 全是它的扫描时刻，比对靠「没有出生时间」这条白名单）。
-4. Go 库 `goose_db_version` 里迁移 `20260307175815` 的 `tstamp`，以及那 46 首 MP3 的 `created_at`、`updated_at`（`--allow-stale-codec` 的核实依据，2.3 节）；迁移之后有没有做过全量扫描（`property` 只记最后一次的 `LastScanType`、`LastScanStartTime`，更早的要看日志）。
-5. 曲库里有没有符号链接（1.2 节；Windows 开发机上测不了）。
-6. 有没有文件名或文件夹名不是 UTF-8 的（Go 按字节存，Rust 的遍历跳过并计数，比对报成缺行，4.4 节）。
+3. shfs 上的文件有没有出生时间。比对已经不靠它（Go 库里已有的歌沿用 Go 的值，4.3 节），但第 2 步给新歌写 `birth_time` 时会用到：没有的话写的是读文件的时刻，和 Go 一样。比对报告里「没有出生时间的文件」数就是答案。
+4. 曲库里有没有符号链接（1.2 节；Windows 开发机上测不了）。
+5. 有没有文件名或文件夹名不是 UTF-8 的（Go 按字节存，Rust 的遍历跳过并计数，比对报成缺行，4.4 节）。
+
+**对照正式曲库：先让冻结版 Go 完整重扫一份副本（第 7 节决策 9）。** 正式库里有 46 首 MP3 的 `codec` 是迁移前留下的空值（2.3 节），Go 自己的增量扫描不会再碰它们，Rust 读出的却是 Go 现在重读会写的值。比对工具不放过这种差异，而是换一份「Go 刚完整重扫过」的库来比，这样 `codec` 和其余各列一样逐字段严格比。这一步要在 NAS 上把整个曲库读一遍，**做之前再问主人**；由协调会话做，不在开发机上用正式数据：
+
+1. 用 SQLite backup API 从正式库做一份副本（`sqlite3 navidrome.db ".backup 副本.db"`，不能直接拷 WAL 模式下的文件）。正式库和正式容器都不动。
+2. 在试用容器（`Sonus-trial`）里，用和正式容器同一个镜像、同样的配置（`ND_MUSICFOLDER`、`PID.*`、`Tags.*` 等；`.dff` 是否已按决策 7 加进 `mime_types.yaml` 也要和副本来自的正式服务器一致），以这份副本为数据库、正式曲库**只读**挂载，让冻结版 Go 做一次**完整扫描**。试用容器里不能有东西拿这份副本往外写：R2 镜像和播放库要关掉，或指向试用专用的位置。
+   - **先避开启动扫描**：容器一启动 Go 就跑一次启动扫描（`Scanner.ScanOnStartup` 默认开，`cmd/root.go::runInitialScan`），而用 `docker exec` 另跑的 `navidrome scan --full` 和服务进程自己的扫描之间**没有锁**（`lockScan` 只管同一个进程，6.1.1 节的 DFF 步骤里也写了）。所以三选一：试用容器以 `ND_SCANNER_SCANONSTARTUP=false` 启动；或者等启动扫描做完（日志里先有 `Executing initial scan`，再有 `Scanner: Finished scanning all libraries`）再跑；或者不用命令行，在管理界面点完整扫描（同一个进程，有锁）。
+   - **怎么算做完**：命令行 `navidrome scan --full` 做完时日志是 `Finished full rescan`（`cmd/scan.go`）；管理界面触发的完整扫描是 `Scanner: Finished scanning all libraries`（`scanner/scanner.go`）。两种都要再看 `library.full_scan_in_progress` 回到 0。
+3. 停掉试用容器里的 Go（或再用 `.backup` 取一份），然后跑 `sonus-server scan-compare --db 重扫后的副本 --music <曲库>`（默认严格；Go 已收 DFF 时加 `--go-reads-dff`）。完整扫描不改 `media_file.birth_time`、`created_at` 和 `album.created_at`，所以入库时间照样是正式库原来的值，比对工具原样沿用。
+4. 记下重扫后那 46 首的 `codec`：变成 `MP3` 的是成因 A（只是从迁移之后没重扫过），仍为空的是成因 B（TagLib 真读不出）。原来要核实的迁移时间（`goose_db_version` 里 `20260307175815` 的 `tstamp`）和上一次全量扫描的时间（`property` 的 `LastScanType`、`LastScanStartTime`）都不用再查。
 
 ---
 
@@ -811,9 +827,9 @@ pub trait ScanController: Send + Sync {
 3. 放文件：`<data>/resources/mime_types.yaml`，内容和仓库文件逐字节相同（放好后比 sha256），属主、权限和同目录的 `navidrome.db` 一样，`resources` 目录容器进程要能进（读不到时 Go 静默不用它）。
 4. 重启容器。日志里不能有 `Fatal error parsing mime_types.yaml`，要有 `Executing initial scan` 和 `Scan completed`。关了扫描的容器（`ND_SCANNER_ENABLED=false` 或 `ND_SCANNER_SCANONSTARTUP=false`）不会自己扫：用 `docker exec --user <容器进程的用户> <容器> /app/navidrome scan`（增量扫描，用容器自己的环境变量；网关给 Navidrome 子进程另设的只有监听地址、端口和认证相关的变量，不影响扫描；容器命令行如果给 Navidrome 带了参数，`docker inspect` 的 `.Args`，要一并带上）。
 5. 有歌单含 `.dff` 行时，按上面两个办法之一补歌单。定向全量扫描：`docker exec --user <同上> <容器> /app/navidrome scan --full -t "1:<歌单所在文件夹>"`，前提是 `PurgeMissing` 不是 `always` 或 `full`、目标下面没有那 46 首 MP3。
-6. 核对（下一段）。
 
-在容器里另跑的 `navidrome scan` 和服务进程自己的扫描（启动扫描、定时扫描 `ND_SCANNER_SCHEDULE`、文件夹监视）之间没有锁（`scanner/controller.go` 的 `lockScan` 只管同一个进程），所以只在日志出现 `Scan completed`、没有扫描在跑的时候跑。
+   在容器里另跑的 `navidrome scan` 和服务进程自己的扫描（启动扫描、定时扫描 `ND_SCANNER_SCHEDULE`、文件夹监视）之间没有锁（`scanner/controller.go` 的 `lockScan` 只管同一个进程），所以只在日志出现 `Scan completed`、没有扫描在跑的时候跑。
+6. 核对（下一段）。
 
 **核对**
 
@@ -833,6 +849,7 @@ pub trait ScanController: Send + Sync {
 - 这 45 个 DFF 没有标签：全部进了已有的「[Unknown Album]」（艺人「[Unknown Artist]」，原来 6 首，现在 51 首），标题取文件名（24 种）。15 组文件大小相同、每组 3 个，看起来是同一首的 3 份拷贝。补标签、去重是主人自己的事，和这一步无关。
 - 播放库：扫描后约 40 秒对账（`added=180`），7 分钟内 180 个渲染（45 首 × 4 档）全部就绪，0 失败；无损档全是 88.2 kHz / 24 位 / 2 声道；45 首都测了响度；一共约 4.2 GB（FLAC 3.24 GB、Opus 0.91 GB）。「[Unknown Album]」的专辑响度随之重算。
 - R2：试用容器和正式容器都没开镜像，这一项测不了。
+- 试用容器现在带着覆盖文件（`/mnt/user/appdata/sonus-trial/resources/`），正式服务器还没有。在试用容器上按 4.7 节重扫正式库副本（决策 9）之前，要让两边一致：先拿掉试用容器的覆盖文件，或者等正式服务器也加上。
 
 **以后**：Rust 扫描器（7b 起）按 `--go-reads-dff` 口径对照，DFF 行就是普通的行。Go 退役后这份覆盖文件就不要了。冻结版的自带 `mime_types.yaml` 要是改了，`navidrome_overlay.rs` 会失败，覆盖文件得跟着改。
 
@@ -1001,12 +1018,18 @@ pub trait ScanController: Send + Sync {
 
 ### 决策 9：比对工具的 EXPECTED 白名单
 
-- **事实**：比对工具默认严格，只有白名单里「表 + 列 + 原因」的差异不算错，每条原因都逐行核实（4.4 节）。白名单列在比对工具的代码里（`server/src/scanner/compare.rs::ALLOW_LIST`），报告里逐条计数。复审后：`codec` 为空的旧行（46 首 MP3）默认**不放过**，只在加 `--allow-stale-codec` 时放过；新增一条「入库后被替换的文件」（`media_file.birth_time` 和 `album.created_at`，Go 从不更新这两列；默认放过，个数单独报出来）。第三轮：`codec` 这一条在 Go 迁移后做过全量扫描、或重读过那个文件夹时，加了 `--allow-stale-codec` 也不放过。
-- **要主人定的**：白名单里每一条是否接受，以及 `--allow-stale-codec` 要不要默认打开。尤其是「Go 的值是旧数据、Rust 的值是 Go 现在重扫会写的值」这一类（例如 46 首 MP3 的 `codec`），接受就意味着第 2 步写入后这些行会变。
+- **事实（决定之前）**：比对工具默认严格，只有白名单里「表 + 列 + 原因」的差异不算错，每条原因都逐行核实（4.4 节）。白名单列在比对工具的代码里（`server/src/scanner/compare.rs::ALLOW_LIST`），报告里逐条计数。复审后：`codec` 为空的旧行（46 首 MP3）默认**不放过**，只在加 `--allow-stale-codec` 时放过；新增一条「入库后被替换的文件」（`media_file.birth_time` 和 `album.created_at`，Go 从不更新这两列；默认放过，个数单独报出来）。第三轮：`codec` 这一条在 Go 迁移后做过全量扫描、或重读过那个文件夹时，加了 `--allow-stale-codec` 也不放过。
+- **要主人定的（决定之前）**：白名单里每一条是否接受，以及 `--allow-stale-codec` 要不要默认打开。尤其是「Go 的值是旧数据、Rust 的值是 Go 现在重扫会写的值」这一类（例如 46 首 MP3 的 `codec`），接受就意味着第 2 步写入后这些行会变。
 - **已定（2026-11-30）**：主人选了比白名单更干净的做法，两条都不再靠「放过」：
-  - **入库时间（`media_file.birth_time`、`created_at`，及由它们算出的 `album.created_at`）**：Go 只在第一次入库时写、之后从不更新，Rust 接管后也一样（5.2 节）。所以比对工具对 Go 库里已有的歌直接沿用这两个值，只为新歌计算，比的正是第 2 步会写的结果，自然相等。ReplacedSinceImport 和 BirthTimeUnknown 两条规则随之去掉；「Rust 读出生时间对不对」改由新歌和 `a_walked_birth_time_is_the_files_own` 这类测试来验。
+  - **入库时间（`media_file.birth_time`、`created_at`，以及 `album.created_at`）**：Go 只在第一次入库时写、之后从不更新，Rust 接管后也一样（5.2 节）。所以比对工具对 Go 库里已有的歌和专辑直接沿用这些值，只为新歌、新专辑计算，比的正是第 2 步会写的结果。ReplacedSinceImport 和 BirthTimeUnknown 两条规则随之去掉；「Rust 读出生时间对不对」改由新歌和 `a_walked_birth_time_is_the_files_own` 这类测试来验。
   - **46 首空 `codec` 的 MP3**：不放过。先在正式库的**副本**上让冻结版 Go 做一次完整扫描（Go 会把它能读的编码补上，TagLib 真读不出的仍是空），再拿 Rust 和这份副本逐字段比。StaleCodec 规则和 `--allow-stale-codec` 开关去掉。正式库不动；这一步要在 NAS 上读一遍整个曲库，做之前再问主人。
   - 比对工具的这两处修改在 7b 之前做（7a 的收尾）。
+- **已做（2026-11-30，7a 的收尾）**：
+  - 比对工具按 `(library_id, path)` 找到 Go 库里已有的歌，原样沿用它的 `birth_time`、`created_at`，只为新歌计算；`media_file` 的这两列和 `codec` 都严格比。
+  - `album.created_at`（2026-12-01 补上）：按 id 找到 Go 库里已有的专辑，原样沿用 Go 存的值，严格比；只为新专辑照 Go 的算法推算（4.3 节）。对已有的专辑也推算一遍，和沿用的值不同时不算错，单独计数、列出，推算对不对一直看得见（4.4 节）。最初的版本是对所有专辑都推算，那样正式库上 Go 从别的专辑抄来值的 14 张会一直报错，而第 2 步写库时根本不会动它们。
+  - 白名单只剩新格式文件带来的两类（4.4 节）：ReplacedSinceImport、BirthTimeUnknown、StaleCodec 三条规则、「入库后被替换」的计数和 `--allow-stale-codec` 开关都去掉了（再用这个开关会直接报错，不会悄悄比别的）。
+  - **FolderOrder 也去掉了**：它原本是因为 Go 的文件夹处理是并发的，比对工具不知道 Go 先存了哪个文件夹。沿用 Go 的 `created_at` 之后就知道了：Go 给先存的文件夹里的曲目写的 `created_at` 最早（同一个事务里写，各事务一个接一个），所以按它取文件夹，就是 Go 取的那个，不再需要放过（2.7 节、4.3 节）。证据：第二轮实测里那张靠「文件夹顺序」放过的专辑，用新工具重跑，推算值和 Go 存的逐字相等（2.7 节）；开发机上已有的那份正式库只读副本上，跨几个文件夹的 218 张专辑里 213 张逐字相等，剩下的是 Go 从别的专辑抄来的值（4.4 节）。测试曲库（`tools/fixtures`）上那张跨两个文件夹的专辑（Twin Discs）也对上了，不过它先存的文件夹恰好也是遍历顺序里的第一个，分不出新旧两种算法。
+  - 46 首空 `codec` 的做法写在 4.7 节：冻结版 Go 先在正式库副本上完整重扫，再比；NAS 那一步还没做，做之前再问主人。
 
 ### 决策 10：阶段 7 的拆分（7a–7g）
 
