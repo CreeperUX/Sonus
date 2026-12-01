@@ -4,7 +4,7 @@
 //! TOML config file (`navidrome.toml`), and `ND_*` environment overrides.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Per-tag override from `[Tags.<name>]` in `navidrome.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -89,6 +89,17 @@ fn purge_missing_value(v: &str) -> String {
 
 impl ScannerConfig {
     /// Loads scanner settings from an optional `navidrome.toml` file plus `ND_*` environment lookup.
+    /// Navidrome's config file as Navidrome finds it without `--configfile` (`config::file::locate`): `ND_CONFIGFILE` when
+    /// something is there, else `navidrome.toml` in the working directory. TOML only: the scanner reads no other format.
+    pub fn navidrome_file(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+        if let Some(p) = env("ND_CONFIGFILE").filter(|s| !s.is_empty()).map(PathBuf::from) {
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        Some(PathBuf::from("navidrome.toml")).filter(|p| p.is_file())
+    }
+
     pub fn load(config_path: Option<&Path>, env: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
         let mut cfg = Self::default();
 

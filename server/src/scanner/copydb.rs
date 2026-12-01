@@ -15,7 +15,10 @@
 //!   copy's source reached by another name (device and inode on Unix); a copy beside a `navidrome.db`. It then takes
 //!   SQLite's exclusive lock and keeps it while the scan runs. The lock is advisory: it refuses, and keeps out, WAL
 //!   connections (Navidrome's pool, the gateway), not an idle rollback-journal connection, an `immutable=1` reader or
-//!   the file reached over SMB/NFS or another mount path. The barrier is the name and the mark.
+//!   the file reached over SMB/NFS or another mount path. The barrier is the name and the mark. A copy on a Windows
+//!   network path (UNC, or a mapped drive, which resolves to one) is refused: SQLite's locks do not hold there. On
+//!   Windows a file's identity is its resolved path; SQLite opens it without `FILE_SHARE_DELETE`, so while the scan
+//!   holds it, no other file can take its name.
 //!
 //! The mark is a table Navidrome never reads (the fork's own tables are `sonus_*` too); the frozen Go starts on a
 //! marked copy as on any other database.
@@ -49,6 +52,19 @@ fn is_live_name(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("navidrome.db"))
 }
 
+/// A Windows network path: `\\server\share\...`, or `\\?\UNC\...` (what a mapped network drive resolves to).
+fn is_unc(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    cfg!(windows) && (s.starts_with(r"\\?\UNC\") || (s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\")))
+}
+
+fn refuse_unc(path: &Path, what: &str) -> Result<(), String> {
+    if is_unc(path) {
+        return Err(format!("{what} {} is on a network share (UNC, or a mapped drive): SQLite's locks do not hold there; use a local disk", path.display()));
+    }
+    Ok(())
+}
+
 /// Makes `to`, a new file, a marked copy of the database `from`.
 pub fn make_copy(from: &Path, to: &Path) -> Result<CopyInfo, String> {
     let source = fs::canonicalize(from).map_err(|e| format!("--from {}: {e}", from.display()))?;
@@ -66,20 +82,23 @@ pub fn make_copy(from: &Path, to: &Path) -> Result<CopyInfo, String> {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
+    refuse_unc(to, "--to")?;
     let canon_parent = fs::canonicalize(&parent).map_err(|e| format!("--to folder {}: {e}", parent.display()))?;
+    refuse_unc(&canon_parent, "--to")?;
     let source_dir = source.parent().map(Path::to_path_buf).unwrap_or_default();
     if canon_parent.starts_with(&source_dir) {
         return Err(format!("--to {} is inside {}, the source database's folder: put the copy somewhere else", to.display(), source_dir.display()));
     }
     let target = canon_parent.join(name);
-    // Never into the music folder the source describes (its library path), and no private snapshot there either. Read
-    // without a lock or a write (immutable): a guard, not the copy.
-    if let Some(music) = source_library_path(&source) {
-        if canon_parent.starts_with(&music) {
+    // Never into a music folder the source describes (each library's path), and no private snapshot there either.
+    // Read without a lock or a write (immutable): a guard, not the copy.
+    let musics = source_library_paths(&source)?;
+    let tmp = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    for music in &musics {
+        if canon_parent.starts_with(music) {
             return Err(format!("--to {} is inside the library's music folder {}: put the copy elsewhere", to.display(), music.display()));
         }
-        let tmp = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-        if tmp.starts_with(&music) {
+        if tmp.starts_with(music) {
             return Err(format!("the temporary folder {} is inside the library's music folder: point TMPDIR (TEMP on Windows) elsewhere", tmp.display()));
         }
     }
@@ -98,7 +117,8 @@ pub fn make_copy(from: &Path, to: &Path) -> Result<CopyInfo, String> {
     })?;
     let result = (|| -> Result<u64, String> {
         {
-            let src = ReadOnlyInputDb::open(&source, std::slice::from_ref(&source_dir))?;
+            let forbidden: Vec<PathBuf> = std::iter::once(source_dir.clone()).chain(musics.iter().cloned()).collect();
+            let src = ReadOnlyInputDb::open(&source, &forbidden)?;
             src.conn.backup(MAIN_DB, &target, None).map_err(|e| format!("copy {} with the backup API: {e}", source.display()))?;
         }
         let conn = Connection::open_with_flags(&target, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
@@ -131,12 +151,25 @@ pub fn make_copy(from: &Path, to: &Path) -> Result<CopyInfo, String> {
     }
 }
 
-/// The source's library path, resolved, when it can be read and exists here.
-fn source_library_path(source: &Path) -> Option<PathBuf> {
+/// Every library path the source names, resolved. Refused when one does not exist here (the copy could not be kept out
+/// of it: run `scan-copy` where the music is mounted at the path the database names) or the source cannot be read.
+fn source_library_paths(source: &Path) -> Result<Vec<PathBuf>, String> {
     let uri = format!("file:{}?mode=ro&immutable=1", uri_path(source));
-    let ro = Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
-    let path: String = ro.query_row("SELECT path FROM library ORDER BY id LIMIT 1", [], |r| r.get(0)).ok()?;
-    fs::canonicalize(path).ok()
+    let read = |e: rusqlite::Error| format!("read the library paths of {}: {e}", source.display());
+    let ro = Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(read)?;
+    let paths: Vec<String> = {
+        let mut stmt = ro.prepare("SELECT path FROM library ORDER BY id").map_err(read)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(read)?;
+        rows.collect::<Result<_, _>>().map_err(read)?
+    };
+    paths
+        .iter()
+        .map(|p| {
+            fs::canonicalize(p).map_err(|e| {
+                format!("the library's music folder {p} is not here ({e}): run scan-copy where the music is mounted at the path the database names")
+            })
+        })
+        .collect()
 }
 
 fn path_text(p: &Path) -> String {
@@ -166,7 +199,10 @@ fn live_databases(env: &dyn Fn(&str) -> Option<String>, configs: &[PathBuf]) -> 
     if let Ok(cfg) = crate::config::Config::load(crate::config::Sources { var: env, args: Vec::new(), files: &crate::config::RealFiles }) {
         add(Some(cfg.shared.data_folder), Some(cfg.shared.db_path));
     }
-    for file in configs {
+    // Navidrome's config file read directly as well: the gateway's loader refuses settings of its own (and then names
+    // no database), the file's DataFolder/DbPath still count.
+    let own = super::config::ScannerConfig::navidrome_file(env);
+    for file in configs.iter().chain(own.iter()) {
         let Ok(text) = fs::read_to_string(file) else { continue };
         let Ok(table) = text.trim_start_matches('\u{feff}').parse::<toml::Table>() else { continue };
         let get =
@@ -218,7 +254,9 @@ pub fn open_for_scan_with(db: &Path, env: &dyn Fn(&str) -> Option<String>, confi
     if !path.is_file() {
         return Err(format!("--db {} is not a file", db.display()));
     }
-    if path.parent().is_some_and(|dir| dir.join("navidrome.db").exists()) {
+    refuse_unc(db, "--db")?;
+    refuse_unc(&path, "--db")?;
+    if path.parent().and_then(|dir| fs::read_dir(dir).ok()).is_some_and(|mut entries| entries.any(|e| e.is_ok_and(|e| is_live_name(&e.path())))) {
         return Err(format!("--db {} is beside a navidrome.db: a copy is kept away from any live database's folder", db.display()));
     }
     if links(&path) > 1 {
@@ -308,4 +346,19 @@ fn uri_path(path: &Path) -> String {
         s = format!("/{s}");
     }
     s.replace('%', "%25").replace('?', "%3F").replace('#', "%23")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn network_paths_are_told_apart_from_local_ones() {
+        assert!(is_unc(Path::new(r"\\nas\music\copy.db")));
+        assert!(is_unc(Path::new(r"\\?\UNC\nas\music\copy.db")), "a mapped drive, resolved");
+        assert!(!is_unc(Path::new(r"\\?\C:\copies\copy.db")));
+        assert!(!is_unc(Path::new(r"C:\copies\copy.db")));
+        assert!(!is_unc(Path::new("copy.db")));
+    }
 }

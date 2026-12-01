@@ -112,7 +112,17 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
         return Err(format!("only full scans exist so far: pass --full (quick and folder scans are step 7c)\n\n{SCAN_USAGE}"));
     }
     let music = std::fs::canonicalize(&music).map_err(|e| format!("--music {}: {e}", music.display()))?;
+    // Without --config, Navidrome's own file as Navidrome finds it (ND_CONFIGFILE, ./navidrome.toml): its scanner
+    // settings must not be skipped (PurgeMissing, PlaylistsPath, FollowSymlinks, the PIDs).
+    let config = config.or_else(|| ScannerConfig::navidrome_file(env));
     let cfg = ScannerConfig::load(config.as_deref(), env)?;
+    // SQLite's own temporary files (sorts, temporary indexes) go to SQLITE_TMPDIR / TMPDIR (TEMP on Windows): never
+    // into the music folder, whose times are part of Go's folder hashes.
+    for tmp in [env("SQLITE_TMPDIR").map(PathBuf::from), Some(std::env::temp_dir())].into_iter().flatten() {
+        if std::fs::canonicalize(&tmp).is_ok_and(|t| t.starts_with(&music)) {
+            return Err(format!("the temporary folder {} is inside --music: point SQLITE_TMPDIR / TMPDIR (TEMP on Windows) elsewhere", tmp.display()));
+        }
+    }
     // The copy's own -wal and -shm would change the music folder (its times, Go's folder hashes).
     if std::fs::canonicalize(&db).is_ok_and(|d| d.starts_with(&music)) {
         return Err(format!("--db {} is inside --music: put the copy outside the music folder, which a scan only reads", db.display()));
@@ -148,7 +158,14 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     }
     let report = full_scan(&mut conn, &FullScanOptions { music: &music, cfg: &cfg, threads, go_reads_dff })?;
     conn.close().map_err(|(_, e)| format!("close {}: {e}", db.display()))?;
-    let out = if json_mode { serde_json::to_string_pretty(&report_json(&report)).map_err(|e| e.to_string())? } else { report_text(&report) };
+    let config_line = config.as_ref().map_or_else(|| "none (defaults and ND_* variables)".to_string(), |c| c.display().to_string());
+    let out = if json_mode {
+        let mut v = report_json(&report);
+        v["config"] = json!(config.as_ref().map(|c| c.display().to_string()));
+        serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
+    } else {
+        format!("Navidrome config: {config_line}\n{}", report_text(&report))
+    };
     let code = if !report.failed_changed.is_empty() {
         2
     } else {

@@ -353,10 +353,10 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
     if walk.non_utf8_names > 0 {
         report.differs_from_go.push(format!("{} names are not valid UTF-8: Go reads them, this scan skips them", walk.non_utf8_names));
     }
-    if cfg.follow_symlinks && walk.skipped_symlinks > 0 {
+    if cfg.follow_symlinks && walk.symlinks_not_followed > 0 {
         report.differs_from_go.push(format!(
-            "{} symbolic links skipped (out of the library, a loop, or unreadable) while FollowSymlinks is on: Go follows them",
-            walk.skipped_symlinks
+            "{} symbolic links not followed (a target outside the library, or a directory cycle) while FollowSymlinks is on: Go follows them",
+            walk.symlinks_not_followed
         ));
     }
     if walk.unreadable_entries > 0 {
@@ -399,7 +399,11 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
     });
     report.warnings.extend(take_warnings(read_warnings));
     report.panicked_files = failed.iter().filter(|(_, why)| is_panic_failure(why)).count();
-    let metas: HashMap<&str, &super::metadata::FileMeta> = items.iter().map(|(_, af)| (af.rel_path.as_str(), &af.meta)).collect();
+    let metas: HashMap<&str, (usize, &super::metadata::FileMeta)> = items.iter().map(|(fi, af)| (af.rel_path.as_str(), (*fi, &af.meta))).collect();
+    // A folder whose stored hash is the one it has now was last processed by Go with these very files (names, sizes,
+    // modification times): a file there without a row is one Go read then and did not insert.
+    let unchanged_since_go: std::collections::HashSet<usize> =
+        outdated.iter().filter(|(fi, info)| info.as_ref().is_some_and(|i| i.hash == walk.folders[*fi].hash)).map(|(fi, _)| *fi).collect();
     for (path, _) in &failed {
         let row: Option<(i64, String)> = conn
             .query_row("SELECT size, updated_at FROM media_file WHERE library_id = ?1 AND path = ?2 ORDER BY rowid LIMIT 1", params![lib.id, path], |r| {
@@ -407,20 +411,21 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
             })
             .optional()
             .map_err(sql("look up a failed file"))?;
-        let meta = metas.get(path.as_str());
+        let entry = metas.get(path.as_str());
         match row {
             Some((size, updated)) => {
                 report.failed_with_rows.push(path.clone());
-                let same = meta.is_some_and(|m| m.size == size && StoredTime::new(updated).canonical() == gotime::format(&m.mod_time));
+                // the same instant, whatever offset the row was written with
+                let same = entry.is_some_and(|(_, m)| m.size == size && StoredTime::new(updated).at == Some(m.mod_time.with_timezone(&chrono::Utc)));
                 if !same {
                     report.failed_changed.push(path.clone());
                 }
             }
+            None if entry.is_some_and(|(fi, _)| unchanged_since_go.contains(fi)) => {
+                report.warnings.push(format!("{path}: could not be read; Go's last scan of its folder, unchanged since, did not insert it either"));
+            }
             None => {
-                let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-                if super::tags::TAGLIB_LENIENT_EXTENSIONS.contains(&ext.as_str()) {
-                    report.differs_from_go.push(format!("{path}: could not be read, but TagLib takes any .{ext} file: Go would insert it"));
-                }
+                report.differs_from_go.push(format!("{path}: a new file that could not be read: Go inserts it if TagLib reads it"));
             }
         }
     }
@@ -460,31 +465,38 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
         }
     }
 
-    // finalize: folders not seen are missing, and so are their tracks; their albums are touched.
-    let t = tx(conn)?;
-    if !last_updates.is_empty() {
-        let mut ids: Vec<&String> = last_updates.keys().collect();
-        ids.sort();
-        report.folders_marked_missing = ids.len();
-        for chunk in ids.chunks(CHUNK) {
-            let stamp = now();
-            exec_in(&t, "UPDATE folder SET missing = ?1, updated_at = ?2 WHERE id IN ({})", &[&true, &stamp], chunk)?;
-        }
-        for chunk in ids.chunks(CHUNK) {
-            let stamp = now();
-            let n =
-                exec_in(&t, "UPDATE media_file SET missing = ?1, updated_at = ?2 WHERE folder_id IN ({}) AND missing = ?3", &[&true, &stamp, &false], chunk)?;
-            report.tracks_marked_missing += n;
-        }
-        t.execute(
+    // finalize: folders not seen are missing, and so are their tracks; their albums are touched. Go's deferred
+    // image-change enqueue runs whether or not this transaction succeeds.
+    let finalize = (|| -> Result<(), String> {
+        let t = tx(conn)?;
+        if !last_updates.is_empty() {
+            let mut ids: Vec<&String> = last_updates.keys().collect();
+            ids.sort();
+            report.folders_marked_missing = ids.len();
+            for chunk in ids.chunks(CHUNK) {
+                let stamp = now();
+                exec_in(&t, "UPDATE folder SET missing = ?1, updated_at = ?2 WHERE id IN ({})", &[&true, &stamp], chunk)?;
+            }
+            for chunk in ids.chunks(CHUNK) {
+                let stamp = now();
+                let n = exec_in(
+                    &t,
+                    "UPDATE media_file SET missing = ?1, updated_at = ?2 WHERE folder_id IN ({}) AND missing = ?3",
+                    &[&true, &stamp, &false],
+                    chunk,
+                )?;
+                report.tracks_marked_missing += n;
+            }
+            t.execute(
             "UPDATE album SET imported_at = ?1 WHERE folder_ids IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(folder_ids) AS je JOIN main.folder AS f ON je.value = f.id WHERE f.missing = true)",
             [now()],
         )
         .map_err(sql("touch albums of missing folders"))?;
-    }
-    t.commit().map_err(sql("mark missing folders"))?;
+        }
+        t.commit().map_err(sql("mark missing folders"))
+    })();
     enqueue_image_changes(conn, lib, style, &image_changes, report);
-    Ok(())
+    finalize
 }
 
 /// `md.AlbumID(track, prevAlbumPIDConf)`: the album id the previous `PIDAlbum` setting gives this track.

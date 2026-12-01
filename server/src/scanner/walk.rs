@@ -181,6 +181,10 @@ pub struct WalkResult {
     /// Entries that could not be stat-ed: this walk skips the entry, Go skips its whole folder (and so the folders below
     /// it, which its scan then marks missing: `walk_dir_tree.go::loadDir`).
     pub unreadable_entries: usize,
+    /// Symbolic links Go follows and this walk does not (`FollowSymlinks` on): a target outside the library root, a
+    /// directory cycle. A dangling link, a link loop or too many hops Go skips too (`isDirOrSymlinkToDir`,
+    /// `resolveEntryName`): those are only in `skipped_symlinks`.
+    pub symlinks_not_followed: usize,
     /// Folders the frozen Go's garbage collector would delete after its full scan.
     pub purged_empty_folders: usize,
     /// Audio files found, by lowercase extension.
@@ -399,7 +403,14 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
 
     let mut entries: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
     for entry_res in read_dir {
-        let Ok(entry) = entry_res else { continue };
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                result.unreadable_entries += 1;
+                result.warnings.push(format!("read an entry of {rel_path}: {e}"));
+                continue;
+            }
+        };
         let name = match entry.file_name().into_string() {
             Ok(n) => n,
             Err(raw) => {
@@ -408,7 +419,14 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
                 continue;
             }
         };
-        let Ok(ft) = entry.file_type() else { continue };
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) => {
+                result.unreadable_entries += 1;
+                result.warnings.push(format!("type of {rel_path}/{name}: {e}"));
+                continue;
+            }
+        };
         entries.push((name, entry.path(), ft));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -442,6 +460,9 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
                 }
                 Err(reason) => {
                     result.skipped_symlinks += 1;
+                    if reason == ESCAPES_ROOT {
+                        result.symlinks_not_followed += 1;
+                    }
                     result.warnings.push(format!("skipping symlink {entry_rel}: {reason}"));
                     continue;
                 }
@@ -467,11 +488,13 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
             };
             if !canon_dir.starts_with(ctx.canonical_root) {
                 result.skipped_symlinks += 1;
+                result.symlinks_not_followed += 1;
                 result.warnings.push(format!("skipping directory outside library root: {entry_rel}"));
                 continue;
             }
             if !visited_dirs.insert(canon_dir) {
                 result.skipped_symlinks += 1;
+                result.symlinks_not_followed += 1;
                 result.warnings.push(format!("skipping symlink directory cycle: {entry_rel}"));
                 continue;
             }
@@ -580,6 +603,9 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
 
 /// Resolves a symlink chain with hop limit `MAX_SYMLINK_HOPS` and verifies the canonical target
 /// stays strictly inside `canonical_root` (preventing symlink-escape reads).
+/// Why [`resolve_safe_symlink`] refuses a link whose target is outside the library root (Go follows it).
+const ESCAPES_ROOT: &str = "symlink escapes library root";
+
 fn resolve_safe_symlink(path: &Path, canonical_root: &Path) -> Result<(PathBuf, fs::Metadata), String> {
     let mut cur = path.to_path_buf();
     for _ in 0..MAX_SYMLINK_HOPS {
@@ -596,7 +622,7 @@ fn resolve_safe_symlink(path: &Path, canonical_root: &Path) -> Result<(PathBuf, 
     }
     let canon = fs::canonicalize(&cur).map_err(|e| format!("canonicalize target failed: {e}"))?;
     if !canon.starts_with(canonical_root) {
-        return Err("symlink escapes library root".to_string());
+        return Err(ESCAPES_ROOT.to_string());
     }
     let meta = fs::metadata(&canon).map_err(|e| format!("stat target failed: {e}"))?;
     Ok((canon, meta))

@@ -18,7 +18,8 @@
 //! Rows are matched by natural keys (a track by its path, its participants and genres through that path, so the
 //! random ids of new tracks do not matter); a track, album or artist the source has must keep its rowid. The FTS5
 //! indexes are compared by what they hold: every token instance (`fts5vocab`, `instance`), attributed to its track,
-//! album or artist, must be the same in both copies.
+//! album or artist, must be the same in both copies, as many times (`orphan rowid N` for an instance of no row); and
+//! each row's `_docsize` (its token count per column) must be the same bytes.
 //!
 //! `ANALYZE` is counted apart: the frozen Go's `navidrome scan --full` analyzes the database itself, the Rust scan only
 //! marks it pending for Go's own process (`docs/scanner.md` §1.1), so `sqlite_stat1` and the `DBAnalyze*` and
@@ -519,7 +520,6 @@ fn compare_table(
     report.tables.push(sum);
 }
 
-/// Every token instance of an FTS5 table, by the key of the row it indexes (`orphan rowid N` for none).
 /// Token instances of an FTS5 table, each counted, by the key of the row it indexes; and the row's `_docsize` (its
 /// tokens per column), by the same key.
 type Instances = BTreeMap<(String, String, String, i64), usize>;

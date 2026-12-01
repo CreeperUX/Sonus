@@ -193,6 +193,12 @@ fn only_a_marked_copy_in_its_own_place_is_ever_scanned() {
         _ => None,
     };
     assert!(open_for_scan(&s.copy, &env).unwrap_err().contains("Navidrome is given"), "a relative DbPath, against the data folder");
+    // the DbPath of Navidrome's config file (ND_CONFIGFILE)
+    let toml = s.dir.join("nd.toml");
+    fs::write(&toml, format!("DbPath = '{}'\n", s.copy.to_string_lossy())).unwrap();
+    let file = toml.to_string_lossy().into_owned();
+    let env = move |k: &str| (k == "ND_CONFIGFILE").then(|| file.clone());
+    assert!(open_for_scan(&s.copy, &env).unwrap_err().contains("Navidrome is given"), "ND_CONFIGFILE's DbPath");
     // never one with a -wal, -shm or -journal beside it
     for suffix in ["-wal", "-shm", "-journal"] {
         let side = PathBuf::from(format!("{}{suffix}", s.copy.display()));
@@ -491,7 +497,23 @@ fn an_album_over_two_folders_is_aggregated_from_both() {
 }
 
 fn cli(args: &[&str]) -> Result<(String, u8), String> {
-    sonus_server::scanner::cli::run(&"scan".into(), args.iter().map(Into::into).collect(), &no_env)
+    cli_env(args, &no_env)
+}
+
+fn cli_env(args: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Result<(String, u8), String> {
+    sonus_server::scanner::cli::run(&"scan".into(), args.iter().map(Into::into).collect(), env)
+}
+
+/// A symbolic link to a file (Windows needs the privilege or developer mode).
+fn symlink_file(target: &Path, at: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, at)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, at)
+    }
 }
 
 #[test]
@@ -517,6 +539,14 @@ fn a_file_that_cannot_be_read_keeps_its_row_and_the_command_says_so() {
     assert_eq!(out.1, 1, "{}", out.0);
     assert!(out.0.contains("Bob/Second/broken.flac"), "{}", out.0);
     assert_eq!(read::<String>(db, "SELECT title || ' ' || missing || ' ' || size FROM media_file WHERE id = 'broken0000000000000001'"), "Broken 0 15");
+    // the row's time written with another offset (Go running in another timezone then) is the same instant: unchanged
+    let elsewhere = chrono::DateTime::<chrono::Local>::from(fs::metadata(&file).unwrap().modified().unwrap())
+        .with_timezone(&chrono::FixedOffset::east_opt(5 * 3600 + 1800).unwrap())
+        .format("%Y-%m-%d %H:%M:%S%.f%:z")
+        .to_string();
+    exec(db, &format!("UPDATE media_file SET updated_at = '{elsewhere}' WHERE id = 'broken0000000000000001'"));
+    let out = cli(&["--db", &a[0], "--music", &a[1], "--full"]).unwrap();
+    assert_eq!(out.1, 1, "{}", out.0);
     // the file changed since its row was written (its size is not the row's): the row is stale, a hard stop
     put(&s.music, "Bob/Second/broken.flac", b"still not a flac file");
     let out = cli(&["--db", &a[0], "--music", &a[1], "--full"]).unwrap();
@@ -589,6 +619,28 @@ fn the_command_refuses_another_music_folder_and_other_pid_settings() {
     }])
     .unwrap_err();
     assert!(err.contains("PlaylistsPath"), "{err}");
+    // without --config, Navidrome's own file (ND_CONFIGFILE) is read
+    let file = toml.to_string_lossy().into_owned();
+    let env = move |k: &str| (k == "ND_CONFIGFILE").then(|| file.clone());
+    let err = cli_env(&["--db", &db, "--music", &music, "--full"], &env).unwrap_err();
+    assert!(err.contains("PlaylistsPath"), "{err}");
+    // SQLite's temporary files never in the music folder
+    let tmp = s.music.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    let tmp_text = tmp.to_string_lossy().into_owned();
+    let env = move |k: &str| (k == "SQLITE_TMPDIR").then(|| tmp_text.clone());
+    let err = cli_env(&["--db", &db, "--music", &music, "--full"], &env).unwrap_err();
+    assert!(err.contains("temporary folder"), "{err}");
+    fs::remove_dir_all(&tmp).unwrap();
+    // no copy of a database whose music folder is not here (the copy could not be kept out of it)
+    fs::create_dir_all(s.dir.join("away")).unwrap();
+    let away = s.dir.join("away").join("away.db");
+    make_copy(&s.source, &away).unwrap();
+    exec(&away, "UPDATE library SET path = '/no/such/music/folder'");
+    fs::create_dir_all(s.dir.join("away2")).unwrap();
+    let err = make_copy(&away, &s.dir.join("away2").join("copy.db")).unwrap_err();
+    assert!(err.contains("is not here"), "{err}");
+    assert!(!s.dir.join("away2").join("copy.db").exists());
     fs::remove_dir_all(&s.dir).ok();
 }
 
@@ -643,9 +695,50 @@ fn a_name_that_is_not_utf8_makes_the_command_exit_1() {
     use std::os::unix::ffi::OsStrExt;
     let s = setup("non-utf8");
     let name = std::ffi::OsStr::from_bytes(b"Bob/Second/\xff.mp3");
-    fs::write(s.music.join(name), mp3("Odd", "Bob", "Second", "9")).unwrap();
+    if let Err(e) = fs::write(s.music.join(name), mp3("Odd", "Bob", "Second", "9")) {
+        eprintln!("skipped: this filesystem refuses a name that is not UTF-8 ({e})");
+        fs::remove_dir_all(&s.dir).ok();
+        return;
+    }
     let out = cli(&["--db", &s.copy.to_string_lossy(), "--music", &s.music.to_string_lossy(), "--full"]).unwrap();
     assert_eq!(out.1, 1, "{}", out.0);
     assert!(out.0.contains("not valid UTF-8"), "{}", out.0);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// A new file that cannot be read: Go inserts it if TagLib reads it, so the result may not be Go's, until a scan of its
+/// folder as it is now did not insert it either (Go read it then and refused it).
+#[test]
+fn a_new_file_that_cannot_be_read_exits_1_until_its_folder_was_scanned_with_it() {
+    let s = setup("new-unreadable");
+    scan(&s);
+    put(&s.music, "Bob/Second/new.flac", b"not a flac file either");
+    let (db, music) = (s.copy.to_string_lossy().into_owned(), s.music.to_string_lossy().into_owned());
+    let out = cli(&["--db", &db, "--music", &music, "--full"]).unwrap();
+    assert_eq!(out.1, 1, "{}", out.0);
+    assert!(out.0.contains("Bob/Second/new.flac: a new file that could not be read"), "{}", out.0);
+    let out = cli(&["--db", &db, "--music", &music, "--full"]).unwrap();
+    assert_eq!(out.1, 0, "the folder's stored hash covers the file now: {}", out.0);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// A dangling link is skipped by Go too; a link to a file outside the library Go follows, this scan does not.
+#[test]
+fn a_dangling_link_is_skipped_as_go_skips_it_and_a_link_out_of_the_library_is_not() {
+    let s = setup("links");
+    scan(&s);
+    let (db, music) = (s.copy.to_string_lossy().into_owned(), s.music.to_string_lossy().into_owned());
+    if let Err(e) = symlink_file(&s.dir.join("nothing.mp3"), &s.music.join("Bob/Second/dangling.mp3")) {
+        eprintln!("skipped: cannot make a symbolic link here ({e})");
+        fs::remove_dir_all(&s.dir).ok();
+        return;
+    }
+    let out = cli(&["--db", &db, "--music", &music, "--full"]).unwrap();
+    assert_eq!(out.1, 0, "{}", out.0);
+    fs::write(s.dir.join("outside.mp3"), mp3("Out", "Bob", "Second", "7")).unwrap();
+    symlink_file(&s.dir.join("outside.mp3"), &s.music.join("Bob/Second/outside.mp3")).unwrap();
+    let out = cli(&["--db", &db, "--music", &music, "--full"]).unwrap();
+    assert_eq!(out.1, 1, "{}", out.0);
+    assert!(out.0.contains("not followed"), "{}", out.0);
     fs::remove_dir_all(&s.dir).ok();
 }
