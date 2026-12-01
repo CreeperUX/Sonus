@@ -56,7 +56,7 @@ fn rule(table: &str, col: &str) -> Rule {
     match (table, col) {
         ("folder", "updated_at" | "created_at")
         | ("media_file", "created_at" | "updated_at" | "birth_time")
-        | ("album", "imported_at" | "updated_at")
+        | ("album", "imported_at" | "updated_at" | "created_at")
         | ("artist", "updated_at" | "created_at")
         | ("library", "last_scan_at" | "updated_at")
         | ("artwork_queue", "retry_at" | "enqueued_at")
@@ -201,6 +201,26 @@ enum Class {
     Value(String),
 }
 
+/// The written form of a time without its digits (fractional seconds of any length as one mark), and its offset: Go
+/// compares these columns as text, so two stamps must share both, not only fall in the window.
+fn stamp_shape(cell: &str) -> (String, String) {
+    let text = cell.get(2..).unwrap_or("");
+    let offset = text.rfind(['+', '-']).filter(|at| *at > 10).map_or_else(|| if text.ends_with('Z') { "Z".to_string() } else { String::new() }, |at| text[at..].to_string());
+    let mut shape = String::with_capacity(text.len());
+    let mut in_fraction = false;
+    for c in text.chars() {
+        if c == '.' {
+            in_fraction = true;
+            shape.push_str(".f");
+        } else if in_fraction && c.is_ascii_digit() {
+        } else {
+            in_fraction = false;
+            shape.push(if c.is_ascii_digit() { '9' } else { c });
+        }
+    }
+    (shape, offset)
+}
+
 fn class(value: &str, source: Option<&String>, window: Option<(DateTime<Utc>, DateTime<Utc>)>) -> Class {
     if source.is_some_and(|s| s == value) {
         return Class::Unchanged;
@@ -219,20 +239,73 @@ fn words(c: &str) -> Vec<&str> {
     w
 }
 
-/// A participants column with its performers sorted (by id and sub-role), everything else as it is.
-fn performers_sorted(c: &str) -> Option<String> {
-    let mut v: serde_json::Value = serde_json::from_str(c.get(2..)?).ok()?;
-    if let Some(list) = v.get_mut("performer").and_then(serde_json::Value::as_array_mut) {
-        list.sort_by_key(serde_json::Value::to_string);
+/// The raw text of the members of the JSON container `s` (an array or an object, opened by `open` and closed by
+/// `close`), split at its top-level commas: strings (with their escapes) and nested containers are skipped over, and
+/// nothing is parsed or written again, so the comparison stays on the stored bytes.
+fn split_top_level(s: &str, open: u8, close: u8) -> Option<Vec<&str>> {
+    let b = s.as_bytes();
+    if b.len() < 2 || b[0] != open || b[b.len() - 1] != close {
+        return None;
     }
-    Some(v.to_string())
+    let inner = &s[1..s.len() - 1];
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let (mut depth, mut in_string, mut escaped, mut start) = (0i32, false, false, 0usize);
+    for (i, &c) in inner.as_bytes().iter().enumerate() {
+        if in_string {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_string = true,
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                out.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            return None;
+        }
+    }
+    (depth == 0 && !in_string).then(|| {
+        out.push(&inner[start..]);
+        out
+    })
 }
 
-fn json_set(c: &str) -> Option<Vec<String>> {
-    let v: Vec<serde_json::Value> = serde_json::from_str(c.get(2..)?).ok()?;
-    let mut v: Vec<String> = v.iter().map(serde_json::Value::to_string).collect();
-    v.sort();
+/// A JSON array as its raw elements, sorted: the same elements, byte for byte, in any order.
+fn json_set(c: &str) -> Option<Vec<&str>> {
+    let mut v = split_top_level(c.get(2..)?, b'[', b']')?;
+    v.sort_unstable();
     Some(v)
+}
+
+/// A participants column as stored, byte for byte, except that the raw elements of its top-level `performer` array
+/// are put in order.
+fn performers_sorted(c: &str) -> Option<String> {
+    let members = split_top_level(c.get(2..)?, b'{', b'}')?;
+    let mut out: Vec<String> = Vec::with_capacity(members.len());
+    for m in members {
+        match m.strip_prefix("\"performer\":") {
+            Some(list) => {
+                let mut items = split_top_level(list, b'[', b']')?;
+                items.sort_unstable();
+                out.push(format!("\"performer\":[{}]", items.join(",")));
+            }
+            None => out.push(m.to_string()),
+        }
+    }
+    Some(format!("{{{}}}", out.join(",")))
 }
 
 /// One difference.
@@ -294,9 +367,11 @@ pub enum Mode {
 
 /// Compares `left` and `right` (both copies of `source`, or `source` and a scanned copy of it).
 pub fn compare_copies(source: &Path, left: &Path, right: &Path, mode: Mode) -> Result<CopiesReport, String> {
-    let s = ReadOnlyInputDb::open(source, &[])?;
-    let l = ReadOnlyInputDb::open(left, &[])?;
-    let r = ReadOnlyInputDb::open(right, &[])?;
+    let folders: Vec<std::path::PathBuf> =
+        [source, left, right].iter().filter_map(|p| std::fs::canonicalize(p).ok()?.parent().map(Path::to_path_buf)).collect();
+    let s = ReadOnlyInputDb::open(source, &folders)?;
+    let l = ReadOnlyInputDb::open(left, &folders)?;
+    let r = ReadOnlyInputDb::open(right, &folders)?;
     let lw = if mode == Mode::Before { None } else { scan_window(&l.conn) };
     let rw = scan_window(&r.conn);
     let mut report = CopiesReport {
@@ -404,9 +479,13 @@ fn compare_table(
                     let stamped = match mode {
                         Mode::Pair => {
                             let (a, b) = (class(lc, source_cell, lw), class(rc, source_cell, rw));
-                            a == b && a == Class::Stamped
+                            a == b && a == Class::Stamped && stamp_shape(lc) == stamp_shape(rc)
                         }
-                        Mode::Before => class(rc, Some(lc), rw) == Class::Stamped,
+                        // the old value's shape when it was a time Go wrote (not a column default never set)
+                        Mode::Before => {
+                            class(rc, Some(lc), rw) == Class::Stamped
+                                && (lc.get(2..).and_then(parse_any).is_none_or(|t| t.timestamp() <= 0) || stamp_shape(lc) == stamp_shape(rc))
+                        }
                     };
                     if stamped {
                         sum.stamped += 1;
@@ -438,7 +517,11 @@ fn compare_table(
 }
 
 /// Every token instance of an FTS5 table, by the key of the row it indexes (`orphan rowid N` for none).
-fn fts_instances(conn: &Connection, fts: &str, owner: &str, key: &str) -> Result<BTreeSet<(String, String, String, i64)>, String> {
+/// Token instances of an FTS5 table, each counted, by the key of the row it indexes; and the row's `_docsize` (its
+/// tokens per column), by the same key.
+type Instances = BTreeMap<(String, String, String, i64), usize>;
+
+fn fts_instances(conn: &Connection, fts: &str, owner: &str, key: &str) -> Result<(Instances, BTreeMap<String, String>), String> {
     let keys: BTreeMap<i64, String> = {
         let mut stmt = conn.prepare(&format!("SELECT rowid, {key} FROM {owner}")).map_err(|e| format!("{owner}: {e}"))?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(|e| format!("{owner}: {e}"))?;
@@ -451,7 +534,7 @@ fn fts_instances(conn: &Connection, fts: &str, owner: &str, key: &str) -> Result
     let rows = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)))
         .map_err(|e| format!("{fts}: {e}"))?;
-    let mut out = BTreeSet::new();
+    let mut out: Instances = BTreeMap::new();
     let mut seen: BTreeMap<(String, String, String), i64> = BTreeMap::new();
     for row in rows {
         let (term, doc, col, offset) = row.map_err(|e| format!("{fts}: {e}"))?;
@@ -465,42 +548,72 @@ fn fts_instances(conn: &Connection, fts: &str, owner: &str, key: &str) -> Result
         } else {
             offset
         };
-        out.insert((k, col, term, offset));
+        *out.entry((k, col, term, offset)).or_insert(0) += 1;
     }
-    Ok(out)
+    let mut sizes = BTreeMap::new();
+    let mut stmt = conn.prepare(&format!("SELECT id, hex(sz) FROM {fts}_docsize")).map_err(|e| format!("{fts}_docsize: {e}"))?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(|e| format!("{fts}_docsize: {e}"))?;
+    for row in rows {
+        let (id, sz) = row.map_err(|e| format!("{fts}_docsize: {e}"))?;
+        let k = keys.get(&id).cloned().unwrap_or_else(|| format!("orphan rowid {id}"));
+        if sizes.insert(k.clone(), sz).is_some() {
+            sizes.insert(format!("{k} (twice)"), String::new());
+        }
+    }
+    Ok((out, sizes))
 }
 
 fn compare_fts(l: &Connection, r: &Connection, fts: &str, owner: &str, key: &str, report: &mut CopiesReport) -> Result<(), String> {
-    let a = fts_instances(l, fts, owner, key)?;
-    let b = fts_instances(r, fts, owner, key)?;
-    let mut sum = TableSummary { table: format!("{fts} (token instances)"), left_rows: a.len(), right_rows: b.len(), ..Default::default() };
-    for x in a.difference(&b) {
-        sum.only_left += 1;
-        if sum.only_left <= 20 {
-            report.diffs.push(Diff {
-                table: fts.into(),
-                key: x.0.clone(),
-                column: format!("{}: {}", x.1, x.2),
-                left: format!("offset {}", x.3),
-                right: "absent".into(),
-                analysis: false,
-            });
+    let (a, a_sizes) = fts_instances(l, fts, owner, key)?;
+    let (b, b_sizes) = fts_instances(r, fts, owner, key)?;
+    let count = |m: &Instances| m.values().sum::<usize>();
+    let mut sum = TableSummary { table: format!("{fts} (token instances)"), left_rows: count(&a), right_rows: count(&b), ..Default::default() };
+    let keys: BTreeSet<&(String, String, String, i64)> = a.keys().chain(b.keys()).collect();
+    for k in keys {
+        let (x, y) = (a.get(k).copied().unwrap_or(0), b.get(k).copied().unwrap_or(0));
+        if x == y {
+            continue;
         }
-    }
-    for x in b.difference(&a) {
-        sum.only_right += 1;
-        if sum.only_right <= 20 {
+        if x > y {
+            sum.only_left += x - y;
+        } else {
+            sum.only_right += y - x;
+        }
+        if sum.only_left + sum.only_right <= 40 {
             report.diffs.push(Diff {
                 table: fts.into(),
-                key: x.0.clone(),
-                column: format!("{}: {}", x.1, x.2),
-                left: "absent".into(),
-                right: format!("offset {}", x.3),
+                key: k.0.clone(),
+                column: format!("{}: {}", k.1, k.2),
+                left: format!("offset {} x{x}", k.3),
+                right: format!("offset {} x{y}", k.3),
                 analysis: false,
             });
         }
     }
     report.tables.push(sum);
+    // `_docsize`: each indexed row's token count per column
+    let mut sizes = TableSummary { table: format!("{fts}_docsize"), left_rows: a_sizes.len(), right_rows: b_sizes.len(), ..Default::default() };
+    let keys: BTreeSet<&String> = a_sizes.keys().chain(b_sizes.keys()).collect();
+    for k in keys {
+        let (x, y) = (a_sizes.get(k), b_sizes.get(k));
+        if x == y {
+            continue;
+        }
+        match (x, y) {
+            (Some(_), None) => sizes.only_left += 1,
+            (None, Some(_)) => sizes.only_right += 1,
+            _ => sizes.cell_diffs += 1,
+        }
+        report.diffs.push(Diff {
+            table: format!("{fts}_docsize"),
+            key: k.clone(),
+            column: "sz".into(),
+            left: x.cloned().unwrap_or_else(|| "absent".into()),
+            right: y.cloned().unwrap_or_else(|| "absent".into()),
+            analysis: false,
+        });
+    }
+    report.tables.push(sizes);
     Ok(())
 }
 
@@ -573,14 +686,30 @@ mod tests {
     }
 
     #[test]
-    fn go_chance_columns_compare_as_sets() {
-        assert_eq!(words("t:b a c"), words("t:c b a"));
-        assert_ne!(words("t:a a"), words("t:a"));
+    fn json_lists_compare_byte_for_byte_in_any_order() {
         assert_eq!(json_set(r#"t:["b","a"]"#), json_set(r#"t:["a","b"]"#));
+        assert_ne!(json_set(r#"t:[{"a":1,"b":2}]"#), json_set(r#"t:[{"b":2,"a":1}]"#), "key order inside an element counts");
+        assert_ne!(json_set(r#"t:["a&b"]"#), json_set(&format!("t:[\"a{}b\"]", "\\u0026")), "escapes count");
+        assert_eq!(split_top_level(r#"[{"v":"a,]b"},"c\"d",[1,2]]"#, b'[', b']').unwrap(), vec![r#"{"v":"a,]b"}"#, r#""c\"d""#, "[1,2]"]);
         let a = r#"t:{"artist":[{"id":"1"},{"id":"2"}],"performer":[{"id":"3"},{"id":"4"}]}"#;
         let b = r#"t:{"artist":[{"id":"1"},{"id":"2"}],"performer":[{"id":"4"},{"id":"3"}]}"#;
         let c = r#"t:{"artist":[{"id":"2"},{"id":"1"}],"performer":[{"id":"3"},{"id":"4"}]}"#;
+        let d = r#"t:{"artist":[{"id":"1"},{"id":"2"}],"performer":[{"name":"x","id":"3"},{"id":"4"}]}"#;
         assert_eq!(performers_sorted(a), performers_sorted(b), "performers in any order");
         assert_ne!(performers_sorted(a), performers_sorted(c), "every other role in its order");
+        assert_ne!(performers_sorted(a), performers_sorted(d), "a performer's own text counts");
+    }
+
+    #[test]
+    fn stamps_must_keep_gos_shape_and_offset() {
+        assert_eq!(stamp_shape("t:2026-12-01 10:00:00.1234567+01:00"), stamp_shape("t:2026-12-01 11:59:59.12+01:00"));
+        assert_ne!(stamp_shape("t:2026-12-01 10:00:00+01:00"), stamp_shape("t:2026-12-01 09:00:00+00:00"));
+        assert_ne!(stamp_shape("t:2026-12-01 10:00:00+01:00"), stamp_shape("t:2026-12-01T10:00:00+01:00"));
+    }
+
+    #[test]
+    fn go_chance_columns_compare_as_sets() {
+        assert_eq!(words("t:b a c"), words("t:c b a"));
+        assert_ne!(words("t:a a"), words("t:a"));
     }
 }
