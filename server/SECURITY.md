@@ -767,6 +767,10 @@ likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Origi
   another path (a copy moved or restored elsewhere); a schema it does not know. It reads the mark through an
   immutable read-only handle, then takes SQLite's exclusive lock (refused if any other connection has the file open)
   and holds it for the whole scan, so nothing else can read or write the copy meanwhile.
+- **What a scan refuses besides**: a copy inside `--music` (its sidecars would change the music folder); a `--music`
+  that is not the library's stored path (`--allow-other-music` to override); PID settings other than the stored ones
+  (`--allow-pid-change`); a process timezone other than the one Go wrote its last scan time in (Go compares stored
+  times as text). The name check applies to the path given and to where it resolves.
 - **The music folder is only read** (the same walker and readers as `scan-compare`).
 - **What Go's garbage collector would delete outside the database** (an artist's uploaded image file) is listed in
   the report, never deleted: those files belong to the server the copy came from.

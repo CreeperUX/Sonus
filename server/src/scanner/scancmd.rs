@@ -10,6 +10,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use rusqlite::OptionalExtension;
 use serde_json::json;
 
 use super::config::ScannerConfig;
@@ -71,13 +72,17 @@ const SCAN_USAGE: &str = "Usage: sonus-server scan --db <copy> --music <music-di
       --full              Required: only full scans exist so far (quick and folder scans are step 7c)\n\
       --go-reads-dff      The Navidrome this database belongs to reads .dff (decision 7's mime_types.yaml overlay)\n\
       --config <toml>     Navidrome's config file (PID, tag and scanner settings); ND_* variables apply on top\n\
+      --allow-other-music Scan --music although it is not the library's path in the database\n\
+      --allow-pid-change  Scan with PID settings other than the ones the database records (Go then recomputes every id)\n\
       --threads <n>       Threads reading tags (default: CPU count)\n\
       --json              Machine-readable report\n\
-    Exit codes: 0 = scanned; 2 = refused or failed (the copy may be half-written then: make a new one).";
+    Exit codes: 0 = scanned; 1 = scanned, but a reader panicked or a file the database has a row for could not be read\n\
+    (its row is left as it was; listed); 2 = refused or failed (the copy may be half-written then: make a new one).";
 
 fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result<(String, u8), String> {
     let (mut db, mut music, mut config) = (None, None, None);
     let (mut full, mut go_reads_dff, mut json_mode) = (false, false, false);
+    let (mut allow_other_music, mut allow_pid_change) = (false, false);
     let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut i = 0;
     while i < args.len() {
@@ -93,6 +98,8 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
             "--full" => full = true,
             "--go-reads-dff" => go_reads_dff = true,
             "--json" => json_mode = true,
+            "--allow-other-music" => allow_other_music = true,
+            "--allow-pid-change" => allow_pid_change = true,
             other => return Err(format!("unknown argument: {other}\n\n{SCAN_USAGE}")),
         }
         i += 1;
@@ -104,7 +111,32 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     }
     let music = std::fs::canonicalize(&music).map_err(|e| format!("--music {}: {e}", music.display()))?;
     let cfg = ScannerConfig::load(config.as_deref(), env)?;
+    // The copy's own -wal and -shm would change the music folder (its times, Go's folder hashes).
+    if std::fs::canonicalize(&db).is_ok_and(|d| d.starts_with(&music)) {
+        return Err(format!("--db {} is inside --music: put the copy outside the music folder, which a scan only reads", db.display()));
+    }
     let mut conn = open_for_scan(&db, env)?;
+    // The library Go scans is the one its database names: another folder would mark the library missing and re-key it.
+    let library_path: String = conn.query_row("SELECT path FROM library", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if !allow_other_music && std::fs::canonicalize(&library_path).ok().as_ref() != Some(&music) {
+        return Err(format!(
+            "--music {} is not the library's path in the database ({library_path}): scan the folder the database describes, or pass \
+             --allow-other-music when it is the same library seen from elsewhere",
+            music.display()
+        ));
+    }
+    // PID settings other than the recorded ones are a PID change: every album and track id recomputed.
+    for (key, configured) in [("PIDTrack", &cfg.pid_track), ("PIDAlbum", &cfg.pid_album)] {
+        let stored: Option<String> = conn.query_row("SELECT value FROM property WHERE id = ?1", [key], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        if let Some(stored) = stored.filter(|s| !s.is_empty() && s != configured) {
+            if !allow_pid_change {
+                return Err(format!(
+                    "the database records {key} = {stored:?}, these settings give {configured:?} (pass Navidrome's config with --config): \
+                     scanning would recompute every id; pass --allow-pid-change only to do just that"
+                ));
+            }
+        }
+    }
     // A database whose Go read DFF must be scanned with --go-reads-dff, or its DFF tracks would be marked missing.
     let dff_rows: i64 = conn.query_row("SELECT count(*) FROM media_file WHERE lower(suffix) = 'dff'", [], |r| r.get(0)).map_err(|e| e.to_string())?;
     if dff_rows > 0 && !go_reads_dff {
@@ -115,7 +147,8 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     let report = full_scan(&mut conn, &FullScanOptions { music: &music, cfg: &cfg, threads, go_reads_dff })?;
     conn.close().map_err(|(_, e)| format!("close {}: {e}", db.display()))?;
     let out = if json_mode { serde_json::to_string_pretty(&report_json(&report)).map_err(|e| e.to_string())? } else { report_text(&report) };
-    Ok((out, 0))
+    let code = u8::from(report.panicked_files > 0 || !report.failed_with_rows.is_empty());
+    Ok((out, code))
 }
 
 fn report_json(r: &FullScanReport) -> serde_json::Value {
@@ -125,7 +158,7 @@ fn report_json(r: &FullScanReport) -> serde_json::Value {
         "folders": { "walked": r.folders_walked, "scanned": r.folders_scanned, "new": r.folders_new, "markedMissing": r.folders_marked_missing },
         "tracks": { "updated": r.tracks_updated, "inserted": r.tracks_inserted, "markedMissing": r.tracks_marked_missing,
                     "failed": r.failed_files.iter().map(|(p, why)| json!({"path": p, "why": why})).collect::<Vec<_>>(),
-                    "panicked": r.panicked_files, "notImported": r.not_imported },
+                    "panicked": r.panicked_files, "notImported": r.not_imported, "failedWithRows": r.failed_with_rows },
         "moves": r.moves.iter().map(|m| json!({"id": m.id, "from": m.from, "to": m.to, "how": m.how})).collect::<Vec<_>>(),
         "albums": { "inserted": r.albums_inserted, "updated": r.albums_updated, "idChanged": r.album_ids_changed,
                     "refreshed": r.albums_refreshed, "unchanged": r.albums_unchanged },
@@ -158,6 +191,12 @@ fn report_text(r: &FullScanReport) -> String {
     ));
     for (p, why) in &r.failed_files {
         s.push_str(&format!("  failed: {p}: {why}\n"));
+    }
+    if !r.failed_with_rows.is_empty() {
+        s.push_str(&format!("files the database has a row for that could not be read (rows left as they were): {}\n", r.failed_with_rows.len()));
+        for p in &r.failed_with_rows {
+            s.push_str(&format!("  {p}\n"));
+        }
     }
     s.push_str(&format!("moves: {}\n", r.moves.len()));
     for m in &r.moves {

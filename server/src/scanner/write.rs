@@ -92,6 +92,9 @@ pub struct FullScanReport {
     pub tracks_inserted: usize,
     pub tracks_marked_missing: usize,
     pub failed_files: Vec<(String, String)>,
+    /// Of `failed_files`, those the database has a row for (Go read them once): their rows are left as they were,
+    /// where Go, reading them, would update them. The command exits 1 when there is any.
+    pub failed_with_rows: Vec<String>,
     pub panicked_files: usize,
     pub not_imported: Vec<String>,
     pub moves: Vec<Move>,
@@ -196,7 +199,12 @@ fn folder_update_info(conn: &Connection, lib_id: i32) -> Result<HashMap<String, 
                 FolderInfo {
                     updated_at: StoredTime::new(r.get::<_, Option<String>>(1)?.unwrap_or_default()),
                     hash: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    image_files: image_files.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+                    image_files: match image_files.as_deref() {
+                        None | Some("") => Vec::new(),
+                        Some(j) => serde_json::from_str(j).map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, format!("folder image_files is not JSON: {e}").into())
+                        })?,
+                    },
                     images_updated_at: StoredTime::new(r.get::<_, Option<String>>(4)?.unwrap_or_default()),
                 },
             ))
@@ -226,6 +234,7 @@ pub fn full_scan(conn: &mut Connection, opts: &FullScanOptions<'_>) -> Result<Fu
         ));
     }
     conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(sql("enable foreign keys"))?;
+    check_timezone(conn)?;
 
     // controller.go / cmd/scan.go: a full scan marks ANALYZE pending before it starts (db.MarkOptimizePending).
     conn.execute("INSERT INTO property(id, value) VALUES(?1, ?2) ON CONFLICT(id) DO UPDATE SET value=excluded.value", params!["DBAnalyzePending", "1"])
@@ -267,7 +276,7 @@ pub fn full_scan(conn: &mut Connection, opts: &FullScanOptions<'_>) -> Result<Fu
         let phase = Instant::now();
         garbage_collect(conn, report)?;
         enqueue_missing_artwork(conn, report)?;
-        refresh_stats(conn)?;
+        refresh_stats(conn, &mut report.warnings)?;
         update_library(conn, opts.cfg, &lib)?;
         report.elapsed.push(("final steps", phase.elapsed()));
         Ok(())
@@ -279,6 +288,28 @@ pub fn full_scan(conn: &mut Connection, opts: &FullScanOptions<'_>) -> Result<Fu
     property_put(conn, "LastScanError", "")?;
     report.total_elapsed = total.elapsed();
     Ok(report)
+}
+
+/// Go compares the times it stores as text (`album.imported_at > library.last_scan_at`, a new track's `created_at` >
+/// `last_scan_started_at`), each written in its process's local offset. Times written here in another offset would not
+/// compare as Go's do, so a scan in a timezone other than the one Go wrote its last scan time in is refused: the offset
+/// stored with `library.last_scan_at` must be the one this process's timezone gives for that moment (daylight saving
+/// time included).
+fn check_timezone(conn: &Connection) -> Result<(), String> {
+    use chrono::{Offset, TimeZone};
+    let stored: Option<String> = conn.query_row("SELECT last_scan_at FROM library", [], |r| r.get(0)).optional().map_err(sql("read the library"))?.flatten();
+    let stored = StoredTime::new(stored.unwrap_or_default());
+    let Some(at) = stored.at.filter(|_| !stored.is_zero()) else { return Ok(()) };
+    let written = super::gorow::stored_offset(&stored.text);
+    let here = Local.offset_from_utc_datetime(&at.naive_utc()).fix();
+    if written != here {
+        return Err(format!(
+            "Go wrote its last scan time ({}) at UTC{written}, but this process's timezone gives UTC{here} for that moment: times written \
+             here would not compare as Go compares them (as text). Run with the timezone Go runs with (TZ)",
+            stored.text
+        ));
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------------- phase 1
@@ -306,6 +337,12 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
     };
     let walk = walk_library_all(opts.music, lib.id, &cfg, style, policy)?;
     report.folders_walked = walk.folders.len();
+    let with_playlists = walk.folders.iter().filter(|f| f.num_playlists > 0).count();
+    if with_playlists > 0 {
+        report.warnings.push(format!(
+            "{with_playlists} folders hold playlists: Go's full scan would import them again (phase 4, step 7d); this scan leaves the playlists as they are"
+        ));
+    }
     report.warnings.extend(walk.warnings.iter().cloned());
 
     // isOutdated, in walk order, taking each folder's stored state out as Go's popLastUpdate does.
@@ -334,16 +371,26 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
     });
     report.warnings.extend(take_warnings(read_warnings));
     report.panicked_files = failed.iter().filter(|(_, why)| is_panic_failure(why)).count();
+    for (path, _) in &failed {
+        let has_row: Option<i64> = conn
+            .query_row("SELECT 1 FROM media_file WHERE library_id = ?1 AND path = ?2 LIMIT 1", params![lib.id, path], |r| r.get(0))
+            .optional()
+            .map_err(sql("look up a failed file"))?;
+        if has_row.is_some() {
+            report.failed_with_rows.push(path.clone());
+        }
+    }
     report.failed_files = failed;
     // The album id under the previous PID setting needs the metadata again only when that setting changed. With none
-    // stored (no scan has finished yet) Go computes one from an empty setting: the same id for every track, which no
-    // album has, so its reassignment and CopyAttributes find nothing; `""` stands for it here (and is never used).
+    // stored (no scan has finished yet) Go computes it from an empty setting: no attribute, so the same id for every
+    // track (the library id alone, hashed), which no album has; its reassignment then only recomputes the new album's
+    // average rating, and CopyAttributes finds nothing.
     let mut by_folder: HashMap<usize, Vec<ReadTrack>> = HashMap::new();
     for (fi, mf) in read {
         let album_id_by_prev_conf = if prev_album_pid_conf == cfg.pid_album {
             mf.album_id.clone()
         } else if prev_album_pid_conf.is_empty() {
-            String::new()
+            super::metadata::new_hash(&[&format!("{}\\", lib.id)])
         } else {
             album_id_under(&mf, &prev_album_pid_conf, opts, &cfg, &mappings)
         };
@@ -388,7 +435,7 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
         .map_err(sql("touch albums of missing folders"))?;
     }
     t.commit().map_err(sql("mark missing folders"))?;
-    enqueue_image_changes(conn, lib, &image_changes, report);
+    enqueue_image_changes(conn, lib, style, &image_changes, report);
     Ok(())
 }
 
@@ -501,12 +548,10 @@ fn persist_folder(
     }
     // createAlbumsFromMediaFiles, createArtistsFromMediaFiles
     let mut groups: BTreeMap<String, Vec<MediaFile>> = BTreeMap::new();
-    let mut participants = Participants::default();
     for rt in &tracks {
         groups.entry(rt.mf.album_id.clone()).or_default().push(rt.mf.clone());
-        participants.merge(&rt.mf.participants);
     }
-    let artists: Vec<Artist> = participants.all_artists();
+    let artists: Vec<Artist> = go_artists(tracks.iter().map(|rt| &rt.mf.participants));
 
     // 1. the folder
     let mut queue: Vec<(&'static str, String)> = Vec::new();
@@ -541,8 +586,12 @@ fn persist_folder(
         }
         if let Some(prev) = album_id_map.get(&album.id).filter(|p| !p.is_empty()) {
             report.album_ids_changed += 1;
-            reassign_album_annotation(&t, prev, &album.id)?;
-            copy_album_created_at(&t, prev, &album.id)?;
+            if let Err(e) = reassign_album_annotation(&t, prev, &album.id) {
+                report.warnings.push(format!("Could not reassign annotations from {prev} to {} ('{}'): {e}", album.id, album.name));
+            }
+            if let Err(e) = copy_album_created_at(&t, prev, &album.id) {
+                report.warnings.push(format!("Could not copy fields from {prev} to {} ('{}'): {e}", album.id, album.name));
+            }
         }
         if album.name != UNKNOWN_ALBUM {
             queue.push(("al", album.id.clone()));
@@ -587,6 +636,28 @@ fn persist_folder(
     }
     t.commit().map_err(sql("commit the folder"))?;
     Ok(())
+}
+
+/// `createArtistsFromMediaFiles` + `Participants.AllArtists`: the tracks' participants merged (a role keeps the first
+/// artist of each id and sub-role, nothing else merged), then every role's artists, sorted by id (stable), the first
+/// of each id kept whole. Go walks its maps (tracks of a folder, roles) in random order; here tracks go by path and
+/// roles in name order, one of Go's possible orders.
+fn go_artists<'a>(participants: impl Iterator<Item = &'a Participants>) -> Vec<Artist> {
+    let mut merged: BTreeMap<&str, (BTreeSet<String>, Vec<&Artist>)> = BTreeMap::new();
+    for p in participants {
+        for (role, list) in &p.0 {
+            let entry = merged.entry(role.as_str()).or_default();
+            for part in list {
+                if entry.0.insert(format!("{}{}", part.artist.id, part.sub_role)) {
+                    entry.1.push(&part.artist);
+                }
+            }
+        }
+    }
+    let mut all: Vec<&Artist> = merged.into_values().flat_map(|(_, list)| list).collect();
+    all.sort_by(|a, b| a.id.cmp(&b.id));
+    all.dedup_by(|a, b| a.id == b.id);
+    all.into_iter().cloned().collect()
 }
 
 /// `folderRepository.Put` of `folderEntry.toFolder()`: every column but `created_at` on update.
@@ -1194,7 +1265,7 @@ fn enqueue(conn: &Connection, items: &[(&'static str, String)]) -> Result<(), St
 
 /// `imageChangeCollector.enqueue`: albums with tracks in (or right below) folders whose images changed, and the sole
 /// album artist of albums in the subtree of folders whose artist image changed. Best effort, as in Go.
-fn enqueue_image_changes(conn: &Connection, lib: &Library, changes: &[ImageChange], report: &mut FullScanReport) {
+fn enqueue_image_changes(conn: &Connection, lib: &Library, style: super::config::FolderIdStyle, changes: &[ImageChange], report: &mut FullScanReport) {
     if changes.is_empty() {
         return;
     }
@@ -1228,7 +1299,7 @@ fn enqueue_image_changes(conn: &Connection, lib: &Library, changes: &[ImageChang
         if !whole_library {
             for p in chunk {
                 let clean = clean_path(p);
-                let fid = super::metadata::folder_id(lib.id, &clean, super::config::FolderIdStyle::Unix);
+                let fid = super::metadata::folder_id(lib.id, &clean, style);
                 let base = params.len();
                 conds.push(format!("folder.id = ?{} OR folder.path = ?{} OR folder.path LIKE ?{} ESCAPE '\\'", base + 1, base + 2, base + 3));
                 params.push(Box::new(fid));
@@ -1340,7 +1411,7 @@ fn phase_missing(conn: &mut Connection, lib: &Library, append_subtitle: bool, re
                 equivalent.map(|e| (e, "same-name"))
             };
             if let Some((target, how)) = chosen {
-                move_matched(conn, target, ms, &mut reassigned_albums, append_subtitle)?;
+                move_matched(conn, target, ms, &mut reassigned_albums, append_subtitle, &mut report.warnings)?;
                 used.insert(target.mf.id.clone());
                 report.moves.push(Move { id: ms.mf.id.clone(), from: ms.mf.path.clone(), to: target.mf.path.clone(), how });
             }
@@ -1352,7 +1423,14 @@ fn phase_missing(conn: &mut Connection, lib: &Library, append_subtitle: bool, re
 /// `moveMatched`: the missing row takes the new row's path and values (keeping its id, `created_at` and
 /// `birth_time`), the new row is deleted, and when the album id changed the old album's annotations and
 /// `created_at` follow (once per new album).
-fn move_matched(conn: &mut Connection, target: &DbTrack, missing: &DbTrack, reassigned: &mut BTreeSet<String>, append_subtitle: bool) -> Result<(), String> {
+fn move_matched(
+    conn: &mut Connection,
+    target: &DbTrack,
+    missing: &DbTrack,
+    reassigned: &mut BTreeSet<String>,
+    append_subtitle: bool,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
     let old_album = &missing.mf.album_id;
     let new_album = &target.mf.album_id;
     let reassign = old_album != new_album && reassigned.insert(new_album.clone());
@@ -1369,8 +1447,13 @@ fn move_matched(conn: &mut Connection, target: &DbTrack, missing: &DbTrack, reas
     write_track(&t, &moved, Some(&missing.mf.id), &extra, append_subtitle)?;
     t.execute("DELETE FROM media_file WHERE id = ?1", [&target.mf.id]).map_err(sql("delete the moved track's new row"))?;
     if reassign {
-        reassign_album_annotation(&t, old_album, new_album)?;
-        copy_album_created_at(&t, old_album, new_album)?;
+        // Go only warns when these fail
+        if let Err(e) = reassign_album_annotation(&t, old_album, new_album) {
+            warnings.push(format!("Could not reassign album annotations from {old_album} to {new_album}: {e}"));
+        }
+        if let Err(e) = copy_album_created_at(&t, old_album, new_album) {
+            warnings.push(format!("Could not copy album created_at from {old_album} to {new_album}: {e}"));
+        }
     }
     t.commit().map_err(sql("move a track"))?;
     Ok(())
@@ -1627,7 +1710,7 @@ fn enqueue_missing_artwork(conn: &mut Connection, report: &mut FullScanReport) -
 
 /// `runRefreshStats`: every artist's `library_artist.stats` (outside a transaction, as Go runs it), empty rows
 /// dropped and their artists marked missing; then the genre counts of `library_tag`.
-fn refresh_stats(conn: &mut Connection) -> Result<(), String> {
+fn refresh_stats(conn: &mut Connection, warnings: &mut Vec<String>) -> Result<(), String> {
     let ids: Vec<String> = {
         let mut stmt = conn.prepare("SELECT DISTINCT id FROM artist WHERE id <> ''").map_err(sql("list artists"))?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(sql("list artists"))?;
@@ -1680,12 +1763,18 @@ fn refresh_stats(conn: &mut Connection) -> Result<(), String> {
         let params: Vec<&dyn rusqlite::ToSql> = batch.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
         conn.execute(&text, params.as_slice()).map_err(sql("refresh artist stats"))?;
     }
-    conn.execute("DELETE FROM library_artist WHERE stats = '{}'", []).map_err(sql("drop empty library_artist rows"))?;
-    conn.execute(
-        "update artist set missing = true where missing = false and not exists (select 1 from library_artist where library_artist.artist_id = artist.id)",
-        [],
-    )
-    .map_err(sql("mark orphan artists missing"))?;
+    // Go only warns when these fail (and marks orphans after a full refresh only when the cleanup worked)
+    match conn.execute("DELETE FROM library_artist WHERE stats = '{}'", []) {
+        Err(e) => warnings.push(format!("Failed to cleanup empty library_artist entries: {e}")),
+        Ok(_) => {
+            if let Err(e) = conn.execute(
+                "update artist set missing = true where missing = false and not exists (select 1 from library_artist where library_artist.artist_id = artist.id)",
+                [],
+            ) {
+                warnings.push(format!("Failed to mark orphaned artists missing after library_artist cleanup: {e}"));
+            }
+        }
+    }
     let t = tx(conn)?;
     for table in ["album", "media_file"] {
         t.execute_batch(&format!(

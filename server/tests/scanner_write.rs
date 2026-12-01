@@ -392,3 +392,139 @@ fn purging_missing_tracks_is_refused_for_now() {
     assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM media_file"), 0);
     fs::remove_dir_all(&s.dir).ok();
 }
+
+#[test]
+fn an_album_over_two_folders_is_aggregated_from_both() {
+    let s = setup("two-folders");
+    put(&s.music, "Ann/Double/CD1/01 - Left.mp3", &mp3("Left", "Ann", "Double", "1"));
+    put(&s.music, "Ann/Double/CD2/01 - Right.mp3", &mp3("Right", "Ann", "Double", "2"));
+    scan(&s);
+    let db = &s.copy;
+    // Phase 1 writes the album once per folder (the last one wins); phase 3 aggregates it from all its tracks.
+    assert_eq!(read::<i64>(db, "SELECT song_count FROM album WHERE name = 'Double'"), 2);
+    assert_eq!(read::<i64>(db, "SELECT json_array_length(folder_ids) FROM album WHERE name = 'Double'"), 2);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+fn cli(args: &[&str]) -> Result<(String, u8), String> {
+    sonus_server::scanner::cli::run(&"scan".into(), args.iter().map(Into::into).collect(), &no_env)
+}
+
+#[test]
+fn a_file_that_cannot_be_read_keeps_its_row_and_the_command_says_so() {
+    let s = setup("unreadable");
+    scan(&s);
+    let db = &s.copy;
+    // A row Go once wrote for a FLAC file that no longer reads (TagLib skips such a file, as this scan does)
+    let folder: String = read(db, "SELECT folder_id FROM media_file WHERE title = 'Three'");
+    exec(
+        db,
+        &format!(
+            "INSERT INTO media_file (id, path, title, library_id, folder_id, size) VALUES ('broken0000000000000001', 'Bob/Second/broken.flac', 'Broken', 1, '{folder}', 7)"
+        ),
+    );
+    put(&s.music, "Bob/Second/broken.flac", b"not a flac file");
+    let out = cli(&["--db", &s.copy.to_string_lossy(), "--music", &s.music.to_string_lossy(), "--full"]).unwrap();
+    assert_eq!(out.1, 1, "{}", out.0);
+    assert!(out.0.contains("Bob/Second/broken.flac"), "{}", out.0);
+    assert_eq!(read::<String>(db, "SELECT title || ' ' || missing || ' ' || size FROM media_file WHERE id = 'broken0000000000000001'"), "Broken 0 7");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn a_changed_image_queues_the_folders_albums_and_artists_afresh() {
+    let s = setup("images");
+    scan(&s);
+    let db = &s.copy;
+    let album: String = read(db, "SELECT id FROM album WHERE name = 'First'");
+    let artist: String = read(db, "SELECT id FROM artist WHERE name = 'Ann'");
+    // queued by the first scan (nothing resolved yet); a retry budget half spent
+    exec(db, "UPDATE artwork_queue SET attempts = 3");
+    put(&s.music, "Ann/First/cover.jpg", b"jpeg");
+    put(&s.music, "Ann/artist.jpg", b"jpeg");
+    scan(&s);
+    let attempts = |kind: &str, id: &str| -> i64 { read(db, &format!("SELECT attempts FROM artwork_queue WHERE item_kind = '{kind}' AND item_id = '{id}'")) };
+    assert_eq!(attempts("al", &album), 0, "the album of a folder whose images changed is queued afresh (Enqueue)");
+    assert_eq!(attempts("ar", &artist), 0, "so is the sole album artist below an artist image");
+    let other: String = read(db, "SELECT id FROM album WHERE name = 'Second'");
+    assert_eq!(attempts("al", &other), 3, "a full scan's own enqueue never resets a queued item (EnqueueIfMissing)");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn an_interrupted_full_scan_is_resumed_where_it_stopped() {
+    let s = setup("resume");
+    scan(&s);
+    // a scan that started long before the folders were last written, and did not end
+    exec(&s.copy, "UPDATE library SET full_scan_in_progress = 1, last_scan_started_at = '2000-01-01 00:00:00+00:00'");
+    let r = scan(&s);
+    assert!(r.resumed);
+    assert_eq!(r.folders_scanned, 0, "folders done since the scan started (and unchanged) are not read again");
+    assert_eq!(read::<i64>(&s.copy, "SELECT full_scan_in_progress FROM library"), 0);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn the_command_refuses_another_music_folder_and_other_pid_settings() {
+    let s = setup("refusals");
+    scan(&s);
+    let db = s.copy.to_string_lossy().into_owned();
+    let other = s.dir.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let err = cli(&["--db", &db, "--music", &other.to_string_lossy(), "--full"]).unwrap_err();
+    assert!(err.contains("not the library's path"), "{err}");
+    let music = s.music.to_string_lossy().into_owned();
+    let toml = s.dir.join("navidrome.toml");
+    fs::write(&toml, "[PID]\nAlbum = \"album_legacy\"\n").unwrap();
+    let err = cli(&["--db", &db, "--music", &music, "--full", "--config", &toml.to_string_lossy()]).unwrap_err();
+    assert!(err.contains("PIDAlbum") && err.contains("--allow-pid-change"), "{err}");
+    let err = cli(&["--db", &db, "--music", &music]).unwrap_err();
+    assert!(err.contains("--full"), "{err}");
+    // a copy inside the music folder is refused (its -wal and -shm would change the folder)
+    let inside = s.music.join("copy.db");
+    make_copy(&s.source, &inside).unwrap();
+    let err = cli(&["--db", &inside.to_string_lossy(), "--music", &music, "--full"]).unwrap_err();
+    assert!(err.contains("inside --music"), "{err}");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn a_scan_in_another_timezone_than_gos_is_refused() {
+    use chrono::{Local, Offset, TimeZone, Utc};
+    let s = setup("timezone");
+    let at = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).single().unwrap();
+    let here = Local.offset_from_utc_datetime(&at.naive_utc()).fix().local_minus_utc();
+    let other = chrono::FixedOffset::east_opt(here + 3600).unwrap();
+    let text = sonus_server::gotime::format(&at.with_timezone(&other));
+    exec(&s.copy, &format!("UPDATE library SET last_scan_at = '{text}'"));
+    let mut conn = open_for_scan(&s.copy, &no_env).unwrap();
+    let err = full_scan(&mut conn, &FullScanOptions { music: &s.music, cfg: &ScannerConfig::default(), threads: 1, go_reads_dff: false }).unwrap_err();
+    assert!(err.contains("timezone"), "{err}");
+    drop(conn);
+    assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM media_file"), 0, "refused before anything was written");
+    let same = sonus_server::gotime::format(&at.with_timezone(&chrono::FixedOffset::east_opt(here).unwrap()));
+    exec(&s.copy, &format!("UPDATE library SET last_scan_at = '{same}'"));
+    scan(&s);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn the_copy_comparison_sees_a_changed_cell_a_moved_rowid_and_the_search_index() {
+    let s = setup("compare");
+    scan(&s);
+    let before = s.dir.join("before.db");
+    snapshot(&s.copy, &before);
+    let changed = s.dir.join("changed.db");
+    snapshot(&s.copy, &changed);
+    exec(&changed, "UPDATE media_file SET title = 'Uno' WHERE title = 'One'");
+    let r = compare_copies(&before, &before, &changed, Mode::Before).unwrap();
+    assert!(r.diffs.iter().any(|d| d.table == "media_file" && d.column == "title"), "{:#?}", r.diffs);
+    assert!(r.diffs.iter().any(|d| d.table == "media_file_fts" && d.column.contains("uno")), "the index follows the trigger: {:#?}", r.diffs);
+    let moved = s.dir.join("moved.db");
+    snapshot(&s.copy, &moved);
+    exec(&moved, "CREATE TEMP TABLE t AS SELECT * FROM media_file WHERE title = 'Two'; DELETE FROM media_file WHERE title = 'Two'; INSERT INTO media_file SELECT * FROM t;");
+    let r = compare_copies(&before, &before, &moved, Mode::Before).unwrap();
+    assert!(r.diffs.iter().any(|d| d.table == "media_file" && d.column == "rowid"), "{:#?}", r.diffs);
+    assert!(r.total_differences() > 0);
+    fs::remove_dir_all(&s.dir).ok();
+}

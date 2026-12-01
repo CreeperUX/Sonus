@@ -139,6 +139,9 @@ pub fn open_for_scan(db: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<
         return Err(format!("{}: refusing a file named navidrome.db; a scan writes only into a copy made by `sonus-server scan-copy`", db.display()));
     }
     let path = fs::canonicalize(db).map_err(|e| format!("--db {}: {e}", db.display()))?;
+    if is_live_name(&path) {
+        return Err(format!("{} leads to {}: refusing a file named navidrome.db", db.display(), path.display()));
+    }
     if !path.is_file() {
         return Err(format!("--db {} is not a file", db.display()));
     }

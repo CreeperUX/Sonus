@@ -25,7 +25,7 @@ pub fn canonical_time(text: &str) -> Option<String> {
 }
 
 /// The offset a stored time was written with (`+00:00` for `Z` or none).
-fn stored_offset(text: &str) -> FixedOffset {
+pub fn stored_offset(text: &str) -> FixedOffset {
     let utc = FixedOffset::east_opt(0).unwrap_or_else(|| Utc.fix());
     let trimmed = text.trim_end_matches('Z');
     let Some(at) = trimmed.rfind(['+', '-']).filter(|at| *at > 10) else { return utc };
