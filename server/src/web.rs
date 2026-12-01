@@ -75,7 +75,11 @@ impl Web {
         if !root.join("index.html").is_file() {
             return Err(format!("the web client's folder {} has no index.html", dir.display()));
         }
-        let assets = [root.join("assets"), root.join("..").join("assets")].into_iter().find(|d| d.is_dir()).and_then(|d| std::fs::canonicalize(d).ok());
+        // the folder's own icons; else a checkout's, beside it: only when it is that folder (its icon.svg), so an owner's
+        // unrelated `assets/` next to a SONUS_WEB_DIR is never served
+        let own = root.join("assets");
+        let beside = root.join("..").join("assets");
+        let assets = if own.is_dir() { Some(own) } else { beside.join("icon.svg").is_file().then_some(beside) }.and_then(|d| std::fs::canonicalize(d).ok());
         Ok(Web { root, assets, base: base_path.trim_end_matches('/').to_string(), frame_options: frame_options.trim().to_string(), retired })
     }
 
@@ -185,18 +189,13 @@ impl Web {
     fn secure(&self, headers: &mut HeaderMap) {
         headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-        let ancestors = match self.frame_options.to_ascii_uppercase().as_str() {
-            "DENY" => Some("'none'"),
-            "SAMEORIGIN" => Some("'self'"),
-            _ => None,
-        };
+        // only SAMEORIGIN lets the page be framed, by its own origin; anything else (DENY, an ALLOW-FROM browsers ignore,
+        // a value of no meaning) frames nowhere, as the doc's policy
+        let ancestors = if self.frame_options.eq_ignore_ascii_case("SAMEORIGIN") { "'self'" } else { "'none'" };
         if let Some(value) = Some(&self.frame_options).filter(|f| !f.is_empty()).and_then(|f| HeaderValue::from_str(f).ok()) {
             headers.insert(header::X_FRAME_OPTIONS, value);
         }
-        let csp = match ancestors {
-            Some(ancestors) => format!("{CSP}; frame-ancestors {ancestors}"),
-            None => CSP.to_string(),
-        };
+        let csp = format!("{CSP}; frame-ancestors {ancestors}");
         headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&csp).expect("the policy is a header value"));
     }
 }
@@ -217,14 +216,18 @@ fn route(path: &str, base: &str, retired: bool) -> Option<Target> {
         _ => {}
     }
     if retired {
-        if rest == "/api" || rest.starts_with("/api/") {
-            return Some(Target::Gone { api: true });
-        }
         if rest == "/app" || rest == "/app/" {
             return Some(Target::Redirect(format!("{base}/")));
         }
-        if rest.starts_with("/app/") {
-            return Some(Target::Gone { api: false });
+        // a refusal, so read as any server might read the path too: decoded, `//` and `.`/`..` resolved (Navidrome's
+        // router reads it as it came, but nothing that looks like the old API or interface should pass)
+        for path in [rest.to_string(), normalized(rest)] {
+            if path == "/api" || path.starts_with("/api/") {
+                return Some(Target::Gone { api: true });
+            }
+            if path == "/app" || path.starts_with("/app/") {
+                return Some(Target::Gone { api: false });
+            }
         }
     }
     for (prefix, icons) in [("/src/", false), ("/vendor/", false), ("/assets/", true)] {
@@ -235,6 +238,41 @@ fn route(path: &str, base: &str, retired: bool) -> Option<Target> {
         }
     }
     None
+}
+
+/// A path percent-decoded (`%xx`; `\` read as `/`), with empty pieces, `.` and `..` resolved: `/x/..//%61pi/` → `/api`.
+fn normalized(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                (Some(h), Some(l)) => {
+                    decoded.push((h * 16 + l) as u8);
+                    i += 3;
+                    continue;
+                }
+                _ => decoded.push(b'%'),
+            },
+            b'\\' => decoded.push(b'/'),
+            b => decoded.push(b),
+        }
+        i += 1;
+    }
+    let text = String::from_utf8_lossy(&decoded);
+    let mut pieces: Vec<&str> = Vec::new();
+    for piece in text.split('/') {
+        match piece {
+            "" | "." => {}
+            ".." => {
+                pieces.pop();
+            }
+            piece => pieces.push(piece),
+        }
+    }
+    format!("/{}", pieces.join("/"))
 }
 
 /// A path of plain pieces: letters, digits, `-`, `_` and `.`, none empty and none beginning with a dot.
@@ -346,9 +384,26 @@ mod tests {
         assert_eq!(route("/music/app/", "/music", true), Some(Target::Redirect("/music/".into())));
         assert_eq!(route("/music/api/song", "/music", true), Some(Target::Gone { api: true }));
         // not the old interface's: as before
-        for path in ["/rest/ping", "/apix", "/application", "/share/x", "/auth/login"] {
+        for path in ["/rest/ping", "/apix", "/application", "/share/x", "/auth/login", "/rest/%61pix"] {
             assert_eq!(route(path, "", true), None, "{path}");
         }
+        // however the path is written, the old API or interface does not pass
+        for path in ["//api/user", "/%61pi/user", "/%2Fapi/user", "/x/..%2f..%2fapi/user", "/./api", r"/\api\user", "/rest/../api/song"] {
+            assert_eq!(route(path, "", true), Some(Target::Gone { api: true }), "{path}");
+        }
+        for path in ["//app/index.html", "/%61pp/x.js", "/x/../app/", "/app//", "/app/../api/user"] {
+            assert_eq!(route(path, "", true), Some(Target::Gone { api: false }), "{path}");
+        }
+        assert_eq!(route("/music//api/x", "/music", true), Some(Target::Gone { api: true }));
+    }
+
+    #[test]
+    fn normalizing_a_path() {
+        assert_eq!(normalized("/x/..//%61pi/"), "/api");
+        assert_eq!(normalized("/../../etc"), "/etc");
+        assert_eq!(normalized("/a/%zz/b"), "/a/%zz/b", "not an escape: kept");
+        assert_eq!(normalized("/a%"), "/a%");
+        assert_eq!(normalized("/"), "/");
     }
 
     #[test]

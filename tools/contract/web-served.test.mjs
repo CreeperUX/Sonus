@@ -65,9 +65,9 @@ test('the web client served by the Rust server: its files and headers, a real br
     assert.equal(await config.text(), "window.SONUS_CONFIG = { server: 'same-origin', base: \"\" };\n");
     assert.equal(config.headers.get('cache-control'), 'no-store');
     for (const path of ['/src/app.js', '/vendor/creeperux-gui/ui/index.js', '/assets/icon-32.png', '/assets/icon.svg']) assert.equal((await fetch(base + path)).status, 200, path);
-    for (const path of ['/src/../../server/Cargo.toml', '/vendor/creeperux-gui/README.md', '/src/', '/test/admin-pages.test.mjs']) {
-      const res = await fetch(base + path);
-      assert.ok(res.status === 404 || res.status === 200 && !(await res.text()).includes('[package]'), `${path}: ${res.status}`);
+    // (a `..` is not tried here: fetch resolves it before sending; tests/web.rs and the image's smoke test send it as is)
+    for (const path of ['/vendor/creeperux-gui/README.md', '/src/', '/src/.hidden.js', '/vendor/creeperux-gui/VERSION']) {
+      assert.equal((await fetch(base + path)).status, 404, path);
     }
     // the old interface, still Navidrome's, and the APIs as before
     const old = await fetch(`${base}/app/`);

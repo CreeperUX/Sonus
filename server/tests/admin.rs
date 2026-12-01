@@ -1727,10 +1727,15 @@ async fn the_overview_and_settings_say_what_they_should_and_no_secret() {
     // with the web client served and the old interface retired (web.rs), the pages are told so
     let retired = world(Options { policy: TwoFactor::Optional, retired_and_serving: true, ..Options::default() }).await;
     let token = retired.token_for("root", "toor").await;
-    let (_, _, system) = retired.call(Method::GET, "/system", None, &token).await;
-    assert_eq!((system["legacyRetired"].as_bool(), system["webServing"].as_bool()), (Some(true), Some(true)), "{system}");
+    let (_, _, told) = retired.call(Method::GET, "/system", None, &token).await;
+    assert_eq!((told["legacyRetired"].as_bool(), told["webServing"].as_bool()), (Some(true), Some(true)), "{told}");
     let (_, _, boot) = retired.call(Method::GET, "/bootstrap", None, "").await;
     assert_eq!(boot["legacyRetired"], true, "the admin area hides its link to the old interface");
+    let mut stream = retired.events(&token).await.into_body();
+    let mut pending = String::new();
+    let (name, info) = next_event(&mut stream, &mut pending).await.unwrap();
+    assert_eq!((name.as_str(), info["legacyRetired"].as_bool()), ("serverInfo", Some(true)), "and the stream's first word says so");
+    drop(stream);
     assert_eq!(system["stats"], json!({ "users": 2, "songs": 2, "albums": 2, "artists": 0, "playlists": 3, "missingFiles": 2, "players": 2 }));
     assert_eq!(system["scan"]["folderCount"], 2, "from Navidrome");
     assert_eq!(

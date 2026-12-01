@@ -96,7 +96,9 @@ try {
 
   await check('新服务器：打开网页先建第一个管理员；必须二步验证，不需要绑定码，直接绑定验证器', async () => {
     first = await start('验收电脑');
-    assert(/^\/app\/#\/device\?code=[A-Z]{4}-[A-Z]{4}$/.test(first.verificationPath), first.verificationPath);
+    // the new web client's approval page (docs/sonus-admin.md 7.3); Navidrome alone still answers its own. Without the
+    // web client served, the Rust server's / goes to Navidrome, which sends the browser to /app/ with #/device kept
+    assert((alone ? /^\/app\/#\/device\?code=[A-Z]{4}-[A-Z]{4}$/ : /^\/#\/device\?code=[A-Z]{4}-[A-Z]{4}$/).test(first.verificationPath), first.verificationPath);
     await page.goto(base + first.verificationPath);
     await page.waitForSelector('input[name="confirmPassword"]');
     await page.screenshot({ path: join(shots, '1-first-admin.png') });

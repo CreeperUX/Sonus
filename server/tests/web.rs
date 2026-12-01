@@ -209,7 +209,8 @@ async fn retired_the_old_interface_and_its_api_never_reach_navidrome() {
 
 #[tokio::test]
 async fn under_a_base_path() {
-    let dir = folder(true); // the icons beside the folder, as in a checkout
+    let dir = folder(true); // the icons beside the folder, as in a checkout (known by their icon.svg)
+    std::fs::write(dir.parent().unwrap().join("assets").join("icon.svg"), "<svg/>").unwrap();
     let (gw, seen) = served(&dir, "/music", "DENY", true).await;
     let (status, headers, _) = ask(gw, Method::GET, "/music", &[]).await;
     assert_eq!((status, &headers[header::LOCATION]), (StatusCode::FOUND, &HeaderValue::from_static("/music/")));
@@ -233,10 +234,28 @@ async fn the_frame_rule_follows_navidromes_setting() {
     let (_, headers, _) = ask(gw, Method::GET, "/", &[]).await;
     assert_eq!(headers[header::X_FRAME_OPTIONS], "SAMEORIGIN");
     assert!(headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().ends_with("frame-ancestors 'self'"));
-    let (gw, _) = served(&dir, "", "", false).await;
-    let (_, headers, _) = ask(gw, Method::GET, "/", &[]).await;
-    assert!(!headers.contains_key(header::X_FRAME_OPTIONS), "none set: none sent");
-    assert!(!headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("frame-ancestors"));
+    // any other value: no framing at all, as the doc's policy (an ALLOW-FROM that browsers ignore would leave it open)
+    for frame in ["", "ALLOW-FROM https://example.com", "nonsense"] {
+        let (gw, _) = served(&dir, "", frame, false).await;
+        let (_, headers, _) = ask(gw, Method::GET, "/", &[]).await;
+        assert!(headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().ends_with("frame-ancestors 'none'"), "{frame:?}");
+        assert_eq!(headers.contains_key(header::X_FRAME_OPTIONS), !frame.is_empty(), "{frame:?}: the setting as it is");
+    }
+    std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+}
+
+#[tokio::test]
+async fn an_assets_folder_beside_that_is_not_the_icons_is_not_served() {
+    let dir = folder(true);
+    // the folder beside is someone's own: no icon.svg in it
+    std::fs::write(dir.parent().unwrap().join("assets").join("notes.json"), "{}").unwrap();
+    let (gw, _) = served(&dir, "", "DENY", false).await;
+    assert_eq!(ask(gw, Method::GET, "/assets/notes.json", &[]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(ask(gw, Method::GET, "/assets/icon-32.png", &[]).await.0, StatusCode::NOT_FOUND);
+    // the icons' folder (its icon.svg): served
+    std::fs::write(dir.parent().unwrap().join("assets").join("icon.svg"), "<svg/>").unwrap();
+    let (gw, _) = served(&dir, "", "DENY", false).await;
+    assert_eq!(ask(gw, Method::GET, "/assets/icon-32.png", &[]).await.0, StatusCode::OK);
     std::fs::remove_dir_all(dir.parent().unwrap()).ok();
 }
 
