@@ -105,7 +105,8 @@ pub fn stats(db: &Db) -> Result<Value, Fault> {
 pub fn transcodings(db: &Db) -> Result<Value, Fault> {
     let found = db.read_blocking(|conn| {
         let mut statement = conn.prepare("SELECT name, target_format, default_bit_rate FROM transcoding ORDER BY name")?;
-        let rows = statement.query_map([], |r| Ok(json!({ "name": r.get::<_, String>(0)?, "targetFormat": r.get::<_, String>(1)?, "defaultBitRate": r.get::<_, i64>(2)? })))?;
+        let rows = statement
+            .query_map([], |r| Ok(json!({ "name": r.get::<_, String>(0)?, "targetFormat": r.get::<_, String>(1)?, "defaultBitRate": r.get::<_, i64>(2)? })))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
     })?;
     Ok(Value::Array(found))

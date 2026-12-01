@@ -850,6 +850,39 @@ Where it knowingly differs from the reference (`connect-session.mjs`), none of i
 - a device's name is cut to 80 UTF-16 units as in the reference, but never through the middle of a character;
 - numbers shown inside an error's message (an unknown `mode` that is a number, say) are written as Rust writes them.
 
+## The management API (`/sonus/v1`)
+
+Sonus's own admin API (`src/admin/`, phase 6; the design is `docs/sonus-admin.md`), answered here whole: nothing under
+`/sonus/v1` reaches Navidrome. Every route takes the web session's token in `X-ND-Authorization` only, renews it, and
+answers JSON errors as `{ error, code }`; `SECURITY.md` has the rules. Lists take `limit` (1–200), `offset`, `sort`
+(each route's own list), `order` and `q`, and answer `{ items, total, limit, offset }`.
+
+| Route | Who | What |
+|---|---|---|
+| `GET /bootstrap` | anyone | first start or not, the version, the two-step policy |
+| `GET/PATCH /me`, `PUT /me/password` | signed in | one's own profile and password |
+| `/users`, `/users/{id}`, `/users/{id}/password` | admins | users: list, create, change, reset a password, delete (step 1) |
+| `GET/PATCH /library` | admins | the library: its numbers, its path, its name (the name alone changes) |
+| `GET/POST /scan` | admins | the scan's status; start one (`{ full?, targets?: [{ libraryId, folderPath }] }`, 202, 409 while one runs) |
+| `GET /missing`, `DELETE /missing/{id}`, `POST /missing/delete` | admins | songs whose files are gone; delete one, some (`{ ids }`, ≤ 500) or all (`{ all: true }`), then Navidrome's clean-up |
+| `GET /players`, `PATCH/DELETE /players/{id}` | signed in | one's own players (an admin: everyone's): name, `reportRealPath`, `clearTranscoding`; delete |
+| `GET /playlists`, `PATCH/DELETE /playlists/{id}`, `GET /playlists/{id}/export` | admins | every playlist: name, comment, `public`, `sync`, owner; delete; M3U8 |
+| `GET /now-playing` | admins | what plays now, everyone's |
+| `GET /system` | admins | version, uptime, counts, the scan, the built-in transcodings |
+| `GET /config` | admins | the settings in force and where each came from, read only; secrets only as "set" |
+| `GET /events` | admins | server-sent events: `serverInfo`, `scanStatus`, `libraryUpdated`, `nowPlaying`, `resourceChanged`, `sessionRevoked`, `resync` |
+
+Scan control (`src/scan.rs`) is the `ScanController` contract phase 7's scanner implements too. Until then
+`GoScanController` drives Navidrome's own scanner through `/rest/startScan` and `/rest/getScanStatus` on the loopback,
+as the admin who asked (its background polls as the admin with the smallest id), and polls only while an admin page
+listens or a scan it started runs. Navidrome registers a player for those requests (client `sonus-admin`), which the
+player list hides.
+
+Writes go to Navidrome's tables as Navidrome writes them, so its own `/api` and the old web UI read back the same:
+`tools/contract/admin-users.test.mjs` and `admin-step2.test.mjs` check that against the frozen Navidrome. Deleting
+missing files runs Navidrome's `SQLStore.GC` step by step and then, in the background, its stats refresh
+(`src/admin/maintenance.rs`), as `core/maintenance.go` does.
+
 ## Pure-Rust tag reader and read-only scanner comparison (phase 7, step 1)
 
 `src/scanner/` (design: `docs/scanner.md`) adds a pure-Rust audio tag reader (no C libraries, no FFmpeg) and two
@@ -950,6 +983,15 @@ pushes linux/amd64 and linux/arm64, tagged `latest`, the Cargo version and `sha-
   authenticator codes against RFC 6238's vectors, the QR code, ids, the rate limiter's window arithmetic, JSON bodies
   decoded as Go decodes them;
 - `tests/gateway.rs` also: the 4 MiB limit on bodies to `/api` and `/jellyfin`;
+- `tests/admin.rs`: `/sonus/v1` through the gateway, on a database with Navidrome's own tables (`tests/common/library.sql`
+  and `admin.sql`) and a fake Navidrome that plays its scanner and counts anything else that reaches it (nothing may):
+  every route refused without a token, with a cookie or query token, to a plain user, to a demoted admin; bodies JSON
+  and at most 64 KiB; the library and its rename; scans started and watched through Navidrome's Subsonic methods (the
+  user header, the targets, one at a time); missing files listed and only missing ones deleted, Navidrome's GC after
+  them and the album refreshed in the background; players as their users' own; playlists' flags, content, export and
+  delete with their covers; the overview and settings without a secret; the event stream (first frame, changes, a
+  demoted admin's stream ended, eight a user); and step 1's users, codes and sessions;
+- `src/admin/maintenance.rs`'s own tests: Navidrome's GC and stats refresh on its real tables, step by step;
 - `tests/library.rs`: the library's reads through the gateway, on a database with Navidrome's own tables
   (`tests/common/library.sql`: the statements of a database the fork made) and a fake Navidrome: a song in Navidrome's bytes;
   that Navidrome sees nothing of the requests answered here, and the player registered here as Navidrome registers it
@@ -1497,6 +1539,11 @@ binaries (no Linux here).
   queries; `search.rs`: its
   search syntax; `entities.rs`: albums, songs, artists and playlists as its JSON; `json.rs`: Go's JSON;
   `player.rs`: the player, registered by Navidrome; `natural.rs`: the `NATSORT` collation.
+- `src/admin/`: the management API (`/sonus/v1`). `mod.rs`: routes, who is signed in, the checks and the answers;
+  `users.rs`: users and one's own profile; `library.rs`: the library and the missing files' list; `maintenance.rs`:
+  deleting missing files and Navidrome's GC after them; `players.rs`, `playlists.rs`: those; `system.rs`: now playing,
+  the overview and the settings; `events.rs`: the admin event stream; `query.rs`: lists' paging and sorting.
+- `src/scan.rs`: scan control, the contract shared with phase 7, and the one that asks Navidrome's scanner.
 - `src/scanner/`: pure-Rust tag readers (`tags/`: `lofty` + custom DFF, DSF, ASF/WMA, TAK, TTA parsers), metadata
   mapping, Option A deterministic IDs, album aggregation, temporary SQLite comparison engine, and the read-only
   `scan-compare` / `inspect-tags` CLI subcommands.

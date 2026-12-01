@@ -45,7 +45,7 @@ pub const PLAYLIST_SORTS: &[(&str, &str)] = &[
 pub const DEFAULT_PLAYLIST_SORT: &str = "pl.name COLLATE NOCASE";
 
 const COLUMNS: &str = "pl.id, pl.name, pl.comment, pl.owner_id, coalesce(u.user_name, ''), pl.public, pl.song_count, pl.duration, pl.size, \
-                       pl.path, pl.sync, coalesce(pl.rules, '') != '', pl.created_at, pl.updated_at";
+                       pl.path, pl.sync, coalesce(length(pl.rules), 0) > 0, pl.created_at, pl.updated_at";
 
 const FROM: &str = "FROM playlist pl LEFT JOIN user u ON u.id = pl.owner_id";
 
@@ -154,7 +154,8 @@ struct Current {
     public: bool,
     path: String,
     sync: bool,
-    rules: String,
+    /// Its rules: a smart playlist (Navidrome stores them as JSONB, a blob, or as text; none is NULL).
+    smart: bool,
 }
 
 /// `updatePlaylistEntity` for an admin.
@@ -178,7 +179,7 @@ pub fn update_playlist(db: &Db, id: &str, change: PlaylistChange) -> Result<Valu
     let outcome = db.write_blocking_if(
         move |tx| {
             let current: Option<Current> = tx
-                .query_row("SELECT name, comment, owner_id, public, path, sync, coalesce(rules, '') FROM playlist WHERE id = ?1", [&id], |r| {
+                .query_row("SELECT name, comment, owner_id, public, path, sync, coalesce(length(rules), 0) > 0 FROM playlist WHERE id = ?1", [&id], |r| {
                     Ok(Current {
                         name: r.get(0)?,
                         comment: r.get(1)?,
@@ -186,7 +187,7 @@ pub fn update_playlist(db: &Db, id: &str, change: PlaylistChange) -> Result<Valu
                         public: r.get(3)?,
                         path: r.get(4)?,
                         sync: r.get(5)?,
-                        rules: r.get(6)?,
+                        smart: r.get(6)?,
                     })
                 })
                 .optional()?;
@@ -207,7 +208,7 @@ pub fn update_playlist(db: &Db, id: &str, change: PlaylistChange) -> Result<Valu
             let sync_changes = sync.is_some_and(|s| !current.path.is_empty() && s != current.sync);
             if name_changed || comment_changed || owner_changed {
                 // `applyContentUpdate`: the repository's whole Put
-                if !current.rules.is_empty() {
+                if current.smart {
                     // Go's Put writes a smart playlist's rules back as it marshals them: not done here
                     return Ok(Outcome::Smart);
                 }
@@ -380,7 +381,8 @@ pub fn export_playlist(db: &Db, id: &str) -> Result<Export, Fault> {
              JOIN media_file mf ON mf.id = pt.media_file_id LEFT JOIN library ON library.id = mf.library_id \
              WHERE pt.playlist_id = ?1 AND mf.missing = 0 ORDER BY pt.id",
         )?;
-        let rows = statement.query_map([id], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
+        let rows = statement
+            .query_map([id], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
         Ok(Some((name, rows.collect::<rusqlite::Result<Vec<_>>>()?)))
     })?;
     let Some((name, tracks)) = found else { return Err(Fault::NotFound("Playlist not found")) };
@@ -410,7 +412,7 @@ fn go_join(base: &str, rest: &str) -> String {
     let (prefix, body) = if separator == '\\' {
         // a drive ("C:") stays in front
         match normalized.find(':') {
-            Some(at) if at == 1 => (normalized[..2].to_string(), normalized[2..].to_string()),
+            Some(1) => (normalized[..2].to_string(), normalized[2..].to_string()),
             _ => (String::new(), normalized.clone()),
         }
     } else {

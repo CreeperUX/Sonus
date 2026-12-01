@@ -14,13 +14,13 @@ use rusqlite::OptionalExtension;
 use tracing::{info, warn};
 
 use crate::admin::{self, Admin};
-use crate::scan::{GoScanController, ScanController};
 use crate::auth::{self, Auth};
 use crate::config::Shared;
 use crate::connect::{self, Connect};
 use crate::db::{self, Db};
 use crate::jwt::Signer;
 use crate::library::{self, Library};
+use crate::scan::{GoScanController, ScanController};
 use crate::secrets::Keys;
 use crate::subsonic::credentials;
 use crate::subsonic::respond::Envelope;
@@ -139,9 +139,8 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
         enable_gravatar: shared.enable_gravatar,
         auto_login: shared.dev_auto_login_username.clone(),
     }));
-    let scan: Option<Arc<dyn ScanController>> = extras
-        .upstream_user_header
-        .map(|header| Arc::new(GoScanController::new(upstream, base_path, header, opened.clone())) as Arc<dyn ScanController>);
+    let scan: Option<Arc<dyn ScanController>> =
+        extras.upstream_user_header.map(|header| Arc::new(GoScanController::new(upstream, base_path, header, opened.clone())) as Arc<dyn ScanController>);
     let admin = Admin::new(admin::Setup {
         auth: auth.clone(),
         db: opened.clone(),

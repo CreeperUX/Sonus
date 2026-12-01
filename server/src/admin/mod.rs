@@ -401,8 +401,8 @@ async fn read_body(headers: &HeaderMap, body: Incoming) -> BodyRead {
 struct Reply {
     status: StatusCode,
     body: Option<Value>,
-    /// A body that is not JSON (a playlist's M3U8).
-    raw: Option<Raw>,
+    /// A body that is not JSON (a playlist's M3U8), boxed: most replies have none.
+    raw: Option<Box<Raw>>,
     renewed_token: Option<String>,
     allow: Option<Vec<&'static str>>,
 }
@@ -560,7 +560,8 @@ fn scan_targets(map: &Map<String, Value>) -> Result<Vec<ScanTarget>, Reply> {
         if target.keys().any(|k| k != "libraryId" && k != "folderPath") {
             return Err(bad("A target has libraryId and folderPath only".into()));
         }
-        let library_id = target.get("libraryId").and_then(Value::as_i64).filter(|id| *id > 0).ok_or_else(|| bad("libraryId must be a whole number above 0".into()))?;
+        let library_id =
+            target.get("libraryId").and_then(Value::as_i64).filter(|id| *id > 0).ok_or_else(|| bad("libraryId must be a whole number above 0".into()))?;
         let folder_path = match target.get("folderPath") {
             None | Some(Value::Null) => String::new(),
             Some(Value::String(path)) => path.clone(),
@@ -738,6 +739,8 @@ impl Admin {
     }
 
     /// Steps 1 to 3 for every route: who calls, whether they may, the rate limit.
+    // (a refusal is answered at once, not passed along: its size does not matter)
+    #[allow(clippy::result_large_err)]
     fn admit(&self, found: &Route, sent: &Sent) -> Result<Admitted, (Reply, Option<Verdict>)> {
         // 1. Authentication (the session token alone, live SQLite lookup, setup tokens rejected)
         let (actor, audience) = match found.access() {
@@ -863,7 +866,9 @@ impl Admin {
             Route::NowPlaying => self.now_playing_list(),
             Route::Config => ok(system::config(&self.facts)),
             // answered by `answer_async`
-            Route::ScanGet | Route::ScanStart | Route::System | Route::Events => err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"),
+            Route::ScanGet | Route::ScanStart | Route::System | Route::Events => {
+                err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error")
+            }
         };
 
         // 5. Sliding session renewal, for the session token the request came with (step 1 took none other): its
@@ -1545,11 +1550,11 @@ impl Admin {
             Ok(export) => Reply {
                 status: StatusCode::OK,
                 body: None,
-                raw: Some(Raw {
+                raw: Some(Box::new(Raw {
                     bytes: Bytes::from(export.text),
                     content_type: "audio/x-mpegurl; charset=utf-8",
                     disposition: Some(export.content_disposition),
-                }),
+                })),
                 renewed_token: None,
                 allow: None,
             },

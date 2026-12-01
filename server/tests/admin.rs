@@ -19,9 +19,9 @@ use hyper::header::{self, HeaderMap, HeaderName};
 use hyper::{Method, Request, Response, StatusCode};
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use sonus_server::admin::system::Facts;
 use sonus_server::admin::{self, Admin, MAX_BODY_BYTES};
 use sonus_server::auth::{self, Auth, totp};
-use sonus_server::admin::system::Facts;
 use sonus_server::config::{Seen, Source, TwoFactor};
 use sonus_server::db::Db;
 use sonus_server::jwt::{Claims, Signer};
@@ -126,7 +126,7 @@ fn seed(conn: &Connection) {
          INSERT INTO playlist (id, name, comment, duration, song_count, public, created_at, updated_at, path, sync, size, owner_id, imported_hash)
             VALUES ('pl-file', 'Road Trip', 'from a file', 399.9, 2, 0, '2026-11-01 10:00:00+01:00', '2026-11-01 10:00:00+01:00', '/music/Road Trip.m3u', 1, 2000, 'id-alice', 'h1'),
                    ('pl-mine', 'Mine', '', 0, 0, 1, '2026-11-01 10:00:00+01:00', '2026-11-01 10:00:00+01:00', '', 0, 0, 'id-root', '');
-         INSERT INTO playlist (id, name, comment, owner_id, created_at, updated_at, rules) VALUES ('pl-smart', 'Smart', '', 'id-root', '2026-11-01 10:00:00+01:00', '2026-11-01 10:00:00+01:00', '{\"all\":[]}');
+         INSERT INTO playlist (id, name, comment, owner_id, created_at, updated_at, rules) VALUES ('pl-smart', 'Smart', '', 'id-root', '2026-11-01 10:00:00+01:00', '2026-11-01 10:00:00+01:00', CAST('{\"all\":[]}' AS BLOB));
          INSERT INTO playlist_tracks (id, playlist_id, media_file_id) VALUES (1, 'pl-file', 's-2'), (2, 'pl-file', 'm-1'), (3, 'pl-file', 's-1');
          INSERT INTO player (id, name, user_agent, user_id, client, ip, last_seen, max_bit_rate, transcoding_id, report_real_path, scrobble_enabled)
             VALUES ('p-alice', 'DSub [Phone]', 'DSub/5', 'id-alice', 'DSub', '10.0.0.2', '2026-11-30 10:00:00+01:00', 128, 'tc-mp3', 0, 1),
@@ -1425,7 +1425,9 @@ async fn missing_files_are_listed_and_only_missing_ones_deleted() {
     let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "ids": ["s-1", "s-2"] })), &root).await;
     assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(0)));
     assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 0"), 2);
-    for bad in [json!({}), json!({ "all": false }), json!({ "ids": [] }), json!({ "all": true, "ids": ["m-1"] }), json!({ "ids": [""] }), json!({ "ids": "m-1" })] {
+    for bad in
+        [json!({}), json!({ "all": false }), json!({ "ids": [] }), json!({ "all": true, "ids": ["m-1"] }), json!({ "ids": [""] }), json!({ "ids": "m-1" })]
+    {
         let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(bad.clone()), &root).await;
         assert_eq!((status, res["code"].as_str()), (StatusCode::BAD_REQUEST, Some("validation_failed")), "{bad}");
     }
@@ -1437,10 +1439,28 @@ async fn missing_files_are_listed_and_only_missing_ones_deleted() {
     let (status, _, _) = w.call(Method::DELETE, "/missing/m-2", None, &root).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(w.count("SELECT count(*) FROM media_file WHERE id = 'm-2'"), 0);
+    // Go's GC: the album left without a track is gone
+    assert_eq!(w.count("SELECT count(*) FROM album WHERE id = 'al-2'"), 0, "an empty album is purged");
     let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "all": true })), &root).await;
     assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(1)));
     assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 0);
     assert_eq!(w.count("SELECT count(*) FROM media_file"), 2, "the songs that are there stay");
+    // the playlist that lost a track: renumbered from 1, recounted, its cover queued anew
+    let tracks: Vec<(i64, String)> = {
+        let conn = w.conn();
+        let mut statement = conn.prepare("SELECT id, media_file_id FROM playlist_tracks WHERE playlist_id = 'pl-file' ORDER BY id").unwrap();
+        statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(tracks, vec![(1, "s-2".to_string()), (2, "s-1".to_string())]);
+    assert_eq!(w.count("SELECT song_count FROM playlist WHERE id = 'pl-file'"), 2);
+    assert_eq!(w.count("SELECT count(*) FROM artwork_queue WHERE item_kind = 'pl' AND item_id = 'pl-file'"), 1);
+    // and, in the background as in Go, the album that kept tracks is recomputed from them
+    let mut waited = 0;
+    while w.count("SELECT song_count FROM album WHERE id = 'al-1'") != 2 {
+        assert!(waited < 100, "album al-1 refreshed within 10 s");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        waited += 1;
+    }
     assert_eq!(w.reached.load(Ordering::SeqCst), 0);
 }
 
@@ -1471,7 +1491,9 @@ async fn players_are_their_users_own_and_an_admins_all_and_transcoding_is_only_c
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _, _) = w.call(Method::DELETE, "/players/p-root", None, &alice).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    for (method, path) in [(Method::PATCH, "/players/nope"), (Method::DELETE, "/players/nope"), (Method::DELETE, "/players/p-scan"), (Method::PATCH, "/players/p-scan")] {
+    for (method, path) in
+        [(Method::PATCH, "/players/nope"), (Method::DELETE, "/players/nope"), (Method::DELETE, "/players/p-scan"), (Method::PATCH, "/players/p-scan")]
+    {
         let body = (method == Method::PATCH).then(|| json!({ "name": "x" }));
         assert_eq!(w.call(method.clone(), path, body, &root).await.0, StatusCode::NOT_FOUND, "{method} {path}");
     }
@@ -1488,7 +1510,10 @@ async fn players_are_their_users_own_and_an_admins_all_and_transcoding_is_only_c
     let (status, _, p) =
         w.call(Method::PATCH, "/players/p-alice", Some(json!({ "name": " Phone ", "reportRealPath": true, "clearTranscoding": true })), &alice).await;
     assert_eq!(status, StatusCode::OK, "{p}");
-    assert_eq!((p["name"].as_str(), p["reportRealPath"].as_bool(), p["transcodingId"].as_str(), p["maxBitRate"].as_i64()), (Some("Phone"), Some(true), Some(""), Some(0)));
+    assert_eq!(
+        (p["name"].as_str(), p["reportRealPath"].as_bool(), p["transcodingId"].as_str(), p["maxBitRate"].as_i64()),
+        (Some("Phone"), Some(true), Some(""), Some(0))
+    );
     let after: (String, String, String, String, bool) = w
         .conn()
         .query_row("SELECT user_id, client, user_agent, ip, scrobble_enabled FROM player WHERE id = 'p-alice'", [], |r| {
@@ -1545,9 +1570,13 @@ async fn playlists_are_listed_changed_exported_and_deleted_as_go_writes_them() {
     assert_eq!(w.call(Method::PATCH, "/playlists/nope", Some(json!({ "public": true })), &root).await.0, StatusCode::NOT_FOUND);
 
     // a name and an owner: Go's whole Put, updated_at now and the counters from the tracks (missing ones count, as in Go)
-    let (status, _, p) = w.call(Method::PATCH, "/playlists/pl-file", Some(json!({ "name": "Road Trip 2", "ownerId": "id-root", "comment": "kept" })), &root).await;
+    let (status, _, p) =
+        w.call(Method::PATCH, "/playlists/pl-file", Some(json!({ "name": "Road Trip 2", "ownerId": "id-root", "comment": "kept" })), &root).await;
     assert_eq!(status, StatusCode::OK, "{p}");
-    assert_eq!((p["name"].as_str(), p["ownerId"].as_str(), p["ownerName"].as_str(), p["comment"].as_str()), (Some("Road Trip 2"), Some("id-root"), Some("root"), Some("kept")));
+    assert_eq!(
+        (p["name"].as_str(), p["ownerId"].as_str(), p["ownerName"].as_str(), p["comment"].as_str()),
+        (Some("Road Trip 2"), Some("id-root"), Some("root"), Some("kept"))
+    );
     assert_ne!(w.updated_at("playlist", "pl-file"), before);
     let (count, duration, size, path, hash): (i64, f64, i64, String, String) = w
         .conn()
@@ -1609,7 +1638,10 @@ async fn the_overview_and_settings_say_what_they_should_and_no_secret() {
     assert_eq!((system["mode"].as_str(), system["legacyRetired"].as_bool(), system["webServing"].as_bool()), (Some("gateway"), Some(false), Some(false)));
     assert_eq!(system["stats"], json!({ "users": 2, "songs": 2, "albums": 2, "artists": 0, "playlists": 3, "missingFiles": 2, "players": 2 }));
     assert_eq!(system["scan"]["folderCount"], 2, "from Navidrome");
-    assert_eq!(system["transcodings"], json!([{ "name": "mp3 audio", "targetFormat": "mp3", "defaultBitRate": 192 }, { "name": "opus audio", "targetFormat": "opus", "defaultBitRate": 128 }]));
+    assert_eq!(
+        system["transcodings"],
+        json!([{ "name": "mp3 audio", "targetFormat": "mp3", "defaultBitRate": 192 }, { "name": "opus audio", "targetFormat": "opus", "defaultBitRate": 128 }])
+    );
     assert_eq!((system["mirror"]["enabled"].as_bool(), system["twoFactorMode"].as_str()), (Some(false), Some("optional")));
     assert!(system["uptimeSeconds"].is_u64());
 
@@ -1644,7 +1676,10 @@ async fn the_event_stream_tells_admins_what_changed_and_ends_when_their_session_
     let mut root_pending = String::new();
     let (name, info) = next_event(&mut root_stream, &mut root_pending).await.unwrap();
     assert_eq!(name, "serverInfo");
-    assert_eq!((info["version"].as_str(), info["legacyRetired"].as_bool(), info["nowPlayingCount"].as_i64()), (Some(sonus_server::version().as_str()), Some(false), Some(0)));
+    assert_eq!(
+        (info["version"].as_str(), info["legacyRetired"].as_bool(), info["nowPlayingCount"].as_i64()),
+        (Some(sonus_server::version().as_str()), Some(false), Some(0))
+    );
     assert_eq!(info["scan"]["folderCount"], 2);
 
     let boss_response = w.events(&boss).await;

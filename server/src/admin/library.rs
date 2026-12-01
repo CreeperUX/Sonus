@@ -140,7 +140,8 @@ pub const DEFAULT_MISSING_SORT: &str = "path";
 /// The songs whose files are gone (`media_file.missing = 1`), a page of them and how many there are.
 pub fn list_missing(db: &Db, page: Page, sort_sql: &'static str, order: Order, q: Option<&str>) -> Result<(Vec<Value>, i64), Fault> {
     let pattern = q.map(like_contains);
-    let filter = "missing = 1 AND (?1 IS NULL OR path LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\' OR album LIKE ?1 ESCAPE '\\' OR artist LIKE ?1 ESCAPE '\\')";
+    let filter =
+        "missing = 1 AND (?1 IS NULL OR path LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\' OR album LIKE ?1 ESCAPE '\\' OR artist LIKE ?1 ESCAPE '\\')";
     let found = db.read_blocking(|conn| {
         let total: i64 = conn.query_row(&format!("SELECT count(*) FROM media_file WHERE {filter}"), [&pattern], |r| r.get(0))?;
         // sort_sql and the order come from static tables (MISSING_SORTS, Order::sql), never from the request

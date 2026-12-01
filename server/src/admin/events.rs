@@ -150,8 +150,9 @@ fn library_updated(db: &Db) -> Option<Value> {
 
 /// Whether the user may still watch: there, an admin, the token's epoch.
 fn still_admin(db: &Db, watcher: &Watcher) -> Option<&'static str> {
-    let row: Result<Option<(bool, i64)>, _> =
-        db.read_blocking(|conn| conn.query_row("SELECT is_admin, token_epoch FROM user WHERE id = ?1", [&watcher.user_id], |r| Ok((r.get(0)?, r.get(1)?))).optional());
+    let row: Result<Option<(bool, i64)>, _> = db.read_blocking(|conn| {
+        conn.query_row("SELECT is_admin, token_epoch FROM user WHERE id = ?1", [&watcher.user_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+    });
     match row {
         Ok(None) => Some("deleted"),
         Ok(Some((false, _))) => Some("demoted"),

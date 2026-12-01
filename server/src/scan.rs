@@ -554,7 +554,9 @@ mod tests {
         );
         assert_eq!(s.go_scan_type(), "full-selective");
         assert_eq!(s.elapsed_nanos(), 2_500_000_000);
-        let never = parse_status(&json!({ "scanStatus": { "scanning": false, "count": 0, "folderCount": 0, "lastScan": "0001-01-01T00:00:00Z", "error": "boom" } })).unwrap();
+        let never =
+            parse_status(&json!({ "scanStatus": { "scanning": false, "count": 0, "folderCount": 0, "lastScan": "0001-01-01T00:00:00Z", "error": "boom" } }))
+                .unwrap();
         assert_eq!((never.last_scan, never.scan_type, never.error.as_deref()), (None, None, Some("boom")));
         assert_eq!(parse_status(&json!({ "scanStatus": { "scanType": "quick" } })).unwrap().go_scan_type(), "quick");
         assert!(parse_status(&json!({ "status": "ok" })).is_err());
@@ -567,7 +569,8 @@ mod tests {
             serde_json::to_value(&s).unwrap(),
             json!({ "scanning": true, "count": 0, "folderCount": 2, "lastScan": null, "scanType": "quick", "selective": false, "elapsedMs": 0, "warnings": 0 })
         );
-        let request: ScanRequest = serde_json::from_value(json!({ "kind": "full", "targets": [{ "libraryId": 1, "folderPath": "a" }], "requestedBy": null })).unwrap();
+        let request: ScanRequest =
+            serde_json::from_value(json!({ "kind": "full", "targets": [{ "libraryId": 1, "folderPath": "a" }], "requestedBy": null })).unwrap();
         assert_eq!(request.targets[0], ScanTarget { library_id: 1, folder_path: "a".into() });
     }
 
