@@ -1,33 +1,102 @@
-//! Pure-Rust DSDIFF (`.dff`) parser.
+//! Pure-Rust DSDIFF (`.dff`) reader, read as the frozen Go reads it: TagLib 2's `DSDIFF::File::read`
+//! (`taglib/dsdiff/dsdifffile.cpp` at deadc29, the TagLib that go-taglib bundles).
 //!
-//! Supports DSDIFF 1.5 (Philips / Sony):
-//! - Uncompressed `DSD ` sound data chunk;
-//! - Losslessly compressed `DST ` sound data chunk (reads `FRTE` frame count & frame rate);
-//! - `PROP`/`SND ` sub-chunks (`FS  `, `CHNL`, `CMPR`, and embedded `ID3 `);
-//! - `DIIN` sub-chunks (`DIAR` artist, `DITI` title) as metadata fallbacks;
-//! - Unofficial trailing `ID3 ` chunk (JRiver / MusicBrainz Picard / Foobar2000 / Roon standard)
-//!   and raw trailing `ID3v2` tag appended after `FRM8`.
+//! - The root chunks are walked from byte 16 to the end of the file, not of the `FRM8` size. A chunk ID with a byte
+//!   outside 32..=126, or a chunk whose size does not fit in the rest of the file, makes the file invalid:
+//!   go-taglib opens nothing and Go does not import it, so this reader refuses it. After an odd chunk end, the next
+//!   byte is padding only when it is 0.
+//! - The children of `PROP` (after its 4-byte type, which is not checked), `DIIN` and `DST ` (up to its `FRTE`) are
+//!   walked the same way within their chunk, and a bad one makes the file invalid too. So does a file without
+//!   `PROP`. The children of every `PROP` (and of every `DIIN`) count.
+//! - The ID3v2 tag is the last root `ID3 `/`id3 ` chunk; only without one, the first `ID3 `/`id3 ` child of `PROP`
+//!   (TagLib calls a later one a duplicate). It is read at the chunk's start by its own header's size.
+//! - `DIIN`: `DITI` (title) and `DIAR` (artist) are a 4-byte length, at most the chunk's size, then that many bytes,
+//!   Latin-1 up to the first NUL, untrimmed; the last of each wins.
+//! - The tags (`TagUnion::properties`, ID3v2 first) are the ID3v2 tag's when it has any frame
+//!   (`ID3v2::Tag::isEmpty`), else the `DIIN` title and artist when one is not empty (`Tag::isEmpty`). Never both:
+//!   a root ID3 chunk holding only a picture and empty frames hides the text frames of the one in `PROP` and the
+//!   `DIIN` chunk (the cause of the 45 DFF files of the 7b NAS run).
+//! - Audio: `FS  ` and `CHNL` of `PROP`, the last of each; the last `DSD ` chunk, or the `FRTE` of a `DST ` chunk;
+//!   length and bit rate as `DSDIFF::Properties` computes them (none for a sample rate of 0).
 
 use std::io::{Read, Seek, SeekFrom};
 
-use super::{AudioProperties, ExtractedInfo, MAX_CHUNKS, RawTags, push_tag, read_id3v2_capped, round_10ms};
+use super::{AudioProperties, ExtractedInfo, MAX_CHUNKS, MAX_TAG_ALLOCATION, RawTags, push_tag, read_id3v2_capped, round_10ms};
 
-fn read_u16_be<R: Read>(r: &mut R) -> Result<u16, String> {
-    let mut b = [0u8; 2];
-    r.read_exact(&mut b).map_err(|e| format!("dff read u16: {e}"))?;
-    Ok(u16::from_be_bytes(b))
+/// A chunk: its ID, where its data starts and its size.
+struct Chunk {
+    id: [u8; 4],
+    offset: u64,
+    size: u64,
 }
 
-fn read_u32_be<R: Read>(r: &mut R) -> Result<u32, String> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b).map_err(|e| format!("dff read u32: {e}"))?;
-    Ok(u32::from_be_bytes(b))
+/// TagLib's `isValidChunkID`: four bytes, each 32..=126.
+fn valid_id(id: &[u8; 4]) -> bool {
+    id.iter().all(|c| (32..=126).contains(c))
 }
 
-fn read_u64_be<R: Read>(r: &mut R) -> Result<u64, String> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b).map_err(|e| format!("dff read u64: {e}"))?;
-    Ok(u64::from_be_bytes(b))
+/// Up to `n` (at most 8) bytes at `offset` as a big-endian number of the bytes there are, as TagLib's
+/// `readBlock(n).toUInt(...)` reads them at the end of the file.
+fn read_be<R: Read + Seek>(reader: &mut R, offset: u64, n: usize) -> Result<u64, String> {
+    reader.seek(SeekFrom::Start(offset)).map_err(|e| format!("dff: {e}"))?;
+    let mut buf = [0u8; 8];
+    let mut got = 0;
+    while got < n {
+        match reader.read(&mut buf[got..n]) {
+            Ok(0) => break,
+            Ok(k) => got += k,
+            Err(e) => return Err(format!("dff: {e}")),
+        }
+    }
+    Ok(buf[..got].iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b)))
+}
+
+/// TagLib's chunk walk: chunks from `pos` while a 12-byte header fits before `end` (`chunkFits`). An invalid ID
+/// or a size past `end` is an error (TagLib's `setValid(false)`). `stop` ends the walk after that chunk, as
+/// TagLib stops at `FRTE`.
+fn walk<R: Read + Seek>(reader: &mut R, mut pos: u64, end: u64, stop: Option<&[u8; 4]>) -> Result<Vec<Chunk>, String> {
+    let mut chunks = Vec::new();
+    while pos <= end && end - pos >= 12 {
+        if chunks.len() >= MAX_CHUNKS {
+            return Err(format!("dff: more than {MAX_CHUNKS} chunks in one list"));
+        }
+        reader.seek(SeekFrom::Start(pos)).map_err(|e| format!("dff: {e}"))?;
+        let mut head = [0u8; 12];
+        reader.read_exact(&mut head).map_err(|e| format!("dff chunk header: {e}"))?;
+        let id = [head[0], head[1], head[2], head[3]];
+        let size = u64::from_be_bytes([head[4], head[5], head[6], head[7], head[8], head[9], head[10], head[11]]);
+        let offset = pos + 12;
+        if !valid_id(&id) {
+            return Err(format!("dff: the chunk at byte {pos} has an invalid ID {id:?} (TagLib reads no file)"));
+        }
+        if size > end - offset {
+            return Err(format!("dff: the chunk {} at byte {pos} is larger than what holds it (TagLib reads no file)", String::from_utf8_lossy(&id)));
+        }
+        chunks.push(Chunk { id, offset, size });
+        if stop == Some(&id) {
+            break;
+        }
+        pos = offset + size;
+        if pos & 1 == 1 {
+            // TagLib reads one byte: padding only when it is there and 0.
+            let mut b = [0u8; 1];
+            if reader.seek(SeekFrom::Start(pos)).is_ok() && matches!(reader.read(&mut b), Ok(1)) && b[0] == 0 {
+                pos += 1;
+            }
+        }
+    }
+    Ok(chunks)
+}
+
+/// A `DITI`/`DIAR` string: `len` bytes at `offset` (fewer at the end of the file), Latin-1 up to the first NUL.
+fn read_latin1<R: Read + Seek>(reader: &mut R, offset: u64, len: u64) -> Result<String, String> {
+    if len > MAX_TAG_ALLOCATION as u64 {
+        return Err(format!("dff: a DIIN string of {len} bytes is over the {MAX_TAG_ALLOCATION}-byte cap"));
+    }
+    reader.seek(SeekFrom::Start(offset)).map_err(|e| format!("dff: {e}"))?;
+    let mut buf = Vec::new();
+    reader.take(len).read_to_end(&mut buf).map_err(|e| format!("dff DIIN: {e}"))?;
+    Ok(buf.iter().take_while(|&&b| b != 0).map(|&b| char::from(b)).collect())
 }
 
 pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
@@ -35,134 +104,108 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
     if file_len < 16 {
         return Err("dff: file too short".into());
     }
-
-    let mut magic = [0u8; 4];
-    reader.read_exact(&mut magic).map_err(|e| format!("dff header: {e}"))?;
-    if &magic != b"FRM8" {
+    let mut head = [0u8; 16];
+    reader.read_exact(&mut head).map_err(|e| format!("dff header: {e}"))?;
+    if &head[0..4] != b"FRM8" {
         return Err("dff: missing FRM8 header".into());
     }
-    let frm8_size = read_u64_be(reader)?;
-    let mut form_type = [0u8; 4];
-    reader.read_exact(&mut form_type).map_err(|e| format!("dff form type: {e}"))?;
-    if &form_type != b"DSD " {
+    if &head[12..16] != b"DSD " {
         return Err("dff: form type is not DSD ".into());
     }
 
-    // Clamp FRM8 end to actual file_len to tolerate slightly short files without failing.
-    let frm8_end = 12u64.saturating_add(frm8_size).min(file_len);
+    let mut length_samples: u64 = 0;
+    let mut audio_bytes: u64 = 0;
+    let mut dst_frames: u64 = 0;
+    let mut dst_rate: u64 = 0;
+    let mut has_prop = false;
+    let mut prop_children = Vec::new();
+    let mut diin_children = Vec::new();
+    let mut root_id3: Option<u64> = None;
+    for c in walk(reader, 16, file_len, None)? {
+        match &c.id {
+            b"DSD " => {
+                length_samples = c.size.wrapping_mul(8);
+                audio_bytes = c.size;
+            }
+            b"DST " => {
+                audio_bytes = c.size;
+                if let Some(frte) = walk(reader, c.offset, c.offset + c.size, Some(b"FRTE"))?.pop().filter(|k| &k.id == b"FRTE") {
+                    dst_frames = read_be(reader, frte.offset, 4)?;
+                    dst_rate = read_be(reader, frte.offset + 4, 2)?;
+                }
+            }
+            b"PROP" => {
+                has_prop = true;
+                prop_children.extend(walk(reader, c.offset + 4, c.offset + c.size, None)?);
+            }
+            b"DIIN" => diin_children.extend(walk(reader, c.offset, c.offset + c.size, None)?),
+            b"ID3 " | b"id3 " => root_id3 = Some(c.offset),
+            _ => {}
+        }
+    }
+    if !has_prop {
+        return Err("dff: no PROP chunk (TagLib reads no file)".into());
+    }
 
     let mut sample_rate: u32 = 0;
     let mut channels: u16 = 0;
-    let mut dsd_data_size: Option<u64> = None;
-    let mut dst_duration_ms: Option<u64> = None;
-    let mut dst_data_size: Option<u64> = None;
-    let mut diin_artist: Option<String> = None;
-    let mut diin_title: Option<String> = None;
+    let mut prop_id3: Option<u64> = None;
+    for k in &prop_children {
+        match &k.id {
+            b"ID3 " | b"id3 " if root_id3.is_none() && prop_id3.is_none() => prop_id3 = Some(k.offset),
+            b"FS  " => sample_rate = read_be(reader, k.offset, 4)? as u32,
+            b"CHNL" => channels = read_be(reader, k.offset, 2)? as u16,
+            _ => {}
+        }
+    }
+
+    let mut title = String::new();
+    let mut artist = String::new();
+    for k in &diin_children {
+        let target = match &k.id {
+            b"DITI" => &mut title,
+            b"DIAR" => &mut artist,
+            _ => continue,
+        };
+        let len = read_be(reader, k.offset, 4)?;
+        if len <= k.size {
+            *target = read_latin1(reader, k.offset + 4, len)?;
+        }
+    }
+
     let mut tags = RawTags::new();
     let mut has_picture = false;
     let mut warnings = Vec::new();
-
-    let mut pos: u64 = 16;
-    let mut chunks_seen: usize = 0;
-    while pos.saturating_add(12) <= frm8_end && chunks_seen < MAX_CHUNKS {
-        chunks_seen += 1;
-        reader.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
-        let mut ck_id = [0u8; 4];
-        if reader.read_exact(&mut ck_id).is_err() {
-            break;
-        }
-        let Ok(ck_size) = read_u64_be(reader) else {
-            break;
-        };
-        let data_start = pos.saturating_add(12);
-        let data_end = data_start.saturating_add(ck_size).min(frm8_end);
-
-        match &ck_id {
-            b"PROP" => {
-                parse_prop(reader, data_start, data_end, &mut sample_rate, &mut channels, &mut tags, &mut has_picture, &mut warnings)?;
-            }
-            b"DSD " => {
-                dsd_data_size = Some(ck_size);
-            }
-            b"DST " => {
-                dst_data_size = Some(ck_size);
-                dst_duration_ms = parse_dst_frte(reader, data_start, data_end);
-            }
-            b"DIIN" => {
-                parse_diin(reader, data_start, data_end, &mut diin_artist, &mut diin_title);
-            }
-            b"ID3 " => {
-                read_id3_chunk(reader, data_start, data_end, &mut tags, &mut has_picture, &mut warnings);
-            }
-            _ => {}
-        }
-
-        // DSDIFF chunks are padded to an even byte boundary when ck_size is odd.
-        let padded_size = ck_size.saturating_add(ck_size & 1);
-        let next = data_start.saturating_add(padded_size);
-        if next <= pos {
-            break;
-        }
-        pos = next;
-    }
-
-    // Some taggers append a raw ID3v2 tag after FRM8 (outside the FRM8 size)
-    if tags.is_empty() && frm8_end.saturating_add(10) <= file_len {
-        let trailing_len = file_len - frm8_end;
-        if reader.seek(SeekFrom::Start(frm8_end)).is_ok() {
-            let mut probe = [0u8; 4];
-            if reader.read_exact(&mut probe).is_ok() {
-                if &probe[0..3] == b"ID3" {
-                    read_id3_chunk(reader, frm8_end, file_len, &mut tags, &mut has_picture, &mut warnings);
-                } else if &probe == b"ID3 " && trailing_len >= 12 {
-                    if let Ok(sz) = read_u64_be(reader) {
-                        let start = frm8_end + 12;
-                        let end = start.saturating_add(sz).min(file_len);
-                        read_id3_chunk(reader, start, end, &mut tags, &mut has_picture, &mut warnings);
-                    }
-                }
-            }
-        }
-    }
-
-    if sample_rate == 0 || channels == 0 {
-        return Err("dff: missing required PROP/FS or PROP/CHNL audio properties".into());
-    }
-
-    // TagLib's DSDIFF file: the ID3v2 tag if it is not empty, else the DIIN chunk; never field by field (a DFF
-    // whose ID3v2 has only a title has no artist in go-taglib, whatever DIAR says: measured).
-    if tags.is_empty() {
-        if let Some(artist) = diin_artist {
-            push_tag(&mut tags, "artist", artist);
-        }
-        if let Some(title) = diin_title {
-            push_tag(&mut tags, "title", title);
-        }
-    }
-
-    let (raw_duration_ms, bit_rate) = if let Some(ms) = dst_duration_ms {
-        let br = if ms > 0 {
-            let bytes = dst_data_size.unwrap_or(0);
-            i32::try_from((u128::from(bytes) * 8) / u128::from(ms)).unwrap_or(i32::MAX)
-        } else {
-            0
-        };
-        (ms, br)
-    } else if let Some(dsd_bytes) = dsd_data_size {
-        // 1 bit per sample per channel: total_samples_per_ch = (dsd_bytes * 8) / channels
-        let samples_per_ch = (u128::from(dsd_bytes) * 8) / u128::from(channels);
-        let ms = ((samples_per_ch * 1000 + u128::from(sample_rate) / 2) / u128::from(sample_rate)).min(u128::from(u64::MAX)) as u64;
-        // Truncated, as go-taglib's DSDIFF reader does (2822400 Hz stereo: 5644 kbps, measured; DSF rounds).
-        let br = ((u64::from(sample_rate) * u64::from(channels)) / 1000).min(i32::MAX as u64) as i32;
-        (ms, br)
-    } else {
-        (0, ((u64::from(sample_rate) * u64::from(channels)) / 1000).min(i32::MAX as u64) as i32)
+    let id3_not_empty = match root_id3.or(prop_id3) {
+        Some(offset) => read_id3v2_capped(reader, offset, file_len, &mut tags, &mut has_picture, &mut warnings),
+        None => false,
     };
+    if !id3_not_empty {
+        tags.clear();
+        has_picture = false;
+        push_tag(&mut tags, "title", title);
+        push_tag(&mut tags, "artist", artist);
+    }
+
+    // `DSDIFF::File::read` and `DSDIFF::Properties`.
+    if length_samples == 0 {
+        length_samples = if dst_rate > 0 { dst_frames.wrapping_mul(u64::from(sample_rate)) / dst_rate } else { 0 };
+    } else if channels > 0 {
+        length_samples /= u64::from(channels);
+    }
+    let bit_rate = if length_samples > 0 { (audio_bytes.wrapping_mul(8).wrapping_mul(u64::from(sample_rate)) / length_samples / 1000) as i32 } else { 0 };
+    let mut duration_ms: u64 = 0;
+    if sample_rate > 0 && length_samples > 0 {
+        let ms = length_samples as f64 * 1000.0 / f64::from(sample_rate) + 0.5;
+        if ms < f64::from(i32::MAX) {
+            duration_ms = ms as u64;
+        }
+    }
 
     Ok(ExtractedInfo {
         tags,
         audio_properties: AudioProperties {
-            duration_ms: round_10ms(raw_duration_ms),
+            duration_ms: round_10ms(duration_ms),
             bit_rate,
             bit_depth: 1,
             sample_rate: i32::try_from(sample_rate).unwrap_or(i32::MAX),
@@ -172,137 +215,4 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
         has_picture,
         warnings,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn parse_prop<R: Read + Seek>(
-    reader: &mut R,
-    start: u64,
-    end: u64,
-    sample_rate: &mut u32,
-    channels: &mut u16,
-    tags: &mut RawTags,
-    has_picture: &mut bool,
-    warnings: &mut Vec<String>,
-) -> Result<(), String> {
-    if end.saturating_sub(start) < 4 {
-        return Ok(());
-    }
-    reader.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
-    let mut prop_type = [0u8; 4];
-    reader.read_exact(&mut prop_type).map_err(|e| format!("dff PROP type: {e}"))?;
-    if &prop_type != b"SND " {
-        return Ok(());
-    }
-
-    let mut pos = start + 4;
-    let mut sub_chunks = 0usize;
-    while pos.saturating_add(12) <= end && sub_chunks < MAX_CHUNKS {
-        sub_chunks += 1;
-        reader.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
-        let mut id = [0u8; 4];
-        if reader.read_exact(&mut id).is_err() {
-            break;
-        }
-        let Ok(sz) = read_u64_be(reader) else {
-            break;
-        };
-        let d_start = pos + 12;
-        let d_end = d_start.saturating_add(sz).min(end);
-
-        match &id {
-            b"FS  " if d_end - d_start >= 4 => {
-                *sample_rate = read_u32_be(reader)?;
-            }
-            b"CHNL" if d_end - d_start >= 2 => {
-                *channels = read_u16_be(reader)?;
-            }
-            b"ID3 " => {
-                read_id3_chunk(reader, d_start, d_end, tags, has_picture, warnings);
-            }
-            _ => {}
-        }
-
-        let next = d_start.saturating_add(sz.saturating_add(sz & 1));
-        if next <= pos {
-            break;
-        }
-        pos = next;
-    }
-    Ok(())
-}
-
-fn parse_dst_frte<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Option<u64> {
-    let mut pos = start;
-    let mut count = 0usize;
-    while pos.saturating_add(12) <= end && count < 64 {
-        count += 1;
-        reader.seek(SeekFrom::Start(pos)).ok()?;
-        let mut id = [0u8; 4];
-        reader.read_exact(&mut id).ok()?;
-        let sz = read_u64_be(reader).ok()?;
-        let d_start = pos + 12;
-        if &id == b"FRTE" && sz >= 6 && d_start + 6 <= end {
-            let num_frames = read_u32_be(reader).ok()?;
-            let frame_rate = read_u16_be(reader).ok()?;
-            if frame_rate > 0 {
-                return Some(((u128::from(num_frames) * 1000) / u128::from(frame_rate)) as u64);
-            }
-            return None;
-        }
-        let next = d_start.saturating_add(sz.saturating_add(sz & 1));
-        if next <= pos {
-            break;
-        }
-        pos = next;
-    }
-    None
-}
-
-fn parse_diin<R: Read + Seek>(reader: &mut R, start: u64, end: u64, artist: &mut Option<String>, title: &mut Option<String>) {
-    let mut pos = start;
-    let mut count = 0usize;
-    while pos.saturating_add(12) <= end && count < MAX_CHUNKS {
-        count += 1;
-        if reader.seek(SeekFrom::Start(pos)).is_err() {
-            break;
-        }
-        let mut id = [0u8; 4];
-        if reader.read_exact(&mut id).is_err() {
-            break;
-        }
-        let Ok(sz) = read_u64_be(reader) else {
-            break;
-        };
-        let d_start = pos + 12;
-        let d_end = d_start.saturating_add(sz).min(end);
-
-        if (&id == b"DIAR" || &id == b"DITI") && d_end - d_start >= 4 {
-            if let Ok(str_len) = read_u32_be(reader) {
-                let avail = (d_end - d_start - 4) as usize;
-                let take = (str_len as usize).min(avail).min(4096);
-                let mut buf = vec![0u8; take];
-                if reader.read_exact(&mut buf).is_ok() {
-                    let text = String::from_utf8_lossy(&buf).trim_matches('\0').trim().to_string();
-                    if !text.is_empty() {
-                        if &id == b"DIAR" {
-                            *artist = Some(text);
-                        } else {
-                            *title = Some(text);
-                        }
-                    }
-                }
-            }
-        }
-
-        let next = d_start.saturating_add(sz.saturating_add(sz & 1));
-        if next <= pos {
-            break;
-        }
-        pos = next;
-    }
-}
-
-fn read_id3_chunk<R: Read + Seek>(reader: &mut R, start: u64, end: u64, tags: &mut RawTags, has_picture: &mut bool, warnings: &mut Vec<String>) {
-    read_id3v2_capped(reader, start, end, tags, has_picture, warnings);
 }

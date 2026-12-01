@@ -1983,7 +1983,7 @@ fn raw_involved_frames_lofty_never_yields_are_still_read() {
     use sonus_server::scanner::tags::lofty_reader::{Id3Lyrics, InvolvedFrames, extract_id3v2_tag_checked};
     // `lofty` dropped the TIPL frame (no KeyValue frame reaches the loop): the raw one is TagLib's all the same.
     let tag = lofty::id3::v2::Id3v2Tag::new();
-    let involved = InvolvedFrames { read: true, tipl: vec![Some(vec!["producer".into(), "Prod X".into()])], tmcl: Vec::new() };
+    let involved = InvolvedFrames { read: true, version: 4, tipl: vec![Some(vec!["producer".into(), "Prod X".into()])], ..Default::default() };
     let mut tags = RawTags::new();
     let mut pic = false;
     extract_id3v2_tag_checked(&tag, &mut tags, &mut pic, Id3Lyrics::RawFrames, &involved);
@@ -2235,4 +2235,265 @@ fn ape_pictures_do_not_crowd_out_text_and_items_taglib_refuses_do_not_count() {
     let (mut tags, mut picture) = (RawTags::new(), false);
     sonus_server::scanner::tags::read_trailing_ape_and_id3v1(&mut Cursor::new(bytes), len, &mut tags, &mut picture);
     assert_eq!(tags.get("title").map(|v| v[0].as_str()), Some("From ID3v"), "{tags:?}");
+}
+
+// ============================================================================
+// The 7b evidence run on the real library (2026-12-01): reader fixes, each test failing without its fix.
+// TagLib is the one the frozen Go's go-taglib bundles (deadc29); the sources are named in each reader.
+// ============================================================================
+
+/// An ID3v2.3 frame: a plain 32-bit size and no flags.
+fn frame23(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    [id.to_vec(), (body.len() as u32).to_be_bytes().to_vec(), vec![0, 0], body.to_vec()].concat()
+}
+
+/// An ID3v2.3 Latin-1 text frame.
+fn text23(id: &[u8; 4], value: &str) -> Vec<u8> {
+    frame23(id, &[&[0u8][..], value.as_bytes()].concat())
+}
+
+/// An ID3v2.3 tag of `frames`.
+fn id3v23(frames: &[Vec<u8>]) -> Vec<u8> {
+    let body: Vec<u8> = frames.concat();
+    [b"ID3\x03\x00\x00".to_vec(), syncsafe(body.len() as u32).to_vec(), body].concat()
+}
+
+/// A DSDIFF: `FVER`, `PROP` (`FS  `, `CHNL`, `CMPR`, then `prop_extra`), `DSD ` (0.5 s), then `after`. The FRM8
+/// size covers all of it, or only up to the `DSD ` chunk with `frm8_short`.
+fn dff_of(prop_extra: &[Vec<u8>], after: &[Vec<u8>], frm8_short: bool) -> Vec<u8> {
+    let mut prop = b"SND ".to_vec();
+    prop.extend(dff_chunk(b"FS  ", &2_822_400u32.to_be_bytes()));
+    prop.extend(dff_chunk(b"CHNL", &[0, 2, b'S', b'L', b'F', b'T', b'S', b'R', b'G', b'T']));
+    prop.extend(dff_chunk(b"CMPR", b"DSD \x0enot compressed"));
+    prop.extend(prop_extra.concat());
+    let mut kids = dff_chunk(b"FVER", &[1, 5, 0, 0]);
+    kids.extend(dff_chunk(b"PROP", &prop));
+    kids.extend(dff_chunk(b"DSD ", &vec![0x69u8; 352_800]));
+    let covered = kids.len();
+    kids.extend(after.concat());
+    let frm8 = if frm8_short { covered } else { kids.len() };
+    [b"FRM8".to_vec(), ((4 + frm8) as u64).to_be_bytes().to_vec(), b"DSD ".to_vec(), kids].concat()
+}
+
+/// A `DIIN` chunk: `DIAR` and `DITI`, each with the length field given.
+fn diin(artist: (&[u8], u32), title: (&[u8], u32)) -> Vec<u8> {
+    let string = |(bytes, len): (&[u8], u32)| [len.to_be_bytes().to_vec(), bytes.to_vec()].concat();
+    dff_chunk(b"DIIN", &[dff_chunk(b"DIAR", &string(artist)), dff_chunk(b"DITI", &string(title))].concat())
+}
+
+fn try_read(bytes: &[u8], ext: &str) -> Result<ExtractedInfo, String> {
+    extract_from_reader(&mut Cursor::new(bytes), ext, bytes.len() as u64)
+}
+
+#[test]
+fn a_dff_takes_one_id3_chunk_root_first_and_diin_only_when_it_is_empty() {
+    let prop_id3 = dff_chunk(b"ID3 ", &id3(&[text(b"TIT2", &["Prop Title"]), text(b"TPE1", &["Prop Artist"]), text(b"TALB", &["Prop Album"])]));
+    let comt = dff_chunk(b"COMT", &[0, 0]);
+    let names = diin((b"DIIN Artist", 11), (b"DIIN Title", 10));
+    // The NAS files: text frames in the PROP chunk's ID3, and a root ID3 chunk after DSD/DIIN/COMT holding only an
+    // empty COMM, an empty TCON and a picture. TagLib takes the root tag, which is not empty (it has frames), so
+    // neither the PROP tag nor DIIN counts: no title, artist or album; the cover is there.
+    let root_id3 = dff_chunk(b"ID3 ", &id3(&[comm("", ""), text(b"TCON", &[""]), apic(64)]));
+    let info = read(&dff_of(std::slice::from_ref(&prop_id3), &[names.clone(), comt.clone(), root_id3], false), "dff");
+    for key in ["tit2", "tpe1", "talb", "title", "artist", "album"] {
+        assert!(!info.tags.contains_key(key), "{key}: {:?}", info.tags);
+    }
+    assert!(info.has_picture);
+    assert_eq!((info.audio_properties.duration_ms, info.audio_properties.bit_rate), (500, 5644));
+
+    // A root ID3 chunk whose tag has no frame is empty: DIIN counts, still not the PROP tag (TagLib reads only one).
+    let empty_root = dff_chunk(b"ID3 ", &id3(&[]));
+    let info = read(&dff_of(std::slice::from_ref(&prop_id3), &[names.clone(), empty_root], false), "dff");
+    assert_eq!(info.tags.get("title"), Some(&vec!["DIIN Title".to_string()]), "{:?}", info.tags);
+    assert_eq!(info.tags.get("artist"), Some(&vec!["DIIN Artist".to_string()]));
+    assert!(!info.tags.contains_key("tit2") && !info.has_picture, "{:?}", info.tags);
+
+    // Without a root ID3 chunk, the PROP one: DIIN does not count.
+    let info = read(&dff_of(std::slice::from_ref(&prop_id3), &[names.clone(), comt.clone()], false), "dff");
+    assert_eq!(info.tags["tit2"], vec!["Prop Title"]);
+    assert!(!info.tags.contains_key("title") && !info.tags.contains_key("artist"), "{:?}", info.tags);
+
+    // Two in PROP: the first (TagLib calls the second a duplicate). Two at the root: the last.
+    let second = dff_chunk(b"ID3 ", &id3(&[text(b"TIT2", &["Second"])]));
+    assert_eq!(read(&dff_of(&[prop_id3.clone(), second.clone()], &[], false), "dff").tags["tit2"], vec!["Prop Title"]);
+    let first_root = dff_chunk(b"id3 ", &id3(&[text(b"TIT2", &["First root"])]));
+    assert_eq!(read(&dff_of(std::slice::from_ref(&prop_id3), &[first_root, second], false), "dff").tags["tit2"], vec!["Second"]);
+
+    // TagLib walks the root chunks to the end of the file, past the FRM8 size.
+    let outside = dff_chunk(b"ID3 ", &id3(&[text(b"TIT2", &["Outside FRM8"])]));
+    assert_eq!(read(&dff_of(std::slice::from_ref(&prop_id3), &[outside], true), "dff").tags["tit2"], vec!["Outside FRM8"]);
+
+    // DIIN strings: Latin-1 up to the first NUL, untrimmed; a length over the chunk's size leaves the string out.
+    let info = read(&dff_of(&[], &[diin((b"Caf\xe9\0junk", 9), (b" Spaced ", 8))], false), "dff");
+    assert_eq!(info.tags["artist"], vec!["Café"]);
+    assert_eq!(info.tags["title"], vec![" Spaced "]);
+    let info = read(&dff_of(&[], &[diin((b"Artist", 6), (b"Title", 100))], false), "dff");
+    assert_eq!(info.tags["artist"], vec!["Artist"]);
+    assert!(!info.tags.contains_key("title"), "{:?}", info.tags);
+}
+
+#[test]
+fn a_dff_taglib_finds_invalid_is_refused_and_one_without_a_sample_rate_is_read() {
+    let ok = dff_of(&[], &[], false);
+    assert!(try_read(&ok, "dff").is_ok());
+    // Bytes after the last chunk that are not a chunk: an ID outside 32..=126 makes the file invalid (go-taglib
+    // opens nothing, Go imports nothing).
+    assert!(try_read(&[ok.clone(), vec![0u8; 16]].concat(), "dff").is_err());
+    // A chunk larger than the rest of the file, at the root or in PROP.
+    let big = [b"COMT".to_vec(), 1000u64.to_be_bytes().to_vec(), vec![0u8; 10]].concat();
+    assert!(try_read(&[ok.clone(), big].concat(), "dff").is_err());
+    assert!(try_read(&dff_of(&[[b"COMT".to_vec(), 1000u64.to_be_bytes().to_vec()].concat()], &[], false), "dff").is_err());
+    // A bad ID inside DIIN.
+    assert!(try_read(&dff_of(&[], &[dff_chunk(b"DIIN", &dff_chunk(b"DI\x01R", &[0, 0, 0, 0]))], false), "dff").is_err());
+    // No PROP chunk.
+    let no_prop = [b"FRM8".to_vec(), 16u64.to_be_bytes().to_vec(), b"DSD ".to_vec(), dff_chunk(b"FVER", &[1, 5, 0, 0])].concat();
+    assert!(try_read(&no_prop, "dff").is_err());
+    // An odd chunk followed by a byte that is not 0: no padding, the next chunk starts there.
+    let odd = [dff_chunk(b"COMT", &[0, 0, 0])[..15].to_vec(), dff_chunk(b"ID3 ", &id3(&[text(b"TIT2", &["Unpadded"])]))].concat();
+    assert_eq!(read(&dff_of(&[], &[odd], false), "dff").tags["tit2"], vec!["Unpadded"]);
+    // PROP without FS: TagLib reads the file, with no length and no bit rate.
+    let mut prop = b"SND ".to_vec();
+    prop.extend(dff_chunk(b"CHNL", &[0, 2, b'S', b'L', b'F', b'T', b'S', b'R', b'G', b'T']));
+    let kids = [dff_chunk(b"PROP", &prop), dff_chunk(b"DSD ", &[0x69u8; 64])].concat();
+    let no_fs = [b"FRM8".to_vec(), ((4 + kids.len()) as u64).to_be_bytes().to_vec(), b"DSD ".to_vec(), kids].concat();
+    let p = read(&no_fs, "dff").audio_properties;
+    assert_eq!((p.sample_rate, p.channels, p.duration_ms, p.bit_rate), (0, 2, 0, 0));
+}
+
+#[test]
+fn an_id3v23_tags_tdrc_and_aggregated_dates_are_read_in_every_format() {
+    let title = text23(b"TIT2", "Dated");
+    let cases: [(Vec<Vec<u8>>, Vec<&str>); 5] = [
+        // A v2.4 TDRC frame in a v2.3 tag, no TYER: TagLib keeps it (lofty dropped it: no date).
+        (vec![title.clone(), text23(b"TDRC", "2002-12-16")], vec!["2002-12-16"]),
+        // TYER + TDAT (DDMM) + TIME (HHMM): one date, its first `T` a space.
+        (vec![title.clone(), text23(b"TYER", "2002"), text23(b"TDAT", "1612"), text23(b"TIME", "1030")], vec!["2002-12-16 10:30"]),
+        // TYER and TDRC are two TDRC frames: both values, no TDAT added.
+        (vec![title.clone(), text23(b"TYER", "2002"), text23(b"TDRC", "2003-01-02"), text23(b"TDAT", "1612")], vec!["2002", "2003-01-02"]),
+        // A TDAT that is not 4 characters is not added.
+        (vec![title.clone(), text23(b"TYER", "2002"), text23(b"TDAT", "16")], vec!["2002"]),
+        (vec![title.clone(), text23(b"TYER", "2002")], vec!["2002"]),
+    ];
+    for (frames, want) in cases {
+        let tag = id3v23(&frames);
+        let files = [
+            ("mp3", [tag.clone(), mpeg_frames(20)].concat()),
+            ("dsf", dsf(2_822_400, Some(&tag))),
+            ("wav", wav_with_id3(&tag)),
+            ("aiff", aiff_with_id3(&tag)),
+            ("flac", [tag.clone(), flac_with(None)].concat()),
+            ("dff", dff_of(&[], &[dff_chunk(b"ID3 ", &tag)], false)),
+        ];
+        for (ext, f) in files {
+            let info = read(&f, ext);
+            assert_eq!(info.tags.get("tdrc").cloned().unwrap_or_default(), want, "{ext}: {:?}", info.tags);
+            assert_eq!(info.tags["tit2"], vec!["Dated"], "{ext}");
+            assert!(!info.tags.contains_key("tdat") && !info.tags.contains_key("time"), "{ext}: {:?}", info.tags);
+        }
+    }
+}
+
+#[test]
+fn tcon_numbers_are_genres_as_taglib_reads_them() {
+    use sonus_server::scanner::tags::{expand_id3_genre, taglib_to_int};
+    let cases: [(&str, &[&str]); 16] = [
+        ("(255)", &[]),
+        ("255", &[]),
+        ("-1", &[]),
+        ("(17)", &["Rock"]),
+        ("17", &["Rock"]),
+        (" 17", &["Rock"]),
+        ("17 ", &["17 "]),
+        ("(17)Rock", &["Rock"]),
+        ("(17)(255)Rock", &["Rock", "Rock"]),
+        ("(RX)Synthwave", &["RX", "Synthwave"]),
+        ("(CR)", &["CR"]),
+        ("((Foo)", &[]),
+        ("(Foo)Bar", &["Bar"]),
+        ("(29)", &["Jazz-Funk"]),
+        ("(133)", &["Worldbeat"]),
+        ("Rock ", &["Rock "]),
+    ];
+    for (field, want) in cases {
+        assert_eq!(expand_id3_genre(field), want.to_vec(), "{field:?}");
+    }
+    let ints = [
+        ("17", Some(17)),
+        ("+17", Some(17)),
+        ("\t-3", Some(-3)),
+        ("", None),
+        (" ", None),
+        ("1a", None),
+        ("2147483647", None),
+        ("2147483646", Some(2_147_483_646)),
+        ("-2147483648", None),
+        ("99999999999", None),
+    ];
+    for (s, want) in ints {
+        assert_eq!(taglib_to_int(s), want, "{s:?}");
+    }
+    // In a file: the NAS MP3's TCON "(255)" has no genre (it was "(255)").
+    for (tcon, want) in [("(255)", Vec::<String>::new()), ("(17)(255)Rock", vec!["Rock".into(), "Rock".into()])] {
+        let tag = id3v23(&[text23(b"TIT2", "Genre"), text23(b"TCON", tcon)]);
+        let info = read(&[tag, mpeg_frames(20)].concat(), "mp3");
+        assert_eq!(info.tags.get("tcon").cloned().unwrap_or_default(), want, "{tcon}");
+    }
+}
+
+#[test]
+fn id3v1_genres_have_taglibs_names() {
+    use sonus_server::scanner::tags::id3v1_genre;
+    for (i, name) in [(29u8, "Jazz-Funk"), (81, "Folk Rock"), (90, "Avant-garde"), (125, "Dancehall"), (132, "Britpop"), (133, "Worldbeat"), (191, "Psybient")]
+    {
+        assert_eq!(id3v1_genre(i), Some(name), "{i}");
+    }
+    assert_eq!(id3v1_genre(192), None);
+    // An MP3 with only an ID3v1 tag.
+    let info = read(&[mpeg_frames(20), id3v1("V1", 133)].concat(), "mp3");
+    assert_eq!(info.tags["genre"], vec!["Worldbeat"]);
+}
+
+/// An AAC M4A (`mp4_with_stsd`) with `items` in `moov.udta.meta.ilst`.
+fn m4a_with_ilst(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut e = vec![0u8; 28];
+    e[16..18].copy_from_slice(&2u16.to_be_bytes());
+    e[18..20].copy_from_slice(&16u16.to_be_bytes());
+    e[24..26].copy_from_slice(&44_100u16.to_be_bytes());
+    let f = mp4_with_stsd(&atom(b"mp4a", &e), 220_500);
+    // ftyp, moov, mdat: moov again, with udta after trak.
+    let ftyp_len = u32::from_be_bytes(f[0..4].try_into().unwrap()) as usize;
+    let moov_len = u32::from_be_bytes(f[ftyp_len..ftyp_len + 4].try_into().unwrap()) as usize;
+    let moov_body = &f[ftyp_len + 8..ftyp_len + moov_len];
+    let mut hdlr = vec![0u8; 25];
+    hdlr[8..12].copy_from_slice(b"mdir");
+    hdlr[12..16].copy_from_slice(b"appl");
+    let meta = atom(b"meta", &[vec![0u8; 4], atom(b"hdlr", &hdlr), atom(b"ilst", &items.concat())].concat());
+    let moov = atom(b"moov", &[moov_body.to_vec(), atom(b"udta", &meta)].concat());
+    [f[..ftyp_len].to_vec(), moov, f[ftyp_len + moov_len..].to_vec()].concat()
+}
+
+/// An `ilst` item with one `data` atom of `flags`.
+fn mp4_item(name: &[u8; 4], flags: u32, payload: &[u8]) -> Vec<u8> {
+    atom(name, &atom(b"data", &[flags.to_be_bytes().to_vec(), vec![0u8; 4], payload.to_vec()].concat()))
+}
+
+#[test]
+fn an_mp4_genre_is_the_first_gnre_or_gen_item_with_taglibs_names() {
+    let gnre = |n: u16| mp4_item(b"gnre", 0, &n.to_be_bytes());
+    let named = mp4_item(b"\xa9gen", 1, b"Synth");
+    let cases: [(Vec<Vec<u8>>, &[&str]); 6] = [
+        (vec![gnre(30)], &["Jazz-Funk"]),
+        (vec![gnre(134)], &["Worldbeat"]),
+        // TagLib's MP4::Tag keeps the first item of a name, and it names gnre ©gen.
+        (vec![gnre(18), named.clone()], &["Rock"]),
+        (vec![named.clone(), gnre(18)], &["Synth"]),
+        // gnre 0 makes no item, so the ©gen after it counts; a number past the table makes an empty one that does.
+        (vec![gnre(0), named.clone()], &["Synth"]),
+        (vec![gnre(200), named.clone()], &[]),
+    ];
+    for (items, want) in cases {
+        let info = read(&m4a_with_ilst(&items), "m4a");
+        let got: Vec<String> = ["©gen", "genre"].iter().flat_map(|k| info.tags.get(*k).cloned().unwrap_or_default()).collect();
+        assert_eq!(got, want.to_vec(), "{items:?}");
+    }
 }

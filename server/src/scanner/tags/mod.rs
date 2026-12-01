@@ -734,60 +734,69 @@ fn apply_raw_id3v1(buf: &[u8; 128], tags: &mut RawTags) {
     }
 }
 
-/// Standard 192 ID3v1 / Winamp genre names (index 0..=191).
+/// TagLib's ID3v1 genre names (`id3v1genres.cpp`, index 0..=191), as the frozen Go's go-taglib bundles them.
 pub fn id3v1_genre(code: u8) -> Option<&'static str> {
     ID3V1_GENRES.get(usize::from(code)).copied()
 }
 
-/// Expands ID3v2 `TCON` numeric genre references like `"(17)"`, `"17"`, `"(17)Rock"`, `"(RX)"`, `"(CR)"`.
-pub fn expand_id3_genre(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
+/// TagLib's `ID3v1::genre(int)`: the name, or an empty string outside the table.
+pub fn taglib_genre(index: i32) -> &'static str {
+    usize::try_from(index).ok().and_then(|i| ID3V1_GENRES.get(i)).copied().unwrap_or("")
+}
+
+/// TagLib 2's `String::toInt(&ok)` (`tstring.cpp`): `wcstol(s, 10)` must take the whole string (leading white
+/// space and a sign allowed, nothing after the digits) without overflow, and the value must lie strictly between
+/// `INT_MIN` and `INT_MAX`. The white space is musl's `iswspace` (go-taglib's TagLib runs on wasi-libc).
+pub fn taglib_to_int(s: &str) -> Option<i32> {
+    const SPACES: [char; 21] = [
+        ' ', '\t', '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2008}',
+        '\u{2009}', '\u{200a}', '\u{2028}', '\u{2029}', '\u{205f}', '\u{3000}',
+    ];
+    let t = s.trim_start_matches(|c: char| SPACES.contains(&c));
+    let (negative, digits) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    // Pure integer (ID3v2.4 allows "17")
-    if let Ok(num) = trimmed.parse::<u8>() {
-        if let Some(g) = id3v1_genre(num) {
-            return vec![g.to_string()];
+    let mut n: i64 = 0;
+    for d in digits.bytes() {
+        n = n * 10 + i64::from(d - b'0');
+        if n > i64::from(i32::MAX) {
+            return None;
         }
     }
-    if !trimmed.starts_with('(') {
-        return vec![trimmed.to_string()];
-    }
-    let mut out = Vec::new();
-    let mut rest = trimmed;
-    while rest.starts_with('(') {
-        if rest.starts_with("((") {
-            // Escaped literal '('
-            rest = &rest[1..];
-            break;
+    let n = if negative { -n } else { n };
+    i32::try_from(n).ok().filter(|&n| n > i32::MIN && n < i32::MAX)
+}
+
+/// The genres of one ID3v2 `TCON` field as the frozen Go gets them from TagLib (deadc29):
+/// - `FrameFactory::updateGenre` (`id3v2framefactory.cpp`, every ID3v2 version) takes each leading `(code)`: it
+///   keeps `code` when it is a number in 0..=255 whose name is not the rest of the field, or `RX`/`CR`; then the
+///   rest of the field, when not empty. So `(17)Rock` is `Rock`, `(255)` is nothing, `(17)(255)Rock` is `17`,
+///   `255`, `Rock`, and `((Foo)` is nothing.
+/// - `TextIdentificationFrame::asProperties` turns a field that is a whole number ([`taglib_to_int`]) into its
+///   ID3v1 name ([`taglib_genre`]), empty outside the table. `RX` and `CR` stay as they are; nothing is trimmed.
+///
+/// Empty names are left out here: Go drops them (`filterDuplicatedOrEmptyValues`).
+pub fn expand_id3_genre(field: &str) -> Vec<String> {
+    let mut fields: Vec<&str> = Vec::new();
+    let mut s = field;
+    while s.starts_with('(') {
+        let Some(end) = s[1..].find(')').map(|i| i + 1) else { break };
+        let code = &s[1..end];
+        s = &s[end + 1..];
+        let number = taglib_to_int(code).filter(|n| (0..=255).contains(n));
+        if number.is_some_and(|n| taglib_genre(n) != s) || code == "RX" || code == "CR" {
+            fields.push(code);
         }
-        let Some(close) = rest.find(')') else {
-            break;
-        };
-        let inside = &rest[1..close];
-        if inside == "RX" {
-            out.push("Remix".to_string());
-        } else if inside == "CR" {
-            out.push("Cover".to_string());
-        } else if let Ok(num) = inside.parse::<u8>() {
-            if let Some(g) = id3v1_genre(num) {
-                out.push(g.to_string());
-            }
-        } else {
-            // Not a genre ref; treat whole remainder as literal
-            break;
-        }
-        rest = &rest[close + 1..];
     }
-    let tail = rest.trim();
-    if !tail.is_empty() && out.last().map(|s| s.as_str()) != Some(tail) {
-        out.push(tail.to_string());
+    if !s.is_empty() {
+        fields.push(s);
     }
-    if out.is_empty() {
-        out.push(trimmed.to_string());
-    }
-    out
+    fields.into_iter().map(|f| taglib_to_int(f).map_or_else(|| f.to_string(), |n| taglib_genre(n).to_string())).filter(|g| !g.is_empty()).collect()
 }
 
 const ID3V1_GENRES: [&str; 192] = [
@@ -820,7 +829,7 @@ const ID3V1_GENRES: [&str; 192] = [
     "Ambient",
     "Trip-Hop",
     "Vocal",
-    "Jazz+Funk",
+    "Jazz-Funk",
     "Fusion",
     "Trance",
     "Classical",
@@ -872,7 +881,7 @@ const ID3V1_GENRES: [&str; 192] = [
     "Rock & Roll",
     "Hard Rock",
     "Folk",
-    "Folk-Rock",
+    "Folk Rock",
     "National Folk",
     "Swing",
     "Fast Fusion",
@@ -881,7 +890,7 @@ const ID3V1_GENRES: [&str; 192] = [
     "Revival",
     "Celtic",
     "Bluegrass",
-    "Avantgarde",
+    "Avant-garde",
     "Gothic Rock",
     "Progressive Rock",
     "Psychedelic Rock",
@@ -916,15 +925,15 @@ const ID3V1_GENRES: [&str; 192] = [
     "Drum Solo",
     "A Cappella",
     "Euro-House",
-    "Dance Hall",
+    "Dancehall",
     "Goa",
     "Drum & Bass",
     "Club-House",
     "Hardcore Techno",
     "Terror",
     "Indie",
-    "BritPop",
-    "Negerpunk",
+    "Britpop",
+    "Worldbeat",
     "Polsk Punk",
     "Beat",
     "Christian Gangsta Rap",
