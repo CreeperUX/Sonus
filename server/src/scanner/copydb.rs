@@ -399,11 +399,10 @@ fn uri_path(path: &Path) -> String {
     s.replace('%', "%25").replace('?', "%3F").replace('#', "%23")
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn network_paths_are_told_apart_from_local_ones() {
         assert!(is_unc(Path::new(r"\\nas\music\copy.db")));
