@@ -1626,6 +1626,11 @@ CREATE TRIGGER media_file_fts_au AFTER UPDATE ON media_file WHEN OLD.title IS NO
             return;
         };
         let db = Db::open(Path::new(&file)).unwrap();
+        // Go's deleteMissing does not look at scans, so a copy whose scan never ended (or was interrupted) is deleted
+        // from too: the column is set to Go's zero time first and put back after, so the library rows stay comparable
+        let started: Vec<(i64, rusqlite::types::Value)> =
+            db.read_blocking(|c| c.prepare("SELECT id, last_scan_started_at FROM library")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()).unwrap();
+        db.write_blocking(|tx| tx.execute("UPDATE library SET last_scan_started_at = ?1", [gotime::ZERO])).unwrap();
         let first: Vec<String> = std::env::var("SONUS_MAINTENANCE_IDS").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
         let by_id = delete_missing(&db, Some(&first), Path::new(&data), None).unwrap();
         eprintln!("by id: {by_id:?}");
@@ -1635,5 +1640,12 @@ CREATE TRIGGER media_file_fts_au AFTER UPDATE ON media_file WHEN OLD.title IS NO
             eprintln!("all: {all:?}");
             refresh_stats(&db, &all.album_ids, &default_mappings());
         }
+        db.write_blocking(|tx| {
+            for (id, value) in &started {
+                tx.execute("UPDATE library SET last_scan_started_at = ?1 WHERE id = ?2", rusqlite::params![value, id])?;
+            }
+            Ok(())
+        })
+        .unwrap();
     }
 }
