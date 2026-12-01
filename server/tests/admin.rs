@@ -291,10 +291,10 @@ impl World {
         self.send(req.body(payload).unwrap()).await
     }
 
-    /// A request that declares a body over 64 KiB and holds its bytes back. The server refuses it on the declared length
-    /// without reading it, rightly, and closes the connection: a client that had sent the bulk already would race that
-    /// close (on Windows the connection is reset before the 413 is read). hyper's client hands over the answer's head
-    /// while the body is still pending.
+    /// A request that declares a body over 64 KiB and holds all its bytes back. The server refuses it on the declared
+    /// length without reading it, rightly, and closes the connection: any byte already sent would be left unread, and
+    /// the close would then reset the connection before the 413 is read (Windows). hyper's client hands over the
+    /// answer's head while the body is still pending.
     async fn send_oversized(&self, method: Method, path: &str, token: &str, otp: Option<&str>) -> Answer {
         use http_body_util::BodyExt;
         let (tx, body) = channel_body();
@@ -307,7 +307,6 @@ impl World {
         if let Some(otp) = otp {
             req = req.header("X-Sonus-OTP", otp);
         }
-        tx.send(hyper::body::Bytes::from_static(b"{")).await.unwrap();
         let answer = self.send(req.body(body.boxed()).unwrap()).await;
         drop(tx);
         answer
@@ -1318,6 +1317,34 @@ async fn step2_bodies_are_json_within_64_kib_and_preflights_are_answered_here() 
     }
     let (status, _, res) = w.send_oversized(Method::POST, "/missing/delete", &root, None).await;
     assert_eq!((status, res["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("payload_too_large")));
+    // without a declared length (chunked), the body read is cut off at 64 KiB: exactly that and a byte, all read before
+    // the refusal, the body held open until the answer comes
+    {
+        use http_body_util::BodyExt;
+        let (chunks, body) = channel_body();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/sonus/v1/missing/delete")
+            .header("X-ND-Authorization", format!("Bearer {root}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.boxed())
+            .unwrap();
+        let answer = tokio::spawn({
+            let gateway = w.gateway;
+            async move {
+                let response = send(gateway, req).await;
+                let status = response.status();
+                (status, body_bytes(response.into_body()).await)
+            }
+        });
+        chunks.send(hyper::body::Bytes::from(vec![b' '; admin::MAX_BODY_BYTES])).await.unwrap();
+        chunks.send(hyper::body::Bytes::from_static(b" ")).await.unwrap();
+        let (status, bytes) = within("the answer to a streamed body over 64 KiB", answer).await.unwrap();
+        drop(chunks);
+        let res: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!((status, res["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("payload_too_large")), "chunked");
+        assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2, "nothing deleted");
+    }
     let preflight = Request::builder()
         .method(Method::OPTIONS)
         .uri("/sonus/v1/scan")
