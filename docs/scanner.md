@@ -179,7 +179,7 @@ flowchart TD
 
 ### 1.4 文件夹监视器（`scanner/watcher.go`）
 
-- 使用 `fsnotify` 递归监听所有非忽略子目录；收到事件后防抖 `Scanner.WatcherWait`（默认 `5s`），将变动路径合并为 `[]model.ScanTarget` 触发选择性增量扫描；对新建目录动态追加监听。
+- 使用 `rjeczalik/notify` 递归监听整个曲库（不跟符号链接）；收到事件后防抖 `Scanner.WatcherWait`（默认 `5s`），将变动路径合并为 `[]model.ScanTarget` 触发选择性增量扫描；对新建目录动态追加监听。
 - **正式服务器现在正是靠它发现新歌**（第 0 节）：没有定时扫描，日志里有 `Watcher started for library ... path=/music`。
 - **Unraid 上的可靠性没有实测**：容器里看到的 `/music` 来自 Unraid 的 shfs（FUSE）；跨盘写入或在宿主机上直接改动时 inotify 会不会漏事件、`fs.inotify.max_user_watches` 够不够 1314 个目录，都要在 NAS 上只读核实。在核实之前，不能把「监视不可靠」当作关掉它的理由：关掉监视、又没有定时扫描兜底的话，新歌只会在重启容器（启动扫描）或手动扫描时才出现。
 
@@ -746,7 +746,7 @@ Go 在 Phase 1 出错时照样执行它延后的「图片变化排封面」（�
 
 **不在 7b**：歌单导入（Phase 4，7d）；设了 `PlaylistsPath`（Go 只在匹配的文件夹里算歌单，用 doublestar 匹配，这里没做，直接拒绝）；增量扫描和指定文件夹的扫描、`Scanner.PurgeMissing`（这两条 7c 已做，4.10 节）；删除上传的艺人图片文件；`ANALYZE`。
 
-**跳过 Phase 4 不会自己补上**：Rust 扫完之后每个文件夹的 `updated_at` 都早于 `library.last_scan_at`，Go 之后的快速扫描只重新导入「`updated_at` 晚于上次扫描」的文件夹里的歌单，所以 `.m3u` 的改动不会再被 Go 导入。**7b 扫过的副本在 7d 之前绝不能拿去当正式库用**。（Go 自己有个 `PlaylistsImportPending` 属性，没有管理员时用它把歌单导入推迟到下次；写成 `1` 可以让 Go 下次全部重新导入，但这和 Go 的完整扫描写的不一样，只列为一个选项，没有做。）
+**跳过 Phase 4 不会自己补上**：Rust 扫完之后每个文件夹的 `updated_at` 都早于 `library.last_scan_at`，Go 之后的快速扫描只重新导入「`updated_at` 晚于上次扫描」的文件夹里的歌单，所以 `.m3u` 的改动不会再被 Go 导入。**7b 扫过的副本在 7d 之前绝不能拿去当正式库用**（7d 起 Rust 自己做 Phase 4，4.11 节）。（Go 自己有个 `PlaylistsImportPending` 属性，没有管理员时用它把歌单导入推迟到下次；写成 `1` 可以让 Go 下次全部重新导入，但这和 Go 的完整扫描写的不一样，只列为一个选项，没有做。）
 
 **以后切换（7e/7g）时**：在正式库上做的扫描不经过 `scan-copy`，标记表 `sonus_scan_copy` 不会出现在正式库里；拿副本当正式库用（只有 7d 之后才可能）之前要先删掉这张表。**7c/7e 要注意**：「没有标记就说明文件夹哈希是 Go 写的」只在 Rust 还没写过正式库时成立；一旦 Rust 在正式库上扫描（7e），正式库没有标记、哈希却是 Rust 写的，从它做的副本会被当成「哈希是 Go 的」。到那时要换一种记法（比如在正式库里记下 Rust 扫过），或者不再用这个豁免。
 
@@ -847,6 +847,68 @@ sonus-server scan --db <副本> --music <曲库> [--full] [--target <文件夹>]
 - **目标匹配有丢数据的坑**：标缺失时照抄 Go 的 `LIKE`（`path = 目标 OR path LIKE '目标/%'`），ASCII 不分大小写，`_`、`%` 是通配符。目标的大小写写错、或者名字里有 `_`，会把根本没遍历的文件夹标成缺失；`PurgeMissing` 是 `always`、`full` 时，还会删掉它们的歌、播放记录和歌单里的条目。这和 Go 一样，现在也只动副本；但在正式库上是真会丢数据的。7e 建议：匹配到的文件夹多于字面路径下的、或者目标在库里和磁盘上都找不到时，先警告，或者拒绝。
 - `write::scan` 是公开的入口，自己不做防线检查（和原来的 `full_scan` 一样）。7e 的任何调用方都必须先过防线（`copydb::open_for_scan` 那一套，或者 7e 为正式库定的那一套）。
 - Rust 扫描器在正式库上跑时，`garbage_collect` 要传一个删除艺人图片文件的回调（`maintenance::remove_artist_image`，阶段 6 删缺失文件用的那个），不能再只列出来。
+
+### 4.11 第 4 步（7d）：歌单导入（Phase 4）和文件夹监视
+
+7d 补上冻结版 Go 扫描的最后一段 Phase 4：导入 `.m3u`、`.m3u8`、`.nsp` 歌单文件（决策 4）；再加上文件夹监视（决策 3，默认开）。扫描仍然只写 `scan-copy` 做的副本（4.9 节的防线不变），正式开关照旧关着（7e 才接）。
+
+**Phase 4**（`server/src/scanner/playlists.rs`、`criteria.rs`，照 `scanner/phase_4_playlists.go`、`core/playlists/*`、`model/criteria/*` 写）：
+- **什么时候做**：`AutoImportPlaylists` 开时（默认开）。歌单的主人是第一个管理员（`is_admin = 1`，按 `updated_at` 排第一个）。没有管理员时什么都不导入，只写 `property.PlaylistsImportPending = 1`；有了管理员之后，下一次扫描（哪怕没有文件夹变）把所有带歌单的文件夹都导入一遍，再删掉这个标记。
+- **读哪些文件夹**：这次扫描写过的（`folder.updated_at > library.last_scan_at`），也就是完整扫描的全部、快速扫描里哈希变了的；有待导入的标记时是全部。文件按名字排序，跳过 `.` 开头的，扩展名是 `.m3u`、`.m3u8`、`.nsp`（不分大小写）。
+- **每个文件**：歌单名取文件名去掉扩展名（`.m3u` 里的 `#PLAYLIST:` 覆盖它），说明写 `Auto-imported from '<文件名>'`。照 Go 的 `UTF8Reader` 读（BOM、UTF-16；不是 UTF-8 的字节逐个换成 U+FFFD），指纹是读到的字节的 xxh3-128。
+  - `.m3u`：每次都重新导入。行的切法、`file://`、相对和绝对路径、找媒体库、`#EXTALBUMARTURL` 都照 Go；按 NFC、NFD 和 ASCII 不分大小写找歌（标了缺失的歌也算），找不到的行跳过；歌的顺序和重复照文件。
+  - `.nsp`：内容（指纹）没变就跳过。规则写成 Go 写的 JSON：字段名、运算符、布尔字段、数字的写法、`refreshDelay`、`limitPercent` 截到 0–100、HTML 转义都照 Go；Go 写不出的规则（一个表达式两个字段）照 Go 失败、不写。
+  - 已有的歌单：`sync = 0` 的不动；用户改过的名字、说明、主人、公开与否、上传的封面都保留，只换歌（和 Go 一样）。新的 `.m3u` 歌单按 `DefaultPlaylistPublicVisibility`，`.nsp` 按文件里的 `public`。
+  - 写库：一个短事务（插入或更新 `playlist`，换掉 `playlist_tracks`，重算时长、大小、歌数，时长照 Go 读成 float32），之后把歌单的封面排队（`pl`，优先级 50）。导入过歌单就算「有改动」。
+- **报告**：`playlists: N taken, M written, K failed`；导入失败的文件和原因列出来（Go 记日志后接着做）。
+
+**比对工具**：歌单 id 每次导入都是随机的（Go 也是），所以 `scan-compare-copies` 按文件路径对歌单、歌单里的歌和歌单封面队列，id 当新 id 比；`playlist.created_at`、`updated_at` 按扫描的时间窗比。
+
+**文件夹监视**（`server/src/scanner/watcher.rs`，照 `scanner/watcher.go`、`core/storage/local/watcher.go` 写）：
+- **事件**：整个曲库递归（`notify` crate，Linux 上是 inotify，每个文件夹一个 watch，新建的或移进来的文件夹随即加上）。Go 要的是新建、删除、写、改名和属性变化；`notify` 另外还报打开和关闭（`Access`），Go 不要，这里丢掉，否则每次播放、每次扫描读文件都会再触发一次扫描。不跟符号链接（Go 的也不跟）。
+- **每个变动的路径**：换成曲库里的相对路径；Go 的 `isIgnoredPath` 忽略的这里也忽略（在被忽略的或隐藏的文件夹里、隐藏的媒体文件、`.DS_Store`、被忽略的名字）；路径本身被 `.ndignore` 忽略的也忽略（在往上找文件夹之前查，已经删掉的文件夹也算）。要扫的文件夹是这条路径本身（它是文件夹时），否则是往上最近的、还在的文件夹（根是 `""`）；那个文件夹被 `.ndignore` 忽略时也忽略。
+- **成批**：每个变动都让等待（`Scanner.WatcherWait`，默认 5 秒；0 关掉监视）重新开始；等满了没有新变动，攒下的文件夹一起扫（Go 的 `ScanFolders(ctx, false, targets)`：快速的指定文件夹扫描；`DevSelectiveWatcher` 关时扫整个曲库）。那时正在扫描的话，这一批等三倍的时间再问。
+- **和 Go 不同的一处**：内核的事件队列满了（inotify 的 `IN_Q_OVERFLOW`）时，变动丢了，这里补一次整个曲库的快速扫描（只重读变了的文件夹）；Go 不管，那些变动要等下次启动或手动扫描。
+- **设置**：`Scanner.WatcherWait`（TOML，或 `ND_SCANNER_WATCHERWAIT`；Go 的写法 `5s`，数字是纳秒，负数当默认值，Go 不认的写法这里拒绝）、`DevSelectiveWatcher`（`ND_DEVSELECTIVEWATCHER`，默认开）。
+- 服务器里现在还没有东西启动它：7e 接 `ScanController` 时和 Rust 扫描器一起启动（决策 3：默认开）。现在可以用命令单独跑：
+
+```bash
+sonus-server watch --music <曲库> [--db <副本>] [--wait 2s] [--for 10m] [--json]
+#  不加 --db：只报告，不扫描、不写任何东西（每个变动、它要扫哪个文件夹或者为什么忽略、每一批）
+#  加 --db：每一批照 Go 的监视扫进这份副本（快速的指定文件夹扫描），检查和 scan 的一样
+```
+
+**实测（2026-12-01，开发机，冻结版 `navidrome.exe` 0.64.2-sonus.10）**：歌单难例曲库 `tools/scanner/craft-playlist-edges.mjs`，全是手写的字节：相对、绝对、缺失、不是音频、重复、两边有空白的行，CRLF，`#PLAYLIST`、`#EXTINF`、`#EXTALBUMARTURL`（本地的和 http 的），`file://` 加转义，UTF-8 BOM 加 NFD 的名字，UTF-16，大小写不同，大写的扩展名，隐藏文件，名叫 `dir.m3u` 的文件夹，带注释和设置的 `.nsp`，Go 解析不了的和写不出规则的 `.nsp`，从嵌套文件夹往上两层。做法同 4.9、4.10 节（`verify-7b.mjs`）：
+
+| 步骤 | Go 对 Rust | 扫描前对后（Rust / Go） |
+|---|---|---|
+| 第 1 步：测试曲库的源库指向这个曲库，完整扫描 | 0 | 182 / 182 |
+| 第 2 步：从 Go 第 1 步的库，一个歌单关了同步、一个改了名字说明和公开（`prep-playlist-step2.mjs`）；`.m3u` 改了、缺的歌来了、新 `.nsp`（`limitPercent` 150）；完整扫描 | 0 | 32 / 32 |
+| 同上，快速扫描 | 0 | 34 / 34 |
+| 没有管理员（`prep-playlist-admin.mjs`）：完整扫描只写待导入的标记 | 0 | 172 / 172 |
+| 接上一步，管理员回来，快速扫描：没有文件夹变，歌单全部导入，标记删掉 | 0 | 33 / 33 |
+
+第 2 步里：关了同步的没动；没变的 `.nsp` 跳过（`updated_at` 没变）；改过名的保留用户的名字、说明和公开，只换了歌；`limitPercent` 截到 100。
+
+监视：`sonus-server watch --db` 在第 2 步的曲库上看到一首新歌和一个改过的 `.m3u`，一批扫了 `Artists/B2`、`Nested/Deeper` 两个文件夹；从同一个源库让 Go 用 `navidrome scan --target` 扫同样两个文件夹，两份库逐表比 **0 处差异**。只报告的模式下：读文件没有事件；隐藏文件、`@eaDir` 里的、`.ndignore` 忽略的都忽略；删掉的文件夹落到还在的上层。
+
+4.9 节重跑里那 37 处预期差异（`artwork_queue` 17 行 `pl`、`playlist` 20 格）正是 Phase 4 没做造成的；要在 NAS 上用 7d 的镜像再跑一次，确认它们消失（协调会话做）。
+
+**自动测试**：`server/tests/scanner_write.rs`：第一个管理员名下导入 `.m3u`（自己的名字、相对和绝对路径、缺失的跳过、float32 的时长）和 `.nsp`（规则的 JSON、公开），封面排了队；再扫一次时 `.m3u` 重新导入，保留用户改的名字、说明和公开，只换歌，没变的 `.nsp` 跳过，关了同步的不动；没有管理员时只写标记，有了管理员后没变的曲库也全部导入；`AutoImportPlaylists` 关时什么都不做；两次导入（不同的随机 id）比对 0 处差异。`server/tests/scanner_watcher.rs`：每种路径要扫的文件夹或者忽略的理由（`.ndignore` 的三种情况，`IgnoreDotFolders` 关）；真实的监视：读文件没有事件、隐藏文件忽略、新文件夹被监视、一批两个文件夹、正在扫描时推迟一次；等待为 0 时不启动；`watch --db` 把一批扫进副本，拒绝不是副本的库。单元测试：Go 的忽略规则、成批和推迟、相对路径，`Scanner.WatcherWait` 的各种写法，`.nsp` 规则的写法。
+
+**NAS 上的实测（决策 3：Unraid 上会不会漏事件）**：协调会话在主人同意后做，脚本是 `tools/scanner/nas-watch-measure.sh`（只用 ASCII，曲库路径从 `docker inspect` 读）。正式服务器的曲库是从池的路径挂进容器的（`/mnt/cache-a/<共享>/<文件夹>` → `/music`），不经过 shfs（`/mnt/user`）；Go 现在的监视就是这样看到新歌的。脚本量三件事：
+1. 事实（只读）：inotify 的上限（`max_user_watches`、`max_user_instances`、`max_queued_events`）和现在用了多少 watch，曲库有多少文件夹，`Sonus` 容器的挂载，用户共享和池各是什么文件系统（「独占共享」时 `/mnt/user` 直接就是池）。
+2. 在同一个共享里、曲库文件夹旁边建一个临时文件夹（不在曲库里面，正式服务器的监视看不到它；脚本退出时删掉），起两个只报告的监视容器（`--network none`、只读挂载）：一个经 `/mnt/user/<共享>/…`（shfs）看它，一个经 `/mnt/<池>/<共享>/…`（正式服务器的挂法）看它。然后分别经 shfs 和经池对这个文件夹做：新建、追加、改时间、改名、删除、新建文件夹再在里面写文件、复制一整个目录树进来、从外面移进一个目录树再在里面写文件、删一个目录树；可选：等待时主人从电脑经 SMB 拷一个文件进来（`SMB_WAIT=<秒>`）。报告每一项两个监视各自看到没有，每个监视的批次、重扫次数、错误。
+3. 再起一个只报告的监视看整个真实曲库 20 秒（只读挂载，不扫描、不写）：watch 起不起得来，用了多久，起来后用了多少 watch。
+
+协调会话的步骤：
+1. 这个 PR 合并后，等 CI 出 `ghcr.io/creeperux/sonus-server:sha-<合并的提交>`（有 `watch` 命令）。
+2. 主人同意后，用 7b 证据那次的办法把脚本经 ssh 送到 NAS（PowerShell 会加 BOM 和 CR，送之前去掉），以 `IMAGE=ghcr.io/creeperux/sonus-server:sha-<提交> bash -s` 运行；要测 SMB 时再加 `SMB_WAIT=120`，脚本提示后，主人从电脑往那个临时文件夹拷一个叫 `op11-smb.mp3` 的文件。脚本不碰正式容器、它的数据和数据库；临时文件夹和三个监视容器在脚本退出时删掉。
+3. 结果在 NAS 的 `/tmp/sonus-watch-<时间>/report.txt`（原始日志在同一个文件夹），取回来写进这一节。
+
+预期：经池看的监视（正式的挂法）两种写法都看得到：经 shfs 的写最后落在池的文件系统上，inotify 在那里触发。经 shfs 看的监视可能看不到直接写池的变动。如果经池看的监视也漏了，决策 3 要重新考虑（例如加定时扫描兜底，决策 2）。
+
+**不在 7d**：`ScanController` 和各个入口，监视在服务器里启动（7e）；`PlaylistsPath`（仍然拒绝，4.9 节）。
 
 ## 5. 切换、阶段 6 对接与表结构移交方案（仅方案设计，不执行）
 
@@ -1157,6 +1219,7 @@ pub trait ScanController: Send + Sync {
 - **选项**：(a) Rust 实现监视，默认开（和现状一样）；(b) 默认关，靠定时扫描（必须同时打开决策 2 的定时扫描，否则新歌只在重启或手动扫描时出现）；(c) 不做监视。
 - **审查**：关掉会改变新歌出现的时机，只有在有定时扫描兜底时才能关。
 - **已定（2026-11-30）**：(a)，Rust 实现监视，默认开。在 Unraid shfs 上会不会漏事件，7d 里在 NAS 上实测。
+- **7d 已做（2026-12-01）**：监视照 Go 的写好（`scanner/watcher.rs`，`sonus-server watch`），7e 和 Rust 扫描器一起启动；NAS 上的实测脚本和步骤在 4.11 节，由协调会话在主人同意后跑。
 
 ### 决策 4：`.nsp` 智能歌单文件
 
@@ -1164,6 +1227,7 @@ pub trait ScanController: Send + Sync {
 - **选项**：(a) 同时支持 `.nsp`（文件没变时跳过，和 Go 一样）；(b) 只做 `.m3u`/`.m3u8`。
 - **Gemini**：(a)。**审查**：同意支持，风险很低。
 - **已定（2026-11-30）**：(a)，同时支持 `.nsp`。
+- **7d 已做（2026-12-01）**：`.m3u`/`.m3u8` 每次重新导入，`.nsp` 文件没变时跳过，和冻结版 Go 逐表一致（4.11 节）。
 
 ### 决策 5：坏文件在管理页展示
 
@@ -1229,4 +1293,5 @@ pub trait ScanController: Send + Sync {
 - **已定（2026-11-30）**：按这个顺序；7f 合并前单独再问主人。
 - **7b 已做（2026-12-01）**：完整扫描写进数据库副本，和冻结版 Go 的完整扫描逐表一致，做法、防线和实测见 4.9 节。
 - **7c 已做（2026-12-01）**：快速扫描、指定文件夹扫描、`PurgeMissing`、只在有改动时的垃圾回收和统计，和冻结版 Go 逐表一致；垃圾回收和删缺失文件与阶段 6 共用一份；做法和实测见 4.10 节。
+- **7d 已做（2026-12-01）**：歌单导入（Phase 4）和冻结版 Go 逐表一致，文件夹监视照 Go 写好；做法和实测见 4.11 节。NAS 上两件事待协调会话做：监视的实测，和用 7d 的镜像重跑真实曲库的对照（4.9 节那 37 处预期差异应当消失）。
 
