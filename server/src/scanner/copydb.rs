@@ -67,7 +67,14 @@ fn refuse_unc(path: &Path, what: &str) -> Result<(), String> {
 
 /// Makes `to`, a new file, a marked copy of the database `from`.
 pub fn make_copy(from: &Path, to: &Path) -> Result<CopyInfo, String> {
+    make_copy_in(from, to, &std::env::temp_dir())
+}
+
+/// [`make_copy`], with `tmp` as the temporary folder (the process's, `TMPDIR` / `TEMP`).
+fn make_copy_in(from: &Path, to: &Path, tmp: &Path) -> Result<CopyInfo, String> {
+    refuse_unc(from, "--from")?;
     let source = fs::canonicalize(from).map_err(|e| format!("--from {}: {e}", from.display()))?;
+    refuse_unc(&source, "--from")?;
     if !source.is_file() {
         return Err(format!("--from {} is not a file", from.display()));
     }
@@ -93,7 +100,7 @@ pub fn make_copy(from: &Path, to: &Path) -> Result<CopyInfo, String> {
     // Never into a music folder the source describes (each library's path), and no private snapshot there either.
     // Read without a lock or a write (immutable): a guard, not the copy.
     let musics = source_library_paths(&source)?;
-    let tmp = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let tmp = fs::canonicalize(tmp).unwrap_or_else(|_| tmp.to_path_buf());
     for music in &musics {
         if canon_parent.starts_with(music) {
             return Err(format!("--to {} is inside the library's music folder {}: put the copy elsewhere", to.display(), music.display()));
@@ -261,6 +268,12 @@ pub fn open_for_scan(db: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<
 
 /// [`open_for_scan`], also refusing the database the given Navidrome config files name.
 pub fn open_for_scan_with(db: &Path, env: &dyn Fn(&str) -> Option<String>, configs: &[PathBuf]) -> Result<Connection, String> {
+    open_checked(db, env, configs, true)
+}
+
+/// The guard; `check_links: false` only in a test that reaches the lock with a second name (Unix refuses one first).
+fn open_checked(db: &Path, env: &dyn Fn(&str) -> Option<String>, configs: &[PathBuf], check_links: bool) -> Result<Connection, String> {
+    let links = |p: &Path| if check_links { links(p) } else { 1 };
     if is_live_name(db) {
         return Err(format!("{}: refusing a file named navidrome.db; a scan writes only into a copy made by `sonus-server scan-copy`", db.display()));
     }
@@ -399,10 +412,82 @@ fn uri_path(path: &Path) -> String {
     s.replace('%', "%25").replace('?', "%3F").replace('#', "%23")
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A fresh folder for a test.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sonus-copydb-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A database with the frozen Go's schema (in WAL mode, as Go keeps it) whose library is `music`.
+    fn go_database(path: &Path, music: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        conn.execute_batch(include_str!("../../tests/scanner_write_schema.sql")).unwrap();
+        conn.execute("INSERT INTO goose_db_version (version_id, is_applied) VALUES (0, 1), (?1, 1)", [crate::db::SCHEMA_VERSION]).unwrap();
+        conn.execute(
+            "INSERT INTO library (id, name, path, remote_path, last_scan_at, updated_at, created_at) VALUES (1, 'Music Library', ?1, '', '0000-00-00 00:00:00', '2026-01-01 00:00:00+00:00', '2026-01-01 00:00:00+00:00')",
+            [music.to_string_lossy()],
+        )
+        .unwrap();
+        conn.close().unwrap();
+    }
+
+    /// An idle WAL connection (no transaction open, as in Go's pool or the gateway) holds a SHARED lock on the file:
+    /// past the name, sidecar and link checks (a second name of the file: on Unix the link count refuses it first),
+    /// the scan's exclusive lock is refused.
+    #[test]
+    fn an_idle_wal_connection_keeps_the_scan_out() {
+        let dir = scratch("idle");
+        let music = dir.join("music");
+        fs::create_dir_all(&music).unwrap();
+        let source = dir.join("src").join("go.db");
+        go_database(&source, &music);
+        fs::create_dir_all(dir.join("held")).unwrap();
+        let original = dir.join("held").join("original.db");
+        make_copy(&source, &original).unwrap();
+        let alias = dir.join("held").join("alias.db");
+        fs::hard_link(&original, &alias).unwrap();
+        let conn = Connection::open(&original).unwrap();
+        conn.execute(&format!("UPDATE {MARKER_TABLE} SET copy_path = ?1"), [fs::canonicalize(&alias).unwrap().to_string_lossy()]).unwrap();
+        conn.close().unwrap();
+        let idle = Connection::open(&original).unwrap();
+        let mode: String = idle.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+        let err = open_checked(&alias, &|_| None, &[], false).unwrap_err();
+        assert!(err.contains("open in another process"), "{err}");
+        drop(idle);
+        let scan = open_checked(&alias, &|_| None, &[], false).expect("once the connection is closed, the copy opens");
+        drop(scan);
+        if cfg!(unix) {
+            assert!(open_for_scan(&alias, &|_| None).unwrap_err().contains("hard link"), "with the link check, Unix refuses first");
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// No copy while the temporary folder (where a private snapshot goes) is in the music folder.
+    #[test]
+    fn no_copy_while_the_temporary_folder_is_in_the_music() {
+        let dir = scratch("tmp");
+        let music = dir.join("music");
+        fs::create_dir_all(music.join("tmp")).unwrap();
+        let source = dir.join("src").join("go.db");
+        go_database(&source, &music);
+        fs::create_dir_all(dir.join("copies")).unwrap();
+        let to = dir.join("copies").join("copy.db");
+        let err = make_copy_in(&source, &to, &music.join("tmp")).unwrap_err();
+        assert!(err.contains("temporary folder"), "{err}");
+        assert!(!to.exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
     #[test]
     fn network_paths_are_told_apart_from_local_ones() {
         assert!(is_unc(Path::new(r"\\nas\music\copy.db")));
@@ -410,5 +495,8 @@ mod tests {
         assert!(!is_unc(Path::new(r"\\?\C:\copies\copy.db")));
         assert!(!is_unc(Path::new(r"C:\copies\copy.db")));
         assert!(!is_unc(Path::new("copy.db")));
+        // a network source is refused with that, not with what reading it fails with
+        let err = make_copy(Path::new(r"\\nas\appdata\navidrome.db"), Path::new("copy.db")).unwrap_err();
+        assert!(err.contains("network share"), "{err}");
     }
 }

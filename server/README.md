@@ -944,12 +944,15 @@ write.rs`, step by step, Go's SQL): rows updated in place by path (ids, rowids a
 changes carrying their annotations and `created_at`, moves found by PID, the albums refreshed, the garbage collector,
 the statistics. It leaves `ANALYZE` to Go (`DBAnalyzePending = 1`), does not import playlists (step 7d) and refuses a
 `Scanner.PurgeMissing` other than `never`. It writes only into a copy `scan-copy` made, never a file named
-`navidrome.db`, never the live database however it is reached, and takes an (advisory) exclusive lock while it runs;
+`navidrome.db`, never the live database as far as its name, its identity (device and inode, on Unix) and the copy's
+mark can tell, and takes an (advisory) exclusive lock while it runs;
 exit 1 or 2 when its result may not be Go's (`SECURITY.md`, `docs/scanner.md` §4.9). Without `--config` it reads
-Navidrome's own config file as Navidrome finds it (`ND_CONFIGFILE`, else `./navidrome.<ext>`; TOML only).
+Navidrome's own config file as Navidrome finds it (`ND_CONFIGFILE`, else `./navidrome.<ext>`; TOML only), refuses a
+scanner variable that is set but empty, and prints the settings it scans with.
 `scan-compare-copies` compares two databases table by table, the search index by its token instances; times the scan
 stamps, `ANALYZE`'s state and what the frozen Go itself leaves to chance are listed apart (§4.8). Measured against the
-frozen Go on the fixture and crafted libraries: no differences (§4.9). Nothing in the server runs this scan yet.
+frozen Go on the fixture and crafted libraries: no differences, but for one artwork-queue row the frozen Go itself
+writes in about half its runs (§4.9). Nothing in the server runs this scan yet.
 
 ## The image
 

@@ -99,8 +99,9 @@ pub struct FullScanReport {
     /// Of `failed_files`, those the database has a row for (Go read them once): their rows are left as they were,
     /// where Go, reading them, would update them. The command exits 1 when there is any.
     pub failed_with_rows: Vec<String>,
-    /// Of `failed_with_rows`, those whose size or modification time is not the row's: the file changed, Go would write
-    /// its new values, the row stays stale here. The command exits 2.
+    /// Of `failed_with_rows`, each with why: those whose size or modification time is not the row's (the file changed,
+    /// Go would write its new values if TagLib reads it, the row stays stale here), and those whose row is marked missing
+    /// (its time is the scan's that marked it, so a change cannot be told). The command exits 2.
     pub failed_changed: Vec<String>,
     /// Why this scan's result may not be what Go writes (names that are not UTF-8, symbolic links skipped while
     /// `FollowSymlinks` is on, entries that could not be stat-ed, new files of a format TagLib takes whatever it holds
@@ -238,20 +239,8 @@ struct ReadTrack {
 pub fn full_scan(conn: &mut Connection, opts: &FullScanOptions<'_>) -> Result<FullScanReport, String> {
     let total = Instant::now();
     let mut report = FullScanReport::default();
-    if opts.cfg.purge_missing != "never" {
-        return Err(format!(
-            "Scanner.PurgeMissing is {:?}: purging missing tracks is step 7c; this scan only does what Go's full scan does with the default \"never\"",
-            opts.cfg.purge_missing
-        ));
-    }
-    if !opts.cfg.playlists_path.is_empty() {
-        return Err(format!(
-            "PlaylistsPath is {:?}: Go counts a folder's playlists only where it matches (doublestar), which this scan does not do yet",
-            opts.cfg.playlists_path
-        ));
-    }
+    check_before_scan(conn, opts.cfg)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(sql("enable foreign keys"))?;
-    check_timezone(conn)?;
 
     // controller.go / cmd/scan.go: a full scan marks ANALYZE pending before it starts (db.MarkOptimizePending).
     conn.execute("INSERT INTO property(id, value) VALUES(?1, ?2) ON CONFLICT(id) DO UPDATE SET value=excluded.value", params!["DBAnalyzePending", "1"])
@@ -312,6 +301,23 @@ pub fn full_scan(conn: &mut Connection, opts: &FullScanOptions<'_>) -> Result<Fu
 /// compare as Go's do, so a scan in a timezone other than the one Go wrote its last scan time in is refused: the offset
 /// stored with `library.last_scan_at` must be the one this process's timezone gives for that moment (daylight saving
 /// time included).
+/// What refuses a scan before it writes anything (the command checks it before it takes the copy's mark too).
+pub fn check_before_scan(conn: &Connection, cfg: &ScannerConfig) -> Result<(), String> {
+    if cfg.purge_missing != "never" {
+        return Err(format!(
+            "Scanner.PurgeMissing is {:?}: purging missing tracks is step 7c; this scan only does what Go's full scan does with the default \"never\"",
+            cfg.purge_missing
+        ));
+    }
+    if !cfg.playlists_path.is_empty() {
+        return Err(format!(
+            "PlaylistsPath is {:?}: Go counts a folder's playlists only where it matches (doublestar), which this scan does not do yet",
+            cfg.playlists_path
+        ));
+    }
+    check_timezone(conn)
+}
+
 fn check_timezone(conn: &Connection) -> Result<(), String> {
     use chrono::{Offset, TimeZone};
     let stored: Option<String> = conn.query_row("SELECT last_scan_at FROM library", [], |r| r.get(0)).optional().map_err(sql("read the library"))?.flatten();
@@ -414,20 +420,31 @@ fn phase_folders(conn: &mut Connection, opts: &FullScanOptions<'_>, lib: &Librar
     };
     let is_plain_file = |rel: &str| std::fs::symlink_metadata(opts.music.join(rel)).is_ok_and(|m| m.file_type().is_file());
     for (path, _) in &failed {
-        let row: Option<(i64, String)> = conn
-            .query_row("SELECT size, updated_at FROM media_file WHERE library_id = ?1 AND path = ?2 ORDER BY rowid LIMIT 1", params![lib.id, path], |r| {
-                Ok((r.get::<_, Option<i64>>(0)?.unwrap_or(0), r.get::<_, Option<String>>(1)?.unwrap_or_default()))
-            })
+        let row: Option<(i64, String, bool)> = conn
+            .query_row(
+                "SELECT size, updated_at, missing FROM media_file WHERE library_id = ?1 AND path = ?2 ORDER BY rowid LIMIT 1",
+                params![lib.id, path],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        r.get::<_, Option<bool>>(2)?.unwrap_or(false),
+                    ))
+                },
+            )
             .optional()
             .map_err(sql("look up a failed file"))?;
         let entry = metas.get(path.as_str());
         match row {
-            Some((size, updated)) => {
+            Some((size, updated, missing)) => {
                 report.failed_with_rows.push(path.clone());
                 // the same instant, whatever offset the row was written with
                 let same = entry.is_some_and(|(_, m)| m.size == size && StoredTime::new(updated).at == Some(m.mod_time.with_timezone(&chrono::Utc)));
-                if !same {
-                    report.failed_changed.push(path.clone());
+                if missing {
+                    // a missing row's time is when a scan marked it missing, not the file's
+                    report.failed_changed.push(format!("{path}: its row is marked missing, so whether the file changed cannot be told"));
+                } else if !same {
+                    report.failed_changed.push(format!("{path}: its size or modification time is not its row's"));
                 }
             }
             None if entry.is_some_and(|(fi, _)| unchanged_since_go.contains(fi)) && is_plain_file(path) => {

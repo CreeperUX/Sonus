@@ -110,6 +110,12 @@ impl ScannerConfig {
             cfg.apply_toml(&text, path)?;
         }
 
+        // Navidrome (viper) takes an empty variable as unset, and the file's value stands; this scanner would take it.
+        if let Some(key) = ENV_KEYS.iter().find(|k| env(k).is_some_and(|v| v.is_empty())) {
+            return Err(format!(
+                "{key} is set but empty: Navidrome takes an empty variable as unset and uses the config file's value; unset it, or give it a value"
+            ));
+        }
         cfg.apply_env(env);
         Ok(cfg)
     }
@@ -201,6 +207,43 @@ impl ScannerConfig {
         Ok(())
     }
 
+    /// The scanner settings as `name=value` pairs (the scan's report prints them, so that a run can be checked against
+    /// production's).
+    pub fn summary(&self) -> Vec<(&'static str, String)> {
+        let tags = self
+            .tags
+            .iter()
+            .map(|(name, t)| {
+                format!(
+                    "{name}(aliases={}, type={}, maxLength={}, split={}, album={}, ignore={})",
+                    t.aliases.join("|"),
+                    t.tag_type,
+                    t.max_length,
+                    t.split.as_ref().map_or_else(|| "-".to_string(), |s| s.join("|")),
+                    t.album,
+                    t.ignore
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        vec![
+            ("PID.Track", format!("{:?}", self.pid_track)),
+            ("PID.Album", format!("{:?}", self.pid_album)),
+            ("Scanner.PurgeMissing", format!("{:?}", self.purge_missing)),
+            ("Scanner.FollowSymlinks", self.follow_symlinks.to_string()),
+            ("Scanner.IgnoreDotFolders", self.ignore_dot_folders.to_string()),
+            ("Scanner.GroupAlbumReleases", self.group_album_releases.to_string()),
+            ("Scanner.ArtistJoiner", format!("{:?}", self.artist_joiner)),
+            ("Scanner.ArtistSplitExceptions", format!("{:?}", self.artist_split_exceptions)),
+            ("Scanner.GenreSeparators", format!("{:?}", self.genre_separators)),
+            ("IgnoredArticles", format!("{:?}", self.ignored_articles)),
+            ("Subsonic.AppendSubtitle", self.append_subtitle.to_string()),
+            ("ArtistArtPriority", format!("{:?}", self.artist_art_priority)),
+            ("PlaylistsPath", format!("{:?}", self.playlists_path)),
+            ("Tags", format!("{{{tags}}}")),
+        ]
+    }
+
     /// Applies `ND_*` environment variable overrides.
     pub fn apply_env(&mut self, env: &dyn Fn(&str) -> Option<String>) {
         if let Some(v) = env("ND_PID_TRACK").filter(|s| !s.is_empty()) {
@@ -244,6 +287,23 @@ impl ScannerConfig {
         }
     }
 }
+
+/// The environment variables [`ScannerConfig::apply_env`] reads.
+const ENV_KEYS: &[&str] = &[
+    "ND_PID_TRACK",
+    "ND_PID_ALBUM",
+    "ND_SCANNER_ARTISTJOINER",
+    "ND_IGNOREDARTICLES",
+    "ND_SCANNER_ARTISTSPLITEXCEPTIONS",
+    "ND_SCANNER_GROUPALBUMRELEASES",
+    "ND_SCANNER_FOLLOWSYMLINKS",
+    "ND_SCANNER_IGNOREDOTFOLDERS",
+    "ND_SCANNER_GENRESEPARATORS",
+    "ND_SUBSONIC_APPENDSUBTITLE",
+    "ND_SCANNER_PURGEMISSING",
+    "ND_ARTISTARTPRIORITY",
+    "ND_PLAYLISTSPATH",
+];
 
 fn flatten_toml(table: &toml::Table, prefix: &str, out: &mut BTreeMap<String, toml::Value>) {
     for (k, v) in table {
