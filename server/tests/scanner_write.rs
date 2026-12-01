@@ -672,9 +672,15 @@ fn the_command_refuses_another_music_folder_and_other_pid_settings() {
     fs::write(&toml, "[PID]\nAlbum = \"album_legacy\"\n").unwrap();
     let err = cli(&["--db", &db, "--music", &music, "--full", "--config", &toml.to_string_lossy()]).unwrap_err();
     assert!(err.contains("PIDAlbum") && err.contains("--allow-pid-change"), "{err}");
-    // a target outside the library
-    let err = cli(&["--db", &db, "--music", &music, "--target", "../elsewhere"]).unwrap_err();
-    assert!(err.contains("outside the library"), "{err}");
+    // targets Navidrome would take otherwise than as written: refused
+    for target in ["../elsewhere", "Ann/", "./Ann", "Ann//First"] {
+        let err = cli(&["--db", &db, "--music", &music, "--target", target]).unwrap_err();
+        assert!(err.contains("give the folder as Navidrome takes it"), "{target}: {err}");
+    }
+    // an invalid PurgeMissing, with which Navidrome does not start
+    fs::write(&toml, "[Scanner]\nPurgeMissing = \"Always\"\n").unwrap();
+    let err = cli(&["--db", &db, "--music", &music, "--config", &toml.to_string_lossy()]).unwrap_err();
+    assert!(err.contains("invalid Scanner.PurgeMissing"), "{err}");
     // no copy is made in the music folder, and a copy moved there is not scanned (its -wal and -shm would change it)
     let inside = s.music.join("copy.db");
     assert!(make_copy(&s.source, &inside).unwrap_err().contains("music folder"));
@@ -992,6 +998,7 @@ fn a_quick_scan_resumes_an_interrupted_full_scan_as_full() {
     );
     let r = scan_with(&s, false, &[], &ScannerConfig::default());
     assert!(r.full && r.resumed, "{r:?}");
+    assert!(!r.changes_detected, "nothing to redo: the pending mark below is the one made before the scan");
     assert_eq!(read::<String>(db, "SELECT value FROM property WHERE id = 'LastScanType'"), "full");
     assert_eq!(read::<String>(db, "SELECT value FROM property WHERE id = 'DBAnalyzePending'"), "1");
     assert_eq!(read::<i64>(db, "SELECT full_scan_in_progress FROM library"), 0);
@@ -1088,5 +1095,37 @@ fn artwork_prune_during_a_scan_never_loses_a_present_album_s_state() {
         assert!(artist_state.contains(id), "artist {id} lost its artwork state");
     }
     assert!(albums_before.iter().any(|a| !albums_after.contains(a)), "an album went away (its state may go too)");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// A stored path that is not UTF-8 (Go stores the bytes of such a name) never stops a quick scan of its folder.
+#[test]
+fn a_quick_scan_reads_a_stored_path_that_is_not_utf8() {
+    let s = setup("quick-bytes");
+    scan(&s);
+    let db = &s.copy;
+    exec(
+        db,
+        "CREATE TEMP TABLE t AS SELECT * FROM media_file WHERE title = 'One';
+         UPDATE t SET id = 'bytes00000000000000001', path = CAST(X'416E6E2F46697273742FFF2E6D7033' AS TEXT), title = 'Bytes';
+         INSERT INTO media_file SELECT * FROM t;",
+    );
+    put(&s.music, "Ann/First/03 - Four.mp3", &mp3("Four", "Ann", "First", "3"));
+    let r = scan_with(&s, false, &[], &ScannerConfig::default());
+    assert_eq!(r.tracks_inserted, 1);
+    assert_eq!(read::<i64>(db, "SELECT missing FROM media_file WHERE id = 'bytes00000000000000001'"), 1, "not on disk under that name");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// An absolute target is made relative to the music folder as written, so a folder deleted since is still a target.
+#[test]
+fn an_absolute_target_to_a_deleted_folder_marks_it_missing() {
+    let s = setup("target-gone");
+    scan(&s);
+    fs::remove_dir_all(s.music.join("Bob")).unwrap();
+    let gone = s.music.join("Bob");
+    let out = cli(&["--db", &s.copy.to_string_lossy(), "--music", &s.music.to_string_lossy(), "--target", &gone.to_string_lossy()]).unwrap();
+    assert_eq!(out.1, 0, "{}", out.0);
+    assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM folder WHERE missing = 1"), 2);
     fs::remove_dir_all(&s.dir).ok();
 }

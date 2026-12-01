@@ -116,8 +116,9 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     }
     let db = db.ok_or_else(|| format!("missing --db\n\n{SCAN_USAGE}"))?;
     let music = music.ok_or_else(|| format!("missing --music\n\n{SCAN_USAGE}"))?;
+    let given_music = std::path::absolute(&music).unwrap_or_else(|_| music.clone());
     let music = std::fs::canonicalize(&music).map_err(|e| format!("--music {}: {e}", music.display()))?;
-    let targets = targets.iter().map(|t| library_relative(&music, t)).collect::<Result<Vec<String>, String>>()?;
+    let targets = targets.iter().map(|t| library_relative(&[&given_music, &music], t)).collect::<Result<Vec<String>, String>>()?;
     // Without --config, Navidrome's own file as Navidrome finds it (ND_CONFIGFILE, ./navidrome.toml): its scanner
     // settings must not be skipped (PurgeMissing, PlaylistsPath, FollowSymlinks, the PIDs).
     let config = config.or_else(|| ScannerConfig::navidrome_file(env));
@@ -186,24 +187,35 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     Ok((out, code))
 }
 
-/// A `--target` as Go's `libraryRelativePath` and `GetFolderUpdateInfo` take it: a path inside the music folder made
-/// relative to it, `/`-separated and cleaned (`"."` for the root); a path that leaves the library is refused.
-fn library_relative(music: &Path, target: &Path) -> Result<String, String> {
-    let relative = if target.is_absolute() {
-        let resolved = std::fs::canonicalize(target).map_err(|e| format!("--target {}: {e}", target.display()))?;
-        resolved.strip_prefix(music).map(Path::to_path_buf).map_err(|_| format!("--target {} is not inside --music", target.display()))?
-    } else {
-        target.to_path_buf()
-    };
-    let mut parts: Vec<String> = Vec::new();
-    for part in relative.to_string_lossy().split(['/', '\\']) {
-        match part {
-            "" | "." => {}
-            ".." => return Err(format!("--target {}: a folder outside the library", target.display())),
-            p => parts.push(p.to_string()),
+/// A `--target` as Go takes it. An absolute path is made relative to the music folder lexically, as Go's
+/// `libraryRelativePath` does (`filepath.Rel`: a folder deleted since is still a target, its folders then marked
+/// missing). A relative one Go takes as written, its walk (`fs.Stat` on an `os.DirFS`) refusing what is not a clean,
+/// `/`-separated path while its folder lookup cleans it: so only a clean one is taken here (`"."` the root), anything
+/// else refused rather than scanned otherwise than Go would.
+fn library_relative(musics: &[&Path], target: &Path) -> Result<String, String> {
+    use std::path::Component;
+    if target.is_absolute() {
+        let relative = musics.iter().find_map(|m| target.strip_prefix(m).ok()).ok_or_else(|| format!("--target {} is not inside --music", target.display()))?;
+        let mut parts = Vec::new();
+        for c in relative.components() {
+            match c {
+                Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
+                _ => return Err(format!("--target {}: give a plain path inside --music (no '.' or '..')", target.display())),
+            }
         }
+        return Ok(if parts.is_empty() { ".".to_string() } else { parts.join("/") });
     }
-    Ok(if parts.is_empty() { ".".to_string() } else { parts.join("/") })
+    let text = target.to_string_lossy();
+    if text == "." {
+        return Ok(".".to_string());
+    }
+    if text.is_empty() || text.contains('\\') || text.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+        return Err(format!(
+            "--target {text}: give the folder as Navidrome takes it, relative to the library and clean ('Artist/Album': no '.', '..', \
+             empty or trailing parts, no backslash), or '.' for the whole library"
+        ));
+    }
+    Ok(text.into_owned())
 }
 
 fn report_json(r: &ScanReport) -> serde_json::Value {

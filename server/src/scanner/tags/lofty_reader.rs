@@ -57,87 +57,130 @@ fn read_or_without_pictures<R: Read + Seek, T>(reader: &mut R, read: impl Fn(&mu
     }
 }
 
-/// An atom found by its header: name, where it starts, its header's length, where it ends.
-type Atom = ([u8; 4], u64, u64, u64);
-
-/// The child atoms of `[start, end)`, walked by their headers (nothing else read).
-fn mp4_children<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Vec<Atom> {
-    let mut out = Vec::new();
-    let mut pos = start;
-    while pos + 8 <= end && out.len() < 4096 {
-        let mut h = [0u8; 8];
-        if r.seek(SeekFrom::Start(pos)).is_err() || r.read_exact(&mut h).is_err() {
-            break;
-        }
-        let name = [h[4], h[5], h[6], h[7]];
-        let (mut size, mut header) = (u64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]])), 8);
-        if size == 1 {
-            let mut x = [0u8; 8];
-            if r.read_exact(&mut x).is_err() {
-                break;
-            }
-            (size, header) = (u64::from_be_bytes(x), 16);
-        } else if size == 0 {
-            size = end - pos;
-        }
-        if size < header || pos + size > end {
-            break;
-        }
-        out.push((name, pos, header, pos + size));
-        pos += size;
-    }
-    out
-}
-
 /// The file's `ftyp` and `moov` atoms with every `covr` atom of `moov.udta.meta.ilst` left out, never read (its data
 /// may be over the per-block limit), the sizes of `moov`, `udta`, `meta` and `ilst` lowered to match. `lofty` reads
 /// the tags from it (it reads `ilst` whole); the audio properties come from the file itself. None when there is no
 /// `covr` to leave out, or what is left is still over the limit.
 fn mp4_without_covr<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Vec<u8>> {
-    let find = |list: Vec<Atom>, name: &[u8; 4]| list.into_iter().find(|a| &a.0 == name);
+    use super::taglib_props::{Atom, mp4_children};
+    let content = |a: &Atom| (a.offset + a.header, a.offset + a.length);
+    let find = |list: Vec<Atom>, name: &[u8; 4]| list.into_iter().find(|a| &a.name == name);
     let top = mp4_children(reader, 0, file_len);
-    let ftyp = top.iter().find(|a| &a.0 == b"ftyp").copied()?;
-    let moov = top.iter().find(|a| &a.0 == b"moov").copied()?;
-    let udta = find(mp4_children(reader, moov.1 + moov.2, moov.3), b"udta")?;
-    let meta = find(mp4_children(reader, udta.1 + udta.2, udta.3), b"meta")?;
-    // `meta` is a full box (version and flags first), unless written the QuickTime way (its first child right away)
+    let ftyp = *top.iter().find(|a| &a.name == b"ftyp")?;
+    let moov = *top.iter().find(|a| &a.name == b"moov")?;
+    let (s, e) = content(&moov);
+    let udta = find(mp4_children(reader, s, e), b"udta")?;
+    let (s, e) = content(&udta);
+    let meta = find(mp4_children(reader, s, e), b"meta")?;
+    // `meta` is a full box (version and flags first), unless written the QuickTime way: lofty's `meta_is_full` takes
+    // it as such when one of these names follows where the version would be
+    let (s, e) = content(&meta);
     let mut probe = [0u8; 8];
-    let content = meta.1 + meta.2;
-    let quicktime = reader.seek(SeekFrom::Start(content)).is_ok() && reader.read_exact(&mut probe).is_ok() && &probe[4..8] == b"hdlr";
-    let ilst = find(mp4_children(reader, if quicktime { content } else { content + 4 }, meta.3), b"ilst")?;
-    let covrs: Vec<Atom> = mp4_children(reader, ilst.1 + ilst.2, ilst.3).into_iter().filter(|a| &a.0 == b"covr").collect();
-    let removed: u64 = covrs.iter().map(|a| a.3 - a.1).sum();
-    let kept = (ftyp.3 - ftyp.1) + (moov.3 - moov.1) - removed;
+    let quicktime = reader.seek(SeekFrom::Start(s)).is_ok()
+        && reader.read_exact(&mut probe).is_ok()
+        && [b"hdlr", b"ilst", b"mhdr", b"ctry", b"lang"].iter().any(|n| &probe[4..8] == *n);
+    let ilst = find(mp4_children(reader, if quicktime { s } else { s + 4 }, e), b"ilst")?;
+    let (s, e) = content(&ilst);
+    let covrs: Vec<Atom> = mp4_children(reader, s, e).into_iter().filter(|a| &a.name == b"covr").collect();
+    let removed: u64 = covrs.iter().map(|a| a.length).sum();
+    let kept = ftyp.length + moov.length - removed;
     if covrs.is_empty() || kept as usize > super::MAX_TAG_ALLOCATION {
         return None;
     }
     let mut out = Vec::with_capacity(kept as usize);
     let mut copy = |from: u64, to: u64, out: &mut Vec<u8>| -> Option<()> {
         reader.seek(SeekFrom::Start(from)).ok()?;
-        let mut part = vec![0u8; (to - from) as usize];
+        let mut part = vec![0u8; usize::try_from(to - from).ok()?];
         reader.read_exact(&mut part).ok()?;
         out.extend_from_slice(&part);
         Some(())
     };
-    copy(ftyp.1, ftyp.3, &mut out)?;
+    copy(ftyp.offset, ftyp.offset + ftyp.length, &mut out)?;
     let base = out.len() as u64;
-    let mut at = moov.1;
+    let mut at = moov.offset;
     for c in &covrs {
-        copy(at, c.1, &mut out)?;
-        at = c.3;
+        copy(at, c.offset, &mut out)?;
+        at = c.offset + c.length;
     }
-    copy(at, moov.3, &mut out)?;
-    // the atoms around the `covr`s, smaller by what was left out (`covr`s lie after their headers)
+    copy(at, moov.offset + moov.length, &mut out)?;
+    // the atoms around the `covr`s, smaller by what was left out (their headers come before it)
     for a in [moov, udta, meta, ilst] {
-        let offset = (base + a.1 - moov.1) as usize;
-        let size = a.3 - a.1 - removed;
-        if a.2 == 16 {
+        let offset = usize::try_from(base + a.offset - moov.offset).ok()?;
+        let size = a.length - removed;
+        if a.header == 16 {
             out[offset + 8..offset + 16].copy_from_slice(&size.to_be_bytes());
         } else {
             out[offset..offset + 4].copy_from_slice(&u32::try_from(size).ok()?.to_be_bytes());
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An atom: its 32-bit header, or a 64-bit one with `wide`.
+    fn atom(name: &[u8; 4], body: &[u8], wide: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if wide {
+            out.extend(1u32.to_be_bytes());
+            out.extend(name);
+            out.extend((16 + body.len() as u64).to_be_bytes());
+        } else {
+            out.extend((8 + body.len() as u32).to_be_bytes());
+            out.extend(name);
+        }
+        out.extend(body);
+        out
+    }
+
+    /// `ftyp`, then `moov.udta.meta.ilst` with a title and the given `covr` atoms; `meta` full or QuickTime-style.
+    fn mp4(covrs: &[Vec<u8>], wide_moov: bool, full_meta: bool) -> Vec<u8> {
+        let title = atom(b"\xa9nam", &atom(b"data", b"\0\0\0\x01\0\0\0\0Title", false), false);
+        let mut ilst_body = title.clone();
+        for c in covrs {
+            ilst_body.extend(c);
+        }
+        let ilst = atom(b"ilst", &ilst_body, false);
+        let hdlr = atom(b"hdlr", &[0u8; 25], false);
+        let mut meta_body = if full_meta { vec![0u8; 4] } else { Vec::new() };
+        meta_body.extend(hdlr);
+        meta_body.extend(ilst);
+        let udta = atom(b"udta", &atom(b"meta", &meta_body, false), false);
+        let mvhd = atom(b"mvhd", &[0u8; 100], false);
+        let mut moov_body = mvhd;
+        moov_body.extend(udta);
+        let mut out = atom(b"ftyp", b"M4A \0\0\0\0M4A ", false);
+        out.extend(atom(b"moov", &moov_body, wide_moov));
+        out.extend(atom(b"mdat", &[0u8; 64], false));
+        out
+    }
+
+    /// Every atom on the way to `ilst` is as long as it says, and no `covr` is left.
+    fn check(out: &[u8]) {
+        let len = out.len() as u64;
+        let mut r = std::io::Cursor::new(out.to_vec());
+        use super::super::taglib_props::mp4_children;
+        let top = mp4_children(&mut r, 0, len);
+        assert_eq!(top.iter().map(|a| a.length).sum::<u64>(), len, "the top atoms fill the copy");
+        assert!(!out.windows(4).any(|w| w == b"covr"));
+        assert!(out.windows(5).any(|w| w == b"Title"));
+    }
+
+    #[test]
+    fn an_mp4_is_copied_without_its_covr_atoms_with_every_size_right() {
+        let cover = |n: usize| atom(b"covr", &atom(b"data", &vec![0x5a; n], false), false);
+        for (wide, full) in [(false, true), (true, true), (false, false)] {
+            let file = mp4(&[cover(1000), cover(3000)], wide, full);
+            let out = mp4_without_covr(&mut std::io::Cursor::new(file.clone()), file.len() as u64).expect("a copy");
+            check(&out);
+            assert_eq!(out.len(), file.len() - 64 - 8 - (1000 + 16) - (3000 + 16), "ftyp and moov, less the two covrs");
+        }
+        // no covr: nothing to leave out
+        let file = mp4(&[], false, true);
+        assert!(mp4_without_covr(&mut std::io::Cursor::new(file.clone()), file.len() as u64).is_none());
+    }
 }
 
 /// How lyrics frames of an ID3v2 tag reach Navidrome: go-taglib reads the raw `USLT`/`SYLT` frames (with
@@ -527,6 +570,7 @@ pub fn parse_mp4<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extrac
     reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     // `lofty` reads `ilst` whole: with a picture over the per-block limit, the tags come from the file without its
     // `covr` atoms (`mp4_without_covr`), a picture there all the same
+    // (`mdat` left out too: when `mp4_props` has no bit rate, `lofty`'s is 0 then)
     let (mp4, without_pictures) = match Mp4File::read_from(reader, default_parse_options()) {
         Ok(f) => (f, false),
         Err(e) if matches!(e.kind(), lofty::error::ErrorKind::TooMuchData) => {

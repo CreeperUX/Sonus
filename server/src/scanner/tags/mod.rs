@@ -562,8 +562,7 @@ pub fn read_trailing_ape_and_id3v1<R: Read + Seek>(reader: &mut R, file_len: u64
                     audio_end = items_start;
                 }
                 if reader.seek(SeekFrom::Start(items_start)).is_ok() {
-                    ape_items = item_count > 0;
-                    stream_ape_items(reader, items_start, items_len, item_count, tags, has_picture);
+                    ape_items = stream_ape_items(reader, items_start, items_len, item_count, tags, has_picture) > 0;
                 }
             }
         }
@@ -577,12 +576,15 @@ pub fn read_trailing_ape_and_id3v1<R: Read + Seek>(reader: &mut R, file_len: u64
     audio_end
 }
 
-/// The items of an APEv2 tag (`len` bytes from `start`), read one by one: a value within `MAX_TAG_ALLOCATION` is read,
-/// a bigger one is not (the per-block limit, decision 6e) but skipped, a picture's presence still noted, as TagLib
-/// reads it whole and Go stores only that it is there (`has_cover_art`). The other items stay as they are.
-fn stream_ape_items<R: Read + Seek>(reader: &mut R, start: u64, len: u64, item_count: u32, tags: &mut RawTags, has_picture: &mut bool) {
+/// The items of an APEv2 tag (`len` bytes from `start`), read one by one: values are read while they fit within
+/// `MAX_TAG_ALLOCATION` together (the limit, decision 6e); one that does not is skipped, never read, a picture's
+/// presence still noted, as TagLib reads it whole and Go stores only that it is there (`has_cover_art`). An item whose
+/// key is not 2 to 255 characters is skipped, as TagLib and `lofty` skip it. How many items were gone through.
+fn stream_ape_items<R: Read + Seek>(reader: &mut R, start: u64, len: u64, item_count: u32, tags: &mut RawTags, has_picture: &mut bool) -> u32 {
     let end = start.saturating_add(len);
     let mut pos = start;
+    let mut held = 0usize;
+    let mut seen = 0u32;
     for _ in 0..item_count {
         if pos + 9 > end {
             break;
@@ -594,33 +596,35 @@ fn stream_ape_items<R: Read + Seek>(reader: &mut R, start: u64, len: u64, item_c
         let val_size = u64::from(u32::from_le_bytes([head[0], head[1], head[2], head[3]]));
         let flags = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
         pos += 8;
-        // the key, up to its NUL (APEv2 keys are 2 to 255 characters)
+        // the key, up to its NUL
         let mut key = Vec::new();
         loop {
             let mut b = [0u8; 1];
             if pos >= end || reader.read_exact(&mut b).is_err() {
-                return;
+                return seen;
             }
             pos += 1;
             if b[0] == 0 {
                 break;
             }
-            key.push(b[0]);
-            if key.len() > 255 {
-                return;
+            if key.len() < 256 {
+                key.push(b[0]);
             }
         }
         if pos.saturating_add(val_size) > end {
             break;
         }
-        if val_size as usize <= MAX_TAG_ALLOCATION {
+        seen += 1;
+        let usable_key = (2..=255).contains(&key.len());
+        if usable_key && held.saturating_add(val_size as usize) <= MAX_TAG_ALLOCATION {
             let mut val = vec![0u8; val_size as usize];
             if reader.read_exact(&mut val).is_err() {
                 break;
             }
+            held += val.len();
             apply_ape_item(&key, flags, &val, tags, has_picture);
         } else {
-            if (flags >> 1) & 3 == 1 && String::from_utf8_lossy(&key).to_lowercase().starts_with("cover art") {
+            if usable_key && val_size > 0 && (flags >> 1) & 3 == 1 && String::from_utf8_lossy(&key).to_lowercase().starts_with("cover art") {
                 *has_picture = true;
             }
             if reader.seek(SeekFrom::Current(val_size as i64)).is_err() {
@@ -629,6 +633,7 @@ fn stream_ape_items<R: Read + Seek>(reader: &mut R, start: u64, len: u64, item_c
         }
         pos += val_size;
     }
+    seen
 }
 
 /// One APEv2 item: a picture's presence, or a text item's values as TagLib's property map has them.

@@ -246,7 +246,7 @@ fn gc(db: &Db, data_folder: &Path) -> Result<(), DbError> {
 
 /// `SQLStore.GC` in its order, each step its own transaction; the first failing step ends it. `artist_image` gets the
 /// uploaded image of each artist purged, once its row is gone: the server removes the file, a scan into a copy only
-/// lists it. (Go's scanner runs the same steps inside one transaction; the end state is the same.)
+/// lists it. (Go's scanner runs the same steps inside one transaction: the scan's store gives every step that one.)
 pub fn gc_with<S: Store>(store: &S, artist_image: &mut dyn FnMut(&str)) -> Result<GcCounts, DbError> {
     let albums =
         step("purge empty albums", || store.write(|tx| tx.execute("DELETE FROM album WHERE id not in (select distinct(album_id) from media_file)", [])))?;

@@ -49,7 +49,7 @@ pub struct ScannerConfig {
     pub append_subtitle: bool,
     pub tags: BTreeMap<String, TagOverride>,
     pub folder_id_style: FolderIdStyle,
-    /// `Scanner.PurgeMissing`: `never` (the default), `always` or `full`; anything else is `never`, as Go resets it.
+    /// `Scanner.PurgeMissing`: `never` (the default), `always` or `full`; anything else is refused, as Go refuses it.
     pub purge_missing: String,
     /// `ArtistArtPriority`: which image files are artist images (a scan re-queues artist artwork when one changes).
     pub artist_art_priority: String,
@@ -79,12 +79,10 @@ impl Default for ScannerConfig {
     }
 }
 
-/// Go's `validatePurgeMissingOption`: an unknown value falls back to `never`.
+/// `Scanner.PurgeMissing` as written: Go's `validatePurgeMissingOption` takes `never`, `always` or `full` only, and Go
+/// does not start with anything else (`logFatal`), so a scan refuses it (`write::check_before_scan`).
 fn purge_missing_value(v: &str) -> String {
-    match v {
-        "never" | "always" | "full" => v.to_string(),
-        _ => "never".to_string(),
-    }
+    v.to_string()
 }
 
 impl ScannerConfig {

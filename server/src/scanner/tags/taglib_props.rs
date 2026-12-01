@@ -202,13 +202,17 @@ pub struct Mp4Props {
     pub codec: &'static str,
 }
 
-struct Atom {
-    offset: u64,
-    length: u64,
-    name: [u8; 4],
+/// An atom found by its header: where it starts, its length, its name, its header's length (8, or 16 for a 64-bit size).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Atom {
+    pub(crate) offset: u64,
+    pub(crate) length: u64,
+    pub(crate) name: [u8; 4],
+    pub(crate) header: u64,
 }
 
-fn mp4_children<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Vec<Atom> {
+/// The child atoms of `[start, end)`, walked by their headers (nothing else read).
+pub(crate) fn mp4_children<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Vec<Atom> {
     let mut out = Vec::new();
     let mut pos = start;
     while pos + 8 <= end && out.len() < 4096 {
@@ -218,7 +222,9 @@ fn mp4_children<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Vec<Atom> {
         }
         let mut length = u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
         let name = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let mut header = 8;
         if length == 1 {
+            header = 16;
             if !read_at(r, pos + 8, &mut hdr[8..16]) {
                 break;
             }
@@ -226,10 +232,10 @@ fn mp4_children<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Vec<Atom> {
         } else if length == 0 {
             length = end - pos;
         }
-        if length < 8 || pos.saturating_add(length) > end {
+        if length < header || pos.saturating_add(length) > end {
             break;
         }
-        out.push(Atom { offset: pos, length, name });
+        out.push(Atom { offset: pos, length, name, header });
         pos += length;
     }
     out

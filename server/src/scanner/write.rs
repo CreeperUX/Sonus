@@ -38,7 +38,6 @@
 //! Where Go itself is not deterministic (its folders are read concurrently, maps iterate at random), this follows
 //! Go's walk order and sorted keys; `docs/scanner.md` §4.8 lists the cases.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -394,11 +393,17 @@ fn mark_analyze_pending(conn: &Connection) -> Result<(), String> {
 }
 
 /// What refuses a scan before it writes anything (the command checks it before it takes the copy's mark too): a
-/// database with other than one library, `PlaylistsPath`, another time zone than Go's.
+/// database with other than one library, a `PurgeMissing` Go refuses, `PlaylistsPath`, another time zone than Go's.
 pub fn check_before_scan(conn: &Connection, cfg: &ScannerConfig) -> Result<(), String> {
     let libraries: i64 = conn.query_row("SELECT count(*) FROM library", [], |r| r.get(0)).map_err(sql("count the libraries"))?;
     if libraries != 1 {
         return Err(format!("the database has {libraries} libraries; the Sonus scanner supports exactly one (docs/server-roadmap.md, decision 4)"));
+    }
+    if !["never", "always", "full"].contains(&cfg.purge_missing.as_str()) {
+        return Err(format!(
+            "invalid Scanner.PurgeMissing value: {:?}: must be one of never, always, full (Navidrome does not start with it)",
+            cfg.purge_missing
+        ));
     }
     if !cfg.playlists_path.is_empty() {
         return Err(format!(
@@ -618,12 +623,14 @@ fn phase_folders(conn: &mut Connection, opts: &ScanOptions<'_>, lib: &Library, f
                 let mut tracks = by_folder.remove(fi).unwrap_or_default();
                 tracks.sort_by(|a, b| a.mf.path.cmp(&b.mf.path));
                 persist_folder(conn, lib, folder, tracks, &cfg, &mappings, full, report)?;
-                if let Some(info) = info {
-                    if let Some(artist_image) = images_changed(folder, info, &cfg.artist_art_priority) {
-                        image_changes.push(ImageChange { id: folder.id.clone(), path: folder.rel_path.clone(), artist_image });
+                // a new folder's albums and artists were queued with it; only one Go has (`!isNew()`) needs the diff
+                match info {
+                    Some(info) if !info.updated_at.is_zero() => {
+                        if let Some(artist_image) = images_changed(folder, info, &cfg.artist_art_priority) {
+                            image_changes.push(ImageChange { id: folder.id.clone(), path: folder.rel_path.clone(), artist_image });
+                        }
                     }
-                } else {
-                    report.folders_new += 1;
+                    _ => report.folders_new += 1,
                 }
             }
             start = end;
@@ -681,7 +688,9 @@ fn stored_file_times(conn: &Connection, folder_id: &str) -> Result<StoredFiles, 
     let rows = stmt
         .query_map([folder_id], |r| {
             let updated = StoredTime::new(r.get::<_, Option<String>>(1)?.unwrap_or_default());
-            Ok((r.get::<_, String>(0)?, (updated.at.filter(|_| !updated.is_zero()), r.get::<_, Option<bool>>(2)?.unwrap_or(false))))
+            // read lossily, as `gorow::load_tracks` does: Go may have stored a name that is not UTF-8 (the walk skips it)
+            let path = r.get_ref(0)?.as_bytes().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+            Ok((path, (updated.at.filter(|_| !updated.is_zero()), r.get::<_, Option<bool>>(2)?.unwrap_or(false))))
         })
         .map_err(sql("load the folder's tracks"))?;
     rows.collect::<Result<_, _>>().map_err(sql("load the folder's tracks"))
@@ -1854,22 +1863,17 @@ fn album_key(al: &Album, created: Option<&StoredTime>, updated: Option<&StoredTi
 
 // ------------------------------------------------------------------------------------------------- final steps
 
-/// A connection a scan holds, as the store the garbage collector runs on (`maintenance::Store`): each step its own
-/// `BEGIN IMMEDIATE` transaction.
-struct Held<'a>(RefCell<&'a mut Connection>);
+/// One transaction as the store the garbage collector runs on (`maintenance::Store`): every step inside it, as Go's
+/// `runGC` runs `SQLStore.GC` in one `WithTxRetry`, so a step that fails takes the ones before it back too.
+struct InOne<'a, 'c>(&'a Transaction<'c>);
 
-impl maintenance::Store for Held<'_> {
+impl maintenance::Store for InOne<'_, '_> {
     fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, DbError> {
-        let conn = self.0.borrow();
-        f(&conn).map_err(DbError::Sqlite)
+        f(self.0).map_err(DbError::Sqlite)
     }
 
     fn write<T>(&self, f: impl FnOnce(&Transaction) -> rusqlite::Result<T>) -> Result<T, DbError> {
-        let mut conn = self.0.borrow_mut();
-        let t = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(DbError::Sqlite)?;
-        let value = f(&t).map_err(DbError::Sqlite)?;
-        t.commit().map_err(DbError::Sqlite)?;
-        Ok(value)
+        f(self.0).map_err(DbError::Sqlite)
     }
 }
 
@@ -1878,9 +1882,10 @@ impl maintenance::Store for Held<'_> {
 /// albums are all missing, empty folders, orphan annotations and bookmarks, unused tags, playlist entries whose track
 /// is gone (those playlists renumbered, recounted, their covers queued).
 fn garbage_collect(conn: &mut Connection, report: &mut ScanReport) -> Result<(), String> {
-    let store = Held(RefCell::new(conn));
+    let t = tx(conn)?;
     let mut images: Vec<String> = Vec::new();
-    let counts = maintenance::gc_with(&store, &mut |name| images.push(name.to_string())).map_err(|e| format!("running GC: tidying up database: {e}"))?;
+    let counts = maintenance::gc_with(&InOne(&t), &mut |name| images.push(name.to_string())).map_err(|e| format!("running GC: tidying up database: {e}"))?;
+    t.commit().map_err(sql("running GC"))?;
     report.artist_images_left.extend(images);
     report.gc_albums = counts.albums;
     report.gc_artists = counts.artists;
