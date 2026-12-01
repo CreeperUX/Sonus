@@ -453,7 +453,8 @@ async fn poll(inner: Arc<GoInner>, mut alive: watch::Receiver<()>) {
                 None
             }
         };
-        if let Some(status) = &status {
+        // compared once a scan has ended (not at every poll during one: its song count moves all the while)
+        if let Some(status) = status.as_ref().filter(|s| !s.scanning) {
             match inner.marks(status.last_scan.clone()).await {
                 Ok(now) => {
                     if let Some(before) = &marks {

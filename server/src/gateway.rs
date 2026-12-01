@@ -444,8 +444,9 @@ pub async fn serve(listener: TcpListener, gateway: Gateway, shutdown: impl Futur
                     Err(e) => { warn!(error = %e, "accept failed"); tokio::time::sleep(Duration::from_millis(100)).await; continue; }
                 };
                 let _ = stream.set_nodelay(true);
-                // a peer that vanished without closing (a laptop shut, a network gone) is found out and its connection
-                // freed: long-lived ones (an admin event stream, a WebSocket) would otherwise hold their places
+                // a connection that sends nothing (an idle keep-alive one) whose peer vanished without closing (a laptop
+                // shut, a network gone) is found out and freed; one that keeps writing (an admin event stream's
+                // heartbeats) is ended by TCP's retransmission limit instead (server/SECURITY.md)
                 let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 let keepalive = keepalive.with_interval(Duration::from_secs(15));

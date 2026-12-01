@@ -137,7 +137,7 @@ test('Rust /sonus/v1 step 2 writes read back identically through Go /api, and no
   const goPlayerBefore = (await goApi(rust.navidrome, `/player/${player.id}`, goToken)).json;
   assert.equal(goPlayerBefore.transcodingId, transcoding);
   const renamed2 = await sonus(rust.url, 'PATCH', `/players/${player.id}`, { token: listenerToken, body: { name: 'Step 2 phone' } });
-  assert.equal(renamed2.status, 400, 'no renames: the device's next request would name it again');
+  assert.equal(renamed2.status, 400, "no renames: the device's next request would name it again");
   const changed = await sonus(rust.url, 'PATCH', `/players/${player.id}`, { token: listenerToken, body: { reportRealPath: true, clearTranscoding: true } });
   assert.equal(changed.status, 200, changed.text);
   const goPlayer = (await goApi(rust.navidrome, `/player/${player.id}`, goToken)).json;

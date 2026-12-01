@@ -1822,8 +1822,9 @@ async fn step2_routes_take_a_live_session_token_in_the_header_and_nothing_else()
             assert!(headers.get("x-nd-authorization").is_none(), "{what}: nothing renewed");
         }
     }
-    // the same token in a cookie or the query is no token, on every route
+    // the same token in a cookie or the query is no token, on every route (in the header it is one: the control)
     let fresh = w.signer.sign(&claims(&[], 1, now, now + 600, "root"));
+    assert_eq!(w.call(Method::GET, "/library", None, &fresh).await.0, StatusCode::OK, "the control");
     for (method, path, body) in step2_all_calls() {
         for how in ["cookie", "query"] {
             let uri = if how == "query" { format!("/sonus/v1{path}?jwt={fresh}") } else { format!("/sonus/v1{path}") };
@@ -1850,6 +1851,11 @@ async fn step2_routes_take_a_live_session_token_in_the_header_and_nothing_else()
 async fn step2_routes_take_no_proxy_user_and_no_auto_login() {
     for (options, proxy_user) in [(Options { trusted_proxy: true, ..Options::default() }, "root"), (Options { auto_login: "root", ..Options::default() }, "")] {
         let w = world(options).await;
+        // the control: /auth takes this caller
+        let control = Request::builder().uri("/auth/2fa");
+        let control = if proxy_user.is_empty() { control } else { control.header("Remote-User", proxy_user) };
+        let (status, _, body) = w.send(control.body(empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "the control: /auth knows the caller ({proxy_user:?}): {body}");
         for (method, path, body) in step2_all_calls() {
             let mut req = Request::builder().method(method.clone()).uri(format!("/sonus/v1{path}"));
             if !proxy_user.is_empty() {
@@ -1909,10 +1915,16 @@ async fn deleting_missing_files_waits_for_a_scan_and_all_of_them_takes_the_admin
     assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2);
     w.scanner.scanning.store(false, Ordering::SeqCst);
 
-    // root without two-step verification (optional): no code asked; with it, all of them takes one, checked last
+    // root with two-step verification: deleting all of them takes a code, checked last
     database::add_two_factor(&w.conn(), "id-root", true);
     let db = Db::open(&w.database).unwrap();
     let mut codes = auth::store::new_recovery_codes(&db, "id-root").unwrap();
+    // refused for the scan before the code is looked at: the code is not spent
+    let early = codes.pop().unwrap();
+    w.scanner.scanning.store(true, Ordering::SeqCst);
+    let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "all": true, "code": early })), &root).await;
+    assert_eq!((status, res["code"].as_str()), (StatusCode::CONFLICT, Some("scan_in_progress")));
+    w.scanner.scanning.store(false, Ordering::SeqCst);
     let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "all": true })), &root).await;
     assert_eq!((status, res["code"].as_str(), res["twoFactor"].as_str()), (StatusCode::FORBIDDEN, Some("code_required"), Some("code")));
     let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "all": true, "code": "000000" })), &root).await;
@@ -1925,8 +1937,10 @@ async fn deleting_missing_files_waits_for_a_scan_and_all_of_them_takes_the_admin
     // ids alone take no code
     let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "ids": ["m-2"] })), &root).await;
     assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(1)));
+    let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "all": true, "code": early })), &root).await;
+    assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(1)), "the code the scan's refusal did not spend: {res}");
     let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "all": true, "code": code })), &root).await;
-    assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(1)), "{res}");
+    assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(0)), "the code the bad request did not spend: {res}");
     assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 0);
     assert_eq!(w.reached.load(Ordering::SeqCst), 0);
 }

@@ -81,8 +81,7 @@ fn criteria_kind(map: &serde_json::Map<String, Value>) -> Rules {
     }
     let list = |value: Option<&Value>| match value {
         None | Some(Value::Null) => Some(0),
-        Some(Value::Array(items)) if items.iter().all(Value::is_object) => Some(items.len()),
-        _ => None,
+        Some(value) => expressions(value),
     };
     let (Some(alls), Some(anys)) = (list(all), list(any)) else { return Rules::Unreadable };
     let texts_ok = ["sort", "order"].iter().all(|name| field(name).is_none_or(|v| v.is_string() || v.is_null()));
@@ -93,6 +92,58 @@ fn criteria_kind(map: &serde_json::Map<String, Value>) -> Rules {
         Some(_) => false,
     };
     if alls + anys == 0 || !texts_ok || !numbers_ok || !delay_ok { Rules::Unreadable } else { Rules::Smart }
+}
+
+/// Navidrome's criteria operators (`model/criteria/json.go` `unmarshalExpression`).
+const OPERATORS: [&str; 17] = [
+    "is",
+    "isnot",
+    "gt",
+    "lt",
+    "contains",
+    "notcontains",
+    "startswith",
+    "endswith",
+    "intherange",
+    "before",
+    "after",
+    "inthelast",
+    "notinthelast",
+    "inplaylist",
+    "notinplaylist",
+    "ismissing",
+    "ispresent",
+];
+
+/// `unmarshalConjunctionType`: a list of objects (a `null` among them is nothing), each key (any case) an operator
+/// with an object (or `null`), or a nested `all`/`any` with a list like this one (or `null`). Some: how many
+/// expressions; None: what Go refuses.
+fn expressions(value: &Value) -> Option<usize> {
+    let Value::Array(items) = value else { return None };
+    let mut found = 0;
+    for item in items {
+        match item {
+            Value::Null => {}
+            Value::Object(map) => {
+                for (key, value) in map {
+                    let key = key.to_lowercase();
+                    let fine = if OPERATORS.contains(&key.as_str()) {
+                        value.is_object() || value.is_null()
+                    } else if key == "all" || key == "any" {
+                        value.is_null() || expressions(value).is_some()
+                    } else {
+                        false
+                    };
+                    if !fine {
+                        return None;
+                    }
+                    found += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(found)
 }
 
 /// `utils.ParseDuration`: Go's `time.ParseDuration` with days (`d`) and weeks (`w`) too, not negative. Some: its
@@ -703,7 +754,12 @@ mod tests {
         assert_eq!(kind("null"), Rules::None);
         assert_eq!(kind(r#"{"all":[{"is":{"loved":true}}]}"#), Rules::Smart);
         assert_eq!(kind(r#"{"ANY":[{"is":{"loved":true}}],"Limit":10,"refreshDelay":"1d12h"}"#), Rules::Smart, "names without regard to case");
+        assert_eq!(kind(r#"{"all":[null,{"Is":{"loved":true}},{"any":[{"lt":{"rating":3}}]}]}"#), Rules::Smart, "nulls skipped, keys in any case, nesting");
         for bad in [
+            r#"{"all":[{}]}"#,
+            r#"{"all":[{"sounds":{"loved":true}}]}"#,
+            r#"{"all":[{"is":true}]}"#,
+            r#"{"all":[{"any":[{"bogus":{}}]}]}"#,
             r#"{"all":[]}"#,
             r#"{"all":null}"#,
             r#"{"all":[{"is":{}}],"Any":[]}"#,
