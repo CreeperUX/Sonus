@@ -931,19 +931,21 @@ sonus-server inspect-tags <audio-file> [--config <navidrome.toml>] [--rel-path <
 - **`inspect-tags`**: prints JSON with extracted raw tags, audio properties, mapped `media_file` columns, and
   deterministic Option A IDs for a single audio file.
 
-## The full scan into a copy of Go's database (phase 7, step 7b)
+## Scans into a copy of Go's database (phase 7, steps 7b and 7c)
 
 ```sh
 sonus-server scan-copy --from <navidrome.db> --to <new file>       # a marked copy (the source is only read)
-sonus-server scan --db <copy> --music <music-dir> --full [--go-reads-dff] [--config <navidrome.toml>] [--json]
+sonus-server scan --db <copy> --music <music-dir> [--full] [--target <folder>]... [--go-reads-dff] [--config <navidrome.toml>] [--json]
 sonus-server scan-compare-copies --source <db> --go <copy> --rust <copy>   # or --before <db> --after <copy>
 ```
 
-`scan` writes a full scan into the copy exactly as the frozen Navidrome's `navidrome scan --full` does (`src/scanner/
-write.rs`, step by step, Go's SQL): rows updated in place by path (ids, rowids and insert-only times kept), album id
+`scan` writes a scan into the copy exactly as the frozen Navidrome's `navidrome scan` does (`src/scanner/write.rs`, step
+by step, Go's SQL): full with `--full`, quick otherwise (folders whose hash changed, and in them the files not stored,
+newer than their row, or missing), of the whole library or of `--target` folders (a selective scan); rows updated in place by path (ids, rowids and insert-only times kept), album id
 changes carrying their annotations and `created_at`, moves found by PID, the albums refreshed, the garbage collector,
-the statistics. It leaves `ANALYZE` to Go (`DBAnalyzePending = 1`), does not import playlists (step 7d) and refuses a
-`Scanner.PurgeMissing` other than `never`. It writes only into a copy `scan-copy` made, never a file named
+the statistics (the garbage collector, statistics and totals only when something changed, as Go does; the collector is
+the one the missing-file delete runs, `admin::maintenance::gc_with`), and `Scanner.PurgeMissing`'s purge. It leaves
+`ANALYZE` to Go (`DBAnalyzePending = 1`) and does not import playlists (step 7d). It writes only into a copy `scan-copy` made, never a file named
 `navidrome.db`, never the live database as far as its name, its identity (device and inode, on Unix) and the copy's
 mark can tell, and takes an (advisory) exclusive lock while it runs;
 exit 1 or 2 when its result may not be Go's (`SECURITY.md`, `docs/scanner.md` §4.9). Without `--config` it reads
