@@ -1,0 +1,514 @@
+//! The admin's view of every playlist (`/sonus/v1/playlists`): list them across users (with the `.m3u` file a
+//! playlist comes from and whether it syncs with it), change name, comment, `public`, `sync` and owner, export as
+//! M3U8, delete. Smart playlists' rules are not edited here (later), nor are tracks: Sonus clients change those over
+//! Subsonic (`library/writes.rs`).
+//!
+//! Writes to Navidrome's `playlist` table as its playlist service and repository do for an admin's REST update
+//! (`core/playlists/rest_adapter.go`: `updatePlaylistEntity`): only `public`/`sync` changing is a partial write of
+//! those columns that leaves `updated_at` alone (`applyFlagsOnly`, so covers stay cached); a name, comment or owner
+//! changing is the repository's whole `Put` (every column written back, `updated_at` now, then `refreshCounters`),
+//! as `library/writes.rs` writes it. `sync` only changes for a playlist with a file (`path`). A delete removes the
+//! row (its tracks go with it: ON DELETE CASCADE) and an uploaded cover's file, never `annotation` or
+//! `artwork_queue` rows (Go's GC tidies those).
+//!
+//! Ported in part from Navidrome (GPL-3.0), © the Navidrome authors (`core/playlists/rest_adapter.go`,
+//! `core/playlists/playlists.go`, `persistence/playlist_repository.go`, `model/playlist.go` and
+//! `model/mediafile.go` `ToM3U8`, `server/nativeapi/playlists.go` `handleExportPlaylist`, `model/image.go`,
+//! `utils/str/content_disposition.go`).
+
+use std::path::{Path, PathBuf};
+
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use serde_json::{Value, json};
+use tracing::warn;
+
+use super::Fault;
+use super::library::time_json;
+use super::query::{Order, Page, like_contains};
+use crate::db::Db;
+use crate::gotime;
+
+const MAX_NAME_CHARS: usize = 255;
+const MAX_COMMENT_CHARS: usize = 4096;
+
+pub const PLAYLIST_SORTS: &[(&str, &str)] = &[
+    ("name", "pl.name COLLATE NOCASE"),
+    ("ownerName", "u.user_name COLLATE NOCASE"),
+    ("songCount", "pl.song_count"),
+    ("duration", "pl.duration"),
+    ("updatedAt", "pl.updated_at"),
+    ("public", "pl.public"),
+    ("sync", "pl.sync"),
+];
+
+pub const DEFAULT_PLAYLIST_SORT: &str = "pl.name COLLATE NOCASE";
+
+const COLUMNS: &str = "pl.id, pl.name, pl.comment, pl.owner_id, coalesce(u.user_name, ''), pl.public, pl.song_count, pl.duration, pl.size, \
+                       pl.path, pl.sync, coalesce(pl.rules, '') != '', pl.created_at, pl.updated_at";
+
+const FROM: &str = "FROM playlist pl LEFT JOIN user u ON u.id = pl.owner_id";
+
+fn playlist_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": r.get::<_, String>(0)?,
+        "name": r.get::<_, String>(1)?,
+        "comment": r.get::<_, String>(2)?,
+        "ownerId": r.get::<_, String>(3)?,
+        "ownerName": r.get::<_, String>(4)?,
+        "public": r.get::<_, bool>(5)?,
+        "songCount": r.get::<_, i64>(6)?,
+        "duration": r.get::<_, f64>(7)?,
+        "size": r.get::<_, i64>(8)?,
+        "path": r.get::<_, String>(9)?,
+        "sync": r.get::<_, bool>(10)?,
+        "isSmart": r.get::<_, bool>(11)?,
+        "createdAt": time_json(r.get(12)?),
+        "updatedAt": time_json(r.get(13)?),
+    }))
+}
+
+/// Narrows the list.
+#[derive(Debug, Default)]
+pub struct PlaylistFilter {
+    pub owner_id: Option<String>,
+    /// Only those that sync with their file (true), or that do not (false).
+    pub synced: Option<bool>,
+}
+
+pub fn list_playlists(db: &Db, filter: &PlaylistFilter, page: Page, sort_sql: &'static str, order: Order, q: Option<&str>) -> Result<(Vec<Value>, i64), Fault> {
+    let mut conditions: Vec<&str> = vec!["1 = 1"];
+    let mut args: Vec<SqlValue> = Vec::new();
+    if let Some(owner) = &filter.owner_id {
+        conditions.push("pl.owner_id = ?");
+        args.push(owner.clone().into());
+    }
+    if let Some(synced) = filter.synced {
+        conditions.push("pl.sync = ?");
+        args.push(synced.into());
+    }
+    if let Some(q) = q {
+        conditions.push("(pl.name LIKE ? ESCAPE '\\' OR pl.comment LIKE ? ESCAPE '\\' OR pl.path LIKE ? ESCAPE '\\' OR u.user_name LIKE ? ESCAPE '\\')");
+        args.extend(std::iter::repeat_n(SqlValue::from(like_contains(q)), 4));
+    }
+    let filter = conditions.join(" AND ");
+    let found = db.read_blocking(|conn| {
+        let total: i64 = conn.query_row(&format!("SELECT count(*) {FROM} WHERE {filter}"), params_from_iter(args.iter()), |r| r.get(0))?;
+        // sort_sql and the order come from static tables, never from the request
+        let sql = format!("SELECT {COLUMNS} {FROM} WHERE {filter} ORDER BY {sort_sql} {}, pl.id ASC LIMIT ? OFFSET ?", order.sql());
+        let mut all = args.clone();
+        all.push(page.limit.into());
+        all.push(page.offset.into());
+        let mut statement = conn.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(all.iter()), playlist_json)?;
+        Ok((rows.collect::<rusqlite::Result<Vec<_>>>()?, total))
+    })?;
+    Ok(found)
+}
+
+fn get_playlist(conn: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
+    conn.query_row(&format!("SELECT {COLUMNS} {FROM} WHERE pl.id = ?1"), [id], playlist_json).optional()
+}
+
+/// What a request sent (Go's `sentFields`: a field the body did not name is not changed).
+#[derive(Debug, Default, Clone)]
+pub struct PlaylistChange {
+    pub name: Option<String>,
+    pub comment: Option<String>,
+    pub public: Option<bool>,
+    pub sync: Option<bool>,
+    pub owner_id: Option<String>,
+}
+
+impl PlaylistChange {
+    pub fn fields(&self) -> Vec<&'static str> {
+        [
+            ("name", self.name.is_some()),
+            ("comment", self.comment.is_some()),
+            ("public", self.public.is_some()),
+            ("sync", self.sync.is_some()),
+            ("ownerId", self.owner_id.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(field, sent)| sent.then_some(field))
+        .collect()
+    }
+}
+
+fn check_text(field: &'static str, raw: &str, most: usize, lines: bool) -> Result<String, Fault> {
+    let text = raw.trim().to_string();
+    if text.chars().count() > most {
+        return Err(Fault::Validation(field, format!("{field} must be at most {most} characters")));
+    }
+    if text.chars().any(|c| c.is_control() && !(lines && matches!(c, '\n' | '\r' | '\t'))) {
+        return Err(Fault::Validation(field, format!("{field} must not contain control characters")));
+    }
+    Ok(text)
+}
+
+/// The playlist as `Get` loads it, for what `Put` writes back.
+struct Current {
+    name: String,
+    comment: String,
+    owner_id: String,
+    public: bool,
+    path: String,
+    sync: bool,
+    rules: String,
+}
+
+/// `updatePlaylistEntity` for an admin.
+pub fn update_playlist(db: &Db, id: &str, change: PlaylistChange) -> Result<Value, Fault> {
+    let name = change.name.as_deref().map(|n| check_text("name", n, MAX_NAME_CHARS, false)).transpose()?;
+    if name.as_deref() == Some("") {
+        return Err(Fault::Validation("name", "Name is required".into()));
+    }
+    let comment = change.comment.as_deref().map(|c| check_text("comment", c, MAX_COMMENT_CHARS, true)).transpose()?;
+    let id = id.to_string();
+    let (public, sync, owner_id) = (change.public, change.sync, change.owner_id);
+
+    enum Outcome {
+        Updated(Value),
+        NotFound,
+        NoFile,
+        NoOwner,
+        Smart,
+    }
+
+    let outcome = db.write_blocking_if(
+        move |tx| {
+            let current: Option<Current> = tx
+                .query_row("SELECT name, comment, owner_id, public, path, sync, coalesce(rules, '') FROM playlist WHERE id = ?1", [&id], |r| {
+                    Ok(Current {
+                        name: r.get(0)?,
+                        comment: r.get(1)?,
+                        owner_id: r.get(2)?,
+                        public: r.get(3)?,
+                        path: r.get(4)?,
+                        sync: r.get(5)?,
+                        rules: r.get(6)?,
+                    })
+                })
+                .optional()?;
+            let Some(current) = current else { return Ok(Outcome::NotFound) };
+            // a playlist that is not a file's cannot sync with one (Go would leave it quietly: here it is said)
+            if sync == Some(true) && current.path.is_empty() {
+                return Ok(Outcome::NoFile);
+            }
+            let owner_changed = owner_id.as_deref().is_some_and(|o| !o.is_empty() && o != current.owner_id);
+            if owner_changed {
+                let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM user WHERE id = ?1)", [owner_id.as_deref()], |r| r.get(0))?;
+                if !exists {
+                    return Ok(Outcome::NoOwner);
+                }
+            }
+            let name_changed = name.as_deref().is_some_and(|n| n != current.name);
+            let comment_changed = comment.as_deref().is_some_and(|c| c != current.comment);
+            let sync_changes = sync.is_some_and(|s| !current.path.is_empty() && s != current.sync);
+            if name_changed || comment_changed || owner_changed {
+                // `applyContentUpdate`: the repository's whole Put
+                if !current.rules.is_empty() {
+                    // Go's Put writes a smart playlist's rules back as it marshals them: not done here
+                    return Ok(Outcome::Smart);
+                }
+                let next_name = if name_changed { name.clone().unwrap_or_default() } else { current.name.clone() };
+                let next_comment = if comment_changed { comment.clone().unwrap_or_default() } else { current.comment.clone() };
+                let next_owner = if owner_changed { owner_id.clone().unwrap_or_default() } else { current.owner_id.clone() };
+                let next_public = public.unwrap_or(current.public);
+                let next_sync = if sync_changes { sync.unwrap_or(current.sync) } else { current.sync };
+                put_playlist(tx, &id, &next_name, &next_comment, &next_owner, next_public, next_sync)?;
+            } else {
+                // `applyFlagsOnly`: only the flags that change, `updated_at` left alone
+                let mut sets: Vec<&str> = Vec::new();
+                let mut args: Vec<SqlValue> = Vec::new();
+                if sync_changes {
+                    sets.push("sync = ?");
+                    args.push(sync.unwrap_or(current.sync).into());
+                }
+                if let Some(public) = public.filter(|p| *p != current.public) {
+                    sets.push("public = ?");
+                    args.push(public.into());
+                }
+                if !sets.is_empty() {
+                    args.push(id.clone().into());
+                    tx.execute(&format!("UPDATE playlist SET {} WHERE id = ?", sets.join(", ")), params_from_iter(args.iter()))?;
+                }
+            }
+            Ok(Outcome::Updated(get_playlist(tx, &id)?.expect("the playlist updated")))
+        },
+        |o| matches!(o, Outcome::Updated(_)),
+    )?;
+    match outcome {
+        Outcome::Updated(playlist) => Ok(playlist),
+        Outcome::NotFound => Err(Fault::NotFound("Playlist not found")),
+        Outcome::NoFile => Err(Fault::Validation("sync", "Only a playlist imported from a file can sync with it".into())),
+        Outcome::NoOwner => Err(Fault::Validation("ownerId", "No such user".into())),
+        Outcome::Smart => Err(Fault::Conflict("smart_playlist", "A smart playlist's name, comment and owner are changed in its file".into())),
+    }
+}
+
+/// `playlistRepository.Put` of a playlist that is there, as `library/writes.rs` (`put_playlist`) writes it: every
+/// column back from the model (the counters as loaded, float32 for duration), `updated_at` now (`created_at` never
+/// on an update), then `refreshCounters`.
+fn put_playlist(conn: &Connection, id: &str, name: &str, comment: &str, owner_id: &str, public: bool, sync: bool) -> rusqlite::Result<()> {
+    #[allow(clippy::type_complexity)]
+    let (duration, size, count, path, uploaded_image, external_image_url, imported_hash, evaluated_at): (
+        f64,
+        i64,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+    ) = conn.query_row(
+        "SELECT duration, size, song_count, path, coalesce(uploaded_image, ''), coalesce(external_image_url, ''), imported_hash, evaluated_at \
+         FROM playlist WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+    )?;
+    conn.execute(
+        "UPDATE playlist SET id = ?1, name = ?2, comment = ?3, duration = ?4, size = ?5, song_count = ?6, owner_id = ?7, public = ?8, path = ?9, \
+         sync = ?10, uploaded_image = ?11, external_image_url = ?12, updated_at = ?13, imported_hash = ?14, evaluated_at = ?15 WHERE id = ?1",
+        params![
+            id,
+            name,
+            comment,
+            f64::from(duration as f32),
+            size,
+            count,
+            owner_id,
+            public,
+            path,
+            sync,
+            uploaded_image,
+            external_image_url,
+            gotime::now_local(),
+            imported_hash,
+            evaluated_at
+        ],
+    )?;
+    refresh_counters(conn, id)
+}
+
+/// `refreshCounters`: the playlist's length, size and number of songs from its tracks that are there (Navidrome
+/// reads the sums into float32s, and writes those), and `updated_at` now.
+fn refresh_counters(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    let (duration, size, count): (f64, f64, f64) = conn.query_row(
+        "SELECT coalesce(sum(duration), 0), coalesce(sum(size), 0), count(*) FROM media_file JOIN playlist_tracks f ON f.media_file_id = media_file.id \
+         WHERE playlist_id = ?1",
+        [id],
+        |r| Ok((float(r.get_ref(0)?), float(r.get_ref(1)?), float(r.get_ref(2)?))),
+    )?;
+    let f32_ = |x: f64| f64::from(x as f32);
+    conn.execute(
+        "UPDATE playlist SET duration = ?1, size = ?2, song_count = ?3, updated_at = ?4 WHERE id = ?5",
+        params![f32_(duration), f32_(size), f32_(count), gotime::now_local(), id],
+    )?;
+    Ok(())
+}
+
+fn float(value: rusqlite::types::ValueRef) -> f64 {
+    match value {
+        rusqlite::types::ValueRef::Integer(i) => i as f64,
+        rusqlite::types::ValueRef::Real(f) => f,
+        _ => 0.0,
+    }
+}
+
+/// Deletes the playlist (its tracks with it) and its uploaded cover's file, when the file is where Navidrome keeps
+/// them. Ok: the playlist's name, for the log.
+pub fn delete_playlist(db: &Db, id: &str, data_folder: &Path) -> Result<String, Fault> {
+    let id_owned = id.to_string();
+    let found = db.write_blocking_if(
+        move |tx| {
+            let found: Option<(String, String)> = tx
+                .query_row("SELECT name, coalesce(uploaded_image, '') FROM playlist WHERE id = ?1", [&id_owned], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if found.is_some() {
+                tx.execute("DELETE FROM playlist WHERE id = ?1", [&id_owned])?;
+            }
+            Ok(found)
+        },
+        Option::is_some,
+    )?;
+    let Some((name, image)) = found else { return Err(Fault::NotFound("Playlist not found")) };
+    // Navidrome removes the file before the row; here after, so a failed delete leaves the cover (a file left over is
+    // the lesser harm), and only a file strictly inside its folder
+    if !image.is_empty() {
+        remove_uploaded_image(data_folder, "playlist", &image);
+    }
+    Ok(name)
+}
+
+/// `model.UploadedImagePath`: `{DataFolder}/artwork/{entity}/{file}`; removed only when it is a plain file whose real
+/// path is inside that folder (no separators or `..` in the name, no link out of it).
+pub fn remove_uploaded_image(data_folder: &Path, entity: &str, file: &str) {
+    let folder = data_folder.join("artwork").join(entity);
+    let plain_name = !file.is_empty() && file != "." && file != ".." && !file.contains(['/', '\\', '\0']) && !file.contains(':');
+    if !plain_name {
+        warn!(entity, file, "an uploaded image's name that is not a plain file name: not removed");
+        return;
+    }
+    let path = folder.join(file);
+    let (Ok(real_folder), Ok(real_path)) = (std::fs::canonicalize(&folder), std::fs::canonicalize(&path)) else { return };
+    let inside = real_path.parent() == Some(real_folder.as_path()) && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+    if !inside {
+        warn!(entity, file, "an uploaded image outside its folder, or not a plain file: not removed");
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(&real_path) {
+        warn!(entity, file, error = %e, "could not remove an uploaded image");
+    }
+}
+
+/// An M3U8 export: its file name and its text.
+pub struct Export {
+    pub content_disposition: String,
+    pub text: String,
+}
+
+/// `handleExportPlaylist`: the playlist's songs that are there, in order, as Extended M3U (`ToM3U8(name, true)`:
+/// absolute paths). A smart playlist's songs are as last evaluated (Go evaluates it first).
+pub fn export_playlist(db: &Db, id: &str) -> Result<Export, Fault> {
+    let found = db.read_blocking(|conn| {
+        let Some(name): Option<String> = conn.query_row("SELECT name FROM playlist WHERE id = ?1", [id], |r| r.get(0)).optional()? else {
+            return Ok(None);
+        };
+        let mut statement = conn.prepare(
+            "SELECT mf.duration, mf.artist, mf.title, mf.path, coalesce(library.path, '') FROM playlist_tracks pt \
+             JOIN media_file mf ON mf.id = pt.media_file_id LEFT JOIN library ON library.id = mf.library_id \
+             WHERE pt.playlist_id = ?1 AND mf.missing = 0 ORDER BY pt.id",
+        )?;
+        let rows = statement.query_map([id], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
+        Ok(Some((name, rows.collect::<rusqlite::Result<Vec<_>>>()?)))
+    })?;
+    let Some((name, tracks)) = found else { return Err(Fault::NotFound("Playlist not found")) };
+    let mut text = String::from("#EXTM3U\n");
+    text.push_str(&format!("#PLAYLIST:{name}\n"));
+    for (duration, artist, title, path, library_path) in tracks {
+        // `%.f` of a float32: rounded to a whole number, halves to even, as Rust formats it too
+        text.push_str(&format!("#EXTINF:{:.0},{artist} - {title}\n", f64::from(duration as f32)));
+        text.push_str(&go_join(&library_path, &path));
+        text.push('\n');
+    }
+    Ok(Export { content_disposition: content_disposition_attachment(&format!("{name}.m3u")), text })
+}
+
+/// Go's `filepath.Join` of a library's path and a song's (`MediaFile.AbsolutePath`): joined with the platform's
+/// separator, then `filepath.Clean`ed (repeated separators, `.` and `..` resolved lexically).
+fn go_join(base: &str, rest: &str) -> String {
+    let joined = match (base.is_empty(), rest.is_empty()) {
+        (true, true) => return String::new(),
+        (true, false) => rest.to_string(),
+        (false, true) => base.to_string(),
+        (false, false) => format!("{base}/{rest}"),
+    };
+    let separator = std::path::MAIN_SEPARATOR;
+    let normalized = if separator == '\\' { joined.replace('/', "\\") } else { joined };
+    let rooted = normalized.starts_with(separator);
+    let (prefix, body) = if separator == '\\' {
+        // a drive ("C:") stays in front
+        match normalized.find(':') {
+            Some(at) if at == 1 => (normalized[..2].to_string(), normalized[2..].to_string()),
+            _ => (String::new(), normalized.clone()),
+        }
+    } else {
+        (String::new(), normalized.clone())
+    };
+    let rooted = rooted || body.starts_with(separator);
+    let mut parts: Vec<&str> = Vec::new();
+    for part in body.split(separator) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|p| *p != "..") {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut out = prefix;
+    if rooted {
+        out.push(separator);
+    }
+    out.push_str(&parts.join(&separator.to_string()));
+    if out.is_empty() { ".".into() } else { out }
+}
+
+/// `str.ContentDispositionAttachment`: `attachment; filename="…"` with the name in ASCII, and the name itself as
+/// `filename*` when it is not ASCII; control and bidirectional control characters dropped.
+fn content_disposition_attachment(file: &str) -> String {
+    let name: String = file.chars().filter(|c| !c.is_control() && !is_bidi_control(*c)).collect();
+    let ascii: String = name.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+    let quoted = ascii.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut header = format!("attachment; filename=\"{quoted}\"");
+    if !name.is_ascii() {
+        header.push_str("; filename*=utf-8''");
+        for b in name.bytes() {
+            if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
+                header.push(b as char);
+            } else {
+                header.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    header
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(c as u32, 0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069)
+}
+
+/// Where Navidrome keeps uploaded images under its data folder.
+pub fn artwork_folder(data_folder: &Path, entity: &str) -> PathBuf {
+    data_folder.join("artwork").join(entity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolute_paths_join_and_clean_as_go_does() {
+        let s = std::path::MAIN_SEPARATOR.to_string();
+        let want = |text: &str| text.replace('/', &s);
+        if s == "/" {
+            assert_eq!(go_join("/music", "Artist/Album/01.flac"), "/music/Artist/Album/01.flac");
+            assert_eq!(go_join("/music/", "./Artist//Album/../01.flac"), "/music/Artist/01.flac");
+            assert_eq!(go_join("/", "../x"), "/x");
+        } else {
+            assert_eq!(go_join("C:\\music", "Artist/Album/01.flac"), want("C:/music/Artist/Album/01.flac"));
+            assert_eq!(go_join("C:\\music\\", "./Artist//Album/../01.flac"), want("C:/music/Artist/01.flac"));
+        }
+        assert_eq!(go_join("music", "../../x"), want("../x"));
+        assert_eq!(go_join("", ""), "");
+    }
+
+    #[test]
+    fn the_download_is_named_as_go_names_it() {
+        assert_eq!(content_disposition_attachment("Road Trip.m3u"), "attachment; filename=\"Road Trip.m3u\"");
+        assert_eq!(content_disposition_attachment("a\"b\\c.m3u"), "attachment; filename=\"a\\\"b\\\\c.m3u\"");
+        assert_eq!(content_disposition_attachment("夜曲\u{202E}.m3u"), "attachment; filename=\"__.m3u\"; filename*=utf-8''%E5%A4%9C%E6%9B%B2.m3u");
+    }
+
+    #[test]
+    fn an_uploaded_image_is_removed_only_inside_its_folder() {
+        let dir = std::env::temp_dir().join(format!("sonus-artwork-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = artwork_folder(&dir, "playlist");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("cover.jpg"), b"x").unwrap();
+        std::fs::write(dir.join("outside.jpg"), b"x").unwrap();
+        remove_uploaded_image(&dir, "playlist", "../outside.jpg");
+        remove_uploaded_image(&dir, "playlist", "..");
+        assert!(dir.join("outside.jpg").exists(), "never outside the folder");
+        remove_uploaded_image(&dir, "playlist", "cover.jpg");
+        assert!(!folder.join("cover.jpg").exists());
+        remove_uploaded_image(&dir, "playlist", "gone.jpg");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

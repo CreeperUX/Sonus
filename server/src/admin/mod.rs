@@ -1,6 +1,9 @@
 //! The Sonus management API (`/sonus/v1`, `docs/sonus-admin.md`, phase 6): skeleton (routing, header-only JWT auth
 //! with live database privilege checks, sliding token renewal, local CORS preflight, 64 KiB body limit, tiered rate
-//! limits, uniform error & pagination envelopes) plus bootstrap, self-profile/password, and admin user management.
+//! limits, uniform error & pagination envelopes) plus bootstrap, self-profile/password, and admin user management
+//! (step 1); the library and its rename, scan control (`scan.rs`), missing files and Go's clean-up after deleting
+//! them (`maintenance.rs`), players, the admin's playlist view and M3U8 export, now playing, the system overview, the
+//! settings in force (read only, secrets never shown) and the admin event stream (`events.rs`) (step 2).
 //!
 //! Security boundary:
 //! - The caller is who the session token in `X-ND-Authorization: Bearer <token>` says, and nobody else: `Cookie: jwt=…`
@@ -20,10 +23,17 @@
 //! Ported in part from Navidrome (GPL-3.0), © the Navidrome authors (`server/auth.go`: the authenticator and the
 //! `JWTRefresher`, by way of `auth/mod.rs`).
 
+pub mod events;
+pub mod library;
+pub mod maintenance;
+pub mod players;
+pub mod playlists;
 pub mod query;
+pub mod system;
 pub mod users;
 
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,11 +51,14 @@ use crate::auth::store::{self, User};
 use crate::auth::{Auth, OwnCodeRefusal};
 use crate::config::TwoFactor;
 use crate::connect::Connect;
-use crate::db::Db;
+use crate::db::{Db, DbError};
 use crate::gateway::Body;
 use crate::jwt::{self, Claims, Signer};
+use crate::library::playing::NowPlaying;
+use crate::scan::{ScanController, ScanError, ScanKind, ScanRequest, ScanTarget};
 use crate::secrets::Keys;
-use query::{Order, QueryError, page_json, parse_order, parse_page, parse_params, parse_search, parse_sort};
+use events::{AdminEvent, Hub};
+use query::{Order, QueryError, page_json, param_str, parse_order, parse_page, parse_params, parse_search, parse_sort};
 use users::{CreateUserInput, DEFAULT_USER_SORT, USER_SORTS, UpdateUserInput, UserError};
 
 /// Maximum JSON request body size accepted under `/sonus/v1` (64 KiB).
@@ -83,6 +96,14 @@ pub struct Setup {
     pub enable_user_editing: bool,
     /// When present, deleted users' active Connect v2 connections are closed immediately.
     pub connect: Option<Connect>,
+    /// Scan control (`scan.rs`): Navidrome's scanner in phase 6. None: the scan routes answer 503.
+    pub scan: Option<Arc<dyn ScanController>>,
+    /// What is playing now (the library's memory). None: nothing plays.
+    pub now_playing: Option<Arc<NowPlaying>>,
+    /// Navidrome's `DataFolder`: uploaded images live under it (`artwork/…`).
+    pub data_folder: PathBuf,
+    /// What the overview and the settings page say beyond the database.
+    pub facts: system::Facts,
 }
 
 pub struct Admin {
@@ -98,6 +119,11 @@ pub struct Admin {
     frame_options: HeaderValue,
     enable_user_editing: bool,
     connect: Option<Connect>,
+    scan: Option<Arc<dyn ScanController>>,
+    now_playing: Option<Arc<NowPlaying>>,
+    data_folder: PathBuf,
+    facts: system::Facts,
+    hub: Arc<Hub>,
 }
 
 /// A request under `/sonus/v1`.
@@ -137,6 +163,24 @@ enum Route {
     UserPatch(String),
     UserPassword(String),
     UserDelete(String),
+    LibraryGet,
+    LibraryPatch,
+    ScanGet,
+    ScanStart,
+    MissingList,
+    MissingDelete(String),
+    MissingDeleteMany,
+    PlayersList,
+    PlayerPatch(String),
+    PlayerDelete(String),
+    PlaylistsList,
+    PlaylistPatch(String),
+    PlaylistDelete(String),
+    PlaylistExport(String),
+    NowPlaying,
+    System,
+    Config,
+    Events,
 }
 
 impl Route {
@@ -144,21 +188,55 @@ impl Route {
         match self {
             Route::Bootstrap => Access::Public,
             Route::MeGet | Route::MePatch | Route::MePassword => Access::SignedIn,
-            Route::UsersList | Route::UsersCreate | Route::UserGet(_) | Route::UserPatch(_) | Route::UserPassword(_) | Route::UserDelete(_) => Access::Admin,
+            // anyone's own players; an admin's every player
+            Route::PlayersList | Route::PlayerPatch(_) | Route::PlayerDelete(_) => Access::SignedIn,
+            _ => Access::Admin,
         }
     }
 
     fn rate_kind(&self) -> RateKind {
         match self {
-            Route::Bootstrap | Route::MeGet | Route::UsersList | Route::UserGet(_) => RateKind::Read,
+            Route::Bootstrap
+            | Route::MeGet
+            | Route::UsersList
+            | Route::UserGet(_)
+            | Route::LibraryGet
+            | Route::ScanGet
+            | Route::MissingList
+            | Route::PlayersList
+            | Route::PlaylistsList
+            | Route::PlaylistExport(_)
+            | Route::NowPlaying
+            | Route::System
+            | Route::Config
+            | Route::Events => RateKind::Read,
             Route::MePassword => RateKind::Password,
-            Route::MePatch | Route::UsersCreate | Route::UserPatch(_) | Route::UserPassword(_) | Route::UserDelete(_) => RateKind::Write,
+            _ => RateKind::Write,
         }
     }
 
-    /// Routes whose body is read: all but `DELETE` need one; a `DELETE` may carry `{ code }`.
+    /// Routes whose body is read: all but `DELETE` need one; a user's `DELETE` may carry `{ code }`; a scan's body is
+    /// optional.
     fn reads_body(&self) -> bool {
-        matches!(self, Route::MePatch | Route::MePassword | Route::UsersCreate | Route::UserPatch(_) | Route::UserPassword(_) | Route::UserDelete(_))
+        matches!(
+            self,
+            Route::MePatch
+                | Route::MePassword
+                | Route::UsersCreate
+                | Route::UserPatch(_)
+                | Route::UserPassword(_)
+                | Route::UserDelete(_)
+                | Route::LibraryPatch
+                | Route::ScanStart
+                | Route::MissingDeleteMany
+                | Route::PlayerPatch(_)
+                | Route::PlaylistPatch(_)
+        )
+    }
+
+    /// Routes answered with async work (scan control, the event stream) rather than on a blocking thread.
+    fn is_async(&self) -> bool {
+        matches!(self, Route::ScanGet | Route::ScanStart | Route::System | Route::Events)
     }
 }
 
@@ -198,13 +276,25 @@ fn decode_segment(raw: &str) -> Option<String> {
 
 fn route(method: &Method, path: &str) -> Result<Route, Miss> {
     type Literal = (&'static str, &'static str, fn() -> Route);
-    const LITERAL: [Literal; 6] = [
+    const LITERAL: [Literal; 18] = [
         ("GET", "/bootstrap", || Route::Bootstrap),
         ("GET", "/me", || Route::MeGet),
         ("PATCH", "/me", || Route::MePatch),
         ("PUT", "/me/password", || Route::MePassword),
         ("GET", "/users", || Route::UsersList),
         ("POST", "/users", || Route::UsersCreate),
+        ("GET", "/library", || Route::LibraryGet),
+        ("PATCH", "/library", || Route::LibraryPatch),
+        ("GET", "/scan", || Route::ScanGet),
+        ("POST", "/scan", || Route::ScanStart),
+        ("GET", "/missing", || Route::MissingList),
+        ("POST", "/missing/delete", || Route::MissingDeleteMany),
+        ("GET", "/players", || Route::PlayersList),
+        ("GET", "/playlists", || Route::PlaylistsList),
+        ("GET", "/now-playing", || Route::NowPlaying),
+        ("GET", "/system", || Route::System),
+        ("GET", "/config", || Route::Config),
+        ("GET", "/events", || Route::Events),
     ];
     if let Some((_, _, make)) = LITERAL.iter().find(|(m, p, _)| *m == method.as_str() && *p == path) {
         return Ok(make());
@@ -219,6 +309,24 @@ fn route(method: &Method, path: &str) -> Result<Route, Miss> {
         },
         ["users", raw_id, "password"] => match decode_segment(raw_id) {
             Some(id) => vec![("PUT", Route::UserPassword(id))],
+            None => Vec::new(),
+        },
+        // `/missing/delete` is the literal above (POST); another method there is a 405, not a file's id
+        ["missing", "delete"] => Vec::new(),
+        ["missing", raw_id] => match decode_segment(raw_id) {
+            Some(id) => vec![("DELETE", Route::MissingDelete(id))],
+            None => Vec::new(),
+        },
+        ["players", raw_id] => match decode_segment(raw_id) {
+            Some(id) => vec![("PATCH", Route::PlayerPatch(id.clone())), ("DELETE", Route::PlayerDelete(id))],
+            None => Vec::new(),
+        },
+        ["playlists", raw_id] => match decode_segment(raw_id) {
+            Some(id) => vec![("PATCH", Route::PlaylistPatch(id.clone())), ("DELETE", Route::PlaylistDelete(id))],
+            None => Vec::new(),
+        },
+        ["playlists", raw_id, "export"] => match decode_segment(raw_id) {
+            Some(id) => vec![("GET", Route::PlaylistExport(id))],
             None => Vec::new(),
         },
         _ => Vec::new(),
@@ -293,28 +401,41 @@ async fn read_body(headers: &HeaderMap, body: Incoming) -> BodyRead {
 struct Reply {
     status: StatusCode,
     body: Option<Value>,
+    /// A body that is not JSON (a playlist's M3U8).
+    raw: Option<Raw>,
     renewed_token: Option<String>,
     allow: Option<Vec<&'static str>>,
 }
 
+struct Raw {
+    bytes: Bytes,
+    content_type: &'static str,
+    /// `Content-Disposition`.
+    disposition: Option<String>,
+}
+
 fn ok(body: Value) -> Reply {
-    Reply { status: StatusCode::OK, body: Some(body), renewed_token: None, allow: None }
+    Reply { status: StatusCode::OK, body: Some(body), raw: None, renewed_token: None, allow: None }
 }
 
 fn created(body: Value) -> Reply {
-    Reply { status: StatusCode::CREATED, body: Some(body), renewed_token: None, allow: None }
+    Reply { status: StatusCode::CREATED, body: Some(body), raw: None, renewed_token: None, allow: None }
+}
+
+fn accepted(body: Value) -> Reply {
+    Reply { status: StatusCode::ACCEPTED, body: Some(body), raw: None, renewed_token: None, allow: None }
 }
 
 fn no_content() -> Reply {
-    Reply { status: StatusCode::NO_CONTENT, body: None, renewed_token: None, allow: None }
+    Reply { status: StatusCode::NO_CONTENT, body: None, raw: None, renewed_token: None, allow: None }
 }
 
 fn err(status: StatusCode, code: &'static str, message: impl Into<String>) -> Reply {
-    Reply { status, body: Some(json!({ "error": message.into(), "code": code })), renewed_token: None, allow: None }
+    Reply { status, body: Some(json!({ "error": message.into(), "code": code })), raw: None, renewed_token: None, allow: None }
 }
 
 fn field_err(status: StatusCode, code: &'static str, field: &'static str, message: impl Into<String>) -> Reply {
-    Reply { status, body: Some(json!({ "error": message.into(), "code": code, "field": field })), renewed_token: None, allow: None }
+    Reply { status, body: Some(json!({ "error": message.into(), "code": code, "field": field })), raw: None, renewed_token: None, allow: None }
 }
 
 /// A refused code: 403 with `twoFactor` (where `/auth` answers 401: the web client takes a 401 from `/sonus/v1` for a
@@ -324,6 +445,7 @@ fn code_err(refusal: OwnCodeRefusal) -> Reply {
     let two_factor = |code: &'static str, message: &str| Reply {
         status: StatusCode::FORBIDDEN,
         body: Some(json!({ "error": message, "code": code, "twoFactor": "code" })),
+        raw: None,
         renewed_token: None,
         allow: None,
     };
@@ -359,6 +481,114 @@ fn user_err(e: UserError) -> Reply {
             err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error")
         }
     }
+}
+
+/// Why a step 2 route refused or failed.
+#[derive(Debug)]
+pub enum Fault {
+    Validation(&'static str, String),
+    NotFound(&'static str),
+    Forbidden(&'static str, String),
+    Conflict(&'static str, String),
+    Db(DbError),
+}
+
+impl From<DbError> for Fault {
+    fn from(e: DbError) -> Self {
+        Fault::Db(e)
+    }
+}
+
+fn fault_err(f: Fault) -> Reply {
+    match f {
+        Fault::Validation(field, message) => field_err(StatusCode::BAD_REQUEST, "validation_failed", field, message),
+        Fault::NotFound(message) => err(StatusCode::NOT_FOUND, "not_found", message),
+        Fault::Forbidden(code, message) => err(StatusCode::FORBIDDEN, code, message),
+        Fault::Conflict(code, message) => err(StatusCode::CONFLICT, code, message),
+        Fault::Db(e) => {
+            error!(error = %e, "/sonus/v1 database error");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error")
+        }
+    }
+}
+
+fn scan_err(e: ScanError) -> Reply {
+    match e {
+        ScanError::AlreadyRunning => err(StatusCode::CONFLICT, "scan_in_progress", "A scan is already running"),
+        ScanError::Unavailable(why) => {
+            warn!(why, "/sonus/v1 scan control unavailable");
+            err(StatusCode::SERVICE_UNAVAILABLE, "upstream_unavailable", "The scanner is not available now; try again shortly")
+        }
+        ScanError::Internal(why) => {
+            error!(why, "/sonus/v1 scan control failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error")
+        }
+        ScanError::InvalidTarget(why) => field_err(StatusCode::BAD_REQUEST, "invalid_request", "targets", format!("Invalid target parameter: {why}")),
+        ScanError::UnknownLibrary(id) => err(StatusCode::NOT_FOUND, "not_found", format!("Library with ID {id} not found")),
+    }
+}
+
+/// Refuses a body field the route does not take (an id, a path, a transcoding: never written from here).
+fn only_keys(map: &Map<String, Value>, allowed: &[&str]) -> Result<(), Reply> {
+    match map.keys().find(|key| !allowed.contains(&key.as_str())) {
+        Some(key) => Err(err(StatusCode::BAD_REQUEST, "validation_failed", format!("Unknown or read-only field '{key}'"))),
+        None => Ok(()),
+    }
+}
+
+/// Most missing files one `POST /missing/delete` may name.
+const MAX_MISSING_IDS: usize = 500;
+
+/// Most targets one scan request may name.
+const MAX_SCAN_TARGETS: usize = 100;
+
+/// A scan request's `targets`: `[{ libraryId, folderPath }]`, as Subsonic's `target=<libraryId>:<folderPath>`; the
+/// path relative to the library (no leading separator, no `..`, no control characters).
+fn scan_targets(map: &Map<String, Value>) -> Result<Vec<ScanTarget>, Reply> {
+    let bad = |message: String| field_err(StatusCode::BAD_REQUEST, "validation_failed", "targets", message);
+    let list = match map.get("targets") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err(bad("targets must be a list".into())),
+    };
+    if list.len() > MAX_SCAN_TARGETS {
+        return Err(bad(format!("At most {MAX_SCAN_TARGETS} targets")));
+    }
+    let mut targets = Vec::with_capacity(list.len());
+    for item in list {
+        let Value::Object(target) = item else { return Err(bad("Each target is an object { libraryId, folderPath }".into())) };
+        if target.keys().any(|k| k != "libraryId" && k != "folderPath") {
+            return Err(bad("A target has libraryId and folderPath only".into()));
+        }
+        let library_id = target.get("libraryId").and_then(Value::as_i64).filter(|id| *id > 0).ok_or_else(|| bad("libraryId must be a whole number above 0".into()))?;
+        let folder_path = match target.get("folderPath") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(path)) => path.clone(),
+            Some(_) => return Err(bad("folderPath must be a string".into())),
+        };
+        let escapes = folder_path.split(['/', '\\']).any(|part| part == "..");
+        // an absolute path (`/x`, `\x`, a Windows drive `C:`) or one that climbs out of the library
+        if folder_path.starts_with(['/', '\\']) || folder_path.as_bytes().get(1) == Some(&b':') || escapes {
+            return Err(bad("folderPath is a folder inside the library: no leading separator, no '..'".into()));
+        }
+        if folder_path.chars().any(char::is_control) || folder_path.chars().count() > 4096 {
+            return Err(bad("folderPath must have no control characters and at most 4096 characters".into()));
+        }
+        targets.push(ScanTarget { library_id, folder_path });
+    }
+    Ok(targets)
+}
+
+/// The admin a route is for (the router lets only signed-in admins through to these).
+fn admin_of(actor: &Option<User>) -> &User {
+    actor.as_ref().expect("an authenticated caller")
+}
+
+/// What the checks every route goes through found: who calls, the token's audience, the rate limit's verdict.
+struct Admitted {
+    actor: Option<User>,
+    audience: Vec<String>,
+    rate: Option<Verdict>,
 }
 
 struct Sent {
@@ -425,6 +655,11 @@ impl Admin {
             frame_options: HeaderValue::from_str(&setup.frame_options).unwrap_or(HeaderValue::from_static("DENY")),
             enable_user_editing: setup.enable_user_editing,
             connect: setup.connect,
+            scan: setup.scan,
+            now_playing: setup.now_playing,
+            data_folder: setup.data_folder,
+            facts: setup.facts,
+            hub: Arc::new(Hub::default()),
         }
     }
 
@@ -491,6 +726,9 @@ impl Admin {
             address: crate::subsonic::limiter_address(request.client),
             body: body_bytes,
         };
+        if found.is_async() {
+            return self.answer_async(found, sent, request.headers).await;
+        }
         let admin = self.clone();
         let (reply, rate) = match tokio::task::spawn_blocking(move || admin.answer(found, &sent)).await {
             Ok(answered) => answered,
@@ -499,23 +737,24 @@ impl Admin {
         self.respond(reply, rate, request.headers)
     }
 
-    fn answer(&self, found: Route, sent: &Sent) -> (Reply, Option<Verdict>) {
+    /// Steps 1 to 3 for every route: who calls, whether they may, the rate limit.
+    fn admit(&self, found: &Route, sent: &Sent) -> Result<Admitted, (Reply, Option<Verdict>)> {
         // 1. Authentication (the session token alone, live SQLite lookup, setup tokens rejected)
         let (actor, audience) = match found.access() {
             Access::Public => (None, Vec::new()),
             Access::SignedIn | Access::Admin => match self.authenticate(sent) {
                 Ok((user, claims)) => (Some(user), claims.audience),
-                Err(reply) => return (reply, None),
+                Err(reply) => return Err((reply, None)),
             },
         };
 
         // 2. Authorization (live `is_admin` from SQLite, never the JWT's stale `adm` claim)
         if found.access() == Access::Admin {
             let Some(user) = &actor else {
-                return (err(StatusCode::UNAUTHORIZED, "unauthenticated", "Authentication required"), None);
+                return Err((err(StatusCode::UNAUTHORIZED, "unauthenticated", "Authentication required"), None));
             };
             if !user.is_admin {
-                return (err(StatusCode::FORBIDDEN, "forbidden", "Admin privileges required"), None);
+                return Err((err(StatusCode::FORBIDDEN, "forbidden", "Admin privileges required"), None));
             }
         }
 
@@ -529,10 +768,18 @@ impl Admin {
         if let Some(limiter) = limiter {
             let verdict = limiter.hit(&sent.address);
             if verdict.limited {
-                return (err(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many requests; try again later"), Some(verdict));
+                return Err((err(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many requests; try again later"), Some(verdict)));
             }
             rate = Some(verdict);
         }
+        Ok(Admitted { actor, audience, rate })
+    }
+
+    fn answer(&self, found: Route, sent: &Sent) -> (Reply, Option<Verdict>) {
+        let Admitted { actor, audience, rate } = match self.admit(&found, sent) {
+            Ok(admitted) => admitted,
+            Err(refused) => return refused,
+        };
 
         // 4. Route dispatch
         let mut actor_for_renewal = actor.as_ref().map(|u| (u.id.clone(), u.user_name.clone(), u.is_admin, u.token_epoch));
@@ -556,6 +803,8 @@ impl Admin {
                 let user = actor.as_ref().expect("signed in");
                 match self.me_password(user, sent) {
                     Ok(new_epoch) => {
+                        // the user's admin streams were opened with a token this change revoked
+                        self.hub.send(AdminEvent::SessionRevoked { user_id: user.id.clone(), reason: "password_changed" });
                         if let Some(a) = &mut actor_for_renewal {
                             a.3 = new_epoch;
                         }
@@ -599,6 +848,22 @@ impl Admin {
                 let admin = actor.as_ref().expect("admin");
                 self.user_delete(admin, &id, sent)
             }
+            Route::LibraryGet => library::get_library(&self.db).map_or_else(fault_err, ok),
+            Route::LibraryPatch => self.library_patch(admin_of(&actor), sent),
+            Route::MissingList => self.missing_list(sent),
+            Route::MissingDelete(id) => self.missing_delete_one(admin_of(&actor), id),
+            Route::MissingDeleteMany => self.missing_delete_many(admin_of(&actor), sent),
+            Route::PlayersList => self.players_list(admin_of(&actor), sent),
+            Route::PlayerPatch(id) => self.player_patch(admin_of(&actor), &id, sent),
+            Route::PlayerDelete(id) => self.player_delete(admin_of(&actor), &id),
+            Route::PlaylistsList => self.playlists_list(sent),
+            Route::PlaylistPatch(id) => self.playlist_patch(admin_of(&actor), &id, sent),
+            Route::PlaylistDelete(id) => self.playlist_delete(admin_of(&actor), &id),
+            Route::PlaylistExport(id) => self.playlist_export(&id),
+            Route::NowPlaying => self.now_playing_list(),
+            Route::Config => ok(system::config(&self.facts)),
+            // answered by `answer_async`
+            Route::ScanGet | Route::ScanStart | Route::System | Route::Events => err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"),
         };
 
         // 5. Sliding session renewal, for the session token the request came with (step 1 took none other): its
@@ -771,6 +1036,7 @@ impl Admin {
         match users::create_user(&self.db, &self.keys, input, &actor.id, self.policy) {
             Ok(made) => {
                 info!(actor = %actor.user_name, created = %made.user.summary.user_name, admin = made.user.summary.is_admin, "admin created user");
+                self.hub.send(AdminEvent::Resource { resource: "users", action: "created", id: Some(made.user.summary.id.clone()) });
                 let mut body = Map::new();
                 body.insert("user".into(), made.user.to_json());
                 if let Some((code, expires_at)) = made.enrolment_code {
@@ -800,6 +1066,7 @@ impl Admin {
                 code_checked = true;
             }
         }
+        let demoting = input.is_admin == Some(false);
         let changed: Vec<&str> =
             [("userName", input.user_name.is_some()), ("name", input.name.is_some()), ("email", input.email.is_some()), ("isAdmin", input.is_admin.is_some())]
                 .into_iter()
@@ -815,6 +1082,10 @@ impl Admin {
         }
         .map_err(user_err)?;
         info!(actor = %actor.user_name, target_id, fields = ?changed, "admin updated user");
+        self.hub.send(AdminEvent::Resource { resource: "users", action: "updated", id: Some(target_id.to_string()) });
+        if demoting {
+            self.hub.send(AdminEvent::SessionRevoked { user_id: target_id.to_string(), reason: "demoted" });
+        }
         Ok(res)
     }
 
@@ -830,6 +1101,8 @@ impl Admin {
         self.require_code(actor, sent, Some(&map))?;
         users::reset_user_password(&self.db, &self.keys, target_id, &actor.id, &new_pw).map_err(user_err)?;
         info!(actor = %actor.user_name, target_id, "admin reset user password");
+        self.hub.send(AdminEvent::Resource { resource: "users", action: "updated", id: Some(target_id.to_string()) });
+        self.hub.send(AdminEvent::SessionRevoked { user_id: target_id.to_string(), reason: "password_changed" });
         Ok(())
     }
 
@@ -851,10 +1124,444 @@ impl Admin {
                     connect.disconnect_user(target_id);
                 }
                 info!(actor = %actor.user_name, target_id, "admin deleted user");
+                self.hub.send(AdminEvent::Resource { resource: "users", action: "deleted", id: Some(target_id.to_string()) });
+                self.hub.send(AdminEvent::SessionRevoked { user_id: target_id.to_string(), reason: "deleted" });
                 no_content()
             }
             Err(e) => user_err(e),
         }
+    }
+
+    // ------------------------------------------------------------ step 2: async routes
+
+    /// The routes with async work: scan control (it asks Navidrome), the overview (it says how scanning goes) and the
+    /// event stream. The checks are the same as every route's, on a blocking thread.
+    async fn answer_async(self: &Arc<Self>, found: Route, sent: Sent, headers: &HeaderMap) -> Response<Body> {
+        let admin = self.clone();
+        let checked = tokio::task::spawn_blocking(move || {
+            let admitted = admin.admit(&found, &sent);
+            (found, sent, admitted)
+        })
+        .await;
+        let (found, sent, admitted) = match checked {
+            Ok(checked) => checked,
+            Err(_) => return self.respond(err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"), None, headers),
+        };
+        let admitted = match admitted {
+            Ok(admitted) => admitted,
+            Err((reply, rate)) => return self.respond(reply, rate, headers),
+        };
+        let mut reply = match found {
+            Route::Events => return self.events(admitted, headers),
+            Route::ScanGet => self.scan_get().await,
+            Route::ScanStart => self.scan_start(admin_of(&admitted.actor), &sent).await,
+            Route::System => self.system().await,
+            _ => err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"),
+        };
+        reply.renewed_token = admitted.actor.as_ref().map(|u| self.sign_session(&u.id, &u.user_name, u.is_admin, u.token_epoch, &admitted.audience));
+        self.respond(reply, admitted.rate, headers)
+    }
+
+    async fn scan_get(&self) -> Reply {
+        let Some(scan) = &self.scan else { return err(StatusCode::SERVICE_UNAVAILABLE, "upstream_unavailable", "Scan control is not available") };
+        match scan.status().await {
+            Ok(status) => ok(serde_json::to_value(status).unwrap_or(Value::Null)),
+            Err(e) => scan_err(e),
+        }
+    }
+
+    /// `POST /scan`: `{ full?, targets? }`, quick and everything by default; 202 with the status once started.
+    async fn scan_start(&self, actor: &User, sent: &Sent) -> Reply {
+        let Some(scan) = &self.scan else { return err(StatusCode::SERVICE_UNAVAILABLE, "upstream_unavailable", "Scan control is not available") };
+        let map = match sent.optional_json_object() {
+            Ok(map) => map.unwrap_or_default(),
+            Err(reply) => return reply,
+        };
+        if let Err(reply) = only_keys(&map, &["full", "targets"]) {
+            return reply;
+        }
+        let full = match opt_bool(&map, "full") {
+            Ok(full) => full.unwrap_or(false),
+            Err(reply) => return reply,
+        };
+        let targets = match scan_targets(&map) {
+            Ok(targets) => targets,
+            Err(reply) => return reply,
+        };
+        // the caller must see each target's library before `start` (the contract): an admin sees every library there is
+        let mut ids: Vec<i64> = targets.iter().map(|t| t.library_id).collect();
+        ids.dedup();
+        if !ids.is_empty() {
+            let db = self.db.clone();
+            let known = tokio::task::spawn_blocking(move || {
+                db.read_blocking(|conn| {
+                    let mut statement = conn.prepare("SELECT EXISTS(SELECT 1 FROM library WHERE id = ?1)")?;
+                    ids.iter().map(|id| statement.query_row([id], |r| r.get::<_, bool>(0)).map(|there| (*id, there))).collect::<rusqlite::Result<Vec<_>>>()
+                })
+            })
+            .await;
+            match known {
+                Ok(Ok(known)) => {
+                    if let Some((id, _)) = known.into_iter().find(|(_, there)| !there) {
+                        return scan_err(ScanError::UnknownLibrary(id));
+                    }
+                }
+                _ => return err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"),
+            }
+        }
+        let count = targets.len();
+        let request = ScanRequest { kind: if full { ScanKind::Full } else { ScanKind::Quick }, targets, requested_by: Some(actor.user_name.clone()) };
+        match scan.start(request).await {
+            Ok(status) => {
+                info!(actor = %actor.user_name, full, targets = count, "admin started a scan");
+                accepted(serde_json::to_value(status).unwrap_or(Value::Null))
+            }
+            Err(e) => scan_err(e),
+        }
+    }
+
+    /// `GET /system`: the overview.
+    async fn system(&self) -> Reply {
+        let scan = match &self.scan {
+            Some(scan) => scan.status().await.ok().and_then(|s| serde_json::to_value(s).ok()).unwrap_or(Value::Null),
+            None => Value::Null,
+        };
+        let db = self.db.clone();
+        let counted = tokio::task::spawn_blocking(move || Ok::<_, Fault>((system::stats(&db)?, system::transcodings(&db)?))).await;
+        let (stats, transcodings) = match counted {
+            Ok(Ok(counted)) => counted,
+            Ok(Err(fault)) => return fault_err(fault),
+            Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"),
+        };
+        ok(json!({
+            "version": crate::version(),
+            "uptimeSeconds": self.facts.started.elapsed().as_secs(),
+            // the Rust gateway in front of the frozen Navidrome (phase 6)
+            "mode": "gateway",
+            "legacyRetired": false,
+            "webServing": false,
+            "stats": stats,
+            "scan": scan,
+            "transcodings": transcodings,
+            "mirror": { "enabled": self.facts.mirror_enabled },
+            "renditions": { "enabled": self.facts.renditions_enabled },
+            "twoFactorMode": system::two_factor_str(self.facts.two_factor),
+        }))
+    }
+
+    /// `GET /events`: the admin event stream, when the user and the server have room for one more.
+    fn events(&self, admitted: Admitted, headers: &HeaderMap) -> Response<Body> {
+        let actor = admin_of(&admitted.actor);
+        let Some(slot) = self.hub.open(&actor.id) else {
+            return self.respond(err(StatusCode::TOO_MANY_REQUESTS, "too_many_streams", "Too many open event streams"), admitted.rate, headers);
+        };
+        let sources = events::Sources {
+            hub: self.hub.clone(),
+            db: self.db.clone(),
+            scan: self.scan.clone(),
+            now_playing: self.now_playing.clone(),
+            version: crate::version(),
+        };
+        let body = events::stream(sources, events::Watcher { user_id: actor.id.clone(), token_epoch: actor.token_epoch }, slot);
+        let mut response = Response::new(body.boxed());
+        let h = response.headers_mut();
+        self.common_headers(h, headers);
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8"));
+        // no-store (every `/sonus/v1` answer) and no-transform (no proxy compresses or buffers the stream)
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store, no-transform"));
+        h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+        let renewed = self.sign_session(&actor.id, &actor.user_name, actor.is_admin, actor.token_epoch, &admitted.audience);
+        if let Ok(value) = HeaderValue::from_str(&renewed) {
+            h.insert("x-nd-authorization", value);
+        }
+        info!(user = %actor.user_name, "admin event stream opened");
+        response
+    }
+
+    // ------------------------------------------------------------ step 2: library, missing files
+
+    fn library_patch(&self, actor: &User, sent: &Sent) -> Reply {
+        let map = match sent.json_object() {
+            Ok(map) => map,
+            Err(reply) => return reply,
+        };
+        if let Err(reply) = only_keys(&map, &["name"]) {
+            return reply;
+        }
+        let name = match req_str(&map, "name") {
+            Ok(name) => name,
+            Err(reply) => return reply,
+        };
+        match library::rename_library(&self.db, &name) {
+            Ok(library) => {
+                info!(actor = %actor.user_name, fields = ?["name"], "admin renamed the library");
+                self.hub.send(AdminEvent::Resource { resource: "library", action: "updated", id: library["id"].as_i64().map(|id| id.to_string()) });
+                self.hub.send(AdminEvent::LibraryUpdated);
+                ok(library)
+            }
+            Err(fault) => fault_err(fault),
+        }
+    }
+
+    fn missing_list(&self, sent: &Sent) -> Reply {
+        let listed = (|| {
+            let params = parse_params(sent.query.as_deref())?;
+            Ok::<_, QueryError>((
+                parse_page(&params)?,
+                parse_sort(&params, library::MISSING_SORTS, library::DEFAULT_MISSING_SORT)?,
+                parse_order(&params, Order::Asc)?,
+                parse_search(&params)?,
+            ))
+        })();
+        let (page, sort, order, q) = match listed {
+            Ok(listed) => listed,
+            Err(e) => return query_err(e),
+        };
+        match library::list_missing(&self.db, page, sort, order, q.as_deref()) {
+            Ok((items, total)) => ok(page_json(items, total, page)),
+            Err(fault) => fault_err(fault),
+        }
+    }
+
+    /// Deletes missing files (`ids`, or every one when None), then Go's GC; the stats are refreshed in the
+    /// background, as Go does (`core/maintenance.go` `deleteMissing`). Ok: how many were deleted.
+    fn delete_missing(&self, actor: &User, ids: Option<Vec<String>>) -> Result<u64, Reply> {
+        let deleted = maintenance::delete_missing(&self.db, ids.as_deref(), &self.data_folder).map_err(|e| fault_err(Fault::Db(e)))?;
+        if deleted.deleted > 0 {
+            let (db, albums) = (self.db.clone(), deleted.album_ids);
+            let refresh = move || maintenance::refresh_stats(&db, &albums);
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => drop(runtime.spawn_blocking(refresh)),
+                Err(_) => drop(std::thread::spawn(refresh)),
+            }
+            info!(actor = %actor.user_name, deleted = deleted.deleted, all = ids.is_none(), "admin deleted missing files");
+            let id = ids.filter(|ids| ids.len() == 1).and_then(|mut ids| ids.pop());
+            self.hub.send(AdminEvent::Resource { resource: "missing", action: "deleted", id });
+            self.hub.send(AdminEvent::LibraryUpdated);
+        }
+        Ok(deleted.deleted)
+    }
+
+    /// `DELETE /missing/{id}`: 404 when it is not a missing file.
+    fn missing_delete_one(&self, actor: &User, id: String) -> Reply {
+        match self.delete_missing(actor, Some(vec![id])) {
+            Ok(0) => err(StatusCode::NOT_FOUND, "not_found", "Missing file not found"),
+            Ok(_) => no_content(),
+            Err(reply) => reply,
+        }
+    }
+
+    /// `POST /missing/delete`: `{ all: true }` or `{ ids: [...] }` (at most 500), answered with how many went.
+    fn missing_delete_many(&self, actor: &User, sent: &Sent) -> Reply {
+        let map = match sent.json_object() {
+            Ok(map) => map,
+            Err(reply) => return reply,
+        };
+        if let Err(reply) = only_keys(&map, &["all", "ids"]) {
+            return reply;
+        }
+        let all = match opt_bool(&map, "all") {
+            Ok(all) => all.unwrap_or(false),
+            Err(reply) => return reply,
+        };
+        let ids = match map.get("ids") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(list)) => {
+                if list.len() > MAX_MISSING_IDS {
+                    return field_err(StatusCode::BAD_REQUEST, "validation_failed", "ids", format!("At most {MAX_MISSING_IDS} ids at a time"));
+                }
+                let mut ids = Vec::with_capacity(list.len());
+                for item in list {
+                    match item {
+                        Value::String(id) if !id.is_empty() && id.len() <= 255 => ids.push(id.clone()),
+                        _ => return field_err(StatusCode::BAD_REQUEST, "validation_failed", "ids", "ids are non-empty strings"),
+                    }
+                }
+                ids.sort();
+                ids.dedup();
+                Some(ids)
+            }
+            Some(_) => return field_err(StatusCode::BAD_REQUEST, "validation_failed", "ids", "ids must be a list"),
+        };
+        let which = match (all, ids) {
+            (true, None) => None,
+            (false, Some(ids)) if !ids.is_empty() => Some(ids),
+            _ => return err(StatusCode::BAD_REQUEST, "validation_failed", "Send { \"all\": true } or { \"ids\": [...] }"),
+        };
+        match self.delete_missing(actor, which) {
+            Ok(deleted) => ok(json!({ "deleted": deleted })),
+            Err(reply) => reply,
+        }
+    }
+
+    // ------------------------------------------------------------ step 2: players
+
+    fn players_list(&self, actor: &User, sent: &Sent) -> Reply {
+        let listed = (|| {
+            let params = parse_params(sent.query.as_deref())?;
+            let sorted = param_str(&params, "sort")?.is_some();
+            let user_id = param_str(&params, "userId")?.filter(|id| !id.is_empty()).map(str::to_string);
+            Ok::<_, QueryError>((
+                parse_page(&params)?,
+                parse_sort(&params, players::PLAYER_SORTS, players::DEFAULT_PLAYER_SORT)?,
+                // without `sort`, the most recently seen first
+                parse_order(&params, if sorted { Order::Asc } else { Order::Desc })?,
+                parse_search(&params)?,
+                user_id,
+            ))
+        })();
+        let (page, sort, order, q, user_id) = match listed {
+            Ok(listed) => listed,
+            Err(e) => return query_err(e),
+        };
+        let viewer = players::Viewer { user_id: &actor.id, is_admin: actor.is_admin };
+        match players::list_players(&self.db, &viewer, user_id.as_deref(), page, sort, order, q.as_deref()) {
+            Ok((items, total)) => ok(page_json(items, total, page)),
+            Err(fault) => fault_err(fault),
+        }
+    }
+
+    /// `PATCH /players/{id}`: `{ name?, reportRealPath?, clearTranscoding? }` (decision 4: a transcoding is cleared,
+    /// never set).
+    fn player_patch(&self, actor: &User, id: &str, sent: &Sent) -> Reply {
+        let map = match sent.json_object() {
+            Ok(map) => map,
+            Err(reply) => return reply,
+        };
+        if let Err(reply) = only_keys(&map, &["name", "reportRealPath", "clearTranscoding"]) {
+            return reply;
+        }
+        let change = (|| {
+            Ok::<_, Reply>(players::PlayerChange {
+                name: opt_str(&map, "name")?,
+                report_real_path: opt_bool(&map, "reportRealPath")?,
+                clear_transcoding: opt_bool(&map, "clearTranscoding")?.unwrap_or(false),
+            })
+        })();
+        let change = match change {
+            Ok(change) => change,
+            Err(reply) => return reply,
+        };
+        let fields = change.fields();
+        let viewer = players::Viewer { user_id: &actor.id, is_admin: actor.is_admin };
+        match players::update_player(&self.db, &viewer, id, change) {
+            Ok(player) => {
+                info!(actor = %actor.user_name, player_id = id, fields = ?fields, "player updated");
+                self.hub.send(AdminEvent::Resource { resource: "players", action: "updated", id: Some(id.to_string()) });
+                ok(player)
+            }
+            Err(fault) => fault_err(fault),
+        }
+    }
+
+    fn player_delete(&self, actor: &User, id: &str) -> Reply {
+        let viewer = players::Viewer { user_id: &actor.id, is_admin: actor.is_admin };
+        match players::delete_player(&self.db, &viewer, id) {
+            Ok(()) => {
+                info!(actor = %actor.user_name, player_id = id, "player deleted");
+                self.hub.send(AdminEvent::Resource { resource: "players", action: "deleted", id: Some(id.to_string()) });
+                no_content()
+            }
+            Err(fault) => fault_err(fault),
+        }
+    }
+
+    // ------------------------------------------------------------ step 2: playlists
+
+    fn playlists_list(&self, sent: &Sent) -> Reply {
+        let listed = (|| {
+            let params = parse_params(sent.query.as_deref())?;
+            let owner_id = param_str(&params, "ownerId")?.filter(|id| !id.is_empty()).map(str::to_string);
+            let synced = match param_str(&params, "synced")? {
+                None | Some("") => None,
+                Some(text) if text.eq_ignore_ascii_case("true") => Some(true),
+                Some(text) if text.eq_ignore_ascii_case("false") => Some(false),
+                Some(_) => return Err(QueryError { field: "synced", message: "synced must be true or false".into() }),
+            };
+            Ok::<_, QueryError>((
+                parse_page(&params)?,
+                parse_sort(&params, playlists::PLAYLIST_SORTS, playlists::DEFAULT_PLAYLIST_SORT)?,
+                parse_order(&params, Order::Asc)?,
+                parse_search(&params)?,
+                playlists::PlaylistFilter { owner_id, synced },
+            ))
+        })();
+        let (page, sort, order, q, filter) = match listed {
+            Ok(listed) => listed,
+            Err(e) => return query_err(e),
+        };
+        match playlists::list_playlists(&self.db, &filter, page, sort, order, q.as_deref()) {
+            Ok((items, total)) => ok(page_json(items, total, page)),
+            Err(fault) => fault_err(fault),
+        }
+    }
+
+    /// `PATCH /playlists/{id}`: `{ name?, comment?, public?, sync?, ownerId? }`.
+    fn playlist_patch(&self, actor: &User, id: &str, sent: &Sent) -> Reply {
+        let map = match sent.json_object() {
+            Ok(map) => map,
+            Err(reply) => return reply,
+        };
+        if let Err(reply) = only_keys(&map, &["name", "comment", "public", "sync", "ownerId"]) {
+            return reply;
+        }
+        let change = (|| {
+            Ok::<_, Reply>(playlists::PlaylistChange {
+                name: opt_str(&map, "name")?,
+                comment: opt_str(&map, "comment")?,
+                public: opt_bool(&map, "public")?,
+                sync: opt_bool(&map, "sync")?,
+                owner_id: opt_str(&map, "ownerId")?,
+            })
+        })();
+        let change = match change {
+            Ok(change) => change,
+            Err(reply) => return reply,
+        };
+        let fields = change.fields();
+        match playlists::update_playlist(&self.db, id, change) {
+            Ok(playlist) => {
+                info!(actor = %actor.user_name, playlist_id = id, fields = ?fields, "admin updated playlist");
+                self.hub.send(AdminEvent::Resource { resource: "playlists", action: "updated", id: Some(id.to_string()) });
+                ok(playlist)
+            }
+            Err(fault) => fault_err(fault),
+        }
+    }
+
+    fn playlist_delete(&self, actor: &User, id: &str) -> Reply {
+        match playlists::delete_playlist(&self.db, id, &self.data_folder) {
+            Ok(name) => {
+                info!(actor = %actor.user_name, playlist_id = id, playlist = %name, "admin deleted playlist");
+                self.hub.send(AdminEvent::Resource { resource: "playlists", action: "deleted", id: Some(id.to_string()) });
+                no_content()
+            }
+            Err(fault) => fault_err(fault),
+        }
+    }
+
+    fn playlist_export(&self, id: &str) -> Reply {
+        match playlists::export_playlist(&self.db, id) {
+            Ok(export) => Reply {
+                status: StatusCode::OK,
+                body: None,
+                raw: Some(Raw {
+                    bytes: Bytes::from(export.text),
+                    content_type: "audio/x-mpegurl; charset=utf-8",
+                    disposition: Some(export.content_disposition),
+                }),
+                renewed_token: None,
+                allow: None,
+            },
+            Err(fault) => fault_err(fault),
+        }
+    }
+
+    // ------------------------------------------------------------ step 2: now playing
+
+    fn now_playing_list(&self) -> Reply {
+        let Some(playing) = &self.now_playing else { return ok(json!({ "items": [] })) };
+        system::now_playing(&self.db, playing).map_or_else(fault_err, ok)
     }
 
     // ------------------------------------------------------------ HTTP responses
@@ -873,15 +1580,19 @@ impl Admin {
     }
 
     fn respond(&self, reply: Reply, rate: Option<Verdict>, request: &HeaderMap) -> Response<Body> {
-        let (bytes, is_json) = match &reply.body {
-            Some(body) => (Bytes::from(body.to_string()), true),
-            None => (Bytes::new(), false),
+        let (bytes, content_type, disposition) = match (reply.raw, &reply.body) {
+            (Some(raw), _) => (raw.bytes, Some(raw.content_type), raw.disposition),
+            (None, Some(body)) => (Bytes::from(body.to_string()), Some("application/json"), None),
+            (None, None) => (Bytes::new(), None, None),
         };
         let mut response = Response::new(full(bytes));
         *response.status_mut() = reply.status;
         let h = response.headers_mut();
-        if is_json {
-            h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(content_type) = content_type {
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        }
+        if let Some(value) = disposition.and_then(|d| HeaderValue::from_str(&d).ok()) {
+            h.insert(header::CONTENT_DISPOSITION, value);
         }
         if let Some(allowed) = reply.allow {
             for method in allowed {
@@ -943,6 +1654,59 @@ mod tests {
         assert_eq!(found("PUT", "/users/u1/password"), Ok(Route::UserPassword("u1".into())));
         assert_eq!(found("DELETE", "/users/u1"), Ok(Route::UserDelete("u1".into())));
         assert_eq!(found("GET", "/users/u%201"), Ok(Route::UserGet("u 1".into())));
+        // step 2
+        assert_eq!(found("GET", "/library"), Ok(Route::LibraryGet));
+        assert_eq!(found("PATCH", "/library"), Ok(Route::LibraryPatch));
+        assert_eq!(found("GET", "/scan"), Ok(Route::ScanGet));
+        assert_eq!(found("POST", "/scan"), Ok(Route::ScanStart));
+        assert_eq!(found("GET", "/missing"), Ok(Route::MissingList));
+        assert_eq!(found("DELETE", "/missing/m1"), Ok(Route::MissingDelete("m1".into())));
+        assert_eq!(found("POST", "/missing/delete"), Ok(Route::MissingDeleteMany));
+        assert_eq!(found("GET", "/players"), Ok(Route::PlayersList));
+        assert_eq!(found("PATCH", "/players/p1"), Ok(Route::PlayerPatch("p1".into())));
+        assert_eq!(found("DELETE", "/players/p1"), Ok(Route::PlayerDelete("p1".into())));
+        assert_eq!(found("GET", "/playlists"), Ok(Route::PlaylistsList));
+        assert_eq!(found("PATCH", "/playlists/pl1"), Ok(Route::PlaylistPatch("pl1".into())));
+        assert_eq!(found("DELETE", "/playlists/pl1"), Ok(Route::PlaylistDelete("pl1".into())));
+        assert_eq!(found("GET", "/playlists/pl1/export"), Ok(Route::PlaylistExport("pl1".into())));
+        assert_eq!(found("GET", "/now-playing"), Ok(Route::NowPlaying));
+        assert_eq!(found("GET", "/system"), Ok(Route::System));
+        assert_eq!(found("GET", "/config"), Ok(Route::Config));
+        assert_eq!(found("GET", "/events"), Ok(Route::Events));
+    }
+
+    #[test]
+    fn step_2_routes_have_their_access_limits_and_bodies() {
+        let admin_only = [
+            Route::LibraryGet,
+            Route::LibraryPatch,
+            Route::ScanGet,
+            Route::ScanStart,
+            Route::MissingList,
+            Route::MissingDelete("x".into()),
+            Route::MissingDeleteMany,
+            Route::PlaylistsList,
+            Route::PlaylistPatch("x".into()),
+            Route::PlaylistDelete("x".into()),
+            Route::PlaylistExport("x".into()),
+            Route::NowPlaying,
+            Route::System,
+            Route::Config,
+            Route::Events,
+        ];
+        for route in &admin_only {
+            assert_eq!(route.access(), Access::Admin, "{route:?}");
+        }
+        for route in [Route::PlayersList, Route::PlayerPatch("x".into()), Route::PlayerDelete("x".into())] {
+            assert_eq!(route.access(), Access::SignedIn, "{route:?}");
+        }
+        for route in [Route::LibraryPatch, Route::ScanStart, Route::MissingDelete("x".into()), Route::MissingDeleteMany, Route::PlayerDelete("x".into())] {
+            assert_eq!(route.rate_kind(), RateKind::Write, "{route:?}");
+        }
+        for route in [Route::Events, Route::System, Route::PlaylistExport("x".into())] {
+            assert_eq!(route.rate_kind(), RateKind::Read, "{route:?}");
+        }
+        assert!(!Route::MissingDelete("x".into()).reads_body() && !Route::PlayerDelete("x".into()).reads_body());
     }
 
     #[test]
@@ -956,6 +1720,13 @@ mod tests {
         assert_eq!(found("DELETE", "/users"), Err(Miss::MethodNotAllowed(vec!["GET", "POST"])));
         assert_eq!(found("POST", "/users/u1"), Err(Miss::MethodNotAllowed(vec!["GET", "PATCH", "DELETE"])));
         assert_eq!(found("POST", "/users/u1/password"), Err(Miss::MethodNotAllowed(vec!["PUT"])));
+        assert_eq!(found("DELETE", "/missing/delete"), Err(Miss::MethodNotAllowed(vec!["POST"])), "not a file's id");
+        assert_eq!(found("GET", "/missing/m1"), Err(Miss::MethodNotAllowed(vec!["DELETE"])));
+        assert_eq!(found("POST", "/playlists/pl1/export"), Err(Miss::MethodNotAllowed(vec!["GET"])));
+        assert_eq!(found("GET", "/players/p1"), Err(Miss::MethodNotAllowed(vec!["PATCH", "DELETE"])));
+        for path in ["/missing/", "/playlists/a/b", "/playlists/a%2Fb/export", "/Library", "/scan/x", "/events/1"] {
+            assert_eq!(found("GET", path), Err(Miss::NotFound), "{path}");
+        }
     }
 
     #[test]

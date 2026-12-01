@@ -1,4 +1,5 @@
-//! Integration and security tests for `/sonus/v1` (phase 6 step 1: skeleton + bootstrap + me + user management).
+//! Integration and security tests for `/sonus/v1` (phase 6 step 1: skeleton + bootstrap + me + user management; step
+//! 2: library, scan control, missing files, players, playlists, now playing, the overview, the settings, events).
 //!
 //! Runs the real gateway with `/auth` and `/sonus/v1` against a SQLite database shaped as the frozen Navidrome
 //! leaves it, and a fake upstream Navidrome that must NEVER receive any `/sonus/v1` request.
@@ -7,22 +8,25 @@ mod common;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::database;
 use common::*;
 use hyper::body::Incoming;
-use hyper::header::{self, HeaderMap};
+use hyper::header::{self, HeaderMap, HeaderName};
 use hyper::{Method, Request, Response, StatusCode};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use sonus_server::admin::{self, Admin, MAX_BODY_BYTES};
 use sonus_server::auth::{self, Auth, totp};
-use sonus_server::config::TwoFactor;
+use sonus_server::admin::system::Facts;
+use sonus_server::config::{Seen, Source, TwoFactor};
 use sonus_server::db::Db;
 use sonus_server::jwt::{Claims, Signer};
+use sonus_server::library::playing::NowPlaying;
+use sonus_server::scan::{GoScanController, ScanController};
 use sonus_server::secrets::Keys;
 
 const KEY: &str = "admin-test-encryption-key";
@@ -68,6 +72,7 @@ struct World {
     base: &'static str,
     keys: Keys,
     signer: Signer,
+    scanner: Arc<FakeScanner>,
 }
 
 impl Drop for World {
@@ -78,6 +83,59 @@ impl Drop for World {
 
 static WORLDS: AtomicUsize = AtomicUsize::new(0);
 
+/// The gateway's secret header Navidrome takes the user from, as `GatewaySetup` names it.
+const USER_HEADER: &str = "x-sonus-user-0123456789abcdef";
+
+/// Navidrome's scanner as the fake Navidrome plays it: what `getScanStatus` answers, what was asked of it.
+#[derive(Default)]
+struct FakeScanner {
+    scanning: AtomicBool,
+    count: AtomicU64,
+    last_scan: Mutex<String>,
+    /// Each `/rest` request: its path and query, and the user header the gateway sent with it.
+    calls: Mutex<Vec<(String, Option<String>)>>,
+}
+
+impl FakeScanner {
+    fn answer(&self) -> String {
+        json!({ "subsonic-response": { "status": "ok", "version": "1.16.1", "type": "navidrome", "serverVersion": "0.64.2", "openSubsonic": true,
+            "scanStatus": { "scanning": self.scanning.load(Ordering::SeqCst), "count": self.count.load(Ordering::SeqCst), "folderCount": 2,
+                "lastScan": self.last_scan.lock().unwrap().clone(), "scanType": "quick", "elapsedTime": 1_500_000_000i64 } } })
+        .to_string()
+    }
+
+    fn calls_to(&self, method: &str) -> Vec<(String, Option<String>)> {
+        self.calls.lock().unwrap().iter().filter(|(path, _)| path.contains(&format!("/rest/{method}?"))).cloned().collect()
+    }
+}
+
+/// The songs, albums, playlists and players of the step 2 tests: album `al-1` has two songs that are there and a
+/// missing one (`m-1`); album `al-2` only a missing one (`m-2`); alice's `pl-file` comes from an m3u file and syncs;
+/// root's `pl-mine` is made by hand; `pl-smart` has rules; alice and root each have a player, and root the one the
+/// gateway's scan requests register (`sonus-admin`, hidden).
+fn seed(conn: &Connection) {
+    conn.execute_batch(
+        "INSERT INTO album (id, name, album_artist, song_count, duration, size, library_id, updated_at, created_at)
+            VALUES ('al-1', 'First', 'The Artist', 3, 600, 3000, 1, '2026-11-01 10:00:00+01:00', '2026-11-01 10:00:00+01:00'),
+                   ('al-2', 'Second', 'The Artist', 1, 200, 1000, 1, '2026-11-01 10:00:00+01:00', '2026-11-01 10:00:00+01:00');
+         INSERT INTO media_file (id, path, title, album, artist, album_id, size, duration, suffix, bit_rate, missing, library_id, updated_at, created_at)
+            VALUES ('s-1', 'The Artist/First/01.flac', 'One', 'First', 'The Artist', 'al-1', 1000, 200.4, 'flac', 900, 0, 1, '2026-11-01 10:00:00+01:00', '2026-11-01 10:00:00+01:00'),
+                   ('s-2', 'The Artist/First/02.flac', 'Two', 'First', 'The Artist', 'al-1', 1000, 199.5, 'flac', 900, 0, 1, '2026-11-01 10:00:00+01:00', '2026-11-01 10:00:00+01:00'),
+                   ('m-1', 'The Artist/First/03.flac', 'Three', 'First', 'The Artist', 'al-1', 1000, 200, 'flac', 900, 1, 1, '2026-11-02 10:00:00+01:00', '2026-11-01 10:00:00+01:00'),
+                   ('m-2', 'The Artist/Second/01.mp3', 'Alone', 'Second', 'The Artist', 'al-2', 1000, 200, 'mp3', 320, 1, 1, '2026-11-03 10:00:00+01:00', '2026-11-01 10:00:00+01:00');
+         INSERT INTO playlist (id, name, comment, duration, song_count, public, created_at, updated_at, path, sync, size, owner_id, imported_hash)
+            VALUES ('pl-file', 'Road Trip', 'from a file', 399.9, 2, 0, '2026-11-01 10:00:00+01:00', '2026-11-01 10:00:00+01:00', '/music/Road Trip.m3u', 1, 2000, 'id-alice', 'h1'),
+                   ('pl-mine', 'Mine', '', 0, 0, 1, '2026-11-01 10:00:00+01:00', '2026-11-01 10:00:00+01:00', '', 0, 0, 'id-root', '');
+         INSERT INTO playlist (id, name, comment, owner_id, created_at, updated_at, rules) VALUES ('pl-smart', 'Smart', '', 'id-root', '2026-11-01 10:00:00+01:00', '2026-11-01 10:00:00+01:00', '{\"all\":[]}');
+         INSERT INTO playlist_tracks (id, playlist_id, media_file_id) VALUES (1, 'pl-file', 's-2'), (2, 'pl-file', 'm-1'), (3, 'pl-file', 's-1');
+         INSERT INTO player (id, name, user_agent, user_id, client, ip, last_seen, max_bit_rate, transcoding_id, report_real_path, scrobble_enabled)
+            VALUES ('p-alice', 'DSub [Phone]', 'DSub/5', 'id-alice', 'DSub', '10.0.0.2', '2026-11-30 10:00:00+01:00', 128, 'tc-mp3', 0, 1),
+                   ('p-root', 'Sonus [Windows]', 'Sonus/1', 'id-root', 'Sonus', '10.0.0.3', '2026-11-30 11:00:00+01:00', 0, '', 0, 1),
+                   ('p-scan', 'sonus-admin', '', 'id-root', 'sonus-admin', '127.0.0.1', '2026-11-30 12:00:00+01:00', 0, '', 0, 1);",
+    )
+    .unwrap();
+}
+
 async fn world(options: Options) -> World {
     let dir = std::env::temp_dir().join(format!("sonus-admin-test-{}-{}", std::process::id(), WORLDS.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::remove_dir_all(&dir);
@@ -86,23 +144,9 @@ async fn world(options: Options) -> World {
     let keys = Keys::new(KEY);
     let signer = Signer::new(SECRET.as_bytes());
     let conn = database::create(&file);
-    conn.execute_batch(
-        "ALTER TABLE library ADD COLUMN default_new_users bool default true not null;
-         CREATE TABLE player (
-             id               varchar(255) not null primary key,
-             name             varchar(255) not null,
-             user_agent       varchar(255) default '' not null,
-             user_id          varchar(255) not null references user(id) on delete cascade,
-             client           varchar(255) not null,
-             ip               varchar(255) default '' not null,
-             last_seen        datetime,
-             max_bit_rate     integer default 0 not null,
-             transcoding_id   varchar(255) default '' not null,
-             report_real_path bool default FALSE not null,
-             scrobble_enabled bool default TRUE not null
-         );",
-    )
-    .unwrap();
+    conn.execute_batch("DROP TABLE media_file;").unwrap();
+    conn.execute_batch(include_str!("common/library.sql")).unwrap();
+    conn.execute_batch(include_str!("common/admin.sql")).unwrap();
     database::set_session_secret(&conn, &keys, SECRET);
     if !options.empty {
         let alice = database::add_user(&conn, &keys, "alice", "sesame");
@@ -110,16 +154,38 @@ async fn world(options: Options) -> World {
         let root = database::add_user(&conn, &keys, "root", "toor");
         database::make_admin(&conn, &root);
         database::grant_library(&conn, &root);
+        seed(&conn);
     }
     drop(conn);
     let db = Db::open(&file).unwrap();
     sonus_server::auth::store::prepare(&db).unwrap();
 
     let reached = Arc::new(AtomicUsize::new(0));
-    let counter = reached.clone();
-    let navidrome = upstream(move |_req: Request<Incoming>| {
-        counter.fetch_add(1, Ordering::SeqCst);
-        async { Response::new(full("from navidrome")) }
+    let scanner = Arc::new(FakeScanner::default());
+    *scanner.last_scan.lock().unwrap() = "2026-11-30T09:00:00.5+01:00".into();
+    let (counter, fake) = (reached.clone(), scanner.clone());
+    let navidrome = upstream(move |req: Request<Incoming>| {
+        let (counter, fake) = (counter.clone(), fake.clone());
+        async move {
+            let path = req.uri().path().to_string();
+            let scan_method = ["getScanStatus", "startScan"].into_iter().find(|m| path.ends_with(&format!("/rest/{m}")));
+            let Some(method) = scan_method else {
+                // anything else reaching Navidrome is counted: no `/sonus/v1` request ever should
+                counter.fetch_add(1, Ordering::SeqCst);
+                return Response::new(full("from navidrome"));
+            };
+            let user = req.headers().get(USER_HEADER).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+            let path_and_query = req.uri().path_and_query().map(|p| p.to_string()).unwrap_or_default();
+            fake.calls.lock().unwrap().push((path_and_query.clone(), user));
+            if method == "startScan" {
+                if path_and_query.contains("target=99%3A") {
+                    let refused = json!({ "subsonic-response": { "status": "failed", "version": "1.16.1", "error": { "code": 70, "message": "Library with ID 99 not found" } } });
+                    return Response::new(full(refused.to_string()));
+                }
+                fake.scanning.store(true, Ordering::SeqCst);
+            }
+            Response::new(full(fake.answer()))
+        }
     })
     .await;
 
@@ -136,6 +202,9 @@ async fn world(options: Options) -> World {
         enable_gravatar: false,
         auto_login: options.auto_login.into(),
     }));
+    let upstream_uri: hyper::Uri = format!("http://{navidrome}").parse().unwrap();
+    let scan: Arc<dyn ScanController> = Arc::new(GoScanController::new(&upstream_uri, options.base_path, HeaderName::from_static(USER_HEADER), db.clone()));
+    let now_playing = Arc::new(NowPlaying::default());
     let admin = Admin::new(admin::Setup {
         auth: auth.clone(),
         db: db.clone(),
@@ -151,6 +220,19 @@ async fn world(options: Options) -> World {
         frame_options: "DENY".into(),
         enable_user_editing: options.enable_user_editing,
         connect: None,
+        scan: Some(scan),
+        now_playing: Some(now_playing),
+        data_folder: dir.clone(),
+        facts: Facts {
+            two_factor: options.policy,
+            seen: vec![
+                Seen { name: "sessiontimeout", value: Some("24h".into()), source: Source::File },
+                Seen { name: "passwordencryptionkey", value: None, source: Source::Environment },
+                Seen { name: "SONUS_R2_SECRET_ACCESS_KEY", value: None, source: Source::Environment },
+                Seen { name: "scanner.schedule", value: None, source: Source::Default },
+            ],
+            ..Facts::default()
+        },
     });
     let setup = GatewaySetup {
         base_path: options.base_path,
@@ -162,7 +244,7 @@ async fn world(options: Options) -> World {
         ..GatewaySetup::default()
     };
     let (gateway, _) = gateway(navidrome, setup).await;
-    World { gateway, reached, database: file, dir, base: options.base_path, keys, signer }
+    World { gateway, reached, database: file, dir, base: options.base_path, keys, signer, scanner }
 }
 
 type Answer = (StatusCode, HeaderMap, Value);
@@ -1056,19 +1138,12 @@ async fn deleting_a_user_cleans_up_plugins_as_go_does() {
     let w = world(Options::default()).await;
     w.conn()
         .execute_batch(
-            "CREATE TABLE plugin (
-                 id varchar(255) not null primary key,
-                 manifest json default '{}' not null,
-                 enabled bool default false not null,
-                 all_users bool default false not null,
-                 users json default '' not null,
-                 updated_at datetime
-             );
-             INSERT INTO plugin (id, manifest, enabled, all_users, users) VALUES
-                 ('shared', '{\"permissions\":{\"users\":{}}}', 1, 0, '[\"id-alice\",\"id-root\"]'),
-                 ('alices', '{\"permissions\":{\"users\":{}}}', 1, 0, '[\"id-alice\"]'),
-                 ('everyone', '{\"permissions\":{\"users\":{}}}', 1, 1, '[\"id-alice\"]'),
-                 ('no-users', '{}', 1, 0, '[\"id-alice\"]');",
+            // Navidrome's own `plugin` table (common/admin.sql)
+            "INSERT INTO plugin (id, path, manifest, enabled, all_users, users, sha256, created_at, updated_at) VALUES
+                 ('shared', '/p', '{\"permissions\":{\"users\":{}}}', 1, 0, '[\"id-alice\",\"id-root\"]', '', '2026-11-01', '2026-11-01'),
+                 ('alices', '/p', '{\"permissions\":{\"users\":{}}}', 1, 0, '[\"id-alice\"]', '', '2026-11-01', '2026-11-01'),
+                 ('everyone', '/p', '{\"permissions\":{\"users\":{}}}', 1, 1, '[\"id-alice\"]', '', '2026-11-01', '2026-11-01'),
+                 ('no-users', '/p', '{}', 1, 0, '[\"id-alice\"]', '', '2026-11-01', '2026-11-01');",
         )
         .unwrap();
     let root = w.token_for("root", "toor").await;
@@ -1080,4 +1155,544 @@ async fn deleting_a_user_cleans_up_plugins_as_go_does() {
     assert_eq!(plugin("alices"), ("[]".to_string(), false), "left with nobody: disabled");
     assert_eq!(plugin("everyone"), ("[]".to_string(), true), "for all users: stays on");
     assert_eq!(plugin("no-users"), ("[]".to_string(), true), "needs no users: stays on");
+}
+
+// ---------------------------------------------------------------- phase 6 step 2
+
+/// Every step 2 route an admin alone may use, with a body where it takes one.
+fn step2_admin_calls() -> Vec<(Method, &'static str, Option<Value>)> {
+    vec![
+        (Method::GET, "/library", None),
+        (Method::PATCH, "/library", Some(json!({ "name": "Hacked" }))),
+        (Method::GET, "/scan", None),
+        (Method::POST, "/scan", Some(json!({}))),
+        (Method::GET, "/missing", None),
+        (Method::DELETE, "/missing/m-1", None),
+        (Method::POST, "/missing/delete", Some(json!({ "all": true }))),
+        (Method::GET, "/playlists", None),
+        (Method::PATCH, "/playlists/pl-file", Some(json!({ "public": true }))),
+        (Method::DELETE, "/playlists/pl-file", None),
+        (Method::GET, "/playlists/pl-file/export", None),
+        (Method::GET, "/now-playing", None),
+        (Method::GET, "/system", None),
+        (Method::GET, "/config", None),
+        (Method::GET, "/events", None),
+    ]
+}
+
+impl World {
+    /// The `updated_at` text of a row.
+    fn updated_at(&self, table: &str, id: &str) -> Option<String> {
+        self.conn().query_row(&format!("SELECT updated_at FROM {table} WHERE id = ?1"), [id], |r| r.get(0)).unwrap()
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        self.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// Opens the admin event stream: the status and the response, whose body is the stream.
+    async fn events(&self, token: &str) -> Response<Incoming> {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("{}/sonus/v1/events", self.base))
+            .header("X-ND-Authorization", format!("Bearer {token}"))
+            .body(empty())
+            .unwrap();
+        send(self.gateway, req).await
+    }
+}
+
+/// The next server-sent event (comments skipped): its name and data.
+async fn next_event(body: &mut Incoming, pending: &mut String) -> Option<(String, Value)> {
+    use http_body_util::BodyExt;
+    loop {
+        if let Some(end) = pending.find("\n\n") {
+            let block: String = pending.drain(..end + 2).collect();
+            if block.starts_with(':') {
+                continue;
+            }
+            let mut name = String::new();
+            let mut data = String::new();
+            for line in block.lines() {
+                if let Some(rest) = line.strip_prefix("event: ") {
+                    name = rest.to_string();
+                } else if let Some(rest) = line.strip_prefix("data: ") {
+                    data = rest.to_string();
+                }
+            }
+            return Some((name, serde_json::from_str(&data).unwrap()));
+        }
+        let frame = tokio::time::timeout(Duration::from_secs(10), body.frame()).await.expect("an event within 10 s")?.ok()?;
+        if let Ok(data) = frame.into_data() {
+            pending.push_str(&String::from_utf8_lossy(&data));
+        }
+    }
+}
+
+#[tokio::test]
+async fn step2_routes_refuse_anonymous_plain_and_demoted_users_and_never_reach_navidrome() {
+    let w = world(Options::default()).await;
+    let alice = w.token_for("alice", "sesame").await;
+    let root = w.token_for("root", "toor").await;
+    for (method, path, body) in step2_admin_calls() {
+        let (status, _, res) = w.call(method.clone(), path, body.clone(), "").await;
+        assert_eq!((status, res["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("unauthenticated")), "anonymous {method} {path}");
+        let (status, _, res) = w.call(method.clone(), path, body.clone(), &alice).await;
+        assert_eq!((status, res["code"].as_str()), (StatusCode::FORBIDDEN, Some("forbidden")), "plain user {method} {path}");
+    }
+    // players are anyone's own: signed in is enough, anonymous is not
+    for (method, path, body) in
+        [(Method::GET, "/players", None), (Method::PATCH, "/players/p-alice", Some(json!({ "name": "x" }))), (Method::DELETE, "/players/p-alice", None)]
+    {
+        let (status, _, _) = w.call(method.clone(), path, body, "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "anonymous {method} {path}");
+    }
+    // a token for the cookie or the query only is no token
+    let cookie = Request::builder().uri("/sonus/v1/library").header(header::COOKIE, format!("jwt={root}")).body(empty()).unwrap();
+    assert_eq!(w.send(cookie).await.0, StatusCode::UNAUTHORIZED);
+    let query = Request::builder().uri(format!("/sonus/v1/events?jwt={root}")).body(empty()).unwrap();
+    assert_eq!(w.send(query).await.0, StatusCode::UNAUTHORIZED);
+    // demoted in the database while the token still says admin: refused at once
+    w.conn().execute("UPDATE user SET is_admin = 0 WHERE id = 'id-root'", []).unwrap();
+    for (method, path, body) in step2_admin_calls() {
+        let (status, _, res) = w.call(method.clone(), path, body, &root).await;
+        assert_eq!((status, res["code"].as_str()), (StatusCode::FORBIDDEN, Some("forbidden")), "demoted admin {method} {path}");
+    }
+    // nothing changed
+    assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 2);
+    assert_eq!(w.count("SELECT count(*) FROM playlist"), 3);
+    assert_eq!(w.conn().query_row("SELECT name FROM library", [], |r| r.get::<_, String>(0)).unwrap(), "Music Library");
+    assert!(w.scanner.calls_to("startScan").is_empty(), "no scan was started");
+    assert_eq!(w.reached.load(Ordering::SeqCst), 0, "no /sonus/v1 request reaches Navidrome");
+}
+
+#[tokio::test]
+async fn step2_bodies_are_json_within_64_kib_and_preflights_are_answered_here() {
+    let w = world(Options::default()).await;
+    let root = w.token_for("root", "toor").await;
+    for path in ["/library", "/players/p-root", "/playlists/pl-mine"] {
+        let req = Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/sonus/v1{path}"))
+            .header("X-ND-Authorization", format!("Bearer {root}"))
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(full("{\"name\":\"x\"}"))
+            .unwrap();
+        let (status, _, res) = w.send(req).await;
+        assert_eq!((status, res["code"].as_str()), (StatusCode::UNSUPPORTED_MEDIA_TYPE, Some("unsupported_media_type")), "{path}");
+    }
+    let huge = json!({ "ids": ["x".repeat(admin::MAX_BODY_BYTES)] });
+    let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(huge), &root).await;
+    assert_eq!((status, res["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("payload_too_large")));
+    let preflight = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/sonus/v1/scan")
+        .header(header::ORIGIN, "https://app.example")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+        .body(empty())
+        .unwrap();
+    let (status, headers, _) = w.send(preflight).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(headers.get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
+    // a field that cannot be written is refused, not ignored
+    for (path, body) in [
+        ("/library", json!({ "name": "x", "path": "/etc" })),
+        ("/players/p-root", json!({ "userId": "id-alice" })),
+        ("/players/p-root", json!({ "transcodingId": "tc-mp3" })),
+        ("/playlists/pl-mine", json!({ "rules": {} })),
+    ] {
+        let (status, _, res) = w.call(Method::PATCH, path, Some(body), &root).await;
+        assert_eq!((status, res["code"].as_str()), (StatusCode::BAD_REQUEST, Some("validation_failed")), "{path}");
+    }
+    let (status, headers, _) = w.call(Method::DELETE, "/library", None, &root).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(values(&headers, "allow"), vec!["GET", "PATCH"]);
+    assert_eq!(w.reached.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn the_library_is_shown_and_renamed_as_go_writes_it() {
+    let w = world(Options { base_path: "/music", ..Options::default() }).await;
+    let root = w.token_for("root", "toor").await;
+    let (status, headers, library) = w.call(Method::GET, "/library", None, &root).await;
+    assert_eq!(status, StatusCode::OK, "{library}");
+    assert!(headers.get("x-nd-authorization").is_some(), "the session is renewed");
+    assert_eq!(library["id"], 1);
+    assert_eq!(library["name"], "Music Library");
+    assert_eq!(library["path"], "/music");
+    assert_eq!(library["totalSongs"], 3);
+    assert_eq!(library["totalMissingFiles"], 2);
+    assert_eq!(library["lastScanAt"], "2026-11-30T09:00:00.5+01:00");
+    assert_eq!(library["lastScanStartedAt"], Value::Null, "Go's zero time is no time");
+    assert_eq!(library["fullScanInProgress"], false);
+
+    let before = w.updated_at("library", "1");
+    let (status, _, renamed) = w.call(Method::PATCH, "/library", Some(json!({ "name": "  夜曲 Library  " })), &root).await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["name"], "夜曲 Library", "trimmed");
+    let (name, path, updated): (String, String, String) =
+        w.conn().query_row("SELECT name, path, updated_at FROM library WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!((name.as_str(), path.as_str()), ("夜曲 Library", "/music"), "the path never changes");
+    assert_ne!(Some(updated.clone()), before);
+    assert!(sonus_server::gotime::parse(&updated).is_some(), "Go's time text: {updated}");
+    for bad in [json!({ "name": "" }), json!({ "name": "  " }), json!({ "name": "a\u{0007}b" }), json!({ "name": 3 }), json!({})] {
+        let (status, _, res) = w.call(Method::PATCH, "/library", Some(bad.clone()), &root).await;
+        assert_eq!((status, res["code"].as_str()), (StatusCode::BAD_REQUEST, Some("validation_failed")), "{bad}");
+    }
+    assert_eq!(w.reached.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn scans_are_started_and_watched_through_navidromes_subsonic_methods() {
+    let w = world(Options::default()).await;
+    let root = w.token_for("root", "toor").await;
+    let (status, _, scan) = w.call(Method::GET, "/scan", None, &root).await;
+    assert_eq!(status, StatusCode::OK, "{scan}");
+    assert_eq!(
+        scan,
+        json!({ "scanning": false, "count": 0, "folderCount": 2, "lastScan": "2026-11-30T09:00:00.5+01:00", "scanType": "quick",
+                "selective": false, "elapsedMs": 1500, "warnings": 0 })
+    );
+    // asked as the admin with the smallest id, in the gateway's own header, with the client name the player list hides
+    let (path, user) = w.scanner.calls_to("getScanStatus").last().cloned().unwrap();
+    assert_eq!(user.as_deref(), Some("root"));
+    assert!(path.contains("c=sonus-admin") && path.contains("f=json"), "{path}");
+
+    // bad targets: refused here, before Navidrome hears of them
+    for (body, code) in [
+        (json!({ "targets": [{ "libraryId": 1, "folderPath": "../etc" }] }), "validation_failed"),
+        (json!({ "targets": [{ "libraryId": 1, "folderPath": "/abs" }] }), "validation_failed"),
+        (json!({ "targets": [{ "libraryId": 0, "folderPath": "" }] }), "validation_failed"),
+        (json!({ "targets": "1:x" }), "validation_failed"),
+        (json!({ "full": "yes" }), "validation_failed"),
+        (json!({ "fullScan": true }), "validation_failed"),
+    ] {
+        let (status, _, res) = w.call(Method::POST, "/scan", Some(body.clone()), &root).await;
+        assert_eq!((status, res["code"].as_str()), (StatusCode::BAD_REQUEST, Some(code)), "{body}: {res}");
+    }
+    let (status, _, res) = w.call(Method::POST, "/scan", Some(json!({ "targets": [{ "libraryId": 7, "folderPath": "" }] })), &root).await;
+    assert_eq!((status, res["code"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")), "a library that is not there: {res}");
+    assert!(w.scanner.calls_to("startScan").is_empty());
+
+    // a quick scan of everything, without a body
+    let req = Request::builder().method(Method::POST).uri("/sonus/v1/scan").header("X-ND-Authorization", format!("Bearer {root}")).body(empty()).unwrap();
+    let (status, _, started) = w.send(req).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    assert_eq!(started["scanning"], true);
+    let (path, user) = w.scanner.calls_to("startScan").last().cloned().unwrap();
+    assert!(path.contains("fullScan=false") && !path.contains("target="), "{path}");
+    assert_eq!(user.as_deref(), Some("root"), "started as the admin who asked");
+
+    // one at a time
+    let (status, _, res) = w.call(Method::POST, "/scan", Some(json!({ "full": true })), &root).await;
+    assert_eq!((status, res["code"].as_str()), (StatusCode::CONFLICT, Some("scan_in_progress")));
+    assert_eq!(w.scanner.calls_to("startScan").len(), 1);
+
+    // a full scan of one folder: Subsonic's target=<libraryId>:<folderPath>
+    w.scanner.scanning.store(false, Ordering::SeqCst);
+    let (status, _, _) =
+        w.call(Method::POST, "/scan", Some(json!({ "full": true, "targets": [{ "libraryId": 1, "folderPath": "The Artist/First & Co" }] })), &root).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (path, _) = w.scanner.calls_to("startScan").last().cloned().unwrap();
+    assert!(path.contains("fullScan=true") && path.contains("target=1%3AThe%20Artist%2FFirst%20%26%20Co"), "{path}");
+    assert_eq!(w.reached.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn missing_files_are_listed_and_only_missing_ones_deleted() {
+    let w = world(Options::default()).await;
+    let root = w.token_for("root", "toor").await;
+    let (status, _, page) = w.call(Method::GET, "/missing", None, &root).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!((page["total"].clone(), page["limit"].clone(), page["offset"].clone()), (json!(2), json!(50), json!(0)));
+    let ids: Vec<&str> = page["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["m-1", "m-2"], "sorted by path");
+    let first = &page["items"][0];
+    assert_eq!(
+        (first["path"].as_str(), first["title"].as_str(), first["album"].as_str(), first["suffix"].as_str(), first["bitRate"].as_i64()),
+        (Some("The Artist/First/03.flac"), Some("Three"), Some("First"), Some("flac"), Some(900))
+    );
+    assert_eq!(first["updatedAt"], "2026-11-02T10:00:00+01:00");
+    let (_, _, page) = w.call(Method::GET, "/missing?sort=updatedAt&order=desc&q=alone", None, &root).await;
+    assert_eq!((page["total"].clone(), page["items"][0]["id"].clone()), (json!(1), json!("m-2")));
+    for bad in ["/missing?sort=id", "/missing?limit=0", "/missing?order=up"] {
+        assert_eq!(w.call(Method::GET, bad, None, &root).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    // a song that is there is never deleted, by id or otherwise
+    let (status, _, _) = w.call(Method::DELETE, "/missing/s-1", None, &root).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "ids": ["s-1", "s-2"] })), &root).await;
+    assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(0)));
+    assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 0"), 2);
+    for bad in [json!({}), json!({ "all": false }), json!({ "ids": [] }), json!({ "all": true, "ids": ["m-1"] }), json!({ "ids": [""] }), json!({ "ids": "m-1" })] {
+        let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(bad.clone()), &root).await;
+        assert_eq!((status, res["code"].as_str()), (StatusCode::BAD_REQUEST, Some("validation_failed")), "{bad}");
+    }
+    let too_many: Vec<String> = (0..501).map(|i| format!("id-{i}")).collect();
+    let (status, _, _) = w.call(Method::POST, "/missing/delete", Some(json!({ "ids": too_many })), &root).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // one by id, then all
+    let (status, _, _) = w.call(Method::DELETE, "/missing/m-2", None, &root).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(w.count("SELECT count(*) FROM media_file WHERE id = 'm-2'"), 0);
+    let (status, _, res) = w.call(Method::POST, "/missing/delete", Some(json!({ "all": true })), &root).await;
+    assert_eq!((status, res["deleted"].clone()), (StatusCode::OK, json!(1)));
+    assert_eq!(w.count("SELECT count(*) FROM media_file WHERE missing = 1"), 0);
+    assert_eq!(w.count("SELECT count(*) FROM media_file"), 2, "the songs that are there stay");
+    assert_eq!(w.reached.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn players_are_their_users_own_and_an_admins_all_and_transcoding_is_only_cleared() {
+    let w = world(Options::default()).await;
+    let alice = w.token_for("alice", "sesame").await;
+    let root = w.token_for("root", "toor").await;
+
+    let (status, _, mine) = w.call(Method::GET, "/players", None, &alice).await;
+    assert_eq!(status, StatusCode::OK, "{mine}");
+    assert_eq!(mine["total"], 1);
+    let p = &mine["items"][0];
+    assert_eq!((p["id"].as_str(), p["userName"].as_str(), p["client"].as_str()), (Some("p-alice"), Some("alice"), Some("DSub")));
+    assert_eq!((p["transcodingId"].as_str(), p["maxBitRate"].as_i64(), p["transcodingFormat"].as_str()), (Some("tc-mp3"), Some(128), Some("mp3")));
+    assert_eq!(p["lastSeen"], "2026-11-30T10:00:00+01:00");
+    let (status, _, res) = w.call(Method::GET, "/players?userId=id-root", None, &alice).await;
+    assert_eq!((status, res["code"].as_str()), (StatusCode::FORBIDDEN, Some("forbidden")), "someone else's players");
+
+    let (_, _, all) = w.call(Method::GET, "/players", None, &root).await;
+    let ids: Vec<&str> = all["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["p-root", "p-alice"], "the latest seen first; the scan requests' player hidden");
+    let (_, _, hers) = w.call(Method::GET, "/players?userId=id-alice&sort=name", None, &root).await;
+    assert_eq!(hers["total"], 1);
+
+    // someone else's: 403; nobody's, or the hidden one: 404
+    let (status, _, _) = w.call(Method::PATCH, "/players/p-root", Some(json!({ "name": "mine now" })), &alice).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = w.call(Method::DELETE, "/players/p-root", None, &alice).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for (method, path) in [(Method::PATCH, "/players/nope"), (Method::DELETE, "/players/nope"), (Method::DELETE, "/players/p-scan"), (Method::PATCH, "/players/p-scan")] {
+        let body = (method == Method::PATCH).then(|| json!({ "name": "x" }));
+        assert_eq!(w.call(method.clone(), path, body, &root).await.0, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    assert_eq!(w.conn().query_row("SELECT name FROM player WHERE id = 'p-root'", [], |r| r.get::<_, String>(0)).unwrap(), "Sonus [Windows]");
+
+    // her own: renamed, real paths on, the old limit cleared; nothing else written
+    let before: (String, String, String, String, bool) = w
+        .conn()
+        .query_row("SELECT user_id, client, user_agent, ip, scrobble_enabled FROM player WHERE id = 'p-alice'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap();
+    let last_seen = w.conn().query_row("SELECT last_seen FROM player WHERE id = 'p-alice'", [], |r| r.get::<_, String>(0)).unwrap();
+    let (status, _, p) =
+        w.call(Method::PATCH, "/players/p-alice", Some(json!({ "name": " Phone ", "reportRealPath": true, "clearTranscoding": true })), &alice).await;
+    assert_eq!(status, StatusCode::OK, "{p}");
+    assert_eq!((p["name"].as_str(), p["reportRealPath"].as_bool(), p["transcodingId"].as_str(), p["maxBitRate"].as_i64()), (Some("Phone"), Some(true), Some(""), Some(0)));
+    let after: (String, String, String, String, bool) = w
+        .conn()
+        .query_row("SELECT user_id, client, user_agent, ip, scrobble_enabled FROM player WHERE id = 'p-alice'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap();
+    assert_eq!(before, after);
+    assert_eq!(w.conn().query_row("SELECT last_seen FROM player WHERE id = 'p-alice'", [], |r| r.get::<_, String>(0)).unwrap(), last_seen);
+    let (status, _, _) = w.call(Method::PATCH, "/players/p-alice", Some(json!({ "name": "" })), &alice).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = w.call(Method::PATCH, "/players/p-alice", Some(json!({ "clearTranscoding": "yes" })), &alice).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // an admin deletes anyone's; a user their own
+    assert_eq!(w.call(Method::DELETE, "/players/p-alice", None, &root).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(w.call(Method::DELETE, "/players/p-root", None, &root).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(w.count("SELECT count(*) FROM player"), 1, "only the scan requests' player is left");
+    assert_eq!(w.reached.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn playlists_are_listed_changed_exported_and_deleted_as_go_writes_them() {
+    let w = world(Options::default()).await;
+    let root = w.token_for("root", "toor").await;
+    let (status, _, page) = w.call(Method::GET, "/playlists", None, &root).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], 3);
+    let names: Vec<&str> = page["items"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["Mine", "Road Trip", "Smart"]);
+    let road = page["items"].as_array().unwrap().iter().find(|i| i["id"] == "pl-file").unwrap();
+    assert_eq!(
+        (road["ownerName"].as_str(), road["path"].as_str(), road["sync"].as_bool(), road["isSmart"].as_bool(), road["songCount"].as_i64()),
+        (Some("alice"), Some("/music/Road Trip.m3u"), Some(true), Some(false), Some(2))
+    );
+    let (_, _, synced) = w.call(Method::GET, "/playlists?synced=true", None, &root).await;
+    assert_eq!(synced["total"], 1);
+    let (_, _, roots) = w.call(Method::GET, "/playlists?ownerId=id-root&sort=updatedAt&order=desc", None, &root).await;
+    assert_eq!(roots["total"], 2);
+    assert_eq!(w.call(Method::GET, "/playlists?synced=maybe", None, &root).await.0, StatusCode::BAD_REQUEST);
+
+    // flags only: the columns that change, updated_at left alone (Go's applyFlagsOnly)
+    let before = w.updated_at("playlist", "pl-file");
+    let (status, _, p) = w.call(Method::PATCH, "/playlists/pl-file", Some(json!({ "public": true, "sync": false })), &root).await;
+    assert_eq!(status, StatusCode::OK, "{p}");
+    assert_eq!((p["public"].as_bool(), p["sync"].as_bool()), (Some(true), Some(false)));
+    assert_eq!(w.updated_at("playlist", "pl-file"), before, "a flag does not move updated_at");
+    // a playlist with no file cannot sync
+    let (status, _, res) = w.call(Method::PATCH, "/playlists/pl-mine", Some(json!({ "sync": true })), &root).await;
+    assert_eq!((status, res["field"].as_str()), (StatusCode::BAD_REQUEST, Some("sync")));
+    let (status, _, res) = w.call(Method::PATCH, "/playlists/pl-mine", Some(json!({ "ownerId": "id-nobody" })), &root).await;
+    assert_eq!((status, res["field"].as_str()), (StatusCode::BAD_REQUEST, Some("ownerId")));
+    let (status, _, res) = w.call(Method::PATCH, "/playlists/pl-smart", Some(json!({ "name": "Clever" })), &root).await;
+    assert_eq!((status, res["code"].as_str()), (StatusCode::CONFLICT, Some("smart_playlist")));
+    assert_eq!(w.call(Method::PATCH, "/playlists/nope", Some(json!({ "public": true })), &root).await.0, StatusCode::NOT_FOUND);
+
+    // a name and an owner: Go's whole Put, updated_at now and the counters from the tracks (missing ones count, as in Go)
+    let (status, _, p) = w.call(Method::PATCH, "/playlists/pl-file", Some(json!({ "name": "Road Trip 2", "ownerId": "id-root", "comment": "kept" })), &root).await;
+    assert_eq!(status, StatusCode::OK, "{p}");
+    assert_eq!((p["name"].as_str(), p["ownerId"].as_str(), p["ownerName"].as_str(), p["comment"].as_str()), (Some("Road Trip 2"), Some("id-root"), Some("root"), Some("kept")));
+    assert_ne!(w.updated_at("playlist", "pl-file"), before);
+    let (count, duration, size, path, hash): (i64, f64, i64, String, String) = w
+        .conn()
+        .query_row("SELECT song_count, duration, size, path, imported_hash FROM playlist WHERE id = 'pl-file'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap();
+    assert_eq!((count, size, path.as_str(), hash.as_str()), (3, 3000, "/music/Road Trip.m3u", "h1"));
+    assert_eq!(duration, f64::from((200.4f64 + 199.5 + 200.0) as f32));
+
+    // the export: the songs that are there, in order, as Extended M3U with absolute paths
+    let req = Request::builder().uri("/sonus/v1/playlists/pl-file/export").header("X-ND-Authorization", format!("Bearer {root}")).body(empty()).unwrap();
+    let response = send(w.gateway, req).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "audio/x-mpegurl; charset=utf-8");
+    assert_eq!(response.headers().get(header::CONTENT_DISPOSITION).unwrap(), "attachment; filename=\"Road Trip 2.m3u\"");
+    assert_eq!(response.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+    let text = String::from_utf8(body_bytes(response.into_body()).await.to_vec()).unwrap();
+    let s = std::path::MAIN_SEPARATOR.to_string();
+    let path = |p: &str| p.replace('/', &s);
+    assert_eq!(
+        text,
+        format!(
+            "#EXTM3U\n#PLAYLIST:Road Trip 2\n#EXTINF:200,The Artist - Two\n{}\n#EXTINF:200,The Artist - One\n{}\n",
+            path("/music/The Artist/First/02.flac"),
+            path("/music/The Artist/First/01.flac")
+        )
+    );
+    assert_eq!(w.call(Method::GET, "/playlists/nope/export", None, &root).await.0, StatusCode::NOT_FOUND);
+
+    // deleted with its tracks (and its uploaded cover's file, inside Navidrome's folder only)
+    let covers = w.dir.join("artwork").join("playlist");
+    std::fs::create_dir_all(&covers).unwrap();
+    std::fs::write(covers.join("pl-mine.jpg"), b"jpeg").unwrap();
+    std::fs::write(w.dir.join("outside.jpg"), b"jpeg").unwrap();
+    w.conn().execute("UPDATE playlist SET uploaded_image = 'pl-mine.jpg' WHERE id = 'pl-mine'", []).unwrap();
+    w.conn().execute("UPDATE playlist SET uploaded_image = '../../outside.jpg' WHERE id = 'pl-smart'", []).unwrap();
+    for id in ["pl-file", "pl-mine", "pl-smart"] {
+        assert_eq!(w.call(Method::DELETE, &format!("/playlists/{id}"), None, &root).await.0, StatusCode::NO_CONTENT, "{id}");
+    }
+    assert_eq!(w.count("SELECT count(*) FROM playlist"), 0);
+    assert_eq!(w.count("SELECT count(*) FROM playlist_tracks"), 0, "the tracks go with it");
+    assert!(!covers.join("pl-mine.jpg").exists(), "the cover's file is removed");
+    assert!(w.dir.join("outside.jpg").exists(), "never a file outside the covers' folder");
+    assert_eq!(w.call(Method::DELETE, "/playlists/pl-file", None, &root).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.reached.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn the_overview_and_settings_say_what_they_should_and_no_secret() {
+    let w = world(Options { policy: TwoFactor::Optional, ..Options::default() }).await;
+    let root = w.token_for("root", "toor").await;
+    let (status, _, playing) = w.call(Method::GET, "/now-playing", None, &root).await;
+    assert_eq!((status, playing), (StatusCode::OK, json!({ "items": [] })));
+
+    let (status, _, system) = w.call(Method::GET, "/system", None, &root).await;
+    assert_eq!(status, StatusCode::OK, "{system}");
+    assert_eq!(system["version"], sonus_server::version());
+    assert_eq!((system["mode"].as_str(), system["legacyRetired"].as_bool(), system["webServing"].as_bool()), (Some("gateway"), Some(false), Some(false)));
+    assert_eq!(system["stats"], json!({ "users": 2, "songs": 2, "albums": 2, "artists": 0, "playlists": 3, "missingFiles": 2, "players": 2 }));
+    assert_eq!(system["scan"]["folderCount"], 2, "from Navidrome");
+    assert_eq!(system["transcodings"], json!([{ "name": "mp3 audio", "targetFormat": "mp3", "defaultBitRate": 192 }, { "name": "opus audio", "targetFormat": "opus", "defaultBitRate": 128 }]));
+    assert_eq!((system["mirror"]["enabled"].as_bool(), system["twoFactorMode"].as_str()), (Some(false), Some("optional")));
+    assert!(system["uptimeSeconds"].is_u64());
+
+    let (status, _, config) = w.call(Method::GET, "/config", None, &root).await;
+    assert_eq!(status, StatusCode::OK, "{config}");
+    let items: Vec<&Value> = config["groups"].as_array().unwrap().iter().flat_map(|g| g["items"].as_array().unwrap()).collect();
+    let item = |key: &str| items.iter().find(|i| i["key"] == key).copied().unwrap_or_else(|| panic!("{key} in {config}"));
+    assert_eq!((item("SessionTimeout")["value"].as_str(), item("SessionTimeout")["source"].as_str()), (Some("24h"), Some("file")));
+    assert_eq!(item("PasswordEncryptionKey")["value"], Value::Null);
+    assert_eq!((item("PasswordEncryptionKey")["sensitive"].as_bool(), item("PasswordEncryptionKey")["configured"].as_bool()), (Some(true), Some(true)));
+    assert_eq!(item("SONUS_R2_SECRET_ACCESS_KEY")["value"], Value::Null);
+    assert_eq!((item("Scanner.Schedule")["value"].as_str(), item("Scanner.Schedule")["source"].as_str()), (Some("0"), Some("default")));
+    assert_eq!(w.reached.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn the_event_stream_tells_admins_what_changed_and_ends_when_their_session_does() {
+    let w = world(Options::default()).await;
+    let root = w.token_for("root", "toor").await;
+    // a second admin (two-step verification is off: no code)
+    let (status, _, made) = w.call(Method::POST, "/users", Some(json!({ "userName": "boss", "password": "pw-boss", "isAdmin": true })), &root).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let boss_id = made["user"]["id"].as_str().unwrap().to_string();
+    let boss = w.token_for("boss", "pw-boss").await;
+
+    let response = w.events(&root).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "text/event-stream; charset=utf-8");
+    assert_eq!(response.headers().get("x-accel-buffering").unwrap(), "no");
+    assert!(response.headers().get("x-nd-authorization").is_some(), "renewed like any answer");
+    let mut root_stream = response.into_body();
+    let mut root_pending = String::new();
+    let (name, info) = next_event(&mut root_stream, &mut root_pending).await.unwrap();
+    assert_eq!(name, "serverInfo");
+    assert_eq!((info["version"].as_str(), info["legacyRetired"].as_bool(), info["nowPlayingCount"].as_i64()), (Some(sonus_server::version().as_str()), Some(false), Some(0)));
+    assert_eq!(info["scan"]["folderCount"], 2);
+
+    let boss_response = w.events(&boss).await;
+    assert_eq!(boss_response.status(), StatusCode::OK);
+    let mut boss_stream = boss_response.into_body();
+    let mut boss_pending = String::new();
+    assert_eq!(next_event(&mut boss_stream, &mut boss_pending).await.unwrap().0, "serverInfo");
+
+    // a write: resourceChanged, and the library's numbers
+    let (status, _, _) = w.call(Method::PATCH, "/library", Some(json!({ "name": "Renamed" })), &root).await;
+    assert_eq!(status, StatusCode::OK);
+    let (name, data) = next_event(&mut root_stream, &mut root_pending).await.unwrap();
+    assert_eq!((name.as_str(), data), ("resourceChanged", json!({ "resource": "library", "action": "updated", "id": "1" })));
+    let (name, data) = next_event(&mut root_stream, &mut root_pending).await.unwrap();
+    assert_eq!(name, "libraryUpdated");
+    assert_eq!((data["totalSongs"].as_i64(), data["totalMissingFiles"].as_i64()), (Some(3), Some(2)));
+
+    // a scan: its status, as it starts
+    let (status, _, _) = w.call(Method::POST, "/scan", Some(json!({})), &root).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (name, data) = next_event(&mut root_stream, &mut root_pending).await.unwrap();
+    assert_eq!((name.as_str(), data["scanning"].as_bool()), ("scanStatus", Some(true)));
+
+    // boss is demoted: told so, and the stream ends; root's goes on
+    let (status, _, _) = w.call(Method::PATCH, &format!("/users/{boss_id}"), Some(json!({ "isAdmin": false })), &root).await;
+    assert_eq!(status, StatusCode::OK);
+    loop {
+        let (name, data) = next_event(&mut boss_stream, &mut boss_pending).await.expect("sessionRevoked before the end");
+        if name == "sessionRevoked" {
+            assert_eq!(data, json!({ "reason": "demoted" }));
+            break;
+        }
+    }
+    assert!(next_event(&mut boss_stream, &mut boss_pending).await.is_none(), "the stream ends");
+    let (name, data) = next_event(&mut root_stream, &mut root_pending).await.unwrap();
+    assert_eq!((name.as_str(), data["resource"].as_str()), ("resourceChanged", Some("users")));
+
+    // eight streams per user at most
+    let mut open = Vec::new();
+    for _ in 0..7 {
+        let response = w.events(&root).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        open.push(response);
+    }
+    let response = w.events(&root).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let res: Value = serde_json::from_slice(&body_bytes(response.into_body()).await).unwrap();
+    assert_eq!(res["code"], "too_many_streams");
+    drop(open);
+    assert_eq!(w.reached.load(Ordering::SeqCst), 0);
 }

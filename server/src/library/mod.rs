@@ -312,6 +312,11 @@ impl Library {
         self.renditions.get().is_some()
     }
 
+    /// What is playing now (the admin API's now-playing list and its event stream read it).
+    pub fn now_playing(&self) -> Arc<playing::NowPlaying> {
+        self.now_playing.clone()
+    }
+
     /// Shared transcoder handle (used by the playback library worker to find ffmpeg and yield to live transcodes).
     pub fn transcoder(&self) -> Arc<transcoder::Transcoder> {
         self.transcoder.clone()

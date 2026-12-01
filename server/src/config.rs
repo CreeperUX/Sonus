@@ -50,7 +50,103 @@ pub struct Config {
     pub mirror: Option<crate::mirror::Settings>,
     /// The playback library (SONUS_RENDITIONS_*); none: off, the default.
     pub renditions: Option<crate::renditions::Settings>,
+    /// The settings the admin settings page shows (`SHOWN_SETTINGS`, `SHOWN_SONUS_SETTINGS`), with where each came
+    /// from; secrets are never kept here.
+    pub seen: Vec<Seen>,
 }
+
+/// Where a setting's value came from, as the admin settings page shows it (read only: `docs/sonus-admin.md` §10,
+/// decision 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// Not set anywhere: the default.
+    Default,
+    /// Navidrome's config file.
+    File,
+    /// The command line (`--baseurl`, `--datafolder`, `--sessiontimeout`).
+    CommandLine,
+    /// An environment variable.
+    Environment,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Source::Default => "default",
+            Source::File => "file",
+            Source::CommandLine => "commandLine",
+            Source::Environment => "environment",
+        }
+    }
+}
+
+/// One setting as the server read it, for the admin settings page: Navidrome's by its lowercase dotted name, the
+/// server's own by its variable. `value` is the text as written; None when unset, and always for a secret.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub name: &'static str,
+    pub value: Option<String>,
+    pub source: Source,
+}
+
+/// Navidrome's settings the admin settings page shows (lowercase dotted names, as `Navidrome::get` takes them). No
+/// secret is among them but `passwordencryptionkey`, whose value is never kept (`SECRET_SETTINGS`).
+pub const SHOWN_SETTINGS: &[&str] = &[
+    "baseurl",
+    "address",
+    "port",
+    "datafolder",
+    "musicfolder",
+    "cachefolder",
+    "dbpath",
+    "loglevel",
+    "scanner.enabled",
+    "scanner.schedule",
+    "scanner.watcherwait",
+    "scanner.scanonstartup",
+    "sonus.twofactor",
+    "sessiontimeout",
+    "authrequestlimit",
+    "authwindowlength",
+    "enableuserediting",
+    "extauth.trustedsources",
+    "extauth.userheader",
+    "passwordencryptionkey",
+    "devautologinusername",
+    "httpheaders.frameoptions",
+    "defaultdownsamplingformat",
+    "transcodingcachesize",
+    "imagecachesize",
+    "ffmpegpath",
+    "transcoding.maxconcurrent",
+    "enablescrobblehistory",
+    "search.backend",
+    "subsonic.defaultreportrealpath",
+];
+
+/// The server's own settings the admin settings page shows (environment only).
+pub const SHOWN_SONUS_SETTINGS: &[&str] = &[
+    "SONUS_LOG",
+    "SONUS_RENDITIONS_ENABLED",
+    "SONUS_RENDITIONS_DIR",
+    "SONUS_RENDITIONS_CONCURRENCY",
+    "SONUS_RENDITIONS_HOURS",
+    "SONUS_RENDITIONS_DELETE_BRAKE",
+    "SONUS_RENDITIONS_MIN_FREE",
+    "SONUS_R2_ACCOUNT_ID",
+    "SONUS_R2_BUCKET",
+    "SONUS_R2_ACCESS_KEY_ID",
+    "SONUS_R2_SECRET_ACCESS_KEY",
+    "SONUS_R2_UPLOAD_RATE",
+    "SONUS_R2_UPLOAD_HOURS",
+    "SONUS_R2_DAILY_UPLOAD",
+    "SONUS_R2_REDIRECT",
+    "SONUS_R2_DELETE_BRAKE",
+];
+
+/// Settings whose value is never kept nor shown: only whether they are set.
+pub const SECRET_SETTINGS: &[&str] =
+    &["passwordencryptionkey", "SONUS_R2_ACCOUNT_ID", "SONUS_R2_BUCKET", "SONUS_R2_ACCESS_KEY_ID", "SONUS_R2_SECRET_ACCESS_KEY"];
 
 /// Navidrome's settings that the parts of the server answered here need too, read as Navidrome reads them.
 #[derive(Clone, PartialEq)]
@@ -468,6 +564,11 @@ impl Config {
         };
         let mirror = crate::mirror::Settings::from_env(var)?;
         let renditions = crate::renditions::Settings::from_env(var)?;
+        let mut seen: Vec<Seen> = SHOWN_SETTINGS.iter().map(|name| nd.seen(name)).collect();
+        seen.extend(SHOWN_SONUS_SETTINGS.iter().map(|name| match get(var, name) {
+            Some(value) => Seen { name, value: (!SECRET_SETTINGS.contains(name)).then_some(value), source: Source::Environment },
+            None => Seen { name, value: None, source: Source::Default },
+        }));
         Ok(Config {
             listen,
             upstream,
@@ -480,6 +581,7 @@ impl Config {
             shared,
             mirror,
             renditions,
+            seen,
         })
     }
 }
@@ -522,6 +624,37 @@ impl Navidrome<'_> {
             Some(value) => self.text(name, value).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// Where `get` finds a setting, and its text as written there (None for a secret, and for a value that is not
+    /// text, which `get` refuses anyway): for the admin settings page.
+    fn seen(&self, name: &'static str) -> Seen {
+        let shown = |value: &Value| match value {
+            Value::Text(text) => Some(text.clone()),
+            Value::Bool(b) => Some(b.to_string()),
+            Value::Other(_) => None,
+        };
+        let flag = match name {
+            "baseurl" => &self.base_url_flag,
+            "datafolder" => &self.data_folder_flag,
+            "sessiontimeout" => &self.session_timeout_flag,
+            _ => &None,
+        };
+        let (value, source) = if let Some(value) = self.file.and_then(|f| f.get_env_named(name)) {
+            (shown(value), Source::File)
+        } else if let Some(flag) = flag {
+            (Some(flag.clone()), Source::CommandLine)
+        } else if let Some(value) = (self.var)(&env_name(name)).filter(|v| !v.is_empty()) {
+            (Some(value), Source::Environment)
+        } else if let Some(value) = (name == "port").then(|| (self.var)("PORT").filter(|v| !v.is_empty())).flatten() {
+            (Some(value), Source::Environment)
+        } else if let Some(value) = self.file.and_then(|f| f.get(name)) {
+            (shown(value), Source::File)
+        } else {
+            (None, Source::Default)
+        };
+        let value = if SECRET_SETTINGS.contains(&name) { None } else { value };
+        Seen { name, value, source }
     }
 
     /// A yes-or-no setting, as Go's `strconv.ParseBool` reads the environment's text; in the file, a TOML boolean.

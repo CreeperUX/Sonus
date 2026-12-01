@@ -137,9 +137,16 @@ async fn main() -> ExitCode {
         let (gateway, upstream, base_path, shared) = (gateway.clone(), config.upstream.clone(), config.base_path.clone(), config.shared.clone());
         let mirror = config.mirror;
         let renditions_cfg = config.renditions;
+        // what the management API needs beyond the shared settings: scan control asks Navidrome with the gateway's header
+        let extras = startup::Extras {
+            upstream_user_header: Some(config.upstream_user_header.clone()),
+            seen: config.seen,
+            mirror_enabled: mirror.is_some(),
+            renditions_enabled: renditions_cfg.is_some(),
+        };
         tokio::spawn(async move {
             watch_until_ready(upstream.clone(), ready).await;
-            match startup::local(&shared, &upstream, &base_path).await {
+            match startup::local_with(&shared, &upstream, &base_path, extras).await {
                 Ok(local) => {
                     gateway.set_connect(local.connect);
                     gateway.set_library(local.library);

@@ -14,6 +14,7 @@ use rusqlite::OptionalExtension;
 use tracing::{info, warn};
 
 use crate::admin::{self, Admin};
+use crate::scan::{GoScanController, ScanController};
 use crate::auth::{self, Auth};
 use crate::config::Shared;
 use crate::connect::{self, Connect};
@@ -61,9 +62,26 @@ fn public_secret(db: &Db, keys: &Keys) -> Option<Signer> {
     Some(Signer::new(&secret))
 }
 
+/// What the management API needs beyond Navidrome's shared settings (`main.rs` gives it; tests may leave it empty).
+#[derive(Default)]
+pub struct Extras {
+    /// The header Navidrome takes the user from, which only the gateway sets: scan control asks Navidrome's scanner
+    /// with it (`scan.rs`). None: no scan control.
+    pub upstream_user_header: Option<hyper::header::HeaderName>,
+    /// The settings the admin settings page shows (`config::Config::seen`).
+    pub seen: Vec<crate::config::Seen>,
+    pub mirror_enabled: bool,
+    pub renditions_enabled: bool,
+}
+
 /// Opens Navidrome's database and checks it; call when Navidrome answers (it migrates before it listens). The error
 /// says why the server cannot run.
 pub async fn local(shared: &Shared, upstream: &Uri, base_path: &str) -> Result<Local, String> {
+    local_with(shared, upstream, base_path, Extras::default()).await
+}
+
+/// `local`, with what the management API needs beyond the shared settings.
+pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras: Extras) -> Result<Local, String> {
     let path = db::locate(&shared.data_folder, &shared.db_path)?;
     let keys = Keys::new(&shared.password_encryption_key);
     let opened = {
@@ -121,6 +139,9 @@ pub async fn local(shared: &Shared, upstream: &Uri, base_path: &str) -> Result<L
         enable_gravatar: shared.enable_gravatar,
         auto_login: shared.dev_auto_login_username.clone(),
     }));
+    let scan: Option<Arc<dyn ScanController>> = extras
+        .upstream_user_header
+        .map(|header| Arc::new(GoScanController::new(upstream, base_path, header, opened.clone())) as Arc<dyn ScanController>);
     let admin = Admin::new(admin::Setup {
         auth: auth.clone(),
         db: opened.clone(),
@@ -136,6 +157,16 @@ pub async fn local(shared: &Shared, upstream: &Uri, base_path: &str) -> Result<L
         frame_options: shared.frame_options.clone(),
         enable_user_editing: shared.enable_user_editing,
         connect: Some(connect.clone()),
+        scan,
+        now_playing: Some(library.now_playing()),
+        data_folder: std::path::PathBuf::from(&shared.data_folder),
+        facts: admin::system::Facts {
+            started: std::time::Instant::now(),
+            two_factor: shared.two_factor,
+            mirror_enabled: extras.mirror_enabled,
+            renditions_enabled: extras.renditions_enabled,
+            seen: extras.seen,
+        },
     });
     Ok(Local { subsonic, auth, admin, connect, library, db: opened })
 }

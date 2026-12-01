@@ -64,7 +64,7 @@ impl NowPlaying {
         sessions.get(client).filter(|session| session.expires > Instant::now()).cloned()
     }
 
-    fn put(&self, client: &str, session: Session) {
+    pub(crate) fn put(&self, client: &str, session: Session) {
         let mut sessions = self.sessions.lock().expect("the now-playing lock");
         // (at most one entry per player or web UI tab; expired ones are dropped as they are found)
         let now = Instant::now();
@@ -78,6 +78,15 @@ impl NowPlaying {
 
     pub fn len(&self) -> usize {
         self.live().len()
+    }
+
+    /// The sessions that have not expired, each with its client (a player's id, or a web UI tab's id): for the admin
+    /// API's now-playing list.
+    pub fn snapshot(&self) -> Vec<(String, Session)> {
+        let mut sessions = self.sessions.lock().expect("the now-playing lock");
+        let now = Instant::now();
+        sessions.retain(|_, session| session.expires > now);
+        sessions.iter().map(|(client, session)| (client.clone(), session.clone())).collect()
     }
 
     pub fn is_empty(&self) -> bool {
