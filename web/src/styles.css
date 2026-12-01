@@ -473,6 +473,40 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 .cm-admin-drawer { margin-top: 12px; padding: 16px; border-radius: 10px; background: var(--cx-panel); border: 1px solid var(--cx-faint); }
 .cm-admin-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--cx-faint); }
 .cm-admin-pager:empty { display: none; }
+/* the scan's line at the top of every admin page, while it runs (docs/sonus-admin.md 6.4) */
+.cm-admin-scanbar { position: sticky; top: 0; z-index: 2; margin: 0 0 14px; padding: 10px 14px; border-radius: 10px; background: var(--cm-raise); border: 1px solid var(--cx-faint); }
+.cm-admin-scanbar[hidden], .cm-admin-updates[hidden], .cm-admin-selectrow[hidden], .cm-admin-transfer[hidden] { display: none; }
+.cm-admin-updates { margin: 0 0 12px; }
+.cm-admin-updates .ui-button { width: 100%; justify-content: center; }
+/* the overview */
+.cm-admin-overview .cm-admin-head { align-items: center; margin-bottom: 4px; }
+.cm-admin-libfacts { margin-bottom: 4px; }
+.cm-admin-scan { border-top: 0; padding-bottom: 4px; }
+.cm-admin-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 12px 0 8px; }
+.cm-admin-card { min-width: 0; padding: 12px 14px; border-radius: 10px; background: var(--cx-panel); border: 1px solid var(--cx-faint); }
+.cm-admin-card dt { color: var(--cx-muted); font-size: var(--cx-fs-sm); }
+.cm-admin-card dd { margin: 4px 0 0; font: 700 1.5rem/1.2 var(--cx-font-display); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.cm-admin-totals { margin: 0; }
+.cm-admin-song { overflow-wrap: anywhere; }
+/* lists with a box to tick (missing files) */
+.cm-admin-selectrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin: 0 0 8px; }
+.cm-admin-scannote { margin: 0 0 8px; color: var(--cx-warn, var(--cx-muted)); font-weight: 600; }
+.cm-admin-scannote[hidden] { display: none; }
+.cm-admin-row-check .cm-admin-row-top { flex-wrap: nowrap; align-items: flex-start; }
+.cm-admin-tick { flex: none; padding-top: 2px; }
+.cm-admin-tick .ui-check { min-height: var(--cx-hit); align-items: center; }
+.cm-admin-path { font-family: var(--cx-font-mono); font-size: var(--cx-fs-xs, .75rem); overflow-wrap: anywhere; }
+.cm-admin-confirm { margin: 0 0 8px; color: var(--cx-text); }
+.cm-admin-transfer { display: grid; gap: 8px; max-width: 30rem; }
+.cm-admin-transfer .cm-set-intro { margin: 0; }
+/* the settings */
+.cm-admin-setlist { margin-top: 4px; }
+.cm-admin-setting { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; padding: 10px 0; border-top: 1px solid var(--cx-faint); }
+.cm-admin-setname { display: grid; gap: 2px; min-width: 0; flex: 1 1 14rem; }
+.cm-admin-env { color: var(--cx-muted); font: var(--cx-fs-xs, .75rem)/1.4 var(--cx-font-mono); overflow-wrap: anywhere; }
+.cm-admin-setvalue { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 10px; min-width: 0; flex: 1 1 12rem; }
+.cm-admin-val { font: var(--cx-fs-sm)/1.4 var(--cx-font-mono); overflow-wrap: anywhere; text-align: end; }
+.cm-admin-secret { font-size: var(--cx-fs-sm); font-weight: 600; }
 
 /* ---------------------------------------------------------------- the library as pages */
 /* the kinds stay at the top, on the panel's own colour: the grid and the song list scroll under them */
@@ -569,6 +603,16 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
   .cm-admin-search, .cm-admin-sort { width: 100%; min-width: 0; flex-basis: auto; }
   .cm-admin-row-top { flex-direction: column; align-items: stretch; }
   .cm-admin-row-actions { width: 100%; }
+  .cm-admin-row-actions .ui-button { flex: 1 1 auto; min-height: 44px; }
+  .cm-admin-row-check .cm-admin-row-top { flex-direction: row; flex-wrap: wrap; }
+  .cm-admin-row-check .cm-admin-main { flex: 1 1 0; }
+  .cm-admin-row-check .cm-admin-row-actions { flex-basis: 100%; }
+  .cm-admin-actions { flex-wrap: wrap; }
+  .cm-admin-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cm-admin-setvalue { justify-content: flex-start; }
+  .cm-admin-val { text-align: start; }
+  .cm-admin-drawer, .cm-admin-editor { padding: 12px; }
+  .cm-admin-scanbar { border-radius: 0; margin-inline: -16px; }
 }
 
 /* ---------------------------------------------------------------- Sonus Connect: where the session plays (shell/devices.js) */

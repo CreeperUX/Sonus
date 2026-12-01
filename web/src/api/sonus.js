@@ -65,6 +65,13 @@ const CODE_MESSAGES = {
   rate_limited: '请求太频繁，请稍后再试。',
   validation_failed: '输入的内容不符合要求，请检查后再试。',
   invalid_request: '请求参数无效。',
+  code_required: '请输入验证码。',
+  invalid_code: '验证码不正确，或已经用过。',
+  too_many_codes: '错误的验证码太多了：这个账号在最多一小时内不再接受验证码。',
+  scan_in_progress: '正在扫描，请等扫描结束后再试。',
+  upstream_unavailable: '扫描控制暂时不可用（音乐服务器可能正在启动），请稍后再试。',
+  unreadable_rules: '这个智能歌单的规则读不出来，不能修改。',
+  too_many_streams: '打开的管理页面太多了，关掉几个再试。',
   two_factor_setup_required: '这个服务器要求两步验证，你的账号还没有设置。请先设置再做这项操作：在用户列表里自己那一行的「两步验证」中给自己签一个绑定码（要输入账号密码），再到「账号」页用它设置。拿到绑定码之前不要退出登录：重新登录也要用到它。',
 };
 
@@ -163,6 +170,9 @@ export function createAuthApi(server) {
     createAppPassword: (name, code) => call('POST', '/app-passwords', { name, ...(code ? { code } : {}) }),
     deleteAppPassword: id => call('DELETE', `/app-passwords/${encodeURIComponent(id)}`),
 
+    /** The first account of a server that has none (`GET /sonus/v1/bootstrap` says `firstTime`): an admin, signed in. */
+    createAdmin: ({ username, password }) => call('POST', '/createAdmin', { username, password }, { token: '' }).then(keep),
+
     deviceStart: ({ client, device }) => call('POST', '/device/start', { client, device }, { token: '' }),
     devicePoll: deviceCode => call('POST', '/device/poll', { deviceCode }, { token: '' }),
     deviceRevoke: apiKey => call('POST', '/device/revoke', { apiKey }, { token: '' }),
@@ -236,12 +246,52 @@ function replacesHeld(renewed, held) {
 }
 
 /**
+ * Server-sent events (`text/event-stream`) read so far: the whole events in `text`, and what is left of an event not
+ * yet ended. Comments (`: keepalive`) are skipped; `data` lines are joined with newlines, as the standard says, and a
+ * `data` that is not JSON is passed on as text.
+ * @returns {{ events: { event: string, data: any }[], rest: string }}
+ */
+export function parseEvents(text) {
+  const events = [];
+  const blocks = String(text).replace(/\r\n?/g, '\n').split('\n\n');
+  const rest = blocks.pop();
+  for (const block of blocks) {
+    let event = 'message';
+    const data = [];
+    for (const line of block.split('\n')) {
+      if (!line || line.startsWith(':')) continue;
+      const at = line.indexOf(':');
+      const field = at < 0 ? line : line.slice(0, at);
+      const value = at < 0 ? '' : line.slice(at + 1).replace(/^ /, '');
+      if (field === 'event') event = value;
+      else if (field === 'data') data.push(value);
+    }
+    if (!data.length) continue;
+    const joined = data.join('\n');
+    let parsed = joined;
+    try { parsed = JSON.parse(joined); } catch { /* text */ }
+    events.push({ event, data: parsed });
+  }
+  return { events, rest };
+}
+
+/** The wait before connecting the event stream again: 1 s, 2 s, 4 s … at most 30 s (docs/sonus-admin.md 5.2). */
+export const eventsBackoff = tries => Math.min(30_000, 1000 * 2 ** Math.max(0, tries));
+
+/**
  * The `/sonus/v1` management routes of one server, sharing the in-memory web session with `createAuthApi`.
  * @param {string} server  The server's address (with its base path), no trailing slash.
  */
 export function createAdminApi(server) {
   const base = normalizeBase(server);
-  async function call(method, path, body, { auth = true, headers: extra = {} } = {}) {
+  const renew = res => {
+    const renewed = res.headers?.get?.('X-ND-Authorization');
+    if (renewed && sessions.has(base)) {
+      const s = sessions.get(base);
+      if (replacesHeld(renewed, s.token)) s.token = renewed;
+    }
+  };
+  async function send(method, path, body, { auth = true, headers: extra = {}, signal } = {}) {
     const bearer = auth ? sessions.get(base)?.token : '';
     const headers = { ...extra };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -252,15 +302,35 @@ export function createAdminApi(server) {
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
+        ...(signal ? { signal } : {}),
       });
-    } catch {
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
       throw new ServerError(`连不上 ${base}。检查地址和网络。`);
     }
-    const renewed = res.headers?.get?.('X-ND-Authorization');
-    if (renewed && sessions.has(base)) {
-      const s = sessions.get(base);
-      if (replacesHeld(renewed, s.token)) s.token = renewed;
-    }
+    renew(res);
+    return { res, bearer };
+  }
+  async function failure(res, bearer, auth) {
+    let data = null;
+    try { data = await res.json(); } catch { /* not JSON */ }
+    // only the session this request was sent with: a newer one (a renewal, a password change) stays
+    if (res.status === 401 && auth && bearer && sessions.get(base)?.token === bearer) sessions.delete(base);
+    return new ServerError(errorMessage(res, data), {
+      status: res.status,
+      code: data?.code ?? null,
+      field: data?.field ?? null,
+      twoFactor: data?.twoFactor ?? null,
+    });
+  }
+  /** A route that answers text (a playlist's M3U8). */
+  async function callText(method, path) {
+    const { res, bearer } = await send(method, path);
+    if (!res.ok) throw await failure(res, bearer, true);
+    return res.text();
+  }
+  async function call(method, path, body, { auth = true, headers: extra = {} } = {}) {
+    const { res, bearer } = await send(method, path, body, { auth, headers: extra });
     let data = null;
     try { data = await res.json(); } catch { /* 204, or not JSON */ }
     if (!res.ok) {
@@ -319,5 +389,96 @@ export function createAdminApi(server) {
     resetPassword: (id, newPassword, code) => call('PUT', `/users/${encodeURIComponent(id)}/password`, { newPassword, ...(code ? { code } : {}) }),
     // the code goes in a header: a proxy may drop the body of a DELETE
     deleteUser: (id, code) => call('DELETE', `/users/${encodeURIComponent(id)}`, undefined, code ? { headers: { 'X-Sonus-OTP': code } } : {}),
+
+    // the library and its scans
+    library: () => call('GET', '/library'),
+    renameLibrary: name => call('PATCH', '/library', { name }),
+    scanStatus: () => call('GET', '/scan'),
+    startScan: ({ full = false } = {}) => call('POST', '/scan', { full: !!full }),
+
+    // missing files: every delete takes the acting admin's own code (decision 5, 2026-12-01)
+    missing: ({ limit, offset, sort, order, q } = {}) => call('GET', `/missing${queryString({ limit, offset, sort, order, q })}`),
+    deleteMissing: (id, code) => call('DELETE', `/missing/${encodeURIComponent(id)}`, undefined, code ? { headers: { 'X-Sonus-OTP': code } } : {}),
+    /** `ids`, or every missing file with `all`. */
+    deleteMissingMany: ({ ids, all = false, code }) =>
+      call('POST', '/missing/delete', { ...(all ? { all: true } : { ids: ids ?? [] }), ...(code ? { code } : {}) }),
+
+    // players: an admin's are everyone's, anyone else's their own (`userId` narrows an admin's to one user)
+    players: ({ limit, offset, sort, order, q, userId } = {}) => call('GET', `/players${queryString({ limit, offset, sort, order, q, userId })}`),
+    /** `{ reportRealPath?, clearTranscoding? }`: a player's name is the device's, not changed here (decision 1). */
+    updatePlayer: (id, patch) => call('PATCH', `/players/${encodeURIComponent(id)}`, patch),
+    deletePlayer: id => call('DELETE', `/players/${encodeURIComponent(id)}`),
+
+    playlists: ({ limit, offset, sort, order, q, ownerId, synced } = {}) =>
+      call('GET', `/playlists${queryString({ limit, offset, sort, order, q, ownerId, synced })}`),
+    updatePlaylist: (id, patch) => call('PATCH', `/playlists/${encodeURIComponent(id)}`, patch),
+    deletePlaylist: id => call('DELETE', `/playlists/${encodeURIComponent(id)}`),
+    /** The playlist as an Extended M3U8 (text). */
+    exportPlaylist: id => callText('GET', `/playlists/${encodeURIComponent(id)}/export`),
+
+    nowPlaying: () => call('GET', '/now-playing'),
+    system: () => call('GET', '/system'),
+    config: () => call('GET', '/config'),
+
+    /**
+     * The admin event stream (`GET /sonus/v1/events`, docs/sonus-admin.md 5): read with `fetch`, the session token
+     * in the header (never in the address, which `EventSource` would need). Connects again after a break, waiting
+     * longer each time (1 s … 30 s); a 401 or 403 ends it (`onAuthError`), as the session is gone or no admin's.
+     * @param {{ onEvent: (name: string, data: any) => void, onAuthError?: (err: ServerError) => void, onOpen?: () => void }} handlers
+     * @returns {{ close: () => void }}
+     */
+    events({ onEvent, onAuthError, onOpen } = {}) {
+      let closed = false, tries = 0, timer = 0, controller = null;
+      const again = () => {
+        if (closed) return;
+        timer = setTimeout(run, eventsBackoff(tries++));
+      };
+      async function run() {
+        if (closed) return;
+        controller = new AbortController();
+        let res, bearer;
+        try {
+          ({ res, bearer } = await send('GET', '/events', undefined, { headers: { Accept: 'text/event-stream' }, signal: controller.signal }));
+        } catch {
+          again();
+          return;
+        }
+        if (!res.ok) {
+          const err = await failure(res, bearer, true);
+          if (res.status === 401 || res.status === 403) { closed = true; onAuthError?.(err); return; }
+          again();
+          return;
+        }
+        onOpen?.();
+        const reader = res.body?.getReader?.();
+        if (!reader) { again(); return; }
+        const decoder = new TextDecoder();
+        let held = '';
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done || closed) break;
+            const { events, rest } = parseEvents(held + decoder.decode(value, { stream: true }));
+            held = rest;
+            for (const { event, data } of events) {
+              if (closed) break;
+              tries = 0; // a stream that said something: the next break waits the shortest time again
+              onEvent?.(event, data);
+              // the stream's user was deleted, demoted or signed out elsewhere: the server ends it, and it is not opened again
+              if (event === 'sessionRevoked') closed = true;
+            }
+          }
+        } catch { /* aborted, or the connection broke */ }
+        again();
+      }
+      run();
+      return {
+        close() {
+          closed = true;
+          clearTimeout(timer);
+          try { controller?.abort(); } catch { /* already over */ }
+        },
+      };
+    },
   };
 }

@@ -4,20 +4,12 @@
 import { h } from '../../dom.js';
 import { scope } from '../common.js';
 import { codeField, copyButton } from '../twostep.js';
+import { PAGE_SIZE, freshCode, updatesBar } from './common.js';
 
-const PAGE_SIZE = 25;
+/** The most a list gives at once (the server's `MAX_LIMIT`). */
+const ALL = 200;
 
-/**
- * After a refusal the code field is emptied, so a new try takes a new code: an authenticator's code lasts half a
- * minute, and one sent again after that counts as a wrong one (ten an hour and the account takes no code for a while).
- */
-function freshCode(fCode) {
-  if (!fCode) return;
-  fCode.input.value = ''; // the field leaves a focused input as it is (Enter in the code field keeps the focus there)
-  fCode.update({ value: '' });
-}
-
-export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, alive }) {
+export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, alive, hub }) {
   const M = t.admin, L = t.login, A = t.acc, bag = scope();
   const state = { q: '', sort: 'userName', order: 'asc', offset: 0, total: 0, items: [], creating: false, open: null };
   let searchTimer = 0;
@@ -33,10 +25,18 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
   const toolbar = h('div', { class: 'cm-admin-toolbar' });
   const banner = h('div', { class: 'cm-made', role: 'status' });
   const createBox = h('div', { class: 'cm-admin-editor', hidden: '' });
+  const updatesSlot = h('div');
   const list = h('ul', { class: 'cm-admin-list' });
   const pager = h('div', { class: 'cm-admin-pager' });
-  sec.append(header, toolbar, banner, createBox, list, pager);
+  sec.append(header, toolbar, updatesSlot, banner, createBox, list, pager);
   container.append(sec);
+  // another admin's changes (or a resync) show a bar, not a refresh that would close what is open (decided 2026-12-01)
+  const updates = updatesBar(updatesSlot, { UI, S, M, onRefresh: () => load() });
+  if (hub) {
+    bag.add(hub.on((name, data) => {
+      if (name === 'resync' || (name === 'resourceChanged' && data?.resource === 'users')) updates.notice();
+    }));
+  }
 
   // ------------------------------------------------ toolbar: search, sort, new user
   const searchWrap = h('div', { class: 'cm-admin-search' });
@@ -139,6 +139,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
       }
       submit.update({ busy: true });
       try {
+        updates.quiet();
         const res = await guard(admin.createUser)({
           userName,
           name: fName.value.trim() || undefined,
@@ -182,6 +183,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
     }
     if (!res || seq !== loadToken || !alive()) return;
     list.removeAttribute('aria-busy');
+    updates.hide();
     state.items = res.items ?? [];
     state.total = res.total ?? state.items.length;
     countEl.textContent = M.userCount(state.total);
@@ -284,6 +286,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
       if (!userName) { alert.textContent = M.usernameRequired; alert.hidden = false; fUser.input.focus(); return; }
       save.update({ busy: true });
       try {
+        updates.quiet();
         const updated = await guard(admin.updateUser)(u.id, {
           userName,
           name: fName.value.trim(),
@@ -322,6 +325,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
       if (!fPass.value) { alert.textContent = M.passwordRequired; alert.hidden = false; fPass.input.focus(); return; }
       save.update({ busy: true });
       try {
+        updates.quiet();
         await guard(admin.resetPassword)(u.id, fPass.value, fCode?.value.trim() || undefined);
         if (!alive()) return;
         state.open = null;
@@ -341,6 +345,44 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
   function mountDelete(drawer, u) {
     const form = h('form', { class: 'cm-login-form cm-admin-form', novalidate: '' });
     drawer.append(h('h3', { class: 'cm-admin-sub' }, M.deleteConfirm(u.userName)), h('p', { class: 'cm-set-intro' }, M.deleteMsg), form);
+    // their playlists can go to someone else first (decision 1; option a, decided 2026-12-01): one picker, all of them
+    const transferBox = h('div', { class: 'cm-admin-transfer', hidden: '' });
+    form.append(transferBox);
+    let recipient = '', recipientName = '';
+    (async () => {
+      let owned, people;
+      try {
+        [owned, people] = await Promise.all([
+          guard(admin.playlists)({ ownerId: u.id, limit: 1 }),
+          guard(admin.users)({ limit: ALL, sort: 'userName', order: 'asc' }),
+        ]);
+      } catch { return; } // the delete still says that they go with the user
+      if (!owned?.total || !people || !form.isConnected) return;
+      transferBox.append(h('p', { class: 'cm-set-intro' }, M.userHasPlaylists(u.userName, owned.total)));
+      const options = [{ value: 'none', label: M.transferNone },
+        ...(people.items ?? []).filter(x => x.id !== u.id).map(x => ({ value: x.id, label: x.name && x.name !== x.userName ? `${x.name} (@${x.userName})` : x.userName }))];
+      const names = new Map(options.map(o => [o.value, o.label]));
+      UI.createSelect(transferBox, { label: M.transferTo, value: 'none', options, presentation: 'popup', onChange: e => {
+        recipient = e.value && e.value !== 'none' ? e.value : '';
+        recipientName = names.get(recipient) ?? '';
+      } }, S);
+      transferBox.hidden = false;
+    })();
+    /** Gives every playlist of `u` to the one picked; how many went. */
+    async function transfer() {
+      let moved = 0;
+      // the list shrinks as they go: ask for the first page again until none is left (with a bound, should one stay)
+      for (let round = 0; round < 100; round++) {
+        const page = await guard(admin.playlists)({ ownerId: u.id, limit: ALL, offset: 0 });
+        if (!page) return null;
+        if (!page.items?.length) break;
+        for (const p of page.items) {
+          if (!await guard(admin.updatePlaylist)(p.id, { ownerId: recipient })) return null;
+          moved++;
+        }
+      }
+      return moved;
+    }
     const fCode = me.twoFactorEnabled ? codeField(form, { UI, S, label: L.code, description: M.adminCodeForDelete }) : null;
     const alert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
     const btns = h('div', { class: 'cm-login-actions' });
@@ -352,6 +394,12 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
       alert.hidden = true;
       submit.update({ busy: true });
       try {
+        if (recipient) {
+          const moved = await transfer();
+          if (moved === null || !alive()) return;
+          if (moved) UI.toast({ kind: 'ok', message: M.transferred(moved, recipientName || recipient) }, S);
+        }
+        updates.quiet();
         await guard(admin.deleteUser)(u.id, fCode?.value.trim() || undefined);
         if (!alive()) return;
         state.open = null;
@@ -414,6 +462,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
       // an enrolment code takes your own code (when you have two-step verification), as a reset does; your own enrolment
       // code takes your password as well
       async function issueEnrol(code, password) {
+        updates.quiet();
         const issued = await guard(auth.issueEnrolmentCode)(u.id, code, password);
         if (!issued || !alive()) return;
         showCodeBanner(M.enrolCreated(u.userName), issued.enrolmentCode, issued.expiresAt);
@@ -473,6 +522,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
           alert.hidden = true;
           submit.update({ busy: true });
           try {
+            updates.quiet();
             const res = await guard(auth.resetUserTwoFactor)(u.id, fCode?.value.trim() || undefined, fPass?.value || undefined);
             if (!alive()) return;
             UI.toast({ kind: 'ok', message: M.twoFactorReset(u.userName) }, S);

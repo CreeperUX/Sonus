@@ -82,7 +82,7 @@ export function settingsView(holder, route, ctx) {
     const links = row(accSec, 'cm-set-buttons');
     links.append(h('a', { class: 'cm-linkbtn', href: '#/account' }, ic('lock'), h('span', {}, t.account)));
     if (a.extensions().has('sonusAdmin') && createAuthApi(acc.server).session?.isAdmin) {
-      links.append(h('a', { class: 'cm-linkbtn', href: '#/admin/users' }, ic('settings'), h('span', {}, t.admin.title)));
+      links.append(h('a', { class: 'cm-linkbtn', href: '#/admin/overview' }, ic('settings'), h('span', {}, t.admin.title)));
     }
   }
   bag.add(UI.createButton(row(accSec), { label: s.signOut, icon: 'logout', variant: 'secondary', onClick: async () => { await a.signOut(); location.replace(`${location.pathname}#/`); location.reload(); } }, ctx.S));

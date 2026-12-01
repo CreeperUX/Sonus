@@ -12,7 +12,7 @@
 // --server runs READ-ONLY against a real server: MUSIC_USER and MUSIC_PASSWORD from the environment (use a separate
 // test user); it reads the library, artwork, lyrics, search and artist info and runs axe, and plays nothing.
 import { createHash } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
@@ -635,7 +635,33 @@ for (const [engine, launch] of engines) {
         Object.assign(st, {
           enabled: true, mode: 'optional', isAdmin: false, recovery: codes(0), apps: [], n: 0, made: 0,
           users: [{ id: 'u1', userName: account.user, name: account.user, email: '', isAdmin: false, lastLoginAt: new Date().toISOString(), lastAccessAt: new Date().toISOString(), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), twoFactorEnabled: true, hasPendingEnrolment: false, appPasswordCount: 1, playerCount: 1 }],
-          userSeq: 1, ...st,
+          userSeq: 1,
+          // the admin pages of phase 6 step 3: the library, its scans, missing files, players, playlists, settings
+          firstTime: false, events: [], scanKinds: [],
+          scan: { scanning: false, count: 120, folderCount: 14, lastScan: new Date(Date.now() - 86400e3).toISOString(), scanType: 'quick', selective: false, elapsedMs: 4200, warnings: 0 },
+          library: { id: 1, name: 'Music', path: '/music', totalSongs: 120, totalAlbums: 12, totalArtists: 8, totalFolders: 14, totalFiles: 130, totalMissingFiles: 30, totalSize: 4_812_345_678, totalDuration: 27_000, lastScanAt: new Date(Date.now() - 86400e3).toISOString(), lastScanStartedAt: '0001-01-01T00:00:00Z', fullScanInProgress: false, updatedAt: new Date().toISOString() },
+          missing: Array.from({ length: 30 }, (_, i) => ({ id: `m${i + 1}`, path: `/music/Artist ${i % 3}/Album/${String(i + 1).padStart(2, '0')}.flac`, title: i === 29 ? '=cmd' : `Song ${String(i + 1).padStart(2, '0')}`, album: 'Album', artist: `Artist ${i % 3}`, size: 24_000_000 + i, duration: 200 + i, suffix: 'flac', bitRate: 900, updatedAt: new Date(Date.now() - i * 3600e3).toISOString() })),
+          players: [
+            { id: 'p1', name: '书房电脑', userId: 'u1', userName: account.user, client: 'Sonus', userAgent: 'Mozilla/5.0 (Windows NT 10.0; ARM64) Sonus/0.9', ip: '192.168.1.20', lastSeen: new Date(Date.now() - 60e3).toISOString(), transcodingId: 't-mp3', maxBitRate: 192, reportRealPath: false, scrobbleEnabled: true, transcodingName: 'mp3 audio', transcodingFormat: 'mp3' },
+            { id: 'p2', name: '客厅', userId: 'u1', userName: account.user, client: 'DSub', userAgent: 'DSub/5.5', ip: '192.168.1.30', lastSeen: new Date(Date.now() - 7200e3).toISOString(), transcodingId: '', maxBitRate: 0, reportRealPath: false, scrobbleEnabled: true, transcodingName: null, transcodingFormat: null },
+          ],
+          playlists: [
+            { id: 'pl1', name: 'Road trip', comment: '', ownerId: 'u1', ownerName: account.user, public: true, songCount: 12, duration: 3000, size: 1, path: '', sync: false, isSmart: false, createdAt: new Date().toISOString(), updatedAt: new Date(Date.now() - 3600e3).toISOString() },
+            { id: 'pl2', name: 'Imported', comment: 'from the NAS', ownerId: 'u1', ownerName: account.user, public: false, songCount: 40, duration: 9000, size: 1, path: '/music/playlists/imported.m3u', sync: true, isSmart: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() },
+            { id: 'pl3', name: 'Recently added', comment: '', ownerId: 'u1', ownerName: account.user, public: false, songCount: 50, duration: 10000, size: 1, path: '/music/playlists/recent.nsp', sync: true, isSmart: true, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() },
+          ],
+          config: { groups: [
+            { id: 'scan', label: 'Scanning', items: [
+              { key: 'Scanner.Enabled', value: 'true', source: 'default', sensitive: false, configured: false },
+              { key: 'Scanner.Schedule', value: '@every 24h', source: 'environment', sensitive: false, configured: true },
+            ] },
+            { id: 'auth', label: 'Sign-in and security', items: [
+              { key: 'SessionTimeout', value: '48h', source: 'default', sensitive: false, configured: false },
+              { key: 'PasswordEncryptionKey', value: null, source: 'file', sensitive: true, configured: true },
+            ] },
+            { id: 'mirror', label: 'R2 mirror', items: [{ key: 'SONUS_R2_BUCKET', value: null, source: 'default', sensitive: true, configured: false }] },
+          ] },
+          ...st,
         });
         const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': '*', 'Access-Control-Expose-Headers': 'X-ND-Authorization' };
         const replyJson = (route, status, data, extra = {}) => route.fulfill({ status, headers: { ...cors, ...extra }, contentType: 'application/json', body: data === undefined ? '' : JSON.stringify(data) });
@@ -669,6 +695,12 @@ for (const [engine, launch] of engines) {
             if (st.enabled && !codeOk(body.otp)) return json(401, { error: 'Invalid verification code', twoFactor: 'code' });
             if (!st.enabled && st.mode === 'required') return json(401, { error: 'Two-step verification must be set up', twoFactor: 'setup', setupToken: SETUP, enrolmentCodeRequired: true });
             return json(200, withApp(payload));
+          }
+          if (path === '/createAdmin' && m === 'POST') {
+            if (!st.firstTime) return json(403, { error: 'Cannot create another first admin' });
+            if (!body.username || !body.password) return json(422, { error: 'Invalid request payload' });
+            st.firstTime = false; st.isAdmin = true; st.createdAdmin = body.username;
+            return json(200, { ...payload, isAdmin: true });
           }
           if (path === '/2fa/setup' && m === 'POST') return body.token !== SETUP && !session ? json(401, { error: 'Not authenticated' }) : enrolment() ?? json(200, { secret: 'JBSWY3DPEHPK3PXP', uri: 'otpauth://totp/Sonus:demo?secret=JBSWY3DPEHPK3PXP', qr: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', issuer: 'Sonus', account: account.user });
           if (path === '/2fa/confirm' && m === 'POST') {
@@ -710,7 +742,7 @@ for (const [engine, launch] of engines) {
           const json = (status, data, extra) => replyJson(route, status, data, extra);
           if (m === 'OPTIONS') return json(204);
           let body = {}; try { body = req.postDataJSON() ?? {}; } catch { /* none */ }
-          if (path === '/bootstrap' && m === 'GET') return json(200, { firstTime: false, version: '0.1.0', twoFactorMode: st.mode, allowUserEditing: true, legacyRetired: false });
+          if (path === '/bootstrap' && m === 'GET') return json(200, { firstTime: !!st.firstTime, version: '0.1.0', twoFactorMode: st.mode, allowUserEditing: true, legacyRetired: false });
           if (req.headers()['x-nd-authorization'] !== `Bearer ${JWT}`) return json(401, { error: 'Authentication required', code: 'unauthenticated' });
           const me = st.users[0]; me.isAdmin = !!st.isAdmin; me.twoFactorEnabled = !!st.enabled;
           const renew = { 'X-ND-Authorization': JWT };
@@ -724,9 +756,91 @@ for (const [engine, launch] of engines) {
           if (path === '/me' && m === 'GET') return json(200, { ...me, canEditProfile: true }, renew);
           if (path === '/me' && m === 'PATCH') { if (body.name !== undefined) me.name = body.name; if (body.email !== undefined) me.email = body.email; return json(200, { ...me, canEditProfile: true }, renew); }
           if (path === '/me/password' && m === 'PUT') return json(200, { token: JWT }, renew);
+          const listed = items => {
+            const limit = Number(url.searchParams.get('limit')) || 50, offset = Number(url.searchParams.get('offset')) || 0;
+            return { items: items.slice(offset, offset + limit), total: items.length, limit, offset };
+          };
+          const q = (url.searchParams.get('q') || '').toLowerCase();
+          // players: an admin sees everyone's, anyone else their own (docs/sonus-admin.md 3.5 E)
+          if (path === '/players' && m === 'GET') {
+            const userId = st.isAdmin ? url.searchParams.get('userId') : me.id;
+            let found = st.players.filter(x => (!userId || x.userId === userId) && (!q || `${x.name} ${x.client} ${x.userName} ${x.ip}`.toLowerCase().includes(q)));
+            if ((url.searchParams.get('sort') || 'lastSeen') === 'lastSeen') found = [...found].sort((a, b) => Date.parse(b.lastSeen) - Date.parse(a.lastSeen));
+            return json(200, listed(found), renew);
+          }
+          const pMatch = /^\/players\/([^/]+)$/.exec(path);
+          if (pMatch) {
+            const player = st.players.find(x => x.id === decodeURIComponent(pMatch[1]));
+            if (!player) return json(404, { error: 'Player not found', code: 'not_found' }, renew);
+            if (!st.isAdmin && player.userId !== me.id) return json(403, { error: 'Not your player', code: 'forbidden' }, renew);
+            if (m === 'PATCH') {
+              if ('name' in body) return json(400, { error: 'A player is not renamed', code: 'validation_failed', field: 'name' }, renew);
+              if (typeof body.reportRealPath === 'boolean') player.reportRealPath = body.reportRealPath;
+              if (body.clearTranscoding === true) Object.assign(player, { transcodingId: '', maxBitRate: 0, transcodingName: null, transcodingFormat: null });
+              return json(200, player, renew);
+            }
+            if (m === 'DELETE') { st.players.splice(st.players.indexOf(player), 1); return json(204, undefined, renew); }
+          }
           if (!st.isAdmin) return json(403, { error: 'Admin privileges required', code: 'forbidden' }, renew);
+          // the event stream: what is queued, after the first word; the page reads it and asks again a second later
+          if (path === '/events' && m === 'GET') {
+            const frames = [{ event: 'serverInfo', data: { version: '0.9.0', legacyRetired: false, scan: st.scan, nowPlayingCount: 1 } }, ...st.events.splice(0)];
+            return route.fulfill({ status: 200, headers: { ...cors, ...renew, 'Cache-Control': 'no-cache' }, contentType: 'text/event-stream', body: frames.map(f => `event: ${f.event}\ndata: ${JSON.stringify(f.data)}\n\n`).join('') });
+          }
+          if (path === '/library' && m === 'GET') return json(200, st.library, renew);
+          if (path === '/library' && m === 'PATCH') { st.library.name = body.name; return json(200, st.library, renew); }
+          if (path === '/scan' && m === 'GET') return json(200, st.scan, renew);
+          if (path === '/scan' && m === 'POST') {
+            if (st.scan.scanning) return json(409, { error: 'A scan is already running', code: 'scan_in_progress' }, renew);
+            st.scanKinds.push(body.full ? 'full' : 'quick');
+            st.scan = { ...st.scan, scanning: true, scanType: body.full ? 'full' : 'quick', count: 3, folderCount: 1 };
+            st.events.push({ event: 'scanStatus', data: st.scan });
+            return json(202, st.scan, renew);
+          }
+          if (path === '/system' && m === 'GET') {
+            return json(200, { version: '0.9.0 (test)', uptimeSeconds: 93_784, mode: 'gateway', legacyRetired: false, webServing: false,
+              stats: { users: st.users.length, songs: 120, albums: 12, artists: 8, playlists: st.playlists.length, missingFiles: st.missing.length, players: st.players.length },
+              scan: st.scan, transcodings: [{ name: 'mp3 audio', targetFormat: 'mp3', defaultBitRate: 192 }], mirror: { enabled: false }, renditions: { enabled: true }, twoFactorMode: st.mode }, renew);
+          }
+          if (path === '/now-playing' && m === 'GET') {
+            return json(200, { items: [{ playerId: 'p1', playerName: '书房电脑', client: 'Sonus', userId: 'u1', userName: account.user, songId: 's1', title: '雨', artist: '某人', album: '某专辑', albumId: 'al1', duration: 200, state: 'playing', minutesAgo: 2, startedAt: new Date().toISOString() }] }, renew);
+          }
+          if (path === '/config' && m === 'GET') return json(200, st.config, renew);
+          if (path === '/missing' && m === 'GET') {
+            return json(200, listed(st.missing.filter(x => !q || `${x.path} ${x.title} ${x.artist} ${x.album}`.toLowerCase().includes(q))), renew);
+          }
+          // every delete of missing files: refused while scanning, then the admin's own code (decision 5)
+          const mOne = path === '/missing/delete' ? null : /^\/missing\/([^/]+)$/.exec(path);
+          if ((mOne && m === 'DELETE') || (path === '/missing/delete' && m === 'POST')) {
+            if (st.scan.scanning) return json(409, { error: 'A scan is running', code: 'scan_in_progress' }, renew);
+            if (mOne && !st.missing.some(x => x.id === decodeURIComponent(mOne[1]))) return json(404, { error: 'Not a missing file', code: 'not_found' }, renew);
+            const refused = ownCode(); if (refused) return refused;
+            const gone = mOne ? [decodeURIComponent(mOne[1])] : body.all ? st.missing.map(x => x.id) : (body.ids ?? []);
+            const before = st.missing.length;
+            st.missing = st.missing.filter(x => !gone.includes(x.id));
+            return mOne ? json(204, undefined, renew) : json(200, { deleted: before - st.missing.length }, renew);
+          }
+          if (path === '/playlists' && m === 'GET') {
+            const ownerId = url.searchParams.get('ownerId');
+            return json(200, listed(st.playlists.filter(x => (!ownerId || x.ownerId === ownerId) && (!q || x.name.toLowerCase().includes(q)))), renew);
+          }
+          const plMatch = /^\/playlists\/([^/]+)(\/export)?$/.exec(path);
+          if (plMatch) {
+            const pl = st.playlists.find(x => x.id === decodeURIComponent(plMatch[1]));
+            if (!pl) return json(404, { error: 'Playlist not found', code: 'not_found' }, renew);
+            if (plMatch[2] && m === 'GET') return route.fulfill({ status: 200, headers: { ...cors, ...renew }, contentType: 'audio/x-mpegurl; charset=utf-8', body: `#EXTM3U\n#PLAYLIST:${pl.name}\n#EXTINF:200,Artist - Song\n/music/a.flac\n` });
+            if (m === 'PATCH') {
+              if (body.ownerId !== undefined) {
+                const owner = st.users.find(u => u.id === body.ownerId);
+                if (!owner) return json(400, { error: 'No such user', code: 'validation_failed', field: 'ownerId' }, renew);
+                Object.assign(pl, { ownerId: owner.id, ownerName: owner.userName });
+              }
+              for (const k of ['name', 'comment', 'public', 'sync']) if (body[k] !== undefined) pl[k] = body[k];
+              return json(200, pl, renew);
+            }
+            if (m === 'DELETE') { st.playlists.splice(st.playlists.indexOf(pl), 1); return json(204, undefined, renew); }
+          }
           if (path === '/users' && m === 'GET') {
-            const q = (url.searchParams.get('q') || '').toLowerCase();
             const filtered = q ? st.users.filter(u => `${u.userName} ${u.name} ${u.email}`.toLowerCase().includes(q)) : st.users;
             return json(200, { items: filtered, total: filtered.length, limit: 25, offset: 0 }, renew);
           }
@@ -760,6 +874,7 @@ for (const [engine, launch] of engines) {
               if (uid === me.id) return json(403, { error: 'Cannot delete self', code: 'cannot_delete_self' }, renew);
               const refused = ownCode(); if (refused) return refused;
               st.users.splice(idx, 1);
+              st.playlists = st.playlists.filter(x => x.ownerId !== uid); // theirs go with them
               return json(204, undefined, renew);
             }
           }
@@ -916,7 +1031,12 @@ for (const [engine, launch] of engines) {
         // 2. Admin unlocks and manages users
         st.isAdmin = true;
         await app(() => { location.hash = '#/account'; }, undefined, p2);
+        // one's own players are on the account page (docs/sonus-admin.md 6.2), without the user
+        await until(async () => (await p2.locator('.cm-account-players .cm-admin-row').count()) === 2, 'my players listed on the account page');
+        assert(!(await p2.locator('.cm-account-players .cm-admin-row').first().textContent()).includes(`@${account.user}`), 'my players show no user');
         await p2.getByRole('link', { name: '服务器管理' }).click();
+        await p2.locator('.cm-admin-overview').waitFor({ timeout: 10000 });
+        await p2.locator('.cm-admin-nav').getByRole('link', { name: '用户', exact: true }).click();
         await p2.locator('.cm-admin-users').waitFor({ timeout: 10000 });
         await until(async () => (await p2.locator('.cm-admin-row').count()) === 1, 'initial admin user listed');
         await sleep(450); await settle(p2);
@@ -976,7 +1096,231 @@ for (const [engine, launch] of engines) {
         await p2.locator('.cm-admin-drawer').getByRole('button', { name: '删除', exact: true }).click();
         await until(async () => (await p2.locator('.cm-admin-row').count()) === 1, 'deleted user removed');
       });
+      const phoneFits = async (what) => {
+        await p2.setViewportSize({ width: 390, height: 844 });
+        await sleep(450); await settle(p2);
+        const overflow = await p2.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+        assert(overflow <= 0, `phone ${what} overflows by ${overflow}px`);
+        const v = await axe(p2); assert(!v.length, `phone ${what}: ${v.join(' | ')}`);
+        await p2.setViewportSize({ width: 1280, height: 800 });
+      };
+      const tab = name => p2.locator('.cm-admin-nav').getByRole('link', { name, exact: true }).click();
+      const endScan = () => { st.scan = { ...st.scan, scanning: false }; st.events.push({ event: 'scanStatus', data: st.scan }); };
+      await check('admin overview: six counts, the server, now playing; the tabs in order; a full scan asks first, a quick one does not; the scan bar while it runs (desktop & phone, 0 axe violations)', async () => {
+        await app(() => { location.hash = '#/admin'; }, undefined, p2);
+        await p2.locator('.cm-admin-overview').waitFor({ timeout: 10000 });
+        await until(async () => (await p2.locator('.cm-admin-card').count()) === 6, 'six count cards');
+        const tabs = await p2.locator('.cm-admin-tab').allTextContents();
+        assert(tabs.join(' · ') === '概览 · 用户 · 缺失文件 · 播放器 · 歌单 · 设置', tabs.join(' · '));
+        assert((await p2.locator('.cm-admin-tab[aria-current="page"]').textContent()) === '概览', '#/admin opens the overview');
+        const cards = await p2.locator('.cm-admin-card dt').allTextContents();
+        assert(cards.join() === '歌曲,专辑,艺人,歌单,用户,缺失文件', `cards: ${cards.join()}`);
+        assert((await p2.locator('.cm-admin-totals').textContent()).startsWith('曲库共 '), 'the size and duration line');
+        const server = await p2.locator('.cm-admin section[aria-label="服务器"]').textContent();
+        for (const word of ['版本', '0.9.0 (test)', '运行时间', '1 天 2 小时', '两步验证', '必须', '播放库', '开启', 'R2 镜像', '关闭']) assert(server.includes(word), `the server section says ${word}: ${server}`);
+        assert(!server.includes('mp3'), 'the built-in transcodings are not shown');
+        const playing = await p2.locator('.cm-admin section[aria-label="正在播放"]').textContent();
+        assert(playing.includes(account.user) && playing.includes('雨 — 某人') && playing.includes('某专辑') && playing.includes('书房电脑') && playing.includes('2 分钟前'), playing);
+        const legacy = p2.getByRole('link', { name: '打开旧界面' });
+        assert((await legacy.getAttribute('href')).endsWith('/app/'), 'the old interface link goes to /app/');
+        await sleep(450); await settle(p2);
+        const v = await axe(p2); assert(!v.length, v.join(' | '));
+        await snap(p2, 'admin-overview');
+        // a quick scan starts at once; the bar shows it until it ends
+        await p2.getByRole('button', { name: '快速扫描', exact: true }).click();
+        await until(async () => st.scanKinds.at(-1) === 'quick', 'a quick scan asked for');
+        assert(!(await p2.getByRole('alertdialog').count()), 'a quick scan asks nothing');
+        await until(async () => (await p2.locator('.cm-admin-scanbar:not([hidden])').count()) === 1, 'the scan bar shows', 8000);
+        assert((await p2.locator('.cm-admin-scanbar').textContent()).includes('正在扫描'), await p2.locator('.cm-admin-scanbar').textContent());
+        assert(await p2.getByRole('button', { name: '全量扫描', exact: true }).isDisabled(), 'no second scan while one runs');
+        endScan();
+        await until(async () => (await p2.locator('.cm-admin-scanbar[hidden]').count()) === 1, 'the bar goes when the scan ends', 8000);
+        // a full one asks first, with the drafted words
+        await p2.getByRole('button', { name: '全量扫描', exact: true }).click();
+        const dialog = p2.getByRole('alertdialog');
+        await dialog.waitFor();
+        assert((await dialog.textContent()).includes('全量扫描会重新读取所有歌曲的标签，曲库大时要很久。确定开始吗？'), await dialog.textContent());
+        await dialog.getByRole('button', { name: '开始全量扫描' }).click();
+        await until(async () => st.scanKinds.at(-1) === 'full', 'a full scan asked for');
+        await until(async () => (await p2.locator('.cm-admin-scanbar:not([hidden])').count()) === 1 && (await p2.locator('.cm-admin-scanbar').textContent()).includes('正在全量扫描'), 'the bar says it is a full scan', 8000);
+        await phoneFits('admin overview while scanning');
+        endScan();
+        await until(async () => (await p2.locator('.cm-admin-scanbar[hidden]').count()) === 1, 'the full scan ended', 8000);
+      });
+      await check('admin missing files: pages, ticking this page, deletes that take a code and wait for a scan, and a CSV of all of them (desktop & phone, 0 axe violations)', async () => {
+        await tab('缺失文件');
+        await until(async () => (await p2.locator('.cm-admin-missing .cm-admin-row').count()) === 25, 'the first page of missing files');
+        assert((await p2.locator('.cm-admin-missing .cm-admin-pager').textContent()).includes('第 1 / 2 页'), 'two pages');
+        const row = await p2.locator('.cm-admin-missing .cm-admin-row').first().textContent();
+        for (const part of ['Song 01', '/music/Artist 0/Album/01.flac', 'Artist 0', 'Album', 'MB', '最后更新']) assert(row.includes(part), `a row shows ${part}: ${row}`);
+        // this page only: all of it, then two
+        await p2.getByRole('checkbox', { name: '全选本页' }).check();
+        assert(await p2.getByRole('button', { name: '删除选中的 25 个' }).isEnabled(), 'the whole page ticked');
+        await p2.getByRole('checkbox', { name: '全选本页' }).uncheck();
+        await p2.getByRole('checkbox', { name: '选择 Song 01' }).check();
+        await p2.getByRole('checkbox', { name: '选择 Song 02' }).check();
+        // while a scan runs, no delete, and the reason beside the buttons
+        st.scan = { ...st.scan, scanning: true, scanType: 'quick' }; st.events.push({ event: 'scanStatus', data: st.scan });
+        await until(async () => p2.getByRole('button', { name: '删除选中的 2 个' }).isDisabled(), 'deletes off while scanning', 8000);
+        assert(await p2.getByRole('button', { name: '全部删除' }).isDisabled(), 'delete all off while scanning');
+        assert((await p2.locator('.cm-admin-scannote').textContent()) === '正在扫描。扫描结束后才能删除缺失文件。', 'the reason is shown');
+        endScan();
+        await until(async () => p2.getByRole('button', { name: '删除选中的 2 个' }).isEnabled(), 'deletes back after the scan', 8000);
+        await p2.getByRole('button', { name: '删除选中的 2 个' }).click();
+        const editor = p2.locator('.cm-admin-missing .cm-admin-editor');
+        assert((await editor.textContent()).includes('删除选中的 2 条缺失记录？它们的播放次数和收藏会一起删除，无法恢复。'), await editor.textContent());
+        assert((await editor.textContent()).includes('输入你的两步验证码（6 位）以确认。'), 'the code is asked for');
+        await editor.getByLabel('验证码').fill('000000');
+        await editor.getByRole('button', { name: '删除', exact: true }).click();
+        await until(async () => (await editor.locator('.cm-login-error:not([hidden])').count()) === 1, 'a wrong code is refused');
+        assert(st.missing.length === 30, 'nothing deleted with a wrong code');
+        await editor.getByLabel('验证码').fill(CODE);
+        await editor.getByRole('button', { name: '删除', exact: true }).click();
+        await until(async () => st.missing.length === 28 && !st.missing.some(x => x.id === 'm1' || x.id === 'm2'), 'the two ticked deleted');
+        await until(async () => (await p2.locator('.cm-admin-missing .cm-admin-count').textContent()) === '共 28 个缺失文件', 'the count follows');
+        // one, from its row
+        await p2.getByRole('button', { name: '删除 Song 03' }).click();
+        const drawer = p2.locator('.cm-admin-missing .cm-admin-drawer');
+        assert((await drawer.textContent()).includes('从曲库中删除“Song 03”？文件已经不在了，删除后它的播放次数和收藏也会一起删除，无法恢复。'), await drawer.textContent());
+        await sleep(300); await settle(p2);
+        const open = await axe(p2); assert(!open.length, open.join(' | '));
+        await snap(p2, 'admin-missing');
+        await drawer.getByLabel('验证码').fill(CODE);
+        await drawer.getByRole('button', { name: '删除', exact: true }).click();
+        await until(async () => st.missing.length === 27, 'the one deleted');
+        // the CSV has every missing file, whatever is searched for
+        const [file] = await Promise.all([p2.waitForEvent('download'), p2.getByRole('button', { name: '导出 CSV' }).click()]);
+        const two = n => String(n).padStart(2, '0'), d = new Date();
+        assert(file.suggestedFilename() === `sonus-缺失文件-${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}.csv`, file.suggestedFilename());
+        const csv = (await readFile(await file.path(), 'utf8')).split('\r\n');
+        assert(csv[0] === '﻿路径,标题,艺人,专辑,大小,最后更新,时长,格式', JSON.stringify(csv[0]));
+        assert(csv.filter(Boolean).length === 28, `a header and 27 rows: ${csv.length}`);
+        assert(csv.some(line => line.includes(",'=cmd,")), 'a formula-like title stays text');
+        await phoneFits('admin missing files');
+        // all of them
+        await p2.getByRole('button', { name: '全部删除' }).click();
+        assert((await editor.textContent()).includes('删除全部 27 条缺失记录？它们的播放次数和收藏会一起删除，无法恢复。'), await editor.textContent());
+        await editor.getByLabel('验证码').fill(CODE);
+        await editor.getByRole('button', { name: '删除', exact: true }).click();
+        await until(async () => st.missing.length === 0 && (await p2.locator('.cm-admin-missing').textContent()).includes('没有缺失文件。'), 'all deleted');
+      });
+      await check('admin players: the last active first; IP and User-Agent in the details only; clearing a transcoding limit asks nothing; delete (desktop & phone, 0 axe violations)', async () => {
+        await tab('播放器');
+        await until(async () => (await p2.locator('.cm-admin-players .cm-admin-row').count()) === 2, 'two players');
+        const first = await p2.locator('.cm-admin-players .cm-admin-row').first().textContent();
+        for (const part of ['书房电脑', `@${account.user}`, 'Sonus', '最后活跃', '转码：mp3 audio，最高 192 kbps']) assert(first.includes(part), `the row shows ${part}: ${first}`);
+        assert(!first.includes('192.168.1.20') && !first.includes('Mozilla'), 'no IP or User-Agent in the row');
+        await p2.getByRole('button', { name: '书房电脑 的详情' }).click();
+        const drawer = p2.locator('.cm-admin-players .cm-admin-drawer');
+        assert((await drawer.textContent()).includes('192.168.1.20') && (await drawer.textContent()).includes('Mozilla/5.0'), 'IP and User-Agent in the details');
+        await sleep(300); await settle(p2);
+        const v = await axe(p2); assert(!v.length, v.join(' | '));
+        await snap(p2, 'admin-players');
+        await drawer.getByRole('switch', { name: '上报真实文件路径' }).click();
+        await until(async () => st.players[0].reportRealPath === true, 'report real paths turned on');
+        await drawer.getByRole('button', { name: '清除转码限制' }).click();
+        await until(async () => st.players[0].transcodingId === '' && st.players[0].maxBitRate === 0, 'the limit cleared');
+        assert(!(await p2.getByRole('alertdialog').count()), 'no second question');
+        await until(async () => (await p2.locator('.cm-admin-players .cm-admin-row').first().textContent()).includes('没有转码限制'), 'the row says so');
+        await phoneFits('admin players');
+        await p2.getByRole('button', { name: '删除 客厅' }).click();
+        assert((await p2.locator('.cm-admin-players .cm-admin-drawer').textContent()).includes('删除播放器“客厅”？这台设备下次连接时会重新出现，设置会恢复默认。'), 'the drafted words');
+        await p2.locator('.cm-admin-players .cm-admin-drawer').getByRole('button', { name: '删除', exact: true }).click();
+        await until(async () => st.players.length === 1 && (await p2.locator('.cm-admin-players .cm-admin-row').count()) === 1, 'deleted');
+      });
+      await check('admin playlists: the file path in the panel; a new owner; M3U8; deleting one from a file says it comes back; a user deleted with their playlists given away first (0 axe violations)', async () => {
+        st.users.push({ id: 'u9', userName: 'carol', name: 'Carol', email: '', isAdmin: false, lastLoginAt: null, lastAccessAt: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), twoFactorEnabled: false, hasPendingEnrolment: false, appPasswordCount: 0, playerCount: 0 });
+        await tab('歌单');
+        await until(async () => (await p2.locator('.cm-admin-playlists .cm-admin-row').count()) === 3, 'three playlists');
+        const rows = await p2.locator('.cm-admin-playlists .cm-admin-row').allTextContents();
+        const imported = rows.find(r => r.includes('Imported'));
+        for (const part of ['同步', `拥有者 ${account.user}`, '40 首', '更新于']) assert(imported.includes(part), `the row shows ${part}: ${imported}`);
+        assert(!imported.includes('/music/playlists'), 'the path is not in the row');
+        assert(rows.find(r => r.includes('Recently added')).includes('智能歌单'), 'smart playlists have a badge');
+        assert(rows.find(r => r.includes('Road trip')).includes('公开'), 'public ones say so');
+        // the owner, changed in the panel
+        await p2.getByRole('button', { name: '编辑 Imported' }).click();
+        const drawer = p2.locator('.cm-admin-playlists .cm-admin-drawer');
+        assert((await drawer.textContent()).includes('/music/playlists/imported.m3u'), 'the path in the panel');
+        await drawer.getByRole('combobox', { name: '拥有者' }).click();
+        await p2.getByRole('option', { name: 'Carol (@carol)' }).click();
+        await sleep(300); await settle(p2);
+        const v = await axe(p2); assert(!v.length, v.join(' | '));
+        await drawer.getByRole('button', { name: '保存', exact: true }).click();
+        await until(async () => st.playlists.find(x => x.id === 'pl2').ownerId === 'u9', 'given to carol');
+        const [file] = await Promise.all([p2.waitForEvent('download'), p2.getByRole('button', { name: '导出 M3U8 · Road trip' }).click()]);
+        assert(file.suggestedFilename() === 'Road trip.m3u8' && (await readFile(await file.path(), 'utf8')).startsWith('#EXTM3U'), file.suggestedFilename());
+        await p2.getByRole('button', { name: '删除 Recently added' }).click();
+        const words = await p2.locator('.cm-admin-playlists .cm-admin-drawer').textContent();
+        assert(words.includes('删除歌单“Recently added”？只删除歌单，曲库里的歌曲不受影响。') && words.includes('这个歌单来自文件 /music/playlists/recent.nsp：文件还在的话，下次全量扫描会把它重新导入。'), words);
+        await p2.locator('.cm-admin-playlists .cm-admin-drawer').getByRole('button', { name: '删除', exact: true }).click();
+        await until(async () => !st.playlists.some(x => x.id === 'pl3'), 'deleted');
+        await phoneFits('admin playlists');
+        // carol, who now has a playlist: her delete offers to give it to someone first, and it goes to that one
+        await tab('用户');
+        await p2.getByRole('button', { name: '删除 carol' }).click();
+        const userDrawer = p2.locator('.cm-admin-users .cm-admin-drawer');
+        await until(async () => (await userDrawer.textContent()).includes('carol 有 1 个歌单，删除用户时会一起删除。可以先转给：'), 'her playlists are counted');
+        await userDrawer.getByRole('combobox', { name: '接收歌单的用户' }).click();
+        await p2.getByRole('option', { name: account.user, exact: true }).click();
+        await userDrawer.getByLabel('验证码').fill(CODE);
+        await userDrawer.getByRole('button', { name: '删除', exact: true }).click();
+        await until(async () => !st.users.some(u => u.id === 'u9'), 'carol deleted');
+        assert(st.playlists.find(x => x.id === 'pl2')?.ownerId === 'u1', 'her playlist was given away first, and stayed');
+      });
+      await check('admin settings: everything, or the changed only; each with its variable; secrets only set or not (desktop & phone, 0 axe violations)', async () => {
+        await tab('设置');
+        await until(async () => (await p2.locator('.cm-admin-setting').count()) === 5, 'five settings');
+        const text = await p2.locator('.cm-admin').textContent();
+        for (const part of ['这里只能查看。要修改，请在 Unraid 的容器设置（环境变量）或 navidrome.toml 里改，然后重启容器。', '定时扫描', 'ND_SCANNER_SCHEDULE', '@every 24h', '环境变量', '密码加密密钥', 'ND_PASSWORDENCRYPTIONKEY', '已配置', '配置文件', 'SONUS_R2_BUCKET', '未配置', '默认']) assert(text.includes(part), `the settings show ${part}`);
+        await sleep(300); await settle(p2);
+        const v = await axe(p2); assert(!v.length, v.join(' | '));
+        await snap(p2, 'admin-settings');
+        await p2.getByRole('switch', { name: '只看改过的' }).click();
+        await until(async () => (await p2.locator('.cm-admin-setting').count()) === 2, 'the changed only: the schedule and the key');
+        await phoneFits('admin settings');
+      });
+      await check('admin pages: another admin\'s change shows a bar to refresh with, not a refresh', async () => {
+        await tab('用户');
+        await until(async () => (await p2.locator('.cm-admin-users .cm-admin-row').count()) === 1, 'one user');
+        st.users.push({ id: 'u10', userName: 'dave', name: 'Dave', email: '', isAdmin: false, lastLoginAt: null, lastAccessAt: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), twoFactorEnabled: false, hasPendingEnrolment: false, appPasswordCount: 0, playerCount: 0 });
+        st.events.push({ event: 'resourceChanged', data: { resource: 'users', action: 'created', id: 'u10' } });
+        const bar = p2.getByRole('button', { name: '有更新，点此刷新' });
+        await until(async () => bar.isVisible(), 'the bar shows', 8000);
+        assert((await p2.locator('.cm-admin-users .cm-admin-row').count()) === 1, 'not refreshed by itself');
+        await bar.click();
+        await until(async () => (await p2.locator('.cm-admin-users .cm-admin-row').count()) === 2, 'refreshed when asked');
+        assert(!(await bar.isVisible()), 'the bar goes');
+      });
       await cx2.close();
+      await check('a server without accounts: the sign-in page makes its first admin, and signs in (0 axe violations)', async () => {
+        const { cx, p } = await fresh();
+        const st4 = { firstTime: true, enabled: false, mode: 'optional' };
+        await standIn(p, st4);
+        await p.goto(`${site}/?theme=dark#/`);
+        await p.locator('.cm-login').waitFor();
+        const first = p.getByRole('heading', { name: '初始化服务器' });
+        // a page that knows its server asks it at once; otherwise once the address is typed
+        if (!(await first.waitFor({ timeout: 3000 }).then(() => true, () => false))) {
+          await p.getByLabel('服务器地址').fill(server);
+          await p.getByLabel('服务器地址').press('Tab');
+          await first.waitFor({ timeout: 10000 });
+        }
+        assert((await p.locator('.cm-login').textContent()).includes('这台服务器还没有账号。先创建一个管理员账号。'), 'the drafted words');
+        const v = await axe(p); assert(!v.length, v.join(' | '));
+        await snap(p, 'first-admin');
+        await p.getByLabel('用户名').fill(account.user);
+        await p.getByLabel('密码', { exact: true }).fill('first-secret');
+        await p.getByLabel('再输一次密码').fill('another');
+        await p.getByRole('button', { name: '创建管理员' }).click();
+        await until(async () => (await p.locator('.cm-login-error:not([hidden])').textContent()) === '两次输入的密码不一样。', 'the two passwords must match');
+        assert(!st4.createdAdmin, 'nothing made');
+        await p.getByLabel('再输一次密码').fill('first-secret');
+        await p.getByRole('button', { name: '创建管理员' }).click();
+        await p.waitForFunction(() => window.__ready === true, null, { timeout: 60000 });
+        assert(st4.createdAdmin === account.user && st4.firstTime === false, 'the first admin was made');
+        await cx.close();
+      });
     }
   }
 

@@ -1,17 +1,37 @@
-// Admin area shell (#/admin, #/admin/users, …): opens with the same in-memory web session gate as #/account, verifies
-// live admin privileges against /sonus/v1/me, and mounts the active management section. Non-admins never see management
-// controls even if they type the hash directly.
-import { h } from '../../dom.js';
+// Admin area shell (#/admin, #/admin/overview, #/admin/users, …): opens with the same in-memory web session gate as
+// #/account, verifies live admin privileges against /sonus/v1/me, and mounts the active section. Non-admins never see
+// management controls even if they type the hash directly.
+//
+// The shell holds what every section shares (docs/sonus-admin.md 6.3): the tabs, the scan bar at the top, and the
+// event stream (/sonus/v1/events), open while an admin page is shown and closed when the view goes.
+import { h, ic } from '../../dom.js';
 import { scope } from '../common.js';
 import { createAdminApi, createAuthApi } from '../../api/sonus.js';
 import { sessionGate, sessionGuard } from '../twostep.js';
 import { usersPanel } from './users.js';
+import { overviewPanel } from './overview.js';
+import { missingPanel } from './missing.js';
+import { playersPanel } from './players.js';
+import { playlistsPanel } from './playlists.js';
+import { settingsPanel } from './settings.js';
+
+/** The tabs, in the order decided 2026-12-01: 概览 · 用户 · 缺失文件 · 播放器 · 歌单 · 设置. */
+const SECTIONS = [
+  ['overview', overviewPanel],
+  ['users', usersPanel],
+  ['missing', missingPanel],
+  ['players', playersPanel],
+  ['playlists', playlistsPanel],
+  ['settings', settingsPanel],
+];
 
 export function adminView(holder, route, ctx) {
   const t = ctx.t, A = t.acc, M = t.admin, bag = scope(), { UI, S } = ctx;
   const acc = ctx.adapter.account();
   const auth = createAuthApi(acc.server);
   const admin = createAdminApi(acc.server);
+  const asked = (route.id || '').split('/')[0];
+  const section = SECTIONS.some(([id]) => id === asked) ? asked : 'overview';
 
   holder.classList.add('cm-settings', 'cm-admin');
   const body = h('div', { class: 'cm-pad' }, h('h1', { class: 'cm-greeting' }, M.title), h('p', { class: 'cm-set-intro' }, M.intro));
@@ -21,13 +41,80 @@ export function adminView(holder, route, ctx) {
 
   let alive = true;
   let panelCleanup = null;
+  let stream = null;
   bag.add(() => {
     alive = false;
+    closeStream();
     panelCleanup?.();
     panelCleanup = null;
   });
 
   const guard = sessionGuard(admin, { alive: () => alive, start: () => start() });
+
+  // ------------------------------------------------ what the sections share: the events and the scan
+  const listeners = new Set();
+  const scanListeners = new Set();
+  let scanState = null;
+  const hub = {
+    /** Each event of the stream, as (name, data); returns the way to stop listening. */
+    on(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    /** The scan's state, now and as it changes. */
+    get scan() { return scanState; },
+    onScan(fn) { scanListeners.add(fn); return () => scanListeners.delete(fn); },
+    setScan,
+  };
+  function emit(name, data) {
+    for (const fn of [...listeners]) {
+      try { fn(name, data); } catch (e) { console.error(e); }
+    }
+  }
+  function setScan(status) {
+    if (!status || typeof status !== 'object') return;
+    scanState = status;
+    drawScanBar();
+    for (const fn of [...scanListeners]) {
+      try { fn(status); } catch (e) { console.error(e); }
+    }
+  }
+  function closeStream() {
+    stream?.close();
+    stream = null;
+  }
+  function openStream() {
+    closeStream();
+    stream = admin.events({
+      onEvent: (name, data) => {
+        if (!alive) return;
+        if (name === 'serverInfo') setScan(data?.scan);
+        else if (name === 'scanStatus') setScan(data);
+        else if (name === 'sessionRevoked') {
+          // deleted, demoted, signed out by a password change, or the session ran out: ask again
+          closeStream();
+          auth.forget();
+          start();
+          return;
+        }
+        emit(name, data);
+      },
+      // the session is gone (401) or no longer an admin's (403): the gate and the check of /me say which
+      onAuthError: () => { if (alive) start(); },
+    });
+  }
+
+  // a line at the top while a scan runs (docs/sonus-admin.md 6.4): what it has done so far, gone when it ends
+  const scanBar = h('div', { class: 'cm-admin-scanbar', hidden: '' });
+  let scanProgress = null;
+  function drawScanBar() {
+    const s = scanState;
+    if (!s?.scanning) {
+      scanBar.hidden = true;
+      return;
+    }
+    const label = `${s.scanType === 'full' ? M.scanningFull : M.scanning} · ${M.scanProgress(s.count ?? 0, s.folderCount ?? 0)}`;
+    if (!scanProgress) scanProgress = UI.createProgress(scanBar, { label, value: null }, S);
+    else scanProgress.update({ label });
+    scanBar.hidden = false;
+  }
 
   function clearPanel() {
     panelCleanup?.();
@@ -36,7 +123,10 @@ export function adminView(holder, route, ctx) {
 
   function start() {
     clearPanel();
+    closeStream();
     area.replaceChildren();
+    scanProgress = null;
+    scanBar.replaceChildren();
     // a server that speaks /sonus/v1 says so (docs/sonus-admin.md 3.1); any other gets no admin area
     if (!ctx.adapter.extensions?.().has('sonusAdmin')) {
       area.append(h('section', { class: 'cm-set' }, h('h2', { class: 'cm-set-title' }, M.title), h('p', { class: 'cm-set-status' }, M.unsupported)));
@@ -64,7 +154,12 @@ export function adminView(holder, route, ctx) {
 
     area.replaceChildren();
     const top = h('div', { class: 'cm-account-top' }, h('span', { class: 'cm-set-status' }, A.verified(me.userName)));
-    const topActions = h('div', { class: 'cm-admin-top-actions' }, h('a', { class: 'cm-linkbtn', href: '#/account' }, h('span', {}, t.account)));
+    const topActions = h('div', { class: 'cm-admin-top-actions' });
+    // the old interface stays at /app/ until it is retired (decision 2): the switch that retires it hides the link
+    if (me.isAdmin && boot && !boot.legacyRetired) {
+      topActions.append(h('a', { class: 'cm-linkbtn cm-admin-legacy', href: `${admin.server}/app/`, target: '_blank', rel: 'noopener' }, ic('external'), h('span', {}, M.legacyUi)));
+    }
+    topActions.append(h('a', { class: 'cm-linkbtn', href: '#/account' }, h('span', {}, t.account)));
     UI.createButton(topActions, { label: A.lock, icon: 'lock', variant: 'ghost', onClick: () => { auth.forget(); start(); } }, S);
     top.append(topActions);
     area.append(top);
@@ -78,16 +173,19 @@ export function adminView(holder, route, ctx) {
       return;
     }
 
-    const section = (route.id || 'users').split('/')[0];
     const nav = h('nav', { class: 'cm-admin-nav', 'aria-label': M.nav },
-      h('a', { class: 'cm-admin-tab', href: '#/admin/users', 'aria-current': section === 'users' || !section ? 'page' : null }, M.users));
+      SECTIONS.map(([id]) => h('a', { class: 'cm-admin-tab', href: `#/admin/${id}`, 'aria-current': id === section ? 'page' : null }, M[id])));
     const stage = h('div', { class: 'cm-admin-stage' });
-    area.append(nav, stage);
+    area.append(nav, scanBar, stage);
+    openStream();
+    // the scan's state before the stream's first word (and on a server whose stream is slow to come)
+    guard(admin.scanStatus)().then(s => { if (alive && s && !scanState) setScan(s); }).catch(() => {});
 
-    const mounted = usersPanel(stage, { UI, S, t, auth, admin, me, boot, guard, alive: () => alive });
+    const panel = SECTIONS.find(([id]) => id === section)[1];
+    const mounted = panel(stage, { UI, S, t, ctx, auth, admin, me, boot, guard, alive: () => alive, hub });
     panelCleanup = mounted?.destroy ?? null;
   }
 
   start();
-  return { title: `${M.users} · ${M.title}`, destroy: () => bag.destroy() };
+  return { title: `${M[section]} · ${M.title}`, destroy: () => bag.destroy() };
 }

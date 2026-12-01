@@ -10,9 +10,12 @@
 //   does it here first, with the enrolment code an admin gave them;
 // - through the browser: the page shows a code, the user allows it on a page that is already signed in (this client's
 //   #/device, or the server's own), and the server hands this browser an API key. The password never comes here.
+//
+// A Sonus server with no account yet says so (`GET /sonus/v1/bootstrap`, `firstTime`): the page then asks for the
+// first admin instead (`POST /auth/createAdmin`), and goes on as a sign-in (docs/sonus-admin.md 6.2).
 import { h, ic } from '../dom.js';
 import { signIn, signInWithKey, lastServer, normalizeServer, serverExtensions, clientName } from '../api/subsonic.js';
-import { createAuthApi } from '../api/sonus.js';
+import { createAdminApi, createAuthApi } from '../api/sonus.js';
 import { configuredServer } from '../api/config.js';
 import { codeField, setupPanel, recoveryPanel } from './twostep.js';
 
@@ -71,6 +74,58 @@ export function mountLogin(root, { UI, S, t, server = '', demo = null, error = '
     }
     form.addEventListener('submit', e => { e.preventDefault(); go(address(), fUser.value, fPass.value); });
     (!fServer || fServer.value ? (fUser.value ? fPass : fUser) : fServer).input.focus();
+    // a server with no account yet: the first one is made here
+    firstTime(address(), form);
+    fServer?.input.addEventListener('change', () => firstTime(address(), form));
+  }
+
+  // ------------------------------------------------ a server without accounts: its first admin
+  /**
+   * Asks the server whether it has no account yet; quietly nothing for any other server, or none reached. Only a server
+   * that lists the admin API is asked (another would refuse the question, and the browser would log it).
+   */
+  async function firstTime(address, form) {
+    const base = normalizeServer(address);
+    if (!base || !(await serverExtensions(base)).has('sonusAdmin') || !form.isConnected) return;
+    let boot = null;
+    try { boot = await createAdminApi(base).bootstrap(); } catch { return; }
+    if (boot?.firstTime === true && form.isConnected) firstAdminStep(address);
+  }
+  function firstAdminStep(address) {
+    kept.server = address;
+    frame(L.firstTitle, L.firstIntro);
+    const auth = createAuthApi(normalizeServer(address));
+    const form = h('form', { class: 'cm-login-form', novalidate: '' });
+    card.append(form);
+    const fUser = UI.createTextField(form, { label: L.user, autocomplete: 'username', name: 'username', required: true }, S);
+    // as on the sign-in form: the password fields carry no required mark (their labels stay just the word)
+    const fPass = UI.createTextField(form, { label: L.password, type: 'password', reveal: true, autocomplete: 'new-password', name: 'password' }, S);
+    const fAgain = UI.createTextField(form, { label: L.firstPasswordAgain, type: 'password', reveal: true, autocomplete: 'new-password', name: 'password-again' }, S);
+    const alert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
+    const actions = h('div', { class: 'cm-login-actions' });
+    form.append(alert, actions);
+    const submit = UI.createButton(actions, { label: L.firstSubmit, variant: 'primary', type: 'submit' }, S);
+    UI.createButton(actions, { label: L.back, variant: 'ghost', onClick: () => passwordStep() }, S);
+    const show = (msg, field) => { alert.textContent = msg; alert.hidden = !msg; field?.input.focus(); };
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      show('');
+      const username = fUser.value.trim(), password = fPass.value;
+      if (!username || !password) { show(L.firstRequired, username ? fPass : fUser); return; }
+      if (password !== fAgain.value) { show(L.firstMismatch, fAgain); return; }
+      Object.assign(kept, { user: username, password: '' });
+      submit.update({ busy: true });
+      try {
+        await finish(auth, await auth.createAdmin({ username, password }));
+      } catch (err) {
+        // the server requires two-step verification: the first admin sets it up now, with no enrolment code to ask for
+        if (err.twoFactor === 'setup') { setupStep(auth, err.setupToken, err.enrolmentCodeRequired); return; }
+        if (!form.isConnected) return;
+        submit.update({ busy: false });
+        show(err.message, fUser);
+      }
+    });
+    fUser.input.focus();
   }
 
   // ------------------------------------------------ the password and a code (a web session, then an app password)

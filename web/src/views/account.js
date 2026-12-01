@@ -2,13 +2,14 @@
 // that sign in through the browser. These are the Sonus server's /auth routes (api/sonus.js); the page opens them with
 // a web session of its own (the password again, and a code), which is kept in memory only.
 //
-// This is the first page of what becomes the admin area: users, the library and scans, and server settings come here as
-// further views once the server has /sonus/v1 (docs/server-roadmap.md, phase 6).
+// On a server with /sonus/v1 it also has one's profile and password, and one's own players; an admin finds the way to
+// the admin area (#/admin) here (docs/sonus-admin.md 6.2).
 import { h } from '../dom.js';
 import { scope } from './common.js';
 import { createAdminApi, createAuthApi } from '../api/sonus.js';
 import { refreshLoginAfterPasswordChange } from '../api/subsonic.js';
 import { codeField, copyButton, setupPanel, recoveryPanel, sessionGate, sessionGuard } from './twostep.js';
+import { playersList } from './admin/players.js';
 
 export function accountView(holder, route, ctx) {
   const t = ctx.t, A = t.acc, L = t.login, bag = scope(), { UI, S } = ctx;
@@ -37,7 +38,7 @@ export function accountView(holder, route, ctx) {
     const top = h('div', { class: 'cm-account-top' }, h('span', { class: 'cm-set-status' }, A.verified(auth.session?.username ?? acc.user)));
     const topActions = h('div', { class: 'cm-admin-top-actions' });
     if (auth.session?.isAdmin) {
-      topActions.append(h('a', { class: 'cm-linkbtn', href: '#/admin/users' }, h('span', {}, t.admin.title)));
+      topActions.append(h('a', { class: 'cm-linkbtn', href: '#/admin/overview' }, h('span', {}, t.admin.title)));
     }
     UI.createButton(topActions, { label: A.lock, icon: 'lock', variant: 'ghost', onClick: () => { auth.forget(); start(); } }, S);
     top.append(topActions);
@@ -55,13 +56,18 @@ export function accountView(holder, route, ctx) {
     let me;
     try { me = await admin.me(); } catch { return; } // older server without /sonus/v1, or network hiccup
     if (!me || !alive) return;
-    if (me.isAdmin && !topActions.querySelector('a[href="#/admin/users"]')) {
-      topActions.prepend(h('a', { class: 'cm-linkbtn', href: '#/admin/users' }, h('span', {}, t.admin.title)));
+    if (me.isAdmin && !topActions.querySelector('a[href="#/admin/overview"]')) {
+      topActions.prepend(h('a', { class: 'cm-linkbtn', href: '#/admin/overview' }, h('span', {}, t.admin.title)));
     }
+    // one's own players (docs/sonus-admin.md 6.2): as on the admin page, without the user (decided 2026-12-01)
+    const players = h('section', { class: 'cm-set cm-account-players', 'aria-label': A.myPlayers },
+      h('h2', { class: 'cm-set-title' }, A.myPlayers), h('p', { class: 'cm-set-intro' }, A.myPlayersIntro));
+    const listed = playersList(players, { UI, S, t, admin, guard, alive: () => alive, own: true, userId: me.id });
+    bag.add(listed);
     const sec = h('section', { class: 'cm-set', 'aria-label': A.profile },
       h('h2', { class: 'cm-set-title' }, A.profile),
       h('p', { class: 'cm-set-intro' }, me.canEditProfile ? A.profileIntro : A.profileReadOnly));
-    slot.replaceChildren(sec);
+    slot.replaceChildren(sec, players);
     if (!me.canEditProfile) return;
 
     const pForm = h('form', { class: 'cm-login-form cm-admin-form', novalidate: '' });
