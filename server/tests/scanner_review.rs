@@ -2042,3 +2042,141 @@ fn a_go_path_that_is_not_utf8_is_reported_not_fatal_to_the_run() {
     assert!(rows.iter().any(|d| d["table"] == "media_file" && d["severity"] == "FATAL"), "{r}");
     let _ = fs::remove_dir_all(&root);
 }
+
+// ============================================================================
+// Pictures over the per-block limit (20 MiB, decision 6e) in formats `lofty` reads: never read, their presence kept,
+// the rest of the file as TagLib reads it (measured against the frozen Go on the same files, docs/scanner.md §2.7)
+// ============================================================================
+
+/// A Monkey's Audio 3.99 header (2 s, 44.1 kHz, 16-bit stereo, one frame of zeroes) and an APEv2 tag with a title, an
+/// artist, an album and a `picture`-byte "Cover Art (Front)".
+fn ape_with_picture(picture: usize) -> Vec<u8> {
+    let le16 = |n: u16| n.to_le_bytes().to_vec();
+    let le32 = |n: u32| n.to_le_bytes().to_vec();
+    let frame = 4096u32;
+    let mut out = b"MAC ".to_vec();
+    for part in [le16(3990), le16(0), le32(52), le32(24), le32(4), le32(0), le32(frame), le32(0), le32(0), vec![0; 16]] {
+        out.extend(part);
+    }
+    for part in [le16(2000), le16(0), le32(73728), le32(88200), le32(1), le16(16), le16(2), le32(44100), le32(52 + 24 + 4)] {
+        out.extend(part);
+    }
+    out.extend(vec![0u8; frame as usize]);
+    let mut items = Vec::new();
+    let mut count = 0u32;
+    let mut item = |key: &str, flags: u32, value: &[u8]| {
+        items.extend(le32(value.len() as u32));
+        items.extend(le32(flags));
+        items.extend(key.as_bytes());
+        items.push(0);
+        items.extend(value);
+        count += 1;
+    };
+    item("Title", 0, b"Big APE");
+    item("Artist", 0, b"Big");
+    item("Album", 0, b"Covers");
+    let mut cover = b"cover.jpg\0".to_vec();
+    cover.extend([0xff, 0xd8, 0xff, 0xe0]);
+    cover.resize(cover.len() + picture, 0x5a);
+    item("Cover Art (Front)", 1 << 1, &cover);
+    let header = |is_header: bool| {
+        let mut h = b"APETAGEX".to_vec();
+        h.extend(le32(2000));
+        h.extend(le32(items.len() as u32 + 32));
+        h.extend(le32(count));
+        h.extend(le32(0x8000_0000 | if is_header { 0x2000_0000 } else { 0 }));
+        h.extend([0u8; 8]);
+        h
+    };
+    let (head, foot) = (header(true), header(false));
+    out.extend(head);
+    out.extend(&items);
+    out.extend(foot);
+    out
+}
+
+#[test]
+fn an_ape_file_with_a_picture_over_the_limit_keeps_its_tags_and_properties() {
+    let bytes = ape_with_picture(21 * 1024 * 1024);
+    let len = bytes.len() as u64;
+    let info = extract_from_reader(&mut Cursor::new(bytes), "ape", len).unwrap();
+    // the frozen Go on the same file: title, 2 s, 44.1 kHz, 16-bit stereo, a cover
+    assert_eq!(info.tags.get("title").map(|v| v[0].as_str()), Some("Big APE"));
+    assert_eq!(info.tags.get("album").map(|v| v[0].as_str()), Some("Covers"));
+    assert!(info.has_picture);
+    let p = &info.audio_properties;
+    assert_eq!((p.duration_ms, p.sample_rate, p.channels, p.bit_depth), (2000, 44100, 2, 16));
+    assert!(info.warnings.iter().any(|w| w.contains("over 20 MiB")), "{:?}", info.warnings);
+    // a small picture: read as before
+    let small = ape_with_picture(1024);
+    let len = small.len() as u64;
+    let info = extract_from_reader(&mut Cursor::new(small), "ape", len).unwrap();
+    assert!(info.has_picture && info.warnings.is_empty());
+}
+
+#[test]
+fn an_mp3_whose_trailing_ape_tag_is_over_the_limit_keeps_its_other_items() {
+    // the same APE tag behind junk with no MPEG frame: TagLib's lenient MPEG reading takes its items
+    let ape = ape_with_picture(21 * 1024 * 1024);
+    let tag_at = ape.windows(8).position(|w| w == b"APETAGEX").unwrap();
+    let mut bytes = vec![0u8; 512];
+    bytes.extend(&ape[tag_at..]);
+    let len = bytes.len() as u64;
+    let info = extract_from_reader(&mut Cursor::new(bytes), "mp3", len).unwrap();
+    assert_eq!(info.tags.get("title").map(|v| v[0].as_str()), Some("Big APE"));
+    assert!(info.has_picture);
+}
+
+#[test]
+fn an_m4a_with_a_picture_over_the_limit_keeps_its_tags_and_properties() {
+    let ffmpeg = std::env::var("SONUS_TEST_FFMPEG")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| std::process::Command::new("ffmpeg").arg("-version").output().ok().filter(|o| o.status.success()).map(|_| PathBuf::from("ffmpeg")));
+    let Some(ffmpeg) = ffmpeg else {
+        eprintln!("skipped: no ffmpeg (SONUS_TEST_FFMPEG or PATH)");
+        return;
+    };
+    let root = tmp("bigcover-m4a");
+    let ff = |args: &[&str]| {
+        let out = std::process::Command::new(&ffmpeg).args(["-hide_banner", "-loglevel", "error", "-y"]).args(args).current_dir(&root).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    // a PNG of noise over 20 MiB, as the cover of a 2 s AAC file
+    ff(&["-f", "lavfi", "-i", "nullsrc=s=4200x3000,geq=random(1)*255:random(2)*255:random(3)*255", "-frames:v", "1", "big.png"]);
+    assert!(fs::metadata(root.join("big.png")).unwrap().len() > 20 * 1024 * 1024);
+    ff(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=d=2",
+        "-i",
+        "big.png",
+        "-map",
+        "0",
+        "-map",
+        "1",
+        "-c:a",
+        "aac",
+        "-c:v",
+        "copy",
+        "-disposition:v",
+        "attached_pic",
+        "-metadata",
+        "title=Big M4A",
+        "-metadata",
+        "artist=Big",
+        "-metadata",
+        "album=Covers",
+        "big.m4a",
+    ]);
+    let info = sonus_server::scanner::tags::extract_from_path(&root.join("big.m4a")).unwrap();
+    // the frozen Go on such a file: its title, AAC, 44.1 kHz mono 16-bit, about 2 s, a cover
+    assert!(info.tags.values().flatten().any(|v| v == "Big M4A"), "{:?}", info.tags);
+    assert!(info.has_picture);
+    let p = &info.audio_properties;
+    assert_eq!((p.codec.as_str(), p.sample_rate, p.channels), ("AAC", 44100, 1));
+    assert!((2000..=2100).contains(&p.duration_ms), "{}", p.duration_ms);
+    let _ = fs::remove_dir_all(&root);
+}
