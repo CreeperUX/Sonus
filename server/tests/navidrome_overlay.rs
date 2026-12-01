@@ -10,7 +10,8 @@ use sha1::{Digest, Sha1};
 use sonus_server::library::entities::content_type;
 
 /// The fork's `resources/mime_types.yaml` as git stores it (`git rev-parse HEAD:resources/mime_types.yaml` in the
-/// `navidrome` checkout, branch `creeperux`, 0.64.2-sonus.10): checked when that checkout is beside this one.
+/// `navidrome` checkout, branch `creeperux`, 0.64.2-sonus.10): checked when that checkout is beside this one and on
+/// that branch (CI has no such checkout).
 const FORK_BLOB: &str = "18a2c22b5a4911b281f6cd14592a42bc126adaab";
 /// The same file with trailing spaces cut and a final newline (the overlay's copy of it): SHA-1, checked on every
 /// run against the overlay with its own header and its two `.dff` lines taken out, so CI holds the overlay to the
@@ -160,10 +161,22 @@ fn the_vendored_frozen_file_is_the_forks_own() {
         eprintln!("NOTE: navidrome/resources/mime_types.yaml is not beside this checkout; the vendored list was not re-checked against it");
         return;
     };
+    // only the fork's own branch is the frozen Navidrome: a checkout on another branch says nothing about it
+    let checkout = yaml.parent().and_then(Path::parent).expect("navidrome/resources/mime_types.yaml");
+    let head = std::fs::read_to_string(checkout.join(".git/HEAD")).unwrap_or_default();
+    if head.trim() != "ref: refs/heads/creeperux" {
+        eprintln!("NOTE: {} is not on the fork's branch creeperux ({:?}); the pins were not re-checked against it", checkout.display(), head.trim());
+        return;
+    }
     let raw = std::fs::read_to_string(&yaml).unwrap();
     let lf = raw.replace("\r\n", "\n"); // a Windows checkout may hold it with CRLF; git stores LF
     let blob = sha1_hex(&[format!("blob {}\0", lf.len()).as_bytes(), lf.as_bytes()].concat());
-    assert_eq!(blob, FORK_BLOB, "{}: the fork's file changed: update the overlay and these pins", yaml.display());
+    assert_eq!(
+        blob,
+        FORK_BLOB,
+        "{}: differs from the pinned fork blob (local edits, or the fork's file changed): if the fork changed, update the overlay and these pins",
+        yaml.display()
+    );
     assert_eq!(sha1_hex(normalized(&raw).as_bytes()), FORK_NORMALIZED_SHA1);
     let (types, lossless) = sections(&raw);
     let want: BTreeMap<String, String> = FROZEN_TYPES.iter().map(|(e, m)| (e.to_string(), m.to_string())).collect();

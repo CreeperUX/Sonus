@@ -791,7 +791,7 @@ pub trait ScanController: Send + Sync {
 - **代价**：自写纯 Rust DSDIFF 容器解析器（~250 行）+ `server/src/library/entities.rs` 补 1 行 `"dff" => "audio/x-dff"`。
 - **风险**：少数非标工具生成的 DFF 可能无 `ID3 ` 块，此时自动回退 `DIIN` 或文件名作为标题，不会失败。
 - **怎么进库**：主人 2026-11-30 定了现在就在冻结版 Go 的 `mime_types.yaml` 里加 `.dff` 由 Go 读（第 7 节决定 7），先在试用容器上做。做法、核对和回滚见 6.1.1。
-- **对已有数据影响**：新增 45 首，已有 2379 首的行不变。例外是 Go 的移动检测：一个新的 DFF 和某个缺失行的 PID 相同（且各只有一个）时，它继承那一行的 ID、入库时间和收藏播放（6.1.1）。DFF 加入的已有专辑会重算专辑响度。
+- **对已有数据影响**：新增 45 首，已有 2379 首的行不变。例外是 Go 的移动检测：一个新的 DFF 和某个缺失行 PID 相同，又满足内容哈希相同、双方各只有一个、或去掉扩展名后文件名相同三者之一时，它继承那一行的 ID、入库时间和收藏播放（6.1.1）。DFF 加入的已有专辑会重算专辑响度。
 - **过渡期可行性**：**过渡期即可落地**（完全放得进现有 `media_file` 表；只需补齐 `entities.rs` 的 MIME 映射，防止 Rust 网关把 DFF 请求回退给不认识 `.dff` 的 Navidrome）。
 
 ### 6.1.1 冻结版 Go 收 DFF 的做法（决定 7）
@@ -811,7 +811,7 @@ pub trait ScanController: Send + Sync {
 **加了之后 Go 做什么（实测）**
 
 - 重启后的启动扫描（`Scanner.ScanOnStartup` 默认开）是增量扫描。文件夹哈希里有音频文件的名字（`scanner/folder_entry.go` 的 `hash()`），含 `.dff` 的文件夹哈希变了，所以只重读这些文件夹，而且只导入库里还没有的文件。三种文件夹（DFF 和别的音频在一起、只有 DFF、DFF 加封面）都进了库；其余歌曲的 `id`、`updated_at`、`missing` 一个都没变。启动扫描也可能是全量的：上次扫描没跑完（`library.full_scan_in_progress=1`，日志 `Resuming interrupted scan`）、迁移要求（`Full scan required after migration`）或 PID 设置变了（`PID config changed`），这时会重读所有文件，所以动手前先看 `full_scan_in_progress`。
-- **移动检测**（`scanner/phase_2_missing_tracks.go`）：新文件和某个标成缺失的行 PID 相同，而且双方都只有一个时，Go 把它当成「文件搬了家」，新文件继承那一行的 ID、入库时间、收藏和播放次数。比如以前用 DFF 的转录换掉了一张 FLAC 专辑，DFF 就会接过那些 FLAC 的 ID 和收藏。所以动手前先数缺失行（`missing = 1`），之后列出 ID 在备份里已有的 DFF 行：那是移动检测，不是损坏。没有缺失行时不会发生。
+- **移动检测**（`scanner/phase_2_missing_tracks.go` 的 `processMissingTracks`）：Go 把标成缺失的行和新文件按 PID 分组，组里一个缺失行按顺序找配对：内容哈希完全相同的新文件（`MediaFile.Equals`）；组里正好一个缺失、一个新文件时直接配；或者去掉扩展名后文件名相同的新文件（`IsEquivalent`，`model/mediafile.go`）。第一种和第三种不管组里有几个。配上了就当成「文件搬了家」，新文件继承那一行的 ID、入库时间、收藏和播放次数。比如以前用 DFF 的转录换掉了一张 FLAC 专辑，`01 X.flac`（缺失）会把 ID 和收藏交给 `01 X.dff`，同一首有好几份拷贝也一样。所以动手前先数缺失行（`missing = 1`），之后列出 ID 在备份里已有的 DFF 行：那是移动检测，不是损坏。没有缺失行时不会发生。
 - `media_file.id` 在首次导入时随机生成（3.1 节）。同一批 DFF 从同一份库各导入一次，得到的 ID 不同（实测）。所以试用容器里 DFF 的 ID，以及按 ID 存放的播放库文件和 R2 对象（`m/<id>/<version>`），到正式服务器都用不上：正式服务器会自己再导入一次、再转码一遍、再上传一遍。
 - 和 DFF 同名的已有专辑会多出歌曲：`song_count`、时长、`updated_at` 会变，专辑 ID 不变。
 - **m3u 歌单不会自己补上 DFF**。Go 只重新导入**这次扫描碰过的文件夹**里的歌单（`scanner/phase_4_playlists.go` 的 `GetTouchedWithPlaylists`），而以前导入时 `.dff` 那几行被跳过了（`core/playlists/parse_m3u.go` 只收音频文件）。歌单所在的文件夹没变，增量扫描就不碰它（实测：重启后的增量扫描、再跑一次 `navidrome scan`，歌单都还是原样）。关掉了同步（`sync`）的歌单无论怎么扫都不更新（`core/playlists/import.go`）。要补上，有两个办法，都实测过（歌单补上了 DFF，歌曲行一个不变）：
@@ -821,9 +821,9 @@ pub trait ScanController: Send + Sync {
 
 **步骤**（容器名、宿主机路径按实际）
 
-0. 确认网关是认 `dff` 的版本（#72 之后的 main）：日志里 `Sonus server starting version=0.1.0 (<提交>)`。旧网关会把 DFF 交回 Go，内容类型照样是 `audio/x-dff`，从外面看不出来。
+0. 确认网关是认 `dff` 的版本：日志里 `Sonus server starting version=0.1.0 (<提交>)`，这个提交是 04b363e（#72 的合并）或它之后的（`git merge-base --is-ancestor 04b363e <提交>` 成功）。旧网关会把 DFF 交回 Go，内容类型照样是 `audio/x-dff`，从外面看不出来。
 1. 只读确认：`docker inspect` 看 `/data` 映射到宿主机哪个目录、容器进程以哪个用户跑（`.Config.User`）、`ND_SCANNER_ENABLED` 和 `ND_SCANNER_SCANONSTARTUP`、`ND_SCANNER_PURGEMISSING`（还有 `navidrome.toml` 里的 `Scanner.PurgeMissing`，如果有这个文件）、R2 开没开以及是哪个桶（`SONUS_R2_BUCKET`，只看名字，不看密钥）；`<data>/resources/` 在不在；`.m3u` 里有没有 `.dff` 行、这些歌单在哪个文件夹，46 首 `codec` 为空的 MP3 在哪些文件夹。`PurgeMissing` 默认 `never`；是 `always` 时每次扫描、是 `full` 时每次全量扫描（定向的也算）都会把**整个库**里标成缺失的行删掉（`scanner/phase_2_missing_tracks.go`，`DeleteAllMissing` 不分文件夹），下面第 5 步和回滚都要按这个调整；`full` 时迁移或 PID 变化触发的自动全量扫描也会删。再看 `library.full_scan_in_progress` 是 0、缺失行有多少。
-2. 备份数据库：`sqlite3 <data>/navidrome.db ".backup '<data>/navidrome.db.before-dff-<日期>'"`（在线备份，不用停容器；在 Unraid 宿主机上跑，镜像里不一定有 `sqlite3`）。
+2. 备份数据库：`sqlite3 <库文件> ".backup '<库文件>.before-dff-<日期>'"`（在线备份，不用停容器；在 Unraid 宿主机上跑，镜像里不一定有 `sqlite3`）。`<库文件>`：设了 `ND_DBPATH` 就是它（它是 DSN，`?` 和后面的都去掉，再换成宿主机路径），没设就是 `<data>/navidrome.db`。宿主机没有 `sqlite3` 时：停容器，复制库文件和它的 `-wal`、`-shm`，再启动。
 3. 放文件：`<data>/resources/mime_types.yaml`，内容和仓库文件逐字节相同（放好后比 sha256），属主、权限和同目录的 `navidrome.db` 一样，`resources` 目录容器进程要能进（读不到时 Go 静默不用它）。
 4. 重启容器。日志里不能有 `Fatal error parsing mime_types.yaml`，要有 `Executing initial scan` 和 `Scan completed`。关了扫描的容器（`ND_SCANNER_ENABLED=false` 或 `ND_SCANNER_SCANONSTARTUP=false`）不会自己扫：用 `docker exec --user <容器进程的用户> <容器> /app/navidrome scan`（增量扫描，用容器自己的环境变量；网关给 Navidrome 子进程另设的只有监听地址、端口和认证相关的变量，不影响扫描；容器命令行如果给 Navidrome 带了参数，`docker inspect` 的 `.Args`，要一并带上）。
 5. 有歌单含 `.dff` 行时，按上面两个办法之一补歌单。定向全量扫描：`docker exec --user <同上> <容器> /app/navidrome scan --full -t "1:<歌单所在文件夹>"`，前提是 `PurgeMissing` 不是 `always` 或 `full`、目标下面没有那 46 首 MP3。
@@ -834,24 +834,32 @@ pub trait ScanController: Send + Sync {
 **核对**
 
 - `SELECT count(*) FROM media_file WHERE suffix = 'dff' AND missing = 0`：等于磁盘上的 DFF 数（正式曲库 45）；`bit_rate`、`sample_rate`、`duration` 有值。
-- 已有的歌：`ATTACH` 第 2 步的备份，比 `media_file` 的 `id`、`pid`、`path`、`updated_at`、`missing`，除了新加的 DFF 行一行都不差；专辑、艺人的已有 ID 都在；缺失行数前后一样。ID 在备份里已有的 DFF 行，按移动检测解释。
+- 已有的歌：`ATTACH` 第 2 步的备份，比 `media_file` 的 `id`、`pid`、`path`、`updated_at`、`missing`，除了新加的 DFF 行一行都不差；专辑、艺人的已有 ID 都在；缺失行数 = 之前的减去被 DFF 继承的。ID 在备份里已有的 DFF 行，按移动检测解释。
 - 网关：`getSong` 的 `contentType` 是 `audio/x-dff`；`stream?format=raw` 回原文件；渲染好之后 `sonusQuality=lossless` 是 88.2 kHz / 24 位 FLAC；播放库健康页没有失败。
 - R2：只往主人同意的桶里传。试用容器不能用正式桶：DFF 的 ID 和正式服务器的不同，传上去的对象正式服务器用不上，试用容器的清单（manifest）和删除还会动到正式桶里的东西。
 
 **回滚**：删掉 `<data>/resources/mime_types.yaml`（`resources` 目录里没有别的文件就整个删掉），重启。下一次扫描把 DFF 行标成缺失（实测 `missing=1`，行还在，收藏、播放次数这些也还在；这是 `PurgeMissing` 为默认 `never` 时。是 `always` 时这些行会被删掉，它们的收藏等随后也被当成孤儿清掉，那就直接用第 2 步的备份）；播放库在宽限期后释放它们的渲染文件。R2 的删除刹车（`SONUS_R2_DELETE_BRAKE`，默认 10%）挡不住这 45 个（约 2424 个里的 2%），它们会被删，这正是回滚要的。`never` 时回滚之后再放回覆盖文件，DFF 拿回原来的 ID（Go 按路径找到原来的行，`putByMatch`）。
 
-要完全回到加之前，用第 2 步的备份：停容器；把 `navidrome.db`、`navidrome.db-wal`、`navidrome.db-shm` 挪到一边（别删）；把备份复制成 `navidrome.db`，属主和权限照挪开的那个；启动。数据库位置看 `ND_DBPATH`（没设就是 `<data>/navidrome.db`）。宿主机没有 `sqlite3` 时，第 2 步改成停容器、复制这三个文件。会丢掉备份之后在这台服务器上的播放、收藏、评分和歌单编辑；网关的播放库账本和 R2 账本按库里的歌自己对上，不用管。
+要完全回到加之前，用第 2 步的备份：
+1. 删掉覆盖文件 `<data>/resources/mime_types.yaml`。不删的话，下一次扫描会把 45 个 DFF 当新文件再导入一遍，拿到新的随机 ID（`persistence/sql_base_repository.go` 的 `id.NewRandom()`）。
+2. 停容器。
+3. 把库文件（第 2 步说的 `<库文件>`）和它的 `-wal`、`-shm` 挪到一边（别删）。
+4. 把备份复制成库文件，属主和权限照挪开的那个。宿主机没有 `sqlite3`、第 2 步是停容器后复制的三个文件时：放回复制的库文件，有 `-wal` 也一起放回（停得不干净时，已经提交的内容还在 `-wal` 里），`-shm` 不用放（SQLite 会重建）。
+5. 启动。
+
+会丢掉备份之后在这台服务器上的播放、收藏、评分和歌单编辑；网关的播放库账本和 R2 账本按库里的歌自己对上，不用管。
 
 **试用容器实测（2026-11-30，`Sonus-trial`，正式曲库只读挂载，网关 `04b363e`）**
 
-- 试用容器设了 `ND_SCANNER_SCANONSTARTUP=false`，所以重启后在容器里跑了一次 `navidrome scan`（增量，318 ms）。前：2379 首、缺失 0、DFF 0；后：2424 首、缺失 0、DFF 45。
-- 45 首都是 DSD64（2822400 Hz、5644 kbps），时长 157–494 秒。已有歌曲 0 行变化，没有 DFF 继承旧 ID（之前没有缺失行）；专辑、艺人一个没少一个没多；收藏/评分 642 条、播放队列都没变。
-- 这 45 个 DFF 没有标签：全部进了已有的「[Unknown Album]」（艺人「[Unknown Artist]」，原来 6 首，现在 51 首），标题取文件名（24 种）。15 组文件大小相同、每组 3 个，看起来是同一首的 3 份拷贝。补标签、去重是主人自己的事，和这一步无关。
+- 试用容器设了 `ND_SCANNER_SCANONSTARTUP=false`，所以重启后在容器里跑了一次 `navidrome scan`（增量；那次扫描的日志 `Scanner: Finished scanning all libraries duration=318.7ms`）。前：2379 首、缺失 0、DFF 0；后：2424 首、缺失 0、DFF 45。
+- 45 首都是 DSD64（2822400 Hz、5644 kbps），时长 157–494 秒。和备份比，已有歌曲的 `id`、`pid`、`path`、`updated_at`、`missing`、`album_id` 0 行变化、0 首消失；没有 DFF 继承旧 ID（之前没有缺失行）；专辑、艺人一个没少一个没多；`annotation`（收藏、评分、播放次数）642 行、播放队列 1 行都没变。
+- 没有任何 `.m3u`/`.m3u8` 含 `.dff` 行（预检），所以没有补歌单这一步。
+- Go 没从这 45 个 DFF 读到任何文字标签（`tags` 为 `{}`，标题取文件名），只读到了内嵌封面（`has_cover_art = 1`）；没用 Rust 的读标签工具另外核对。它们全部进了已有的「[Unknown Album]」（艺人「[Unknown Artist]」，原来 6 首，现在 51 首）。按文件大小分组是 15 种大小、每种正好 3 个文件，但 45 个标题有 24 种（同一组里文件名不同，比如 `Canon.dff` 和 `13 - Angel Romero, Guitar - Canon.dff`）。只比了大小，没比内容：删任何文件之前要先比内容哈希（在 NAS 上只读算哈希也要主人同意一次 SSH）。补标签、去重是主人自己的事，和这一步无关。
 - 播放库：扫描后约 40 秒对账（`added=180`），7 分钟内 180 个渲染（45 首 × 4 档）全部就绪，0 失败；无损档全是 88.2 kHz / 24 位 / 2 声道；45 首都测了响度；一共约 4.2 GB（FLAC 3.24 GB、Opus 0.91 GB）。「[Unknown Album]」的专辑响度随之重算。
 - R2：试用容器和正式容器都没开镜像，这一项测不了。
 - 试用容器现在带着覆盖文件（`/mnt/user/appdata/sonus-trial/resources/`），正式服务器还没有。在试用容器上按 4.7 节重扫正式库副本（决策 9）之前，要让两边一致：先拿掉试用容器的覆盖文件，或者等正式服务器也加上。
 
-**以后**：Rust 扫描器（7b 起）按 `--go-reads-dff` 口径对照，DFF 行就是普通的行。Go 退役后这份覆盖文件就不要了。冻结版的自带 `mime_types.yaml` 要是改了，`navidrome_overlay.rs` 会失败，覆盖文件得跟着改。
+**以后**：Rust 扫描器（7b 起）按 `--go-reads-dff` 口径对照，DFF 行就是普通的行。Go 退役后这份覆盖文件就不要了。冻结版的自带 `mime_types.yaml` 要是改了，覆盖文件得跟着改：`navidrome_overlay.rs` 只在旁边有 `navidrome` 检出（`creeperux` 分支）的机器上发现这件事（`FORK_BLOB`）；CI 没有那份检出，只核对覆盖文件和钉住的文本哈希（`FORK_NORMALIZED_SHA1`）一致，也就是覆盖文件自己没被改坏。
 
 ### 6.2 更省的增量扫描（面向 Unraid FUSE）
 
