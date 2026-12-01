@@ -1195,11 +1195,8 @@ fn refused_targets_leave_the_copy_byte_for_byte() {
     let elsewhere = s.dir.join("elsewhere");
     fs::create_dir_all(&elsewhere).unwrap();
     let dotted = format!("{}/Ann/../Bob", music);
-    let cases: Vec<(String, &str)> = vec![
-        (elsewhere.to_string_lossy().into_owned(), "not inside the library's folder"),
-        (dotted, "no '.' or '..'"),
-        (String::new(), "give the folder as Navidrome takes it"),
-    ];
+    let cases: Vec<(String, &str)> =
+        vec![(elsewhere.to_string_lossy().into_owned(), "not inside the library's folder"), (dotted, "no '.' or '..'"), (String::new(), "--target is empty")];
     for (target, want) in &cases {
         let err = cli(&["--db", &db, "--music", &music, "--target", target]).unwrap_err();
         assert!(err.contains(want), "{target:?}: {err}");

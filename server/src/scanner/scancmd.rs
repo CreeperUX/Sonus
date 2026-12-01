@@ -222,8 +222,11 @@ fn library_relative(musics: &[&Path], target: &Path) -> Result<String, String> {
     if text == "." {
         return Ok(".".to_string());
     }
+    if text.is_empty() {
+        return Err("--target is empty: Navidrome would take it as '.', the whole library; give '.' for that".to_string());
+    }
     let plain = target.components().all(|c| matches!(c, Component::Normal(_)));
-    if !plain || text.is_empty() || text.contains('\\') || text.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+    if !plain || text.contains('\\') || text.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
         return Err(format!(
             "--target {text}: give the folder as Navidrome takes it, relative to the library and clean ('Artist/Album': no '.', '..', \
              empty or trailing parts, no backslash), or '.' for the whole library"

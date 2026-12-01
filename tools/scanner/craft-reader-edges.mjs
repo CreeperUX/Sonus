@@ -204,6 +204,21 @@ put('M4A/gnre-then-gen.m4a', m4aCase('gnre then gen', [gnre(18), gen('Synth')]))
 put('M4A/gen-then-gnre.m4a', m4aCase('gen then gnre', [gen('Synth'), gnre(18)]));
 put('M4A/gnre0-then-gen.m4a', m4aCase('gnre 0 then gen', [gnre(0), gen('Synth')]));
 put('M4A/gnre200-then-gen.m4a', m4aCase('gnre 200 then gen', [gnre(200), gen('Synth')]));
+put('M4A/gnre-typed.m4a', m4aCase('gnre typed', [item('gnre', 21, u16be(30))]));
+put('M4A/two-names.m4a', m4aCase('Two Names', [item('\xa9nam', 1, Buffer.from('Second name', 'utf8')),
+  atom('----', B(atom('mean', B(Buffer.alloc(4), 'com.apple.iTunes')), atom('name', B(Buffer.alloc(4), 'MOOD')), atom('data', B(u32be(1), Buffer.alloc(4), 'Calm')))),
+  atom('----', B(atom('mean', B(Buffer.alloc(4), 'com.apple.iTunes')), atom('name', B(Buffer.alloc(4), 'MOOD')), atom('data', B(u32be(1), Buffer.alloc(4), 'Wild'))))]));
+
+// TagLib's frame loop on odd tags: an ID3v2.3 extended header (TagLib skips 6 bytes, finds no frame), an ID3v2.4
+// data length indicator on a frame under 4 bytes (the parse stops), ID3v2.2 dates (TYE alone), a negative ID3v1 year.
+const id3v23ext = frames => { const body = B([0, 0, 0, 6, 0, 0, 0, 0, 0, 0], ...frames); return B('ID3', [3, 0, 0x40], syncsafe(body.length), body); };
+put('Frames/v23-ext-header.mp3', B(id3v23ext([t23('TIT2', 'Hidden'), t23('TYER', '2002')]), mpeg(40), id3v1Raw(L1('From V1 ext'), L1('2001'), L1(''), 0, 255)));
+const dli = B('TXXX', syncsafe(2), [0, 1], [0, 0]);
+put('Frames/v24-dli-short.mp3', B(id3v24([dli, t24('TIT2', 'After DLI')]), mpeg(40), id3v1Raw(L1('From V1 dli'), L1('2001'), L1(''), 0, 255)));
+const f22 = (id, body) => B(id, [(body.length >> 16) & 255, (body.length >> 8) & 255, body.length & 255], body);
+const id3v22 = frames => { const body = B(...frames); return B('ID3', [2, 0, 0], syncsafe(body.length), body); };
+put('Frames/v22-dates.mp3', B(id3v22([f22('TT2', B([0], 'V22 Dated')), f22('TYE', B([0], '2002')), f22('TDA', B([0], '1612')), f22('TIM', B([0], '1030'))]), mpeg(40)));
+put('Frames/v1-negative-year.mp3', B(mpeg(40), id3v1Raw(L1('Negative Year'), L1('-5\0\0'), L1(''), 0, 255)));
 
 for (const [rel, bytes] of Object.entries(files)) {
   const p = join(OUT, rel);
