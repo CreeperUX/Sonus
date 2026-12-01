@@ -292,13 +292,10 @@ impl ScanController for GoScanController {
             }
             let answer = self.inner.call("startScan", &query, &user).await?;
             let status = parse_status(&answer)?;
-            // A scan that began between the check and the request (Navidrome's folder watcher) made Go drop this one
-            // without a word: its answer then shows that other scan. Said so, rather than "started".
-            if status.scanning && !is_the_scan_asked(&status, &request) {
-                warn!(user = %user, asked = ?request.kind, running = ?status.scan_type, "another scan began first; this one was not started");
-                self.inner.observe(&status);
-                return Err(ScanError::AlreadyRunning);
-            }
+            // (A scan Navidrome's folder watcher begins in the moment between the check and this request makes Go drop
+            // this one, in its log only, as for its old UI. Go's answer cannot tell whose scan runs: it records the
+            // scan's type only after the scan starts, and turns a quick scan into a full one after an interrupted
+            // full scan.)
             info!(user = %user, full = request.kind == ScanKind::Full, targets = request.targets.len(), "scan started (Navidrome)");
             self.inner.started.store(true, Ordering::Relaxed);
             self.inner.observe(&status);
@@ -475,16 +472,6 @@ async fn poll(inner: Arc<GoInner>, mut alive: watch::Receiver<()>) {
     }
 }
 
-/// Whether a running scan's status is the scan asked for: its kind, and whether it covers chosen folders. Go turns a
-/// single empty-path target into a scan of everything when there is one library, so that one may come back not
-/// selective. A scan Go does not name the kind of is taken as the one asked for.
-fn is_the_scan_asked(status: &ScanStatus, request: &ScanRequest) -> bool {
-    let kind = status.scan_type.is_none_or(|kind| kind == request.kind);
-    let whole = request.targets.len() == 1 && request.targets[0].folder_path.is_empty();
-    let selective = status.selective == !request.targets.is_empty() || (whole && !status.selective);
-    kind && selective
-}
-
 /// A user name as a header value Navidrome reads back unchanged (as `subsonic::header_value`): no control
 /// characters, nothing its header parser would trim; UTF-8 passes as it is.
 fn header_value(name: &str) -> Option<HeaderValue> {
@@ -624,22 +611,6 @@ mod tests {
         assert_eq!(library_changes(&before, &marks("t2", "a2", "u1", 11)), vec![1], "a scan that added a song");
         assert_eq!(library_changes(&before, &marks("t1", "a2", "u2", 10)), vec![1], "seen in the library row alone");
         assert!(library_changes(&before, &marks("t1", "a1", "u2", 11)).is_empty(), "no scan ended: someone else's write");
-    }
-
-    #[test]
-    fn a_scan_begun_by_someone_else_is_not_taken_for_the_one_asked() {
-        let asked = |kind, targets: &[&str]| ScanRequest {
-            kind,
-            targets: targets.iter().map(|path| ScanTarget { library_id: 1, folder_path: path.to_string() }).collect(),
-            requested_by: None,
-        };
-        let running = |kind, selective| ScanStatus { scanning: true, scan_type: Some(kind), selective, ..ScanStatus::default() };
-        assert!(is_the_scan_asked(&running(ScanKind::Full, false), &asked(ScanKind::Full, &[])));
-        assert!(!is_the_scan_asked(&running(ScanKind::Quick, false), &asked(ScanKind::Full, &[])), "the watcher's quick scan");
-        assert!(is_the_scan_asked(&running(ScanKind::Quick, true), &asked(ScanKind::Quick, &["a"])));
-        assert!(!is_the_scan_asked(&running(ScanKind::Quick, false), &asked(ScanKind::Quick, &["a"])), "everything, not the folder");
-        assert!(is_the_scan_asked(&running(ScanKind::Quick, false), &asked(ScanKind::Quick, &[""])), "one library's root: Go scans everything");
-        assert!(is_the_scan_asked(&ScanStatus { scanning: true, ..ScanStatus::default() }, &asked(ScanKind::Full, &[])), "a kind Go does not say");
     }
 
     #[test]

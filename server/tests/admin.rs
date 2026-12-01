@@ -94,8 +94,6 @@ struct FakeScanner {
     last_scan: Mutex<String>,
     /// The running (or last) scan's type, as Go words it; "quick" before any.
     scan_type: Mutex<String>,
-    /// Navidrome's folder watcher starts its own quick scan just before a `startScan` arrives (which Go then drops).
-    watcher_wins: AtomicBool,
     /// Each `/rest` request: its path and query, and the user header the gateway sent with it.
     calls: Mutex<Vec<(String, Option<String>)>>,
 }
@@ -187,12 +185,8 @@ async fn world(options: Options) -> World {
                     let refused = json!({ "subsonic-response": { "status": "failed", "version": "1.16.1", "error": { "code": 70, "message": "Library with ID 99 not found" } } });
                     return Response::new(full(refused.to_string()));
                 }
-                let asked = if fake.watcher_wins.load(Ordering::SeqCst) {
-                    "quick".to_string()
-                } else {
-                    let kind = if path_and_query.contains("fullScan=true") { "full" } else { "quick" };
-                    if path_and_query.contains("target=") { format!("{kind}-selective") } else { kind.to_string() }
-                };
+                let kind = if path_and_query.contains("fullScan=true") { "full" } else { "quick" };
+                let asked = if path_and_query.contains("target=") { format!("{kind}-selective") } else { kind.to_string() };
                 *fake.scan_type.lock().unwrap() = asked;
                 fake.scanning.store(true, Ordering::SeqCst);
             }
@@ -1408,15 +1402,8 @@ async fn scans_are_started_and_watched_through_navidromes_subsonic_methods() {
     let (path, _) = w.scanner.calls_to("startScan").last().cloned().unwrap();
     assert!(path.contains("fullScan=true") && path.contains("target=1%3AThe%20Artist%2FFirst%20%26%20Co"), "{path}");
 
-    // the folder watcher's quick scan began first and Go dropped the full one asked for: said so, not "started"
-    w.scanner.scanning.store(false, Ordering::SeqCst);
-    w.scanner.watcher_wins.store(true, Ordering::SeqCst);
-    let (status, _, res) = w.call(Method::POST, "/scan", Some(json!({ "full": true })), &root).await;
-    assert_eq!((status, res["code"].as_str()), (StatusCode::CONFLICT, Some("scan_in_progress")), "{res}");
-
     // two at once: one starts, the other is told one runs
     w.scanner.scanning.store(false, Ordering::SeqCst);
-    w.scanner.watcher_wins.store(false, Ordering::SeqCst);
     let (a, b) = tokio::join!(w.call(Method::POST, "/scan", Some(json!({})), &root), w.call(Method::POST, "/scan", Some(json!({})), &root));
     let mut statuses = [a.0, b.0];
     statuses.sort();
