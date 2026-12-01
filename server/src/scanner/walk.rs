@@ -385,9 +385,16 @@ pub fn walk_library_targets(
         }
         let parts: Vec<&str> = target.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
         let target_fs = parts.iter().fold(library_root.to_path_buf(), |dir, part| dir.join(part));
-        let inside = fs::canonicalize(&target_fs).ok().filter(|c| c.starts_with(&canonical_root) && c.is_dir());
-        let Some(canonical_target) = inside else {
-            result.warnings.push(format!("target folder {target}: not a folder in the library, skipped"));
+        let resolved = fs::canonicalize(&target_fs).ok().filter(|c| c.is_dir());
+        let Some(canonical_target) = resolved.clone().filter(|c| c.starts_with(&canonical_root)) else {
+            if resolved.is_some() {
+                // a folder that resolves outside the library (a link on the way): Go walks it, this walk does not, and
+                // the folders stored under it are marked missing
+                result.symlinks_not_followed += 1;
+                result.warnings.push(format!("target folder {target}: resolves outside the library (a link Go follows), skipped"));
+            } else {
+                result.warnings.push(format!("target folder {target}: not a folder in the library, skipped"));
+            }
             continue;
         };
         visited_dirs.insert(canonical_target);
