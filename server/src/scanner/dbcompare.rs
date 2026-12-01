@@ -93,8 +93,11 @@ fn key_sql(table: &str, cols: &[String]) -> Option<String> {
             "quote(item_kind) || '|' || CASE WHEN item_kind = 'pl' THEN coalesce((SELECT {PLAYLIST_KEY_P} FROM playlist p WHERE p.id = artwork_queue.item_id AND p.path != ''), quote(item_id)) ELSE quote(item_id) END || '|' || quote(image_type)"
         ),
         "playlist" => "CASE WHEN path != '' THEN 'path:' || quote(path) ELSE 'id:' || quote(id) END".to_string(),
+        // by the playlist's path and the position, then the track's path: a track that is new in both copies has a new
+        // id in each, so only its path tells which track the entry is
         "playlist_tracks" => format!(
-            "coalesce((SELECT CASE WHEN p.path != '' THEN {PLAYLIST_KEY_P} ELSE 'id:' || quote(p.id) END FROM playlist p WHERE p.id = playlist_tracks.playlist_id), 'id:' || quote(playlist_id)) || '|' || quote(id)"
+            "coalesce((SELECT CASE WHEN p.path != '' THEN {PLAYLIST_KEY_P} ELSE 'id:' || quote(p.id) END FROM playlist p WHERE p.id = playlist_tracks.playlist_id), 'id:' || quote(playlist_id)) || '|' || quote(id) || '|' || coalesce({}, 'id:' || quote(media_file_id))",
+            path_of("media_file_id")
         ),
         "user_props" => "quote(user_id) || '|' || quote(key)".to_string(),
         _ if cols.iter().any(|c| c == "id") => "quote(id)".to_string(),

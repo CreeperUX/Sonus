@@ -77,6 +77,10 @@ struct Parsed {
     rules: Option<Result<String, String>>,
     /// The tracks: media file id, duration, size.
     tracks: Vec<(String, f64, i64)>,
+    /// Where the result may not be Go's (the report's `differs_from_go`).
+    differs: Vec<String>,
+    /// What Go logs and goes on from.
+    warnings: Vec<String>,
 }
 
 /// Phase 4 into `conn` (after phase 3, before the final steps).
@@ -155,7 +159,11 @@ pub(crate) fn phase_playlists(conn: &mut Connection, opts: &ScanOptions<'_>, rep
             }
             let path = gopath::join(&[&folder.abs, &name]);
             let parsed = match parse_file(conn, &folder.abs, &name, &libs, &audio, opts) {
-                Ok(p) => p,
+                Ok(mut p) => {
+                    report.differs_from_go.append(&mut p.differs);
+                    report.warnings.append(&mut p.warnings);
+                    p
+                }
                 Err(e) => {
                     report.playlists.failed.push((path, e));
                     continue;
@@ -163,7 +171,10 @@ pub(crate) fn phase_playlists(conn: &mut Connection, opts: &ScanOptions<'_>, rep
             };
             match update_playlist(conn, parsed, &admin, opts) {
                 Ok((id, written)) => {
-                    enqueue(conn, &[("pl", id)])?;
+                    // Go only warns when the artwork cannot be queued
+                    if let Err(e) = enqueue(conn, &[("pl", id)]) {
+                        report.warnings.push(format!("{path}: could not queue the playlist's artwork: {e}"));
+                    }
                     report.playlists.refreshed += 1;
                     report.playlists.written += usize::from(written);
                 }
@@ -197,6 +208,8 @@ fn parse_file(conn: &Connection, folder: &str, name: &str, libs: &[Lib], audio: 
         imported_hash: String::new(),
         rules: None,
         tracks: Vec::new(),
+        differs: Vec::new(),
+        warnings: Vec::new(),
     };
     // `os.Open` then reads: a folder named like a playlist opens and reads nothing
     let (raw, read_error) = match fs::read(&path) {
@@ -204,12 +217,17 @@ fn parse_file(conn: &Connection, folder: &str, name: &str, libs: &[Lib], audio: 
         Err(e) => (Vec::new(), Some(e.to_string())),
     };
     let text = utf8_reader(&raw);
+    if std::str::from_utf8(&text).is_err() {
+        pls.differs.push(format!(
+            "{path}: bytes that are not UTF-8 after a UTF-8 byte-order mark: Go keeps them as they are in what it reads, this scan reads them as U+FFFD"
+        ));
+    }
     if gopath::ext_lower(name) == "nsp" {
         if let Some(e) = read_error {
             return Err(format!("reading SmartPlaylist: {e}"));
         }
         let consumed = &text[..text.len().min(NSP_LIMIT)];
-        let nsp = criteria::parse_nsp(consumed)?;
+        let nsp = criteria::parse_nsp(String::from_utf8_lossy(consumed).as_bytes())?;
         if !nsp.name.is_empty() {
             pls.name = nsp.name;
         }
@@ -231,12 +249,13 @@ fn fingerprint(bytes: &[u8]) -> String {
     crate::id::encode(xxhash_rust::xxh3::xxh3_128(bytes))
 }
 
-/// `ioutils.UTF8Reader` (`unicode.BOMOverride(unicode.UTF8.NewDecoder())`): a UTF-8 byte-order mark dropped, UTF-16
-/// with one decoded, anything else read as UTF-8 with each byte that starts no valid sequence replaced by U+FFFD (as
-/// `utf8.DecodeRune` steps).
+/// `ioutils.UTF8Reader` (`unicode.BOMOverride(unicode.UTF8.NewDecoder())`): after a UTF-8 byte-order mark the rest as
+/// it is (`transform.Nop`: bytes that are not UTF-8 stay); UTF-16 with its mark decoded; anything else read as UTF-8,
+/// each maximal ill-formed subsequence replaced by one U+FFFD (x/text's decoder, "the W3C standard way", which
+/// `from_utf8_lossy` follows too).
 pub fn utf8_reader(raw: &[u8]) -> Vec<u8> {
     if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return utf8_lossy_go(rest);
+        return rest.to_vec();
     }
     let utf16 = |rest: &[u8], le: bool| -> Vec<u8> {
         let units: Vec<u16> = rest
@@ -259,39 +278,24 @@ pub fn utf8_reader(raw: &[u8]) -> Vec<u8> {
     if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
         return utf16(rest, false);
     }
-    utf8_lossy_go(raw)
+    String::from_utf8_lossy(raw).into_owned().into_bytes()
 }
 
-/// UTF-8 as Go's decoder passes it: valid sequences kept, each other byte U+FFFD.
-fn utf8_lossy_go(b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let len = match b[i] {
-            0x00..=0x7F => 1,
-            0xC2..=0xDF => 2,
-            0xE0..=0xEF => 3,
-            0xF0..=0xF4 => 4,
-            _ => 0,
-        };
-        if len > 0 && i + len <= b.len() && std::str::from_utf8(&b[i..i + len]).is_ok() {
-            out.extend_from_slice(&b[i..i + len]);
-            i += len;
-        } else {
-            out.extend_from_slice("\u{FFFD}".as_bytes());
-            i += 1;
-        }
-    }
-    out
-}
+/// `bufio.Scanner`'s largest token (`MaxScanTokenSize`): a line this long or longer ends the reading there
+/// (`LinesFrom` does not look at the scanner's error).
+const MAX_LINE: usize = 64 * 1024;
 
 /// `slice.LinesFrom` with its `scanLines`: lines ended by `\n`, `\r\n` or a lone `\r`; the last one without an end too.
-fn lines(text: &str) -> Vec<&str> {
+/// Reading stops at a line of [`MAX_LINE`] bytes or more (the second value is then true).
+fn lines(text: &str) -> (Vec<&str>, bool) {
     let mut out = Vec::new();
     let b = text.as_bytes();
     let mut start = 0;
     let mut i = 0;
     while i < b.len() {
+        if i - start >= MAX_LINE {
+            return (out, true);
+        }
         match b[i] {
             b'\n' => {
                 out.push(&text[start..i]);
@@ -306,10 +310,13 @@ fn lines(text: &str) -> Vec<&str> {
             _ => i += 1,
         }
     }
+    if b.len() - start >= MAX_LINE {
+        return (out, true);
+    }
     if start < b.len() {
         out.push(&text[start..]);
     }
-    out
+    (out, false)
 }
 
 /// `parseM3U`: `#PLAYLIST:` names it, `#EXTALBUMARTURL:` gives its picture, other `#` lines and blank ones are
@@ -326,7 +333,13 @@ fn parse_m3u(
     opts: &ScanOptions<'_>,
 ) -> Result<(), String> {
     let text = String::from_utf8_lossy(text);
-    let all: Vec<&str> = lines(&text);
+    let (all, too_long) = lines(&text);
+    if too_long {
+        pls.differs.push(format!(
+            "{}: a line of 64 KiB or more: Go stops reading the playlist there, as this scan does, but its fingerprint covers what it had read ahead",
+            pls.path
+        ));
+    }
     for chunk in all.chunks(LINES_PER_LOOKUP) {
         let mut filtered: Vec<String> = Vec::new();
         for line in chunk {
@@ -370,7 +383,14 @@ fn parse_m3u(
                 }
             }
         }
-        let found = find_by_paths(conn, &candidates)?;
+        let found = match find_by_paths(conn, &candidates) {
+            Ok(found) => found,
+            Err(e) => {
+                // Go logs it and goes on with the next lines
+                pls.warnings.push(format!("{}: reading files from the database: {e}", pls.path));
+                continue;
+            }
+        };
         // the found rows by `<library id>:<lower-cased NFC path>`, a later row winning
         let mut existing: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for (i, (_, lib, path, _, _)) in found.iter().enumerate() {
@@ -751,12 +771,23 @@ mod tests {
 
     #[test]
     fn readers_as_go() {
-        assert_eq!(lines("a\nb\r\nc\rd"), vec!["a", "b", "c", "d"]);
-        assert_eq!(lines("a\n"), vec!["a"]);
-        assert_eq!(utf8_reader(&[0xEF, 0xBB, 0xBF, b'a']), b"a".to_vec());
+        assert_eq!(lines("a\nb\r\nc\rd"), (vec!["a", "b", "c", "d"], false));
+        assert_eq!(lines("a\n"), (vec!["a"], false));
+        // bufio.Scanner's limit: a line of 64 KiB stops the reading, one byte less does not
+        let long = format!("a\n{}\nb\n", "x".repeat(MAX_LINE));
+        assert_eq!(lines(&long), (vec!["a"], true));
+        let fits = format!("a\n{}\r\nb", "x".repeat(MAX_LINE - 1));
+        assert_eq!(lines(&fits).0.len(), 3);
+        assert_eq!(lines(&"x".repeat(MAX_LINE)), (vec![], true));
         assert_eq!(utf8_reader(&[0xFF, 0xFE, b'a', 0]), b"a".to_vec());
-        // a truncated sequence: one U+FFFD per byte, as utf8.DecodeRune steps
-        assert_eq!(utf8_reader(&[b'a', 0xE2, 0x82]), [b"a".as_slice(), "\u{FFFD}\u{FFFD}".as_bytes()].concat());
+        // after a UTF-8 mark the bytes as they are, invalid ones too (transform.Nop)
+        assert_eq!(utf8_reader(&[0xEF, 0xBB, 0xBF, b'a', 0xFF]), vec![b'a', 0xFF]);
+        // otherwise one U+FFFD per maximal ill-formed subsequence (x/text's decoder): a truncated sequence is one
+        assert_eq!(utf8_reader(&[b'a', 0xE2, 0x82]), [b"a".as_slice(), "\u{FFFD}".as_bytes()].concat());
+        // a Windows-1252 "é…" then a line end: E9 85 starts a three-byte sequence the line end cuts short, so one
+        assert_eq!(utf8_reader(&[0xE9, 0x85, 0x0D]), ["\u{FFFD}".as_bytes(), b"\r".as_slice()].concat());
+        // a byte that starts nothing, then a cut sequence: two
+        assert_eq!(utf8_reader(&[0x85, 0xE2, 0x82]), ["\u{FFFD}", "\u{FFFD}"].concat().into_bytes());
         assert_eq!(path_unescape("a%20b"), Some("a b".to_string()));
         assert_eq!(path_unescape("a%2"), None);
         assert_eq!(go_atoi("+1"), Some(1));

@@ -855,20 +855,21 @@ sonus-server scan --db <副本> --music <曲库> [--full] [--target <文件夹>]
 **Phase 4**（`server/src/scanner/playlists.rs`、`criteria.rs`，照 `scanner/phase_4_playlists.go`、`core/playlists/*`、`model/criteria/*` 写）：
 - **什么时候做**：`AutoImportPlaylists` 开时（默认开）。歌单的主人是第一个管理员（`is_admin = 1`，按 `updated_at` 排第一个）。没有管理员时什么都不导入，只写 `property.PlaylistsImportPending = 1`；有了管理员之后，下一次扫描（哪怕没有文件夹变）把所有带歌单的文件夹都导入一遍，再删掉这个标记。
 - **读哪些文件夹**：这次扫描写过的（`folder.updated_at > library.last_scan_at`），也就是完整扫描的全部、快速扫描里哈希变了的；有待导入的标记时是全部。文件按名字排序，跳过 `.` 开头的，扩展名是 `.m3u`、`.m3u8`、`.nsp`（不分大小写）。
-- **每个文件**：歌单名取文件名去掉扩展名（`.m3u` 里的 `#PLAYLIST:` 覆盖它），说明写 `Auto-imported from '<文件名>'`。照 Go 的 `UTF8Reader` 读（BOM、UTF-16；不是 UTF-8 的字节逐个换成 U+FFFD），指纹是读到的字节的 xxh3-128。
+- **每个文件**：歌单名取文件名去掉扩展名（`.m3u` 里的 `#PLAYLIST:` 覆盖它），说明写 `Auto-imported from '<文件名>'`。照 Go 的 `UTF8Reader` 读：UTF-16 解码；没有 BOM 时每一段不合法的字节换成一个 U+FFFD（x/text 的解码器，W3C 的做法）；UTF-8 BOM 之后原样，不再解码（里面有不是 UTF-8 的字节时，Go 的名字和路径里留着它们，这里读成 U+FFFD：报告列出来，退出码 1）。指纹是读出来的字节的 xxh3-128（Go 经 `TeeReader` 算的也是这些）。一行 64 KiB 或更长时 Go 读到那里就停（`bufio.Scanner` 的上限，它的错误没人看），这里也停；但 Go 的指纹里还有它预读的部分，所以报告列出来，退出码 1。
   - `.m3u`：每次都重新导入。行的切法、`file://`、相对和绝对路径、找媒体库、`#EXTALBUMARTURL` 都照 Go；按 NFC、NFD 和 ASCII 不分大小写找歌（标了缺失的歌也算），找不到的行跳过；歌的顺序和重复照文件。
   - `.nsp`：内容（指纹）没变就跳过。规则写成 Go 写的 JSON：字段名、运算符、布尔字段、数字的写法、`refreshDelay`、`limitPercent` 截到 0–100、HTML 转义都照 Go；Go 写不出的规则（一个表达式两个字段）照 Go 失败、不写。
   - 已有的歌单：`sync = 0` 的不动；用户改过的名字、说明、主人、公开与否、上传的封面都保留，只换歌（和 Go 一样）。新的 `.m3u` 歌单按 `DefaultPlaylistPublicVisibility`，`.nsp` 按文件里的 `public`。
   - 写库：一个短事务（插入或更新 `playlist`，换掉 `playlist_tracks`，重算时长、大小、歌数，时长照 Go 读成 float32），之后把歌单的封面排队（`pl`，优先级 50）。导入过歌单就算「有改动」。
+  - 数据库出错时：排封面失败、查歌失败照 Go 只记警告，接着做。和 Go 不同的一处：一个歌单在一个事务里写，中途失败时这里什么都不留，Go（`Put` 不在事务里）会留下写了一半的。
 - **报告**：`playlists: N taken, M written, K failed`；导入失败的文件和原因列出来（Go 记日志后接着做）。
 
-**比对工具**：歌单 id 每次导入都是随机的（Go 也是），所以 `scan-compare-copies` 按文件路径对歌单、歌单里的歌和歌单封面队列，id 当新 id 比；`playlist.created_at`、`updated_at` 按扫描的时间窗比。
+**比对工具**：歌单 id 每次导入都是随机的（Go 也是），所以 `scan-compare-copies` 按文件路径对歌单、歌单里的歌和歌单封面队列，id 当新 id 比；歌单里的每一首按歌单路径、位置和那首歌的路径对（两边都是新歌时 id 各不相同，只有路径说明指的是哪一首）；`playlist.created_at`、`updated_at` 按扫描的时间窗比。
 
 **文件夹监视**（`server/src/scanner/watcher.rs`，照 `scanner/watcher.go`、`core/storage/local/watcher.go` 写）：
 - **事件**：整个曲库递归（`notify` crate，Linux 上是 inotify，每个文件夹一个 watch，新建的或移进来的文件夹随即加上）。Go 要的是新建、删除、写、改名和属性变化；`notify` 另外还报打开和关闭（`Access`），Go 不要，这里丢掉，否则每次播放、每次扫描读文件都会再触发一次扫描。不跟符号链接（Go 的也不跟）。
 - **每个变动的路径**：换成曲库里的相对路径；Go 的 `isIgnoredPath` 忽略的这里也忽略（在被忽略的或隐藏的文件夹里、隐藏的媒体文件、`.DS_Store`、被忽略的名字）；路径本身被 `.ndignore` 忽略的也忽略（在往上找文件夹之前查，已经删掉的文件夹也算）。要扫的文件夹是这条路径本身（它是文件夹时），否则是往上最近的、还在的文件夹（根是 `""`）；那个文件夹被 `.ndignore` 忽略时也忽略。
 - **成批**：每个变动都让等待（`Scanner.WatcherWait`，默认 5 秒；0 关掉监视）重新开始；等满了没有新变动，攒下的文件夹一起扫（Go 的 `ScanFolders(ctx, false, targets)`：快速的指定文件夹扫描；`DevSelectiveWatcher` 关时扫整个曲库）。那时正在扫描的话，这一批等三倍的时间再问。
-- **和 Go 不同的一处**：内核的事件队列满了（inotify 的 `IN_Q_OVERFLOW`）时，变动丢了，这里补一次整个曲库的快速扫描（只重读变了的文件夹）；Go 不管，那些变动要等下次启动或手动扫描。
+- **和 Go 不同的一处**：内核的事件队列满了（inotify 的 `IN_Q_OVERFLOW`）时，变动丢了，这里补一次整个曲库的快速扫描（只重读变了的文件夹），并重新监视整个曲库（丢事件期间新建的文件夹还没有 watch）；Go 不管，那些变动要等下次启动或手动扫描。`notify` 要的打开、关闭事件虽然随后丢掉，也要先经过内核的这个队列；丢事件时正在扫描的话，这一批照常推迟，所以扫描自己读文件不会一次接一次地触发扫描。
 - **设置**：`Scanner.WatcherWait`（TOML，或 `ND_SCANNER_WATCHERWAIT`；Go 的写法 `5s`，数字是纳秒，负数当默认值，Go 不认的写法这里拒绝）、`DevSelectiveWatcher`（`ND_DEVSELECTIVEWATCHER`，默认开）。
 - 服务器里现在还没有东西启动它：7e 接 `ScanController` 时和 Rust 扫描器一起启动（决策 3：默认开）。现在可以用命令单独跑：
 
@@ -878,15 +879,15 @@ sonus-server watch --music <曲库> [--db <副本>] [--wait 2s] [--for 10m] [--j
 #  加 --db：每一批照 Go 的监视扫进这份副本（快速的指定文件夹扫描），检查和 scan 的一样
 ```
 
-**实测（2026-12-01，开发机，冻结版 `navidrome.exe` 0.64.2-sonus.10）**：歌单难例曲库 `tools/scanner/craft-playlist-edges.mjs`，全是手写的字节：相对、绝对、缺失、不是音频、重复、两边有空白的行，CRLF，`#PLAYLIST`、`#EXTINF`、`#EXTALBUMARTURL`（本地的和 http 的），`file://` 加转义，UTF-8 BOM 加 NFD 的名字，UTF-16，大小写不同，大写的扩展名，隐藏文件，名叫 `dir.m3u` 的文件夹，带注释和设置的 `.nsp`，Go 解析不了的和写不出规则的 `.nsp`，从嵌套文件夹往上两层。做法同 4.9、4.10 节（`verify-7b.mjs`）：
+**实测（2026-12-01，开发机，冻结版 `navidrome.exe` 0.64.2-sonus.10）**：歌单难例曲库 `tools/scanner/craft-playlist-edges.mjs`，全是手写的字节：相对、绝对、缺失、不是音频、重复、两边有空白的行，CRLF，`#PLAYLIST`、`#EXTINF`、`#EXTALBUMARTURL`（本地的和 http 的），`file://` 加转义，UTF-8 BOM 加 NFD 的名字，UTF-16，大小写不同，大写的扩展名，没有 BOM 的 Windows-1252 字节（名字和指纹里的 U+FFFD），隐藏文件，名叫 `dir.m3u` 的文件夹，带注释和设置的 `.nsp`，Go 解析不了的和写不出规则的 `.nsp`，从嵌套文件夹往上两层。做法同 4.9、4.10 节（`verify-7b.mjs`）：
 
 | 步骤 | Go 对 Rust | 扫描前对后（Rust / Go） |
 |---|---|---|
-| 第 1 步：测试曲库的源库指向这个曲库，完整扫描 | 0 | 182 / 182 |
-| 第 2 步：从 Go 第 1 步的库，一个歌单关了同步、一个改了名字说明和公开（`prep-playlist-step2.mjs`）；`.m3u` 改了、缺的歌来了、新 `.nsp`（`limitPercent` 150）；完整扫描 | 0 | 32 / 32 |
-| 同上，快速扫描 | 0 | 34 / 34 |
-| 没有管理员（`prep-playlist-admin.mjs`）：完整扫描只写待导入的标记 | 0 | 172 / 172 |
-| 接上一步，管理员回来，快速扫描：没有文件夹变，歌单全部导入，标记删掉 | 0 | 33 / 33 |
+| 第 1 步：测试曲库的源库指向这个曲库，完整扫描 | 0 | 185 / 185 |
+| 第 2 步：从 Go 第 1 步的库，一个歌单关了同步、一个改了名字说明和公开（`prep-playlist-step2.mjs`）；`.m3u` 改了、缺的歌来了、新 `.nsp`（`limitPercent` 150）；完整扫描 | 0 | 34 / 34 |
+| 同上，快速扫描 | 0 | 36 / 36 |
+| 没有管理员（`prep-playlist-admin.mjs`）：完整扫描只写待导入的标记 | 0 | 163 / 163 |
+| 接上一步，管理员回来，快速扫描：没有文件夹变，歌单全部导入，标记删掉 | 0 | 35 / 35 |
 
 第 2 步里：关了同步的没动；没变的 `.nsp` 跳过（`updated_at` 没变）；改过名的保留用户的名字、说明和公开，只换了歌；`limitPercent` 截到 100。
 
@@ -898,8 +899,8 @@ sonus-server watch --music <曲库> [--db <副本>] [--wait 2s] [--for 10m] [--j
 
 **NAS 上的实测（决策 3：Unraid 上会不会漏事件）**：协调会话在主人同意后做，脚本是 `tools/scanner/nas-watch-measure.sh`（只用 ASCII，曲库路径从 `docker inspect` 读）。正式服务器的曲库是从池的路径挂进容器的（`/mnt/cache-a/<共享>/<文件夹>` → `/music`），不经过 shfs（`/mnt/user`）；Go 现在的监视就是这样看到新歌的。脚本量三件事：
 1. 事实（只读）：inotify 的上限（`max_user_watches`、`max_user_instances`、`max_queued_events`）和现在用了多少 watch，曲库有多少文件夹，`Sonus` 容器的挂载，用户共享和池各是什么文件系统（「独占共享」时 `/mnt/user` 直接就是池）。
-2. 在同一个共享里、曲库文件夹旁边建一个临时文件夹（不在曲库里面，正式服务器的监视看不到它；脚本退出时删掉），起两个只报告的监视容器（`--network none`、只读挂载）：一个经 `/mnt/user/<共享>/…`（shfs）看它，一个经 `/mnt/<池>/<共享>/…`（正式服务器的挂法）看它。然后分别经 shfs 和经池对这个文件夹做：新建、追加、改时间、改名、删除、新建文件夹再在里面写文件、复制一整个目录树进来、从外面移进一个目录树再在里面写文件、删一个目录树；可选：等待时主人从电脑经 SMB 拷一个文件进来（`SMB_WAIT=<秒>`）。报告每一项两个监视各自看到没有，每个监视的批次、重扫次数、错误。
-3. 再起一个只报告的监视看整个真实曲库 20 秒（只读挂载，不扫描、不写）：watch 起不起得来，用了多久，起来后用了多少 watch。
+2. 在同一个共享里、曲库文件夹旁边建一个临时文件夹（不在曲库里面，正式服务器的监视看不到它；脚本退出时删掉），起两个只报告的监视容器（`--network none`、只读挂载，以一个没有进程在用的用户跑，默认 65534：inotify 的上限按用户算，正式服务器的监视不受影响）：一个经 `/mnt/user/<共享>/…`（shfs）看它，一个经 `/mnt/<池>/<共享>/…`（正式服务器的挂法）看它。然后分别经 shfs 和经池对这个文件夹做：新建、追加、改时间、改名、删除、新建文件夹再在里面写文件、复制一整个目录树进来、从外面移进一个目录树再在里面写文件、删一个目录树；可选：等待时主人从电脑经 SMB 拷一个文件进来（`SMB_WAIT=<秒>`）。报告每一项两个监视各自看到没有，每个监视的批次、重扫次数、错误。
+3. 再起一个只报告的监视看整个真实曲库 20 秒（只读挂载，不扫描、不写；`max_user_watches` 不够宽裕时跳过）：watch 起不起得来，用了多久，起来后用了多少 watch。
 
 协调会话的步骤：
 1. 这个 PR 合并后，等 CI 出 `ghcr.io/creeperux/sonus-server:sha-<合并的提交>`（有 `watch` 命令）。

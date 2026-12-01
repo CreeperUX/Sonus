@@ -13,7 +13,9 @@
 #
 # Usage (on the NAS):  IMAGE=ghcr.io/creeperux/sonus-server:sha-<commit with `watch`> bash nas-watch-measure.sh
 # Optional: SMB_WAIT=<seconds> pauses that long for a file copied over SMB into the scratch folder (named op11-smb.mp3);
-#           CONTAINER=<name> (default Sonus) is the container whose /music mount names the library.
+#           CONTAINER=<name> (default Sonus) is the container whose /music mount names the library;
+#           TEST_UID=<uid> (default 65534) the user the watchers run as. inotify counts watches and instances per user,
+#           so the watchers use a user no process on the host runs as: production's own watcher keeps its budget.
 # Output: /tmp/sonus-watch-<time>/report.txt and the raw logs next to it. Keep this file ASCII: scripts piped through
 # PowerShell to ssh lose other characters (the music path is read from docker inspect instead).
 set -euo pipefail
@@ -21,6 +23,7 @@ set -euo pipefail
 IMAGE="${IMAGE:?set IMAGE to a sonus-server image that has the watch command}"
 CONTAINER="${CONTAINER:-Sonus}"
 SMB_WAIT="${SMB_WAIT:-0}"
+TEST_UID="${TEST_UID:-65534}"
 WAIT=2s
 TS="$(date -u +%Y%m%d-%H%M%S)"
 OUT="/tmp/sonus-watch-$TS"
@@ -47,9 +50,13 @@ USER_DIR="$USER_PARENT/$NAME"
 [ -d "$USER_PARENT" ] || { echo "$USER_PARENT does not exist" >&2; exit 2; }
 case "$POOL_DIR/" in "$MUSIC"/*) echo "the scratch folder would be inside the music folder" >&2; exit 2 ;; esac
 
-# refuse an image without the command
-docker run --rm --network none --entrypoint /app/sonus-server "$IMAGE" watch --help 2>&1 | grep -q 'Usage: sonus-server watch' \
-  || { echo "$IMAGE has no watch command" >&2; exit 2; }
+# the watchers' user must be one no process runs as (inotify's limits are per user)
+if ps -eo uid= | awk -v u="$TEST_UID" '$1 == u { found = 1 } END { exit !found }'; then
+  echo "a process runs as uid $TEST_UID: pick another TEST_UID" >&2; exit 2
+fi
+# refuse an image without the command (output captured first: under pipefail, grep -q could cut docker off)
+help="$(docker run --rm --network none --user "$TEST_UID:$TEST_UID" --entrypoint /app/sonus-server "$IMAGE" watch --help 2>&1 || true)"
+grep -q 'Usage: sonus-server watch' <<<"$help" || { echo "$IMAGE has no watch command" >&2; exit 2; }
 
 WATCHERS=()
 cleanup() {
@@ -67,7 +74,9 @@ say "== facts ($(date -u +%FT%TZ))"
 say "unraid: $(cat /etc/unraid-version 2>/dev/null | tr -d '\n'); kernel $(uname -r)"
 for k in max_user_watches max_user_instances max_queued_events; do say "fs.inotify.$k = $(cat /proc/sys/fs/inotify/$k)"; done
 say "inotify watches in use (all processes): $(watches_in_use)"
-say "music folders (find -type d): $(find "$MUSIC" -type d | wc -l)"
+FOLDERS="$(find "$MUSIC" -type d | wc -l)"
+MAX_WATCHES="$(cat /proc/sys/fs/inotify/max_user_watches)"
+say "music folders (find -type d): $FOLDERS"
 say "container $CONTAINER mounts:"
 docker inspect "$CONTAINER" --format '{{range .Mounts}}  {{.Source}} -> {{.Destination}} (rw={{.RW}}){{"\n"}}{{end}}' | tee -a "$REPORT"
 say "user share: $(findmnt -no FSTYPE -T "$USER_PARENT" 2>/dev/null || stat -f -c %T "$USER_PARENT"); pool: $(findmnt -no FSTYPE -T "$POOL_PARENT" 2>/dev/null || stat -f -c %T "$POOL_PARENT")"
@@ -88,17 +97,24 @@ sync; sleep 2
 
 start_watcher() { # name, host folder
   local name="$1" dir="$2" extra="${3:-}"
-  docker run -d --name "$name" --init --network none --read-only -v "$dir":/w:ro --entrypoint /app/sonus-server "$IMAGE" \
-    watch --music /w --wait "$WAIT" --json $extra >/dev/null
+  docker run -d --name "$name" --init --network none --read-only --user "$TEST_UID:$TEST_UID" -v "$dir":/w:ro \
+    --entrypoint /app/sonus-server "$IMAGE" watch --music /w --wait "$WAIT" --json $extra >/dev/null
   WATCHERS+=("$name")
 }
+# a watcher's log captured first (under pipefail, grep -q could cut docker logs off and read as "not started")
+started() { local logs; logs="$(docker logs "$1" 2>&1 || true)"; grep -q '"type":"started"' <<<"$logs"; }
+running() { [ -n "$(docker ps -q -f name="^$1\$")" ]; }
 start_watcher "sonus-watch-user-$TS" "$USER_DIR"
 start_watcher "sonus-watch-pool-$TS" "$POOL_DIR"
 for i in $(seq 1 30); do
-  n=0; for w in "${WATCHERS[@]}"; do docker logs "$w" 2>&1 | grep -q '"type":"started"' && n=$((n+1)); done
+  n=0; for w in "${WATCHERS[@]}"; do if started "$w"; then n=$((n+1)); fi; done
   [ "$n" -eq 2 ] && break; sleep 1
 done
 say "watchers started: $n of 2; inotify watches in use now: $(watches_in_use)"
+if [ "$n" -ne 2 ]; then
+  for w in "${WATCHERS[@]}"; do say "$w:"; docker logs "$w" 2>&1 | tail -5 | tee -a "$REPORT"; done
+  say "stopping: the changes would be made before every watch is in place"; exit 2
+fi
 
 op() { echo "$(date -u +%T.%N | cut -c1-12) $*" >> "$OUT/ops.txt"; }
 run_ops() { # via (user|pool), base folder, staging folder
@@ -148,19 +164,25 @@ for w in user pool; do
   grep '"type":"batch"' "$f" | sed 's/^/  /' | tee -a "$REPORT" >/dev/null || true
 done
 
-# the whole library, read-only, a few seconds: does the watch start, and how long does it take
+# the whole library, read-only, a few seconds: does the watch start, and how long does it take. Its watches come out
+# of TEST_UID's budget, which nothing else uses; still, it runs only with room to spare.
 for w in "${WATCHERS[@]}"; do docker rm -f "$w" >/dev/null 2>&1 || true; done
 WATCHERS=()
+say ""
+say "== a watch of the whole music folder"
+if [ $((FOLDERS * 2 + 1024)) -ge "$MAX_WATCHES" ]; then
+  say "skipped: $FOLDERS folders against fs.inotify.max_user_watches = $MAX_WATCHES leave too little room"
+  say ""
+  say "raw logs and ops.txt in $OUT"
+  exit 0
+fi
 T0=$(date +%s.%N)
 start_watcher "sonus-watch-music-$TS" "$MUSIC" "--for 20s"
 for i in $(seq 1 60); do
-  docker logs "sonus-watch-music-$TS" 2>&1 | grep -q '"type":"started"' && break
-  docker ps -q -f name="sonus-watch-music-$TS" | grep -q . || break
+  if started "sonus-watch-music-$TS" || ! running "sonus-watch-music-$TS"; then break; fi
   sleep 0.5
 done
 T1=$(date +%s.%N)
-say ""
-say "== a watch of the whole music folder"
 say "started: $(docker logs "sonus-watch-music-$TS" 2>&1 | grep -c '"type":"started"' || true) (after about $(awk "BEGIN { printf \"%.1f\", $T1 - $T0 }") s, container start included); inotify watches in use with it: $(watches_in_use)"
 docker logs "sonus-watch-music-$TS" > "$OUT/sonus-watch-music-$TS.jsonl" 2>&1 || true
 grep -E '"type":"(error)"|Error|error' "$OUT/sonus-watch-music-$TS.jsonl" | head -5 | tee -a "$REPORT" || true

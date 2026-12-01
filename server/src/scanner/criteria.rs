@@ -10,6 +10,7 @@ use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 
 use super::gojson;
+use crate::library::search::go_lower;
 
 /// What an `.nsp` file gives a playlist (`nspFile`): its name, comment and visibility when the file sets them, and the
 /// rules as `json.Marshal` writes them into `playlist.rules`.
@@ -203,7 +204,7 @@ impl Criteria {
         };
         let mut refresh = String::new();
         for (key, value) in fields {
-            match key.to_lowercase().as_str() {
+            match go_lower(&key).as_str() {
                 "all" => all = Some(value),
                 "any" => any = Some(value),
                 "sort" => set_string(&mut c.sort, &value, "sort")?,
@@ -320,7 +321,7 @@ fn conjunction_members(v: &Value) -> Result<Vec<Expression>, String> {
             _ => return Err("json: cannot unmarshal into map[string]json.RawMessage".to_string()),
         };
         for (key, value) in members {
-            let key = key.to_lowercase();
+            let key = go_lower(key);
             let expr = expression(&key, value).or_else(|| conjunction(&key, value)).ok_or_else(|| format!("invalid expression key '{key}'"))?;
             out.push(expr);
         }
@@ -330,12 +331,16 @@ fn conjunction_members(v: &Value) -> Result<Vec<Expression>, String> {
 
 /// `unmarshalExpression`: a known operator with an object, its boolean fields normalised.
 fn expression(op: &str, value: &Value) -> Option<Expression> {
-    let Value::Object(map) = value else { return None };
+    // JSON null unmarshals into Go's map as nil: an operator with no field, refused only when it is written (`Put`)
+    let mut map = match value {
+        Value::Object(m) => m.clone(),
+        Value::Null => serde_json::Map::new(),
+        _ => return None,
+    };
     let (_, name) = OPERATORS.iter().find(|(k, _)| *k == op)?;
-    let mut map = map.clone();
     let all_fields = matches!(op, "ismissing" | "ispresent");
     for (field, v) in map.iter_mut() {
-        if all_fields || BOOLEAN_FIELDS.contains(&field.to_lowercase().as_str()) {
+        if all_fields || BOOLEAN_FIELDS.contains(&go_lower(field).as_str()) {
             if let Some(b) = to_bool(v) {
                 *v = Value::Bool(b);
             }
@@ -773,5 +778,9 @@ mod tests {
         assert!(parse_nsp(br#"{"name":"x"}"#).is_err());
         // an unknown operator fails it too
         assert!(parse_nsp(br#"{"all":[{"bogus":{"title":"a"}}]}"#).is_err());
+        // an operator with null: read, then refused when written (Go's Put)
+        assert!(parse_nsp(br#"{"all":[{"is":null}]}"#).unwrap().rules.is_err());
+        // keys lower-cased as strings.ToLower does it (simple case mapping: the dotted capital I is i)
+        assert!(parse_nsp("{\"all\":[{\"\u{130}s\":{\"title\":\"a\"}}]}".as_bytes()).unwrap().rules.is_ok());
     }
 }

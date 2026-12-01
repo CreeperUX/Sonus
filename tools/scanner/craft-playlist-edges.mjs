@@ -63,6 +63,9 @@ if (!step2) {
   // file:// with escapes (relative), a local cover in the library and an http one (ignored by default)
   text('Mixes/url.m3u', '#EXTALBUMARTURL:cover.jpg\n#EXTALBUMARTURL:https://example.invalid/x.jpg\nfile://../Artists/A1/02%20-%20Two%20Words.mp3\n');
   text('Mixes/UPPER.M3U', '../Artists/B2/02 - UPPER.mp3\n');
+  // Windows-1252 bytes, no mark: Go's decoder puts one U+FFFD per maximal ill-formed subsequence (E9 85 before a CR is
+  // one, a lone E9 or 85 one each), which is in the name and in the fingerprint
+  put('Mixes/latin1.m3u', B('#PLAYLIST:Caf', [0xe9, 0x20, 0x85], ' mix\r\n#EXTINF:1,', [0xe9, 0x85], '\r\n../Artists/A1/01 - One.mp3\r\n#x', [0xe2, 0x82], '\n'));
   text('Mixes/.hidden.m3u', '../Artists/A1/01 - One.mp3\n');
   mkdirSync(join(out, 'Mixes', 'dir.m3u'), { recursive: true });
   // smart playlists: one with comments and settings, one Go cannot parse, one whose rule Go cannot write

@@ -1398,5 +1398,13 @@ fn two_imports_of_the_same_playlists_compare_equal_whatever_ids_they_drew() {
     );
     let r = compare_copies(&s.source, &s.copy, &other, Mode::Pair).unwrap();
     assert_eq!(r.total_differences(), 0, "{:#?}", r.diffs);
+    // an entry pointing at another track (new in both copies, so its id alone says nothing) is a difference
+    exec(
+        &other,
+        "UPDATE playlist_tracks SET media_file_id = (SELECT id FROM media_file WHERE title = 'Two')
+         WHERE id = 1 AND playlist_id = (SELECT id FROM playlist WHERE path LIKE '%mix.m3u')",
+    );
+    let r = compare_copies(&s.source, &s.copy, &other, Mode::Pair).unwrap();
+    assert!(r.tables.iter().any(|t| t.table == "playlist_tracks" && t.only_left == 1 && t.only_right == 1), "{:#?}", r.tables);
     fs::remove_dir_all(&s.dir).ok();
 }

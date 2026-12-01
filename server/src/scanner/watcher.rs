@@ -19,7 +19,10 @@
 //!   waits three times the wait and asks again.
 //! - **One thing Go does not do**: when the kernel's queue overflowed (inotify's `IN_Q_OVERFLOW`, `notify`'s rescan
 //!   flag), changes were lost, so the whole library is queued (a quick scan, which reads again only the folders that
-//!   changed). Go drops that notice: those changes wait for the next start or a manual scan.
+//!   changed), and the library is watched again (the folders made meanwhile have no watch yet). Go drops that notice:
+//!   those changes wait for the next start or a manual scan. The opens and closes `notify` asks for pass through that
+//!   queue too before they are dropped; a scan that is running when changes were lost puts the batch off as usual, so
+//!   a scan's own reads cannot start scan after scan.
 //!
 //! Nothing in the server runs this yet: step 7e starts it with the Rust scanner (its `ScanController`). Until then
 //! `sonus-server watch` (`watchcmd`) runs it on its own.
@@ -251,7 +254,15 @@ pub fn watch(opts: &WatchOptions<'_>, handler: &mut dyn Handler) -> Result<Watch
         }
         let timeout = [debouncer.due(), opts.until].into_iter().flatten().fold(POLL, |t, at| t.min(at.saturating_duration_since(now)));
         match rx.recv_timeout(timeout) {
-            Ok(Ok(event)) => take(event, opts, &mut debouncer, &mut report, handler),
+            Ok(Ok(event)) => {
+                // changes were lost: so were the folders made meanwhile, which have no watch yet; watching the library
+                // again adds them (inotify keeps the watches it has)
+                if take(event, opts, &mut debouncer, &mut report, handler) {
+                    if let Err(e) = watcher.watch(opts.root, RecursiveMode::Recursive) {
+                        handler.error(&format!("watching {} again after lost changes: {e}", opts.root.display()));
+                    }
+                }
+            }
             Ok(Err(e)) => handler.error(&e.to_string()),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err("the watch ended on its own".to_string()),
@@ -261,17 +272,18 @@ pub fn watch(opts: &WatchOptions<'_>, handler: &mut dyn Handler) -> Result<Watch
     Ok(report)
 }
 
-fn take(event: Event, opts: &WatchOptions<'_>, debouncer: &mut Debouncer, report: &mut WatchReport, handler: &mut dyn Handler) {
+/// One event into the batch. Returns whether the kernel lost changes.
+fn take(event: Event, opts: &WatchOptions<'_>, debouncer: &mut Debouncer, report: &mut WatchReport, handler: &mut dyn Handler) -> bool {
     if event.need_rescan() {
         report.rescans += 1;
         debouncer.add(String::new(), Instant::now());
         let seen = Seen { at: SystemTime::now(), kind: "Rescan".to_string(), path: opts.root.to_path_buf(), decision: Decision::Scan(String::new()) };
         handler.seen(&seen);
-        return;
+        return true;
     }
     if matches!(event.kind, EventKind::Access(_)) {
         report.access_dropped += 1;
-        return;
+        return false;
     }
     let kind = format!("{:?}", event.kind);
     for path in event.paths {
@@ -285,6 +297,7 @@ fn take(event: Event, opts: &WatchOptions<'_>, debouncer: &mut Debouncer, report
         }
         handler.seen(&Seen { at: SystemTime::now(), kind: kind.clone(), path, decision });
     }
+    false
 }
 
 #[cfg(test)]
