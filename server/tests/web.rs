@@ -327,6 +327,46 @@ async fn under_a_base_path_with_the_old_interface_kept() {
     std::fs::remove_dir_all(dir.parent().unwrap()).ok();
 }
 
+#[tokio::test]
+async fn retired_under_any_spelling_of_the_base_path() {
+    let dir = folder(false);
+    // a BaseURL that needs encoding: browsers send it encoded, and Navidrome's router reads it decoded (its `..` left
+    // as they are)
+    let (gw, seen) = served(&dir, "/música", "DENY", true).await;
+    for (path, body) in [
+        ("/m%C3%BAsica/api/user", r#"{"error":"Legacy API retired","code":"not_found"}"#),
+        ("/m%c3%basica/api/user", r#"{"error":"Legacy API retired","code":"not_found"}"#),
+        ("/m%C3%BAsica/api/keepalive/../../../x", r#"{"error":"Legacy API retired","code":"not_found"}"#),
+        ("/m%C3%BAsica/share/abc", r#"{"error":"Sharing retired","code":"not_found"}"#),
+        ("/m%C3%BAsica/share/img/x", r#"{"error":"Sharing retired","code":"not_found"}"#),
+        ("/m%C3%BAsica/share/..", r#"{"error":"Sharing retired","code":"not_found"}"#),
+        ("/m%C3%BAsica/app/index.html", "Not found"),
+        ("/m%C3%BAsica/app/a/../../../x", "Not found"),
+        ("/m%C3%BAsica/app/", "Not found"),
+    ] {
+        let (status, _, got) = ask(gw, Method::GET, path, &[]).await;
+        assert_eq!((status, got.as_str()), (StatusCode::NOT_FOUND, body), "{path}");
+    }
+    assert_eq!(ask(gw, Method::GET, "/m%C3%BAsica/rest/ping", &[]).await.2, "from navidrome");
+    assert_eq!(*seen.lock().unwrap(), vec!["/m%C3%BAsica/rest/ping".to_string()], "only that reached Navidrome");
+    // an ASCII base sent with encoded letters
+    let (gw, seen) = served(&dir, "/music", "DENY", true).await;
+    for (path, status) in
+        [("/m%75sic/api/user", StatusCode::NOT_FOUND), ("/m%75sic/share/x", StatusCode::NOT_FOUND), ("/m%75sic/app/x.js", StatusCode::NOT_FOUND)]
+    {
+        assert_eq!(ask(gw, Method::GET, path, &[]).await.0, status, "{path}");
+    }
+    assert_eq!(ask(gw, Method::GET, "/m%75sic/rest/ping", &[]).await.2, "from navidrome");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // with the switch off, all of it is Navidrome's, as before
+    let (gw, seen) = served(&dir, "/música", "DENY", false).await;
+    for path in ["/m%C3%BAsica/api/user", "/m%C3%BAsica/share/abc", "/m%C3%BAsica/app/"] {
+        assert_eq!(ask(gw, Method::GET, path, &[]).await.2, "from navidrome", "{path}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+}
+
 #[test]
 fn a_folder_without_the_page_is_refused() {
     let dir = folder(false);
