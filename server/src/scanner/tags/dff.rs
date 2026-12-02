@@ -69,7 +69,7 @@ fn walk<R: Read + Seek>(reader: &mut R, mut pos: u64, end: u64, budget: &mut usi
             return Err(format!("dff: more than {MAX_DFF_CHUNKS} chunks"));
         }
         *budget -= 1;
-        reader.seek(SeekFrom::Start(pos)).map_err(|e| format!("dff: {e}"))?;
+        go_to(reader, pos)?;
         let mut head = [0u8; 12];
         reader.read_exact(&mut head).map_err(|e| format!("dff chunk header: {e}"))?;
         let id = [head[0], head[1], head[2], head[3]];
@@ -88,10 +88,21 @@ fn walk<R: Read + Seek>(reader: &mut R, mut pos: u64, end: u64, budget: &mut usi
         if pos & 1 == 1 {
             // TagLib reads one byte: padding only when it is there and 0.
             let mut b = [0u8; 1];
-            if reader.seek(SeekFrom::Start(pos)).is_ok() && matches!(reader.read(&mut b), Ok(1)) && b[0] == 0 {
+            if go_to(reader, pos).is_ok() && matches!(reader.read(&mut b), Ok(1)) && b[0] == 0 {
                 pos += 1;
             }
         }
+    }
+    Ok(())
+}
+
+/// Moves the reader to `pos` by `Seek::seek_relative` from where it is: a `BufReader` keeps its buffer for a near
+/// position (chunk headers one after another), where `SeekFrom::Start` would drop and refill it every time.
+fn go_to<R: Read + Seek>(reader: &mut R, pos: u64) -> Result<(), String> {
+    let here = reader.stream_position().map_err(|e| format!("dff: {e}"))?;
+    if here != pos {
+        let delta = i64::try_from(pos).ok().zip(i64::try_from(here).ok()).map(|(p, h)| p - h).ok_or("dff: an offset past i64")?;
+        reader.seek_relative(delta).map_err(|e| format!("dff: {e}"))?;
     }
     Ok(())
 }

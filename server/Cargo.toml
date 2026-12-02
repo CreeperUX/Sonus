@@ -53,6 +53,9 @@ lofty = "0.22"
 # the R2 mirror's HTTPS client (feature tls)
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "webpki-roots"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+unicode-normalization = "0.1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+notify = { version = "8", default-features = false }
 
 [dev-dependencies]
 # the tests' WebSocket client (the server itself needs neither the client nor the handshake)

@@ -337,13 +337,33 @@ fn parse_id3v2_bytes(
     if bytes.len() < 10 || &bytes[..3] != b"ID3" || bytes.len() > MAX_TAG_ALLOCATION {
         return None;
     }
-    let id3v2 = lofty_id3v2(bytes)?;
-    lofty_reader::extract_id3v2_tag_checked(&id3v2, tags, has_picture, lyrics, involved);
-    Some(lofty_reader::id3v2_not_empty(&id3v2, involved))
+    // the frames TagLib keeps, when that is not all of them (`InvolvedFrames::odd`)
+    let id3v2 = match taglib_view(bytes, involved) {
+        Some(rebuilt) => lofty_id3v2(&rebuilt)?,
+        None => lofty_id3v2(bytes)?,
+    };
+    // a tag TagLib finds no frame in (an ID3v2.3 extended header it skips short, say) has no tags, whatever `lofty`
+    // reads in it
+    let not_empty = lofty_reader::id3v2_not_empty(&id3v2, involved);
+    if not_empty {
+        lofty_reader::extract_id3v2_tag_checked(&id3v2, tags, has_picture, lyrics, involved);
+    }
+    Some(not_empty)
+}
+
+/// A raw ID3v2 tag rebuilt of exactly the frames TagLib keeps ([`lofty_reader::InvolvedFrames::kept`]), when that is
+/// not all of them: its parse stopped early (a frame past the tag, an invalid ID), or it skipped an extended header
+/// short (`InvolvedFrames::odd`). `None` when the tag can be read as it is.
+pub(crate) fn taglib_view(raw: &[u8], involved: &lofty_reader::InvolvedFrames) -> Option<Vec<u8>> {
+    if !involved.read || !involved.odd {
+        return None;
+    }
+    let frames: Vec<Vec<u8>> = involved.kept.iter().map(|r| raw[r.clone()].to_vec()).collect();
+    Some(rebuild_id3v2(raw[3], raw[4], raw[5], &frames))
 }
 
 /// `lofty`'s reading of a standalone ID3v2 tag, if it can read it.
-fn lofty_id3v2(bytes: &[u8]) -> Option<lofty::id3::v2::Id3v2Tag> {
+pub(crate) fn lofty_id3v2(bytes: &[u8]) -> Option<lofty::id3::v2::Id3v2Tag> {
     // Pad 32 zero bytes so `MpegFile::read_from`'s `-32` APE-footer probe never underflows small tags.
     let mut padded = Vec::with_capacity(bytes.len() + 32);
     padded.extend_from_slice(bytes);
@@ -413,32 +433,38 @@ pub fn read_id3v2_capped_as<R: Read + Seek>(
         warnings.push(format!("an ID3v2.{version} tag of {total} bytes cannot be read, whole or frame by frame: its tags are skipped"));
         return false;
     }
-    let tag_end = start.saturating_add(10).saturating_add(body).min(end);
+    // TagLib's frame loop, as `lofty_reader::involved_frames` follows it: the extended header skipped by
+    // `SynchData::toUInt` of its first 4 bytes when that fits, a footer off the end, more than 10 bytes left; a frame
+    // past the tag, an invalid ID or a short frame with a data length indicator stops the parse; size zero is dropped.
+    let body_end = start.saturating_add(10).saturating_add(body).min(end);
+    let mut tag_end = body_end;
     let mut pos = start + 10;
     if flags & 0x40 != 0 {
-        // Extended header: v2.3 gives its size without these 4 bytes, v2.4 (syncsafe) with them.
-        let mut e = [0u8; 4];
-        if reader.seek(SeekFrom::Start(pos)).is_err() || reader.read_exact(&mut e).is_err() {
+        let mut e = Vec::new();
+        if reader.seek(SeekFrom::Start(pos)).is_err() || reader.by_ref().take(4).read_to_end(&mut e).is_err() {
             return false;
         }
-        pos += if version == 3 {
-            4 + u64::from(u32::from_be_bytes(e))
-        } else {
-            (u64::from(e[0] & 0x7f) << 21) | (u64::from(e[1] & 0x7f) << 14) | (u64::from(e[2] & 0x7f) << 7) | u64::from(e[3] & 0x7f)
-        };
+        let ext = lofty_reader::taglib_synch_to_uint(&e) as u64;
+        if ext <= body_end - pos {
+            pos += ext;
+        }
+    }
+    if flags & 0x10 != 0 && tag_end - (start + 10) >= 10 {
+        tag_end -= 10;
     }
     let hdr_len: u64 = if version == 2 { 6 } else { 10 };
     let id_len = if version == 2 { 3 } else { 4 };
     let mut kept: Vec<Vec<u8>> = Vec::new();
     let mut kept_len = 0u64;
-    let mut frames_seen = 0usize;
+    let mut taglib_frames = 0usize;
+    let mut stopped = false;
     let mut skipped_pictures = 0u64;
     let mut skipped_other = 0u64;
     for _ in 0..MAX_CHUNKS {
-        let Some(frame_body) = pos.checked_add(hdr_len) else { break };
-        if frame_body > tag_end {
+        if pos.saturating_add(10) >= tag_end {
             break;
         }
+        let frame_body = pos + hdr_len;
         let mut fh = [0u8; 10];
         let fh = &mut fh[..hdr_len as usize];
         if reader.seek(SeekFrom::Start(pos)).is_err() || reader.read_exact(fh).is_err() || fh[0] == 0 {
@@ -449,8 +475,21 @@ pub fn read_id3v2_capped_as<R: Read + Seek>(
             3 => u64::from(u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]])),
             _ => (u64::from(fh[4] & 0x7f) << 21) | (u64::from(fh[5] & 0x7f) << 14) | (u64::from(fh[6] & 0x7f) << 7) | u64::from(fh[7] & 0x7f),
         };
-        let Some(frame_end) = frame_body.checked_add(size).filter(|&e| e <= tag_end) else { break };
-        frames_seen += 1;
+        let itunes = version == 3 && matches!(fh[3], 0 | b' ');
+        let checked = if itunes { &fh[..3] } else { &fh[..id_len] };
+        let Some(frame_end) = frame_body.checked_add(size).filter(|&e| e <= tag_end) else {
+            stopped = true;
+            break;
+        };
+        if (version == 4 && fh[9] & 0x01 != 0 && size < 4) || !checked.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+            stopped = true;
+            break;
+        }
+        if size == 0 {
+            pos = frame_end;
+            continue;
+        }
+        taglib_frames += 1;
         let is_picture = &fh[..id_len] == if version == 2 { &b"PIC"[..] } else { &b"APIC"[..] };
         let fits = kept_len.saturating_add(hdr_len).saturating_add(size) <= MAX_TAG_ALLOCATION as u64 - 10;
         if fits {
@@ -475,7 +514,10 @@ pub fn read_id3v2_capped_as<R: Read + Seek>(
         warnings.push(format!("ID3v2 frames of {skipped_other} bytes are over the {MAX_TAG_ALLOCATION}-byte cap: skipped"));
     }
     let all = rebuild_id3v2(version, h[4], flags, &kept);
-    let involved = lofty_reader::involved_frames(&all);
+    let mut involved = lofty_reader::involved_frames(&all);
+    // TagLib stopped before its date aggregation; the frames it skipped over still count for "not empty"
+    involved.stopped |= stopped;
+    involved.frames = taglib_frames;
     if parse_id3v2_bytes(&all, tags, has_picture, lyrics, &involved).is_none() {
         // Keep the frames `lofty` reads on their own; the involved-people frames still come from the raw ones.
         let (good, bad): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
@@ -484,7 +526,7 @@ pub fn read_id3v2_capped_as<R: Read + Seek>(
         warnings.push(format!("ID3v2 frames the tag reader cannot decode were skipped: {}", names.join(", ")));
         parse_id3v2_bytes(&rebuild_id3v2(version, h[4], flags, &good), tags, has_picture, lyrics, &involved);
     }
-    frames_seen > 0
+    taglib_frames > 0
 }
 
 /// Reads an ID3v2 tag starting at the current stream position (if `"ID3"` magic is present)
@@ -733,13 +775,14 @@ fn taglib_int_prefix(s: &str) -> i32 {
 /// The properties of an ID3v1 tag (128 bytes from `TAG`) as TagLib 2 (deadc29) has them, under the keys the raw
 /// tags use; `None` for a tag TagLib finds empty (`Tag::isEmpty`: all of these empty or 0), which hides nothing.
 /// - `ID3v1::Tag::parse`: title, artist, album and year are Latin-1 cut at the first NUL, then stripped
-///   (`StringHandler::parse`); the year is `toInt()` as an unsigned int (`0000` none, `0099` 99, `1999xy` 1999).
+///   (`StringHandler::parse`); the year is `toInt()` (`0000` none, `0099` 99, `199x` 199), written back by
+///   `String::number(int)` (`-5` stays `-5`).
 ///   ID3v1.1 (byte 125 zero, byte 126 not): a 28-byte stripped comment and the track; else the 30 bytes, cut at
 ///   the first NUL but not stripped.
 /// - `Tag::properties`: each non-empty one; the genre by name (none past the table), date and track when not 0.
 pub fn taglib_id3v1(buf: &[u8; 128]) -> Option<Vec<(&'static str, String)>> {
     let field = |b: &[u8]| taglib_strip(&latin1_to_nul(b)).to_string();
-    let year = taglib_int_prefix(&field(&buf[93..97])) as u32;
+    let year = taglib_int_prefix(&field(&buf[93..97]));
     let (comment, track) = if buf[125] == 0 && buf[126] != 0 { (field(&buf[97..125]), buf[126]) } else { (latin1_to_nul(&buf[97..127]), 0) };
     let props = [
         ("title", field(&buf[3..33])),
