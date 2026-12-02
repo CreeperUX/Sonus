@@ -54,6 +54,9 @@ pub struct Settings {
     /// The gateway checks Subsonic sign-ins itself (`subsonic`), once `Gateway::set_subsonic` has given it the means;
     /// until then those requests wait (503). False: they are Navidrome's, as everything else.
     pub checks_sign_ins: bool,
+    /// The Rust scanner scans (`SONUS_SCANNER=rust`, step 7e): what would start Navidrome's scanner is refused here
+    /// (`/api`'s library and missing-file writes, `startScan` in a trusted proxy's name).
+    pub rust_scanner: bool,
 }
 
 /// Headers the gateway sets or removes itself, whatever the client sent: none of them can be the user header.
@@ -203,6 +206,14 @@ impl Gateway {
         // What is answered or checked here instead of by Navidrome (routes.rs). A user a trusted proxy names is
         // Navidrome's to look up, as before.
         let local = if settings.checks_sign_ins { routes::find(&parts.method, parts.uri.path(), &headers, &settings.base_path) } else { None };
+        // with the Rust scanner, Navidrome's never runs (docs/scanner.md §5.1): its own API's triggers are refused, and
+        // so is startScan in a proxy's name (which goes to Navidrome)
+        if settings.rust_scanner
+            && (starts_go_scan(&parts.method, parts.uri.path(), &settings.base_path) || (user.is_some() && local == Some(Local::Subsonic("startScan"))))
+        {
+            debug!(%method, path, %client, "refused: the Sonus scanner scans");
+            return refused_by_scanner();
+        }
         // Navidrome's list of extensions gets this server's own added (below), so it must come as it is written
         let merge_extensions = local == Some(Local::Extensions) && self.inner.connect.get().is_some() && parts.method != Method::HEAD;
         if merge_extensions {
@@ -269,7 +280,9 @@ impl Gateway {
                     subsonic::Outcome::Untouched(body) => body,
                     subsonic::Outcome::SignedIn { path_and_query: stripped, body, content_length, user: signed_in, who, params } => {
                         // the library's reads are answered here (library/mod.rs), unless it leaves one to Navidrome
-                        if let Some(library) = self.inner.library.get().filter(|_| library::answers(subsonic_method)) {
+                        if let Some(library) =
+                            self.inner.library.get().filter(|library| library::answers(subsonic_method) || library.answers_always(subsonic_method))
+                        {
                             let request = library::Request {
                                 client,
                                 method: subsonic_method,
@@ -385,6 +398,24 @@ impl Gateway {
         }
         Response::from_parts(parts, body.map_err(Into::into).boxed())
     }
+}
+
+/// Whether a request would start Navidrome's scanner (`docs/scanner.md` §5.1): a write to `/api/library` (a library
+/// made, changed or deleted is scanned, `core/library.go::triggerScan`) or `/api/missing` (deleting missing files runs
+/// Go's clean-up beside the Rust scanner; the admin pages' own delete does it here).
+fn starts_go_scan(method: &Method, path: &str, base_path: &str) -> bool {
+    let path = path.strip_prefix(base_path).unwrap_or(path);
+    let under = |prefix: &str| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    (under("/api/library") || under("/api/missing")) && !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+/// The answer to what would start Navidrome's scanner: Navidrome's own API's error shape.
+fn refused_by_scanner() -> Response<Body> {
+    let body = r#"{"error":"The Sonus scanner scans this library: manage it, and its missing files, on the Sonus admin pages"}"#;
+    let mut response = Response::new(Full::new(Bytes::from_static(body.as_bytes())).map_err(|never: Infallible| match never {}).boxed());
+    *response.status_mut() = StatusCode::FORBIDDEN;
+    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
 }
 
 /// Whether the request's body is bounded here as Navidrome's `LimitRequestBody` bounds it: requests to its own API

@@ -16,7 +16,8 @@
 //! - **Batches** ([`Debouncer`]): each change starts the wait (`Scanner.WatcherWait`, 5 s) again; when it ends with no
 //!   new change, the folders gathered so far are scanned together (Go's `ScanFolders(ctx, false, targets)`: a quick,
 //!   selective scan; the whole library when `DevSelectiveWatcher` is off). When a scan is running then, the batch
-//!   waits three times the wait and asks again.
+//!   waits three times the wait and asks again; so does a batch whose scan could not start because another began
+//!   meanwhile (Go drops that one). The `.ndignore` files are read once per batch, never through a link.
 //! - **One thing Go does not do**: when the kernel's queue overflowed (inotify's `IN_Q_OVERFLOW`, `notify`'s rescan
 //!   flag), changes were lost, so the whole library is queued (a quick scan, which reads again only the folders that
 //!   changed), and the library is watched again (the folders made meanwhile have no watch yet). Go drops that notice:
@@ -30,6 +31,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
@@ -41,6 +43,8 @@ use super::walk;
 
 /// How often the watcher looks at its stop flag while nothing happens.
 const POLL: Duration = Duration::from_millis(250);
+/// Events waiting for the loop at most; more are lost, and taken as lost changes.
+const QUEUE: usize = 4096;
 
 /// What one changed path asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,8 +55,9 @@ pub enum Decision {
     Ignore(&'static str),
 }
 
-/// Go's `processLibraryEvents` for one changed path (absolute, under `root`, the watched library folder).
-pub fn decide(root: &Path, changed: &Path, cfg: &ScannerConfig) -> Decision {
+/// Go's `processLibraryEvents` for one changed path (absolute, under `root`, the watched library folder); `ndignore`
+/// holds the `.ndignore` files read in this batch.
+pub fn decide(root: &Path, changed: &Path, cfg: &ScannerConfig, ndignore: &mut walk::NdignoreCache) -> Decision {
     let Some(rel) = library_relative(root, changed) else {
         return Decision::Ignore("outside the library");
     };
@@ -60,11 +65,11 @@ pub fn decide(root: &Path, changed: &Path, cfg: &ScannerConfig) -> Decision {
         return Decision::Ignore("an ignored name");
     }
     // before the path is resolved: a deleted folder that a .ndignore names must not become a scan of its parent
-    if walk::ndignore_ignores(root, &rel) {
+    if ndignore.ignores(root, &rel) {
         return Decision::Ignore("a .ndignore");
     }
     let folder = resolve_folder_path(root, &rel);
-    if folder != rel && walk::ndignore_ignores(root, &folder) {
+    if folder != rel && ndignore.ignores(root, &folder) {
         return Decision::Ignore("a .ndignore (of its folder)");
     }
     Decision::Scan(folder)
@@ -152,6 +157,17 @@ impl Debouncer {
         true
     }
 
+    /// A batch that could not be scanned (a scan began meanwhile) comes back: it waits three times the wait, with the
+    /// folders changed since.
+    pub fn put_back(&mut self, folders: Vec<String>, now: Instant) {
+        for folder in folders {
+            if self.queued.insert(folder.clone()) {
+                self.folders.push(folder);
+            }
+        }
+        self.due = Some(now + self.wait * 3);
+    }
+
     /// When the batch is due (none while nothing waits).
     pub fn due(&self) -> Option<Instant> {
         self.due
@@ -193,7 +209,9 @@ pub trait Handler {
     fn scanning(&mut self) -> bool;
     /// A batch is due: scan these folders (library-relative, `""` the root), or the whole library when `folders` is
     /// empty (`DevSelectiveWatcher` off). The watcher waits for this to return: a server starts the scan and returns.
-    fn scan(&mut self, folders: Vec<String>);
+    /// `Err` gives the folders back when the scan could not start because another one began since `scanning` said
+    /// none ran: they wait for the next try (Go drops them, `ErrAlreadyScanning`).
+    fn scan(&mut self, folders: Vec<String>) -> Result<(), Vec<String>>;
     /// A batch was due while a scan was running: it waits `retry_in`.
     fn deferred(&mut self, _retry_in: Duration) {}
 }
@@ -232,22 +250,49 @@ pub fn watch(opts: &WatchOptions<'_>, handler: &mut dyn Handler) -> Result<Watch
     if wait.is_zero() {
         return Err("Scanner.WatcherWait is 0: the folder watcher is off".to_string());
     }
-    let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
-    let mut watcher = RecommendedWatcher::new(tx, Config::default().with_follow_symlinks(false)).map_err(|e| format!("starting the watcher: {e}"))?;
+    // a bounded queue: while a long batch keeps the loop away, events do not pile up; when it is full, they are lost as
+    // the kernel's overflowing queue loses them, and so treated: the whole library queued, watched again
+    let (tx, rx) = mpsc::sync_channel::<notify::Result<Event>>(QUEUE);
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let lost = overflowed.clone();
+    let handle_event = move |event: notify::Result<Event>| {
+        if tx.try_send(event).is_err() {
+            lost.store(true, Ordering::Relaxed);
+        }
+    };
+    let mut watcher = RecommendedWatcher::new(handle_event, Config::default().with_follow_symlinks(false)).map_err(|e| format!("starting the watcher: {e}"))?;
     watcher.watch(opts.root, RecursiveMode::Recursive).map_err(|e| format!("watching {}: {e}", opts.root.display()))?;
     handler.started();
     let mut debouncer = Debouncer::new(wait);
     let mut report = WatchReport::default();
+    let mut ndignore = walk::NdignoreCache::default();
     loop {
         let now = Instant::now();
         if opts.stop.load(Ordering::Relaxed) || opts.until.is_some_and(|u| now >= u) {
             break;
         }
+        if overflowed.swap(false, Ordering::Relaxed) {
+            lost_changes(opts, &mut debouncer, &mut report, handler);
+            if let Err(e) = watcher.watch(opts.root, RecursiveMode::Recursive) {
+                handler.error(&format!("watching {} again after lost changes: {e}", opts.root.display()));
+            }
+        }
         if debouncer.due().is_some_and(|d| now >= d) {
             match debouncer.fire(now, handler.scanning()) {
                 Some(folders) => {
                     report.batches += 1;
-                    handler.scan(if opts.cfg.dev_selective_watcher { folders } else { Vec::new() });
+                    // the next batch reads the .ndignore files again
+                    ndignore.clear();
+                    let selective = opts.cfg.dev_selective_watcher;
+                    if let Err(back) = handler.scan(if selective { folders } else { Vec::new() }) {
+                        report.deferred += 1;
+                        debouncer.put_back(back, now);
+                        if !selective {
+                            // the whole library: kept waiting as the root
+                            debouncer.put_back(vec![String::new()], now);
+                        }
+                        handler.deferred(wait * 3);
+                    }
                 }
                 None => {
                     report.deferred += 1;
@@ -261,7 +306,7 @@ pub fn watch(opts: &WatchOptions<'_>, handler: &mut dyn Handler) -> Result<Watch
             Ok(Ok(event)) => {
                 // changes were lost: so were the folders made meanwhile, which have no watch yet; watching the library
                 // again adds them (inotify keeps the watches it has)
-                if take(event, opts, &mut debouncer, &mut report, handler) {
+                if take(event, opts, &mut debouncer, &mut report, &mut ndignore, handler) {
                     if let Err(e) = watcher.watch(opts.root, RecursiveMode::Recursive) {
                         handler.error(&format!("watching {} again after lost changes: {e}", opts.root.display()));
                     }
@@ -276,13 +321,25 @@ pub fn watch(opts: &WatchOptions<'_>, handler: &mut dyn Handler) -> Result<Watch
     Ok(report)
 }
 
+/// Changes were lost (the kernel's queue, or this watcher's): the whole library is queued.
+fn lost_changes(opts: &WatchOptions<'_>, debouncer: &mut Debouncer, report: &mut WatchReport, handler: &mut dyn Handler) {
+    report.rescans += 1;
+    debouncer.add(String::new(), Instant::now());
+    let seen = Seen { at: SystemTime::now(), kind: "Rescan".to_string(), path: opts.root.to_path_buf(), decision: Decision::Scan(String::new()) };
+    handler.seen(&seen);
+}
+
 /// One event into the batch. Returns whether the kernel lost changes.
-fn take(event: Event, opts: &WatchOptions<'_>, debouncer: &mut Debouncer, report: &mut WatchReport, handler: &mut dyn Handler) -> bool {
+fn take(
+    event: Event,
+    opts: &WatchOptions<'_>,
+    debouncer: &mut Debouncer,
+    report: &mut WatchReport,
+    ndignore: &mut walk::NdignoreCache,
+    handler: &mut dyn Handler,
+) -> bool {
     if event.need_rescan() {
-        report.rescans += 1;
-        debouncer.add(String::new(), Instant::now());
-        let seen = Seen { at: SystemTime::now(), kind: "Rescan".to_string(), path: opts.root.to_path_buf(), decision: Decision::Scan(String::new()) };
-        handler.seen(&seen);
+        lost_changes(opts, debouncer, report, handler);
         return true;
     }
     if matches!(event.kind, EventKind::Access(_)) {
@@ -292,7 +349,7 @@ fn take(event: Event, opts: &WatchOptions<'_>, debouncer: &mut Debouncer, report
     let kind = format!("{:?}", event.kind);
     for path in event.paths {
         report.changes += 1;
-        let decision = decide(opts.root, &path, opts.cfg);
+        let decision = decide(opts.root, &path, opts.cfg, ndignore);
         match &decision {
             Decision::Scan(folder) => {
                 debouncer.add(folder.clone(), Instant::now());

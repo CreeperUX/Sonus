@@ -52,9 +52,23 @@ pub struct Config {
     pub mirror: Option<crate::mirror::Settings>,
     /// The playback library (SONUS_RENDITIONS_*); none: off, the default.
     pub renditions: Option<crate::renditions::Settings>,
+    /// The Rust scanner scans instead of Navidrome's (`SONUS_SCANNER=rust`, step 7e); none: Navidrome's, the default.
+    pub rust_scanner: Option<RustScanner>,
     /// The settings the admin settings page shows (`SHOWN_SETTINGS`, `SHOWN_SONUS_SETTINGS`), with where each came
     /// from; secrets are never kept here.
     pub seen: Vec<Seen>,
+}
+
+/// What the Rust scanner does on its own (`SONUS_SCANNER=rust`): Navidrome's scanner settings as the owner set them,
+/// before the gateway turned Navidrome's scanner off in its environment (`docs/scanner.md` §5.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustScanner {
+    /// `Scanner.Enabled`: off, nothing scans by itself (no start-up scan, no folder watcher), as with Navidrome.
+    pub enabled: bool,
+    /// `Scanner.ScanOnStartup`: a quick scan once the server is up.
+    pub scan_on_startup: bool,
+    /// `Scanner.Schedule` as written: the Rust scanner has no schedule (decision 2), so one set is only warned of.
+    pub schedule: String,
 }
 
 /// Where a setting's value came from, as the admin settings page shows it (read only: `docs/sonus-admin.md` §10,
@@ -129,6 +143,7 @@ pub const SHOWN_SETTINGS: &[&str] = &[
 /// The server's own settings the admin settings page shows (environment only).
 pub const SHOWN_SONUS_SETTINGS: &[&str] = &[
     "SONUS_LOG",
+    "SONUS_SCANNER",
     "SONUS_RENDITIONS_ENABLED",
     "SONUS_RENDITIONS_DIR",
     "SONUS_RENDITIONS_CONCURRENCY",
@@ -531,7 +546,19 @@ impl Config {
             },
         };
 
+        let rust_scanner = match get(var, "SONUS_SCANNER").as_deref().map(str::trim) {
+            None | Some("") | Some("go") => None,
+            Some("rust") => Some(RustScanner {
+                enabled: nd.get_bool("scanner.enabled")?.unwrap_or(true),
+                scan_on_startup: nd.get_bool("scanner.scanonstartup")?.unwrap_or(true),
+                schedule: nd.get("scanner.schedule")?.unwrap_or_default(),
+            }),
+            Some(other) => return Err(format!("SONUS_SCANNER={other}: go (Navidrome's scanner, the default) or rust")),
+        };
         let (upstream, navidrome, upstream_user_header) = match get(var, "SONUS_NAVIDROME_URL") {
+            Some(_) if rust_scanner.is_some() => {
+                return Err("SONUS_SCANNER=rust needs the Navidrome this server runs (not SONUS_NAVIDROME_URL): only then is its scanner kept off".into());
+            }
             Some(url) => {
                 let uri: Uri = url.trim_end_matches('/').parse().map_err(|_| format!("SONUS_NAVIDROME_URL={url} is not a URL"))?;
                 if uri.scheme_str() != Some("http") || uri.authority().is_none() {
@@ -560,6 +587,14 @@ impl Config {
                     ("ND_EXTAUTH_TRUSTEDSOURCES".into(), "127.0.0.1/32".into()),
                     ("ND_EXTAUTH_USERHEADER".into(), upstream_user_header.as_str().into()),
                 ];
+                let mut env = env;
+                if rust_scanner.is_some() {
+                    // the Rust scanner scans: Navidrome's never does (its watcher and schedule start only when enabled;
+                    // its start-up scan also has conditions it does not check, which the gateway clears first)
+                    env.push(("ND_SCANNER_ENABLED".into(), "false".into()));
+                    env.push(("ND_SCANNER_SCHEDULE".into(), "0".into()));
+                    env.push(("ND_SCANNER_SCANONSTARTUP".into(), "false".into()));
+                }
                 let env_remove = vec!["ND_REVERSEPROXYWHITELIST".into(), "ND_REVERSEPROXYUSERHEADER".into()];
                 (uri, Some(NavidromeProcess { bin, port: internal, args: sources.args, env, env_remove }), upstream_user_header)
             }
@@ -595,6 +630,7 @@ impl Config {
             shared,
             mirror,
             renditions,
+            rust_scanner,
             seen,
         })
     }
@@ -846,6 +882,30 @@ mod tests {
 
     fn env(c: &Config) -> HashMap<String, String> {
         c.navidrome.as_ref().unwrap().env.iter().cloned().collect()
+    }
+
+    #[test]
+    fn with_the_rust_scanner_navidromes_never_scans() {
+        let c = load(&[("SONUS_SCANNER", "rust")], &[], None).unwrap();
+        let e = env(&c);
+        for (k, v) in [("ND_SCANNER_ENABLED", "false"), ("ND_SCANNER_SCHEDULE", "0"), ("ND_SCANNER_SCANONSTARTUP", "false")] {
+            assert_eq!(e.get(k).map(String::as_str), Some(v), "{k}");
+        }
+        assert_eq!(c.rust_scanner, Some(RustScanner { enabled: true, scan_on_startup: true, schedule: String::new() }));
+        // the owner's own settings are read before Navidrome's are turned off
+        let c = load(&[("SONUS_SCANNER", "rust"), ("ND_SCANNER_ENABLED", "false"), ("ND_SCANNER_SCHEDULE", "1h")], &[], None).unwrap();
+        assert_eq!(c.rust_scanner, Some(RustScanner { enabled: false, scan_on_startup: true, schedule: "1h".into() }));
+        assert_eq!(env(&c).get("ND_SCANNER_ENABLED").map(String::as_str), Some("false"));
+        let c = load(&[("SONUS_SCANNER", "rust")], &[], Some("[Scanner]\nScanOnStartup = false\n")).unwrap();
+        assert!(!c.rust_scanner.unwrap().scan_on_startup);
+        // Navidrome's scanner, the default: its settings are left alone
+        for vars in [&[][..], &[("SONUS_SCANNER", "go")][..]] {
+            let c = load(vars, &[], None).unwrap();
+            assert!(c.rust_scanner.is_none());
+            assert!(!env(&c).keys().any(|k| k.starts_with("ND_SCANNER")));
+        }
+        assert!(load(&[("SONUS_SCANNER", "rust"), ("SONUS_NAVIDROME_URL", "http://127.0.0.1:4799")], &[], None).unwrap_err().contains("SONUS_NAVIDROME_URL"));
+        assert!(load(&[("SONUS_SCANNER", "yes")], &[], None).unwrap_err().contains("go"));
     }
 
     #[test]

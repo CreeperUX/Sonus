@@ -28,6 +28,7 @@ pub mod player;
 pub mod playing;
 pub mod query;
 pub mod resize;
+pub mod scanning;
 pub mod search;
 pub mod stream;
 pub mod transcode;
@@ -143,6 +144,9 @@ pub struct Library {
     mirror: std::sync::OnceLock<Arc<crate::mirror::Mirror>>,
     /// The playback library, once enabled (`SONUS_RENDITIONS_ENABLED`): serves pre-generated renditions and loudness.
     renditions: std::sync::OnceLock<Arc<crate::renditions::Renditions>>,
+    /// Scan control, when it is the Rust scanner's (`SONUS_SCANNER=rust`): Subsonic's scan methods are answered here
+    /// then, never by Navidrome (`scanning.rs`).
+    scan: std::sync::OnceLock<Arc<dyn crate::scan::ScanController>>,
 }
 
 /// The parameter a client sends when it follows a redirect to the R2 mirror (and falls back to `0` when that fails).
@@ -294,6 +298,7 @@ impl Library {
             passed: AtomicU64::new(0),
             mirror: std::sync::OnceLock::new(),
             renditions: std::sync::OnceLock::new(),
+            scan: std::sync::OnceLock::new(),
         }
     }
 
@@ -305,6 +310,17 @@ impl Library {
     /// Gives the library the playback library handle. Once: a second call changes nothing.
     pub fn set_renditions(&self, renditions: Arc<crate::renditions::Renditions>) {
         let _ = self.renditions.set(renditions);
+    }
+
+    /// Scan control is the Rust scanner's: `getScanStatus` and `startScan` are answered here from now on.
+    pub fn set_scan(&self, scan: Arc<dyn crate::scan::ScanController>) {
+        let _ = self.scan.set(scan);
+    }
+
+    /// Whether `method` is answered here whatever its format: the scan methods, once scan control is the Rust
+    /// scanner's.
+    pub fn answers_always(&self, method: &str) -> bool {
+        self.scan.get().is_some() && scanning::METHODS.contains(&method)
     }
 
     /// Whether the playback library is active (controls `sonusRenditions` in `getOpenSubsonicExtensions`).
@@ -330,6 +346,10 @@ impl Library {
     /// Answers a signed-in request to one of `METHODS`, or says why it is Navidrome's.
     pub async fn handle(&self, request: Request<'_>) -> Answer {
         let method = request.method;
+        if let Some(scan) = self.scan.get().filter(|_| scanning::METHODS.contains(&method)) {
+            self.answered.fetch_add(1, Ordering::Relaxed);
+            return Answer::Here(self.scanning(scan.clone(), &request).await);
+        }
         match self.answer(&request).await {
             Ok(response) => {
                 self.answered.fetch_add(1, Ordering::Relaxed);
@@ -463,6 +483,38 @@ impl Library {
             Reply::Bytes { content_type, body, headers: extra } => Ok(self.picture(StatusCode::OK, Some(content_type), body, headers, extra)),
             Reply::NotModified { headers: extra } => Ok(self.picture(StatusCode::NOT_MODIFIED, None, Vec::new(), headers, extra)),
         }
+    }
+
+    /// `getScanStatus` and `startScan` from the Rust scanner's scan control, in the format asked for (`scanning.rs`),
+    /// with the player Navidrome's `getPlayer` registers first.
+    async fn scanning(&self, scan: Arc<dyn crate::scan::ScanController>, request: &Request<'_>) -> Response<Body> {
+        let Request { method, params, user, user_header, headers, .. } = *request;
+        let format = Format::of(params.get("f"), params.get("callback"));
+        let registration = Registration { user_id: &user.user_id, user_name: user_header.as_bytes(), client: params.get("c"), headers };
+        let player = self.players.register(registration).await;
+        let result = if method == "startScan" {
+            let user_id = user.user_id.clone();
+            let found = self
+                .db
+                .read(move |conn| {
+                    let admin: bool = conn.query_row("SELECT is_admin FROM user WHERE id = ?1", [&user_id], |r| r.get(0)).unwrap_or(false);
+                    let mut statement = conn.prepare("SELECT library_id FROM user_library WHERE user_id = ?1")?;
+                    let libraries = statement.query_map([&user_id], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok((admin, libraries))
+                })
+                .await;
+            match found {
+                Ok((admin, libraries)) => scanning::start(&scan, params, admin, &libraries, &user.user_name).await,
+                Err(e) => {
+                    warn!(error = %e, "startScan: the user could not be read");
+                    Err((respond::GENERIC, "Internal error".to_string()))
+                }
+            }
+        } else {
+            scanning::get_status(&scan).await
+        };
+        let (content_type, body) = scanning::render(&self.envelope, &format, &result);
+        self.response(content_type, body, headers, player.as_ref(), Vec::new())
     }
 
     /// A successful answer: Navidrome's envelope around the method's members.

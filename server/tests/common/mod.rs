@@ -74,6 +74,8 @@ pub struct GatewaySetup<'a> {
     pub base_path: &'a str,
     /// The gateway checks Subsonic sign-ins itself, with `subsonic` once it has it.
     pub checks_sign_ins: bool,
+    /// The Rust scanner scans (`SONUS_SCANNER=rust`).
+    pub rust_scanner: bool,
     pub subsonic: Option<Subsonic>,
     /// What the gateway answers `/auth` with.
     pub auth: Option<Arc<Auth>>,
@@ -94,6 +96,7 @@ impl Default for GatewaySetup<'_> {
             ready: true,
             base_path: "",
             checks_sign_ins: false,
+            rust_scanner: false,
             subsonic: None,
             auth: None,
             admin: None,
@@ -112,6 +115,7 @@ pub async fn gateway(upstream: SocketAddr, setup: GatewaySetup<'_>) -> (SocketAd
         upstream_user_header: HeaderName::try_from(setup.upstream_user_header).unwrap(),
         base_path: setup.base_path.to_string(),
         checks_sign_ins: setup.checks_sign_ins,
+        rust_scanner: setup.rust_scanner,
     };
     let ready = Arc::new(AtomicBool::new(setup.ready));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

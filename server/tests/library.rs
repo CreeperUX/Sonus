@@ -23,6 +23,7 @@ use sonus_server::config::{LibraryOptions, TwoFactor};
 use sonus_server::db::Db;
 use sonus_server::library::{self, Library};
 use sonus_server::mirror::Mirror;
+use sonus_server::scan::{BoxFuture, ScanController, ScanError, ScanEvent, ScanKind, ScanRequest, ScanStatus, ScanTarget};
 use sonus_server::secrets::Keys;
 use sonus_server::subsonic::respond::Envelope;
 use sonus_server::subsonic::{Setup, Subsonic};
@@ -155,6 +156,11 @@ async fn world_with(options: LibraryOptions, registers: bool) -> World {
 }
 
 async fn world_with_mirror(options: LibraryOptions, registers: bool, mirror: Option<Arc<Mirror>>) -> World {
+    world_full(options, registers, mirror, None).await
+}
+
+/// The world, its scan control the Rust scanner's (`SONUS_SCANNER=rust`) when `scan` is given.
+async fn world_full(options: LibraryOptions, registers: bool, mirror: Option<Arc<Mirror>>, scan: Option<Arc<dyn ScanController>>) -> World {
     let (dir, file) = make_database();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (record, database) = (seen.clone(), file.clone());
@@ -189,9 +195,14 @@ async fn world_with_mirror(options: LibraryOptions, registers: bool, mirror: Opt
     if let Some(mirror) = mirror {
         library.set_mirror(mirror);
     }
+    let rust_scanner = scan.is_some();
+    if let Some(scan) = scan {
+        library.set_scan(scan);
+    }
     let setup = GatewaySetup {
         upstream_user_header: SECRET_HEADER,
         checks_sign_ins: true,
+        rust_scanner,
         subsonic: Some(subsonic),
         library: Some(library),
         ..GatewaySetup::default()
@@ -1942,4 +1953,130 @@ async fn a_disc_without_a_picture_shows_its_albums() {
     assert_eq!((status, body.as_slice()), (StatusCode::OK, JPEG));
     assert_eq!(headers["etag"], format!("\"{FOLDER_HASH}\""), "the album's picture, as it is");
     assert_eq!(headers["cache-control"], "public, max-age=31536000, immutable", "the hash the client asked for is the album picture's");
+}
+
+// ---------------------------------------------------------------- the Rust scanner's scan control (step 7e)
+
+/// Scan control as the tests need it: a fixed status, the requests it was given.
+#[derive(Default)]
+struct StubScan {
+    requests: Mutex<Vec<ScanRequest>>,
+    scanning: std::sync::atomic::AtomicBool,
+    events: std::sync::OnceLock<tokio::sync::broadcast::Sender<ScanEvent>>,
+}
+
+impl StubScan {
+    fn now(&self) -> ScanStatus {
+        ScanStatus {
+            scanning: self.scanning.load(Ordering::Relaxed),
+            count: 7,
+            folder_count: 2,
+            last_scan: Some("2026-12-01T10:00:00.5+01:00".into()),
+            scan_type: Some(ScanKind::Quick),
+            elapsed_ms: 1500,
+            ..ScanStatus::default()
+        }
+    }
+}
+
+impl ScanController for StubScan {
+    fn status(&self) -> BoxFuture<'_, Result<ScanStatus, ScanError>> {
+        Box::pin(async move { Ok(self.now()) })
+    }
+
+    fn start(&self, request: ScanRequest) -> BoxFuture<'_, Result<ScanStatus, ScanError>> {
+        Box::pin(async move {
+            if request.targets.iter().any(|t| t.folder_path == "bad") {
+                return Err(ScanError::InvalidTarget("not a clean folder".into()));
+            }
+            if self.scanning.swap(true, Ordering::Relaxed) {
+                return Err(ScanError::AlreadyRunning);
+            }
+            self.requests.lock().unwrap().push(request);
+            Ok(self.now())
+        })
+    }
+
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ScanEvent> {
+        self.events.get_or_init(|| tokio::sync::broadcast::channel(4).0).subscribe()
+    }
+}
+
+async fn world_with_scan() -> (World, Arc<StubScan>) {
+    let stub = Arc::new(StubScan::default());
+    let w = world_full(LibraryOptions::default(), true, None, Some(stub.clone() as Arc<dyn ScanController>)).await;
+    (w, stub)
+}
+
+#[tokio::test]
+async fn with_the_rust_scanner_the_scan_methods_are_answered_here_in_every_format() {
+    let (w, stub) = world_with_scan().await;
+    let (_, answer) = w.here(&format!("/rest/getScanStatus?{ALICE}")).await;
+    assert_eq!(
+        answer["scanStatus"],
+        serde_json::json!({ "scanning": false, "count": 7, "folderCount": 2, "lastScan": "2026-12-01T10:00:00.5+01:00", "scanType": "quick", "elapsedTime": 1_500_000_000i64 })
+    );
+    // XML (no `f`): answered here too, never by Navidrome, whose scanner must not run beside this one
+    let (headers, body) = w.get("/rest/getScanStatus?u=alice&p=sesame&v=1.16.1&c=test").await;
+    assert_eq!(headers.get(library::ANSWERED_HEADER).map(|v| v.as_bytes()), Some(&b"rust"[..]), "{body}");
+    assert!(body.starts_with("<subsonic-response xmlns=\"http://subsonic.org/restapi\" status=\"ok\""), "{body}");
+    assert!(body.contains(r#"<scanStatus scanning="false" count="7" folderCount="2" lastScan="2026-12-01T10:00:00.5+01:00" scanType="quick" elapsedTime="1500000000"></scanStatus>"#), "{body}");
+
+    // startScan: admins only
+    let (_, answer) = w.here(&format!("/rest/startScan?{ALICE}")).await;
+    assert_eq!(answer["error"]["code"], 50);
+    assert!(stub.requests.lock().unwrap().is_empty());
+    // a target in a library the admin may not see
+    let (_, answer) = w.here(&format!("/rest/startScan?{ADMIN}&target=1:Rock")).await;
+    assert_eq!((answer["error"]["code"].as_i64(), answer["error"]["message"].as_str()), (Some(70), Some("Library with ID 1 not found")));
+    let root: String = w.db().query_row("SELECT id FROM user WHERE user_name = 'root'", [], |r| r.get(0)).unwrap();
+    database::grant_library(&w.db(), &root);
+    let (_, answer) = w.here(&format!("/rest/startScan?{ADMIN}&target=1:bad")).await;
+    assert_eq!((answer["error"]["code"].as_i64(), answer["error"]["message"].as_str()), (Some(0), Some("Invalid target parameter: not a clean folder")));
+    let (_, answer) = w.here(&format!("/rest/startScan?{ADMIN}&target=x")).await;
+    assert_eq!(answer["error"]["code"], 0, "Go's ParseTargets refuses it: {answer}");
+    let (_, answer) = w.here(&format!("/rest/startScan?{ADMIN}&fullScan=true&target=1:Rock&target=1:Jazz")).await;
+    assert_eq!(answer["scanStatus"]["scanning"], true);
+    {
+        let requests = stub.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].kind, ScanKind::Full);
+        assert_eq!(
+            requests[0].targets,
+            vec![ScanTarget { library_id: 1, folder_path: "Rock".into() }, ScanTarget { library_id: 1, folder_path: "Jazz".into() }]
+        );
+        assert_eq!(requests[0].requested_by.as_deref(), Some("root"));
+    }
+    // a scan already running: its status, no error (Go starts its scan in the background and only logs that it ran)
+    let (_, answer) = w.here(&format!("/rest/startScan?{ADMIN}")).await;
+    assert_eq!(answer["scanStatus"]["scanning"], true);
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
+    assert!(!w.reached().iter().any(|t| t.contains("Scan")), "{:?}", w.reached());
+}
+
+#[tokio::test]
+async fn with_the_rust_scanner_navidromes_own_scan_triggers_are_refused() {
+    let (w, _stub) = world_with_scan().await;
+    for (method, target) in
+        [("POST", "/api/library"), ("PUT", "/api/library/1"), ("DELETE", "/api/library/1"), ("DELETE", "/api/missing"), ("DELETE", "/api/missing?id=x")]
+    {
+        let request = Request::builder().method(method).uri(target).body(full("{}")).unwrap();
+        let (status, _, body) = w.request(request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {target}");
+        assert!(String::from_utf8_lossy(&body).contains("Sonus scanner"));
+    }
+    assert!(w.reached().is_empty(), "nothing reached Navidrome: {:?}", w.reached());
+    // reading them is Navidrome's, as before
+    let (status, _, body) = w.request(Request::get("/api/library").body(empty()).unwrap()).await;
+    assert_eq!((status, body.as_slice()), (StatusCode::OK, &b"from navidrome"[..]));
+}
+
+#[tokio::test]
+async fn with_navidromes_scanner_its_scan_methods_stay_its_own() {
+    let w = world().await;
+    w.navidromes(&format!("/rest/getScanStatus?{ALICE}")).await;
+    w.navidromes(&format!("/rest/startScan?{ADMIN}")).await;
+    let request = Request::builder().method("POST").uri("/api/library").body(full("{}")).unwrap();
+    let (status, _, _) = w.request(request).await;
+    assert_eq!(status, StatusCode::OK, "Navidrome's to answer");
 }

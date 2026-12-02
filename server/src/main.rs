@@ -106,6 +106,26 @@ async fn main() -> ExitCode {
         }
     };
 
+    // Navidrome's scanner settings as its config file and environment set them (which tags are an album's, and the
+    // Rust scanner's own settings)
+    let scanner_config =
+        sonus_server::scanner::config::ScannerConfig::load(config.config_file.as_deref(), &|name| std::env::var(name).ok()).unwrap_or_else(|e| {
+            warn!("{e}: Navidrome's default scanner settings are used");
+            sonus_server::scanner::config::ScannerConfig::default()
+        });
+    // the Rust scanner scans (SONUS_SCANNER=rust): what Navidrome's start-up would scan for whatever its settings say
+    // is scanned here first, before Navidrome starts and could
+    let live = match &config.rust_scanner {
+        Some(rust) => match prepare_rust_scanner(&config.shared, &scanner_config, rust).await {
+            Ok(live) => Some(live),
+            Err(e) => {
+                error!("{e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+
     let ready = Arc::new(AtomicBool::new(config.navidrome.is_none()));
     let mut navidrome = match &config.navidrome {
         Some(process) => match Navidrome::start(process) {
@@ -130,6 +150,7 @@ async fn main() -> ExitCode {
         upstream_user_header: config.upstream_user_header.clone(),
         base_path: config.base_path.clone(),
         checks_sign_ins,
+        rust_scanner: config.rust_scanner.is_some(),
     };
     let gateway = Gateway::new(settings, ready.clone());
     let (failed_tx, mut failed_rx) = tokio::sync::mpsc::channel::<String>(1);
@@ -137,14 +158,11 @@ async fn main() -> ExitCode {
         let (gateway, upstream, base_path, shared) = (gateway.clone(), config.upstream.clone(), config.base_path.clone(), config.shared.clone());
         let mirror = config.mirror;
         let renditions_cfg = config.renditions;
-        // what the management API needs beyond the shared settings: scan control asks Navidrome with the gateway's header
-        // Navidrome's tag mappings as its config file and environment set them (which tags are an album's)
-        let scanner_config = sonus_server::scanner::config::ScannerConfig::load(config.config_file.as_deref(), &|name| std::env::var(name).ok())
-            .unwrap_or_else(|e| {
-                warn!("{e}: Navidrome's default tag mappings are used");
-                sonus_server::scanner::config::ScannerConfig::default()
-            });
+        let rust_scanner = config.rust_scanner.clone();
+        // what the management API needs beyond the shared settings: scan control asks Navidrome with the gateway's
+        // header, or is the Rust scanner's
         let extras = startup::Extras {
+            rust_scanner: live,
             tag_mappings: Some(Arc::new(sonus_server::scanner::mappings::TagMappings::from_config(&scanner_config))),
             upstream_user_header: Some(config.upstream_user_header.clone()),
             seen: config.seen,
@@ -161,6 +179,9 @@ async fn main() -> ExitCode {
                     gateway.set_auth(local.auth);
                     gateway.set_admin(local.admin);
                     info!("Subsonic sign-ins are checked here; /auth, /sonus/v1, Sonus Connect version 2 and the library reads are answered here");
+                    if let (Some(scanner), Some(settings)) = (local.scanner, rust_scanner) {
+                        start_rust_scanner(scanner, &settings);
+                    }
                     // off without the owner's bucket and keys (SONUS_R2_*): then nothing of it runs
                     if let Some(settings) = mirror {
                         match sonus_server::mirror::start(settings, local.db.clone(), std::path::PathBuf::from(&shared.data_folder)) {
@@ -234,6 +255,71 @@ async fn main() -> ExitCode {
         warn!("connections still open: leaving them");
     }
     code
+}
+
+/// Before Navidrome starts, with the Rust scanner: its database must be there at the schema this server knows (a first
+/// start, or a Navidrome upgrade, is Navidrome's own: `SONUS_SCANNER=go`), and what Navidrome's start-up would scan
+/// for whatever `Scanner.Enabled` says (`runInitialScan`: a migration's request, a PID change, an interrupted scan) is
+/// scanned by the Rust scanner now. A scan that fails stops the server: Navidrome would otherwise run it.
+async fn prepare_rust_scanner(
+    shared: &sonus_server::config::Shared,
+    cfg: &sonus_server::scanner::config::ScannerConfig,
+    settings: &sonus_server::config::RustScanner,
+) -> Result<sonus_server::scanner::live::Live, String> {
+    use sonus_server::scanner::live;
+    let path = sonus_server::db::locate(&shared.data_folder, &shared.db_path)?;
+    if !path.is_file() {
+        return Err(format!(
+            "SONUS_SCANNER=rust: Navidrome's database {} is not there yet; start once with SONUS_SCANNER=go (Navidrome makes it), then switch",
+            path.display()
+        ));
+    }
+    if !settings.schedule.trim().is_empty() && settings.schedule.trim() != "0" {
+        warn!(schedule = %settings.schedule, "Scanner.Schedule is set, but the Sonus scanner has no schedule (decision 2): new music comes in through the folder watcher and the start-up scan");
+    }
+    let live = live::Live::new(path.clone(), std::path::PathBuf::from(&shared.data_folder), cfg.clone());
+    let prepared = live.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let conn = live::open_live(&path)
+            .map_err(|e| format!("SONUS_SCANNER=rust: {e}; a Navidrome upgrade's migration is Navidrome's own: start once with SONUS_SCANNER=go"))?;
+        let Some(reason) = live::startup_scan(&conn, prepared.cfg())? else { return Ok(()) };
+        warn!(why = reason.why(), full = reason.full(), "Navidrome's start-up would scan: the Sonus scanner scans first");
+        if reason == live::StartupScan::AfterMigration {
+            live::clear_after_migration(&conn)?;
+        }
+        drop(conn);
+        let progress = sonus_server::scanner::write::Progress::default();
+        let report = prepared
+            .scan(reason.full(), &[], &progress)
+            .map_err(|e| format!("the start-up scan ({}) failed: {e}; Navidrome would run it, so the server does not start", reason.why()))?;
+        info!(scan_type = %report.scan_type, changes = report.changes_detected, "start-up scan done");
+        Ok(())
+    })
+    .await
+    .map_err(|_| "the start-up scan did not finish".to_string())??;
+    Ok(live)
+}
+
+/// With the Rust scanner, once the server answers: Navidrome's start-up scan (`ScanOnStartup`, a quick one after two
+/// seconds) and its folder watcher, both only when `Scanner.Enabled` (as Navidrome's).
+fn start_rust_scanner(scanner: sonus_server::scanner::control::RustScanController, settings: &sonus_server::config::RustScanner) {
+    if !settings.enabled {
+        warn!("automatic scanning is off (Scanner.Enabled): the Sonus scanner scans only when asked");
+        return;
+    }
+    if let Err(e) = scanner.start_watcher() {
+        error!("the folder watcher could not start: {e}");
+    }
+    if settings.scan_on_startup {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            let request = sonus_server::scan::ScanRequest { kind: sonus_server::scan::ScanKind::Quick, targets: Vec::new(), requested_by: None };
+            match scanner.start_blocking(request) {
+                Ok(_) | Err(sonus_server::scan::ScanError::AlreadyRunning) => {}
+                Err(e) => error!("the start-up scan did not start: {e}"),
+            }
+        });
+    }
 }
 
 /// Closes Sonus Connect's connections and writes its sessions, when the gateway answers it.
