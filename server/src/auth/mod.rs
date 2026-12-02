@@ -109,6 +109,7 @@ pub struct Auth {
     devices: DeviceLogins,
     wrong_codes: Mutex<HashMap<String, WrongCodes>>,
     base_path: String,
+    web_client: bool,
     frame_options: HeaderValue,
     enable_gravatar: bool,
     auto_login: String,
@@ -126,6 +127,9 @@ pub struct Setup {
     pub window: Duration,
     /// `BaseURL`'s path, empty when none.
     pub base_path: String,
+    /// Whether the web client is served here (web.rs): the browser sign-in's link goes to its approval page, else to
+    /// Navidrome's interface's.
+    pub web_client: bool,
     pub frame_options: String,
     pub enable_gravatar: bool,
     /// `DevAutoLoginUsername`, empty when unset.
@@ -372,6 +376,7 @@ impl Auth {
             devices: DeviceLogins::default(),
             wrong_codes: Mutex::default(),
             base_path: setup.base_path.trim_end_matches('/').to_string(),
+            web_client: setup.web_client,
             frame_options: HeaderValue::from_str(&setup.frame_options).unwrap_or(HeaderValue::from_static("DENY")),
             enable_gravatar: setup.enable_gravatar,
             auto_login: setup.auto_login,
@@ -1070,7 +1075,9 @@ impl Auth {
             Ok(started) => ok(json!({
                 "deviceCode": started.device_code,
                 "userCode": started.user_code,
-                "verificationPath": format!("{}/app/#/device?code={}", self.base_path, started.user_code),
+                // the web client's approval page (docs/sonus-admin.md 7.3, decision 2); with none served here,
+                // Navidrome's interface's
+                "verificationPath": format!("{}{}/#/device?code={}", self.base_path, if self.web_client { "" } else { "/app" }, started.user_code),
                 "expiresIn": device::LIFETIME.as_secs(),
                 "interval": device::INTERVAL,
             })),

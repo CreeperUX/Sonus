@@ -159,7 +159,7 @@ const zh = {
       'ExtAuth.TrustedSources': '受信任的反向代理', 'ExtAuth.UserHeader': '反向代理的用户名请求头', PasswordEncryptionKey: '密码加密密钥', DevAutoLoginUsername: '开发用自动登录', 'HTTPHeaders.FrameOptions': '页面嵌入限制',
       DefaultDownsamplingFormat: '默认转码格式', TranscodingCacheSize: '转码缓存大小', ImageCacheSize: '图片缓存大小', FFmpegPath: 'FFmpeg 路径', 'Transcoding.MaxConcurrent': '同时转码数上限',
       EnableScrobbleHistory: '记录播放历史', 'Search.Backend': '搜索方式', 'Subsonic.DefaultReportRealPath': '默认上报真实文件路径',
-      SONUS_LOG: 'Sonus 日志级别', SONUS_RENDITIONS_ENABLED: '播放库', SONUS_RENDITIONS_DIR: '播放库文件夹', SONUS_RENDITIONS_CONCURRENCY: '播放库同时转码数', SONUS_RENDITIONS_HOURS: '播放库工作时段',
+      SONUS_LOG: 'Sonus 日志级别', SONUS_WEB_DIR: '网页文件夹', SONUS_RETIRE_LEGACY_UI: '退役旧界面', SONUS_RENDITIONS_ENABLED: '播放库', SONUS_RENDITIONS_DIR: '播放库文件夹', SONUS_RENDITIONS_CONCURRENCY: '播放库同时转码数', SONUS_RENDITIONS_HOURS: '播放库工作时段',
       SONUS_RENDITIONS_DELETE_BRAKE: '播放库删除保护', SONUS_RENDITIONS_MIN_FREE: '播放库最少剩余空间',
       SONUS_R2_ACCOUNT_ID: 'R2 账户 ID', SONUS_R2_BUCKET: 'R2 存储桶', SONUS_R2_ACCESS_KEY_ID: 'R2 访问密钥 ID', SONUS_R2_SECRET_ACCESS_KEY: 'R2 访问密钥', SONUS_R2_UPLOAD_RATE: '上传速度上限',
       SONUS_R2_UPLOAD_HOURS: '上传时段', SONUS_R2_DAILY_UPLOAD: '每日上传上限', SONUS_R2_REDIRECT: '播放时跳转到 R2', SONUS_R2_DELETE_BRAKE: 'R2 删除保护',

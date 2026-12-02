@@ -9,6 +9,9 @@
 //                                                  the same UI goes through without them)
 //   … --navidrome <exe>                            another build of the fork than the fixtures' (its UI is in it)
 //
+// The Rust server runs here without the new web client (no SONUS_WEB_DIR): this checks Navidrome's own interface, and
+// the browser sign-in's links go to its approval page. The served web client is web-served.test.mjs's.
+//
 // Needs Playwright with its Chromium (the repository's node_modules; `npm install` in the main checkout) and the golden
 // fixtures' Navidrome (tools/fixtures/build.mjs), built from a fork whose UI knows the codes (0.64.2-sonus.11 or
 // later). Screenshots go to tools/fixtures/.work/web-ui/. The accounts are made for the run, on a throwaway database,
@@ -96,6 +99,8 @@ try {
 
   await check('新服务器：打开网页先建第一个管理员；必须二步验证，不需要绑定码，直接绑定验证器', async () => {
     first = await start('验收电脑');
+    // the old interface's approval page: Navidrome's own, and the Rust server's while it serves no web client (as here;
+    // with one it is the web client's, docs/sonus-admin.md 7.3, checked by web-served.test.mjs)
     assert(/^\/app\/#\/device\?code=[A-Z]{4}-[A-Z]{4}$/.test(first.verificationPath), first.verificationPath);
     await page.goto(base + first.verificationPath);
     await page.waitForSelector('input[name="confirmPassword"]');

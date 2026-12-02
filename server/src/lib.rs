@@ -24,6 +24,7 @@ pub mod startup;
 pub mod subsonic;
 pub mod supervisor;
 pub mod trust;
+pub mod web;
 
 /// "0.1.0 (abc1234)": the crate's version and, in images, the commit it was built from (`SONUS_GIT_SHA` at build time).
 pub fn version() -> String {

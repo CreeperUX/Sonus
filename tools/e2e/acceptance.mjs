@@ -1110,7 +1110,7 @@ try {
       await app.invoke('在浏览器中登录');
       await until(codeShown, 'the code');
       const code = await codeShown();
-      await until(async () => logText().includes(`[browser sign-in] ${server.url}/app/#/device?code=${code}`), 'the approval page logged');
+      await until(async () => logText().includes(`[browser sign-in] ${server.url}/#/device?code=${code}`), 'the approval page logged');
       const waiting = await signIns.waiting(code);
       assert(waiting?.client === 'Sonus' && waiting.device === '测试 第一台', `服务器上的登录请求：${JSON.stringify(waiting)}`);
       assert(await hasName('取消在浏览器中登录'), '没有取消按钮');

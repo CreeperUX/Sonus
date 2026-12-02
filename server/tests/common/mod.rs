@@ -108,6 +108,11 @@ impl Default for GatewaySetup<'_> {
 
 /// The gateway, in front of `upstream`, listening on 127.0.0.1.
 pub async fn gateway(upstream: SocketAddr, setup: GatewaySetup<'_>) -> (SocketAddr, Arc<AtomicBool>) {
+    gateway_with(upstream, setup, |_| {}).await
+}
+
+/// The gateway, with `more` given it before it listens (the web client, web.rs).
+pub async fn gateway_with(upstream: SocketAddr, setup: GatewaySetup<'_>, more: impl FnOnce(&Gateway)) -> (SocketAddr, Arc<AtomicBool>) {
     let settings = Settings {
         upstream: format!("http://{upstream}").parse::<Uri>().unwrap(),
         trusted: TrustList::parse(setup.trusted),
@@ -136,6 +141,7 @@ pub async fn gateway(upstream: SocketAddr, setup: GatewaySetup<'_>) -> (SocketAd
     if let Some(library) = setup.library {
         gateway.set_library(library);
     }
+    more(&gateway);
     tokio::spawn(gateway::serve(listener, gateway, std::future::pending()));
     (addr, ready)
 }

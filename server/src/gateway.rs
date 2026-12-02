@@ -34,6 +34,7 @@ use crate::routes::{self, Local};
 use crate::subsonic::params::Params;
 use crate::subsonic::{self, Subsonic};
 use crate::trust::{TrustList, client_ip};
+use crate::web::Web;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type Body = BoxBody<Bytes, BoxError>;
@@ -89,6 +90,8 @@ struct Inner {
     admin: OnceLock<Arc<Admin>>,
     connect: OnceLock<Connect>,
     library: OnceLock<Arc<Library>>,
+    /// The web client served here, and the switch that retires Navidrome's own (web.rs).
+    web: OnceLock<Arc<Web>>,
 }
 
 impl Gateway {
@@ -107,8 +110,15 @@ impl Gateway {
                 admin: OnceLock::new(),
                 connect: OnceLock::new(),
                 library: OnceLock::new(),
+                web: OnceLock::new(),
             }),
         }
+    }
+
+    /// Gives the gateway the web client to serve (web.rs): from then on it answers its paths itself, and with the
+    /// switch on refuses Navidrome's own interface. Once: a second call changes nothing.
+    pub fn set_web(&self, web: Web) {
+        let _ = self.inner.web.set(Arc::new(web));
     }
 
     /// Gives the gateway what it checks Subsonic sign-ins with (the database is open and is the schema it knows).
@@ -166,6 +176,13 @@ impl Gateway {
         if method == Method::CONNECT {
             // not a proxy for anywhere else
             return text(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
+        }
+        // the web client's files, and with the switch on Navidrome's own interface refused: never Navidrome's
+        if let Some(web) = self.inner.web.get() {
+            if let Some(response) = web.answer(&method, &path, req.headers()).await {
+                debug!(%method, path, status = response.status().as_u16(), ms = started.elapsed().as_millis() as u64, "answered here (web)");
+                return response;
+            }
         }
 
         let upgrade = upgrade_protocol(req.headers());

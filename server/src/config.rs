@@ -57,6 +57,10 @@ pub struct Config {
     /// The settings the admin settings page shows (`SHOWN_SETTINGS`, `SHOWN_SONUS_SETTINGS`), with where each came
     /// from; secrets are never kept here.
     pub seen: Vec<Seen>,
+    /// The web client's folder (`SONUS_WEB_DIR`); none: the image's `/app/web` when it holds one (web.rs).
+    pub web_dir: Option<PathBuf>,
+    /// `SONUS_RETIRE_LEGACY_UI` (default off): Navidrome's own interface and its `/api` are no longer reached.
+    pub retire_legacy_ui: bool,
 }
 
 /// What the Rust scanner does on its own (`SONUS_SCANNER=rust`): Navidrome's scanner settings as the owner set them,
@@ -144,6 +148,8 @@ pub const SHOWN_SETTINGS: &[&str] = &[
 pub const SHOWN_SONUS_SETTINGS: &[&str] = &[
     "SONUS_LOG",
     "SONUS_SCANNER",
+    "SONUS_WEB_DIR",
+    "SONUS_RETIRE_LEGACY_UI",
     "SONUS_RENDITIONS_ENABLED",
     "SONUS_RENDITIONS_DIR",
     "SONUS_RENDITIONS_CONCURRENCY",
@@ -616,6 +622,11 @@ impl Config {
         };
         let mirror = crate::mirror::Settings::from_env(var)?;
         let renditions = crate::renditions::Settings::from_env(var)?;
+        let web_dir = get(var, "SONUS_WEB_DIR").map(PathBuf::from);
+        let retire_legacy_ui = match get(var, "SONUS_RETIRE_LEGACY_UI") {
+            None => false,
+            Some(text) => parse_bool(&text).ok_or_else(|| format!("SONUS_RETIRE_LEGACY_UI={text} is not true or false"))?,
+        };
         let mut seen: Vec<Seen> = SHOWN_SETTINGS
             .iter()
             .map(|name| match *name {
@@ -647,6 +658,8 @@ impl Config {
             renditions,
             rust_scanner,
             seen,
+            web_dir,
+            retire_legacy_ui,
         })
     }
 }
@@ -939,6 +952,19 @@ mod tests {
                 ("ND_PID_ALBUM".to_string(), "musicbrainz_albumid|albumartistid,album,albumversion,releasedate".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn the_web_client_and_the_switch_that_retires_the_old_interface() {
+        let c = load(&[], &[], None).unwrap();
+        assert_eq!((c.web_dir, c.retire_legacy_ui), (None, false), "the image's folder when there is one, the old interface kept");
+        let c = load(&[("SONUS_WEB_DIR", "/srv/web"), ("SONUS_RETIRE_LEGACY_UI", "true")], &[], None).unwrap();
+        assert_eq!((c.web_dir, c.retire_legacy_ui), (Some(PathBuf::from("/srv/web")), true));
+        assert!(load(&[("SONUS_RETIRE_LEGACY_UI", "yes")], &[], None).unwrap_err().contains("SONUS_RETIRE_LEGACY_UI"), "not a yes or no Go knows");
+        let seen = load(&[("SONUS_RETIRE_LEGACY_UI", "1")], &[], None).unwrap().seen;
+        let retire = seen.iter().find(|s| s.name == "SONUS_RETIRE_LEGACY_UI").unwrap();
+        assert_eq!((retire.value.as_deref(), retire.source), (Some("1"), Source::Environment), "shown on the settings page");
+        assert!(seen.iter().any(|s| s.name == "SONUS_WEB_DIR" && s.source == Source::Default));
     }
 
     #[test]

@@ -642,6 +642,7 @@ pub trait ScanController: Send + Sync {
 | `{base_path}/api` 与 `{base_path}/api/*` | 透传给 Go（旧界面与旧契约测试照常工作） | **网关直接拦截返回 `404` JSON**（`{"error":"Legacy API retired","code":"not_found"}`），请求绝不到达 Go |
 | `{base_path}/app` 与 `{base_path}/app/` | 透传给 Go（打开 React 旧界面） | 返回 `302 Found` 跳转到 `{base_path}/`（避免老书签失效） |
 | `{base_path}/app/*`（旧界面静态资源与子路径） | 透传给 Go | 网关直接拦截返回 `404`（不达 Go） |
+| `{base_path}/share` 与 `{base_path}/share/*`（分享页和它的资源、m3u、播放、下载，以及 `/share/img/` 公开图片） | 透传给 Go | **网关直接拦截返回 `404` JSON**（`{"error":"Sharing retired","code":"not_found"}`），不达 Go（2026-12-02 主人定，见 8.4） |
 | `{base_path}/`（新网页版，方案 A） | 由 Rust 提供新网页版 | 由 Rust 提供新网页版 |
 | `{base_path}/sonus/v1/*` | 正常提供 | 正常提供 |
 | `{base_path}/auth/*` | 正常提供 | 正常提供 |
@@ -655,6 +656,47 @@ pub trait ScanController: Send + Sync {
 开关不修改任何数据库表结构或数据。如退役后发现任何遗漏，只需在容器配置中将 `SONUS_RETIRE_LEGACY_UI` 设为 `false`（或移除该环境变量）并重启容器，旧界面 `/app/` 和 `/api` 立即恢复。
 
 退役后，旧界面的 Service Worker（作用域 `/app/`）还留在浏览器里。它先走网络，`/app/` 的 302 照样有效，影响很小。
+
+### 8.3 6d 的实现说明（2026-12-01）
+
+第 7、8 节照做。下面是文档没写到、实现时定下的细节（都是技术细节，不是主人的决定）。代码在 `server/src/web.rs`，说明见 `server/README.md` 的 “The web client” 和 `server/SECURITY.md`。
+
+- **图标**：网页引用的 `./assets/icon-*.png` 在仓库根目录的 `assets/`，不在 `web/` 里。
+  - 镜像把它们复制到 `/app/web/assets/`。
+  - 直接用仓库里的 `web/` 当 `SONUS_WEB_DIR` 时，用旁边的 `assets/`。但只有里面有 `icon.svg`（确实是图标文件夹）才用，免得把旁边别的 `assets/` 也放出去。
+- **只伺服这些类型**：`html js css json svg png ico` 和字体。`vendor/` 里的 `README.md`、`.ts`、`VERSION` 等不对外。
+- **没有斜杠的基础路径**：`{base_path}`（例如 `/music`）302 跳到 `{base_path}/`。
+- **CSP 加了 `form-action 'self'`**：表单只能提交回本源。HSTS 不由网关发，交给前面的反向代理（HTTPS 本来就在那里）。
+- **frame-ancestors 跟着 `HTTPHeaders.FrameOptions`**：`SAMEORIGIN` 对应 `'self'`，其他一律 `'none'`（包括浏览器不认的 `ALLOW-FROM`）。这样两个头不会互相打架，也不会比文档的规定更松。
+- **退役开关也看规整后的路径**：除了 `/api`、`/app` 原样的写法，还会解码、合并 `//`、处理 `.` 和 `..` 再判断一次。所以 `//api/user`、`/%61pi/user`、`/rest/../api/song` 也挡住。Navidrome 的路由本来按原样匹配，这只是多一层保险。
+- **`SONUS_WEB_DIR` 设错时照常启动，只记错误（2026-12-02 主人定，「照常启动只记错」）**：
+  - 开关关着时，`SONUS_WEB_DIR` 指的文件夹不存在或没有 `index.html`，启动时在日志里写清楚错误，服务器照常运行。
+  - `/rest`、`/auth`、`/sonus/v1`、Connect、播放库和旧界面 `/app/` 都照常；新网页的路径一律回 404，写着「Web client not available」。
+  - 开关开着而没有网页可伺服时，仍然拒绝启动：否则 `/app/` 会把浏览器送到 Navidrome 的 `/`，又被送回 `/app/`，来回跳。
+- **批准链接**：
+  - 伺服新网页时，`verificationPath` 是 `{base_path}/#/device?code=…`（决定 2）。
+  - 没有伺服时（没设 `SONUS_WEB_DIR` 且镜像里没有，或者设错了），仍是旧界面的 `{base_path}/app/#/device?code=…`，批准照样能用。
+  - 新网页的登录页拼这个链接时，不再把基础路径加两次（以前在 `BaseURL=/music` 下会变成 `/music/music/#/device…`）。
+  - 登录页只认服务器自己源上的 http(s) 链接。服务器回的如果是别的网站、`javascript:` 或 `//别的主机`，就改用这台服务器上新网页的批准页 `{服务器}/#/device?code=…`。这对单独部署、连别人服务器的网页版有意义。
+- **同源的影响（交给退役前的独立安全审查）**：
+  - `/` 的新网页和 `/app/` 的旧界面是同一个源，Navidrome 的 `/share/…` 页面也是。
+  - 所以其中任何一个页面上的脚本，都能读到另一个的 localStorage：新网页的 `sonus.login`（能用的 Subsonic token+salt 或 API 密钥），旧界面的管理员令牌。
+  - 6d 之前，新网页在另一个源上，没有这个问题。新网页的 CSP 只管 `web.rs` 发出的页面，管不到旧界面和分享页。
+  - 打开退役开关就去掉了旧界面和 `/share` 下的一切（8.4）。
+- **测试**：
+  - `server/tests/web.rs`（路径、缓存头、安全头、退役开关）；
+  - `tools/contract/web-served.test.mjs`：在冻结的 Go 前面真的跑起来，用无头浏览器在同源下登录、播放、进管理区，确认没有 CSP 拦截；
+  - 镜像的冒烟测试 `server/ci/smoke.sh`。
+
+### 8.4 6d 留下的两个产品选择（2026-12-02 主人定）
+
+- **旧界面不加去新网页的入口（「按建议定」）**：`/app/` 原样保留，网关不改写 Navidrome 的页面，不加横幅也不加链接。
+- **`/share` 跟 `/app/` 一起关，全部关掉（主人在得知 `/share/img/` 是什么之后定的，「全部关掉」）**：
+  - 开关打开时，`{base_path}/share` 和下面的一切都由网关回 404 JSON（`{"error":"Sharing retired","code":"not_found"}`），不到 Navidrome。包括分享页和它的资源、m3u、`/share/s/` 播放、`/share/d/` 下载，也包括 `/share/img/` 的公开图片。
+  - 路径同样会解码、规整后再判断一次，和 `/api`、`/app/` 一样。开关关着时一切照旧。
+  - 理由：分享在决定 1 里已经砍掉；分享页和新网页同一个源。（分享页的资源是 Navidrome 从 `/share/*` 自己提供的，不靠 `/app/`，所以只关 `/app/` 时分享页其实还能打开。）
+  - 代价：`/share/img/` 是 Navidrome 的公开图片地址，Subsonic 接口里的 `artistImageUrl`（getArtists、getArtist、search3、getStarred2）以及 getArtistInfo*、getAlbumInfo* 的图片链接都指向它，Rust 曲库自己写的 `artistImageUrl` 也是（`server/src/library/links.rs`）。开关打开后这些链接一律 404，第三方 Subsonic 客户端拿不到歌手图。Sonus 自己的三个客户端不用这些链接。
+  - 生成这些链接的代码不动（`links.rs` 和 Go 的 `core/publicurl`）。阶段 8 移植 `getArtistInfo2`（Deezer 图片）时再处理歌手图（`docs/server-roadmap.md`）。
 
 ---
 

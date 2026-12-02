@@ -191,6 +191,24 @@ export function createAuthApi(server) {
   };
 }
 
+/**
+ * The approval page's address for a browser sign-in: the server's `verificationPath` carries the server's base path
+ * already (`/music/#/device?code=…`), so it replaces the address's path instead of being added to it. Kept only when
+ * it is http(s) on the server's own origin: anything else a server might answer (another site, `javascript:`, a
+ * `//host` path) gives way to the web client's approval page there, `{server}/#/device?code=…`.
+ */
+export function approvalUrl(server, verificationPath, userCode) {
+  const base = `${normalizeBase(server)}/`;
+  const fallback = `${base}#/device?code=${encodeURIComponent(userCode ?? '')}`;
+  if (typeof verificationPath !== 'string' || !verificationPath) return fallback;
+  try {
+    const url = new URL(verificationPath, base);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && url.origin === new URL(base).origin ? url.href : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 function queryString(params) {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(params ?? {})) {

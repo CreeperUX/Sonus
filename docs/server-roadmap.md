@@ -246,6 +246,7 @@
 
 - **剩下的接口**：
   - 艺人简介和图片（`getArtistInfo2`）：移植，数据来自 Deezer（不需要密钥）。
+    - 到时一并处理歌手图的链接：现在的 `artistImageUrl`（`server/src/library/links.rs` 和 Go 的 `core/publicurl`）指向 Navidrome 的 `/share/img/`，打开 `SONUS_RETIRE_LEGACY_UI` 后这个地址整个关掉了（2026-12-02 主人定），第三方客户端拿不到歌手图（`docs/sonus-admin.md` 8.4）。
   - 相似歌曲和热门歌曲：改为按自己的曲库推算（决定 3）。
   - Sonus 不用的其他接口：随 Go 一起下线（决定 1）。
 - **镜像**：不再包含 Navidrome。

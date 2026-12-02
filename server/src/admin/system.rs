@@ -22,11 +22,23 @@ pub struct Facts {
     pub renditions_enabled: bool,
     /// The settings shown read-only (`config::Config::seen`).
     pub seen: Vec<Seen>,
+    /// `SONUS_RETIRE_LEGACY_UI`: Navidrome's own interface is retired.
+    pub legacy_retired: bool,
+    /// The web client is served by this server (web.rs).
+    pub web_serving: bool,
 }
 
 impl Default for Facts {
     fn default() -> Self {
-        Facts { started: Instant::now(), two_factor: TwoFactor::Required, mirror_enabled: false, renditions_enabled: false, seen: Vec::new() }
+        Facts {
+            started: Instant::now(),
+            two_factor: TwoFactor::Required,
+            mirror_enabled: false,
+            renditions_enabled: false,
+            seen: Vec::new(),
+            legacy_retired: false,
+            web_serving: false,
+        }
     }
 }
 
@@ -155,6 +167,8 @@ fn shown(name: &str) -> Option<Shown> {
         "subsonic.defaultreportrealpath" => s("playback", "Subsonic.DefaultReportRealPath", Some("false")),
         "SONUS_LOG" => s("sonus", "SONUS_LOG", Some("info")),
         "SONUS_SCANNER" => s("sonus", "SONUS_SCANNER", Some("go")),
+        "SONUS_WEB_DIR" => s("sonus", "SONUS_WEB_DIR", Some("/app/web")),
+        "SONUS_RETIRE_LEGACY_UI" => s("sonus", "SONUS_RETIRE_LEGACY_UI", Some("false")),
         "SONUS_RENDITIONS_ENABLED" => s("sonus", "SONUS_RENDITIONS_ENABLED", Some("false")),
         "SONUS_RENDITIONS_DIR" => s("sonus", "SONUS_RENDITIONS_DIR", Some("<DataFolder>/sonus-renditions")),
         "SONUS_RENDITIONS_CONCURRENCY" => s("sonus", "SONUS_RENDITIONS_CONCURRENCY", Some("8")),
