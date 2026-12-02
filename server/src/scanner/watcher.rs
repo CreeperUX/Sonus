@@ -27,6 +27,7 @@
 //! Nothing in the server runs this yet: step 7e starts it with the Rust scanner (its `ScanController`). Until then
 //! `sonus-server watch` (`watchcmd`) runs it on its own.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,19 +131,21 @@ fn resolve_folder_path(root: &Path, rel: &str) -> String {
 pub struct Debouncer {
     wait: Duration,
     due: Option<Instant>,
+    /// In the order they first changed.
     folders: Vec<String>,
+    queued: HashSet<String>,
 }
 
 impl Debouncer {
     pub fn new(wait: Duration) -> Self {
-        Self { wait, due: None, folders: Vec::new() }
+        Self { wait, due: None, folders: Vec::new(), queued: HashSet::new() }
     }
 
     /// A change asks for `folder`: the wait starts again (each change restarts it, one for a folder already in the
     /// batch too). Returns whether the folder is new to the batch.
     pub fn add(&mut self, folder: String, now: Instant) -> bool {
         self.due = Some(now + self.wait);
-        if self.folders.contains(&folder) {
+        if !self.queued.insert(folder.clone()) {
             return false;
         }
         self.folders.push(folder);
@@ -162,6 +165,7 @@ impl Debouncer {
             return None;
         }
         self.due = None;
+        self.queued.clear();
         Some(std::mem::take(&mut self.folders))
     }
 }

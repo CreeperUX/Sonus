@@ -1408,3 +1408,96 @@ fn two_imports_of_the_same_playlists_compare_equal_whatever_ids_they_drew() {
     assert!(r.tables.iter().any(|t| t.table == "playlist_tracks" && t.only_left == 1 && t.only_right == 1), "{:#?}", r.tables);
     fs::remove_dir_all(&s.dir).ok();
 }
+
+// ---------------------------------------------------------------- untrusted playlist files
+
+/// The setup's library, its user an admin, with `Lists/<name>` holding `bytes`.
+fn setup_one_playlist(name: &str, file: &str, bytes: &[u8]) -> Setup {
+    let s = setup(name);
+    exec(&s.copy, "UPDATE user SET is_admin = 1 WHERE id = 'u1'");
+    put(&s.music, &format!("Lists/{file}"), bytes);
+    s
+}
+
+/// Entries that lead out of the library, or are URLs, add nothing: entries are only looked up in the database.
+#[test]
+fn playlist_entries_outside_the_library_add_no_tracks() {
+    let s = setup("pl-outside");
+    exec(&s.copy, "UPDATE user SET is_admin = 1 WHERE id = 'u1'");
+    // a real file beside the library, which an entry names in three ways
+    put(&s.dir, "outside/x.mp3", &mp3("Outside", "Eve", "Far", "1"));
+    let abs = s.dir.join("outside").join("x.mp3");
+    let url = format!("file://{}", abs.to_string_lossy().replace('\\', "/"));
+    let m3u =
+        format!("../../outside/x.mp3\n{}\n{url}\nhttp://example.invalid/x.mp3\nhttps://example.invalid/y.mp3\n../Ann/First/01 - One.mp3\n", abs.display());
+    put(&s.music, "Lists/mix.m3u", m3u.as_bytes());
+    let r = scan(&s);
+    assert_eq!((r.playlists.refreshed, r.playlists.failed.len()), (1, 0), "{:?}", r.playlists);
+    assert_eq!(playlist_titles(&s.copy, "mix.m3u"), "One");
+    assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM media_file WHERE title = 'Outside'"), 0);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// A file past the limit is read up to its last whole line in it, and the report says so.
+#[test]
+fn an_m3u_past_the_limit_is_read_up_to_it_and_listed() {
+    let mut m3u = b"../Ann/First/01 - One.mp3\n".to_vec();
+    let filler = format!("#{}\n", "x".repeat(1023));
+    while m3u.len() < 17 * 1024 * 1024 {
+        m3u.extend_from_slice(filler.as_bytes());
+    }
+    m3u.extend_from_slice(b"../Ann/First/02 - Two.mp3\n");
+    let s = setup_one_playlist("pl-big", "big.m3u", &m3u);
+    let r = scan(&s);
+    assert_eq!(r.playlists.refreshed, 1);
+    assert_eq!(playlist_titles(&s.copy, "big.m3u"), "One", "the entry past the limit is not read");
+    assert!(r.differs_from_go.iter().any(|d| d.contains("big.m3u") && d.contains("larger than 16 MiB")), "{:?}", r.differs_from_go);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// A link to a device, or a FIFO, named like a playlist: not opened (a scan never blocks on one or reads one without
+/// end), listed; nor a link out of the library; a link to a huge file in it is read up to the limit.
+#[cfg(unix)]
+#[test]
+fn a_playlist_that_is_a_device_a_fifo_or_a_huge_file_does_not_hold_the_scan() {
+    let s = setup_one_playlist("pl-special", "ok.m3u", b"../Ann/First/01 - One.mp3\n");
+    let lists = s.music.join("Lists");
+    std::os::unix::fs::symlink("/dev/zero", lists.join("zero.m3u")).unwrap();
+    let fifo = std::ffi::CString::new(lists.join("fifo.nsp").to_string_lossy().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+    fs::create_dir_all(s.music.join("Data")).unwrap();
+    fs::File::create(s.music.join("Data/huge.bin")).unwrap().set_len(1 << 30).unwrap();
+    std::os::unix::fs::symlink("../Data/huge.bin", lists.join("huge.m3u")).unwrap();
+    put(&s.dir, "outside/out.m3u", b"../Ann/First/01 - One.mp3\n");
+    std::os::unix::fs::symlink(s.dir.join("outside/out.m3u"), lists.join("out.m3u")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let s2 = Setup { dir: s.dir.clone(), music: s.music.clone(), source: s.source.clone(), copy: s.copy.clone() };
+    std::thread::spawn(move || tx.send(scan(&s2)).unwrap());
+    let r = rx.recv_timeout(std::time::Duration::from_secs(120)).expect("the scan finished");
+    let failed: Vec<&str> = r.playlists.failed.iter().map(|(p, _)| p.rsplit('/').next().unwrap()).collect();
+    assert!(failed.contains(&"zero.m3u") && failed.contains(&"fifo.nsp") && failed.contains(&"out.m3u"), "{:?}", r.playlists);
+    assert!(r.differs_from_go.iter().any(|d| d.contains("out.m3u") && d.contains("out of the music folder")), "{:?}", r.differs_from_go);
+    assert!(r.differs_from_go.iter().any(|d| d.contains("zero.m3u") && d.contains("not a regular file")), "{:?}", r.differs_from_go);
+    assert!(r.differs_from_go.iter().any(|d| d.contains("huge.m3u") && d.contains("larger than")), "{:?}", r.differs_from_go);
+    // the ordinary one and the huge one (zeros: one line of 64 KiB and more, so no entry) are imported
+    assert_eq!(playlist_titles(&s.copy, "ok.m3u"), "One");
+    assert_eq!(read::<i64>(&s.copy, "SELECT song_count FROM playlist WHERE path LIKE '%huge.m3u'"), 0);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// With the library scanned from elsewhere (`--allow-other-music`), the playlist files are read under the music folder
+/// scanned, never under the library's path in the database, which is still the stored path.
+#[test]
+fn playlists_are_read_under_the_music_folder_scanned() {
+    let s = setup_one_playlist("pl-other", "mix.m3u", b"../Ann/First/02 - Two.mp3\n");
+    // the library's path in the database: another folder, with another mix.m3u
+    let elsewhere = s.dir.join("elsewhere");
+    put(&elsewhere, "Lists/mix.m3u", b"../Ann/First/01 - One.mp3\n");
+    exec(&s.copy, &format!("UPDATE library SET path = '{}'", elsewhere.to_string_lossy().replace('\'', "''")));
+    let r = scan(&s);
+    assert_eq!((r.playlists.refreshed, r.playlists.failed.len()), (1, 0), "{:?}", r.playlists);
+    assert_eq!(playlist_titles(&s.copy, "mix.m3u"), "Two", "read under the music folder scanned");
+    let stored: String = read(&s.copy, "SELECT path FROM playlist WHERE path LIKE '%mix.m3u'");
+    assert!(Path::new(&stored).starts_with(&elsewhere), "stored as Go has it: {stored}");
+    fs::remove_dir_all(&s.dir).ok();
+}

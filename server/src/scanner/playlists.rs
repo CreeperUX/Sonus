@@ -13,6 +13,8 @@
 //!   as a change (the scan's garbage collection and statistics run).
 
 use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use unicode_normalization::UnicodeNormalization;
@@ -26,6 +28,12 @@ use crate::library::search::go_lower;
 const PENDING: &str = "PlaylistsImportPending";
 /// An `.nsp` is read up to this many bytes (`io.LimitReader`).
 const NSP_LIMIT: usize = 100 * 1024;
+/// What is read of an `.nsp` file to give [`NSP_LIMIT`] bytes of text: decoding never shrinks UTF-8 and at most halves
+/// UTF-16, and a sequence cut at the end only reaches past the limit.
+const NSP_RAW_LIMIT: usize = 2 * NSP_LIMIT + 8;
+/// What is read of an `.m3u` file. Go reads one line at a time and has no limit; a file larger than this is read up to
+/// its last whole line in it (listed in `differs_from_go`). Far past any real playlist, and decoding may triple it.
+const M3U_LIMIT: usize = 16 * 1024 * 1024;
 /// Lines resolved per database lookup (`slice.CollectChunks(..., 100)`).
 const LINES_PER_LOOKUP: usize = 100;
 
@@ -44,7 +52,28 @@ pub struct PlaylistsReport {
 
 /// One folder with playlists (`folderRepository.GetTouchedWithPlaylists` / `GetAllWithPlaylists`).
 struct Folder {
+    /// As Go has it: the library's path in the database, the folder's path and name. Stored in `playlist.path`, and
+    /// what relative entries resolve against.
     abs: String,
+    /// The same folder under the music folder this scan reads (`--music`, which `--allow-other-music` lets differ):
+    /// where its files are read.
+    fs: PathBuf,
+}
+
+/// Why a playlist file was not imported.
+enum Unimported {
+    /// As Go fails it (the report's failed list).
+    Failed(String),
+    /// Not opened here, where Go reads it (also `differs_from_go`): not a regular file or a folder (a FIFO, a device,
+    /// a socket: Go would read it, perhaps forever), or a link out of the music folder (not followed, as the walk does
+    /// not follow one: decision 6e).
+    NotRead(String),
+}
+
+impl From<String> for Unimported {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
 }
 
 /// The library as the path resolver matches it.
@@ -107,6 +136,7 @@ pub(crate) fn phase_playlists(conn: &mut Connection, opts: &ScanOptions<'_>, rep
         .map_err(sql("read the pending playlist import"))?
         .is_some_and(|v| v == "1");
     let touched = if pending { "" } else { " AND folder.updated_at > library.last_scan_at" };
+    let music = fs::canonicalize(opts.music).map_err(|e| format!("the music folder {}: {e}", opts.music.display()))?;
     let folders: Vec<Folder> = {
         let mut stmt = conn
             .prepare(&format!(
@@ -120,7 +150,13 @@ pub(crate) fn phase_playlists(conn: &mut Connection, opts: &ScanOptions<'_>, rep
         let mut out = Vec::new();
         for row in rows {
             let (lib, path, name) = row.map_err(sql("read the folders with playlists"))?;
-            out.push(Folder { abs: gopath::join(&[&lib, &path, &name]) });
+            let abs = gopath::join(&[&lib, &path, &name]);
+            match folder_under_music(&music, &path, &name) {
+                Ok(fs) => out.push(Folder { abs, fs }),
+                // Go's `os.ReadDir` fails too: it logs it and goes on
+                Err(None) => report.warnings.push(format!("playlists: cannot read the folder {abs}")),
+                Err(Some(why)) => report.differs_from_go.push(format!("playlists in {abs} not read: {why}; Go reads them")),
+            }
         }
         out
     };
@@ -141,7 +177,7 @@ pub(crate) fn phase_playlists(conn: &mut Connection, opts: &ScanOptions<'_>, rep
         GO_AUDIO_EXTENSIONS.contains(&ext.as_str()) || (opts.go_reads_dff && ext == "dff")
     };
     for folder in &folders {
-        let Ok(entries) = fs::read_dir(&folder.abs) else {
+        let Ok(entries) = fs::read_dir(&folder.fs) else {
             report.warnings.push(format!("playlists: cannot read the folder {}", folder.abs));
             continue;
         };
@@ -158,13 +194,18 @@ pub(crate) fn phase_playlists(conn: &mut Connection, opts: &ScanOptions<'_>, rep
                 continue;
             }
             let path = gopath::join(&[&folder.abs, &name]);
-            let parsed = match parse_file(conn, &folder.abs, &name, &libs, &audio, opts) {
+            let parsed = match parse_file(conn, &folder.abs, &folder.fs, &music, &name, &libs, &audio, opts) {
                 Ok(mut p) => {
                     report.differs_from_go.append(&mut p.differs);
                     report.warnings.append(&mut p.warnings);
                     p
                 }
-                Err(e) => {
+                Err(Unimported::Failed(e)) => {
+                    report.playlists.failed.push((path, e));
+                    continue;
+                }
+                Err(Unimported::NotRead(e)) => {
+                    report.differs_from_go.push(format!("{path}: {e}"));
                     report.playlists.failed.push((path, e));
                     continue;
                 }
@@ -192,12 +233,67 @@ pub(crate) fn phase_playlists(conn: &mut Connection, opts: &ScanOptions<'_>, rep
     Ok(())
 }
 
+/// A folder (its `folder.path` and `folder.name`, relative to the library) under the music folder this scan reads:
+/// plain names only, and still inside it once links are followed. `Err(None)` when it cannot be read (gone),
+/// `Err(Some(why))` when it is not inside.
+fn folder_under_music(music: &Path, path: &str, name: &str) -> Result<PathBuf, Option<String>> {
+    let mut out = music.to_path_buf();
+    for part in [path, name] {
+        for c in Path::new(part).components() {
+            match c {
+                Component::Normal(p) => out.push(p),
+                Component::CurDir => {}
+                _ => return Err(Some(format!("the folder {part:?} is not a plain name inside the library"))),
+            }
+        }
+    }
+    let real = fs::canonicalize(&out).map_err(|_| None)?;
+    if !real.starts_with(music) {
+        return Err(Some(format!("the folder leads out of the music folder, to {}", real.display())));
+    }
+    Ok(real)
+}
+
+/// At most `limit` bytes of a regular file, and whether it has more. Opened without blocking on Unix and checked once
+/// open, so that a FIFO put in its place after the check cannot hold the scan (and its lock on the copy).
+fn read_capped(path: &Path, limit: usize) -> Result<(Vec<u8>, bool), String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    let mut buf = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    let more = buf.len() > limit;
+    buf.truncate(limit);
+    Ok((buf, more))
+}
+
 /// `newSyncedPlaylist` and `parsePlaylist`: the file read through `ioutils.UTF8Reader`, its fingerprint the xxh3 of
-/// what the parser read (`fingerprint`: the 128-bit sum, big-endian, as an id).
-fn parse_file(conn: &Connection, folder: &str, name: &str, libs: &[Lib], audio: &dyn Fn(&str) -> bool, opts: &ScanOptions<'_>) -> Result<Parsed, String> {
+/// what the parser read (`fingerprint`: the 128-bit sum, big-endian, as an id). `folder` is the folder as Go has it
+/// (the stored path, what entries resolve against), `folder_fs` the same folder where this scan reads it, inside
+/// `music` (canonical).
+#[allow(clippy::too_many_arguments)]
+fn parse_file(
+    conn: &Connection,
+    folder: &str,
+    folder_fs: &Path,
+    music: &Path,
+    name: &str,
+    libs: &[Lib],
+    audio: &dyn Fn(&str) -> bool,
+    opts: &ScanOptions<'_>,
+) -> Result<Parsed, Unimported> {
     let path = gopath::join(&[folder, name]);
+    let file = folder_fs.join(name);
     // `os.Stat`: a link is followed; one that leads nowhere fails the import
-    fs::metadata(&path).map_err(|e| format!("{path}: {e}"))?;
+    let meta = fs::metadata(&file).map_err(|e| format!("{path}: {e}"))?;
     let stem = &name[..name.len() - gopath::ext(name).len()];
     let mut pls = Parsed {
         name: stem.to_string(),
@@ -211,22 +307,31 @@ fn parse_file(conn: &Connection, folder: &str, name: &str, libs: &[Lib], audio: 
         differs: Vec::new(),
         warnings: Vec::new(),
     };
-    // `os.Open` then reads: a folder named like a playlist opens and reads nothing
-    let (raw, read_error) = match fs::read(&path) {
-        Ok(b) => (b, None),
-        Err(e) => (Vec::new(), Some(e.to_string())),
+    let nsp = gopath::ext_lower(name) == "nsp";
+    // `os.Open` then reads: a folder named like a playlist opens, and its first read fails. Only a regular file is read
+    // here, and only as far as Go's reader goes (`.nsp`) or a limit (`.m3u`); anything else is not opened at all.
+    let (raw, more, read_error) = if meta.is_dir() {
+        (Vec::new(), false, Some("is a directory".to_string()))
+    } else if !meta.is_file() {
+        return Err(Unimported::NotRead("not a regular file (a FIFO, a device or a socket): not opened".to_string()));
+    } else if let Some(real) = fs::canonicalize(&file).ok().filter(|real| !real.starts_with(music)) {
+        return Err(Unimported::NotRead(format!("a link out of the music folder, to {}: not followed", real.display())));
+    } else {
+        match read_capped(&file, if nsp { NSP_RAW_LIMIT } else { M3U_LIMIT }) {
+            Ok((bytes, more)) => (bytes, more, None),
+            Err(e) => (Vec::new(), false, Some(e)),
+        }
     };
-    let text = utf8_reader(&raw);
-    if std::str::from_utf8(&text).is_err() {
-        pls.differs.push(format!(
-            "{path}: bytes that are not UTF-8 after a UTF-8 byte-order mark: Go keeps them as they are in what it reads, this scan reads them as U+FFFD"
-        ));
-    }
-    if gopath::ext_lower(name) == "nsp" {
+    let mut text = utf8_reader(&raw);
+    let not_utf8 = |bytes: &[u8]| matches!(std::str::from_utf8(bytes), Err(e) if e.error_len().is_some());
+    if nsp {
         if let Some(e) = read_error {
-            return Err(format!("reading SmartPlaylist: {e}"));
+            return Err(Unimported::Failed(format!("reading SmartPlaylist: {e}")));
         }
         let consumed = &text[..text.len().min(NSP_LIMIT)];
+        if not_utf8(consumed) {
+            pls.differs.push(format!("{path}: {AFTER_BOM}"));
+        }
         let nsp = criteria::parse_nsp(String::from_utf8_lossy(consumed).as_bytes())?;
         if !nsp.name.is_empty() {
             pls.name = nsp.name;
@@ -238,11 +343,26 @@ fn parse_file(conn: &Connection, folder: &str, name: &str, libs: &[Lib], audio: 
         pls.rules = Some(nsp.rules);
         pls.imported_hash = fingerprint(consumed);
     } else {
+        if more {
+            // the lines that are whole in what was read
+            text.truncate(text.iter().rposition(|&b| b == b'\n' || b == b'\r').map_or(0, |i| i + 1));
+            pls.differs.push(format!(
+                "{path}: larger than {} MiB: this scan reads the lines in its first {} MiB, Go reads on",
+                M3U_LIMIT >> 20,
+                M3U_LIMIT >> 20
+            ));
+        }
+        if not_utf8(&text) {
+            pls.differs.push(format!("{path}: {AFTER_BOM}"));
+        }
         parse_m3u(conn, &mut pls, folder, &text, libs, audio, opts)?;
         pls.imported_hash = fingerprint(&text);
     }
     Ok(pls)
 }
+
+/// Bytes after a UTF-8 byte-order mark that are not UTF-8.
+const AFTER_BOM: &str = "bytes that are not UTF-8 after a UTF-8 byte-order mark: Go keeps them as they are in what it reads, this scan reads them as U+FFFD";
 
 /// `fingerprint`: `id.Encode(xxh3.Sum128().Bytes())`.
 fn fingerprint(bytes: &[u8]) -> String {
@@ -768,6 +888,31 @@ pub mod gopath {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_is_read_only_inside_the_music_folder() {
+        let dir = std::env::temp_dir().join(format!("sonus-7d-under-{}", crate::id::random_hex(6).unwrap()));
+        fs::create_dir_all(dir.join("music").join("A").join("B")).unwrap();
+        let music = fs::canonicalize(dir.join("music")).unwrap();
+        // the root as Go stores it ("", "."), a folder (".", "A"), a nested one ("A", "B")
+        assert_eq!(folder_under_music(&music, "", ".").unwrap(), music);
+        assert_eq!(folder_under_music(&music, ".", "A").unwrap(), music.join("A"));
+        assert_eq!(folder_under_music(&music, "A", "B").unwrap(), music.join("A").join("B"));
+        // gone: unreadable, as for Go
+        assert_eq!(folder_under_music(&music, ".", "Gone"), Err(None));
+        // not a plain name inside the library
+        assert!(matches!(folder_under_music(&music, "..", "music"), Err(Some(_))));
+        assert!(matches!(folder_under_music(&music, "A", ".."), Err(Some(_))));
+        let abs = dir.join("music").join("A").to_string_lossy().into_owned();
+        assert!(matches!(folder_under_music(&music, &abs, "B"), Err(Some(_))));
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(dir.join("outside")).unwrap();
+            std::os::unix::fs::symlink(dir.join("outside"), music.join("Out")).unwrap();
+            assert!(matches!(folder_under_music(&music, ".", "Out"), Err(Some(_))), "a link out of it");
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn readers_as_go() {

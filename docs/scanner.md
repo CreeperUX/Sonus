@@ -698,6 +698,8 @@ sonus-server inspect-tags /music/path/to/song.dff
 
 比对工具比的是存的字节，不解析再写一遍：JSON 列（`participants`、`lyrics`、`image_files`）按原文切成元素，只有上面说的那些地方不论先后，每个元素逐字节比（转义、键的顺序都算）；「扫描时刻」除了要落在那份副本的扫描期间，两边的写法（数字、小数位、时差的值之外的形状：go-sqlite3 遇到整秒不写小数）也必须一样，时差必须是 Go 会写的：本进程时区在那个时刻给的时差（Go 用它所在时区的 `time.Now()`，跨过夏令时切换时差也跟着变，所以夏天写的 `+02:00` 和冬天重扫写的 `+01:00` 都对），或者一直保持的另一个时差（Go 按 UTC 写的列）（Go 按文字比这些列）。所以比对要在扫描用的时区里跑；全文索引比每个词的出现次数和每一行的 `_docsize`（各列的词数）。放宽的代价：`search_participants` 按词比，看不出同一角色里名字的先后、也看不出名字从哪里断开（参与者 JSON 是逐字节比的，能兜住）；扫描期间被改过的文件，修改时间也可能被当成扫描时刻。
 
+Phase 3 和 Phase 4 在 Go 里并行跑（`scanner.go`），Phase 3 结束时只在「有改动」时刷新专辑的播放数（`RefreshPlayCounts`）。只有 Phase 4 有改动时（例如有了管理员后补做的歌单导入，文件夹都没变），刷不刷取决于两者谁先结束；Rust 先做完 Phase 3 再做 Phase 4，这时不刷。刷新只是按曲目的播放记录重算专辑的，结果只在扫描之外有了播放、专辑的数还没跟上时不同（没有管理员那组实测是 0 处差异）。
+
 **全文索引的分词**：Rust 用的 rusqlite 自带 SQLite（3.53.2），冻结版 Go 的 go-sqlite3 是 3.53.4，两边 FTS5 `unicode61` 分词一样（无内容表靠触发器按同样的列写，实测索引逐词相同）。升级 rusqlite 时要再跑一次 `scan-compare-copies`，全文索引的差异会直接报出来。
 
 **没有出生时间的文件系统**（NAS 上 Unraid 的 FUSE 共享很可能是）：Go 这时用读文件的时刻（`core/storage/local/local.go`），所以新歌的 `birth_time` 和新专辑的 `created_at` 也成了扫描时刻；比对工具已把这两列当作可以是时刻的列。
@@ -855,6 +857,10 @@ sonus-server scan --db <副本> --music <曲库> [--full] [--target <文件夹>]
 **Phase 4**（`server/src/scanner/playlists.rs`、`criteria.rs`，照 `scanner/phase_4_playlists.go`、`core/playlists/*`、`model/criteria/*` 写）：
 - **什么时候做**：`AutoImportPlaylists` 开时（默认开）。歌单的主人是第一个管理员（`is_admin = 1`，按 `updated_at` 排第一个）。没有管理员时什么都不导入，只写 `property.PlaylistsImportPending = 1`；有了管理员之后，下一次扫描（哪怕没有文件夹变）把所有带歌单的文件夹都导入一遍，再删掉这个标记。
 - **读哪些文件夹**：这次扫描写过的（`folder.updated_at > library.last_scan_at`），也就是完整扫描的全部、快速扫描里哈希变了的；有待导入的标记时是全部。文件按名字排序，跳过 `.` 开头的，扩展名是 `.m3u`、`.m3u8`、`.nsp`（不分大小写）。
+- **读文件的边界**（Go 没有的防线，只影响 Go 读起来有危险的文件）：
+  - 只读普通文件：链接照 Go 跟，但不跟出音乐文件夹（和遍历一样，决策 6e）；FIFO、设备、套接字不打开（Go 会去读，可能一直读不完、或者一直等着）。这两种都列出来，退出码 1。
+  - `.nsp` 只读 Go 会读的那 100 KiB；`.m3u` 最多读 16 MiB（远超任何真的歌单），超过时只取里面完整的行，列出来，退出码 1。Unix 上以不阻塞的方式打开，打开后再查一次是不是普通文件。
+  - 歌单所在的文件夹在 `--music` 下面读（`--allow-other-music` 时它和库里记的路径不同）：只认普通的名字，跟了链接还要在 `--music` 里面。存进 `playlist.path` 的、解析相对路径用的，仍是库里记的路径（Go 的）。
 - **每个文件**：歌单名取文件名去掉扩展名（`.m3u` 里的 `#PLAYLIST:` 覆盖它），说明写 `Auto-imported from '<文件名>'`。照 Go 的 `UTF8Reader` 读：UTF-16 解码；没有 BOM 时每一段不合法的字节换成一个 U+FFFD（x/text 的解码器，W3C 的做法）；UTF-8 BOM 之后原样，不再解码（里面有不是 UTF-8 的字节时，Go 的名字和路径里留着它们，这里读成 U+FFFD：报告列出来，退出码 1）。指纹是读出来的字节的 xxh3-128（Go 经 `TeeReader` 算的也是这些）。一行 64 KiB 或更长时 Go 读到那里就停（`bufio.Scanner` 的上限，它的错误没人看），这里也停；但 Go 的指纹里还有它预读的部分，所以报告列出来，退出码 1。
   - `.m3u`：每次都重新导入。行的切法、`file://`、相对和绝对路径、找媒体库、`#EXTALBUMARTURL` 都照 Go；按 NFC、NFD 和 ASCII 不分大小写找歌（标了缺失的歌也算），找不到的行跳过；歌的顺序和重复照文件。
   - `.nsp`：内容（指纹）没变就跳过。规则写成 Go 写的 JSON：字段名、运算符、布尔字段、数字的写法、`refreshDelay`、`limitPercent` 截到 0–100、HTML 转义都照 Go；Go 写不出的规则（一个表达式两个字段）照 Go 失败、不写。
@@ -870,6 +876,7 @@ sonus-server scan --db <副本> --music <曲库> [--full] [--target <文件夹>]
 - **每个变动的路径**：换成曲库里的相对路径；Go 的 `isIgnoredPath` 忽略的这里也忽略（在被忽略的或隐藏的文件夹里、隐藏的媒体文件、`.DS_Store`、被忽略的名字）；路径本身被 `.ndignore` 忽略的也忽略（在往上找文件夹之前查，已经删掉的文件夹也算）。要扫的文件夹是这条路径本身（它是文件夹时），否则是往上最近的、还在的文件夹（根是 `""`）；那个文件夹被 `.ndignore` 忽略时也忽略。
 - **成批**：每个变动都让等待（`Scanner.WatcherWait`，默认 5 秒；0 关掉监视）重新开始；等满了没有新变动，攒下的文件夹一起扫（Go 的 `ScanFolders(ctx, false, targets)`：快速的指定文件夹扫描；`DevSelectiveWatcher` 关时扫整个曲库）。那时正在扫描的话，这一批等三倍的时间再问。
 - **和 Go 不同的一处**：内核的事件队列满了（inotify 的 `IN_Q_OVERFLOW`）时，变动丢了，这里补一次整个曲库的快速扫描（只重读变了的文件夹），并重新监视整个曲库（丢事件期间新建的文件夹还没有 watch）；Go 不管，那些变动要等下次启动或手动扫描。`notify` 要的打开、关闭事件虽然随后丢掉，也要先经过内核的这个队列；丢事件时正在扫描的话，这一批照常推迟，所以扫描自己读文件不会一次接一次地触发扫描。
+- 一个隐藏的 `.x.dff`：这里按隐藏的媒体文件忽略；没有决策 7 覆盖文件的 Go 不认 DFF，`IgnoreDotFolders` 关着时把它当文件夹、扫它的上层。正式服务器的 Go 认 DFF，两边一样。
 - **设置**：`Scanner.WatcherWait`（TOML，或 `ND_SCANNER_WATCHERWAIT`；Go 的写法 `5s`，数字是纳秒，负数当默认值，Go 不认的写法这里拒绝）、`DevSelectiveWatcher`（`ND_DEVSELECTIVEWATCHER`，默认开）。
 - 服务器里现在还没有东西启动它：7e 接 `ScanController` 时和 Rust 扫描器一起启动（决策 3：默认开）。现在可以用命令单独跑：
 
@@ -910,6 +917,11 @@ sonus-server watch --music <曲库> [--db <副本>] [--wait 2s] [--for 10m] [--j
 预期：经池看的监视（正式的挂法）两种写法都看得到：经 shfs 的写最后落在池的文件系统上，inotify 在那里触发。经 shfs 看的监视可能看不到直接写池的变动。如果经池看的监视也漏了，决策 3 要重新考虑（例如加定时扫描兜底，决策 2）。
 
 **不在 7d**：`ScanController` 和各个入口，监视在服务器里启动（7e）；`PlaylistsPath`（仍然拒绝，4.9 节）。
+
+**7e 接上监视时要注意**（7d 的审查意见）：
+- 监视触发的扫描在 Go 里经 `controller.ScanFolders`（`scanner/controller.go`）：只在等于完整扫描、或者从没扫过时标 `DBAnalyzePending`，有改动不标。7e 的 `ScanController` 照控制器的规则，不照命令行（`cmd/scan.go`）的。
+- 事件通道现在不限长，`watch --db` 在同一个线程里扫完一批才接着收事件，扫得久时事件会堆起来。7e 用有界的通道，满了当作丢了事件（补一次整个曲库的快速扫描）。
+- `.ndignore`：每个事件都把路径上的每个 `.ndignore` 重读一遍，经过符号链接的那一段也读。7e 每批缓存一次，不跟链接去读。
 
 ## 5. 切换、阶段 6 对接与表结构移交方案（仅方案设计，不执行）
 

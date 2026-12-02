@@ -107,7 +107,8 @@ impl Handler for Recorder {
 fn the_watch_batches_changed_folders_and_ignores_reads() {
     let root = tmp("watch");
     put(&root, "A/Album/01.mp3", b"x");
-    let wait = Duration::from_millis(400);
+    // generous for a slow machine: the pauses below stay well within the wait, so the changes make one batch
+    let wait = Duration::from_secs(1);
     let cfg = ScannerConfig { watcher_wait_ns: wait.as_nanos() as i64, ..ScannerConfig::default() };
     let (started_tx, started) = mpsc::channel();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -135,9 +136,9 @@ fn the_watch_batches_changed_folders_and_ignores_reads() {
     // a new folder, a folder in it once it is watched, a file in that one once it is watched (inotify adds a watch for
     // a new folder when it hears of it: what is made in it before is not heard, but the scan of its folder finds it)
     fs::create_dir(root.join("B")).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(400));
     fs::create_dir(root.join("B/New")).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(400));
     put(&root, "B/New/01.flac", b"f");
     // the first batch is put off (a scan is running), the next one goes
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -218,11 +219,11 @@ fn the_watch_command_scans_each_batch_into_the_copy() {
     .unwrap();
     assert_eq!(scanned.1, 0, "{}", scanned.0);
     let args: Vec<std::ffi::OsString> =
-        ["--music", &music.to_string_lossy(), "--db", &copy.to_string_lossy(), "--wait", "300ms", "--for", "8s"].iter().map(Into::into).collect();
+        ["--music", &music.to_string_lossy(), "--db", &copy.to_string_lossy(), "--wait", "500ms", "--for", "20s"].iter().map(Into::into).collect();
     let thread = std::thread::spawn(move || sonus_server::scanner::cli::run(&"watch".into(), args, &|_| None));
     // changes over a few seconds, so that some fall after the watch started however long that took
-    for n in 1..=4 {
-        std::thread::sleep(Duration::from_millis(900));
+    for n in 1..=6 {
+        std::thread::sleep(Duration::from_millis(1500));
         put(&music, &format!("Ann/First/0{} - New {n}.mp3", n + 1), &mp3(&format!("New {n}")));
     }
     let (out, code) = thread.join().unwrap().unwrap();
