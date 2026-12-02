@@ -134,6 +134,11 @@ test('the web client served by the Rust server: its files and headers, a real br
     const music = await startGatewayOnGolden({ env: { ND_SONUS_TWOFACTOR: 'off', SONUS_WEB_DIR: WEB, ND_BASEURL: '/music' } });
     t.after(() => music.stop());
     const m = music.url;
+    // up under its base path (the start-up's own check asks /rest/ping, outside it): the sign-ins checked here
+    await until('the server ready under /music', async () => {
+      const res = await fetch(`${m}/music/rest/ping?${signedIn}`).catch(() => null);
+      return res?.status === 200 && (await res.json().catch(() => null))?.['subsonic-response']?.status === 'ok';
+    }, 60_000);
     const bare = await fetch(`${m}/music`, { redirect: 'manual' });
     assert.deepEqual([bare.status, bare.headers.get('location')], [302, '/music/']);
     assert.equal((await fetch(`${m}/music/`)).status, 200);

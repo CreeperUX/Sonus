@@ -1366,9 +1366,14 @@ for (const [engine, launch] of engines) {
         await toastSays(`已把 1 个歌单转给“${account.user}”，用户没有删除。`);
         await sleep(1500);
         assert(owned() === 4 && carolThere(), `cancelled: one went (${5 - owned()}), carol stays`);
-        // the updates bar during a transfer: the refreshed list's panel is a new one, and the old one stops (the first
-        // toast gone first, so the second is told apart)
-        await until(async () => !(await p2.locator('.ui-toast').filter({ hasText: '用户没有删除' }).count()), 'the first toast gone', 12000);
+        // the toast is the only record of it with the panel gone: a warning, which stays until it is dismissed (#80);
+        // dismissed here, so the next one is told apart
+        const stayed = p2.locator('.ui-toast').filter({ hasText: '用户没有删除' });
+        await sleep(6000);
+        assert((await stayed.count()) === 1, 'the cancel\'s warning stays');
+        await stayed.locator('button[data-icon-only]').click();
+        await until(async () => !(await stayed.count()), 'the warning dismissed');
+        // the updates bar during a transfer: the refreshed list's panel is a new one, and the old one stops
         hold();
         await openCarol(4);
         await userDrawer.getByRole('button', { name: '删除', exact: true }).click();
