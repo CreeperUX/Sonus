@@ -602,6 +602,12 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
                     (canon, meta, is_d)
                 }
                 Err(reason) => {
+                    // An entry Go skips by its name either way (a dot file, such as a `.ndignore` link, which the
+                    // ignore checker has already counted): not a link Go follows and this walk does not.
+                    let target_is_dir = fs::metadata(&full_path).is_ok_and(|m| m.is_dir());
+                    if reason == ESCAPES_ROOT && is_ignored_entry(&name, target_is_dir, ctx.cfg.ignore_dot_folders) {
+                        continue;
+                    }
                     result.skipped_symlinks += 1;
                     if reason == ESCAPES_ROOT {
                         result.symlinks_not_followed += 1;
