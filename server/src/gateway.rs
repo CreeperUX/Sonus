@@ -237,7 +237,7 @@ impl Gateway {
                 // read as Navidrome reads it (the form's included), `v` and `c` required
                 let params = match subsonic.scan_params(&parts.method, &headers, parts.uri.query(), body).await {
                     Ok(params) => params,
-                    Err(response) => return response,
+                    Err(response) => return *response,
                 };
                 return library.scan_by_proxy(proxy_user, client, scan_method, parts.method.as_str(), &params, &headers).await;
             }

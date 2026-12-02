@@ -229,7 +229,7 @@ impl Subsonic {
         let raw_query = query.unwrap_or("").as_bytes();
         let (params, form, body) = match self.read_params(http_method, headers, raw_query, body).await {
             Ok(read) => read,
-            Err(outcome) => return outcome,
+            Err(outcome) => return *outcome,
         };
 
         let format = Format::of(params.get("f"), params.get("callback"));
@@ -270,8 +270,14 @@ impl Subsonic {
 
     /// The request's parameters as Navidrome reads them (`postFormToQueryParams`: a form post's body first, then the
     /// query), the form's bytes when there is one, and the body to send on. Err: what `check` answers instead.
-    async fn read_params(&self, http_method: &Method, headers: &HeaderMap, raw_query: &[u8], body: Incoming) -> Result<(Params, Option<Bytes>, Body), Outcome> {
-        let Some(from_query) = Params::parse(raw_query, None) else { return Err(Outcome::Untouched(stream(body))) };
+    async fn read_params(
+        &self,
+        http_method: &Method,
+        headers: &HeaderMap,
+        raw_query: &[u8],
+        body: Incoming,
+    ) -> Result<(Params, Option<Bytes>, Body), Box<Outcome>> {
+        let Some(from_query) = Params::parse(raw_query, None) else { return Err(Box::new(Outcome::Untouched(stream(body)))) };
 
         // a form post carries parameters in its body: read it (Navidrome reads at most 10 MiB)
         // the parameters, the form's bytes when there is one, and the body to send on: the stream as it comes, or the
@@ -281,13 +287,13 @@ impl Subsonic {
             true => {
                 let declared = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
                 if declared.is_some_and(|length| length > MAX_FORM_BYTES as u64) {
-                    return Err(Outcome::Untouched(stream(body))); // Navidrome refuses it, unread
+                    return Err(Box::new(Outcome::Untouched(stream(body)))); // Navidrome refuses it, unread
                 }
                 // Read before anyone is signed in, so not waited for long: a client that sends most of a form and
                 // stops would hold what it sent for as long as it kept the connection.
                 let Ok(read) = tokio::time::timeout(FORM_WITHIN, Limited::new(body, MAX_FORM_BYTES).collect()).await else {
                     let format = Format::of(from_query.get("f"), from_query.get("callback"));
-                    return Err(self.error(&format, headers, respond::GENERIC, "i/o timeout"));
+                    return Err(Box::new(self.error(&format, headers, respond::GENERIC, "i/o timeout")));
                 };
                 let bytes = match read {
                     Ok(read) => read.to_bytes(),
@@ -296,12 +302,12 @@ impl Subsonic {
                         // or the client went away mid-body (nobody reads the answer)
                         let message = if e.is::<http_body_util::LengthLimitError>() { "http: request body too large" } else { "unexpected EOF" };
                         let format = Format::of(from_query.get("f"), from_query.get("callback"));
-                        return Err(self.error(&format, headers, respond::GENERIC, message));
+                        return Err(Box::new(self.error(&format, headers, respond::GENERIC, message)));
                     }
                 };
                 match Params::parse(raw_query, Some(&bytes)) {
                     Some(params) => (params, Some(bytes.clone()), full(bytes)),
-                    None => return Err(Outcome::Untouched(full(bytes))),
+                    None => return Err(Box::new(Outcome::Untouched(full(bytes)))),
                 }
             }
         };
@@ -312,17 +318,19 @@ impl Subsonic {
     /// reads them (the form's included) and checked as Navidrome's `checkRequiredParameters` checks a proxy's request
     /// (`v` and `c`; the user is the proxy's). Err: the answer, which never goes to Navidrome (its scanner would run):
     /// Navidrome's for a form it cannot read; for a request whose query or form Go's parser refuses, error 0.
-    pub async fn scan_params(&self, http_method: &Method, headers: &HeaderMap, query: Option<&str>, body: Incoming) -> Result<Params, Response<Body>> {
+    pub async fn scan_params(&self, http_method: &Method, headers: &HeaderMap, query: Option<&str>, body: Incoming) -> Result<Params, Box<Response<Body>>> {
         let raw_query = query.unwrap_or("").as_bytes();
         let format = Params::parse(raw_query, None).map(|p| Format::of(p.get("f"), p.get("callback"))).unwrap_or(Format::Xml);
         let params = match self.read_params(http_method, headers, raw_query, body).await {
             Ok((params, _, _)) => params,
-            Err(Outcome::Respond(response)) => return Err(response),
-            Err(_) => return Err(self.error_response(&format, headers, respond::GENERIC, "invalid request: the query or form cannot be read")),
+            Err(outcome) => match *outcome {
+                Outcome::Respond(response) => return Err(Box::new(response)),
+                _ => return Err(Box::new(self.error_response(&format, headers, respond::GENERIC, "invalid request: the query or form cannot be read"))),
+            },
         };
         let format = Format::of(params.get("f"), params.get("callback"));
         if let Some(missing) = ["v", "c"].iter().find(|name| !params.has(name)) {
-            return Err(self.error_response(&format, headers, respond::MISSING_PARAMETER, &format!("missing parameter: '{missing}'")));
+            return Err(Box::new(self.error_response(&format, headers, respond::MISSING_PARAMETER, &format!("missing parameter: '{missing}'"))));
         }
         Ok(params)
     }
