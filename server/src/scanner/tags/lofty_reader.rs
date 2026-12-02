@@ -311,7 +311,7 @@ fn read_mpeg<R: Read + Seek>(reader: &mut R, file_len: u64, read_audio: bool) ->
     // The first tag that is not empty, never merged: ID3v2, then APE, then ID3v1. A walked ID3v2 tag holding only
     // a skipped picture is not empty either.
     // The APE and ID3v1 tags are read here, not by `lofty` (`super::read_trailing_ape`, `super::taglib_id3v1`).
-    let checks = leading_id3v2_bytes(reader, file_len).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw));
+    let (checks, taglib_tag) = taglib_checks(leading_id3v2_bytes(reader, file_len));
     let id3v1 = super::read_trailing_id3v1(reader, file_len);
     let (ape, _) = super::read_trailing_ape(reader, file_len, id3v1.is_some());
     let ape = ape.unwrap_or_default();
@@ -320,7 +320,7 @@ fn read_mpeg<R: Read + Seek>(reader: &mut R, file_len: u64, read_audio: bool) ->
     if walked_non_empty == Some(true) {
         tags = std::mem::take(&mut walked.tags);
         has_picture = walked.has_picture;
-    } else if let Some(id3v2) = mpeg.id3v2().filter(|t| id3v2_not_empty(t, &checks)) {
+    } else if let Some(id3v2) = taglib_tag.as_ref().or(mpeg.id3v2()).filter(|t| id3v2_not_empty(t, &checks)) {
         extract_id3v2_tag_checked(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames, &checks);
     } else if ape.kept > 0 {
         tags = ape.tags;
@@ -520,10 +520,11 @@ pub fn parse_flac<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extra
         tags = std::mem::take(&mut walked.tags);
     } else if let Some((id3v2, checks)) = flac
         .id3v2()
-        .map(|t| (t, leading_id3v2_bytes(reader, file_len).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw))))
-        .filter(|(t, checks)| id3v2_not_empty(t, checks))
+        .map(|t| (t, taglib_checks(leading_id3v2_bytes(reader, file_len))))
+        .filter(|(t, (checks, taglib_tag))| id3v2_not_empty(taglib_tag.as_ref().unwrap_or(t), checks))
     {
-        extract_id3v2_tag_checked(id3v2, &mut tags, &mut id3_picture, Id3Lyrics::PropertyMap, &checks);
+        let (checks, taglib_tag) = checks;
+        extract_id3v2_tag_checked(taglib_tag.as_ref().unwrap_or(id3v2), &mut tags, &mut id3_picture, Id3Lyrics::PropertyMap, &checks);
     } else if let Some(props) = id3v1 {
         push_id3v1(props, &mut tags);
     }
@@ -686,8 +687,8 @@ pub fn parse_wav<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extrac
     let mut has_picture = false;
 
     // TagLib RIFF::WAV::File: ID3v2 if it is not empty, else RIFF INFO.
-    let checks = riff_id3_bytes(reader, file_len, false).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw));
-    if let Some(id3v2) = wav.id3v2().filter(|t| id3v2_not_empty(t, &checks)) {
+    let (checks, taglib_tag) = taglib_checks(riff_id3_bytes(reader, file_len, false));
+    if let Some(id3v2) = taglib_tag.as_ref().or(wav.id3v2()).filter(|t| id3v2_not_empty(t, &checks)) {
         extract_id3v2_tag_checked(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames, &checks);
     } else if let Some(info) = wav.riff_info() {
         extract_riff_info(info, &mut tags);
@@ -712,8 +713,8 @@ pub fn parse_aiff<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Extra
     let mut has_picture = false;
 
     // Match TagLib RIFF::AIFF::File: reads ID3v2 chunk only (AIFF NAME/AUTH text chunks are ignored by TagLib).
-    if let Some(id3v2) = aiff.id3v2() {
-        let checks = riff_id3_bytes(reader, file_len, true).map_or_else(InvolvedFrames::default, |raw| involved_frames(&raw));
+    let (checks, taglib_tag) = taglib_checks(riff_id3_bytes(reader, file_len, true));
+    if let Some(id3v2) = taglib_tag.as_ref().or(aiff.id3v2()).filter(|t| id3v2_not_empty(t, &checks)) {
         extract_id3v2_tag_checked(id3v2, &mut tags, &mut has_picture, Id3Lyrics::RawFrames, &checks);
     }
 
@@ -790,7 +791,7 @@ pub struct InvolvedFrames {
     pub tipl: Vec<Option<Vec<String>>>,
     /// `TMCL` frames in file order, likewise.
     pub tmcl: Vec<Option<Vec<String>>>,
-    /// An ID3v2.3 tag's date frames in file order, as TagLib's frame factory makes them, for [`taglib_v3_dates`].
+    /// An ID3v2.2 or ID3v2.3 tag's date frames in file order, as TagLib's frame factory makes them, for [`taglib_dates`].
     pub dates: Vec<DateFrame>,
     /// How many frames TagLib keeps (`ID3v2::Tag::parse`: not the zero-size ones): any makes the tag not empty
     /// (`ID3v2::Tag::isEmpty` looks at the frame list only; `lofty` may drop frames TagLib keeps).
@@ -798,6 +799,11 @@ pub struct InvolvedFrames {
     /// TagLib's parse ended early (a frame past the tag, or an invalid frame ID): it returns before
     /// `rebuildAggregateFrames`.
     pub stopped: bool,
+    /// The byte ranges (header included) of the frames TagLib keeps, in order.
+    pub kept: Vec<std::ops::Range<usize>>,
+    /// TagLib's frames are not all of the tag's: its parse stopped early, or an extended header put it off its frames
+    /// (`super::taglib_view` rebuilds the tag of `kept` then).
+    pub odd: bool,
 }
 
 /// An ID3v2.3 date frame as TagLib's `FrameFactory` makes it (`prepareFrameHeader`, `updateFrame`).
@@ -883,6 +889,15 @@ fn taglib_text_fields(body: &[u8]) -> Vec<String> {
     out
 }
 
+/// A raw ID3v2 tag as TagLib sees it: its [`InvolvedFrames`], and `lofty`'s tag of exactly TagLib's frames when they
+/// are not all of the tag's (`super::taglib_view`), to read in place of the file reader's.
+fn taglib_checks(raw: Option<Vec<u8>>) -> (InvolvedFrames, Option<Id3v2Tag>) {
+    let Some(raw) = raw else { return (InvolvedFrames::default(), None) };
+    let checks = involved_frames(&raw);
+    let tag = super::taglib_view(&raw, &checks).and_then(|b| super::lofty_id3v2(&b));
+    (checks, tag)
+}
+
 /// TagLib's `ID3v2::Tag::isEmpty` negated: any frame TagLib keeps, counted on the raw tag when it could be walked
 /// (`lofty` may drop a frame TagLib keeps: an ID3v2.3 `TDRC` with a month, an empty text frame), else `lofty`'s.
 pub fn id3v2_not_empty(tag: &Id3v2Tag, raw: &InvolvedFrames) -> bool {
@@ -901,22 +916,33 @@ pub fn involved_frames(raw: &[u8]) -> InvolvedFrames {
     if !(2..=4).contains(&version) || (flags & 0x80 != 0 && version < 4) {
         return out;
     }
+    // `ID3v2::Tag::parse` on the tag's body (`tagSize` bytes, fewer at the end of the file), positions here counted
+    // from the tag's start: the extended header (its flag in every version) is skipped by `SynchData::toUInt` of its
+    // first 4 bytes and nothing more (an ID3v2.3 one, whose size leaves out those 4 bytes, so lands short of the
+    // frames), when that fits; a footer (its flag in every version) comes off the end.
     let size = (usize::from(raw[6]) << 21) | (usize::from(raw[7]) << 14) | (usize::from(raw[8]) << 7) | usize::from(raw[9]);
-    let end = size.saturating_add(10).min(raw.len());
+    let mut end = size.saturating_add(10).min(raw.len());
     let mut pos = 10usize;
-    if flags & 0x40 != 0 && version >= 3 {
-        let Some(e) = raw.get(pos..pos + 4) else { return out };
-        pos += if version == 3 {
-            4 + u32::from_be_bytes([e[0], e[1], e[2], e[3]]) as usize
-        } else {
-            (usize::from(e[0] & 0x7f) << 21) | (usize::from(e[1] & 0x7f) << 14) | (usize::from(e[2] & 0x7f) << 7) | usize::from(e[3] & 0x7f)
-        };
+    if flags & 0x40 != 0 {
+        let ext = taglib_synch_to_uint(&raw[10..raw.len().min(14)]);
+        if ext <= end - 10 {
+            pos += ext;
+        }
+    }
+    if flags & 0x10 != 0 && end - 10 >= 10 {
+        end -= 10;
     }
     out.read = true;
     out.version = version;
+    out.odd = flags & 0x40 != 0;
     let hdr = if version == 2 { 6 } else { 10 };
+    // `while(frameDataPosition < frameDataLength - Header::size())`: more than 10 bytes left, whatever the frame
+    // header's size
     for _ in 0..super::MAX_CHUNKS {
-        let Some(h) = raw.get(pos..pos + hdr).filter(|_| pos + hdr <= end) else { break };
+        if pos + 10 >= end {
+            break;
+        }
+        let h = &raw[pos..pos + hdr];
         if h[0] == 0 {
             break;
         }
@@ -931,24 +957,27 @@ pub fn involved_frames(raw: &[u8]) -> InvolvedFrames {
                 h[9] & 0x4F != 0,
             ),
         };
-        // TagLib's `prepareFrameHeader`: a frame past the tag, or an ID of other than A-Z and 0-9 (an ID3v2.3 frame
-        // whose ID ends in NUL or a space is an iTunes ID3v2.2 one, its 3 characters checked), ends the parse
+        // TagLib's `prepareFrameHeader`: a frame past the tag, a data length indicator on a frame under 4 bytes, or
+        // an ID of other than A-Z and 0-9 (an ID3v2.3 frame whose ID ends in NUL or a space is an iTunes ID3v2.2 one,
+        // its 3 characters checked) ends the parse
         let itunes = version == 3 && matches!(h[3], 0 | b' ');
         let checked = if itunes { &id[..3] } else { id };
         let Some(body) = raw.get(pos + hdr..pos + hdr + fsize).filter(|_| pos + hdr + fsize <= end) else {
             out.stopped = true;
             break;
         };
-        if !checked.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+        if (version == 4 && h[9] & 0x01 != 0 && fsize < 4) || !checked.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
             out.stopped = true;
             break;
         }
+        let start = pos;
         pos += hdr + fsize;
         if fsize == 0 {
             // `parseFrames` drops a frame of size zero and goes on
             continue;
         }
         out.frames += 1;
+        out.kept.push(start..pos);
         let list = if matches!(id, b"TIPL" | b"IPLS" | b"IPL") {
             Some(&mut out.tipl)
         } else if id == b"TMCL" {
@@ -958,6 +987,11 @@ pub fn involved_frames(raw: &[u8]) -> InvolvedFrames {
         };
         if let Some(list) = list {
             list.push((!transformed).then(|| taglib_text_fields(body)));
+        }
+        if version == 2 && matches!(checked, b"TYE" | b"TRD") {
+            // ID3v2.2's `updateFrame`: `TYE` and `TRD` become `TDRC`; `TDA` and `TIM` are dropped as unknown frames
+            // under those names, so nothing is ever aggregated
+            out.dates.push(DateFrame::Tdrc(Some(taglib_text_fields(body))));
         }
         if version == 3 {
             // compressed or encrypted: an unknown frame under the ID it has by then (`updateFrame` not reached)
@@ -975,7 +1009,19 @@ pub fn involved_frames(raw: &[u8]) -> InvolvedFrames {
             out.dates.extend(frame);
         }
     }
+    out.odd |= out.stopped;
     out
+}
+
+/// TagLib's `SynchData::toUInt`: up to 4 bytes as a synchsafe integer, or, when one has its high bit set (software
+/// that wrote a plain integer), as a plain big-endian one.
+pub(crate) fn taglib_synch_to_uint(bytes: &[u8]) -> usize {
+    let bytes = &bytes[..bytes.len().min(4)];
+    if bytes.iter().any(|&b| b & 0x80 != 0) {
+        bytes.iter().fold(0usize, |acc, &b| (acc << 8) | usize::from(b))
+    } else {
+        bytes.iter().fold(0usize, |acc, &b| (acc << 7) | usize::from(b & 0x7f))
+    }
 }
 
 /// The text of an ID3v2 frame TagLib keeps as an unknown frame (`TDAT`, `TIME` in ID3v2.3), as
@@ -1001,8 +1047,9 @@ fn taglib_unknown_frame_text(data: &[u8]) -> Vec<u16> {
     text.into_iter().take_while(|&u| u != 0).collect()
 }
 
-/// The `DATE` values of an ID3v2.3 tag as TagLib 2 (deadc29) reads them, from the raw frames. `None` for another
-/// version, a tag the walker could not read, or a date frame it cannot decode: `lofty`'s frames are used then.
+/// The `DATE` values of an ID3v2.2 or ID3v2.3 tag as TagLib 2 (deadc29) reads them, from the raw frames. `None` for
+/// an ID3v2.4 tag or one the walker could not read: `lofty`'s frames are used then. ID3v2.2: `TYE` and `TRD`, never
+/// aggregated (`TDA` and `TIM` are dropped, not renamed); ID3v2.3:
 /// - `FrameFactory::updateFrame`: `TYER` becomes `TDRC`, an ID3v2.4 `TDRC` frame stays, and `TDAT` and `TIME`
 ///   are kept as unknown frames, none of them a property.
 /// - `FrameFactory::rebuildAggregateFrames`: with exactly one `TDRC` frame, holding one field of 4 characters,
@@ -1012,8 +1059,8 @@ fn taglib_unknown_frame_text(data: &[u8]) -> Vec<u16> {
 ///
 /// `lofty` drops an ID3v2.3 tag's `TDRC` frame that has a month (`construct_tdrc_from_v3`): a v2.3 tag with
 /// `TDRC` `2002-12-16` and no `TYER` had no date. TagLib's date is `2002-12-16`.
-pub fn taglib_v3_dates(raw: &InvolvedFrames) -> Option<Vec<String>> {
-    if !raw.read || raw.version != 3 {
+pub fn taglib_dates(raw: &InvolvedFrames) -> Option<Vec<String>> {
+    if !raw.read || !matches!(raw.version, 2 | 3) {
         return None;
     }
     let mut tdrc: Vec<Option<Vec<String>>> = Vec::new();
@@ -1108,8 +1155,8 @@ pub fn extract_id3v2_tag(tag: &Id3v2Tag, tags: &mut RawTags, has_picture: &mut b
 /// [`extract_id3v2_tag`], with the involved-people frames from [`involved_frames`] on the tag's raw bytes.
 pub fn extract_id3v2_tag_checked(tag: &Id3v2Tag, tags: &mut RawTags, has_picture: &mut bool, lyrics: Id3Lyrics, involved: &InvolvedFrames) {
     let raw_involved = involved.usable();
-    // An ID3v2.3 tag's dates come from the raw frames, all of them (`lofty`'s `TDRC`, `TDAT`, `TIME` are left out).
-    let raw_dates = taglib_v3_dates(involved);
+    // An ID3v2.2 or ID3v2.3 tag's dates come from the raw frames, all of them (`lofty`'s are left out).
+    let raw_dates = taglib_dates(involved);
     let mut involved_done = false;
     let involved_count = involved.tipl.len() + involved.tmcl.len();
     let mut tyer: Option<String> = None;
@@ -1410,17 +1457,27 @@ pub fn extract_vorbis_comments(vc: &VorbisComments, tags: &mut RawTags, has_pict
 ///
 /// Read with `implicit_conversions(false)`: `gnre` comes as it is.
 pub fn extract_mp4_ilst(ilst: &Ilst, tags: &mut RawTags, has_picture: &mut bool) {
-    // TagLib's `MP4::Tag::addItem` keeps the first item of a name, and `ItemFactory::parseGnre` names `gnre`
-    // `©gen` (`mp4tag.cpp`, `mp4itemfactory.cpp`): the first of the two that TagLib takes is the genre.
-    let mut genre_taken = false;
+    // TagLib's `MP4::Tag::addItem` keeps the first item of each name (go-taglib's raw atoms come from the same item
+    // map), `ItemFactory::parseGnre` names `gnre` `©gen`, and a freeform item is named `----:<mean>:<name>`
+    // (`mp4tag.cpp`, `mp4itemfactory.cpp`). An atom that gives nothing here is taken as one TagLib makes no item of.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let count = |tags: &RawTags| tags.values().map(Vec::len).sum::<usize>();
     for atom in ilst {
-        match atom.ident() {
-            AtomIdent::Fourcc(fourcc) if fourcc == b"gnre" || fourcc == b"\xa9gen" => {
-                if !genre_taken {
-                    genre_taken = extract_mp4_genre(fourcc, atom.data(), tags);
-                }
+        let name = match atom.ident() {
+            AtomIdent::Fourcc([b'g', b'n', b'r', b'e']) => "\u{a9}gen".to_string(),
+            AtomIdent::Fourcc(fourcc) => fourcc.iter().map(|&b| char::from(b)).collect(),
+            AtomIdent::Freeform { mean, name } => format!("----:{mean}:{name}"),
+        };
+        if seen.contains(&name) {
+            continue;
+        }
+        let before = (count(tags), *has_picture);
+        let taken = match atom.ident() {
+            AtomIdent::Fourcc(fourcc) if fourcc == b"gnre" || fourcc == b"\xa9gen" => extract_mp4_genre(fourcc, atom.data(), tags),
+            AtomIdent::Fourcc(fourcc) => {
+                extract_mp4_fourcc(fourcc, atom.data(), tags, has_picture);
+                (count(tags), *has_picture) != before
             }
-            AtomIdent::Fourcc(fourcc) => extract_mp4_fourcc(fourcc, atom.data(), tags, has_picture),
             AtomIdent::Freeform { mean, name } => {
                 let mean_lower = mean.to_lowercase();
                 let name_lower = name.to_lowercase();
@@ -1438,7 +1495,11 @@ pub fn extract_mp4_ilst(ilst: &Ilst, tags: &mut RawTags, has_picture: &mut bool)
                         }
                     }
                 }
+                count(tags) != before.0
             }
+        };
+        if taken {
+            seen.insert(name);
         }
     }
 }

@@ -2698,3 +2698,80 @@ fn dff_audio_properties_stay_within_what_go_taglib_reports() {
     let p = with(u32::MAX, 1000, 1000);
     assert!(p.bit_rate >= 0, "{p:?}");
 }
+
+// ============================================================================
+// #81's review nits: TagLib's frame loop, ID3v2.2 dates, negative ID3v1 years, MP4 item names, DFF limits
+// ============================================================================
+
+/// An ID3v2.2 frame: a 3-character ID and a 3-byte size.
+fn frame22(id: &[u8; 3], body: &[u8]) -> Vec<u8> {
+    let n = body.len() as u32;
+    [id.to_vec(), vec![(n >> 16) as u8, (n >> 8) as u8, n as u8], body.to_vec()].concat()
+}
+
+#[test]
+fn id3v22_dates_are_the_year_only_and_a_negative_id3v1_year_stays_negative() {
+    // ID3v2.2's updateFrame drops TDA and TIM without renaming them: TYE alone, never aggregated
+    let frames = [frame22(b"TT2", b"\0Dated"), frame22(b"TYE", b"\x002002"), frame22(b"TDA", b"\x001612"), frame22(b"TIM", b"\x001030")].concat();
+    let tag = [b"ID3\x02\x00\x00".to_vec(), syncsafe(frames.len() as u32).to_vec(), frames].concat();
+    let info = read(&[tag, mpeg_frames(20)].concat(), "mp3");
+    assert_eq!(info.tags.get("tdrc").cloned().unwrap_or_default(), vec!["2002"], "{:?}", info.tags);
+    // TagLib writes the year with String::number(int)
+    let t = read(&[mpeg_frames(20), id3v1_raw(b"Negative", b"-5\0\0", b"", None, 255)].concat(), "mp3").tags;
+    assert_eq!(t["date"], vec!["-5"]);
+}
+
+#[test]
+fn the_frame_loop_is_taglibs_on_odd_tags() {
+    // An ID3v2.3 extended header: TagLib skips SynchData::toUInt of its first 4 bytes (6), not the 10 it takes, lands
+    // on the header's zero padding size and stops: no frame, an empty tag, so the ID3v1 tag is read
+    let ext = [0u8, 0, 0, 6, 0, 0, 0, 0, 0, 0];
+    let frames = [ext.to_vec(), text23(b"TIT2", "Hidden"), text23(b"TYER", "2002")].concat();
+    let tag = [b"ID3\x03\x00\x40".to_vec(), syncsafe(frames.len() as u32).to_vec(), frames].concat();
+    let t = read(&[tag.clone(), mpeg_frames(20), id3v1("From V1", 255)].concat(), "mp3").tags;
+    assert_eq!(t.get("title"), Some(&vec!["From V1".to_string()]), "{t:?}");
+    assert!(!t.contains_key("tit2") && !t.contains_key("tdrc"), "{t:?}");
+    let t = read(&dsf(2_822_400, Some(&tag)), "dsf").tags;
+    assert!(!t.contains_key("tit2"), "{t:?}");
+    // fewer than 11 bytes left ends the loop (not a stop): the date is still aggregated
+    let frames = [text23(b"TYER", "2002"), text23(b"TDAT", "1612"), vec![b'X'; 10]].concat();
+    let tag = [b"ID3\x03\x00\x00".to_vec(), syncsafe(frames.len() as u32).to_vec(), frames].concat();
+    let t = read(&[tag, mpeg_frames(20)].concat(), "mp3").tags;
+    assert_eq!(t.get("tdrc"), Some(&vec!["2002-12-16".to_string()]), "{t:?}");
+    // an ID3v2.4 frame with a data length indicator and under 4 bytes ends TagLib's parse: no date aggregated in a v2.3
+    // tag is not at stake here, so check the frame count instead: a tag whose first frame is that one is empty
+    let bad = [b"TXXX".to_vec(), syncsafe(2).to_vec(), vec![0, 0x01], vec![0, 0]].concat();
+    let frames = [bad, text(b"TIT2", &["After"])].concat();
+    let tag = [b"ID3\x04\x00\x00".to_vec(), syncsafe(frames.len() as u32).to_vec(), frames].concat();
+    let t = read(&[tag, mpeg_frames(20), id3v1("From V1", 255)].concat(), "mp3").tags;
+    assert_eq!(t.get("title"), Some(&vec!["From V1".to_string()]), "{t:?}");
+}
+
+#[test]
+fn an_mp4_keeps_the_first_item_of_each_name_and_reads_a_typed_gnre() {
+    let typed_gnre = mp4_item(b"gnre", 21, &30u16.to_be_bytes());
+    let info = read(&m4a_with_ilst(&[typed_gnre]), "m4a");
+    assert_eq!(info.tags.get("\u{a9}gen"), Some(&vec!["Jazz-Funk".to_string()]), "{:?}", info.tags);
+    let freeform = |v: &str| {
+        let mean = atom(b"mean", &[vec![0u8; 4], b"com.apple.iTunes".to_vec()].concat());
+        let name = atom(b"name", &[vec![0u8; 4], b"MOOD".to_vec()].concat());
+        let data = atom(b"data", &[1u32.to_be_bytes().to_vec(), vec![0u8; 4], v.as_bytes().to_vec()].concat());
+        atom(b"----", &[mean, name, data].concat())
+    };
+    let items = [mp4_item(b"\xa9nam", 1, b"First"), mp4_item(b"\xa9nam", 1, b"Second"), freeform("Calm"), freeform("Wild")];
+    let t = read(&m4a_with_ilst(&items), "m4a").tags;
+    assert_eq!(t.get("\u{a9}nam"), Some(&vec!["First".to_string()]), "{t:?}");
+    assert_eq!(t.get("mood"), Some(&vec!["Calm".to_string()]), "{t:?}");
+}
+
+#[test]
+fn a_dff_over_the_chunk_budget_or_with_a_huge_chunk_is_refused() {
+    // 2^20 empty chunks after PROP: the budget, not the file's end, stops the walk
+    let many: Vec<u8> = (0..(1usize << 20)).flat_map(|_| dff_chunk(b"COMT", &[])).collect();
+    let err = try_read(&dff_of(&[], &[many], false), "dff").unwrap_err();
+    assert!(err.contains("more than"), "{err}");
+    // a chunk whose size is u64::MAX: larger than the file, no overflow
+    let huge = [b"COMT".to_vec(), u64::MAX.to_be_bytes().to_vec()].concat();
+    let err = try_read(&dff_of(&[], &[huge], false), "dff").unwrap_err();
+    assert!(err.contains("larger than"), "{err}");
+}

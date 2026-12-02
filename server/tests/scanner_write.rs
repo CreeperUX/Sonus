@@ -1195,11 +1195,8 @@ fn refused_targets_leave_the_copy_byte_for_byte() {
     let elsewhere = s.dir.join("elsewhere");
     fs::create_dir_all(&elsewhere).unwrap();
     let dotted = format!("{}/Ann/../Bob", music);
-    let cases: Vec<(String, &str)> = vec![
-        (elsewhere.to_string_lossy().into_owned(), "not inside the library's folder"),
-        (dotted, "no '.' or '..'"),
-        (String::new(), "give the folder as Navidrome takes it"),
-    ];
+    let cases: Vec<(String, &str)> =
+        vec![(elsewhere.to_string_lossy().into_owned(), "not inside the library's folder"), (dotted, "no '.' or '..'"), (String::new(), "--target is empty")];
     for (target, want) in &cases {
         let err = cli(&["--db", &db, "--music", &music, "--target", target]).unwrap_err();
         assert!(err.contains(want), "{target:?}: {err}");
@@ -1258,5 +1255,249 @@ fn a_gc_step_that_fails_in_a_scan_takes_the_steps_before_it_back() {
     assert!(err.contains("GC"), "{err}");
     assert_eq!(read::<i64>(db, "SELECT count(*) FROM album WHERE id = 'al-empty'"), 1, "the album purge went back with the failing step");
     assert_eq!(read::<i64>(db, "SELECT count(*) FROM annotation WHERE item_id = 'al-gone'"), 1);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+// ============================================================================
+// Phase 4: playlist files (step 7d, decision 4)
+// ============================================================================
+
+const SMART_NSP: &str = r#"{
+  // loved and recent
+  "name": "Smart", "comment": "from a file", "public": true,
+  "all": [{"inTheLast": {"dateAdded": 30}}, {"is": {"loved": "true"}}],
+  /* newest first */ "sort": "dateAdded", "order": "desc", "limit": 50
+}"#;
+
+/// The setup's library with its user made an admin and two playlist files in `Lists`: an `.m3u` (a name of its own, a
+/// relative and an absolute entry, a missing one) and an `.nsp`.
+fn setup_playlists(name: &str) -> Setup {
+    let s = setup(name);
+    exec(&s.copy, "UPDATE user SET is_admin = 1 WHERE id = 'u1'");
+    let abs = s.music.join("Bob").join("Second").join("01 - Three.mp3");
+    let m3u = format!("#EXTM3U\n#PLAYLIST:Road Mix\n../Ann/First/01 - One.mp3\n{}\n../Ann/First/09 - Gone.mp3\n", abs.display());
+    put(&s.music, "Lists/mix.m3u", m3u.as_bytes());
+    put(&s.music, "Lists/smart.nsp", SMART_NSP.as_bytes());
+    s
+}
+
+/// The titles of a playlist's tracks, in its order.
+fn playlist_titles(db: &Path, file: &str) -> String {
+    read::<Option<String>>(
+        db,
+        &format!(
+            "SELECT group_concat(title, ',') FROM (SELECT m.title FROM playlist_tracks pt JOIN media_file m ON m.id = pt.media_file_id
+             JOIN playlist p ON p.id = pt.playlist_id WHERE p.path LIKE '%{file}' ORDER BY pt.id)"
+        ),
+    )
+    .unwrap_or_default()
+}
+
+#[test]
+fn phase_4_imports_playlist_files_for_the_first_admin() {
+    let s = setup_playlists("pl-import");
+    let r = scan(&s);
+    assert_eq!((r.playlists.refreshed, r.playlists.written, r.playlists.failed.len(), r.playlists.deferred), (2, 2, 0, false), "{:?}", r.playlists);
+    let db = &s.copy;
+    assert_eq!(
+        read::<String>(
+            db,
+            "SELECT name || '|' || comment || '|' || owner_id || '|' || sync || '|' || public || '|' || song_count FROM playlist WHERE path LIKE '%mix.m3u'"
+        ),
+        "Road Mix|Auto-imported from 'mix.m3u'|u1|1|0|2"
+    );
+    assert_eq!(playlist_titles(db, "mix.m3u"), "One,Three", "the missing entry left out, the absolute one found");
+    // Go's refreshCounters reads the sum into a float32
+    let sum: f64 = read(db, "SELECT sum(duration) FROM media_file WHERE title IN ('One', 'Three')");
+    assert_eq!(read::<f64>(db, "SELECT duration FROM playlist WHERE path LIKE '%mix.m3u'"), f64::from(sum as f32));
+    assert_eq!(
+        read::<String>(db, "SELECT name || '|' || comment || '|' || public || '|' || song_count FROM playlist WHERE path LIKE '%smart.nsp'"),
+        "Smart|from a file|1|0"
+    );
+    assert_eq!(
+        read::<String>(db, "SELECT CAST(rules AS TEXT) FROM playlist WHERE path LIKE '%smart.nsp'"),
+        r#"{"all":[{"inTheLast":{"dateAdded":30}},{"is":{"loved":true}}],"sort":"dateAdded","order":"desc","limit":50}"#
+    );
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM artwork_queue WHERE item_kind = 'pl' AND item_id IN (SELECT id FROM playlist)"), 2);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn phase_4_reimports_an_m3u_keeping_what_users_changed_and_skips_an_unchanged_nsp_or_a_playlist_not_synced() {
+    let s = setup_playlists("pl-again");
+    scan(&s);
+    let db = &s.copy;
+    let smart_at: String = read(db, "SELECT updated_at FROM playlist WHERE path LIKE '%smart.nsp'");
+    let mix_at: String = read(db, "SELECT updated_at FROM playlist WHERE path LIKE '%mix.m3u'");
+    exec(db, "UPDATE playlist SET name = 'Mine', comment = 'my words', public = 1 WHERE path LIKE '%mix.m3u'");
+    put(&s.music, "Lists/mix.m3u", b"#PLAYLIST:Renamed In File\n../Bob/Second/01 - Three.mp3\n");
+    // a full scan touches every folder: the .m3u is read again, the .nsp only when its content changed
+    let r = scan(&s);
+    assert_eq!((r.playlists.refreshed, r.playlists.written), (2, 1), "{:?}", r.playlists);
+    assert_eq!(
+        read::<String>(db, "SELECT name || '|' || comment || '|' || public || '|' || song_count FROM playlist WHERE path LIKE '%mix.m3u'"),
+        "Mine|my words|1|1",
+        "the user's name, comment and visibility kept; the tracks replaced"
+    );
+    assert_eq!(playlist_titles(db, "mix.m3u"), "Three");
+    assert_ne!(read::<String>(db, "SELECT updated_at FROM playlist WHERE path LIKE '%mix.m3u'"), mix_at);
+    assert_eq!(read::<String>(db, "SELECT updated_at FROM playlist WHERE path LIKE '%smart.nsp'"), smart_at, "unchanged: skipped");
+    // sync turned off: the file is left alone
+    exec(db, "UPDATE playlist SET sync = 0 WHERE path LIKE '%mix.m3u'");
+    put(&s.music, "Lists/mix.m3u", b"../Ann/First/02 - Two.mp3\n");
+    let r = scan(&s);
+    assert_eq!((r.playlists.refreshed, r.playlists.written), (2, 0), "{:?}", r.playlists);
+    assert_eq!(playlist_titles(db, "mix.m3u"), "Three");
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn without_an_admin_phase_4_waits_and_the_next_scan_takes_every_folder() {
+    let s = setup_playlists("pl-no-admin");
+    let db = &s.copy;
+    exec(db, "UPDATE user SET is_admin = 0");
+    let r = scan(&s);
+    assert!(r.playlists.deferred);
+    assert_eq!(r.playlists.refreshed, 0);
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM playlist"), 0);
+    assert_eq!(read::<String>(db, "SELECT value FROM property WHERE id = 'PlaylistsImportPending'"), "1");
+    // an admin now: a quick scan that finds no folder changed still imports them all, and clears the flag
+    exec(db, "UPDATE user SET is_admin = 1");
+    let r = scan_with(&s, false, &[], &ScannerConfig::default());
+    assert_eq!(r.folders_scanned, 0);
+    assert_eq!((r.playlists.refreshed, r.playlists.deferred), (2, false));
+    assert_eq!(read::<i64>(db, "SELECT count(*) FROM property WHERE id = 'PlaylistsImportPending'"), 0);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+#[test]
+fn with_auto_import_off_phase_4_does_nothing() {
+    let s = setup_playlists("pl-off");
+    let cfg = ScannerConfig { auto_import_playlists: false, ..ScannerConfig::default() };
+    let r = scan_with(&s, true, &[], &cfg);
+    assert_eq!((r.playlists.refreshed, r.playlists.deferred), (0, false));
+    assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM playlist"), 0);
+    assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM property WHERE id = 'PlaylistsImportPending'"), 0);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// Each scan draws new playlist ids (Go's are random too): the comparison keys a playlist, its tracks and its artwork
+/// by the file's path, so two scans of the same files agree.
+#[test]
+fn two_imports_of_the_same_playlists_compare_equal_whatever_ids_they_drew() {
+    let s = setup_playlists("pl-compare");
+    let other = s.dir.join("copies").join("other.db");
+    make_copy(&s.source, &other).unwrap();
+    exec(&other, "UPDATE user SET is_admin = 1 WHERE id = 'u1'");
+    scan(&s);
+    let second = Setup { dir: s.dir.clone(), music: s.music.clone(), source: s.source.clone(), copy: other.clone() };
+    scan(&second);
+    assert_ne!(
+        read::<String>(&s.copy, "SELECT id FROM playlist WHERE path LIKE '%mix.m3u'"),
+        read::<String>(&other, "SELECT id FROM playlist WHERE path LIKE '%mix.m3u'")
+    );
+    let r = compare_copies(&s.source, &s.copy, &other, Mode::Pair).unwrap();
+    assert_eq!(r.total_differences(), 0, "{:#?}", r.diffs);
+    // an entry pointing at another track (new in both copies, so its id alone says nothing) is a difference
+    exec(
+        &other,
+        "UPDATE playlist_tracks SET media_file_id = (SELECT id FROM media_file WHERE title = 'Two')
+         WHERE id = 1 AND playlist_id = (SELECT id FROM playlist WHERE path LIKE '%mix.m3u')",
+    );
+    let r = compare_copies(&s.source, &s.copy, &other, Mode::Pair).unwrap();
+    assert!(r.tables.iter().any(|t| t.table == "playlist_tracks" && t.only_left == 1 && t.only_right == 1), "{:#?}", r.tables);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+// ---------------------------------------------------------------- untrusted playlist files
+
+/// The setup's library, its user an admin, with `Lists/<name>` holding `bytes`.
+fn setup_one_playlist(name: &str, file: &str, bytes: &[u8]) -> Setup {
+    let s = setup(name);
+    exec(&s.copy, "UPDATE user SET is_admin = 1 WHERE id = 'u1'");
+    put(&s.music, &format!("Lists/{file}"), bytes);
+    s
+}
+
+/// Entries that lead out of the library, or are URLs, add nothing: entries are only looked up in the database.
+#[test]
+fn playlist_entries_outside_the_library_add_no_tracks() {
+    let s = setup("pl-outside");
+    exec(&s.copy, "UPDATE user SET is_admin = 1 WHERE id = 'u1'");
+    // a real file beside the library, which an entry names in three ways
+    put(&s.dir, "outside/x.mp3", &mp3("Outside", "Eve", "Far", "1"));
+    let abs = s.dir.join("outside").join("x.mp3");
+    let url = format!("file://{}", abs.to_string_lossy().replace('\\', "/"));
+    let m3u =
+        format!("../../outside/x.mp3\n{}\n{url}\nhttp://example.invalid/x.mp3\nhttps://example.invalid/y.mp3\n../Ann/First/01 - One.mp3\n", abs.display());
+    put(&s.music, "Lists/mix.m3u", m3u.as_bytes());
+    let r = scan(&s);
+    assert_eq!((r.playlists.refreshed, r.playlists.failed.len()), (1, 0), "{:?}", r.playlists);
+    assert_eq!(playlist_titles(&s.copy, "mix.m3u"), "One");
+    assert_eq!(read::<i64>(&s.copy, "SELECT count(*) FROM media_file WHERE title = 'Outside'"), 0);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// A file past the limit is read up to its last whole line in it, and the report says so.
+#[test]
+fn an_m3u_past_the_limit_is_read_up_to_it_and_listed() {
+    let mut m3u = b"../Ann/First/01 - One.mp3\n".to_vec();
+    let filler = format!("#{}\n", "x".repeat(1023));
+    while m3u.len() < 17 * 1024 * 1024 {
+        m3u.extend_from_slice(filler.as_bytes());
+    }
+    m3u.extend_from_slice(b"../Ann/First/02 - Two.mp3\n");
+    let s = setup_one_playlist("pl-big", "big.m3u", &m3u);
+    let r = scan(&s);
+    assert_eq!(r.playlists.refreshed, 1);
+    assert_eq!(playlist_titles(&s.copy, "big.m3u"), "One", "the entry past the limit is not read");
+    assert!(r.differs_from_go.iter().any(|d| d.contains("big.m3u") && d.contains("larger than 16 MiB")), "{:?}", r.differs_from_go);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// A link to a device, or a FIFO, named like a playlist: not opened (a scan never blocks on one or reads one without
+/// end), listed; nor a link out of the library; a link to a huge file in it is read up to the limit.
+#[cfg(unix)]
+#[test]
+fn a_playlist_that_is_a_device_a_fifo_or_a_huge_file_does_not_hold_the_scan() {
+    let s = setup_one_playlist("pl-special", "ok.m3u", b"../Ann/First/01 - One.mp3\n");
+    let lists = s.music.join("Lists");
+    std::os::unix::fs::symlink("/dev/zero", lists.join("zero.m3u")).unwrap();
+    let fifo = std::ffi::CString::new(lists.join("fifo.nsp").to_string_lossy().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+    fs::create_dir_all(s.music.join("Data")).unwrap();
+    fs::File::create(s.music.join("Data/huge.bin")).unwrap().set_len(1 << 30).unwrap();
+    std::os::unix::fs::symlink("../Data/huge.bin", lists.join("huge.m3u")).unwrap();
+    put(&s.dir, "outside/out.m3u", b"../Ann/First/01 - One.mp3\n");
+    std::os::unix::fs::symlink(s.dir.join("outside/out.m3u"), lists.join("out.m3u")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let s2 = Setup { dir: s.dir.clone(), music: s.music.clone(), source: s.source.clone(), copy: s.copy.clone() };
+    std::thread::spawn(move || tx.send(scan(&s2)).unwrap());
+    let r = rx.recv_timeout(std::time::Duration::from_secs(120)).expect("the scan finished");
+    let failed: Vec<&str> = r.playlists.failed.iter().map(|(p, _)| p.rsplit('/').next().unwrap()).collect();
+    assert!(failed.contains(&"zero.m3u") && failed.contains(&"fifo.nsp") && failed.contains(&"out.m3u"), "{:?}", r.playlists);
+    assert!(r.differs_from_go.iter().any(|d| d.contains("out.m3u") && d.contains("out of the music folder")), "{:?}", r.differs_from_go);
+    assert!(r.differs_from_go.iter().any(|d| d.contains("zero.m3u") && d.contains("not a regular file")), "{:?}", r.differs_from_go);
+    assert!(r.differs_from_go.iter().any(|d| d.contains("huge.m3u") && d.contains("larger than")), "{:?}", r.differs_from_go);
+    // the ordinary one and the huge one (zeros: one line of 64 KiB and more, so no entry) are imported
+    assert_eq!(playlist_titles(&s.copy, "ok.m3u"), "One");
+    assert_eq!(read::<i64>(&s.copy, "SELECT song_count FROM playlist WHERE path LIKE '%huge.m3u'"), 0);
+    fs::remove_dir_all(&s.dir).ok();
+}
+
+/// With the library scanned from elsewhere (`--allow-other-music`), the playlist files are read under the music folder
+/// scanned, never under the library's path in the database, which is still the stored path.
+#[test]
+fn playlists_are_read_under_the_music_folder_scanned() {
+    let s = setup_one_playlist("pl-other", "mix.m3u", b"../Ann/First/02 - Two.mp3\n");
+    // the library's path in the database: another folder, with another mix.m3u
+    let elsewhere = s.dir.join("elsewhere");
+    put(&elsewhere, "Lists/mix.m3u", b"../Ann/First/01 - One.mp3\n");
+    exec(&s.copy, &format!("UPDATE library SET path = '{}'", elsewhere.to_string_lossy().replace('\'', "''")));
+    let r = scan(&s);
+    assert_eq!((r.playlists.refreshed, r.playlists.failed.len()), (1, 0), "{:?}", r.playlists);
+    assert_eq!(playlist_titles(&s.copy, "mix.m3u"), "Two", "read under the music folder scanned");
+    let stored: String = read(&s.copy, "SELECT path FROM playlist WHERE path LIKE '%mix.m3u'");
+    assert!(Path::new(&stored).starts_with(&elsewhere), "stored as Go has it: {stored}");
     fs::remove_dir_all(&s.dir).ok();
 }

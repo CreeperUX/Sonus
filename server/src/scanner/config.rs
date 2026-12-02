@@ -55,7 +55,24 @@ pub struct ScannerConfig {
     pub artist_art_priority: String,
     /// `PlaylistsPath`: where playlists count in a folder (empty: everywhere, the default).
     pub playlists_path: String,
+    /// `AutoImportPlaylists`: phase 4 imports the playlist files (the default).
+    pub auto_import_playlists: bool,
+    /// `DefaultPlaylistPublicVisibility`: an imported playlist is public (off by default).
+    pub default_playlist_public: bool,
+    /// `EnableM3UExternalAlbumArt`: an `#EXTALBUMARTURL` that is an http(s) URL is kept (off by default; off too when
+    /// `EnableExternalServices` is).
+    pub m3u_external_album_art: bool,
+    /// `EnableExternalServices` (on by default): off turns `EnableM3UExternalAlbumArt` off (`disableExternalServices`).
+    pub external_services: bool,
+    /// `Scanner.WatcherWait` as written, in nanoseconds: the folder watcher's quiet time before it scans
+    /// ([`Self::watcher_wait`]).
+    pub watcher_wait_ns: i64,
+    /// `DevSelectiveWatcher` (on by default): the watcher scans the folders that changed; off, the whole library.
+    pub dev_selective_watcher: bool,
 }
+
+/// Go's `consts.DefaultWatcherWait`.
+pub const DEFAULT_WATCHER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Default for ScannerConfig {
     fn default() -> Self {
@@ -75,6 +92,12 @@ impl Default for ScannerConfig {
             purge_missing: "never".to_string(),
             artist_art_priority: "artist.*, album/artist.*, external".to_string(),
             playlists_path: String::new(),
+            auto_import_playlists: true,
+            default_playlist_public: false,
+            m3u_external_album_art: false,
+            external_services: true,
+            watcher_wait_ns: DEFAULT_WATCHER_WAIT.as_nanos() as i64,
+            dev_selective_watcher: true,
         }
     }
 }
@@ -114,7 +137,7 @@ impl ScannerConfig {
                 "{key} is set but empty: Navidrome takes an empty variable as unset and uses the config file's value; unset it, or give it a value"
             ));
         }
-        cfg.apply_env(env);
+        cfg.apply_env(env)?;
         Ok(cfg)
     }
 
@@ -187,6 +210,30 @@ impl ScannerConfig {
         if let Some(v) = get_str("playlistspath").or_else(|| get_str("nd_playlistspath")) {
             self.playlists_path = v;
         }
+        if let Some(v) = get_bool("autoimportplaylists").or_else(|| get_bool("nd_autoimportplaylists")) {
+            self.auto_import_playlists = v;
+        }
+        if let Some(v) = get_bool("defaultplaylistpublicvisibility").or_else(|| get_bool("nd_defaultplaylistpublicvisibility")) {
+            self.default_playlist_public = v;
+        }
+        if let Some(v) = get_bool("enablem3uexternalalbumart").or_else(|| get_bool("nd_enablem3uexternalalbumart")) {
+            self.m3u_external_album_art = v;
+        }
+        if let Some(v) = get_bool("enableexternalservices").or_else(|| get_bool("nd_enableexternalservices")) {
+            self.external_services = v;
+        }
+        // viper's decode: a string through `time.ParseDuration` (Navidrome stops on an error), a number as nanoseconds
+        if let Some(v) = flat.get("scanner.watcherwait").or_else(|| flat.get("nd_scanner_watcherwait")) {
+            self.watcher_wait_ns = match v {
+                toml::Value::String(s) => go_duration(s).map_err(|e| format!("{}: Scanner.WatcherWait: {e}", path.display()))?,
+                toml::Value::Integer(i) => *i,
+                toml::Value::Float(f) => *f as i64,
+                _ => return Err(format!("{}: Scanner.WatcherWait is not a duration", path.display())),
+            };
+        }
+        if let Some(v) = get_bool("devselectivewatcher").or_else(|| get_bool("nd_devselectivewatcher")) {
+            self.dev_selective_watcher = v;
+        }
 
         // `[Tags.<name>]` table overrides
         for (key, val) in &table {
@@ -238,12 +285,18 @@ impl ScannerConfig {
             ("Subsonic.AppendSubtitle", self.append_subtitle.to_string()),
             ("ArtistArtPriority", format!("{:?}", self.artist_art_priority)),
             ("PlaylistsPath", format!("{:?}", self.playlists_path)),
+            ("AutoImportPlaylists", self.auto_import_playlists.to_string()),
+            ("DefaultPlaylistPublicVisibility", self.default_playlist_public.to_string()),
+            ("EnableM3UExternalAlbumArt", self.m3u_external_album_art.to_string()),
+            ("EnableExternalServices", self.external_services.to_string()),
+            ("Scanner.WatcherWait", super::criteria::duration_string(self.watcher_wait().as_nanos() as i64)),
+            ("DevSelectiveWatcher", self.dev_selective_watcher.to_string()),
             ("Tags", format!("{{{tags}}}")),
         ]
     }
 
-    /// Applies `ND_*` environment variable overrides.
-    pub fn apply_env(&mut self, env: &dyn Fn(&str) -> Option<String>) {
+    /// Applies `ND_*` environment variable overrides. A value Navidrome would not start with is refused.
+    pub fn apply_env(&mut self, env: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
         if let Some(v) = env("ND_PID_TRACK").filter(|s| !s.is_empty()) {
             self.pid_track = v;
         }
@@ -283,6 +336,37 @@ impl ScannerConfig {
         if let Some(v) = env("ND_PLAYLISTSPATH") {
             self.playlists_path = v;
         }
+        if let Some(v) = env("ND_AUTOIMPORTPLAYLISTS").and_then(|s| parse_bool_loose(&s)) {
+            self.auto_import_playlists = v;
+        }
+        if let Some(v) = env("ND_DEFAULTPLAYLISTPUBLICVISIBILITY").and_then(|s| parse_bool_loose(&s)) {
+            self.default_playlist_public = v;
+        }
+        if let Some(v) = env("ND_ENABLEM3UEXTERNALALBUMART").and_then(|s| parse_bool_loose(&s)) {
+            self.m3u_external_album_art = v;
+        }
+        if let Some(v) = env("ND_ENABLEEXTERNALSERVICES").and_then(|s| parse_bool_loose(&s)) {
+            self.external_services = v;
+        }
+        if let Some(v) = env("ND_SCANNER_WATCHERWAIT") {
+            self.watcher_wait_ns = go_duration(&v).map_err(|e| format!("ND_SCANNER_WATCHERWAIT: {e}"))?;
+        }
+        if let Some(v) = env("ND_DEVSELECTIVEWATCHER").and_then(|s| parse_bool_loose(&s)) {
+            self.dev_selective_watcher = v;
+        }
+        Ok(())
+    }
+
+    /// `Scanner.WatcherWait` as Navidrome takes it: a negative one is the default (`durationNonNegativeOrDefault`);
+    /// zero turns the watcher off.
+    pub fn watcher_wait(&self) -> std::time::Duration {
+        u64::try_from(self.watcher_wait_ns).map_or(DEFAULT_WATCHER_WAIT, std::time::Duration::from_nanos)
+    }
+
+    /// Whether an http(s) `#EXTALBUMARTURL` is kept (`EnableM3UExternalAlbumArt`, which `disableExternalServices`
+    /// turns off with the external services).
+    pub fn m3u_external_art(&self) -> bool {
+        self.m3u_external_album_art && self.external_services
     }
 }
 
@@ -301,7 +385,18 @@ const ENV_KEYS: &[&str] = &[
     "ND_SCANNER_PURGEMISSING",
     "ND_ARTISTARTPRIORITY",
     "ND_PLAYLISTSPATH",
+    "ND_AUTOIMPORTPLAYLISTS",
+    "ND_DEFAULTPLAYLISTPUBLICVISIBILITY",
+    "ND_ENABLEM3UEXTERNALALBUMART",
+    "ND_ENABLEEXTERNALSERVICES",
+    "ND_SCANNER_WATCHERWAIT",
+    "ND_DEVSELECTIVEWATCHER",
 ];
+
+/// `time.ParseDuration`, as viper's `StringToTimeDurationHookFunc` decodes a duration given as a string.
+fn go_duration(s: &str) -> Result<i64, String> {
+    super::criteria::go_parse_duration(s)
+}
 
 fn flatten_toml(table: &toml::Table, prefix: &str, out: &mut BTreeMap<String, toml::Value>) {
     for (k, v) in table {
@@ -375,10 +470,37 @@ mod tests {
             read.borrow_mut().push(k.to_string());
             None
         };
-        ScannerConfig::default().apply_env(&env);
+        ScannerConfig::default().apply_env(&env).unwrap();
         assert!(!read.borrow().is_empty());
         for k in read.borrow().iter() {
             assert!(ENV_KEYS.contains(&k.as_str()), "{k} is read but not in ENV_KEYS");
         }
+    }
+
+    #[test]
+    fn the_watcher_wait_is_read_as_navidrome_reads_it() {
+        use std::time::Duration;
+        let toml = |text: &str| {
+            let mut cfg = ScannerConfig::default();
+            cfg.apply_toml(text, Path::new("navidrome.toml")).map(|()| cfg)
+        };
+        assert_eq!(ScannerConfig::default().watcher_wait(), Duration::from_secs(5));
+        assert_eq!(toml("[Scanner]\nWatcherWait = '1m30s'").unwrap().watcher_wait(), Duration::from_secs(90));
+        // a number is nanoseconds; zero turns the watcher off; a negative one is the default
+        assert_eq!(toml("[Scanner]\nWatcherWait = 2000000000").unwrap().watcher_wait(), Duration::from_secs(2));
+        assert_eq!(toml("Scanner.WatcherWait = 0").unwrap().watcher_wait(), Duration::ZERO);
+        assert_eq!(toml("[Scanner]\nWatcherWait = '-1s'").unwrap().watcher_wait(), Duration::from_secs(5));
+        // Navidrome does not start with a string time.ParseDuration refuses
+        assert!(toml("[Scanner]\nWatcherWait = '5'").is_err());
+        assert!(toml("DevSelectiveWatcher = false").is_ok_and(|c| !c.dev_selective_watcher));
+        let env = |k: &str| match k {
+            "ND_SCANNER_WATCHERWAIT" => Some("750ms".to_string()),
+            "ND_DEVSELECTIVEWATCHER" => Some("false".to_string()),
+            _ => None,
+        };
+        let mut cfg = ScannerConfig::default();
+        cfg.apply_env(&env).unwrap();
+        assert_eq!((cfg.watcher_wait(), cfg.dev_selective_watcher), (Duration::from_millis(750), false));
+        assert!(ScannerConfig::default().apply_env(&|k: &str| (k == "ND_SCANNER_WATCHERWAIT").then(|| "soon".to_string())).is_err());
     }
 }

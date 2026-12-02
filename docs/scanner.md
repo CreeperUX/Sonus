@@ -179,7 +179,7 @@ flowchart TD
 
 ### 1.4 文件夹监视器（`scanner/watcher.go`）
 
-- 使用 `fsnotify` 递归监听所有非忽略子目录；收到事件后防抖 `Scanner.WatcherWait`（默认 `5s`），将变动路径合并为 `[]model.ScanTarget` 触发选择性增量扫描；对新建目录动态追加监听。
+- 使用 `rjeczalik/notify` 递归监听整个曲库（不跟符号链接）；收到事件后防抖 `Scanner.WatcherWait`（默认 `5s`），将变动路径合并为 `[]model.ScanTarget` 触发选择性增量扫描；对新建目录动态追加监听。
 - **正式服务器现在正是靠它发现新歌**（第 0 节）：没有定时扫描，日志里有 `Watcher started for library ... path=/music`。
 - **Unraid 上的可靠性没有实测**：容器里看到的 `/music` 来自 Unraid 的 shfs（FUSE）；跨盘写入或在宿主机上直接改动时 inotify 会不会漏事件、`fs.inotify.max_user_watches` 够不够 1314 个目录，都要在 NAS 上只读核实。在核实之前，不能把「监视不可靠」当作关掉它的理由：关掉监视、又没有定时扫描兜底的话，新歌只会在重启容器（启动扫描）或手动扫描时才出现。
 
@@ -213,7 +213,7 @@ flowchart TD
 6. **`read_cover_art(false)` 会丢失 `has_cover_art`**：在 `flac/read.rs:75`、`mp4/ilst/read.rs:46`、`id3/v2/frame/read.rs:59` 中，关闭 `read_cover_art` 会直接跳过图片块而不记录其是否存在。第 1 步先用 `read_cover_art(true)`（配合单条内存上限 20 MiB）保证 100% 准确；后续可加轻量级图片块存在性扫描优化内存。
 7. **APEv2 多值与扩展名探测补齐**：`lofty` 的 `ApeItem::Text` 保留原始 `\0` 分隔符，提取时需按 `\0` 拆分以对齐 TagLib `toStringList()`；此外 `lofty::FileType::from_ext` 未映射 `.alac`（→ MP4）、`.oga`（按文件头探测 Vorbis/Opus/Ogg FLAC）、`.wvp`（→ WavPack），需显式映射。
 8. **FLAC 36-bit `total_samples` 位移缺陷**：`lofty-0.22.4/src/flac/properties.rs:103` 写为 `read_u32()? | (info << 28)`（`u32` 左移 28 位而非 `u64` 左移 32 位），对超长（>2^32 采样点，如 192kHz > 6.2 小时）FLAC 会算错时长；普通曲目不受影响，读 STREAMINFO 时可由我们自己按 `u64` 解析这 18 字节以彻底根治。
-9. **ID3v2.3 标签里的 `TDRC` 被丢掉，流派名和 TagLib 不一样**（7b 的 NAS 实测，4.9 节）：`lofty-0.22.4/src/id3/v2/read.rs` 的 `construct_tdrc_from_v3` 先把所有 `TDRC`（`TYER` 升级来的和 ID3v2.4 的）取出来，第一个带月份就直接返回、不放回去：ID3v2.3 标签里只有 `TDRC 2002-12-16`、没有 `TYER` 时 `lofty` 没有日期，TagLib 的日期是 `2002-12-16`。所以 ID3v2.3 的日期从原始帧照 TagLib 算（`lofty_reader::taglib_v3_dates`）：`FrameFactory::updateFrame` 把 `TYER` 改成 `TDRC`、ID3v2.4 的 `TDRC` 留着；`rebuildAggregateFrames` 只在正好一个 `TDRC`（一个 4 字符的值）和正好一个 `TDAT`（DDMM）时拼成 `YYYY-MM-DD`，再有正好一个 `TIME` 加 `THH:MM`；`asProperties` 把第一个 `T` 换成空格。也照 TagLib 解析帧的方式：iTunes 在 ID3v2.3 标签里写的 ID3v2.2 帧（ID 第 4 个字节是 NUL 或空格）里的 `TYE`、`TRD` 也是 `TDRC`；ID 不是 A-Z、0-9 或者帧超出标签时 TagLib 停下、不再拼日期；大小为 0 的帧丢掉、接着读；压缩或加密的帧是未知帧（go-taglib 的 TagLib 不带 zlib），不出日期；编码字节 4 是 UTF-16LE，大于 4 是 Latin-1。标签空不空也按 TagLib 留下的帧数算（`lofty` 会丢掉它留下的帧，比如只有一个带月份的 `TDRC` 时）。MP3、WAV、AIFF、FLAC 前的 ID3v2、DSF、DFF 都走这条路。`lofty` 的 ID3v1 流派表有 6 个名字和 TagLib 不同（29、81、90、125、132、133：TagLib 是 `Jazz-Funk`、`Folk Rock`、`Avant-garde`、`Dancehall`、`Britpop`、`Worldbeat`），MP4 的 `gnre` 只看低字节、转出的 `©gen` 排在所有原子之后，所以 Rust 用 TagLib 的表，MP4 用 `implicit_conversions(false)` 读、`gnre` 自己照 TagLib 转（2.2 节 M4A 一行）。
+9. **ID3v2.3 标签里的 `TDRC` 被丢掉，流派名和 TagLib 不一样**（7b 的 NAS 实测，4.9 节）：`lofty-0.22.4/src/id3/v2/read.rs` 的 `construct_tdrc_from_v3` 先把所有 `TDRC`（`TYER` 升级来的和 ID3v2.4 的）取出来，第一个带月份就直接返回、不放回去：ID3v2.3 标签里只有 `TDRC 2002-12-16`、没有 `TYER` 时 `lofty` 没有日期，TagLib 的日期是 `2002-12-16`。所以 ID3v2.3 的日期从原始帧照 TagLib 算（`lofty_reader::taglib_v3_dates`）：`FrameFactory::updateFrame` 把 `TYER` 改成 `TDRC`、ID3v2.4 的 `TDRC` 留着；`rebuildAggregateFrames` 只在正好一个 `TDRC`（一个 4 字符的值）和正好一个 `TDAT`（DDMM）时拼成 `YYYY-MM-DD`，再有正好一个 `TIME` 加 `THH:MM`；`asProperties` 把第一个 `T` 换成空格。也照 TagLib 解析帧的方式：iTunes 在 ID3v2.3 标签里写的 ID3v2.2 帧（ID 第 4 个字节是 NUL 或空格）里的 `TYE`、`TRD` 也是 `TDRC`；ID 不是 A-Z、0-9 或者帧超出标签时 TagLib 停下、不再拼日期；大小为 0 的帧丢掉、接着读；压缩或加密的帧是未知帧（go-taglib 的 TagLib 不带 zlib），不出日期；编码字节 4 是 UTF-16LE，大于 4 是 Latin-1。标签空不空也按 TagLib 留下的帧数算（`lofty` 会丢掉它留下的帧，比如只有一个带月份的 `TDRC` 时）。帧循环也照 TagLib：扩展头（各版本都看这个标志）只跳过头 4 字节按 `SynchData::toUInt` 给的长度，所以 ID3v2.3 的扩展头让它落在帧前面、一帧都读不到；有 footer 时去掉最后 10 字节；剩下不到 11 字节就停；数据长度标志的帧不到 4 字节也停。TagLib 中途停下或读偏时，只用它留下的那些帧（照原样重新拼一个标签给 `lofty` 读），后面的帧 `lofty` 读得到也不要。ID3v2.2 的日期只有 `TYE`、`TRD`，从不拼接（`TDA`、`TIM` 被丢掉，不改名）。MP3、WAV、AIFF、FLAC 前的 ID3v2、DSF、DFF 都走这条路。`lofty` 的 ID3v1 流派表有 6 个名字和 TagLib 不同（29、81、90、125、132、133：TagLib 是 `Jazz-Funk`、`Folk Rock`、`Avant-garde`、`Dancehall`、`Britpop`、`Worldbeat`），MP4 的 `gnre` 只看低字节、转出的 `©gen` 排在所有原子之后，所以 Rust 用 TagLib 的表，MP4 用 `implicit_conversions(false)` 读、`gnre` 自己照 TagLib 转（2.2 节 M4A 一行）。
 
 ### 2.2 按格式对照：TagLib（Go）vs `lofty 0.22.4` / 自写纯 Rust 解析器
 
@@ -227,7 +227,7 @@ flowchart TD
 | **DSF** (`.dsf`) | 60 | P0 | **自写纯 Rust + `lofty` ID3v2** | 读 28B `DSD ` 头 + 52B `fmt ` 块：`sample_rate`（如 2822400）、`bit_depth=1`、`channels`、`duration = sample_count / sample_rate`、`bit_rate = sample_rate * channels / 1000` | 若 `metadata_offset > 0` 跳转后读出 ID3v2 原始字节，交给 `lofty::mpeg::MpegFile::read_from`（`read_properties(false)`）解析，取它的 `id3v2()`（含多值、歌词、APIC 封面）；`codec` 同 TagLib 为 `""`。lofty 0.22.4 的 `lofty::id3::v2::read` 模块和 `parse_id3v2` 是 `pub(crate)`，调不到（`lofty-0.22.4/src/id3/v2/mod.rs`、`read.rs`），所以用这个办法绕开 |
 | **DFF** (`.dff`) | **45** | **P0（已定）** | **自写纯 Rust + `lofty` ID3v2** | 见 2.4.1 节：大端 `FRM8`/`DSD ` 容器，支持未压缩 `DSD ` 与压缩 `DST `（`FRTE`）时长计算；`bit_depth=1`、`sample_rate`、`channels` | 照 TagLib 的 `DSDIFF::File::read`（2.4.1 节）：只读一个 ID3 块，根层的（最后一个）优先，没有才用 `PROP` 里的（第一个）；它有任何帧就只用它，否则才用 `DIIN`（`DIAR`/`DITI`），从不合并；`codec` 设 `""`（或 `DST` 时按需区分，不影响播放库 `is_dsd_source` 判别）。go-taglib 能读 DSDIFF（第 2.4.1 节），以它的输出做金标准 |
 | **APE** (`.ape`) | 13 | P0 | `lofty::ape::ApeFile` | 支持 MAC v3980+ 及旧版 `<3980`，时长/采样率/位深/声道/码率与 TagLib 一致 | 直接读 `ApeTag`（`ApeItem` 文本按 `\0` 拆多值），回退 `Id3v1Tag`；封面检查二进制 `Cover Art (Front)` 等 key；`codec` 为 `""` |
-| **M4A / ALAC** (`.m4a`/`.m4b`/`.alac`) | 6 | P0 | `lofty::mp4::Mp4File` | 时长从 `mdhd` 计算；**位深差异**：ALAC 均报真实位深（16/24）；**AAC 下 TagLib 报 `16`，`lofty` 报 `None`（`NULL`）**，共存期照 Go 写 `16`（写 `NULL` 是第 7 节决定 6 的 6a，等 Go 退役后再议）；码率照 TagLib 的算法（AAC 取 esds 的平均码率，`(平均 + 500) / 1000` 整数除；ALAC 从 `stsd/alac` 的 magic cookie 读；没有平均码率时 = 全部 `mdat` 原子连 8 字节头 ×8 ÷ 时长，整数除，后面有无效原子也照算）；`codec`：任何 `mp4a` 都是 `AAC`（里面装的是 MP3 也一样），能读的 `alac` 是 `ALAC`，其余（如 MP4 里的 FLAC）为 `""`；TagLib 读不了的 `alac` 项（`stsd` 不是 88 字节，ffmpeg `-f mp4` 写的是 108）只有时长，码率、声道、采样率、位深全是 0；其他采样项（FLAC、Opus）取 AudioSampleEntry 的声道、位深、采样率，码率按 `mdat` 算（都实测） | 直接读 `Ilst` 全部 `Atom` 与多值 `data()`：`©nam`/`©ART`/`aART`/`©alb`/`©day`/`©gen`/`gnre`（`gnre` 照 TagLib 的 `parseGnre` 转成 `©gen`，用 TagLib 的流派表；`MP4::Tag::addItem` 同名的只留第一个，所以 `gnre` 和 `©gen` 谁在前用谁）/`©cmt`/`©lyr`/`trkn`/`disk`/`cpil`/`tmpo`/`rtng`/`covr` 及全部 `----:com.apple.iTunes:*` freeform 原子（ReplayGain、MBID、多艺人等） |
+| **M4A / ALAC** (`.m4a`/`.m4b`/`.alac`) | 6 | P0 | `lofty::mp4::Mp4File` | 时长从 `mdhd` 计算；**位深差异**：ALAC 均报真实位深（16/24）；**AAC 下 TagLib 报 `16`，`lofty` 报 `None`（`NULL`）**，共存期照 Go 写 `16`（写 `NULL` 是第 7 节决定 6 的 6a，等 Go 退役后再议）；码率照 TagLib 的算法（AAC 取 esds 的平均码率，`(平均 + 500) / 1000` 整数除；ALAC 从 `stsd/alac` 的 magic cookie 读；没有平均码率时 = 全部 `mdat` 原子连 8 字节头 ×8 ÷ 时长，整数除，后面有无效原子也照算）；`codec`：任何 `mp4a` 都是 `AAC`（里面装的是 MP3 也一样），能读的 `alac` 是 `ALAC`，其余（如 MP4 里的 FLAC）为 `""`；TagLib 读不了的 `alac` 项（`stsd` 不是 88 字节，ffmpeg `-f mp4` 写的是 108）只有时长，码率、声道、采样率、位深全是 0；其他采样项（FLAC、Opus）取 AudioSampleEntry 的声道、位深、采样率，码率按 `mdat` 算（都实测） | 直接读 `Ilst` 全部 `Atom` 与多值 `data()`：`©nam`/`©ART`/`aART`/`©alb`/`©day`/`©gen`/`gnre`（`gnre` 照 TagLib 的 `parseGnre` 转成 `©gen`，用 TagLib 的流派表；`MP4::Tag::addItem` 同名的只留第一个，所以 `gnre` 和 `©gen` 谁在前用谁；别的原子也是每个名字只留第一个，自由格式的按 `----:<mean>:<name>` 算，go-taglib 的原始原子也来自这张表）/`©cmt`/`©lyr`/`trkn`/`disk`/`cpil`/`tmpo`/`rtng`/`covr` 及全部 `----:com.apple.iTunes:*` freeform 原子（ReplayGain、MBID、多艺人等） |
 | **OGG Vorbis / Opus** (`.ogg`/`.oga`/`.opus`) | 0 | P1 | `lofty::ogg::{VorbisFile, OpusFile}` | Vorbis 与 TagLib 一致（位深 `NULL`）；**Opus 采样率必须固定写 `48000`** 覆盖 `lofty` 的 `input_sample_rate`（位深 `NULL`） | `VorbisComments` 原生多值 + `METADATA_BLOCK_PICTURE`；Opus 同步解析 `R128_TRACK_GAIN` / `R128_ALBUM_GAIN`（Q7.8 定点转 dB，加上 RFC 7845 5 dB 偏移对齐 `map_mediafile.go`）；`codec` 为 `""` |
 | **AIFF** (`.aif`/`.aiff`) | 0 | P1 | `lofty::iff::aiff::AiffFile` | `COMM` 块 80-bit 浮点采样率、位深、声道、时长与 TagLib 一致 | 只读内嵌 `ID3 ` chunk（`Id3v2Tag`）；TagLib 不读 `NAME`/`AUTH`/`ANNO` 文本块，Rust 也不读；`ID3 ` chunk 被 `lofty` 拒读或没有 `COMM` 块时同 WAV（实测）；`codec` 为 `""` |
 | **AAC ADTS / WavPack / MPC** (`.aac`/`.wv`/`.wvp`/`.mpc`) | 0 | P1 | `lofty` 对应 `File` 类型 | AAC ADTS：TagLib 2 用 MPEG 读取器读 `.aac`，采样率、声道取第一个 ADTS 头（要有下一个头核对），码率 0、时长 0、位深 NULL（实测；`lofty` 的 AAC 读取器读不了 ffmpeg 写的 ADTS，不用它）；WavPack 读 `wvpk` 块（支持 DSD/多声道）；MPC 支持 SV7/SV8 | AAC `codec = "AAC"`（找不到 ADTS 头时为 `""`），标签照 MPEG：ID3v2 → APE → ID3v1；MPC 按版本写 `MPC7` / `MPC8`（对齐 TagLib）；WavPack/MPC 读文件尾的 APE 标签（`\0` 拆多值）和 ID3v1（都用自己的读取器，见表后） |
@@ -238,7 +238,7 @@ flowchart TD
 **ID3v1 和 APE 照 TagLib 读**（7c 审查之后，所有读取器同一套）：
 - ID3v1：每种格式都照 TagLib 的 `Utils::findID3v1` 找：文件最后 128 字节以 `TAG` 开头；文件至少 131 字节时，倒数第 131 字节起的 8 个字节是 `APETAGEX` 就不算。再照 `ID3v1::Tag::parse` 读（`tags/mod.rs::taglib_id3v1`）：
   - 标题、艺人、专辑、年份按 Latin-1 读到第一个 NUL，再去首尾空白（只去制表、换行、换页、回车、空格）；
-  - 年份是 `toInt()`：`0000` 没有日期，`0099` 是 99，`199x` 是 199；
+  - 年份是 `toInt()`：`0000` 没有日期，`0099` 是 99，`199x` 是 199，负数照写（`-5`，`String::number(int)`）；
   - ID3v1.1 的注释 28 字节、去空白，ID3v1.0 的注释 30 字节、不去空白；
   - 流派按名字，表外的没有。
   - `lofty` 的 `Id3v1Tag` 删掉每一个 NUL、年份按文字给，所以不再用它。
@@ -698,6 +698,8 @@ sonus-server inspect-tags /music/path/to/song.dff
 
 比对工具比的是存的字节，不解析再写一遍：JSON 列（`participants`、`lyrics`、`image_files`）按原文切成元素，只有上面说的那些地方不论先后，每个元素逐字节比（转义、键的顺序都算）；「扫描时刻」除了要落在那份副本的扫描期间，两边的写法（数字、小数位、时差的值之外的形状：go-sqlite3 遇到整秒不写小数）也必须一样，时差必须是 Go 会写的：本进程时区在那个时刻给的时差（Go 用它所在时区的 `time.Now()`，跨过夏令时切换时差也跟着变，所以夏天写的 `+02:00` 和冬天重扫写的 `+01:00` 都对），或者一直保持的另一个时差（Go 按 UTC 写的列）（Go 按文字比这些列）。所以比对要在扫描用的时区里跑；全文索引比每个词的出现次数和每一行的 `_docsize`（各列的词数）。放宽的代价：`search_participants` 按词比，看不出同一角色里名字的先后、也看不出名字从哪里断开（参与者 JSON 是逐字节比的，能兜住）；扫描期间被改过的文件，修改时间也可能被当成扫描时刻。
 
+Phase 3 和 Phase 4 在 Go 里并行跑（`scanner.go`），Phase 3 结束时只在「有改动」时刷新专辑的播放数（`RefreshPlayCounts`）。只有 Phase 4 有改动时（例如有了管理员后补做的歌单导入，文件夹都没变），刷不刷取决于两者谁先结束；Rust 先做完 Phase 3 再做 Phase 4，这时不刷。刷新只是按曲目的播放记录重算专辑的，结果只在扫描之外有了播放、专辑的数还没跟上时不同（没有管理员那组实测是 0 处差异）。
+
 **全文索引的分词**：Rust 用的 rusqlite 自带 SQLite（3.53.2），冻结版 Go 的 go-sqlite3 是 3.53.4，两边 FTS5 `unicode61` 分词一样（无内容表靠触发器按同样的列写，实测索引逐词相同）。升级 rusqlite 时要再跑一次 `scan-compare-copies`，全文索引的差异会直接报出来。
 
 **没有出生时间的文件系统**（NAS 上 Unraid 的 FUSE 共享很可能是）：Go 这时用读文件的时刻（`core/storage/local/local.go`），所以新歌的 `birth_time` 和新专辑的 `created_at` 也成了扫描时刻；比对工具已把这两列当作可以是时刻的列。
@@ -746,7 +748,7 @@ Go 在 Phase 1 出错时照样执行它延后的「图片变化排封面」（�
 
 **不在 7b**：歌单导入（Phase 4，7d）；设了 `PlaylistsPath`（Go 只在匹配的文件夹里算歌单，用 doublestar 匹配，这里没做，直接拒绝）；增量扫描和指定文件夹的扫描、`Scanner.PurgeMissing`（这两条 7c 已做，4.10 节）；删除上传的艺人图片文件；`ANALYZE`。
 
-**跳过 Phase 4 不会自己补上**：Rust 扫完之后每个文件夹的 `updated_at` 都早于 `library.last_scan_at`，Go 之后的快速扫描只重新导入「`updated_at` 晚于上次扫描」的文件夹里的歌单，所以 `.m3u` 的改动不会再被 Go 导入。**7b 扫过的副本在 7d 之前绝不能拿去当正式库用**。（Go 自己有个 `PlaylistsImportPending` 属性，没有管理员时用它把歌单导入推迟到下次；写成 `1` 可以让 Go 下次全部重新导入，但这和 Go 的完整扫描写的不一样，只列为一个选项，没有做。）
+**跳过 Phase 4 不会自己补上**：Rust 扫完之后每个文件夹的 `updated_at` 都早于 `library.last_scan_at`，Go 之后的快速扫描只重新导入「`updated_at` 晚于上次扫描」的文件夹里的歌单，所以 `.m3u` 的改动不会再被 Go 导入。**7b 扫过的副本在 7d 之前绝不能拿去当正式库用**（7d 起 Rust 自己做 Phase 4，4.11 节）。（Go 自己有个 `PlaylistsImportPending` 属性，没有管理员时用它把歌单导入推迟到下次；写成 `1` 可以让 Go 下次全部重新导入，但这和 Go 的完整扫描写的不一样，只列为一个选项，没有做。）
 
 **以后切换（7e/7g）时**：在正式库上做的扫描不经过 `scan-copy`，标记表 `sonus_scan_copy` 不会出现在正式库里；拿副本当正式库用（只有 7d 之后才可能）之前要先删掉这张表。**7c/7e 要注意**：「没有标记就说明文件夹哈希是 Go 写的」只在 Rust 还没写过正式库时成立；一旦 Rust 在正式库上扫描（7e），正式库没有标记、哈希却是 Rust 写的，从它做的副本会被当成「哈希是 Go 的」。到那时要换一种记法（比如在正式库里记下 Rust 扫过），或者不再用这个豁免。
 
@@ -757,7 +759,7 @@ Go 在 Phase 1 出错时照样执行它延后的「图片变化排封面」（�
 | 测试曲库（`tools/fixtures`，27 首，有用户、收藏、歌单、播放队列；2026-11-25 那份和当天重建的一份） | 0 / 0 | 0 / 0 | 0 / 0 |
 | 第 1 轮难例（不收 DFF / 收 DFF，`--go-reads-dff`；两个乱码 `.mpc` Go 收了、Rust 读不了，行原样留着，`scan` 退出码 1 并列出） | 0 / 0 | 0 / 0 | 0 / 0 |
 | 第 2、3 轮难例（7 份） | 全部 0 | 全部 0 | 全部 0 |
-| 改过的测试曲库（下面 8 种情况，跑了 6 次） | 4 次 0；2 次 1（Go 少一行艺人的 `artwork_queue`：Go 自己 6 次里 4 次有、2 次没有；2026-12-01 前后三批共 18 次，Go 9 次有、9 次没有，Rust 每次都有；Go 的两次互相比也正好差这一行，4.8 节） | 曲库变了：Rust 改了 342 处，Go 342 处（少那一行时 341） | （同左） |
+| 改过的测试曲库（下面 8 种情况，跑了 6 次） | 4 次 0；2 次 1（Go 少一行艺人的 `artwork_queue`：Go 自己 6 次里 4 次有、2 次没有；2026-12-01 前后三批共 18 次，Go 9 次有、9 次没有，Rust 每次都有；Go 的两次互相比也正好差这一行，4.8 节） | 曲库变了：Rust 改了 342 处，Go 342 处（少那一行时 341）；#81 时（2026-12-01 晚）重跑是 338 / 338（337），两边一样 | （同左） |
 
 改过的曲库（从测试曲库拷一份再改，Go 和 Rust 都对照测试曲库原来的库）：一张有评分的专辑改名（新专辑 ID，评分和 `created_at` 跟过去，旧专辑被回收）；一首歌改成另一位艺人的、专辑 ID 变成**一张已有专辑**的（`CopyAttributes` 把旧专辑的 `created_at` 抄到那张已有专辑上，Go 和 Rust 一样）；一首歌原样挪到别的文件夹（内容一样的配对，ID 不变）；一首歌挪走、改名、改注释（同一 PID 下唯一的一对）；删掉一个文件夹（文件夹、歌、专辑、艺人标成缺失）；一串空文件夹（只回收最末一层）；一个已有文件夹里新加 `artist.jpg`（专辑和艺人重新排封面）；一位新艺人的新专辑（带 MusicBrainz 专辑 ID，和原来的专辑合成一张，Go 也这样）。
 
@@ -776,6 +778,11 @@ Go 在 Phase 1 出错时照样执行它延后的「图片变化排封面」（�
   - 和 DFF 无关、修正后会剩下的：3 位艺人（1 位的 `sort_artist_name`、2 位的 `full_text`，全角排序名）。它们在几个文件夹里的排序名不同，Go 取哪个看并发的先后（4.8 节），Rust 取遍历顺序里最后一个；证据里这 3 位不和任何一首 DFF 相连。
   - 其余是 7d 的预期差异：`playlist.updated_at`（17）、`size`（3），Go 歌单导入排进 `artwork_queue` 的 `'pl'` 行（17）。不认的 RIFF INFO 键让 Rust 改走后备读法的 WAV 没有差异。
   - 修正之后在开发机上核对（冻结版 `navidrome.exe` 0.64.2-sonus.10，Go 认 DFF）：`tools/scanner/craft-reader-edges.mjs` 造的难例曲库（48 个文件，全是手写字节和 ffmpeg 的 AAC，没有用正式曲库的文件：DFF 的 14 种块和标签情况、一个 TagLib 认为无效的 DFF、6 种格式里 ID3v2.3 的日期、13 种 `TCON`、6 个 ID3v1 流派、6 个带 `gnre`/`©gen` 的 M4A），Go 对 Rust **0 处**；无效的 DFF 两边都不收（Rust 列出来，退出码 1）。7b、7c 的对照批次全部重跑，见 PR。修正后的 NAS 对照由协调会话重跑。
+- **修正之后重跑（2026-12-01 22:14 UTC，main c07ab12，做法同上，正式库不动，跑完删掉工作目录）**：Go 对 Rust 从 3117 处降到 **43 处**，全部有解释。
+  - `media_file`、`album`、`album_artists`、`album_tags`、`media_file_artists`、`media_file_tags`、`tag`/`library_tag`、`library`、`library_artist` 和全部全文索引：**0**。45 个 DFF、那张 DSF 专辑、`(255)` 的 MP3 都对上了。
+  - 37 处是预期的（Phase 4，7d）：`artwork_queue` 里 17 行 `'pl'`，`playlist` 20 格。
+  - 6 处是 Go 碰运气的那一类（4.8 节）：5 位艺人的 `full_text`、1 位的 `sort_artist_name`（全角排序名）。上次是 1 + 2，这次 1 + 5：每次跑的顺序是随机的。
+  - 对正式库的扫描前对后：Rust 3566 处、Go 3588 处。Rust 退出码 0；1371 个文件夹、2424 首；35 张专辑换了 ID；垃圾回收清掉 24 条收藏或播放记录（和 Go 一样）。
 - **Go 自己的完整重扫也会改正式库**：同一次运行里，冻结版 Go 的 `scan --full` 和正式库本身差 **3593 处**。正式库是早先的扫描留下的，分组和现在的 Go 算的不一样：专辑 877 → 842，**35 张专辑被删掉或重建**；**70 处专辑的收藏和播放次数（`annotation`）被挪走或合并**（只在正式库的 35 行、只在重扫后的 11 行、改了的 24 格）；`album_artists` 少 88 行、`album_tags` 少 46 行、`item_artwork` 少 373 行，`media_file` 846 格。**这是 7e/7g 切换必须计划的事实**：第一次完整扫描，不管是 Go 的还是 Rust 的，都会这样改写正式库、挪动或合并播放次数。切换前要让主人知道并决定怎么做（比如先由 Go 做一次完整扫描、确认结果，再切换），不能把它当成 Rust 的差异，也不能指望 Rust 的第一次扫描不改正式库。
 
 **以后在 NAS 上跑**（要先问主人，由协调会话做）：试用容器里把正式的 appdata **只读**挂载；副本和工具都放在同一个路径下（别让同一个文件有两个路径）；**绝不在正式容器里跑 `scan`**（那里也有这个程序，而能挡住它的环境变量只有 `ND_DATAFOLDER=/data` 一个，靠的还是名字和标记）。正式曲库有 17 个 `.m3u` 歌单，Go 的完整扫描会把它们重新导入（Phase 4），Rust 的 7b 不导入（报告里有一条提醒），所以和 Go 重扫的副本比时 `playlist`、`playlist_tracks` 会有差异，要等 7d。在试用容器里，`scan-copy` 从正式库做副本，`scan --full` 写进副本（正式容器加了 DFF 覆盖文件就加 `--go-reads-dff`），再和冻结版 Go 完整重扫的另一份副本比（`scan-compare-copies`）。**试用容器的 `ND_*` 环境变量和配置文件必须和正式容器的一样**（扫描设置、PID、`TZ`）：`scan` 报告的第二行 `settings:` 列出它实际用的扫描设置，拿来和正式容器的设置逐项对；设了但为空的扫描变量（比如 `ND_PLAYLISTSPATH=""`）直接拒绝，因为 Navidrome 把空值当没设、用配置文件里的值。比对也在同一个时区里跑。`scan` 期间副本被独占，试用容器的 Go 不能同时开着它。
@@ -842,6 +849,79 @@ sonus-server scan --db <副本> --music <曲库> [--full] [--target <文件夹>]
 - **目标匹配有丢数据的坑**：标缺失时照抄 Go 的 `LIKE`（`path = 目标 OR path LIKE '目标/%'`），ASCII 不分大小写，`_`、`%` 是通配符。目标的大小写写错、或者名字里有 `_`，会把根本没遍历的文件夹标成缺失；`PurgeMissing` 是 `always`、`full` 时，还会删掉它们的歌、播放记录和歌单里的条目。这和 Go 一样，现在也只动副本；但在正式库上是真会丢数据的。7e 建议：匹配到的文件夹多于字面路径下的、或者目标在库里和磁盘上都找不到时，先警告，或者拒绝。
 - `write::scan` 是公开的入口，自己不做防线检查（和原来的 `full_scan` 一样）。7e 的任何调用方都必须先过防线（`copydb::open_for_scan` 那一套，或者 7e 为正式库定的那一套）。
 - Rust 扫描器在正式库上跑时，`garbage_collect` 要传一个删除艺人图片文件的回调（`maintenance::remove_artist_image`，阶段 6 删缺失文件用的那个），不能再只列出来。
+
+### 4.11 第 4 步（7d）：歌单导入（Phase 4）和文件夹监视
+
+7d 补上冻结版 Go 扫描的最后一段 Phase 4：导入 `.m3u`、`.m3u8`、`.nsp` 歌单文件（决策 4）；再加上文件夹监视（决策 3，默认开）。扫描仍然只写 `scan-copy` 做的副本（4.9 节的防线不变），正式开关照旧关着（7e 才接）。
+
+**Phase 4**（`server/src/scanner/playlists.rs`、`criteria.rs`，照 `scanner/phase_4_playlists.go`、`core/playlists/*`、`model/criteria/*` 写）：
+- **什么时候做**：`AutoImportPlaylists` 开时（默认开）。歌单的主人是第一个管理员（`is_admin = 1`，按 `updated_at` 排第一个）。没有管理员时什么都不导入，只写 `property.PlaylistsImportPending = 1`；有了管理员之后，下一次扫描（哪怕没有文件夹变）把所有带歌单的文件夹都导入一遍，再删掉这个标记。
+- **读哪些文件夹**：这次扫描写过的（`folder.updated_at > library.last_scan_at`），也就是完整扫描的全部、快速扫描里哈希变了的；有待导入的标记时是全部。文件按名字排序，跳过 `.` 开头的，扩展名是 `.m3u`、`.m3u8`、`.nsp`（不分大小写）。
+- **读文件的边界**（Go 没有的防线，只影响 Go 读起来有危险的文件）：
+  - 只读普通文件：链接照 Go 跟，但不跟出音乐文件夹（和遍历一样，决策 6e）；FIFO、设备、套接字不打开（Go 会去读，可能一直读不完、或者一直等着）。这两种都列出来，退出码 1。
+  - `.nsp` 只读 Go 会读的那 100 KiB；`.m3u` 最多读 16 MiB（远超任何真的歌单），超过时只取里面完整的行，列出来，退出码 1。Unix 上以不阻塞的方式打开，打开后再查一次是不是普通文件。
+  - 歌单所在的文件夹在 `--music` 下面读（`--allow-other-music` 时它和库里记的路径不同）：只认普通的名字，跟了链接还要在 `--music` 里面。存进 `playlist.path` 的、解析相对路径用的，仍是库里记的路径（Go 的）。
+- **每个文件**：歌单名取文件名去掉扩展名（`.m3u` 里的 `#PLAYLIST:` 覆盖它），说明写 `Auto-imported from '<文件名>'`。照 Go 的 `UTF8Reader` 读：UTF-16 解码；没有 BOM 时每一段不合法的字节换成一个 U+FFFD（x/text 的解码器，W3C 的做法）；UTF-8 BOM 之后原样，不再解码（里面有不是 UTF-8 的字节时，Go 的名字和路径里留着它们，这里读成 U+FFFD：报告列出来，退出码 1）。指纹是读出来的字节的 xxh3-128（Go 经 `TeeReader` 算的也是这些）。一行 64 KiB 或更长时 Go 读到那里就停（`bufio.Scanner` 的上限，它的错误没人看），这里也停；但 Go 的指纹里还有它预读的部分，所以报告列出来，退出码 1。
+  - `.m3u`：每次都重新导入。行的切法、`file://`、相对和绝对路径、找媒体库、`#EXTALBUMARTURL` 都照 Go；按 NFC、NFD 和 ASCII 不分大小写找歌（标了缺失的歌也算），找不到的行跳过；歌的顺序和重复照文件。
+  - `.nsp`：内容（指纹）没变就跳过。规则写成 Go 写的 JSON：字段名、运算符、布尔字段、数字的写法、`refreshDelay`、`limitPercent` 截到 0–100、HTML 转义都照 Go；Go 写不出的规则（一个表达式两个字段）照 Go 失败、不写。
+  - 已有的歌单：`sync = 0` 的不动；用户改过的名字、说明、主人、公开与否、上传的封面都保留，只换歌（和 Go 一样）。新的 `.m3u` 歌单按 `DefaultPlaylistPublicVisibility`，`.nsp` 按文件里的 `public`。
+  - 写库：一个短事务（插入或更新 `playlist`，换掉 `playlist_tracks`，重算时长、大小、歌数，时长照 Go 读成 float32），之后把歌单的封面排队（`pl`，优先级 50）。导入过歌单就算「有改动」。
+  - 数据库出错时：排封面失败、查歌失败照 Go 只记警告，接着做。和 Go 不同的一处：一个歌单在一个事务里写，中途失败时这里什么都不留，Go（`Put` 不在事务里）会留下写了一半的。
+- **报告**：`playlists: N taken, M written, K failed`；导入失败的文件和原因列出来（Go 记日志后接着做）。
+
+**比对工具**：歌单 id 每次导入都是随机的（Go 也是），所以 `scan-compare-copies` 按文件路径对歌单、歌单里的歌和歌单封面队列，id 当新 id 比；歌单里的每一首按歌单路径、位置和那首歌的路径对（两边都是新歌时 id 各不相同，只有路径说明指的是哪一首）；`playlist.created_at`、`updated_at` 按扫描的时间窗比。
+
+**文件夹监视**（`server/src/scanner/watcher.rs`，照 `scanner/watcher.go`、`core/storage/local/watcher.go` 写）：
+- **事件**：整个曲库递归（`notify` crate，Linux 上是 inotify，每个文件夹一个 watch，新建的或移进来的文件夹随即加上）。Go 要的是新建、删除、写、改名和属性变化；`notify` 另外还报打开和关闭（`Access`），Go 不要，这里丢掉，否则每次播放、每次扫描读文件都会再触发一次扫描。不跟符号链接（Go 的也不跟）。
+- **每个变动的路径**：换成曲库里的相对路径；Go 的 `isIgnoredPath` 忽略的这里也忽略（在被忽略的或隐藏的文件夹里、隐藏的媒体文件、`.DS_Store`、被忽略的名字）；路径本身被 `.ndignore` 忽略的也忽略（在往上找文件夹之前查，已经删掉的文件夹也算）。要扫的文件夹是这条路径本身（它是文件夹时），否则是往上最近的、还在的文件夹（根是 `""`）；那个文件夹被 `.ndignore` 忽略时也忽略。
+- **成批**：每个变动都让等待（`Scanner.WatcherWait`，默认 5 秒；0 关掉监视）重新开始；等满了没有新变动，攒下的文件夹一起扫（Go 的 `ScanFolders(ctx, false, targets)`：快速的指定文件夹扫描；`DevSelectiveWatcher` 关时扫整个曲库）。那时正在扫描的话，这一批等三倍的时间再问。
+- **和 Go 不同的一处**：内核的事件队列满了（inotify 的 `IN_Q_OVERFLOW`）时，变动丢了，这里补一次整个曲库的快速扫描（只重读变了的文件夹），并重新监视整个曲库（丢事件期间新建的文件夹还没有 watch）；Go 不管，那些变动要等下次启动或手动扫描。`notify` 要的打开、关闭事件虽然随后丢掉，也要先经过内核的这个队列；丢事件时正在扫描的话，这一批照常推迟，所以扫描自己读文件不会一次接一次地触发扫描。
+- 一个隐藏的 `.x.dff`：这里按隐藏的媒体文件忽略；没有决策 7 覆盖文件的 Go 不认 DFF，`IgnoreDotFolders` 关着时把它当文件夹、扫它的上层。正式服务器的 Go 认 DFF，两边一样。
+- **设置**：`Scanner.WatcherWait`（TOML，或 `ND_SCANNER_WATCHERWAIT`；Go 的写法 `5s`，数字是纳秒，负数当默认值，Go 不认的写法这里拒绝）、`DevSelectiveWatcher`（`ND_DEVSELECTIVEWATCHER`，默认开）。
+- 服务器里现在还没有东西启动它：7e 接 `ScanController` 时和 Rust 扫描器一起启动（决策 3：默认开）。现在可以用命令单独跑：
+
+```bash
+sonus-server watch --music <曲库> [--db <副本>] [--wait 2s] [--for 10m] [--json]
+#  不加 --db：只报告，不扫描、不写任何东西（每个变动、它要扫哪个文件夹或者为什么忽略、每一批）
+#  加 --db：每一批照 Go 的监视扫进这份副本（快速的指定文件夹扫描），检查和 scan 的一样
+```
+
+**实测（2026-12-01，开发机，冻结版 `navidrome.exe` 0.64.2-sonus.10）**：歌单难例曲库 `tools/scanner/craft-playlist-edges.mjs`，全是手写的字节：相对、绝对、缺失、不是音频、重复、两边有空白的行，CRLF，`#PLAYLIST`、`#EXTINF`、`#EXTALBUMARTURL`（本地的和 http 的），`file://` 加转义，UTF-8 BOM 加 NFD 的名字，UTF-16，大小写不同，大写的扩展名，没有 BOM 的 Windows-1252 字节（名字和指纹里的 U+FFFD），隐藏文件，名叫 `dir.m3u` 的文件夹，带注释和设置的 `.nsp`，Go 解析不了的和写不出规则的 `.nsp`，从嵌套文件夹往上两层。做法同 4.9、4.10 节（`verify-7b.mjs`）：
+
+| 步骤 | Go 对 Rust | 扫描前对后（Rust / Go） |
+|---|---|---|
+| 第 1 步：测试曲库的源库指向这个曲库，完整扫描 | 0 | 185 / 185 |
+| 第 2 步：从 Go 第 1 步的库，一个歌单关了同步、一个改了名字说明和公开（`prep-playlist-step2.mjs`）；`.m3u` 改了、缺的歌来了、新 `.nsp`（`limitPercent` 150）；完整扫描 | 0 | 34 / 34 |
+| 同上，快速扫描 | 0 | 36 / 36 |
+| 没有管理员（`prep-playlist-admin.mjs`）：完整扫描只写待导入的标记 | 0 | 163 / 163 |
+| 接上一步，管理员回来，快速扫描：没有文件夹变，歌单全部导入，标记删掉 | 0 | 35 / 35 |
+
+第 2 步里：关了同步的没动；没变的 `.nsp` 跳过（`updated_at` 没变）；改过名的保留用户的名字、说明和公开，只换了歌；`limitPercent` 截到 100。
+
+监视：`sonus-server watch --db` 在第 2 步的曲库上看到一首新歌和一个改过的 `.m3u`，一批扫了 `Artists/B2`、`Nested/Deeper` 两个文件夹；从同一个源库让 Go 用 `navidrome scan --target` 扫同样两个文件夹，两份库逐表比 **0 处差异**。只报告的模式下：读文件没有事件；隐藏文件、`@eaDir` 里的、`.ndignore` 忽略的都忽略；删掉的文件夹落到还在的上层。
+
+4.9 节重跑里那 37 处预期差异（`artwork_queue` 17 行 `pl`、`playlist` 20 格）正是 Phase 4 没做造成的；要在 NAS 上用 7d 的镜像再跑一次，确认它们消失（协调会话做）。
+
+**自动测试**：`server/tests/scanner_write.rs`：第一个管理员名下导入 `.m3u`（自己的名字、相对和绝对路径、缺失的跳过、float32 的时长）和 `.nsp`（规则的 JSON、公开），封面排了队；再扫一次时 `.m3u` 重新导入，保留用户改的名字、说明和公开，只换歌，没变的 `.nsp` 跳过，关了同步的不动；没有管理员时只写标记，有了管理员后没变的曲库也全部导入；`AutoImportPlaylists` 关时什么都不做；两次导入（不同的随机 id）比对 0 处差异。`server/tests/scanner_watcher.rs`：每种路径要扫的文件夹或者忽略的理由（`.ndignore` 的三种情况，`IgnoreDotFolders` 关）；真实的监视：读文件没有事件、隐藏文件忽略、新文件夹被监视、一批两个文件夹、正在扫描时推迟一次；等待为 0 时不启动；`watch --db` 把一批扫进副本，拒绝不是副本的库。单元测试：Go 的忽略规则、成批和推迟、相对路径，`Scanner.WatcherWait` 的各种写法，`.nsp` 规则的写法。
+
+**NAS 上的实测（决策 3：Unraid 上会不会漏事件）**：协调会话在主人同意后做，脚本是 `tools/scanner/nas-watch-measure.sh`（只用 ASCII，曲库路径从 `docker inspect` 读）。正式服务器的曲库是从池的路径挂进容器的（`/mnt/cache-a/<共享>/<文件夹>` → `/music`），不经过 shfs（`/mnt/user`）；Go 现在的监视就是这样看到新歌的。脚本量三件事：
+1. 事实（只读）：inotify 的上限（`max_user_watches`、`max_user_instances`、`max_queued_events`）和现在用了多少 watch，曲库有多少文件夹，`Sonus` 容器的挂载，用户共享和池各是什么文件系统（「独占共享」时 `/mnt/user` 直接就是池）。
+2. 在同一个共享里、曲库文件夹旁边建一个临时文件夹（不在曲库里面，正式服务器的监视看不到它；脚本退出时删掉），起两个只报告的监视容器（`--network none`、只读挂载，以一个没有进程在用的用户跑，默认 65534：inotify 的上限按用户算，正式服务器的监视不受影响）：一个经 `/mnt/user/<共享>/…`（shfs）看它，一个经 `/mnt/<池>/<共享>/…`（正式服务器的挂法）看它。然后分别经 shfs 和经池对这个文件夹做：新建、追加、改时间、改名、删除、新建文件夹再在里面写文件、复制一整个目录树进来、从外面移进一个目录树再在里面写文件、删一个目录树；可选：等待时主人从电脑经 SMB 拷一个文件进来（`SMB_WAIT=<秒>`）。报告每一项两个监视各自看到没有，每个监视的批次、重扫次数、错误。
+3. 再起一个只报告的监视看整个真实曲库 20 秒（只读挂载，不扫描、不写；`max_user_watches` 不够宽裕时跳过）：watch 起不起得来，用了多久，起来后用了多少 watch。
+
+协调会话的步骤：
+1. 这个 PR 合并后，等 CI 出 `ghcr.io/creeperux/sonus-server:sha-<合并的提交>`（有 `watch` 命令）。
+2. 主人同意后，用 7b 证据那次的办法把脚本经 ssh 送到 NAS（PowerShell 会加 BOM 和 CR，送之前去掉），以 `IMAGE=ghcr.io/creeperux/sonus-server:sha-<提交> bash -s` 运行；要测 SMB 时再加 `SMB_WAIT=120`，脚本提示后，主人从电脑往那个临时文件夹拷一个叫 `op11-smb.mp3` 的文件。脚本不碰正式容器、它的数据和数据库；临时文件夹和三个监视容器在脚本退出时删掉。
+3. 结果在 NAS 的 `/tmp/sonus-watch-<时间>/report.txt`（原始日志在同一个文件夹），取回来写进这一节。
+
+预期：经池看的监视（正式的挂法）两种写法都看得到：经 shfs 的写最后落在池的文件系统上，inotify 在那里触发。经 shfs 看的监视可能看不到直接写池的变动。如果经池看的监视也漏了，决策 3 要重新考虑（例如加定时扫描兜底，决策 2）。
+
+**不在 7d**：`ScanController` 和各个入口，监视在服务器里启动（7e）；`PlaylistsPath`（仍然拒绝，4.9 节）。
+
+**7e 接上监视时要注意**（7d 的审查意见）：
+- 监视触发的扫描在 Go 里经 `controller.ScanFolders`（`scanner/controller.go`）：只在等于完整扫描、或者从没扫过时标 `DBAnalyzePending`，有改动不标。7e 的 `ScanController` 照控制器的规则，不照命令行（`cmd/scan.go`）的。
+- 事件通道现在不限长，`watch --db` 在同一个线程里扫完一批才接着收事件，扫得久时事件会堆起来。7e 用有界的通道，满了当作丢了事件（补一次整个曲库的快速扫描）。
+- `.ndignore`：每个事件都把路径上的每个 `.ndignore` 重读一遍，经过符号链接的那一段也读。7e 每批缓存一次，不跟链接去读。
 
 ## 5. 切换、阶段 6 对接与表结构移交方案（仅方案设计，不执行）
 
@@ -1152,6 +1232,7 @@ pub trait ScanController: Send + Sync {
 - **选项**：(a) Rust 实现监视，默认开（和现状一样）；(b) 默认关，靠定时扫描（必须同时打开决策 2 的定时扫描，否则新歌只在重启或手动扫描时出现）；(c) 不做监视。
 - **审查**：关掉会改变新歌出现的时机，只有在有定时扫描兜底时才能关。
 - **已定（2026-11-30）**：(a)，Rust 实现监视，默认开。在 Unraid shfs 上会不会漏事件，7d 里在 NAS 上实测。
+- **7d 已做（2026-12-01）**：监视照 Go 的写好（`scanner/watcher.rs`，`sonus-server watch`），7e 和 Rust 扫描器一起启动；NAS 上的实测脚本和步骤在 4.11 节，由协调会话在主人同意后跑。
 
 ### 决策 4：`.nsp` 智能歌单文件
 
@@ -1159,6 +1240,7 @@ pub trait ScanController: Send + Sync {
 - **选项**：(a) 同时支持 `.nsp`（文件没变时跳过，和 Go 一样）；(b) 只做 `.m3u`/`.m3u8`。
 - **Gemini**：(a)。**审查**：同意支持，风险很低。
 - **已定（2026-11-30）**：(a)，同时支持 `.nsp`。
+- **7d 已做（2026-12-01）**：`.m3u`/`.m3u8` 每次重新导入，`.nsp` 文件没变时跳过，和冻结版 Go 逐表一致（4.11 节）。
 
 ### 决策 5：坏文件在管理页展示
 
@@ -1224,4 +1306,5 @@ pub trait ScanController: Send + Sync {
 - **已定（2026-11-30）**：按这个顺序；7f 合并前单独再问主人。
 - **7b 已做（2026-12-01）**：完整扫描写进数据库副本，和冻结版 Go 的完整扫描逐表一致，做法、防线和实测见 4.9 节。
 - **7c 已做（2026-12-01）**：快速扫描、指定文件夹扫描、`PurgeMissing`、只在有改动时的垃圾回收和统计，和冻结版 Go 逐表一致；垃圾回收和删缺失文件与阶段 6 共用一份；做法和实测见 4.10 节。
+- **7d 已做（2026-12-01）**：歌单导入（Phase 4）和冻结版 Go 逐表一致，文件夹监视照 Go 写好；做法和实测见 4.11 节。NAS 上两件事待协调会话做：监视的实测，和用 7d 的镜像重跑真实曲库的对照（4.9 节那 37 处预期差异应当消失）。
 
