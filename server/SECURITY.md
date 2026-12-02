@@ -882,7 +882,10 @@ selective scans go through the same guard; `Scanner.PurgeMissing` deletes missin
   `getAlbumInfo*`'s pictures) lead nowhere then: third-party clients show no artist picture from them; Sonus's own
   clients do not use them. A refusal, so the path is also read as another server might read it, decoded and with
   `//`, `.` and `..` resolved: `//api/user`, `/%61pi/user`, `/rest/../api/song` or `/%73hare/x` do not pass either
-  (Navidrome's router reads paths as they come, but the switch does not rely on that). It needs the web client served (the server will not start
+  (Navidrome's router reads a path as it came or, when it came encoded the standard way, decoded with its `.` and `..`
+  left as they are; the switch reads it all three ways). The base is read the same three ways, so a `BaseURL` that
+  needs encoding (`/música`, which browsers send as `/m%C3%BAsica`) or an ASCII one sent with encoded letters
+  (`/m%75sic`) does not let a retired path through either. It needs the web client served (the server will not start
   without it: `/app/` would otherwise send browsers to Navidrome's `/`, which sends them back). `/rest`, Connect, the
   scanner and scan control (which use `/rest`) are untouched. It changes no data: `false` and a restart bring the old
   interface back. The old interface's service worker (scoped to `/app/`) stays in browsers that had it; it asks the

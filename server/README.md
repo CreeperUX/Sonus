@@ -922,8 +922,9 @@ The web client (`web/`, docs/sonus-admin.md 7 and 8) is served here, on the serv
   `/app/` is `404`; so is `{BaseURL}/share` and everything under it (`{"error":"Sharing retired","code":"not_found"}`;
   the owner's decision, 2026-12-02), Navidrome's public pictures under `/share/img/` included: the `artistImageUrl`
   links of Subsonic answers (part 3c below, and Navidrome's) then lead nowhere, so third-party clients show no artist
-  picture from them (Sonus's own clients do not use them). The path is also read decoded, with `//`, `.` and `..`
-  resolved (`//api/user`, `/%61pi/user`, `/rest/../api/song`, `/%73hare/x` are refused too). None of it reaches Navidrome. `/rest`, the scanner and everything else are as before. The admin
+  picture from them (Sonus's own clients do not use them). The path is also read decoded, as it is and with `//`,
+  `.` and `..` resolved (`//api/user`, `/%61pi/user`, `/rest/../api/song`, `/%73hare/x` are refused too), under the
+  base read the same ways (`/m%C3%BAsica/api` for a `BaseURL` of `/música`, `/m%75sic/api` for `/music`). None of it reaches Navidrome. `/rest`, the scanner and everything else are as before. The admin
   pages are told (`legacyRetired`) and drop their link to the old interface. Off again with `false` and a restart; the
   old interface's service worker (scoped to `/app/`) stays in browsers that had it, harmless (it asks the network
   first, and gets the redirect).

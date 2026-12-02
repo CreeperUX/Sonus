@@ -15,9 +15,11 @@
 //!   Content-Security-Policy that lets the page reach only its own origin, apart from audio and connections over
 //!   https (the R2 mirror's redirects) and WebSockets (Sonus Connect).
 //! - Retired (the switch on): `{base}/api` and below answer 404 (JSON, as Navidrome's API errors are), `{base}/app` and
-//!   `{base}/app/` go to `{base}/` (302, for bookmarks), anything else under `{base}/app/` is 404, and so are the share
-//!   pages, `{base}/share` and everything below it, Navidrome's public pictures under `/share/img/` included (JSON;
-//!   the owner's decision, 2026-12-02). None of it reaches Navidrome. `/rest` and the scanner are untouched.
+//!   `{base}/app/` go to `{base}/` (302, for bookmarks; the base as written, under another spelling 404), anything
+//!   else under `{base}/app/` is 404, and so are the share pages, `{base}/share` and everything below it, Navidrome's
+//!   public pictures under `/share/img/` included (JSON; the owner's decision, 2026-12-02). None of it reaches
+//!   Navidrome, under any spelling of the path or the base (`/m%C3%BAsica` for `/música`, `/m%75sic` for `/music`).
+//!   `/rest` and the scanner are untouched.
 
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -251,39 +253,26 @@ impl Web {
 
 /// What a path is here, if anything (see the module's comment). `base`: without its trailing slash.
 fn route(path: &str, base: &str, retired: bool) -> Option<Target> {
-    let rest = path.strip_prefix(base)?;
-    if rest.is_empty() {
-        // `/music`: the page is at `/music/`
-        return (!base.is_empty()).then(|| Target::Redirect(format!("{base}/")));
-    }
-    if !rest.starts_with('/') {
-        return None;
-    }
-    match rest {
-        "/" | "/index.html" => return Some(Target::File { icons: false, path: "index.html".into() }),
-        "/config.js" => return Some(Target::ConfigJs),
-        _ => {}
+    // the base as written, at a piece's boundary
+    let rest = path.strip_prefix(base).filter(|rest| rest.is_empty() || rest.starts_with('/'));
+    if let Some(rest) = rest {
+        if rest.is_empty() {
+            // `/music`: the page is at `/music/`
+            return (!base.is_empty()).then(|| Target::Redirect(format!("{base}/")));
+        }
+        match rest {
+            "/" | "/index.html" => return Some(Target::File { icons: false, path: "index.html".into() }),
+            "/config.js" => return Some(Target::ConfigJs),
+            "/app" | "/app/" if retired => return Some(Target::Redirect(format!("{base}/"))),
+            _ => {}
+        }
     }
     if retired {
-        if rest == "/app" || rest == "/app/" {
-            return Some(Target::Redirect(format!("{base}/")));
-        }
-        // a refusal, so read as any server might read the path too: decoded, `//` and `.`/`..` resolved (Navidrome's
-        // router reads it as it came, but nothing that looks like the old API or interface should pass)
-        for path in [rest.to_string(), normalized(rest)] {
-            if path == "/api" || path.starts_with("/api/") {
-                return Some(Target::Gone(Gone::Api));
-            }
-            if path == "/app" || path.starts_with("/app/") {
-                return Some(Target::Gone(Gone::Other));
-            }
-            // the share pages, what they stream, and Navidrome's public pictures under `/share/img/` (the owner's
-            // decision, 2026-12-02: all of it, though the Subsonic answers' `artistImageUrl` links there)
-            if path == "/share" || path.starts_with("/share/") {
-                return Some(Target::Gone(Gone::Share));
-            }
+        if let Some(gone) = retired_path(path, base) {
+            return Some(Target::Gone(gone));
         }
     }
+    let rest = rest?;
     for (prefix, icons) in [("/src/", false), ("/vendor/", false), ("/assets/", true)] {
         if let Some(inner) = rest.strip_prefix(prefix) {
             // a file of a known type, under a path of plain pieces; anything else is no file here
@@ -294,8 +283,59 @@ fn route(path: &str, base: &str, retired: bool) -> Option<Target> {
     None
 }
 
+/// With the switch on, the retired path a request names, if any. A refusal, so the path is read every way a server
+/// might read it: as written; percent-decoded with `.` and `..` left as they are (Go's `URL.Path`, which Navidrome's
+/// router follows when a request comes encoded the standard way, as `/m%C3%BAsica` for `/música`); and decoded with
+/// `//`, `.` and `..` resolved. Each is looked for under the base read the same three ways, so a base that needs
+/// encoding, or one sent with encoded letters (`/m%75sic`), does not let the old API or interface pass either.
+fn retired_path(path: &str, base: &str) -> Option<Gone> {
+    let readings = |s: &str| [s.to_string(), decoded(s), normalized(s)];
+    let bases = readings(base).map(|b| b.trim_end_matches('/').to_string());
+    let paths = readings(path);
+    let rests = paths
+        .iter()
+        .flat_map(|path| bases.iter().filter_map(move |base| path.strip_prefix(base.as_str()).filter(|rest| rest.is_empty() || rest.starts_with('/'))));
+    for rest in rests {
+        for rest in [rest.to_string(), normalized(rest)] {
+            if rest == "/api" || rest.starts_with("/api/") {
+                return Some(Gone::Api);
+            }
+            if rest == "/app" || rest.starts_with("/app/") {
+                return Some(Gone::Other);
+            }
+            // the share pages, what they stream, and Navidrome's public pictures under `/share/img/` (the owner's
+            // decision, 2026-12-02: all of it, though the Subsonic answers' `artistImageUrl` links there)
+            if rest == "/share" || rest.starts_with("/share/") {
+                return Some(Gone::Share);
+            }
+        }
+    }
+    None
+}
+
+/// A path percent-decoded (`%xx`), nothing else: `/m%C3%BAsica/x/../api` → `/música/x/../api`.
+fn decoded(path: &str) -> String {
+    percent_decoded(path, false)
+}
+
 /// A path percent-decoded (`%xx`; `\` read as `/`), with empty pieces, `.` and `..` resolved: `/x/..//%61pi/` → `/api`.
 fn normalized(path: &str) -> String {
+    let text = percent_decoded(path, true);
+    let mut pieces: Vec<&str> = Vec::new();
+    for piece in text.split('/') {
+        match piece {
+            "" | "." => {}
+            ".." => {
+                pieces.pop();
+            }
+            piece => pieces.push(piece),
+        }
+    }
+    format!("/{}", pieces.join("/"))
+}
+
+/// `%xx` decoded (a `%` not followed by two hex digits kept as it is); a `\` written as such read as `/` when asked.
+fn percent_decoded(path: &str, backslash_as_slash: bool) -> String {
     let bytes = path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -310,23 +350,12 @@ fn normalized(path: &str) -> String {
                 }
                 _ => decoded.push(b'%'),
             },
-            b'\\' => decoded.push(b'/'),
+            b'\\' if backslash_as_slash => decoded.push(b'/'),
             b => decoded.push(b),
         }
         i += 1;
     }
-    let text = String::from_utf8_lossy(&decoded);
-    let mut pieces: Vec<&str> = Vec::new();
-    for piece in text.split('/') {
-        match piece {
-            "" | "." => {}
-            ".." => {
-                pieces.pop();
-            }
-            piece => pieces.push(piece),
-        }
-    }
-    format!("/{}", pieces.join("/"))
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// A path of plain pieces: letters, digits, `-`, `_` and `.`, none empty and none beginning with a dot.
@@ -478,6 +507,65 @@ mod tests {
             assert_eq!(route(path, "", true), Some(Target::Gone(Gone::Other)), "{path}");
         }
         assert_eq!(route("/music//api/x", "/music", true), Some(Target::Gone(Gone::Api)));
+    }
+
+    #[test]
+    fn retired_under_any_spelling_of_the_base() {
+        // a base that needs encoding, as BaseURL is written (Navidrome finds it in the decoded path) or written encoded
+        for base in ["/música", "/m%C3%BAsica"] {
+            for (path, gone) in [
+                ("/m%C3%BAsica/api/user", Gone::Api),
+                ("/m%c3%basica/api/user", Gone::Api),
+                ("/m%C3%BAsica/%61pi/user", Gone::Api),
+                ("/m%C3%BAsica//api/user", Gone::Api),
+                ("/x/../m%C3%BAsica/api/user", Gone::Api),
+                ("/m%C3%BAsica/app/index.html", Gone::Other),
+                ("/m%C3%BAsica/share/abc", Gone::Share),
+                ("/m%C3%BAsica/share/img/x", Gone::Share),
+                ("/m%C3%BAsica%2Fapi/user", Gone::Api),
+                // decoded but with its `..` left as they are, as Navidrome's router reads it
+                ("/m%C3%BAsica/api/keepalive/../../../x", Gone::Api),
+                ("/m%C3%BAsica/app/a/../../../x", Gone::Other),
+                ("/m%C3%BAsica/share/a/../../../x", Gone::Share),
+                ("/m%C3%BAsica/share/..", Gone::Share),
+                // the other way round: the base written encoded, the request in plain UTF-8
+                ("/música/api/keepalive/../../../x", Gone::Api),
+            ] {
+                assert_eq!(route(path, base, true), Some(Target::Gone(gone)), "{base} {path}");
+            }
+            // not the old interface's, or outside the base: as before
+            for path in ["/m%C3%BAsica/rest/ping", "/m%C3%BAsicax/api/user", "/api/user", "/musica/api/user", "/m%C3%BAsica/apix"] {
+                assert_eq!(route(path, base, true), None, "{base} {path}");
+            }
+            // and with the switch off, all of it is Navidrome's
+            for path in ["/m%C3%BAsica/api/user", "/m%C3%BAsica/app/", "/m%C3%BAsica/share/abc"] {
+                assert_eq!(route(path, base, false), None, "{base} {path}");
+            }
+        }
+        // the old interface's own page: the new one's for the base as written, refused under another spelling
+        assert_eq!(route("/m%C3%BAsica/app/", "/m%C3%BAsica", true), Some(Target::Redirect("/m%C3%BAsica/".into())));
+        assert_eq!(route("/m%C3%BAsica/app/", "/música", true), Some(Target::Gone(Gone::Other)));
+        // an ASCII base sent with encoded letters
+        for (path, gone) in [
+            ("/m%75sic/api/user", Gone::Api),
+            ("/%6D%75%73%69%63/api", Gone::Api),
+            ("/m%75sic/app/", Gone::Other),
+            ("/m%75sic/share/x", Gone::Share),
+            ("/m%75sic/share/img/x", Gone::Share),
+            ("/music%2Fapi/user", Gone::Api),
+            ("/m%75sic/api/keepalive/../../../x", Gone::Api),
+        ] {
+            assert_eq!(route(path, "/music", true), Some(Target::Gone(gone)), "{path}");
+        }
+        for path in ["/m%75sic/rest/ping", "/m%75sicx/api/user", "/musicapi/x", "/m%75sic/apix"] {
+            assert_eq!(route(path, "/music", true), None, "{path}");
+        }
+        for path in ["/m%75sic/api/user", "/m%75sic/share/x"] {
+            assert_eq!(route(path, "/music", false), None, "{path}");
+        }
+        // the base as written still has its page and its redirect
+        assert_eq!(route("/music/", "/music", true), Some(Target::File { icons: false, path: "index.html".into() }));
+        assert_eq!(route("/music/app/", "/music", true), Some(Target::Redirect("/music/".into())));
     }
 
     #[test]
