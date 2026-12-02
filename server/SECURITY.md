@@ -705,7 +705,7 @@ likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Origi
 ## The scanner and read-only comparison tool (phase 7, step 1)
 
 `src/scanner/` (design: `docs/scanner.md`). Offline command-line subcommands only (`sonus-server scan-compare` and
-`sonus-server inspect-tags`); not exposed over HTTP, and not yet wired into live server scanning.
+`sonus-server inspect-tags`); not exposed over HTTP. The server's own scans of the live database are step 7e's (below).
 
 - **Strictly read-only inputs.** `scan-compare` never writes to the music folder or to the input Navidrome database
   directory. When no `-wal` sidecar exists beside the input database, it opens the file via SQLite URI
@@ -788,6 +788,41 @@ selective scans go through the same guard; `Scanner.PurgeMissing` deletes missin
   own temporary files during the scan go to the system temporary folder (`TMPDIR`, `TEMP` on Windows), never into an
   input's folder.
 
+
+## The Rust scanner on the live database (phase 7, step 7e)
+
+`SONUS_SCANNER=rust` (`src/scanner/control.rs`, `live.rs`, `library/scanning.rs`; `docs/scanner.md` §4.12). Off by
+default (`go`: Navidrome scans, as before). Refused with `SONUS_NAVIDROME_URL`: only a Navidrome the gateway starts can
+be kept from scanning.
+
+- **Navidrome never scans beside it.** The gateway starts Navidrome with `ND_SCANNER_ENABLED=false`,
+  `ND_SCANNER_SCHEDULE=0` and `ND_SCANNER_SCANONSTARTUP=false` (the environment outranks its config file): its folder
+  watcher and its schedule do not start. Its start-up scans whatever `Scanner.Enabled` says when a migration asked for
+  one, the PID settings changed, or a scan began and did not end: the gateway checks those before it starts Navidrome
+  and has the Rust scanner do that scan first; when it fails, the server does not start. A database that is not there
+  yet, or not at the schema this server knows (a Navidrome upgrade's migration), is refused: start once with
+  `SONUS_SCANNER=go`. Two entries code cannot close: Navidrome scans on `SIGUSR1` whatever its settings say (the gateway
+  never sends it; nothing else in the container should), and `navidrome scan` run in the container (don't).
+- **Navidrome's own API cannot start its scanner.** Writes to `/api/library` (a library made, changed or deleted is
+  scanned) and `DELETE /api/missing` are refused with 403 before they reach Navidrome; Subsonic `startScan` and
+  `getScanStatus` are answered here in every format (XML and JSONP too, which other methods leave to Navidrome);
+  `startScan` in a trusted proxy's name (which would go to Navidrome) is refused.
+- **What a scan of the live database refuses** before it writes (`live::Live::open`): another schema, more than one
+  library, the settings `scan` refuses (`PurgeMissing` Navidrome refuses, `PlaylistsPath`, another timezone), a library
+  folder that is not there, SQLite's temporary folder inside the library, DFF tracks a Navidrome that does not read
+  `.dff` would mark missing. A target must be a clean folder relative to the library, and is refused when Go's `LIKE`
+  match (without case, `_` and `%` as wildcards) would stretch it to folders not under it: a selective scan marks every
+  folder it matches and does not walk missing, and with `PurgeMissing` deletes their tracks.
+- **Writes**: short transactions with a 30 s busy timeout beside Navidrome's own writers (WAL); `ANALYZE` is left to
+  Navidrome's process (the pending mark). One table of its own, `sonus_scan_state` (whether a Rust scan wrote folder
+  hashes; Navidrome never reads it).
+- **Files deleted outside the database**: the uploaded images of the artists the garbage collector purges
+  (`<DataFolder>/artwork/artist/<name>`), through `maintenance::remove_artist_image`: a plain name directly in that
+  folder, no link out. Nothing in the music folder is ever written.
+- **The folder watcher** reads the library folder only (it follows no link; `.ndignore` files are never read through
+  one); its queue is bounded, and an overflow is taken as lost changes (a quick scan of the library).
+- **Playlist files** (Phase 4, step 7d): only regular files inside the library folder, opened without blocking, the file
+  opened checked to be the one examined (device and inode), read within bounds.
 
 ## Secrets
 

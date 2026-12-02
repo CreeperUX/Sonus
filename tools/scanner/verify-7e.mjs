@@ -44,7 +44,8 @@ const GO_SCAN = /msg="(Full scan required after migration|Resuming interrupted s
 const goScans = () => gw.log().split(/\r?\n/).filter(line => /level=/.test(line) && GO_SCAN.test(line));
 try {
   const admin = gw.manifest.users.admin;
-  const auth = `u=${encodeURIComponent(admin.username)}&p=${encodeURIComponent(admin.password)}&v=1.16.1&c=verify-7e`;
+  // two-step verification is required on the golden server: Subsonic signs in with an app password
+  const auth = `u=${encodeURIComponent(admin.username)}&p=${encodeURIComponent(admin.appPassword ?? admin.password)}&v=1.16.1&c=verify-7e`;
   const get = async (path, init) => {
     const response = await fetch(`${gw.url}${path}`, init);
     return { status: response.status, answered: response.headers.get('x-sonus-answered'), text: await response.text() };
@@ -67,11 +68,14 @@ try {
   check('getScanStatus (XML) is answered by the Rust server', r.answered === 'rust' && r.text.includes('<scanStatus scanning="false"'), r.text.slice(0, 300));
   r = await get(`/rest/startScan?${auth}&f=json`);
   check('startScan is answered by the Rust server', r.answered === 'rust' && JSON.parse(r.text)['subsonic-response']?.scanStatus, r.text.slice(0, 300));
+  let polled = '';
   for (let i = 0; i < 240; i++) {
-    const s = JSON.parse((await get(`/rest/getScanStatus?${auth}&f=json`)).text)['subsonic-response'].scanStatus;
-    if (!s.scanning) break;
+    polled = (await get(`/rest/getScanStatus?${auth}&f=json`)).text;
+    const s = JSON.parse(polled)['subsonic-response']?.scanStatus;
+    if (!s || !s.scanning) break;
     await sleep(250);
   }
+  check('getScanStatus answers while the scan runs and after', JSON.parse(polled)['subsonic-response']?.scanStatus?.scanning === false, polled.slice(0, 300));
   const afterStart = query("SELECT value FROM property WHERE id = 'LastScanStartTime'")?.value;
   check('the scan startScan asked for ran (in the Rust server)', afterStart !== startTime, `${startTime} -> ${afterStart}`);
 
