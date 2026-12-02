@@ -28,6 +28,7 @@ pub mod player;
 pub mod playing;
 pub mod query;
 pub mod resize;
+pub mod scanning;
 pub mod search;
 pub mod stream;
 pub mod transcode;
@@ -143,6 +144,12 @@ pub struct Library {
     mirror: std::sync::OnceLock<Arc<crate::mirror::Mirror>>,
     /// The playback library, once enabled (`SONUS_RENDITIONS_ENABLED`): serves pre-generated renditions and loudness.
     renditions: std::sync::OnceLock<Arc<crate::renditions::Renditions>>,
+    /// Scan control, when it is the Rust scanner's (`SONUS_SCANNER=rust`): Subsonic's scan methods are answered here
+    /// then, never by Navidrome (`scanning.rs`).
+    scan: std::sync::OnceLock<Arc<dyn crate::scan::ScanController>>,
+    /// The session secret: a scan method signed with a web session (`jwt`), which the Subsonic check leaves to
+    /// Navidrome, is checked here instead while scan control is the Rust scanner's.
+    session_signer: std::sync::OnceLock<crate::jwt::Signer>,
 }
 
 /// The parameter a client sends when it follows a redirect to the R2 mirror (and falls back to `0` when that fails).
@@ -294,6 +301,8 @@ impl Library {
             passed: AtomicU64::new(0),
             mirror: std::sync::OnceLock::new(),
             renditions: std::sync::OnceLock::new(),
+            scan: std::sync::OnceLock::new(),
+            session_signer: std::sync::OnceLock::new(),
         }
     }
 
@@ -305,6 +314,127 @@ impl Library {
     /// Gives the library the playback library handle. Once: a second call changes nothing.
     pub fn set_renditions(&self, renditions: Arc<crate::renditions::Renditions>) {
         let _ = self.renditions.set(renditions);
+    }
+
+    /// Scan control is the Rust scanner's: `getScanStatus` and `startScan` are answered here from now on, those signed
+    /// with a web session (`jwt`) too, checked with the session secret (`session_signer`).
+    pub fn set_scan(&self, scan: Arc<dyn crate::scan::ScanController>, session_signer: Option<crate::jwt::Signer>) {
+        let _ = self.scan.set(scan);
+        if let Some(signer) = session_signer {
+            let _ = self.session_signer.set(signer);
+        }
+    }
+
+    /// A scan method the Subsonic check leaves to Navidrome (signed with a web session, `jwt`, or a name no header can
+    /// carry), while scan control is the Rust scanner's: it must not reach Navidrome, whose scanner would run. Checked
+    /// as Go's `validateCredentials` checks a session: the token verified, its subject the user `u` names, made for the
+    /// Subsonic API (`auth.CheckClaims`), not revoked; anything else is error 40.
+    pub async fn scan_by_session(
+        &self,
+        subsonic: &crate::subsonic::Subsonic,
+        client: std::net::IpAddr,
+        method: &'static str,
+        http_method: &str,
+        params: &Params,
+        headers: &HeaderMap,
+    ) -> Response<Body> {
+        let name = std::str::from_utf8(params.get("u")).unwrap_or("").to_string();
+        let token = std::str::from_utf8(params.get("jwt")).unwrap_or("").to_string();
+        // counted with failed passwords, under the same limit (Navidrome's `authenticate`)
+        let user = subsonic.session_attempt(client, params.get("u"), self.session_user(&name, &token)).await;
+        // the player is registered under the name as the request gives it (`checkRequiredParameters`' username)
+        self.scan_answer(user, params.get("u"), client, method, http_method, params, headers).await
+    }
+
+    /// A scan method signed in under a name no header can carry (the Subsonic check signed it in), while scan control is
+    /// the Rust scanner's: answered here as that user, the player under the name as the request gives it.
+    pub async fn scan_signed_in(
+        &self,
+        user: SignedIn,
+        client: std::net::IpAddr,
+        method: &'static str,
+        http_method: &str,
+        params: &Params,
+        headers: &HeaderMap,
+    ) -> Response<Body> {
+        self.scan_answer(Some(user), params.get("u"), client, method, http_method, params, headers).await
+    }
+
+    /// A scan method in a trusted proxy's name (`user_header`, which Navidrome would believe), while scan control is
+    /// the Rust scanner's: answered here as that user; one the database does not have is error 40 (Navidrome would
+    /// make the user, which is Navidrome's to do on a request it answers).
+    pub async fn scan_by_proxy(
+        &self,
+        user_header: &HeaderValue,
+        client: std::net::IpAddr,
+        method: &'static str,
+        http_method: &str,
+        params: &Params,
+        headers: &HeaderMap,
+    ) -> Response<Body> {
+        let name = String::from_utf8_lossy(user_header.as_bytes()).into_owned();
+        let user = self.user_named(&name).await.map(|(user_id, user_name, _)| SignedIn { user_id, user_name });
+        // the player is registered under the name as the proxy gives it (Navidrome's request username)
+        self.scan_answer(user, user_header.as_bytes(), client, method, http_method, params, headers).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_answer(
+        &self,
+        user: Option<SignedIn>,
+        request_name: &[u8],
+        client: std::net::IpAddr,
+        method: &'static str,
+        http_method: &str,
+        params: &Params,
+        headers: &HeaderMap,
+    ) -> Response<Body> {
+        let format = Format::of(params.get("f"), params.get("callback"));
+        let (Some(scan), Some(user)) = (self.scan.get().cloned(), user) else {
+            let failure = Payload::Error { code: respond::WRONG_CREDENTIALS, message: respond::WRONG_CREDENTIALS_MESSAGE };
+            let (content_type, body) = respond::render(&self.envelope, &format, &failure);
+            return self.response(content_type, body, headers, None, Vec::new());
+        };
+        // the player cookie is named after the user as the request names them (as Navidrome names it)
+        let user_header =
+            HeaderValue::from_bytes(request_name).unwrap_or_else(|_| HeaderValue::from_str(&user.user_name).unwrap_or_else(|_| HeaderValue::from_static("-")));
+        self.answered.fetch_add(1, Ordering::Relaxed);
+        let request = Request { client, method, http_method, params, user: &user, user_header: &user_header, headers };
+        self.scanning(scan, &request).await
+    }
+
+    /// The user a web session's token signs in, as Go's `validateCredentials` checks it.
+    async fn session_user(&self, name: &str, token: &str) -> Option<SignedIn> {
+        let signer = self.session_signer.get()?;
+        if name.is_empty() || token.is_empty() {
+            return None;
+        }
+        let claims = signer.verify(token, chrono::Utc::now().timestamp()).ok()?;
+        let (user_id, user_name, epoch) = self.user_named(name).await?;
+        let valid = claims.subject == user_name && crate::jwt::check(&claims, &user_id, epoch, crate::jwt::AUDIENCE_SUBSONIC).is_ok();
+        valid.then_some(SignedIn { user_id, user_name })
+    }
+
+    /// A user by name, as Navidrome's `FindByUsername` finds one (without case): id, name, token epoch.
+    async fn user_named(&self, name: &str) -> Option<(String, String, i64)> {
+        let name = name.to_string();
+        self.db
+            .read(move |conn| {
+                use rusqlite::OptionalExtension;
+                conn.query_row("SELECT id, user_name, token_epoch FROM user WHERE user_name = ?1 COLLATE NOCASE ORDER BY id LIMIT 1", [&name], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?.unwrap_or(0)))
+                })
+                .optional()
+            })
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Whether `method` is answered here whatever its format: the scan methods, once scan control is the Rust
+    /// scanner's.
+    pub fn answers_always(&self, method: &str) -> bool {
+        self.scan.get().is_some() && scanning::METHODS.contains(&method)
     }
 
     /// Whether the playback library is active (controls `sonusRenditions` in `getOpenSubsonicExtensions`).
@@ -330,6 +460,10 @@ impl Library {
     /// Answers a signed-in request to one of `METHODS`, or says why it is Navidrome's.
     pub async fn handle(&self, request: Request<'_>) -> Answer {
         let method = request.method;
+        if let Some(scan) = self.scan.get().filter(|_| scanning::METHODS.contains(&method)) {
+            self.answered.fetch_add(1, Ordering::Relaxed);
+            return Answer::Here(self.scanning(scan.clone(), &request).await);
+        }
         match self.answer(&request).await {
             Ok(response) => {
                 self.answered.fetch_add(1, Ordering::Relaxed);
@@ -463,6 +597,38 @@ impl Library {
             Reply::Bytes { content_type, body, headers: extra } => Ok(self.picture(StatusCode::OK, Some(content_type), body, headers, extra)),
             Reply::NotModified { headers: extra } => Ok(self.picture(StatusCode::NOT_MODIFIED, None, Vec::new(), headers, extra)),
         }
+    }
+
+    /// `getScanStatus` and `startScan` from the Rust scanner's scan control, in the format asked for (`scanning.rs`),
+    /// with the player Navidrome's `getPlayer` registers first.
+    async fn scanning(&self, scan: Arc<dyn crate::scan::ScanController>, request: &Request<'_>) -> Response<Body> {
+        let Request { method, params, user, user_header, headers, .. } = *request;
+        let format = Format::of(params.get("f"), params.get("callback"));
+        let registration = Registration { user_id: &user.user_id, user_name: user_header.as_bytes(), client: params.get("c"), headers };
+        let player = self.players.register(registration).await;
+        let result = if method == "startScan" {
+            let user_id = user.user_id.clone();
+            let found = self
+                .db
+                .read(move |conn| {
+                    let admin: bool = conn.query_row("SELECT is_admin FROM user WHERE id = ?1", [&user_id], |r| r.get(0)).unwrap_or(false);
+                    let mut statement = conn.prepare("SELECT library_id FROM user_library WHERE user_id = ?1")?;
+                    let libraries = statement.query_map([&user_id], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok((admin, libraries))
+                })
+                .await;
+            match found {
+                Ok((admin, libraries)) => scanning::start(&scan, params, admin, &libraries, &user.user_name).await,
+                Err(e) => {
+                    warn!(error = %e, "startScan: the user could not be read");
+                    Err((respond::GENERIC, "Internal error".to_string()))
+                }
+            }
+        } else {
+            scanning::get_status(&scan).await
+        };
+        let (content_type, body) = scanning::render(&self.envelope, &format, &result);
+        self.response(content_type, body, headers, player.as_ref(), Vec::new())
     }
 
     /// A successful answer: Navidrome's envelope around the method's members.

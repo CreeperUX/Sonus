@@ -254,19 +254,47 @@ fn folder_under_music(music: &Path, path: &str, name: &str) -> Result<PathBuf, O
     Ok(real)
 }
 
-/// At most `limit` bytes of a regular file, and whether it has more. Opened without blocking on Unix and checked once
-/// open, so that a FIFO put in its place after the check cannot hold the scan (and its lock on the copy).
-fn read_capped(path: &Path, limit: usize) -> Result<(Vec<u8>, bool), String> {
+/// At most `limit` bytes of a regular file (`path`: canonical, checked to be inside the music folder), and whether it
+/// has more. On Unix the file opened must be the very one checked (its device and inode): a link swapped in between is
+/// not read. It is opened without blocking and with no controlling terminal, so a FIFO or a device put in its place
+/// cannot hold the scan (and its lock); once it is known to be a regular file, reads block again as Go's do (a FUSE
+/// file system sees the flag at the open).
+pub(crate) fn read_capped(path: &Path, limit: usize) -> Result<(Vec<u8>, bool), String> {
+    #[cfg(unix)]
+    let checked = {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(path).map_err(|e| e.to_string())?;
+        (m.dev(), m.ino())
+    };
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     let file = options.open(path).map_err(|e| e.to_string())?;
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+    let opened = file.metadata().map_err(|e| e.to_string())?;
+    if !opened.is_file() {
         return Err("not a regular file".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+        if (opened.dev(), opened.ino()) != checked {
+            return Err("the file changed between its check and its opening: not read".to_string());
+        }
+        let fd = file.as_raw_fd();
+        // SAFETY: fcntl(2) on a descriptor this function owns and keeps open until it returns.
+        #[allow(unsafe_code)]
+        let cleared = unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) == 0
+        };
+        if !cleared {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
     }
     let mut buf = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
@@ -314,12 +342,16 @@ fn parse_file(
         (Vec::new(), false, Some("is a directory".to_string()))
     } else if !meta.is_file() {
         return Err(Unimported::NotRead("not a regular file (a FIFO, a device or a socket): not opened".to_string()));
-    } else if let Some(real) = fs::canonicalize(&file).ok().filter(|real| !real.starts_with(music)) {
-        return Err(Unimported::NotRead(format!("a link out of the music folder, to {}: not followed", real.display())));
     } else {
-        match read_capped(&file, if nsp { NSP_RAW_LIMIT } else { M3U_LIMIT }) {
-            Ok((bytes, more)) => (bytes, more, None),
-            Err(e) => (Vec::new(), false, Some(e)),
+        match fs::canonicalize(&file) {
+            Ok(real) if !real.starts_with(music) => {
+                return Err(Unimported::NotRead(format!("a link out of the music folder, to {}: not followed", real.display())));
+            }
+            Ok(real) => match read_capped(&real, if nsp { NSP_RAW_LIMIT } else { M3U_LIMIT }) {
+                Ok((bytes, more)) => (bytes, more, None),
+                Err(e) => (Vec::new(), false, Some(e)),
+            },
+            Err(e) => (Vec::new(), false, Some(e.to_string())),
         }
     };
     let mut text = utf8_reader(&raw);

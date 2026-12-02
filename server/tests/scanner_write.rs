@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use sonus_server::scanner::config::ScannerConfig;
 use sonus_server::scanner::copydb::{MARKER_TABLE, make_copy, open_for_scan, take_folder_hashes_from_go};
 use sonus_server::scanner::dbcompare::{Mode, compare_copies};
-use sonus_server::scanner::write::{ScanOptions, ScanReport, scan as run_scan};
+use sonus_server::scanner::write::{AnalyzeMarks, ScanOptions, ScanReport, scan as run_scan};
 
 fn tmp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sonus-7b-{name}-{}", sonus_server::id::random_hex(6).unwrap()));
@@ -112,8 +112,22 @@ fn scan_with(s: &Setup, full: bool, targets: &[&str], cfg: &ScannerConfig) -> Sc
     let targets: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
     let mut conn = open_for_scan(&s.copy, &no_env).unwrap();
     let folder_hashes_from_go = take_folder_hashes_from_go(&conn).unwrap();
-    let report =
-        run_scan(&mut conn, &ScanOptions { music: &s.music, full, targets: &targets, cfg, threads: 2, go_reads_dff: false, folder_hashes_from_go }).unwrap();
+    let report = run_scan(
+        &mut conn,
+        &ScanOptions {
+            music: &s.music,
+            full,
+            targets: &targets,
+            cfg,
+            threads: 2,
+            go_reads_dff: false,
+            folder_hashes_from_go,
+            analyze: AnalyzeMarks::Command,
+            artist_images_in: None,
+            progress: None,
+        },
+    )
+    .unwrap();
     conn.close().unwrap();
     report
 }
@@ -1077,8 +1091,22 @@ fn artwork_prune_during_a_scan_never_loses_a_present_album_s_state() {
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000;").unwrap();
     let during = prunes.load(Ordering::SeqCst);
     let cfg = ScannerConfig::default();
-    run_scan(&mut conn, &ScanOptions { music: &s.music, full: true, targets: &[], cfg: &cfg, threads: 2, go_reads_dff: false, folder_hashes_from_go: false })
-        .unwrap();
+    run_scan(
+        &mut conn,
+        &ScanOptions {
+            music: &s.music,
+            full: true,
+            targets: &[],
+            cfg: &cfg,
+            threads: 2,
+            go_reads_dff: false,
+            folder_hashes_from_go: false,
+            analyze: AnalyzeMarks::Command,
+            artist_images_in: None,
+            progress: None,
+        },
+    )
+    .unwrap();
     let ran = prunes.load(Ordering::SeqCst) - during;
     stop.store(true, Ordering::SeqCst);
     pruner.join().unwrap();
@@ -1248,9 +1276,22 @@ fn a_gc_step_that_fails_in_a_scan_takes_the_steps_before_it_back() {
     let mut conn = open_for_scan(&s.copy, &no_env).unwrap();
     let folder_hashes_from_go = take_folder_hashes_from_go(&conn).unwrap();
     let cfg = ScannerConfig::default();
-    let err =
-        run_scan(&mut conn, &ScanOptions { music: &s.music, full: true, targets: &[], cfg: &cfg, threads: 2, go_reads_dff: false, folder_hashes_from_go })
-            .unwrap_err();
+    let err = run_scan(
+        &mut conn,
+        &ScanOptions {
+            music: &s.music,
+            full: true,
+            targets: &[],
+            cfg: &cfg,
+            threads: 2,
+            go_reads_dff: false,
+            folder_hashes_from_go,
+            analyze: AnalyzeMarks::Command,
+            artist_images_in: None,
+            progress: None,
+        },
+    )
+    .unwrap_err();
     conn.close().unwrap();
     assert!(err.contains("GC"), "{err}");
     assert_eq!(read::<i64>(db, "SELECT count(*) FROM album WHERE id = 'al-empty'"), 1, "the album purge went back with the failing step");

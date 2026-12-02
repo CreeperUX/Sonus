@@ -30,6 +30,11 @@ impl Navidrome {
         Ok(Navidrome { child })
     }
 
+    /// The process id, while it runs.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         self.child.wait().await
     }

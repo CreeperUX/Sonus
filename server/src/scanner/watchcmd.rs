@@ -15,7 +15,7 @@ use super::copydb::take_folder_hashes_from_go;
 use super::criteria::duration_string;
 use super::scancmd::{Checks, Prepared, exit_code, prepare, report_json, report_text, value};
 use super::watcher::{Decision, Handler, Seen, WatchOptions, WatchReport, watch};
-use super::write::{self, ScanOptions};
+use super::write::{self, AnalyzeMarks, ScanOptions};
 
 pub const CMD_WATCH: &str = "watch";
 
@@ -213,16 +213,26 @@ impl Handler for Cmd<'_> {
         false
     }
 
-    fn scan(&mut self, folders: Vec<String>) {
+    fn scan(&mut self, folders: Vec<String>) -> Result<(), Vec<String>> {
         self.batches += 1;
         let targets: Vec<String> = folders.iter().map(|f| target(f)).collect();
         let what = if targets.is_empty() { "the whole library".to_string() } else { format!("{targets:?}") };
         self.line(SystemTime::now(), format!("batch {}: {what}", self.batches), json!({"type": "batch", "n": self.batches, "folders": targets}));
         let (root, cfg) = (self.root, self.cfg);
-        let Some(copy) = self.copy.as_mut() else { return };
+        let Some(copy) = self.copy.as_mut() else { return Ok(()) };
         let result = write::check_before_scan(&copy.conn, cfg).and_then(|()| take_folder_hashes_from_go(&copy.conn)).and_then(|folder_hashes_from_go| {
-            let opts =
-                ScanOptions { music: root, full: false, targets: &targets, cfg, threads: copy.threads, go_reads_dff: copy.go_reads_dff, folder_hashes_from_go };
+            let opts = ScanOptions {
+                music: root,
+                full: false,
+                targets: &targets,
+                cfg,
+                threads: copy.threads,
+                go_reads_dff: copy.go_reads_dff,
+                folder_hashes_from_go,
+                analyze: AnalyzeMarks::Command,
+                artist_images_in: None,
+                progress: None,
+            };
             write::scan(&mut copy.conn, &opts)
         });
         match result {
@@ -243,6 +253,7 @@ impl Handler for Cmd<'_> {
                 self.stop.store(true, Ordering::Relaxed);
             }
         }
+        Ok(())
     }
 
     fn deferred(&mut self, retry_in: Duration) {

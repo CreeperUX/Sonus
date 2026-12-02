@@ -23,6 +23,8 @@ pub const ISSUER: &str = "ND";
 
 /// The audience of Navidrome's own API, which a session token for the web UI must allow (`auth.AudienceNative`).
 pub const AUDIENCE_NATIVE: &str = "native";
+/// Navidrome's `auth.AudienceSubsonic`: a token its web UI signs Subsonic calls with (`jwt`).
+pub const AUDIENCE_SUBSONIC: &str = "subsonic";
 
 /// The header jwx writes.
 const HEADER: &str = r#"{"alg":"HS256","typ":"JWT"}"#;

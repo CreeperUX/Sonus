@@ -88,6 +88,54 @@ pub struct ScanOptions<'a> {
     /// (`copydb::take_folder_hashes_from_go`). Only then does an unchanged hash say Go read the folder's files as they
     /// are now.
     pub folder_hashes_from_go: bool,
+    /// Which of Go's rules marks `ANALYZE` pending: its command's (a copy) or its server's scan control's (the live
+    /// database, step 7e).
+    pub analyze: AnalyzeMarks,
+    /// The data folder whose `artwork/artist` holds the artists' uploaded images: the garbage collector deletes those
+    /// of the artists it purges (the live database). None: they are listed in the report (a copy, whose images are
+    /// another server's).
+    pub artist_images_in: Option<&'a Path>,
+    /// Where scan control follows the scan (step 7e): updated as it goes.
+    pub progress: Option<&'a Progress>,
+}
+
+/// When a scan marks `ANALYZE` pending (`DBAnalyzePending`, which Go's own process acts on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalyzeMarks {
+    /// `cmd/scan.go` (`navidrome scan`): before an effective full scan, and after any scan that changed something.
+    Command,
+    /// `controller.ScanFolders` (Go's server): before an effective full scan or one of a library never scanned, and
+    /// not for changes (Go's server then analyzes after a successful full scan in its own process; the mark leaves that
+    /// to Go's half-hourly check, `scheduleDBAnalyzer`).
+    Controller,
+}
+
+/// A running scan's progress, as Go's scan control counts it (`trackProgress`): files in the folders processed, the
+/// folders that had any, and the phase.
+#[derive(Debug, Default)]
+pub struct Progress {
+    pub files: std::sync::atomic::AtomicU64,
+    pub folders: std::sync::atomic::AtomicU64,
+    phase: std::sync::Mutex<&'static str>,
+}
+
+impl Progress {
+    /// The phase now: `folders`, `missing`, `albums`, `playlists`, `finishing`; empty before the scan starts.
+    pub fn phase(&self) -> &'static str {
+        *self.phase.lock().expect("the progress lock")
+    }
+
+    fn set_phase(&self, phase: &'static str) {
+        *self.phase.lock().expect("the progress lock") = phase;
+    }
+
+    /// Back to nothing done, for a new scan.
+    pub fn reset(&self) {
+        use std::sync::atomic::Ordering;
+        self.files.store(0, Ordering::Relaxed);
+        self.folders.store(0, Ordering::Relaxed);
+        self.set_phase("");
+    }
 }
 
 /// A track moved by phase 2: the missing row that took the new file's place.
@@ -199,10 +247,12 @@ struct Library {
     id: i32,
     last_scan_started_at: StoredTime,
     full_scan_in_progress: bool,
+    /// `last_scan_at`: zero for a library never scanned.
+    last_scan_at: StoredTime,
 }
 
 fn load_library(conn: &Connection) -> Result<Library, String> {
-    let mut stmt = conn.prepare("SELECT id, last_scan_started_at, full_scan_in_progress FROM library").map_err(sql("read the library"))?;
+    let mut stmt = conn.prepare("SELECT id, last_scan_started_at, full_scan_in_progress, last_scan_at FROM library").map_err(sql("read the library"))?;
     let libs: Vec<Library> = stmt
         .query_map([], |r| {
             let started: Option<String> = r.get(1)?;
@@ -210,6 +260,7 @@ fn load_library(conn: &Connection) -> Result<Library, String> {
                 id: r.get(0)?,
                 last_scan_started_at: StoredTime::new(started.unwrap_or_default()),
                 full_scan_in_progress: r.get::<_, Option<i64>>(2)?.unwrap_or(0) != 0,
+                last_scan_at: StoredTime::new(r.get::<_, Option<String>>(3)?.unwrap_or_default()),
             })
         })
         .map_err(sql("read the library"))?
@@ -309,11 +360,17 @@ pub fn scan(conn: &mut Connection, opts: &ScanOptions<'_>) -> Result<ScanReport,
     let mut lib = load_library(conn)?;
     report.library_id = lib.id;
 
-    // cmd/scan.go: a full scan, or a quick one that resumes an interrupted full one (EffectiveFullScan), marks ANALYZE
-    // pending before it starts (db.MarkOptimizePending).
-    if opts.full || lib.full_scan_in_progress {
+    // a full scan, or a quick one that resumes an interrupted full one (EffectiveFullScan), marks ANALYZE pending before
+    // it starts (db.MarkOptimizePending); Go's scan control does so for a library never scanned too
+    let effective_full = opts.full || lib.full_scan_in_progress;
+    if effective_full || (opts.analyze == AnalyzeMarks::Controller && lib.last_scan_at.is_zero()) {
         mark_analyze_pending(conn)?;
     }
+    let phase_now = |phase: &'static str| {
+        if let Some(progress) = opts.progress {
+            progress.set_phase(phase);
+        }
+    };
 
     // scanner.go::scanFolders: a full scan always counts as changed
     report.changes_detected = opts.full;
@@ -346,10 +403,12 @@ pub fn scan(conn: &mut Connection, opts: &ScanOptions<'_>) -> Result<ScanReport,
     // library left with its scan in progress (Go's next scan resumes it).
     let run = |conn: &mut Connection, report: &mut ScanReport| -> Result<(), String> {
         let phase = Instant::now();
+        phase_now("folders");
         phase_folders(conn, opts, &lib, full, report)?;
         report.elapsed.push(("phase 1 (folders)", phase.elapsed()));
 
         let phase = Instant::now();
+        phase_now("missing");
         phase_missing(conn, &lib, opts.cfg.append_subtitle, report)?;
         if !report.moves.is_empty() {
             report.changes_detected = true;
@@ -361,17 +420,20 @@ pub fn scan(conn: &mut Connection, opts: &ScanOptions<'_>) -> Result<ScanReport,
         report.elapsed.push(("phase 2 (moves)", phase.elapsed()));
 
         let phase = Instant::now();
+        phase_now("albums");
         phase_albums(conn, opts, &lib, report)?;
         report.elapsed.push(("phase 3 (albums)", phase.elapsed()));
 
         // phase 4 runs alongside phase 3 in Go, both before the final steps
         let phase = Instant::now();
+        phase_now("playlists");
         super::playlists::phase_playlists(conn, opts, report)?;
         report.elapsed.push(("phase 4 (playlists)", phase.elapsed()));
 
         let phase = Instant::now();
+        phase_now("finishing");
         if report.changes_detected {
-            garbage_collect(conn, report)?;
+            garbage_collect(conn, opts.artist_images_in, report)?;
             enqueue_missing_artwork(conn, report)?;
             refresh_stats(conn, full, &mut report.warnings)?;
         }
@@ -385,8 +447,8 @@ pub fn scan(conn: &mut Connection, opts: &ScanOptions<'_>) -> Result<ScanReport,
     }
     property_put(conn, "LastScanError", "")?;
     // cmd/scan.go::runPostScanAnalysis: changes mark ANALYZE pending (Go's command then analyzes after a full scan;
-    // this one leaves that to Go's own process)
-    if report.changes_detected {
+    // this one leaves that to Go's own process). Go's scan control marks nothing for changes.
+    if report.changes_detected && opts.analyze == AnalyzeMarks::Command {
         mark_analyze_pending(conn)?;
     }
     report.total_elapsed = total.elapsed();
@@ -406,6 +468,13 @@ pub fn check_before_scan(conn: &Connection, cfg: &ScannerConfig) -> Result<(), S
     let libraries: i64 = conn.query_row("SELECT count(*) FROM library", [], |r| r.get(0)).map_err(sql("count the libraries"))?;
     if libraries != 1 {
         return Err(format!("the database has {libraries} libraries; the Sonus scanner supports exactly one (docs/server-roadmap.md, decision 4)"));
+    }
+    // Navidrome never has an empty PID (its default stands in); a scan with one would give every album one id
+    if cfg.pid_track.trim().is_empty() || cfg.pid_album.trim().is_empty() {
+        return Err(format!(
+            "an empty PID setting (PID.Track {:?}, PID.Album {:?}): Navidrome uses its default for an empty one",
+            cfg.pid_track, cfg.pid_album
+        ));
     }
     if !["never", "always", "full"].contains(&cfg.purge_missing.as_str()) {
         return Err(format!(
@@ -477,6 +546,15 @@ fn phase_folders(conn: &mut Connection, opts: &ScanOptions<'_>, lib: &Library, f
         walk_library_targets(opts.music, lib.id, &cfg, style, policy, opts.targets)?
     };
     report.folders_walked = walk.folders.len();
+    // Go's progress: every folder walked, before it is known to have changed (`phase_1_folders.go`), its files, and
+    // the folder when it has any; here the walk is whole before anything is read, so the counts come at once
+    if let Some(progress) = opts.progress {
+        for folder in &walk.folders {
+            let files = folder.audio_files.len() as u64;
+            progress.files.fetch_add(files, std::sync::atomic::Ordering::Relaxed);
+            progress.folders.fetch_add(u64::from(files > 0), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     if walk.non_utf8_names > 0 {
         report.differs_from_go.push(format!("{} names are not valid UTF-8: Go reads them, this scan skips them", walk.non_utf8_names));
     }
@@ -1879,20 +1957,27 @@ impl maintenance::Store for InOne<'_, '_> {
 }
 
 /// `SQLStore.GC` (`maintenance::gc_with`, the code the server's missing-file delete runs too): empty albums, artists
-/// on no album (their uploaded images listed, not deleted: they belong to the server the copy came from), artists whose
-/// albums are all missing, empty folders, orphan annotations and bookmarks, unused tags, playlist entries whose track
-/// is gone (those playlists renumbered, recounted, their covers queued).
+/// on no album, artists whose albums are all missing, empty folders, orphan annotations and bookmarks, unused tags,
+/// playlist entries whose track is gone (those playlists renumbered, recounted, their covers queued). The purged
+/// artists' uploaded images are deleted once the purge is committed when `artist_images_in` names the data folder
+/// (the live database), else listed (a copy: they belong to the server the copy came from).
 ///
 /// Not scoped to a library: Go's selective scan scopes it (`SQLStore.GC(libraryIDs...)` adds `library_id IN (...)` to
 /// the empty-album and empty-folder purges only), but a database scanned here has one library (`check_before_scan`
-/// refuses more), so every album and folder is in it and the same rows go. For 7e: on the live database the artist
-/// images must be deleted (`maintenance::remove_artist_image`), not listed.
-fn garbage_collect(conn: &mut Connection, report: &mut ScanReport) -> Result<(), String> {
+/// refuses more), so every album and folder is in it and the same rows go.
+fn garbage_collect(conn: &mut Connection, artist_images_in: Option<&Path>, report: &mut ScanReport) -> Result<(), String> {
     let t = tx(conn)?;
     let mut images: Vec<String> = Vec::new();
     let counts = maintenance::gc_with(&InOne(&t), &mut |name| images.push(name.to_string())).map_err(|e| format!("running GC: tidying up database: {e}"))?;
     t.commit().map_err(sql("running GC"))?;
-    report.artist_images_left.extend(images);
+    match artist_images_in {
+        Some(data_folder) => {
+            for name in &images {
+                maintenance::remove_artist_image(data_folder, name);
+            }
+        }
+        None => report.artist_images_left.extend(images),
+    }
     report.gc_albums = counts.albums;
     report.gc_artists = counts.artists;
     report.gc_folders = counts.folders;

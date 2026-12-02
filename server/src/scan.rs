@@ -83,6 +83,11 @@ pub struct ScanStatus {
     /// in milliseconds (the shape §4.1 fixed), so `getScanStatus` answered from this (phase 7) says whole milliseconds
     /// in nanoseconds (`elapsed_nanos`).
     pub elapsed_ms: u64,
+    /// The Rust scanner's own measure for `getScanStatus`'s `elapsedTime`, in nanoseconds and signed as Go's
+    /// `time.Duration` (idle: the last scan time less the last start, which can be negative). Not part of the shape
+    /// §4.1 fixed; None from Go, where `elapsed_ms` is all there is.
+    #[serde(skip)]
+    pub exact_elapsed_nanos: Option<i64>,
     /// Phase 7's finer stage ("folders", "missing", "albums", "playlists"); None from Go.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
@@ -107,7 +112,7 @@ impl ScanStatus {
 
     /// `getScanStatus`'s `elapsedTime`: nanoseconds, as Go sends `int64(time.Duration)`.
     pub fn elapsed_nanos(&self) -> i64 {
-        (self.elapsed_ms as i64).saturating_mul(1_000_000)
+        self.exact_elapsed_nanos.unwrap_or_else(|| (self.elapsed_ms as i64).saturating_mul(1_000_000))
     }
 }
 
@@ -146,6 +151,14 @@ pub enum ScanEvent {
     LibraryChanged { library_ids: Vec<i64> },
 }
 
+/// Go's `startScan` special case: one target, the root of a library (an empty folder), is the whole library
+/// (`ScanAll`: a scan that is not selective) when the database has only that library, the only case scan control
+/// supports. Navidrome applies it to its Subsonic `startScan`, which the admin API's scans also went through, so both
+/// apply it before scan control, which takes an empty folder as `"."` (a selective scan, as `ScanFolders` does).
+pub fn whole_library_when_root(targets: Vec<ScanTarget>) -> Vec<ScanTarget> {
+    if targets.len() == 1 && targets[0].folder_path.is_empty() { Vec::new() } else { targets }
+}
+
 /// Scan control: phase 6's `GoScanController`, phase 7's Rust scanner.
 pub trait ScanController: Send + Sync {
     /// What scanning is doing now.
@@ -172,7 +185,17 @@ pub fn parse_targets<'a>(values: impl IntoIterator<Item = &'a str>) -> Result<Ve
             return Err(ScanError::InvalidTarget(format!("invalid target format: {part:?} (expected libraryID:folderPath)")));
         };
         // Go's strconv.Atoi: an optional sign and decimal digits, within the int's range
-        let library_id = parse_go_int(library).ok_or_else(|| ScanError::InvalidTarget(format!("invalid library ID {library:?}")))?;
+        let library_id = parse_go_int(library).ok_or_else(|| {
+            // `fmt.Errorf("invalid library ID %q: %w", …)` around strconv.Atoi's own error
+            let why = if library.strip_prefix(['+', '-']).unwrap_or(library).bytes().all(|b| b.is_ascii_digit())
+                && !library.trim_start_matches(['+', '-']).is_empty()
+            {
+                "value out of range"
+            } else {
+                "invalid syntax"
+            };
+            ScanError::InvalidTarget(format!("invalid library ID {library:?}: strconv.Atoi: parsing {library:?}: {why}"))
+        })?;
         if library_id <= 0 {
             return Err(ScanError::InvalidTarget(format!("invalid library ID {library:?}")));
         }
@@ -520,6 +543,7 @@ fn parse_status(answer: &Value) -> Result<ScanStatus, ScanError> {
         scan_type,
         selective,
         elapsed_ms: number("elapsedTime") / 1_000_000,
+        exact_elapsed_nanos: None,
         phase: None,
         warnings: 0,
         error,
@@ -577,6 +601,7 @@ mod tests {
                 scan_type: Some(ScanKind::Full),
                 selective: true,
                 elapsed_ms: 2500,
+                exact_elapsed_nanos: None,
                 phase: None,
                 warnings: 0,
                 error: None,

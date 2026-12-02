@@ -55,6 +55,9 @@ pub struct Settings {
     /// The gateway checks Subsonic sign-ins itself (`subsonic`), once `Gateway::set_subsonic` has given it the means;
     /// until then those requests wait (503). False: they are Navidrome's, as everything else.
     pub checks_sign_ins: bool,
+    /// The Rust scanner scans (`SONUS_SCANNER=rust`, step 7e): what would start Navidrome's scanner is refused here
+    /// (`/api`'s library and missing-file writes, `startScan` in a trusted proxy's name).
+    pub rust_scanner: bool,
 }
 
 /// Headers the gateway sets or removes itself, whatever the client sent: none of them can be the user header.
@@ -220,6 +223,24 @@ impl Gateway {
         // What is answered or checked here instead of by Navidrome (routes.rs). A user a trusted proxy names is
         // Navidrome's to look up, as before.
         let local = if settings.checks_sign_ins { routes::find(&parts.method, parts.uri.path(), &headers, &settings.base_path) } else { None };
+        // with the Rust scanner, Navidrome's never runs (docs/scanner.md §5.1): its own API's triggers are refused, and
+        // so is startScan in a proxy's name (which goes to Navidrome)
+        if settings.rust_scanner && starts_go_scan(&parts.method, parts.uri.path(), &settings.base_path) {
+            debug!(%method, path, %client, "refused: the Sonus scanner scans");
+            return refused_by_scanner();
+        }
+        // ...and the scan methods in a proxy's name are answered here, as that user
+        if let (true, Some(Local::Subsonic(scan_method)), Some(proxy_user)) = (settings.rust_scanner, &local, &user) {
+            if library::scanning::METHODS.contains(scan_method) {
+                let (Some(library), Some(subsonic)) = (self.inner.library.get(), self.inner.subsonic.get()) else { return starting() };
+                // read as Navidrome reads it (the form's included), `v` and `c` required
+                let params = match subsonic.scan_params(&parts.method, &headers, parts.uri.query(), body).await {
+                    Ok(params) => params,
+                    Err(response) => return *response,
+                };
+                return library.scan_by_proxy(proxy_user, client, scan_method, parts.method.as_str(), &params, &headers).await;
+            }
+        }
         // Navidrome's list of extensions gets this server's own added (below), so it must come as it is written
         let merge_extensions = local == Some(Local::Extensions) && self.inner.connect.get().is_some() && parts.method != Method::HEAD;
         if merge_extensions {
@@ -283,10 +304,27 @@ impl Gateway {
                         debug!(%method, path, status = response.status().as_u16(), ms = started.elapsed().as_millis() as u64, %client, "answered here");
                         return response;
                     }
-                    subsonic::Outcome::Untouched(body) => body,
+                    // a web session (`jwt`) or a name no header can carry: Navidrome's to check, except the scan
+                    // methods with the Rust scanner, which must never reach Navidrome (its scanner would run)
+                    subsonic::Outcome::Session { params, .. } if settings.rust_scanner && library::scanning::METHODS.contains(&subsonic_method) => {
+                        let Some(library) = self.inner.library.get() else { return starting() };
+                        return library.scan_by_session(subsonic, client, subsonic_method, parts.method.as_str(), &params, &headers).await;
+                    }
+                    // signed in under a name no header can carry: answered here as that user
+                    subsonic::Outcome::Unheaderable { who, params, .. } if settings.rust_scanner && library::scanning::METHODS.contains(&subsonic_method) => {
+                        let Some(library) = self.inner.library.get() else { return starting() };
+                        return library.scan_signed_in(who, client, subsonic_method, parts.method.as_str(), &params, &headers).await;
+                    }
+                    // a query or form Go's parser refuses (or a form over its limit): Go's error 0, never Navidrome
+                    subsonic::Outcome::Untouched(_) if settings.rust_scanner && library::scanning::METHODS.contains(&subsonic_method) => {
+                        return subsonic.unreadable(parts.uri.query(), &headers);
+                    }
+                    subsonic::Outcome::Untouched(body) | subsonic::Outcome::Session { body, .. } | subsonic::Outcome::Unheaderable { body, .. } => body,
                     subsonic::Outcome::SignedIn { path_and_query: stripped, body, content_length, user: signed_in, who, params } => {
                         // the library's reads are answered here (library/mod.rs), unless it leaves one to Navidrome
-                        if let Some(library) = self.inner.library.get().filter(|_| library::answers(subsonic_method)) {
+                        if let Some(library) =
+                            self.inner.library.get().filter(|library| library::answers(subsonic_method) || library.answers_always(subsonic_method))
+                        {
                             let request = library::Request {
                                 client,
                                 method: subsonic_method,
@@ -402,6 +440,65 @@ impl Gateway {
         }
         Response::from_parts(parts, body.map_err(Into::into).boxed())
     }
+}
+
+/// Whether a request would start Navidrome's scanner (`docs/scanner.md` §5.1): a write to `/api/library` (a library
+/// made, changed or deleted is scanned, `core/library.go::triggerScan`) or `/api/missing` (deleting missing files runs
+/// Go's clean-up beside the Rust scanner; the admin pages' own delete does it here).
+fn starts_go_scan(method: &Method, path: &str, base_path: &str) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return false;
+    }
+    // the path as a router might read it: percent-decoded, without case, empty and `.` segments dropped, `..` taken
+    // back (a request that only a looser reading would take to these endpoints is refused all the same)
+    let segments = |text: &str| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for segment in percent_decode(text).to_lowercase().split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    out.pop();
+                }
+                s => out.push(s.to_string()),
+            }
+        }
+        out
+    };
+    let mut path = segments(path);
+    let base = segments(base_path);
+    if path.starts_with(&base) {
+        path.drain(..base.len());
+    }
+    path.len() >= 2 && path[0] == "api" && (path[1] == "library" || path[1] == "missing")
+}
+
+/// `%XX` decoded (invalid escapes kept as they are), as text.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The answer to what would start Navidrome's scanner: Navidrome's own API's error shape.
+fn refused_by_scanner() -> Response<Body> {
+    let body = r#"{"error":"The Sonus scanner scans this library: manage it, and its missing files, on the Sonus admin pages"}"#;
+    let mut response = Response::new(Full::new(Bytes::from_static(body.as_bytes())).map_err(|never: Infallible| match never {}).boxed());
+    *response.status_mut() = StatusCode::FORBIDDEN;
+    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
 }
 
 /// Whether the request's body is bounded here as Navidrome's `LimitRequestBody` bounds it: requests to its own API
@@ -535,4 +632,30 @@ fn text(status: StatusCode, message: &'static str) -> Response<Body> {
 
 fn empty() -> Body {
     Full::new(Bytes::new()).map_err(|never: Infallible| match never {}).boxed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navidromes_scan_triggers_are_known_under_any_base_path() {
+        for base in ["", "/music", "/music/"] {
+            let at = |path: &str| format!("{}{path}", base.trim_end_matches('/'));
+            assert!(starts_go_scan(&Method::POST, &at("/api/library"), base), "{base}");
+            assert!(starts_go_scan(&Method::PUT, &at("/api/library/1"), base), "{base}");
+            assert!(starts_go_scan(&Method::DELETE, &at("/api/missing"), base), "{base}");
+            assert!(!starts_go_scan(&Method::GET, &at("/api/library"), base), "{base}");
+            assert!(!starts_go_scan(&Method::POST, &at("/api/libraryx"), base), "{base}");
+            assert!(!starts_go_scan(&Method::POST, &at("/api/playlist"), base), "{base}");
+        }
+        // spellings a looser router could still take there
+        for path in ["//api/library", "/API/Library", "/api/%6Cibrary", "/api/./library", "/x/../api/library", "/api//missing", "/%61pi/missing/x"] {
+            assert!(starts_go_scan(&Method::POST, path, ""), "{path}");
+            assert!(starts_go_scan(&Method::DELETE, &format!("/music{path}"), "/music"), "{path}");
+        }
+        assert!(!starts_go_scan(&Method::POST, "/api/%6Cibraryx", ""));
+        assert!(!starts_go_scan(&Method::POST, "/api", ""));
+        assert_eq!(percent_decode("a%2Fb%zz%4"), "a/b%zz%4");
+    }
 }

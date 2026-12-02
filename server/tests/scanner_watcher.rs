@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 use sonus_server::scanner::config::ScannerConfig;
 use sonus_server::scanner::copydb::make_copy;
+use sonus_server::scanner::walk::NdignoreCache;
 use sonus_server::scanner::watcher::{Decision, Handler, Seen, WatchOptions, decide, watch};
 
 fn tmp(name: &str) -> PathBuf {
@@ -40,11 +41,11 @@ fn each_change_asks_for_the_folder_go_would_scan() {
     fs::create_dir_all(root.join("Keep")).unwrap();
     fs::create_dir_all(root.join("A/.hidden")).unwrap();
     let cfg = ScannerConfig::default();
-    let d = |rel: &str| decide(&root, &root.join(rel), &cfg);
+    let d = |rel: &str| decide(&root, &root.join(rel), &cfg, &mut NdignoreCache::default());
     // a file: its folder; a folder: itself; the library: its root ("")
     assert_eq!(d("A/Album/01.mp3"), scan("A/Album"));
     assert_eq!(d("A/Album"), scan("A/Album"));
-    assert_eq!(decide(&root, &root, &cfg), scan(""));
+    assert_eq!(decide(&root, &root, &cfg, &mut NdignoreCache::default()), scan(""));
     // gone: the nearest folder above that is still there
     assert_eq!(d("A/Album/02.mp3"), scan("A/Album"));
     assert_eq!(d("A/Deleted/Disc 1/x.mp3"), scan("A"));
@@ -60,10 +61,10 @@ fn each_change_asks_for_the_folder_go_would_scan() {
     assert_eq!(d("Keep/one.mp3"), Decision::Ignore("a .ndignore (of its folder)"));
     // Scanner.IgnoreDotFolders off: a hidden folder counts, a hidden file still does not
     let shown = ScannerConfig { ignore_dot_folders: false, ..ScannerConfig::default() };
-    assert_eq!(decide(&root, &root.join("A/.hidden/01.mp3"), &shown), scan("A/.hidden"));
-    assert!(matches!(decide(&root, &root.join("A/Album/.x.mp3"), &shown), Decision::Ignore(_)));
+    assert_eq!(decide(&root, &root.join("A/.hidden/01.mp3"), &shown, &mut NdignoreCache::default()), scan("A/.hidden"));
+    assert!(matches!(decide(&root, &root.join("A/Album/.x.mp3"), &shown, &mut NdignoreCache::default()), Decision::Ignore(_)));
     // not in the library
-    assert_eq!(decide(&root, &std::env::temp_dir().join("elsewhere.mp3"), &cfg), Decision::Ignore("outside the library"));
+    assert_eq!(decide(&root, &std::env::temp_dir().join("elsewhere.mp3"), &cfg, &mut NdignoreCache::default()), Decision::Ignore("outside the library"));
     fs::remove_dir_all(&root).ok();
 }
 
@@ -93,8 +94,9 @@ impl Handler for Recorder {
         }
         false
     }
-    fn scan(&mut self, folders: Vec<String>) {
+    fn scan(&mut self, folders: Vec<String>) -> Result<(), Vec<String>> {
         self.batches.lock().unwrap().push((Instant::now(), folders));
+        Ok(())
     }
     fn deferred(&mut self, _retry_in: Duration) {
         self.deferred += 1;
