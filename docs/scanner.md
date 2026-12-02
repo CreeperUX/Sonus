@@ -948,12 +948,14 @@ sonus-server watch --music <曲库> [--db <副本>] [--wait 2s] [--for 10m] [--j
 
 **打开以后**（`server/src/main.rs`、`config.rs`、`scanner/control.rs`、`scanner/live.rs`、`library/scanning.rs`、`gateway.rs`）：
 1. Navidrome 的环境加上 `ND_SCANNER_ENABLED=false`、`ND_SCANNER_SCHEDULE=0`、`ND_SCANNER_SCANONSTARTUP=false`（环境变量盖过它的配置文件）：它的文件夹监视和定时扫描都只在 `Enabled` 时启动，所以都不启动。配置文件里写成 `ND_SCANNER_ENABLED` 这种环境变量名的键，Navidrome 会拿它盖过环境（`remapEnvVarKeysFromConfig`），打开开关时拒绝启动（和地址、端口那几个一样）。主人自己的 `Scanner.Enabled`、`ScanOnStartup`、`WatcherWait` 照旧由 Rust 这边读来用；这些扫描设置读不了时拒绝启动（用默认值扫会写出别的 PID，Navidrome 启动时又会为此全量扫描）。
-2. Go 启动时有三种扫描不看 `Enabled`（`cmd/root.go::runInitialScan`）：迁移要求的完整扫描（`FullScanAfterMigration`）、PID 设置变了（完整扫描）、有扫描开始了没结束（`last_scan_started_at` 不是 Go 的零时刻，照常续扫；从没扫过的库的列默认值也算，和 Go 一样）。服务器**在启动 Navidrome 之前**先查这三种，有就由 Rust 先扫完（迁移标记照 Go 先删掉）；扫失败就不启动（否则 Navidrome 会去扫）。这段时间网关已经在答，所有请求都是 503「正在启动」（Go 是边服务边续扫；这里续扫完才启动 Navidrome，中断的完整扫描续起来要几分钟）。数据库还不存在、或者表结构不是这个服务器认识的（Navidrome 升级的迁移），也拒绝启动：第一次启动和升级归 Navidrome，用 `SONUS_SCANNER=go` 启动一次再切。
+2. Go 启动时有三种扫描不看 `Enabled`（`cmd/root.go::runInitialScan`）：迁移要求的完整扫描（`FullScanAfterMigration`）、PID 设置变了（完整扫描）、有扫描开始了没结束（`last_scan_started_at` 不是 Go 的零时刻，照常续扫；从没扫过的库的列默认值也算，和 Go 一样）。服务器**在启动 Navidrome 之前**先查这三种，有就由 Rust 先扫完（迁移标记照 Go 先删掉）。扫不了（音乐还没挂上、设置不接受、扫描失败、数据库还不存在或表结构不是这个服务器认识的）就记日志、退避重试（5 秒起翻倍，最多 5 分钟），**中断的扫描没了结之前绝不启动 Navidrome**（否则它会去扫）。这段时间网关已经在答，所有请求都是 503「正在启动」（Go 是边服务边续扫；这里续扫完才启动 Navidrome，中断的完整扫描续多久启动就卡多久）。出路：用 `SONUS_SCANNER=go` 启动一次（那次扫描或迁移交给 Navidrome），再切回来；第一次启动和 Navidrome 升级也是这样。
 3. 扫描控制是 Rust 的（`RustScanController`）：`/sonus/v1/scan`、管理页的事件、Subsonic 的 `startScan`/`getScanStatus`、文件夹监视都用这一个。
 4. Subsonic 的 `startScan`/`getScanStatus` 在这里回答，JSON、JSONP、XML 都是（别的方法 XML 交给 Navidrome；这两个不行，会启动 Go 的扫描器）。登录检查交给 Navidrome 的那两种也在这里答：用网页会话签的（`jwt`，这个 fork 的网页对开了两步验证的用户就这样调 `startScan`）照 Go 的 `validateCredentials` 核对（令牌、`u` 是它的主人、给 Subsonic 用的、没作废），不对是错误 40；可信代理用户头发来的按那个用户回答。照 Go：先登记播放器（`getPlayer`）；`startScan` 只给管理员（错误 50）；目标照 `ParseTargets` 解析（错误 0），媒体库要是这个用户能看的（错误 70）；只有唯一媒体库的根时是整库扫描；已经在扫描时回答正在进行的那次的状态（Go 在后台启动扫描，失败只记日志）。`scanStatus` 照 `responses.ScanStatus` 写：`lastScan` 总有（从没扫过是 Go 的零时刻），`error`、`scanType`、`elapsedTime`（纳秒）有值才写。
-5. 网关拦下 Navidrome 自己 API 的扫描入口，403，不转给它：`/api/library` 的写（新建、修改、删除媒体库都会触发扫描）、`/api/missing` 的删除（管理页有自己的删除缺失文件），`BaseURL` 下面的也算。读照旧。
-6. 服务器起来以后，照 Go：`Scanner.Enabled` 开时，`ScanOnStartup`（默认开）两秒后一次快速扫描，文件夹监视（`WatcherWait` 不为 0，4.11 节）。设了 `Scanner.Schedule` 只警告（决策 2：不定时扫描）。
-7. `SIGUSR1`（`docker kill -s USR1`，Navidrome 还是容器本身时它的「马上扫描」）：Rust 做一次快速扫描。开关关着时网关把它转给 Navidrome，和以前一样（以前网关收到它会直接退出）。
+5. 网关拦下 Navidrome 自己 API 的扫描入口，403，不转给它（路径照最宽松的路由读：解百分号编码、不分大小写、去掉空段和 `.`、`..` 往回退）：`/api/library` 的写（新建、修改、删除媒体库都会触发扫描）、`/api/missing` 的删除（管理页有自己的删除缺失文件），`BaseURL` 下面的也算。读照旧。
+6. 服务器起来以后，照 Go：`Scanner.Enabled` 开时，`ScanOnStartup`（默认开）一次快速扫描（Go 是两秒后；这里在第 9 条的 10 秒之后再两秒），文件夹监视（`WatcherWait` 不为 0，4.11 节）。设了 `Scanner.Schedule` 只警告（决策 2：不定时扫描）。
+7. `SIGUSR1`（`docker kill -s USR1`，Navidrome 还是容器本身时它的「马上扫描」）：Rust 做一次快速扫描。**开关关着时行为也变了**：网关把它转给 Navidrome，Navidrome 做一次快速扫描（Navidrome 还是容器本身时就是这样）；7e 之前网关没接这个信号，收到就退出，容器重启。Navidrome 正在停或已经停了，信号就不转（不会发给一个可能已被重用的进程号）。
+8. PID：Navidrome 拿到的 `ND_PID_TRACK`、`ND_PID_ALBUM` 是 Rust 解析出的那两个值（压过它的配置文件），两边算 ID 永远一致，Navidrome 启动时也看不到「PID 变了」；配置文件里写成环境变量名的 `ND_PID_TRACK`/`ND_PID_ALBUM` 和 `scanner.*` 一样拒绝。空的 PID 照 Go 读成默认值（`cmp.Or`），仍为空时扫描拒绝。Go 加载配置后只规整这两个扫描相关设置（`WatcherWait` 为负取默认、`PurgeMissing` 和 `PlaylistsPath` 不合法就拒绝，Rust 都已照做）。
+9. Navidrome 的启动和它开始应答是同时的（`runInitialScan` 在另一个 goroutine 里读「有没有扫描在进行」），所以 Navidrome 应答后的 10 秒内不开始任何扫描：这期间要求的扫描答「暂不可用」，监视器的变动留到之后，启动时的快速扫描在这之后。
 
 **扫描控制照 Go 的**（`scanner/controller.go`）：一次只一个扫描，第二个拒绝（`AlreadyRunning`）；`start` 在扫描开始后马上返回；扫描中的状态数遍历到的每个文件夹的文件和有文件的文件夹（`trackProgress`；Go 在判断文件夹变没变之前就报，所以快速扫描也数到整个曲库），类型是实际的（续一次中断的完整扫描时是完整的），空闲时是媒体库的汇总（`total_songs`、`total_folders`）、上次扫描的时间（`library.last_scan_at`）、类型（`LastScanType`）、用时（从 `LastScanStartTime` 到上次扫描的时间）、错误（`LastScanError`）；`phase` 填 `folders`/`missing`/`albums`/`playlists`/`finishing`；扫描失败时错误都记进 `LastScanError`，在扫描自己的步骤之前失败的（防线拒绝、媒体库文件夹不见了）也记；一次扫描结束时先发最后的状态和「曲库变了」，然后扫描控制才空出来（Go 也是发完最后的状态才放锁），每次扫描有自己的进度线程。`DBAnalyzePending` 照控制器的规则（`controller.ScanFolders`）：只在等于完整扫描（要求的，或续一次中断的完整扫描）或扫从没扫过的媒体库时标，有改动不标（那是命令行 `cmd/scan.go` 的规则，副本的扫描照旧用它）。Go 的控制器在完整扫描成功后在它自己的进程里马上 `ANALYZE`；这里做不了（在别的进程里 `ANALYZE`，Go 连接池里的统计要到重启才更新），留着标记给 Go 每半小时的检查（`scheduleDBAnalyzer`，`@every 30m`）。
 
@@ -961,7 +963,7 @@ sonus-server watch --music <曲库> [--db <副本>] [--wait 2s] [--for 10m] [--j
 - 目标必须是干净的相对路径（`歌手/专辑`）。Go 的 `LIKE` 匹配（ASCII 不分大小写，`_`、`%` 是通配符）会扩到目标外面的文件夹时拒绝：选择性扫描会把它匹配到又没走到的文件夹标成缺失，`PurgeMissing` 时还会删掉那些歌（7c 审查里记的坑，4.10 节）。
 - 监视的一批碰上刚开始的扫描时留到下次再试（Go 丢掉）；一批里有不能当目标的文件夹（`LIKE` 会扩出去、名字里有反斜杠）时改扫整个曲库；扫描线程 panic 也会让扫描控制空出来，下次照常。
 
-**正式库的防线**（`scanner/live.rs`，只有服务器进程用；命令行的 `scan` 仍然只认 `scan-copy` 做的副本）：表结构、只有一个媒体库、`write::check_before_scan` 拒绝的设置（Go 不接受的 `PurgeMissing`、`PlaylistsPath`、时区）、媒体库文件夹要在、SQLite 的临时文件夹不能在音乐里、DFF（数据目录里 `resources/mime_types.yaml` 有 `.dff` 才读；库里有 DFF 而 Go 不读时拒绝，否则会被标缺失）。连接对别的写者（Go 的封面 worker、用户的收藏）等 30 秒，写入都是短事务（决策 6d）。
+**正式库的防线**（`scanner/live.rs`，只有服务器进程用；命令行的 `scan` 仍然只认 `scan-copy` 做的副本）：表结构、只有一个媒体库、`write::check_before_scan` 拒绝的设置（Go 不接受的 `PurgeMissing`、`PlaylistsPath`、时区）、媒体库文件夹要在、SQLite 的临时文件夹不能在音乐里、DFF（数据目录里 `resources/mime_types.yaml` 有 `.dff` 才读；库里有 DFF 而 Go 不读时拒绝，否则会被标缺失）。连接对别的写者（Go 的封面 worker、用户的收藏）等 30 秒。写入：Phase 1 每个文件夹一个事务（决策 6d），但 GC 的 11 步是一个事务、`PurgeMissing` 的删除也是一个事务，和 Go 一样；大库上它们可能比 Navidrome 连接的 15 秒忙等待还久，那时 Navidrome 的写入（收藏、播放数、封面 worker）会失败「database is locked」（Go 自己的扫描对它们也是这样）。切换前的 NAS 演练（7g）要量。
 - 垃圾回收删掉的艺人，在正式库上连同他们上传的图片一起删（`maintenance::remove_artist_image`，阶段 6 删缺失文件用的那个：只删 `artwork/artist` 里的普通文件名，不跟链接）；副本的扫描照旧只列出来。
 - 文件夹哈希的豁免（「读不了的新文件、Go 上次扫这个文件夹也没收它」只算提醒）：第一次 Rust 扫描之前库里的哈希全是 Go 写的；从那以后不再是（之后 Go 再扫也只重写它读过的文件夹的哈希）。记在新表 `sonus_scan_state.rust_wrote_hashes`（新增的 `sonus_*` 表，Go 看不到，5.4 节）。
 
@@ -985,7 +987,7 @@ sonus-server watch --music <曲库> [--db <副本>] [--wait 2s] [--for 10m] [--j
 **自动测试**：`server/tests/scanner_control.rs`：一次扫描和它的状态（扫描中、空闲、类型、选择性、`lastScan`），`DBAnalyzePending` 的控制器规则（从没扫过的库标、有改动的快速扫描不标、完整扫描标），唯一媒体库的根是整库扫描；第二个扫描被拒、别的媒体库、不干净的目标、Go 的 `LIKE` 会扩出去的目标（拒绝，什么都没标缺失）；垃圾回收删掉被清掉的艺人的图片；Go 启动时会扫的三种条件（PID 不分大小写比）；表结构不对拒绝；DFF 要 Go 认才读；监视扫进新文件（快速的选择性扫描）。`server/tests/library.rs`：开关打开时 `getScanStatus`（JSON、XML）、`startScan`（只给管理员、媒体库权限、目标解析、Rust 的拒绝、正在扫描时的状态）都在这里回答，Navidrome 什么都没收到；`/api/library`、`/api/missing` 的写 403、读照旧给 Navidrome；开关关着时这些都还是 Navidrome 的。单元测试：`scanStatus` 的 JSON、JSONP、XML 写法（照 Go 的快照），`strconv.ParseBool`，干净的目标，`LIKE` 扩出去的判断，DFF 覆盖文件，配置开关（三个环境变量、主人自己的设置、`SONUS_NAVIDROME_URL` 时拒绝）。
 
 **和 Go 还不一样的地方**（独立审查列的，没改）：
-- Go 的维护任务（封面 worker 的 `PauseWhile(IsScanning)`、封面 prune/recheck、`ANALYZE` 的 `LockForMaintenance`）看不见 Rust 的扫描，会在 Rust 扫描时照跑（5.2 节）。双方都是短事务、等锁，但切换前要在 NAS 上压一下。
+- Go 的维护任务（封面 worker 的 `PauseWhile(IsScanning)`、封面 prune/recheck、`ANALYZE` 的 `LockForMaintenance`）看不见 Rust 的扫描，会在 Rust 扫描时照跑（5.2 节）。它们等锁 15 秒，而 GC 和 `PurgeMissing` 的删除各是一个长事务（见上），切换前要在 NAS 上压一下。
 - Navidrome 旧网页收不到 Rust 扫描的事件（扫描状态、扫完刷新）；新的管理页收得到（`/sonus/v1/events`）。
 - 空闲时的用时不会是负数（Go 在扫描失败后可能是）。
 

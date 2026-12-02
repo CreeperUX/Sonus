@@ -189,6 +189,18 @@ async fn scan_control_refuses_a_second_scan_and_targets_it_cannot_scan_as_given(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn no_scan_starts_while_navidrome_is_starting() {
+    let f = fixture("hold");
+    let c = f.controller(ScannerConfig::default());
+    c.hold(std::time::Duration::from_millis(500));
+    assert!(matches!(c.start(quick()).await, Err(ScanError::Unavailable(_))));
+    assert!(!c.scanning());
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    c.start(quick()).await.unwrap();
+    idle(&c).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_scan_that_resumes_a_full_one_says_so_and_an_error_before_it_begins_is_recorded() {
     let f = fixture("resume");
     let c = f.controller(ScannerConfig::default());

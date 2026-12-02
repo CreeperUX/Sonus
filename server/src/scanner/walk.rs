@@ -263,14 +263,36 @@ fn compile_ignore_line(line: &str) -> Option<IgnorePattern> {
 #[derive(Debug, Default)]
 struct IgnoreChecker {
     stack: Vec<Vec<IgnorePattern>>,
+    /// The library's folder, canonical: a `.ndignore` that is a link is read only when it leads to a file inside it.
+    root: Option<PathBuf>,
+    /// `.ndignore` links to a file outside the library, not read here: Go reads them.
+    links_not_followed: usize,
 }
 
 impl IgnoreChecker {
-    /// Loads `<dir>/.ndignore` (an empty file means `**/*`) and pushes its lines.
+    fn in_library(root: PathBuf) -> IgnoreChecker {
+        IgnoreChecker { root: Some(root), ..IgnoreChecker::default() }
+    }
+
+    /// Loads `<dir>/.ndignore` (an empty file means `**/*`) and pushes its lines. Read within bounds and without
+    /// blocking (`read_capped`); a link is followed, as Go follows it, but only to a plain file inside the library.
     fn push(&mut self, dir_fs: &Path) {
         let p = dir_fs.join(".ndignore");
-        let patterns =
-            if fs::metadata(&p).is_ok_and(|m| m.is_file()) { fs::read(&p).map(|bytes| ndignore_patterns(&bytes)).unwrap_or_default() } else { Vec::new() };
+        let read = |file: &Path| super::playlists::read_capped(file, NDIGNORE_LIMIT).map(|(bytes, _)| ndignore_patterns(&bytes)).unwrap_or_default();
+        let patterns = match fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_file() => read(&p),
+            Ok(m) if m.file_type().is_symlink() => match fs::canonicalize(&p) {
+                Ok(real) if real.is_file() && self.root.as_ref().is_none_or(|root| real.starts_with(root)) => read(&real),
+                // a link to a folder, or to nothing: Go finds no file to read either
+                Ok(real) if !real.is_file() => Vec::new(),
+                Err(_) => Vec::new(),
+                _ => {
+                    self.links_not_followed += 1;
+                    Vec::new()
+                }
+            },
+            _ => Vec::new(),
+        };
         self.stack.push(patterns);
     }
 
@@ -405,10 +427,11 @@ pub fn walk_library_all(library_root: &Path, library_id: i32, cfg: &ScannerConfi
     let mut result = WalkResult::default();
     let mut visited_dirs = HashSet::<PathBuf>::new();
     visited_dirs.insert(canonical_root.clone());
-    let mut ignore = IgnoreChecker::default();
+    let mut ignore = IgnoreChecker::in_library(canonical_root.clone());
     let ctx = WalkCtx { canonical_root: &canonical_root, library_id, cfg, style, policy };
 
     walk_dir(&ctx, library_root, ".", &mut visited_dirs, &mut ignore, &mut result);
+    result.symlinks_not_followed += ignore.links_not_followed;
     Ok(result)
 }
 
@@ -433,9 +456,10 @@ pub fn walk_library_targets(
     for target in targets {
         let mut visited_dirs = HashSet::<PathBuf>::new();
         visited_dirs.insert(canonical_root.clone());
-        let mut ignore = IgnoreChecker::default();
+        let mut ignore = IgnoreChecker::in_library(canonical_root.clone());
         if target == "." {
             walk_dir(&ctx, library_root, ".", &mut visited_dirs, &mut ignore, &mut result);
+            result.symlinks_not_followed += ignore.links_not_followed;
             continue;
         }
         let parts: Vec<&str> = target.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
@@ -461,6 +485,7 @@ pub fn walk_library_targets(
             ignore.push(&dir);
         }
         walk_dir(&ctx, &target_fs, target, &mut visited_dirs, &mut ignore, &mut result);
+        result.symlinks_not_followed += ignore.links_not_followed;
     }
     Ok(result)
 }

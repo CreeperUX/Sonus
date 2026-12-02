@@ -5,6 +5,7 @@
 //    the start) is scanned by the Rust server first, and Navidrome scans nothing;
 //  - Navidrome's watcher and schedule do not start (Scanner.Enabled off in its environment);
 //  - Subsonic getScanStatus and startScan (JSON and XML) are answered by the Rust server, whose scan it is;
+//  - a scan asked for in the first seconds after Navidrome answers is refused (the start-up hold);
 //  - /api/library and /api/missing writes are refused;
 //  - the Rust folder watcher scans a file put into the music folder.
 // Navidrome's own log lines (level=…) are read for any sign of its scanner the whole time.
@@ -66,7 +67,13 @@ try {
   check('getScanStatus (JSON) is answered by the Rust server', r.answered === 'rust' && status && status.scanning === false && status.count === songs, r.text.slice(0, 300));
   r = await get(`/rest/getScanStatus?${auth}`);
   check('getScanStatus (XML) is answered by the Rust server', r.answered === 'rust' && r.text.includes('<scanStatus scanning="false"'), r.text.slice(0, 300));
+  // the first seconds after Navidrome answers: no scan starts (its start-up reads whether one is in progress)
   r = await get(`/rest/startScan?${auth}&f=json`);
+  check('a scan asked for in the first seconds after Navidrome answers is refused', r.answered === 'rust' && JSON.parse(r.text)['subsonic-response']?.status === 'failed' && gw.log().includes('the server is starting'), r.text.slice(0, 300));
+  for (let i = 0; i < 60 && JSON.parse(r.text)['subsonic-response']?.status === 'failed'; i++) {
+    await sleep(500);
+    r = await get(`/rest/startScan?${auth}&f=json`);
+  }
   check('startScan is answered by the Rust server', r.answered === 'rust' && JSON.parse(r.text)['subsonic-response']?.scanStatus, r.text.slice(0, 300));
   let polled = '';
   for (let i = 0; i < 240; i++) {

@@ -469,6 +469,13 @@ pub fn check_before_scan(conn: &Connection, cfg: &ScannerConfig) -> Result<(), S
     if libraries != 1 {
         return Err(format!("the database has {libraries} libraries; the Sonus scanner supports exactly one (docs/server-roadmap.md, decision 4)"));
     }
+    // Navidrome never has an empty PID (its default stands in); a scan with one would give every album one id
+    if cfg.pid_track.trim().is_empty() || cfg.pid_album.trim().is_empty() {
+        return Err(format!(
+            "an empty PID setting (PID.Track {:?}, PID.Album {:?}): Navidrome uses its default for an empty one",
+            cfg.pid_track, cfg.pid_album
+        ));
+    }
     if !["never", "always", "full"].contains(&cfg.purge_missing.as_str()) {
         return Err(format!(
             "invalid Scanner.PurgeMissing value: {:?}: must be one of never, always, full (Navidrome does not start with it)",

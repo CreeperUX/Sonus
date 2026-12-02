@@ -255,7 +255,16 @@ pub fn watch(opts: &WatchOptions<'_>, handler: &mut dyn Handler) -> Result<Watch
     let (tx, rx) = mpsc::sync_channel::<notify::Result<Event>>(QUEUE);
     let overflowed = Arc::new(AtomicBool::new(false));
     let lost = overflowed.clone();
+    let access = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let accessed = access.clone();
     let handle_event = move |event: notify::Result<Event>| {
+        // opens and closes (a scan's own reads, a track played) never take a place in the queue
+        if let Ok(e) = &event {
+            if matches!(e.kind, EventKind::Access(_)) && !e.need_rescan() {
+                accessed.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
         if tx.try_send(event).is_err() {
             lost.store(true, Ordering::Relaxed);
         }
@@ -318,6 +327,7 @@ pub fn watch(opts: &WatchOptions<'_>, handler: &mut dyn Handler) -> Result<Watch
         }
     }
     drop(watcher);
+    report.access_dropped += access.load(Ordering::Relaxed);
     Ok(report)
 }
 

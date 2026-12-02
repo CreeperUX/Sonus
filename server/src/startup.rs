@@ -146,7 +146,12 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
         enable_gravatar: shared.enable_gravatar,
         auto_login: shared.dev_auto_login_username.clone(),
     }));
-    let rust = extras.rust_scanner.map(|live| crate::scanner::control::RustScanController::new(live, opened.clone()));
+    let rust = extras.rust_scanner.map(|live| {
+        let rust = crate::scanner::control::RustScanController::new(live, opened.clone());
+        // Navidrome answers by now; its start-up reads whether a scan is in progress as it starts
+        rust.hold(crate::scanner::control::START_HOLD);
+        rust
+    });
     let scan: Option<Arc<dyn ScanController>> = match &rust {
         Some(rust) => {
             let scan: Arc<dyn ScanController> = Arc::new(rust.clone());

@@ -418,9 +418,50 @@ impl Gateway {
 /// made, changed or deleted is scanned, `core/library.go::triggerScan`) or `/api/missing` (deleting missing files runs
 /// Go's clean-up beside the Rust scanner; the admin pages' own delete does it here).
 fn starts_go_scan(method: &Method, path: &str, base_path: &str) -> bool {
-    let path = path.strip_prefix(base_path.trim_end_matches('/')).unwrap_or(path);
-    let under = |prefix: &str| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-    (under("/api/library") || under("/api/missing")) && !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return false;
+    }
+    // the path as a router might read it: percent-decoded, without case, empty and `.` segments dropped, `..` taken
+    // back (a request that only a looser reading would take to these endpoints is refused all the same)
+    let segments = |text: &str| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for segment in percent_decode(text).to_lowercase().split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    out.pop();
+                }
+                s => out.push(s.to_string()),
+            }
+        }
+        out
+    };
+    let mut path = segments(path);
+    let base = segments(base_path);
+    if path.starts_with(&base) {
+        path.drain(..base.len());
+    }
+    path.len() >= 2 && path[0] == "api" && (path[1] == "library" || path[1] == "missing")
+}
+
+/// `%XX` decoded (invalid escapes kept as they are), as text.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The answer to what would start Navidrome's scanner: Navidrome's own API's error shape.
@@ -580,5 +621,13 @@ mod tests {
             assert!(!starts_go_scan(&Method::POST, &at("/api/libraryx"), base), "{base}");
             assert!(!starts_go_scan(&Method::POST, &at("/api/playlist"), base), "{base}");
         }
+        // spellings a looser router could still take there
+        for path in ["//api/library", "/API/Library", "/api/%6Cibrary", "/api/./library", "/x/../api/library", "/api//missing", "/%61pi/missing/x"] {
+            assert!(starts_go_scan(&Method::POST, path, ""), "{path}");
+            assert!(starts_go_scan(&Method::DELETE, &format!("/music{path}"), "/music"), "{path}");
+        }
+        assert!(!starts_go_scan(&Method::POST, "/api/%6Cibraryx", ""));
+        assert!(!starts_go_scan(&Method::POST, "/api", ""));
+        assert_eq!(percent_decode("a%2Fb%zz%4"), "a/b%zz%4");
     }
 }

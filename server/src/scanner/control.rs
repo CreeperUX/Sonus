@@ -32,6 +32,11 @@ use crate::scan::{BoxFuture, ScanController, ScanError, ScanEvent, ScanKind, Sca
 /// How often a running scan's status is sent to listeners.
 const TICK: Duration = Duration::from_secs(1);
 
+/// How long after the server has its scan control no scan starts: Navidrome's start-up reads whether a scan is in
+/// progress (`runInitialScan`, whatever `Scanner.Enabled` says) as it starts, and a Rust scan begun before it did
+/// would make it scan too.
+pub const START_HOLD: Duration = Duration::from_secs(10);
+
 /// The Rust scanner as scan control.
 #[derive(Clone)]
 pub struct RustScanController {
@@ -50,6 +55,8 @@ struct Inner {
     warnings: AtomicU64,
     /// Stops the folder watcher.
     stop: AtomicBool,
+    /// No scan starts before this (`hold`).
+    not_before: Mutex<Option<Instant>>,
 }
 
 /// The scan running.
@@ -84,6 +91,7 @@ impl RustScanController {
                 current: Mutex::new(None),
                 warnings: AtomicU64::new(0),
                 stop: AtomicBool::new(false),
+                not_before: Mutex::new(None),
             }),
         }
     }
@@ -113,6 +121,12 @@ impl RustScanController {
             })
             .map_err(|e| format!("start the folder watcher: {e}"))?;
         Ok(())
+    }
+
+    /// No scan starts for `how_long` (`START_HOLD` once Navidrome is up): one asked for meanwhile is refused as
+    /// unavailable, a watcher's batch waits.
+    pub fn hold(&self, how_long: Duration) {
+        *self.inner.not_before.lock().expect("the hold's lock") = Some(Instant::now() + how_long);
     }
 
     /// Stops the folder watcher (within a quarter of a second).
@@ -154,6 +168,9 @@ impl ScanController for RustScanController {
 impl Inner {
     /// `ScanFolders` up to the scan's start: the request checked, the scan started in a thread of its own.
     fn begin(self: &Arc<Self>, request: ScanRequest) -> Result<ScanStatus, ScanError> {
+        if self.not_before.lock().expect("the hold's lock").is_some_and(|at| Instant::now() < at) {
+            return Err(ScanError::Unavailable("the server is starting: scans begin a few seconds after Navidrome".into()));
+        }
         let library_id = self.library_id()?;
         if let Some(other) = request.targets.iter().find(|t| t.library_id != library_id) {
             return Err(ScanError::UnknownLibrary(other.library_id));
@@ -424,7 +441,7 @@ impl Handler for Hook {
         let targets = folders.iter().map(|f| crate::scan::ScanTarget { library_id: self.library_id, folder_path: f.clone() }).collect();
         match self.inner.begin(ScanRequest { kind: ScanKind::Quick, targets, requested_by: None }) {
             Ok(_) => Ok(()),
-            Err(ScanError::AlreadyRunning) => Err(folders),
+            Err(ScanError::AlreadyRunning | ScanError::Unavailable(_)) => Err(folders),
             // a folder that cannot be a target as it is written (a name Go's LIKE would stretch, a backslash): the
             // whole library then, whose quick scan matches no folder by name
             Err(ScanError::InvalidTarget(why)) => {

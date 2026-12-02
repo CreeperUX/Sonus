@@ -799,15 +799,24 @@ be kept from scanning.
   `ND_SCANNER_SCHEDULE=0` and `ND_SCANNER_SCANONSTARTUP=false` (the environment outranks its config file): its folder
   watcher and its schedule do not start. Its start-up scans whatever `Scanner.Enabled` says when a migration asked for
   one, the PID settings changed, or a scan began and did not end: the gateway checks those before it starts Navidrome
-  and has the Rust scanner do that scan first; when it fails, the server does not start. A database that is not there
-  yet, or not at the schema this server knows (a Navidrome upgrade's migration), is refused: start once with
-  `SONUS_SCANNER=go`. A config file key spelled as Navidrome's variable (`ND_SCANNER_ENABLED = true`), which Navidrome
-  takes over its environment, is refused at start, and so are scanner settings that cannot be read. `SIGUSR1` to the
-  container (the gateway) runs the Rust scanner's quick scan (with Navidrome's scanner it is passed on to Navidrome, as
-  when Navidrome was the container). What code cannot close: `SIGUSR1` sent to Navidrome's own process directly, and
-  `navidrome scan` run in the container (don't).
+  and has the Rust scanner do that scan first. Navidrome is never started while that is not done: when it cannot be
+  (the music not mounted yet, a setting it refuses, a failed scan, a database not there yet or not at the schema this
+  server knows), the reason is logged and it is tried again (after 5 s, doubling to 5 minutes), every request answered
+  503 meanwhile. A resumed full scan holds start-up for the whole scan. The way out is to start once with
+  `SONUS_SCANNER=go` (Navidrome then does that scan, or the migration). Navidrome is given the PIDs the Rust scanner
+  resolved (`ND_PID_TRACK`, `ND_PID_ALBUM`), so the two never compute ids differently and its start-up never sees a PID
+  change; an empty PID is Navidrome's default, as Navidrome reads it, and a scan is refused if one is still empty. A
+  config file key spelled as Navidrome's variable (`ND_SCANNER_ENABLED = true`, `ND_PID_ALBUM = "…"`), which Navidrome
+  takes over its environment, is refused at start, and so are scanner settings that cannot be read. Navidrome's start-up
+  reads whether a scan is in progress while it begins to answer, so no scan starts in the first 10 s after it answers
+  (one asked for is refused as unavailable; the watcher's changes wait). `SIGUSR1` to the container (the gateway) runs
+  the Rust scanner's quick scan; with Navidrome's scanner it is passed on to Navidrome, which quick-scans, as when
+  Navidrome was the container (before step 7e it ended the gateway, and the container restarted); while Navidrome is
+  stopping or has stopped it goes nowhere. What code cannot close: `SIGUSR1` sent to Navidrome's own process directly,
+  and `navidrome scan` run in the container (don't).
 - **Navidrome's own API cannot start its scanner.** Writes to `/api/library` (a library made, changed or deleted is
-  scanned) and `DELETE /api/missing` are refused with 403 before they reach Navidrome; Subsonic `startScan` and
+  scanned) and `DELETE /api/missing` are refused with 403 before they reach Navidrome, the path read as loosely as any
+  router might (percent-decoded, without case, empty and `.` segments dropped, `..` taken back); Subsonic `startScan` and
   `getScanStatus` are answered here in every format (XML and JSONP too, which other methods leave to Navidrome), and
   whatever signs them in: a web session's `jwt` (which other methods leave to Navidrome) is checked here as Go checks
   it (the session secret, the user `u` names, the Subsonic audience, the token epoch), and a trusted proxy's user is
@@ -818,14 +827,20 @@ be kept from scanning.
   `.dff` would mark missing. A target must be a clean folder relative to the library, and is refused when Go's `LIKE`
   match (without case, `_` and `%` as wildcards) would stretch it to folders not under it: a selective scan marks every
   folder it matches and does not walk missing, and with `PurgeMissing` deletes their tracks.
-- **Writes**: short transactions with a 30 s busy timeout beside Navidrome's own writers (WAL); `ANALYZE` is left to
-  Navidrome's process (the pending mark). One table of its own, `sonus_scan_state` (whether a Rust scan wrote folder
+- **Writes** beside Navidrome's own writers (WAL), the Rust side waiting up to 30 s for the lock: phase 1 commits one
+  folder at a time, but the garbage collector's 11 steps are one transaction and so is `PurgeMissing`'s delete, as in
+  Go; on a large library either can hold the write lock longer than the 15 s Navidrome's connections wait, and a
+  Navidrome write (a star, a play count, the artwork worker) then fails with "database is locked" (Go's own scan does
+  the same to them). To be measured at the switch-over rehearsal on the NAS. `ANALYZE` is left to Navidrome's process
+  (the pending mark). One table of its own, `sonus_scan_state` (whether a Rust scan wrote folder
   hashes; Navidrome never reads it).
 - **Files deleted outside the database**: the uploaded images of the artists the garbage collector purges
   (`<DataFolder>/artwork/artist/<name>`), through `maintenance::remove_artist_image`: a plain name directly in that
   folder, no link out. Nothing in the music folder is ever written.
 - **The folder watcher** reads the library folder only (it follows no link; `.ndignore` files are never read through
-  one); its queue is bounded, and an overflow is taken as lost changes (a quick scan of the library).
+  one); its queue is bounded (opens and closes never take a place in it), and an overflow is taken as lost changes (a
+  quick scan of the library). The scan's walk reads a `.ndignore` within bounds and without blocking, and follows a link
+  only to a plain file inside the library (Go follows any).
 - **Playlist files** (Phase 4, step 7d): only regular files inside the library folder, opened without blocking, the file
   opened checked to be the one examined (device and inode), read within bounds.
 

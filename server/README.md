@@ -66,6 +66,7 @@ The gateway reads Navidrome's settings as Navidrome reads them, so a container k
 | `SONUS_NAVIDROME_BIN` | `/app/navidrome`, else `navidrome` | the Navidrome to run |
 | `SONUS_NAVIDROME_PORT` | `4534` | its port, on 127.0.0.1 |
 | `SONUS_NAVIDROME_URL` | none | an `http://` Navidrome (or demo server) to proxy instead of running one; nothing is checked here then |
+| `SONUS_SCANNER` | `go` | who scans: `go`, Navidrome's own scanner; `rust`, this server's (`docs/scanner.md` §4.12), Navidrome started with its scanner off. `rust` is refused with `SONUS_NAVIDROME_URL` |
 | `SONUS_LOG` | `info` | log filter (`debug`: one line per request, the path only: queries carry credentials) |
 
 The gateway's own settings (`SONUS_*`) come from the environment only. Only TOML config files are read (the roadmap
@@ -104,6 +105,17 @@ the container, or on the host with host networking) can sign in with a header ei
 
 When Navidrome stops, the gateway stops too, with Navidrome's exit code (128 + the signal when a signal ended it; 1 when
 it exited cleanly, since the server stopping by itself is a failure), so the container restarts as it did.
+
+`SIGUSR1` to the gateway (`docker kill -s USR1`) asks for a quick scan. With `SONUS_SCANNER=go` it is passed on to
+Navidrome, which quick-scans, as when Navidrome was the container. **This changed in step 7e**: before it the gateway
+did not handle the signal, which ended it (and the container restarted). With `rust` the Rust scanner quick-scans. While
+Navidrome is stopping or has stopped the signal goes nowhere.
+
+With `SONUS_SCANNER=rust`, a scan Navidrome's start-up would do whatever its settings say (a migration asked for one,
+the PIDs changed, a scan was interrupted) is done by the Rust scanner before Navidrome starts, every request answered
+503 meanwhile; a resumed full scan holds start-up for the whole scan. When it cannot be done (the music not mounted, a
+setting it refuses, a database it does not know), the reason is logged and it is tried again (5 s, doubling to 5
+minutes); Navidrome is not started until it is done. The way out is to start once with `SONUS_SCANNER=go`.
 
 ### What stops it once Navidrome is up
 
@@ -347,7 +359,7 @@ between requests:
 | `getPlayQueue` | the saved queue with its songs, the current one and the position; the user's name and a zero time when none is saved |
 | `getLyricsBySongId` | the lyrics Navidrome read from the song's tags when it scanned (the song's row), with their line times, language and offset; an empty list for a song without any; 10 without an id, 70 `data not found` |
 | `getCoverArt` | a picture Navidrome has settled (below): as it is, or resized once Navidrome has resized it; `ETag`, `Last-Modified`, `Cache-Control` (kept for good when asked for by its hash), 304 for what the client has |
-| `getScanStatus` | **not answered here**: whether a scan runs, and how far it is, are in Navidrome's memory, not in the database. It goes to Navidrome until the scanner moves (phase 7) |
+| `getScanStatus` | with `SONUS_SCANNER=go`, **not answered here**: whether a scan runs, and how far it is, are in Navidrome's memory, not in the database, so it goes to Navidrome. With `rust`, answered here (and `startScan` too), in every format and whatever signs it in |
 
 Each also as `<method>.view`, by GET or as a form post, for any way of signing in the gateway checks.
 
@@ -873,7 +885,8 @@ answers JSON errors as `{ error, code }`; `SECURITY.md` has the rules. Lists tak
 | `GET /config` | admins | the settings in force and where each came from, read only; secrets only as "set" |
 | `GET /events` | admins | server-sent events: `serverInfo`, `scanStatus`, `libraryUpdated` (the library row's totals, as scans leave them), `nowPlaying`, `resourceChanged`, `sessionRevoked`, `resync` |
 
-Scan control (`src/scan.rs`) is the `ScanController` contract phase 7's scanner implements too. Until then
+Scan control (`src/scan.rs`) is the `ScanController` contract phase 7's scanner implements too: with
+`SONUS_SCANNER=rust` it is `RustScanController` (`src/scanner/control.rs`). Otherwise
 `GoScanController` drives Navidrome's own scanner through `/rest/startScan` and `/rest/getScanStatus` on the loopback,
 as the admin who asked (its background polls as the admin with the smallest id), and polls only while an admin page
 listens or a scan it started runs. Navidrome registers a player for those requests (client `sonus-admin`), which the

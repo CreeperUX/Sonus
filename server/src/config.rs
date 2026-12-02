@@ -381,6 +381,17 @@ pub struct NavidromeProcess {
     pub env_remove: Vec<String>,
 }
 
+impl NavidromeProcess {
+    /// With the Rust scanner: Navidrome gets the very PIDs the Rust scanner resolved (`ND_PID_TRACK`, `ND_PID_ALBUM`,
+    /// over its config file), so that the two never compute ids differently and Navidrome's start-up never sees a PID
+    /// change the Rust scanner did not (`pidHashChanged`, which scans whatever `Scanner.Enabled` says).
+    pub fn pin_pids(&mut self, track: &str, album: &str) {
+        self.env.retain(|(name, _)| name != "ND_PID_TRACK" && name != "ND_PID_ALBUM");
+        self.env.push(("ND_PID_TRACK".into(), track.into()));
+        self.env.push(("ND_PID_ALBUM".into(), album.into()));
+    }
+}
+
 /// Where the settings come from: the environment (or a stand-in, in tests), the arguments, the filesystem.
 pub struct Sources<'a> {
     pub var: &'a dyn Fn(&str) -> Option<String>,
@@ -411,7 +422,8 @@ impl Config {
             // these would outrank the environment the gateway gives Navidrome (see Navidrome::get); with the Rust scanner,
             // so would the scanner settings that keep Navidrome's scanner off
             let rust_scanner = get(var, "SONUS_SCANNER").as_deref().map(str::trim) == Some("rust");
-            let scanner_keys: &[&str] = if rust_scanner { &["scanner.enabled", "scanner.schedule", "scanner.scanonstartup"] } else { &[] };
+            let scanner_keys: &[&str] =
+                if rust_scanner { &["scanner.enabled", "scanner.schedule", "scanner.scanonstartup", "pid.track", "pid.album"] } else { &[] };
             for name in ["address", "port", "extauth.trustedsources", "extauth.userheader"].iter().chain(scanner_keys) {
                 if file.get_env_named(name).is_some() {
                     let env = env_name(name);
@@ -914,6 +926,19 @@ mod tests {
         assert!(err.contains("ND_SCANNER_ENABLED") && err.contains("scanner.enabled"), "{err}");
         assert!(load(&[("SONUS_SCANNER", "rust")], &[], Some("ND_SCANNER_SCHEDULE = \"1h\"\n")).is_err());
         assert!(load(&[], &[], Some("ND_SCANNER_ENABLED = true\n")).is_ok(), "Navidrome's own scanner: its file is its own");
+        assert!(load(&[("SONUS_SCANNER", "rust")], &[], Some("ND_PID_ALBUM = \"x\"\n")).unwrap_err().contains("pid.album"));
+        // the PIDs the Rust scanner resolved are Navidrome's too
+        let mut nd = load(&[("SONUS_SCANNER", "rust"), ("ND_PID_TRACK", "other")], &[], None).unwrap().navidrome.unwrap();
+        nd.pin_pids("trackpid", "albumpid");
+        nd.pin_pids("musicbrainz_trackid|albumid,discnumber,tracknumber,title", "musicbrainz_albumid|albumartistid,album,albumversion,releasedate");
+        let pids: Vec<_> = nd.env.iter().filter(|(k, _)| k.starts_with("ND_PID_")).cloned().collect();
+        assert_eq!(
+            pids,
+            vec![
+                ("ND_PID_TRACK".to_string(), "musicbrainz_trackid|albumid,discnumber,tracknumber,title".to_string()),
+                ("ND_PID_ALBUM".to_string(), "musicbrainz_albumid|albumartistid,album,albumversion,releasedate".to_string())
+            ]
+        );
     }
 
     #[test]

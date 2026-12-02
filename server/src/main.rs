@@ -81,7 +81,7 @@ async fn main() -> ExitCode {
         .with_ansi(std::io::stdout().is_terminal())
         .init();
 
-    let config = match Config::from_env() {
+    let mut config = match Config::from_env() {
         Ok(config) => config,
         Err(e) => {
             error!("{e}");
@@ -146,18 +146,38 @@ async fn main() -> ExitCode {
     }));
 
     // the Rust scanner scans (SONUS_SCANNER=rust): what Navidrome's start-up would scan for whatever its settings say
-    // is scanned here first, before Navidrome starts and could (clients are answered 503 meanwhile)
-    let live = match &config.rust_scanner {
-        Some(rust) => match prepare_rust_scanner(&config.shared, &scanner_config, rust).await {
-            Ok(live) => Some(live),
-            Err(e) => {
-                error!("{e}");
-                let _ = stop_tx.send(true);
-                return ExitCode::from(1);
+    // is scanned here first, before Navidrome starts and could. Clients are answered 503 meanwhile; while it cannot be
+    // done (the music not mounted yet, a setting it refuses), it is tried again, never skipped: Navidrome would scan.
+    let live = match config.rust_scanner.clone() {
+        Some(rust) => {
+            let mut wait = Duration::from_secs(5);
+            loop {
+                match prepare_rust_scanner(&config.shared, &scanner_config, &rust).await {
+                    Ok(live) => break Some(live),
+                    Err(e) => {
+                        error!(
+                            "{e}; trying again in {} s (the server answers 503 until then; to start with Navidrome's scanner instead, set SONUS_SCANNER=go)",
+                            wait.as_secs()
+                        );
+                        tokio::select! {
+                            () = tokio::time::sleep(wait) => {}
+                            () = shutdown_signal() => {
+                                info!("stopping");
+                                let _ = stop_tx.send(true);
+                                return ExitCode::SUCCESS;
+                            }
+                        }
+                        wait = (wait * 2).min(Duration::from_secs(300));
+                    }
+                }
             }
-        },
+        }
         None => None,
     };
+    // and Navidrome computes ids with the very PIDs the Rust scanner resolved (an empty one is its default, for both)
+    if let (Some(_), Some(process)) = (&config.rust_scanner, config.navidrome.as_mut()) {
+        process.pin_pids(&scanner_config.pid_track, &scanner_config.pid_album);
+    }
     let mut navidrome = match &config.navidrome {
         Some(process) => match Navidrome::start(process) {
             Ok(child) => Some(child),
@@ -172,7 +192,9 @@ async fn main() -> ExitCode {
     // SIGUSR1 (`docker kill -s USR1`): Navidrome's "scan now" when it was the container; the Rust scanner's quick
     // scan when it scans, else passed on to Navidrome as before
     let scan_signal: Arc<std::sync::OnceLock<sonus_server::scanner::control::RustScanController>> = Arc::default();
-    spawn_scan_signal(scan_signal.clone(), navidrome.as_ref().and_then(Navidrome::pid));
+    // Navidrome's pid while it runs (0 once it stops or is being stopped: no signal for a pid reused since)
+    let navidrome_pid = Arc::new(std::sync::atomic::AtomicU32::new(navidrome.as_ref().and_then(Navidrome::pid).unwrap_or(0)));
+    spawn_scan_signal(scan_signal.clone(), navidrome_pid.clone());
     let (failed_tx, mut failed_rx) = tokio::sync::mpsc::channel::<String>(1);
     if navidrome.is_some() {
         let (gateway, upstream, base_path, shared) = (gateway.clone(), config.upstream.clone(), config.base_path.clone(), config.shared.clone());
@@ -234,6 +256,7 @@ async fn main() -> ExitCode {
     let code = tokio::select! {
         () = shutdown_signal() => {
             info!("stopping");
+            navidrome_pid.store(0, Ordering::Relaxed);
             // Connect's sessions are written before anything else stops
             stop_connect(&connect_owner).await;
             if let Some(navidrome) = navidrome.as_mut() {
@@ -244,6 +267,7 @@ async fn main() -> ExitCode {
         Some(reason) = failed_rx.recv() => {
             error!("{reason}");
             error!("cannot run on this database: stopping");
+            navidrome_pid.store(0, Ordering::Relaxed);
             stop_connect(&connect_owner).await;
             if let Some(navidrome) = navidrome.as_mut() {
                 navidrome.stop(Duration::from_secs(30)).await;
@@ -251,6 +275,7 @@ async fn main() -> ExitCode {
             ExitCode::from(1)
         }
         status = wait(navidrome.as_mut()) => {
+            navidrome_pid.store(0, Ordering::Relaxed);
             stop_connect(&connect_owner).await;
             match status {
                 Ok(status) => {
@@ -318,7 +343,7 @@ async fn prepare_rust_scanner(
 
 /// SIGUSR1, which Navidrome takes as "scan now" (`cmd/signaller_unix.go`, whatever its settings say): with the Rust
 /// scanner, its quick scan; else passed on to Navidrome, as when Navidrome was the container. Unix only.
-fn spawn_scan_signal(scanner: Arc<std::sync::OnceLock<sonus_server::scanner::control::RustScanController>>, navidrome: Option<u32>) {
+fn spawn_scan_signal(scanner: Arc<std::sync::OnceLock<sonus_server::scanner::control::RustScanController>>, navidrome: Arc<std::sync::atomic::AtomicU32>) {
     #[cfg(unix)]
     tokio::spawn(async move {
         use tokio::signal::unix::{SignalKind, signal};
@@ -332,7 +357,7 @@ fn spawn_scan_signal(scanner: Arc<std::sync::OnceLock<sonus_server::scanner::con
                     Ok(Err(e)) => error!("SIGUSR1: the scan did not start: {e}"),
                     Err(_) => {}
                 }
-            } else if let Some(pid) = navidrome {
+            } else if let Some(pid) = Some(navidrome.load(Ordering::Relaxed)).filter(|pid| *pid != 0) {
                 // SAFETY: kill(2) on our own child's pid, which has not been reaped while the server runs.
                 #[allow(unsafe_code)]
                 unsafe {
@@ -357,7 +382,8 @@ fn start_rust_scanner(scanner: sonus_server::scanner::control::RustScanControlle
     }
     if settings.scan_on_startup {
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(2));
+            // Navidrome's own start-up scan comes two seconds after it starts; this one after the hold
+            std::thread::sleep(sonus_server::scanner::control::START_HOLD + Duration::from_secs(2));
             let request = sonus_server::scan::ScanRequest { kind: sonus_server::scan::ScanKind::Quick, targets: Vec::new(), requested_by: None };
             match scanner.start_blocking(request) {
                 Ok(_) | Err(sonus_server::scan::ScanError::AlreadyRunning) => {}
