@@ -15,7 +15,7 @@
 // first admin instead (`POST /auth/createAdmin`), and goes on as a sign-in (docs/sonus-admin.md 6.2).
 import { h, ic } from '../dom.js';
 import { signIn, signInWithKey, lastServer, normalizeServer, serverExtensions, clientName } from '../api/subsonic.js';
-import { createAdminApi, createAuthApi } from '../api/sonus.js';
+import { approvalUrl, createAdminApi, createAuthApi } from '../api/sonus.js';
 import { configuredServer } from '../api/config.js';
 import { codeField, setupPanel, recoveryPanel } from './twostep.js';
 
@@ -196,7 +196,7 @@ export function mountLogin(root, { UI, S, t, server = '', demo = null, error = '
     const actions = h('div', { class: 'cm-login-actions' });
     card.append(
       h('p', { class: 'cm-code', dir: 'ltr', 'aria-label': `${L.browserCode} ${start.userCode.split('').join(' ')}` }, start.userCode),
-      h('a', { class: 'cm-linkbtn', href: `${base}${start.verificationPath}`, target: '_blank', rel: 'noopener' }, ic('link'), h('span', {}, L.browserOpen)),
+      h('a', { class: 'cm-linkbtn', href: approvalUrl(base, start.verificationPath, start.userCode), target: '_blank', rel: 'noopener' }, ic('link'), h('span', {}, L.browserOpen)),
       status, actions);
     UI.createButton(actions, { label: L.cancel, variant: 'secondary', onClick: () => passwordStep() }, S);
     let timer = 0, over = false;

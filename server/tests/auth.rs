@@ -37,11 +37,22 @@ struct Options {
     auto_login: &'static str,
     /// No users at all: a new server.
     empty: bool,
+    /// The web client served here (web.rs): the browser sign-in's link goes to its approval page.
+    web_client: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { policy: TwoFactor::Required, limit: 0, window: Duration::from_secs(20), trusted: "", base_path: "", auto_login: "", empty: false }
+        Options {
+            policy: TwoFactor::Required,
+            limit: 0,
+            window: Duration::from_secs(20),
+            trusted: "",
+            base_path: "",
+            auto_login: "",
+            empty: false,
+            web_client: true,
+        }
     }
 }
 
@@ -98,6 +109,7 @@ async fn world(options: Options) -> World {
         limit: options.limit,
         window: options.window,
         base_path: options.base_path.into(),
+        web_client: options.web_client,
         frame_options: "DENY".into(),
         enable_gravatar: false,
         auto_login: options.auto_login.into(),
@@ -560,7 +572,8 @@ async fn an_app_gets_an_api_key_once_its_user_allows_it_only_once() {
     let (status, _, start) = w.post("/device/start", json!({ "client": "Sonus", "device": "书房电脑" }), "").await;
     assert_eq!(status, StatusCode::OK, "{start}");
     let (device, code) = (start["deviceCode"].as_str().unwrap().to_string(), start["userCode"].as_str().unwrap().to_string());
-    assert_eq!(start["verificationPath"], format!("/app/#/device?code={code}"));
+    // the web client's approval page (docs/sonus-admin.md 7.3, decision 2)
+    assert_eq!(start["verificationPath"], format!("/#/device?code={code}"));
     assert_eq!((&start["expiresIn"], &start["interval"]), (&json!(600), &json!(2)));
     let poll = || w.post("/device/poll", json!({ "deviceCode": device }), "");
     assert_eq!(poll().await.2, json!({ "status": "pending", "interval": 2 }));
@@ -602,7 +615,11 @@ async fn an_app_gets_an_api_key_once_its_user_allows_it_only_once() {
 async fn a_refusal_reaches_the_app_and_unknown_codes_are_404() {
     let w = world(Options { policy: TwoFactor::Off, base_path: "/music", ..Options::default() }).await;
     let start = w.post("/device/start", json!({}), "").await.2;
-    assert!(start["verificationPath"].as_str().unwrap().starts_with("/music/app/#/device?code="), "under the base path");
+    assert!(start["verificationPath"].as_str().unwrap().starts_with("/music/#/device?code="), "under the base path");
+    // no web client served here: Navidrome's interface's approval page
+    let old = world(Options { policy: TwoFactor::Off, base_path: "/music", web_client: false, ..Options::default() }).await;
+    let path = old.post("/device/start", json!({}), "").await.2["verificationPath"].as_str().unwrap().to_string();
+    assert!(path.starts_with("/music/app/#/device?code="), "{path}");
     let (device, code) = (start["deviceCode"].as_str().unwrap().to_string(), start["userCode"].as_str().unwrap().to_string());
     let session = w.sign_in("alice", "sesame", "").await.2["token"].as_str().unwrap().to_string();
     assert_eq!(w.get(&format!("/device/{code}"), &session).await.2["client"], "App", "an app that does not name itself");

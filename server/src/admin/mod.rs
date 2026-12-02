@@ -818,7 +818,7 @@ impl Admin {
         // 4. Route dispatch
         let mut actor_for_renewal = actor.as_ref().map(|u| (u.id.clone(), u.user_name.clone(), u.is_admin, u.token_epoch));
         let mut reply = match found {
-            Route::Bootstrap => match users::bootstrap(&self.db, self.policy, self.enable_user_editing) {
+            Route::Bootstrap => match users::bootstrap(&self.db, self.policy, self.enable_user_editing, self.facts.legacy_retired) {
                 Ok(info) => ok(info.to_json()),
                 Err(e) => user_err(e),
             },
@@ -1274,8 +1274,8 @@ impl Admin {
             "uptimeSeconds": self.facts.started.elapsed().as_secs(),
             // the Rust gateway in front of the frozen Navidrome (phase 6)
             "mode": "gateway",
-            "legacyRetired": false,
-            "webServing": false,
+            "legacyRetired": self.facts.legacy_retired,
+            "webServing": self.facts.web_serving,
             "stats": stats,
             "scan": scan,
             "transcodings": transcodings,
@@ -1297,6 +1297,7 @@ impl Admin {
             scan: self.scan.clone(),
             now_playing: self.now_playing.clone(),
             version: crate::version(),
+            legacy_retired: self.facts.legacy_retired,
         };
         // the stream lives as long as the session its answer renews (`SessionTimeout` from now), no longer
         let watcher = events::Watcher {

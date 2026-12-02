@@ -1,6 +1,7 @@
 # The Sonus server (server/): its checks on every change, and its Docker image, ghcr.io/creeperux/sonus-server: the
 # frozen Navidrome image (ghcr.io/creeperux/navidrome) with the Rust gateway in front, for linux/amd64 and linux/arm64.
-# Tags: latest, the Cargo version (0.1.0) and sha-<commit>. Every Monday the image is built again an hour after the
+# The image is built from the repository's root (.dockerignore keeps it to server/, web/ and the icons): it carries the web
+# client too. Tags: latest, the Cargo version (0.1.0) and sha-<commit>. Every Monday the image is built again an hour after the
 # Navidrome image's own weekly rebuild (01:30 UTC), so it carries that image's fresh Alpine packages; Unraid's daily
 # update then picks it up.
 name: "Server"
@@ -11,10 +12,16 @@ on:
       - main
     paths:
       - "server/**"
+      - "web/**"
+      - "assets/**"
+      - ".dockerignore"
       - ".github/workflows/server.yml"
   pull_request:
     paths:
       - "server/**"
+      - "web/**"
+      - "assets/**"
+      - ".dockerignore"
       - ".github/workflows/server.yml"
   schedule:
     - cron: "30 2 * * 1" # Mondays 02:30 UTC
@@ -55,7 +62,7 @@ jobs:
       - uses: docker/setup-buildx-action@v4
       - uses: docker/build-push-action@v7
         with:
-          context: server
+          context: .
           file: server/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: false
@@ -68,7 +75,7 @@ jobs:
       - name: Load amd64 image for smoke test
         uses: docker/build-push-action@v7
         with:
-          context: server
+          context: .
           file: server/Dockerfile
           platforms: linux/amd64
           load: true
@@ -131,7 +138,7 @@ jobs:
       - name: Load amd64 image for smoke test
         uses: docker/build-push-action@v7
         with:
-          context: server
+          context: .
           file: server/Dockerfile
           platforms: linux/amd64
           load: true
@@ -147,7 +154,7 @@ jobs:
 
       - uses: docker/build-push-action@v7
         with:
-          context: server
+          context: .
           file: server/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true

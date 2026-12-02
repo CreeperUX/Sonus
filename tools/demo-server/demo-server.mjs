@@ -130,7 +130,7 @@ async function deviceLogin(action, req, res) {
     if (!body.client) return reply(422, { error: 'client is required' });
     const deviceCode = randomBytes(24).toString('base64url'), code = userCode();
     pendingLogins.set(deviceCode, { userCode: code, client: String(body.client), device: String(body.device ?? ''), expires: Date.now() + LOGIN_TTL, status: 'pending' });
-    return reply(200, { deviceCode, userCode: code, verificationPath: `/app/#/device?code=${code}`, expiresIn: LOGIN_TTL / 1000, interval: 1 });
+    return reply(200, { deviceCode, userCode: code, verificationPath: `/#/device?code=${code}`, expiresIn: LOGIN_TTL / 1000, interval: 1 });
   }
   if (action === 'poll') {
     const p = pendingLogins.get(body.deviceCode);

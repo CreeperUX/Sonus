@@ -1,0 +1,11 @@
+# The server image is built from the repository's root (server/Dockerfile): only what it copies goes to the builder.
+*
+!server/Cargo.toml
+!server/Cargo.lock
+!server/src
+!web/index.html
+!web/config.js
+!web/src
+!web/vendor
+!assets/icon.svg
+!assets/icon-*.png

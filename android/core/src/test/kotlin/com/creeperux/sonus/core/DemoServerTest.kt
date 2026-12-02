@@ -125,7 +125,7 @@ class DemoServerTest {
         val (server, supported) = DeviceLogin.probe(base, http)
         assertThat(supported).isTrue()
         val start = DeviceLogin.start(server, "Sonus", "测试手机", http)
-        assertThat(start.verificationUrl).startsWith("$base/app/#/device")
+        assertThat(start.verificationUrl).startsWith("$base/#/device")
         val waiting = async { DeviceLogin.await(start, http) }
         delay(300)
         assertThat(get("/__test/device?code=${start.userCode}&decide=allow")).contains("\"decided\":true")

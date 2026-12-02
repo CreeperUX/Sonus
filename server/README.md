@@ -67,6 +67,8 @@ The gateway reads Navidrome's settings as Navidrome reads them, so a container k
 | `SONUS_NAVIDROME_PORT` | `4534` | its port, on 127.0.0.1 |
 | `SONUS_NAVIDROME_URL` | none | an `http://` Navidrome (or demo server) to proxy instead of running one; nothing is checked here then |
 | `SONUS_LOG` | `info` | log filter (`debug`: one line per request, the path only: queries carry credentials) |
+| `SONUS_WEB_DIR` | `/app/web` when it holds `index.html` | the web client served at `/` ([below](#the-web-client-)). A folder that is not there or has no `index.html` is logged and the server runs on without it (its paths answer 404 "Web client not available"). None and no `/app/web`: the APIs only |
+| `SONUS_RETIRE_LEGACY_UI` | `false` | `true`: Navidrome's own interface (`/app`) and its `/api` are no longer reached ([below](#the-web-client-)); needs the web client served. Back with `false` and a restart: it changes no data |
 
 The gateway's own settings (`SONUS_*`) come from the environment only. Only TOML config files are read (the roadmap
 keeps TOML and the environment); a `navidrome.json`, `.yaml` or `.ini` stops the gateway with a message.
@@ -584,7 +586,9 @@ Now they are made here: `<address>/share/img/<token>?size=600`, the token signed
 (`JWTPublicSecret`, read at start), byte for byte Navidrome's token; the address `ShareURL`, else `BaseURL`'s, else the
 request's (`X-Forwarded-Host`, `X-Forwarded-Proto`/`-Scheme`, `Host`). The link itself is still served by Navidrome
 (its `/share/img` route). This reverses phase 3's "艺人图片链接不做": the brief for phase 5 asks for these searches to
-come over. Without the secret, or for an address Go would write otherwise, the answer stays Navidrome's.
+come over. Without the secret, or for an address Go would write otherwise, the answer stays Navidrome's. With
+`SONUS_RETIRE_LEGACY_UI` on, `/share/img` answers `404` with the rest of `/share`, so the links lead nowhere; they are
+still written (phase 8's `getArtistInfo2` port revisits artist pictures).
 
 **Navidrome's still (covers):** a picture with no artwork state yet (albums, artists, playlists, and a song with a
 picture of its own: Navidrome resolves it and queues the result, a write), an embedded picture in a format lofty does
@@ -884,6 +888,46 @@ Writes go to Navidrome's tables as Navidrome writes them, so its own `/api` and 
 missing files runs Navidrome's `SQLStore.GC` step by step and then, in the background, its stats refresh
 (`src/admin/maintenance.rs`), as `core/maintenance.go` does.
 
+## The web client (`/`)
+
+The web client (`web/`, docs/sonus-admin.md 7 and 8) is served here, on the server's own origin, from `SONUS_WEB_DIR`
+(the image's `/app/web`), by `src/web.rs`. Navidrome's interface stays at `/app/` until it is retired.
+
+- **What**: `{BaseURL}/` and `/index.html` (the page), `/config.js` (made here: `server: 'same-origin'` and the base
+  path, so the same image works under any `BaseURL`), and the files under `/src/`, `/vendor/` and `/assets/` (the icons:
+  the folder's own `assets/`, or the repository's beside it when `SONUS_WEB_DIR` is a checkout's `web/`, known by its
+  `icon.svg`, so an unrelated `assets/` next to the folder is never served). Nothing else:
+  every other path is Navidrome's as before, or the gateway's (`/rest`, `/auth`, `/sonus/v1`, Connect). No unknown path
+  falls back to the page (the page's own routes are after `#`). `{BaseURL}` without its slash goes to `{BaseURL}/`.
+- **Files**: GET and HEAD only (`405` otherwise). A path is made of plain pieces (letters, digits, `-`, `_`, `.`; none
+  empty or beginning with a dot), ends in a type known here (`html`, `js`, `css`, `json`, `svg`, `png`, `ico`, fonts),
+  and once resolved, links followed, is a plain file inside its folder; anything else is `404`. So no `..` (encoded or
+  not), no hidden file, no listing, no file of another type (a `README.md` under `vendor/` is not served).
+- **Caching**: `config.js` `no-store`; every other file `no-cache` with a strong ETag (its size and modification time),
+  `304` to a matching `If-None-Match`. The files carry no hash in their names: after an image upgrade a browser asks
+  again and gets the new ones, never a mix.
+- **Headers** on every answer here: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options`
+  as `HTTPHeaders.FrameOptions` (default `DENY`), and `Content-Security-Policy: default-src 'self'; script-src 'self';
+  style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: https:; connect-src 'self' ws:
+  wss: https:; object-src 'none'; base-uri 'self'; form-action 'self'` with `frame-ancestors 'self'` when the frame option is
+  `SAMEORIGIN` and `'none'` otherwise (`DENY`, an `ALLOW-FROM` browsers ignore, anything else). Audio and connections over `https:` are the R2 mirror's redirects; WebSockets are
+  Sonus Connect.
+- **The browser sign-in** (`/auth/device/start`) sends apps to `{BaseURL}/#/device?code=…`, the web client's approval
+  page, while it is served; without it, to the old interface's `{BaseURL}/app/#/device?code=…`.
+- **One origin.** While `/app/` is served, the web client, Navidrome's interface and its `/share/…` pages share an
+  origin, so each could read the others' `localStorage` (`SECURITY.md`); the switch below removes `/app/` and the
+  share pages. HTTPS and HSTS are the reverse proxy's.
+- **`SONUS_RETIRE_LEGACY_UI=true`**: `{BaseURL}/api` and below answer `404` (`{"error":"Legacy API retired",
+  "code":"not_found"}`); `{BaseURL}/app` and `/app/` go to `{BaseURL}/` (`302`, for bookmarks); anything else under
+  `/app/` is `404`; so is `{BaseURL}/share` and everything under it (`{"error":"Sharing retired","code":"not_found"}`;
+  the owner's decision, 2026-12-02), Navidrome's public pictures under `/share/img/` included: the `artistImageUrl`
+  links of Subsonic answers (part 3c below, and Navidrome's) then lead nowhere, so third-party clients show no artist
+  picture from them (Sonus's own clients do not use them). The path is also read decoded, with `//`, `.` and `..`
+  resolved (`//api/user`, `/%61pi/user`, `/rest/../api/song`, `/%73hare/x` are refused too). None of it reaches Navidrome. `/rest`, the scanner and everything else are as before. The admin
+  pages are told (`legacyRetired`) and drop their link to the old interface. Off again with `false` and a restart; the
+  old interface's service worker (scoped to `/app/`) stays in browsers that had it, harmless (it asks the network
+  first, and gets the redirect).
+
 ## Pure-Rust tag reader and read-only scanner comparison (phase 7, step 1)
 
 `src/scanner/` (design: `docs/scanner.md`) adds a pure-Rust audio tag reader (no C libraries, no FFmpeg) and two
@@ -958,18 +1002,19 @@ writes in about half its runs (§4.9). Nothing in the server runs this scan yet.
 
 ## The image
 
-`Dockerfile` (build context `server/`) starts from `ARG NAVIDROME_IMAGE=ghcr.io/creeperux/navidrome:latest` and adds
-the gateway as `/app/sonus-server`, the entrypoint; everything else of Navidrome's image stays. The Rust stage runs on
+`Dockerfile` (build context: the repository's root, narrowed by `.dockerignore` to `server/`'s sources, `web/` and the
+icons in `assets/`) starts from `ARG NAVIDROME_IMAGE=ghcr.io/creeperux/navidrome:latest` and adds the gateway as
+`/app/sonus-server`, the entrypoint, and the web client as `/app/web`; everything else of Navidrome's image stays. The Rust stage runs on
 the build machine and cross-compiles a static musl binary with `rust-lld`, without QEMU. One dependency is C: SQLite,
 which clang compiles for the target against the target's musl headers (Alpine's `musl-dev` for that architecture, put
 into `/sysroot` by `apk`). `SONUS_GIT_SHA` (a build argument) goes into the version the server logs.
 
 ```sh
-docker build --build-arg SONUS_GIT_SHA=$(git rev-parse HEAD) -t sonus-server server
+docker build -f server/Dockerfile --build-arg SONUS_GIT_SHA=$(git rev-parse HEAD) -t sonus-server .
 ```
 
 CI (`.github/workflows/server.yml`): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and
-`cargo test` on pushes to `main` and pull requests touching `server/`; on pull requests the image is also built for
+`cargo test` on pushes to `main` and pull requests touching `server/`, `web/` or `assets/`; on pull requests the image is also built for
 both architectures and thrown away, so a broken cross build shows before merging; off pull requests it builds and
 pushes linux/amd64 and linux/arm64, tagged `latest`, the Cargo version and `sha-<short>`. It also runs every Monday at
 02:30 UTC, an hour after the Navidrome image's weekly rebuild, and by hand.

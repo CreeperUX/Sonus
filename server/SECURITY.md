@@ -537,7 +537,8 @@ session secret is). This server now reads that secret at start, as it reads the 
 only, never logged, and used only to sign `{"id": "ar-<artist>_<hash>", "iss": "ND"}`, the very tokens Navidrome
 makes (no expiry, as Navidrome's). What such a token grants is Navidrome's own: anyone holding the link sees that one
 artist's picture, served by Navidrome. Without the secret (not made yet, or not to be opened), those answers stay
-Navidrome's.
+Navidrome's. With `SONUS_RETIRE_LEGACY_UI` on, `/share/img/` is refused with the rest of `/share` (the owner's
+decision, 2026-12-02), and these links answer `404`; the links are still written (phase 8 revisits artist pictures).
 
 The link's address is Navidrome's: `ShareURL`, else `BaseURL`'s host, else the request's own address
 (`X-Forwarded-Host` / `Host`, `X-Forwarded-Proto` / `X-Forwarded-Scheme`), headers the gateway passes on to Navidrome
@@ -825,6 +826,69 @@ selective scans go through the same guard; `Scanner.PurgeMissing` deletes missin
 - **The settings page shows no secret.** `GET /config` lists a fixed set of settings, each with its value and where it came from (default, file, command line, environment). `PasswordEncryptionKey` and the R2 mirror's account, bucket and keys are never kept by the server for it nor shown: only that they are set (`value: null`, `sensitive: true`, `configured`). The gateway's random user header is not among them.
 - **The admin event stream.** `GET /sonus/v1/events` is server-sent events, read with `fetch()` and the token in `X-ND-Authorization` like any request (never `?jwt=`, which `EventSource` would need), admins only, rate-limited as a read. At most 8 streams per user and 64 in all (`429 too_many_streams`). A stream lives no longer than the session it opened with (renewed by its answer: `SessionTimeout`). Every 60 s the user is read again (there, an admin, the same `token_epoch`) and the session's time checked; a database error at that check leaves the stream open until the next one. Deleting, demoting or resetting the password of a user through `/sonus/v1`, or their own password change there, sends `sessionRevoked` to their streams at once and ends them; the same changes made through Go's `/api` or through `/auth` (two-step verification set up or reset bumps the epoch too) are seen at the 60 s check, and any epoch change is reported as `password_changed`. A stream that fell behind may miss the immediate signal (it is told to `resync`), and is then ended by the check: at most 60 s later. A client that stops reading has its stream's sends wait at most 30 s each before the stream ends; a peer that is alive but never reads holds its place until the session ends; one gone without closing the connection (a laptop shut) holds it until TCP gives up resending the heartbeat it never acknowledged (about 15 minutes with Linux's defaults, `tcp_retries2`) or the session ends. TCP keepalive (60 s idle, then probes every 15 s) frees connections that send nothing; a stream is never idle that long, and the kernel's `TCP_USER_TIMEOUT`, which would bound it, would also drop a paused player whose buffers are full, so it is not set. At shutdown every stream ends. `Cache-Control: no-store, no-transform` and `X-Accel-Buffering: no`, so proxies neither keep nor hold it.
 - **Input, body, SQL, and rate limits.** JSON bodies are capped at 64 KiB (`413 payload_too_large`) with a 10 s read timeout (`408 request_timeout`). Pagination (`limit` 1..=200, `offset >= 0`), sort keys (mapped strictly through a static whitelist to constant SQL expressions), and search strings (`q`, parameterized with `%`/`_`/`\` escaped for `LIKE … ESCAPE '\'`) never interpolate user text into SQL. Per-IP limits (via `trust.rs`, IPv6 `/64`): 240 reads/min, 60 writes/min, and `AuthRequestLimit`/`AuthWindowLength` on `PUT /me/password`. Every response carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options`, and `Referrer-Policy: same-origin`.
+
+## The web client served here, and retiring the legacy UI
+
+`src/web.rs` (docs/sonus-admin.md 7 and 8, phase 6 step 4). The web client is served on the server's own origin from
+`SONUS_WEB_DIR` (the image's `/app/web`); Navidrome's own interface stays at `/app/` until `SONUS_RETIRE_LEGACY_UI`.
+
+- **A wrong `SONUS_WEB_DIR` does not stop the server** (the owner's decision, 2026-12-02). A folder that is not
+  there or has no `index.html` is logged at start, and the web client's paths answer `404` ("Web client not
+  available"); `/rest`, `/auth`, `/sonus/v1`, Connect, the playback library and `/app/` go on. With the switch below on,
+  the server does not start without the web client.
+- **Only these paths, and only files.** `{BaseURL}/`, `/index.html`, `/config.js` (made here) and the files under
+  `/src/`, `/vendor/` and `/assets/`; GET and HEAD only (`405`). Every other path is untouched: it goes where it went
+  before (Navidrome, `/auth`, `/sonus/v1`, Connect). A file's path is plain pieces only (letters, digits, `-`, `_`, `.`;
+  none empty, none beginning with a dot: no `..`, no hidden file, no `%`, `\`, NUL or control character, so no encoded
+  escape either), ends in a known type (no `.md`, `.map`, no file without one), and once resolved (links followed)
+  is a plain file inside its folder; otherwise `404`. There is no directory listing and no fallback to the page. A link
+  out of the folder is no file (tested on Unix). The folder is read-only to the server's code: nothing here writes.
+- **What the browser is told.** Every answer here: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+  `X-Frame-Options` as `HTTPHeaders.FrameOptions` (default `DENY`), and a Content-Security-Policy: scripts from the
+  origin only (no inline script, no `eval`), styles from the origin plus inline ones (the kit sets style attributes),
+  images from the origin, `data:` and `blob:`; audio and fetches also over `https:` (the R2 mirror's redirects),
+  WebSockets (`ws:`, `wss:`: Sonus Connect); no plugins (`object-src 'none'`), `base-uri 'self'`, and
+  `frame-ancestors 'self'` for `SAMEORIGIN`, `'none'` for anything else (an `ALLOW-FROM`, which browsers ignore,
+  frames nowhere), and `form-action 'self'`. HSTS is not sent: HTTPS, and its `Strict-Transport-Security`, are the
+  reverse proxy's in front: the gateway speaks plain HTTP only (`TLSCert`/`TLSKey` stop it at start). `config.js` is
+  `no-store`, the rest `no-cache` with an ETag, so a browser never runs a mix of two versions' modules. The page keeps its web session in memory (api/sonus.js), never in a
+  cookie or the address, as before; its Subsonic sign-in (`sonus.login`: a token and salt, or an API key) is in
+  `localStorage`, as it always was, which the next point is about.
+- **One origin with the old interface, while it is served.** `/` (this web client), `/app/` (Navidrome's interface)
+  and Navidrome's `/share/…` pages are one origin. Script running on any of them can read the others' `localStorage`:
+  this client's `sonus.login` (a working Subsonic token and salt, or an API key) and the old interface's admin token.
+  Before phase 6 step 4 this client lived on an origin of its own. The policy above covers only what `web.rs` serves,
+  not Navidrome's pages. `SONUS_RETIRE_LEGACY_UI` takes `/app/` and everything under `/share` off the origin, the
+  share pages (whose bundle Navidrome serves from `/share/*` itself) and the public pictures under `/share/img/`
+  alike (the owner's decision, 2026-12-02). While the switch is off, all of it is one origin, as above. This is for the
+  independent security review before the switch is turned on.
+- **`config.js`** carries the base path only (`BaseURL`, the owner's setting), JSON-escaped; no secret, nothing from a
+  request.
+- **The browser sign-in's link** (`verificationPath`) is `{BaseURL}/#/device?code=…`, the web client's approval
+  page (decision 2), while the web client is served; without it, the old interface's `{BaseURL}/app/#/device?code=…`.
+  The sign-in page keeps the link only when it is http(s) on the server's own origin; another site, a `javascript:` or
+  a `//host` path from a hostile server gives way to `{server}/#/device?code=…` (it matters for a web client hosted
+  apart, signing in to someone else's server). Nothing else changed in that flow; the page asks for the account
+  password and a code as the old one did.
+- **`SONUS_RETIRE_LEGACY_UI=true`** takes Navidrome's interface and its REST API off the network: `{BaseURL}/api` and
+  everything under it answers `404` here, whatever the method, and never reaches Navidrome (so its `/api` sign-in, its
+  JWT checks, its unchecked `DELETE /api/missing` and password changes without a code are gone with it: the
+  "whole only once the legacy UI is retired" notes above become whole); `{BaseURL}/app` and `/app/` redirect to
+  `{BaseURL}/`, anything else under `/app/` is `404`. The share pages go with it (the owner's decision, 2026-12-02:
+  sharing was cut in decision 1, and the pages share the origin): `{BaseURL}/share` and everything under it answers
+  `404` (`{"error":"Sharing retired","code":"not_found"}`): the page and its bundle, its `m3u`, its stream
+  (`/share/s/`), downloads (`/share/d/`), and Navidrome's public pictures (`/share/img/`). So the `artistImageUrl`
+  links in Subsonic answers (this server's, `src/library/links.rs`, and Navidrome's, with `getArtistInfo*`'s and
+  `getAlbumInfo*`'s pictures) lead nowhere then: third-party clients show no artist picture from them; Sonus's own
+  clients do not use them. A refusal, so the path is also read as another server might read it, decoded and with
+  `//`, `.` and `..` resolved: `//api/user`, `/%61pi/user`, `/rest/../api/song` or `/%73hare/x` do not pass either
+  (Navidrome's router reads paths as they come, but the switch does not rely on that). It needs the web client served (the server will not start
+  without it: `/app/` would otherwise send browsers to Navidrome's `/`, which sends them back). `/rest`, Connect, the
+  scanner and scan control (which use `/rest`) are untouched. It changes no data: `false` and a restart bring the old
+  interface back. The old interface's service worker (scoped to `/app/`) stays in browsers that had it; it asks the
+  network first and gets the redirect. `/auth` keeps what the management API's section lists as not yet the same
+  (a trusted proxy's user header, auto-login, `Cookie: jwt`, no `Content-Type` check): that follow-up is for the
+  independent security review before the switch is turned on.
 
 ## The database
 
