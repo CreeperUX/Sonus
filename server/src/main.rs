@@ -218,7 +218,7 @@ async fn main() -> ExitCode {
     let scan_signal: Arc<std::sync::OnceLock<sonus_server::scanner::control::RustScanController>> = Arc::default();
     // Navidrome's pid while it runs (0 once it stops or is being stopped: no signal for a pid reused since)
     let navidrome_pid = Arc::new(std::sync::atomic::AtomicU32::new(navidrome.as_ref().and_then(Navidrome::pid).unwrap_or(0)));
-    spawn_scan_signal(scan_signal.clone(), navidrome_pid.clone());
+    spawn_scan_signal(scan_signal.clone(), config.rust_scanner.is_some(), navidrome_pid.clone());
     let (failed_tx, mut failed_rx) = tokio::sync::mpsc::channel::<String>(1);
     if navidrome.is_some() {
         let (gateway, upstream, base_path, shared) = (gateway.clone(), config.upstream.clone(), config.base_path.clone(), config.shared.clone());
@@ -368,8 +368,13 @@ async fn prepare_rust_scanner(
 }
 
 /// SIGUSR1, which Navidrome takes as "scan now" (`cmd/signaller_unix.go`, whatever its settings say): with the Rust
-/// scanner, its quick scan; else passed on to Navidrome, as when Navidrome was the container. Unix only.
-fn spawn_scan_signal(scanner: Arc<std::sync::OnceLock<sonus_server::scanner::control::RustScanController>>, navidrome: Arc<std::sync::atomic::AtomicU32>) {
+/// scanner, its quick scan (none before its scan control is up: never Navidrome's); else passed on to Navidrome, as
+/// when Navidrome was the container. Unix only.
+fn spawn_scan_signal(
+    scanner: Arc<std::sync::OnceLock<sonus_server::scanner::control::RustScanController>>,
+    rust_scanner: bool,
+    navidrome: Arc<std::sync::atomic::AtomicU32>,
+) {
     #[cfg(unix)]
     tokio::spawn(async move {
         use tokio::signal::unix::{SignalKind, signal};
@@ -383,6 +388,8 @@ fn spawn_scan_signal(scanner: Arc<std::sync::OnceLock<sonus_server::scanner::con
                     Ok(Err(e)) => error!("SIGUSR1: the scan did not start: {e}"),
                     Err(_) => {}
                 }
+            } else if rust_scanner {
+                warn!("SIGUSR1: the scanner is not ready yet (the server is starting): no scan");
             } else if let Some(pid) = Some(navidrome.load(Ordering::Relaxed)).filter(|pid| *pid != 0) {
                 // SAFETY: kill(2) on our own child's pid, which has not been reaped while the server runs.
                 #[allow(unsafe_code)]
@@ -393,7 +400,7 @@ fn spawn_scan_signal(scanner: Arc<std::sync::OnceLock<sonus_server::scanner::con
         }
     });
     #[cfg(not(unix))]
-    let _ = (scanner, navidrome);
+    let _ = (scanner, rust_scanner, navidrome);
 }
 
 /// With the Rust scanner, once the server answers: Navidrome's start-up scan (`ScanOnStartup`, a quick one after two

@@ -110,7 +110,7 @@ it exited cleanly, since the server stopping by itself is a failure), so the con
 
 `SIGUSR1` to the gateway (`docker kill -s USR1`) asks for a quick scan. With `SONUS_SCANNER=go` it is passed on to
 Navidrome, which quick-scans, as when Navidrome was the container. **This changed in step 7e**: before it the gateway
-did not handle the signal, which ended it (and the container restarted). With `rust` the Rust scanner quick-scans. While
+did not handle the signal, which ended it (and the container restarted). With `rust` the Rust scanner quick-scans (while the server is starting the signal is dropped, never passed on). While
 Navidrome is stopping or has stopped the signal goes nowhere.
 
 With `SONUS_SCANNER=rust`, a scan Navidrome's start-up would do whatever its settings say (a migration asked for one,

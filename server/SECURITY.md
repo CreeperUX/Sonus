@@ -811,7 +811,8 @@ be kept from scanning.
   takes over its environment, is refused at start, and so are scanner settings that cannot be read. Navidrome's start-up
   reads whether a scan is in progress while it begins to answer, so no scan starts in the first 10 s after it answers
   (one asked for is refused as unavailable; the watcher's changes wait). `SIGUSR1` to the container (the gateway) runs
-  the Rust scanner's quick scan; with Navidrome's scanner it is passed on to Navidrome, which quick-scans, as when
+  the Rust scanner's quick scan, and is dropped while the server is starting (never passed on to Navidrome with the Rust
+  scanner); with Navidrome's scanner it is passed on to Navidrome, which quick-scans, as when
   Navidrome was the container (before step 7e it ended the gateway, and the container restarted); while Navidrome is
   stopping or has stopped it goes nowhere. What code cannot close: `SIGUSR1` sent to Navidrome's own process directly,
   and `navidrome scan` run in the container (don't).
