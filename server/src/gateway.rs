@@ -233,8 +233,12 @@ impl Gateway {
         // ...and the scan methods in a proxy's name are answered here, as that user
         if let (true, Some(Local::Subsonic(scan_method)), Some(proxy_user)) = (settings.rust_scanner, &local, &user) {
             if library::scanning::METHODS.contains(scan_method) {
-                let Some(library) = self.inner.library.get() else { return starting() };
-                let params = Params::parse(parts.uri.query().unwrap_or("").as_bytes(), None).unwrap_or_default();
+                let (Some(library), Some(subsonic)) = (self.inner.library.get(), self.inner.subsonic.get()) else { return starting() };
+                // read as Navidrome reads it (the form's included), `v` and `c` required
+                let params = match subsonic.scan_params(&parts.method, &headers, parts.uri.query(), body).await {
+                    Ok(params) => params,
+                    Err(response) => return response,
+                };
                 return library.scan_by_proxy(proxy_user, client, scan_method, parts.method.as_str(), &params, &headers).await;
             }
         }
@@ -303,12 +307,17 @@ impl Gateway {
                     }
                     // a web session (`jwt`) or a name no header can carry: Navidrome's to check, except the scan
                     // methods with the Rust scanner, which must never reach Navidrome (its scanner would run)
+                    subsonic::Outcome::Session { params, .. } if settings.rust_scanner && library::scanning::METHODS.contains(&subsonic_method) => {
+                        let Some(library) = self.inner.library.get() else { return starting() };
+                        return library.scan_by_session(subsonic, client, subsonic_method, parts.method.as_str(), &params, &headers).await;
+                    }
+                    // a name no header can carry, or a query Go's parser refuses: answered here as well (40)
                     subsonic::Outcome::Untouched(_) if settings.rust_scanner && library::scanning::METHODS.contains(&subsonic_method) => {
                         let Some(library) = self.inner.library.get() else { return starting() };
                         let params = Params::parse(parts.uri.query().unwrap_or("").as_bytes(), None).unwrap_or_default();
-                        return library.scan_by_session(client, subsonic_method, parts.method.as_str(), &params, &headers).await;
+                        return library.scan_by_session(subsonic, client, subsonic_method, parts.method.as_str(), &params, &headers).await;
                     }
-                    subsonic::Outcome::Untouched(body) => body,
+                    subsonic::Outcome::Untouched(body) | subsonic::Outcome::Session { body, .. } => body,
                     subsonic::Outcome::SignedIn { path_and_query: stripped, body, content_length, user: signed_in, who, params } => {
                         // the library's reads are answered here (library/mod.rs), unless it leaves one to Navidrome
                         if let Some(library) =

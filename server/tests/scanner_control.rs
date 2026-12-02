@@ -154,10 +154,17 @@ async fn a_scan_runs_and_its_status_reads_as_gos_scan_control() {
     let s = c.status().await.unwrap();
     assert_eq!((s.count, s.scan_type), (4, Some(ScanKind::Full)));
 
-    // the one library's root alone is the whole library (Go's ScanAll); other targets make a selective scan
+    // to scan control the root is a selective scan of ".", as Go's ScanFolders makes it (the special case that makes
+    // the one library's root a whole scan is Subsonic startScan's alone); an absolute folder inside the library is
+    // made relative to it (libraryRelativePath)
     c.start(ScanRequest { targets: vec![ScanTarget { library_id: 1, folder_path: String::new() }], ..quick() }).await.unwrap();
     idle(&c).await;
-    assert_eq!(f.read::<String>("SELECT value FROM property WHERE id = 'LastScanType'"), "quick");
+    assert_eq!(f.read::<String>("SELECT value FROM property WHERE id = 'LastScanType'"), "quick-selective");
+    let absolute = f.read::<String>("SELECT path FROM library WHERE id = 1") + std::path::MAIN_SEPARATOR_STR + "Ann";
+    c.start(ScanRequest { targets: vec![ScanTarget { library_id: 1, folder_path: absolute }], ..quick() }).await.unwrap();
+    idle(&c).await;
+    assert_eq!(f.read::<String>("SELECT value FROM property WHERE id = 'LastScanType'"), "quick-selective");
+    assert_eq!(f.read::<String>("SELECT coalesce(value, '') FROM property WHERE id = 'LastScanError'"), "");
     c.start(ScanRequest { targets: vec![ScanTarget { library_id: 1, folder_path: "Ann".into() }], ..quick() }).await.unwrap();
     idle(&c).await;
     assert!(c.status().await.unwrap().selective);

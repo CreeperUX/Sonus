@@ -331,6 +331,7 @@ impl Library {
     /// Subsonic API (`auth.CheckClaims`), not revoked; anything else is error 40.
     pub async fn scan_by_session(
         &self,
+        subsonic: &crate::subsonic::Subsonic,
         client: std::net::IpAddr,
         method: &'static str,
         http_method: &str,
@@ -339,8 +340,10 @@ impl Library {
     ) -> Response<Body> {
         let name = std::str::from_utf8(params.get("u")).unwrap_or("").to_string();
         let token = std::str::from_utf8(params.get("jwt")).unwrap_or("").to_string();
-        let user = self.session_user(&name, &token).await;
-        self.scan_answer(user, client, method, http_method, params, headers).await
+        // counted with failed passwords, under the same limit (Navidrome's `authenticate`)
+        let user = subsonic.session_attempt(client, params.get("u"), self.session_user(&name, &token)).await;
+        // the player is registered under the name as the request gives it (`checkRequiredParameters`' username)
+        self.scan_answer(user, params.get("u"), client, method, http_method, params, headers).await
     }
 
     /// A scan method in a trusted proxy's name (`user_header`, which Navidrome would believe), while scan control is
@@ -357,12 +360,15 @@ impl Library {
     ) -> Response<Body> {
         let name = String::from_utf8_lossy(user_header.as_bytes()).into_owned();
         let user = self.user_named(&name).await.map(|(user_id, user_name, _)| SignedIn { user_id, user_name });
-        self.scan_answer(user, client, method, http_method, params, headers).await
+        // the player is registered under the name as the proxy gives it (Navidrome's request username)
+        self.scan_answer(user, user_header.as_bytes(), client, method, http_method, params, headers).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn scan_answer(
         &self,
         user: Option<SignedIn>,
+        request_name: &[u8],
         client: std::net::IpAddr,
         method: &'static str,
         http_method: &str,
@@ -375,8 +381,9 @@ impl Library {
             let (content_type, body) = respond::render(&self.envelope, &format, &failure);
             return self.response(content_type, body, headers, None, Vec::new());
         };
-        // the player cookie is named after the user as Navidrome names them
-        let user_header = HeaderValue::from_str(&user.user_name).unwrap_or_else(|_| HeaderValue::from_static("-"));
+        // the player cookie is named after the user as the request names them (as Navidrome names it)
+        let user_header =
+            HeaderValue::from_bytes(request_name).unwrap_or_else(|_| HeaderValue::from_str(&user.user_name).unwrap_or_else(|_| HeaderValue::from_static("-")));
         self.answered.fetch_add(1, Ordering::Relaxed);
         let request = Request { client, method, http_method, params, user: &user, user_header: &user_header, headers };
         self.scanning(scan, &request).await

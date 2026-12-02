@@ -30,7 +30,7 @@ pub async fn start(scan: &Arc<dyn ScanController>, params: &Params, is_admin: bo
     if !is_admin {
         return Err((respond::AUTHORIZATION_FAIL, "User is not authorized for the given operation".to_string()));
     }
-    let full = go_parse_bool(params.get("fullScan")).unwrap_or(false);
+    let full = go_bool_or(params.get("fullScan"));
     let values: Vec<String> = params.all("target").into_iter().map(|v| String::from_utf8_lossy(v).into_owned()).collect();
     let targets = if values.is_empty() {
         Vec::new()
@@ -39,7 +39,9 @@ pub async fn start(scan: &Arc<dyn ScanController>, params: &Params, is_admin: bo
         if let Some(t) = targets.iter().find(|t| !user_libraries.contains(&t.library_id)) {
             return Err((DATA_NOT_FOUND, format!("Library with ID {} not found", t.library_id)));
         }
-        targets
+        // Go's special case: the root of the database's only library is the whole library (`ScanAll`, not selective);
+        // scan control has exactly one library (any other number it refuses)
+        if targets.len() == 1 && targets[0].folder_path.is_empty() { Vec::new() } else { targets }
     };
     let request = ScanRequest { kind: if full { ScanKind::Full } else { ScanKind::Quick }, targets, requested_by: Some(user_name.to_string()) };
     match scan.start(request).await {
@@ -62,13 +64,11 @@ pub async fn start(scan: &Arc<dyn ScanController>, params: &Params, is_admin: bo
 /// Subsonic's "data not found".
 const DATA_NOT_FOUND: i32 = 70;
 
-/// `strconv.ParseBool`, as `BoolOr` reads a parameter.
-fn go_parse_bool(value: &[u8]) -> Option<bool> {
-    match value {
-        b"1" | b"t" | b"T" | b"TRUE" | b"true" | b"True" => Some(true),
-        b"0" | b"f" | b"F" | b"FALSE" | b"false" | b"False" => Some(false),
-        _ => None,
-    }
+/// `req.Values.BoolOr(param, false)`: true when `"/true/on/1/"` contains `"/" + lowercase value + "/"` (so `on`,
+/// `TRUE` and even `true/on` are true; `t`, `yes` and an empty value are not); false when the parameter is absent.
+fn go_bool_or(value: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(value).to_lowercase();
+    "/true/on/1/".contains(&format!("/{lower}/"))
 }
 
 /// The answer: `scanStatus` as Go's `responses.ScanStatus` writes it (`lastScan` always; `error`, `scanType` and
@@ -137,6 +137,7 @@ mod tests {
             scan_type: Some(ScanKind::Full),
             selective: true,
             elapsed_ms: 2500,
+            exact_elapsed_nanos: None,
             ..ScanStatus::default()
         };
         let (kind, body) = render(&envelope(), &Format::Json, &Ok(status.clone()));
@@ -161,11 +162,12 @@ mod tests {
     }
 
     #[test]
-    fn booleans_as_strconv_reads_them() {
-        assert_eq!(go_parse_bool(b"true"), Some(true));
-        assert_eq!(go_parse_bool(b"1"), Some(true));
-        assert_eq!(go_parse_bool(b"F"), Some(false));
-        assert_eq!(go_parse_bool(b"yes"), None);
-        assert_eq!(go_parse_bool(b""), None);
+    fn full_scan_is_read_as_go_s_bool_or() {
+        for yes in [&b"true"[..], b"TRUE", b"True", b"on", b"ON", b"1", b"true/on", b"on/1"] {
+            assert!(go_bool_or(yes), "{}", String::from_utf8_lossy(yes));
+        }
+        for no in [&b""[..], b"t", b"T", b"yes", b"0", b"false", b"/", b"true/", b"x"] {
+            assert!(!go_bool_or(no), "{}", String::from_utf8_lossy(no));
+        }
     }
 }

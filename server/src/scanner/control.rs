@@ -175,12 +175,18 @@ impl Inner {
         if let Some(other) = request.targets.iter().find(|t| t.library_id != library_id) {
             return Err(ScanError::UnknownLibrary(other.library_id));
         }
-        // startScan's special case: the one library's root alone is the whole library (Go's ScanAll)
-        let whole = request.targets.is_empty() || (request.targets.len() == 1 && request.targets[0].folder_path.is_empty());
+        // Go's `scanFolders`: an absolute folder inside the library is made relative to it (`libraryRelativePath`), and
+        // an empty one is the root, `"."` (a selective scan still: the Subsonic special case that makes the one
+        // library's root a whole scan is `startScan`'s alone, `library::scanning::start`)
         let mut targets: Vec<String> = Vec::new();
-        if !whole {
+        if !request.targets.is_empty() {
+            let library_path: String = self
+                .db
+                .read_blocking(move |conn| conn.query_row("SELECT path FROM library WHERE id = ?1", [library_id], |r| r.get(0)))
+                .map_err(|e| ScanError::Internal(e.to_string()))?;
             for t in &request.targets {
-                let folder = if t.folder_path.is_empty() { ".".to_string() } else { live::clean_target(&t.folder_path).map_err(ScanError::InvalidTarget)? };
+                let relative = live::library_relative_path(&library_path, &t.folder_path);
+                let folder = if relative.is_empty() { ".".to_string() } else { live::clean_target(&relative).map_err(ScanError::InvalidTarget)? };
                 if !targets.contains(&folder) {
                     targets.push(folder);
                 }
@@ -272,14 +278,15 @@ impl Inner {
                 false
             }
         };
+        // Go's order: the refresh first (`RefreshResource`), then the final status with the totals
+        if changed {
+            let _ = self.events.send(ScanEvent::LibraryChanged { library_ids: vec![library_id] });
+        }
         match self.status_of(false) {
             Ok(status) => {
                 let _ = self.events.send(ScanEvent::Status(status));
             }
             Err(e) => warn!("the status after a scan: {e}"),
-        }
-        if changed {
-            let _ = self.events.send(ScanEvent::LibraryChanged { library_ids: vec![library_id] });
         }
         drop(release);
     }
@@ -338,6 +345,7 @@ impl Inner {
                 scan_type: Some(current.kind),
                 selective: current.selective,
                 elapsed_ms: current.started.elapsed().as_millis() as u64,
+                exact_elapsed_nanos: i64::try_from(current.started.elapsed().as_nanos()).ok(),
                 phase,
                 warnings,
                 error,
@@ -352,11 +360,13 @@ impl Inner {
             "quick" => Some(ScanKind::Quick),
             _ => None,
         };
-        // `getScanInfo`: when idle, from the last scan's start to the library's last scan time
-        let elapsed_ms = match (crate::gotime::parse(&stored.started), stored.last_scan.as_deref().and_then(crate::gotime::parse)) {
-            (Some(start), Some(end)) if end > start => (end - start).num_milliseconds().max(0) as u64,
+        // `getScanInfo`: when idle, from the last scan's start to the library's last scan time, signed and in
+        // nanoseconds as Go's `time.Duration` (a start after the last scan time is negative); 0 without either
+        let elapsed_nanos = match (crate::gotime::parse(&stored.started), stored.last_scan.as_deref().and_then(crate::gotime::parse)) {
+            (Some(start), Some(end)) => (end - start).num_nanoseconds().unwrap_or(0),
             _ => 0,
         };
+        let elapsed_ms = elapsed_nanos.max(0) as u64 / 1_000_000;
         Ok(ScanStatus {
             scanning: false,
             count: stored.songs,
@@ -365,6 +375,7 @@ impl Inner {
             scan_type,
             selective,
             elapsed_ms,
+            exact_elapsed_nanos: Some(elapsed_nanos),
             phase: None,
             warnings,
             error,

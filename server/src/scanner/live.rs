@@ -178,12 +178,59 @@ pub fn clean_target(folder: &str) -> Result<String, String> {
     if folder == "." {
         return Ok(".".to_string());
     }
-    let plain = !folder.is_empty()
-        && !folder.contains('\\')
-        && !folder.contains('\0')
-        && folder.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
-        && !(folder.len() >= 2 && folder.as_bytes()[1] == b':');
+    let drive = folder.len() >= 2 && folder.as_bytes()[1] == b':';
+    let plain = !folder.is_empty() && !drive && !folder.contains(['\\', '\0']) && folder.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
     if plain { Ok(folder.to_string()) } else { Err(format!("{folder:?}: give the folder relative to the library and clean ('Artist/Album')")) }
+}
+
+/// Go's `libraryRelativePath` (`scanner/scanner.go`): an absolute folder inside the library (`library_path` as the
+/// database has it) becomes relative to it, `/`-separated and clean (the library's own folder is `"."`); a relative
+/// folder, or an absolute one outside the library, is returned as it is. Lexical, as Go's `filepath.Abs` and `Rel`.
+pub fn library_relative_path(library_path: &str, folder: &str) -> String {
+    let folder_path = Path::new(folder);
+    if !folder_path.is_absolute() {
+        return folder.to_string();
+    }
+    let library = Path::new(library_path);
+    let absolute = if library.is_absolute() {
+        library.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(library),
+            Err(_) => return folder.to_string(),
+        }
+    };
+    let (Some(library), Some(folder_clean)) = (lexical_clean(&absolute), lexical_clean(folder_path)) else {
+        return folder.to_string();
+    };
+    match folder_clean.strip_prefix(&library) {
+        Ok(rest) if rest.as_os_str().is_empty() => ".".to_string(),
+        Ok(rest) => rest.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"),
+        Err(_) => folder.to_string(),
+    }
+}
+
+/// An absolute path with `.`, `..` and repeated separators resolved without the file system (Go's `filepath.Clean`);
+/// None when it is not absolute.
+fn lexical_clean(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            // `..` at the root stays at the root
+            Component::ParentDir => {
+                if out.parent().is_some() {
+                    out.pop();
+                }
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out)
 }
 
 /// Refuses targets Go's folder match (`path = target OR path LIKE 'target/%'`: without case for ASCII, `_` and `%`
@@ -244,6 +291,36 @@ fn take_hashes_from_go(conn: &Connection) -> Result<bool, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn absolute_targets_inside_the_library_become_relative_as_go_makes_them() {
+        let lib = std::env::temp_dir().join("sonus-lib-rel");
+        let lib_s = lib.to_string_lossy().into_owned();
+        let inside = lib.join("Artist").join("Album");
+        assert_eq!(library_relative_path(&lib_s, &inside.to_string_lossy()), "Artist/Album");
+        assert_eq!(library_relative_path(&lib_s, &lib_s), ".");
+        // cleaned on the way, as filepath.Rel cleans
+        let messy = format!(
+            "{}{}Artist{}.{}Album{}..{}Album",
+            lib_s,
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR
+        );
+        assert_eq!(library_relative_path(&lib_s, &messy), "Artist/Album");
+        // outside the library, or relative: as it is
+        let outside = std::env::temp_dir().join("elsewhere").to_string_lossy().into_owned();
+        assert_eq!(library_relative_path(&lib_s, &outside), outside);
+        let escape = format!("{}{}..{}x", lib_s, std::path::MAIN_SEPARATOR, std::path::MAIN_SEPARATOR);
+        assert_eq!(library_relative_path(&lib_s, &escape), escape);
+        assert_eq!(library_relative_path(&lib_s, "Artist/Album"), "Artist/Album");
+        assert_eq!(library_relative_path(&lib_s, ""), "");
+        // a sibling that shares the library's name as a prefix is not inside it
+        let sibling = format!("{lib_s}x{}A", std::path::MAIN_SEPARATOR);
+        assert_eq!(library_relative_path(&lib_s, &sibling), sibling);
+    }
+
     use super::*;
 
     #[test]

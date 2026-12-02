@@ -1984,6 +1984,7 @@ impl StubScan {
             last_scan: Some("2026-12-01T10:00:00.5+01:00".into()),
             scan_type: Some(ScanKind::Quick),
             elapsed_ms: 1500,
+            exact_elapsed_nanos: None,
             ..ScanStatus::default()
         }
     }
@@ -2061,6 +2062,46 @@ async fn with_the_rust_scanner_a_web_sessions_or_a_proxys_scan_call_is_answered_
     assert_eq!((status, headers.get(library::ANSWERED_HEADER).map(|v| v.as_bytes())), (StatusCode::OK, Some(&b"rust"[..])));
     assert!(String::from_utf8_lossy(&body).contains(r#""code":50"#), "{}", String::from_utf8_lossy(&body));
     assert_eq!(stub.requests.lock().unwrap().len(), 1);
+    assert!(!w.reached().iter().any(|t| t.contains("Scan")), "nothing of it reached Navidrome: {:?}", w.reached());
+}
+
+/// The web session's and the proxy's scan calls as Navidrome's middlewares read them: a form post's parameters, `v`
+/// and `c` required of a proxy's request (error 10), the player registered under the name as the request gives it.
+#[tokio::test]
+async fn a_web_sessions_or_a_proxys_scan_call_is_read_as_navidromes_middlewares_read_it() {
+    let (w, stub) = world_with_scan().await;
+    let root: String = w.db().query_row("SELECT id FROM user WHERE user_name = 'root'", [], |r| r.get(0)).unwrap();
+    database::grant_library(&w.db(), &root);
+    let token = session_token(&w, "root", "subsonic");
+    let form = |body: String, user: Option<&str>| {
+        let mut request = Request::post("/rest/startScan.view?f=json").header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(user) = user {
+            request = request.header("Remote-User", user);
+        }
+        request.body(full(body)).unwrap()
+    };
+    let json = |body: &[u8]| -> Value { serde_json::from_slice::<Value>(body).unwrap()["subsonic-response"].clone() };
+
+    // a web session's sign-in in a form post, the name as typed (`ROOT`): the scan, and the player cookie under that name
+    let (status, headers, body) = w.request(form(format!("u=ROOT&jwt={token}&v=1.16.1&c=test&fullScan=on"), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body)["scanStatus"]["scanning"], true, "{}", String::from_utf8_lossy(&body));
+    let cookies: Vec<_> = headers.get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap().to_string()).collect();
+    assert!(cookies.iter().any(|c| c.starts_with("nd-player-524f4f54=")), "named after ROOT: {cookies:?}");
+    assert_eq!(stub.requests.lock().unwrap()[0].kind, ScanKind::Full, "fullScan=on is true to Go's BoolOr");
+    stub.scanning.store(false, Ordering::Relaxed);
+
+    // a proxy's request without `c`: Navidrome's checkRequiredParameters
+    let (_, _, body) = w.request(form("v=1.16.1".into(), Some("root"))).await;
+    assert_eq!((json(&body)["error"]["code"].as_i64(), json(&body)["error"]["message"].as_str()), (Some(10), Some("missing parameter: 'c'")));
+    // ...and with them, in the form: the one library's root alone is the whole library (startScan's special case)
+    let (_, _, body) = w.request(form("v=1.16.1&c=test&target=1:".into(), Some("root"))).await;
+    assert_eq!(json(&body)["scanStatus"]["scanning"], true, "{}", String::from_utf8_lossy(&body));
+    {
+        let requests = stub.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!((requests[1].kind, requests[1].targets.as_slice()), (ScanKind::Quick, &[][..]));
+    }
     assert!(!w.reached().iter().any(|t| t.contains("Scan")), "nothing of it reached Navidrome: {:?}", w.reached());
 }
 

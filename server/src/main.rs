@@ -172,12 +172,17 @@ async fn main() -> ExitCode {
     // the Rust scanner scans (SONUS_SCANNER=rust): what Navidrome's start-up would scan for whatever its settings say
     // is scanned here first, before Navidrome starts and could. Clients are answered 503 meanwhile; while it cannot be
     // done (the music not mounted yet, a setting it refuses), it is tried again, never skipped: Navidrome would scan.
+    // and whether that scan ran: Go's start-up scans once, so `ScanOnStartup` adds none after it
+    let mut startup_scanned = false;
     let live = match config.rust_scanner.clone() {
         Some(rust) => {
             let mut wait = Duration::from_secs(5);
             loop {
                 match prepare_rust_scanner(&config.shared, &scanner_config, &rust).await {
-                    Ok(live) => break Some(live),
+                    Ok((live, scanned)) => {
+                        startup_scanned = scanned;
+                        break Some(live);
+                    }
                     Err(e) => {
                         error!(
                             "{e}; trying again in {} s (the server answers 503 until then; to start with Navidrome's scanner instead, set SONUS_SCANNER=go)",
@@ -249,7 +254,7 @@ async fn main() -> ExitCode {
                     info!("Subsonic sign-ins are checked here; /auth, /sonus/v1, Sonus Connect version 2 and the library reads are answered here");
                     if let (Some(scanner), Some(settings)) = (local.scanner, rust_scanner) {
                         let _ = scan_signal.set(scanner.clone());
-                        start_rust_scanner(scanner, &settings);
+                        start_rust_scanner(scanner, &settings, startup_scanned);
                     }
                     // off without the owner's bucket and keys (SONUS_R2_*): then nothing of it runs
                     if let Some(settings) = mirror {
@@ -332,7 +337,7 @@ async fn prepare_rust_scanner(
     shared: &sonus_server::config::Shared,
     cfg: &sonus_server::scanner::config::ScannerConfig,
     settings: &sonus_server::config::RustScanner,
-) -> Result<sonus_server::scanner::live::Live, String> {
+) -> Result<(sonus_server::scanner::live::Live, bool), String> {
     use sonus_server::scanner::live;
     let path = sonus_server::db::locate(&shared.data_folder, &shared.db_path)?;
     if !path.is_file() {
@@ -346,10 +351,10 @@ async fn prepare_rust_scanner(
     }
     let live = live::Live::new(path.clone(), std::path::PathBuf::from(&shared.data_folder), cfg.clone());
     let prepared = live.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let scanned = tokio::task::spawn_blocking(move || -> Result<bool, String> {
         let conn = live::open_live(&path)
             .map_err(|e| format!("SONUS_SCANNER=rust: {e}; a Navidrome upgrade's migration is Navidrome's own: start once with SONUS_SCANNER=go"))?;
-        let Some(reason) = live::startup_scan(&conn, prepared.cfg())? else { return Ok(()) };
+        let Some(reason) = live::startup_scan(&conn, prepared.cfg())? else { return Ok(false) };
         warn!(why = reason.why(), full = reason.full(), "Navidrome's start-up would scan: the Sonus scanner scans first");
         if reason == live::StartupScan::AfterMigration {
             live::clear_after_migration(&conn)?;
@@ -360,11 +365,11 @@ async fn prepare_rust_scanner(
             .scan(reason.full(), &[], &progress)
             .map_err(|e| format!("the start-up scan ({}) failed: {e}; Navidrome would run it, so the server does not start", reason.why()))?;
         info!(scan_type = %report.scan_type, changes = report.changes_detected, "start-up scan done");
-        Ok(())
+        Ok(true)
     })
     .await
     .map_err(|_| "the start-up scan did not finish".to_string())??;
-    Ok(live)
+    Ok((live, scanned))
 }
 
 /// SIGUSR1, which Navidrome takes as "scan now" (`cmd/signaller_unix.go`, whatever its settings say): with the Rust
@@ -404,8 +409,9 @@ fn spawn_scan_signal(
 }
 
 /// With the Rust scanner, once the server answers: Navidrome's start-up scan (`ScanOnStartup`, a quick one after two
-/// seconds) and its folder watcher, both only when `Scanner.Enabled` (as Navidrome's).
-fn start_rust_scanner(scanner: sonus_server::scanner::control::RustScanController, settings: &sonus_server::config::RustScanner) {
+/// seconds) and its folder watcher, both only when `Scanner.Enabled` (as Navidrome's). No start-up scan when one already
+/// ran before Navidrome started (`runInitialScan` scans once, whichever of its reasons holds).
+fn start_rust_scanner(scanner: sonus_server::scanner::control::RustScanController, settings: &sonus_server::config::RustScanner, startup_scanned: bool) {
     if !settings.enabled {
         warn!("automatic scanning is off (Scanner.Enabled): the Sonus scanner scans only when asked");
         return;
@@ -413,7 +419,9 @@ fn start_rust_scanner(scanner: sonus_server::scanner::control::RustScanControlle
     if let Err(e) = scanner.start_watcher() {
         error!("the folder watcher could not start: {e}");
     }
-    if settings.scan_on_startup {
+    if startup_scanned {
+        info!("Scanner.ScanOnStartup: the start-up scan already ran before Navidrome started");
+    } else if settings.scan_on_startup {
         std::thread::spawn(move || {
             // Navidrome's own start-up scan comes two seconds after it starts; this one after the hold
             std::thread::sleep(sonus_server::scanner::control::START_HOLD + Duration::from_secs(2));
