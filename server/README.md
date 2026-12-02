@@ -586,7 +586,9 @@ Now they are made here: `<address>/share/img/<token>?size=600`, the token signed
 (`JWTPublicSecret`, read at start), byte for byte Navidrome's token; the address `ShareURL`, else `BaseURL`'s, else the
 request's (`X-Forwarded-Host`, `X-Forwarded-Proto`/`-Scheme`, `Host`). The link itself is still served by Navidrome
 (its `/share/img` route). This reverses phase 3's "艺人图片链接不做": the brief for phase 5 asks for these searches to
-come over. Without the secret, or for an address Go would write otherwise, the answer stays Navidrome's.
+come over. Without the secret, or for an address Go would write otherwise, the answer stays Navidrome's. With
+`SONUS_RETIRE_LEGACY_UI` on, `/share/img` answers `404` with the rest of `/share`, so the links lead nowhere; they are
+still written (phase 8's `getArtistInfo2` port revisits artist pictures).
 
 **Navidrome's still (covers):** a picture with no artwork state yet (albums, artists, playlists, and a song with a
 picture of its own: Navidrome resolves it and queues the result, a write), an embedded picture in a format lofty does
@@ -913,12 +915,15 @@ The web client (`web/`, docs/sonus-admin.md 7 and 8) is served here, on the serv
 - **The browser sign-in** (`/auth/device/start`) sends apps to `{BaseURL}/#/device?code=…`, the web client's approval
   page, while it is served; without it, to the old interface's `{BaseURL}/app/#/device?code=…`.
 - **One origin.** While `/app/` is served, the web client, Navidrome's interface and its `/share/…` pages share an
-  origin, so each could read the others' `localStorage` (`SECURITY.md`); the switch below removes `/app/`. `/share`
-  stays Navidrome's. HTTPS and HSTS are the reverse proxy's.
+  origin, so each could read the others' `localStorage` (`SECURITY.md`); the switch below removes `/app/` and the
+  share pages. HTTPS and HSTS are the reverse proxy's.
 - **`SONUS_RETIRE_LEGACY_UI=true`**: `{BaseURL}/api` and below answer `404` (`{"error":"Legacy API retired",
   "code":"not_found"}`); `{BaseURL}/app` and `/app/` go to `{BaseURL}/` (`302`, for bookmarks); anything else under
-  `/app/` is `404`. The path is also read decoded, with `//`, `.` and `..` resolved (`//api/user`, `/%61pi/user`,
-  `/rest/../api/song` are refused too). None of it reaches Navidrome. `/rest`, the scanner and everything else are as before. The admin
+  `/app/` is `404`; so is `{BaseURL}/share` and everything under it (`{"error":"Sharing retired","code":"not_found"}`;
+  the owner's decision, 2026-12-02), Navidrome's public pictures under `/share/img/` included: the `artistImageUrl`
+  links of Subsonic answers (part 3c below, and Navidrome's) then lead nowhere, so third-party clients show no artist
+  picture from them (Sonus's own clients do not use them). The path is also read decoded, with `//`, `.` and `..`
+  resolved (`//api/user`, `/%61pi/user`, `/rest/../api/song`, `/%73hare/x` are refused too). None of it reaches Navidrome. `/rest`, the scanner and everything else are as before. The admin
   pages are told (`legacyRetired`) and drop their link to the old interface. Off again with `false` and a restart; the
   old interface's service worker (scoped to `/app/`) stays in browsers that had it, harmless (it asks the network
   first, and gets the redirect).

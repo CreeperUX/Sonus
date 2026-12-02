@@ -177,11 +177,11 @@ async fn a_link_out_of_the_folder_is_no_file() {
 async fn everything_else_is_navidromes_as_before() {
     let dir = folder(false);
     let (gw, seen) = served(&dir, "", "DENY", false).await;
-    for path in ["/app/", "/app", "/app/assets/index.js", "/api/user", "/rest/ping", "/share/abc", "/favicon.ico", "/srcx/a.js"] {
+    for path in ["/app/", "/app", "/app/assets/index.js", "/api/user", "/rest/ping", "/share/abc", "/share/img/x", "/favicon.ico", "/srcx/a.js"] {
         let (status, _, body) = ask(gw, Method::GET, path, &[]).await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, "from navidrome"), "{path}");
     }
-    assert_eq!(seen.lock().unwrap().len(), 8);
+    assert_eq!(seen.lock().unwrap().len(), 9);
     std::fs::remove_dir_all(dir.parent().unwrap()).ok();
 }
 
@@ -200,11 +200,18 @@ async fn retired_the_old_interface_and_its_api_never_reach_navidrome() {
         assert_eq!((status, &headers[header::LOCATION]), (StatusCode::FOUND, &HeaderValue::from_static("/")), "{path}: bookmarks go to the new page");
     }
     assert_eq!(ask(gw, Method::GET, "/app/assets/index.js", &[]).await.0, StatusCode::NOT_FOUND);
+    // the share pages, what they stream, the public pictures, however the path is written (the owner's decision,
+    // 2026-12-02)
+    for path in ["/share", "/share/abc", "/share/abc/m3u", "/share/s/abc", "/share/d/abc", "/share/img/x", "/%73hare/abc", "/share/img/../abc"] {
+        let (status, headers, body) = ask(gw, Method::GET, path, &[]).await;
+        assert_eq!((status, body.as_str()), (StatusCode::NOT_FOUND, r#"{"error":"Sharing retired","code":"not_found"}"#), "{path}");
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+    }
+    assert_eq!(ask(gw, Method::HEAD, "/share/s/abc", &[]).await.0, StatusCode::NOT_FOUND, "whatever the method");
     // the new page, Subsonic and the rest as before
     assert_eq!(ask(gw, Method::GET, "/", &[]).await.0, StatusCode::OK);
     assert_eq!(ask(gw, Method::GET, "/rest/ping", &[]).await.2, "from navidrome");
-    assert_eq!(ask(gw, Method::GET, "/share/abc", &[]).await.2, "from navidrome");
-    assert_eq!(*seen.lock().unwrap(), vec!["/rest/ping".to_string(), "/share/abc".to_string()], "only those reached Navidrome");
+    assert_eq!(*seen.lock().unwrap(), vec!["/rest/ping".to_string()], "only that reached Navidrome");
     std::fs::remove_dir_all(dir.parent().unwrap()).ok();
 }
 
@@ -221,6 +228,8 @@ async fn under_a_base_path() {
     let (status, headers, _) = ask(gw, Method::GET, "/music/app/", &[]).await;
     assert_eq!((status, &headers[header::LOCATION]), (StatusCode::FOUND, &HeaderValue::from_static("/music/")));
     assert_eq!(ask(gw, Method::GET, "/music/api/user", &[]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(ask(gw, Method::GET, "/music/share/abc", &[]).await.2, r#"{"error":"Sharing retired","code":"not_found"}"#);
+    assert_eq!(ask(gw, Method::GET, "/music/share/img/x", &[]).await.2, r#"{"error":"Sharing retired","code":"not_found"}"#);
     // outside the base path: not the web client's, nor the switch's
     assert_eq!(ask(gw, Method::GET, "/", &[]).await.2, "from navidrome");
     assert_eq!(ask(gw, Method::GET, "/api/user", &[]).await.2, "from navidrome");
@@ -311,10 +320,10 @@ async fn under_a_base_path_with_the_old_interface_kept() {
     let (gw, seen) = served(&dir, "/music", "DENY", false).await;
     assert_eq!(ask(gw, Method::GET, "/music/", &[]).await.2, "<!doctype html><title>Sonus</title>");
     assert_eq!(ask(gw, Method::GET, "/music/config.js", &[]).await.2, "window.SONUS_CONFIG = { server: 'same-origin', base: \"/music\" };\n");
-    for path in ["/music/app/", "/music/app/assets/x.js", "/music/api/user", "/music/rest/ping", "/music/share/x", "/"] {
+    for path in ["/music/app/", "/music/app/assets/x.js", "/music/api/user", "/music/rest/ping", "/music/share/x", "/music/share/img/x", "/"] {
         assert_eq!(ask(gw, Method::GET, path, &[]).await.2, "from navidrome", "{path}");
     }
-    assert_eq!(seen.lock().unwrap().len(), 6);
+    assert_eq!(seen.lock().unwrap().len(), 7);
     std::fs::remove_dir_all(dir.parent().unwrap()).ok();
 }
 

@@ -164,21 +164,31 @@ done
 test -n "$HAS_LOUD"
 
 # The switch that retires Navidrome's own interface (docs/sonus-admin.md 8), in a second container on an empty data
-# folder: /api answers 404 from the gateway, /app/ goes to the new page, Subsonic and the page are as before
+# folder: /api and /share answer 404 from the gateway, /app/ goes to the new page, Subsonic and the page are as before
 mkdir -p "$WORK/retired"
 chmod 777 "$WORK/retired"
 RID=$(docker run -d --rm -p 127.0.0.1:14534:4533 -v "$WORK/retired:/data" \
   -e ND_DATAFOLDER=/data -e ND_SONUS_TWOFACTOR=off -e ND_ENABLEINSIGHTSCOLLECTOR=false -e SONUS_RETIRE_LEGACY_UI=true \
   "$IMAGE")
 trap 'cleanup; docker logs "$RID" 2>/dev/null | tail -20 || true; docker rm -f "$RID" >/dev/null 2>&1 || true' EXIT
+# up once the gateway's start-up is done: /sonus/v1 answers 503 "starting" until then, while Navidrome's /ping and the
+# web client's own paths answer at once
 UP=0
-for i in $(seq 1 60); do
-  if [ "$($C -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:14534/ping' || true)" = "200" ]; then UP=1; break; fi
+for i in $(seq 1 90); do
+  CODE=$($C -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:14534/sonus/v1/bootstrap' || true)
+  if [ "$CODE" = "200" ]; then UP=1; break; fi
+  echo "Waiting for the second container's start-up (http=$CODE)..."
   sleep 1
 done
 test "$UP" -eq 1
 $C -s "http://127.0.0.1:14534/api/user" | jq -e '.code == "not_found" and .error == "Legacy API retired"' >/dev/null
 test "$($C -s -o /dev/null -w '%{http_code} %{redirect_url}' 'http://127.0.0.1:14534/app/')" = "302 http://127.0.0.1:14534/"
 test "$($C -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:14534/')" = "200"
+# the share pages go with it, the public pictures under /share/img/ too (the owner's decision, 2026-12-02), however
+# the path is written
+for P in /share /share/abc /share/s/abc /share/img/x /%73hare/abc /share/img/../abc; do
+  test "$($C -s --path-as-is -o /dev/null -w '%{http_code}' "http://127.0.0.1:14534$P")" = "404"
+  $C -s --path-as-is "http://127.0.0.1:14534$P" | jq -e '.code == "not_found" and .error == "Sharing retired"' >/dev/null
+done
 $C -sf "http://127.0.0.1:14534/sonus/v1/bootstrap" | jq -e '.legacyRetired == true' >/dev/null
 echo "The old interface is retired with the switch on"

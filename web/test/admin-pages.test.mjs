@@ -248,6 +248,28 @@ test('the approval page of a browser sign-in: the server\'s path carries its bas
   assert.equal(approvalUrl('https://h.example/music/', '/music/#/device?code=ABCD-EFGH'), 'https://h.example/music/#/device?code=ABCD-EFGH');
   assert.equal(approvalUrl('http://192.168.1.10:4533', '/#/device?code=ABCD-EFGH'), 'http://192.168.1.10:4533/#/device?code=ABCD-EFGH');
   assert.equal(approvalUrl('http://h:4533', '/app/#/device?code=X'), 'http://h:4533/app/#/device?code=X', 'a server without the web client: the old page');
+  assert.equal(approvalUrl('https://h.example/music', 'https://h.example/music/#/device?code=ABCD-EFGH', 'ABCD-EFGH'), 'https://h.example/music/#/device?code=ABCD-EFGH', 'a whole address on the server\'s own origin');
+});
+
+test('the approval page of a browser sign-in: only on the server\'s own origin, never another site or a script', () => {
+  const own = 'https://h.example/music/#/device?code=ABCD-EFGH';
+  for (const path of [
+    'https://elsewhere.example/#/device?code=ABCD-EFGH',
+    '//elsewhere.example/music/#/device?code=ABCD-EFGH',
+    'http://h.example/music/#/device?code=ABCD-EFGH', // the same host, but not the same origin (http)
+    'https://h.example:8443/music/#/device?code=ABCD-EFGH',
+    'javascript:alert(1)',
+    'JavaScript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'https://[bad/',
+    '',
+    undefined,
+    null,
+    42,
+  ]) {
+    assert.equal(approvalUrl('https://h.example/music', path, 'ABCD-EFGH'), own, String(path));
+  }
+  assert.equal(approvalUrl('http://h:4533', 'javascript:alert(1)', 'AB CD'), 'http://h:4533/#/device?code=AB%20CD', 'the code is escaped');
 });
 
 test('CSV: quoted where needed, formulas kept as text, and marked as UTF-8', () => {

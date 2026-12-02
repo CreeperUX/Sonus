@@ -161,7 +161,7 @@ test('the web client served by the Rust server: its files and headers, a real br
     assert.match(await link.getAttribute('href'), new RegExp(`^${m.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/music/#/device\\?code=[A-Z]{4}-[A-Z]{4}$`));
   });
 
-  await t.test('retired: /api and /app never reach Navidrome, /app/ goes to the new page, /rest works, the pages are told', async () => {
+  await t.test('retired: /api, /app and /share never reach Navidrome, /app/ goes to the new page, /rest works, the pages are told', async () => {
     const retired = await startGatewayOnGolden({ env: { ND_SONUS_TWOFACTOR: 'off', SONUS_WEB_DIR: WEB, SONUS_RETIRE_LEGACY_UI: 'true' } });
     t.after(() => retired.stop());
     const r = retired.url;
@@ -175,8 +175,20 @@ test('the web client served by the Rust server: its files and headers, a real br
       assert.deepEqual([res.status, res.headers.get('location')], [302, '/'], path);
     }
     assert.equal((await fetch(`${r}/app/index.html`)).status, 404);
+    // the share pages go too, the public pictures under /share/img/ with them (the owner's decision, 2026-12-02)
+    for (const path of ['/share', '/share/abc', '/share/abc/m3u', '/share/s/abc', '/share/img/x', '/%73hare/abc']) {
+      const res = await fetch(r + path);
+      assert.equal(res.status, 404, path);
+      assert.deepEqual(await res.json(), { error: 'Sharing retired', code: 'not_found' }, path);
+    }
     assert.equal((await fetch(`${r}/`)).status, 200);
     assert.equal((await (await fetch(`${r}/rest/ping?${signedIn}`)).json())['subsonic-response'].status, 'ok');
+    // so an artist's picture as the Subsonic answers still link to it (`artistImageUrl`, written as
+    // server/src/library/links.rs and Navidrome write it) is gone too: third-party clients show none (Sonus's own do
+    // not use these links; the golden library's artists have no picture, so none is linked here)
+    const picture = await fetch(`${r}/share/img/eyJhbGciOiJIUzI1NiJ9.eyJpZCI6ImFyLTEifQ.c2ln?size=600`);
+    assert.equal(picture.status, 404);
+    assert.deepEqual(await picture.json(), { error: 'Sharing retired', code: 'not_found' });
     const boot = await (await fetch(`${r}/sonus/v1/bootstrap`)).json();
     assert.equal(boot.legacyRetired, true);
   });

@@ -15,8 +15,9 @@
 //!   Content-Security-Policy that lets the page reach only its own origin, apart from audio and connections over
 //!   https (the R2 mirror's redirects) and WebSockets (Sonus Connect).
 //! - Retired (the switch on): `{base}/api` and below answer 404 (JSON, as Navidrome's API errors are), `{base}/app` and
-//!   `{base}/app/` go to `{base}/` (302, for bookmarks), and anything else under `{base}/app/` is 404. None of it
-//!   reaches Navidrome. `/rest` and the scanner are untouched.
+//!   `{base}/app/` go to `{base}/` (302, for bookmarks), anything else under `{base}/app/` is 404, and so are the share
+//!   pages, `{base}/share` and everything below it, Navidrome's public pictures under `/share/img/` included (JSON;
+//!   the owner's decision, 2026-12-02). None of it reaches Navidrome. `/rest` and the scanner are untouched.
 
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -85,10 +86,19 @@ enum Target {
         icons: bool,
         path: String,
     },
-    /// The retired interface's API (JSON) or its other paths.
-    Gone {
-        api: bool,
-    },
+    /// Nothing here: a retired path, or no file.
+    Gone(Gone),
+}
+
+/// What is not here.
+#[derive(Debug, PartialEq, Eq)]
+enum Gone {
+    /// The retired interface's API (JSON, as its errors are).
+    Api,
+    /// The retired share pages (JSON too).
+    Share,
+    /// Anything else: the retired interface's own paths, or no such file.
+    Other,
 }
 
 impl Web {
@@ -137,12 +147,13 @@ impl Web {
     /// paths. None: not the web client's; it goes on as before.
     pub async fn answer(&self, method: &Method, path: &str, headers: &HeaderMap) -> Option<Response<Body>> {
         let target = route(path, &self.base, self.retired)?;
-        if self.root.is_none() && !matches!(target, Target::Gone { .. }) {
+        if self.root.is_none() && !matches!(target, Target::Gone(_)) {
             return Some(self.text(StatusCode::NOT_FOUND, "Web client not available: SONUS_WEB_DIR names no web client (see the server's log)"));
         }
         Some(match target {
-            Target::Gone { api: true } => self.json(StatusCode::NOT_FOUND, r#"{"error":"Legacy API retired","code":"not_found"}"#),
-            Target::Gone { api: false } => self.text(StatusCode::NOT_FOUND, "Not found"),
+            Target::Gone(Gone::Api) => self.json(StatusCode::NOT_FOUND, r#"{"error":"Legacy API retired","code":"not_found"}"#),
+            Target::Gone(Gone::Share) => self.json(StatusCode::NOT_FOUND, r#"{"error":"Sharing retired","code":"not_found"}"#),
+            Target::Gone(Gone::Other) => self.text(StatusCode::NOT_FOUND, "Not found"),
             Target::Redirect(to) => self.redirect(&to),
             _ if method != Method::GET && method != Method::HEAD => {
                 let mut response = self.text(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
@@ -261,10 +272,15 @@ fn route(path: &str, base: &str, retired: bool) -> Option<Target> {
         // router reads it as it came, but nothing that looks like the old API or interface should pass)
         for path in [rest.to_string(), normalized(rest)] {
             if path == "/api" || path.starts_with("/api/") {
-                return Some(Target::Gone { api: true });
+                return Some(Target::Gone(Gone::Api));
             }
             if path == "/app" || path.starts_with("/app/") {
-                return Some(Target::Gone { api: false });
+                return Some(Target::Gone(Gone::Other));
+            }
+            // the share pages, what they stream, and Navidrome's public pictures under `/share/img/` (the owner's
+            // decision, 2026-12-02: all of it, though the Subsonic answers' `artistImageUrl` links there)
+            if path == "/share" || path.starts_with("/share/") {
+                return Some(Target::Gone(Gone::Share));
             }
         }
     }
@@ -272,7 +288,7 @@ fn route(path: &str, base: &str, retired: bool) -> Option<Target> {
         if let Some(inner) = rest.strip_prefix(prefix) {
             // a file of a known type, under a path of plain pieces; anything else is no file here
             let path = if icons { inner.to_string() } else { format!("{}{inner}", &prefix[1..]) };
-            return Some(if plain(inner) && known_type(inner) { Target::File { icons, path } } else { Target::Gone { api: false } });
+            return Some(if plain(inner) && known_type(inner) { Target::File { icons, path } } else { Target::Gone(Gone::Other) });
         }
     }
     None
@@ -408,31 +424,60 @@ mod tests {
             "/vendor/creeperux-gui/VERSION",
             "/src/app.ts",
         ] {
-            assert_eq!(route(path, "", false), Some(Target::Gone { api: false }), "{path:?}");
+            assert_eq!(route(path, "", false), Some(Target::Gone(Gone::Other)), "{path:?}");
         }
     }
 
     #[test]
     fn retired_the_old_interface_is_gone_and_its_api_too() {
-        assert_eq!(route("/api", "", true), Some(Target::Gone { api: true }));
-        assert_eq!(route("/api/user", "", true), Some(Target::Gone { api: true }));
+        assert_eq!(route("/api", "", true), Some(Target::Gone(Gone::Api)));
+        assert_eq!(route("/api/user", "", true), Some(Target::Gone(Gone::Api)));
         assert_eq!(route("/app", "", true), Some(Target::Redirect("/".into())));
         assert_eq!(route("/app/", "", true), Some(Target::Redirect("/".into())));
-        assert_eq!(route("/app/assets/x.js", "", true), Some(Target::Gone { api: false }));
+        assert_eq!(route("/app/assets/x.js", "", true), Some(Target::Gone(Gone::Other)));
         assert_eq!(route("/music/app/", "/music", true), Some(Target::Redirect("/music/".into())));
-        assert_eq!(route("/music/api/song", "/music", true), Some(Target::Gone { api: true }));
+        assert_eq!(route("/music/api/song", "/music", true), Some(Target::Gone(Gone::Api)));
         // not the old interface's: as before
-        for path in ["/rest/ping", "/apix", "/application", "/share/x", "/auth/login", "/rest/%61pix"] {
+        for path in ["/rest/ping", "/apix", "/application", "/sharex", "/shares/x", "/auth/login", "/rest/%61pix"] {
             assert_eq!(route(path, "", true), None, "{path}");
+        }
+        // the share pages, all they stream or download, and the public pictures, however the path is written
+        for path in [
+            "/share",
+            "/share/",
+            "/share/abc",
+            "/share/abc/m3u",
+            "/share/s/abc",
+            "/share/d/abc",
+            "/share/img",
+            "/share/img/",
+            "/share/img/eyJh.eyJi.c2ln",
+            "/share/assets/index.js",
+            "//share/abc",
+            "/%73hare/abc",
+            "/rest/../share/abc",
+            "/share/img/../abc",
+            "/share/img/..%2fs%2fabc",
+            "/share/IMG/../abc",
+        ] {
+            assert_eq!(route(path, "", true), Some(Target::Gone(Gone::Share)), "{path}");
+        }
+        assert_eq!(route("/music/share/abc", "/music", true), Some(Target::Gone(Gone::Share)));
+        assert_eq!(route("/music/share/img/eyJh.eyJi.c2ln", "/music", true), Some(Target::Gone(Gone::Share)));
+        // refused either way: the path as written is under /share, read before the resolved /api
+        assert_eq!(route("/share/img/../../api/user", "", true), Some(Target::Gone(Gone::Share)));
+        // and with the switch off, all of it is Navidrome's
+        for path in ["/share", "/share/abc", "/share/s/abc", "/share/img/x"] {
+            assert_eq!(route(path, "", false), None, "{path}");
         }
         // however the path is written, the old API or interface does not pass
         for path in ["//api/user", "/%61pi/user", "/%2Fapi/user", "/x/..%2f..%2fapi/user", "/./api", r"/\api\user", "/rest/../api/song"] {
-            assert_eq!(route(path, "", true), Some(Target::Gone { api: true }), "{path}");
+            assert_eq!(route(path, "", true), Some(Target::Gone(Gone::Api)), "{path}");
         }
         for path in ["//app/index.html", "/%61pp/x.js", "/x/../app/", "/app//", "/app/../api/user"] {
-            assert_eq!(route(path, "", true), Some(Target::Gone { api: false }), "{path}");
+            assert_eq!(route(path, "", true), Some(Target::Gone(Gone::Other)), "{path}");
         }
-        assert_eq!(route("/music//api/x", "/music", true), Some(Target::Gone { api: true }));
+        assert_eq!(route("/music//api/x", "/music", true), Some(Target::Gone(Gone::Api)));
     }
 
     #[test]
