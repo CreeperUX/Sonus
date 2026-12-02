@@ -31,6 +31,7 @@ use crate::auth::{self, Auth};
 use crate::connect::{self, Connect};
 use crate::library::{self, Library};
 use crate::routes::{self, Local};
+use crate::subsonic::params::Params;
 use crate::subsonic::{self, Subsonic};
 use crate::trust::{TrustList, client_ip};
 
@@ -208,11 +209,17 @@ impl Gateway {
         let local = if settings.checks_sign_ins { routes::find(&parts.method, parts.uri.path(), &headers, &settings.base_path) } else { None };
         // with the Rust scanner, Navidrome's never runs (docs/scanner.md §5.1): its own API's triggers are refused, and
         // so is startScan in a proxy's name (which goes to Navidrome)
-        if settings.rust_scanner
-            && (starts_go_scan(&parts.method, parts.uri.path(), &settings.base_path) || (user.is_some() && local == Some(Local::Subsonic("startScan"))))
-        {
+        if settings.rust_scanner && starts_go_scan(&parts.method, parts.uri.path(), &settings.base_path) {
             debug!(%method, path, %client, "refused: the Sonus scanner scans");
             return refused_by_scanner();
+        }
+        // ...and the scan methods in a proxy's name are answered here, as that user
+        if let (true, Some(Local::Subsonic(scan_method)), Some(proxy_user)) = (settings.rust_scanner, &local, &user) {
+            if library::scanning::METHODS.contains(scan_method) {
+                let Some(library) = self.inner.library.get() else { return starting() };
+                let params = Params::parse(parts.uri.query().unwrap_or("").as_bytes(), None).unwrap_or_default();
+                return library.scan_by_proxy(proxy_user, client, scan_method, parts.method.as_str(), &params, &headers).await;
+            }
         }
         // Navidrome's list of extensions gets this server's own added (below), so it must come as it is written
         let merge_extensions = local == Some(Local::Extensions) && self.inner.connect.get().is_some() && parts.method != Method::HEAD;
@@ -276,6 +283,13 @@ impl Gateway {
                     subsonic::Outcome::Respond(response) => {
                         debug!(%method, path, status = response.status().as_u16(), ms = started.elapsed().as_millis() as u64, %client, "answered here");
                         return response;
+                    }
+                    // a web session (`jwt`) or a name no header can carry: Navidrome's to check, except the scan
+                    // methods with the Rust scanner, which must never reach Navidrome (its scanner would run)
+                    subsonic::Outcome::Untouched(_) if settings.rust_scanner && library::scanning::METHODS.contains(&subsonic_method) => {
+                        let Some(library) = self.inner.library.get() else { return starting() };
+                        let params = Params::parse(parts.uri.query().unwrap_or("").as_bytes(), None).unwrap_or_default();
+                        return library.scan_by_session(client, subsonic_method, parts.method.as_str(), &params, &headers).await;
                     }
                     subsonic::Outcome::Untouched(body) => body,
                     subsonic::Outcome::SignedIn { path_and_query: stripped, body, content_length, user: signed_in, who, params } => {
@@ -404,7 +418,7 @@ impl Gateway {
 /// made, changed or deleted is scanned, `core/library.go::triggerScan`) or `/api/missing` (deleting missing files runs
 /// Go's clean-up beside the Rust scanner; the admin pages' own delete does it here).
 fn starts_go_scan(method: &Method, path: &str, base_path: &str) -> bool {
-    let path = path.strip_prefix(base_path).unwrap_or(path);
+    let path = path.strip_prefix(base_path.trim_end_matches('/')).unwrap_or(path);
     let under = |prefix: &str| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
     (under("/api/library") || under("/api/missing")) && !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
@@ -549,4 +563,22 @@ fn text(status: StatusCode, message: &'static str) -> Response<Body> {
 
 fn empty() -> Body {
     Full::new(Bytes::new()).map_err(|never: Infallible| match never {}).boxed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navidromes_scan_triggers_are_known_under_any_base_path() {
+        for base in ["", "/music", "/music/"] {
+            let at = |path: &str| format!("{}{path}", base.trim_end_matches('/'));
+            assert!(starts_go_scan(&Method::POST, &at("/api/library"), base), "{base}");
+            assert!(starts_go_scan(&Method::PUT, &at("/api/library/1"), base), "{base}");
+            assert!(starts_go_scan(&Method::DELETE, &at("/api/missing"), base), "{base}");
+            assert!(!starts_go_scan(&Method::GET, &at("/api/library"), base), "{base}");
+            assert!(!starts_go_scan(&Method::POST, &at("/api/libraryx"), base), "{base}");
+            assert!(!starts_go_scan(&Method::POST, &at("/api/playlist"), base), "{base}");
+        }
+    }
 }

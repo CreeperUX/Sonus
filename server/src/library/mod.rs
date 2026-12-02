@@ -147,6 +147,9 @@ pub struct Library {
     /// Scan control, when it is the Rust scanner's (`SONUS_SCANNER=rust`): Subsonic's scan methods are answered here
     /// then, never by Navidrome (`scanning.rs`).
     scan: std::sync::OnceLock<Arc<dyn crate::scan::ScanController>>,
+    /// The session secret: a scan method signed with a web session (`jwt`), which the Subsonic check leaves to
+    /// Navidrome, is checked here instead while scan control is the Rust scanner's.
+    session_signer: std::sync::OnceLock<crate::jwt::Signer>,
 }
 
 /// The parameter a client sends when it follows a redirect to the R2 mirror (and falls back to `0` when that fails).
@@ -299,6 +302,7 @@ impl Library {
             mirror: std::sync::OnceLock::new(),
             renditions: std::sync::OnceLock::new(),
             scan: std::sync::OnceLock::new(),
+            session_signer: std::sync::OnceLock::new(),
         }
     }
 
@@ -312,9 +316,98 @@ impl Library {
         let _ = self.renditions.set(renditions);
     }
 
-    /// Scan control is the Rust scanner's: `getScanStatus` and `startScan` are answered here from now on.
-    pub fn set_scan(&self, scan: Arc<dyn crate::scan::ScanController>) {
+    /// Scan control is the Rust scanner's: `getScanStatus` and `startScan` are answered here from now on, those signed
+    /// with a web session (`jwt`) too, checked with the session secret (`session_signer`).
+    pub fn set_scan(&self, scan: Arc<dyn crate::scan::ScanController>, session_signer: Option<crate::jwt::Signer>) {
         let _ = self.scan.set(scan);
+        if let Some(signer) = session_signer {
+            let _ = self.session_signer.set(signer);
+        }
+    }
+
+    /// A scan method the Subsonic check leaves to Navidrome (signed with a web session, `jwt`, or a name no header can
+    /// carry), while scan control is the Rust scanner's: it must not reach Navidrome, whose scanner would run. Checked
+    /// as Go's `validateCredentials` checks a session: the token verified, its subject the user `u` names, made for the
+    /// Subsonic API (`auth.CheckClaims`), not revoked; anything else is error 40.
+    pub async fn scan_by_session(
+        &self,
+        client: std::net::IpAddr,
+        method: &'static str,
+        http_method: &str,
+        params: &Params,
+        headers: &HeaderMap,
+    ) -> Response<Body> {
+        let name = std::str::from_utf8(params.get("u")).unwrap_or("").to_string();
+        let token = std::str::from_utf8(params.get("jwt")).unwrap_or("").to_string();
+        let user = self.session_user(&name, &token).await;
+        self.scan_answer(user, client, method, http_method, params, headers).await
+    }
+
+    /// A scan method in a trusted proxy's name (`user_header`, which Navidrome would believe), while scan control is
+    /// the Rust scanner's: answered here as that user; one the database does not have is error 40 (Navidrome would
+    /// make the user, which is Navidrome's to do on a request it answers).
+    pub async fn scan_by_proxy(
+        &self,
+        user_header: &HeaderValue,
+        client: std::net::IpAddr,
+        method: &'static str,
+        http_method: &str,
+        params: &Params,
+        headers: &HeaderMap,
+    ) -> Response<Body> {
+        let name = String::from_utf8_lossy(user_header.as_bytes()).into_owned();
+        let user = self.user_named(&name).await.map(|(user_id, user_name, _)| SignedIn { user_id, user_name });
+        self.scan_answer(user, client, method, http_method, params, headers).await
+    }
+
+    async fn scan_answer(
+        &self,
+        user: Option<SignedIn>,
+        client: std::net::IpAddr,
+        method: &'static str,
+        http_method: &str,
+        params: &Params,
+        headers: &HeaderMap,
+    ) -> Response<Body> {
+        let format = Format::of(params.get("f"), params.get("callback"));
+        let (Some(scan), Some(user)) = (self.scan.get().cloned(), user) else {
+            let failure = Payload::Error { code: respond::WRONG_CREDENTIALS, message: respond::WRONG_CREDENTIALS_MESSAGE };
+            let (content_type, body) = respond::render(&self.envelope, &format, &failure);
+            return self.response(content_type, body, headers, None, Vec::new());
+        };
+        // the player cookie is named after the user as Navidrome names them
+        let user_header = HeaderValue::from_str(&user.user_name).unwrap_or_else(|_| HeaderValue::from_static("-"));
+        self.answered.fetch_add(1, Ordering::Relaxed);
+        let request = Request { client, method, http_method, params, user: &user, user_header: &user_header, headers };
+        self.scanning(scan, &request).await
+    }
+
+    /// The user a web session's token signs in, as Go's `validateCredentials` checks it.
+    async fn session_user(&self, name: &str, token: &str) -> Option<SignedIn> {
+        let signer = self.session_signer.get()?;
+        if name.is_empty() || token.is_empty() {
+            return None;
+        }
+        let claims = signer.verify(token, chrono::Utc::now().timestamp()).ok()?;
+        let (user_id, user_name, epoch) = self.user_named(name).await?;
+        let valid = claims.subject == user_name && crate::jwt::check(&claims, &user_id, epoch, crate::jwt::AUDIENCE_SUBSONIC).is_ok();
+        valid.then_some(SignedIn { user_id, user_name })
+    }
+
+    /// A user by name, as Navidrome's `FindByUsername` finds one (without case): id, name, token epoch.
+    async fn user_named(&self, name: &str) -> Option<(String, String, i64)> {
+        let name = name.to_string();
+        self.db
+            .read(move |conn| {
+                use rusqlite::OptionalExtension;
+                conn.query_row("SELECT id, user_name, token_epoch FROM user WHERE user_name = ?1 COLLATE NOCASE ORDER BY id LIMIT 1", [&name], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?.unwrap_or(0)))
+                })
+                .optional()
+            })
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Whether `method` is answered here whatever its format: the scan methods, once scan control is the Rust

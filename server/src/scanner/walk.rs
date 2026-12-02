@@ -318,6 +318,9 @@ fn ndignore_patterns(bytes: &[u8]) -> Vec<IgnorePattern> {
     if lines.is_empty() { compile_ignore_line("**/*").into_iter().collect() } else { lines.into_iter().filter_map(compile_ignore_line).collect() }
 }
 
+/// As much of an `.ndignore` the folder watcher reads.
+const NDIGNORE_LIMIT: usize = 1 << 20;
+
 /// The `.ndignore` files the folder watcher reads, each folder's once per batch (`clear` between batches) and never
 /// through a link: a `.ndignore` that is a link, or one in a folder reached through a link, counts as none (Go reads
 /// them; the watcher only decides whether to scan, and the scan itself reads them as Go does).
@@ -361,9 +364,10 @@ impl NdignoreCache {
             .entry(dir.to_path_buf())
             .or_insert_with(|| {
                 let p = dir.join(".ndignore");
-                // a plain file, not a link to one
+                // a plain file, not a link to one, read within bounds and without blocking (a FIFO put in its place
+                // after the check cannot hold the watcher)
                 if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
-                    fs::read(&p).map(|b| ndignore_patterns(&b)).unwrap_or_default()
+                    super::playlists::read_capped(&p, NDIGNORE_LIMIT).map(|(b, _)| ndignore_patterns(&b)).unwrap_or_default()
                 } else {
                     Vec::new()
                 }

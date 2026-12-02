@@ -172,7 +172,17 @@ pub fn parse_targets<'a>(values: impl IntoIterator<Item = &'a str>) -> Result<Ve
             return Err(ScanError::InvalidTarget(format!("invalid target format: {part:?} (expected libraryID:folderPath)")));
         };
         // Go's strconv.Atoi: an optional sign and decimal digits, within the int's range
-        let library_id = parse_go_int(library).ok_or_else(|| ScanError::InvalidTarget(format!("invalid library ID {library:?}")))?;
+        let library_id = parse_go_int(library).ok_or_else(|| {
+            // `fmt.Errorf("invalid library ID %q: %w", …)` around strconv.Atoi's own error
+            let why = if library.strip_prefix(['+', '-']).unwrap_or(library).bytes().all(|b| b.is_ascii_digit())
+                && !library.trim_start_matches(['+', '-']).is_empty()
+            {
+                "value out of range"
+            } else {
+                "invalid syntax"
+            };
+            ScanError::InvalidTarget(format!("invalid library ID {library:?}: strconv.Atoi: parsing {library:?}: {why}"))
+        })?;
         if library_id <= 0 {
             return Err(ScanError::InvalidTarget(format!("invalid library ID {library:?}")));
         }

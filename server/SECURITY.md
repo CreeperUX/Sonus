@@ -801,12 +801,17 @@ be kept from scanning.
   one, the PID settings changed, or a scan began and did not end: the gateway checks those before it starts Navidrome
   and has the Rust scanner do that scan first; when it fails, the server does not start. A database that is not there
   yet, or not at the schema this server knows (a Navidrome upgrade's migration), is refused: start once with
-  `SONUS_SCANNER=go`. Two entries code cannot close: Navidrome scans on `SIGUSR1` whatever its settings say (the gateway
-  never sends it; nothing else in the container should), and `navidrome scan` run in the container (don't).
+  `SONUS_SCANNER=go`. A config file key spelled as Navidrome's variable (`ND_SCANNER_ENABLED = true`), which Navidrome
+  takes over its environment, is refused at start, and so are scanner settings that cannot be read. `SIGUSR1` to the
+  container (the gateway) runs the Rust scanner's quick scan (with Navidrome's scanner it is passed on to Navidrome, as
+  when Navidrome was the container). What code cannot close: `SIGUSR1` sent to Navidrome's own process directly, and
+  `navidrome scan` run in the container (don't).
 - **Navidrome's own API cannot start its scanner.** Writes to `/api/library` (a library made, changed or deleted is
   scanned) and `DELETE /api/missing` are refused with 403 before they reach Navidrome; Subsonic `startScan` and
-  `getScanStatus` are answered here in every format (XML and JSONP too, which other methods leave to Navidrome);
-  `startScan` in a trusted proxy's name (which would go to Navidrome) is refused.
+  `getScanStatus` are answered here in every format (XML and JSONP too, which other methods leave to Navidrome), and
+  whatever signs them in: a web session's `jwt` (which other methods leave to Navidrome) is checked here as Go checks
+  it (the session secret, the user `u` names, the Subsonic audience, the token epoch), and a trusted proxy's user is
+  answered as that user.
 - **What a scan of the live database refuses** before it writes (`live::Live::open`): another schema, more than one
   library, the settings `scan` refuses (`PurgeMissing` Navidrome refuses, `PlaylistsPath`, another timezone), a library
   folder that is not there, SQLite's temporary folder inside the library, DFF tracks a Navidrome that does not read

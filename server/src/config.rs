@@ -408,8 +408,11 @@ impl Config {
             file: file.as_ref(),
         };
         if let Some(file) = &file {
-            // these would outrank the environment the gateway gives Navidrome (see Navidrome::get)
-            for name in ["address", "port", "extauth.trustedsources", "extauth.userheader"] {
+            // these would outrank the environment the gateway gives Navidrome (see Navidrome::get); with the Rust scanner,
+            // so would the scanner settings that keep Navidrome's scanner off
+            let rust_scanner = get(var, "SONUS_SCANNER").as_deref().map(str::trim) == Some("rust");
+            let scanner_keys: &[&str] = if rust_scanner { &["scanner.enabled", "scanner.schedule", "scanner.scanonstartup"] } else { &[] };
+            for name in ["address", "port", "extauth.trustedsources", "extauth.userheader"].iter().chain(scanner_keys) {
                 if file.get_env_named(name).is_some() {
                     let env = env_name(name);
                     return Err(format!(
@@ -906,6 +909,11 @@ mod tests {
         }
         assert!(load(&[("SONUS_SCANNER", "rust"), ("SONUS_NAVIDROME_URL", "http://127.0.0.1:4799")], &[], None).unwrap_err().contains("SONUS_NAVIDROME_URL"));
         assert!(load(&[("SONUS_SCANNER", "yes")], &[], None).unwrap_err().contains("go"));
+        // a file key Navidrome takes over its environment would turn its scanner back on: refused
+        let err = load(&[("SONUS_SCANNER", "rust")], &[], Some("ND_SCANNER_ENABLED = true\n")).unwrap_err();
+        assert!(err.contains("ND_SCANNER_ENABLED") && err.contains("scanner.enabled"), "{err}");
+        assert!(load(&[("SONUS_SCANNER", "rust")], &[], Some("ND_SCANNER_SCHEDULE = \"1h\"\n")).is_err());
+        assert!(load(&[], &[], Some("ND_SCANNER_ENABLED = true\n")).is_ok(), "Navidrome's own scanner: its file is its own");
     }
 
     #[test]

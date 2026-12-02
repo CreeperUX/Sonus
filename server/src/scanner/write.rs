@@ -539,6 +539,15 @@ fn phase_folders(conn: &mut Connection, opts: &ScanOptions<'_>, lib: &Library, f
         walk_library_targets(opts.music, lib.id, &cfg, style, policy, opts.targets)?
     };
     report.folders_walked = walk.folders.len();
+    // Go's progress: every folder walked, before it is known to have changed (`phase_1_folders.go`), its files, and
+    // the folder when it has any; here the walk is whole before anything is read, so the counts come at once
+    if let Some(progress) = opts.progress {
+        for folder in &walk.folders {
+            let files = folder.audio_files.len() as u64;
+            progress.files.fetch_add(files, std::sync::atomic::Ordering::Relaxed);
+            progress.folders.fetch_add(u64::from(files > 0), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     if walk.non_utf8_names > 0 {
         report.differs_from_go.push(format!("{} names are not valid UTF-8: Go reads them, this scan skips them", walk.non_utf8_names));
     }
@@ -686,12 +695,6 @@ fn phase_folders(conn: &mut Connection, opts: &ScanOptions<'_>, lib: &Library, f
                 let mut tracks = by_folder.remove(fi).unwrap_or_default();
                 tracks.sort_by(|a, b| a.mf.path.cmp(&b.mf.path));
                 persist_folder(conn, lib, folder, tracks, &cfg, &mappings, full, report)?;
-                // Go's progress: a processed folder's files, and the folder when it had any
-                if let Some(progress) = opts.progress {
-                    let files = folder.audio_files.len() as u64;
-                    progress.files.fetch_add(files, std::sync::atomic::Ordering::Relaxed);
-                    progress.folders.fetch_add(u64::from(files > 0), std::sync::atomic::Ordering::Relaxed);
-                }
                 // a new folder's albums and artists were queued with it; only one Go has (`!isNew()`) needs the diff
                 match info {
                     Some(info) if !info.updated_at.is_zero() => {

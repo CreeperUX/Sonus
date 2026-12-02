@@ -259,7 +259,7 @@ fn folder_under_music(music: &Path, path: &str, name: &str) -> Result<PathBuf, O
 /// not read. It is opened without blocking and with no controlling terminal, so a FIFO or a device put in its place
 /// cannot hold the scan (and its lock); once it is known to be a regular file, reads block again as Go's do (a FUSE
 /// file system sees the flag at the open).
-fn read_capped(path: &Path, limit: usize) -> Result<(Vec<u8>, bool), String> {
+pub(crate) fn read_capped(path: &Path, limit: usize) -> Result<(Vec<u8>, bool), String> {
     #[cfg(unix)]
     let checked = {
         use std::os::unix::fs::MetadataExt;

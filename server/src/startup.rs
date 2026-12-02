@@ -151,7 +151,7 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
         Some(rust) => {
             let scan: Arc<dyn ScanController> = Arc::new(rust.clone());
             // Subsonic's scan methods are answered here then, whatever their format: never by Navidrome
-            library.set_scan(scan.clone());
+            library.set_scan(scan.clone(), Some(signer.clone()));
             Some(scan)
         }
         None => {

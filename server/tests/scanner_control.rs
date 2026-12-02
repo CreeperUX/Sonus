@@ -189,6 +189,31 @@ async fn scan_control_refuses_a_second_scan_and_targets_it_cannot_scan_as_given(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_scan_that_resumes_a_full_one_says_so_and_an_error_before_it_begins_is_recorded() {
+    let f = fixture("resume");
+    let c = f.controller(ScannerConfig::default());
+    c.start(quick()).await.unwrap();
+    idle(&c).await;
+    // an interrupted full scan: a quick one resumes it as full, and its status says so from the start (Go's
+    // LastScanType); another writer holds the database meanwhile, so the scan is seen running
+    f.exec("UPDATE library SET full_scan_in_progress = 1");
+    let blocker = Connection::open(&f.db).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = c.start(quick()).await.unwrap();
+    assert_eq!((started.scanning, started.scan_type), (true, Some(ScanKind::Full)));
+    blocker.execute_batch("COMMIT").unwrap();
+    idle(&c).await;
+    assert_eq!(c.status().await.unwrap().scan_type, Some(ScanKind::Full));
+    // a scan that fails before its own steps (the library's folder gone): Go's status shows the error
+    fs::rename(&f.music, f.dir.join("moved")).unwrap();
+    c.start(quick()).await.unwrap();
+    idle(&c).await;
+    let s = c.status().await.unwrap();
+    assert!(s.error.as_deref().is_some_and(|e| e.contains("the library's folder")), "{s:?}");
+    fs::rename(f.dir.join("moved"), &f.music).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_garbage_collector_deletes_the_images_of_the_artists_it_purges() {
     let f = fixture("images");
     let images = f.data.join("artwork").join("artist");

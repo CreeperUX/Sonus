@@ -174,13 +174,20 @@ impl Inner {
                 .map_err(|e| ScanError::Internal(e.to_string()))?
                 .map_err(ScanError::InvalidTarget)?;
         }
+        // a quick scan resumes an interrupted full one as full (EffectiveFullScan): its status says so from the start
+        let resumes_full: bool = self
+            .db
+            .read_blocking(|conn| conn.query_row("SELECT coalesce(max(full_scan_in_progress), 0) FROM library", [], |r| r.get::<_, i64>(0)))
+            .map_err(|e| ScanError::Internal(e.to_string()))?
+            != 0;
         if self.running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return Err(ScanError::AlreadyRunning);
         }
         let full = request.kind == ScanKind::Full;
+        let kind = if resumes_full { ScanKind::Full } else { request.kind };
         self.progress.reset();
         self.warnings.store(0, Ordering::Relaxed);
-        *self.current.lock().expect("the scan's lock") = Some(Current { kind: request.kind, selective: !targets.is_empty(), started: Instant::now() });
+        *self.current.lock().expect("the scan's lock") = Some(Current { kind, selective: !targets.is_empty(), started: Instant::now() });
         info!(by = request.requested_by.as_deref().unwrap_or("the server"), full, targets = targets.len(), "scan started");
         let inner = self.clone();
         let spawned = std::thread::Builder::new().name("scan".into()).spawn(move || inner.run(full, targets, library_id));
@@ -193,32 +200,41 @@ impl Inner {
         Ok(status)
     }
 
-    /// The scan, then what follows it: the final status, the library's change, the log.
+    /// The scan, then what follows it: the error recorded, the final status and the library's change sent, the log;
+    /// and only then is scan control free again (Go releases its lock after its last status), whatever happens.
     fn run(self: Arc<Self>, full: bool, targets: Vec<String>, library_id: i64) {
+        let release = Release(self.clone());
+        // this scan's own ticker: it stops with this scan, not with whichever runs next
+        let stop_ticker = Arc::new(AtomicBool::new(false));
         let ticker = {
-            let inner = self.clone();
-            std::thread::spawn(move || {
-                let mut last: Option<ScanStatus> = None;
-                loop {
-                    std::thread::sleep(TICK);
-                    if !inner.running.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if let Ok(status) = inner.status() {
-                        if last.as_ref().is_none_or(|l| l.count != status.count || l.folder_count != status.folder_count || l.phase != status.phase) {
-                            let _ = inner.events.send(ScanEvent::Status(status.clone()));
-                            last = Some(status);
+            let (inner, stop) = (self.clone(), stop_ticker.clone());
+            std::thread::Builder::new()
+                .name("scan status".into())
+                .spawn(move || {
+                    let mut last: Option<ScanStatus> = None;
+                    loop {
+                        std::thread::sleep(TICK);
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if let Ok(status) = inner.status() {
+                            if last.as_ref().is_none_or(|l| l.count != status.count || l.folder_count != status.folder_count || l.phase != status.phase) {
+                                let _ = inner.events.send(ScanEvent::Status(status.clone()));
+                                last = Some(status);
+                            }
                         }
                     }
-                }
-            })
+                })
+                .ok()
         };
         let started = Instant::now();
-        // a panic in the scan ends it as an error, and scan control is free again
+        // a panic in the scan ends it as an error
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.live.scan(full, &targets, &self.progress)))
             .unwrap_or_else(|_| Err("the scan stopped on an internal error (a panic)".to_string()));
-        self.finish();
-        let _ = ticker.join();
+        stop_ticker.store(true, Ordering::Relaxed);
+        if let Some(ticker) = ticker {
+            let _ = ticker.join();
+        }
         let changed = match &result {
             Ok(report) => {
                 self.warnings.store(report.warnings.len() as u64, Ordering::Relaxed);
@@ -227,10 +243,19 @@ impl Inner {
             }
             Err(e) => {
                 error!("scan failed: {e}");
+                // Go stores every scan error for the status (`LastScanError`); one before the scan's own steps too
+                let message = e.clone();
+                let stored = self.db.write_blocking(move |tx| {
+                    tx.execute("INSERT INTO property (id, value) VALUES ('LastScanError', ?1) ON CONFLICT(id) DO UPDATE SET value = excluded.value", [&message])
+                        .map(|_| ())
+                });
+                if let Err(e) = stored {
+                    warn!("the scan's error could not be stored: {e}");
+                }
                 false
             }
         };
-        match self.status() {
+        match self.status_of(false) {
             Ok(status) => {
                 let _ = self.events.send(ScanEvent::Status(status));
             }
@@ -239,13 +264,25 @@ impl Inner {
         if changed {
             let _ = self.events.send(ScanEvent::LibraryChanged { library_ids: vec![library_id] });
         }
+        drop(release);
     }
 
     fn finish(&self) {
         *self.current.lock().expect("the scan's lock") = None;
         self.running.store(false, Ordering::Release);
     }
+}
 
+/// Frees scan control when dropped: at the end of a scan's thread, a panic outside the scan included.
+struct Release(Arc<Inner>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+impl Inner {
     fn library_id(&self) -> Result<i64, ScanError> {
         let ids = self
             .db
@@ -263,12 +300,18 @@ impl Inner {
 
     /// Go's `controller.Status`.
     fn status(&self) -> Result<ScanStatus, ScanError> {
+        self.status_of(self.running.load(Ordering::Relaxed))
+    }
+
+    /// The status as of a scan running or not (a scan that has just ended sends its last status as idle, before scan
+    /// control is free again).
+    fn status_of(&self, running: bool) -> Result<ScanStatus, ScanError> {
         let stored = self.db.read_blocking(read_stored).map_err(|e| ScanError::Internal(e.to_string()))?;
-        let current = *self.current.lock().expect("the scan's lock");
+        let current = if running { *self.current.lock().expect("the scan's lock") } else { None };
         let last_scan = stored.last_scan.as_deref().and_then(crate::gotime::stored_to_json);
         let error = Some(stored.error.clone()).filter(|e| !e.is_empty());
         let warnings = self.warnings.load(Ordering::Relaxed);
-        if let Some(current) = current.filter(|_| self.running.load(Ordering::Relaxed)) {
+        if let Some(current) = current {
             let phase = Some(self.progress.phase()).filter(|p| !p.is_empty()).map(str::to_string);
             return Ok(ScanStatus {
                 scanning: true,
@@ -382,6 +425,19 @@ impl Handler for Hook {
         match self.inner.begin(ScanRequest { kind: ScanKind::Quick, targets, requested_by: None }) {
             Ok(_) => Ok(()),
             Err(ScanError::AlreadyRunning) => Err(folders),
+            // a folder that cannot be a target as it is written (a name Go's LIKE would stretch, a backslash): the
+            // whole library then, whose quick scan matches no folder by name
+            Err(ScanError::InvalidTarget(why)) => {
+                warn!("the folder watcher scans the whole library: {why}");
+                match self.inner.begin(ScanRequest { kind: ScanKind::Quick, targets: Vec::new(), requested_by: None }) {
+                    Ok(_) => Ok(()),
+                    Err(ScanError::AlreadyRunning) => Err(folders),
+                    Err(e) => {
+                        warn!("the folder watcher's scan did not start: {e}");
+                        Ok(())
+                    }
+                }
+            }
             Err(e) => {
                 warn!("the folder watcher's scan did not start: {e}");
                 Ok(())
