@@ -107,29 +107,25 @@ async fn main() -> ExitCode {
     };
 
     // the web client (docs/sonus-admin.md 7): SONUS_WEB_DIR, else the image's /app/web when it holds one; none, and the
-    // server answers its APIs only. Retiring Navidrome's own interface needs this one served: it is where `/app/` sends.
-    // Before Navidrome starts, as the port: a server that cannot start does not start Navidrome for nothing.
-    let web = match config.web_dir.clone().or_else(sonus_server::web::Web::image_dir) {
-        Some(dir) => match sonus_server::web::Web::open(&dir, &config.base_path, &config.shared.frame_options, config.retire_legacy_ui) {
-            Ok(web) => {
-                info!(dir = %web.root().display(), retired = web.retired(), "the web client is served here");
-                Some(web)
+    // server answers its APIs only. A SONUS_WEB_DIR that cannot be served is logged and the server runs on without it
+    // (the owner's decision, 2026-12-02): its paths say so, everything else works. Retiring Navidrome's own interface
+    // needs the web client served (it is where `/app/` sends): without it the server does not start. Before Navidrome
+    // starts, as the port: a server that cannot start does not start Navidrome for nothing.
+    let web = match sonus_server::web::from_settings(config.web_dir.clone(), &config.base_path, &config.shared.frame_options, config.retire_legacy_ui) {
+        Ok((web, problem)) => {
+            match (&web, problem) {
+                (_, Some(e)) => error!("{e}: the web client is not served (the APIs, Sonus Connect, the playback library and /app/ go on)"),
+                (Some(web), None) => info!(dir = ?web.root(), retired = web.retired(), "the web client is served here"),
+                (None, None) => info!("no web client to serve (SONUS_WEB_DIR): the APIs only"),
             }
-            Err(e) => {
-                error!("{e}");
-                return ExitCode::from(1);
-            }
-        },
-        None if config.retire_legacy_ui => {
-            error!("SONUS_RETIRE_LEGACY_UI needs the web client served here (SONUS_WEB_DIR, or the image's /app/web)");
+            web
+        }
+        Err(e) => {
+            error!("{e}");
             return ExitCode::from(1);
         }
-        None => {
-            info!("no web client to serve (SONUS_WEB_DIR): the APIs only");
-            None
-        }
     };
-    let web_serving = web.is_some();
+    let web_serving = web.as_ref().is_some_and(|web| web.available());
 
     let ready = Arc::new(AtomicBool::new(config.navidrome.is_none()));
     let mut navidrome = match &config.navidrome {

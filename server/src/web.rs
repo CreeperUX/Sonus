@@ -33,13 +33,15 @@ pub const IMAGE_WEB_DIR: &str = "/app/web";
 
 /// The page's rules (docs/sonus-admin.md 7.4); `frame-ancestors` follows the frame option (`frame_ancestors`).
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
-                   media-src 'self' blob: https:; connect-src 'self' ws: wss: https:; object-src 'none'; base-uri 'self'";
+                   media-src 'self' blob: https:; connect-src 'self' ws: wss: https:; object-src 'none'; base-uri 'self'; \
+                   form-action 'self'";
 
 /// The web client, as served.
 #[derive(Debug)]
 pub struct Web {
-    /// The folder of `index.html`, `src/` and `vendor/` (resolved).
-    root: PathBuf,
+    /// The folder of `index.html`, `src/` and `vendor/` (resolved); none: `SONUS_WEB_DIR` named one that could not be
+    /// opened, and the web client's paths say it is not available (the owner's decision, 2026-12-02: the server runs on).
+    root: Option<PathBuf>,
     /// The icons (`assets/`): the folder's own, or the repository's beside it (`web/` and `assets/` side by side, as
     /// in a checkout); none: no icons.
     assets: Option<PathBuf>,
@@ -49,6 +51,27 @@ pub struct Web {
     frame_options: String,
     /// `SONUS_RETIRE_LEGACY_UI`.
     retired: bool,
+}
+
+/// What the settings come to (`SONUS_WEB_DIR`, else the image's folder; `SONUS_RETIRE_LEGACY_UI`): the web client to
+/// serve, if any, and what to log when the folder named could not be served (its paths then say the web client is not
+/// available, and the server runs on: the owner's decision, 2026-12-02). An error stops the server: the switch on
+/// without a web client served, where `/app/` would send browsers to Navidrome's `/`, which sends them back.
+pub fn from_settings(dir: Option<PathBuf>, base_path: &str, frame_options: &str, retire: bool) -> Result<(Option<Web>, Option<String>), String> {
+    let (web, problem) = match dir.or_else(Web::image_dir) {
+        Some(dir) => match Web::open(&dir, base_path, frame_options, retire) {
+            Ok(web) => (Some(web), None),
+            Err(e) => (Some(Web::unavailable(base_path, frame_options)), Some(e)),
+        },
+        None => (None, None),
+    };
+    if retire && !web.as_ref().is_some_and(Web::available) {
+        return Err(match problem {
+            Some(e) => format!("{e}: SONUS_RETIRE_LEGACY_UI needs the web client served here"),
+            None => "SONUS_RETIRE_LEGACY_UI needs the web client served here (SONUS_WEB_DIR, or the image's /app/web)".into(),
+        });
+    }
+    Ok((web, problem))
 }
 
 /// What a path is here.
@@ -80,7 +103,19 @@ impl Web {
         let own = root.join("assets");
         let beside = root.join("..").join("assets");
         let assets = if own.is_dir() { Some(own) } else { beside.join("icon.svg").is_file().then_some(beside) }.and_then(|d| std::fs::canonicalize(d).ok());
-        Ok(Web { root, assets, base: base_path.trim_end_matches('/').to_string(), frame_options: frame_options.trim().to_string(), retired })
+        Ok(Web { root: Some(root), assets, base: base_path.trim_end_matches('/').to_string(), frame_options: frame_options.trim().to_string(), retired })
+    }
+
+    /// The web client's paths when `SONUS_WEB_DIR` names a folder that cannot be served: each says so (404), and nothing
+    /// else changes (the APIs, Connect, the playback library, Navidrome's own interface at `/app/`). Never retired: the
+    /// switch needs the web client (main.rs refuses to start then).
+    pub fn unavailable(base_path: &str, frame_options: &str) -> Web {
+        Web { root: None, assets: None, base: base_path.trim_end_matches('/').to_string(), frame_options: frame_options.trim().to_string(), retired: false }
+    }
+
+    /// Whether the web client is there to serve.
+    pub fn available(&self) -> bool {
+        self.root.is_some()
     }
 
     /// The image's folder, when it holds the web client: what is served when `SONUS_WEB_DIR` is not set.
@@ -94,14 +129,17 @@ impl Web {
     }
 
     /// The folder served (for the log).
-    pub fn root(&self) -> &Path {
-        &self.root
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
     }
 
     /// The answer for a request this serves: the web client's files, and with the switch on the old interface's
     /// paths. None: not the web client's; it goes on as before.
     pub async fn answer(&self, method: &Method, path: &str, headers: &HeaderMap) -> Option<Response<Body>> {
         let target = route(path, &self.base, self.retired)?;
+        if self.root.is_none() && !matches!(target, Target::Gone { .. }) {
+            return Some(self.text(StatusCode::NOT_FOUND, "Web client not available: SONUS_WEB_DIR names no web client (see the server's log)"));
+        }
         Some(match target {
             Target::Gone { api: true } => self.json(StatusCode::NOT_FOUND, r#"{"error":"Legacy API retired","code":"not_found"}"#),
             Target::Gone { api: false } => self.text(StatusCode::NOT_FOUND, "Not found"),
@@ -148,7 +186,7 @@ impl Web {
 
     /// The file a path names, once its links are followed: inside its folder, and a plain file. None otherwise.
     async fn resolve(&self, icons: bool, path: &str) -> Option<(PathBuf, std::fs::Metadata)> {
-        let folder = if icons { self.assets.as_ref()? } else { &self.root };
+        let folder = if icons { self.assets.as_ref()? } else { self.root.as_ref()? };
         let file = tokio::fs::canonicalize(folder.join(path)).await.ok()?;
         if !file.starts_with(folder) {
             return None;

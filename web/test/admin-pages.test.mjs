@@ -2,7 +2,7 @@
 // web/src/api/sonus.js, the event stream's reading, and the pages' CSV and name helpers.
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { createAdminApi, createAuthApi, parseEvents, eventsBackoff } from '../src/api/sonus.js';
+import { approvalUrl, createAdminApi, createAuthApi, parseEvents, eventsBackoff } from '../src/api/sonus.js';
 import { csvField, toCsv, safeFileName, localDay, localDateTime } from '../src/views/admin/common.js';
 import { envName } from '../src/views/admin/settings.js';
 
@@ -241,6 +241,13 @@ test('a late answer for an account locked meanwhile renews nothing of the next a
   nextResponder = () => answer(200, {}, { headers: { 'X-ND-Authorization': renewed } });
   await admin.system();
   assert.equal(admin.session.token, renewed);
+});
+
+test('the approval page of a browser sign-in: the server\'s path carries its base path, which is not added twice', () => {
+  assert.equal(approvalUrl('https://h.example/music', '/music/#/device?code=ABCD-EFGH'), 'https://h.example/music/#/device?code=ABCD-EFGH');
+  assert.equal(approvalUrl('https://h.example/music/', '/music/#/device?code=ABCD-EFGH'), 'https://h.example/music/#/device?code=ABCD-EFGH');
+  assert.equal(approvalUrl('http://192.168.1.10:4533', '/#/device?code=ABCD-EFGH'), 'http://192.168.1.10:4533/#/device?code=ABCD-EFGH');
+  assert.equal(approvalUrl('http://h:4533', '/app/#/device?code=X'), 'http://h:4533/app/#/device?code=X', 'a server without the web client: the old page');
 });
 
 test('CSV: quoted where needed, formulas kept as text, and marked as UTF-8', () => {

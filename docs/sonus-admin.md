@@ -665,12 +665,22 @@ pub trait ScanController: Send + Sync {
   - 直接用仓库里的 `web/` 当 `SONUS_WEB_DIR` 时，用旁边的 `assets/`。但只有里面有 `icon.svg`（确实是图标文件夹）才用，免得把旁边别的 `assets/` 也放出去。
 - **只伺服这些类型**：`html js css json svg png ico` 和字体。`vendor/` 里的 `README.md`、`.ts`、`VERSION` 等不对外。
 - **没有斜杠的基础路径**：`{base_path}`（例如 `/music`）302 跳到 `{base_path}/`。
+- **CSP 加了 `form-action 'self'`**：表单只能提交回本源。HSTS 不由网关发，交给前面的反向代理（HTTPS 本来就在那里）。
 - **frame-ancestors 跟着 `HTTPHeaders.FrameOptions`**：`SAMEORIGIN` 对应 `'self'`，其他一律 `'none'`（包括浏览器不认的 `ALLOW-FROM`）。这样两个头不会互相打架，也不会比文档的规定更松。
 - **退役开关也看规整后的路径**：除了 `/api`、`/app` 原样的写法，还会解码、合并 `//`、处理 `.` 和 `..` 再判断一次。所以 `//api/user`、`/%61pi/user`、`/rest/../api/song` 也挡住。Navidrome 的路由本来按原样匹配，这只是多一层保险。
-- **启动时报错退出**：
-  - `SONUS_WEB_DIR` 指的文件夹里没有 `index.html`；
-  - `SONUS_RETIRE_LEGACY_UI=true`，但没有网页可伺服。否则 `/app/` 会把浏览器送到 Navidrome 的 `/`，又被送回 `/app/`，来回跳。
-- **批准链接**：`verificationPath` 从 6d 起是 `{base_path}/#/device?code=…`（决定 2）。没伺服网页时（例如开发时直接 `cargo run`），Navidrome 把 `/` 跳到 `/app/`，浏览器保留 `#/device`，落到旧界面的批准页，所以照样能用。
+- **`SONUS_WEB_DIR` 设错时照常启动，只记错误（2026-12-02 主人定，「照常启动只记错」）**：
+  - 开关关着时，`SONUS_WEB_DIR` 指的文件夹不存在或没有 `index.html`，启动时在日志里写清楚错误，服务器照常运行。
+  - `/rest`、`/auth`、`/sonus/v1`、Connect、播放库和旧界面 `/app/` 都照常；新网页的路径一律回 404，写着「Web client not available」。
+  - 开关开着而没有网页可伺服时，仍然拒绝启动：否则 `/app/` 会把浏览器送到 Navidrome 的 `/`，又被送回 `/app/`，来回跳。
+- **批准链接**：
+  - 伺服新网页时，`verificationPath` 是 `{base_path}/#/device?code=…`（决定 2）。
+  - 没有伺服时（没设 `SONUS_WEB_DIR` 且镜像里没有，或者设错了），仍是旧界面的 `{base_path}/app/#/device?code=…`，批准照样能用。
+  - 新网页的登录页拼这个链接时，不再把基础路径加两次（以前在 `BaseURL=/music` 下会变成 `/music/music/#/device…`）。
+- **同源的影响（交给退役前的独立安全审查）**：
+  - `/` 的新网页和 `/app/` 的旧界面是同一个源，Navidrome 的 `/share/…` 页面也是。
+  - 所以其中任何一个页面上的脚本，都能读到另一个的 localStorage：新网页的 `sonus.login`（能用的 Subsonic token+salt 或 API 密钥），旧界面的管理员令牌。
+  - 6d 之前，新网页在另一个源上，没有这个问题。新网页的 CSP 只管 `web.rs` 发出的页面，管不到旧界面和分享页。
+  - 打开退役开关就去掉了旧界面这一头。`/share` 不在开关里，仍转给 Navidrome。它的页面在 `/app` 没有之后还能不能完整打开，这里没有实际试过。
 - **测试**：
   - `server/tests/web.rs`（路径、缓存头、安全头、退役开关）；
   - `tools/contract/web-served.test.mjs`：在冻结的 Go 前面真的跑起来，用无头浏览器在同源下登录、播放、进管理区，确认没有 CSP 拦截；

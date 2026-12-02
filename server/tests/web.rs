@@ -88,6 +88,7 @@ async fn the_page_and_its_files_with_their_caching_and_security_headers() {
         "script-src 'self'",
         "object-src 'none'",
         "base-uri 'self'",
+        "form-action 'self'",
         "frame-ancestors 'none'",
         "connect-src 'self' ws: wss: https:",
         "media-src 'self' blob: https:",
@@ -256,6 +257,64 @@ async fn an_assets_folder_beside_that_is_not_the_icons_is_not_served() {
     std::fs::write(dir.parent().unwrap().join("assets").join("icon.svg"), "<svg/>").unwrap();
     let (gw, _) = served(&dir, "", "DENY", false).await;
     assert_eq!(ask(gw, Method::GET, "/assets/icon-32.png", &[]).await.0, StatusCode::OK);
+    std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+}
+
+#[tokio::test]
+async fn a_wrong_web_folder_is_logged_and_the_server_runs_on_without_it() {
+    // the owner's decision (2026-12-02): the web client's paths say it is not available, everything else as before
+    let dir = folder(false);
+    let nowhere = dir.join("nowhere");
+    let (web, problem) = sonus_server::web::from_settings(Some(nowhere.clone()), "", "DENY", false).unwrap();
+    let web = web.unwrap();
+    assert!(!web.available());
+    assert!(problem.unwrap().contains("nowhere"), "what is logged names the folder");
+    let (nd, seen) = navidrome().await;
+    let (gw, _) = gateway_with(nd, GatewaySetup::default(), move |g| g.set_web(web)).await;
+    for path in ["/", "/config.js", "/src/app.js", "/assets/icon-32.png"] {
+        let (status, headers, body) = ask(gw, Method::GET, path, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(body.starts_with("Web client not available"), "{path}: {body}");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+    for path in ["/app/", "/api/user", "/rest/ping"] {
+        assert_eq!(ask(gw, Method::GET, path, &[]).await.2, "from navidrome", "{path}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    // a folder without the page: the same
+    std::fs::remove_file(dir.join("index.html")).unwrap();
+    let (web, problem) = sonus_server::web::from_settings(Some(dir.clone()), "", "DENY", false).unwrap();
+    assert!(!web.unwrap().available() && problem.unwrap().contains("no index.html"));
+    std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+}
+
+#[test]
+fn the_switch_without_a_web_client_stops_the_server() {
+    // `/app/` would send browsers to Navidrome's `/`, which sends them back: no start
+    let dir = folder(false);
+    let err = sonus_server::web::from_settings(Some(dir.join("nowhere")), "", "DENY", true).unwrap_err();
+    assert!(err.contains("SONUS_RETIRE_LEGACY_UI"), "{err}");
+    let err = sonus_server::web::from_settings(None, "", "DENY", true).unwrap_err();
+    assert!(err.contains("SONUS_RETIRE_LEGACY_UI"), "{err}");
+    // with the web client: on
+    let (web, problem) = sonus_server::web::from_settings(Some(dir.clone()), "", "DENY", true).unwrap();
+    assert!(web.unwrap().retired() && problem.is_none());
+    // and without the switch, no folder at all: the APIs only
+    let (web, problem) = sonus_server::web::from_settings(None, "", "DENY", false).unwrap();
+    assert!(web.is_none() && problem.is_none());
+    std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+}
+
+#[tokio::test]
+async fn under_a_base_path_with_the_old_interface_kept() {
+    let dir = folder(false);
+    let (gw, seen) = served(&dir, "/music", "DENY", false).await;
+    assert_eq!(ask(gw, Method::GET, "/music/", &[]).await.2, "<!doctype html><title>Sonus</title>");
+    assert_eq!(ask(gw, Method::GET, "/music/config.js", &[]).await.2, "window.SONUS_CONFIG = { server: 'same-origin', base: \"/music\" };\n");
+    for path in ["/music/app/", "/music/app/assets/x.js", "/music/api/user", "/music/rest/ping", "/music/share/x", "/"] {
+        assert_eq!(ask(gw, Method::GET, path, &[]).await.2, "from navidrome", "{path}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 6);
     std::fs::remove_dir_all(dir.parent().unwrap()).ok();
 }
 

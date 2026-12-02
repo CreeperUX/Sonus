@@ -130,6 +130,32 @@ test('the web client served by the Rust server: its files and headers, a real br
     assert.equal(await page.evaluate(() => window.__ran), undefined, 'an inline script ran');
   });
 
+  await t.test('under a BaseURL (/music): the page and config.js there, Navidrome\'s paths as before, and the browser sign-in\'s link not doubling it', async () => {
+    const music = await startGatewayOnGolden({ env: { ND_SONUS_TWOFACTOR: 'off', SONUS_WEB_DIR: WEB, ND_BASEURL: '/music' } });
+    t.after(() => music.stop());
+    const m = music.url;
+    const bare = await fetch(`${m}/music`, { redirect: 'manual' });
+    assert.deepEqual([bare.status, bare.headers.get('location')], [302, '/music/']);
+    assert.equal((await fetch(`${m}/music/`)).status, 200);
+    assert.equal(await (await fetch(`${m}/music/config.js`)).text(), "window.SONUS_CONFIG = { server: 'same-origin', base: \"/music\" };\n");
+    assert.equal((await fetch(`${m}/music/assets/icon-32.png`)).status, 200);
+    const old = await fetch(`${m}/music/app/`);
+    assert.equal(old.status, 200, 'Navidrome\'s interface under the base path');
+    assert.match(await old.text(), /Navidrome/i);
+    assert.equal((await (await fetch(`${m}/music/rest/ping?${signedIn}`)).json())['subsonic-response'].status, 'ok');
+    // the sign-in page on its own origin and base path: the browser sign-in's link is the approval page, once
+    const { chromium } = loadPlaywright();
+    const browser = await chromium.launch({ channel: 'msedge' });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.goto(`${m}/music/`);
+    await page.locator('.cm-login').waitFor();
+    await page.getByRole('button', { name: '在浏览器中登录' }).click();
+    const link = page.locator('a.cm-linkbtn');
+    await link.waitFor();
+    assert.match(await link.getAttribute('href'), new RegExp(`^${m.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/music/#/device\\?code=[A-Z]{4}-[A-Z]{4}$`));
+  });
+
   await t.test('retired: /api and /app never reach Navidrome, /app/ goes to the new page, /rest works, the pages are told', async () => {
     const retired = await startGatewayOnGolden({ env: { ND_SONUS_TWOFACTOR: 'off', SONUS_WEB_DIR: WEB, SONUS_RETIRE_LEGACY_UI: 'true' } });
     t.after(() => retired.stop());

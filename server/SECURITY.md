@@ -831,6 +831,10 @@ selective scans go through the same guard; `Scanner.PurgeMissing` deletes missin
 `src/web.rs` (docs/sonus-admin.md 7 and 8, phase 6 step 4). The web client is served on the server's own origin from
 `SONUS_WEB_DIR` (the image's `/app/web`); Navidrome's own interface stays at `/app/` until `SONUS_RETIRE_LEGACY_UI`.
 
+- **A wrong `SONUS_WEB_DIR` does not stop the server** (the owner's decision, 2026-12-02). A folder that is not
+  there or has no `index.html` is logged at start, and the web client's paths answer `404` ("Web client not
+  available"); `/rest`, `/auth`, `/sonus/v1`, Connect, the playback library and `/app/` go on. With the switch below on,
+  the server does not start without the web client.
 - **Only these paths, and only files.** `{BaseURL}/`, `/index.html`, `/config.js` (made here) and the files under
   `/src/`, `/vendor/` and `/assets/`; GET and HEAD only (`405`). Every other path is untouched: it goes where it went
   before (Navidrome, `/auth`, `/sonus/v1`, Connect). A file's path is plain pieces only (letters, digits, `-`, `_`, `.`;
@@ -844,13 +848,22 @@ selective scans go through the same guard; `Scanner.PurgeMissing` deletes missin
   images from the origin, `data:` and `blob:`; audio and fetches also over `https:` (the R2 mirror's redirects),
   WebSockets (`ws:`, `wss:`: Sonus Connect); no plugins (`object-src 'none'`), `base-uri 'self'`, and
   `frame-ancestors 'self'` for `SAMEORIGIN`, `'none'` for anything else (an `ALLOW-FROM`, which browsers ignore,
-  frames nowhere). `config.js` is `no-store`, the rest `no-cache` with an ETag, so a
-  browser never runs a mix of two versions' modules. The page keeps its session in memory (api/sonus.js), never in a
-  cookie or the address, as before.
+  frames nowhere), and `form-action 'self'`. HSTS is not sent: HTTPS, and its `Strict-Transport-Security`, are the
+  reverse proxy's in front (the gateway itself speaks plain HTTP unless `TLSCert`/`TLSKey` are set). `config.js` is `no-store`, the rest `no-cache` with an ETag, so a
+  browser never runs a mix of two versions' modules. The page keeps its web session in memory (api/sonus.js), never in a
+  cookie or the address, as before; its Subsonic sign-in (`sonus.login`: a token and salt, or an API key) is in
+  `localStorage`, as it always was, which the next point is about.
+- **One origin with the old interface, while it is served.** `/` (this web client), `/app/` (Navidrome's interface)
+  and Navidrome's `/share/…` pages are one origin. Script running on any of them can read the others' `localStorage`:
+  this client's `sonus.login` (a working Subsonic token and salt, or an API key) and the old interface's admin token.
+  Before phase 6 step 4 this client lived on an origin of its own. The policy above covers only what `web.rs` serves,
+  not Navidrome's pages. `SONUS_RETIRE_LEGACY_UI` takes `/app/` off the origin; `/share` is not part of the switch and
+  still goes to Navidrome (whether its page still loads all it needs once `/app` is gone has not been tried here). This
+  is for the independent security review before the switch is turned on.
 - **`config.js`** carries the base path only (`BaseURL`, the owner's setting), JSON-escaped; no secret, nothing from a
   request.
-- **The browser sign-in's link** (`verificationPath`) is now `{BaseURL}/#/device?code=…`, the web client's approval
-  page (decision 2). Nothing else changed in that flow; the page asks for the account password and a code as the old
+- **The browser sign-in's link** (`verificationPath`) is `{BaseURL}/#/device?code=…`, the web client's approval
+  page (decision 2), while the web client is served; without it, the old interface's `{BaseURL}/app/#/device?code=…`. Nothing else changed in that flow; the page asks for the account password and a code as the old
   one did.
 - **`SONUS_RETIRE_LEGACY_UI=true`** takes Navidrome's interface and its REST API off the network: `{BaseURL}/api` and
   everything under it answers `404` here, whatever the method, and never reaches Navidrome (so its `/api` sign-in, its

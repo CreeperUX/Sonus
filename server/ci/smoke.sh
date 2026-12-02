@@ -162,3 +162,23 @@ for i in $(seq 1 30); do
   sleep 1
 done
 test -n "$HAS_LOUD"
+
+# The switch that retires Navidrome's own interface (docs/sonus-admin.md 8), in a second container on an empty data
+# folder: /api answers 404 from the gateway, /app/ goes to the new page, Subsonic and the page are as before
+mkdir -p "$WORK/retired"
+chmod 777 "$WORK/retired"
+RID=$(docker run -d --rm -p 127.0.0.1:14534:4533 -v "$WORK/retired:/data" \
+  -e ND_DATAFOLDER=/data -e ND_SONUS_TWOFACTOR=off -e ND_ENABLEINSIGHTSCOLLECTOR=false -e SONUS_RETIRE_LEGACY_UI=true \
+  "$IMAGE")
+trap 'cleanup; docker logs "$RID" 2>/dev/null | tail -20 || true; docker rm -f "$RID" >/dev/null 2>&1 || true' EXIT
+UP=0
+for i in $(seq 1 60); do
+  if [ "$($C -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:14534/ping' || true)" = "200" ]; then UP=1; break; fi
+  sleep 1
+done
+test "$UP" -eq 1
+$C -s "http://127.0.0.1:14534/api/user" | jq -e '.code == "not_found" and .error == "Legacy API retired"' >/dev/null
+test "$($C -s -o /dev/null -w '%{http_code} %{redirect_url}' 'http://127.0.0.1:14534/app/')" = "302 http://127.0.0.1:14534/"
+test "$($C -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:14534/')" = "200"
+$C -sf "http://127.0.0.1:14534/sonus/v1/bootstrap" | jq -e '.legacyRetired == true' >/dev/null
+echo "The old interface is retired with the switch on"

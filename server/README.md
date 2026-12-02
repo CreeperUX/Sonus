@@ -67,7 +67,7 @@ The gateway reads Navidrome's settings as Navidrome reads them, so a container k
 | `SONUS_NAVIDROME_PORT` | `4534` | its port, on 127.0.0.1 |
 | `SONUS_NAVIDROME_URL` | none | an `http://` Navidrome (or demo server) to proxy instead of running one; nothing is checked here then |
 | `SONUS_LOG` | `info` | log filter (`debug`: one line per request, the path only: queries carry credentials) |
-| `SONUS_WEB_DIR` | `/app/web` when it holds `index.html` | the web client served at `/` ([below](#the-web-client-)); a folder without `index.html` stops the server. None and no `/app/web`: the APIs only |
+| `SONUS_WEB_DIR` | `/app/web` when it holds `index.html` | the web client served at `/` ([below](#the-web-client-)). A folder that is not there or has no `index.html` is logged and the server runs on without it (its paths answer 404 "Web client not available"). None and no `/app/web`: the APIs only |
 | `SONUS_RETIRE_LEGACY_UI` | `false` | `true`: Navidrome's own interface (`/app`) and its `/api` are no longer reached ([below](#the-web-client-)); needs the web client served. Back with `false` and a restart: it changes no data |
 
 The gateway's own settings (`SONUS_*`) come from the environment only. Only TOML config files are read (the roadmap
@@ -907,12 +907,14 @@ The web client (`web/`, docs/sonus-admin.md 7 and 8) is served here, on the serv
 - **Headers** on every answer here: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options`
   as `HTTPHeaders.FrameOptions` (default `DENY`), and `Content-Security-Policy: default-src 'self'; script-src 'self';
   style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: https:; connect-src 'self' ws:
-  wss: https:; object-src 'none'; base-uri 'self'` with `frame-ancestors 'self'` when the frame option is
+  wss: https:; object-src 'none'; base-uri 'self'; form-action 'self'` with `frame-ancestors 'self'` when the frame option is
   `SAMEORIGIN` and `'none'` otherwise (`DENY`, an `ALLOW-FROM` browsers ignore, anything else). Audio and connections over `https:` are the R2 mirror's redirects; WebSockets are
   Sonus Connect.
 - **The browser sign-in** (`/auth/device/start`) sends apps to `{BaseURL}/#/device?code=…`, the web client's approval
-  page. With no web client served, Navidrome answers `/` with a redirect to `/app/`, which keeps `#/device`: the old
-  page then.
+  page, while it is served; without it, to the old interface's `{BaseURL}/app/#/device?code=…`.
+- **One origin.** While `/app/` is served, the web client, Navidrome's interface and its `/share/…` pages share an
+  origin, so each could read the others' `localStorage` (`SECURITY.md`); the switch below removes `/app/`. `/share`
+  stays Navidrome's. HTTPS and HSTS are the reverse proxy's.
 - **`SONUS_RETIRE_LEGACY_UI=true`**: `{BaseURL}/api` and below answer `404` (`{"error":"Legacy API retired",
   "code":"not_found"}`); `{BaseURL}/app` and `/app/` go to `{BaseURL}/` (`302`, for bookmarks); anything else under
   `/app/` is `404`. The path is also read decoded, with `//`, `.` and `..` resolved (`//api/user`, `/%61pi/user`,

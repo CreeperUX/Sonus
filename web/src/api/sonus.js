@@ -191,6 +191,14 @@ export function createAuthApi(server) {
   };
 }
 
+/**
+ * The approval page's address for a browser sign-in: the server's `verificationPath` carries the server's base path
+ * already (`/music/#/device?code=…`), so it replaces the address's path instead of being added to it.
+ */
+export function approvalUrl(server, verificationPath) {
+  return new URL(verificationPath, `${normalizeBase(server)}/`).href;
+}
+
 function queryString(params) {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(params ?? {})) {
