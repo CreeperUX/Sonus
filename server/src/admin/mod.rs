@@ -1245,6 +1245,8 @@ impl Admin {
                 _ => return err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"),
             }
         }
+        // a library's root alone is the whole library, as when this went through Navidrome's startScan
+        let targets = crate::scan::whole_library_when_root(targets);
         let count = targets.len();
         let request = ScanRequest { kind: if full { ScanKind::Full } else { ScanKind::Quick }, targets, requested_by: Some(actor.user_name.clone()) };
         match scan.start(request).await {

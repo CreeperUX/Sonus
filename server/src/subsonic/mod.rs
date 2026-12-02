@@ -189,6 +189,9 @@ pub enum Outcome {
     /// Signed with a web session (`jwt`), the required parameters there: Navidrome's to check, with the parameters as
     /// read (the form's included) for a method answered here instead (the scan methods with the Rust scanner).
     Session { body: Body, params: Params },
+    /// Signed in, but under a name no header can carry: Navidrome's to check again, as the request came; `who` and
+    /// `params` for a method answered here instead (the scan methods with the Rust scanner).
+    Unheaderable { body: Body, who: SignedIn, params: Params },
     /// Signed in: on to Navidrome as `user`, with this target and body (the credentials removed). `who` and `params`
     /// are for the methods answered here instead (library/mod.rs).
     SignedIn { path_and_query: String, body: Body, content_length: Option<usize>, user: HeaderValue, who: SignedIn, params: Params },
@@ -250,7 +253,7 @@ impl Subsonic {
         let name = if by_key { user.user_name.as_bytes() } else { params.get("u") };
         let Some(user_header) = header_value(name) else {
             // a name no header can carry: Navidrome checks the credentials itself, as before
-            return Outcome::Untouched(body);
+            return Outcome::Unheaderable { body, who: user, params };
         };
         let query = params::without(raw_query, &CREDENTIALS);
         let mut path_and_query = path.to_string();
@@ -333,6 +336,13 @@ impl Subsonic {
             return Err(Box::new(self.error_response(&format, headers, respond::MISSING_PARAMETER, &format!("missing parameter: '{missing}'"))));
         }
         Ok(params)
+    }
+
+    /// Error 0, Go's answer to a request whose query or form its parser refuses (`postFormToQueryParams`), for a
+    /// method answered here whatever comes (the scan methods with the Rust scanner).
+    pub fn unreadable(&self, query: Option<&str>, headers: &HeaderMap) -> Response<Body> {
+        let format = Params::parse(query.unwrap_or("").as_bytes(), None).map(|p| Format::of(p.get("f"), p.get("callback"))).unwrap_or(Format::Xml);
+        self.error_response(&format, headers, respond::GENERIC, "invalid request: the query or form cannot be read")
     }
 
     /// A web session's sign-in (`jwt`) for a method answered here, under the same limit as a password's (Navidrome's

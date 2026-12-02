@@ -1463,6 +1463,13 @@ async fn scans_are_started_and_watched_through_navidromes_subsonic_methods() {
     let (path, _) = w.scanner.calls_to("startScan").last().cloned().unwrap();
     assert!(path.contains("fullScan=true") && path.contains("target=1%3AThe%20Artist%2FFirst%20%26%20Co"), "{path}");
 
+    // a library's root alone is the whole library (Go's startScan special case, applied before scan control)
+    w.scanner.scanning.store(false, Ordering::SeqCst);
+    let (status, _, _) = w.call(Method::POST, "/scan", Some(json!({ "targets": [{ "libraryId": 1 }] })), &root).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (path, _) = w.scanner.calls_to("startScan").last().cloned().unwrap();
+    assert!(!path.contains("target="), "a whole scan, not a selective one: {path}");
+
     // two at once: one starts, the other is told one runs
     w.scanner.scanning.store(false, Ordering::SeqCst);
     let (a, b) = tokio::join!(w.call(Method::POST, "/scan", Some(json!({})), &root), w.call(Method::POST, "/scan", Some(json!({})), &root));

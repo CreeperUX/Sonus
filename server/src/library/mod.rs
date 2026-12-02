@@ -346,6 +346,20 @@ impl Library {
         self.scan_answer(user, params.get("u"), client, method, http_method, params, headers).await
     }
 
+    /// A scan method signed in under a name no header can carry (the Subsonic check signed it in), while scan control is
+    /// the Rust scanner's: answered here as that user, the player under the name as the request gives it.
+    pub async fn scan_signed_in(
+        &self,
+        user: SignedIn,
+        client: std::net::IpAddr,
+        method: &'static str,
+        http_method: &str,
+        params: &Params,
+        headers: &HeaderMap,
+    ) -> Response<Body> {
+        self.scan_answer(Some(user), params.get("u"), client, method, http_method, params, headers).await
+    }
+
     /// A scan method in a trusted proxy's name (`user_header`, which Navidrome would believe), while scan control is
     /// the Rust scanner's: answered here as that user; one the database does not have is error 40 (Navidrome would
     /// make the user, which is Navidrome's to do on a request it answers).

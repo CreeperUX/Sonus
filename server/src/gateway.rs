@@ -31,7 +31,6 @@ use crate::auth::{self, Auth};
 use crate::connect::{self, Connect};
 use crate::library::{self, Library};
 use crate::routes::{self, Local};
-use crate::subsonic::params::Params;
 use crate::subsonic::{self, Subsonic};
 use crate::trust::{TrustList, client_ip};
 use crate::web::Web;
@@ -311,13 +310,16 @@ impl Gateway {
                         let Some(library) = self.inner.library.get() else { return starting() };
                         return library.scan_by_session(subsonic, client, subsonic_method, parts.method.as_str(), &params, &headers).await;
                     }
-                    // a name no header can carry, or a query Go's parser refuses: answered here as well (40)
-                    subsonic::Outcome::Untouched(_) if settings.rust_scanner && library::scanning::METHODS.contains(&subsonic_method) => {
+                    // signed in under a name no header can carry: answered here as that user
+                    subsonic::Outcome::Unheaderable { who, params, .. } if settings.rust_scanner && library::scanning::METHODS.contains(&subsonic_method) => {
                         let Some(library) = self.inner.library.get() else { return starting() };
-                        let params = Params::parse(parts.uri.query().unwrap_or("").as_bytes(), None).unwrap_or_default();
-                        return library.scan_by_session(subsonic, client, subsonic_method, parts.method.as_str(), &params, &headers).await;
+                        return library.scan_signed_in(who, client, subsonic_method, parts.method.as_str(), &params, &headers).await;
                     }
-                    subsonic::Outcome::Untouched(body) | subsonic::Outcome::Session { body, .. } => body,
+                    // a query or form Go's parser refuses (or a form over its limit): Go's error 0, never Navidrome
+                    subsonic::Outcome::Untouched(_) if settings.rust_scanner && library::scanning::METHODS.contains(&subsonic_method) => {
+                        return subsonic.unreadable(parts.uri.query(), &headers);
+                    }
+                    subsonic::Outcome::Untouched(body) | subsonic::Outcome::Session { body, .. } | subsonic::Outcome::Unheaderable { body, .. } => body,
                     subsonic::Outcome::SignedIn { path_and_query: stripped, body, content_length, user: signed_in, who, params } => {
                         // the library's reads are answered here (library/mod.rs), unless it leaves one to Navidrome
                         if let Some(library) =

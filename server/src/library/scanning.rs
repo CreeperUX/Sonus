@@ -41,7 +41,7 @@ pub async fn start(scan: &Arc<dyn ScanController>, params: &Params, is_admin: bo
         }
         // Go's special case: the root of the database's only library is the whole library (`ScanAll`, not selective);
         // scan control has exactly one library (any other number it refuses)
-        if targets.len() == 1 && targets[0].folder_path.is_empty() { Vec::new() } else { targets }
+        crate::scan::whole_library_when_root(targets)
     };
     let request = ScanRequest { kind: if full { ScanKind::Full } else { ScanKind::Quick }, targets, requested_by: Some(user_name.to_string()) };
     match scan.start(request).await {
