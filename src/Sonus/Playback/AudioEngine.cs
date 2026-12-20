@@ -18,7 +18,11 @@ public sealed record EngineItem(
     string? CoverUrl,
     double StartAt = 0,
     int TimeOffsetSeconds = 0,
-    double? DurationHint = null);
+    double? DurationHint = null)
+{
+    // A reload uses a record copy, so the origin-only decision follows this play through seeks and promotion.
+    internal MediaMirror Mirror { get; } = new();
+}
 
 /// <summary>An audio output the computer has.</summary>
 public sealed record OutputDevice(string Id, string Name, bool IsDefault);

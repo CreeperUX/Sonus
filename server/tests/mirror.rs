@@ -23,6 +23,7 @@ use sonus_server::mirror::sigv4::Signer;
 use sonus_server::mirror::sync::{self, Counts, Round, Worker};
 use sonus_server::mirror::throttle::{Hours, Rate};
 use sonus_server::mirror::{Health, Mirror, cli, ledger, manifest};
+use sonus_server::renditions::{Renditions, Tier, ledger as playback, rendition_path};
 
 static WORLDS: AtomicUsize = AtomicUsize::new(0);
 const COVER: &str = "abcdef0123456789abcdef0123456789";
@@ -74,6 +75,7 @@ impl World {
             ledger: ledger.clone(),
             db,
             data_folder: data,
+            renditions: None,
             rate: Arc::new(Rate::new(0)),
             hours,
             daily_upload: daily,
@@ -94,6 +96,23 @@ impl World {
                 (id, name, Path::new(name).extension().unwrap().to_str().unwrap(), body.len() as i64),
             )
             .unwrap();
+    }
+
+    fn enable_playback(&mut self) -> Arc<Renditions> {
+        let r = Arc::new(Renditions::new(Arc::new(playback::Ledger::in_memory()), self.dir.join("custom-playback")));
+        Arc::get_mut(&mut self.worker).unwrap().renditions = Some(r.clone());
+        r
+    }
+
+    fn ready(&self, id: &str, song: &str, tier: Tier, body: &[u8], mtime: u64) -> PathBuf {
+        let r = self.worker.renditions.as_ref().unwrap();
+        let version = Stamp::of(&self.music.join(song)).unwrap().version();
+        let path = rendition_path(&r.dir, id, &version, tier).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write(&path, body, mtime);
+        r.ledger.apply(&[playback::Change::Add { song_id: id.into(), version: version.clone(), tier, album_id: "al".into() }]).unwrap();
+        r.ledger.mark_ready(id, &version, tier, 48000, 0, 2, 480000, body.len() as u64, 100).unwrap();
+        path
     }
 
     fn cover(&self, body: &[u8]) {
@@ -202,6 +221,155 @@ async fn the_library_goes_up_and_stays_in_step() {
     assert!(w.fake.object(&k2).is_some());
     assert!(w.fake.object(&k1_new).is_none());
     assert!(w.fake.object(&format!("a/{COVER}")).is_some(), "the cover is still the album's");
+}
+
+#[tokio::test]
+async fn high_opus_uses_the_same_private_upload_queue_and_daily_checks_as_backups() {
+    let mut w = World::new(night(), 8).await;
+    let playback = w.enable_playback();
+    w.song("s1", "one.flac", b"original", 100);
+    let source = Stamp::of(&w.music.join("one.flac")).unwrap().version();
+    for tier in Tier::ALL {
+        w.ready("s1", "one.flac", tier, b"OggS-high", 200);
+    }
+    let path = rendition_path(&playback.dir, "s1", &source, Tier::High).unwrap();
+    let key = format!("high/s1/{source}/{}", Stamp::of(&path).unwrap().version());
+    sync::check_health(&w.worker.s3, &w.worker.health).await;
+    assert_eq!(w.worker.reconcile().await.unwrap().added, 2, "only the original and high");
+    assert_eq!(w.upload().await, Round::Capped);
+    assert_eq!(w.state(&w.key("s1", "one.flac")), Some(State::Uploaded));
+    assert_eq!(w.state(&key), Some(State::Pending));
+    w.later(DAY);
+    w.at(12);
+    assert_eq!(w.upload().await, Round::Hours);
+    w.at(2);
+    assert_eq!(w.upload().await, Round::Done);
+    let stored = w.fake.object(&key).unwrap();
+    assert_eq!(&stored.body[..], b"OggS-high");
+    assert_eq!(stored.content_type, "audio/ogg");
+    assert_eq!(stored.cache_control, "private, max-age=31536000, immutable");
+    assert_eq!(w.ledger.day_bytes("2026-11-27").unwrap(), 9);
+    assert_eq!(w.worker.reconcile().await.unwrap(), Counts::default());
+    w.ledger.apply(&[ledger::Change::Forget { key: key.clone() }]).unwrap();
+    w.worker.reconcile().await.unwrap();
+    w.worker.check_bucket().await.unwrap();
+    assert_eq!(w.state(&key), Some(State::Uploaded), "adopted after ledger loss");
+    w.fake.remove(&key);
+    w.worker.check_bucket().await.unwrap();
+    assert_eq!(w.state(&key), Some(State::Pending));
+    w.later(DAY);
+    assert_eq!(w.upload().await, Round::Done);
+    assert_eq!(w.state(&key), Some(State::Uploaded));
+}
+
+#[tokio::test]
+async fn high_tracks_both_versions_and_waits_for_replacements() {
+    let mut w = World::new(None, 0).await;
+    let r = w.enable_playback();
+    w.song("s1", "one.mp3", b"source", 100);
+    let source = Stamp::of(&w.music.join("one.mp3")).unwrap().version();
+    let path = w.ready("s1", "one.mp3", Tier::High, b"first", 200);
+    let first = format!("high/s1/{source}/{}", Stamp::of(&path).unwrap().version());
+    sync::check_health(&w.worker.s3, &w.worker.health).await;
+    w.worker.reconcile().await.unwrap();
+    r.ledger.apply(&[playback::Change::KeepPending { song_id: "s1".into(), version: source.clone(), tier: Tier::High }]).unwrap();
+    assert_eq!(w.upload().await, Round::Done);
+    assert!(w.fake.object(&first).is_none(), "stopped being ready while waiting");
+    w.worker.reconcile().await.unwrap();
+    assert_eq!(w.state(&first), None);
+    r.ledger.mark_ready("s1", &source, Tier::High, 48000, 0, 2, 480000, 50, 101).unwrap();
+    assert_eq!(w.worker.reconcile().await.unwrap().added, 0, "truncated");
+    r.ledger.mark_ready("s1", &source, Tier::High, 48000, 0, 2, 480000, 5, 102).unwrap();
+    w.worker.reconcile().await.unwrap();
+    w.upload().await;
+    assert_eq!(w.state(&first), Some(State::Uploaded));
+
+    // Regenerated in place, same size, same source version.
+    write(&path, b"other", 201);
+    let second = format!("high/s1/{source}/{}", Stamp::of(&path).unwrap().version());
+    assert_eq!(w.worker.reconcile().await.unwrap(), Counts { added: 1, kept: 0, gone: 1 });
+    w.later(8 * DAY);
+    w.worker.delete_due().await;
+    assert!(w.fake.object(&first).is_some(), "wait for the new upload");
+    w.upload().await;
+    w.worker.delete_due().await;
+    assert!(w.fake.object(&first).is_none());
+    assert_eq!(&w.fake.object(&second).unwrap().body[..], b"other");
+
+    // The source changes after the third copy is queued. Neither the old ready row nor the queued file suffices.
+    write(&path, b"third", 202);
+    let third = format!("high/s1/{source}/{}", Stamp::of(&path).unwrap().version());
+    w.worker.reconcile().await.unwrap();
+    write(&w.music.join("one.mp3"), b"new source", 300);
+    w.upload().await;
+    assert!(w.fake.object(&third).is_none());
+    w.worker.reconcile().await.unwrap();
+    assert_eq!(w.state(&third), None);
+    w.upload().await;
+    assert_eq!(w.state(&w.key("s1", "one.mp3")), Some(State::Uploaded), "backups continue");
+    w.later(8 * DAY);
+    w.worker.delete_due().await;
+    assert!(w.fake.object(&second).is_some(), "wait even before generation");
+    w.ready("s1", "one.mp3", Tier::High, b"fresh", 201);
+    w.worker.reconcile().await.unwrap();
+    w.upload().await;
+    w.worker.delete_due().await;
+    assert!(w.fake.object(&second).is_none());
+    let rows = w.ledger.rows(Kind::High).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(&w.fake.object(&rows[0].key).unwrap().body[..], b"fresh");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn high_uploads_do_not_follow_replaced_files_or_shards() {
+    use std::os::unix::fs::symlink;
+    let mut w = World::new(None, 0).await;
+    w.enable_playback();
+    w.song("s1", "one.mp3", b"source", 100);
+    let path = w.ready("s1", "one.mp3", Tier::High, b"ready", 200);
+    sync::check_health(&w.worker.s3, &w.worker.health).await;
+    w.worker.reconcile().await.unwrap();
+    let outside = w.dir.join("outside");
+    write(&outside, b"other", 200);
+    std::fs::remove_file(&path).unwrap();
+    symlink(&outside, &path).unwrap();
+    w.upload().await;
+    assert!(w.fake.keys().iter().all(|k| !k.starts_with("high/")));
+    std::fs::remove_file(&path).unwrap();
+    write(&path, b"ready", 200);
+    let shard = path.parent().unwrap();
+    let moved = w.dir.join("moved");
+    std::fs::rename(shard, &moved).unwrap();
+    symlink(&moved, shard).unwrap();
+    w.worker.reconcile().await.unwrap();
+    assert!(w.ledger.rows(Kind::High).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn high_cleanup_only_owns_its_exact_keys_and_only_while_playback_runs() {
+    let mut w = World::new(None, 0).await;
+    let key = "high/s-1/0123456789abcdef/0123456789abcdef";
+    let foreign = ["high/notes", "high/../0123456789abcdef/0123456789abcdef", "high/s-1/0123456789abcdef/0123456789abcdef.bak"];
+    for k in foreign.into_iter().chain([key]) {
+        w.fake.put(k, b"untracked");
+    }
+    w.worker.check_bucket().await.unwrap();
+    assert_eq!(w.state(key), None, "do not adopt or queue for deletion when playback is off");
+    w.enable_playback();
+    w.worker.check_bucket().await.unwrap();
+    assert_eq!(w.state(key), Some(State::Deleting));
+    w.later(8 * DAY);
+    Arc::get_mut(&mut w.worker).unwrap().renditions = None;
+    w.worker.reconcile().await.unwrap();
+    w.worker.delete_due().await;
+    assert!(w.fake.object(key).is_some(), "even earlier deletions must pause");
+    w.enable_playback();
+    w.worker.delete_due().await;
+    assert!(w.fake.object(key).is_none());
+    for k in foreign {
+        assert!(w.fake.object(k).is_some());
+    }
 }
 
 #[tokio::test]
@@ -376,10 +544,12 @@ async fn a_ledger_lost_adopts_what_the_bucket_has_and_uploads_nothing_again() {
 #[tokio::test]
 async fn deletions_wait_for_the_owner_when_much_of_the_library_goes_at_once() {
     common::logs::capture();
-    let w = World::new(None, 0).await;
+    let mut w = World::new(None, 0).await;
+    w.enable_playback();
     for n in 0..30 {
         w.song(&format!("s{n}"), &format!("{n}.mp3"), format!("song {n}").as_bytes(), 1_700_000_000);
     }
+    w.ready("s1", "1.mp3", Tier::High, b"high", 1_700_000_001);
     sync::check_health(&w.worker.s3, &w.worker.health).await;
     w.worker.reconcile().await.unwrap();
     assert_eq!(w.upload().await, Round::Done);
@@ -395,10 +565,11 @@ async fn deletions_wait_for_the_owner_when_much_of_the_library_goes_at_once() {
 
     // the disk not mounted: every file gone at once, and for longer than the grace time: nothing is deleted
     w.conn.execute("UPDATE media_file SET missing = 1", []).unwrap();
-    assert_eq!(w.worker.reconcile().await.unwrap().gone, 29);
+    assert_eq!(w.worker.reconcile().await.unwrap().gone, 30);
     w.later(30 * DAY);
     w.worker.delete_due().await;
     assert_eq!(songs(), 29, "held by the brake");
+    assert!(w.fake.keys().iter().any(|k| k.starts_with("high/")), "high follows the brake but does not count twice");
     // said once a day while it holds, with the count and the command
     let said = || common::logs::text().matches("more than the brake allows").count();
     let before = said();
@@ -412,7 +583,7 @@ async fn deletions_wait_for_the_owner_when_much_of_the_library_goes_at_once() {
     // the disk back: everything kept, nothing uploaded again
     let puts = w.puts();
     w.conn.execute("UPDATE media_file SET missing = 0 WHERE id != 's0'", []).unwrap();
-    assert_eq!(w.worker.reconcile().await.unwrap().kept, 29);
+    assert_eq!(w.worker.reconcile().await.unwrap().kept, 30);
     assert_eq!(w.upload().await, Round::Done);
     assert_eq!(w.puts(), puts);
 
@@ -426,6 +597,7 @@ async fn deletions_wait_for_the_owner_when_much_of_the_library_goes_at_once() {
     w.later(7 * DAY);
     w.worker.delete_due().await;
     assert_eq!(songs(), 1, "the 28 let go are deleted; the one gone after is held");
+    assert!(!w.fake.keys().iter().any(|k| k.starts_with("high/")));
 }
 
 #[tokio::test]
@@ -458,11 +630,13 @@ async fn a_library_retagged_whole_replaces_its_versions_without_the_brake() {
 
 #[tokio::test]
 async fn a_manifest_goes_up_daily_and_the_music_comes_back_from_it() {
-    let w = World::new(None, 0).await;
+    let mut w = World::new(None, 0).await;
+    w.enable_playback();
     std::fs::create_dir_all(w.music.join("Artist/Album")).unwrap();
     w.song("s1", "Artist/Album/01 One.flac", b"the first song", 1_700_000_000);
     w.song("s2", "Artist/Album/02 Two.mp3", b"the second song", 1_700_000_000);
     w.song("s3", "Loose.ogg", b"a song not uploaded yet", 1_700_000_000);
+    w.ready("s1", "Artist/Album/01 One.flac", Tier::High, b"a playback copy, not a backup", 1_700_000_001);
     // the album's cover, a file in its folder (and in Navidrome's store, which is what is uploaded)
     w.cover(b"a jpeg");
     write(&w.music.join("Artist/Album/cover.jpg"), b"a jpeg", 1_700_000_000);
@@ -484,6 +658,8 @@ async fn a_manifest_goes_up_daily_and_the_music_comes_back_from_it() {
 
     let (manifest, day) = cli::fetch_manifest(&w.worker.s3, None).await.unwrap();
     assert_eq!(day.to_string(), "2026-11-26");
+    assert!(w.fake.keys().iter().any(|k| k.starts_with("high/")));
+    assert!(!manifest.files.iter().any(|f| f.key.starts_with("high/")));
     let mut paths: Vec<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
     paths.sort();
     assert_eq!(paths, ["Artist/Album/01 One.flac", "Artist/Album/02 Two.mp3", "Artist/Album/cover.jpg"], "what is in the bucket, where it belongs");

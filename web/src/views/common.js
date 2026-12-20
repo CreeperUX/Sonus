@@ -2,6 +2,7 @@
 // filter chips, file information and the Properties dialog.
 import { h, ic, playButton, audioSummary, isHiRes, isLossless, fitCount, shade } from '../dom.js';
 import { orderToBar } from '../api/contract.js';
+import { readCover } from '../api/mirror.js';
 
 /** Collects what a view must undo: kit handles, listeners, observers. */
 export function scope() {
@@ -20,7 +21,7 @@ export function mosaic(sources, key) {
     const urls = (await Promise.all(sources.map(s => (typeof s === 'function' ? s(signal) : s)))).filter(Boolean);
     if (urls.length < 4) return urls[0] ?? null; // an album without artwork: no mosaic
     try {
-      const imgs = await Promise.all(urls.map(u => new Promise((res, rej) => { const im = new Image(); im.crossOrigin = 'anonymous'; im.onload = () => res(im); im.onerror = rej; im.src = u; })));
+      const imgs = await Promise.all(urls.map(readCover));
       const c = document.createElement('canvas'); c.width = c.height = 300;
       const g = c.getContext('2d');
       imgs.forEach((im, i) => g.drawImage(im, (i % 2) * 150, Math.floor(i / 2) * 150, 150, 150));

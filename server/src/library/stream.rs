@@ -108,6 +108,20 @@ pub fn stream(scope: &Scope) -> Result<Reply, QueryError> {
     Ok(transcoded(song, &request, offset, scope, &find, Vec::new(), None, false, None))
 }
 
+/// R2 has its own ETags and Last-Modified dates. Keep requests with Sonus validators here (in particular, never
+/// let a resumed Range splice a previous representation onto a regenerated file).
+fn high_link(scope: &Scope, row: &renditions::ledger::Row, path: &Path) -> Option<String> {
+    let mirror = scope.mirror.filter(|_| scope.redirect && matches!(scope.http_method, "GET" | "HEAD"))?;
+    if [header::IF_RANGE, header::IF_MATCH, header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE, header::IF_UNMODIFIED_SINCE]
+        .iter()
+        .any(|name| scope.headers.contains_key(name))
+    {
+        return None;
+    }
+    let (key, stamp) = crate::mirror::current_high(scope.conn, row, path)?;
+    mirror.link(&key, Some(stamp.size), scope.http_method)
+}
+
 /// Computes a stable version identifier for a song's current on-disk file (used for strong ETags).
 fn source_version(song: &Song) -> String {
     if inside_library(&song.path) {
@@ -332,6 +346,12 @@ fn stream_with_quality(
                             let ver = stamp.version();
                             if let Some((row, path)) = renditions.ready_file(&song.id, &ver, target_tier) {
                                 if !want_offset_transcode {
+                                    // Only an explicit high request, never another tier's WMA/MPC fallback or a seek.
+                                    if tier == Tier::High && offset == 0 {
+                                        if let Some(link) = high_link(scope, &row, &path) {
+                                            return Ok(Reply::Redirect(link));
+                                        }
+                                    }
                                     if let Ok(file) = std::fs::File::open(&path) {
                                         let stored = song_time(song).ok().flatten();
                                         let duration = if song.duration > 0.0 {
@@ -442,8 +462,11 @@ fn stream_with_quality(
         request = offset_transcode_request(song, explicit_format, format, max_bit_rate, lookup_tier, lossless_src, ready_source.as_ref().map(|(r, _)| r));
     }
     if request.is_raw() {
-        if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
-            return Ok(Reply::Redirect(link));
+        // A pending high request must not be redirected to the backup instead of the requested playback copy.
+        if quality != Quality::Tier(Tier::High) {
+            if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
+                return Ok(Reply::Redirect(link));
+            }
         }
         return Ok(serve_raw(song, scope.http_method, scope.headers, source_headers(), Some(&orig_etag), true));
     }

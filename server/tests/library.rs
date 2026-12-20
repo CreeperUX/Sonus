@@ -155,6 +155,15 @@ async fn world_with(options: LibraryOptions, registers: bool) -> World {
 }
 
 async fn world_with_mirror(options: LibraryOptions, registers: bool, mirror: Option<Arc<Mirror>>) -> World {
+    world_with_playback(options, registers, mirror, None).await
+}
+
+async fn world_with_playback(
+    options: LibraryOptions,
+    registers: bool,
+    mirror: Option<Arc<Mirror>>,
+    renditions: Option<Arc<sonus_server::renditions::ledger::Ledger>>,
+) -> World {
     let (dir, file) = make_database();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (record, database) = (seen.clone(), file.clone());
@@ -188,6 +197,9 @@ async fn world_with_mirror(options: LibraryOptions, registers: bool, mirror: Opt
     let library = Library::new(library::Setup { db, options, envelope, frame_options: "DENY".into(), base_path: String::new(), public_signer: None });
     if let Some(mirror) = mirror {
         library.set_mirror(mirror);
+    }
+    if let Some(ledger) = renditions {
+        library.set_renditions(Arc::new(sonus_server::renditions::Renditions::new(ledger, dir.join("playback"))));
     }
     let setup = GatewaySetup {
         upstream_user_header: SECRET_HEADER,
@@ -1683,6 +1695,103 @@ async fn a_client_that_asks_is_sent_to_the_mirror_for_a_file_it_has() {
     // nothing of the links reached the log, at any level (the requests' own lines included)
     let signature = link.split("X-Amz-Signature=").nth(1).unwrap();
     common::logs::assert_none_of(&[common::fake_s3::SECRET, signature, "X-Amz-Signature", "X-Amz-Credential", "sonusMirror", &link, &head]);
+}
+
+#[tokio::test]
+async fn only_an_explicit_ready_current_high_request_goes_to_the_playback_copy() {
+    use sonus_server::mirror::{
+        ledger::{Change, Kind},
+        links::DEFAULT_HOME_NETWORKS,
+        s3::Stamp,
+    };
+    use sonus_server::renditions::{Tier, ledger, rendition_path};
+    common::logs::capture();
+    let fake = common::fake_s3::FakeS3::start().await;
+    let query = "id=s-1&sonusQuality=high&sonusMirror=1";
+    let original = b"the original";
+    let high = b"OggS-Opus-high";
+    for home in [DEFAULT_HOME_NETWORKS, "192.168.0.0/16"] {
+        let (mirror, _) = test_mirror(&fake, home);
+        let ledger = Arc::new(ledger::Ledger::in_memory());
+        let options = LibraryOptions { ffmpeg_path: "nonexistent-sonus-test-ffmpeg".into(), ..LibraryOptions::default() };
+        let w = world_with_playback(options, true, Some(mirror.clone()), Some(ledger.clone())).await;
+        let music = w.dir.join("music");
+        let source = music.join("a/One.flac");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, original).unwrap();
+        w.db().execute("UPDATE library SET path = ?1", [music.to_string_lossy()]).unwrap();
+        let version = Stamp::of(&source).unwrap().version();
+        let backup = format!("m/s-1/{version}");
+        mirror.ledger.record_uploaded(&backup, Kind::Song, "s-1", original.len() as u64, 1).unwrap();
+        let path = rendition_path(&w.dir.join("playback"), "s-1", &version, Tier::High).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, high).unwrap();
+        let key = format!("high/s-1/{version}/{}", Stamp::of(&path).unwrap().version());
+        ledger.apply(&[ledger::Change::Add { song_id: "s-1".into(), version: version.clone(), tier: Tier::High, album_id: "al".into() }]).unwrap();
+        let size = high.len() as u64;
+        ledger.mark_ready("s-1", &version, Tier::High, 48000, 0, 2, 480000, size, 1).unwrap();
+        assert_eq!(w.stream("GET", query, &[]).await.2, high);
+        mirror.s3.put_bytes(&key, high.as_slice().into(), "audio/ogg").await.unwrap();
+        let add = |size| Change::Add { key: key.clone(), kind: Kind::High, item: "s-1".into(), version: version.clone(), size };
+        mirror.ledger.apply(&[add(size + 1)]).unwrap();
+        mirror.ledger.mark_uploaded(&key, 1).unwrap();
+        assert_eq!(w.stream("GET", query, &[]).await.2, high, "wrong size");
+        mirror.ledger.apply(&[Change::Forget { key: key.clone() }, add(size)]).unwrap();
+        assert_eq!(w.stream("GET", query, &[]).await.2, high, "pending");
+        mirror.ledger.mark_uploaded(&key, 1).unwrap();
+        mirror.ledger.apply(&[Change::Gone { key: key.clone(), since: 2 }]).unwrap();
+        assert_eq!(w.stream("GET", query, &[]).await.2, high, "deleting");
+        mirror.ledger.apply(&[Change::Keep { key: key.clone() }]).unwrap();
+        if home == DEFAULT_HOME_NETWORKS {
+            assert_eq!(w.stream("GET", query, &[]).await.2, high);
+            continue;
+        }
+
+        let (status, headers, _) = w.stream("GET", query, &[("Range", "bytes=1-4")]).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        let link = headers[header::LOCATION].to_str().unwrap();
+        assert!(link.contains(&key));
+        let (status, headers, part) = follow(link, "GET", Some("bytes=1-4")).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(part, &high[1..5]);
+        assert_eq!(headers[header::CONTENT_TYPE], "audio/ogg");
+        let (_, headers, _) = w.stream("HEAD", query, &[]).await;
+        let head = headers[header::LOCATION].to_str().unwrap();
+        assert_ne!(head, link);
+        assert_eq!(follow(head, "HEAD", None).await.0, StatusCode::OK);
+        common::logs::assert_none_of(&[common::fake_s3::SECRET, "X-Amz-Signature", link, head]);
+        let bob = w.request(Request::get(format!("/rest/stream?{BOB}&{query}")).body(empty()).unwrap()).await;
+        assert!(!bob.1.contains_key(header::LOCATION));
+        assert_eq!(String::from_utf8(bob.2).unwrap(), failed(70, "data not found"));
+        for q in ["id=s-1&sonusQuality=high", "id=s-1&sonusQuality=high&sonusMirror=0", &format!("{query}&timeOffset=12")] {
+            let (_, local, body) = w.stream("GET", q, &[]).await;
+            assert_eq!(local["x-sonus-quality"], "high");
+            assert_eq!(body, high);
+        }
+        assert_eq!(w.stream("GET", query, &[("If-None-Match", "*")]).await.0, StatusCode::NOT_MODIFIED);
+        assert_eq!(w.stream("GET", query, &[("If-Range", "\"old\""), ("Range", "bytes=1-4")]).await.2, high);
+        for q in ["id=s-1&sonusMirror=1", "id=s-1&sonusQuality=original&sonusMirror=1"] {
+            assert!(w.stream("GET", q, &[]).await.1[header::LOCATION].to_str().unwrap().contains(&backup));
+        }
+        mirror.health.down(&transport_failure());
+        assert_eq!(w.stream("GET", query, &[]).await.2, high);
+        mirror.health.up();
+        w.db().execute("UPDATE media_file SET missing = 1 WHERE id = 's-1'", []).unwrap();
+        assert!(!w.stream("GET", query, &[]).await.1.contains_key(header::LOCATION));
+        w.db().execute("UPDATE media_file SET missing = 0, suffix = 'wma', codec = 'wmav2' WHERE id = 's-1'", []).unwrap();
+        assert_eq!(w.stream("GET", "id=s-1&sonusQuality=veryHigh&sonusMirror=1", &[]).await.2, high, "an implicit high fallback stays local");
+        w.db().execute("UPDATE media_file SET suffix = 'flac', codec = 'flac' WHERE id = 's-1'", []).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified + Duration::from_secs(10)).unwrap();
+        assert_eq!(w.stream("GET", query, &[]).await.2, high, "regenerated at the same size");
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        ledger.apply(&[ledger::Change::KeepPending { song_id: "s-1".into(), version: version.clone(), tier: Tier::High }]).unwrap();
+        assert_eq!(w.stream("GET", query, &[]).await.2, original, "not ready: no redirect to either object");
+        ledger.mark_ready("s-1", &version, Tier::High, 48000, 0, 2, 480000, size, 2).unwrap();
+        std::fs::write(&source, b"changed").unwrap();
+        assert_eq!(w.stream("GET", query, &[]).await.2, b"changed");
+    }
 }
 
 #[tokio::test]

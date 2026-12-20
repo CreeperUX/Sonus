@@ -627,7 +627,7 @@ pub trait ScanController: Send + Sync {
   - `X-Content-Type-Options: nosniff`；
   - `X-Frame-Options`（遵循 `HTTPHeaders.FrameOptions`，默认 `DENY`）；
   - `Referrer-Policy: no-referrer`；
-  - `Content-Security-Policy`：`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: https:; connect-src 'self' ws: wss: https:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`（兼容 2FA 二维码 `data:image/png`、封面 `blob:`、R2 镜像外链音频与 Connect WebSocket）。
+  - `Content-Security-Policy`：`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.r2.cloudflarestorage.com; media-src 'self' blob: https:; connect-src 'self' ws: wss: https:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`（兼容 2FA 二维码 `data:image/png`、封面 `blob:`、R2 镜像外链音频与 Connect WebSocket）。
 
 ---
 

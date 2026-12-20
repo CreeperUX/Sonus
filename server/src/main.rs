@@ -187,24 +187,28 @@ async fn main() -> ExitCode {
                     gateway.set_auth(local.auth);
                     gateway.set_admin(local.admin);
                     info!("Subsonic sign-ins are checked here; /auth, /sonus/v1, Sonus Connect version 2 and the library reads are answered here");
+                    let data_folder = std::path::PathBuf::from(&shared.data_folder);
+                    // Share the running playback library (including its configured directory) with the mirror. If it
+                    // is disabled or cannot start, the mirror still backs up originals and leaves playback copies alone.
+                    let mut renditions = None;
+                    if let (Some(settings), Some(library)) = (renditions_cfg, gateway.library()) {
+                        match sonus_server::renditions::start(settings, local.db.clone(), data_folder.clone(), library.transcoder()) {
+                            Ok(active) => {
+                                library.set_renditions(active.clone());
+                                renditions = Some(active);
+                            }
+                            Err(e) => error!("playback library: {e}; the server runs without it"),
+                        }
+                    }
                     // off without the owner's bucket and keys (SONUS_R2_*): then nothing of it runs
                     if let Some(settings) = mirror {
-                        match sonus_server::mirror::start(settings, local.db.clone(), std::path::PathBuf::from(&shared.data_folder)) {
+                        match sonus_server::mirror::start(settings, local.db, data_folder, renditions) {
                             Ok(mirror) => {
                                 if let Some(library) = gateway.library() {
                                     library.set_mirror(mirror);
                                 }
                             }
                             Err(e) => error!("R2 mirror: {e}; the server runs without it"),
-                        }
-                    }
-                    // off by default (SONUS_RENDITIONS_ENABLED): then nothing of it runs
-                    if let Some(settings) = renditions_cfg {
-                        if let Some(library) = gateway.library() {
-                            match sonus_server::renditions::start(settings, local.db, std::path::PathBuf::from(&shared.data_folder), library.transcoder()) {
-                                Ok(renditions) => library.set_renditions(renditions),
-                                Err(e) => error!("playback library: {e}; the server runs without it"),
-                            }
                         }
                     }
                 }

@@ -22,6 +22,7 @@ import com.creeperux.sonus.data.LoginStore
 import com.creeperux.sonus.data.Settings
 import com.creeperux.sonus.data.ThemeMode
 import com.creeperux.sonus.playback.LocalPlayback
+import com.creeperux.sonus.playback.coverHttp
 import com.creeperux.sonus.session.MusicSession
 import com.creeperux.sonus.session.SessionLink
 import com.creeperux.sonus.session.Toast
@@ -44,9 +45,9 @@ class SonusApp : Application(), SingletonImageLoader.Factory {
         graph.start()
     }
 
-    /** Covers: through the app's one OkHttp client, 64 MB in memory (the Windows app keeps 48), 256 MB on disk. */
+    /** Covers share the media connection pool, with 64 MB in memory and 256 MB on disk. */
     override fun newImageLoader(context: PlatformContext): ImageLoader = ImageLoader.Builder(context)
-        .components { add(OkHttpNetworkFetcherFactory(callFactory = { SubsonicClient.Shared })) }
+        .components { add(OkHttpNetworkFetcherFactory(callFactory = { coverHttp })) }
         .memoryCache { MemoryCache.Builder().maxSizeBytes(64L * 1024 * 1024).build() }
         .diskCache { DiskCache.Builder().directory(context.cacheDir.resolve("covers")).maxSizeBytes(256L * 1024 * 1024).build() }
         .crossfade(true)

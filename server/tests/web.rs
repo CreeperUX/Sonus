@@ -92,7 +92,7 @@ async fn the_page_and_its_files_with_their_caching_and_security_headers() {
         "frame-ancestors 'none'",
         "connect-src 'self' ws: wss: https:",
         "media-src 'self' blob: https:",
-        "img-src 'self' data: blob:",
+        "img-src 'self' data: blob: https://*.r2.cloudflarestorage.com;",
     ] {
         assert!(csp.contains(rule), "{rule} in {csp}");
     }

@@ -1,0 +1,24 @@
+name: Apple 客户端
+on:
+  push:
+    paths: ['apple/**', 'tools/demo-server/**', '.github/workflows/apple.yml']
+  pull_request:
+    paths: ['apple/**', 'tools/demo-server/**', '.github/workflows/apple.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 运行协议与播放测试
+        run: sh apple/test.sh
+      - name: 构建 Mac 应用
+        run: sh apple/build-app.sh release
+      - name: 编译 iOS 共享库（无需签名）
+        working-directory: apple
+        run: xcodebuild -scheme SonusCore -destination 'generic/platform=iOS' -derivedDataPath .build/ios CODE_SIGNING_ALLOWED=NO build

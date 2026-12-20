@@ -33,7 +33,7 @@ use crate::gateway::Body;
 pub const IMAGE_WEB_DIR: &str = "/app/web";
 
 /// The page's rules (docs/sonus-admin.md 7.4); `frame-ancestors` follows the frame option (`frame_ancestors`).
-const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.r2.cloudflarestorage.com; \
                    media-src 'self' blob: https:; connect-src 'self' ws: wss: https:; object-src 'none'; base-uri 'self'; \
                    form-action 'self'";
 

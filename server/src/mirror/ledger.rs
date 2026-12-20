@@ -21,16 +21,19 @@ pub enum Kind {
     /// A cover resized for a client (`r/<…>`), uploaded when a client first asks for that size; its item is the
     /// original's hash.
     Resized,
+    /// The high Opus playback copy (`high/<song id>/<source version>/<rendition version>`), never a backup.
+    High,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::Song, Kind::Cover, Kind::Resized];
+    pub const ALL: [Kind; 4] = [Kind::Song, Kind::Cover, Kind::Resized, Kind::High];
 
     fn name(self) -> &'static str {
         match self {
             Kind::Song => "song",
             Kind::Cover => "cover",
             Kind::Resized => "resized",
+            Kind::High => "high",
         }
     }
 
@@ -39,16 +42,25 @@ impl Kind {
             "song" => Some(Kind::Song),
             "cover" => Some(Kind::Cover),
             "resized" => Some(Kind::Resized),
+            "high" => Some(Kind::High),
             _ => None,
         }
     }
 
     /// The kind an object's key names.
     pub fn of_key(key: &str) -> Option<Kind> {
-        match key.split_once('/')?.0 {
+        let (prefix, rest) = key.split_once('/')?;
+        match prefix {
             "m" => Some(Kind::Song),
             "a" => Some(Kind::Cover),
             "r" => Some(Kind::Resized),
+            // The bucket listing is also used for deletions. Never claim an arbitrary object under high/.
+            "high" => {
+                let (id, versions) = rest.split_once('/')?;
+                let (source, file) = versions.split_once('/')?;
+                let version = |s: &str| s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+                (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && version(source) && version(file)).then_some(Kind::High)
+            }
             _ => None,
         }
     }
@@ -176,7 +188,8 @@ impl Ledger {
                     Change::Add { key, kind, item, version, size } => {
                         tx.execute(
                             "INSERT INTO sonus_r2_object (key, kind, item, version, size, state) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')
-                             ON CONFLICT(key) DO UPDATE SET size = excluded.size, state = 'pending', gone_since = NULL, failures = 0, next_try = 0",
+                             ON CONFLICT(key) DO UPDATE SET item = excluded.item, version = excluded.version, size = excluded.size,
+                                 state = 'pending', uploaded_at = NULL, gone_since = NULL, failures = 0, next_try = 0",
                             params![key, kind.name(), item, version, *size as i64],
                         )?;
                     }

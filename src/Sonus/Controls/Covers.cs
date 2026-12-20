@@ -1,7 +1,9 @@
 using System.Net;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text.RegularExpressions;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Controls;
+using Sonus.Core.Audio;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Storage.Streams;
@@ -18,7 +20,8 @@ public static class Covers
 {
     private static readonly HttpClient Http = new(new SocketsHttpHandler
     {
-        PooledConnectionLifetime = TimeSpan.FromMinutes(5), MaxConnectionsPerServer = 6, AutomaticDecompression = DecompressionMethods.All,
+        AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        MaxConnectionsPerServer = 6, AutomaticDecompression = DecompressionMethods.All,
     }) { Timeout = TimeSpan.FromSeconds(20) };
 
     private const long CacheLimit = 48L << 20;
@@ -45,11 +48,33 @@ public static class Covers
         return task;
     }
 
+    // System media controls use the same authenticated request and fallback as the UI. A URI reference
+    // would leave redirects, credentials and failures to a second, opaque Windows downloader.
+    internal static void Thumbnail(DispatcherQueue ui, string url, Action<RandomAccessStreamReference> ready)
+    {
+        ui.TryEnqueue(async () =>
+        {
+            try
+            {
+                if (await BytesAsync(url) is not { } bytes) return;
+                var stream = new InMemoryRandomAccessStream();
+                await stream.WriteAsync(bytes.AsBuffer());
+                stream.Seek(0);
+                ready(RandomAccessStreamReference.CreateFromStream(stream));
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { Log.Write($"thumbnail: {ex.GetType().Name}"); }
+        });
+    }
+
     private static async Task<byte[]?> Fetch(string url)
     {
         byte[]? bytes = null;
-        try { bytes = await Http.GetByteArrayAsync(url); }
-        catch (Exception ex) when (ex is not OutOfMemoryException) { Log.Write($"cover: {ex.Message}"); }
+        try
+        {
+            bytes = await new MediaMirror().GetCoverAsync(Http, url,
+                validateMirror: async data => await Decode(data, 1) is not null);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Log.Write($"cover: {ex.GetType().Name}"); }
         finally { Loading.Remove(url); } // back on the UI thread; a failed one is asked for again the next time
         if (bytes is { Length: > 0 } && !Cache.ContainsKey(url))
         {

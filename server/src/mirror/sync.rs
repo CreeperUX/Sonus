@@ -19,6 +19,7 @@ use super::throttle::{Hours, Rate};
 use crate::db::Db;
 use crate::library::media::artwork_file;
 use crate::library::stream::inside_library;
+use crate::renditions::{Renditions, Tier, rendition_path};
 
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(15 * 60);
 pub const HEALTH_EVERY: Duration = Duration::from_secs(60);
@@ -71,6 +72,8 @@ pub struct Worker {
     pub ledger: Arc<Ledger>,
     pub db: Arc<Db>,
     pub data_folder: PathBuf,
+    /// Without a running playback library, leave even previously queued deletions of playback copies alone.
+    pub renditions: Option<Arc<Renditions>>,
     pub rate: Arc<Rate>,
     pub hours: Option<Hours>,
     pub daily_upload: u64,
@@ -153,17 +156,38 @@ impl Worker {
         }
     }
 
+    fn manages(&self, kind: Kind) -> bool {
+        kind != Kind::High || self.renditions.is_some()
+    }
+
     /// Compares the library with the ledger and records what changed.
     pub async fn reconcile(&self) -> Result<Counts, String> {
-        let (db, folder) = (self.db.clone(), self.data_folder.clone());
-        let wanted = tokio::task::spawn_blocking(move || wanted(&db, &folder)).await.map_err(|_| "the library's read did not finish".to_string())??;
+        let (db, folder, renditions) = (self.db.clone(), self.data_folder.clone(), self.renditions.clone());
+        let (wanted, high) = tokio::task::spawn_blocking(move || {
+            let mut objects = wanted(&db, &folder)?;
+            // A playback ledger failure is neither a reason to stop backups nor evidence of a removal.
+            let high = renditions.is_some_and(|r| match add_high(&r, &mut objects) {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!("R2 mirror: skipping high renditions: {e}");
+                    false
+                }
+            });
+            Ok::<_, String>((objects, high))
+        })
+        .await
+        .map_err(|_| "the library's read did not finish".to_string())??;
         let now = (self.clock)().timestamp();
         let mut changes = Vec::new();
         let mut counts = Counts::default();
-        for kind in [Kind::Song, Kind::Cover] {
+        for kind in [Kind::Song, Kind::Cover, Kind::High] {
+            if kind == Kind::High && !high {
+                continue;
+            }
             let rows: HashMap<String, Row> = self.ledger.rows(kind)?.into_iter().map(|row| (row.key.clone(), row)).collect();
             for (key, want) in wanted.iter().filter(|(_, w)| w.kind == kind) {
-                match rows.get(key) {
+                // A stray seen before its song returned lacks the item/version needed for replacement protection.
+                match rows.get(key).filter(|row| kind != Kind::High || (row.item == want.item && row.version == want.version && row.size == want.stamp.size)) {
                     None => {
                         changes.push(Change::Add { key: key.clone(), kind, item: want.item.clone(), version: want.version.clone(), size: want.stamp.size });
                         counts.added += 1;
@@ -255,12 +279,20 @@ impl Worker {
                 return;
             }
         };
-        for kind in Kind::ALL {
+        let mut songs = std::collections::HashSet::new();
+        for kind in Kind::ALL.into_iter().filter(|&k| self.manages(k)) {
             let Ok(rows) = self.ledger.rows(kind) else { return };
             let waiting: std::collections::HashSet<&str> = rows.iter().filter(|r| r.state == State::Pending).map(|r| r.item.as_str()).collect();
             let live = live_items(&rows);
+            if kind == Kind::Song {
+                songs.extend(live.iter().map(|id| id.to_string()));
+            }
             for row in rows.iter().filter(|r| r.state == State::Deleting) {
                 if row.gone_since.is_none_or(|since| now - since < GRACE) || waiting.contains(row.item.as_str()) {
+                    continue;
+                }
+                // Between a source change and regeneration there may not even be a pending high row yet.
+                if kind == Kind::High && songs.contains(&row.item) && !live.contains(row.item.as_str()) {
                     continue;
                 }
                 // the brake holds what is really gone (not a replaced version, not a resized cover) since the owner's
@@ -317,7 +349,11 @@ impl Worker {
                 return Round::Capped;
             }
             let headers = [("content-type".to_string(), want.content_type.clone()), ("cache-control".to_string(), CACHE_CONTROL.to_string())];
-            let result = self.s3.put_file(&row.key, &want.path, want.stamp, &headers, &self.rate).await;
+            let result = if row.kind == Kind::High && !self.high_is_current(&row, &want).await {
+                Err(s3::Error::Changed)
+            } else {
+                self.s3.put_file(&row.key, &want.path, want.stamp, &headers, &self.rate).await
+            };
             let after = (self.clock)().timestamp();
             match result {
                 Ok(()) => {
@@ -352,10 +388,25 @@ impl Worker {
         }
     }
 
-    /// The next object to upload: covers first (small, and seen while browsing), then songs, by key.
+    /// A queued copy may have waited hours. Check both inputs again; `put_file` also checks the file's stamp
+    /// before and after sending. A later source change can only leave a copy under the old source's key.
+    async fn high_is_current(&self, row: &Row, want: &Wanted) -> bool {
+        let Some(renditions) = self.renditions.clone() else { return false };
+        let (item, version, path) = (want.item.clone(), want.version.clone(), want.path.clone());
+        let current = self
+            .db
+            .read(move |conn| {
+                let Ok(Some(high)) = renditions.ledger.get(&item, &version, Tier::High) else { return Ok(None) };
+                Ok(super::current_high(conn, &high, &path))
+            })
+            .await;
+        matches!(current, Ok(Some((key, stamp))) if key == row.key && stamp == want.stamp)
+    }
+
+    /// Covers first (small, and seen while browsing), then original songs, then playback copies, by key.
     fn next_pending(&self, now: i64) -> Option<(Row, Wanted)> {
         let known = self.known.lock().expect("the known objects' lock");
-        for kind in [Kind::Cover, Kind::Song] {
+        for kind in [Kind::Cover, Kind::Song, Kind::High].into_iter().filter(|&k| self.manages(k)) {
             let mut rows = self.ledger.rows(kind).ok()?;
             rows.retain(|r| r.state == State::Pending && r.failures < MAX_FAILURES && r.next_try <= now);
             rows.sort_by(|a, b| a.key.cmp(&b.key));
@@ -377,7 +428,7 @@ impl Worker {
         let mut changes = Vec::new();
         let mut known_keys = std::collections::HashSet::new();
         let (mut adopted, mut missing) = (0, 0);
-        for kind in Kind::ALL {
+        for kind in Kind::ALL.into_iter().filter(|&k| self.manages(k)) {
             for row in self.ledger.rows(kind)? {
                 known_keys.insert(row.key.clone());
                 let there = listed.get(&row.key) == Some(&row.size);
@@ -401,7 +452,7 @@ impl Worker {
         for (key, size) in &listed {
             // the health object and the manifests are not the ledger's
             let Some(kind) = Kind::of_key(key) else { continue };
-            if !known_keys.contains(key) {
+            if self.manages(kind) && !known_keys.contains(key) {
                 changes.push(Change::Stray { key: key.clone(), kind, size: *size, since: now });
                 strays += 1;
             }
@@ -552,6 +603,31 @@ pub fn wanted(db: &Db, data_folder: &Path) -> Result<HashMap<String, Wanted>, St
         wanted.insert(format!("a/{hash}"), Wanted { kind: Kind::Cover, item: hash.clone(), stamp, version: hash, path: file, content_type, restore });
     }
     Ok(wanted)
+}
+
+/// Join ready playback rows to the very same on-disk source versions selected for backup. Old rows may still be
+/// ready until the playback worker's next reconciliation. Playback copies never have a restore destination.
+fn add_high(renditions: &Renditions, wanted: &mut HashMap<String, Wanted>) -> Result<(), String> {
+    for row in renditions.ledger.all_renditions()? {
+        if row.tier != Tier::High || !wanted.contains_key(&format!("m/{}/{}", row.song_id, row.version)) {
+            continue;
+        }
+        let Some(path) = rendition_path(&renditions.dir, &row.song_id, &row.version, Tier::High) else { continue };
+        let Some((key, stamp)) = super::high_object(&row, &path) else { continue };
+        wanted.insert(
+            key,
+            Wanted {
+                kind: Kind::High,
+                item: row.song_id,
+                stamp,
+                version: row.version,
+                path,
+                content_type: Tier::High.content_type().to_string(),
+                restore: Vec::new(),
+            },
+        );
+    }
+    Ok(())
 }
 
 /// A file's path inside a library's folder, `/` between its parts: none when it is not inside (or would leave it).

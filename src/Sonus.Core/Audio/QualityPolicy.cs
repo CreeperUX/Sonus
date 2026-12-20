@@ -231,6 +231,8 @@ public static class QualityPolicy
             // Enrich missing rate/depth from track metadata when serving original lossless files
             if (q == "original" && track is not null)
             {
+                // A signed mirror response identifies the original, but carries no X-Sonus-Format.
+                if (fmt.Length == 0) fmt = (string.IsNullOrEmpty(track.Suffix) ? track.Codec : track.Suffix).ToLowerInvariant();
                 if (sr <= 0) sr = track.SampleRate;
                 if (bd <= 0) bd = track.BitDepth;
                 if (br <= 0) br = track.Bitrate;

@@ -407,11 +407,38 @@ internal sealed class NativeAudioBackend : IAudioBackend
         if (_fallback is { } fb) await fb.SetOutputAsync(deviceId);
     }
 
+    // Opening a decoder can itself need more Ranges (e.g. the last Ogg granule). Retry a failed mirror
+    // here while no samples have been produced. Once playing, the representation-change paths below
+    // rebuild at the audible position, seek target or next-track boundary instead.
+    private static async Task<(HttpAudioStream Http, IAudioDecoder Decoder)> OpenTrackAsync(
+        EngineItem item, bool probeOnly, CancellationToken ct)
+    {
+        while (true)
+        {
+            var http = await HttpAudioStream.OpenAsync(HttpAudioStream.SharedClient, new Uri(item.Url),
+                initialProbeOnly: probeOnly, ct: ct, mirror: item.Mirror).ConfigureAwait(false);
+            try
+            {
+                using var cancel = ct.Register(http.Cancel);
+                ct.ThrowIfCancellationRequested();
+                http.OnDiagnostic = msg => Log.Write($"[engine] {item.Id}: {msg}");
+                return (http, AudioDecoderFactory.Open(http, http.Metadata.ContentType, ownsStream: true, onDiagnostic: http.OnDiagnostic));
+            }
+            catch (Exception ex) when (http.IsMirror && !ct.IsCancellationRequested && ex is IOException or InvalidDataException)
+            {
+                item.Mirror.FallBack();
+                http.Dispose();
+            }
+            catch { http.Dispose(); throw; }
+        }
+    }
+
     // ---------------------------------------------------------------- decode producer loop (thread pool)
     private async Task DecodeLoopAsync(int gen, EngineItem item, EngineItem? initialNext, bool autoplay, CancellationToken ct)
     {
         GaplessAudioPipeline? pipeline = null;
-        HttpAudioStream? http = null;
+        IAudioDecoder? openingDecoder = null;
+        bool openingMirror = false;
         try
         {
             // Ensure WASAPI output format is known before constructing the pipeline
@@ -425,35 +452,24 @@ internal sealed class NativeAudioBackend : IAudioBackend
 
             // Open HTTP stream: use header-only probe when starting mid-song via Range (not when using timeOffset)
             bool midStart = item.StartAt > 0.25 && item.TimeOffsetSeconds <= 0;
-            http = await HttpAudioStream.OpenAsync(HttpAudioStream.SharedClient, new Uri(item.Url), initialProbeOnly: midStart, ct: ct)
-                .ConfigureAwait(false);
-            http.OnDiagnostic = msg => Log.Write($"[engine] {item.Id}: {msg}");
-            _activeHttp = http;
-
-            if (ct.IsCancellationRequested || gen != Volatile.Read(ref _generation))
-            {
-                http.Dispose();
-                return;
-            }
-
-            var meta = http.Metadata;
-            IAudioDecoder decoder;
+            HttpAudioStream http;
             try
             {
-                decoder = AudioDecoderFactory.Open(http, meta.ContentType, ownsStream: true,
-                    onDiagnostic: msg => Log.Write($"[engine] {item.Id}: {msg}"));
-                http = null; // owned by decoder now
+                (http, openingDecoder) = await OpenTrackAsync(item, midStart, ct).ConfigureAwait(false);
             }
             catch (UnsupportedAudioFormatException ex)
             {
                 Log.Write($"[engine] {item.Id}: {ex.Message} -> delegating to legacy backend");
-                http?.Dispose();
-                http = null;
                 if (!ct.IsCancellationRequested && gen == Volatile.Read(ref _generation))
                     DelegateToFallback(gen, item, initialNext, autoplay);
                 return;
             }
 
+            if (ct.IsCancellationRequested || gen != Volatile.Read(ref _generation)) return;
+            _activeHttp = http;
+            var meta = http.Metadata;
+            openingMirror = http.IsMirror;
+            var decoder = openingDecoder;
             EngineItem effectiveItem = item;
             double actualStart = 0;
             int effectiveOffset = 0;
@@ -489,6 +505,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
             var currentTrack = new DecodedTrack(effectiveItem.Id, decoder, meta, effectiveItem);
             pipeline = new GaplessAudioPipeline(outRate, outCh) { ApplyGainInPipeline = false };
             pipeline.SetCurrent(currentTrack, actualStart);
+            openingDecoder = null; // owned by pipeline
             Volatile.Write(ref _audibleTrackInstanceId, currentTrack.InstanceId);
             _activeTimeOffsetSeconds = effectiveOffset;
             _initialHeaderDone = true;
@@ -538,15 +555,10 @@ internal sealed class NativeAudioBackend : IAudioBackend
                             // Producer already decoded past track A's EOF into track B (including repeated same-ID
                             // track under RepeatTrack) while speakers are still playing the last ~1-2 s of track A:
                             // re-open track A at targetSec and re-preload track B cleanly.
-                            var reopenedHttp = await HttpAudioStream.OpenAsync(
-                                HttpAudioStream.SharedClient, new Uri(audible.Url), initialProbeOnly: targetSec > 0.25, ct: ct)
-                                .ConfigureAwait(false);
-                            reopenedHttp.OnDiagnostic = msg => Log.Write($"[engine] {audible.Id}: {msg}");
+                            var (reopenedHttp, reopenedDec) = await OpenTrackAsync(audible, targetSec > 0.25, ct).ConfigureAwait(false);
                             try
                             {
                                 var reopenedMeta = reopenedHttp.Metadata;
-                                var reopenedDec = AudioDecoderFactory.Open(reopenedHttp, reopenedMeta.ContentType, ownsStream: true,
-                                    onDiagnostic: msg => Log.Write($"[engine] {audible.Id}: {msg}"));
                                 _activeHttp = reopenedHttp;
                                 var reopenedTrack = new DecodedTrack(audible.Id, reopenedDec, reopenedMeta, audible);
                                 landed = 0;
@@ -571,7 +583,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
                             }
                             catch
                             {
-                                reopenedHttp.Dispose();
+                                reopenedDec.Dispose();
                                 throw;
                             }
                         }
@@ -654,12 +666,9 @@ internal sealed class NativeAudioBackend : IAudioBackend
                                 HttpAudioStream? freshHttp = null;
                                 try
                                 {
-                                    freshHttp = await HttpAudioStream.OpenAsync(HttpAudioStream.SharedClient, new Uri(nextItem.Url), initialProbeOnly: false, ct: ct)
-                                        .ConfigureAwait(false);
-                                    freshHttp.OnDiagnostic = msg => Log.Write($"[engine] {nextItem.Id}: {msg}");
+                                    IAudioDecoder freshDec;
+                                    (freshHttp, freshDec) = await OpenTrackAsync(nextItem, false, ct).ConfigureAwait(false);
                                     var freshMeta = freshHttp.Metadata;
-                                    var freshDec = AudioDecoderFactory.Open(freshHttp, freshMeta.ContentType, ownsStream: true,
-                                        onDiagnostic: msg => Log.Write($"[engine] {nextItem.Id}: {msg}"));
                                     _activeHttp = freshHttp;
                                     lock (_preloadLock) { _attachedNextHttp = null; }
                                     freshHttp = null;
@@ -749,6 +758,26 @@ internal sealed class NativeAudioBackend : IAudioBackend
                                 {
                                     var promotedTrack = transitions[^1].NewTrack;
                                     var nextItem = promotedTrack.Tag as EngineItem ?? _queuedNextItem;
+                                    // Expiration can take longer than A's remaining audio. If B already crossed the
+                                    // boundary, reload at the *audible* position; otherwise defer its one origin open
+                                    // until the boundary instead of trying it under the short gapless deadline too.
+                                    if (promotedHttp.IsMirror && nextItem is not null)
+                                    {
+                                        _reloadNextOnAdvanceItem = nextItem;
+                                        Volatile.Write(ref _reloadNextOnAdvanceInstanceId, promotedTrack.InstanceId);
+                                        if (promotedTrack.InstanceId == Volatile.Read(ref _audibleTrackInstanceId))
+                                        {
+                                            Do(() =>
+                                            {
+                                                if (gen == Volatile.Read(ref _generation))
+                                                    LoadInternal(BuildReloadItem(nextItem, Position, representationChanged: true), _queuedNextItem, _wantPlay, isRecoveryReload: false);
+                                            });
+                                            return;
+                                        }
+                                        pipeline.SetNext(null);
+                                        ring.MarkEof();
+                                        continue;
+                                    }
                                     // B's representation changed right as it was promoted past its 64 KB prefix (its
                                     // rendition got ready while A played: the usual case while the playback library is
                                     // being made). Nothing of B has been heard, and what B produced so far sits in the
@@ -765,12 +794,9 @@ internal sealed class NativeAudioBackend : IAudioBackend
                                         inTime.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(ringLeft - 0.3, 0.2, 1.5)));
                                         try
                                         {
-                                            freshHttp = await HttpAudioStream.OpenAsync(HttpAudioStream.SharedClient, new Uri(nextItem.Url), initialProbeOnly: false, ct: inTime.Token)
-                                                .ConfigureAwait(false);
-                                            freshHttp.OnDiagnostic = msg => Log.Write($"[engine] {nextItem.Id}: {msg}");
+                                            IAudioDecoder freshDec;
+                                            (freshHttp, freshDec) = await OpenTrackAsync(nextItem, false, inTime.Token).ConfigureAwait(false);
                                             var freshMeta = freshHttp.Metadata;
-                                            var freshDec = AudioDecoderFactory.Open(freshHttp, freshMeta.ContentType, ownsStream: true,
-                                                onDiagnostic: msg => Log.Write($"[engine] {nextItem.Id}: {msg}"));
                                             var openedHttp = freshHttp;
                                             freshHttp = null; // the decoder owns it now
                                             if (freshDec.CanSeek)
@@ -892,6 +918,15 @@ internal sealed class NativeAudioBackend : IAudioBackend
         {
             // Normal cancellation on Load/Stop/Dispose
         }
+        catch (StreamRepresentationChangedException) when (openingDecoder is not null && openingMirror && item.Mirror.OriginOnly)
+        {
+            // A takeover's initial SeekSample failed before the pipeline was installed.
+            Do(() =>
+            {
+                if (gen == Volatile.Read(ref _generation))
+                    LoadInternal(BuildReloadItem(item, Position, representationChanged: true), _queuedNextItem, _wantPlay, isRecoveryReload: false);
+            });
+        }
         catch (Exception ex)
         {
             if (!ct.IsCancellationRequested && gen == Volatile.Read(ref _generation))
@@ -915,8 +950,8 @@ internal sealed class NativeAudioBackend : IAudioBackend
         }
         finally
         {
-            _activeHttp = null;
-            http?.Dispose();
+            if (gen == Volatile.Read(ref _generation)) _activeHttp = null;
+            openingDecoder?.Dispose();
             pipeline?.Dispose();
         }
     }
@@ -930,30 +965,15 @@ internal sealed class NativeAudioBackend : IAudioBackend
 
         _ = Task.Run(async () =>
         {
-            HttpAudioStream? http = null;
             try
             {
-                // Fetch only the first 128 KB prefix so headers + SEEKTABLE + first audio frames are cached in RAM
-                // without keeping an extra streaming TCP connection open while the current song plays.
-                http = await HttpAudioStream.OpenAsync(HttpAudioStream.SharedClient, new Uri(next.Url), initialProbeOnly: true, ct: ct)
-                    .ConfigureAwait(false);
-                http.OnDiagnostic = msg => Log.Write($"[engine] preload {next.Id}: {msg}");
-                if (ct.IsCancellationRequested || gen != Volatile.Read(ref _generation)) { http.Dispose(); return; }
-
-                var meta = http.Metadata;
-                var httpRef = http;
-                var decoder = AudioDecoderFactory.Open(http, meta.ContentType, ownsStream: true,
-                    onDiagnostic: msg => Log.Write($"[engine] {next.Id}: {msg}"));
-                http = null;
-                StoreReadyNext(gen, next, decoder, meta, httpRef);
+                var (http, decoder) = await OpenTrackAsync(next, true, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || gen != Volatile.Read(ref _generation)) { decoder.Dispose(); return; }
+                StoreReadyNext(gen, next, decoder, http.Metadata, http);
             }
-            catch (OperationCanceledException)
-            {
-                http?.Dispose();
-            }
+            catch (OperationCanceledException) { }
             catch (Exception ex)
             {
-                http?.Dispose();
                 // Preloaded next song failed (e.g. missing file or unsupported format): drop silently now so it is
                 // loaded fresh (and properly reported or delegated) when its turn comes.
                 Log.Write($"[engine] preload {next.Id} skipped ({ex.GetType().Name}): {ex.Message}");

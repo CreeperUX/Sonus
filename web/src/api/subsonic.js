@@ -33,6 +33,7 @@ import { buildStreamParams, computeLoudnessGain, isMeteredConnection, isPendingL
 import { createAuthApi } from './sonus.js';
 import { command, report, follow, modeOf, orderOf, windowOf, pickerDevices, newDeviceId, validDeviceId, QUIET_ERRORS } from './connect.js';
 import { openSession } from './session.js';
+import { directMediaUrl, readCover } from './mirror.js';
 import { VERSION } from '../version.js';
 
 const API_VERSION = '1.16.1', APP = 'Sonus', PAGE = 500;
@@ -208,7 +209,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     if (body.status !== 'ok') throw failure(body.error);
     return body;
   }
-  const url = (method, extra) => `${rest}${method}.view?${authParams(login, extra)}`;
+  const mediaUrl = (method, extra) => `${rest}${method}.view?${authParams(login, extra)}&sonusMirror=1`;
 
   // ---------------------------------------------------------------- the library
   const T = new Map(), A = new Map();          // id → track, id → album
@@ -319,7 +320,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   const audio = [new Audio(), new Audio()];
   const isSameOrigin = (() => { try { return new URL(base, location.href).origin === location.origin; } catch { return false; } })();
   const canUseWebAudio = () => isSameOrigin || extensions.has('sonusRenditions');
-  let cur = 0, preloadId = null, ticket = 0, started = 0, counted = false, transcodeOffsetSec = 0;
+  let cur = 0, preloadId = null, ticket = 0, started = 0, announced = false, counted = false, transcodeOffsetSec = 0;
   // A reload that seeks once its metadata is in (seekLiveTranscode): where it is going, which is the position until
   // then (the element says 0 meanwhile, and the session would take a 0 from this device, review 4 §2.9).
   let pendingSeekSec = null;
@@ -507,7 +508,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       timeOffset,
     });
     requestedTiers.set(t.id, requestedTier);
-    return url('stream', params);
+    return mediaUrl('stream', params);
   };
   function isPendingLiveTranscode(t) {
     return isPendingLiveTranscodeState({
@@ -545,7 +546,26 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       }
     }).catch(() => { renditionsLoading.delete(id); });
   }
-  function seekLiveTranscode(t, to, { autoplay, onPlayStarted } = {}) {
+  // A retry changes the resource, not the entry. Keep the pending seek across that change, and let
+  // a newer seek (including a Connect command) replace it until the new resource has metadata.
+  function seekWhenReady(to, checkLive = false) {
+    const a = el(), my = ticket;
+    const seek = target => {
+      const t = T.get(player.trackId);
+      if (checkLive && t && isNonSeekableElement(a, t, target)) { seekLiveTranscode(t, target); return; }
+      try { a.currentTime = Math.max(0, target - transcodeOffsetSec); } catch { /* not seekable */ }
+    };
+    if (a.readyState >= 1) { seek(to); return; }
+    const waiting = pendingSeekSec != null;
+    pendingSeekSec = to;
+    if (!waiting) a.addEventListener('loadedmetadata', () => {
+      if (a !== el() || my !== ticket || pendingSeekSec == null) return;
+      const target = pendingSeekSec;
+      pendingSeekSec = null;
+      seek(target);
+    }, { once: true });
+  }
+  function seekLiveTranscode(t, to, { autoplay } = {}) {
     const a = el();
     const shouldPlay = autoplay ?? (player.state === 'playing' || player.state === 'loading');
     const target = Math.max(0, to);
@@ -566,14 +586,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       player.position = target;
       emit({ type: 'position', position: target });
       mediaPosition();
-      if (target >= 1) {
-        pendingSeekSec = target;
-        a.addEventListener('loadedmetadata', () => {
-          if (a !== el() || my !== ticket) return;
-          pendingSeekSec = null;
-          try { a.currentTime = target; } catch { /* ignore */ }
-        }, { once: true });
-      }
+      if (target >= 1) seekWhenReady(target);
     } else {
       refreshRenditionNow(t.id);
       transcodeOffsetSec = offset;
@@ -594,16 +607,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     }
     if (!shouldPlay) return;
     player.state = 'loading'; pushPlayer();
-    a.play().then(() => {
-      if (my !== ticket || a !== el()) return;
-      resumeAudioContextIfNeeded();
-      player.state = 'playing'; pushPlayer(); say('playing');
-      onPlayStarted?.();
-    }).catch(err => {
-      if (my !== ticket || err?.name === 'AbortError') return;
-      if (err?.name === 'NotAllowedError') { player.state = 'paused'; pushPlayer(); say('paused'); return; }
-      fail(t, err?.message);
-    });
+    playCurrent();
   }
   function ensureRenditions(...ids) {
     if (!extensions.has('sonusRenditions')) return;
@@ -675,10 +679,11 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   });
 
   function load(trackId, { autoplay = true, at = 0 } = {}) {
-    const my = ++ticket, t = T.get(trackId);
+    ++ticket;
+    const t = T.get(trackId);
     waitingSince = 0; downgradedThisStall = false; transcodeOffsetSec = 0; pendingSeekSec = null;
     Object.assign(player, { trackId, state: autoplay ? 'loading' : 'paused', error: null, position: at, duration: t?.duration || null });
-    if (!t) { Object.assign(player, { state: 'error', error: '这首歌已不在媒体库中。' }); pushPlayer(); return; }
+    if (!t) { Object.assign(player, { state: 'error', error: '这首歌已不在媒体库中。' }); pushPlayer(); say('failed'); return; }
     resumeAudioContextIfNeeded();
     if (preloadId === trackId && at < 1) { const old = el(); cur = 1 - cur; unload(old); }
     else {
@@ -691,41 +696,60 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
         el().src = startUrl;
       }
     }
-    preloadId = null; counted = false; started = Date.now();
+    preloadId = null; announced = counted = false; started = Date.now();
     ensureRenditions(trackId, peekNext());
-    if (at > 0 && transcodeOffsetSec === 0) {
-      const a = el();
-      a.addEventListener('loadedmetadata', () => {
-        if (a !== el() || my !== ticket) return;
-        if (isNonSeekableElement(a, t, at)) {
-          seekLiveTranscode(t, at, {
-            autoplay,
-            onPlayStarted: () => {
-              saveQueue({ soon: true });
-              if (scrobble) call('scrobble', { id: trackId, submission: false }).catch(() => {});
-            },
-          });
-          return;
-        }
-        a.currentTime = at;
-      }, { once: true });
-    }
+    if (el().error) { streamFailed(el()); return; } // a failed preload only matters when promoted
+    if (at > 0 && transcodeOffsetSec === 0) seekWhenReady(at, true);
     applyVolume(); pushPlayer();
-    if (!autoplay) return;
-    el().play().then(() => {
-      if (my !== ticket) return;
-      resumeAudioContextIfNeeded();
-      player.state = 'playing'; pushPlayer(); saveQueue({ soon: true }); say('playing');
-      if (scrobble) call('scrobble', { id: trackId, submission: false }).catch(() => {}); // "now playing"
-    }).catch(err => {
-      if (my !== ticket || err?.name === 'AbortError') return;
-      if (err?.name === 'NotAllowedError') { // the browser wants a click first
-        player.state = 'paused'; pushPlayer(); say('paused');
-        if (sess) emit({ type: 'notice', kind: 'warn', message: '浏览器没有允许自动播放：点一下播放键，就在这里接着放。' });
-        return;
-      }
-      fail(t, err?.message);
-    });
+    if (autoplay) playCurrent();
+  }
+
+  // play() can reject before OR after the element's error event. A new entry invalidates the ticket;
+  // a direct retry keeps the ticket (and pending metadata listeners) but changes src.
+  async function playCurrent(manual = false) {
+    const a = el(), my = ticket, src = a.getAttribute('src');
+    const stale = () => my !== ticket || a !== el() || src !== a.getAttribute('src') || player.state === 'error';
+    try { await a.play(); }
+    catch (err) {
+      if (stale() || err?.name === 'AbortError') return;
+      if (err?.name !== 'NotAllowedError') { streamFailed(a); return; }
+      player.state = 'paused'; pushPlayer(); say('paused');
+      if (manual) throw new Error('浏览器没有允许播放：先点一下页面再试。');
+      if (sess) emit({ type: 'notice', kind: 'warn', message: '浏览器没有允许自动播放：点一下播放键，就在这里接着放。' });
+      return;
+    }
+    if (stale() || a.paused) return;
+    resumeAudioContextIfNeeded();
+    player.state = 'playing'; pushPlayer(); say('playing');
+    if (!announced) {
+      announced = true;
+      saveQueue({ soon: true });
+      if (scrobble) call('scrobble', { id: player.trackId, submission: false }).catch(() => {});
+    }
+  }
+
+  function streamFailed(a) {
+    const src = a.getAttribute('src');
+    if (!src || (sess && !here())) return;
+    const direct = directMediaUrl(src);
+    if (a !== el()) {
+      // Don't touch playback or report a failure on behalf of the *current* Connect key. Retain the
+      // preload id even after both attempts fail, so the 250 ms timer doesn't start it over and over.
+      if (direct && preloadId) a.src = direct;
+      return;
+    }
+    if (player.state === 'error' || player.state === 'stopped') return;
+    if (!direct) { fail(T.get(player.trackId), MEDIA_ERRORS[a.error?.code]); return; }
+    // Don't call load(): a failed Range after a long pause is still the very same play and queue entry.
+    const at = pendingSeekSec ?? (currentPos() || player.position);
+    const autoplay = player.state !== 'paused';
+    if (autoplay) player.state = 'loading';
+    player.position = at;
+    waitingSince = 0;
+    a.src = direct;
+    if (at > transcodeOffsetSec) seekWhenReady(at);
+    pushPlayer();
+    if (autoplay) playCurrent();
   }
   function fail(t, detail) {
     Object.assign(player, { state: 'error', error: `无法播放“${t?.title ?? ''}”：${detail || '未知错误'}` });
@@ -765,18 +789,18 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       if (player.stopAfterCurrent) { player.stopAfterCurrent = false; stop(); return; }
       if (player.order === 'repeat-track') {
         if (transcodeOffsetSec > 0) { const t = T.get(player.trackId); if (t) { seekLiveTranscode(t, 0, { autoplay: true }); counted = false; return; } }
-        a.currentTime = 0; a.play().catch(() => {}); counted = false; return;
+        a.currentTime = 0; playCurrent(); counted = false; return;
       }
       advance(1);
     });
     a.addEventListener('waiting', () => { if (a === el() && !a.paused) waitingSince ||= Date.now(); });
     a.addEventListener('playing', () => { if (a === el()) { waitingSince = 0; downgradedThisStall = false; resumeAudioContextIfNeeded(); } });
     a.addEventListener('canplay', () => { if (a === el()) waitingSince = 0; });
-    a.addEventListener('error', () => { if (a === el() && a.getAttribute('src')) fail(T.get(player.trackId), MEDIA_ERRORS[a.error?.code]); });
+    a.addEventListener('error', () => { if (a.error) streamFailed(a); }); // src changes clear .error
     a.addEventListener('durationchange', () => { if (a === el() && Number.isFinite(a.duration) && a.duration > 0 && !player.duration) { player.duration = a.duration; pushPlayer(); } });
     // paused or resumed from outside (the system's media controls, a headset button)
-    a.addEventListener('pause', () => { if (a === el() && !a.ended && player.state === 'playing') { player.state = 'paused'; pushPlayer(); say('paused'); } });
-    a.addEventListener('play', () => { if (a === el() && player.state === 'paused') { resumeAudioContextIfNeeded(); player.state = 'playing'; pushPlayer(); say('playing'); } });
+    a.addEventListener('pause', () => { if (a === el() && a.paused && !a.error && !a.ended && player.state === 'playing') { player.state = 'paused'; pushPlayer(); say('paused'); } });
+    a.addEventListener('play', () => { if (a === el() && !a.paused && !a.error && player.state === 'paused') { resumeAudioContextIfNeeded(); player.state = 'playing'; pushPlayer(); say('playing'); } });
   }
   setInterval(() => {
     if (sess && !here()) {
@@ -826,12 +850,24 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   }
 
   // the system's media controls (Windows shows them for the browser or the shell window)
+  let mediaTrackId = null;
   function mediaSession() {
     const ms = navigator.mediaSession; if (!ms) return;
     const t = T.get(player.trackId);
-    if (t && ms.metadata?.title !== t.title) {
+    if (t && mediaTrackId !== t.id) {
+      mediaTrackId = t.id;
       const art = A.get(t.albumId)?.coverArt ?? t.coverArt;
-      try { ms.metadata = new MediaMetadata({ title: t.title, artist: t.artist, album: t.album, artwork: art ? [{ src: url('getCoverArt', { id: art, size: 512 }), sizes: '512x512' }] : [] }); } catch { /* an older engine */ }
+      try {
+        const metadata = new MediaMetadata({ title: t.title, artist: t.artist, album: t.album });
+        ms.metadata = metadata;
+        // Media Session has no image-error callback. Resolve (and retry) here, giving the OS only pixels.
+        if (art) readCover(mediaUrl('getCoverArt', { id: art, size: 512 })).then(img => {
+          if (ms.metadata !== metadata) return;
+          const canvas = document.createElement('canvas'); canvas.width = canvas.height = 512;
+          canvas.getContext('2d').drawImage(img, 0, 0, 512, 512);
+          metadata.artwork = [{ src: canvas.toDataURL(), sizes: '512x512' }];
+        }).catch(() => {});
+      } catch { /* an older engine */ }
     }
     ms.playbackState = player.state === 'playing' ? 'playing' : player.state === 'paused' ? 'paused' : 'none';
     mediaPosition();
@@ -977,8 +1013,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     if (plan.load) {
       engKey = plan.load.key; loadedSaid = false;
       load(plan.load.trackId, { autoplay: plan.load.play, at: plan.load.at / 1000 });
-      if (player.state === 'error') say('failed'); // not in this library
-      else if (!plan.load.play) whenLoaded(() => say('paused'));
+      if (!plan.load.play && player.state !== 'error') whenLoaded(() => say('paused'));
       return;
     }
     if (plan.idle) {
@@ -996,11 +1031,11 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
         liveSought = true;
         sayPositionAt = Date.now() + 500;
       } else {
-        try { a.currentTime = to; } catch { /* not loaded yet */ }
+        seekWhenReady(to);
         player.position = to; emit({ type: 'position', position: player.position }); sayPositionAt = Date.now() + 500;
       }
     }
-    if (plan.play && !liveSought) { resumeAudioContextIfNeeded(); player.state = 'loading'; a.play().then(() => { if (a === el() && engKey) { resumeAudioContextIfNeeded(); player.state = 'playing'; pushPlayer(); say('playing'); } }).catch(err => { if (err?.name === 'NotAllowedError') { player.state = 'paused'; pushPlayer(); say('paused'); emit({ type: 'notice', kind: 'warn', message: '浏览器没有允许自动播放：点一下播放键，就在这里接着放。' }); } }); }
+    if (plan.play && !liveSought) { resumeAudioContextIfNeeded(); player.state = 'loading'; playCurrent(); }
     if (plan.pause) { a.pause(); player.state = 'paused'; player.position = liveSought ? player.position : (currentPos(a) || player.position); say('paused'); }
     if (plan.preload && plan.preload !== preloadId && T.has(plan.preload)) { preloadId = plan.preload; audio[1 - cur].src = streamUrl(T.get(plan.preload)); applyVolume(); }
     else if (!plan.preload && preloadId) { unload(audio[1 - cur]); preloadId = null; }
@@ -1084,8 +1119,9 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     async connect() {
       const r = await call('ping');
       try { for (const x of (await call('getOpenSubsonicExtensions')).openSubsonicExtensions ?? []) { extensions.add(x.name); versions.set(x.name, x.versions ?? []); } } catch { /* plain Subsonic */ }
-      // Only request CORS mode on cross-origin Sonus rendition servers (never break non-CORS third-party Subsonic servers)
-      if (!isSameOrigin && extensions.has('sonusRenditions')) {
+      // Even a same-origin stream can redirect off-origin. Without anonymous CORS Web Audio silently
+      // outputs zeroes instead of raising an error we can retry. Leave legacy non-CORS servers alone.
+      if (canUseWebAudio()) {
         for (const a of audio) if (!a.getAttribute('src')) a.crossOrigin = 'anonymous';
       }
       const name = r.type === 'navidrome' ? 'Navidrome' : r.type ? r.type[0].toUpperCase() + r.type.slice(1) : 'Subsonic';
@@ -1155,7 +1191,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       if (!player.trackId) return;
       if (player.state === 'error' || player.state === 'stopped' || !el().getAttribute('src')) { load(player.trackId); return; }
       player.state = 'playing'; pushPlayer();
-      await el().play().catch(err => { if (err?.name !== 'AbortError') { player.state = 'paused'; pushPlayer(); throw new Error('浏览器没有允许播放：先点一下页面再试。'); } });
+      await playCurrent(true);
     },
     async next() { unlockAudioContext(); if (await cmd('next')) return; advance(1); },
     async previous() { unlockAudioContext(); if (await cmd('previous')) return; if (player.position > 3) await api.seek(0); else advance(-1); },
@@ -1170,7 +1206,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
         if (to < (player.duration ?? 0) - 20 && preloadId) { unload(audio[1 - cur]); preloadId = null; }
         return;
       }
-      try { el().currentTime = to; } catch { /* not loaded yet */ }
+      seekWhenReady(to);
       player.position = to; emit({ type: 'position', position: to }); saveQueue(); mediaPosition();
       if (to < (player.duration ?? 0) - 20 && preloadId) { unload(audio[1 - cur]); preloadId = null; } // seeking back: load the next one again later
     },
@@ -1342,7 +1378,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     },
 
     // artwork: the server scales it; the URL is the same every time (a fixed salt), so the browser's cache keeps it
-    artworkNow: (albumId, size = 600) => { const art = A.get(albumId)?.coverArt; return art ? url('getCoverArt', { id: art, size }) : null; },
+    artworkNow: (albumId, size = 600) => { const art = A.get(albumId)?.coverArt; return art ? mediaUrl('getCoverArt', { id: art, size }) : null; },
     artwork(albumId) { return Promise.resolve(api.artworkNow(albumId)); },
     async lyrics(trackId, signal) {
       const t = T.get(trackId); if (!t) return null;

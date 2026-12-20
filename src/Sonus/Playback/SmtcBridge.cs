@@ -1,7 +1,7 @@
 using System.Runtime.InteropServices;
 using Microsoft.UI.Dispatching;
 using Windows.Media;
-using Windows.Storage.Streams;
+using Sonus.Controls;
 
 namespace Sonus.Playback;
 
@@ -20,6 +20,7 @@ internal sealed unsafe class SmtcBridge : IDisposable
     private readonly DispatcherQueue _ui;
     private SystemMediaTransportControls? _smtc;
     private bool _disposed;
+    private int _metadataVersion;
 
     public SmtcBridge(DispatcherQueue ui) => _ui = ui;
 
@@ -114,15 +115,21 @@ internal sealed unsafe class SmtcBridge : IDisposable
         if (smtc is null) return;
         try
         {
+            int version = Interlocked.Increment(ref _metadataVersion);
             var u = smtc.DisplayUpdater;
             u.ClearAll();
             u.Type = MediaPlaybackType.Music;
             u.MusicProperties.Title = item.Title ?? "";
             u.MusicProperties.Artist = item.Artist ?? "";
             u.MusicProperties.AlbumTitle = item.Album ?? "";
-            if (item.CoverUrl is { Length: > 0 } cover && Uri.TryCreate(cover, UriKind.Absolute, out var uri))
-                u.Thumbnail = RandomAccessStreamReference.CreateFromUri(uri);
             u.Update();
+            if (item.CoverUrl is { Length: > 0 } cover)
+                Covers.Thumbnail(_ui, cover, image =>
+                {
+                    if (_disposed || version != Volatile.Read(ref _metadataVersion)) return;
+                    u.Thumbnail = image;
+                    u.Update();
+                });
         }
         catch (Exception ex)
         {
@@ -169,6 +176,7 @@ internal sealed unsafe class SmtcBridge : IDisposable
 
     public void Clear()
     {
+        Interlocked.Increment(ref _metadataVersion);
         if (_disposed || _smtc is not { } smtc) return;
         try
         {

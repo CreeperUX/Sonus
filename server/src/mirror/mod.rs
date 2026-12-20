@@ -17,7 +17,7 @@ pub mod sigv4;
 pub mod sync;
 pub mod throttle;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,6 +26,7 @@ use tracing::{info, warn};
 
 use crate::db::Db;
 use crate::library::transcoder::parse_bytes;
+use crate::renditions::{self, Renditions, Tier};
 use ledger::Ledger;
 use s3::{Endpoint, S3};
 use sigv4::Signer;
@@ -285,7 +286,10 @@ impl Mirror {
     /// given). The link is the answer's alone: nothing logs it.
     pub fn link(&self, key: &str, size: Option<u64>, method: &str) -> Option<String> {
         let row = self.ledger.get(key).ok()??;
-        if row.state != ledger::State::Uploaded || size.is_some_and(|size| size != row.size) {
+        if row.state != ledger::State::Uploaded || size.is_some_and(|size| size != row.size) || ledger::Kind::of_key(key) != Some(row.kind) {
+            return None;
+        }
+        if row.kind == ledger::Kind::High && !key.starts_with(&format!("high/{}/{}/", row.item, row.version)) {
             return None;
         }
         let method = if method == "HEAD" { "HEAD" } else { "GET" };
@@ -309,9 +313,37 @@ pub fn resized_key(etag: &str) -> String {
     format!("r/{}", sigv4::sha256_hex(etag.as_bytes()))
 }
 
+/// Recheck the source just before uploading or signing. Both ledgers can lag a rescan, a missing flag, or a file
+/// replacement, and the old playback file itself can still be present for days.
+pub(crate) fn current_high(conn: &rusqlite::Connection, row: &renditions::ledger::Row, path: &Path) -> Option<(String, s3::Stamp)> {
+    let (root, relative): (String, String) = conn
+        .query_row("SELECT l.path, m.path FROM media_file m JOIN library l ON l.id = m.library_id WHERE m.id = ?1 AND m.missing = 0", [&row.song_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .ok()?;
+    if !crate::library::stream::inside_library(&relative) || s3::Stamp::of(&Path::new(&root).join(relative)).ok()?.version() != row.version {
+        return None;
+    }
+    high_object(row, path)
+}
+
+/// The same identity for uploads and redirects. Regenerating an Opus file (even at the same length) can change
+/// the bytes without changing the source version. Never follow a symlink in place of the shard or ready file.
+fn high_object(row: &renditions::ledger::Row, path: &Path) -> Option<(String, s3::Stamp)> {
+    if row.tier != Tier::High || row.state != renditions::ledger::State::Ready || row.format != Tier::High.format() || row.file_size == 0 {
+        return None;
+    }
+    if !path.parent()?.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    let stamp = s3::Stamp::from_metadata(&path.symlink_metadata().ok()?).ok()?;
+    let key = format!("high/{}/{}/{}", row.song_id, row.version, stamp.version());
+    (stamp.size == row.file_size && ledger::Kind::of_key(&key) == Some(ledger::Kind::High)).then_some((key, stamp))
+}
+
 /// Starts the mirror's tasks (the health check, the reconciliation and uploads, the resized covers' uploads) on
 /// Navidrome's database; the ledger is made in `data_folder`.
-pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf) -> Result<Arc<Mirror>, String> {
+pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, renditions: Option<Arc<Renditions>>) -> Result<Arc<Mirror>, String> {
     let ledger = Arc::new(Ledger::open(&data_folder)?);
     let signer = Signer::new(&settings.access_key_id, &settings.secret_access_key, &settings.region);
     let s3 = Arc::new(S3::new(settings.endpoint.clone(), &settings.bucket, signer));
@@ -322,6 +354,7 @@ pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf) -> Result<Ar
         ledger: ledger.clone(),
         db,
         data_folder,
+        renditions,
         rate: Arc::new(Rate::new(settings.upload_rate)),
         hours: settings.upload_hours,
         daily_upload: settings.daily_upload,
