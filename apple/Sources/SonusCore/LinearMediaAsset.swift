@@ -63,6 +63,7 @@ private final class LinearLoader: NSObject, AVAssetResourceLoaderDelegate, URLSe
         for (id,r) in requests {
             func finish(_ error: Error? = nil) {
                 requests[id] = nil
+                guard !r.isCancelled, !r.isFinished else { return }
                 if let error { r.finishLoading(with:error) } else { r.finishLoading() }
             }
             if let failure { finish(failure); continue }

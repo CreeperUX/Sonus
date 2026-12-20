@@ -33,6 +33,12 @@ import Testing
         b.remove(rows[1]); try await fixture.until("只移除第二份") { a.queueEntries.filter(\.manual) == [rows[0]] }
         b.jump(to: rows[0]); try await fixture.until("跳转后仍由原设备出声") { audioA.isAudible && b.current?.id == songs[3].id && audioB.key == nil }
         a.close(); try await fixture.until("原设备主动断开，显示上次设备") { b.activeDeviceID == nil && b.lastDeviceName == "工作室" && !b.playing }
+        struct CloseFrame: Decodable { let deviceId: String; let code: Int }
+        let url = try #require(URL(string: api.login.server + "/__test/connect2/last-close"))
+        let (data, _) = try await URLSession.shared.data(from: url)
+        let close = try JSONDecoder().decode(CloseFrame.self, from: data)
+        #expect(close.deviceId == a.deviceID && close.code == 1000)
+        b.toggle(); try await fixture.until("正常关闭后另一端可以直接接手") { b.activeDeviceID == b.deviceID && audioB.isAudible }
     }
 }
 #endif

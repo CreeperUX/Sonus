@@ -11,7 +11,6 @@ private let localID = "swift-device"
     private let listener: NWListener
     private(set) var connections: [NWConnection] = []
     private(set) var frames: [Object] = []
-    private(set) var goodbyes = 0
 
     init() throws {
         let options = NWProtocolWebSocket.Options()
@@ -43,10 +42,7 @@ private let localID = "swift-device"
             MainActor.assumeIsolated {
                 guard let self, error == nil,
                       let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata else { return }
-                if metadata.opcode == .close {
-                    if metadata.closeCode == .protocolCode(.normalClosure) { self.goodbyes += 1 }
-                    return
-                }
+                if metadata.opcode == .close { return }
                 if let data, let json = try? JSONSerialization.jsonObject(with: data) as? Object {
                     self.frames.append(json)
                 }
@@ -171,7 +167,7 @@ private func welcome(_ rev: Int = 7) -> Object {
         #expect(peer.frames[4]["type"] as? String == "device" && peer.frames[4]["muted"] as? Bool == true)
         #expect(errors == ["Empty queue"])
         link.stop()
-        try await until { peer.goodbyes == 1 }
+        // 关闭帧由 PlaybackControlTests 的真实服务端解析器检查，避免依赖 NWConnection 的终止回调顺序。
         #expect(availability == [true, false])
     }
 

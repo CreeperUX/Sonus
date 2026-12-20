@@ -105,7 +105,7 @@ private final class RangeLoader: NSObject, AVAssetResourceLoaderDelegate, URLSes
         p.remaining -= Int64(data.count); tasks[id] = p; p.request.dataRequest?.respond(with: data)
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let p = tasks.removeValue(forKey: task.taskIdentifier), !p.request.isCancelled else { return }
+        guard let p = tasks.removeValue(forKey: task.taskIdentifier), !p.request.isCancelled, !p.request.isFinished else { return }
         if let error { p.request.finishLoading(with: error) }
         else if p.remaining != 0 || invalid { p.request.finishLoading(with: URLError(.badServerResponse)) }
         else { p.request.finishLoading() }
