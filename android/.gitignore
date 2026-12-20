@@ -8,3 +8,10 @@ captures/
 # test credentials and screenshots made by the tests (never committed)
 test-credentials.json
 screenshots/
+# 签名材料不得入库
+*.jks
+*.keystore
+*.p12
+*.pfx
+key.properties
+keystore.properties

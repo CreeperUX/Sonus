@@ -9,7 +9,7 @@ NAS 保持权威源。登录、权限、曲库索引、歌单、Connect、扫描
 - 在 Cloudflare 为这个桶单独创建 **Object Read & Write** 的 S3 凭据，不使用全局 API Key 或 MCP OAuth 令牌。用户在受信任终端或管理面板填入；不把密钥、签名地址或配置转储交给开发工具。Secret 放在容器中只读挂载的文件，权限 `0600`，确保进程能读取。变量 `SONUS_R2_SECRET_ACCESS_KEY` 和 `SONUS_R2_SECRET_ACCESS_KEY_FILE` 不能同时设置。
 - 每月费用以[官方价格页](https://developers.cloudflare.com/r2/pricing/)为准。免费额度按账户共享；每天 20 GB 是 Sonus 的本地保护，不是 R2 的限额。默认每秒 2 MB、夜间 7 小时的理论带宽为 50.4 GB/晚，日上限仍优先。113.46 GB 的音频在默认设置下至少需要 6 个上传日，另有封面、清单和失败重试。
 
-**发布顺序。** 上传阶段不依赖客户端升级。先用候选提交构建并验证服务器镜像和 Web 0.1.1，固定实际镜像摘要；不能直接拉取指向旧提交的 `latest`。保留原容器、旧模板和数据库快照。浏览器重新载入后使用新 Web；Windows 0.8.1 要验证 x64 和 ARM64 的 MSI 与安装程序，Android 0.6.1 测试版必须用原测试签名打包 `preview`（`versionCode=11`，不能发布临时 CI 密钥签出的 APK），Mac 0.2.1 目前是开发包。旧客户端在启用 `away` 后依旧从 NAS 播放，无需同时强制切换。
+**发布顺序。** 上传阶段不依赖客户端升级。先用候选提交构建并验证服务器镜像和 Web 0.1.1，固定实际镜像摘要；不能直接拉取指向旧提交的 `latest`。保留原容器、旧模板和数据库快照。浏览器重新载入后使用新 Web；Windows 0.8.1 要验证 x64 和 ARM64 的 MSI 与安装程序，Android 0.6.1 使用 `release` 正式包名和独立的长期签名（`versionCode=11`），不覆盖旧 `.debug` 包，需重新登录；禁止发布 CI 临时密钥签出的 APK，Mac 0.2.1 目前是开发包。旧客户端在启用 `away` 后依旧从 NAS 播放，无需同时强制切换。
 
 在 Unraid 上运行[只读预检](../tools/server/r2-preflight.sh)，也可以把脚本通过 SSH 标准输入交给 NAS 上的 `bash -s -- Sonus before`。脚本要求 Docker、jq、SQLite CLI 及标准的 `/data`、`/music` 目录。它只检查本机容器、挂载、一个曲目样本和汇总数据，不会读取密钥文件、列出曲名、重启服务或访问 R2。`before` 模式遇到已有配置或账本就停止，避免重复初始化；不能把本机检查通过视为云端已就绪。
 

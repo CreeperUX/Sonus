@@ -39,7 +39,7 @@ Sonus 的安卓客户端：连接你自己的 Sonus／Navidrome 服务器，浏�
 |---|---|
 | 音量 | 这台手机的音量就是系统媒体音量：别的设备调手机音量，等于调手机的媒体音量；手机上按音量键，别的设备也看得到变化。 |
 | 后台连接 | App 在前台时保持连接。退到后台后，只要会话还在某台设备上播放（手机自己在放，或者锁屏上有遥控控件）就保持连接；会话停下一分钟后断开，回到 App 立刻重连。 |
-| 遥控通知 | 别的设备在放歌时，手机的通知栏和锁屏显示那台设备的歌和进度，暂停、上一首、下一首、拖进度都发给那台设备。这时手机的音量键调的是那台设备的音量，系统音量面板显示为"Sonus 测试版"的远程音量，共 15 档。 |
+| 遥控通知 | 别的设备在放歌时，手机的通知栏和锁屏显示那台设备的歌和进度，暂停、上一首、下一首、拖进度都发给那台设备。这时手机的音量键调的是那台设备的音量，系统音量面板显示为「Sonus」的远程音量，共 15 档。 |
 
 代码位置：
 
@@ -88,7 +88,9 @@ $env:JAVA_HOME = "$env:LOCALAPPDATA\Programs\jdk\jdk-21.0.13.1+2"; $env:ANDROID_
 
 ## 构建
 
-在原测试版签名电脑上准备可分发 APK，先配置 JDK、Android SDK 和 Node.js，再在仓库根目录执行：
+从 0.6.1 开始对外发布 `release`，应用名称 **Sonus**，包名 `com.creeperux.sonus`。CI 只构建和检查未签名 APK，发布者在 Mac 上使用独立的长期密钥签名。正式标签为 `android-vX.Y.Z`，附件为 `Sonus-Android-X.Y.Z.apk`，不勾选预发布。旧测试包不能原地更新为正式包，需单独安装并重新登录。服务器数据不受影响。
+
+下列 `preview` 流程只用于维护历史测试渠道，**不用于正式发布**。在原测试版签名电脑上先配置 JDK、Android SDK 和 Node.js，再在仓库根目录执行：
 
 ```bash
 node android/tools/prepare-preview.mjs
@@ -118,7 +120,7 @@ node android/tools/prepare-preview.mjs
 .\gradlew.bat :app:assembleRelease
 ```
 
-正式版经过 R8 压缩，约 4.7 MB。目前没有签名（还没有发布密钥）。
+正式构建经过 R8 压缩，输出 `app/build/outputs/apk/release/app-release-unsigned.apk`。正式密钥不放入 Gradle、仓库或 CI。签名后用 `apksigner verify --verbose --print-certs` 确认签名有效且与首次发布证书一致；用 `aapt dump badging` 核对包名、版本、应用名及非调试状态。
 
 ## 运行（模拟器 + 演示服务器）
 
@@ -289,5 +291,5 @@ App 读 `https://api.github.com/repos/CreeperUX/Sonus/releases`（`core/.../Upda
 
 - 在 Connect v2 的通知栏里，系统输出切换标签仍写"This phone"。这是系统界面，App 改不了。
 - 没有离线下载，没有媒体库本地缓存（每次启动都会从服务器读媒体库）。
-- 正式版没有签名密钥；发出去的测试版是 debug 签名的"Sonus 测试版"（`com.creeperux.sonus.debug`）。CI（`.github/workflows/android.yml`）只编译和跑测试，不发布。
+- 历史测试版与正式版是两套独立的应用数据。CI（`.github/workflows/android.yml`）不签正式包，也不直接发布。
 - 平板在竖屏和横屏下都能用，但只在模拟器上看过横屏截图。

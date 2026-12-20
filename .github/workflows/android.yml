@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   test:
-    name: JVM tests and debug build
+    name: JVM tests and Android builds
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -46,11 +46,35 @@ jobs:
 
       # the SDK with its licences accepted: the Android Gradle plugin then fetches the platform and build tools it needs
       - uses: android-actions/setup-android@v4
+      - run: sdkmanager 'build-tools;37.0.0'
 
       - uses: gradle/actions/setup-gradle@v6
 
-      # the debug build, and the test build people install (R8, the baseline profile), which must build too
-      - run: ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug :app:assemblePreview --console=plain
+      # 不向 CI 提供发布私钥；正式包交给本机签名，绝不复用临时调试证书。
+      - run: ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug :app:assemblePreview :app:assembleRelease --console=plain
+
+      - name: 检查正式包标识、名称和构建类型
+        run: |
+          set -euo pipefail
+          cd app/build/outputs/apk/release
+          sdk="$ANDROID_HOME/build-tools/37.0.0"
+          "$sdk/aapt" dump badging app-release-unsigned.apk > badging.txt
+          grep -E "^package: name='com.creeperux.sonus' versionCode='[0-9]+' versionName='[0-9]+\.[0-9]+\.[0-9]+'" badging.txt
+          grep -Fx "application-label:'Sonus'" badging.txt
+          if grep -q '^application-debuggable' badging.txt; then exit 1; fi
+          "$sdk/zipalign" -c -P 16 4 app-release-unsigned.apk
+          sha256sum app-release-unsigned.apk | tee SHA256SUMS
+
+      - name: 保存未签名的正式包供本机签名
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-unsigned-${{ github.sha }}
+          path: |
+            android/app/build/outputs/apk/release/app-release-unsigned.apk
+            android/app/build/outputs/apk/release/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 5
 
       - name: Test reports
         if: failure()
