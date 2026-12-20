@@ -184,6 +184,8 @@ where
                     Some(id) => Handled::Hello(id),
                     None => Handled::Refused,
                 },
+                // 只作用于已完成 hello 的当前连接。gone 还会核对连接编号，旧连接无法移除替代它的新连接。
+                Some(_) if msg.get("type").and_then(Value::as_str) == Some("goodbye") => Handled::Goodbye,
                 Some(id) => match inner.message(&room, &id, link.connection, &msg) {
                     true => Handled::Ignored,
                     false => Handled::Replaced,
@@ -193,6 +195,10 @@ where
         .await;
         match handled {
             Ok(Handled::Ignored) => None,
+            Ok(Handled::Goodbye) => {
+                self.link.close(1000, "goodbye");
+                Some(End::Closed(1000))
+            }
             Ok(Handled::Hello(id)) => {
                 debug!(user = %self.user.user_name, device = %id, "Connect: connected");
                 self.device = Some(id);
@@ -209,6 +215,7 @@ where
 
 enum Handled {
     Ignored,
+    Goodbye,
     Hello(String),
     Refused,
     Replaced,

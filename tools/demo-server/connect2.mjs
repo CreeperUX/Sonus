@@ -82,18 +82,22 @@ export function attachConnect2({ authenticate, isOffline = () => false, has = ()
         const old = r.sockets.get(id);
         if (old) { old.dropped = true; old.close(4000, 'replaced by a newer connection'); }
         r.sockets.set(id, ws);
+        if (msg.explicitGoodbye === true) {
+          for (const o of out) if (o.to === id && o.msg?.type === 'welcome') o.msg.explicitGoodbye = true;
+        }
         deliver(r, out, ws);
         return;
       }
+      if (msg?.type === 'goodbye') { ws.explicitGoodbye = true; ws.close(1000, 'goodbye'); return; }
       deliver(r, r.session.message(id, msg), ws);
     };
     ws.onClose = () => {
       if (id === null || ws.dropped || r.sockets.get(id) !== ws) return;
       r.sockets.delete(id);
       // 只供回环测试读取最后一条关闭帧，不保存到播放会话中。
-      r.lastClose = { deviceId: id, code: ws.closeCode ?? null };
+      r.lastClose = { deviceId: id, code: ws.closeCode ?? null, explicit: ws.explicitGoodbye === true };
       // a goodbye (1000, 1001) is a device leaving; anything else is a network loss, with its grace period
-      deliver(r, ws.closeCode === 1000 || ws.closeCode === 1001 ? r.session.leave(id) : r.session.drop(id));
+      deliver(r, ws.explicitGoodbye || ws.closeCode === 1000 || ws.closeCode === 1001 ? r.session.leave(id) : r.session.drop(id));
     };
   }
 

@@ -107,6 +107,7 @@ private struct WireQueue: Decodable {
 private struct ServerMessage: Decodable {
     let type: String
     let version: Int?
+    let explicitGoodbye: Bool?
     let deviceId, action, code, message, ref: String?
     let serverTime, volume: Double?
     let muted: Bool?
@@ -149,6 +150,7 @@ private final class ConnectRedirectDelegate: NSObject, URLSessionTaskDelegate {
     private var backoff = 1
     private var generation: UInt = 0
     private var available = false
+    private var explicitGoodbye = false
     private var state: ConnectState?
     private var queueRevision = 0
     private var volume = 1.0
@@ -190,7 +192,7 @@ private final class ConnectRedirectDelegate: NSObject, URLSessionTaskDelegate {
         #else
         let kind = "desktop"
         #endif
-        var hello: [String: Any] = ["type": "hello", "deviceId": deviceID, "name": name, "kind": kind,
+        var hello: [String: Any] = ["type": "hello", "explicitGoodbye": true, "deviceId": deviceID, "name": name, "kind": kind,
                                     "canPlay": true, "client": "Sonus (Apple)", "volume": volume, "muted": muted]
         if let state, state.activeDevice == deviceID, state.key != nil,
            let resume = onResume(), let ms = milliseconds(resume.position) {
@@ -206,7 +208,7 @@ private final class ConnectRedirectDelegate: NSObject, URLSessionTaskDelegate {
         receive(on: task)
     }
 
-    public func stop() {
+    @discardableResult public func stop() -> Task<Void, Never>? {
         generation &+= 1
         retry?.cancel()
         retry = nil
@@ -214,10 +216,26 @@ private final class ConnectRedirectDelegate: NSObject, URLSessionTaskDelegate {
         handshakeTimeout = nil
         let old = socket
         socket = nil
-        old?.cancel(with: .normalClosure, reason: Data("goodbye".utf8))
+        let sendGoodbye = available && explicitGoodbye
+        explicitGoodbye = false
         backoff = 1
         state = nil
         setAvailable(false)
+        guard let old else { return nil }
+        guard sendGoodbye else {
+            old.cancel(with: .normalClosure, reason: Data("goodbye".utf8))
+            return nil
+        }
+        // 先将主动退出交给服务器，再结束旧连接。重连时不能取消新 socket。
+        return Task { [self] in
+            let timeout = Task {
+                try await Task.sleep(for: .seconds(1))
+                old.cancel(with: .normalClosure, reason: Data("goodbye".utf8))
+            }
+            defer { timeout.cancel(); withExtendedLifetime(self) {} }
+            try? await old.send(.string(#"{"type":"goodbye"}"#))
+            old.cancel(with: .normalClosure, reason: Data("goodbye".utf8))
+        }
     }
 
     /// `op` is a v2 command action. `args` are its top-level wire fields (seek uses positionMs).
@@ -303,6 +321,7 @@ private final class ConnectRedirectDelegate: NSObject, URLSessionTaskDelegate {
             handshakeTimeout?.cancel()
             handshakeTimeout = nil
             backoff = 1
+            explicitGoodbye = message.explicitGoodbye == true
             setAvailable(true)
             guard socket === task else { return }
             onDevices(devices)

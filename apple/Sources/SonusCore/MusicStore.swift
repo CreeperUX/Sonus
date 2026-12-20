@@ -415,8 +415,9 @@ import Foundation
     @discardableResult public func close() -> Task<Void, Never>? {
         if output.key != nil { position = output.position }
         save(); generation = UUID(); ticker?.cancel(); ticker = nil
-        link?.stop(); link = nil; state = nil; stopAudio(); resetNetworkQuality()
-        return writer
+        let goodbye = link?.stop()
+        link = nil; state = nil; stopAudio(); resetNetworkQuality()
+        return goodbye ?? writer
     }
     public func signOut() {
         let login = api?.login
