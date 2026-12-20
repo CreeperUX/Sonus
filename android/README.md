@@ -88,7 +88,15 @@ $env:JAVA_HOME = "$env:LOCALAPPDATA\Programs\jdk\jdk-21.0.13.1+2"; $env:ANDROID_
 
 ## 构建
 
-在 `android` 目录里：
+在原测试版签名电脑上准备可分发 APK，先配置 JDK、Android SDK 和 Node.js，再在仓库根目录执行：
+
+```bash
+node android/tools/prepare-preview.mjs
+```
+
+脚本构建 `preview`，用 SDK 的 `apksigner` 比对 0.6.0 测试版公开证书指纹，再核对包名、版本、不可调试标记。通过后只将 APK 复制到 `android/dist/` 并显示 SHA-256；不会发布，也不会上传签名文件。可传入已有 APK 的路径跳过构建。CI 生成的临时签名不能用于覆盖安装。
+
+只做普通构建时，在 `android` 目录里：
 
 ```powershell
 .\gradlew.bat :app:assemblePreview

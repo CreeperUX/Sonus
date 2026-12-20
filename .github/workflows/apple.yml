@@ -18,7 +18,9 @@ jobs:
       - name: 运行协议与播放测试
         run: sh apple/test.sh
       - name: 构建 Mac 应用
+        if: ${{ !cancelled() }}
         run: sh apple/build-app.sh release
       - name: 编译 iOS 共享库（无需签名）
+        if: ${{ !cancelled() }}
         working-directory: apple
         run: xcodebuild -scheme SonusCore -destination 'generic/platform=iOS' -derivedDataPath .build/ios CODE_SIGNING_ALLOWED=NO build

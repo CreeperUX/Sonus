@@ -173,7 +173,7 @@ private final class ConnectRedirectDelegate: NSObject, URLSessionTaskDelegate {
     deinit {
         retry?.cancel()
         handshakeTimeout?.cancel()
-        socket?.cancel(with: .normalClosure, reason: nil)
+        socket?.cancel(with: .normalClosure, reason: Data("goodbye".utf8))
         transport.finishTasksAndInvalidate()
     }
 
@@ -214,7 +214,7 @@ private final class ConnectRedirectDelegate: NSObject, URLSessionTaskDelegate {
         handshakeTimeout = nil
         let old = socket
         socket = nil
-        old?.cancel(with: .normalClosure, reason: nil)
+        old?.cancel(with: .normalClosure, reason: Data("goodbye".utf8))
         backoff = 1
         state = nil
         setAvailable(false)
