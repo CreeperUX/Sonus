@@ -238,8 +238,9 @@ server asks for more on purpose ("Codes a session alone does not replace", below
   Behind a proxy that signs users in itself (`ExtAuth`) with `required`, its users therefore make no app password and
   allow no app until they set two-step verification up, which takes a sign-in with their password.
 - **Other sites' pages** cannot start a browser sign-in or make the first admin: `device/start` and `createAdmin` are
-  refused (403, `from_another_site`) when `Sec-Fetch-Site` says another site sent them (or, without it, `Origin`'s
-  host name is not the request's `Host`'s). Apps send neither. A web client served from another origin therefore
+  refused (403, `from_another_site`) when `Sec-Fetch-Site` says another site sent them (or, without it, as browsers
+  send it only to HTTPS and localhost, when `Origin` is not the request's `Host`: another host name, or another port
+  where `Host` names one). Apps send neither. A web client served from another origin therefore
   signs in with the password only, and cannot make a new server's first admin. A request signed in by auto-login or
   a proxy's user is refused the same way on every signed-in route.
 - **The rate limit** is Navidrome's (go-chi/httprate's sliding window, `src/auth/ratelimit.rs`): `AuthRequestLimit`
@@ -295,7 +296,8 @@ without it). So whoever learns a new user's password first cannot enrol their ow
 
   It asks for no credentials: whoever can run it can read and write the database file anyway.
 - **`optional` and `off`**: no enrolment codes. With `optional`, whoever is signed in turns two-step verification
-  on for themselves, as before; the admin routes answer 409 and a reset answers 204 as it did.
+  on for themselves, with their account password when they start from a session rather than a sign-in (since
+  2026-12-21); the admin routes answer 409 and a reset answers 204 as it did.
 
 **A verification code for what outlives the session.** For an account that has two-step verification, a session is
 not enough for these three; each takes `code` (from the authenticator, or a recovery code) and answers 401 with
@@ -1071,8 +1073,8 @@ pushes linux/amd64 and linux/arm64, tagged `latest`, the Cargo version and `sha-
   `server/auth_test.go` and the fork's `sonus_twofactor_test.go` and `core/twofactor/twofactor_test.go` (sign-in, the
   first admin, the setup at the first sign-in, a code at every sign-in and each once, recovery codes, app passwords,
   an admin's reset, optional and off, the browser sign-in from start to revoke), who is signed in (a token's user,
-  epoch and audience; the header only, not a cookie or the query; a trusted proxy's user; the development auto-login,
-and other sites' pages refused for both), 404 and 405 for
+  epoch and audience; the header only, not a cookie or the query; a trusted proxy's user; the development auto-login;
+  other sites' pages refused for auto-login), 404 and 405 for
   everything else under `/auth`, the rate limit, eight first admins at once making one; and this server's own rules:
   the password alone setting nothing up (no code, a wrong one, another user's, an expired, a used one), ten wrong
   enrolment codes, the first admin's token, an admin making codes, a session alone not allowing an app, making an

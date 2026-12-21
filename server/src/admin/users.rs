@@ -364,8 +364,7 @@ pub fn check_create(db: &Db, input: &CreateUserInput) -> Result<(), UserError> {
     Ok(())
 }
 
-/// What `update_user` would refuse, in its order. Ok: whether the target is an admin now.
-/// Ok: whether the target is an admin now, and their user name now.
+/// What `update_user` would refuse, in its order. Ok: whether the target is an admin now, and their user name now.
 pub fn check_update(db: &Db, target_id: &str, actor_id: &str, input: &UpdateUserInput) -> Result<(bool, String), UserError> {
     let user_name = input.user_name.as_deref().map(validate_username).transpose()?;
     for (field, raw) in [("name", &input.name), ("email", &input.email)] {
@@ -402,7 +401,7 @@ pub fn check_update(db: &Db, target_id: &str, actor_id: &str, input: &UpdateUser
 /// admin session could otherwise lock the real admin out, or rename them so that their sign-in and their apps'
 /// user name fail. A field sent with the value it has is no change.
 pub fn update_takes_code(input: &UpdateUserInput, target_is_admin: bool, target_name: &str) -> bool {
-    let renamed = input.user_name.as_deref().is_some_and(|name| name.trim() != target_name);
+    let renamed = input.user_name.as_deref().is_some_and(|name| name != target_name);
     match input.is_admin {
         Some(true) if !target_is_admin => true,
         Some(false) if target_is_admin => true,
@@ -727,8 +726,8 @@ pub fn create_user(db: &Db, keys: &Keys, input: CreateUserInput, actor_id: &str,
     Ok(CreatedUser { user: detail, enrolment_code })
 }
 
-/// `code_checked`: the acting admin's code was checked, which making someone an admin takes (decision 5); without it
-/// a write that would promote someone is refused with `CodeRequired`.
+/// `code_checked`: the acting admin's code was checked, which making someone an admin, taking another admin's role
+/// away and renaming an admin take (`update_takes_code`); without it such a write is refused with `CodeRequired`.
 pub fn update_user(
     db: &Db,
     target_id: &str,

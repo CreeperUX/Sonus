@@ -16,7 +16,7 @@ const sessions = new Map(); // server → { token, id, username, isAdmin }
 
 /**
  * An error from `/auth` or `/sonus/v1`: `status` (HTTP), `code` (machine-readable error code on `/sonus/v1`),
- * `field` (optional offending field name), `twoFactor` ('code' | 'setup' | 'enrolment'), and when sign-in asks for
+ * `field` (optional offending field name), `twoFactor` ('code' | 'setup' | 'enrolment' | 'password'), and when sign-in asks for
  * two-step verification set up first, `setupToken` and `enrolmentCodeRequired`.
  */
 export class ServerError extends Error {
@@ -75,7 +75,7 @@ const CODE_MESSAGES = {
   unreadable_rules: '这个智能歌单的规则读不出来，不能修改。',
   too_many_streams: '打开的管理页面太多了，关掉几个再试。',
   two_factor_setup_required: '这个服务器要求两步验证，你的账号还没有设置，设置好之前不能做这项操作。管理员：在用户列表里自己那一行的「两步验证」中给自己签一个绑定码（要输入账号密码），再到「账号」页用它设置，拿到绑定码之前不要退出登录。其他用户：请管理员给你一个绑定码，重新登录时用它设置。',
-  from_another_site: '为了安全，「在浏览器中登录」和创建第一个管理员只能在服务器自己的网页上进行。请直接打开服务器的地址，或者改用密码登录。',
+  from_another_site: '为了安全，服务器只接受它自己网页发来的这项请求（「在浏览器中登录」、创建第一个管理员，以及由代理或自动登录认出的账号所做的操作）。请直接打开服务器的地址，或者改用密码登录。',
 };
 
 function normalizeBase(server) {

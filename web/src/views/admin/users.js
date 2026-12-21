@@ -322,6 +322,8 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
         alert.textContent = err.message;
         alert.hidden = false;
         save.update({ busy: false });
+        // the target changed since the list was read (promoted, renamed): the server asks after all
+        if (err.twoFactor === 'code' && fCode) fCode.root.hidden = false;
         freshCode(fCode);
       }
     });

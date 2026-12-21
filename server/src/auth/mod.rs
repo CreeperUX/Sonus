@@ -399,10 +399,11 @@ fn json_content_type(headers: &HeaderMap) -> bool {
 }
 
 /// Whether a browser says a page on another site sent the request: `Sec-Fetch-Site` other than `same-origin` or
-/// `none` (`same-site` too: a sibling host is not this server). Without it (Safari before 16.4, Firefox before 90),
-/// an `Origin` (`null` included) whose host name is not the request's `Host`'s; ports are not compared there (a proxy
-/// may name the host without the port it was asked on), nor is anything when there is no `Host` (HTTP/2 names it
-/// elsewhere). Apps send neither header.
+/// `none` (`same-site` too: a sibling host is not this server). Browsers send it only to secure origins (HTTPS,
+/// localhost), so for a server on a plain-HTTP network address, and for old browsers, an `Origin` (`null` included)
+/// that is not the request's `Host`: another host name, or another port where `Host` names one (another web page on
+/// the same machine is another site). Where `Host` names no port (a proxy may drop the one it was asked on), host names
+/// alone; where there is no `Host` (HTTP/2 names it elsewhere), nothing can be told. Apps send neither header.
 fn from_another_site(headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site") {
         let site = site.to_str().unwrap_or("");
@@ -410,17 +411,30 @@ fn from_another_site(headers: &HeaderMap) -> bool {
     }
     let Some(origin) = headers.get(header::ORIGIN) else { return false };
     let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()).filter(|h| !h.is_empty()) else { return false };
-    let Some((_, origin)) = origin.to_str().unwrap_or("").split_once("://") else { return true };
-    host_name(origin.trim_end_matches('/')) != host_name(host)
+    let Some((scheme, origin)) = origin.to_str().unwrap_or("").split_once("://") else { return true };
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    };
+    let (origin_name, origin_port) = authority(origin.trim_end_matches('/'));
+    let (host_name, host_port) = authority(host);
+    origin_name != host_name || host_port.is_some_and(|port| Some(port) != origin_port.or(default_port))
 }
 
-/// The host name of `host[:port]`, `[v6]:port` too, in lower case.
-fn host_name(authority: &str) -> String {
-    let name = match authority.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or(""),
-        None => authority.rsplit_once(':').map_or(authority, |(name, _)| name),
+/// The host name (lower case) and port of `host[:port]`, `[v6][:port]` too.
+fn authority(text: &str) -> (String, Option<u16>) {
+    let (name, port) = match text.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((name, rest)) => (name, rest.strip_prefix(':')),
+            None => (v6, None),
+        },
+        None => match text.rsplit_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (text, None),
+        },
     };
-    name.to_ascii_lowercase()
+    (name.to_ascii_lowercase(), port.and_then(|p| p.parse().ok()))
 }
 
 impl Auth {
@@ -1496,8 +1510,12 @@ mod tests {
         assert!(with(&[("origin", "https://evil.example"), ("host", "music.example")]));
         assert!(with(&[("origin", "null"), ("host", "music.example")]));
         assert!(!with(&[("origin", "https://music.example")]), "no host to compare with: cannot tell");
-        assert!(!with(&[("origin", "https://music.example:8443"), ("host", "music.example")]), "ports are not compared");
+        assert!(!with(&[("origin", "https://music.example:8443"), ("host", "music.example")]), "a proxy dropped the port");
+        assert!(!with(&[("origin", "https://music.example"), ("host", "music.example:443")]));
+        assert!(with(&[("origin", "http://10.0.0.2:8080"), ("host", "10.0.0.2:4533")]), "another web page on the same machine");
+        assert!(with(&[("origin", "http://10.0.0.2"), ("host", "10.0.0.2:4533")]));
         assert!(!with(&[("origin", "http://[::1]:4533"), ("host", "[::1]:4533")]));
+        assert!(with(&[("origin", "http://[::1]:8080"), ("host", "[::1]:4533")]));
         assert!(with(&[("origin", "http://[::2]:4533"), ("host", "[::1]:4533")]));
     }
 

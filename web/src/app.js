@@ -37,7 +37,8 @@ const root = document.getElementById('app');
 
 // ---------------------------------------------------------------- the server: a saved sign-in, or the sign-in page
 // In the desktop app the sign-in is kept in Windows Credential Manager (read through the app's host object), in a
-// browser in local storage. ?server=… pre-fills the sign-in page; ?demo=1 offers the local demo server's account.
+// browser in local storage. ?server=… pre-fills the sign-in page; ?demo=<address of a demo server on this computer>
+// offers its account (localDemo).
 const T = STRINGS[prefs.locale] || STRINGS['zh-CN'];
 await loadLogin();
 // (neither resolves: signing in reloads the page) An app's link to the approval page of the browser sign-in works
