@@ -16,7 +16,7 @@ use serde_json::json;
 use super::config::ScannerConfig;
 use super::copydb::{make_copy, open_for_scan_with, take_folder_hashes_from_go};
 use super::dbcompare::{Mode, compare_copies, render, to_json};
-use super::write::{ScanOptions, ScanReport, scan};
+use super::write::{AnalyzeMarks, ScanOptions, ScanReport, scan};
 
 pub const CMD_SCAN_COPY: &str = "scan-copy";
 pub const CMD_SCAN: &str = "scan";
@@ -120,7 +120,21 @@ fn run_scan(args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Result
     let bases: Vec<&Path> = bases.iter().map(PathBuf::as_path).collect();
     let targets = targets.iter().map(|t| library_relative(&bases, t)).collect::<Result<Vec<String>, String>>()?;
     let folder_hashes_from_go = take_folder_hashes_from_go(&conn)?;
-    let report = scan(&mut conn, &ScanOptions { music: &music, full, targets: &targets, cfg: &cfg, threads, go_reads_dff, folder_hashes_from_go })?;
+    let report = scan(
+        &mut conn,
+        &ScanOptions {
+            music: &music,
+            full,
+            targets: &targets,
+            cfg: &cfg,
+            threads,
+            go_reads_dff,
+            folder_hashes_from_go,
+            analyze: AnalyzeMarks::Command,
+            artist_images_in: None,
+            progress: None,
+        },
+    )?;
     conn.close().map_err(|(_, e)| format!("close {}: {e}", db.display()))?;
     let config_line = config.as_ref().map_or_else(|| "none (defaults and ND_* variables)".to_string(), |c| c.display().to_string());
     let settings = cfg.summary();

@@ -583,6 +583,47 @@ fn walker_dot_rules_ndignore_and_symlink_escape_protection() {
 }
 
 #[test]
+fn an_ndignore_link_is_read_only_when_it_leads_to_a_file_in_the_library() {
+    let tmp = std::env::temp_dir().join(format!("sonus-ndignore-link-{}", sonus_server::id::random_hex(6).unwrap()));
+    let lib = tmp.join("music");
+    let outside = tmp.join("outside");
+    for dir in ["In", "Out", "Rules"] {
+        fs::create_dir_all(lib.join(dir)).unwrap();
+    }
+    fs::create_dir_all(&outside).unwrap();
+    let dff = build_dff_uncompressed(2_822_400, 2, 705_600, None, Some(("A", "B")));
+    fs::write(lib.join("In/01.dff"), &dff).unwrap();
+    fs::write(lib.join("Out/02.dff"), &dff).unwrap();
+    fs::write(
+        lib.join("Rules/skip.txt"),
+        "*.dff
+",
+    )
+    .unwrap();
+    fs::write(
+        outside.join("skip.txt"),
+        "*.dff
+",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    let link = |target: &Path, at: &Path| std::os::unix::fs::symlink(target, at).is_ok();
+    #[cfg(windows)]
+    let link = |target: &Path, at: &Path| std::os::windows::fs::symlink_file(target, at).is_ok();
+    // links need Developer Mode on Windows: without it there is nothing to test
+    if !(link(&lib.join("Rules/skip.txt"), &lib.join("In/.ndignore")) && link(&outside.join("skip.txt"), &lib.join("Out/.ndignore"))) {
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    }
+    let walked = walk_library(&lib, 1, &ScannerConfig::default(), FolderIdStyle::Unix).unwrap();
+    let found: Vec<String> = walked.folders.iter().flat_map(|f| f.audio_files.iter().map(|a| a.rel_path.clone())).collect();
+    assert!(!found.contains(&"In/01.dff".to_string()), "a link to rules inside the library is read, as Go reads it");
+    assert!(found.contains(&"Out/02.dff".to_string()), "a link out of the library is not read");
+    assert_eq!(walked.symlinks_not_followed, 1);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn scan_compare_never_writes_to_input_db_or_music_folder() {
     let tmp = std::env::temp_dir().join(format!("sonus-ro-test-{}", sonus_server::id::random_hex(6).unwrap()));
     let db_dir = tmp.join("db");

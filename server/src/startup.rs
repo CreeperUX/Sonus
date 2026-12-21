@@ -35,6 +35,9 @@ pub struct Local {
     pub library: Library,
     /// Navidrome's database, for the parts that run beside the answers (the R2 mirror).
     pub db: Arc<Db>,
+    /// Scan control when it is the Rust scanner's (`SONUS_SCANNER=rust`): `main` starts its start-up scan and folder
+    /// watcher.
+    pub scanner: Option<crate::scanner::control::RustScanController>,
 }
 
 /// Navidrome's `consts.JWTSecretKey`: where the `property` table keeps the session secret, sealed.
@@ -77,6 +80,8 @@ pub struct Extras {
     pub web_serving: bool,
     /// Navidrome's tag mappings as its config has them (`Tags.*`); None: its defaults.
     pub tag_mappings: Option<Arc<crate::scanner::mappings::TagMappings>>,
+    /// The Rust scanner, when it scans (`SONUS_SCANNER=rust`): scan control is its, not Navidrome's.
+    pub rust_scanner: Option<crate::scanner::live::Live>,
 }
 
 /// Opens Navidrome's database and checks it; call when Navidrome answers (it migrates before it listens). The error
@@ -145,8 +150,23 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
         enable_gravatar: shared.enable_gravatar,
         auto_login: shared.dev_auto_login_username.clone(),
     }));
-    let scan: Option<Arc<dyn ScanController>> =
-        extras.upstream_user_header.map(|header| Arc::new(GoScanController::new(upstream, base_path, header, opened.clone())) as Arc<dyn ScanController>);
+    let rust = extras.rust_scanner.map(|live| {
+        let rust = crate::scanner::control::RustScanController::new(live, opened.clone());
+        // Navidrome answers by now; its start-up reads whether a scan is in progress as it starts
+        rust.hold(crate::scanner::control::START_HOLD);
+        rust
+    });
+    let scan: Option<Arc<dyn ScanController>> = match &rust {
+        Some(rust) => {
+            let scan: Arc<dyn ScanController> = Arc::new(rust.clone());
+            // Subsonic's scan methods are answered here then, whatever their format: never by Navidrome
+            library.set_scan(scan.clone(), Some(signer.clone()));
+            Some(scan)
+        }
+        None => {
+            extras.upstream_user_header.map(|header| Arc::new(GoScanController::new(upstream, base_path, header, opened.clone())) as Arc<dyn ScanController>)
+        }
+    };
     let admin = Admin::new(admin::Setup {
         auth: auth.clone(),
         db: opened.clone(),
@@ -176,7 +196,7 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
         },
         tag_mappings: extras.tag_mappings,
     });
-    Ok(Local { subsonic, auth, admin, connect, library, db: opened })
+    Ok(Local { subsonic, auth, admin, connect, library, db: opened, scanner: rust })
 }
 
 /// The user name of the sign-in the server tries at Navidrome when it starts: nobody's.

@@ -1463,6 +1463,24 @@ async fn scans_are_started_and_watched_through_navidromes_subsonic_methods() {
     let (path, _) = w.scanner.calls_to("startScan").last().cloned().unwrap();
     assert!(path.contains("fullScan=true") && path.contains("target=1%3AThe%20Artist%2FFirst%20%26%20Co"), "{path}");
 
+    // a library's root alone is the whole library (Go's startScan special case, applied before scan control)
+    w.scanner.scanning.store(false, Ordering::SeqCst);
+    let (status, _, _) = w.call(Method::POST, "/scan", Some(json!({ "targets": [{ "libraryId": 1 }] })), &root).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (path, _) = w.scanner.calls_to("startScan").last().cloned().unwrap();
+    assert!(!path.contains("target="), "a whole scan, not a selective one: {path}");
+    // only when it is the only library (Go's `len(allLibs) == 1`): with two, the root of the second is that library's
+    // own selective scan, never a scan of every library
+    w.conn().execute("INSERT INTO library (name, path) VALUES ('Second', '/music2')", []).unwrap();
+    for id in [1, 2] {
+        w.scanner.scanning.store(false, Ordering::SeqCst);
+        let (status, _, _) = w.call(Method::POST, "/scan", Some(json!({ "targets": [{ "libraryId": id }] })), &root).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let (path, _) = w.scanner.calls_to("startScan").last().cloned().unwrap();
+        assert!(path.contains(&format!("target={id}%3A")), "library {id}'s root, selective: {path}");
+    }
+    w.conn().execute("DELETE FROM library WHERE name = 'Second'", []).unwrap();
+
     // two at once: one starts, the other is told one runs
     w.scanner.scanning.store(false, Ordering::SeqCst);
     let (a, b) = tokio::join!(w.call(Method::POST, "/scan", Some(json!({})), &root), w.call(Method::POST, "/scan", Some(json!({})), &root));

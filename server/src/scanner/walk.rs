@@ -10,7 +10,7 @@
 //! deletes the folders that have no audio, playlist or image files and that no other folder names as
 //! its parent.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -263,25 +263,36 @@ fn compile_ignore_line(line: &str) -> Option<IgnorePattern> {
 #[derive(Debug, Default)]
 struct IgnoreChecker {
     stack: Vec<Vec<IgnorePattern>>,
+    /// The library's folder, canonical: a `.ndignore` that is a link is read only when it leads to a file inside it.
+    root: Option<PathBuf>,
+    /// `.ndignore` links to a file outside the library, not read here: Go reads them.
+    links_not_followed: usize,
 }
 
 impl IgnoreChecker {
-    /// Loads `<dir>/.ndignore` (an empty file means `**/*`) and pushes its lines.
+    fn in_library(root: PathBuf) -> IgnoreChecker {
+        IgnoreChecker { root: Some(root), ..IgnoreChecker::default() }
+    }
+
+    /// Loads `<dir>/.ndignore` (an empty file means `**/*`) and pushes its lines. Read within bounds and without
+    /// blocking (`read_capped`); a link is followed, as Go follows it, but only to a plain file inside the library.
     fn push(&mut self, dir_fs: &Path) {
-        let mut patterns = Vec::new();
         let p = dir_fs.join(".ndignore");
-        if fs::metadata(&p).is_ok_and(|m| m.is_file()) {
-            if let Ok(bytes) = fs::read(&p) {
-                let text = String::from_utf8_lossy(&bytes);
-                // bufio.Scanner lines, each trimmed of white space; blank lines and comments dropped.
-                let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
-                if lines.is_empty() {
-                    patterns.extend(compile_ignore_line("**/*"));
-                } else {
-                    patterns.extend(lines.into_iter().filter_map(compile_ignore_line));
+        let read = |file: &Path| super::playlists::read_capped(file, NDIGNORE_LIMIT).map(|(bytes, _)| ndignore_patterns(&bytes)).unwrap_or_default();
+        let patterns = match fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_file() => read(&p),
+            Ok(m) if m.file_type().is_symlink() => match fs::canonicalize(&p) {
+                Ok(real) if real.is_file() && self.root.as_ref().is_none_or(|root| real.starts_with(root)) => read(&real),
+                // a link to a folder, or to nothing: Go finds no file to read either
+                Ok(real) if !real.is_file() => Vec::new(),
+                Err(_) => Vec::new(),
+                _ => {
+                    self.links_not_followed += 1;
+                    Vec::new()
                 }
-            }
-        }
+            },
+            _ => Vec::new(),
+        };
         self.stack.push(patterns);
     }
 
@@ -321,22 +332,70 @@ pub fn ndignore_matches(ndignore_files: &[&str], rel_path: &str) -> bool {
     checker.should_ignore(rel_path)
 }
 
-/// Whether the `.ndignore` files on the way to `rel_path` (library-relative, `/`-separated, clean) ignore it: Go's
-/// `IgnoreChecker.PushAllParents(rel_path)` then `ShouldIgnore(rel_path)`, as the folder watcher asks for each change
-/// (`scanner/watcher.go::shouldIgnoreFolderPath`). The root's file is read, then each folder's on the way down, the
-/// path's own last part included (a file there has no `.ndignore` to read). The root is never ignored.
-pub fn ndignore_ignores(library_root: &Path, rel_path: &str) -> bool {
-    if rel_path.is_empty() || rel_path == "." {
-        return false;
+/// An `.ndignore` file's patterns: `bufio.Scanner` lines, each trimmed of white space, blank lines and comments
+/// dropped; none left means `**/*`.
+fn ndignore_patterns(bytes: &[u8]) -> Vec<IgnorePattern> {
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+    if lines.is_empty() { compile_ignore_line("**/*").into_iter().collect() } else { lines.into_iter().filter_map(compile_ignore_line).collect() }
+}
+
+/// As much of an `.ndignore` the folder watcher reads.
+const NDIGNORE_LIMIT: usize = 1 << 20;
+
+/// The `.ndignore` files the folder watcher reads, each folder's once per batch (`clear` between batches) and never
+/// through a link: a `.ndignore` that is a link, or one in a folder reached through a link, counts as none (Go reads
+/// them; the watcher only decides whether to scan, and the scan itself reads them as Go does).
+#[derive(Debug, Default)]
+pub struct NdignoreCache {
+    folders: HashMap<PathBuf, Vec<IgnorePattern>>,
+}
+
+impl NdignoreCache {
+    /// Forgets what was read: the next batch reads the files again.
+    pub fn clear(&mut self) {
+        self.folders.clear();
     }
-    let mut checker = IgnoreChecker::default();
-    checker.push(library_root);
-    let mut current = library_root.to_path_buf();
-    for part in rel_path.split('/').filter(|p| !p.is_empty() && *p != ".") {
-        current.push(part);
-        checker.push(&current);
+
+    /// Whether the `.ndignore` files on the way to `rel_path` (library-relative, `/`-separated, clean) ignore it: Go's
+    /// `IgnoreChecker.PushAllParents(rel_path)` then `ShouldIgnore(rel_path)`, as the folder watcher asks for each
+    /// change (`scanner/watcher.go::shouldIgnoreFolderPath`). The root's file is read, then each folder's on the way
+    /// down, the path's own last part included (a file there has no `.ndignore`). The root is never ignored.
+    pub fn ignores(&mut self, library_root: &Path, rel_path: &str) -> bool {
+        if rel_path.is_empty() || rel_path == "." {
+            return false;
+        }
+        let mut checker = IgnoreChecker::default();
+        checker.stack.push(self.patterns(library_root, false));
+        let mut current = library_root.to_path_buf();
+        let mut through_link = false;
+        for part in rel_path.split('/').filter(|p| !p.is_empty() && *p != ".") {
+            current.push(part);
+            through_link = through_link || fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink());
+            let patterns = self.patterns(&current, through_link);
+            checker.stack.push(patterns);
+        }
+        checker.should_ignore(rel_path)
     }
-    checker.should_ignore(rel_path)
+
+    fn patterns(&mut self, dir: &Path, through_link: bool) -> Vec<IgnorePattern> {
+        if through_link {
+            return Vec::new();
+        }
+        self.folders
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| {
+                let p = dir.join(".ndignore");
+                // a plain file, not a link to one, read within bounds and without blocking (a FIFO put in its place
+                // after the check cannot hold the watcher)
+                if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+                    super::playlists::read_capped(&p, NDIGNORE_LIMIT).map(|(b, _)| ndignore_patterns(&b)).unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            })
+            .clone()
+    }
 }
 
 // ---------------------------------------------------------------- the walk
@@ -368,10 +427,11 @@ pub fn walk_library_all(library_root: &Path, library_id: i32, cfg: &ScannerConfi
     let mut result = WalkResult::default();
     let mut visited_dirs = HashSet::<PathBuf>::new();
     visited_dirs.insert(canonical_root.clone());
-    let mut ignore = IgnoreChecker::default();
+    let mut ignore = IgnoreChecker::in_library(canonical_root.clone());
     let ctx = WalkCtx { canonical_root: &canonical_root, library_id, cfg, style, policy };
 
     walk_dir(&ctx, library_root, ".", &mut visited_dirs, &mut ignore, &mut result);
+    result.symlinks_not_followed += ignore.links_not_followed;
     Ok(result)
 }
 
@@ -396,9 +456,10 @@ pub fn walk_library_targets(
     for target in targets {
         let mut visited_dirs = HashSet::<PathBuf>::new();
         visited_dirs.insert(canonical_root.clone());
-        let mut ignore = IgnoreChecker::default();
+        let mut ignore = IgnoreChecker::in_library(canonical_root.clone());
         if target == "." {
             walk_dir(&ctx, library_root, ".", &mut visited_dirs, &mut ignore, &mut result);
+            result.symlinks_not_followed += ignore.links_not_followed;
             continue;
         }
         let parts: Vec<&str> = target.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
@@ -424,6 +485,7 @@ pub fn walk_library_targets(
             ignore.push(&dir);
         }
         walk_dir(&ctx, &target_fs, target, &mut visited_dirs, &mut ignore, &mut result);
+        result.symlinks_not_followed += ignore.links_not_followed;
     }
     Ok(result)
 }
@@ -540,6 +602,12 @@ fn walk_dir_inner(ctx: &WalkCtx<'_>, dir_fs: &Path, rel_path: &str, visited_dirs
                     (canon, meta, is_d)
                 }
                 Err(reason) => {
+                    // An entry Go skips by its name either way (a dot file, such as a `.ndignore` link, which the
+                    // ignore checker has already counted): not a link Go follows and this walk does not.
+                    let target_is_dir = fs::metadata(&full_path).is_ok_and(|m| m.is_dir());
+                    if reason == ESCAPES_ROOT && is_ignored_entry(&name, target_is_dir, ctx.cfg.ignore_dot_folders) {
+                        continue;
+                    }
                     result.skipped_symlinks += 1;
                     if reason == ESCAPES_ROOT {
                         result.symlinks_not_followed += 1;

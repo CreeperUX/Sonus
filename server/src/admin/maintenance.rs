@@ -334,7 +334,7 @@ fn purge_empty_artists(tx: &Transaction) -> rusqlite::Result<(Vec<String>, usize
 /// Best-effort removal of a purged artist's uploaded image, `model.UploadedImagePath(consts.EntityArtist, filename)`:
 /// `<DataFolder>/artwork/artist/<filename>`. The name comes from the database, so only a plain file directly inside
 /// that folder is removed (no `..`, no separators, no link pointing elsewhere); anything else is left and logged.
-fn remove_artist_image(data_folder: &Path, filename: &str) {
+pub(crate) fn remove_artist_image(data_folder: &Path, filename: &str) {
     let folder = data_folder.join("artwork").join("artist");
     if !is_plain_file_name(filename) {
         warn!(filename, "Not removing an artist image whose name is not a plain file name");

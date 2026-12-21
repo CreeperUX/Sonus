@@ -171,10 +171,11 @@ impl ScannerConfig {
             })
         };
 
-        if let Some(v) = get_str("pid.track").or_else(|| get_str("nd_pid_track")) {
+        // an empty PID is Navidrome's default (`cmp.Or(Server.PID.Album, consts.DefaultAlbumPID)` after loading)
+        if let Some(v) = get_str("pid.track").or_else(|| get_str("nd_pid_track")).filter(|v| !v.is_empty()) {
             self.pid_track = v;
         }
-        if let Some(v) = get_str("pid.album").or_else(|| get_str("nd_pid_album")) {
+        if let Some(v) = get_str("pid.album").or_else(|| get_str("nd_pid_album")).filter(|v| !v.is_empty()) {
             self.pid_album = v;
         }
         if let Some(v) = get_str("scanner.artistjoiner").or_else(|| get_str("nd_scanner_artistjoiner")) {
@@ -475,6 +476,19 @@ mod tests {
         for k in read.borrow().iter() {
             assert!(ENV_KEYS.contains(&k.as_str()), "{k} is read but not in ENV_KEYS");
         }
+    }
+
+    #[test]
+    fn an_empty_pid_is_navidromes_default() {
+        let d = ScannerConfig::default();
+        for text in ["[PID]\nTrack = \"\"\nAlbum = \"\"\n", "PID.Track = \"\"\nPID.Album = \"\"\n", "ND_PID_TRACK = \"\"\nND_PID_ALBUM = \"\"\n"] {
+            let mut cfg = ScannerConfig::default();
+            cfg.apply_toml(text, Path::new("navidrome.toml")).unwrap();
+            assert_eq!((cfg.pid_track.as_str(), cfg.pid_album.as_str()), (d.pid_track.as_str(), d.pid_album.as_str()), "{text}");
+        }
+        let mut cfg = ScannerConfig::default();
+        cfg.apply_toml("[PID]\nAlbum = \"album\"\n", Path::new("navidrome.toml")).unwrap();
+        assert_eq!((cfg.pid_track.as_str(), cfg.pid_album.as_str()), (d.pid_track.as_str(), "album"));
     }
 
     #[test]

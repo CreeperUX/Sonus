@@ -3,14 +3,22 @@
 //! first one; an empty value counts as missing.
 //!
 //! Where Go would find the query or the form malformed, parsing fails here as well, and the gateway hands the request
-//! to Navidrome as it came, to answer with its own error.
+//! to Navidrome as it came, to answer with its own error (`parse_error` gives its words, for the methods answered here
+//! whatever comes: the scan methods with the Rust scanner).
 
 /// Navidrome reads at most this much of a form post (`postFormToQueryParams`: 10 MiB).
 pub const MAX_FORM_BYTES: usize = 10 << 20;
 
+/// Go's `url.ParseQuery` refuses a query or form of more parameters than this (`defaultMaxParams`, counted as its
+/// `&`s plus one), reading none of them.
+const MAX_PARAMS: usize = 10_000;
+
 /// Sent to sign a request: removed before an authenticated request goes on to Navidrome. (`jwt` never gets this
 /// far: requests with one are Navidrome's to check.)
 pub const CREDENTIALS: [&str; 4] = ["p", "t", "s", "apiKey"];
+
+/// Decoded name and value pairs, in order.
+type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Params {
@@ -27,6 +35,12 @@ impl Params {
         }
         parse_into(query, &mut pairs)?;
         Some(Params { pairs })
+    }
+
+    /// The raw query as Go's `URL.Query()` reads it: what `url.ParseQuery` keeps, the pairs it cannot read left out
+    /// (how Navidrome picks a refused request's answer format).
+    pub fn lenient(query: &[u8]) -> Params {
+        Params { pairs: go_parse_query(query).0 }
     }
 
     /// The parameter's first value, empty when there is none (Go: `r.URL.Query().Get(name)`).
@@ -49,20 +63,47 @@ impl Params {
     }
 }
 
-/// Go's `url.ParseQuery`: pairs separated by `&`, `+` a space, `%XX` a byte. A `;` in a pair or a bad escape is an
-/// error there (the request then fails with it), so None here.
+/// Go's `url.ParseQuery`: pairs separated by `&`, `+` a space, `%XX` a byte. A `;` in a pair, a bad escape or too
+/// many parameters is an error there (the request then fails with it), so None here.
 fn parse_into(raw: &[u8], pairs: &mut Vec<(Vec<u8>, Vec<u8>)>) -> Option<()> {
+    let (read, error) = go_parse_query(raw);
+    if error.is_some() {
+        return None;
+    }
+    pairs.extend(read);
+    Some(())
+}
+
+/// The error Go's `url.ParseQuery` gives for `raw`, as its text (what Navidrome answers, error 0): None when it reads.
+pub fn parse_error(raw: &[u8]) -> Option<String> {
+    go_parse_query(raw).1
+}
+
+/// Go's `url.ParseQuery`, pair by pair: the pairs it keeps, and its error. Its first bad escape, unless a pair has a
+/// `;`, which always wins (`err` is set to it whatever came before); too many parameters, and none are read.
+fn go_parse_query(raw: &[u8]) -> (Pairs, Option<String>) {
+    if raw.iter().filter(|b| **b == b'&').count() + 1 > MAX_PARAMS {
+        return (Vec::new(), Some("number of URL query parameters exceeded limit".to_string()));
+    }
+    let mut pairs = Vec::new();
+    let mut error = None;
     for segment in raw.split(|b| *b == b'&') {
         if segment.contains(&b';') {
-            return None;
+            error = Some("invalid semicolon separator in query".to_string());
+            continue;
         }
         if segment.is_empty() {
             continue;
         }
         let (key, value) = split_pair(segment);
-        pairs.push((unescape(key)?, unescape(value)?));
+        match unescape_go(key).and_then(|key| Ok((key, unescape_go(value)?))) {
+            Ok(pair) => pairs.push(pair),
+            Err(bad) => {
+                error.get_or_insert_with(|| format!("invalid URL escape {}", go_quote(bad)));
+            }
+        }
     }
-    Some(())
+    (pairs, error)
 }
 
 fn split_pair(segment: &[u8]) -> (&[u8], &[u8]) {
@@ -74,13 +115,20 @@ fn split_pair(segment: &[u8]) -> (&[u8], &[u8]) {
 
 /// Go's `url.QueryUnescape`.
 fn unescape(text: &[u8]) -> Option<Vec<u8>> {
+    unescape_go(text).ok()
+}
+
+/// Go's `url.QueryUnescape`; Err: its `EscapeError`, the first bad escape (the `%` and at most two bytes after it).
+fn unescape_go(text: &[u8]) -> Result<Vec<u8>, &[u8]> {
     let mut out = Vec::with_capacity(text.len());
     let mut i = 0;
     while i < text.len() {
         match text[i] {
             b'%' => {
-                let hex = text.get(i + 1..i + 3)?;
-                out.push(crate::secrets::unhex(hex)?[0]);
+                let Some(byte) = text.get(i + 1..i + 3).and_then(crate::secrets::unhex) else {
+                    return Err(&text[i..text.len().min(i + 3)]);
+                };
+                out.push(byte[0]);
                 i += 3;
             }
             b'+' => {
@@ -93,7 +141,47 @@ fn unescape(text: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-    Some(out)
+    Ok(out)
+}
+
+/// Go's `strconv.Quote` of a bad escape (a `%` and at most two bytes): printable text as it is, a byte that is no
+/// UTF-8 as `\xHH`, control characters escaped. (Go's printable test is Unicode's; for the two-byte characters that can
+/// follow a `%` here, the controls and format characters below are the ones it escapes, unassigned ones aside.)
+fn go_quote(bytes: &[u8]) -> String {
+    let mut out = String::from("\"");
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (valid, bad) = match std::str::from_utf8(rest) {
+            Ok(text) => (text, false),
+            Err(e) => (std::str::from_utf8(&rest[..e.valid_up_to()]).unwrap_or(""), true),
+        };
+        for c in valid.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\u{7}' => out.push_str("\\a"),
+                '\u{8}' => out.push_str("\\b"),
+                '\u{c}' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{b}' => out.push_str("\\v"),
+                c if (c as u32) < 0x20 || c == '\u{7f}' => out.push_str(&format!("\\x{:02x}", c as u32)),
+                c if c.is_control() || matches!(c, '\u{a0}' | '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}') => {
+                    out.push_str(&format!("\\u{:04x}", c as u32))
+                }
+                c => out.push(c),
+            }
+        }
+        rest = &rest[valid.len()..];
+        if bad {
+            // one byte at a time, as Go's `DecodeRune` takes a byte it cannot read
+            out.push_str(&format!("\\x{:02x}", rest[0]));
+            rest = &rest[1..];
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// The raw query or form without the pairs named `names` (compared decoded: `%70=…` is `p`), the rest byte for byte.
@@ -172,6 +260,46 @@ mod tests {
         assert_eq!(query("p=%"), None);
         assert_eq!(query("%zz=1"), None);
         assert_eq!(Params::parse(b"u=a", Some(b"p=%zz")), None);
+        // Go's limit on the number of parameters (`&`s plus one)
+        let many = |n: usize| vec!["a=1"; n].join("&");
+        assert!(query(&many(10_000)).is_some());
+        assert_eq!(query(&many(10_001)), None);
+        assert_eq!(query(&"&".repeat(10_000)), None, "empty ones count");
+    }
+
+    #[test]
+    fn go_parse_errors_are_its_own_words() {
+        let error = |raw: &[u8]| parse_error(raw);
+        assert_eq!(error(b"u=a&p=b"), None);
+        assert_eq!(error(b"f=json&x=%zz").as_deref(), Some(r#"invalid URL escape "%zz""#));
+        assert_eq!(error(b"x=%4").as_deref(), Some(r#"invalid URL escape "%4""#));
+        assert_eq!(error(b"x=%").as_deref(), Some(r#"invalid URL escape "%""#));
+        assert_eq!(error(b"x=%4g1").as_deref(), Some(r#"invalid URL escape "%4g""#), "the % and two bytes at most");
+        assert_eq!(error(b"%zz=%qq").as_deref(), Some(r#"invalid URL escape "%zz""#), "the name first");
+        assert_eq!(error(b"x=%qq&y=%zz").as_deref(), Some(r#"invalid URL escape "%qq""#), "the first");
+        assert_eq!(error(b"x=%zz&a;b").as_deref(), Some("invalid semicolon separator in query"), "a semicolon wins");
+        assert_eq!(error(b"a;b&x=%zz").as_deref(), Some("invalid semicolon separator in query"));
+        assert_eq!(error(&vec![b'&'; 10_000]).as_deref(), Some("number of URL query parameters exceeded limit"));
+        // strconv.Quote
+        assert_eq!(error(b"x=%\"a").as_deref(), Some(r#"invalid URL escape "%\"a""#));
+        assert_eq!(error(b"x=%\\").as_deref(), Some(r#"invalid URL escape "%\\""#));
+        assert_eq!(error(b"x=%\x01\x7f").as_deref(), Some(r#"invalid URL escape "%\x01\x7f""#));
+        assert_eq!(error(b"x=%\t\n").as_deref(), Some(r#"invalid URL escape "%\t\n""#));
+        assert_eq!(error(b"x=%\xff1").as_deref(), Some(r#"invalid URL escape "%\xff1""#));
+        assert_eq!(error("x=%é".as_bytes()).as_deref(), Some(r#"invalid URL escape "%é""#));
+        assert_eq!(error("x=%林".as_bytes()).as_deref(), Some(r#"invalid URL escape "%\xe6\x9e""#), "a character cut in two");
+        assert_eq!(error("x=%\u{a0}".as_bytes()).as_deref(), Some(r#"invalid URL escape "%\u00a0""#));
+        assert_eq!(error("x=%\u{85}".as_bytes()).as_deref(), Some(r#"invalid URL escape "%\u0085""#));
+    }
+
+    #[test]
+    fn a_refused_query_still_gives_what_go_reads_of_it() {
+        let lenient = |raw: &str| Params::lenient(raw.as_bytes());
+        assert_eq!(lenient("f=json&x=%zz").get("f"), b"json", "the bad pair left out");
+        assert_eq!(lenient("x=%zz&f=json&callback=cb").get("callback"), b"cb");
+        assert_eq!(lenient("f=json;x=1&c=app").get("f"), b"", "a pair with a semicolon is left out whole");
+        assert_eq!(lenient("f=json;x=1&c=app").get("c"), b"app");
+        assert_eq!(lenient(&format!("f=json{}", "&".repeat(10_000))).get("f"), b"", "too many: nothing read");
     }
 
     #[test]

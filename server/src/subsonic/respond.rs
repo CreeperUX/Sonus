@@ -87,6 +87,58 @@ pub fn render(envelope: &Envelope, format: &Format, payload: &Payload) -> (&'sta
     }
 }
 
+/// A successful answer with one member, in the format asked for: `json` is the member as Go's `encoding/json` writes
+/// it (`"scanStatus":{…}`, `json_string` for its texts), `xml` its element (`xml_text` for its attributes).
+pub fn render_member(envelope: &Envelope, format: &Format, json: &str, xml: &str) -> (&'static str, Vec<u8>) {
+    let json_answer = || {
+        let mut out = String::with_capacity(256 + json.len());
+        out.push_str("{\"subsonic-response\":{\"status\":\"ok\",\"version\":");
+        json_string(&mut out, &envelope.version);
+        out.push_str(",\"type\":");
+        json_string(&mut out, &envelope.kind);
+        out.push_str(",\"serverVersion\":");
+        json_string(&mut out, &envelope.server_version);
+        if envelope.open_subsonic {
+            out.push_str(",\"openSubsonic\":true");
+        }
+        out.push(',');
+        out.push_str(json);
+        out.push_str("}}");
+        out
+    };
+    match format {
+        Format::Json => ("application/json", json_answer().into_bytes()),
+        Format::Jsonp(callback) => {
+            if !valid_js_identifier(callback) {
+                let error = Payload::Error { code: GENERIC, message: "invalid callback parameter" };
+                return ("application/json", self::json(envelope, &error).into_bytes());
+            }
+            let mut out = callback.clone();
+            out.push(b'(');
+            out.extend_from_slice(json_answer().as_bytes());
+            out.push(b')');
+            ("application/javascript", out)
+        }
+        Format::Xml => {
+            let mut out = String::with_capacity(256 + xml.len());
+            out.push_str("<subsonic-response xmlns=\"http://subsonic.org/restapi\" status=\"ok\" version=\"");
+            xml_text(&mut out, &envelope.version);
+            out.push_str("\" type=\"");
+            xml_text(&mut out, &envelope.kind);
+            out.push_str("\" serverVersion=\"");
+            xml_text(&mut out, &envelope.server_version);
+            out.push('"');
+            if envelope.open_subsonic {
+                out.push_str(" openSubsonic=\"true\"");
+            }
+            out.push('>');
+            out.push_str(xml);
+            out.push_str("</subsonic-response>");
+            ("application/xml", out.into_bytes())
+        }
+    }
+}
+
 /// Navidrome's `validJSIdentifier`: `^[a-zA-Z_$][a-zA-Z0-9_$.]*$`.
 fn valid_js_identifier(name: &[u8]) -> bool {
     let first = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$';
@@ -125,7 +177,7 @@ fn json(e: &Envelope, payload: &Payload) -> String {
 }
 
 /// A string as Go's `encoding/json` writes it (with its HTML escaping, on by default).
-fn json_string(out: &mut String, text: &str) {
+pub(crate) fn json_string(out: &mut String, text: &str) {
     out.push('"');
     for c in text.chars() {
         match c {
@@ -177,7 +229,7 @@ fn xml(e: &Envelope, payload: &Payload) -> String {
 }
 
 /// An attribute value as Go's `encoding/xml` writes it (`xml.EscapeText`).
-fn xml_text(out: &mut String, text: &str) {
+pub(crate) fn xml_text(out: &mut String, text: &str) {
     for c in text.chars() {
         match c {
             '"' => out.push_str("&#34;"),
