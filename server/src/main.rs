@@ -230,6 +230,7 @@ async fn main() -> ExitCode {
         let mirror = config.mirror;
         let renditions_cfg = config.renditions;
         let rust_scanner = config.rust_scanner.clone();
+        let ignore_dot_folders = scanner_config.ignore_dot_folders;
         // what the management API needs beyond the shared settings: scan control asks Navidrome with the gateway's
         // header, or is the Rust scanner's
         let extras = startup::Extras {
@@ -261,7 +262,7 @@ async fn main() -> ExitCode {
                     // is disabled or cannot start, the mirror still backs up originals and leaves playback copies alone.
                     let mut renditions = None;
                     if let (Some(settings), Some(library)) = (renditions_cfg, gateway.library()) {
-                        match sonus_server::renditions::start(settings, local.db.clone(), data_folder.clone(), library.transcoder()) {
+                        match sonus_server::renditions::start(settings, local.db.clone(), data_folder.clone(), library.transcoder(), ignore_dot_folders) {
                             Ok(active) => {
                                 library.set_renditions(active.clone());
                                 renditions = Some(active);
@@ -353,7 +354,9 @@ async fn prepare_rust_scanner(
     if !settings.schedule.trim().is_empty() && settings.schedule.trim() != "0" {
         warn!(schedule = %settings.schedule, "Scanner.Schedule is set, but the Sonus scanner has no schedule (decision 2): new music comes in through the folder watcher and the start-up scan");
     }
-    let live = live::Live::new(path.clone(), std::path::PathBuf::from(&shared.data_folder), cfg.clone());
+    let data_folder = std::path::PathBuf::from(&shared.data_folder);
+    let renditions = sonus_server::renditions::folder(&|name| std::env::var(name).ok(), &data_folder);
+    let live = live::Live::new(path.clone(), data_folder, cfg.clone()).with_renditions(renditions);
     let prepared = live.clone();
     let scanned = tokio::task::spawn_blocking(move || -> Result<bool, String> {
         let conn = live::open_live(&path)

@@ -296,6 +296,27 @@ fn a_database_not_at_this_servers_schema_is_refused() {
 }
 
 #[test]
+fn a_playback_library_inside_the_music_is_not_scanned() {
+    let f = fixture("renditions-inside");
+    let live = |folder: PathBuf| Live::new(f.db.clone(), f.data.clone(), ScannerConfig::default()).with_renditions(folder);
+    // the default place, and one that is not there (yet): nothing to scan
+    put(&f.data, "sonus-renditions/aB/aB1_0123456789abcdef_high.ogg", b"x");
+    assert!(live(f.data.join("sonus-renditions")).open().is_ok());
+    assert!(live(f.music.join("copies")).open().is_ok());
+    put(&f.music, "copies/aB/aB1_0123456789abcdef_high.ogg", b"x");
+    let err = live(f.music.join("copies")).open().unwrap_err();
+    assert!(err.contains("is inside the library's folder") && err.contains("SONUS_RENDITIONS_DIR"), "{err}");
+    // the music folder itself
+    assert!(live(f.music.clone()).open().is_err());
+    // a hidden folder is not scanned, unless the settings say so
+    put(&f.music, ".sonus/copies/aB/aB1_0123456789abcdef_high.ogg", b"x");
+    let hidden = f.music.join(".sonus").join("copies");
+    assert!(live(hidden.clone()).open().is_ok());
+    let cfg = ScannerConfig { ignore_dot_folders: false, ..ScannerConfig::default() };
+    assert!(Live::new(f.db.clone(), f.data.clone(), cfg).with_renditions(hidden).open().is_err());
+}
+
+#[test]
 fn dff_tracks_need_a_navidrome_that_reads_dff() {
     let f = fixture("dff");
     f.exec("INSERT INTO media_file (id, path, library_id, suffix) VALUES ('m-dff', 'x.dff', 1, 'dff')");

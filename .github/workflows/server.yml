@@ -17,6 +17,7 @@ on:
       - "assets/**"
       - ".dockerignore"
       - ".github/workflows/server.yml"
+      - "tools/scanner/nas-7g-rehearsal.sh"
   pull_request:
     paths:
       - "server/**"
@@ -24,6 +25,7 @@ on:
       - "assets/**"
       - ".dockerignore"
       - ".github/workflows/server.yml"
+      - "tools/scanner/nas-7g-rehearsal.sh"
   schedule:
     - cron: "30 2 * * 1" # Mondays 02:30 UTC
   workflow_dispatch:
@@ -89,6 +91,9 @@ jobs:
 
       - name: Smoke test (the playback library inside the image)
         run: bash server/ci/smoke.sh sonus-server:ci-smoke
+
+      - name: Rehearsal of the switch to the Rust scanner (docs/scanner.md 4.13), beside a small server
+        run: bash server/ci/rehearsal.sh sonus-server:ci-smoke
 
   image:
     name: Image

@@ -126,6 +126,33 @@ pub fn is_ignored_entry(name: &str, is_dir: bool, ignore_dot_folders: bool) -> b
     is_dot_entry(name) && (!is_dir || ignore_dot_folders)
 }
 
+/// Whether a scan of the library at `music` walks `dir` (there already, or once it is made): the folder is the
+/// library's or inside it, as written or with its links resolved, and no folder on the way is one a scan skips. For
+/// the folders this server fills itself: files it writes there would come into the library as songs.
+pub fn walks_into(music: &Path, dir: &Path, ignore_dot_folders: bool) -> bool {
+    let inside = |music: PathBuf, dir: PathBuf| match dir.strip_prefix(&music) {
+        Ok(rest) => !rest.components().any(|c| is_ignored_entry(&c.as_os_str().to_string_lossy(), true, ignore_dot_folders)),
+        Err(_) => false,
+    };
+    let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    // as written too: Navidrome follows a link in the library, whose real folder is elsewhere
+    inside(real_path(music), real_path(dir)) || inside(absolute(music), absolute(dir))
+}
+
+/// `path` with its links resolved as far as it exists; what is not there yet is kept as it is written.
+fn real_path(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for there in path.ancestors() {
+        if let Ok(real) = fs::canonicalize(there) {
+            return match path.strip_prefix(there) {
+                Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+                _ => real,
+            };
+        }
+    }
+    path
+}
+
 /// Discovered audio file inside a walked folder.
 #[derive(Debug, Clone)]
 pub struct WalkedAudioFile {
