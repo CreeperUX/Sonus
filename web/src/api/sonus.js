@@ -74,7 +74,8 @@ const CODE_MESSAGES = {
   upstream_unavailable: '扫描控制暂时不可用（音乐服务器可能正在启动），请稍后再试。',
   unreadable_rules: '这个智能歌单的规则读不出来，不能修改。',
   too_many_streams: '打开的管理页面太多了，关掉几个再试。',
-  two_factor_setup_required: '这个服务器要求两步验证，你的账号还没有设置。请先设置再做这项操作：在用户列表里自己那一行的「两步验证」中给自己签一个绑定码（要输入账号密码），再到「账号」页用它设置。拿到绑定码之前不要退出登录：重新登录也要用到它。',
+  two_factor_setup_required: '这个服务器要求两步验证，你的账号还没有设置，设置好之前不能做这项操作。管理员：在用户列表里自己那一行的「两步验证」中给自己签一个绑定码（要输入账号密码），再到「账号」页用它设置，拿到绑定码之前不要退出登录。其他用户：请管理员给你一个绑定码，重新登录时用它设置。',
+  from_another_site: '为了安全，「在浏览器中登录」和创建第一个管理员只能在服务器自己的网页上进行。请直接打开服务器的地址，或者改用密码登录。',
 };
 
 function normalizeBase(server) {
@@ -156,8 +157,8 @@ export function createAuthApi(server) {
 
     login: ({ username, password, otp, appPassword }) =>
       call('POST', '/login', { username, password, ...(otp ? { otp } : {}), ...(appPassword ? { appPassword } : {}) }, { token: '' }).then(keep),
-    setupBegin: ({ token, code, enrolmentCode } = {}) =>
-      call('POST', '/2fa/setup', { ...(token ? { token } : {}), ...(code ? { code } : {}), ...(enrolmentCode ? { enrolmentCode } : {}) }, token ? { token } : {}),
+    setupBegin: ({ token, code, enrolmentCode, password } = {}) =>
+      call('POST', '/2fa/setup', { ...(token ? { token } : {}), ...(code ? { code } : {}), ...(enrolmentCode ? { enrolmentCode } : {}), ...(password ? { password } : {}) }, token ? { token } : {}),
     setupConfirm: ({ token, code, enrolmentCode, appPassword }) => {
       // with a setup token it is a sign-in; without, it is the session in hand's
       const held = token ? undefined : sessions.get(base);

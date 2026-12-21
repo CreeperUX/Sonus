@@ -365,7 +365,8 @@ pub fn check_create(db: &Db, input: &CreateUserInput) -> Result<(), UserError> {
 }
 
 /// What `update_user` would refuse, in its order. Ok: whether the target is an admin now.
-pub fn check_update(db: &Db, target_id: &str, actor_id: &str, input: &UpdateUserInput) -> Result<bool, UserError> {
+/// Ok: whether the target is an admin now, and their user name now.
+pub fn check_update(db: &Db, target_id: &str, actor_id: &str, input: &UpdateUserInput) -> Result<(bool, String), UserError> {
     let user_name = input.user_name.as_deref().map(validate_username).transpose()?;
     for (field, raw) in [("name", &input.name), ("email", &input.email)] {
         if let Some(raw) = raw {
@@ -379,9 +380,9 @@ pub fn check_update(db: &Db, target_id: &str, actor_id: &str, input: &UpdateUser
         let other_admins: i64 = conn.query_row("SELECT count(*) FROM user WHERE is_admin = 1 AND id != ?1", [target_id], |r| r.get(0))?;
         // the name it will have, as the write checks it (an old database may hold two names that differ in case only)
         let taken = name_taken(conn, user_name.as_deref().unwrap_or(&current_name), target_id)?;
-        Ok(Some((is_admin, other_admins, taken)))
+        Ok(Some((is_admin, other_admins, taken, current_name)))
     })?;
-    let Some((is_admin, other_admins, taken)) = found else { return Err(UserError::NotFound) };
+    let Some((is_admin, other_admins, taken, current_name)) = found else { return Err(UserError::NotFound) };
     if input.is_admin == Some(false) {
         if target_id == actor_id {
             return Err(UserError::CannotDemoteSelf);
@@ -393,7 +394,20 @@ pub fn check_update(db: &Db, target_id: &str, actor_id: &str, input: &UpdateUser
     if taken {
         return Err(UserError::UsernameTaken);
     }
-    Ok(is_admin)
+    Ok((is_admin, current_name))
+}
+
+/// Whether an update takes the acting admin's code (decision 5, and since the /auth review of 2026-12-21 the last
+/// two): making someone an admin, taking another admin's role away, renaming an admin (oneself included). A stolen
+/// admin session could otherwise lock the real admin out, or rename them so that their sign-in and their apps'
+/// user name fail. A field sent with the value it has is no change.
+pub fn update_takes_code(input: &UpdateUserInput, target_is_admin: bool, target_name: &str) -> bool {
+    let renamed = input.user_name.as_deref().is_some_and(|name| name.trim() != target_name);
+    match input.is_admin {
+        Some(true) if !target_is_admin => true,
+        Some(false) if target_is_admin => true,
+        _ => target_is_admin && renamed,
+    }
 }
 
 /// What `reset_user_password` would refuse.
@@ -766,6 +780,7 @@ pub fn update_user(
                     }
                 }
             }
+            let cur_user_name_then = cur_user_name.clone();
             let next_user_name = user_name.unwrap_or(cur_user_name);
             let clash: Option<String> = tx
                 .query_row("SELECT id FROM user WHERE user_name = ?1 COLLATE NOCASE AND id != ?2 LIMIT 1", params![next_user_name, tid], |r| r.get(0))
@@ -773,8 +788,9 @@ pub fn update_user(
             if clash.is_some() {
                 return Ok(Outcome::UsernameTaken);
             }
-            // last, as the handler checks the code last
-            if is_admin == Some(true) && !cur_is_admin && !code_checked {
+            // last, as the handler checks the code last; the target may have changed since the handler looked
+            let wanted = UpdateUserInput { user_name: Some(next_user_name.clone()), name: None, email: None, is_admin };
+            if !code_checked && update_takes_code(&wanted, cur_is_admin, &cur_user_name_then) {
                 return Ok(Outcome::CodeRequired);
             }
             let next_name = match name {

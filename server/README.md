@@ -235,9 +235,13 @@ server asks for more on purpose ("Codes a session alone does not replace", below
   token (auto-login, a proxy's user) sends `Content-Type: application/json` to the routes that change something with
   a `POST` (else 415). Under `required`, an account without two-step verification is refused (`403`,
   `two_factor_setup_required`) whatever takes a code, but an admin's own enrolment code or reset (with the password).
+  Behind a proxy that signs users in itself (`ExtAuth`) with `required`, its users therefore make no app password and
+  allow no app until they set two-step verification up, which takes a sign-in with their password.
 - **Other sites' pages** cannot start a browser sign-in or make the first admin: `device/start` and `createAdmin` are
-  refused (403) when `Sec-Fetch-Site` says another site sent them (or, without it, `Origin` is not the request's
-  `Host`). Apps send neither.
+  refused (403, `from_another_site`) when `Sec-Fetch-Site` says another site sent them (or, without it, `Origin`'s
+  host name is not the request's `Host`'s). Apps send neither. A web client served from another origin therefore
+  signs in with the password only, and cannot make a new server's first admin. A request signed in by auto-login or
+  a proxy's user is refused the same way on every signed-in route.
 - **The rate limit** is Navidrome's (go-chi/httprate's sliding window, `src/auth/ratelimit.rs`): `AuthRequestLimit`
   requests per `AuthWindowLength` per client address, every request counted, one count across `login`, the two setup
   routes, `recovery-codes`, `disable`, `device/start` and `device/revoke`; 429 with `Retry-After`, and
@@ -305,9 +309,10 @@ not enough for these three; each takes `code` (from the authenticator, or a reco
   worth every account's second step.
 
 Wrong codes on these routes count against the account with the sign-in's (ten in an hour, then 429 for all of
-them). An account without two-step verification (`off`, or `optional` or `required` and not set up) does all three
-as before; an admin's own enrolment code or reset (`/enrolment-code` or `/reset` for themself) takes their account
-password as well.
+them). An account without two-step verification does all three as before where it is `off` or `optional`; where it is
+`required`, such an account (a session from before the policy) does none of them (`403`, `two_factor_setup_required`;
+the approval page says so at once) but for an admin's own enrolment code or reset (`/enrolment-code` or `/reset` for
+themself), which takes their account password as well.
 
 A client that signs in with the password and a code and then keeps an app password of its own (the web client)
 would need two codes thirty seconds apart: so a sign-in can ask for the app password in the same request
@@ -1066,7 +1071,8 @@ pushes linux/amd64 and linux/arm64, tagged `latest`, the Cargo version and `sha-
   `server/auth_test.go` and the fork's `sonus_twofactor_test.go` and `core/twofactor/twofactor_test.go` (sign-in, the
   first admin, the setup at the first sign-in, a code at every sign-in and each once, recovery codes, app passwords,
   an admin's reset, optional and off, the browser sign-in from start to revoke), who is signed in (a token's user,
-  epoch and audience; header, cookie, query; a trusted proxy's user; the development auto-login), 404 and 405 for
+  epoch and audience; the header only, not a cookie or the query; a trusted proxy's user; the development auto-login,
+and other sites' pages refused for both), 404 and 405 for
   everything else under `/auth`, the rate limit, eight first admins at once making one; and this server's own rules:
   the password alone setting nothing up (no code, a wrong one, another user's, an expired, a used one), ten wrong
   enrolment codes, the first admin's token, an admin making codes, a session alone not allowing an app, making an

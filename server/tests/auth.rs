@@ -434,8 +434,17 @@ async fn off_or_optional_and_not_set_up_signs_in_as_navidrome_does() {
     let session = body["token"].as_str().unwrap().to_string();
     assert_eq!(optional.get("/2fa", &session).await.2, json!({ "mode": "optional", "enabled": false, "recoveryCodesLeft": 0 }));
 
-    // optional: each user turns it on (with their session as the setup token) and off again
+    // optional: each user turns it on (with their session as the setup token, and their password: a stolen session
+    // would otherwise bind its own authenticator; the owner's decision, 2026-12-21) and off again
     let (status, _, body) = optional.post("/2fa/setup", json!({}), &session).await;
+    assert_eq!(
+        (status, &body["twoFactor"], error(&body)),
+        (StatusCode::UNAUTHORIZED, &json!("password"), "Your password is required for your own two-step verification")
+    );
+    let (status, _, body) = optional.post("/2fa/setup", json!({ "password": "wrong" }), &session).await;
+    assert_eq!((status, &body["twoFactor"], error(&body)), (StatusCode::UNAUTHORIZED, &json!("password"), "Wrong password"));
+    assert_eq!(optional.db().query_row("SELECT count(*) FROM sonus_two_factor", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "no secret handed out");
+    let (status, _, body) = optional.post("/2fa/setup", json!({ "password": "sesame" }), &session).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let secret = body["secret"].as_str().unwrap().to_string();
     let (status, _, body) = optional.post("/2fa/confirm", json!({ "code": totp::code(&secret, now()).unwrap() }), &session).await;
@@ -724,7 +733,10 @@ async fn the_development_auto_login_signs_everyone_in_as_its_user() {
     assert_eq!(w.get("/2fa", &token_for(session_claims("someone-else", 0))).await.0, StatusCode::OK);
     // but a token naming the user must be good for them
     assert_eq!(w.get("/2fa", &token_for(session_claims("ALICE", 7))).await.0, StatusCode::UNAUTHORIZED);
-    // everyone is the user, another site's form too: a change takes JSON
+    // everyone is the user, another site's page too: refused when the browser says so, and a change takes JSON
+    let elsewhere = Request::get("/auth/app-passwords").header("Sec-Fetch-Site", "cross-site").body(empty()).unwrap();
+    let (status, _, body) = w.send(elsewhere).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::FORBIDDEN, Some("from_another_site")), "{body}");
     assert_eq!(w.post("/app-passwords", json!({ "name": "x" }), "").await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     let json = Request::post("/auth/app-passwords").header("Content-Type", "application/json").body(full(r#"{"name":"x"}"#)).unwrap();
     assert_eq!(w.send(json).await.0, StatusCode::OK);
@@ -1136,6 +1148,8 @@ async fn review_a_session_without_a_second_step_where_one_is_required_makes_no_k
     let (status, _, body) = w.post("/app-passwords", json!({ "name": "x" }), &root).await;
     assert!(status != StatusCode::OK && body.get("password").is_none(), "an app password from a session alone: {status} {body}");
     let code = w.post("/device/start", json!({ "client": "Sonus", "device": "Phone" }), "").await.2["userCode"].as_str().unwrap().to_string();
+    let (status, _, body) = w.get(&format!("/device/{code}"), &root).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::FORBIDDEN, Some("two_factor_setup_required")), "the page says so at once: {body}");
     let (status, _, body) = w.post(&format!("/device/{code}/approve"), json!({}), &root).await;
     assert_ne!(status, StatusCode::NO_CONTENT, "an API key from a session alone: {body}");
     let (status, _, body) = w.post("/2fa/users/id-alice/reset", json!({}), &root).await;

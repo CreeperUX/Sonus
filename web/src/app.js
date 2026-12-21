@@ -51,8 +51,21 @@ function showDevice() {
 }
 function showLogin(error = '') {
   applyLook();
-  mountLogin(root, { UI, S: UI.createServices({ root, locale: prefs.locale }), t: T, server: query.get('server') || '', demo: query.get('demo'), error });
+  mountLogin(root, { UI, S: UI.createServices({ root, locale: prefs.locale }), t: T, server: query.get('server') || '', demo: localDemo(query.get('demo')), error });
   return new Promise(() => {});
+}
+/**
+ * `?demo=`: a demo server on this computer only. A link from anywhere else must not point the sign-in at a server of
+ * its choosing (the /auth review of 2026-12-21).
+ */
+function localDemo(value) {
+  if (!value) return null;
+  try {
+    const { protocol, hostname } = new URL(value);
+    const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    const local = host === 'localhost' || host.endsWith('.localhost') || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host);
+    return (protocol === 'http:' || protocol === 'https:') && local ? value : null;
+  } catch { return null; }
 }
 function applyLook() {
   if (prefs.theme === 'system') delete root.dataset.theme; else root.dataset.theme = prefs.theme;

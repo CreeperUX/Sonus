@@ -83,8 +83,8 @@ pub enum OwnCodeRefusal {
     /// The account's setup could not be read.
     Failed,
     /// The policy is `required` and the account has no two-step verification (a session opened before the policy
-    /// became `required`, or one that outlived a reset of the account's two-step verification): the management API
-    /// refuses it, where `/auth`'s own checks let such an account through.
+    /// became `required`, or one that outlived a reset of the account's two-step verification): refused, as `/auth`'s
+    /// own checks refuse it (`own_code`).
     SetUpFirst,
 }
 
@@ -279,6 +279,21 @@ fn two_factor(step: &str, message: &str) -> Reply {
     Reply { status: StatusCode::UNAUTHORIZED, body: Some(json!({ "error": message, "twoFactor": step })) }
 }
 
+/// What a request a page on another site sent is answered where that is refused.
+fn from_another_site_reply() -> Reply {
+    Reply { status: StatusCode::FORBIDDEN, body: Some(json!({ "error": FROM_ANOTHER_SITE, "code": "from_another_site" })) }
+}
+
+/// `own_password`'s refusal as a step of the set-up (`twoFactor: "password"`): the web client asks for the password
+/// and starts again. Too many tries stays a 429.
+fn password_step(reply: Reply) -> Reply {
+    if reply.status != StatusCode::FORBIDDEN {
+        return reply;
+    }
+    let message = reply.body.as_ref().and_then(|b| b["error"].as_str()).unwrap_or(OWN_PASSWORD_REQUIRED).to_string();
+    two_factor("password", &message)
+}
+
 /// What the management API answers an account without two-step verification where it is required
 /// (`admin::own_code_err`): the same words here.
 fn set_up_first() -> Reply {
@@ -384,26 +399,28 @@ fn json_content_type(headers: &HeaderMap) -> bool {
 }
 
 /// Whether a browser says a page on another site sent the request: `Sec-Fetch-Site` other than `same-origin` or
-/// `none` (`same-site` too: a sibling host is not this server); without it, an `Origin` whose host is not the
-/// request's `Host` (`null` included). Apps send neither.
+/// `none` (`same-site` too: a sibling host is not this server). Without it (Safari before 16.4, Firefox before 90),
+/// an `Origin` (`null` included) whose host name is not the request's `Host`'s; ports are not compared there (a proxy
+/// may name the host without the port it was asked on), nor is anything when there is no `Host` (HTTP/2 names it
+/// elsewhere). Apps send neither header.
 fn from_another_site(headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site") {
         let site = site.to_str().unwrap_or("");
         return !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"));
     }
     let Some(origin) = headers.get(header::ORIGIN) else { return false };
-    let origin = origin.to_str().unwrap_or("");
-    let Some((scheme, host)) = origin.split_once("://") else { return true };
-    let host_header = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-    let plain = |host: &str| {
-        let host = host.trim_end_matches('/').to_ascii_lowercase();
-        match scheme.to_ascii_lowercase().as_str() {
-            "https" => host.strip_suffix(":443").map(str::to_string).unwrap_or(host),
-            "http" => host.strip_suffix(":80").map(str::to_string).unwrap_or(host),
-            _ => host,
-        }
+    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()).filter(|h| !h.is_empty()) else { return false };
+    let Some((_, origin)) = origin.to_str().unwrap_or("").split_once("://") else { return true };
+    host_name(origin.trim_end_matches('/')) != host_name(host)
+}
+
+/// The host name of `host[:port]`, `[v6]:port` too, in lower case.
+fn host_name(authority: &str) -> String {
+    let name = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.rsplit_once(':').map_or(authority, |(name, _)| name),
     };
-    host_header.is_empty() || plain(host) != plain(host_header)
+    name.to_ascii_lowercase()
 }
 
 impl Auth {
@@ -458,8 +475,10 @@ impl Auth {
         // the sign-in comes before the rate limit, as Navidrome's Authenticator comes before its limiter
         let user = if found.signed_in() {
             match self.authenticate(sent) {
-                // a user named by a trusted proxy or by auto-login rides along with whatever the browser sends, a
-                // form another site posts included: a change then takes a JSON body, which such a form cannot have
+                // a user named by a trusted proxy or by auto-login rides along with whatever the browser sends, another
+                // site's page included: refused when the browser says so; a change also takes a JSON body, which a
+                // form cannot have (a browser that does not say where a request comes from)
+                Some((_, false)) if sent.elsewhere => return (from_another_site_reply(), None),
                 Some((_, false)) if found.posts() && !sent.json => {
                     return (fail(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json"), None);
                 }
@@ -561,6 +580,11 @@ impl Auth {
         jwt::check(&claims, &user.id, user.token_epoch, AUDIENCE_SETUP).ok()?;
         let first_admin = claims.audience.iter().any(|a| a == AUDIENCE_FIRST_ADMIN);
         Some((user, first_admin))
+    }
+
+    /// Whether a token is a setup token (a sign-in's, which checked the password), not a session.
+    fn is_setup_token(&self, token: &str) -> bool {
+        self.signer.verify(token, Utc::now().timestamp()).is_ok_and(|claims| claims.audience.iter().any(|a| a == AUDIENCE_SETUP))
     }
 
     // ------------------------------------------------------------ tokens and the sign-in's answer
@@ -753,9 +777,9 @@ impl Auth {
     /// `own_code` for the management API (`/sonus/v1`, `admin/mod.rs`): the same count of wrong codes per account, so a
     /// code refused here and one refused there add up, and the same rules, but for one: under `required` an account
     /// without two-step verification is refused (sessions are renewed while in use, so one from before the policy, or
-    /// from before a reset, could skip codes for good). `own_code` lets it through: such an admin must still be able to
-    /// make themself an enrolment code. Ok: the code checked out, or the account has no two-step verification and the
-    /// policy does not ask for it.
+    /// from before a reset, could skip codes for good), as `own_code` refuses it (but for an admin's own way back:
+    /// `own_code_or_way_back`). Ok: the code checked out, or the account has no two-step verification and the policy
+    /// does not ask for it.
     pub fn check_own_code(&self, user: &User, code: &str) -> Result<(), OwnCodeRefusal> {
         let code = code.trim();
         match self.two_factor_enabled(user) {
@@ -830,9 +854,6 @@ impl Auth {
         }
     }
 
-    /// The enrolment code a first set-up must carry: Ok(None) when this set-up needs none, Ok(Some) the code that
-    /// checked out, Err the answer. None is needed when the policy is not `required` (whoever is signed in turns
-    /// two-step verification on for themselves), and for the first admin, by the token `createAdmin` answered.
     /// `own_code`, but for an admin's own way back to two-step verification: their own enrolment code, or a reset of
     /// their own, asked by an admin who has none, whose password was checked already (`own_password`).
     fn own_code_or_way_back(&self, admin: &User, own: bool, code: &str) -> Result<(), Reply> {
@@ -842,6 +863,9 @@ impl Auth {
         self.own_code(admin, code)
     }
 
+    /// The enrolment code a first set-up must carry: Ok(None) when this set-up needs none, Ok(Some) the code that
+    /// checked out, Err the answer. None is needed when the policy is not `required` (whoever is signed in turns
+    /// two-step verification on for themselves), and for the first admin, by the token `createAdmin` answered.
     fn enrolment(&self, user: &User, first_admin: bool, code: String) -> Result<Option<String>, Reply> {
         if self.policy != TwoFactor::Required || first_admin {
             return Ok(None);
@@ -862,7 +886,7 @@ impl Auth {
     fn create_admin(&self, sent: &Sent) -> Reply {
         // a page anyone on the network opens could otherwise make the first admin of a new server and keep it
         if sent.elsewhere {
-            return fail(StatusCode::FORBIDDEN, FROM_ANOTHER_SITE);
+            return from_another_site_reply();
         }
         let Some(data) = sent.string_map() else { return fail(StatusCode::UNPROCESSABLE_ENTITY, BAD_PAYLOAD) };
         let (username, password) = (text(&data, "username"), text(&data, "password"));
@@ -908,6 +932,15 @@ impl Auth {
             },
             // a first set-up: nothing is made, no secret handed out, without the enrolment code
             Ok(false) => {
+                // where it is not required, one started from a session (not from a sign-in that has just checked the
+                // password) takes the password: a stolen session would otherwise bind its own authenticator to the
+                // account, and lock its owner out (the owner's decision, 2026-12-21). Where it is required, the
+                // enrolment code is that gate
+                if self.policy != TwoFactor::Required && !self.is_setup_token(&token) {
+                    if let Err(reply) = self.own_password(&user, sent) {
+                        return password_step(reply);
+                    }
+                }
                 if let Err(reply) = self.enrolment(&user, first_admin, enrolment) {
                     return reply;
                 }
@@ -954,7 +987,7 @@ impl Auth {
             Ok(right)
         });
         let codes = match confirmed {
-            // not looked at, or wrong and the last one allowed
+            // not looked at: too many wrong ones already
             None => return fail(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_CODES),
             Some(Err(store::ConfirmError::InvalidCode)) if matches!(checked, Code::Refused) => {
                 return fail(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_CODES);
@@ -1074,8 +1107,8 @@ impl Auth {
         then()
     }
 
-    /// Removes someone's two-step verification (a lost phone and no recovery codes): they set it up again at their next
-    /// sign-in. Their app passwords keep working. It takes the admin's own verification code: an admin's session is
+    /// Removes someone's two-step verification (a lost phone and no recovery codes): their sessions end (the lost
+    /// phone's among them), and they set it up again at their next sign-in. Their app passwords keep working. It takes the admin's own verification code: an admin's session is
     /// otherwise worth every account. Where two-step verification is required, the answer carries the enrolment code
     /// the user sets it up again with (`enrolmentCode`, `expiresAt`), shown this once.
     fn user_reset(&self, admin: &User, user_id: &str, sent: &Sent) -> Reply {
@@ -1156,7 +1189,7 @@ impl Auth {
         // real approval page, which then shows the visitor's own address (the review of 2026-12-21). Apps send no
         // Origin; this server's own web client is this site
         if sent.elsewhere {
-            return fail(StatusCode::FORBIDDEN, FROM_ANOTHER_SITE);
+            return from_another_site_reply();
         }
         let Some([client, device]) = sent.fields(["client", "device"]) else { return fail(StatusCode::UNPROCESSABLE_ENTITY, BAD_PAYLOAD) };
         match self.devices.start(&client, &device, &sent.address, &sent.client) {
@@ -1202,6 +1235,11 @@ impl Auth {
     /// What asks: the app and device as they named themselves, the address the request came from, and whether
     /// allowing it takes a verification code of the user who looks.
     fn device_info(&self, user: &User, code: &str) -> Reply {
+        // an account without two-step verification where it is required allows no app (`own_code`): said here, before
+        // the page offers to
+        if self.policy == TwoFactor::Required && matches!(self.two_factor_enabled(user), Ok(false)) {
+            return set_up_first();
+        }
         match self.devices.info(code) {
             Some(info) => ok(json!({
                 "userCode": info.user_code,
@@ -1457,8 +1495,10 @@ mod tests {
         assert!(!with(&[("origin", "http://10.0.0.2:4533"), ("host", "10.0.0.2:4533")]));
         assert!(with(&[("origin", "https://evil.example"), ("host", "music.example")]));
         assert!(with(&[("origin", "null"), ("host", "music.example")]));
-        assert!(with(&[("origin", "https://music.example")]), "no host to compare with");
-        assert!(with(&[("origin", "https://music.example:8443"), ("host", "music.example")]));
+        assert!(!with(&[("origin", "https://music.example")]), "no host to compare with: cannot tell");
+        assert!(!with(&[("origin", "https://music.example:8443"), ("host", "music.example")]), "ports are not compared");
+        assert!(!with(&[("origin", "http://[::1]:4533"), ("host", "[::1]:4533")]));
+        assert!(with(&[("origin", "http://[::2]:4533"), ("host", "[::1]:4533")]));
     }
 
     #[test]

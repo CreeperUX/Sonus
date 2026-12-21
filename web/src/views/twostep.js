@@ -50,11 +50,27 @@ export function setupPanel(container, { UI, S, L, auth, token, code, enrolment =
     field.input.focus();
   }
 
-  function begin(enrolmentCode) {
+  /** The account password: a first set-up started while signed in takes it where two-step verification is optional. */
+  function askPassword(message, enrolmentCode) {
+    const form = h('form', { class: 'cm-login-form', novalidate: '' });
+    box.replaceChildren(h('p', { class: 'cm-login-intro' }, L.setupPasswordIntro), form);
+    const field = UI.createTextField(form, { label: L.password, type: 'password', reveal: true, autocomplete: 'current-password', name: 'password', required: true }, S);
+    const alert = h('p', { class: 'cm-login-error', role: 'alert', hidden: !message || null }, message);
+    const actions = h('div', { class: 'cm-login-actions' });
+    form.append(alert, actions);
+    UI.createButton(actions, { label: L.enrolNext, variant: 'primary', type: 'submit' }, S);
+    if (onCancel) UI.createButton(actions, { label: L.cancel, variant: 'ghost', onClick: onCancel }, S);
+    form.addEventListener('submit', e => { e.preventDefault(); const v = field.value; if (v) begin(enrolmentCode, v); });
+    field.input.focus();
+  }
+
+  function begin(enrolmentCode, password) {
     box.replaceChildren(h('p', { class: 'cm-login-status', role: 'status' }, '…'));
-    auth.setupBegin({ token, code, enrolmentCode }).then(info => show(info, enrolmentCode), err => {
+    auth.setupBegin({ token, code, enrolmentCode, password }).then(info => show(info, enrolmentCode), err => {
       // the server asks for an enrolment code (the account page does not know beforehand; a sign-in says so)
       if (err.twoFactor === 'enrolment' || (enrolment && err.status === 429)) { askEnrolment(err.message); return; }
+      // or for the account password: the first message is the question itself, not an error
+      if (err.twoFactor === 'password') { askPassword(password ? err.message : '', enrolmentCode); return; }
       box.replaceChildren(h('p', { class: 'cm-login-error', role: 'alert' }, err.message));
       if (onCancel) UI.createButton(box, { label: L.back, variant: 'secondary', onClick: onCancel }, S);
     });
