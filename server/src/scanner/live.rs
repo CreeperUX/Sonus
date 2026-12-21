@@ -14,6 +14,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::config::ScannerConfig;
+use super::walk;
 use super::write::{self, AnalyzeMarks, Progress, ScanOptions, ScanReport};
 
 /// As long as a scan waits for another writer (Navidrome's artwork worker, a user's star) before it gives up.
@@ -29,6 +30,8 @@ pub struct Live {
     data_folder: PathBuf,
     cfg: ScannerConfig,
     threads: usize,
+    /// The playback library's folder, which a scan must never walk.
+    renditions: Option<PathBuf>,
 }
 
 /// The library a live scan reads.
@@ -69,7 +72,13 @@ impl StartupScan {
 impl Live {
     pub fn new(db_path: PathBuf, data_folder: PathBuf, cfg: ScannerConfig) -> Live {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        Live { db_path, data_folder, cfg, threads }
+        Live { db_path, data_folder, cfg, threads, renditions: None }
+    }
+
+    /// Names the playback library's folder (`renditions::folder`): no scan runs while it is there and inside the music.
+    pub fn with_renditions(mut self, folder: PathBuf) -> Live {
+        self.renditions = Some(folder);
+        self
     }
 
     pub fn cfg(&self) -> &ScannerConfig {
@@ -78,8 +87,8 @@ impl Live {
 
     /// Opens the live database for a scan, refusing what a scan must not run on: another schema than this server's,
     /// more than one library, settings Navidrome refuses or this scan does not do (`write::check_before_scan`), a
-    /// library folder that is not there, SQLite's temporary files inside it, DFF tracks a Navidrome that does not read
-    /// `.dff` would mark missing. Nothing is written.
+    /// library folder that is not there, SQLite's temporary files or the playback library's inside it, DFF tracks a
+    /// Navidrome that does not read `.dff` would mark missing. Nothing is written.
     pub fn open(&self) -> Result<(Connection, LiveLibrary), String> {
         let conn = open_live(&self.db_path)?;
         write::check_before_scan(&conn, &self.cfg)?;
@@ -94,6 +103,13 @@ impl Live {
             if fs::canonicalize(&tmp).is_ok_and(|t| t.starts_with(&music)) {
                 return Err(format!("the temporary folder {} is inside the library's folder: point SQLITE_TMPDIR / TMPDIR elsewhere", tmp.display()));
             }
+        }
+        // the playback library's FLAC and Opus files would come into the library as thousands of new songs
+        if let Some(folder) = self.renditions.as_ref().filter(|f| f.is_dir() && walk::walks_into(&music, f, self.cfg.ignore_dot_folders)) {
+            return Err(format!(
+                "the playback library's folder {} is inside the library's folder {path}: a scan would take its files for songs; move it out (SONUS_RENDITIONS_DIR)",
+                folder.display()
+            ));
         }
         let go_reads_dff = reads_dff(&self.data_folder);
         let dff_rows: i64 =
@@ -212,7 +228,7 @@ pub fn library_relative_path(library_path: &str, folder: &str) -> String {
 
 /// An absolute path with `.`, `..` and repeated separators resolved without the file system (Go's `filepath.Clean`);
 /// None when it is not absolute.
-fn lexical_clean(path: &Path) -> Option<PathBuf> {
+pub(super) fn lexical_clean(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
     if !path.is_absolute() {
         return None;

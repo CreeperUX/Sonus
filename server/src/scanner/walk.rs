@@ -126,6 +126,43 @@ pub fn is_ignored_entry(name: &str, is_dir: bool, ignore_dot_folders: bool) -> b
     is_dot_entry(name) && (!is_dir || ignore_dot_folders)
 }
 
+/// Whether a scan of the library at `music` walks `dir` (there already, or once it is made): the folder is the
+/// library's or inside it, as written or with its links resolved, and nothing keeps a scan from it (a folder on the way
+/// that every scan skips, or the `.ndignore` files there now, for FLAC and Ogg files alike). For the folders this server
+/// fills itself: files it writes there would come into the library as songs. A folder mounted twice, in the library and
+/// elsewhere, is not recognized: its two paths have nothing in common.
+pub fn walks_into(music: &Path, dir: &Path, ignore_dot_folders: bool) -> bool {
+    let inside = |music: PathBuf, dir: PathBuf| {
+        let Ok(rest) = dir.strip_prefix(&music) else { return false };
+        let parts: Vec<String> = rest.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        if parts.iter().any(|part| is_ignored_entry(part, true, ignore_dot_folders)) {
+            return false;
+        }
+        let mut ndignore = NdignoreCache::default();
+        !["aB/x.flac", "aB/x.ogg"].iter().all(|file| ndignore.ignores(&music, &[parts.join("/").as_str(), file].join("/")))
+    };
+    let absolute = |p: &Path| {
+        let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        super::live::lexical_clean(&p).unwrap_or(p)
+    };
+    // as written too: Navidrome follows a link in the library, whose real folder is elsewhere
+    inside(real_path(music), real_path(dir)) || inside(absolute(music), absolute(dir))
+}
+
+/// `path` with its links resolved as far as it exists; what is not there yet is kept as it is written.
+fn real_path(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for there in path.ancestors() {
+        if let Ok(real) = fs::canonicalize(there) {
+            return match path.strip_prefix(there) {
+                Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+                _ => real,
+            };
+        }
+    }
+    path
+}
+
 /// Discovered audio file inside a walked folder.
 #[derive(Debug, Clone)]
 pub struct WalkedAudioFile {

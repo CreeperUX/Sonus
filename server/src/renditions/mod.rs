@@ -336,6 +336,15 @@ impl Settings {
     }
 }
 
+/// The folder rendition files live in by these settings, whether the playback library is on or not (files made while it
+/// was on stay there).
+pub fn folder(var: &dyn Fn(&str) -> Option<String>, data_folder: &Path) -> PathBuf {
+    match var("SONUS_RENDITIONS_DIR").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => data_folder.join(DEFAULT_DIR_NAME),
+    }
+}
+
 fn parse_bool(text: &str) -> Option<bool> {
     match text.to_ascii_lowercase().as_str() {
         "1" | "t" | "true" | "yes" | "on" => Some(true),
@@ -483,8 +492,12 @@ impl Renditions {
 }
 
 /// Starts the playback library's background worker on Navidrome's database.
-pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, transcoder: Arc<Transcoder>) -> Result<Arc<Renditions>, String> {
+///
+/// Refused when a scan would walk the folder (`ignore_dot_folders`: the scanner's setting): whichever scanner runs, it
+/// would take the files for new songs, and copies of those would be made in turn.
+pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, transcoder: Arc<Transcoder>, ignore_dot_folders: bool) -> Result<Arc<Renditions>, String> {
     let dir = settings.dir.unwrap_or_else(|| data_folder.join(DEFAULT_DIR_NAME));
+    outside_the_libraries(&db, &dir, ignore_dot_folders)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create renditions folder {}: {e}", dir.display()))?;
     let ledger = Arc::new(Ledger::open(&data_folder)?);
     let Some(ffmpeg) = transcoder.ffmpeg_path() else {
@@ -517,6 +530,20 @@ pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, transcoder: 
     );
     tokio::spawn(worker.run());
     Ok(Arc::new(Renditions::with_priority(ledger, dir, priority)))
+}
+
+/// Refuses a folder inside a library's that a scan would walk; nothing is made there.
+fn outside_the_libraries(db: &Db, dir: &Path, ignore_dot_folders: bool) -> Result<(), String> {
+    let libraries: Vec<String> = db
+        .read_blocking(|conn| conn.prepare("SELECT path FROM library ORDER BY id")?.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| format!("read the libraries' folders: {e}"))?;
+    match libraries.iter().find(|music| crate::scanner::walk::walks_into(Path::new(music), dir, ignore_dot_folders)) {
+        Some(music) => Err(format!(
+            "its folder {} is inside the library's folder {music}, where a scan would take its files for songs; set SONUS_RENDITIONS_DIR to a folder outside the music",
+            dir.display()
+        )),
+        None => Ok(()),
+    }
 }
 
 /// CLI commands for the playback library (`renditions-allow-deletions`, `renditions-retry-failed`).
@@ -579,6 +606,37 @@ mod tests {
     fn load(vars: &[(&str, &str)]) -> Result<Option<Settings>, String> {
         let map: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         Settings::from_env(&|name| map.get(name).cloned())
+    }
+
+    #[test]
+    fn the_folder_is_never_one_a_scan_walks() {
+        let dir = std::env::temp_dir().join(format!("sonus-renditions-folder-{}", crate::id::random_hex(6).unwrap()));
+        let (music, data) = (dir.join("music"), dir.join("data"));
+        std::fs::create_dir_all(&music).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let file = data.join("navidrome.db");
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        conn.execute_batch("CREATE TABLE library (id INTEGER PRIMARY KEY, path TEXT NOT NULL)").unwrap();
+        for path in [dir.join("other"), music.clone()] {
+            conn.execute("INSERT INTO library (path) VALUES (?1)", [path.to_string_lossy()]).unwrap();
+        }
+        drop(conn);
+        let db = Db::open(&file).unwrap();
+        assert_eq!(outside_the_libraries(&db, &data.join(DEFAULT_DIR_NAME), true), Ok(()));
+        assert_eq!(outside_the_libraries(&db, &music.join(".sonus"), true), Ok(()), "a hidden folder is not scanned");
+        let inside = music.join("copies");
+        let err = outside_the_libraries(&db, &inside, true).unwrap_err();
+        assert!(err.contains("SONUS_RENDITIONS_DIR"), "{err}");
+        assert!(!inside.exists(), "nothing is made in the music");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_folder_is_the_one_set_or_the_default() {
+        let data = Path::new("data");
+        assert_eq!(folder(&|_| None, data), data.join(DEFAULT_DIR_NAME));
+        assert_eq!(folder(&|_| Some("  ".into()), data), data.join(DEFAULT_DIR_NAME));
+        assert_eq!(folder(&|name| (name == "SONUS_RENDITIONS_DIR").then(|| " /lib ".into()), data), PathBuf::from("/lib"));
     }
 
     #[test]

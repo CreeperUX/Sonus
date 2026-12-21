@@ -11,7 +11,47 @@ use sha2::{Digest, Sha256};
 use sonus_server::scanner::cli::{CMD_SCAN_COMPARE, run};
 use sonus_server::scanner::config::{FolderIdStyle, ScannerConfig};
 use sonus_server::scanner::tags::{RawTags, expand_id3_genre, extract_from_path, extract_from_reader, parse_lyrics, parse_tipl, parse_tuple};
-use sonus_server::scanner::walk::{is_dot_entry, is_ignored_entry, walk_library};
+use sonus_server::scanner::walk::{is_dot_entry, is_ignored_entry, walk_library, walks_into};
+
+#[test]
+fn a_scan_walks_into_folders_of_the_library_that_it_does_not_skip() {
+    let dir = std::env::temp_dir().join(format!("sonus-walks-into-{}", sonus_server::id::random_hex(6).unwrap()));
+    let music = dir.join("music");
+    fs::create_dir_all(music.join("Artist")).unwrap();
+    fs::create_dir_all(dir.join("data")).unwrap();
+    // there or not (yet), the library's own folder included
+    for inside in ["", "Artist", "Artist/copies", "copies/deep", "...copies"] {
+        assert!(walks_into(&music, &music.join(inside), true), "{inside:?}");
+    }
+    assert!(walks_into(&music, &dir.join("data").join("..").join("music").join("Artist"), true), "links and dots resolved");
+    // beside it, a name that only starts the same, above it
+    for outside in ["data/sonus-renditions", "music-copies", "data", "", "music/../music-copies"] {
+        assert!(!walks_into(&music, &dir.join(outside), true), "{outside:?}");
+    }
+    // what a scan skips: hidden folders (unless the settings say so), the NAS's own
+    assert!(!walks_into(&music, &music.join(".sonus/copies"), true));
+    assert!(walks_into(&music, &music.join(".sonus/copies"), false));
+    assert!(!walks_into(&music, &music.join("@eaDir/copies"), false));
+    // ... and what .ndignore files keep from it: all of a folder, not some of its files
+    fs::create_dir_all(music.join("kept/copies")).unwrap();
+    fs::write(music.join("kept/.ndignore"), "*.flac\n").unwrap();
+    assert!(walks_into(&music, &music.join("kept/copies"), true), "the Ogg files would still come in");
+    fs::write(music.join("kept/.ndignore"), "").unwrap();
+    assert!(!walks_into(&music, &music.join("kept/copies"), true));
+    fs::write(music.join(".ndignore"), "/made-later\n").unwrap();
+    assert!(!walks_into(&music, &music.join("made-later"), true));
+    assert!(walks_into(&music, &music.join("Artist"), true));
+    fs::remove_file(music.join(".ndignore")).unwrap();
+    #[cfg(unix)]
+    {
+        // a link out of the library: Navidrome follows it; and a link into it
+        std::os::unix::fs::symlink(dir.join("data"), music.join("link")).unwrap();
+        assert!(walks_into(&music, &music.join("link/copies"), true));
+        std::os::unix::fs::symlink(&music, dir.join("data/to-music")).unwrap();
+        assert!(walks_into(&music, &dir.join("data/to-music/copies"), true));
+    }
+    fs::remove_dir_all(&dir).ok();
+}
 
 // --- Helpers to build minimal valid binary audio containers in-memory (no external files) ---
 
