@@ -12,6 +12,8 @@
 // ND_DBPATH, so Navidrome opens the database of its data folder, with its usual options: WAL, foreign keys on); the
 // library path it scans is the one the database stores (`--prep` may change it: a module exporting
 // `prepare(sourceCopy, music)`). Rust runs `sonus-server scan --full` on its own copy. Everything runs hidden.
+// Exit code 0: no difference between Go and Rust, the inputs unchanged, and Go's scan did not fail. `goErrors` in
+// <out>/summary.json has every error Go logged, also one it scanned on from (a playlist it could not parse).
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
@@ -89,6 +91,9 @@ const go = must(run(ND, ['scan', ...full, ...targets.flatMap(t => ['--target', `
   ND_SCANNER_SCHEDULE: '0', ND_ENABLEARTWORKPRECACHE: 'false',
 }, goData), 'the frozen Go scan');
 writeFileSync(join(out, 'go-scan.log'), go.stdout + go.stderr);
+// Navidrome's command exits 0 when its scan failed, too: only its log says so (cmd/scan.go).
+const goErrors = (go.stdout + go.stderr).split(/\r?\n/).filter(l => /\blevel=(error|fatal)\b/.test(l));
+const goFailed = goErrors.some(l => l.includes('msg="Scan error"'));
 // exit 1: scanned, with files the database has rows for that could not be read (listed in the report)
 const rust = run(SONUS, ['scan', '--db', B, '--music', o.music, ...full, ...targets.flatMap(t => ['--target', t]),
   ...(o['go-reads-dff'] ? ['--go-reads-dff'] : [])], purge);
@@ -101,6 +106,7 @@ const compare = (name, args) => {
   return { exit: r.status, differences: Number((r.stdout.match(/^differences: (\d+)/m) || [])[1]) };
 };
 const summary = {
+  goErrors,
   rustExit: rust.status,
   goVsRust: compare('compare-go-vs-rust', ['--source', S, '--go', A, '--rust', B]),
   zeroChangeRust: compare('zero-change-rust', ['--before', S, '--after', B]),
@@ -112,4 +118,4 @@ summary.inputs = { before, after };
 writeFileSync(join(out, 'log.txt'), log.join('\n'));
 writeFileSync(join(out, 'summary.json'), JSON.stringify(summary, null, 2));
 console.log(JSON.stringify(summary, null, 2));
-process.exitCode = summary.goVsRust.differences === 0 && summary.inputsUntouched ? 0 : 1;
+process.exitCode = summary.goVsRust.differences === 0 && summary.inputsUntouched && !goFailed ? 0 : 1;
