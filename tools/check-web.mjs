@@ -1029,13 +1029,13 @@ for (const [engine, launch] of engines) {
         await p2.getByRole('button', { name: '继续', exact: true }).click();
         await p2.getByRole('button', { name: '设置两步验证' }).click();
         const setup = p2.locator('.cm-setup');
-        await setup.getByLabel('密码', { exact: true }).waitFor();
+        await setup.locator('input[name="password"]').waitFor();
         assert(!(await p2.locator('.cm-qr').count()), 'a key to scan was shown before the password');
         assert(!(await setup.locator('.cm-login-error:not([hidden])').count()), 'the question shown as an error');
-        await setup.getByLabel('密码', { exact: true }).fill('not-the-password');
+        await setup.locator('input[name="password"]').fill('not-the-password');
         await setup.getByRole('button', { name: '继续', exact: true }).click();
         await until(async () => (await setup.locator('.cm-login-error:not([hidden])').count()) && (await setup.locator('.cm-login-error:not([hidden])').textContent()).includes('密码不正确'), 'a wrong password said so');
-        await setup.getByLabel('密码', { exact: true }).fill(ACCOUNT_PW);
+        await setup.locator('input[name="password"]').fill(ACCOUNT_PW);
         await setup.getByRole('button', { name: '继续', exact: true }).click();
         await p2.locator('.cm-qr').waitFor();
         const v = await axe(p2); assert(!v.length, v.join(' | '));
@@ -1142,12 +1142,14 @@ for (const [engine, launch] of engines) {
           await until(codeShown, 'the code field, making bob an admin');
           await drawer.getByLabel('验证码').fill(CODE);
           await drawer.getByRole('button', { name: '保存', exact: true }).click();
-          await until(async () => (await drawer.count()) === 0, 'bob made an admin');
+          // the list is read again after a save: the next panel opens once it shows the change
+          const bobIsAdmin = async () => (await p2.locator('.cm-admin-row', { hasText: 'Bob Updated' }).locator('.cm-badge-accent').count()) > 0;
+          await until(bobIsAdmin, 'bob listed as an admin');
           await p2.getByRole('button', { name: '编辑 bob' }).click();
           assert(!(await codeShown()), 'a code asked for an admin\'s display name');
-          await drawer.getByLabel('用户名', { exact: true }).fill('bobby');
+          await drawer.locator('input[name="edit-username"]').fill('bobby');
           await until(codeShown, 'the code field, renaming an admin');
-          await drawer.getByLabel('用户名', { exact: true }).fill('bob');
+          await drawer.locator('input[name="edit-username"]').fill('bob');
           await until(async () => !(await codeShown()), 'the code field gone with the old name back');
           await drawer.getByRole('switch', { name: '管理员权限' }).click();
           await until(codeShown, 'the code field, taking the role away');
@@ -1155,7 +1157,7 @@ for (const [engine, launch] of engines) {
           await until(async () => (await drawer.locator('.cm-login-error:not([hidden])').count()) > 0, 'refused without the code');
           await drawer.getByLabel('验证码').fill(CODE);
           await drawer.getByRole('button', { name: '保存', exact: true }).click();
-          await until(async () => (await drawer.count()) === 0, 'bob is no admin again');
+          await until(async () => (await drawer.count()) === 0 && !(await bobIsAdmin()), 'bob is no admin again');
         }
 
         // Reset password
