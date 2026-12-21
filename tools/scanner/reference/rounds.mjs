@@ -5,18 +5,17 @@
 // PATH). Round 6 makes a symbolic link where the system lets it (not on Windows without the right).
 // Everything is deterministic except what ffmpeg's encoders produce (stable for one ffmpeg build).
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, symlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, symlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const FF = process.env.SONUS_TEST_FFMPEG || 'ffmpeg';
 const round = Number(process.argv[2]);
 const out = process.argv[3];
 if (!(round >= 6 && round <= 12) || !out) throw new Error('usage: rounds.mjs <6..12> <new music dir>');
-if (existsSync(out)) rmSync(out, { recursive: true, force: true });
+if (existsSync(out)) throw new Error(`${out} exists: name a new folder`);
 mkdirSync(out, { recursive: true });
-const tmp = join(dirname(out), 'craft-tmp');
-rmSync(tmp, { recursive: true, force: true });
-mkdirSync(tmp, { recursive: true });
+const tmp = mkdtempSync(join(dirname(out), 'craft-tmp-'));
+process.on('exit', () => rmSync(tmp, { recursive: true, force: true }));
 
 const ff = (...args) => execFileSync(FF, ['-hide_banner', '-loglevel', 'error', '-y', ...args], { windowsHide: true, stdio: ['ignore', 'ignore', 'inherit'] });
 const put = (rel, bytes) => { const p = join(out, rel); mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, bytes); return p; };
@@ -364,5 +363,4 @@ if (round === 12) {
   }
 }
 
-rmSync(tmp, { recursive: true, force: true });
 console.log('crafted', out);

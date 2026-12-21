@@ -7,8 +7,9 @@
 // with ffmpeg from SONUS_TEST_FFMPEG (or on PATH). In <dir>: music (the stock library) with go-stock and go-dff (the
 // same folder, Go reading DFF through the overlay's mime types), music6..music12 with go6..go12. Each go* folder is the
 // data folder of one start of the frozen Navidrome on its music folder (a fresh database, its start-up scan waited
-// out, then stopped and checkpointed): go*/navidrome.db is Go's database. Everything runs hidden.
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+// out, then stopped and checkpointed): go*/navidrome.db is Go's database, and go*/complete.json, written last, says that
+// its scan ended without an error. <dir> must be new: nothing that is there is emptied or added to. Everything runs hidden.
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -18,9 +19,12 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const { values: o, positionals } = parseArgs({ allowPositionals: true, options: { only: { type: 'string' }, navidrome: { type: 'string' } } });
 const out = positionals[0] && resolve(positionals[0]);
 if (!out) throw new Error('usage: reference-libraries.mjs <new dir> [--only stock,6,...,12] [--navidrome <navidrome>]');
-const only = o.only ? new Set(o.only.split(',')) : null;
+if (existsSync(out)) throw new Error(`${out} exists: name a new folder`);
+const LIBRARIES = ['stock', '6', '7', '8', '9', '10', '11', '12'];
+const only = new Set(o.only ? o.only.split(',') : LIBRARIES);
+for (const name of only) if (!LIBRARIES.includes(name)) throw new Error(`--only: no library "${name}" (${LIBRARIES.join(', ')})`);
 const lib = await import(pathToFileURL(join(ROOT, 'tools', 'fixtures', 'lib', 'navidrome.mjs')).href);
-const ND = o.navidrome ?? join(ROOT, 'tools', 'fixtures', '.work', 'bin', `navidrome${process.platform === 'win32' ? '.exe' : ''}`);
+const ND = resolve(o.navidrome ?? join(ROOT, 'tools', 'fixtures', '.work', 'bin', `navidrome${process.platform === 'win32' ? '.exe' : ''}`));
 if (!existsSync(ND)) throw new Error(`no frozen Navidrome at ${ND} (--navidrome)`);
 mkdirSync(out, { recursive: true });
 
@@ -31,8 +35,7 @@ function craft(script, args) {
 }
 
 // One start of the frozen Navidrome on <music> with a fresh data folder <data>: its start-up scan, then stopped.
-async function scanWithGo(music, data, { dff = false } = {}) {
-  rmSync(data, { recursive: true, force: true });
+async function scanWithGo(music, data, { crafted, dff = false }) {
   mkdirSync(data, { recursive: true });
   if (dff) {
     // Navidrome overlays <DataFolder>/resources on its embedded resources (resources/embed.go)
@@ -58,19 +61,20 @@ async function scanWithGo(music, data, { dff = false } = {}) {
   }
   await lib.checkpoint(join(data, 'navidrome.db'));
   const log = readFileSync(join(data, 'navidrome-run.log'), 'utf8');
-  if (/Scan failed/.test(log)) throw new Error(`Go's scan of ${music} failed: see ${join(data, 'navidrome-run.log')}`);
-  return Date.now() - t0;
+  if (/\blevel=(error|fatal)\b/.test(log)) throw new Error(`Go's scan of ${music} failed: see ${join(data, 'navidrome-run.log')}`);
+  const ms = Date.now() - t0;
+  writeFileSync(join(data, 'complete.json'), JSON.stringify({ crafted, ms }) + '\n');
+  return ms;
 }
 
-const wanted = name => !only || only.has(name);
-if (wanted('stock')) {
+if (only.has('stock')) {
   const music = join(out, 'music');
   const note = craft('stock.mjs', [music]);
-  console.log(`stock: crafted ${note ? `(${note}) ` : ''}| go-stock ${await scanWithGo(music, join(out, 'go-stock'))} ms | go-dff ${await scanWithGo(music, join(out, 'go-dff'), { dff: true })} ms`);
+  console.log(`stock: crafted ${note ? `(${note}) ` : ''}| go-stock ${await scanWithGo(music, join(out, 'go-stock'), { crafted: note })} ms | go-dff ${await scanWithGo(music, join(out, 'go-dff'), { crafted: note, dff: true })} ms`);
 }
 for (let n = 6; n <= 12; n++) {
-  if (!wanted(String(n))) continue;
+  if (!only.has(String(n))) continue;
   const music = join(out, `music${n}`);
   const note = craft('rounds.mjs', [String(n), music]);
-  console.log(`round ${n}: crafted ${note ? `(${note}) ` : ''}| go${n} ${await scanWithGo(music, join(out, `go${n}`))} ms`);
+  console.log(`round ${n}: crafted ${note ? `(${note}) ` : ''}| go${n} ${await scanWithGo(music, join(out, `go${n}`), { crafted: note })} ms`);
 }

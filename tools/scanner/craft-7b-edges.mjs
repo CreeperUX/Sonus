@@ -7,7 +7,7 @@
 // an album id change onto an existing album, a moved file (exact), a moved and edited file (single pair), a deleted
 // folder, empty folders for the collector, a new artist image, a new album by a new artist.
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, renameSync, rmSync, unlinkSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -16,7 +16,8 @@ const SRC = fileURLToPath(new URL('../fixtures/.work/music', import.meta.url));
 const out = process.argv[2];
 if (!out) throw new Error('usage: craft-7b-edges.mjs <new music dir>');
 if (existsSync(out)) throw new Error(`${out} exists: name a new folder`);
-cpSync(SRC, out, { recursive: true, preserveTimestamps: true });
+// (the real folder: were SRC a link, the copy would be a link to it, and the edits below would change the original)
+cpSync(realpathSync(SRC), out, { recursive: true, preserveTimestamps: true });
 
 const p = rel => join(out, rel);
 // Re-tag in place with ffmpeg (stream copy): the original replaced by the re-tagged file.

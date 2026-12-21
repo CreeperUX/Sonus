@@ -5,17 +5,16 @@
 // Usage: node tools/scanner/reference/stock.mjs <new music dir>, with ffmpeg from SONUS_TEST_FFMPEG (or on PATH).
 // Everything is deterministic except what ffmpeg's encoders produce (stable for one ffmpeg build).
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const FF = process.env.SONUS_TEST_FFMPEG || 'ffmpeg';
 const out = process.argv[2];
 if (!out) throw new Error('usage: stock.mjs <new music dir>');
-if (existsSync(out)) rmSync(out, { recursive: true, force: true });
+if (existsSync(out)) throw new Error(`${out} exists: name a new folder`);
 mkdirSync(out, { recursive: true });
-const tmp = join(dirname(out), 'craft-tmp');
-rmSync(tmp, { recursive: true, force: true });
-mkdirSync(tmp, { recursive: true });
+const tmp = mkdtempSync(join(dirname(out), 'craft-tmp-'));
+process.on('exit', () => rmSync(tmp, { recursive: true, force: true }));
 
 const ff = (...args) => execFileSync(FF, ['-hide_banner', '-loglevel', 'error', '-y', ...args], { windowsHide: true, stdio: ['ignore', 'ignore', 'inherit'] });
 const put = (rel, bytes) => { const p = join(out, rel); mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, bytes); return p; };
@@ -289,5 +288,4 @@ put('empty/txtonly/readme.txt', latin1('not music\n'));
   put('empty/imgonly/cover.jpg', readFileSync(jpg));
   put('lossy/aac/cover.jpg', readFileSync(jpg));
 }
-rmSync(tmp, { recursive: true, force: true });
 console.log('crafted', out);
