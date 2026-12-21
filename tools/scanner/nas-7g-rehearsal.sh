@@ -41,6 +41,8 @@ now_ms() { echo $(($(date +%s%N) / 1000000)); }
 
 finish() {
   local code=$?
+  # nothing may cut the cleanup short: the work folder holds a key and copies of the database
+  trap '' INT TERM HUP PIPE
   trap - EXIT
   [ -n "${LOCKER:-}" ] && kill "$LOCKER" 2>/dev/null
   docker ps -aq --filter "label=$LABEL" | xargs -r docker rm -f >/dev/null 2>&1
@@ -55,7 +57,7 @@ trap 'exit 2' INT TERM HUP
 
 echo "== 0. guards ($(date -u +'%F %T') UTC)"
 for tool in docker sqlite3 curl sha256sum base64 tar; do command -v "$tool" >/dev/null || stop "no $tool on this host"; done
-[ -n "$OUT" ] && [ -e "$OUT" ] && stop "$OUT exists: name a new file"
+[ -z "$OUT" ] || { [ ! -e "$OUT" ] && [ -w "$(dirname "$OUT")" ]; } || stop "$OUT exists, or its folder cannot be written: name a new file"
 insp() { docker inspect "$CONTAINER" --format "$1"; }
 [ "$(insp '{{.State.Running}}' 2>/dev/null)" = true ] || stop "the container $CONTAINER is not running"
 mount_of() { insp "{{range .Mounts}}{{if eq .Destination \"$1\"}}{{.Source}}{{end}}{{end}}"; }
@@ -66,8 +68,17 @@ DATA="$(mount_of /data)"
 [ -f "$DATA/navidrome.db" ] || stop "no navidrome.db in $CONTAINER's /data mount"
 [ "$(env_of ND_MUSICFOLDER)" = /music ] && [ "$(env_of ND_DATAFOLDER)" = /data ] || stop "$CONTAINER uses other folders than /music and /data: set this script up for that first"
 [ -z "$(env_of ND_DBPATH)$(env_of ND_BASEURL)" ] || stop "$CONTAINER sets ND_DBPATH or ND_BASEURL: set this script up for that first"
+case "$(env_of ND_CONFIGFILE)" in '' | /data/navidrome.toml) ;; *) stop "$CONTAINER sets ND_CONFIGFILE: set this script up for that first" ;; esac
+case "$(insp '{{json .Config.Entrypoint}} {{json .Config.Cmd}}')" in '["/app/sonus-server"] null' | '["/app/sonus-server"] []') ;; *) stop "$CONTAINER starts with a command or arguments of its own: set this script up for that first" ;; esac
 for ext in toml yaml yml ini json; do [ -e "$DATA/navidrome.$ext" ] && stop "$CONTAINER has a config file (navidrome.$ext): set this script up for that first"; done
 case "$(env_of SONUS_SCANNER)" in '' | go) ;; *) stop "$CONTAINER already uses the Rust scanner" ;; esac
+# the playback library's folder on the host, through the mount it is in: never inside the music
+RENDITIONS="$(env_of SONUS_RENDITIONS_DIR)"
+folder="${RENDITIONS:-/data/sonus-renditions}"; best=""; host=""
+while IFS='|' read -r to from; do
+  case "$folder/" in "$to"/*) [ ${#to} -gt ${#best} ] && { best="$to"; host="$from${folder#"$to"}"; } ;; esac
+done <<<"$(insp '{{range .Mounts}}{{.Destination}}|{{.Source}}{{println}}{{end}}')"
+[ -n "$host" ] && case "$(realpath -m "$host")/" in "$(realpath -m "$MUSIC")"/*) stop "the playback library's folder ($folder) is inside the music: the Rust scanner would not scan; move it first (SONUS_RENDITIONS_DIR)" ;; esac
 live_sql() { sqlite3 -readonly -cmd '.timeout 15000' "$DATA/navidrome.db" "$1"; }
 [ "$(live_sql 'SELECT count(*) FROM library')" = 1 ] || stop "the database has not exactly one library"
 [ "$(live_sql "SELECT count(*) FROM library WHERE last_scan_started_at NOT LIKE '0001-01-01%'")" = 0 ] || stop "a scan is running (or was interrupted) on $CONTAINER: try again later"
@@ -100,10 +111,12 @@ sqlite3 -readonly -cmd '.timeout 15000' "$DATA/navidrome.db" ".backup '$WORK/sna
 sql() { sqlite3 -cmd '.timeout 15000' "$@"; }
 [ "$(sql "$WORK/snap/navidrome.db" 'PRAGMA quick_check')" = ok ] || stop "the snapshot is damaged"
 sql "$WORK/snap/navidrome.db" 'PRAGMA journal_mode = DELETE' >/dev/null
+[ "$(sql "$WORK/snap/navidrome.db" "SELECT count(*) FROM library WHERE last_scan_started_at NOT LIKE '0001-01-01%'")" = 0 ] || stop "a scan began on $CONTAINER just now: try again later"
 SNAP_SHA="$(sha256sum < "$WORK/snap/navidrome.db")"
 say "snapshot: $(sql -separator ' ' "$WORK/snap/navidrome.db" "SELECT (SELECT count(*) FROM media_file) || ' songs,', (SELECT count(*) FROM album) || ' albums,', (SELECT count(*) FROM playlist) || ' playlists,', (SELECT count(*) FROM annotation) || ' annotations'"); the last scan was $(sql "$WORK/snap/navidrome.db" "SELECT coalesce((SELECT value FROM property WHERE id = 'LastScanType'), '?')")"
 
-common=(--rm --label "$LABEL" --network none --env-file "$WORK/nd.env" -v "$MUSIC:/music:ro" -v "$WORK/copies:/work")
+# (few CPU shares: the running server comes first)
+common=(--rm --label "$LABEL" --cpu-shares 128 --network none --env-file "$WORK/nd.env" -v "$MUSIC:/music:ro" -v "$WORK/copies:/work")
 # (/snap as the data folder: the scan's guards then know the snapshot as the live database)
 tool() { docker run "${common[@]}" -e ND_DATAFOLDER=/snap -e ND_MUSICFOLDER=/music -v "$WORK/snap:/snap:ro" --entrypoint /app/sonus-server "$IMAGE" "$@"; }
 go_scan() {
@@ -135,7 +148,10 @@ check "a second quick scan finds nothing to do" grep -q 'no changes detected' "$
 
 echo "== 3. Go against Rust, and each scan's before against after"
 differences() { sed -n 's/^differences: \([0-9][0-9]*\).*/\1/p' "$WORK/report/$1.txt" | head -1; }
-compare() { local name="$1"; shift; tool scan-compare-copies "$@" --max-diffs 100000 > "$WORK/report/$name.txt" 2>&1; }
+compare() { # (cells of the tables that hold secrets are never kept; no scan writes them)
+  local name="$1"; shift
+  tool scan-compare-copies "$@" --max-diffs 100000 2>&1 | grep -vE '^  (user|user_props|player|transcoding|sonus_[a-z_]+) |^  property .*([Ss]ecret|[Kk]ey|JWT)' > "$WORK/report/$name.txt"
+}
 for kind in quick full; do
   compare "go-vs-rust-$kind" --source /work/src/source.db --go "/work/go-$kind/navidrome.db" --rust "/work/rust-$kind/rust.db"
   compare "before-after-rust-$kind" --before /work/src/source.db --after "/work/rust-$kind/rust.db"
@@ -148,13 +164,15 @@ done
 
 echo "== 4. the owner's data before and after the Rust scans"
 SRC="$WORK/copies/src/source.db"
-rows_changed() { # <before> <after> <table> [<where>]: rows of the table only one of them has (but when a user was here last)
+rows_changed() { # <before> <after> <table> [<where>]: rows of the table only one of them has (but for when a user was last here, and
+  # the totals and times a scan counts for a playlist)
   local c
-  c="$(sql "$1" "SELECT group_concat('\"' || name || '\"') FROM pragma_table_info('$3') WHERE name NOT IN ('last_access_at', 'last_login_at')")"
+  c="$(sql "$1" "SELECT group_concat('\"' || name || '\"') FROM pragma_table_info('$3') WHERE name NOT IN ('last_access_at', 'last_login_at') AND ('$3' <> 'playlist' OR name IN ('id', 'name', 'comment', 'public', 'path', 'sync', 'rules', 'owner_id', 'created_at', 'uploaded_image', 'external_image_url'))")"
   sql "$1" "ATTACH '$2' AS a; SELECT (SELECT count(*) FROM (SELECT $c FROM main.$3 ${4:-} EXCEPT SELECT $c FROM a.$3 ${4:-})) + (SELECT count(*) FROM (SELECT $c FROM a.$3 ${4:-} EXCEPT SELECT $c FROM main.$3 ${4:-}))"
 }
-own_tables="$(sql "$SRC" "SELECT name FROM sqlite_master WHERE type = 'table' AND (name IN ('user', 'user_props', 'user_library', 'player', 'playlist_tracks', 'bookmark', 'playqueue', 'share', 'radio', 'scrobbles', 'scrobble_buffer', 'transcoding') OR name LIKE 'sonus\_%' ESCAPE '\') AND name NOT IN ('sonus_scan_copy', 'sonus_scan_state') ORDER BY name")"
-same_owner_data() { # <before> <after> <what>
+own_tables="$(sql "$SRC" "SELECT name FROM sqlite_master WHERE type = 'table' AND (name IN ('user', 'user_props', 'user_library', 'player', 'playlist', 'playlist_tracks', 'bookmark', 'playqueue', 'share', 'radio', 'scrobbles', 'scrobble_buffer', 'transcoding') OR name LIKE 'sonus\_%' ESCAPE '\') AND name NOT IN ('sonus_scan_copy', 'sonus_scan_state') ORDER BY name")"
+for t in user playlist playlist_tracks playqueue; do echo "$own_tables" | grep -cx "$t" >/dev/null || stop "the snapshot has no table $t"; done
+same_owner_data() { # <before> <after> <what> [marks]: with marks, the stars and ratings of albums and artists too
   local changed="" t n
   for t in $own_tables; do
     n="$(rows_changed "$1" "$2" "$t")"
@@ -162,7 +180,11 @@ same_owner_data() { # <before> <after> <what>
   done
   n="$(rows_changed "$1" "$2" annotation "WHERE item_type = 'media_file'")"
   [ "$n" = 0 ] || changed="$changed song-annotations=${n:-error}"
-  if [ -z "$changed" ]; then ok "$3: users, playlists, plays, and every song's stars, ratings and counts are the same"; else bad "$3: rows changed:$changed"; fi
+  if [ "${4:-}" = marks ]; then
+    n="$(sql "$1" "ATTACH '$2' AS a; CREATE TEMP VIEW b4 AS SELECT user_id, item_type, item_id, coalesce(starred, 0), coalesce(rating, 0) FROM main.annotation WHERE coalesce(starred, 0) <> 0 OR coalesce(rating, 0) > 0; CREATE TEMP VIEW af AS SELECT user_id, item_type, item_id, coalesce(starred, 0), coalesce(rating, 0) FROM a.annotation WHERE coalesce(starred, 0) <> 0 OR coalesce(rating, 0) > 0; SELECT (SELECT count(*) FROM (SELECT * FROM b4 EXCEPT SELECT * FROM af)) + (SELECT count(*) FROM (SELECT * FROM af EXCEPT SELECT * FROM b4))")"
+    [ "$n" = 0 ] || changed="$changed album-and-artist-marks=${n:-error}"
+  fi
+  if [ -z "$changed" ]; then ok "$3: users, playlists, plays, and every song's stars, ratings and counts are the same${4:+, and the stars and ratings of albums and artists}"; else bad "$3: rows changed:$changed"; fi
   n="$(sql "$1" "ATTACH '$2' AS a; SELECT (SELECT count(*) FROM (SELECT id, rowid, path FROM main.media_file EXCEPT SELECT id, rowid, path FROM a.media_file)) + (SELECT count(*) FROM (SELECT id, rowid, path FROM a.media_file EXCEPT SELECT id, rowid, path FROM main.media_file))")"
   if [ "$n" = 0 ]; then ok "$3: every song keeps its id and row"; else bad "$3: ${n:-error} songs changed id, row or path"; fi
 }
@@ -175,11 +197,11 @@ healthy() { # <db> <what>
   [ "$(sql "$1" 'PRAGMA integrity_check')" = ok ] || r="integrity_check"
   [ "$(orphans "$1")" -le "$ORPHANS" ] || r="$r foreign_key_check"
   for t in $FTS; do sql "$1" "INSERT INTO $t($t, rank) VALUES ('integrity-check', 1)" >/dev/null 2>&1 || r="$r $t"; done
-  if [ -z "$r" ]; then ok "$2: the database${FTS:+ and its search index} still sound"; else bad "$2: not sound: $r"; fi
+  if [ -z "$r" ]; then ok "$2: the database${FTS:+ and the structure of its search index} still sound"; else bad "$2: not sound: $r"; fi
 }
 for kind in quick full; do
   AFTER="$WORK/copies/rust-$kind/rust.db"
-  same_owner_data "$SRC" "$AFTER" "after the $kind scan"
+  if [ "$kind" = quick ]; then same_owner_data "$SRC" "$AFTER" "after the quick scan" marks; else same_owner_data "$SRC" "$AFTER" "after the full scan"; fi
   healthy "$AFTER" "after the $kind scan"
   # An album's id is made from its tags: songs scanned long ago can sit under ids today's rules no longer make. Where
   # do an old album's songs go, and do its star and rating go with them?
@@ -236,9 +258,9 @@ cp "$WORK/snap/navidrome.db" "$WORK/live/navidrome.db"
 [ -f "$OVERLAY" ] && cp "$OVERLAY" "$WORK/live/resources/mime_types.yaml"
 LIVE="$WORK/live/navidrome.db"
 start_server() { # <go|rust> <container>: the server on $WORK/live; its address in BASE
-  docker run -d --name "$2" --label "$LABEL" --network "$NAME" --env-file "$WORK/nd.env" -v "$WORK/live:/data" -v "$MUSIC:/music:ro" \
+  docker run -d --name "$2" --label "$LABEL" --cpu-shares 128 --network "$NAME" --env-file "$WORK/nd.env" -v "$WORK/live:/data" -v "$MUSIC:/music:ro" \
     -e "SONUS_SCANNER=$1" -e ND_LOGLEVEL=info -e ND_ENABLEEXTERNALSERVICES=false -e ND_ENABLEINSIGHTSCOLLECTOR=false \
-    -e ND_EXTAUTH_USERHEADER=X-Sonus-Rehearsal -e "ND_EXTAUTH_TRUSTEDSOURCES=$SUBNET" "$IMAGE" >/dev/null || return 1
+    -e ND_EXTAUTH_USERHEADER=X-Sonus-Rehearsal -e "ND_EXTAUTH_TRUSTEDSOURCES=$SUBNET" -e "SONUS_RENDITIONS_DIR=$RENDITIONS" "$IMAGE" >/dev/null || return 1
   BASE="http://$(docker inspect "$2" --format "{{(index .NetworkSettings.Networks \"$NAME\").IPAddress}}"):4533"
   for _ in $(seq 1 90); do
     [ "$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$BASE/rest/getOpenSubsonicExtensions")" = 200 ] && [ "$(call getScanStatus | grep -c '"status":"ok"')" = 1 ] && return 0
@@ -248,11 +270,13 @@ start_server() { # <go|rust> <container>: the server on $WORK/live; its address 
 }
 call() { curl -s -m 60 -G -H "X-Sonus-Rehearsal: $ADMIN" "$BASE/rest/$1" --data-urlencode v=1.16.1 --data-urlencode c=sonus-rehearsal --data-urlencode f=json "${@:2}"; }
 log_of() { docker logs "$1" 2>&1; }
-wait_log() { for _ in $(seq 1 "$3"); do log_of "$1" | grep -q "$2" && return 0; sleep 1; done; return 1; }
+# (grep -c reads to the end: with -q, docker could die of the closed pipe, and pipefail would call that no match)
+logged() { log_of "$1" | grep -cE "$2" >/dev/null; }
+wait_log() { for _ in $(seq 1 "$3"); do logged "$1" "$2" && return 0; sleep 1; done; return 1; }
 end_server() { docker stop -t 60 "$1" >/dev/null 2>&1; log_of "$1" > "$WORK/report/$2.log"; docker rm "$1" >/dev/null 2>&1; }
 
 if start_server rust "$NAME-on"; then ok "it starts with the switch on"; else bad "it did not start with the switch on: $(log_of "$NAME-on" | grep -iE 'error' | tail -2 | cut -c1-300 | tr '\n' ';')"; fi
-check "its start-up quick scan ran" wait_log "$NAME-on" 'scan finished' 120
+check "its start-up quick scan ran" wait_log "$NAME-on" 'scan finished scan_type=quick ' 120
 say "          $(log_of "$NAME-on" | grep -m1 'scan finished' | sed 's/^[^ ]* *//')"
 check "it watches the music folder" wait_log "$NAME-on" 'the folder watcher started' 30
 check "its Navidrome does not scan" bash -c '! docker logs "$1" 2>&1 | grep -qE "Scanner: Starting|Executing initial scan|Resuming interrupted scan|Full scan required"' _ "$NAME-on"
@@ -260,28 +284,29 @@ end_server "$NAME-on" server-on
 healthy "$LIVE" "after its first run"
 cp "$LIVE" "$WORK/copies/live-quick.db"; rm -f "$WORK/copies/live-quick.db-wal" "$WORK/copies/live-quick.db-shm"
 own_all="$own_tables"; own_tables="$(echo "$own_tables" | grep -vxE 'player|sonus_connect_session|sonus_server_schema')"
-same_owner_data "$SRC" "$WORK/copies/live-quick.db" "after its first run"
+same_owner_data "$SRC" "$WORK/copies/live-quick.db" "after its first run" marks
 
 echo "== 6. a full scan while the library is used"
 if start_server rust "$NAME-load"; then
-  wait_log "$NAME-load" 'scan finished' 120
+  wait_log "$NAME-load" 'scan finished scan_type=quick ' 120
+  for _ in $(seq 1 60); do call getScanStatus | grep -c '"scanning":false' >/dev/null && break; sleep 1; done
   SONG="$(sql "$SRC" 'SELECT id FROM media_file WHERE missing = 0 ORDER BY id LIMIT 1')"
   # another connection that asks for the write lock again and again, waiting up to 15 s as Navidrome's do
   : > "$WORK/report/lock-waits.txt"
   ( while :; do t=$(now_ms); sqlite3 -cmd '.timeout 15000' "$LIVE" "BEGIN IMMEDIATE; UPDATE property SET value = value WHERE id = 'sonus-rehearsal'; COMMIT;" >/dev/null 2>&1 && r=ok || r=busy; echo "$(($(now_ms) - t)) $r"; done >> "$WORK/report/lock-waits.txt" ) &
   LOCKER=$!
-  before="$(log_of "$NAME-load" | grep -c 'scan finished')"
-  call startScan --data-urlencode fullScan=true | grep -q '"scanning":true' && ok "a full scan starts when asked" || bad "the full scan did not start"
+  call startScan --data-urlencode fullScan=true >/dev/null
+  check "a full scan starts when asked" wait_log "$NAME-load" 'scan started .*full=true' 10
   : > "$WORK/report/requests.txt"
   for i in $(seq 1 2000); do
     for r in star unstar; do printf '%s %s\n' "$r" "$(call "$r" --data-urlencode "id=$SONG" -o "$WORK/answer" -w '%{http_code} %{time_total}')" >> "$WORK/report/requests.txt"; grep -q '"status":"ok"' "$WORK/answer" || echo "$r refused" >> "$WORK/report/requests.txt"; done
     printf 'scrobble %s\n' "$(call scrobble --data-urlencode "id=$SONG" --data-urlencode submission=true -o "$WORK/answer" -w '%{http_code} %{time_total}')" >> "$WORK/report/requests.txt"
     grep -q '"status":"ok"' "$WORK/answer" || echo "scrobble refused" >> "$WORK/report/requests.txt"
-    [ "$(log_of "$NAME-load" | grep -c 'scan finished')" -gt "$before" ] && break
+    logged "$NAME-load" 'scan finished scan_type=full |scan failed' && break
   done
   kill "$LOCKER" 2>/dev/null; wait "$LOCKER" 2>/dev/null; LOCKER=""
   say "          $(log_of "$NAME-load" | grep 'scan finished' | tail -1 | sed 's/^[^ ]* *//')"
-  [ "$(log_of "$NAME-load" | grep -c 'scan finished')" -gt "$before" ] && ok "the full scan ended" || bad "the full scan did not end"
+  check "the full scan ended" logged "$NAME-load" 'scan finished scan_type=full '
   n="$(grep -cE '^(star|unstar|scrobble) [0-9]' "$WORK/report/requests.txt")"; wrong="$(grep -cvE '^(star|unstar|scrobble) 200 ' "$WORK/report/requests.txt")"
   slow="$(awk '$3 + 0 > m { m = $3 + 0 } END { printf "%d", m * 1000 }' "$WORK/report/requests.txt")"
   if [ "$n" -gt 0 ] && [ "$wrong" = 0 ]; then ok "$n stars and plays during it, none failed, the slowest $slow ms"; else bad "$wrong of $n stars and plays failed during it"; fi
@@ -297,9 +322,9 @@ healthy "$LIVE" "after the full scan under load"
 echo "== 7. the way back: the same data with the switch off"
 cp "$LIVE" "$WORK/copies/live-full.db"
 if start_server go "$NAME-off"; then ok "it starts with the switch off"; else bad "it did not start with the switch off"; fi
-check "Navidrome scans again, without an error" wait_log "$NAME-off" 'Scan completed' 180
+check "Navidrome scans again" wait_log "$NAME-off" 'msg="Scan completed"' 180
 end_server "$NAME-off" server-off
-same_owner_data "$WORK/copies/live-full.db" "$LIVE" "after going back"
+same_owner_data "$WORK/copies/live-full.db" "$LIVE" "after going back" marks
 healthy "$LIVE" "after going back"
 own_tables="$own_all"
 
@@ -309,7 +334,7 @@ check "$CONTAINER ran on, not restarted" test "$STATE_BEFORE" = "$(insp '{{.Imag
 say "$([ "$FAILS" = 0 ] && echo "REHEARSAL PASSED" || echo "REHEARSAL: $FAILS checks FAILED") ($(date -u +'%F %T') UTC)"
 
 if [ -n "$OUT" ]; then
-  tar -C "$WORK" -czf "$OUT" report && echo "report: $OUT"
+  if tar -C "$WORK" -czf "$OUT" report; then echo "report: $OUT"; else echo "!! the report could not be written to $OUT"; FAILS=$((FAILS + 1)); fi
 else
   echo "BEGIN-REPORT"; tar -C "$WORK" -czf - report | base64; echo "END-REPORT"
 fi

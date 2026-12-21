@@ -62,6 +62,7 @@ rest star -d "id=$(field Two id)" | said_ok
 rest scrobble -d "id=$(field One id)" -d submission=true | said_ok
 rest setRating -d "id=$(field Five id)" -d rating=4 | said_ok
 rest setRating -d "id=$SECOND" -d rating=3 | said_ok
+rest createPlaylist -d name=Empty | said_ok
 rest createPlaylist -d name=CI -d "songId=$(field Five id)" -d "songId=$(field One id)" | said_ok
 
 # the two albums under old ids: "First" (starred there, nothing on the new id) and "Second" (starred there, rated on
@@ -108,9 +109,30 @@ test -z "$(docker ps -aq --filter label=sonus-7g)"
 test -z "$(docker network ls -q --filter label=sonus-7g)"
 test "$(docker inspect -f '{{.State.Running}}' "$PROD")" = true
 
-# it refuses what it was not made for: a server that already uses the Rust scanner
+# it refuses what it was not made for, and says why
+refused() { # <what it says> <docker option>...
+  local said="$1" code=0; shift
+  docker rm -f "$PROD" >/dev/null
+  production "$@"
+  sudo env IMAGE="$IMAGE" CONTAINER="$PROD" bash "$ROOT/tools/scanner/nas-7g-rehearsal.sh" > "$WORK/refused.txt" 2>&1 || code=$?
+  if [ "$code" != 2 ] || ! grep -q "$said" "$WORK/refused.txt"; then echo "not refused ($said):"; cat "$WORK/refused.txt"; return 1; fi
+}
+refused 'already uses the Rust scanner' -e SONUS_SCANNER=rust
+refused 'is inside the music' -e SONUS_RENDITIONS_DIR=/music/copies
+mkdir -p "$WORK/music/mounted"
+refused 'is inside the music' -e SONUS_RENDITIONS_DIR=/copies/deep -v "$WORK/music/mounted:/copies"
+refused 'sets ND_CONFIGFILE' -e ND_CONFIGFILE=/etc/nd.toml
+
+# interrupted twice while it runs, it still removes its folder, containers and network
 docker rm -f "$PROD" >/dev/null
-production -e SONUS_SCANNER=rust
-CODE=0; sudo env IMAGE="$IMAGE" CONTAINER="$PROD" bash "$ROOT/tools/scanner/nas-7g-rehearsal.sh" > "$WORK/refused.txt" 2>&1 || CODE=$?
-test "$CODE" = 2; grep -q 'already uses the Rust scanner' "$WORK/refused.txt"
+production
+for _ in $(seq 1 90); do docker logs "$PROD" 2>&1 | grep -c 'Scan completed' >/dev/null && break; sleep 1; done
+sudo env IMAGE="$IMAGE" CONTAINER="$PROD" bash "$ROOT/tools/scanner/nas-7g-rehearsal.sh" > "$WORK/interrupted.txt" 2>&1 &
+for _ in $(seq 1 120); do docker ps -q --filter label=sonus-7g --filter name=-on | grep -c . >/dev/null && break; sleep 0.5; done
+PID=$(pgrep -f 'bash .*nas-7g-rehearsal.sh' | while read -r p; do [ "$(ps -o comm= -p "$p")" = bash ] && echo "$p"; done | head -1)
+sudo kill -TERM "$PID"; sleep 0.3; sudo kill -TERM "$PID" 2>/dev/null || true; sudo kill -HUP "$PID" 2>/dev/null || true
+wait || true
+test "$(ls -A "$WORK/appdata")" = navidrome
+test -z "$(docker ps -aq --filter label=sonus-7g)"
+test -z "$(docker network ls -q --filter label=sonus-7g)"
 echo "The rehearsal works"

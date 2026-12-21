@@ -25,13 +25,23 @@ fn a_scan_walks_into_folders_of_the_library_that_it_does_not_skip() {
     }
     assert!(walks_into(&music, &dir.join("data").join("..").join("music").join("Artist"), true), "links and dots resolved");
     // beside it, a name that only starts the same, above it
-    for outside in ["data/sonus-renditions", "music-copies", "data", ""] {
+    for outside in ["data/sonus-renditions", "music-copies", "data", "", "music/../music-copies"] {
         assert!(!walks_into(&music, &dir.join(outside), true), "{outside:?}");
     }
     // what a scan skips: hidden folders (unless the settings say so), the NAS's own
     assert!(!walks_into(&music, &music.join(".sonus/copies"), true));
     assert!(walks_into(&music, &music.join(".sonus/copies"), false));
     assert!(!walks_into(&music, &music.join("@eaDir/copies"), false));
+    // ... and what .ndignore files keep from it: all of a folder, not some of its files
+    fs::create_dir_all(music.join("kept/copies")).unwrap();
+    fs::write(music.join("kept/.ndignore"), "*.flac\n").unwrap();
+    assert!(walks_into(&music, &music.join("kept/copies"), true), "the Ogg files would still come in");
+    fs::write(music.join("kept/.ndignore"), "").unwrap();
+    assert!(!walks_into(&music, &music.join("kept/copies"), true));
+    fs::write(music.join(".ndignore"), "/made-later\n").unwrap();
+    assert!(!walks_into(&music, &music.join("made-later"), true));
+    assert!(walks_into(&music, &music.join("Artist"), true));
+    fs::remove_file(music.join(".ndignore")).unwrap();
     #[cfg(unix)]
     {
         // a link out of the library: Navidrome follows it; and a link into it

@@ -228,7 +228,7 @@ pub fn library_relative_path(library_path: &str, folder: &str) -> String {
 
 /// An absolute path with `.`, `..` and repeated separators resolved without the file system (Go's `filepath.Clean`);
 /// None when it is not absolute.
-fn lexical_clean(path: &Path) -> Option<PathBuf> {
+pub(super) fn lexical_clean(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
     if !path.is_absolute() {
         return None;

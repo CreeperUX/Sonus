@@ -804,7 +804,7 @@ database untouched.
 | Setting | |
 |---|---|
 | `SONUS_RENDITIONS_ENABLED` | Default `false`. When off, nothing runs, `sonusRenditions` is not advertised, and existing requests are byte-for-byte unchanged |
-| `SONUS_RENDITIONS_DIR` | Where generated rendition files live; default `<DataFolder>/sonus-renditions`. Not a folder a scan of the music walks (inside the library and not hidden): the files would come in as new songs, so the playback library does not start there, and the Rust scanner does not scan while one is there |
+| `SONUS_RENDITIONS_DIR` | Where generated rendition files live; default `<DataFolder>/sonus-renditions`. Not a folder a scan of the music walks (inside the library, not hidden and not kept out by an `.ndignore`): the files would come in as new songs, so the playback library does not start there, and the Rust scanner does not scan while one is there. The server cannot see that a folder mounted elsewhere is also inside the music mount: do not set it up so |
 | `SONUS_RENDITIONS_CONCURRENCY` | Maximum concurrent background ffmpeg jobs; default `8` (`1`–`32`), low OS priority, yields to live on-demand transcodes |
 | `SONUS_RENDITIONS_HOURS` | Time window in server local time (`00:00-07:00`, or `all`); default `all` |
 | `SONUS_RENDITIONS_DELETE_BRAKE` | Hold deletions when more than this share of songs (> 20) disappear at once; default `10%` (`off` disables). Release with `sonus-server renditions-allow-deletions` |
