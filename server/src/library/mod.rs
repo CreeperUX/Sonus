@@ -614,11 +614,12 @@ impl Library {
                     let admin: bool = conn.query_row("SELECT is_admin FROM user WHERE id = ?1", [&user_id], |r| r.get(0)).unwrap_or(false);
                     let mut statement = conn.prepare("SELECT library_id FROM user_library WHERE user_id = ?1")?;
                     let libraries = statement.query_map([&user_id], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                    Ok((admin, libraries))
+                    let all: i64 = conn.query_row("SELECT count(*) FROM library", [], |r| r.get(0))?;
+                    Ok((admin, libraries, all))
                 })
                 .await;
             match found {
-                Ok((admin, libraries)) => scanning::start(&scan, params, admin, &libraries, &user.user_name).await,
+                Ok((admin, libraries, all)) => scanning::start(&scan, params, admin, &libraries, all, &user.user_name).await,
                 Err(e) => {
                     warn!(error = %e, "startScan: the user could not be read");
                     Err((respond::GENERIC, "Internal error".to_string()))

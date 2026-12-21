@@ -320,15 +320,15 @@ impl Subsonic {
     /// The parameters of a scan method in a trusted proxy's name, answered here with the Rust scanner: read as `check`
     /// reads them (the form's included) and checked as Navidrome's `checkRequiredParameters` checks a proxy's request
     /// (`v` and `c`; the user is the proxy's). Err: the answer, which never goes to Navidrome (its scanner would run):
-    /// Navidrome's for a form it cannot read; for a request whose query or form Go's parser refuses, error 0.
+    /// Navidrome's for a form it cannot read; for a request whose query or form Go's parser refuses, its error 0.
     pub async fn scan_params(&self, http_method: &Method, headers: &HeaderMap, query: Option<&str>, body: Incoming) -> Result<Params, Box<Response<Body>>> {
         let raw_query = query.unwrap_or("").as_bytes();
-        let format = Params::parse(raw_query, None).map(|p| Format::of(p.get("f"), p.get("callback"))).unwrap_or(Format::Xml);
         let params = match self.read_params(http_method, headers, raw_query, body).await {
             Ok((params, _, _)) => params,
             Err(outcome) => match *outcome {
                 Outcome::Respond(response) => return Err(Box::new(response)),
-                _ => return Err(Box::new(self.error_response(&format, headers, respond::GENERIC, "invalid request: the query or form cannot be read"))),
+                Outcome::Untouched(body) => return Err(Box::new(self.unreadable(http_method, headers, query, body).await)),
+                _ => return Err(Box::new(self.unreadable(http_method, headers, query, full(Bytes::new())).await)),
             },
         };
         let format = Format::of(params.get("f"), params.get("callback"));
@@ -339,10 +339,28 @@ impl Subsonic {
     }
 
     /// Error 0, Go's answer to a request whose query or form its parser refuses (`postFormToQueryParams`), for a
-    /// method answered here whatever comes (the scan methods with the Rust scanner).
-    pub fn unreadable(&self, query: Option<&str>, headers: &HeaderMap) -> Response<Body> {
-        let format = Params::parse(query.unwrap_or("").as_bytes(), None).map(|p| Format::of(p.get("f"), p.get("callback"))).unwrap_or(Format::Xml);
-        self.error_response(&format, headers, respond::GENERIC, "invalid request: the query or form cannot be read")
+    /// method answered here whatever comes (the scan methods with the Rust scanner): `ParseForm`'s own error, the
+    /// form's before the query's, in the format the query asks for as Go reads it (`URL.Query()`, the bad pairs left
+    /// out). `body`: as `check` left it (a form that was read, or the request's, unread).
+    pub async fn unreadable(&self, http_method: &Method, headers: &HeaderMap, query: Option<&str>, body: Body) -> Response<Body> {
+        let raw_query = query.unwrap_or("").as_bytes();
+        let lenient = Params::lenient(raw_query);
+        let format = Format::of(lenient.get("f"), lenient.get("callback"));
+        let mut message = None;
+        if params::is_form(http_method, headers.get(header::CONTENT_TYPE).map(|v| v.as_bytes())) {
+            let declared = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+            message = if declared.is_some_and(|length| length > MAX_FORM_BYTES as u64) {
+                Some("http: request body too large".to_string()) // what Go's reader says, past its limit
+            } else {
+                match tokio::time::timeout(FORM_WITHIN, read_form(body)).await {
+                    Err(_) => Some("i/o timeout".to_string()),
+                    Ok(Err(message)) => Some(message.to_string()),
+                    Ok(Ok(form)) => params::parse_error(&form),
+                }
+            };
+        }
+        let message = message.or_else(|| params::parse_error(raw_query)).unwrap_or_else(|| "invalid request".to_string());
+        self.error_response(&format, headers, respond::GENERIC, &message)
     }
 
     /// A web session's sign-in (`jwt`) for a method answered here, under the same limit as a password's (Navidrome's
@@ -537,6 +555,19 @@ impl Subsonic {
         let (content_type, body) = respond::render(&self.envelope, format, payload);
         Outcome::Respond(respond::response(content_type, body, request, &self.frame_options))
     }
+}
+
+/// A form's bytes, at most Navidrome's limit; Err: Go's words when it cannot be read (too long, or cut off).
+async fn read_form(mut body: Body) -> Result<Vec<u8>, &'static str> {
+    let mut form = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame.map_err(|_| "unexpected EOF")?.into_data() else { continue };
+        if form.len() + data.len() > MAX_FORM_BYTES {
+            return Err("http: request body too large");
+        }
+        form.extend_from_slice(&data);
+    }
+    Ok(form)
 }
 
 fn stream(body: Incoming) -> Body {

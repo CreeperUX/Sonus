@@ -4,9 +4,11 @@
 //  - idle getScanStatus, JSON and XML, byte for byte (the same golden copy: the same last scan);
 //  - a set of startScan calls, one after another, each waited out: the error code and message (or that it started),
 //    then the LastScanType and LastScanError the scan left. fullScan on / t / TRUE; target 1:<absolute folder inside
-//    the library>, x, 2:x, 1:; a user who is no admin.
+//    the library>, x, 2:x, 1:; a user who is no admin;
+//  - the folder watcher (Scanner.WatcherWait 1s for both), a change at the library's root: Go's watcher hands the
+//    root to ScanFolders, a selective scan (the special case that makes the root a whole scan is startScan's alone).
 // Usage: node tools/scanner/compare-7e-scan.mjs   (runs hidden; prints each difference; exit code 1 when one differs)
-import { cp, readdir } from 'node:fs/promises';
+import { cp, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { startGatewayOnGolden } from '../contract/diff.mjs';
@@ -29,7 +31,7 @@ async function run(mode) {
     db.close();
   }
   copy.env.ND_MUSICFOLDER = music;
-  const gw = await startGatewayOnGolden({ env: { SONUS_SCANNER: mode, SONUS_LOG: 'info', ND_LOGLEVEL: 'info' }, copy });
+  const gw = await startGatewayOnGolden({ env: { SONUS_SCANNER: mode, SONUS_LOG: 'info', ND_LOGLEVEL: 'info', ND_SCANNER_WATCHERWAIT: '1s' }, copy });
   const out = {};
   try {
     const auth = user => `u=${encodeURIComponent(user.username)}&p=${encodeURIComponent(user.appPassword ?? user.password)}&v=1.16.1&c=compare-7e`;
@@ -38,6 +40,20 @@ async function run(mode) {
       const response = await fetch(`${gw.url}${path}`);
       return { answered: response.headers.get('x-sonus-answered') ?? 'navidrome', text: await response.text() };
     };
+    // a scan that starts after `startedBefore` (it may begin a moment after what started it), waited out
+    const waitOut = async (startedBefore, startWithin) => {
+      for (let i = 0; i * 100 < startWithin && property('LastScanStartTime') === startedBefore; i++) await sleep(100);
+      for (let i = 0; i < 480; i++) {
+        const s = JSON.parse((await get(`/rest/getScanStatus?${admin}&f=json`)).text)['subsonic-response']?.scanStatus;
+        if (s && !s.scanning) break;
+        await sleep(250);
+      }
+    };
+    const left = startedBefore => ({
+      scanned: property('LastScanStartTime') !== startedBefore,
+      LastScanType: property('LastScanType'),
+      LastScanError: property('LastScanError'),
+    });
     out['idle getScanStatus (JSON)'] = (await get(`/rest/getScanStatus?${admin}&f=json`)).text;
     out['idle getScanStatus (XML)'] = (await get(`/rest/getScanStatus?${admin}`)).text;
     // past the Rust server's start-up hold (scans begin a few seconds after Navidrome answers); the same wait for Go
@@ -59,24 +75,17 @@ async function run(mode) {
       const startedBefore = property('LastScanStartTime');
       const r = await get(`/rest/startScan?${query}&f=json`);
       const answer = JSON.parse(r.text)['subsonic-response'];
-      // the scan, if one started: waited out (it may begin a moment after the answer)
-      if (answer?.status === 'ok') {
-        for (let i = 0; i < 40 && property('LastScanStartTime') === startedBefore; i++) await sleep(100);
-        for (let i = 0; i < 480; i++) {
-          const s = JSON.parse((await get(`/rest/getScanStatus?${admin}&f=json`)).text)['subsonic-response']?.scanStatus;
-          if (s && !s.scanning) break;
-          await sleep(250);
-        }
-      }
-      out[`startScan ${name}`] = JSON.stringify({
-        status: answer?.status,
-        error: answer?.error ?? null,
-        scanned: property('LastScanStartTime') !== startedBefore,
-        LastScanType: property('LastScanType'),
-        LastScanError: property('LastScanError'),
-      });
+      // the scan, if one started: waited out
+      if (answer?.status === 'ok') await waitOut(startedBefore, 4_000);
+      out[`startScan ${name}`] = JSON.stringify({ status: answer?.status, error: answer?.error ?? null, ...left(startedBefore) });
       out[`startScan ${name}: answered by`] = r.answered === 'rust' ? (mode === 'rust' ? 'its scanner' : 'rust (wrong)') : (mode === 'go' ? 'its scanner' : 'navidrome (wrong)');
     }
+    // the watcher: a new file at the root, its scan waited for (a second's quiet, then the scan)
+    await sleep(1_100);
+    const startedBefore = property('LastScanStartTime');
+    await writeFile(join(music, 'compare-7e.txt'), 'a change at the root of the library\n');
+    await waitOut(startedBefore, 30_000);
+    out['watcher: a change at the root'] = JSON.stringify(left(startedBefore));
   } finally {
     await gw.stop();
   }
@@ -86,9 +95,14 @@ async function run(mode) {
 const go = await run('go');
 const rust = await run('rust');
 let differences = 0;
+// a check that saw nothing proves nothing: Go's watcher must have scanned
+if (!JSON.parse(go['watcher: a change at the root']).scanned) {
+  differences++;
+  console.log('FAIL  watcher: Go scanned nothing (is the watcher on?)');
+}
 for (const key of Object.keys(go)) {
   if (go[key] === rust[key]) {
-    console.log(`same  ${key}`);
+    console.log(`same  ${key}${key.startsWith('idle') ? '' : `  ${go[key]}`}`);
   } else {
     differences++;
     console.log(`DIFF  ${key}\n      go:   ${go[key]}\n      rust: ${rust[key]}`);

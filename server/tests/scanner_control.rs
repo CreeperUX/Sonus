@@ -168,6 +168,20 @@ async fn a_scan_runs_and_its_status_reads_as_gos_scan_control() {
     c.start(ScanRequest { targets: vec![ScanTarget { library_id: 1, folder_path: "Ann".into() }], ..quick() }).await.unwrap();
     idle(&c).await;
     assert!(c.status().await.unwrap().selective);
+
+    // idle, the elapsed time is Go's `getScanInfo`: the library's last scan time less the last scan's start, a signed
+    // time.Duration in nanoseconds (what getScanStatus answers), digits below the millisecond kept
+    for (start, last, expected, why) in [
+        ("2026-12-01T10:00:00+01:00", "2026-12-01 09:00:01.234567891+00:00", (1_234_567_891, 1_234), "below the millisecond"),
+        ("2026-12-01T10:00:05+01:00", "2026-12-01 09:00:01.5+00:00", (-3_500_000_000, 0), "a start after it: negative"),
+        ("2026-12-01T10:00:00+01:00", "0001-01-01 00:00:00+00:00", (0, 0), "never scanned: none"),
+        ("2026-12-01T10:00:00+01:00", "0000-00-00 00:00:00", (0, 0), "never scanned: none"),
+        ("", "2026-12-01 09:00:01+00:00", (0, 0), "no start: none"),
+    ] {
+        f.exec(&format!("UPDATE property SET value = '{start}' WHERE id = 'LastScanStartTime'; UPDATE library SET last_scan_at = '{last}'"));
+        let s = c.status().await.unwrap();
+        assert_eq!((s.elapsed_nanos(), s.elapsed_ms), expected, "{why}: {start} to {last}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

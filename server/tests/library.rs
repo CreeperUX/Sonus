@@ -2216,6 +2216,45 @@ async fn a_web_sessions_or_a_proxys_scan_call_is_read_as_navidromes_middlewares_
 }
 
 #[tokio::test]
+async fn a_scan_call_go_cannot_read_gets_gos_own_words() {
+    let (w, stub) = world_with_scan().await;
+    let answer = |status: StatusCode, body: &[u8]| -> (StatusCode, Option<i64>, String) {
+        let json: Value = serde_json::from_slice::<Value>(body).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(body)));
+        let error = &json["subsonic-response"]["error"];
+        (status, error["code"].as_i64(), error["message"].as_str().unwrap_or_default().to_string())
+    };
+    let post = |target: &str, form: &str, user: Option<&str>| {
+        let mut request = Request::post(target).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(user) = user {
+            request = request.header("Remote-User", user);
+        }
+        request.body(full(form.to_string())).unwrap()
+    };
+
+    // the query: the bad pair is left out of what `f` is read from (JSON here), and ParseQuery's error is the answer
+    let (headers, body) = w.get(&format!("/rest/startScan?{ADMIN}&x=%zz")).await;
+    assert_eq!(answer(StatusCode::OK, body.as_bytes()), (StatusCode::OK, Some(0), r#"invalid URL escape "%zz""#.to_string()));
+    assert!(headers.get(header::CONTENT_TYPE).unwrap().to_str().unwrap().contains("json"));
+    let (_, body) = w.get(&format!("/rest/getScanStatus?{ADMIN}&a;b")).await;
+    assert_eq!(answer(StatusCode::OK, body.as_bytes()).2, "invalid semicolon separator in query");
+    // ...XML when `f` is in the bad pair itself
+    let (_, body) = w.get("/rest/startScan?u=root&p=toor&v=1.16.1&c=test&f=json%zz").await;
+    assert!(body.contains(r#"<error code="0" message="invalid URL escape &#34;%zz&#34;">"#), "{body}");
+
+    // the form's error before the query's
+    let (status, _, body) = w.request(post("/rest/startScan.view?f=json&y=%zz", &format!("{ADMIN}&x=%qq"), None)).await;
+    assert_eq!(answer(status, &body), (StatusCode::OK, Some(0), r#"invalid URL escape "%qq""#.to_string()));
+    let (status, _, body) = w.request(post("/rest/startScan.view?f=json&y=%zz", ADMIN, None)).await;
+    assert_eq!(answer(status, &body).2, r#"invalid URL escape "%zz""#, "a good form, a bad query");
+    // a trusted proxy's call, as read for it
+    let (status, _, body) = w.request(post("/rest/startScan.view?f=json", "v=1.16.1&c=test&x=%4", Some("root"))).await;
+    assert_eq!(answer(status, &body).2, r#"invalid URL escape "%4""#);
+
+    assert!(stub.requests.lock().unwrap().is_empty(), "no scan started");
+    assert!(!w.reached().iter().any(|t| t.contains("Scan")), "nothing of it reached Navidrome: {:?}", w.reached());
+}
+
+#[tokio::test]
 async fn with_the_rust_scanner_the_scan_methods_are_answered_here_in_every_format() {
     let (w, stub) = world_with_scan().await;
     let (_, answer) = w.here(&format!("/rest/getScanStatus?{ALICE}")).await;

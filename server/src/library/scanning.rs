@@ -26,7 +26,15 @@ pub async fn get_status(scan: &Arc<dyn ScanController>) -> Result<ScanStatus, Fa
 /// `StartScan` for a signed-in user: admins only (`adminOnly`), `fullScan` and the `target`s as Go reads them, each
 /// target's library one the user may see; the status once the scan runs. A scan already running is no error: Go starts
 /// its scan in the background and only logs that it could not, so the answer is the running scan's status.
-pub async fn start(scan: &Arc<dyn ScanController>, params: &Params, is_admin: bool, user_libraries: &[i64], user_name: &str) -> Result<ScanStatus, Failure> {
+/// `libraries`: how many libraries the database has (Go's `GetAll`, for its special case).
+pub async fn start(
+    scan: &Arc<dyn ScanController>,
+    params: &Params,
+    is_admin: bool,
+    user_libraries: &[i64],
+    libraries: i64,
+    user_name: &str,
+) -> Result<ScanStatus, Failure> {
     if !is_admin {
         return Err((respond::AUTHORIZATION_FAIL, "User is not authorized for the given operation".to_string()));
     }
@@ -39,9 +47,8 @@ pub async fn start(scan: &Arc<dyn ScanController>, params: &Params, is_admin: bo
         if let Some(t) = targets.iter().find(|t| !user_libraries.contains(&t.library_id)) {
             return Err((DATA_NOT_FOUND, format!("Library with ID {} not found", t.library_id)));
         }
-        // Go's special case: the root of the database's only library is the whole library (`ScanAll`, not selective);
-        // scan control has exactly one library (any other number it refuses)
-        crate::scan::whole_library_when_root(targets)
+        // Go's special case: the root of the database's only library is the whole library (`ScanAll`, not selective)
+        crate::scan::whole_library_when_root(targets, libraries)
     };
     let request = ScanRequest { kind: if full { ScanKind::Full } else { ScanKind::Quick }, targets, requested_by: Some(user_name.to_string()) };
     match scan.start(request).await {

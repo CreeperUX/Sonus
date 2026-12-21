@@ -1227,26 +1227,34 @@ impl Admin {
         // the caller must see each target's library before `start` (the contract): an admin sees every library there is
         let mut ids: Vec<i64> = targets.iter().map(|t| t.library_id).collect();
         ids.dedup();
+        // and how many libraries there are, for the special case below
+        let mut libraries = 0;
         if !ids.is_empty() {
             let db = self.db.clone();
             let known = tokio::task::spawn_blocking(move || {
                 db.read_blocking(|conn| {
                     let mut statement = conn.prepare("SELECT EXISTS(SELECT 1 FROM library WHERE id = ?1)")?;
-                    ids.iter().map(|id| statement.query_row([id], |r| r.get::<_, bool>(0)).map(|there| (*id, there))).collect::<rusqlite::Result<Vec<_>>>()
+                    let known = ids
+                        .iter()
+                        .map(|id| statement.query_row([id], |r| r.get::<_, bool>(0)).map(|there| (*id, there)))
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    let all: i64 = conn.query_row("SELECT count(*) FROM library", [], |r| r.get(0))?;
+                    Ok((known, all))
                 })
             })
             .await;
             match known {
-                Ok(Ok(known)) => {
+                Ok(Ok((known, all))) => {
                     if let Some((id, _)) = known.into_iter().find(|(_, there)| !there) {
                         return scan_err(ScanError::UnknownLibrary(id));
                     }
+                    libraries = all;
                 }
                 _ => return err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error"),
             }
         }
-        // a library's root alone is the whole library, as when this went through Navidrome's startScan
-        let targets = crate::scan::whole_library_when_root(targets);
+        // the only library's root alone is the whole library, as when this went through Navidrome's startScan
+        let targets = crate::scan::whole_library_when_root(targets, libraries);
         let count = targets.len();
         let request = ScanRequest { kind: if full { ScanKind::Full } else { ScanKind::Quick }, targets, requested_by: Some(actor.user_name.clone()) };
         match scan.start(request).await {

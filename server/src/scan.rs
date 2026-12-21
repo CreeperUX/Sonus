@@ -152,11 +152,12 @@ pub enum ScanEvent {
 }
 
 /// Go's `startScan` special case: one target, the root of a library (an empty folder), is the whole library
-/// (`ScanAll`: a scan that is not selective) when the database has only that library, the only case scan control
-/// supports. Navidrome applies it to its Subsonic `startScan`, which the admin API's scans also went through, so both
-/// apply it before scan control, which takes an empty folder as `"."` (a selective scan, as `ScanFolders` does).
-pub fn whole_library_when_root(targets: Vec<ScanTarget>) -> Vec<ScanTarget> {
-    if targets.len() == 1 && targets[0].folder_path.is_empty() { Vec::new() } else { targets }
+/// (`ScanAll`: a scan that is not selective) when the database has only that library (`libraries`, every library
+/// there is: `len(allLibs) == 1`). Navidrome applies it to its Subsonic `startScan`, which the admin API's scans also
+/// went through, so both apply it before scan control, which takes an empty folder as `"."` (a selective scan, as
+/// `ScanFolders` does). With more libraries the root stays a target of its own (`quick-selective`, that library only).
+pub fn whole_library_when_root(targets: Vec<ScanTarget>, libraries: i64) -> Vec<ScanTarget> {
+    if libraries == 1 && targets.len() == 1 && targets[0].folder_path.is_empty() { Vec::new() } else { targets }
 }
 
 /// Scan control: phase 6's `GoScanController`, phase 7's Rust scanner.

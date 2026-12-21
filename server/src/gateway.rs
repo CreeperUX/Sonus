@@ -316,8 +316,8 @@ impl Gateway {
                         return library.scan_signed_in(who, client, subsonic_method, parts.method.as_str(), &params, &headers).await;
                     }
                     // a query or form Go's parser refuses (or a form over its limit): Go's error 0, never Navidrome
-                    subsonic::Outcome::Untouched(_) if settings.rust_scanner && library::scanning::METHODS.contains(&subsonic_method) => {
-                        return subsonic.unreadable(parts.uri.query(), &headers);
+                    subsonic::Outcome::Untouched(body) if settings.rust_scanner && library::scanning::METHODS.contains(&subsonic_method) => {
+                        return subsonic.unreadable(&parts.method, &headers, parts.uri.query(), body).await;
                     }
                     subsonic::Outcome::Untouched(body) | subsonic::Outcome::Session { body, .. } | subsonic::Outcome::Unheaderable { body, .. } => body,
                     subsonic::Outcome::SignedIn { path_and_query: stripped, body, content_length, user: signed_in, who, params } => {
