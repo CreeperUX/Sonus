@@ -153,6 +153,8 @@ close code 1000 or 1001; see Grace for what that changes. Anything else is a net
 times out, or is closed with another code or **with no code at all**. A browser's `ws.close()` without arguments sends
 no code (1005, a network loss), so the web client says goodbye with `ws.close(1000)`.
 
+**可选主动退出消息。** 部分系统的 WebSocket 客户端取消任务时可能不发送关闭帧。客户端可在 `hello` 中发送 `explicitGoodbye: true`；仅当 `welcome` 同样确认时，主动退出前可先发 `{"type":"goodbye"}`。服务器只移除发消息的连接，按正常离开立即释放播放权并发送关闭码 1000。未协商的客户端保持原有关闭流程；无此消息且未收到正常关闭帧时仍保留断线宽限期。
+
 The server's close codes: 1001 the server is stopping, 1008 no (valid) `hello` or the user no longer exists, 1009 a
 message over 1 MiB, 1011 the server failed, 1013 too many connections waiting for `hello`, 4000 replaced by a newer
 connection of the same device, 4001 the 33rd device took its place.

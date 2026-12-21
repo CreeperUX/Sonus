@@ -672,10 +672,13 @@ impl ConnectSession {
         let welcomed = if result.welcome { id } else { None };
         let others: Vec<String> = self.online().into_iter().filter(|x| Some(x.as_str()) != welcomed).collect();
         if let Some(id) = welcomed {
-            let welcome = json!({
+            let mut welcome = json!({
                 "type": "welcome", "version": 2, "deviceId": id, "serverTime": t,
                 "session": self.session(), "queue": self.queue_view(), "devices": self.device_list(),
             });
+            if msg.get("explicitGoodbye").and_then(Value::as_bool) == Some(true) {
+                welcome["explicitGoodbye"] = Value::Bool(true);
+            }
             out.push(Out::To { to: id.to_string(), msg: Arc::new(welcome) });
         }
         if queue_changed && !others.is_empty() {

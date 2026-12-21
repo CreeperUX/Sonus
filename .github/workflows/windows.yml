@@ -1,0 +1,28 @@
+name: Windows
+on:
+  push:
+    branches: ['release/*-candidate']
+  pull_request:
+    paths: ['src/**', 'tests/Sonus.Core.Tests/**', 'installer/**', 'tools/package.ps1', 'tools/demo-server/**', 'docs/protocol/connect-vectors.json', '.github/workflows/windows.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: 运行核心与镜像测试
+        run: dotnet test tests/Sonus.Core.Tests/Sonus.Core.Tests.csproj -c Release
+      - name: 验证 x64 与 ARM64 安装包构建，不安装或发布
+        shell: pwsh
+        run: ./tools/package.ps1

@@ -699,6 +699,8 @@ in step with the library.
 
   MinIO no longer publishes Windows builds. Not yet tried against real R2 (`docs/r2-mirror.md`, section 10).
 
+**上线顺序：** [方案 A 运行手册](../docs/r2-rollout.md)。首次启用先显式设 `SONUS_R2_REDIRECT=never`，核对镜像与账单后才改为 `away`。播放库就绪的 Opus 160 副本使用独立 `high/` 前缀，不进入原曲恢复清单；仅显式的高档请求可使用这类副本。
+
 **R2-b: clients are sent to the bucket; the manifest and the restore** (`src/mirror/links.rs`, `manifest.rs`,
 `cli.rs`; `library/stream.rs`, `library/media.rs`). Still off until the bucket's settings are given.
 
@@ -921,7 +923,7 @@ The web client (`web/`, docs/sonus-admin.md 7 and 8) is served here, on the serv
   again and gets the new ones, never a mix.
 - **Headers** on every answer here: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options`
   as `HTTPHeaders.FrameOptions` (default `DENY`), and `Content-Security-Policy: default-src 'self'; script-src 'self';
-  style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: https:; connect-src 'self' ws:
+  style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.r2.cloudflarestorage.com; media-src 'self' blob: https:; connect-src 'self' ws:
   wss: https:; object-src 'none'; base-uri 'self'; form-action 'self'` with `frame-ancestors 'self'` when the frame option is
   `SAMEORIGIN` and `'none'` otherwise (`DENY`, an `ALLOW-FROM` browsers ignore, anything else). Audio and connections over `https:` are the R2 mirror's redirects; WebSockets are
   Sonus Connect.

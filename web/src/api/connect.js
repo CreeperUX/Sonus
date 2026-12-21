@@ -62,10 +62,13 @@ export function createSessionState({ deviceId, hereName = '这个浏览器' }) {
     },
     /** The server's clock (ms) at the local time `localNow`. */
     serverNow: (localNow = Date.now()) => localNow + offset,
-    /** The session's position (ms) at server time `serverNow`: it moves on while playing, up to the song's length. */
+    /** The session's position (ms) at server time `serverNow`, as the server has it (connect.md, "Positions and the end
+     *  of the song"): what the active device last said, taken as it is (its file can be longer than the library says:
+     *  a VBR MP3), moving on while playing and stopping at the song's end: the library's duration, or that last
+     *  position if it is further. */
     positionAt(serverNow) {
       const p = session.playing ? session.positionMs + Math.max(0, serverNow - session.at) : session.positionMs;
-      return session.durationMs > 0 ? Math.min(p, session.durationMs) : p;
+      return session.durationMs > 0 ? Math.min(p, Math.max(session.durationMs, session.positionMs)) : p;
     },
     nameOf(id) {
       if (id === deviceId) return hereName;

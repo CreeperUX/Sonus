@@ -4,6 +4,9 @@ import android.app.PendingIntent
 import android.content.Intent
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSourceBitmapLoader
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -29,7 +32,8 @@ class PlaybackService : MediaSessionService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         setMediaNotificationProvider(DefaultMediaNotificationProvider.Builder(this).build().apply { setSmallIcon(R.drawable.ic_notification) })
-        session = MediaSession.Builder(this, playback.sessionPlayer).setSessionActivity(open).build()
+        val artwork = DataSourceBitmapLoader.Builder(this).setDataSourceFactory(OkHttpDataSource.Factory(coverHttp)).build()
+        session = MediaSession.Builder(this, playback.sessionPlayer).setSessionActivity(open).setBitmapLoader(CacheBitmapLoader(artwork)).build()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session

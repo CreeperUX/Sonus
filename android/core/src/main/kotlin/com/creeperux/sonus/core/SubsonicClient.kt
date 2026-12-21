@@ -321,7 +321,7 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
     // ---------------------------------------------------------------- media
 
     /** The cover at a size: the URL is the same every time (a fixed salt), so caches keep it. */
-    fun coverUrl(coverArt: String, size: Int = 600): String = url("getCoverArt", "id" to coverArt, "size" to size)
+    fun coverUrl(coverArt: String, size: Int = 600): String = url("getCoverArt", "id" to coverArt, "size" to size, "sonusMirror" to 1)
 
     /** The song's audio; [sonusQuality] requests a playback-library tier when supported, while [transcodeTo] supplies a
      *  fallback transcode target (e.g. "mp3") for formats the device cannot decode directly (honoured on plain servers
@@ -334,6 +334,7 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
             args += "maxBitRate" to 320
         }
         if (timeOffset > 0) args += "timeOffset" to timeOffset
+        args += "sonusMirror" to 1
         return url("stream", *args.toTypedArray())
     }
 

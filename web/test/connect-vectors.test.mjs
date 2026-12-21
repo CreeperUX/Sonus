@@ -120,8 +120,9 @@ for (const c of V.cases) {
         const panel = entriesOf(x.queue);
         assert.equal(panel.length, x.queue.manual.length + Math.max(0, x.queue.order.length - x.queue.pointer - 1), `${where}: entries`);
         assert.deepEqual(panel.filter(e => e.section === 'queue').map(e => e.id), x.queue.manual.map(m => m.key), `${where}: manual keys`);
-        // the position moving, from the server's clock
-        const want = s.playing ? Math.min(s.positionMs + Math.max(0, at - s.at), s.durationMs || Infinity) : s.positionMs;
+        // the position moving, from the server's clock, and stopping at the song's end: the library's duration, or the
+        // position the device last reported if that is further (connect.md, "Positions and the end of the song")
+        const want = s.playing ? Math.min(s.positionMs + Math.max(0, at - s.at), s.durationMs > 0 ? Math.max(s.durationMs, s.positionMs) : Infinity) : s.positionMs;
         assert.equal(st.positionAt(st.serverNow(at)), want, `${where}: ${id}'s position`);
         // where it plays, as the bar says it
         const w = st.where();

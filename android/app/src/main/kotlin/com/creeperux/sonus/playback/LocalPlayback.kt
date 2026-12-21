@@ -66,6 +66,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -209,18 +210,16 @@ class LocalPlayback(
 
     /** OkHttp derivative for ExoPlayer that captures X-Sonus-* rendition headers and guards Range requests with If-Range ETag. */
     private val streamHttp: OkHttpClient by lazy {
-        http.newBuilder()
-            .addNetworkInterceptor(
-                StreamIfRangeInterceptor(
-                    streamEtags = streamEtags,
-                    shouldGuard = { session?.client?.supportsRenditions == true },
-                    onStreamHeaders = { songId, info ->
-                        streamHeaders[songId] = info
-                        mainHandler.post { if (current?.id == songId) updateBadge(current) }
-                    },
-                ),
-            )
-            .build()
+        http.mediaClient(
+            StreamIfRangeInterceptor(
+                streamEtags = streamEtags,
+                shouldGuard = { session?.client?.supportsRenditions == true },
+                onStreamHeaders = { songId, info ->
+                    streamHeaders[songId] = info
+                    mainHandler.post { if (current?.id == songId) updateBadge(current) }
+                },
+            ),
+        )
     }
 
     val current: Track? get() = session?.lib?.track(queue.current)
@@ -781,7 +780,7 @@ class LocalPlayback(
         QualityBadgeInfo.Empty
     } else {
         QualityPolicy.formatBadge(
-            stream = streamHeaders[t.id],
+            stream = streamHeaders[t.id]?.let { if (it.quality == "original" && it.format == null) it.copy(format = t.suffix) else it },
             renditions = renditionsCache[t.id]?.data,
             track = t,
             requestedTier = requestedTiers[t.id],
@@ -824,6 +823,7 @@ class LocalPlayback(
         at: Double = 0.0,
         useTimeOffset: Boolean = false,
         preservePlaybackStats: Boolean = false,
+        directItem: MediaItem? = null,
     ) {
         val t = session?.lib?.track(trackId)
         if (t == null) {
@@ -852,7 +852,7 @@ class LocalPlayback(
         // the start position is given here only, once (the session's position is not applied again unless the player
         // is more than 1.5 s off it: see followHere)
         val next = nextItem(trackId)
-        val items = listOfNotNull(itemFor(t, timeOffset = timeOffset), next)
+        val items = listOfNotNull(directItem ?: itemFor(t, timeOffset = timeOffset), next)
         ensureRenditions(trackId, next?.mediaId)
         applyVolume(t)
         val badge = badgeFor(t)
@@ -1015,13 +1015,17 @@ class LocalPlayback(
             val changed = findRepresentationChangedError(error)
             if (changed != null) {
                 streamEtags.remove(changed.urlKey)
+                fun direct(item: MediaItem) = item.buildUpon().setUri(changed.urlKey.toHttpUrl().direct().toString()).build()
                 val playing = currentPlayerId()
                 if (changed.songId != null && playing != null && changed.songId != playing) {
                     // Preloaded next track changed representation while current track is still audible: drop the stale
                     // preloaded item so the current track plays uninterrupted and next loads fresh on transition.
                     Log.i(TAG, "preloaded ${changed.songId} changed representation; keeping $playing playing")
                     for (i in exo.mediaItemCount - 1 downTo 0) {
-                        if (i != exo.currentMediaItemIndex && exo.getMediaItemAt(i).mediaId == changed.songId) exo.removeMediaItem(i)
+                        val item = exo.getMediaItemAt(i)
+                        if (i != exo.currentMediaItemIndex && item.mediaId == changed.songId) {
+                            if (changed.direct) exo.replaceMediaItem(i, direct(item)) else exo.removeMediaItem(i)
+                        }
                     }
                     exo.prepare()
                     return
@@ -1030,7 +1034,8 @@ class LocalPlayback(
                 if (curId != null) {
                     val resumeAt = currentPositionSec()
                     Log.i(TAG, "stream representation changed for $curId at ${"%.1f".format(resumeAt)}s; reloading cleanly")
-                    load(curId, autoplay = exo.playWhenReady, at = resumeAt, preservePlaybackStats = true)
+                    val directItem = if (changed.direct) exo.currentMediaItem?.let(::direct) else null
+                    load(curId, autoplay = exo.playWhenReady, at = resumeAt, preservePlaybackStats = true, directItem = directItem)
                     return
                 }
             }

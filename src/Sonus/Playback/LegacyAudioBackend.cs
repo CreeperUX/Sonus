@@ -5,7 +5,7 @@ using Windows.Devices.Enumeration;
 using Windows.Media;
 using Windows.Media.Core;
 using Windows.Media.Playback;
-using Windows.Storage.Streams;
+using Sonus.Controls;
 
 namespace Sonus.Playback;
 
@@ -22,6 +22,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     private readonly Thread _thread;
     private MediaPlayer _player = null!;
     private MediaPlaybackList _list = null!;
+    private readonly Dictionary<MediaPlaybackItem, Binding> _bindings = [];
     private Timer? _poll;
     private bool _wantPlay;
     private double _pendingSeek; // where a loaded song starts, applied once Media Foundation has opened it
@@ -121,10 +122,10 @@ internal sealed class LegacyAudioBackend : IAudioBackend
         {
             int g = Volatile.Read(ref _generation);
             var error = e.Error;
-            string message = e.ErrorMessage is { Length: > 0 } m ? m : error.ToString();
+            var list = _list;
             Do(() =>
             {
-                if (g != Volatile.Read(ref _generation)) return;
+                if (g != Volatile.Read(ref _generation) || !ReferenceEquals(list, _list)) return;
                 // The player's failure names no song. While the current one plays on, it is not that song's: a list just
                 // replaced (its sources are released) or the preloaded next one can raise it. A song that really fails stops.
                 if (_player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing && _state == EngineState.Playing)
@@ -132,9 +133,10 @@ internal sealed class LegacyAudioBackend : IAudioBackend
                     Log.Write($"[engine] a failure ({error}) while {_currentId} plays on: not this song's, ignored");
                     return;
                 }
+                if (RetryMirror(_list.CurrentItem ?? _list.Items.FirstOrDefault())) return;
                 Log.Write($"[engine] {_currentId} failed ({error})");
                 // WMF reports NetworkError for HTTP 404/500 missing files too: ask the server whether it is there at all
-                FailAfterCheck(_currentId, message, Url(_list.CurrentItem), error == MediaPlayerError.NetworkError);
+                FailAfterCheck(_currentId, error.ToString(), Url(_list.CurrentItem), error == MediaPlayerError.NetworkError);
             });
         };
         _player.PlaybackSession.PlaybackStateChanged += (s, _) => { var st = s.PlaybackState; Do(() => OnSessionState(st)); };
@@ -158,6 +160,7 @@ internal sealed class LegacyAudioBackend : IAudioBackend
             Do(() =>
             {
                 if (!ReferenceEquals(list, _list)) { Log.Write($"[engine] {id} failed in a list no longer playing ({error.ErrorCode}): ignored"); return; }
+                if (!_bindings.ContainsKey(e.Item) || RetryMirror(e.Item)) return;
                 Log.Write($"[engine] {id} failed ({error.ErrorCode}){(id != _currentId ? ", the preloaded next song" : "")}");
                 FailAfterCheck(id, Describe(error), Url(e.Item), error.ErrorCode == MediaPlaybackItemErrorCode.NetworkError);
             });
@@ -168,7 +171,10 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     private void Poll()
     {
         var session = _player.PlaybackSession;
-        Volatile.Write(ref _position, _timeOffsetSec + session.Position.TotalSeconds);
+        // A failed binding can reset Position to zero before ItemFailed arrives. Keep the last audible
+        // position (or pending seek) until the new source is ready.
+        if (_pendingSeek <= 0 && session.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Paused)
+            Volatile.Write(ref _position, _timeOffsetSec + session.Position.TotalSeconds);
         _duration = CurrentDuration(session);
         if (_wantPlay && _state == EngineState.Loading && session.PlaybackState is MediaPlaybackState.Paused or MediaPlaybackState.None)
         {
@@ -197,12 +203,13 @@ internal sealed class LegacyAudioBackend : IAudioBackend
 
     /// <summary>Lets go of a song's stream at once: an HTTP connection left open per song (a MediaSource is only closed when
     /// disposed) piles up until Windows' connections to the server run out and the next song waits for one.</summary>
-    private static void Release(MediaPlaybackItem? item)
+    private void Release(MediaPlaybackItem? item)
     {
+        if (item is not null && _bindings.Remove(item, out var binding)) binding.Dispose();
         try { item?.Source?.Dispose(); } catch (Exception ex) { Log.Write($"[engine] release: {ex.Message}"); }
     }
 
-    private static void Release(MediaPlaybackList list)
+    private void Release(MediaPlaybackList list)
     {
         foreach (var item in list.Items.ToList()) Release(item);
         list.Items.Clear();
@@ -264,9 +271,84 @@ internal sealed class LegacyAudioBackend : IAudioBackend
         _nextId = _list.Items.Count > at + 1 ? Id(_list.Items[at + 1]) : null;
     }
 
-    private static MediaPlaybackItem Item(EngineItem e)
+    // Never give Media Foundation a signed URI: it can issue HEAD against a GET signature and reuse
+    // the link after expiry. Only mirrored, seekable originals need the managed HTTP stream. Plain
+    // servers and live transcodes keep the Windows URL loader, with mirroring explicitly disabled.
+    private sealed class Binding(EngineItem item) : IDisposable
     {
-        var source = MediaSource.CreateFromUri(new Uri(e.Url));
+        private readonly CancellationTokenSource _released = new();
+        private HttpAudioStream? _stream;
+        public EngineItem Item => item;
+        public bool Mirrored => Volatile.Read(ref _stream)?.IsMirror == true;
+        public bool Retrying { get; set; }
+
+        public MediaSource Source()
+        {
+            string? direct = MediaMirror.OriginUrl(item.Url);
+            if (direct is null || item.Mirror.OriginOnly) return MediaSource.CreateFromUri(new Uri(direct ?? item.Url));
+            var binder = new MediaBinder();
+            binder.Binding += async (_, args) =>
+            {
+                var deferral = args.GetDeferral();
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(_released.Token);
+                args.Canceled += (_, _) => { try { cts.Cancel(); } catch (ObjectDisposedException) { } };
+                try
+                {
+                    var uri = new Uri(item.Url);
+                    var http = HttpAudioStream.SharedClient;
+                    if (await item.Mirror.ProbeAsync(http, uri, cts.Token))
+                    {
+                        var stream = await HttpAudioStream.OpenAsync(http, uri, ct: cts.Token, mirror: item.Mirror);
+                        if (stream.CanSeek && !cts.IsCancellationRequested)
+                        {
+                            Interlocked.Exchange(ref _stream, stream)?.Dispose();
+                            args.SetStream(stream.AsRandomAccessStream(), stream.Metadata.ContentType ?? "application/octet-stream");
+                            return;
+                        }
+                        stream.Dispose();
+                    }
+                    if (!cts.IsCancellationRequested) args.SetUri(new Uri(direct));
+                }
+                catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+                catch (Exception ex) { Log.Write($"[engine] media binding failed ({ex.GetType().Name})"); }
+                finally { deferral.Complete(); }
+            };
+            return MediaSource.CreateFromMediaBinder(binder);
+        }
+
+        public void Dispose()
+        {
+            _released.Cancel();
+            Interlocked.Exchange(ref _stream, null)?.Dispose();
+        }
+    }
+
+    private bool RetryMirror(MediaPlaybackItem? failed)
+    {
+        if (failed is null || !_bindings.TryGetValue(failed, out var binding) || !binding.Mirrored) return false;
+        if (binding.Retrying) return true; // ItemFailed and MediaFailed can both fire
+        binding.Retrying = true;
+        var item = binding.Item;
+        item.Mirror.FallBack();
+        int at = _list.Items.IndexOf(failed);
+        if (at < 0) return true;
+        if (at > CurrentIndex)
+        {
+            _list.Items[at] = Item(item);
+            Release(failed);
+            return true;
+        }
+        if (item.Id != _currentId) return true;
+        var next = _list.Items.Count > at + 1 ? _bindings[_list.Items[at + 1]].Item : null;
+        double target = _pendingSeek > 0 ? _pendingSeek : Position;
+        Load(item with { Url = StreamUrlHelper.WithTimeOffset(item.Url, 0), StartAt = target, TimeOffsetSeconds = 0 }, next, _wantPlay);
+        return true;
+    }
+
+    private MediaPlaybackItem Item(EngineItem e)
+    {
+        var binding = new Binding(e);
+        var source = binding.Source();
         source.CustomProperties["id"] = e.Id;
         source.CustomProperties["url"] = e.Url;
         // no start time on the item: the position it starts from is set once it is open (ApplyPendingSeek). Both together
@@ -277,8 +359,15 @@ internal sealed class LegacyAudioBackend : IAudioBackend
         props.MusicProperties.Title = e.Title;
         props.MusicProperties.Artist = e.Artist;
         props.MusicProperties.AlbumTitle = e.Album;
-        if (e.CoverUrl is { } cover) props.Thumbnail = RandomAccessStreamReference.CreateFromUri(new Uri(cover));
         item.ApplyDisplayProperties(props);
+        _bindings[item] = binding;
+        if (e.CoverUrl is { } cover)
+            Covers.Thumbnail(_ui, cover, image => Do(() =>
+            {
+                if (!_bindings.ContainsKey(item)) return;
+                props.Thumbnail = image;
+                item.ApplyDisplayProperties(props);
+            }));
         return item;
     }
 

@@ -468,7 +468,7 @@ public sealed class SubsonicClient
 
     // ---------------------------------------------------------------- media
     /// <summary>The cover at a size: the URL is the same every time (a fixed salt), so caches keep it.</summary>
-    public string CoverUrl(string coverArt, int size = 600) => Url("getCoverArt", ("id", coverArt), ("size", size));
+    public string CoverUrl(string coverArt, int size = 600) => Url("getCoverArt", ("id", coverArt), ("size", size), ("sonusMirror", 1));
 
     /// <summary>The song's audio; <paramref name="sonusQuality"/> requests a playback-library tier when supported,
     /// while <paramref name="transcodeTo"/> supplies a fallback transcode target (e.g. "mp3") for formats the
@@ -485,6 +485,7 @@ public sealed class SubsonicClient
         }
         if (timeOffset > 0)
             args.Add(("timeOffset", timeOffset));
+        args.Add(("sonusMirror", 1));
         return Url("stream", [.. args]);
     }
 

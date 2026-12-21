@@ -9,6 +9,7 @@ import * as M from '../vendor/creeperux-gui/media/index.js';
 import { STRINGS } from './strings.js';
 import { createSubsonicClient, loadLogin, savedLogin, signOut, lastServer } from './api/subsonic.js';
 import { configuredServer } from './api/config.js';
+import { retryCover } from './api/mirror.js';
 import { mountDevice } from './views/device.js';
 import { mountPhone } from './shell/phone.js';
 import { mountLogin } from './views/login.js';
@@ -59,6 +60,7 @@ function applyLook() {
   root.lang = prefs.locale; document.documentElement.lang = prefs.locale;
 }
 const adapter = assertAdapter(createSubsonicClient());
+root.addEventListener('error', retryCover, true);
 
 // ---------------------------------------------------------------- the app context handed to every part
 const listeners = new Map();

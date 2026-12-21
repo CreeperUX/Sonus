@@ -179,11 +179,11 @@ fn shown(name: &str) -> Option<Shown> {
         "SONUS_R2_BUCKET" => s("mirror", "SONUS_R2_BUCKET", None),
         "SONUS_R2_ACCESS_KEY_ID" => s("mirror", "SONUS_R2_ACCESS_KEY_ID", None),
         "SONUS_R2_SECRET_ACCESS_KEY" => s("mirror", "SONUS_R2_SECRET_ACCESS_KEY", None),
-        "SONUS_R2_UPLOAD_RATE" => s("mirror", "SONUS_R2_UPLOAD_RATE", Some("0")),
-        "SONUS_R2_UPLOAD_HOURS" => s("mirror", "SONUS_R2_UPLOAD_HOURS", Some("all")),
-        "SONUS_R2_DAILY_UPLOAD" => s("mirror", "SONUS_R2_DAILY_UPLOAD", Some("0")),
-        "SONUS_R2_REDIRECT" => s("mirror", "SONUS_R2_REDIRECT", None),
-        "SONUS_R2_DELETE_BRAKE" => s("mirror", "SONUS_R2_DELETE_BRAKE", None),
+        "SONUS_R2_UPLOAD_RATE" => s("mirror", "SONUS_R2_UPLOAD_RATE", Some("2MB")),
+        "SONUS_R2_UPLOAD_HOURS" => s("mirror", "SONUS_R2_UPLOAD_HOURS", Some(crate::mirror::DEFAULT_UPLOAD_HOURS)),
+        "SONUS_R2_DAILY_UPLOAD" => s("mirror", "SONUS_R2_DAILY_UPLOAD", Some("20GB")),
+        "SONUS_R2_REDIRECT" => s("mirror", "SONUS_R2_REDIRECT", Some("away")),
+        "SONUS_R2_DELETE_BRAKE" => s("mirror", "SONUS_R2_DELETE_BRAKE", Some("10%")),
         _ => None,
     }
 }
@@ -234,6 +234,16 @@ mod tests {
         for secret in SECRET_SETTINGS {
             assert!(SHOWN_SETTINGS.contains(secret) || SHOWN_SONUS_SETTINGS.contains(secret), "{secret}");
         }
+    }
+
+    #[test]
+    fn mirror_limits_match_runtime_defaults() {
+        use crate::library::transcoder::parse_bytes;
+        use crate::mirror::{DEFAULT_DAILY_UPLOAD, DEFAULT_UPLOAD_RATE};
+        for (key, expected) in [("SONUS_R2_UPLOAD_RATE", DEFAULT_UPLOAD_RATE), ("SONUS_R2_DAILY_UPLOAD", DEFAULT_DAILY_UPLOAD)] {
+            assert_eq!(shown(key).unwrap().default.and_then(parse_bytes), Some(expected));
+        }
+        assert_eq!(shown("SONUS_R2_REDIRECT").unwrap().default, Some("away"));
     }
 
     #[test]

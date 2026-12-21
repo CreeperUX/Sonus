@@ -785,6 +785,23 @@ async fn a_lost_connection_has_a_grace_period_and_a_resume_and_a_goodbye_has_non
 }
 
 #[tokio::test]
+async fn explicit_goodbye_releases_only_the_sending_connection_without_grace() {
+    let world = world(Options { tune: |setup| setup.grace = Duration::from_secs(30), ..Options::default() }).await;
+    let (mut phone, legacy) = world.device(&alice(), PHONE, "Phone").await;
+    assert!(legacy.get("explicitGoodbye").is_none());
+    let hello = json!({ "type": "hello", "deviceId": PC, "name": "Mac", "explicitGoodbye": true, "canPlay": true });
+    let (mut pc, welcome) = world.device_with(&alice(), hello).await;
+    assert_eq!(welcome["explicitGoodbye"], true);
+    let playing = pc.command("playContext", play(&["s1", "s2"], "s1")).await;
+    phone.session(&playing["rev"]).await;
+    pc.send(json!({ "type": "goodbye", "deviceId": PHONE })).await;
+    assert_eq!(pc.closed().await, Some(1000));
+    phone.find("released without grace", |m| m["type"] == "session" && m["session"]["activeDevice"].is_null()).await;
+    let taken = phone.command("play", json!({})).await;
+    assert_eq!(taken["activeDevice"], PHONE);
+}
+
+#[tokio::test]
 async fn the_session_is_kept_in_the_database_and_is_back_after_a_restart() {
     let (dir, file) = make_database();
     let world = world_on(&dir, &file, Options::default()).await;

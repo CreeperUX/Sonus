@@ -1,0 +1,250 @@
+#if os(macOS)
+import SwiftUI
+import SonusCore
+
+// Select the property wrapper on SDKs that also declare a State macro.
+typealias ViewState<Value> = SwiftUI.State<Value>
+
+@main
+@MainActor
+struct SonusMacApp: App {
+    @StateObject private var store: MusicStore
+    @AppStorage("SonusTheme") private var theme = "dark"
+    @StateObject private var outputs = MacOutputDevices()
+
+    init() {
+        #if DEBUG
+        if VisualCheck.enabled { _store = StateObject(wrappedValue: MusicStore.visualDemo()); return }
+        #endif
+        _store = StateObject(wrappedValue: MusicStore())
+    }
+    @NSApplicationDelegateAdaptor(SonusDelegate.self) private var delegate
+    @ViewState private var restoring = true
+
+    var body: some Scene {
+        Window("Sonus", id: "player") {
+            SessionView(store: store, restoring: $restoring)
+                .frame(minWidth: 640, minHeight: 500)
+                .preferredColorScheme(theme == "system" ? nil : theme == "light" ? .light : .dark)
+                .environmentObject(outputs)
+                .onAppear {
+                    delegate.attach(store)
+                    #if DEBUG
+                    if VisualCheck.enabled { return }
+                    #endif
+                    outputs.start(store)
+                }
+                .task {
+                    #if DEBUG
+                    if VisualCheck.enabled { return }
+                    #endif
+                    guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+                    await MacUpdater.shared.checkIfDue()
+                }
+        }
+        .defaultSize(width: 1160, height: 760)
+        .windowResizability(.contentMinSize)
+    }
+}
+
+@MainActor
+private final class SonusDelegate: NSObject, NSApplicationDelegate {
+    private weak var store: MusicStore?
+    private var media: SystemMediaControls?
+    func attach(_ store: MusicStore) {
+        self.store = store
+        #if DEBUG
+        if VisualCheck.enabled { return }
+        #endif
+        if media == nil { media = SystemMediaControls(store) }
+    }
+
+    private var waitingForQueue = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !waitingForQueue else { return .terminateLater }
+        guard let write = store?.close() else { return .terminateNow }
+        waitingForQueue = true
+        func finish() {
+            guard waitingForQueue else { return }; waitingForQueue = false
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        Task { await write.value; finish() }
+        Task { try? await Task.sleep(for: .seconds(2)); finish() }
+        return .terminateLater
+    }
+}
+
+private struct SessionView: View {
+    @ObservedObject var store: MusicStore
+    @Binding var restoring: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Group {
+            if restoring {
+                ProgressView("正在恢复登录…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if store.signedIn {
+                DesktopPlayer(store: store)
+            } else {
+                LoginView(store: store)
+            }
+        }
+        .foregroundStyle(Brand.text)
+        .background(Brand.window)
+        .tint(Brand.accentText)
+        .task {
+            guard restoring else { return }
+            #if DEBUG
+            if VisualCheck.enabled {
+                do {
+                    try await store.loadVisualDemo(port: VisualCheck.port)
+                    restoring = false; try await VisualCheck.capture(store: store); NSApp.terminate(nil)
+                } catch { FileHandle.standardError.write(Data("界面验收失败：\(error)\n".utf8)); exit(1) }
+                return
+            }
+            #endif
+            await store.restore()
+            restoring = false
+        }
+    }
+}
+
+struct SonusMark: View {
+    var body: some View {
+        GeometryReader { proxy in
+            let side = min(proxy.size.width, proxy.size.height)
+            ZStack {
+                RoundedRectangle(cornerRadius: side * 0.23)
+                    .fill(LinearGradient(colors: [Brand.graphite, Brand.ink], startPoint: .top, endPoint: .bottom))
+                Circle()
+                    .strokeBorder(LinearGradient(colors: [Brand.gold, Brand.amber], startPoint: .top, endPoint: .bottom), lineWidth: side * 0.09)
+                    .padding(side * 0.16)
+                Image(systemName: "play.fill")
+                    .font(.system(size: side * 0.26, weight: .bold))
+                    .foregroundStyle(Brand.gold)
+                    .offset(x: side * 0.022)
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .accessibilityHidden(true)
+    }
+}
+
+struct SessionMessage: View {
+    let message: String
+    var body: some View {
+        Label {
+            Text(verbatim: message).textSelection(.enabled)
+        } icon: {
+            Image(systemName: "exclamationmark.circle")
+        }
+        .font(.callout)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct LoginView: View {
+    @ObservedObject var store: MusicStore
+    @ViewState private var server = ""
+    @ViewState private var user = ""
+    @ViewState private var password = ""
+    @ViewState private var submitting = false
+    @FocusState private var focus: Field?
+    @ViewState private var flow: BrowserAuthorization?
+    @ViewState private var authorizationTask: Task<Void, Never>?
+    @Environment(\.openURL) private var openURL
+    private enum Field { case server, user, password }
+
+    private var ready: Bool {
+        !server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !password.isEmpty && !submitting && !store.busy
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 10) { SonusMark().frame(width: 40, height: 40); Text(verbatim: "Sonus").font(.title2.bold()) }
+                Text("连接你的音乐服务器").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                Text("登录自己的 Sonus 或 Navidrome 服务器。你的歌单、喜欢和播放次数会在设备间共享。")
+                    .foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading) {
+                        Text("服务器地址")
+                        TextField("https://music.example.com", text: $server)
+                            .accessibilityLabel("服务器地址").focused($focus, equals: .server)
+                            .onSubmit { focus = .user }
+                    }
+                    VStack(alignment: .leading) {
+                        Text("用户名")
+                        TextField("用户名", text: $user).textContentType(.username)
+                            .focused($focus, equals: .user).onSubmit { focus = .password }
+                    }
+                    VStack(alignment: .leading) {
+                        Text("密码")
+                        SecureField("密码", text: $password).textContentType(.password)
+                            .focused($focus, equals: .password).onSubmit { login() }
+                    }
+                }
+                .textFieldStyle(.roundedBorder).controlSize(.large)
+                .disabled(submitting || store.busy)
+                if server.lowercased().hasPrefix("http://") {
+                    Text("HTTP 不会加密登录令牌。请只在可信的本机或局域网使用，外网请选择 HTTPS。")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                if let message = store.message { SessionMessage(message: message) }
+                HStack {
+                    Button("登录", action: login).buttonStyle(.borderedProminent).controlSize(.large)
+                        .disabled(!ready)
+                    Button("在浏览器中登录", action: authorize).controlSize(.large)
+                        .disabled(server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || submitting || store.busy)
+                    if submitting || store.busy { ProgressView().controlSize(.small).accessibilityLabel("正在登录") }
+                }
+                if let flow {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("在浏览器中核对此代码，再允许这台 Mac 登录。")
+                        Text(verbatim: flow.userCode).font(.title.monospaced().bold()).textSelection(.enabled)
+                        HStack { Button("重新打开浏览器") { openURL(flow.verificationURL) }; Button("取消") { authorizationTask?.cancel() } }
+                    }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Brand.raised, in: RoundedRectangle(cornerRadius: 8))
+                }
+                Label("密码不会保存。登录令牌或设备密钥仅保存在 macOS 钥匙串中。", systemImage: "lock")
+                    .font(.callout).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(32).frame(width: 460).background(Brand.panel, in: RoundedRectangle(cornerRadius: 12))
+            .padding(24).frame(maxWidth: .infinity).frame(minHeight: geo.size.height)
+            }
+        }
+        .onAppear { focus = server.isEmpty ? .server : .user }
+        .onDisappear { authorizationTask?.cancel() }
+    }
+
+    private func authorize() {
+        guard !submitting, !store.busy else { return }
+        submitting = true; store.message = nil
+        authorizationTask = Task {
+            defer { submitting = false; flow = nil; authorizationTask = nil }
+            do {
+                let request = try await BrowserAuthorization.start(server: server)
+                try Task.checkCancellation(); flow = request; openURL(request.verificationURL)
+                let login = try await request.wait(); try await store.finishAuthorization(login)
+            } catch { if !Task.isCancelled { store.message = error.localizedDescription } }
+        }
+    }
+
+    private func login() {
+        guard ready else { return }
+        submitting = true
+        Task {
+            await store.signIn(server: server.trimmingCharacters(in: .whitespacesAndNewlines),
+                               user: user.trimmingCharacters(in: .whitespacesAndNewlines), password: password)
+            submitting = false
+        }
+    }
+}
+#endif

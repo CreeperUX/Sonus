@@ -8,15 +8,17 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import com.creeperux.sonus.core.StreamHeaderInfo
 import okhttp3.Interceptor
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.Buffer
+import okio.ForwardingSource
+import okio.buffer
 import java.io.IOException
 
-/**
- * Thrown by [StreamIfRangeInterceptor] when a Range request guarded with `If-Range` returns `200 OK` with a different
- * (or missing) ETag because the server's representation changed mid-stream (e.g. a pending rendition became ready).
- */
+/** The old byte offset is no longer safe. A failed R2 transfer also pins the reload to the origin. */
 internal class StreamRepresentationChangedIOException(
     val songId: String?,
     val urlKey: String,
+    val direct: Boolean = false,
 ) : IOException("stream representation changed")
 
 internal fun findRepresentationChangedError(error: Throwable?): StreamRepresentationChangedIOException? {
@@ -41,64 +43,84 @@ internal fun newStreamEtagStore(max: Int = 256): MutableMap<String, String> =
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > max
     })
 
-/**
- * OkHttp network interceptor that captures `X-Sonus-*` headers and guards `Range` requests on `sonusRenditions`
- * servers with `If-Range: <strong-etag>`.
- *
- * When the server responds `200 OK` with a different ETag (representation changed mid-stream), this interceptor
- * preserves the OLD ETag in [streamEtags] (never overwriting it before throwing) and throws
- * [StreamRepresentationChangedIOException] so [StreamLoadErrorHandlingPolicy] disables retries and lets
- * `onPlayerError` perform a clean reload from the current timestamp after clearing the stale ETag.
- */
+/** Guard the logical stream across all hops. R2 and the origin have independent validators, even for the same song. */
+private const val MIRROR = "r2:"
+
 internal class StreamIfRangeInterceptor(
     private val streamEtags: MutableMap<String, String>,
     private val shouldGuard: () -> Boolean,
     private val onStreamHeaders: (songId: String, info: StreamHeaderInfo) -> Unit = { _, _ -> },
 ) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
-        val origReq = chain.request()
-        val reqUrl = origReq.url
-        val isStream = reqUrl.encodedPath.endsWith("/stream.view") || reqUrl.encodedPath.endsWith("/stream")
-        val guard = isStream && shouldGuard()
-        var req = origReq
-        var sentIfRange: String? = null
-        if (guard && req.header("Range") != null && req.header("If-Range") == null) {
-            val cached = streamEtags[reqUrl.toString()]
-            if (!cached.isNullOrEmpty() && cached.startsWith("\"")) {
-                sentIfRange = cached
-                req = req.newBuilder().header("If-Range", cached).build()
+        val original = chain.request()
+        val url = original.url
+        if (original.method != "GET" || !url.encodedPath.removeSuffix(".view").endsWith("/stream")) return chain.proceed(original)
+        val key = url.toString()
+        val songId = url.queryParameter("id")
+        val guard = shouldGuard()
+        val optedIn = url.queryParameter("sonusMirror") == "1"
+        val previous = if (original.header("Range") != null) streamEtags[key] else null
+        val fromMirror = previous?.startsWith(MIRROR) == true
+        val validator = previous?.removePrefix(MIRROR)?.takeIf { it.startsWith('"') && (fromMirror || guard) }
+        val req = original.newBuilder().apply {
+            if (fromMirror) {
+                if (validator == null) throw original.mirrorChanged()
+                removeHeader("If-Range")
+                tag(MirrorRange::class.java, MirrorRange(validator))
+            } else {
+                // Stay on the origin once decoding its bytes, including after an in-place fallback.
+                if (optedIn && (previous != null || original.header("If-Range") != null)) url(original.url.direct())
+                if (validator != null && original.header("If-Range") == null) header("If-Range", validator)
             }
-        }
+        }.build()
         val res = chain.proceed(req)
-        val url = res.request.url
-        if (isStream) {
-            val songId = url.queryParameter("id")
-            val etag = res.header("ETag")?.trim()
-            val urlKey = url.toString()
-
-            // Check representation change BEFORE updating streamEtags so the old ETag stays intact if anything retries.
-            if (sentIfRange != null && res.code == 200 && (etag == null || etag != sentIfRange)) {
-                res.close()
-                throw StreamRepresentationChangedIOException(songId, urlKey)
+        if (fromMirror && res.code == 416) {
+            res.close()
+            throw original.mirrorChanged()
+        }
+        if (res.code != 200 && res.code != 206) return res
+        val mirror = res.request.tag(MediaMirror::class.java) != null
+        val etag = res.header("ETag")?.trim()?.takeIf { it.startsWith('"') && it.endsWith('"') }
+        // A different (or absent) validator is unsafe even on 206: some stores ignore If-Range.
+        if (fromMirror && (!mirror || etag != validator)) {
+            res.close()
+            throw original.mirrorChanged()
+        }
+        if (!fromMirror && validator != null && etag != validator && (res.code == 200 || etag != null)) {
+            res.close()
+            throw StreamRepresentationChangedIOException(songId, key)
+        }
+        if (mirror) {
+            streamEtags[key] = MIRROR + etag.orEmpty()
+            if (songId != null) onStreamHeaders(songId, StreamHeaderInfo(quality = "original"))
+            // Mid-body I/O errors happen after the interceptor returned. Never append origin bytes to this response.
+            val body = res.body
+            val source = object : ForwardingSource(body.source()) {
+                override fun read(sink: Buffer, byteCount: Long): Long = try {
+                    super.read(sink, byteCount)
+                } catch (e: IOException) {
+                    if (chain.call().isCanceled()) throw e
+                    throw original.mirrorChanged()
+                }
             }
-
-            if (guard && !etag.isNullOrEmpty() && etag.startsWith("\"")) {
-                streamEtags[urlKey] = etag
-            }
-            val q = res.header("X-Sonus-Quality")
-            val fmt = res.header("X-Sonus-Format")
-            if (!songId.isNullOrEmpty() && (!q.isNullOrEmpty() || !fmt.isNullOrEmpty())) {
-                onStreamHeaders(
-                    songId,
-                    StreamHeaderInfo(
-                        quality = q,
-                        format = fmt,
-                        sampleRate = res.header("X-Sonus-Sample-Rate")?.toIntOrNull(),
-                        bitDepth = res.header("X-Sonus-Bit-Depth")?.toIntOrNull(),
-                        bitRate = res.header("X-Sonus-Bit-Rate")?.toIntOrNull(),
-                    ),
-                )
-            }
+            return res.newBuilder().body(source.buffer().asResponseBody(body.contentType(), body.contentLength())).build()
+        }
+        // An origin 206 honoring If-Range can omit the validator. Keep using the one it matched.
+        val originTag = etag ?: validator
+        if (optedIn || (guard && originTag != null)) streamEtags[key] = if (guard) originTag.orEmpty() else ""
+        val q = res.header("X-Sonus-Quality")
+        val fmt = res.header("X-Sonus-Format")
+        if (!songId.isNullOrEmpty() && (!q.isNullOrEmpty() || !fmt.isNullOrEmpty())) {
+            onStreamHeaders(
+                songId,
+                StreamHeaderInfo(
+                    quality = q,
+                    format = fmt,
+                    sampleRate = res.header("X-Sonus-Sample-Rate")?.toIntOrNull(),
+                    bitDepth = res.header("X-Sonus-Bit-Depth")?.toIntOrNull(),
+                    bitRate = res.header("X-Sonus-Bit-Rate")?.toIntOrNull(),
+                ),
+            )
         }
         return res
     }

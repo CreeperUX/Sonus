@@ -28,6 +28,7 @@ public sealed class HttpAudioStream : Stream
         PooledConnectionLifetime = TimeSpan.FromMinutes(5),
         ConnectTimeout = TimeSpan.FromSeconds(10),
         AutomaticDecompression = DecompressionMethods.None,
+        AllowAutoRedirect = false,
         MaxConnectionsPerServer = 16,
     })
     {
@@ -63,8 +64,7 @@ public sealed class HttpAudioStream : Stream
         _ => false,
     };
 
-    private readonly HttpClient _http;
-    private readonly Uri _uri;
+    private readonly MediaRequest _request;
     private readonly EntityTagHeaderValue? _etag;
     private readonly CancellationTokenSource _cts = new();
     private CancellationTokenSource _abortCts = new();
@@ -98,6 +98,7 @@ public sealed class HttpAudioStream : Stream
     private bool _disposed;
 
     public StreamMetadata Metadata { get; }
+    public bool IsMirror => _request.IsMirror;
     public bool AcceptsRanges => _acceptsRanges;
     public long TotalHttpRequests => Interlocked.Read(ref _totalHttpRequests);
     public long TotalBytesFetched => Interlocked.Read(ref _totalBytesFetched);
@@ -130,8 +131,7 @@ public sealed class HttpAudioStream : Stream
     }
 
     private HttpAudioStream(
-        HttpClient http,
-        Uri uri,
+        MediaRequest request,
         StreamMetadata metadata,
         EntityTagHeaderValue? strongEtag,
         byte[] headerPrefix,
@@ -142,8 +142,7 @@ public sealed class HttpAudioStream : Stream
         int probeBlockSize,
         TimeSpan readTimeout)
     {
-        _http = http;
-        _uri = uri;
+        _request = request;
         Metadata = metadata;
         _etag = strongEtag;
         _length = metadata.TotalBytes;
@@ -171,17 +170,24 @@ public sealed class HttpAudioStream : Stream
         bool initialProbeOnly = false,
         int probeBlockSize = 128 * 1024,
         CancellationToken ct = default,
-        TimeSpan? readTimeout = null)
+        TimeSpan? readTimeout = null,
+        MediaMirror? mirror = null)
     {
         TimeSpan ioTimeout = readTimeout ?? DefaultReadTimeout;
-        Exception? lastErr = null;
+        mirror ??= new MediaMirror();
 
-        for (int attempt = 0; attempt < MaxOpenAttempts; attempt++)
+        for (int attempt = 0; ; attempt++)
         {
             ct.ThrowIfCancellationRequested();
+            var request = new MediaRequest(http, uri, HttpMethod.Get, mirror);
             try
             {
-                return await OpenOnceAsync(http, uri, initialProbeOnly, probeBlockSize, ct, ioTimeout).ConfigureAwait(false);
+                return await OpenOnceAsync(request, initialProbeOnly, probeBlockSize, ct, ioTimeout).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (request.IsMirror && !ct.IsCancellationRequested && ex is not OutOfMemoryException)
+            {
+                // No bytes handed out yet. Restart once, including the prefix, on the authenticated origin.
+                mirror.FallBack();
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -191,28 +197,24 @@ public sealed class HttpAudioStream : Stream
             {
                 throw ex.InnerException!;
             }
-            catch (Exception ex) when (attempt < MaxOpenAttempts - 1 && (ex is IOException or HttpRequestException))
+            catch (Exception ex) when (!mirror.OriginOnly && attempt < MaxOpenAttempts - 1 && (ex is IOException or HttpRequestException))
             {
-                lastErr = ex;
                 int delayMs = attempt switch { 0 => 500, 1 => 1500, _ => 3000 };
                 await Task.Delay(delayMs, ct).ConfigureAwait(false);
             }
         }
-        throw lastErr ?? new IOException("HTTP audio open failed.");
     }
 
     private sealed class NonRetryableOpenException(Exception inner) : Exception(inner.Message, inner);
 
     private static async Task<HttpAudioStream> OpenOnceAsync(
-        HttpClient http,
-        Uri uri,
+        MediaRequest request,
         bool initialProbeOnly,
         int probeBlockSize,
         CancellationToken ct,
         TimeSpan ioTimeout)
     {
-        using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-        req.Headers.Range = initialProbeOnly
+        var range = initialProbeOnly
             ? new RangeHeaderValue(0, InitialProbeBytes - 1)
             : new RangeHeaderValue(0, null);
 
@@ -221,7 +223,7 @@ public sealed class HttpAudioStream : Stream
         {
             try
             {
-                resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, sendCts.Token).ConfigureAwait(false);
+                resp = await request.SendAsync(range, null, sendCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
@@ -234,11 +236,10 @@ public sealed class HttpAudioStream : Stream
             if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && initialProbeOnly)
             {
                 resp.Dispose();
-                using var retryReq = new HttpRequestMessage(HttpMethod.Get, uri);
                 using var retryCts = CreateLinkedTimeout(ct, ioTimeout);
                 try
                 {
-                    resp = await http.SendAsync(retryReq, HttpCompletionOption.ResponseHeadersRead, retryCts.Token).ConfigureAwait(false);
+                    resp = await request.SendAsync(null, null, retryCts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
@@ -262,13 +263,16 @@ public sealed class HttpAudioStream : Stream
                  contentType.Contains("xml", StringComparison.OrdinalIgnoreCase) ||
                  contentType.StartsWith("text/", StringComparison.OrdinalIgnoreCase)))
             {
+                if (request.IsMirror) throw new InvalidDataException("Invalid mirror audio type.");
                 using var bodyCts = CreateLinkedTimeout(ct, ioTimeout);
                 string body = await resp.Content.ReadAsStringAsync(bodyCts.Token).ConfigureAwait(false);
                 throw new NonRetryableOpenException(
                     new HttpRequestException($"Server returned {contentType} instead of audio: {Truncate(body, 160)}", null, resp.StatusCode));
             }
 
-            bool acceptsRanges = resp.StatusCode == HttpStatusCode.PartialContent ||
+            // R2 only serves seekable originals. A 200 may omit Accept-Ranges; require an exact 206
+            // and a strong validator on any subsequent byte request before trusting the new bytes.
+            bool acceptsRanges = request.IsMirror || resp.StatusCode == HttpStatusCode.PartialContent ||
                                  resp.Headers.AcceptRanges.Any(v => v.Equals("bytes", StringComparison.OrdinalIgnoreCase));
 
             long totalLength;
@@ -277,6 +281,12 @@ public sealed class HttpAudioStream : Stream
             else
                 totalLength = resp.Content.Headers.ContentLength ?? -1;
 
+            if (request.IsMirror)
+            {
+                if (totalLength <= 0) throw new IOException("Mirror audio has no usable length.");
+                if (resp.StatusCode == HttpStatusCode.PartialContent)
+                    ValidateRange(resp, 0, range.Ranges.First().To, totalLength);
+            }
             EntityTagHeaderValue? rawEtag = resp.Headers.ETag;
             EntityTagHeaderValue? strongEtag = rawEtag is { IsWeak: false } ? rawEtag : null;
 
@@ -284,7 +294,7 @@ public sealed class HttpAudioStream : Stream
                 ContentType: contentType,
                 TotalBytes: totalLength,
                 AcceptsRanges: acceptsRanges,
-                Quality: Header(resp, "X-Sonus-Quality"),
+                Quality: request.IsMirror ? "original" : Header(resp, "X-Sonus-Quality"),
                 Format: Header(resp, "X-Sonus-Format"),
                 SampleRate: IntHeader(resp, "X-Sonus-Sample-Rate"),
                 BitDepth: IntHeader(resp, "X-Sonus-Bit-Depth"),
@@ -312,10 +322,12 @@ public sealed class HttpAudioStream : Stream
                     if (n == 0) break;
                     headerLen += n;
                 }
+                if (request.IsMirror && headerLen != Math.Min(totalLength, InitialProbeBytes))
+                    throw new IOException("Incomplete mirror prefix.");
                 resp.Dispose();
                 if (totalLength < 0) totalLength = headerLen;
                 meta = meta with { TotalBytes = totalLength };
-                return new HttpAudioStream(http, uri, meta, strongEtag, headerBuf, headerLen, null, null, 0, probeBlockSize, ioTimeout);
+                return new HttpAudioStream(request, meta, strongEtag, headerBuf, headerLen, null, null, 0, probeBlockSize, ioTimeout);
             }
             else
             {
@@ -339,15 +351,16 @@ public sealed class HttpAudioStream : Stream
                     }
                     if (n == 0)
                     {
+                        if (request.IsMirror) throw new IOException("Incomplete mirror prefix.");
                         if (totalLength < 0) totalLength = headerLen;
                         await liveStream.DisposeAsync().ConfigureAwait(false);
                         resp.Dispose();
                         meta = meta with { TotalBytes = totalLength };
-                        return new HttpAudioStream(http, uri, meta, strongEtag, headerBuf, headerLen, null, null, 0, probeBlockSize, ioTimeout);
+                        return new HttpAudioStream(request, meta, strongEtag, headerBuf, headerLen, null, null, 0, probeBlockSize, ioTimeout);
                     }
                     headerLen += n;
                 }
-                return new HttpAudioStream(http, uri, meta, strongEtag, headerBuf, headerLen, resp, liveStream, headerLen, probeBlockSize, ioTimeout);
+                return new HttpAudioStream(request, meta, strongEtag, headerBuf, headerLen, resp, liveStream, headerLen, probeBlockSize, ioTimeout);
             }
         }
         catch
@@ -459,6 +472,7 @@ public sealed class HttpAudioStream : Stream
             _position = _headerPrefixLen;
             EnsureActiveSessionAtPosition();
         }
+        catch (Exception ex) when (MirrorFailure(ex)) { throw _request.MirrorFailed(); }
         finally
         {
             _position = savedPos;
@@ -568,16 +582,12 @@ public sealed class HttpAudioStream : Stream
             if (_seekAbortRequested) throw new IOException("HTTP range probe aborted for seek.");
             try
             {
-                using var req = new HttpRequestMessage(HttpMethod.Get, _uri);
-                req.Headers.Range = new RangeHeaderValue(start, end);
-                if (_etag is not null) req.Headers.IfRange = new RangeConditionHeaderValue(_etag);
-
                 HttpResponseMessage resp;
                 using (var sendCts = CreateIoTimeout())
                 {
                     try
                     {
-                        resp = _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, sendCts.Token)
+                        resp = SendRangeAsync(start, end, sendCts.Token)
                             .ConfigureAwait(false).GetAwaiter().GetResult();
                     }
                     catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
@@ -601,7 +611,6 @@ public sealed class HttpAudioStream : Stream
                     }
                     else if (start > 0)
                     {
-                        CheckRepresentationChanged(resp);
                         throw new HttpRangeNotHonoredException($"Server ignored Range header on probe {start}-{end} (returned {(int)resp.StatusCode}).");
                     }
 
@@ -626,6 +635,7 @@ public sealed class HttpAudioStream : Stream
                         if (n == 0) break;
                         got += n;
                     }
+                    if (got < expected && _request.IsMirror) throw new IOException("Incomplete mirror probe.");
                     if (got < expected) Array.Resize(ref data, got);
 
                     lock (_stateLock)
@@ -638,6 +648,7 @@ public sealed class HttpAudioStream : Stream
                 }
             }
             catch (OperationCanceledException) when (_cts.IsCancellationRequested) { throw; }
+            catch (Exception ex) when (MirrorFailure(ex)) { throw _request.MirrorFailed(); }
             catch (StreamRepresentationChangedException) { throw; }
             catch (HttpRangeNotHonoredException) { throw; }
             catch (NotSupportedException) { throw; }
@@ -686,6 +697,7 @@ public sealed class HttpAudioStream : Stream
                 }
                 if (_length < 0 || _position >= _length) return 0; // true EOF
 
+                if (_request.IsMirror) throw new IOException("Mirror stream ended early.");
                 // Premature EOF on a known-length Range-capable stream -> reconnect!
                 if (!_acceptsRanges) return 0;
                 if (_seekAbortRequested) throw new IOException("HTTP stream read aborted for seek.");
@@ -694,6 +706,7 @@ public sealed class HttpAudioStream : Stream
                 WaitRetryDelay(attempt);
             }
             catch (OperationCanceledException) when (_cts.IsCancellationRequested) { throw; }
+            catch (Exception ex) when (MirrorFailure(ex)) { throw _request.MirrorFailed(); }
             catch (StreamRepresentationChangedException) { throw; }
             catch (HttpRangeNotHonoredException) { throw; }
             catch (NotSupportedException) { throw; }
@@ -779,16 +792,12 @@ public sealed class HttpAudioStream : Stream
             abortToken = _abortCts.Token;
         }
 
-        using var req = new HttpRequestMessage(HttpMethod.Get, _uri);
-        req.Headers.Range = new RangeHeaderValue(_position, null);
-        if (_etag is not null) req.Headers.IfRange = new RangeConditionHeaderValue(_etag);
-
         HttpResponseMessage resp;
         using (var sendCts = CreateIoTimeout())
         {
             try
             {
-                resp = _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, sendCts.Token)
+                resp = SendRangeAsync(_position, null, sendCts.Token)
                     .ConfigureAwait(false).GetAwaiter().GetResult();
             }
             catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
@@ -810,9 +819,6 @@ public sealed class HttpAudioStream : Stream
             long startOffset = resp.StatusCode == HttpStatusCode.PartialContent
                 ? resp.Content.Headers.ContentRange?.From ?? _position
                 : 0;
-
-            if (resp.StatusCode != HttpStatusCode.PartialContent && _position > 0)
-                CheckRepresentationChanged(resp);
 
             var stream = resp.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false).GetAwaiter().GetResult();
 
@@ -875,12 +881,35 @@ public sealed class HttpAudioStream : Stream
         }
     }
 
-    private void CheckRepresentationChanged(HttpResponseMessage resp)
+    private bool MirrorFailure(Exception ex) => _request.IsMirror && !_seekAbortRequested &&
+        !_cts.IsCancellationRequested && ex is not OutOfMemoryException;
+
+    private async Task<HttpResponseMessage> SendRangeAsync(long start, long? end, CancellationToken ct)
     {
-        if (_etag is null) return;
-        var newEtag = resp.Headers.ETag;
-        if (newEtag is not null && !string.Equals(newEtag.ToString(), _etag.ToString(), StringComparison.Ordinal))
-            throw new StreamRepresentationChangedException($"Stream representation changed on server ({_etag} -> {newEtag}).");
+        if (_request.IsMirror && _etag is null) throw new IOException("Missing strong mirror ETag.");
+        var resp = await _request.SendAsync(new RangeHeaderValue(start, end), _etag, ct).ConfigureAwait(false);
+        try
+        {
+            if (resp.IsSuccessStatusCode)
+            {
+                // Some object stores ignore If-Range. Check even 206 responses before accepting a single byte.
+                if (_etag is not null && !_etag.Equals(resp.Headers.ETag))
+                    throw new StreamRepresentationChangedException("Stream ETag changed.");
+                if (_request.IsMirror) ValidateRange(resp, start, end, _length);
+            }
+            return resp;
+        }
+        catch { resp.Dispose(); throw; }
+    }
+
+    private static void ValidateRange(HttpResponseMessage response, long start, long? end, long length)
+    {
+        var range = response.Content.Headers.ContentRange;
+        long last = Math.Min(end ?? length - 1, length - 1);
+        if (response.StatusCode != HttpStatusCode.PartialContent || range is null || range.Unit != "bytes" ||
+            range.From != start || range.To != last || range.Length != length ||
+            (response.Content.Headers.ContentLength is long n && n != last - start + 1))
+            throw new IOException("Invalid mirror range.");
     }
 
     private void WaitRetryDelay(int attempt)

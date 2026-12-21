@@ -103,7 +103,10 @@ pub struct Stamp {
 
 impl Stamp {
     pub fn of(path: &Path) -> std::io::Result<Stamp> {
-        let meta = std::fs::metadata(path)?;
+        Self::from_metadata(&std::fs::metadata(path)?)
+    }
+
+    pub(super) fn from_metadata(meta: &std::fs::Metadata) -> std::io::Result<Stamp> {
         if !meta.is_file() {
             return Err(std::io::Error::other("not a file"));
         }
