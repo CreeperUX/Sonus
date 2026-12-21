@@ -279,6 +279,7 @@ test('an admin sees and resets someone’s two-step verification; others cannot'
   const kept = await post('/app-passwords', { name: 'kept', code: temp.recovery[9] }, temp.session);
   const seen = await get(`/2fa/users/${temp.id}`, admin);
   assert.deepEqual([seen.status, seen.json.enabled, seen.json.recoveryCodesLeft], [200, true, temp.hardened ? 9 : 10]);
+  let enrolment = null;
   if (temp.hardened) {
     // an admin's session alone resets nobody; with the admin's code, the answer carries the user's new enrolment code
     for (const body of [undefined, { code: '000000' }]) {
@@ -290,14 +291,26 @@ test('an admin sees and resets someone’s two-step verification; others cannot'
     assert.equal(reset.status, 200, JSON.stringify(reset.json));
     assert.match(reset.json.enrolmentCode, /^[a-z2-9]{4}(-[a-z2-9]{4}){2}$/);
     assert.notEqual(reset.json.enrolmentCode, temp.enrolment);
+    enrolment = reset.json.enrolmentCode;
   } else {
     assert.equal((await post(`/2fa/users/${temp.id}/reset`, undefined, admin)).status, 204);
   }
   const after = await get(`/2fa/users/${temp.id}`, admin);
   assert.deepEqual([after.json.mode, after.json.enabled, after.json.recoveryCodesLeft], ['required', false, 0]);
   // they set it up again at their next sign-in; their app passwords keep working
-  assert.equal((await signIn()).json.twoFactor, 'setup');
+  const again = await signIn();
+  assert.equal(again.json.twoFactor, 'setup');
   assert.equal((await subsonic({ u: temp.username, p: kept.json.password })).body.status, 'ok');
+  if (temp.hardened) {
+    // the Rust server's reset ends their sessions, a lost phone's among them (the /auth review of 2026-12-21): they
+    // set it up again with the new enrolment code and go on with the session that answers
+    assert.equal((await get('/app-passwords', temp.session)).status, 401, 'the reset ends their sessions');
+    const begin = await post('/2fa/setup', { token: again.json.setupToken, enrolmentCode: enrolment });
+    assert.equal(begin.status, 200, JSON.stringify(begin.json));
+    const done = await post('/2fa/confirm', { token: again.json.setupToken, code: totp(begin.json.secret, step()), enrolmentCode: enrolment });
+    assert.equal(done.status, 200, JSON.stringify(done.json));
+    Object.assign(temp, { session: done.json.token, secret: begin.json.secret, recovery: done.json.recoveryCodes });
+  }
   assert.equal((await get('/app-passwords', temp.session)).json.length, 1);
 });
 
@@ -309,7 +322,8 @@ test('the browser sign-in’s approval page: signed in only, the code as typed, 
   assert.equal(info.status, 200);
   assert.deepEqual([info.json.userCode, info.json.client, info.json.device], [s.userCode, 'Sonus', '书房电脑']);
   assert.ok(info.json.expiresIn > 590 && info.json.expiresIn <= 600);
-  assert.equal((await post(`/device/${s.userCode}/approve`, undefined, temp.session)).status, 204);
+  // the Rust server: set up again after the reset, allowing takes a code (Navidrome: no second step, none asked)
+  assert.equal((await post(`/device/${s.userCode}/approve`, temp.hardened ? { code: temp.recovery[0] } : undefined, temp.session)).status, 204);
   const gone = await get(`/device/${s.userCode}`, temp.session);
   assert.deepEqual([gone.status, gone.json], [404, { error: 'No sign-in waiting for this code: it may have expired' }]);
   const handed = (await post('/device/poll', { deviceCode: s.deviceCode })).json;

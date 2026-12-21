@@ -703,7 +703,14 @@ for (const [engine, launch] of engines) {
             st.firstTime = false; st.isAdmin = true; st.createdAdmin = body.username;
             return json(200, { ...payload, isAdmin: true });
           }
-          if (path === '/2fa/setup' && m === 'POST') return body.token !== SETUP && !session ? json(401, { error: 'Not authenticated' }) : enrolment() ?? json(200, { secret: 'JBSWY3DPEHPK3PXP', uri: 'otpauth://totp/Sonus:demo?secret=JBSWY3DPEHPK3PXP', qr: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', issuer: 'Sonus', account: account.user });
+          if (path === '/2fa/setup' && m === 'POST') {
+            if (body.token !== SETUP && !session) return json(401, { error: 'Not authenticated' });
+            // optional: a first set-up started from a session takes the account password (the Rust server's rule)
+            if (body.token !== SETUP && st.mode === 'optional' && !st.enabled && body.password !== ACCOUNT_PW) {
+              return json(401, { error: body.password ? 'Wrong password' : 'Your password is required for your own two-step verification', twoFactor: 'password' });
+            }
+            return enrolment() ?? json(200, { secret: 'JBSWY3DPEHPK3PXP', uri: 'otpauth://totp/Sonus:demo?secret=JBSWY3DPEHPK3PXP', qr: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', issuer: 'Sonus', account: account.user });
+          }
           if (path === '/2fa/confirm' && m === 'POST') {
             if (body.token !== SETUP && !session) return json(401, { error: 'Not authenticated' });
             const refused = enrolment(); if (refused) return refused;
@@ -874,7 +881,11 @@ for (const [engine, launch] of engines) {
             const target = st.users[idx];
             if (!uMatch[2] && m === 'GET') return json(200, target, renew);
             if (!uMatch[2] && m === 'PATCH') {
-              if (body.isAdmin === true && !target.isAdmin) { const refused = ownCode(); if (refused) return refused; }
+              // as the Rust server (admin/users.rs, update_takes_code): promoting, demoting another admin, renaming an admin
+              const renamed = body.userName !== undefined && body.userName !== target.userName;
+              if ((body.isAdmin === true && !target.isAdmin) || (body.isAdmin === false && target.isAdmin) || (target.isAdmin && renamed)) {
+                const refused = ownCode(); if (refused) return refused;
+              }
               if (body.userName !== undefined) target.userName = body.userName;
               if (body.name !== undefined) target.name = body.name;
               if (body.email !== undefined) target.email = body.email;
@@ -1007,6 +1018,30 @@ for (const [engine, launch] of engines) {
         assert(!(await app(() => localStorage.getItem('sonus.login'), undefined, p3)), 'approving kept a sign-in in this browser');
         await cx3.close(); await cx.close();
       });
+      await check('optional: a first set-up from the account page asks for the account password first', async () => {
+        Object.assign(st, { enabled: false, mode: 'optional' });
+        await app(() => { location.hash = '#/'; }, undefined, p2);
+        await p2.reload();
+        await p2.waitForFunction(() => window.__ready === true, null, { timeout: 60000 });
+        await app(() => { location.hash = '#/account'; }, undefined, p2);
+        await p2.getByRole('heading', { name: '确认是你' }).waitFor();
+        await p2.getByLabel('密码', { exact: true }).fill(ACCOUNT_PW);
+        await p2.getByRole('button', { name: '继续', exact: true }).click();
+        await p2.getByRole('button', { name: '设置两步验证' }).click();
+        const setup = p2.locator('.cm-setup');
+        await setup.locator('input[name="password"]').waitFor();
+        assert(!(await p2.locator('.cm-qr').count()), 'a key to scan was shown before the password');
+        assert(!(await setup.locator('.cm-login-error:not([hidden])').count()), 'the question shown as an error');
+        await setup.locator('input[name="password"]').fill('not-the-password');
+        await setup.getByRole('button', { name: '继续', exact: true }).click();
+        await until(async () => (await setup.locator('.cm-login-error:not([hidden])').count()) && (await setup.locator('.cm-login-error:not([hidden])').textContent()).includes('密码不正确'), 'a wrong password said so');
+        await setup.locator('input[name="password"]').fill(ACCOUNT_PW);
+        await setup.getByRole('button', { name: '继续', exact: true }).click();
+        await p2.locator('.cm-qr').waitFor();
+        const v = await axe(p2); assert(!v.length, v.join(' | '));
+        await p2.locator('.cm-setup').getByRole('button', { name: '取消', exact: true }).click();
+      });
+
       await check('a server that requires two-step verification: it is set up from the account page (the enrolment code, QR code, a code to confirm, recovery codes)', async () => {
         Object.assign(st, { enabled: false, mode: 'required' });
         await app(() => { location.hash = '#/'; }, undefined, p2);
@@ -1097,6 +1132,33 @@ for (const [engine, launch] of engines) {
         await p2.locator('.cm-admin-drawer').getByLabel('显示名称').fill('Bob Updated');
         await p2.locator('.cm-admin-drawer').getByRole('button', { name: '保存', exact: true }).click();
         await until(async () => (await p2.locator('.cm-admin-list').textContent()).includes('Bob Updated'), 'updated display name shown');
+        if (st.enabled) {
+          // making bob an admin, then renaming him and taking the role away again, each take the acting admin's code
+          const drawer = p2.locator('.cm-admin-drawer');
+          const codeShown = async () => (await drawer.getByLabel('验证码').count()) && (await drawer.getByLabel('验证码').isVisible());
+          await p2.getByRole('button', { name: '编辑 bob' }).click();
+          assert(!(await codeShown()), 'a code asked for before anything that takes one');
+          await drawer.getByRole('switch', { name: '管理员权限' }).click();
+          await until(codeShown, 'the code field, making bob an admin');
+          await drawer.getByLabel('验证码').fill(CODE);
+          await drawer.getByRole('button', { name: '保存', exact: true }).click();
+          // the list is read again after a save: the next panel opens once it shows the change
+          const bobIsAdmin = async () => (await p2.locator('.cm-admin-row', { hasText: 'Bob Updated' }).locator('.cm-badge-accent').count()) > 0;
+          await until(bobIsAdmin, 'bob listed as an admin');
+          await p2.getByRole('button', { name: '编辑 bob' }).click();
+          assert(!(await codeShown()), 'a code asked for an admin\'s display name');
+          await drawer.locator('input[name="edit-username"]').fill('bobby');
+          await until(codeShown, 'the code field, renaming an admin');
+          await drawer.locator('input[name="edit-username"]').fill('bob');
+          await until(async () => !(await codeShown()), 'the code field gone with the old name back');
+          await drawer.getByRole('switch', { name: '管理员权限' }).click();
+          await until(codeShown, 'the code field, taking the role away');
+          await drawer.getByRole('button', { name: '保存', exact: true }).click();
+          await until(async () => (await drawer.locator('.cm-login-error:not([hidden])').count()) > 0, 'refused without the code');
+          await drawer.getByLabel('验证码').fill(CODE);
+          await drawer.getByRole('button', { name: '保存', exact: true }).click();
+          await until(async () => (await drawer.count()) === 0 && !(await bobIsAdmin()), 'bob is no admin again');
+        }
 
         // Reset password
         await p2.getByRole('button', { name: '重设密码：bob' }).click();

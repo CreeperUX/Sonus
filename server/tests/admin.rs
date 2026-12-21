@@ -746,7 +746,17 @@ async fn user_crud_pagination_sorting_safety_guards_and_go_db_layout() {
     // Cannot demote or delete the last remaining admin (simulate another actor or direct check via second admin demoted first)
     let (_, _, tmp) = w.call(Method::POST, "/users", Some(coded(json!({ "userName": "admin2", "password": "pw", "isAdmin": true }))), &root).await;
     let admin2_id = tmp["user"]["id"].as_str().unwrap().to_string();
-    assert_eq!(w.call(Method::PATCH, &format!("/users/{admin2_id}"), Some(json!({ "isAdmin": false })), &root).await.0, StatusCode::OK);
+    // taking another admin's role away, and renaming an admin, take the code too (the /auth review of 2026-12-21)
+    let (status, _, res) = w.call(Method::PATCH, &format!("/users/{admin2_id}"), Some(json!({ "isAdmin": false })), &root).await;
+    assert_eq!((status, res["twoFactor"].as_str()), (StatusCode::FORBIDDEN, Some("code")), "{res}");
+    let (status, _, res) = w.call(Method::PATCH, &format!("/users/{admin2_id}"), Some(json!({ "userName": "admin3" })), &root).await;
+    assert_eq!((status, res["twoFactor"].as_str()), (StatusCode::FORBIDDEN, Some("code")), "{res}");
+    let (status, _, res) = w.call(Method::PATCH, "/users/id-root", Some(json!({ "userName": "rooty" })), &root).await;
+    assert_eq!((status, res["twoFactor"].as_str()), (StatusCode::FORBIDDEN, Some("code")), "one's own name too: {res}");
+    // the form sends every field: one sent as it is changes nothing that takes the code
+    let same = json!({ "userName": "admin2", "name": "Admin Two", "email": "", "isAdmin": true });
+    assert_eq!(w.call(Method::PATCH, &format!("/users/{admin2_id}"), Some(same), &root).await.0, StatusCode::OK);
+    assert_eq!(w.call(Method::PATCH, &format!("/users/{admin2_id}"), Some(coded(json!({ "isAdmin": false }))), &root).await.0, StatusCode::OK);
     // Now root is the ONLY admin. Even if admin2 somehow calls? No, admin2 is not admin anymore; test deleting/demoting
     // when only 1 admin exists by having admin2 promoted back and demoting root, then checking last_admin!
     assert_eq!(w.call(Method::PATCH, &format!("/users/{admin2_id}"), Some(coded(json!({ "isAdmin": true }))), &root).await.0, StatusCode::OK);
@@ -900,7 +910,7 @@ async fn renewal_keeps_the_tokens_audience() {
 #[tokio::test]
 async fn the_five_dangerous_operations_take_the_acting_admins_code() {
     let w = world(Options { policy: TwoFactor::Optional, ..Options::default() }).await;
-    // root turns two-step verification on (optional policy: the session is the setup token)
+    // root turns two-step verification on (optional policy: the session is the setup token, with the password)
     let session = w.token_for("root", "toor").await;
     let auth_post = |path: &str, body: Value, token: &str| {
         let req = Request::builder()
@@ -912,7 +922,7 @@ async fn the_five_dangerous_operations_take_the_acting_admins_code() {
             .unwrap();
         w.send(req)
     };
-    let (status, _, body) = auth_post("/2fa/setup", json!({}), &session).await;
+    let (status, _, body) = auth_post("/2fa/setup", json!({ "password": "toor" }), &session).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let secret = body["secret"].as_str().unwrap().to_string();
     let (status, _, body) = auth_post("/2fa/confirm", json!({ "code": totp::code(&secret, now_unix()).unwrap() }), &session).await;
@@ -1091,7 +1101,7 @@ async fn under_required_an_admin_without_two_step_verification_is_refused_the_da
     let (status, _, body) = w.send(own_code(r#"{"password":"toor"}"#)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["enrolmentCode"].is_string(), "{body}");
-    // for someone else, as before: the admin's code, which an admin without two-step verification is not asked for
+    // for someone else: refused, as here (the /auth review of 2026-12-21; before, such an admin was asked for no code)
     let req = Request::builder()
         .method(Method::POST)
         .uri("/auth/2fa/users/id-alice/enrolment-code")
@@ -1099,7 +1109,8 @@ async fn under_required_an_admin_without_two_step_verification_is_refused_the_da
         .header("X-ND-Authorization", format!("Bearer {root}"))
         .body(full(""))
         .unwrap();
-    assert_eq!(w.send(req).await.0, StatusCode::OK);
+    let (status, _, answer) = w.send(req).await;
+    assert_eq!((status, answer["code"].as_str()), (StatusCode::FORBIDDEN, Some("two_factor_setup_required")), "{answer}");
 }
 
 #[tokio::test]

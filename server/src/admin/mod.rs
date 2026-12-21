@@ -1091,11 +1091,12 @@ impl Admin {
             email: opt_str(&map, "email")?,
             is_admin: opt_bool(&map, "isAdmin")?,
         };
-        // making someone admin takes the acting admin's code (decision 5); an admin edited as an admin does not
+        // making someone an admin, taking another admin's role away and renaming an admin take the acting admin's
+        // code (users::update_takes_code); other edits do not
         let mut code_checked = false;
-        if input.is_admin == Some(true) {
-            let target_is_admin = users::check_update(&self.db, target_id, &actor.id, &input).map_err(user_err)?;
-            if !target_is_admin {
+        if input.is_admin.is_some() || input.user_name.is_some() {
+            let (target_is_admin, target_name) = users::check_update(&self.db, target_id, &actor.id, &input).map_err(user_err)?;
+            if users::update_takes_code(&input, target_is_admin, &target_name) {
                 self.require_code(actor, sent, Some(&map))?;
                 code_checked = true;
             }
@@ -1107,7 +1108,7 @@ impl Admin {
                 .filter_map(|(field, sent)| sent.then_some(field))
                 .collect();
         let res = match users::update_user(&self.db, target_id, &actor.id, input.clone(), code_checked) {
-            // demoted between the check and the write: the code after all
+            // changed between the check and the write (promoted, demoted, renamed): the code after all
             Err(UserError::CodeRequired) => {
                 self.require_code(actor, sent, Some(&map))?;
                 users::update_user(&self.db, target_id, &actor.id, input, true)

@@ -47,13 +47,17 @@ pub fn run(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Result<
     store::prepare(&db)?;
     let user_id = store::user_id(&db, &username).map_err(|e| e.to_string())?.ok_or_else(|| format!("no user named {username}"))?;
     if reset {
-        store::disable(&db, &user_id).map_err(|e| e.to_string())?;
+        store::disable(&db, &user_id, true).map_err(|e| e.to_string())?;
     }
     match store::issue_enrolment_code(&db, &user_id, "server", Utc::now()).map_err(|e| e.to_string())? {
         Issued::Code(code, until) => Ok(format!(
             "Enrolment code for {username}: {code}\nIt works once, until {}. The user signs in with their password and enters it to set two-step verification up.{}",
             until.format("%Y-%m-%d %H:%M UTC"),
-            if reset { "\nTheir two-step verification was removed; their app passwords and signed-in apps keep working." } else { "" }
+            if reset {
+                "\nTheir two-step verification was removed and their web sessions ended; their app passwords and signed-in apps keep working."
+            } else {
+                ""
+            }
         )),
         Issued::NoSuchUser => Err(format!("no user named {username}")),
         Issued::AlreadySetUp => Err(format!("{username} has two-step verification set up: with --reset it is removed first")),

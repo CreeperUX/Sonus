@@ -284,11 +284,15 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
       label: isSelf ? M.adminRoleSelfHint : M.adminRole,
       checked: isAdmin,
       disabled: isSelf,
-      onChange: e => { isAdmin = e.checked; if (fCode) fCode.root.hidden = !(isAdmin && !wasAdmin); },
+      onChange: e => { isAdmin = e.checked; showCode(); },
     }, S);
-    // making someone an admin takes your own code (when you have two-step verification)
-    const fCode = !isSelf && !wasAdmin && me.twoFactorEnabled ? codeField(form, { UI, S, label: L.code, description: M.adminCodeForPromote }) : null;
-    if (fCode) fCode.root.hidden = true;
+    // making someone an admin, taking an admin's role away and renaming an admin take your own code (when you have
+    // two-step verification): as the server decides it (admin/users.rs, update_takes_code)
+    const needsCode = () => (isAdmin !== wasAdmin && !isSelf) || (wasAdmin && fUser.value.trim() !== u.userName);
+    const fCode = me.twoFactorEnabled ? codeField(form, { UI, S, label: L.code, description: M.adminCodeForPromote }) : null;
+    const showCode = () => { if (fCode) fCode.root.hidden = !needsCode(); };
+    showCode();
+    fUser.input.addEventListener('input', showCode);
     const alert = h('p', { class: 'cm-login-error', role: 'alert', hidden: '' });
     const btns = h('div', { class: 'cm-login-actions' });
     form.append(alert, btns);
@@ -307,7 +311,7 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
           name: fName.value.trim(),
           email: fEmail.value.trim(),
           ...(isSelf ? {} : { isAdmin }),
-          ...(fCode && isAdmin && !wasAdmin && fCode.value.trim() ? { code: fCode.value.trim() } : {}),
+          ...(fCode && needsCode() && fCode.value.trim() ? { code: fCode.value.trim() } : {}),
         });
         if (!updated || !alive()) return;
         state.open = null;
@@ -318,6 +322,8 @@ export function usersPanel(container, { UI, S, t, auth, admin, me, boot, guard, 
         alert.textContent = err.message;
         alert.hidden = false;
         save.update({ busy: false });
+        // the target changed since the list was read (promoted, renamed): the server asks after all
+        if (err.twoFactor === 'code' && fCode) fCode.root.hidden = false;
         freshCode(fCode);
       }
     });

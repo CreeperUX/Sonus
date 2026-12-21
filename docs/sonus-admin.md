@@ -136,15 +136,16 @@
      - **把人升为管理员**（`PATCH {isAdmin:true}`）；
      - **新建管理员**（`POST /users {isAdmin:true}`）；
      - **新建时签绑定码**（`POST /users {issueEnrolmentCode:true}`）。
+     - 2026-12-21 追加（/auth 安全审查后主人定）：**取消别的管理员的管理员身份**（`PATCH {isAdmin:false}`）、**给管理员改名**（含自己）。表单把每个字段都发回，值没变的字段不算改动。
    - 规则和已有的 `POST /auth/2fa/users/{id}/reset`（`own_code`）完全一样：
      - 操作者开了两步验证，就必须带对的码；
      - 操作者没开（两步验证为可选且他没开），就不要求；
      - 错码计入同一个「每账号每小时 10 次」的锁定窗口。
      - 验证码在其余检查都通过之后才核对：输入格式、目标是否存在、用户名是否重名。验证码是一次性的，免得被一个之后才被拒绝的请求白白用掉。
      - 两步验证为必须时，操作者没开两步验证的，这些操作一律拒绝（`403 two_factor_setup_required`）。
-       - 这样的会话来自策略改成必须之前的登录，或者在他自己的两步验证被重置之后仍然留着（重置不结束会话）。
+       - 这样的会话来自策略改成必须之前的登录，或者在他自己重置自己的两步验证之后仍然留着（重置自己的不结束发起重置的会话；2026-12-21 起，别人做的重置会结束被重置者的会话）。
        - 会话在使用中会不断续期，不拒绝的话它可以一直不用验证码。
-       - `/auth` 自己要验证码的操作（应用专用密码、批准设备登录、重置别人的两步验证、签绑定码）仍然放行这样的账号，好让这位管理员给自己签绑定码、在账号页设置两步验证。给自己签绑定码、重置自己的两步验证（它也会给出绑定码），还要输入账号密码，先于验证码核对：会话可能是被偷的，光凭会话不能给账号绑上别人的验证器。旧界面的 `/api` 退役之前这一条还不完整：偷来的会话可以经 `/api` 新建一个管理员，再给那个账号签绑定码。`/auth` 要不要也收紧，交给 `/auth` 的后续安全审查。
+       - `/auth` 自己要验证码的操作（应用专用密码、批准设备登录、重置别人的两步验证、签绑定码）2026-12-21 起（`/auth` 安全审查）也一律拒绝这样的账号，只留一条回头路：管理员给自己签绑定码、重置自己的两步验证（它也会给出绑定码），要输入账号密码，先于验证码核对（会话可能是被偷的，光凭会话不能给账号绑上别人的验证器），再到账号页设置。旧界面的 `/api` 退役之前这一条还不完整：偷来的会话可以经 `/api` 新建一个管理员。
    - 验证码放在请求头 `X-Sonus-OTP`，也兼容正文的 `code` 字段。`DELETE` 用请求头，避免代理丢弃 `DELETE` 的正文。
    - 缺码或错码时回 `403`，带 `code: "code_required"` / `"invalid_code"` 和 `"twoFactor": "code"`；超限回 `429 too_many_codes`。
      - 这里和 `/auth` 不同：`/auth` 回的是 401。网页版收到 `/sonus/v1` 的 401 会清掉会话，所以这里用 403。
@@ -218,7 +219,7 @@
 | `GET /sonus/v1/users` | 管理员 | `?limit&offset&sort(userName\|name\|isAdmin\|lastLoginAt\|lastAccessAt\|createdAt)&order&q` | 分页列表，每项 `{ id, userName, name, email, isAdmin, lastLoginAt, lastAccessAt, createdAt, updatedAt, twoFactorEnabled, hasPendingEnrolment, appPasswordCount, playerCount }` | 绝不返回 `password` 字段。 |
 | `GET /sonus/v1/users/{id}` | 管理员 | 无 | 单项（字段同上，另含 `twoFactorEnabledAt`、`recoveryCodesLeft`、`enrolmentExpiresAt`） | 与已有 `/auth/2fa/users/{id}*` 数据口径完全一致。 |
 | `POST /sonus/v1/users` | 管理员 | `{ userName, name?, email?, password, isAdmin?, issueEnrolmentCode?, code? }` | `201` `{ user, enrolmentCode?, enrolmentExpiresAt? }` | `name` 缺省时按 Go `cases.Title` 规则生成（复用 `auth/store.rs` `title_case`）。`isAdmin: true` 或 `issueEnrolmentCode: true` 时要操作者的验证码（决定 5）。`TwoFactor=required` 且 `issueEnrolmentCode=true` 时在同一事务里建用户并签发 7 天绑定码，仅返回这一次；签码失败则整个操作回滚并报错，不会建出一个没有绑定码的用户。 |
-| `PATCH /sonus/v1/users/{id}` | 管理员 | `{ userName?, name?, email?, isAdmin?, code? }` | 更新后的用户对象 | 禁止取消自己的管理员身份；禁止降权最后一个管理员；把普通用户升为管理员时要操作者的验证码（决定 5）。 |
+| `PATCH /sonus/v1/users/{id}` | 管理员 | `{ userName?, name?, email?, isAdmin?, code? }` | 更新后的用户对象 | 禁止取消自己的管理员身份；禁止降权最后一个管理员；把普通用户升为管理员、取消别的管理员的身份、给管理员改名时要操作者的验证码（决定 5，后两项 2026-12-21 追加）。 |
 | `PUT /sonus/v1/users/{id}/password` | 管理员 | `{ newPassword, code? }` | `204 No Content`（响应头仍正常续期管理员自己的会话） | 只用于别人：目标是自己时回 `403 use_me_password`。要操作者的验证码（决定 5）。更新目标用户密文密码并原子 `token_epoch + 1`，使对方全部旧会话立即失效；向 SSE 推送 `sessionRevoked`。 |
 | `DELETE /sonus/v1/users/{id}` | 管理员 | 无需请求体（验证码经请求头 `X-Sonus-OTP` 传入，兼容 JSON 体 `{ code? }`） | `204 No Content` | 要操作者的验证码（决定 5）。禁止自删；禁止删除最后一个管理员；同步断开该用户的 Connect 会话并推 `sessionRevoked`。网页版的确认框提示「他的歌单会一起删」，并提供「先把歌单转给别人」（决定 1，6c 做，做法见第 10 节第 9 条）。 |
 

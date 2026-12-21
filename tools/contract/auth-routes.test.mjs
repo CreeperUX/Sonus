@@ -119,7 +119,9 @@ test('optional: each user turns two-step verification on and off; off: neither a
     log.push(['a user without it signs in with the password', ...shape(first)]);
     const session = first.json.token;
     log.push(['status', (await get(base, '/2fa', session)).json]);
-    const begin = await post(base, '/2fa/setup', {}, session);
+    // with the password: the Rust server asks for it when a session starts a first set-up (the owner's decision,
+    // 2026-12-21); Navidrome reads no such field
+    const begin = await post(base, '/2fa/setup', { password: listener.password }, session);
     log.push(['setting it up with the session', ...shape(begin)]);
     const done = await post(base, '/2fa/confirm', { code: totp(begin.json.secret) }, session);
     log.push(['confirmed', ...shape(done)]);

@@ -92,7 +92,7 @@ test('F6. turning two-step verification on ends the sessions made before it', { 
   const { username, password } = users.listener;
   const thief = { 'X-ND-Authorization': `Bearer ${(await postJson(`${url}/auth/login`, { username, password })).json.token}` };
   const owner = { 'X-ND-Authorization': `Bearer ${(await postJson(`${url}/auth/login`, { username, password })).json.token}` };
-  const setup = await postJson(`${url}/auth/2fa/setup`, {}, { headers: owner });
+  const setup = await postJson(`${url}/auth/2fa/setup`, { password }, { headers: owner });
   assert.equal((await postJson(`${url}/auth/2fa/confirm`, { code: totp(setup.json.secret) }, { headers: owner })).status, 200);
   assert.equal((await send(`${url}/api/song?_end=1`, { headers: thief })).status, 401, 'the other session still reads the library');
   assert.notEqual((await postJson(`${url}/auth/app-passwords`, { name: 'kept' }, { headers: thief })).status, 200, 'and made an app password');

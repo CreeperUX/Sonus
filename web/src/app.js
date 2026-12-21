@@ -37,7 +37,8 @@ const root = document.getElementById('app');
 
 // ---------------------------------------------------------------- the server: a saved sign-in, or the sign-in page
 // In the desktop app the sign-in is kept in Windows Credential Manager (read through the app's host object), in a
-// browser in local storage. ?server=… pre-fills the sign-in page; ?demo=1 offers the local demo server's account.
+// browser in local storage. ?server=… pre-fills the sign-in page; ?demo=<address of a demo server on this computer>
+// offers its account (localDemo).
 const T = STRINGS[prefs.locale] || STRINGS['zh-CN'];
 await loadLogin();
 // (neither resolves: signing in reloads the page) An app's link to the approval page of the browser sign-in works
@@ -51,8 +52,21 @@ function showDevice() {
 }
 function showLogin(error = '') {
   applyLook();
-  mountLogin(root, { UI, S: UI.createServices({ root, locale: prefs.locale }), t: T, server: query.get('server') || '', demo: query.get('demo'), error });
+  mountLogin(root, { UI, S: UI.createServices({ root, locale: prefs.locale }), t: T, server: query.get('server') || '', demo: localDemo(query.get('demo')), error });
   return new Promise(() => {});
+}
+/**
+ * `?demo=`: a demo server on this computer only. A link from anywhere else must not point the sign-in at a server of
+ * its choosing (the /auth review of 2026-12-21).
+ */
+function localDemo(value) {
+  if (!value) return null;
+  try {
+    const { protocol, hostname } = new URL(value);
+    const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    const local = host === 'localhost' || host.endsWith('.localhost') || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host);
+    return (protocol === 'http:' || protocol === 'https:') && local ? value : null;
+  } catch { return null; }
 }
 function applyLook() {
   if (prefs.theme === 'system') delete root.dataset.theme; else root.dataset.theme = prefs.theme;
