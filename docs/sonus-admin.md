@@ -668,7 +668,10 @@ pub trait ScanController: Send + Sync {
 - **没有斜杠的基础路径**：`{base_path}`（例如 `/music`）302 跳到 `{base_path}/`。
 - **CSP 加了 `form-action 'self'`**：表单只能提交回本源。HSTS 不由网关发，交给前面的反向代理（HTTPS 本来就在那里）。
 - **frame-ancestors 跟着 `HTTPHeaders.FrameOptions`**：`SAMEORIGIN` 对应 `'self'`，其他一律 `'none'`（包括浏览器不认的 `ALLOW-FROM`）。这样两个头不会互相打架，也不会比文档的规定更松。
-- **退役开关也看规整后的路径**：除了 `/api`、`/app` 原样的写法，还会解码、合并 `//`、处理 `.` 和 `..` 再判断一次。所以 `//api/user`、`/%61pi/user`、`/rest/../api/song` 也挡住。Navidrome 的路由本来按原样匹配，这只是多一层保险。
+- **退役开关也看规整后的路径**：除了 `/api`、`/app` 原样的写法，还会解码、合并 `//`、处理 `.` 和 `..` 再判断一次。所以 `//api/user`、`/%61pi/user`、`/rest/../api/song` 也挡住。规整后的读法 Navidrome 自己不用，这只是多一层保险。
+  - 路径和基础路径都按三种读法认：原样的；只解码、`.` 和 `..` 原样留着的；解码并规整后的。
+    - 第二种就是 Navidrome 的路由在请求按标准方式编码时的读法，例如把 `/m%C3%BAsica` 读成 `/música`。
+    - 所以需要编码的 `BaseURL`（例如 `/música`），或把字母写成编码的 ASCII 基础路径（`/m%75sic`），都绕不过开关。
 - **`SONUS_WEB_DIR` 设错时照常启动，只记错误（2026-12-02 主人定，「照常启动只记错」）**：
   - 开关关着时，`SONUS_WEB_DIR` 指的文件夹不存在或没有 `index.html`，启动时在日志里写清楚错误，服务器照常运行。
   - `/rest`、`/auth`、`/sonus/v1`、Connect、播放库和旧界面 `/app/` 都照常；新网页的路径一律回 404，写着「Web client not available」。
