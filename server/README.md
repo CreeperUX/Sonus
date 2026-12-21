@@ -218,7 +218,7 @@ server asks for more on purpose ("Codes a session alone does not replace", below
 | `POST /auth/2fa/setup`, `/2fa/confirm` | a new authenticator secret with its `otpauth://` link and QR code (a PNG), then a code from it: recovery codes, and a session. A first set-up while two-step verification is required takes `enrolmentCode` in both |
 | `GET /auth/2fa`, `POST /2fa/recovery-codes`, `/2fa/disable` | the user's own: status, new recovery codes (takes a code), turning it off (takes a code; refused while required) |
 | `GET`, `POST /auth/app-passwords`, `DELETE /app-passwords/{id}` | app passwords: listed, made (shown once; takes `code`), revoked |
-| `GET /auth/2fa/users/{id}`, `POST /2fa/users/{id}/reset`, `/enrolment-code` | admins: someone's status (and when an enrolment code that waits for them runs out), a reset for a lost phone, a new enrolment code (both take the admin's `code` and answer `{enrolmentCode, expiresAt}`) |
+| `GET /auth/2fa/users/{id}`, `POST /2fa/users/{id}/reset`, `/enrolment-code` | admins: someone's status (and when an enrolment code that waits for them runs out), a reset for a lost phone (it ends that user's sessions), a new enrolment code (both take the admin's `code` and answer `{enrolmentCode, expiresAt}`) |
 | `POST /auth/device/start`, `/device/poll`, `/device/revoke` | the browser sign-in, the app's side: ask, poll (the API key is handed over once), give the key back |
 | `GET /auth/device/{code}`, `POST /device/{code}/approve`, `/deny` | the approval page's side, signed in: what asks (`client`, `device`, the `address` it came from, `codeRequired`), then allow (takes `code`) or refuse |
 | anything else under `/auth` | 404, or 405 with `Allow`, as Navidrome's router; a CORS preflight alone goes to Navidrome (its CORS middleware answers it) |
@@ -228,10 +228,16 @@ server asks for more on purpose ("Codes a session alone does not replace", below
   (which then renews it), and one Navidrome made or renewed opens `/auth` here; a password change through Navidrome's
   API bumps the user's epoch and revokes the tokens made here too. A setup token (`aud: sonus-2fa-setup`, 15 minutes)
   opens only the two setup routes.
-- **Who is signed in** on the signed-in routes is decided as Navidrome's `Authenticator` decides it:
-  `DevAutoLoginUsername`, else the session token (`X-ND-Authorization: Bearer …`, the `jwt` cookie, `?jwt=`: the first
-  one found), else a trusted proxy's user header; the user must exist, and a valid token naming them must still be
-  theirs (id), current (epoch) and for this API (audience).
+- **Who is signed in** on the signed-in routes is decided as Navidrome's `Authenticator` decides it, but for where a
+  token is read: `DevAutoLoginUsername`, else the session token (`X-ND-Authorization: Bearer …` only; Navidrome also
+  reads the `jwt` cookie and `?jwt=`), else a trusted proxy's user header; the user must exist, and a valid token
+  naming them must still be theirs (id), current (epoch) and for this API (audience). A request signed in without a
+  token (auto-login, a proxy's user) sends `Content-Type: application/json` to the routes that change something with
+  a `POST` (else 415). Under `required`, an account without two-step verification is refused (`403`,
+  `two_factor_setup_required`) whatever takes a code, but an admin's own enrolment code or reset (with the password).
+- **Other sites' pages** cannot start a browser sign-in or make the first admin: `device/start` and `createAdmin` are
+  refused (403) when `Sec-Fetch-Site` says another site sent them (or, without it, `Origin` is not the request's
+  `Host`). Apps send neither.
 - **The rate limit** is Navidrome's (go-chi/httprate's sliding window, `src/auth/ratelimit.rs`): `AuthRequestLimit`
   requests per `AuthWindowLength` per client address, every request counted, one count across `login`, the two setup
   routes, `recovery-codes`, `disable`, `device/start` and `device/revoke`; 429 with `Retry-After`, and

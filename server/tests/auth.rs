@@ -554,13 +554,13 @@ async fn an_admin_resets_someones_two_step_verification_and_their_app_passwords_
     assert_eq!(seen["enrolmentCodeExpiresAt"], reset["expiresAt"], "the admin sees that a code waits, not the code");
     let kept: String = w.db().query_row("SELECT code_hash FROM sonus_enrolment_code WHERE user_id = 'id-alice'", [], |r| r.get(0)).unwrap();
     assert!(kept.len() == 64 && !kept.contains(&enrolment), "kept as a hash only");
+    // the reset ends alice's sessions (a lost phone's among them); the admin's own goes on
+    assert_eq!(w.get("/app-passwords", &alice).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(w.get("/2fa", &root).await.0, StatusCode::OK);
     // they set it up again at their next sign-in; their app passwords are still there
     assert_eq!(w.sign_in("alice", "sesame", "").await.2["twoFactor"], "setup");
-    assert_eq!(w.get("/app-passwords", &alice).await.2.as_array().unwrap().len(), 1);
-    // and setting it up again ends the sessions from before
     let (_, again, _) = w.set_up_with("alice", "sesame", &enrolment).await;
     assert!(w.get("/2fa/users/id-alice", &root).await.2.get("enrolmentCodeExpiresAt").is_none(), "used up");
-    assert_eq!(w.get("/app-passwords", &alice).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(w.get("/app-passwords", &again).await.2.as_array().unwrap().len(), 1);
 }
 
@@ -671,14 +671,14 @@ async fn a_session_is_good_while_its_token_is_for_this_user_this_api_and_this_pa
 }
 
 #[tokio::test]
-async fn the_token_is_found_in_the_header_the_cookie_or_the_query_in_that_order() {
+async fn the_token_is_found_in_the_header_only() {
     let w = world(Options { policy: TwoFactor::Off, ..Options::default() }).await;
     let good = token_for(session_claims("alice", 0));
     let get = |request: hyper::http::request::Builder| async { w.send(request.body(empty()).unwrap()).await.0 };
-    assert_eq!(get(Request::get("/auth/2fa").header(header::COOKIE, format!("theme=dark; jwt={good}"))).await, StatusCode::OK);
-    assert_eq!(get(Request::get(format!("/auth/2fa?jwt={good}"))).await, StatusCode::OK);
     assert_eq!(get(Request::get("/auth/2fa").header("X-ND-Authorization", format!("bearer {good}"))).await, StatusCode::OK);
-    // the first one found is the one checked: a bad header is not rescued by a good cookie
+    // Navidrome's verifier also reads a `jwt` cookie and `?jwt=`: a browser sends a cookie with another site's form
+    assert_eq!(get(Request::get("/auth/2fa").header(header::COOKIE, format!("theme=dark; jwt={good}"))).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(get(Request::get(format!("/auth/2fa?jwt={good}"))).await, StatusCode::UNAUTHORIZED);
     let both = Request::get("/auth/2fa").header("X-ND-Authorization", "Bearer bad.bad.bad").header(header::COOKIE, format!("jwt={good}"));
     assert_eq!(get(both).await, StatusCode::UNAUTHORIZED);
     assert_eq!(get(Request::get("/auth/2fa").header("Authorization", format!("Bearer {good}"))).await, StatusCode::UNAUTHORIZED, "not the standard header");
@@ -703,6 +703,12 @@ async fn a_trusted_proxys_user_is_signed_in_and_nobody_elses_header_is() {
     let stale = token_for(session_claims("alice", 9));
     let request = Request::get("/auth/app-passwords").header("Remote-User", "alice").header("X-ND-Authorization", format!("Bearer {stale}"));
     assert_eq!(trusted.send(request.body(empty()).unwrap()).await.0, StatusCode::UNAUTHORIZED);
+    // the proxy names its user on whatever the browser sends, another site's form too: a change takes JSON
+    let post = |kind: &'static str| {
+        Request::post("/auth/app-passwords").header("Remote-User", "alice").header("Content-Type", kind).body(full(r#"{"name":"x"}"#)).unwrap()
+    };
+    assert_eq!(trusted.send(post("text/plain")).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(trusted.send(post("application/json")).await.0, StatusCode::OK);
 
     let untrusted = world(Options { policy: TwoFactor::Off, ..Options::default() }).await;
     assert_eq!(as_user(&untrusted, "alice").await.0, StatusCode::UNAUTHORIZED);
@@ -718,6 +724,10 @@ async fn the_development_auto_login_signs_everyone_in_as_its_user() {
     assert_eq!(w.get("/2fa", &token_for(session_claims("someone-else", 0))).await.0, StatusCode::OK);
     // but a token naming the user must be good for them
     assert_eq!(w.get("/2fa", &token_for(session_claims("ALICE", 7))).await.0, StatusCode::UNAUTHORIZED);
+    // everyone is the user, another site's form too: a change takes JSON
+    assert_eq!(w.post("/app-passwords", json!({ "name": "x" }), "").await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let json = Request::post("/auth/app-passwords").header("Content-Type", "application/json").body(full(r#"{"name":"x"}"#)).unwrap();
+    assert_eq!(w.send(json).await.0, StatusCode::OK);
 }
 
 // ---------------------------------------------------------------- this server's own
@@ -861,7 +871,7 @@ async fn the_password_alone_does_not_set_two_step_verification_up() {
     let left: i64 = w.db().query_row("SELECT count(*) FROM sonus_enrolment_code WHERE user_id = 'id-alice'", [], |r| r.get(0)).unwrap();
     assert_eq!(left, 0, "used up with the confirmation");
     // after an admin's reset (here by hand), the used code enrols nobody again
-    store::disable(&w.store, "id-alice").unwrap();
+    store::disable(&w.store, "id-alice", true).unwrap();
     let (_, _, body) = w.sign_in("alice", "sesame", "").await;
     let again = body["setupToken"].as_str().unwrap().to_string();
     refused(w.post("/2fa/setup", json!({ "token": again, "enrolmentCode": fresh }), "").await, "Invalid enrolment code");
@@ -1110,4 +1120,103 @@ fn the_servers_command_line_makes_an_enrolment_code_for_an_admin_nobody_can_make
     assert!(!store::is_set_up(&db, &root).unwrap());
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- the /auth review (2026-12-21)
+
+/// A session of an account without two-step verification where it is required: one from before the policy, or one
+/// whose second step an admin reset. A session is all it is: no long-lived key, no one else's second step.
+#[tokio::test]
+async fn review_a_session_without_a_second_step_where_one_is_required_makes_no_key_and_resets_nobody() {
+    let w = world(Options::default()).await;
+    let (_, _, alices) = w.set_up("alice", "sesame").await;
+    // root's session from before the policy: root has no second step
+    let epoch: i64 = w.db().query_row("SELECT token_epoch FROM user WHERE id = 'id-root'", [], |r| r.get(0)).unwrap();
+    let root = token_for(session_claims("root", epoch));
+    let (status, _, body) = w.post("/app-passwords", json!({ "name": "x" }), &root).await;
+    assert!(status != StatusCode::OK && body.get("password").is_none(), "an app password from a session alone: {status} {body}");
+    let code = w.post("/device/start", json!({ "client": "Sonus", "device": "Phone" }), "").await.2["userCode"].as_str().unwrap().to_string();
+    let (status, _, body) = w.post(&format!("/device/{code}/approve"), json!({}), &root).await;
+    assert_ne!(status, StatusCode::NO_CONTENT, "an API key from a session alone: {body}");
+    let (status, _, body) = w.post("/2fa/users/id-alice/reset", json!({}), &root).await;
+    assert!(status != StatusCode::OK && body.get("enrolmentCode").is_none(), "someone else's second step reset by a session alone: {status} {body}");
+    assert_eq!(w.sign_in("alice", "sesame", &alices[0]).await.0, StatusCode::OK, "alice's second step is still there");
+    // root's own way back: an enrolment code of their own, with their password
+    let (status, _, body) = w.post("/2fa/users/id-root/enrolment-code", json!({ "password": "toor" }), &root).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["enrolmentCode"].is_string());
+}
+
+/// An admin's reset of someone's second step (a lost phone) ends that account's sessions: the phone's among them.
+#[tokio::test]
+async fn review_a_reset_ends_the_sessions_of_the_one_reset() {
+    let w = world(Options::default()).await;
+    let (_, alice, _) = w.set_up("alice", "sesame").await;
+    let (secret, root, _) = w.set_up("root", "toor").await;
+    away_from_a_step_boundary().await;
+    let (status, _, body) = w.post("/2fa/users/id-alice/reset", json!({ "code": totp::code(&secret, now()).unwrap() }), &root).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = w.post("/app-passwords", json!({ "name": "thief" }), &alice).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "the lost phone's session goes on after the reset: {body}");
+    assert_eq!(w.get("/2fa", &root).await.0, StatusCode::OK, "the admin's own session stays");
+}
+
+/// Wrong codes at the confirmation of a new authenticator count with every other wrong code of the account.
+#[tokio::test]
+async fn review_wrong_codes_at_the_confirmation_count_for_the_account() {
+    let w = world(Options::default()).await;
+    let (secret, session, _) = w.set_up("alice", "sesame").await;
+    let begun = w.post("/2fa/setup", json!({ "token": session, "code": next_code(&secret) }), "").await.2;
+    let fresh = begun["secret"].as_str().unwrap_or_else(|| panic!("no replacement begun: {begun}")).to_string();
+    for _ in 0..10 {
+        let (status, _, body) = w.post("/2fa/confirm", json!({ "token": session, "code": "000000" }), "").await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+    }
+    let (status, _, body) = w.post("/2fa/confirm", json!({ "token": session, "code": totp::code(&fresh, now()).unwrap() }), "").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "the eleventh guess is still looked at: {body}");
+}
+
+/// A page on another site cannot start a browser sign-in in a visitor's browser (it would read the codes and send
+/// the visitor to the real approval page, which then shows the visitor's own address). An app, which sends no
+/// Origin, and this server's own web client can.
+#[tokio::test]
+async fn review_a_page_elsewhere_starts_no_browser_sign_in() {
+    let w = world(Options::default()).await;
+    let start = |headers: &[(&str, &str)]| {
+        let mut request = Request::post("/auth/device/start").header("Host", "music.example");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.body(full(r#"{"client":"Sonus","device":"iPhone"}"#)).unwrap()
+    };
+    let (status, _, body) = w.send(start(&[("Origin", "https://evil.example"), ("Sec-Fetch-Site", "cross-site"), ("Content-Type", "text/plain")])).await;
+    assert!(status != StatusCode::OK && body.get("deviceCode").is_none(), "started from another site: {status} {body}");
+    let (status, _, body) = w.send(start(&[("Origin", "https://evil.example"), ("Content-Type", "text/plain")])).await;
+    assert!(status != StatusCode::OK && body.get("deviceCode").is_none(), "started from another site (no Sec-Fetch-Site): {status} {body}");
+    assert_eq!(w.send(start(&[])).await.0, StatusCode::OK, "an app");
+    assert_eq!(w.send(start(&[("Origin", "https://music.example"), ("Sec-Fetch-Site", "same-origin")])).await.0, StatusCode::OK, "the web client here");
+}
+
+/// The signed-in routes take the session token from `X-ND-Authorization` only: a cross-site form cannot send it.
+/// (Signed in without a token, by auto-login or a proxy's user, a change takes a JSON body: see those tests.)
+#[tokio::test]
+async fn review_signed_in_routes_take_the_header_token_and_json_only() {
+    let w = world(Options { policy: TwoFactor::Off, ..Options::default() }).await;
+    let token = w.sign_in("alice", "sesame", "").await.2["token"].as_str().unwrap().to_string();
+    let by_cookie = Request::post("/auth/app-passwords")
+        .header("Cookie", format!("jwt={token}"))
+        .header("Content-Type", "text/plain")
+        .body(full(r#"{"name":"x"}"#))
+        .unwrap();
+    let (status, _, body) = w.send(by_cookie).await;
+    assert!(status != StatusCode::OK && body.get("password").is_none(), "an app password through a cookie: {status} {body}");
+    let by_query = Request::post(format!("/auth/app-passwords?jwt={token}")).body(full(r#"{"name":"x"}"#)).unwrap();
+    assert_ne!(w.send(by_query).await.0, StatusCode::OK, "an app password through ?jwt=");
+    // with the header, the body's type does not matter: another site's page cannot send the header without the token
+    let as_json = Request::post("/auth/app-passwords")
+        .header("X-ND-Authorization", format!("Bearer {token}"))
+        .header("Content-Type", "application/json")
+        .body(full(r#"{"name":"x"}"#))
+        .unwrap();
+    assert_eq!(w.send(as_json).await.0, StatusCode::OK, "the web client's own request");
 }

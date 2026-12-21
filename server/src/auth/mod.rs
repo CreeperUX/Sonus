@@ -42,7 +42,6 @@ use crate::db::Db;
 use crate::gateway::Body;
 use crate::jwt::{self, Claims, Signer};
 use crate::secrets::{self, Keys};
-use crate::subsonic::params::Params;
 use crate::subsonic::respond::navidrome_headers;
 use crate::{gotime, id};
 use device::DeviceLogins;
@@ -178,6 +177,20 @@ impl Route {
         matches!(self, Route::Login | Route::Setup | Route::Confirm | Route::RecoveryCodes | Route::Disable | Route::DeviceStart | Route::DeviceRevoke)
     }
 
+    /// The signed-in routes that change something with a POST (a method a form on another site can use).
+    fn posts(&self) -> bool {
+        matches!(
+            self,
+            Route::RecoveryCodes
+                | Route::Disable
+                | Route::AppPasswordCreate
+                | Route::UserReset(_)
+                | Route::UserEnrolmentCode(_)
+                | Route::DeviceApprove(_)
+                | Route::DeviceDeny(_)
+        )
+    }
+
     /// The routes behind Navidrome's `Authenticator`: a session, or a trusted proxy's user.
     fn signed_in(&self) -> bool {
         !matches!(self, Route::Login | Route::CreateAdmin | Route::Setup | Route::Confirm | Route::DeviceStart | Route::DevicePoll | Route::DeviceRevoke)
@@ -266,6 +279,12 @@ fn two_factor(step: &str, message: &str) -> Reply {
     Reply { status: StatusCode::UNAUTHORIZED, body: Some(json!({ "error": message, "twoFactor": step })) }
 }
 
+/// What the management API answers an account without two-step verification where it is required
+/// (`admin::own_code_err`): the same words here.
+fn set_up_first() -> Reply {
+    Reply { status: StatusCode::FORBIDDEN, body: Some(json!({ "error": SET_UP_FIRST, "code": "two_factor_setup_required" })) }
+}
+
 const NOT_AUTHENTICATED: &str = "Not authenticated";
 const BAD_PAYLOAD: &str = "invalid request payload";
 const INVALID_CODE: &str = "Invalid verification code";
@@ -274,16 +293,21 @@ const UNKNOWN_ERROR: &str = "Unknown error authenticating user. Please try again
 const SET_UP_FIRST: &str = "Two-step verification must be set up";
 const OWN_PASSWORD_REQUIRED: &str = "Your password is required for your own two-step verification";
 const WRONG_PASSWORD: &str = "Wrong password";
+const FROM_ANOTHER_SITE: &str = "Not from a page on another site";
 const TOO_MANY_TRIES: &str = "Too many wrong passwords or codes; try again later";
 
 /// The parts of a request the handlers need, owned: they run on a blocking thread.
 struct Sent {
-    /// `X-ND-Authorization: Bearer <token>`.
+    /// `X-ND-Authorization: Bearer <token>`: the only place a session token is read from here. Navidrome's verifier
+    /// also looks at a `jwt` cookie and the `jwt` query parameter; a browser sends a cookie along with a form another
+    /// site posts, and nothing sets one or sends `?jwt=` to these routes (the review of 2026-12-21).
     bearer: String,
-    /// The `jwt` cookie, then the `jwt` query parameter: where Navidrome's verifier looks next.
-    cookie: String,
-    query: String,
     proxy_user: Option<String>,
+    /// `Content-Type: application/json` (no parameter but `charset=utf-8`): a form another site posts cannot say so
+    /// without a CORS preflight, which refuses credentials.
+    json: bool,
+    /// The browser says another site's page sent it (`Sec-Fetch-Site`, else an `Origin` that is not this host).
+    elsewhere: bool,
     /// The address rate limits count for.
     address: String,
     /// The address as it is shown to a person.
@@ -349,19 +373,37 @@ fn bearer(headers: &HeaderMap) -> String {
     if value.len() > 7 && value[..6].eq_ignore_ascii_case(b"BEARER") { String::from_utf8_lossy(&value[7..]).into_owned() } else { String::new() }
 }
 
-/// The value of the first cookie named `name` (Go's `Request.Cookie`).
-fn cookie(headers: &HeaderMap, name: &str) -> String {
-    for value in headers.get_all(header::COOKIE) {
-        let Ok(value) = value.to_str() else { continue };
-        for pair in value.split(';') {
-            if let Some((key, value)) = pair.trim().split_once('=') {
-                if key == name {
-                    return value.trim_matches('"').to_string();
-                }
-            }
-        }
+/// `Content-Type: application/json`, with no parameter but `charset=utf-8` (as the management API asks).
+fn json_content_type(headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else { return false };
+    let mut parts = value.split(';').map(str::trim);
+    if !parts.next().is_some_and(|media| media.eq_ignore_ascii_case("application/json")) {
+        return false;
     }
-    String::new()
+    parts.all(|param| param.is_empty() || param.replace(' ', "").eq_ignore_ascii_case("charset=utf-8"))
+}
+
+/// Whether a browser says a page on another site sent the request: `Sec-Fetch-Site` other than `same-origin` or
+/// `none` (`same-site` too: a sibling host is not this server); without it, an `Origin` whose host is not the
+/// request's `Host` (`null` included). Apps send neither.
+fn from_another_site(headers: &HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        let site = site.to_str().unwrap_or("");
+        return !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"));
+    }
+    let Some(origin) = headers.get(header::ORIGIN) else { return false };
+    let origin = origin.to_str().unwrap_or("");
+    let Some((scheme, host)) = origin.split_once("://") else { return true };
+    let host_header = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    let plain = |host: &str| {
+        let host = host.trim_end_matches('/').to_ascii_lowercase();
+        match scheme.to_ascii_lowercase().as_str() {
+            "https" => host.strip_suffix(":443").map(str::to_string).unwrap_or(host),
+            "http" => host.strip_suffix(":80").map(str::to_string).unwrap_or(host),
+            _ => host,
+        }
+    };
+    host_header.is_empty() || plain(host) != plain(host_header)
 }
 
 impl Auth {
@@ -394,12 +436,11 @@ impl Auth {
         // nor does it wait for one that does not come
         let read = tokio::time::timeout(BODY_WITHIN, Limited::new(body, MAX_BODY_BYTES).collect()).await;
         let body = read.ok().and_then(|read| read.ok()).map(|read| read.to_bytes());
-        let query = request.query.and_then(|q| Params::parse(q.as_bytes(), None)).map(|p| String::from_utf8_lossy(p.get("jwt")).into_owned());
         let sent = Sent {
             bearer: bearer(request.headers),
-            cookie: cookie(request.headers, "jwt"),
-            query: query.unwrap_or_default(),
             proxy_user: request.proxy_user.map(|name| String::from_utf8_lossy(name).into_owned()),
+            json: json_content_type(request.headers),
+            elsewhere: from_another_site(request.headers),
             address: crate::subsonic::limiter_address(request.client),
             client: request.client.to_string(),
             body,
@@ -417,7 +458,12 @@ impl Auth {
         // the sign-in comes before the rate limit, as Navidrome's Authenticator comes before its limiter
         let user = if found.signed_in() {
             match self.authenticate(sent) {
-                Some(user) => Some(user),
+                // a user named by a trusted proxy or by auto-login rides along with whatever the browser sends, a
+                // form another site posts included: a change then takes a JSON body, which such a form cannot have
+                Some((_, false)) if found.posts() && !sent.json => {
+                    return (fail(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json"), None);
+                }
+                Some((user, _)) => Some(user),
                 None => return (fail(StatusCode::UNAUTHORIZED, NOT_AUTHENTICATED), None),
             }
         } else {
@@ -462,11 +508,12 @@ impl Auth {
 
     // ------------------------------------------------------------ who is asking
 
-    /// Navidrome's `Authenticator`: the user a request is signed in as. In its order: the development auto-login, the
-    /// session token (header, cookie, query), a trusted proxy's user header. Then, when the request carries a valid
-    /// token that names this user, the token must still be good for them: not revoked, and for this API.
-    fn authenticate(&self, sent: &Sent) -> Option<User> {
-        let token = [&sent.bearer, &sent.cookie, &sent.query].into_iter().find(|t| !t.is_empty());
+    /// Navidrome's `Authenticator`: the user a request is signed in as, and whether a session token said so. In its
+    /// order: the development auto-login, the session token (the header only: see `Sent::bearer`), a trusted proxy's
+    /// user header. Then, when the request carries a valid token that names this user, the token must still be good
+    /// for them: not revoked, and for this API.
+    fn authenticate(&self, sent: &Sent) -> Option<(User, bool)> {
+        let token = Some(&sent.bearer).filter(|t| !t.is_empty());
         let claims = token.and_then(|token| self.signer.verify(token, Utc::now().timestamp()).ok());
         let from_token = claims.as_ref().map(|c| c.subject.as_str()).filter(|name| !name.is_empty());
         let username = if !self.auto_login.is_empty() { &self.auto_login } else { from_token.or(sent.proxy_user.as_deref().filter(|n| !n.is_empty()))? };
@@ -493,7 +540,8 @@ impl Auth {
                 }
             }
         }
-        Some(user)
+        let by_token = self.auto_login.is_empty() && from_token.is_some();
+        Some((user, by_token))
     }
 
     /// The fork's `userForSetup`: the user a setup token (or a session token) names; and whether the token is the
@@ -761,6 +809,10 @@ impl Auth {
     /// Err: the answer.
     fn own_code(&self, user: &User, code: &str) -> Result<(), Reply> {
         match self.two_factor_enabled(user) {
+            // a session of an account without two-step verification where it is required: from before the policy, or
+            // from before a reset. It is a session and no more: no long-lived key, nobody else's second step (as
+            // `check_own_code`; the review of 2026-12-21). An admin's own way back takes the password (`own_password`).
+            Ok(false) if self.policy == TwoFactor::Required => Err(set_up_first()),
             Ok(false) => Ok(()),
             Ok(true) if code.is_empty() => Err(two_factor("code", CODE_REQUIRED)),
             Ok(true) => match self.check_code(user, code) {
@@ -781,6 +833,15 @@ impl Auth {
     /// The enrolment code a first set-up must carry: Ok(None) when this set-up needs none, Ok(Some) the code that
     /// checked out, Err the answer. None is needed when the policy is not `required` (whoever is signed in turns
     /// two-step verification on for themselves), and for the first admin, by the token `createAdmin` answered.
+    /// `own_code`, but for an admin's own way back to two-step verification: their own enrolment code, or a reset of
+    /// their own, asked by an admin who has none, whose password was checked already (`own_password`).
+    fn own_code_or_way_back(&self, admin: &User, own: bool, code: &str) -> Result<(), Reply> {
+        if own && matches!(self.two_factor_enabled(admin), Ok(false)) {
+            return Ok(());
+        }
+        self.own_code(admin, code)
+    }
+
     fn enrolment(&self, user: &User, first_admin: bool, code: String) -> Result<Option<String>, Reply> {
         if self.policy != TwoFactor::Required || first_admin {
             return Ok(None);
@@ -799,6 +860,10 @@ impl Auth {
     }
 
     fn create_admin(&self, sent: &Sent) -> Reply {
+        // a page anyone on the network opens could otherwise make the first admin of a new server and keep it
+        if sent.elsewhere {
+            return fail(StatusCode::FORBIDDEN, FROM_ANOTHER_SITE);
+        }
         let Some(data) = sent.string_map() else { return fail(StatusCode::UNPROCESSABLE_ENTITY, BAD_PAYLOAD) };
         let (username, password) = (text(&data, "username"), text(&data, "password"));
         match store::create_first_admin(&self.db, &self.keys, username, password) {
@@ -879,12 +944,26 @@ impl Auth {
             },
             Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
-        let codes = match store::confirm_setup(&self.db, &self.keys, &user.id, &code, enrolment.as_deref(), Utc::now()) {
-            Ok(codes) => codes,
-            Err(store::ConfirmError::InvalidCode) => return two_factor("setup", INVALID_CODE),
-            Err(store::ConfirmError::InvalidEnrolment) => return two_factor("enrolment", "Invalid enrolment code"),
-            Err(store::ConfirmError::NoSetup) => return fail(StatusCode::CONFLICT, "No two-step verification being set up"),
-            Err(store::ConfirmError::Store(e)) => {
+        // a wrong code counts with the account's other wrong codes: a stolen session could otherwise guess at the
+        // replacement a user began and left (the review of 2026-12-21)
+        let mut confirmed = None;
+        let checked = self.counted(&user.id, &user, "verification", || {
+            let result = store::confirm_setup(&self.db, &self.keys, &user.id, &code, enrolment.as_deref(), Utc::now());
+            let right = !matches!(result, Err(store::ConfirmError::InvalidCode));
+            confirmed = Some(result);
+            Ok(right)
+        });
+        let codes = match confirmed {
+            // not looked at, or wrong and the last one allowed
+            None => return fail(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_CODES),
+            Some(Err(store::ConfirmError::InvalidCode)) if matches!(checked, Code::Refused) => {
+                return fail(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_CODES);
+            }
+            Some(Ok(codes)) => codes,
+            Some(Err(store::ConfirmError::InvalidCode)) => return two_factor("setup", INVALID_CODE),
+            Some(Err(store::ConfirmError::InvalidEnrolment)) => return two_factor("enrolment", "Invalid enrolment code"),
+            Some(Err(store::ConfirmError::NoSetup)) => return fail(StatusCode::CONFLICT, "No two-step verification being set up"),
+            Some(Err(store::ConfirmError::Store(e))) => {
                 error!(user = %user.user_name, error = %e, "two-step verification: could not confirm the setup");
                 return fail(StatusCode::INTERNAL_SERVER_ERROR, "Could not confirm the setup");
             }
@@ -943,7 +1022,7 @@ impl Auth {
         if self.policy == TwoFactor::Required {
             return fail(StatusCode::FORBIDDEN, "Two-step verification is required on this server");
         }
-        self.with_code(user, sent, |auth, user| match store::disable(&auth.db, &user.id) {
+        self.with_code(user, sent, |auth, user| match store::disable(&auth.db, &user.id, false) {
             Ok(()) => {
                 info!(username = %user.user_name, "two-step verification turned off");
                 no_content()
@@ -1002,15 +1081,18 @@ impl Auth {
     fn user_reset(&self, admin: &User, user_id: &str, sent: &Sent) -> Reply {
         let Some(code) = sent.code() else { return fail(StatusCode::UNPROCESSABLE_ENTITY, BAD_PAYLOAD) };
         // one's own: the password first, so that a wrong one spends no code
-        if user_id == admin.id {
+        let own = user_id == admin.id;
+        if own {
             if let Err(reply) = self.own_password(admin, sent) {
                 return reply;
             }
         }
-        if let Err(reply) = self.own_code(admin, &code) {
+        if let Err(reply) = self.own_code_or_way_back(admin, own, &code) {
             return reply;
         }
-        if let Err(e) = store::disable(&self.db, user_id) {
+        // someone else's (a lost phone): their sessions end with it, the lost phone's among them. One's own: the
+        // session that asked goes on, to set it up again
+        if let Err(e) = store::disable(&self.db, user_id, !own) {
             return fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
         warn!(admin = %admin.user_name, user_id, "two-step verification reset by an admin");
@@ -1043,7 +1125,7 @@ impl Auth {
                 return reply;
             }
         }
-        if let Err(reply) = self.own_code(admin, &code) {
+        if let Err(reply) = self.own_code_or_way_back(admin, user_id == admin.id, &code) {
             return reply;
         }
         match self.issue_enrolment_code(admin, user_id) {
@@ -1070,6 +1152,12 @@ impl Auth {
     // ------------------------------------------------------------ the browser sign-in for apps
 
     fn device_start(&self, sent: &Sent) -> Reply {
+        // a page on another site would start it in its visitor's browser, read the codes, and send the visitor to the
+        // real approval page, which then shows the visitor's own address (the review of 2026-12-21). Apps send no
+        // Origin; this server's own web client is this site
+        if sent.elsewhere {
+            return fail(StatusCode::FORBIDDEN, FROM_ANOTHER_SITE);
+        }
         let Some([client, device]) = sent.fields(["client", "device"]) else { return fail(StatusCode::UNPROCESSABLE_ENTITY, BAD_PAYLOAD) };
         match self.devices.start(&client, &device, &sent.address, &sent.client) {
             Ok(started) => ok(json!({
@@ -1177,6 +1265,8 @@ impl Auth {
             *response.status_mut() = reply.status;
             if json {
                 response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                // sessions, secrets, recovery codes, app passwords and API keys: never kept on the way
+                response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             }
             navidrome_headers(response.headers_mut(), request, &self.frame_options);
             response
@@ -1300,9 +1390,9 @@ mod tests {
     fn sent(body: &str) -> Sent {
         Sent {
             bearer: String::new(),
-            cookie: String::new(),
-            query: String::new(),
             proxy_user: None,
+            json: true,
+            elsewhere: false,
             address: String::new(),
             client: String::new(),
             body: Some(Bytes::from(body.to_string())),
@@ -1346,11 +1436,40 @@ mod tests {
             assert_eq!(bearer(&headers), "", "{not_one}");
         }
         assert_eq!(bearer(&HeaderMap::new()), "");
+    }
 
-        let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, HeaderValue::from_static("theme=dark; jwt=abc.def; other=1"));
-        assert_eq!(cookie(&headers, "jwt"), "abc.def");
-        assert_eq!(cookie(&headers, "jw"), "");
-        assert_eq!(cookie(&HeaderMap::new(), "jwt"), "");
+    #[test]
+    fn another_site_is_told_by_the_browser_or_the_origin() {
+        let with = |pairs: &[(&'static str, &'static str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.insert(*name, HeaderValue::from_static(value));
+            }
+            from_another_site(&headers)
+        };
+        assert!(!with(&[]), "an app");
+        assert!(!with(&[("sec-fetch-site", "same-origin"), ("origin", "https://elsewhere.example")]), "the browser's word first");
+        assert!(!with(&[("sec-fetch-site", "none")]));
+        assert!(with(&[("sec-fetch-site", "cross-site")]));
+        assert!(with(&[("sec-fetch-site", "same-site")]), "a sibling host is not this server");
+        assert!(!with(&[("origin", "https://music.example"), ("host", "music.example")]));
+        assert!(!with(&[("origin", "https://Music.example:443"), ("host", "music.example")]));
+        assert!(!with(&[("origin", "http://10.0.0.2:4533"), ("host", "10.0.0.2:4533")]));
+        assert!(with(&[("origin", "https://evil.example"), ("host", "music.example")]));
+        assert!(with(&[("origin", "null"), ("host", "music.example")]));
+        assert!(with(&[("origin", "https://music.example")]), "no host to compare with");
+        assert!(with(&[("origin", "https://music.example:8443"), ("host", "music.example")]));
+    }
+
+    #[test]
+    fn json_is_json_with_utf_8_at_most() {
+        let with = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(value));
+            json_content_type(&headers)
+        };
+        assert!(with("application/json") && with("Application/JSON; charset=UTF-8") && with("application/json;"));
+        assert!(!with("text/plain") && !with("application/json; charset=latin1") && !with("application/x-www-form-urlencoded"));
+        assert!(!json_content_type(&HeaderMap::new()));
     }
 }

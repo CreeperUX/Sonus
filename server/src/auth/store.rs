@@ -280,20 +280,26 @@ pub fn new_recovery_codes(db: &Db, user_id: &str) -> Result<Vec<String>, StoreEr
 
 /// Ends the user's sessions, as a new password does (Navidrome and this server refuse a token from an earlier
 /// epoch). When two-step verification is turned on: a session opened before, with the password alone, would
-/// otherwise go on, and be renewed for as long as it is used. (Turning it off, or an admin's reset, ends none: those
-/// sessions were opened with a code, and after a reset the next set-up ends them.)
+/// otherwise go on, and be renewed for as long as it is used. An admin's reset of someone else's ends theirs too: it
+/// is for a lost phone, whose session would otherwise go on. (Turning one's own off ends none: those sessions were
+/// opened with a code.)
 fn end_sessions(tx: &Transaction<'_>, user_id: &str) -> rusqlite::Result<()> {
     tx.execute("UPDATE user SET token_epoch = token_epoch + 1 WHERE id = ?1", [user_id]).map(|_| ())
 }
 
 /// Removes the user's two-step verification and recovery codes (their app passwords stay). With the policy
-/// `required` they are asked to set it up again at the next sign-in: an admin's reset for a lost phone.
-pub fn disable(db: &Db, user_id: &str) -> Result<(), DbError> {
+/// `required` they are asked to set it up again at the next sign-in: an admin's reset for a lost phone, which also
+/// ends their sessions (`ending_sessions`).
+pub fn disable(db: &Db, user_id: &str, ending_sessions: bool) -> Result<(), DbError> {
     let id = user_id.to_string();
     db.write_blocking(move |tx| {
         tx.execute("DELETE FROM sonus_two_factor WHERE user_id = ?1", [&id])?;
         tx.execute("DELETE FROM sonus_enrolment_code WHERE user_id = ?1", [&id])?;
-        tx.execute("DELETE FROM sonus_recovery_code WHERE user_id = ?1", [&id]).map(|_| ())
+        tx.execute("DELETE FROM sonus_recovery_code WHERE user_id = ?1", [&id])?;
+        if ending_sessions {
+            end_sessions(tx, &id)?;
+        }
+        Ok(())
     })
 }
 

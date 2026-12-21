@@ -1091,7 +1091,7 @@ async fn under_required_an_admin_without_two_step_verification_is_refused_the_da
     let (status, _, body) = w.send(own_code(r#"{"password":"toor"}"#)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["enrolmentCode"].is_string(), "{body}");
-    // for someone else, as before: the admin's code, which an admin without two-step verification is not asked for
+    // for someone else: refused, as here (the /auth review of 2026-12-21; before, such an admin was asked for no code)
     let req = Request::builder()
         .method(Method::POST)
         .uri("/auth/2fa/users/id-alice/enrolment-code")
@@ -1099,7 +1099,8 @@ async fn under_required_an_admin_without_two_step_verification_is_refused_the_da
         .header("X-ND-Authorization", format!("Bearer {root}"))
         .body(full(""))
         .unwrap();
-    assert_eq!(w.send(req).await.0, StatusCode::OK);
+    let (status, _, answer) = w.send(req).await;
+    assert_eq!((status, answer["code"].as_str()), (StatusCode::FORBIDDEN, Some("two_factor_setup_required")), "{answer}");
 }
 
 #[tokio::test]
