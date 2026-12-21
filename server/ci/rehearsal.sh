@@ -49,6 +49,10 @@ TOKEN=$(printf '%ssalt99' "$PASS" | md5sum | cut -d' ' -f1)
 rest() { $C -sf -G "$URL/rest/$1" -d u=ciadmin -d "t=$TOKEN" -d s=salt99 -d v=1.16.1 -d c=ci -d f=json "${@:2}"; }
 said_ok() { jq -e '.["subsonic-response"].status == "ok"' >/dev/null; }
 for _ in $(seq 1 60); do rest getOpenSubsonicExtensions 2>/dev/null | said_ok && break; sleep 1; done
+# Navidrome's own first scan, two seconds after it starts: were it stopped before, the next start would scan in full
+scanned() { docker logs "$PROD" 2>&1 | grep -c 'msg="Scan completed"' >/dev/null; }
+for _ in $(seq 1 60); do scanned && break; sleep 1; done
+scanned
 rest startScan -d fullScan=true | said_ok
 for _ in $(seq 1 60); do
   SONGS=$(rest search3 -d query= -d songCount=20 -d albumCount=0 -d artistCount=0 || echo '{}')
@@ -81,8 +85,9 @@ SQL
 # from here on two-step verification is required, as it is by default
 docker rm "$PROD" >/dev/null
 production
-for _ in $(seq 1 90); do docker logs "$PROD" 2>&1 | grep -q 'Scan completed' && break; sleep 1; done
-docker logs "$PROD" 2>&1 | grep -q 'Scan completed'
+for _ in $(seq 1 90); do scanned && break; sleep 1; done
+scanned
+if docker logs "$PROD" 2>&1 | grep -c 'Full scan required' >/dev/null; then echo "the server scanned in full: the old ids are gone"; exit 1; fi
 sleep 2
 data_state() { sudo sqlite3 -readonly "$WORK/appdata/navidrome/navidrome.db" "SELECT count(*), sum(starred), sum(rating), sum(play_count) FROM annotation; SELECT count(*) FROM album; SELECT count(*) FROM playlist_tracks;"; ls -A "$WORK/appdata"; }
 BEFORE=$(data_state)
@@ -126,7 +131,7 @@ refused 'sets ND_CONFIGFILE' -e ND_CONFIGFILE=/etc/nd.toml
 # interrupted twice while it runs, it still removes its folder, containers and network
 docker rm -f "$PROD" >/dev/null
 production
-for _ in $(seq 1 90); do docker logs "$PROD" 2>&1 | grep -c 'Scan completed' >/dev/null && break; sleep 1; done
+for _ in $(seq 1 90); do scanned && break; sleep 1; done
 sudo env IMAGE="$IMAGE" CONTAINER="$PROD" bash "$ROOT/tools/scanner/nas-7g-rehearsal.sh" > "$WORK/interrupted.txt" 2>&1 &
 for _ in $(seq 1 120); do docker ps -q --filter label=sonus-7g --filter name=-on | grep -c . >/dev/null && break; sleep 0.5; done
 PID=$(pgrep -f 'bash .*nas-7g-rehearsal.sh' | while read -r p; do [ "$(ps -o comm= -p "$p")" = bash ] && echo "$p"; done | head -1)
