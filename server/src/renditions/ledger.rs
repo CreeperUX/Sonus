@@ -2,6 +2,7 @@
 //! Navidrome's database (`db.rs`). Deleting this database and the renditions folder simply triggers regeneration while
 //! the server continues streaming originals in the meantime (`docs/streaming-renditions.md`, section 4).
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -103,10 +104,32 @@ pub enum Change {
 /// Reconciliation change for `sonus_track_loudness`.
 #[derive(Clone, Debug)]
 pub enum LoudnessChange {
-    Add { song_id: String, version: String, album_id: String, duration: f64 },
-    Keep { song_id: String, version: String, state: State },
-    Gone { song_id: String, version: String, since: i64 },
-    Forget { song_id: String, version: String },
+    Add {
+        song_id: String,
+        version: String,
+        album_id: String,
+        duration: f64,
+    },
+    Keep {
+        song_id: String,
+        version: String,
+        state: State,
+    },
+    /// The song is in another album now (its file is the same).
+    Album {
+        song_id: String,
+        version: String,
+        album_id: String,
+    },
+    Gone {
+        song_id: String,
+        version: String,
+        since: i64,
+    },
+    Forget {
+        song_id: String,
+        version: String,
+    },
 }
 
 /// An untracked rendition-shaped file on disk waiting out the 7-day grace window before deletion.
@@ -484,7 +507,13 @@ impl Ledger {
     }
 
     pub fn apply_loudness(&self, changes: &[LoudnessChange]) -> Result<(), String> {
-        if changes.is_empty() {
+        self.apply_loudness_with_albums(changes, &BTreeSet::new(), 0)
+    }
+
+    /// `apply_loudness`, and the loudness of `albums` worked out again from the tracks they then have, all or nothing:
+    /// a song's new album without its loudness would never be noticed again.
+    pub fn apply_loudness_with_albums(&self, changes: &[LoudnessChange], albums: &BTreeSet<String>, now: i64) -> Result<(), String> {
+        if changes.is_empty() && albums.is_empty() {
             return Ok(());
         }
         self.with(|conn| {
@@ -507,6 +536,10 @@ impl Ledger {
                             params![song_id, version, state.as_str()],
                         )?;
                     }
+                    LoudnessChange::Album { song_id, version, album_id } => {
+                        tx.execute("UPDATE sonus_track_loudness SET album_id = ?3 WHERE song_id = ?1 AND version = ?2", params![song_id, version, album_id])?;
+                        tx.execute("UPDATE sonus_rendition SET album_id = ?3 WHERE song_id = ?1 AND version = ?2", params![song_id, version, album_id])?;
+                    }
                     LoudnessChange::Gone { song_id, version, since } => {
                         tx.execute(
                             "UPDATE sonus_track_loudness SET state = 'deleting', gone_since = coalesce(gone_since, ?3)
@@ -521,6 +554,9 @@ impl Ledger {
                         )?;
                     }
                 }
+            }
+            for album_id in albums.iter().filter(|a| !a.is_empty()) {
+                recompute_album_loudness(&tx, album_id, now)?;
             }
             tx.commit()
         })
