@@ -165,7 +165,12 @@ test -n "$HAS_LOUD"
 
 # The database this image's Navidrome made is the baseline this server knows (src/schema, docs/scanner.md 5.4), read
 # beside the running server
-docker exec "$CID" /app/sonus-server schema-check | tee "$WORK/schema.txt"
+for i in 1 2 3 4 5; do
+  # (its snapshot of a database in use gives up when the server writes just then)
+  if docker exec "$CID" /app/sonus-server schema-check > "$WORK/schema.txt" 2>&1; then break; fi
+  sleep 2
+done
+cat "$WORK/schema.txt"
 grep -q "the same as the frozen Navidrome makes it" "$WORK/schema.txt"
 grep -q "Navidrome's (not taken over)" "$WORK/schema.txt"
 

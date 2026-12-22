@@ -134,8 +134,10 @@ code 1, Navidrome stopped first) when it is not the one it knows:
 
 One check comes before Navidrome is started: a database whose structure a newer Sonus server, one without Navidrome, has
 changed (`src/schema`, `docs/scanner.md` §5.4). Navidrome would not notice and write into it, so the server stops at once
-(exit code 1); go back to that server, or to the backup it made before the change. `sonus-server schema-check`, which only
-reads, says whose the structure is and whether it is what the frozen Navidrome makes:
+(exit code 1), as it does when another program keeps the database locked. Go back to that server; or, with the server
+stopped, delete `navidrome.db-wal` and `navidrome.db-shm` and put the backup it made before the change
+(`navidrome.db.before-structure-…`) in the place of `navidrome.db`. `sonus-server schema-check`, which only reads, says
+whose the structure is and whether it is what the frozen Navidrome makes:
 
 ```sh
 docker exec <container> /app/sonus-server schema-check

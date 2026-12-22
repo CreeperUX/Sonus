@@ -25,7 +25,7 @@ impl Drop for Dir {
     }
 }
 
-/// A database as Navidrome leaves it: the baseline, goose's record, one library. Not taken over.
+/// A database as Navidrome leaves it, not taken over; made here (`tests/schema.rs` has ones Navidrome itself made).
 fn navidromes(path: &Path) -> Connection {
     create(path, "/music").unwrap();
     let conn = Connection::open(path).unwrap();
@@ -77,13 +77,30 @@ fn a_new_database_is_the_baseline_and_one_this_server_opens() {
         "mp3192,opus128,aac256,flac0224"
     );
     drop(conn);
-    // never over a file, nor beside what is left of one
+    // never over a database, nor beside what is left of one
+    let before = std::fs::read(dir.db()).unwrap();
     let err = create(&dir.db(), "/other").unwrap_err();
     assert!(err.contains("exists"), "{err}");
+    assert!(std::fs::read(dir.db()).unwrap() == before);
     std::fs::write(dir.0.join("other.db-wal"), b"").unwrap();
-    assert!(create(&dir.0.join("other.db"), "/other").unwrap_err().contains("other.db-wal exists"));
+    assert!(create(&dir.0.join("other.db"), "/other").unwrap_err().contains("other.db-wal is there without its database"));
+    std::fs::write(dir.0.join("notes.db"), b"not a database at all, but somebody's file").unwrap();
+    assert!(create(&dir.0.join("notes.db"), "/music").is_err());
+    assert_eq!(std::fs::read(dir.0.join("notes.db")).unwrap(), b"not a database at all, but somebody's file");
     assert!(create(&dir.0.join("no-such-folder/x.db"), "/music").is_err());
-    assert_eq!(dir.files(), ["navidrome.db", "other.db-wal"], "a failed one leaves nothing");
+    assert_eq!(dir.files(), ["navidrome.db", "notes.db", "other.db-wal"]);
+}
+
+#[test]
+fn a_new_database_is_whole_or_not_there() {
+    let dir = Dir::new("create-again");
+    // a try that ended halfway: what it wrote is undone, and the next one makes the database
+    let half = Connection::open(dir.db()).unwrap();
+    half.execute_batch("BEGIN; CREATE TABLE library (id INTEGER)").unwrap();
+    drop(half);
+    create(&dir.db(), "/music").unwrap();
+    let conn = Connection::open(dir.db()).unwrap();
+    assert_eq!(differences(&conn).unwrap(), Vec::<String>::new());
 }
 
 #[test]
@@ -107,9 +124,9 @@ fn a_structure_is_compared_statement_by_statement() {
     differs("DROP TRIGGER album_fts_au", &["the trigger album_fts_au is missing"]);
     differs("ALTER TABLE player ADD COLUMN extra TEXT", &["the table player is made differently"]);
     differs("DROP INDEX album_name; CREATE INDEX album_name ON album (name COLLATE NOCASE)", &["the index album_name is made differently"]);
-    differs("CREATE TABLE theirs (a)", &["the table theirs is not Navidrome's"]);
-    differs("CREATE INDEX sonus_mine ON album (name)", &["the index sonus_mine is not Navidrome's"]);
-    differs("CREATE TRIGGER sonus_t AFTER DELETE ON album BEGIN SELECT 1; END", &["the trigger sonus_t is not Navidrome's"]);
+    differs("CREATE TABLE theirs (a)", &["the table theirs does not belong there"]);
+    differs("CREATE INDEX sonus_mine ON album (name)", &["the index sonus_mine does not belong there"]);
+    differs("CREATE TRIGGER sonus_t AFTER DELETE ON album BEGIN SELECT 1; END", &["the trigger sonus_t does not belong there"]);
     differs("DROP TABLE artist_fts", &["the table artist_fts is missing"]);
     // written otherwise, the same statement
     differs("DROP INDEX album_name; create index\n  \"album_name\" -- by name\n on [album] /* the table */ ( `name` )", &[]);
@@ -146,6 +163,8 @@ fn taking_over_writes_one_row_and_only_into_the_baseline() {
     assert!(!take_over(&mut conn).unwrap(), "once");
     conn.execute_batch("UPDATE sonus_server_schema SET version = 7").unwrap();
     assert!(take_over(&mut conn).unwrap_err().contains("version 7"));
+    conn.execute_batch("UPDATE sonus_server_schema SET version = 0").unwrap();
+    assert!(take_over(&mut conn).unwrap_err().contains("version 0"));
 
     // the parts this server always owned stay as they are
     conn.execute_batch("DELETE FROM sonus_server_schema; INSERT INTO sonus_server_schema VALUES ('connect', 1)").unwrap();
@@ -213,11 +232,123 @@ fn migrations_run_in_order_each_whole_after_a_backup() {
     let was = Connection::open(dir.0.join(&kept[0])).unwrap();
     assert_eq!((version(&was).unwrap(), plays(&was), differences(&was).unwrap()), (Some(BASELINE), 7, Vec::new()));
 
+    // a server that knows more takes an older version as it is: the migrations start from it
+    refuse_newer(&was, &two).unwrap();
+    refuse_newer(&conn, &two).unwrap();
     // done once; a server that knows less refuses the database, by every way in
     assert_eq!(migrate_file(&dir.db(), &two).unwrap(), Vec::<i64>::new());
     assert!(migrate_file(&dir.db(), &two[..1]).unwrap_err().contains("version 3"));
     assert!(check_known(&conn).unwrap_err().contains("version 3"));
     assert!(db::check_schema(&conn).unwrap_err().contains("version 3"));
+    assert!(check_file(&dir.db()).unwrap_err().contains("delete navidrome.db-wal"));
+
+    // the way back the message tells: with the database's leftovers deleted, the backup in its place
+    drop((conn, was));
+    for suffix in SIDECARS {
+        let _ = std::fs::remove_file(beside(&dir.db(), suffix));
+    }
+    std::fs::copy(dir.0.join(&kept[0]), dir.db()).unwrap();
+    check_file(&dir.db()).unwrap();
+    let conn = Connection::open(dir.db()).unwrap();
+    db::check_schema(&conn).unwrap();
+    assert_eq!((version(&conn).unwrap(), plays(&conn)), (Some(BASELINE), 7));
+}
+
+#[test]
+fn nobody_else_has_the_database_open_while_it_changes() {
+    let dir = Dir::new("migrate-alone");
+    let other = with_a_user(&dir.db());
+    other.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(())).unwrap();
+    other.query_row("SELECT count(*) FROM user", [], |r| r.get::<_, i64>(0)).unwrap();
+    let one = [migration(2, "a note for every user", user_anew)];
+    let err = migrate_file(&dir.db(), &one).unwrap_err();
+    assert!(err.contains("open in another program"), "{err}");
+    assert_eq!(version(&other).unwrap(), Some(BASELINE));
+    drop(other);
+    assert_eq!(dir.files(), ["navidrome.db"], "no backup of a database that did not change");
+    // what a try that was cut short left of its backup is written anew
+    std::fs::write(beside(&dir.db(), ".before-structure-1.making"), b"half a backup").unwrap();
+    assert_eq!(migrate_file(&dir.db(), &one).unwrap(), [2]);
+    assert_eq!(dir.files().len(), 2, "{:?}", dir.files());
+    assert!(!dir.files().iter().any(|f| f.ends_with(".making")));
+    Connection::open(dir.db()).unwrap().execute_batch("UPDATE user SET note = 'x'").unwrap(); // and it is free again
+}
+
+#[test]
+fn a_backup_is_kept_only_when_something_changed() {
+    let dir = Dir::new("migrate-backups");
+    drop(with_a_user(&dir.db()));
+    let note = migration(2, "a note for every user", user_anew);
+    let fails = |version| migration(version, "it fails", |tx| tx.execute_batch("INSERT INTO nowhere VALUES (1)"));
+    for _ in 0..3 {
+        assert!(migrate_file(&dir.db(), &[fails(2)]).unwrap_err().contains("nowhere"));
+        assert_eq!(dir.files(), ["navidrome.db"], "started again and again, it leaves no copies");
+    }
+    assert!(migrate_file(&dir.db(), &[note, fails(3)]).is_err());
+    let kept = |dir: &Dir| dir.files().into_iter().filter(|f| f.contains(".before-structure-1-")).count();
+    assert_eq!((version(&Connection::open(dir.db()).unwrap()).unwrap(), kept(&dir)), (Some(2), 1), "version 2 stays, and so does the way back");
+    assert!(migrate_file(&dir.db(), &[note, fails(3)]).is_err());
+    assert_eq!(dir.files().iter().filter(|f| f.contains(".before-structure-")).count(), 1);
+}
+
+/// `artist` made anew with its rows in another order: `keep` its rowids or not, and put its triggers back or not.
+fn artist_anew(tx: &Transaction, keep: bool, triggers: bool) -> rusqlite::Result<()> {
+    let sql: String = tx.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'artist'", [], |r| r.get(0))?;
+    let others: Vec<String> = tx
+        .prepare("SELECT sql FROM sqlite_master WHERE tbl_name = 'artist' AND type <> 'table' AND sql IS NOT NULL")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    tx.execute_batch("ALTER TABLE artist RENAME TO artist_old")?;
+    for name in ["ai", "ad", "au"] {
+        tx.execute_batch(&format!("DROP TRIGGER artist_fts_{name}"))?;
+    }
+    tx.execute_batch(&sql)?;
+    if keep {
+        tx.execute_batch("INSERT INTO artist SELECT * FROM artist_old WHERE 0")?;
+        let columns: String = tx.query_row("SELECT group_concat(name) FROM pragma_table_info('artist')", [], |r| r.get(0))?;
+        tx.execute_batch(&format!("INSERT INTO artist (rowid, {columns}) SELECT rowid, {columns} FROM artist_old"))?;
+    } else {
+        tx.execute_batch("INSERT INTO artist SELECT * FROM artist_old ORDER BY name DESC")?;
+    }
+    tx.execute_batch("DROP TABLE artist_old")?;
+    for sql in others.iter().filter(|sql| triggers || !sql.to_uppercase().starts_with("CREATE TRIGGER")) {
+        tx.execute_batch(sql)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_migration_never_breaks_the_search() {
+    let dir = Dir::new("migrate-search");
+    let mut conn = with_a_user(&dir.db());
+    conn.execute_batch("INSERT INTO artist (id, name) VALUES ('a1', 'Aurora'), ('a2', 'Beacon'), ('a3', 'Cinder')").unwrap();
+    let found = |conn: &Connection, word: &str| {
+        conn.query_row("SELECT group_concat(name) FROM artist WHERE rowid IN (SELECT rowid FROM artist_fts WHERE artist_fts MATCH ?1)", [word], |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(found(&conn, "aurora").as_deref(), Some("Aurora"));
+    for (up, says) in [
+        (migration(2, "no triggers", |tx| artist_anew(tx, true, false)), "the triggers that keep the search index of artist are gone"),
+        (migration(2, "other rowids", |tx| artist_anew(tx, false, true)), "rows of artist have other rowids"),
+        (
+            migration(2, "a row nobody indexed", |tx| {
+                tx.execute_batch("INSERT INTO artist_fts(artist_fts, rowid, name, sort_artist_name, search_normalized) VALUES ('delete', 1, 'Aurora', '', '')")
+            }),
+            "1 rows are not in the search index",
+        ),
+    ] {
+        let err = migrate(&mut conn, &[up]).unwrap_err();
+        assert!(err.contains(says), "{}: {err}", up.name);
+        assert_eq!((version(&conn).unwrap(), found(&conn, "aurora").as_deref()), (Some(BASELINE), Some("Aurora")), "{}", up.name);
+    }
+    // done right, it is kept, and new rows are found too
+    assert_eq!(migrate(&mut conn, &[migration(2, "artist anew", |tx| artist_anew(tx, true, true))]).unwrap(), [2]);
+    conn.execute_batch("INSERT INTO artist (id, name) VALUES ('a4', 'Dune')").unwrap();
+    for name in ["Aurora", "Beacon", "Cinder", "Dune"] {
+        assert_eq!(found(&conn, name).as_deref(), Some(name));
+    }
 }
 
 #[test]
@@ -238,9 +369,21 @@ fn a_migration_that_fails_leaves_the_version_before_it() {
     // rows left pointing at nothing: not kept, unless they were there before
     let lost = migration(3, "forget the users", |tx| tx.execute_batch("DELETE FROM user"));
     let err = migrate(&mut conn, &[note, lost]).unwrap_err();
-    assert!(err.contains("1 rows pointing at nothing"), "{err}");
-    assert_eq!((version(&conn).unwrap(), orphans(&conn).unwrap()), (Some(2), 0));
+    assert!(err.contains("leave 1 rows pointing at nothing"), "{err}");
+    assert_eq!((version(&conn).unwrap(), Links::of(&conn).unwrap().orphans.len()), (Some(2), 0));
     conn.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM user").unwrap();
+    // (another one in its place is not the same one)
+    let swapped = migration(3, "one for another", |tx| {
+        tx.execute_batch("INSERT INTO user_props (user_id, key) SELECT 'u9', 'k' FROM annotation; DELETE FROM annotation")
+    });
+    assert!(migrate(&mut conn, &[note, swapped]).unwrap_err().contains("leave 1 rows"));
+    // the structure must not depend on the rows: the version would not say what it is
+    let depends = migration(3, "it depends", |tx| {
+        let rows: i64 = tx.query_row("SELECT count(*) FROM annotation", [], |r| r.get(0))?;
+        if rows > 0 { tx.execute_batch("CREATE TABLE extra (a)") } else { Ok(()) }
+    });
+    assert!(migrate(&mut conn, &[note, depends]).unwrap_err().contains("the table extra does not belong there"));
+    assert_eq!(version(&conn).unwrap(), Some(2));
     assert_eq!(migrate(&mut conn, &[note, migration(3, "nothing", |_| Ok(()))]).unwrap(), [3]);
     assert!(!enforced(&conn), "as the connection had it");
 }
@@ -249,10 +392,23 @@ fn a_migration_that_fails_leaves_the_version_before_it() {
 fn migrations_start_only_from_a_structure_that_is_this_servers() {
     let dir = Dir::new("migrate-from");
     drop(navidromes(&dir.db()));
-    let two = [migration(2, "x", |_| Ok(()))];
+    let two = [migration(2, "x", |_| Ok(()))]; // (one, from version 1)
     assert!(migrate_file(&dir.db(), &two).unwrap_err().contains("still Navidrome's"));
     let mut conn = Connection::open(dir.db()).unwrap();
     take_over(&mut conn).unwrap();
+    // a server with Navidrome ran on it since, or somebody changed it: not what version 1 means
+    for (change, undo, says) in [
+        ("CREATE INDEX mine ON album (name)", "DROP INDEX mine", "the index mine does not belong there"),
+        (
+            "INSERT INTO goose_db_version (version_id, is_applied) VALUES (20990101000000, 1)",
+            "DELETE FROM goose_db_version WHERE version_id = 20990101000000",
+            "20990101000000",
+        ),
+    ] {
+        conn.execute_batch(change).unwrap();
+        assert!(migrate(&mut conn, &two).unwrap_err().contains(says), "{change}");
+        conn.execute_batch(undo).unwrap();
+    }
     // a list with a gap, or that starts elsewhere, is a mistake in this server
     for wrong in [vec![migration(3, "y", |_| Ok(()))], vec![two[0], migration(4, "y", |_| Ok(()))], vec![two[0], two[0]]] {
         assert!(migrate_file(&dir.db(), &wrong).unwrap_err().contains("is version"));
