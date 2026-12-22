@@ -11,6 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const OUT: &str = "FAKE_NAVIDROME_OUT";
@@ -76,9 +77,18 @@ fn fake_navidrome() {
     }
 }
 
-/// A port free on 127.0.0.1 now.
+/// A port free on 127.0.0.1 now, and not given to another test of this run: they run at once, and the system gives a port
+/// again as soon as it is let go.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    loop {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut given = GIVEN.lock().unwrap();
+        if !given.contains(&port) {
+            given.push(port);
+            return port;
+        }
+    }
 }
 
 struct Run {
@@ -278,6 +288,42 @@ fn a_database_of_another_schema_stops_the_server() {
     let log = run.log();
     assert!(log.contains("schema version 20270101000000") && log.contains("20260922230428"), "{log}");
     assert!(!log.contains("sign-ins are checked here"), "{log}");
+}
+
+/// Refused before Navidrome could open it: Navidrome sees its own migrations all there, and would write into it.
+#[test]
+fn a_database_a_newer_server_changed_never_reaches_navidrome() {
+    if as_fake_navidrome() {
+        return;
+    }
+    let data = std::env::temp_dir().join(format!("sonus-server-test-newer-data-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(&data).unwrap();
+    let file = data.join("navidrome.db");
+    sonus_server::schema::create(&file, "/music").unwrap();
+    let set = |version: i64| {
+        rusqlite::Connection::open(&file).unwrap().execute("UPDATE sonus_server_schema SET version = ?1 WHERE part = 'library'", [version]).unwrap();
+        std::fs::read(&file).unwrap()
+    };
+    let before = set(2);
+    let folder = data.to_string_lossy().into_owned();
+    for scanner in ["go", "rust"] {
+        let mut run = Run::start(
+            &format!("newer-{scanner}"),
+            None,
+            &[("ND_ADDRESS", "127.0.0.1"), ("ND_PORT", "{port}"), ("ND_DATAFOLDER", &folder), ("SONUS_SCANNER", scanner)],
+        );
+        assert_eq!(run.wait().code(), Some(1), "{scanner}: {}", run.log());
+        assert!(run.log().contains("version 2") && run.log().contains("before-structure"), "{scanner}: {}", run.log());
+        assert!(!run.dir.join("navidrome.env").exists(), "{scanner}: Navidrome was not started");
+        assert!(std::fs::read(&file).unwrap() == before, "{scanner}: nothing was written");
+    }
+    // taken over and not changed since: Navidrome still runs on it
+    set(1);
+    let run = Run::start("taken-over", None, &[("ND_ADDRESS", "127.0.0.1"), ("ND_PORT", "{port}"), ("ND_DATAFOLDER", &folder)]);
+    run.navidrome_env();
+    drop(run);
+    std::fs::remove_dir_all(&data).ok();
 }
 
 #[test]

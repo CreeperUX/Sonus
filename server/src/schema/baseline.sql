@@ -1,7 +1,7 @@
--- The whole schema of a database the frozen Navidrome made (0.64.2-sonus.10, goose 20260922230428, with the fork's
--- sonus_* tables): `sqlite3 golden/navidrome.db ".schema --nosys"` of the fixture (tools/fixtures), the FTS5 tables'
--- own shadow tables left out (CREATE VIRTUAL TABLE makes them). For the tests of the full scan into a copy
--- (tests/scanner_write.rs), which run where no Navidrome is built.
+-- The whole structure of the database the frozen Navidrome (0.64.2-sonus, goose 20260922230428) makes at its first
+-- start, the fork's sonus_* tables included, statement by statement as SQLite keeps them (sqlite_master, in order). Left
+-- out is what SQLite makes by itself: its own tables, and the shadow tables of the search index (CREATE VIRTUAL TABLE
+-- makes them). Version 1 of the library's structure (schema/mod.rs). Never edited: later versions are migrations.
 CREATE TABLE goose_db_version (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		version_id INTEGER NOT NULL,
@@ -62,7 +62,7 @@ CREATE TABLE "user_props"
 		primary key (user_id, key)
 );
 CREATE TABLE playlist_fields (
-    field varchar(255) not null,
+    field varchar(255) not null, 
 	playlist_id varchar(255) not null
 		constraint playlist_fields_playlist_id_fk
 			references playlist
@@ -663,7 +663,7 @@ CREATE TABLE "scrobbles"(
         REFERENCES media_file(id)
             ON DELETE CASCADE
             ON UPDATE CASCADE,
-    user_id VARCHAR(255) NOT NULL
+    user_id VARCHAR(255) NOT NULL 
         REFERENCES user(id)
             ON DELETE CASCADE
             ON UPDATE CASCADE,

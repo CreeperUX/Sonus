@@ -1,5 +1,5 @@
 //! Step 7e: the Rust scanner as scan control (`scanner::control::RustScanController`, `scanner::live`;
-//! `docs/scanner.md` §4.12) on a database with the frozen Go's whole schema (`scanner_write_schema.sql`) in its data
+//! `docs/scanner.md` §4.12) on a database with the frozen Go's whole schema (`src/schema/baseline.sql`) in its data
 //! folder, as the server runs it: one scan at a time, its status as Go's scan control gives it, `ANALYZE` marked by
 //! the controller's rules, the refusals, the purged artists' images deleted, the folder watcher's scans, and what Go's
 //! start-up would scan for.
@@ -80,7 +80,7 @@ fn fixture(name: &str) -> Fixture {
     let db = data.join("navidrome.db");
     let conn = Connection::open(&db).unwrap();
     conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
-    conn.execute_batch(include_str!("scanner_write_schema.sql")).unwrap();
+    conn.execute_batch(sonus_server::schema::BASELINE_SQL).unwrap();
     conn.execute("INSERT INTO goose_db_version (version_id, is_applied) VALUES (0, 1), (?1, 1)", [sonus_server::db::SCHEMA_VERSION]).unwrap();
     conn.execute(
         "INSERT INTO library (id, name, path, remote_path, last_scan_at, updated_at, created_at) VALUES (1, 'Music Library', ?1, '', '0000-00-00 00:00:00', '2026-01-01 00:00:00+00:00', '2026-01-01 00:00:00+00:00')",

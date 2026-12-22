@@ -1,7 +1,7 @@
 //! Step 7b: the full scan written into a copy of the frozen Go's database (`docs/scanner.md` §4.9).
 //!
 //! The guard (`scanner::copydb`): a scan writes only into a copy `scan-copy` made and marked, and refuses anything
-//! else. The full scan (`scanner::write`) on a database with the frozen Go's whole schema (`scanner_write_schema.sql`):
+//! else. The full scan (`scanner::write`) on a database with the frozen Go's whole schema (`src/schema/baseline.sql`):
 //! what Go's full scan keeps (ids, rowids, the insert-only times, annotations), moves, an album id change, a vanished
 //! folder, and a second scan that changes nothing. These run without Navidrome; that the values are Go's was measured
 //! against the frozen `navidrome.exe` on the fixture and crafted libraries (the PR and §4.9 list the runs).
@@ -60,7 +60,7 @@ fn put(music: &Path, rel: &str, bytes: &[u8]) {
 fn go_database(path: &Path, music: &Path) {
     let conn = Connection::open(path).unwrap();
     conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
-    conn.execute_batch(include_str!("scanner_write_schema.sql")).unwrap();
+    conn.execute_batch(sonus_server::schema::BASELINE_SQL).unwrap();
     conn.execute("INSERT INTO goose_db_version (version_id, is_applied) VALUES (0, 1), (?1, 1)", [sonus_server::db::SCHEMA_VERSION]).unwrap();
     conn.execute(
         "INSERT INTO library (id, name, path, remote_path, last_scan_at, updated_at, created_at) VALUES (1, 'Music Library', ?1, '', '0000-00-00 00:00:00', '2026-01-01 00:00:00+00:00', '2026-01-01 00:00:00+00:00')",
