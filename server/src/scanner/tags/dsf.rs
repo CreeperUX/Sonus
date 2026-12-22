@@ -19,6 +19,18 @@ fn read_u64_le<R: Read>(r: &mut R) -> Result<u64, String> {
     Ok(u64::from_le_bytes(b))
 }
 
+/// Where the ID3v2 tag is; None: there is none.
+pub fn id3_offset<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Option<u64>, String> {
+    let mut head = [0u8; 28];
+    reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    reader.read_exact(&mut head).map_err(|e| format!("dsf header: {e}"))?;
+    if &head[..4] != b"DSD " {
+        return Err("dsf: missing DSD  magic".into());
+    }
+    let offset = u64::from_le_bytes(head[20..28].try_into().expect("eight bytes"));
+    Ok((offset > 0 && offset < file_len).then_some(offset))
+}
+
 pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
     reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     if file_len < 80 {

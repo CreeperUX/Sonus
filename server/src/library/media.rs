@@ -14,6 +14,7 @@ use rusqlite::OptionalExtension;
 use rusqlite::types::Value;
 use sha1::{Digest, Sha1};
 
+use crate::artwork::max_image_bytes;
 use crate::config::LibraryOptions;
 use crate::gotime;
 
@@ -484,11 +485,6 @@ fn serve_disc(scope: &Scope, item: &str, size: i64, square: bool, requested: &st
             _ => serve(scope, "al", album_id, size, square, requested),
         },
     }
-}
-
-/// `maxImageBytes`: `MaxImageSize` (default 20 MB; unreadable: the default).
-fn max_image_bytes(options: &LibraryOptions) -> u64 {
-    super::transcoder::parse_bytes(&options.max_image_size).filter(|size| *size > 0).unwrap_or(20_000_000)
 }
 
 /// The content type Go's server sniffs for a picture's first bytes (pub for the resized answers).

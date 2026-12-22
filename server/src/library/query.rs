@@ -43,7 +43,7 @@ impl Viewer {
 
     /// Navidrome's `applyLibraryFilter`: nothing for an admin and for a user granted every library, else the
     /// subquery over `user_library`.
-    pub(super) fn library_filter(&self, table: &str) -> Option<Cond> {
+    pub(crate) fn library_filter(&self, table: &str) -> Option<Cond> {
         if self.is_admin || (self.all_libraries > 0 && self.libraries.len() as i64 == self.all_libraries) {
             return None;
         }

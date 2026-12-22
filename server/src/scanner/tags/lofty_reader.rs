@@ -390,7 +390,7 @@ fn leading_id3v2_len<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<u6
 
 /// Where the ID3v2 chunk of a WAV (`id3 `/`ID3 `, RIFF/WAVE) or AIFF (`ID3 `, FORM/AIFF or AIFC) file is:
 /// its body's offset and length (cut at the end of the file). `None` for a file that is not RIFF/FORM.
-fn riff_id3_chunk<R: Read + Seek>(reader: &mut R, file_len: u64, big_endian: bool) -> Option<(u64, u64)> {
+pub(super) fn riff_id3_chunk<R: Read + Seek>(reader: &mut R, file_len: u64, big_endian: bool) -> Option<(u64, u64)> {
     let mut head = [0u8; 12];
     reader.seek(SeekFrom::Start(0)).ok()?;
     reader.read_exact(&mut head).ok()?;
@@ -480,6 +480,16 @@ fn leading_id3v2_bytes<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<
 
 fn id3v2_has_picture(tag: &Id3v2Tag) -> bool {
     tag.into_iter().any(|f| matches!(f, Frame::Picture(p) if !p.picture.data().is_empty()))
+}
+
+/// A FLAC file read by `lofty`, past a leading ID3v2 tag it refuses (as [`parse_flac`] reads it).
+pub(super) fn flac_file<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<FlacFile, lofty::error::LoftyError> {
+    reader.seek(SeekFrom::Start(0))?;
+    FlacFile::read_from(reader, default_parse_options()).or_else(|e| {
+        let Some(len) = leading_id3v2_len(reader, file_len) else { return Err(e) };
+        let Ok(mut rest) = OffsetReader::new(reader, len.min(file_len), file_len) else { return Err(e) };
+        FlacFile::read_from(&mut rest, default_parse_options())
+    })
 }
 
 pub fn parse_flac<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {

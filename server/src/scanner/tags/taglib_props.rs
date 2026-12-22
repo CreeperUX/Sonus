@@ -478,6 +478,24 @@ fn first_frame<R: Read + Seek>(r: &mut R, start: u64, file_len: u64) -> Option<(
     None
 }
 
+/// How much junk before an MPEG file's first frame is searched for its ID3v2 tag (as the tags' reader does).
+const MAX_JUNK: u64 = 4 * 1024 * 1024;
+
+/// Where an MPEG file's ID3v2 tag is for this server's scanner: at its start, else anywhere before its first frame. Not
+/// Navidrome's: it reads no tag behind zeroes or junk (measured), so no picture there either.
+pub fn mpeg_id3v2_offset<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<u64> {
+    let mut head = [0u8; 3];
+    if read_at(r, 0, &mut head) && &head == b"ID3" {
+        return Some(0);
+    }
+    let end = first_frame(r, 0, file_len).map_or(file_len, |(at, _)| at).min(MAX_JUNK);
+    let mut junk = vec![0u8; usize::try_from(end).ok()?];
+    if !read_at(r, 0, &mut junk) {
+        return None;
+    }
+    junk.windows(3).position(|bytes| bytes == b"ID3").map(|at| at as u64)
+}
+
 fn mpeg_first_frame<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<(u64, MpegHeader)> {
     // Skip an ID3v2 tag at the start.
     let mut start = 0u64;

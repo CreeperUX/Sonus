@@ -441,6 +441,21 @@ counts for less the more songs it holds, what the user likes or plays for a litt
 that, at most a third by one artist while there are others. A song that shares nothing with any other gets songs from the
 whole library. Never the song itself, nor a song whose file is gone.
 
+### Finding covers
+
+`src/artwork/` (3.1 in `docs/navidrome-retirement.md`). Navidrome looks for the covers in the background and notes what it
+found; this server answers `getCoverArt` from those notes. The rules by which a picture is found are here now, too:
+`find.rs` (which picture an album, artist, playlist or song gets, and in what order it is looked for), `folders.rs` (the
+folders of an album and their images; the discs' covers go by it as well) and `src/scanner/tags/pictures.rs` (the picture
+in a song's file: MP3, FLAC, MP4, Ogg, WAV, AIFF, DSF, DSDIFF, Monkey's Audio, WavPack, Musepack). Nothing uses them to
+write yet.
+
+`sonus-server artwork-check --db <a copy of navidrome.db>` looks for every cover the copy has noted and says which would be
+another one: the source, the file and its time, the picture's hash, kind and size, and the way there. It only reads, and asks
+nobody outside. It fails when nothing could be compared (a library's folder is away or empty), and counts what it had to leave
+out: files changed or gone since, items Navidrome has not settled. Its settings (`CoverArtPriority`, `ArtistArtPriority`, the music's folder in the database, …) are those of
+the server it is run as. `tools/contract/covers.mjs` runs it on a library of the hard cases, settled by the real Navidrome.
+
 ### Smart playlists
 
 `src/library/smart.rs` (3.7 there). A smart playlist's songs are picked by rules (`playlist.rules`, the format of `.nsp`

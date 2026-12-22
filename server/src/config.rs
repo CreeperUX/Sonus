@@ -257,8 +257,15 @@ pub struct LibraryOptions {
     pub transcode_max_concurrent: i64,
     pub transcode_max_per_user: i64,
     pub transcode_enable_cancellation: bool,
-    /// `MaxImageSize` (default `20MB`): the most of a picture read to resize it.
+    /// `MaxImageSize` (default `20MB`): the most a picture may be, to be taken as a cover or to be resized.
     pub max_image_size: String,
+    /// `MaxImageUploadSize` (default `10MB`), which `MaxImageSize` is at least.
+    pub max_image_upload_size: String,
+    /// `CoverArtPriority`, `ArtistArtPriority` and `ArtistImageFolder`: where an album's cover and an artist's picture are
+    /// looked for, in order (artwork/find.rs).
+    pub cover_art_priority: String,
+    pub artist_art_priority: String,
+    pub artist_image_folder: String,
     /// `DiscArtPriority`: where a disc's cover is looked for, in order.
     pub disc_art_priority: String,
     /// `ShareURL` and `BaseURL`: the address of the public links Navidrome writes (`artistImageUrl`).
@@ -318,6 +325,10 @@ impl Default for LibraryOptions {
             transcode_max_per_user: 0,
             transcode_enable_cancellation: false,
             max_image_size: "20MB".into(),
+            max_image_upload_size: "10MB".into(),
+            cover_art_priority: "cover.*, folder.*, front.*, embedded, external".into(),
+            artist_art_priority: "artist.*, album/artist.*, external".into(),
+            artist_image_folder: String::new(),
             disc_art_priority: "disc*.*, cd*.*, cover.*, folder.*, front.*, discsubtitle, embedded".into(),
             share_url: String::new(),
             base_url: String::new(),
@@ -589,6 +600,10 @@ impl Config {
                         None => nd.get_bool("enabletranscodingcancellation")?.unwrap_or(false),
                     },
                     max_image_size: nd.get("maximagesize")?.unwrap_or(d.max_image_size),
+                    max_image_upload_size: nd.get("maximageuploadsize")?.unwrap_or(d.max_image_upload_size),
+                    cover_art_priority: nd.get("coverartpriority")?.unwrap_or(d.cover_art_priority),
+                    artist_art_priority: nd.get("artistartpriority")?.unwrap_or(d.artist_art_priority),
+                    artist_image_folder: nd.get("artistimagefolder")?.unwrap_or_default(),
                     disc_art_priority: nd.get("discartpriority")?.unwrap_or(d.disc_art_priority),
                     share_url: nd.get("shareurl")?.unwrap_or_default(),
                     base_url: nd.get("baseurl")?.unwrap_or_default(),

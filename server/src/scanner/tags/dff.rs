@@ -164,7 +164,13 @@ fn diin_child<R: Read + Seek>(f: &mut Found, reader: &mut R, k: &Chunk) -> Resul
     Ok(())
 }
 
-pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
+/// Where the ID3v2 tag is that counts; None: there is none.
+pub fn id3_offset<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Option<u64>, String> {
+    // a PROP one only without a root one (TagLib calls it a duplicate then)
+    find(reader, file_len).map(|f| f.root_id3.or(f.prop_id3))
+}
+
+fn find<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<Found, String> {
     // TagLib reads the 16-byte FRM8 header without checking it (the file is opened by its extension) and walks the
     // chunks from byte 16.
     let mut f = Found::default();
@@ -204,6 +210,11 @@ pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedI
     if !f.has_prop {
         return Err("dff: no PROP chunk (TagLib reads no file)".into());
     }
+    Ok(f)
+}
+
+pub fn parse<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<ExtractedInfo, String> {
+    let f = find(reader, file_len)?;
 
     let mut tags = RawTags::new();
     let mut has_picture = false;
