@@ -640,8 +640,8 @@ pub fn read_trailing_ape<R: Read + Seek>(reader: &mut R, file_len: u64, id3v1: b
     read_trailing_ape_with(reader, file_len, id3v1, None)
 }
 
-/// The binary picture items of an APEv2 tag, by upper-cased key: only for who asks for them.
-type ApePictures = BTreeMap<String, Vec<u8>>;
+/// The binary picture items of an APEv2 tag, by upper-cased key, for who asks for them. None: one over the limit.
+type ApePictures = BTreeMap<String, Option<Vec<u8>>>;
 
 fn read_trailing_ape_with<R: Read + Seek>(reader: &mut R, file_len: u64, id3v1: bool, pictures: Option<&mut ApePictures>) -> (Option<TrailingApe>, u64) {
     let mut audio_end = if id3v1 { file_len - 128 } else { file_len };
@@ -671,8 +671,7 @@ fn read_trailing_ape_with<R: Read + Seek>(reader: &mut R, file_len: u64, id3v1: 
 /// that counts (TagLib reads it whole, Go stores only that it is there, `has_cover_art`). Text values are read while
 /// they fit within `MAX_TAG_ALLOCATION` together (the limit, decision 6e). An item whose key TagLib refuses
 /// (`isKeyValid`: 2 to 255 printable ASCII characters, not `ID3`, `TAG`, `OGGS` or `MP+`) is skipped and does not
-/// count. `pictures`: takes the picture items' bytes, those within the limit (a larger one is taken as empty). Then
-/// [`apply_ape_items`]. How many items TagLib keeps (none: its tag is empty, its ID3v1 fallback applies).
+/// count. `pictures`: takes the picture items' bytes. Then [`apply_ape_items`]. How many items TagLib keeps (none: its tag is empty, its ID3v1 fallback applies).
 fn stream_ape_items<R: Read + Seek>(
     reader: &mut R,
     start: u64,
@@ -726,8 +725,13 @@ fn stream_ape_items<R: Read + Seek>(
             held += val.len();
             Some(ApeValue::Text(val))
         } else if let (1, true, Some(pictures)) = (item_type, ape_picture_key(&String::from_utf8_lossy(&key)), pictures.as_deref_mut()) {
-            let mut val = vec![0u8; if val_size as usize <= MAX_TAG_ALLOCATION { val_size as usize } else { 0 }];
-            if reader.read_exact(&mut val).is_err() || reader.seek(SeekFrom::Start(pos + val_size)).is_err() {
+            let mut val = None;
+            if val_size as usize <= MAX_TAG_ALLOCATION {
+                let bytes = val.insert(vec![0u8; val_size as usize]);
+                if reader.read_exact(bytes).is_err() {
+                    break;
+                }
+            } else if reader.seek(SeekFrom::Current(val_size as i64)).is_err() {
                 break;
             }
             pictures.insert(String::from_utf8_lossy(&key).to_ascii_uppercase(), val);

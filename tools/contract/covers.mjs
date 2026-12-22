@@ -9,10 +9,10 @@
 // hash, kind and size, and the way there. Nobody outside is asked by either side (EnableExternalServices=false).
 //
 // Not here, because the two differ on purpose: a picture that is broken after its header (Navidrome decodes it whole and
-// gives up on it), and one only ffmpeg finds.
+// gives up on it), one only ffmpeg finds, and one in a WMA file.
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -25,7 +25,7 @@ import { id3v2 } from '../fixtures/lib/tags.mjs';
 import { cargoRunArgs } from './lib/cargo.mjs';
 
 const { values } = parseArgs({ options: { keep: { type: 'boolean' }, only: { type: 'string' } } });
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..'), work = join(WORK, 'covers'), music = join(work, 'music');
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..'), work = join(WORK, 'covers'), music = join(work, 'music'), second = join(work, 'second library');
 
 // ---------------------------------------------------------------- pictures, no two alike
 let made = 0;
@@ -143,6 +143,17 @@ function library() {
   const t = { title: 'APE behind ID3', artist: 'Tags', albumArtist: 'Tags', album: 'APE behind ID3' };
   put('Tags/APE behind ID3/1.mp3', Buffer.concat([id3(t), sound, ape([['Cover Art (Front)', jpg(), true]])]));
   put('Tags/APE and ID3/1.mp3', Buffer.concat([id3({ ...t, album: 'APE and ID3' }, [{ data: jpg() }]), sound, ape([['Cover Art (Front)', jpg(), true]])]));
+  // a tag that does not start the file (Navidrome reads none, so it asks for no picture; the Rust scanner reads the first
+  // two), two kinds of tags in one, and names that do not say what is inside
+  const made = album => ({ ...t, album });
+  put('Tags/After zeroes/1.mp3', Buffer.concat([Buffer.alloc(5000), id3(made('After zeroes'), several()), sound]));
+  put('Tags/After junk/1.mp3', Buffer.concat([latin1('junk ID junk '.repeat(40)), id3(made('After junk'), several()), sound]));
+  put('Tags/After the sound/1.mp3', Buffer.concat([sound, id3(made('After the sound'), several()), sound]));
+  put('Tags/ID3 before FLAC/1.flac', Buffer.concat([id3(made('ID3 before FLAC'), [{ data: jpg() }]), FORMATS.flac(made('ID3 before FLAC'), [{ data: png(), type: 6 }, { data: jpg() }])]));
+  put('Tags/ID3 before FLAC, the only picture/1.flac', Buffer.concat([id3(made('ID3 before FLAC, the only picture'), [{ data: jpg() }]), FORMATS.flac(made('ID3 before FLAC, the only picture'), [])]));
+  put('Tags/Bad ID3 before FLAC/1.flac', Buffer.concat([id3(made('Bad ID3 before FLAC'), [], { before: [Buffer.concat([latin1('RVA2'), synchsafe(1), Buffer.from([0, 0, 65])])] }), FORMATS.flac(made('Bad ID3 before FLAC'), [{ data: jpg() }])]));
+  put('Tags/oga/1.oga', FORMATS.ogg(made('oga'), [{ data: jpg() }]));
+  put('Tags/Opus called ogg/1.ogg', FORMATS.opus(made('Opus called ogg'), [{ data: jpg() }]));
   // the songs of an album: the first with a picture stands for it
   song('Songs/Second has it/1.mp3'); song('Songs/Second has it/2.mp3', [{ data: jpg() }]); song('Songs/Second has it/3.flac', [{ data: jpg() }]);
   // image files that compete
@@ -186,6 +197,11 @@ function library() {
   song('Guests/Only a guest/1.mp3', [], { artist: 'Only a guest' });
   song('Several/Two artists/1.flac', [], { artists: ['Duo One', 'Duo Two'], artist: 'Duo One & Duo Two', albumArtists: ['Duo One', 'Duo Two'], albumArtist: 'Duo One & Duo Two' });
   put('Several/Two artists/artist.jpg', jpg());
+  // an artist in two libraries, in a folder of the same name
+  song('In two libraries/One/1.mp3'); put('In two libraries/artist.jpg', jpg());
+  const other = (path, data) => { const file = join(second, path); mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, data); };
+  for (const album of ['One', 'Two']) other(`In two libraries/${album}/1.mp3`, FORMATS.mp3({ title: '1', artist: 'In two libraries', albumArtist: 'In two libraries', album }, []));
+  other('Only in the second/One/1.mp3', FORMATS.mp3({ title: '1', artist: 'Only in the second', albumArtist: 'Only in the second', album: 'One' }, [])); other('Only in the second/artist.jpg', jpg()); other('Only in the second/One/cover.jpg', jpg());
   mkdirSync(join(work, 'artists'), { recursive: true });
   writeFileSync(join(work, 'artists', 'IMAGE folder.jpg'), jpg()); writeFileSync(join(work, 'artists', 'Capital A.txt'), 'no picture'); writeFileSync(join(work, 'artists', 'In the album.png'), png());
   // playlists
@@ -220,7 +236,10 @@ async function settle(name, settings, exe) {
     const admin = { username: 'admin', password: randomBytes(12).toString('hex') };
     const token = (await (await fetch(`${nd.url}/auth/createAdmin`, { method: 'POST', body: JSON.stringify(admin) })).json()).token;
     for (let i = 0; i < 240 && rows('SELECT 1 FROM library WHERE last_scan_at > last_scan_started_at').length === 0; i++) await sleep(250);
-    const wanted = Number(execFileSync(process.execPath, ['-e', `let n=0;for(const f of require('fs').readdirSync(process.argv[1],{recursive:true}))if(/\\.(mp3|flac|wav|aiff|dsf|dff|ape|wv|ogg|opus|m4a)$/.test(f))n++;console.log(n)`, music]).toString());
+    const songsIn = folder => readdirSync(folder, { recursive: true }).filter(f => /\.(mp3|flac|wav|aiff|dsf|dff|ape|wv|ogg|oga|opus|m4a)$/.test(f)).length;
+    const wanted = songsIn(music) + songsIn(second);
+    const added = await fetch(`${nd.url}/api/library`, { method: 'POST', headers: { 'X-ND-Authorization': `Bearer ${token}` }, body: JSON.stringify({ name: 'Second', path: second }) });
+    if (!added.ok) throw new Error(`the second library: HTTP ${added.status} ${await added.text()}`);
     for (let i = 0; i < 240 && rows('SELECT count(*) n FROM media_file')[0].n < wanted; i++) await sleep(250);
     const songs = rows('SELECT id FROM media_file');
     if (songs.length !== wanted) console.log(`  (${wanted} songs were made, ${songs.length} are in the library)`);

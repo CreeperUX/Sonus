@@ -16,6 +16,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use super::query::{QueryError, Viewer};
 use super::stream::inside_library;
+use crate::artwork::find::slashes;
 use crate::artwork::folders::{self, glob, json_strings};
 use crate::gotime;
 use crate::scanner::tags::pictures::{self, NoPicture};
@@ -110,7 +111,7 @@ pub fn load(conn: &Connection, viewer: &Viewer, album_id: &str, disc: i64) -> Re
     sql.push_str(" ORDER BY track_number ASC, media_file.rowid");
     let songs: Vec<(String, String)> =
         conn.prepare(&sql)?.query_map(rusqlite::params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-    let first_track = songs.iter().map(|(path, _)| path.replace('\\', "/")).find(|path| !path.is_empty()).unwrap_or_default();
+    let first_track = songs.iter().map(|(path, _)| slashes(path.clone())).find(|path| !path.is_empty()).unwrap_or_default();
     let mut song_folders: Vec<String> = Vec::new();
     for (_, folder) in &songs {
         if !song_folders.contains(folder) {

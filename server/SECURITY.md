@@ -586,11 +586,13 @@ host or path with characters Go's `url.URL` would escape, leaves the answer to N
 `artwork-check` command only so far (and for the discs' covers, as before).
 
 - **Which files**: the image files and songs the scanner's rows name, under their library's folder (a path that would leave it
-  is not opened); an artist's folder and at most two above it, never above the library's; uploads in the data folder;
-  `ArtistImageFolder`; an image beside a playlist's file or named in it. Only files with an image's extension are opened as
-  images. No request names any of them.
-- **How much**: a picture over `MaxImageSize` is not taken, one in a song over 20 MiB is not read. Of an image only the header
-  is decoded, and one that claims more than 64 million pixels is refused.
+  by `..` or by being absolute is not opened; links are followed, as Navidrome does, so whoever may write into the library
+  decides what they lead to); an artist's folder and at most two above it, never above the library's; uploads in the data
+  folder; `ArtistImageFolder`; an image beside a playlist's file or named in it. Only files with an image's extension are
+  opened as images, and only regular files (a pipe would be waited for). No request names any of them.
+- **How much**: of an image file no more than `MaxImageSize` is read, whatever size it says it has; a picture in a song over
+  20 MiB is not read, and no more than one of a tag's pictures is held. Of an image only the header is decoded, and one that
+  claims more than 64 million pixels is refused.
 - **Outside**: nobody is asked, and an address in a playlist's file is not opened.
 
 ## Smart playlists

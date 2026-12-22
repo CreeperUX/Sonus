@@ -94,9 +94,9 @@ impl Trace {
         let steps = self.0.iter().map(|step| {
             let mut out = format!("{{\"c\":{},\"o\":\"{}\"", gojson::string(&step.candidate), step.outcome.text());
             if !step.detail.is_empty() && !(step.outcome == Outcome::Hit && step.detail == source_path) {
-                let short: String = step.detail.chars().take(MAX_DETAIL).collect();
-                let cut = if short.len() < step.detail.len() { "..." } else { "" };
-                out.push_str(&format!(",\"d\":{}", gojson::string(&format!("{short}{cut}"))));
+                let long = step.detail.chars().count() > MAX_DETAIL;
+                let short: String = step.detail.chars().take(if long { MAX_DETAIL - 3 } else { MAX_DETAIL }).collect();
+                out.push_str(&format!(",\"d\":{}", gojson::string(&(short + if long { "..." } else { "" }))));
             }
             out + "}"
         });
@@ -104,9 +104,14 @@ impl Trace {
     }
 }
 
-/// `maxImageBytes`: `MaxImageSize` (default 20 MB; unreadable: the default).
+/// `maxImageBytes`: `MaxImageSize`, at least `MaxImageUploadSize` (what was uploaded can be read), and the default of 20 MB
+/// when neither says anything.
 pub fn max_image_bytes(options: &LibraryOptions) -> u64 {
-    crate::library::transcoder::parse_bytes(&options.max_image_size).filter(|size| *size > 0).unwrap_or(20_000_000)
+    let size = |text: &str| crate::library::transcoder::parse_bytes(text).unwrap_or(0);
+    match size(&options.max_image_size).max(size(&options.max_image_upload_size)) {
+        0 => 20_000_000,
+        size => size,
+    }
 }
 
 /// `hashImage`: what a picture is known by.
@@ -159,7 +164,7 @@ mod tests {
         trace.add("embedded", Outcome::Hit, "/music/a.mp3");
         trace.add("external:deezer", Outcome::Error, "é".repeat(201));
         let first = r#"[{"c":"cover.*","o":"miss"},{"c":"folder.*","o":"skipped","d":"no images in \u003calbum\u003e folder"},{"c":"embedded","o":"hit"}"#;
-        let last = format!(r#",{{"c":"external:deezer","o":"error","d":"{}..."}}]"#, "é".repeat(200));
+        let last = format!(r#",{{"c":"external:deezer","o":"error","d":"{}..."}}]"#, "é".repeat(197));
         assert_eq!(trace.encode("/music/a.mp3"), format!("{first}{last}"));
         assert!(trace.encode("/music/b.mp3").contains(r#""o":"hit","d":"/music/a.mp3""#));
     }

@@ -452,7 +452,8 @@ write yet.
 
 `sonus-server artwork-check --db <a copy of navidrome.db>` looks for every cover the copy has noted and says which would be
 another one: the source, the file and its time, the picture's hash, kind and size, and the way there. It only reads, and asks
-nobody outside. Its settings (`CoverArtPriority`, `ArtistArtPriority`, the music's folder in the database, …) are those of
+nobody outside. It fails when nothing could be compared (a library's folder is away or empty), and counts what it had to leave
+out: files changed or gone since, items Navidrome has not settled. Its settings (`CoverArtPriority`, `ArtistArtPriority`, the music's folder in the database, …) are those of
 the server it is run as. `tools/contract/covers.mjs` runs it on a library of the hard cases, settled by the real Navidrome.
 
 ### Smart playlists

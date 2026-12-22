@@ -1,36 +1,28 @@
 //! Ported from Navidrome (GPL-3.0), © the Navidrome authors.
 //!
-//! The pictures inside a song's file, as Navidrome takes them out (`core/artwork/sources.go`, `fromTag`): those TagLib
-//! lists (`complexProperties("PICTURE")`), under TagLib's names for their types, and the one Navidrome shows. Which tag
-//! counts in which format is what the readers beside this one know; the pictures of FLAC, Ogg and MP4 files are read by
-//! `lofty`.
+//! The picture inside a song's file, as Navidrome takes it out (`core/artwork/sources.go`, `fromTag`): of those TagLib lists
+//! (`complexProperties("PICTURE")`), under TagLib's names for their types, the one Navidrome shows. Which tag counts in
+//! which format is what the readers beside this one know.
 //!
-//! A picture over `MAX_TAG_ALLOCATION` (20 MiB, over Navidrome's `MaxImageSize` as it comes) is not read: the file then
-//! reads as one whose picture is too large. Navidrome also asks ffmpeg about a file TagLib finds no picture in; songs in
-//! the library are asked about their pictures only when the scanner saw one, so that is left out.
+//! A picture over `MAX_TAG_ALLOCATION` (20 MiB, over Navidrome's `MaxImageSize` as it comes) is not read: it is there and
+//! too large. Two things Navidrome does are left out: pictures in WMA files, and asking ffmpeg about a file TagLib finds no
+//! picture in (songs of the library are asked about theirs only when the scanner saw one; a disc's first song always).
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use lofty::file::TaggedFileExt;
+use lofty::error::{ErrorKind, LoftyError};
+use lofty::file::AudioFile;
 use lofty::id3::v2::{Frame, Id3v2Tag};
+use lofty::mp4::Mp4File;
+use lofty::ogg::{OggPictureStorage, OpusFile, SpeexFile, VorbisFile};
 use lofty::picture::{Picture, PictureType};
 
-use super::{ApePictures, MAX_TAG_ALLOCATION, lofty_id3v2, lofty_reader, read_frame, read_trailing_ape_with, read_trailing_id3v1, rebuild_id3v2, walk_id3v2};
-
-/// A picture in a file: TagLib's name for its type, and its bytes. None: it is larger than is read.
-#[derive(Debug, PartialEq)]
-struct Embedded {
-    kind: &'static str,
-    data: Option<Vec<u8>>,
-}
-
-impl Embedded {
-    fn of(picture: &Picture) -> Embedded {
-        Embedded { kind: taglib_type(picture.pic_type()), data: Some(picture.data().to_vec()) }
-    }
-}
+use super::{
+    ApePictures, MAX_TAG_ALLOCATION, default_parse_options, lofty_id3v2, lofty_reader, read_frame, read_trailing_ape_with, read_trailing_id3v1, rebuild_id3v2,
+    taglib_props, walk_id3v2,
+};
 
 /// Why there is no picture to show.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,123 +63,185 @@ fn taglib_type(kind: PictureType) -> &'static str {
     }
 }
 
-/// `findBestImageIndex`: a front cover, else anything named front, else anything named cover, else the first.
-fn best(kinds: &[&str]) -> usize {
-    let lower: Vec<String> = kinds.iter().map(|t| t.to_lowercase()).collect();
-    let front_cover = |t: &str| t.find("cover").is_some_and(|c| t[c..].contains("front")) || t.find("front").is_some_and(|f| t[f..].contains("cover"));
-    let rules: [&dyn Fn(&str) -> bool; 3] = [&front_cover, &|t| t.contains("front"), &|t| t.contains("cover")];
-    rules.iter().find_map(|rule| lower.iter().position(|t| rule(t))).unwrap_or(0)
+/// `picTypeRegexes`: how early a type is taken. A front cover, else anything named front, else anything named cover, else any.
+fn rank(kind: &str) -> u8 {
+    let t = kind.to_lowercase();
+    let front_cover = t.find("cover").is_some_and(|c| t[c..].contains("front")) || t.find("front").is_some_and(|f| t[f..].contains("cover"));
+    match () {
+        _ if front_cover => 0,
+        _ if t.contains("front") => 1,
+        _ if t.contains("cover") => 2,
+        _ => 3,
+    }
+}
+
+/// The best picture so far (`findBestImageIndex`: the first of the earliest type), so that no more than one is held. Its
+/// bytes; None: it is larger than is read.
+#[derive(Debug, Default)]
+struct Best(Option<(u8, Option<Vec<u8>>)>);
+
+impl Best {
+    fn offer(&mut self, kind: &str, data: impl FnOnce() -> Option<Vec<u8>>) {
+        let rank = rank(kind);
+        if self.0.as_ref().is_none_or(|(best, _)| rank < *best) {
+            self.0 = Some((rank, data()));
+        }
+    }
+
+    fn offer_frames(&mut self, tag: &Id3v2Tag) {
+        self.offer_all(tag.into_iter().filter_map(|frame| if let Frame::Picture(p) = frame { Some(&p.picture) } else { None }));
+    }
+
+    fn offer_all<'a>(&mut self, pictures: impl Iterator<Item = &'a Picture>) {
+        pictures.for_each(|picture| self.offer(taglib_type(picture.pic_type()), || Some(picture.data().to_vec())));
+    }
 }
 
 /// The picture Navidrome shows for a song's file, at most `limit` bytes.
 pub fn picture(path: &Path, limit: u64) -> Result<Vec<u8>, NoPicture> {
-    let mut found = pictures(path).map_err(NoPicture::Unreadable)?;
-    if found.is_empty() {
-        return Err(NoPicture::None);
-    }
-    let at = best(&found.iter().map(|picture| picture.kind).collect::<Vec<_>>());
-    match found.swap_remove(at).data {
-        None => Err(NoPicture::TooLarge),
-        Some(data) if data.is_empty() => Err(NoPicture::None),
-        Some(data) if data.len() as u64 > limit => Err(NoPicture::TooLarge),
-        Some(data) => Ok(data),
+    match best(path)?.0 {
+        None => Err(NoPicture::None),
+        Some((_, None)) => Err(NoPicture::TooLarge),
+        Some((_, Some(data))) if data.is_empty() => Err(NoPicture::None),
+        Some((_, Some(data))) if data.len() as u64 > limit => Err(NoPicture::TooLarge),
+        Some((_, Some(data))) => Ok(data),
     }
 }
 
-/// Every picture of a file, in TagLib's order. Err: a file TagLib could read perhaps, and this server cannot.
-fn pictures(path: &Path) -> Result<Vec<Embedded>, String> {
+/// What `lofty` says of a file it refuses: a picture (or another part) over the limit, or something it cannot read.
+fn refused(e: LoftyError) -> NoPicture {
+    if matches!(e.kind(), ErrorKind::TooMuchData) { NoPicture::TooLarge } else { NoPicture::Unreadable(e.to_string()) }
+}
+
+fn best(path: &Path) -> Result<Best, NoPicture> {
     super::init_lofty_limits();
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if matches!(ext.as_str(), "flac" | "ogg" | "oga" | "opus" | "m4a" | "m4b" | "m4p" | "m4r" | "mp4" | "alac") {
-        let file = lofty::read_from_path(path).map_err(|e| e.to_string())?;
-        let mut found: Vec<Embedded> = file.tags().iter().flat_map(|tag| tag.pictures()).map(Embedded::of).collect();
-        if ext.starts_with(['m', 'a']) {
-            // TagLib names every MP4 cover a front cover
-            found.iter_mut().for_each(|picture| picture.kind = "Front Cover");
-        }
-        return Ok(found);
+    let unreadable = |e: std::io::Error| NoPicture::Unreadable(e.to_string());
+    let meta = std::fs::metadata(path).map_err(unreadable)?;
+    if !meta.is_file() {
+        return Err(NoPicture::Unreadable("not a file".into()));
     }
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    let mut reader = BufReader::new(file);
+    let len = meta.len();
+    let mut reader = BufReader::new(File::open(path).map_err(unreadable)?);
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mut found = Best::default();
     match ext.as_str() {
         // TagLib's MPEG file: the first of its tags with a picture
         "mp3" | "mp2" | "mpga" | "aac" => {
-            let found = id3v2(&mut reader, 0, len);
-            Ok(if found.is_empty() { ape(&mut reader, len) } else { found })
+            let at = if ext == "aac" { Some(0) } else { taglib_props::mpeg_id3v2_offset(&mut reader, len) };
+            if let Some(at) = at {
+                id3v2(&mut reader, at, len, &mut found);
+            }
+            if found.0.is_none() {
+                ape(&mut reader, len, &mut found);
+            }
+        }
+        // its PICTURE blocks and nothing else (measured: lofty_reader::parse_flac)
+        "flac" => found.offer_all(lofty_reader::flac_file(&mut reader, len).map_err(refused)?.pictures().iter().map(|(picture, _)| picture)),
+        "ogg" | "oga" | "opus" | "spx" => ogg(&mut reader, &ext, &mut found).map_err(refused)?,
+        "m4a" | "m4b" | "m4p" | "m4r" | "mp4" | "alac" => {
+            let file = Mp4File::read_from(&mut reader, default_parse_options()).map_err(refused)?;
+            // TagLib names every MP4 cover a front cover: the first
+            if let Some(picture) = file.ilst().and_then(|ilst| ilst.pictures()?.next()) {
+                found.offer("Front Cover", || Some(picture.data().to_vec()));
+            }
         }
         "wav" | "aif" | "aiff" | "aifc" => {
-            let chunk = lofty_reader::riff_id3_chunk(&mut reader, len, ext != "wav");
-            Ok(chunk.map(|(body, size)| id3v2(&mut reader, body, body + size)).unwrap_or_default())
+            if let Some((body, size)) = lofty_reader::riff_id3_chunk(&mut reader, len, ext != "wav") {
+                id3v2(&mut reader, body, body + size, &mut found);
+            }
         }
-        "dsf" => Ok(super::dsf::id3_offset(&mut reader, len)?.map(|at| id3v2(&mut reader, at, len)).unwrap_or_default()),
-        "dff" => Ok(super::dff::id3_offset(&mut reader, len)?.map(|at| id3v2(&mut reader, at, len)).unwrap_or_default()),
-        "ape" | "wv" | "wvp" | "mpc" => Ok(ape(&mut reader, len)),
-        _ => Err(format!("pictures in .{ext} files are not read here")),
+        "dsf" | "dff" => {
+            let at = if ext == "dsf" { super::dsf::id3_offset(&mut reader, len) } else { super::dff::id3_offset(&mut reader, len) };
+            if let Some(at) = at.map_err(NoPicture::Unreadable)? {
+                id3v2(&mut reader, at, len, &mut found);
+            }
+        }
+        "ape" | "wv" | "wvp" | "mpc" => ape(&mut reader, len, &mut found),
+        _ => return Err(NoPicture::Unreadable(format!("pictures in .{ext} files are not read here"))),
     }
+    Ok(found)
 }
 
-fn frames(tag: &Id3v2Tag) -> impl Iterator<Item = Embedded> {
-    tag.into_iter().filter_map(|frame| if let Frame::Picture(p) = frame { Some(Embedded::of(&p.picture)) } else { None })
+/// An Ogg file by what its first page says it holds, whatever its name (as `lofty_reader::parse_ogg`).
+fn ogg<R: Read + Seek>(reader: &mut R, ext: &str, found: &mut Best) -> Result<(), LoftyError> {
+    let mut head = Vec::new();
+    reader.by_ref().take(64).read_to_end(&mut head)?;
+    reader.seek(SeekFrom::Start(0))?;
+    let holds = head.get(26).map(|segments| 27 + usize::from(*segments)).and_then(|at| head.get(at..at + 8)).unwrap_or_default();
+    let options = default_parse_options();
+    match (holds, ext) {
+        (b"OpusHead", _) | (_, "opus") => {
+            found.offer_all(OpusFile::read_from(reader, options)?.vorbis_comments().pictures().iter().map(|(picture, _)| picture))
+        }
+        (b"Speex   ", _) | (_, "spx") => {
+            found.offer_all(SpeexFile::read_from(reader, options)?.vorbis_comments().pictures().iter().map(|(picture, _)| picture))
+        }
+        _ => found.offer_all(VorbisFile::read_from(reader, options)?.vorbis_comments().pictures().iter().map(|(picture, _)| picture)),
+    }
+    Ok(())
 }
 
 /// The pictures of the ID3v2 tag at `start`, bounded by `end`: the tag read whole, else picture by picture.
-fn id3v2<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Vec<Embedded> {
+fn id3v2<R: Read + Seek>(reader: &mut R, start: u64, end: u64, found: &mut Best) {
     let mut h = [0u8; 10];
     if end.saturating_sub(start) < 10 || reader.seek(SeekFrom::Start(start)).is_err() || reader.read_exact(&mut h).is_err() {
-        return Vec::new();
+        return;
     }
     if &h[..3] != b"ID3" || h[6..].iter().any(|&b| b >= 0x80) {
-        return Vec::new();
+        return;
     }
     let body = h[6..].iter().fold(0u64, |size, &b| (size << 7) | u64::from(b));
     let total = 10 + body + if h[5] & 0x10 != 0 { 10 } else { 0 };
     if total <= end - start && total <= MAX_TAG_ALLOCATION as u64 {
-        let whole = read_frame(reader, start, total);
-        let tag = whole.as_deref().and_then(|bytes| {
+        if let Some(whole) = read_frame(reader, start, total) {
             // only what TagLib keeps
-            let view = super::taglib_view(bytes, &lofty_reader::involved_frames(bytes));
-            lofty_id3v2(view.as_deref().unwrap_or(bytes))
-        });
-        if let Some(tag) = tag {
-            return frames(&tag).collect();
+            let view = super::taglib_view(&whole, &lofty_reader::involved_frames(&whole));
+            if let Some(tag) = lofty_id3v2(view.as_deref().unwrap_or(&whole)) {
+                return found.offer_frames(&tag);
+            }
         }
     }
     if !(2..=4).contains(&h[3]) || (h[5] & 0x80 != 0 && h[3] < 4) {
-        return Vec::new();
+        return;
     }
-    let Some(walked) = walk_id3v2(reader, start, end, &h) else { return Vec::new() };
-    let mut found = Vec::new();
+    let Some(walked) = walk_id3v2(reader, start, end, &h) else { return };
     for frame in walked.frames.iter().filter(|frame| frame.picture) {
         let whole = walked.header + frame.size;
         if whole > MAX_TAG_ALLOCATION as u64 - 10 {
-            // (its type is not known without reading it: one over the limit is seldom anything but the cover)
-            found.push(Embedded { kind: "Front Cover", data: None });
-            continue;
+            let start = read_frame(reader, frame.pos + walked.header, frame.size.min(256)).unwrap_or_default();
+            found.offer(type_of(&start, h[3]), || None);
+        } else if let Some(bytes) = read_frame(reader, frame.pos, whole) {
+            if let Some(tag) = lofty_id3v2(&rebuild_id3v2(h[3], h[4], h[5], &[bytes])) {
+                found.offer_frames(&tag);
+            }
         }
-        let tag = read_frame(reader, frame.pos, whole).and_then(|bytes| lofty_id3v2(&rebuild_id3v2(h[3], h[4], h[5], &[bytes])));
-        found.extend(tag.iter().flat_map(frames));
     }
-    found
+}
+
+/// The type of a picture frame that is not read, from its first bytes: after its encoding and its kind of file.
+fn type_of(start: &[u8], version: u8) -> &'static str {
+    let at = if version == 2 { Some(4) } else { start.get(1..).and_then(|rest| rest.iter().position(|&b| b == 0)).map(|end| end + 2) };
+    at.and_then(|at| start.get(at)).map_or("Other", |&kind| taglib_type(PictureType::from_u8(kind)))
 }
 
 /// `APE::Tag::complexProperties("PICTURE")`: the front cover, then the back cover, each after its file name.
-fn ape<R: Read + Seek>(reader: &mut R, len: u64) -> Vec<Embedded> {
+fn ape<R: Read + Seek>(reader: &mut R, len: u64, found: &mut Best) {
     let id3v1 = read_trailing_id3v1(reader, len).is_some();
     let mut items = ApePictures::new();
     read_trailing_ape_with(reader, len, id3v1, Some(&mut items));
-    let mut found = Vec::new();
     for (key, kind) in [("COVER ART (FRONT)", "Front Cover"), ("COVER ART (BACK)", "Back Cover")] {
-        let Some(mut data) = items.remove(key) else { continue };
-        // no file name before a picture that starts as a JPEG or a PNG does
-        if !matches!(data.first(), None | Some(0xFF | 0x89)) {
-            if let Some(end) = data.iter().position(|&b| b == 0) {
-                data.drain(..=end);
+        let Some(data) = items.remove(key) else { continue };
+        found.offer(kind, || {
+            let mut data = data?;
+            // no file name before a picture that starts as a JPEG or a PNG does
+            if !matches!(data.first(), None | Some(0xFF | 0x89)) {
+                if let Some(end) = data.iter().position(|&b| b == 0) {
+                    data.drain(..=end);
+                }
             }
-        }
-        found.push(Embedded { kind, data: Some(data) });
+            Some(data)
+        });
     }
-    found
 }
 
 #[cfg(test)]
@@ -287,10 +341,40 @@ mod tests {
 
     #[test]
     fn the_best_picture() {
-        assert_eq!(best(&["Other", "Front Cover"]), 1);
-        assert_eq!(best(&["Back Cover", "Media"]), 0);
-        assert_eq!(best(&["Media", "Back Cover"]), 1, "a cover of any side over something else");
-        assert_eq!(best(&["Artist", "Band"]), 0, "no cover: the first");
-        assert_eq!(best(&["cover (front)", "Front Cover"]), 0);
+        let best = |kinds: &[&'static str]| {
+            let mut best = Best::default();
+            kinds.iter().for_each(|kind| best.offer(kind, || Some(kind.as_bytes().to_vec())));
+            String::from_utf8(best.0.unwrap().1.unwrap()).unwrap()
+        };
+        assert_eq!(best(&["Other", "Front Cover", "cover (front)"]), "Front Cover", "the first of a type");
+        assert_eq!(best(&["Back Cover", "Media"]), "Back Cover");
+        assert_eq!(best(&["Media", "Back Cover"]), "Back Cover", "a cover of any side over something else");
+        assert_eq!(best(&["Back Cover", "the front"]), "the front");
+        assert_eq!(best(&["Artist", "Band"]), "Artist", "no cover: the first");
+    }
+
+    #[test]
+    fn a_tag_behind_padding_or_junk_and_one_that_is_too_large() {
+        let id3 = tag(&[apic(3, JPEG)]);
+        // (two frames of 128 kbit/s at 48 kHz, so that the sound's start is known)
+        let mut frame = vec![0u8; 384];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x94, 0xc0]);
+        let sound = [frame.clone(), frame.clone(), frame].concat();
+        for junk in [vec![0; 5000], b"junk ID junk".to_vec()] {
+            assert_eq!(shown("mp3", &[junk, id3.clone(), sound.clone()].concat()).as_deref(), Ok(JPEG));
+        }
+        assert_eq!(shown("mp3", &[sound, id3].concat()), Err(NoPicture::None), "a tag behind the sound is none");
+        // a picture over the limit is there, and is not taken for none
+        let items = |size: usize| {
+            let body = [&(size as u32).to_le_bytes()[..], &2u32.to_le_bytes(), b"Cover Art (Front)\0", &vec![1; size]].concat();
+            let end = [&b"APETAGEX"[..], &2000u32.to_le_bytes(), &(body.len() as u32 + 32).to_le_bytes(), &1u32.to_le_bytes(), &[0; 12]].concat();
+            [b"MAC ".to_vec(), vec![0; 200], body, end].concat()
+        };
+        assert_eq!(shown("ape", &items(MAX_TAG_ALLOCATION + 1)), Err(NoPicture::TooLarge));
+        assert_eq!(shown("ape", &items(3)).as_deref(), Ok(&[1, 1, 1][..]));
+        assert_eq!(type_of(b"\0image/jpeg\0\x04x", 4), "Back Cover");
+        assert_eq!(type_of(b"\0JPG\x03x", 2), "Front Cover");
+        assert_eq!(type_of(b"\0image/jpeg", 3), "Other");
+        assert_eq!(type_of(b"", 3), "Other");
     }
 }
