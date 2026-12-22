@@ -1396,10 +1396,12 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     },
     async smartSave({ id, name, comment, public: shared, rules }) {
       const about = { name, comment, public: shared };
-      if (rules !== undefined) id = (await call('saveSonusSmartPlaylist', { id, ...about, rules }, { post: true })).sonusSmartPlaylist.id;
+      let saved = null;
+      if (rules !== undefined) { saved = (await call('saveSonusSmartPlaylist', { id, ...about, rules }, { post: true })).sonusSmartPlaylist; id = saved.id; }
       else if (Object.values(about).some(v => v !== undefined)) await call('updatePlaylist', { playlistId: id, ...about }, { post: true });
-      const d = (await call('getPlaylist', { id })).playlist ?? {};
-      const entries = (d.entry ?? []).map(s => { if (!T.has(s.id)) T.set(s.id, trackOf(s)); return s.id; });
+      // saved is saved: when its songs cannot be read now, they are when its page opens
+      const was = pls.find(p => p.id === id), d = await call('getPlaylist', { id }).then(r => r.playlist, () => null) ?? { name: name ?? saved?.name ?? was?.name, owner: was?.owner, comment: comment ?? saved?.comment ?? was?.comment, entry: null };
+      const entries = d.entry === null ? was?.entries ?? [] : (d.entry ?? []).map(s => { if (!T.has(s.id)) T.set(s.id, trackOf(s)); return s.id; });
       const next = { id, name: d.name, owner: d.owner || login.user, comment: d.comment, changed: Date.now(), readonly: true, smart: true, entries };
       const at = pls.findIndex(p => p.id === id);
       if (at < 0) pls.push(next); else pls[at] = next;

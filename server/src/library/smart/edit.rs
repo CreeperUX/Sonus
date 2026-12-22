@@ -254,8 +254,9 @@ impl Editing<'_> {
     }
 
     /// The songs rules pick for this user, and the rules as they are stored. `playlist`: the one they are for, which holds
-    /// nothing while it is filled. `gone`: given up when nobody waits any more.
-    fn pick(&self, rules: &str, playlist: Option<&Playlist>, gone: Option<&Arc<AtomicBool>>) -> Result<(String, Vec<Picked>), Refused> {
+    /// nothing while it is filled. `gone`: given up when nobody waits any more. True: playlists that need this one's songs
+    /// are among those the rules name, so these are not the last word.
+    fn pick(&self, rules: &str, playlist: Option<&Playlist>, gone: Option<&Arc<AtomicBool>>) -> Result<(String, Vec<Picked>, bool), Refused> {
         // written as Go writes them, and read again: what is looked up is what will be stored
         let stored = Criteria::from_json(rules).and_then(|criteria| criteria.marshal()).map_err(Refused::Rules)?;
         let criteria = read_rules(&stored, playlist.map(|playlist| playlist.path.as_str()).unwrap_or_default()).map_err(Refused::Rules)?;
@@ -266,9 +267,9 @@ impl Editing<'_> {
         let named = self.db.read_blocking(|conn| children(conn, &self.viewer, &criteria).map_err(sqlite)).map_err(|e| refused(&e, false))?;
         let until = || Instant::now() + self.fills.time;
         let filling = Filling { db: self.db, options: self.options, fields: self.fields, viewer: self.viewer.clone(), fills: self.fills, until: until(), gone };
-        filling.fill(named, playlist.map(|playlist| playlist.id.as_str()));
+        let round = filling.fill(named, playlist.map(|playlist| playlist.id.as_str()));
         let picked = look_up(self.db, &query, &criteria, until(), gone).map_err(|e| refused(&e, true))?;
-        Ok((stored, picked))
+        Ok((stored, picked, round))
     }
 
     /// `previewSonusSmartPlaylist`: what rules would pick now. Nothing is saved.
@@ -277,7 +278,7 @@ impl Editing<'_> {
             Some(id) => Some(self.db.read_blocking(|conn| self.find_own(conn, &id)).map_err(|e| refused(&e, false))??),
             None => None,
         };
-        let (_, picked) = self.pick(rules, playlist.as_ref(), Some(&self.gone))?;
+        let (_, picked, _) = self.pick(rules, playlist.as_ref(), Some(&self.gone))?;
         let there: Vec<&Picked> = picked.iter().filter(|picked| picked.there).collect();
         let mut j = Json::new();
         j.object("sonusSmartPreview", |j| {
@@ -296,7 +297,7 @@ impl Editing<'_> {
             None => None,
         };
         // (to the end, also when the client has gone: it asked for it)
-        let (rules, picked) = self.pick(&change.rules, before.as_ref(), None)?;
+        let (rules, picked, round) = self.pick(&change.rules, before.as_ref(), None)?;
         // writing may have to wait: not at the cost of the next question
         self.turn = None;
         let id = match &before {
@@ -334,6 +335,10 @@ impl Editing<'_> {
                     )?;
                 }
                 put_songs(tx, &id, &picked)?;
+                if round {
+                    // the next read fills it anew, and the playlists that need it on the way
+                    tx.execute("UPDATE playlist SET evaluated_at = NULL WHERE id = ?1", [&id])?;
+                }
                 // a new cover, of the songs it has now
                 enqueue_cover(tx, &id).map_err(sqlite)?;
                 Ok(Ok(()))

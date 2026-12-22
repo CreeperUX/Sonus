@@ -502,6 +502,9 @@ for (const [engine, launch] of engines) {
       await row(1).getByRole('spinbutton').fill('-5');
       await page.getByRole('button', { name: '保存', exact: true }).click();
       await until(async () => (await row(1).textContent()).includes('要在 0 到 36500 之间'), 'a number that is too small says so');
+      await row(1).getByRole('spinbutton').fill('19x9');
+      await page.getByRole('button', { name: '保存', exact: true }).click(); await sleep(200);
+      assert(await app(() => __app.route.name) === 'smart' && await row(1).getByRole('spinbutton').inputValue() === '19x9', 'what is no number is not saved as part of it');
       await choose(row(1).locator('.cm-smart-field'), '时长'); await choose(row(1).locator('.cm-smart-op'), '小于');
       await row(1).getByLabel('值', { exact: true }).fill('0');
       await until(async () => (await said()).includes('没有歌'), 'none again');

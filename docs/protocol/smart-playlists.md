@@ -55,7 +55,7 @@ A client that does not know a rule keeps it as it is.
 
 ## 4. `previewSonusSmartPlaylist`
 
-What rules would pick now, for the signed-in user. Nothing is saved (the user's own smart playlists that the rules name are filled first when that is due, as `getPlaylist` would). A client that no longer wants the answer closes the request: the server stops looking. A user's requests to try out and save are answered one after the other.
+What rules would pick now, for the signed-in user. Nothing is saved (the user's own smart playlists that the rules name are filled first when that is due, as `getPlaylist` would; not those that need the songs of the one at `id`, which count with what they hold). A client that no longer wants the answer closes the request: the server stops looking. A user's requests to try out and save are answered one after the other.
 
 | Parameter | |
 |---|---|

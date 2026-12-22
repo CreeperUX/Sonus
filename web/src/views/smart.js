@@ -39,7 +39,7 @@ export function smartView(holder, route, ctx) {
     if (kept) for (const k of Object.keys(form)) if (!same(kept.form[k], kept.from[k])) form[k] = structuredClone(kept.form[k]);
     const { model } = form;
     // the rules were changed here and elsewhere: said until one of them has won
-    const older = !!kept && !same(kept.form.model, kept.from.model) && !same(kept.from.model, start.model), from = older ? { ...start, model: kept.from.model } : start;
+    const older = !!kept && !same(kept.form.model, kept.from.model) && !same(kept.from.model, start.model) && !same(kept.form.model, start.model), from = older ? { ...start, model: kept.from.model } : start;
     let dirty = !!kept, saving = false, timer = 0, asking = null;
     status.textContent = w.intro;
     if (kept) {
@@ -111,12 +111,14 @@ export function smartView(holder, route, ctx) {
         if (focus) (focus === 'op' ? op : field).focus();
       };
       draw();
-      rows.set(node, { check() { const what = lacks(node), { min, max } = boundsOf(node); value?.error({ empty: w.fillIn, range: w.fillRange, bounds: w.fillBounds(min, max) }[what] ?? null); return !what; }, focus: () => value?.focus() });
+      rows.set(node, { check() { if (value?.unread?.()) return false; const what = lacks(node), { min, max } = boundsOf(node); value?.error({ empty: w.fillIn, range: w.fillRange, bounds: w.fillBounds(min, max) }[what] ?? null); return !what; }, focus: () => value?.focus() });
       return { focus: () => li.querySelector('select, button')?.focus() };
     }
     /** What a condition compares with. null: nothing to fill in. (An update of a field draws it anew: always with its value.) */
     function valueControl(into, parts, f, node) {
       const set = v => { node.value = v; one?.update({ value: v, error: null }); changed(); };
+      // what cannot be read as a number: the field says so itself, and shows what was typed
+      const unread = (...fields) => () => fields.some(c => c.input.value.trim() && Number.isNaN(ctx.S.format.parseNumber(c.input.value)));
       const wrap = c => ({ error: error => c.update({ value: node.value, error }), focus: () => c.focus() });
       let one = null;
       if (f.type === 'flag' || node.op === 'isPresent' || node.op === 'isMissing') { into.remove(); return null; }
@@ -138,14 +140,14 @@ export function smartView(holder, route, ctx) {
       }
       const days = f.type === 'date', { min, max } = boundsOf(node), number = (label, value, onInput) => parts.add(UI.createNumberField(into, { label, hideLabel: true, value, min: Number.isFinite(min) ? min : undefined, max: Number.isFinite(max) ? max : undefined, step: days ? 1 : f.step ?? 1,
         suffix: w.units[days ? 'days' : f.unit], onInput: e => onInput(e.value), onChange: e => onInput(e.value) }, ctx.S));
-      if (node.op !== 'inTheRange') { one = number(w.value, node.value, v => { if (v !== node.value) set(v); }); return wrap(one); }
+      if (node.op !== 'inTheRange') { one = number(w.value, node.value, v => { if (v !== node.value) set(v); }); return { ...wrap(one), unread: unread(one) }; }
       into.classList.add('cm-smart-range');
       const redraw = error => ends.forEach((end, i) => end.update({ value: node.value[i], error: i ? null : error }));
       const ends = [w.from, w.to].map((label, i) => {
         if (i) into.append(h('span', { 'aria-hidden': 'true' }, w.to));
         return number(label, node.value[i], v => { if (v === node.value[i]) return; node.value = node.value.map((x, j) => (j === i ? v : x)); redraw(null); changed(); });
       });
-      return { error: redraw, focus: () => ends[node.value[0] === null ? 0 : 1].focus() };
+      return { error: redraw, unread: unread(...ends), focus: () => ends[node.value[0] === null ? 0 : 1].focus() };
     }
 
     // ------------------------------------------------ order and number

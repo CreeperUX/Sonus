@@ -68,6 +68,7 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const numberOf = v => { const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : NaN; return Number.isFinite(n) ? n : null; };
 const flagOf = v => ({ true: true, false: false, 1: true, 0: false }[String(v).toLowerCase()] ?? null);
 const inDays = op => op === 'inTheLast' || op === 'notInTheLast';
+const scaledBy = (f, v) => Math.round(v * (f.scale ?? 1) * 1000) / 1000; // 200 s are 3.333333 min, and 200 s again
 const tidy = n => Math.round(n * 1e6) / 1e6;
 
 /** The least and the most a condition's numbers may be, as they are shown. */
@@ -110,7 +111,8 @@ function readRule(op, values) {
   if (inDays(op)) { const n = numberOf(value); return Number.isInteger(n) && fits({ field: f.id, op }, n) ? rule(op, n) : raw; }
   if (f.type === 'date') return typeof value === 'string' && DAY.test(value) ? rule(op, value) : raw;
   if (f.type === 'number') {
-    const shown = v => { const n = numberOf(v); return n === null ? null : tidy(n / (f.scale ?? 1)); };
+    // (one that would not come back the same is left alone)
+    const shown = v => { const n = numberOf(v), s = n === null ? null : tidy(n / (f.scale ?? 1)); return s !== null && scaledBy(f, s) === n ? s : null; };
     if (op !== 'inTheRange') { const n = shown(value); return n === null || !fits({ field: f.id, op }, n) ? raw : rule(op, n); }
     const ends = Array.isArray(value) && value.length === 2 ? value.map(shown) : [null];
     return ends.includes(null) || ends[0] > ends[1] || !ends.every(n => fits({ field: f.id, op }, n)) ? raw : rule(op, ends);
@@ -170,7 +172,7 @@ export function isReady(model) {
 function writeNode(node) {
   if (node.kind === 'raw') return node.rule;
   if (node.kind === 'group') { const rules = writeList(node.rules); return rules.length ? { [node.match]: rules } : null; } // an empty group asks nothing
-  const f = fieldOf(node.field), { op, value } = node, scaled = v => Math.round(v * (f.scale ?? 1) * 1000) / 1000; // 200 s are 3.333333 min, and 200 s again
+  const f = fieldOf(node.field), { op, value } = node, scaled = v => scaledBy(f, v);
   if (f.type === 'playlist') return { [op]: { id: value } };
   if (f.type === 'flag') return { is: { [f.id]: op === 'yes' } };
   if (op === 'isPresent' || op === 'isMissing') return { [op]: { [f.id]: true } };

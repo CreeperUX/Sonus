@@ -50,7 +50,7 @@ test('the same said in another way is understood', () => {
 test('what the editor does not know is kept as it is', () => {
   for (const rule of [
     { is: { mood: 'Calm' } }, { is: { title: ['A', 'B'] } }, { is: { title: null } }, { gt: { title: 'M' } }, { inPlaylist: { path: '../a.nsp' } }, { inTheRange: { dateadded: ['2026-01-01', '2026-02-01'] } },
-    { inTheRange: { year: [1990] } }, { is: { title: 5 } }, { contains: { title: ' live' } }, { is: { genre: '' } }, { gt: { playcount: -1 } }, { inTheRange: { year: [2000, 1990] } }, { is: { rating: 7 } }, { inTheLast: { dateadded: 40000 } }, { inTheLast: { dateadded: 1.5 } }, { after: { dateadded: '2026' } }, { is: { loved: 'maybe' } }, { future: { title: 1 } }, { is: { title: 'A', album: 'B' } }, { is: { playlist: 'x' } },
+    { inTheRange: { year: [1990] } }, { is: { title: 5 } }, { contains: { title: ' live' } }, { is: { genre: '' } }, { gt: { playcount: -1 } }, { inTheRange: { year: [2000, 1990] } }, { is: { rating: 7 } }, { is: { duration: 245.693333 } }, { inTheLast: { dateadded: 40000 } }, { inTheLast: { dateadded: 1.5 } }, { after: { dateadded: '2026' } }, { is: { loved: 'maybe' } }, { future: { title: 1 } }, { is: { title: 'A', album: 'B' } }, { is: { playlist: 'x' } },
   ]) {
     assert.equal(first(rule).kind, 'raw', JSON.stringify(rule));
     assert.deepEqual(back({ all: [rule] }).all, [rule]);
