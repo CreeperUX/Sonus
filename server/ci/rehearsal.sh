@@ -124,7 +124,7 @@ refused() { # <what it says> <docker option>...
 }
 refused 'already uses the Rust scanner' -e SONUS_SCANNER=rust
 refused 'is inside the music' -e SONUS_RENDITIONS_DIR=/music/copies
-mkdir -p "$WORK/music/mounted"
+mkdir -p "$WORK/music/mounted" "$WORK/music/no music here"
 refused 'is inside the music' -e SONUS_RENDITIONS_DIR=/copies/deep -v "$WORK/music/mounted:/copies"
 refused 'sets ND_CONFIGFILE' -e ND_CONFIGFILE=/etc/nd.toml
 
