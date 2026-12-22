@@ -14,7 +14,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::browse::{int_or, parse_int, required, required_int, string};
-use super::catalog::playlist_filter;
+use super::catalog::{Rules, playlist_filter};
 use super::query::{QueryResult, Viewer, text, truthy};
 use super::{NOT_FOUND, Reply, Scope};
 use crate::gotime;
@@ -228,11 +228,20 @@ struct PlaylistRow {
     external_image_url: String,
     imported_hash: String,
     evaluated_at: Option<String>,
-    rules: String,
+    /// A smart playlist: its songs are its rules' to pick, nobody's to change.
+    smart: bool,
+}
+
+impl PlaylistRow {
+    /// `TracksEditable`: not a smart playlist, nor one kept in sync with a file.
+    fn tracks_editable(&self) -> bool {
+        !self.smart && !self.sync
+    }
 }
 
 /// `playlistRepository.Get`: a playlist the user sees (their own or a public one; every one for an admin).
-fn visible_playlist(conn: &Connection, viewer: &Viewer, id: &str) -> QueryResult<Option<PlaylistRow>> {
+/// Err: one whose rules nobody can read, which Navidrome cannot load at all.
+fn visible_playlist(conn: &Connection, viewer: &Viewer, id: &str) -> QueryResult<Option<Result<PlaylistRow, Reply>>> {
     let visible = playlist_filter(viewer);
     let mut args: Vec<rusqlite::types::Value> = vec![id.to_string().into()];
     args.extend(visible.args);
@@ -244,7 +253,11 @@ fn visible_playlist(conn: &Connection, viewer: &Viewer, id: &str) -> QueryResult
     let mut statement = conn.prepare_cached(&sql)?;
     let mut rows = statement.query(rusqlite::params_from_iter(args))?;
     let Some(row) = rows.next()? else { return Ok(None) };
-    Ok(Some(PlaylistRow {
+    let smart = match Rules::of(&text(row, 11)) {
+        Rules::Unreadable => return Ok(Some(Err(Reply::Navidrome("a smart playlist whose rules cannot be read: Navidrome's error")))),
+        rules => rules != Rules::Plain,
+    };
+    Ok(Some(Ok(PlaylistRow {
         id: text(row, 0),
         name: text(row, 1),
         comment: text(row, 2),
@@ -256,28 +269,25 @@ fn visible_playlist(conn: &Connection, viewer: &Viewer, id: &str) -> QueryResult
         external_image_url: text(row, 8),
         imported_hash: text(row, 9),
         evaluated_at: row.get::<_, Option<String>>(10).ok().flatten(),
-        rules: text(row, 11),
-    }))
+        smart,
+    })))
 }
 
 /// `checkWritable`: Err is the answer (70 not found, 50 not the user's), or a request that is Navidrome's.
 fn writable(scope: &Scope, id: &str) -> QueryResult<Result<PlaylistRow, Reply>> {
-    let Some(playlist) = visible_playlist(scope.conn, scope.viewer, id)? else {
-        return Ok(Err(Reply::error(NOT_FOUND, "data not found")));
+    let playlist = match visible_playlist(scope.conn, scope.viewer, id)? {
+        None => return Ok(Err(Reply::error(NOT_FOUND, "data not found"))),
+        Some(Err(reply)) => return Ok(Err(reply)),
+        Some(Ok(playlist)) => playlist,
     };
     if !scope.viewer.is_admin && playlist.owner_id != scope.viewer.id {
         return Ok(Err(not_authorized()));
-    }
-    // A smart playlist is Navidrome's: its Put writes the rules back as it marshals them and leaves its counters to
-    // the next evaluation; it is not something Sonus clients change.
-    if !playlist.rules.is_empty() {
-        return Ok(Err(Reply::Navidrome("a smart playlist: Navidrome writes its rules")));
     }
     Ok(Ok(playlist))
 }
 
 /// `enqueueCoverRebuild`: Navidrome's artwork worker (it polls its queue every 5 s) makes the playlist's cover anew.
-fn enqueue_cover(conn: &Connection, id: &str) -> QueryResult<()> {
+pub(super) fn enqueue_cover(conn: &Connection, id: &str) -> QueryResult<()> {
     let now = gotime::now_local();
     conn.prepare_cached(
         "INSERT INTO artwork_queue (item_kind, item_id, image_type, priority, attempts, retry_at, enqueued_at) VALUES ('pl', ?1, 'primary', 50, 0, ?2, ?2) \
@@ -371,10 +381,25 @@ fn remove_tracks(conn: &Connection, id: &str, positions: &[i64]) -> QueryResult<
     refresh_counters(conn, id)
 }
 
+/// `Put` of a smart playlist that is there: every column back but its counters (`PostMapArgs` drops `song_count`,
+/// `duration` and `size`: the evaluation owns them), its rules as they are stored (Go writes them back as
+/// `json.Marshal` gives them, the bytes it stored them as), `updated_at` now; no `refreshCounters` (Go returns before
+/// it for a smart playlist).
+pub fn put_smart_playlist(conn: &Connection, id: &str, name: &str, comment: &str, owner_id: &str, public: bool, sync: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE playlist SET id = ?1, name = ?2, comment = ?3, owner_id = ?4, public = ?5, sync = ?6, updated_at = ?7 WHERE id = ?1",
+        params![id, name, comment, owner_id, public, sync, gotime::now_local()],
+    )?;
+    Ok(())
+}
+
 /// `Put` of a playlist that is there, without tracks: every column written back from the model (its counters as
 /// they were loaded, `refreshCounters` writes them anew right after), `updated_at` now; `created_at` is never written
 /// on an update.
 fn put_playlist(conn: &Connection, p: &PlaylistRow) -> QueryResult<()> {
+    if p.smart {
+        return Ok(put_smart_playlist(conn, &p.id, &p.name, &p.comment, &p.owner_id, p.public, p.sync)?);
+    }
     // the loaded counters, as the model holds them (float32 for the duration and the size)
     let (duration, size, count): (f64, i64, i64) = conn
         .query_row("SELECT duration, size, song_count FROM playlist WHERE id = ?1", [&p.id], |row| Ok((float_of(row.get_ref(0)?), row.get(1)?, row.get(2)?)))?;
@@ -422,8 +447,7 @@ pub fn create_playlist(scope: &Scope) -> QueryResult<Reply> {
                 Ok(playlist) => playlist,
                 Err(reply) => return Ok(reply),
             };
-            // a playlist kept in sync with a file: its songs are not the user's to change
-            if playlist.sync {
+            if !playlist.tracks_editable() {
                 return Ok(not_authorized());
             }
             // Put with the new tracks: the row written back (refreshStats: no length or size yet, the songs' number)
@@ -518,7 +542,7 @@ pub fn update_playlist(scope: &Scope) -> QueryResult<Reply> {
         Err(reply) => return Ok(reply),
     };
     let track_changes = !add.is_empty() || !remove.is_empty();
-    if track_changes && playlist.sync {
+    if track_changes && !playlist.tracks_editable() {
         return Ok(not_authorized());
     }
     let metadata = name.is_some() || comment.is_some() || public.is_some();

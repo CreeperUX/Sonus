@@ -23,9 +23,9 @@ export function mountLibrary(slot, ctx) {
   head.append(title);
   top.append(head);
   const create = UI.createMenuButton(head, { label: t.createPlaylist, icon: 'plus', iconOnly: true, variant: 'ghost', placement: 'bottom-end',
-    items: [{ id: 'new', label: t.newPlaylist, icon: 'playlist' }, { id: 'auto', label: t.newAutoplaylist, icon: 'filter', description: t.autoNote, disabled: true }],
+    items: () => [{ id: 'new', label: t.newPlaylist, icon: 'playlist' }, ctx.adapter.canEditSmart?.() ? { id: 'auto', label: t.newAutoplaylist, icon: 'filter' } : { id: 'auto', label: t.newAutoplaylist, icon: 'filter', description: t.autoNote, disabled: true }],
     onSelect: async e => {
-      if (e.item.id !== 'new') return;
+      if (e.item.id === 'auto') { ctx.go('/smart/new'); return; }
       const p = await ctx.adapter.playlistCreate(t.newPlaylistName(ctx.playlists.filter(x => x.kind === 'user').length + 1)).catch(err => { ctx.run(Promise.reject(err)); });
       if (p) ctx.go(`/playlist/${p.id}`);
     } }, ctx.S);

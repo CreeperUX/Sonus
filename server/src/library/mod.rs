@@ -97,6 +97,10 @@ pub const METHODS: &[&str] = &[
     // playback library (renditions/)
     "getSonusRenditions",
     "getSonusLibraryHealth",
+    // smart playlists' rules (smart/edit.rs)
+    "getSonusSmartPlaylist",
+    "previewSonusSmartPlaylist",
+    "saveSonusSmartPlaylist",
 ];
 
 /// Methods defined by Sonus itself (never forwarded to Navidrome; always answered in JSON, no player cookie needed).
@@ -495,6 +499,10 @@ impl Library {
             self.answered.fetch_add(1, Ordering::Relaxed);
             return Answer::Here(self.scanning(scan.clone(), &request).await);
         }
+        if smart::edit::METHODS.contains(&method) {
+            self.answered.fetch_add(1, Ordering::Relaxed);
+            return Answer::Here(self.smart_editing(&request).await);
+        }
         match self.answer(&request).await {
             Ok(response) => {
                 self.answered.fetch_add(1, Ordering::Relaxed);
@@ -669,6 +677,19 @@ impl Library {
         };
         let (content_type, body) = scanning::render(&self.envelope, &format, &result);
         self.response(content_type, body, headers, player.as_ref(), Vec::new())
+    }
+
+    /// A smart playlist's rules read, tried out or saved (`smart/edit.rs`): always JSON, as Sonus's other methods.
+    async fn smart_editing(&self, request: &Request<'_>) -> Response<Body> {
+        let Request { method, params, user, headers, .. } = *request;
+        match self.fills.edit(&self.db, &self.options, &self.fields(), &user.user_id, method, params).await {
+            Ok(members) => self.response("application/json", self.envelop(&members), headers, None, Vec::new()),
+            Err(why) => {
+                let (code, message) = why.error();
+                let (content_type, body) = respond::render(&self.envelope, &Format::Json, &Payload::Error { code, message: &message });
+                self.response(content_type, body, headers, None, Vec::new())
+            }
+        }
     }
 
     /// A successful answer: Navidrome's envelope around the method's members.

@@ -119,7 +119,19 @@ const ERRORS = {
   10: '请求缺少必要的参数。', 20: '服务器的 Subsonic API 版本太旧。', 30: `${APP} 需要更新才能连接这个服务器。`,
   40: '用户名或密码不正确。', 41: '这个账号不能用 token 登录（例如 LDAP 账号）。', 50: '这个账号没有执行这个操作的权限。', 70: '服务器上找不到这项内容。',
 };
-function failure(err) { const e = new Error(ERRORS[err?.code] ?? err?.message ?? '服务器拒绝了请求。'); e.code = err?.code; return e; }
+// what the methods for smart playlists' rules say (docs/protocol/smart-playlists.md, server/src/library/smart/edit.rs)
+const SMART_ERRORS = {
+  'the rules take too long': '这些条件要算太久，服务器停了下来。减少条件，或者换一种写法再试。',
+  'the server is busy: try again in a moment': '服务器正忙，过一会儿再试。',
+  'this smart playlist follows a file': '这个智能歌单跟着服务器上的文件走，不能在这里修改。',
+  'not a smart playlist': '这不是智能歌单。',
+  'the smart playlist could not be read or written': '服务器读写歌单时出错了，请稍后再试。',
+};
+const CANNOT_FOLLOW = 'the rules cannot be followed: ';
+function failure(err) {
+  const said = err?.message ?? '', known = SMART_ERRORS[said] ?? (said.startsWith(CANNOT_FOLLOW) ? `服务器不能按这些规则选歌：${said.slice(CANNOT_FOLLOW.length)}` : null);
+  const e = new Error(known ?? ERRORS[err?.code] ?? (said || '服务器拒绝了请求。')); e.code = err?.code; return e;
+}
 
 function authParams(login, extra = {}) {
   const p = new URLSearchParams(login.apiKey ? { apiKey: login.apiKey, v: API_VERSION, c: clientName(), f: 'json' } : { u: login.user, t: login.token, s: login.salt, v: API_VERSION, c: clientName(), f: 'json' });
@@ -291,6 +303,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   const libCopy = () => ({ tracks: library.tracks.map(t => ({ ...t })), albums: library.albums.map(a => ({ ...a, trackIds: [...a.trackIds] })), artists: library.artists.map(a => ({ ...a, albumIds: [...a.albumIds] })) });
 
   // ---------------------------------------------------------------- playlists
+  const isSmart = p => !!p.validUntil; // only a smart playlist's songs are good for a while
   async function loadPlaylists() {
     const list = (await call('getPlaylists')).playlists?.playlist ?? [];
     const next = [];
@@ -298,7 +311,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       next.push(...await Promise.all(list.slice(i, i + 4).map(async p => {
         const d = (await call('getPlaylist', { id: p.id })).playlist ?? {};
         const entries = (d.entry ?? []).map(s => { if (!T.has(s.id)) T.set(s.id, trackOf(s)); return s.id; });
-        return { id: p.id, name: p.name, owner: p.owner, comment: p.comment, changed: Date.parse(p.changed) || Date.now(), readonly: !!p.readonly || (p.owner && p.owner !== login.user), entries };
+        return { id: p.id, name: p.name, owner: p.owner, comment: p.comment, changed: Date.parse(p.changed) || Date.now(), readonly: !!p.readonly || (p.owner && p.owner !== login.user), smart: isSmart(d), entries };
       })));
     }
     pls = next;
@@ -309,11 +322,18 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     return [
       { id: 'liked', name: '我喜欢的音乐', kind: 'liked', pinned: true, owner: login.user, trackIds: liked, updated: Date.now() },
       { id: 'library', name: '媒体库 · 全部歌曲', kind: 'library', pinned: true, owner: server.name, trackIds: library.tracks.map(t => t.id), updated: Date.now(), description: `Navidrome 媒体库（${base.replace(/^https?:\/\//, '')}）` },
-      ...pls.map(p => ({ id: p.id, name: p.name, kind: p.readonly ? 'auto' : 'user', owner: p.owner || login.user, trackIds: dedupe(p.entries), updated: p.changed, description: p.comment || (p.readonly ? `${p.owner} 的歌单，只能播放` : undefined) })),
+      ...pls.map(p => ({ id: p.id, name: p.name, kind: p.readonly ? 'auto' : 'user', smart: !!p.smart, mine: !p.owner || p.owner === login.user, owner: p.owner || login.user, trackIds: dedupe(p.entries), updated: p.changed,
+        description: p.comment || (p.owner && p.owner !== login.user ? `${p.owner} 的歌单，只能播放` : undefined) })),
     ];
   }
   const emitPlaylists = () => emit({ type: 'playlists', playlists: appPlaylists() });
-  const own = id => { const p = pls.find(x => x.id === id); if (!p) throw new Error('找不到这个歌单。'); if (p.readonly) throw new Error('这是别人的歌单，只能播放，不能修改。'); return p; };
+  /** One of the user's own playlists. `songs`: its songs are to change, which a smart playlist's rules decide. */
+  const own = (id, { songs = true } = {}) => {
+    const p = pls.find(x => x.id === id); if (!p) throw new Error('找不到这个歌单。');
+    if (p.owner && p.owner !== login.user) throw new Error('这是别人的歌单，只能播放，不能修改。');
+    if (p.readonly && (songs || !p.smart)) throw new Error(p.smart ? '智能歌单的歌由规则决定，不能手动增减。' : '这个歌单跟着服务器上的文件走，只能播放，不能修改。');
+    return p;
+  };
   async function rewrite(p, entries) { await call('createPlaylist', { playlistId: p.id, songId: entries }, { post: true }); p.entries = entries; p.changed = Date.now(); emitPlaylists(); }
 
   // ---------------------------------------------------------------- playback: two <audio> elements, the second loads what comes next
@@ -1353,8 +1373,39 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       emitPlaylists();
       return appPlaylists().find(p => p.id === id) ?? { id, name, kind: 'user', trackIds: [...trackIds], updated: Date.now() };
     },
-    async playlistRename(id, name) { const p = own(id); await call('updatePlaylist', { playlistId: id, name }, { post: true }); p.name = name; p.changed = Date.now(); emitPlaylists(); },
-    async playlistDelete(id) { own(id); await call('deletePlaylist', { id }, { post: true }); pls = pls.filter(p => p.id !== id); emitPlaylists(); },
+    async playlistRename(id, name) { const p = own(id, { songs: false }); await call('updatePlaylist', { playlistId: id, name }, { post: true }); p.name = name; p.changed = Date.now(); emitPlaylists(); },
+    async playlistDelete(id) { own(id, { songs: false }); await call('deletePlaylist', { id }, { post: true }); pls = pls.filter(p => p.id !== id); emitPlaylists(); },
+    // smart playlists' rules (the server's own methods, extension `sonusSmartPlaylists`)
+    canEditSmart: () => extensions.has('sonusSmartPlaylists'),
+    /** Reads one playlist again: the server picks a smart playlist's songs anew when it is read. */
+    async playlistReload(id) {
+      const p = pls.find(x => x.id === id), d = (await call('getPlaylist', { id })).playlist;
+      if (!p || !d || !pls.includes(p)) return;
+      const entries = (d.entry ?? []).map(s => { if (!T.has(s.id)) T.set(s.id, trackOf(s)); return s.id; });
+      if (entries.join() === p.entries.join()) return;
+      p.entries = entries; p.changed = Date.parse(d.changed) || Date.now(); emitPlaylists();
+    },
+    async smartRules(id) {
+      const s = (await call('getSonusSmartPlaylist', { id })).sonusSmartPlaylist, p = pls.find(x => x.id === id);
+      if (p && !p.smart) { p.smart = true; emitPlaylists(); } // one that was never filled: its rules cannot be followed
+      return s;
+    },
+    async smartPreview({ id, rules }, signal) {
+      const p = (await call('previewSonusSmartPlaylist', { id, rules }, { post: true, signal })).sonusSmartPreview;
+      return { count: p.songCount, duration: p.duration, trackIds: p.songId ?? [] };
+    },
+    async smartSave({ id, name, comment, public: shared, rules }) {
+      const about = { name, comment, public: shared };
+      if (rules !== undefined) id = (await call('saveSonusSmartPlaylist', { id, ...about, rules }, { post: true })).sonusSmartPlaylist.id;
+      else if (Object.values(about).some(v => v !== undefined)) await call('updatePlaylist', { playlistId: id, ...about }, { post: true });
+      const d = (await call('getPlaylist', { id })).playlist ?? {};
+      const entries = (d.entry ?? []).map(s => { if (!T.has(s.id)) T.set(s.id, trackOf(s)); return s.id; });
+      const next = { id, name: d.name, owner: d.owner || login.user, comment: d.comment, changed: Date.now(), readonly: true, smart: true, entries };
+      const at = pls.findIndex(p => p.id === id);
+      if (at < 0) pls.push(next); else pls[at] = next;
+      emitPlaylists();
+      return appPlaylists().find(p => p.id === id);
+    },
     async playlistAdd(id, trackIds) {
       if (id === 'liked') { for (const t of trackIds) await api.setLiked(t, true); return; }
       const p = own(id);

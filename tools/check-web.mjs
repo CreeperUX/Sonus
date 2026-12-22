@@ -68,7 +68,7 @@ const LAYOUTS = [
 ];
 const e = encodeURIComponent;
 // the library as pages, Now playing as a page, and the account/admin pages (closed: they show their password form)
-const PAGES = ['#/library/playlists', '#/library/albums', '#/library/artists', '#/library/songs', '#/now', '#/account', '#/device', '#/admin/users'];
+const PAGES = ['#/library/playlists', '#/library/albums', '#/library/artists', '#/library/songs', '#/now', '#/account', '#/device', '#/admin/users', '#/smart/new'];
 // the demo's al0, pl1, ar5, 夜 and Jazz; another server's own
 const ROUTES = cat ? ['#/', `#/album/${cat.browse.id}`, `#/playlist/${cat.ownPlaylist.id}`, '#/playlist/liked', '#/playlist/library', `#/artist/${cat.artist.id}`, '#/search/', `#/search/${e(cat.search.term)}`, ...(cat.genre ? [`#/genre/${e(cat.genre)}`] : []), '#/shelf/recent', '#/lyrics', '#/settings', ...PAGES]
   : ['#/', '#/album/al0', '#/playlist/pl1', '#/playlist/liked', '#/playlist/library', '#/artist/ar5', '#/search/', '#/search/%E5%A4%9C', '#/genre/Jazz', '#/shelf/recent', '#/lyrics', '#/settings', ...PAGES];
@@ -455,6 +455,92 @@ for (const [engine, launch] of engines) {
       assert(p.name === cat.othersPlaylist.name && p.kind === 'auto' && p.owner === cat.othersPlaylist.owner, `${p.name} ${p.kind} ${p.owner}`);
       const msg = await app(id => __app.adapter.playlistAdd(id, [__app.lib.trackList[0].id]).then(() => '', e => e.message), p.id);
       assert(msg.includes('只能播放'), msg);
+    });
+    if (!(await app(() => !!__app.adapter.canEditSmart?.()))) skip('a smart playlist: made, tried out, changed and deleted', 'this server has no sonusSmartPlaylists');
+    else await check('a smart playlist: made, tried out, changed and deleted', async () => {
+      const genre = await app(() => { const n = {}; for (const t of __app.lib.trackList) if (t.genre && t.genre !== '—') n[t.genre] = (n[t.genre] ?? 0) + 1; return Object.entries(n).sort((a, b) => b[1] - a[1])[0]?.[0]; });
+      const row = n => page.locator('.cm-smart-rules > .cm-smart-rule').nth(n), said = () => page.locator('.cm-smart .cm-set-status[role="status"]').last().textContent();
+      const choose = async (at, name) => { await at.locator('[role="combobox"], select').first().click(); await page.getByRole('option', { name, exact: true }).click(); };
+      const picked = async () => { await until(async () => /选出 \d+ 首|没有歌/.test(await said()), 'worked out'); return Number(/选出 (\d+) 首/.exec(await said())?.[1] ?? 0); };
+      const name = `smart ${engine} ${Date.now()}`;
+      // from the sidebar's + menu
+      await page.locator('.cm-lib-head').getByRole('button', { name: '创建歌单' }).click();
+      await page.getByRole('menuitem', { name: '新建智能歌单…' }).click();
+      await page.locator('.cm-smart .cm-smart-rule').waitFor();
+      assert((await said()).includes('条件填完整后'), 'nothing is asked before the condition is filled in');
+      // saving without a name or a value says what is missing, at the field
+      await page.getByRole('button', { name: '保存', exact: true }).click();
+      await until(async () => (await page.locator('.cm-smart').getByText('给歌单起个名字。').count()) === 1, 'the name is asked for');
+      await page.getByRole('textbox', { name: '名称' }).fill(name);
+      await page.getByRole('button', { name: '保存', exact: true }).click();
+      await until(() => page.evaluate(() => document.activeElement?.closest('.cm-smart-value') !== null), 'the focus is on the empty value');
+      await row(0).getByLabel('值', { exact: true }).fill(genre);
+      // what is refused stays as it was typed
+      await page.getByRole('textbox', { name: '名称' }).fill('');
+      await page.getByRole('button', { name: '保存', exact: true }).click();
+      await until(async () => (await page.locator('.cm-smart').getByText('给歌单起个名字。').count()) === 1, 'the name is asked for again');
+      const typed = await row(0).getByLabel('值', { exact: true }).inputValue(); assert(typed === genre, `the condition says "${typed}", not what was typed`);
+      await page.getByRole('textbox', { name: '名称' }).fill(name);
+      const all = await picked(); assert(all > 0, await said());
+      assert(await page.locator('.cm-smart-songs .ui-tr').count() > 0, 'the songs are shown');
+      // a second condition; then either of them
+      await page.locator('.cm-smart-more').first().getByRole('button', { name: '添加条件', exact: true }).click();
+      await choose(row(1).locator('.cm-smart-field'), '时长');
+      await choose(row(1).locator('.cm-smart-op'), '小于');
+      await row(1).getByLabel('值', { exact: true }).fill('0');
+      await until(async () => (await said()).includes('没有歌'), 'both together: none');
+      // two values, and the arrow keys: the fields show what is asked
+      await choose(row(1).locator('.cm-smart-field'), '年份');
+      await choose(row(1).locator('.cm-smart-op'), '在范围内');
+      const [least, most] = ['从', '到'].map(l => row(1).getByRole('spinbutton', { name: l }));
+      await least.fill('1900'); await most.fill('2100'); await page.keyboard.press('ArrowUp'); await page.keyboard.press('ArrowUp');
+      assert(await least.inputValue() === '1900' && await most.inputValue() === '2102', `${await least.inputValue()} – ${await most.inputValue()}`);
+      await until(async () => await picked() > 0, 'songs of those years');
+      await choose(row(1).locator('.cm-smart-field'), '添加时间'); await row(1).getByRole('spinbutton').focus();
+      for (let i = 0; i < 3; i++) await page.keyboard.press('ArrowUp');
+      assert(await row(1).getByRole('spinbutton').inputValue() === '33', await row(1).getByRole('spinbutton').inputValue());
+      await row(1).getByRole('spinbutton').fill('-5');
+      await page.getByRole('button', { name: '保存', exact: true }).click();
+      await until(async () => (await row(1).textContent()).includes('要在 0 到 36500 之间'), 'a number that is too small says so');
+      await choose(row(1).locator('.cm-smart-field'), '时长'); await choose(row(1).locator('.cm-smart-op'), '小于');
+      await row(1).getByLabel('值', { exact: true }).fill('0');
+      await until(async () => (await said()).includes('没有歌'), 'none again');
+      await page.getByRole('radio', { name: '任意一个' }).click();
+      await until(async () => await picked() === all, 'either of them: as many as before');
+      await snap(page, 'smart-editor');
+      const v = await axe(); assert(!v.length, v.join(' | '));
+      await page.getByRole('button', { name: '保存', exact: true }).click();
+      await until(() => app(n => __app.route.name === 'playlist' && __app.playlist(__app.route.id)?.name === n, name), 'its page opens');
+      const id = await app(() => __app.route.id), entries = async () => (await api('getPlaylist', { id })).playlist.entry ?? [];
+      assert((await entries()).length === all, 'the server has the songs');
+      await until(async () => (await page.locator('.cm-query-words').textContent()).includes(genre), 'its rules in words');
+      assert((await page.locator('.cm-hero-kind').textContent()) === '智能歌单', 'a smart playlist');
+      const refused = await app(id => __app.adapter.playlistAdd(id, [__app.lib.trackList[0].id]).then(() => '', e => e.message), id);
+      assert(refused.includes('由规则决定'), refused);
+      // changed: left without saving, it is still there; then three songs at most
+      await page.getByRole('button', { name: '修改规则' }).click();
+      await until(async () => (await page.locator('.cm-smart-rules > .cm-smart-rule').count()) === 2, 'both conditions are back');
+      await row(1).getByRole('button', { name: '删除这个条件' }).click();
+      await page.goBack(); await page.locator('.cm-query-words').waitFor(); await page.goForward();
+      await page.getByText('上次没保存的内容还在。').waitFor();
+      assert(await page.locator('.cm-smart-rules > .cm-smart-rule').count() === 1, 'the change is still there');
+      // renamed elsewhere meanwhile: the change goes on from there
+      await api('updatePlaylist', { playlistId: id, name: `${name} again` });
+      await page.goBack(); await page.locator('.cm-query-words').waitFor(); await page.goForward();
+      await until(async () => await page.getByRole('textbox', { name: '名称' }).inputValue() === `${name} again`, 'the name of now');
+      assert(await page.locator('.cm-smart-rules > .cm-smart-rule').count() === 1, 'and the change');
+      assert(await page.getByText('但这个歌单后来又改过').count() === 0, 'its rules were not changed elsewhere');
+      await page.locator('.cm-smart-order').getByLabel('数量').click(); await page.getByRole('option', { name: '最多几首' }).click();
+      await page.getByLabel('取多少').fill('3');
+      await until(async () => await picked() === Math.min(3, all), 'three at most');
+      await page.getByRole('button', { name: '保存', exact: true }).click();
+      await until(async () => (await entries()).length === Math.min(3, all), 'saved');
+      await until(() => app(n => __app.route.name === 'playlist' && __app.playlist(__app.route.id)?.trackIds.length === n, Math.min(3, all)), 'and shown');
+      await app(id => __app.adapter.playlistRename(id, 'smart renamed'), id);
+      assert((await api('getPlaylists')).playlists.playlist.some(x => x.id === id && x.name === 'smart renamed'), 'renamed');
+      await app(id => __app.adapter.playlistDelete(id), id);
+      assert(!(await api('getPlaylists')).playlists.playlist.some(x => x.id === id), 'deleted');
+      await page.goto(`${site}/?theme=dark#/`); await page.waitForFunction(() => window.__ready === true);
     });
     await check('a playlist made on another device appears after a refresh', async () => {
       const made = (await api('createPlaylist', { name: `other device ${engine}`, songId: cat.songIds.slice(0, 2) })).playlist;

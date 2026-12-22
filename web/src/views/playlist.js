@@ -1,6 +1,7 @@
 // A playlist: liked songs, the whole library, one of yours (reorder by dragging or Alt + ↑ ↓; the server confirms the
-// order) or one you can only play (another user's, or a smart playlist).
-import { h, ic, longDuration } from '../dom.js';
+// order) or one whose songs you cannot change (another user's, or a smart playlist, which shows its rules in words).
+import { h, longDuration } from '../dom.js';
+import { parseRules, describe } from '../smart.js';
 import { scope, tint, hero, actionRow, stickyBar, trackList } from './common.js';
 
 export function playlistView(holder, route, ctx) {
@@ -10,14 +11,14 @@ export function playlistView(holder, route, ctx) {
   tint(holder, ctx.playlistColor(p));
   holder.classList.add('cm-tinted');
   const own = p.kind === 'user';
-  const kind = p.kind === 'auto' ? t.kindAuto : p.kind === 'library' ? t.kindLibrary : t.kindPlaylist;
+  let smart = null, gone = false; // a smart playlist's rules, once the server has said them
+  const kind = p.smart ? t.kindSmart : p.kind === 'auto' ? t.kindAuto : p.kind === 'library' ? t.kindLibrary : t.kindPlaylist;
   const total = () => p.trackIds.reduce((s, id) => s + (ctx.track(id)?.duration ?? 0), 0);
   const metaText = h('span', {}, `${t.nSongs(p.trackIds.length)}，${t.about(longDuration(total(), t))}`);
   const { titleEl } = hero(holder, ctx, bag, {
     kind, title: p.name, art: ctx.playlistArt(p), tintAlbum: ['liked', 'library'].includes(p.kind) ? null : ctx.track(p.trackIds[0])?.albumId, placeholder: p.kind === 'liked' ? 'heart-filled' : p.kind === 'library' ? 'library' : 'playlist',
     description: p.description, meta: [h('span', { class: 'cm-meta-strong' }, p.owner ?? ctx.adapter.account().user), metaText],
   });
-  if (p.kind === 'auto' && p.query) titleEl.after(h('p', { class: 'cm-query' }, h('span', {}, t.autoplaylistQuery), h('code', { dir: 'ltr' }, p.query)));
   stickyBar(holder, ctx, bag, titleEl, { title: p.name, kind: 'playlist', id: p.id });
 
   const body = h('div', { class: 'cm-body' });
@@ -27,10 +28,11 @@ export function playlistView(holder, route, ctx) {
 
   const menu = () => [
     { id: 'queue', label: t.addQueue, icon: 'queue' }, { id: 'next', label: t.playNext, icon: 'skip-next' },
-    ...(own ? [{ separator: true }, { id: 'rename', label: t.rename, icon: 'edit' }, { id: 'delete', label: t.delete, icon: 'trash', danger: true }] : []),
+    ...(own || smart?.editable ? [{ separator: true }, ...(smart ? [{ id: 'rules', label: t.smart.edit, icon: 'filter' }] : []), { id: 'rename', label: t.rename, icon: 'edit' }, { id: 'delete', label: t.delete, icon: 'trash', danger: true }] : []),
   ];
   const onMenu = async item => {
-    if (item.id === 'rename') {
+    if (item.id === 'rules') ctx.go(`/smart/${encodeURIComponent(p.id)}`);
+    else if (item.id === 'rename') {
       let field;
       const dlg = ctx.UI.createDialog({ title: t.renameTitle, size: 'sm',
         content: b => { field = ctx.UI.createTextField(b, { label: t.name, value: p.name, maxLength: 80 }, ctx.S); },
@@ -56,6 +58,20 @@ export function playlistView(holder, route, ctx) {
       } }, ctx.S));
     editBtn.element.classList.add('cm-edit-toggle');
   }
+  if (p.smart) ctx.adapter.playlistReload?.(p.id).catch(() => { /* the songs of before */ });
+  if ((p.smart || (p.kind === 'auto' && p.mine)) && ctx.adapter.canEditSmart?.()) {
+    ctx.adapter.smartRules(p.id).then(s => {
+      if (gone) return;
+      smart = s;
+      holder.querySelector('.cm-hero-kind').textContent = t.kindSmart;
+      let words; try { words = describe(parseRules(s.rules), t.smart, id => ctx.playlist(id)?.name ?? t.smart.goneList); } catch { words = s.rules; }
+      titleEl.after(h('p', { class: 'cm-query' }, h('span', {}, t.smart.rules), h('span', { class: 'cm-query-words' }, words)));
+      if (s.problem) body.prepend(h('p', { class: 'cm-smart-problem', role: 'status' }, t.smart.problem(s.problem)));
+      if (!s.editable) return;
+      const b = bag.add(ctx.UI.createButton(row.root, { label: t.smart.edit, icon: 'edit', variant: 'ghost', onClick: () => onMenu({ id: 'rules' }) }, ctx.S));
+      row.root.insertBefore(b.root ?? b.element, tools);
+    }).catch(() => { /* the playlist plays all the same */ });
+  }
   const tools = h('div', { class: 'cm-actions-end' });
   bag.add(ctx.UI.createSearchField(tools, { label: t.findInPlaylist, hideLabel: true, placeholder: t.findInPlaylist, onInput: e => { filter = e.value.trim().toLowerCase(); list.setIds(visible()); list.list.update({ reorderable: own && !filter && !sorted }); } }, ctx.S));
   row.root.append(tools);
@@ -78,5 +94,5 @@ export function playlistView(holder, route, ctx) {
     if (renamed) { titleEl.textContent = p.name; }
     if (changed) { list.setIds(visible()); metaText.textContent = `${t.nSongs(p.trackIds.length)}，${t.about(longDuration(total(), t))}`; }
   }));
-  return { title: p.name, revealCurrent: () => list.revealCurrent(), destroy: () => bag.destroy() };
+  return { title: p.name, revealCurrent: () => list.revealCurrent(), destroy: () => { gone = true; bag.destroy(); } };
 }

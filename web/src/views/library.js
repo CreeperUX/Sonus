@@ -30,6 +30,7 @@ export function libraryView(holder, route, ctx) {
       if (p) ctx.go(`/playlist/${p.id}`);
     } }, ctx.S));
     create.element.classList.add('cm-libpage-new');
+    if (ctx.adapter.canEditSmart?.()) bag.add(ctx.UI.createButton(head, { label: t.smart.newTitle, icon: 'filter', variant: 'secondary', onClick: () => ctx.go('/smart/new') }, ctx.S));
     const refs = () => ctx.playlists.map(p => ({ type: 'playlist', id: p.id }));
     const g = grid(refs());
     bag.add(ctx.on('playlists', () => g.update({ items: refs() })));

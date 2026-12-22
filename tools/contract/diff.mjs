@@ -247,12 +247,12 @@ export const EXPECTED = {
       if (connect && Array.isArray(connect.versions) && !connect.versions.includes(2)) connect.versions = [...connect.versions, 2].sort((x, y) => x - y);
     },
   },
-  /** The Rust server answers the admin API (/sonus/v1) itself and adds it at the end of Navidrome's list. */
+  /** The Rust server's own: the admin API (/sonus/v1) and the rules of smart playlists, at the end of Navidrome's list. */
   adminApi: {
-    what: 'getOpenSubsonicExtensions: sonusAdmin [1] at the end, from the Rust server only',
+    what: 'getOpenSubsonicExtensions: sonusAdmin [1] and sonusSmartPlaylists [1] at the end, from the Rust server only',
     apply(answerOfA) {
       const list = answerOfA.json?.['subsonic-response']?.openSubsonicExtensions;
-      if (Array.isArray(list) && !list.some(e => e.name === 'sonusAdmin')) list.push({ name: 'sonusAdmin', versions: [1] });
+      for (const name of ['sonusAdmin', 'sonusSmartPlaylists']) if (Array.isArray(list) && !list.some(e => e.name === name)) list.push({ name, versions: [1] });
     },
   },
   /** Links to an artist's picture under /share/img, which no Sonus client opens (docs/navidrome-retirement.md, 3.2). */

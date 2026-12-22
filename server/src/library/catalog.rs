@@ -414,19 +414,23 @@ pub enum Rules {
     Unreadable,
 }
 
-impl Playlist {
-    pub fn rules(&self) -> Rules {
-        if self.rules.is_empty() {
-            return Rules::Plain;
-        }
+impl Rules {
+    /// What `playlist.rules` says.
+    pub fn of(stored: &str) -> Rules {
         // (JSON's null is no rules)
-        if self.rules.trim() == "null" {
+        if stored.is_empty() || stored.trim() == "null" {
             return Rules::Plain;
         }
-        match super::smart::delay_of(&self.rules) {
+        match super::smart::delay_of(stored) {
             Ok(delay) => Rules::Smart(delay),
             Err(_) => Rules::Unreadable,
         }
+    }
+}
+
+impl Playlist {
+    pub fn rules(&self) -> Rules {
+        Rules::of(&self.rules)
     }
 
     /// `ValidUntil`: when a smart playlist's songs are due to be looked up again.

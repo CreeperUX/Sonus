@@ -28,6 +28,7 @@ use super::library::time_json;
 use super::query::{Order, Page, like_contains};
 use crate::db::Db;
 use crate::gotime;
+use crate::library::writes::put_smart_playlist;
 
 const MAX_NAME_CHARS: usize = 255;
 const MAX_COMMENT_CHARS: usize = 4096;
@@ -462,18 +463,6 @@ fn put_playlist(conn: &Connection, id: &str, name: &str, comment: &str, owner_id
         ],
     )?;
     refresh_counters(conn, id)
-}
-
-/// `playlistRepository.Put` of a smart playlist that is there: every column back but its counters (`PostMapArgs`
-/// drops `song_count`, `duration` and `size`: the evaluation owns them), its rules as they are stored (Go writes them
-/// back as `json.Marshal` gives them, the bytes it stored them as), `updated_at` now; no `refreshCounters` (Go returns
-/// before it for a smart playlist).
-fn put_smart_playlist(conn: &Connection, id: &str, name: &str, comment: &str, owner_id: &str, public: bool, sync: bool) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE playlist SET id = ?1, name = ?2, comment = ?3, owner_id = ?4, public = ?5, sync = ?6, updated_at = ?7 WHERE id = ?1",
-        params![id, name, comment, owner_id, public, sync, gotime::now_local()],
-    )?;
-    Ok(())
 }
 
 /// `refreshCounters`: the playlist's length, size and number of songs from its tracks that are there (Navidrome

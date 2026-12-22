@@ -201,7 +201,7 @@ adapter.subscribe(e => {
   else if (e.type === 'outputs') { ctx.outputs = e.outputs; ctx.emit('outputs', e.outputs); }
   else if (e.type === 'devices') { ctx.devices = e.devices; ctx.emit('devices', e.devices); } // Sonus Connect: the user's devices
   else if (e.type === 'notice') { if (ctx.S && ctx.ready) UI.toast({ kind: e.kind, message: e.message }, ctx.S); }
-  else if (e.type === 'library') { loadLibrary(e.library); ctx.emit('library', e.library); if (e.changed && ctx.ready) ctx.refreshView(); } // a real library changes under us
+  else if (e.type === 'library') { loadLibrary(e.library); ctx.emit('library', e.library); if (e.changed && ctx.ready && !view?.staysOpen) ctx.refreshView(); } // a real library changes under us
   else if (e.type === 'connection') {
     ctx.connection = e.status; ctx.emit('connection', e.status);
     if (!ctx.S || !ctx.ready) return; // still starting: the start screen reports it

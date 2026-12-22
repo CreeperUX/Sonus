@@ -1362,10 +1362,13 @@ async fn a_playlist_is_made_and_replaced_as_navidrome_does_it() {
         failed(70, "data not found"),
         "a private one alice does not see"
     );
-    // the admin may change anyone's; a smart playlist is Navidrome's
+    // the admin may change anyone's; a smart playlist's songs are nobody's to change
     w.here(&format!("/rest/createPlaylist?{ADMIN}&playlistId={id}&songId=s-1")).await;
     assert_eq!(tracks(&w.db(), &id), [(1, "s-1".into())]);
-    w.navidromes(&format!("/rest/createPlaylist?{ADMIN}&playlistId=pl-smart&songId=s-1")).await;
+    assert_eq!(
+        w.get(&format!("/rest/createPlaylist?{ADMIN}&playlistId=pl-smart&songId=s-1")).await.1,
+        failed(50, "User is not authorized for the given operation")
+    );
 }
 
 #[tokio::test]
@@ -1395,7 +1398,23 @@ async fn a_playlist_is_changed_and_deleted_as_navidrome_does_it() {
         failed(50, "User is not authorized for the given operation")
     );
     assert_eq!(w.get(&format!("/rest/updatePlaylist?{ALICE}&playlistId=nope&name=x")).await.1, failed(70, "data not found"));
-    w.navidromes(&format!("/rest/updatePlaylist?{ADMIN}&playlistId=pl-smart&name=x")).await;
+    // a smart playlist: its name, not its songs; its counters and rules stay as they are
+    let smart = || -> (String, i64, String) {
+        w.db().query_row("SELECT name, song_count, rules FROM playlist WHERE id = 'pl-smart'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+    };
+    let (_, count, rules) = smart();
+    w.here(&format!("/rest/updatePlaylist?{ADMIN}&playlistId=pl-smart&name=x")).await;
+    assert_eq!(smart(), ("x".into(), count, rules));
+    for change in ["songIdToAdd=s-1", "songIndexToRemove=0"] {
+        assert_eq!(
+            w.get(&format!("/rest/updatePlaylist?{ADMIN}&playlistId=pl-smart&{change}")).await.1,
+            failed(50, "User is not authorized for the given operation")
+        );
+    }
+    w.here(&format!("/rest/deletePlaylist?{ADMIN}&id=pl-smart")).await;
+    assert_eq!(tracks(&w.db(), "pl-smart"), []);
+    w.db().execute("INSERT INTO playlist (id, name, owner_id, rules) VALUES ('pl-odd', 'Odd', 'id-alice', '{}')", []).unwrap();
+    w.navidromes(&format!("/rest/updatePlaylist?{ALICE}&playlistId=pl-odd&name=x")).await;
     // delete: its tracks go with it
     assert_eq!(w.get(&format!("/rest/deletePlaylist?{ALICE}&id=pl-shared")).await.1, failed(50, "User is not authorized for the given operation"));
     assert_eq!(w.get(&format!("/rest/deletePlaylist?{ALICE}")).await.1, failed(10, "missing parameter: 'id'"));
@@ -2664,4 +2683,108 @@ async fn a_smart_playlist_is_filled_anew_when_its_owner_reads_it() {
         rules("pl-smart", what);
         assert_eq!(songs(ALICE, "pl-smart").await, expected, "{what}");
     }
+}
+
+#[tokio::test]
+async fn a_smart_playlist_is_made_tried_out_and_changed_by_its_owner() {
+    let w = world_with_likeness().await;
+    let q = |text: &str| text.bytes().map(|b| format!("%{b:02x}")).collect::<String>();
+    let raw = async |who: &str, method: &str, rest: &str| w.get(&format!("/rest/{method}?{who}&{rest}")).await.1;
+    let ask = async |who: &str, method: &str, rest: &str| w.here(&format!("/rest/{method}?{who}&{rest}")).await.1;
+    let songs = |id: &str| tracks(&w.db(), id).into_iter().map(|(_, song)| song).collect::<Vec<_>>();
+    let mp3 = r#"{"all":[{"is":{"filetype":"mp3"}}],"sort":"title","order":"desc"}"#;
+
+    // tried out: nothing is written; a missing song is not counted
+    let before: i64 = w.db().query_row("SELECT count(*) FROM playlist", [], |r| r.get(0)).unwrap();
+    let tried = ask(ALICE, "previewSonusSmartPlaylist", &format!("rules={}", q(mp3))).await["sonusSmartPreview"].clone();
+    assert_eq!((&tried["songCount"], &tried["songId"]), (&3.into(), &serde_json::json!(["s-2", "z-1", "z-2"])));
+    assert!(tried["duration"].as_i64().unwrap() > 0);
+    assert_eq!(w.db().query_row("SELECT count(*) FROM playlist", [], |r| r.get::<_, i64>(0)).unwrap(), before);
+
+    // made: the rules as Go writes them, the songs at once
+    let made =
+        ask(ALICE, "saveSonusSmartPlaylist", &format!("name={}&comment=c&rules={}", q(" A & B "), q(&mp3.replace(':', " : ")))).await["sonusSmartPlaylist"]
+            .clone();
+    let id = made["id"].as_str().unwrap().to_string();
+    assert_eq!((&made["name"], &made["comment"], &made["public"], &made["owner"]), (&"A & B".into(), &"c".into(), &false.into(), &"alice".into()));
+    assert_eq!((&made["rules"], &made["editable"], made.get("readOnly"), made.get("problem")), (&mp3.into(), &true.into(), None, None));
+    assert_eq!(songs(&id), ["s-2", "z-1", "z-3", "z-2"]);
+    let (count, filled): (i64, bool) =
+        w.db().query_row("SELECT song_count, evaluated_at = updated_at FROM playlist WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((count, filled), (4, true));
+    assert!(queued(&w.db(), &id), "a cover is asked for");
+    let list = w.here(&format!("/rest/getPlaylist?{ALICE}&id={id}")).await.1["playlist"].clone();
+    assert_eq!(ids(&list["entry"]), ["s-2", "z-1", "z-2"]);
+
+    // changed: what is not given stays; the songs follow
+    let flac = r#"{"any":[{"is":{"filetype":"flac"}}],"sort":"title"}"#;
+    let changed = ask(ALICE, "saveSonusSmartPlaylist", &format!("id={id}&public=true&rules={}", q(flac))).await["sonusSmartPlaylist"].clone();
+    assert_eq!((&changed["id"], &changed["name"], &changed["public"], &changed["rules"]), (&id.as_str().into(), &"A & B".into(), &true.into(), &flac.into()));
+    let now = songs(&id);
+    assert!(!now.is_empty() && !now.contains(&"s-2".to_string()), "{now:?}");
+    // a playlist holds nothing while it is filled: one that names itself
+    let itself = format!(r#"{{"any":[{{"inPlaylist":{{"id":"{id}"}}}},{{"is":{{"title":"Near"}}}}]}}"#);
+    assert_eq!(
+        ask(ALICE, "previewSonusSmartPlaylist", &format!("id={id}&rules={}", q(&itself))).await["sonusSmartPreview"]["songId"],
+        serde_json::json!(["z-1"])
+    );
+
+    // refused, with nothing changed: rules nobody can follow, and too long ones
+    for (rules, why) in [
+        (r#"{"all":[{"is":{"nonsense":1}}]}"#, r#"the rules cannot be followed: there is no field \"nonsense\""#),
+        (r#"{"all":[]}"#, "the rules cannot be followed: invalid criteria json. missing rules (key 'all' or 'any')"),
+    ] {
+        for method in ["previewSonusSmartPlaylist", "saveSonusSmartPlaylist"] {
+            assert_eq!(raw(ALICE, method, &format!("id={id}&name=x&rules={}", q(rules))).await, failed(0, why));
+        }
+    }
+    let long = format!(r#"{{"all":[{{"is":{{"title":"{}"}}}}]}}"#, "x".repeat(110_000));
+    let form = |body: String| {
+        Request::post(format!("/rest/saveSonusSmartPlaylist?{ALICE}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(full(body))
+            .unwrap()
+    };
+    let (_, _, body) = w.request(form(format!("id={id}&rules={}", q(&long)))).await;
+    assert_eq!(String::from_utf8(body).unwrap(), failed(0, "'rules' is longer than 102400 bytes"));
+    assert_eq!(songs(&id), now);
+    let kept: (String, String) = w
+        .db()
+        .query_row("SELECT name, cast(rules AS TEXT) FROM playlist WHERE id = ?1 AND typeof(rules) = 'blob'", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(kept, ("A & B".into(), flac.into()));
+    assert_eq!(raw(ALICE, "saveSonusSmartPlaylist", &format!("rules={}", q(flac))).await, failed(10, "missing parameter: 'name'"));
+    assert_eq!(raw(ALICE, "saveSonusSmartPlaylist", "name=x").await, failed(10, "missing parameter: 'rules'"));
+    assert_eq!(raw(ALICE, "getSonusSmartPlaylist", "").await, failed(10, "missing parameter: 'id'"));
+
+    // nobody else's: alice's public one is read-only for the admin too, a private one is not there, a list is no rules
+    let seen = ask(ADMIN, "getSonusSmartPlaylist", &format!("id={id}")).await["sonusSmartPlaylist"].clone();
+    assert_eq!((&seen["editable"], &seen["readOnly"], &seen["rules"]), (&false.into(), &"owner".into(), &flac.into()));
+    for (who, playlist, error) in [
+        (ADMIN, id.as_str(), failed(50, "User is not authorized for the given operation")),
+        (ALICE, "pl-smart", failed(50, "User is not authorized for the given operation")),
+        (ALICE, "pl-own", failed(0, "not a smart playlist")),
+        (ALICE, "pl-secret", failed(70, "data not found")),
+        (ALICE, "nope", failed(70, "data not found")),
+    ] {
+        assert_eq!(raw(who, "saveSonusSmartPlaylist", &format!("id={playlist}&name=x&rules={}", q(mp3))).await, error, "{playlist}");
+    }
+    assert_eq!(raw(ALICE, "getSonusSmartPlaylist", "id=pl-secret").await, failed(70, "data not found"));
+    assert_eq!(raw(ALICE, "getSonusSmartPlaylist", "id=pl-own").await, failed(0, "not a smart playlist"));
+
+    // one that follows a file is the file's
+    w.db().execute("UPDATE playlist SET sync = 1, path = '/music/a.nsp' WHERE id = ?1", [&id]).unwrap();
+    let seen = ask(ALICE, "getSonusSmartPlaylist", &format!("id={id}")).await["sonusSmartPlaylist"].clone();
+    assert_eq!((&seen["editable"], &seen["readOnly"]), (&false.into(), &"file".into()));
+    assert_eq!(raw(ALICE, "saveSonusSmartPlaylist", &format!("id={id}&rules={}", q(mp3))).await, failed(50, "this smart playlist follows a file"));
+    // rules that went bad say why, and can be put right
+    w.db().execute("UPDATE playlist SET sync = 0, rules = '{\"all\":[{\"is\":{\"nonsense\":1}}]}' WHERE id = ?1", [&id]).unwrap();
+    let seen = ask(ALICE, "getSonusSmartPlaylist", &format!("id={id}")).await["sonusSmartPlaylist"].clone();
+    assert_eq!((&seen["editable"], &seen["problem"]), (&true.into(), &"there is no field \"nonsense\"".into()));
+    assert_eq!(ask(ALICE, "saveSonusSmartPlaylist", &format!("id={id}&rules={}", q(mp3))).await["sonusSmartPlaylist"]["rules"], mp3);
+    // bob sees no library: his rules pick nothing
+    assert_eq!(ask(BOB, "previewSonusSmartPlaylist", &format!("rules={}", q(mp3))).await["sonusSmartPreview"]["songCount"], 0);
+    // without a sign-in: nothing
+    let refused = w.get(&format!("/rest/previewSonusSmartPlaylist?u=alice&p=wrong&v=1&c=t&f=json&rules={}", q(mp3))).await.1;
+    assert_eq!(refused, failed(40, "Wrong username or password"));
 }

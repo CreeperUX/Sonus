@@ -58,16 +58,17 @@ test('an expected difference is applied to A, and everything else still has to b
   EXPECTED.connectVersion2.apply({ status: 200, sha256: 'x' });
 });
 
-test('the admin API is expected at the end of the list, once, and nothing else is', () => {
+test('the Rust server\'s own extensions are expected at the end of the list, once, and nothing else is', () => {
   const answer = (...more) => ({ status: 200, json: { 'subsonic-response': { status: 'ok', openSubsonicExtensions: [{ name: 'formPost', versions: [1] }, ...more] } } });
-  const go = answer(), rust = answer({ name: 'sonusAdmin', versions: [1] });
-  assert.equal(compare(go, rust, []).length, 1, 'without it, the lists differ');
+  const smart = { name: 'sonusSmartPlaylists', versions: [1] };
+  const go = answer(), rust = answer({ name: 'sonusAdmin', versions: [1] }, smart);
+  assert.equal(compare(go, rust, []).length, 2, 'without them, the lists differ');
   EXPECTED.adminApi.apply(go);
   assert.deepEqual(compare(go, rust, []), []);
   EXPECTED.adminApi.apply(go);
-  assert.equal(go.json['subsonic-response'].openSubsonicExtensions.length, 2, 'added once');
+  assert.equal(go.json['subsonic-response'].openSubsonicExtensions.length, 3, 'added once');
   // another version, or the extension in another place, still shows
-  const v2 = answer({ name: 'sonusAdmin', versions: [1, 2] }), first = answer();
+  const v2 = answer({ name: 'sonusAdmin', versions: [1, 2] }, smart), first = answer(smart);
   first.json['subsonic-response'].openSubsonicExtensions.unshift({ name: 'sonusAdmin', versions: [1] });
   assert.equal(compare(go, v2, []).length, 1);
   assert.ok(compare(go, first, []).length > 0);

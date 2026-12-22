@@ -33,13 +33,14 @@ npm run check:web         # 验收：Chromium 和 WebKit，无界面
 |---|---|
 | `#/` | 首页：问候、快捷磁贴、几排卡片 |
 | `#/library/playlists` `albums` `artists` `songs` | 音乐库（手机上的“音乐库”标签） |
-| `#/album/<id>` `#/artist/<id>` `#/playlist/<id>` | 专辑、艺人、歌单（自己的歌单可改名、排序、删歌、删除） |
+| `#/album/<id>` `#/artist/<id>` `#/playlist/<id>` | 专辑、艺人、歌单（自己的歌单可改名、排序、删歌、删除；智能歌单显示它的规则） |
 | `#/search/<词>` `#/genre/<流派>` `#/shelf/<名>` | 搜索、流派、“显示全部” |
 | `#/now` | 正在播放（手机上由迷你播放条打开）：封面、进度、控制、歌词 |
 | `#/lyrics` | 全屏同步歌词 |
 | `#/settings` | 播放、输出设备、账号、外观 |
 | `#/account` | 账号与安全：两步验证、应用专用密码、个人资料与密码、我的播放器 |
 | `#/admin/…` | 服务器管理（管理员）：概览、用户、缺失文件、播放器、歌单、设置 |
+| `#/smart/new` `#/smart/<id>` | 新建、修改智能歌单：条件、排序、数量和预览（服务器列出 `sonusSmartPlaylists` 时才有） |
 | `#/device?code=…` | 批准另一个应用的“在浏览器中登录” |
 
 键盘：空格 播放/暂停；Ctrl+←/→ 上一首/下一首；Ctrl+↑/↓ 音量；Ctrl+K 或 / 搜索；Alt+←/→ 后退/前进；Alt+Shift+B 喜欢。系统的媒体控制（键盘媒体键、锁屏、耳机按键）通过 Media Session 工作，包括进度。
@@ -49,6 +50,7 @@ npm run check:web         # 验收：Chromium 和 WebKit，无界面
 ```
 config.js            部署设置（上表）
 src/app.js           启动、路由、把各部分接起来；自己不保存播放状态
+src/smart.js         智能歌单的规则：服务器的格式和界面上一行行条件互相转换（不碰界面，node 里也能跑）
 src/api/contract.js  界面需要服务器和播放器提供的全部能力（“契约”）
 src/api/subsonic.js  契约的实现：Subsonic/OpenSubsonic 接口 + 浏览器里的播放（两个 <audio>）
 src/api/sonus.js     Sonus 服务器自己的接口：/auth 和 /sonus/v1（管理接口与事件流）

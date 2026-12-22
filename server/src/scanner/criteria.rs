@@ -241,8 +241,8 @@ impl Criteria {
         Ok(c)
     }
 
-    /// `Criteria.MarshalJSON`.
-    fn marshal(&self) -> Result<String, String> {
+    /// `Criteria.MarshalJSON`: the text `playlist.rules` holds.
+    pub fn marshal(&self) -> Result<String, String> {
         let mut out = String::from("{");
         let mut first = true;
         let mut field = |out: &mut String, name: &str, value: &str| {

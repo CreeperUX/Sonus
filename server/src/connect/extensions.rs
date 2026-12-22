@@ -5,11 +5,12 @@
 
 use serde_json::{Value, json};
 
-/// What the Rust server answers itself: Sonus Connect version 2 (version 1 is still Navidrome's), and the admin API
-/// `/sonus/v1` (`sonusAdmin`, docs/sonus-admin.md 3.1), which starts with Connect (`startup::local_with`).
-pub const OURS: &[(&str, &[u64])] = &[("sonusConnect", &[2]), ("sonusAdmin", &[1])];
+/// What the Rust server answers itself: Sonus Connect version 2 (version 1 is still Navidrome's), the admin API
+/// `/sonus/v1` (`sonusAdmin`, docs/sonus-admin.md 3.1), which starts with Connect (`startup::local_with`), and the
+/// methods for smart playlists' rules (`sonusSmartPlaylists`, docs/protocol/smart-playlists.md).
+pub const OURS: &[(&str, &[u64])] = &[("sonusConnect", &[2]), ("sonusAdmin", &[1]), ("sonusSmartPlaylists", &[1])];
 /// Advertised when the playback library (`SONUS_RENDITIONS_ENABLED`) is on.
-pub const OURS_WITH_RENDITIONS: &[(&str, &[u64])] = &[("sonusConnect", &[2]), ("sonusAdmin", &[1]), ("sonusRenditions", &[1])];
+pub const OURS_WITH_RENDITIONS: &[(&str, &[u64])] = &[("sonusConnect", &[2]), ("sonusAdmin", &[1]), ("sonusSmartPlaylists", &[1]), ("sonusRenditions", &[1])];
 
 const JSON_LIST: &[u8] = b"\"openSubsonicExtensions\":[";
 
@@ -134,18 +135,22 @@ mod tests {
         String::from_utf8(merge(body.as_bytes(), ours).unwrap()).unwrap()
     }
 
-    /// `sonusAdmin`, which Navidrome does not know, after the list's last extension
-    const ADMIN_JSON: (&str, &str) = (r#"}]}}"#, r#"},{"name":"sonusAdmin","versions":[1]}]}}"#);
+    /// `sonusAdmin` and `sonusSmartPlaylists`, which Navidrome does not know, after the list's last extension
+    const ADMIN_JSON: (&str, &str) = (r#"}]}}"#, r#"},{"name":"sonusAdmin","versions":[1]},{"name":"sonusSmartPlaylists","versions":[1]}]}}"#);
     const ADMIN_XML: (&str, &str) = (
         "</openSubsonicExtensions></subsonic-response>",
-        r#"</openSubsonicExtensions><openSubsonicExtensions name="sonusAdmin"><versions>1</versions></openSubsonicExtensions></subsonic-response>"#,
+        concat!(
+            r#"</openSubsonicExtensions><openSubsonicExtensions name="sonusAdmin"><versions>1</versions></openSubsonicExtensions>"#,
+            r#"<openSubsonicExtensions name="sonusSmartPlaylists"><versions>1</versions></openSubsonicExtensions></subsonic-response>"#
+        ),
     );
 
     #[test]
     fn json_gets_the_new_version_and_sonus_admin_and_nothing_else_changes() {
         let expect =
             JSON.replace(r#"{"name":"sonusConnect","versions":[1]}"#, r#"{"name":"sonusConnect","versions":[1,2]}"#).replace(ADMIN_JSON.0, ADMIN_JSON.1);
-        assert!(expect.ends_with(r#"{"name":"sonusDeviceLogin","versions":[1]},{"name":"sonusAdmin","versions":[1]}]}}"#), "{expect}");
+        let end = r#"{"name":"sonusDeviceLogin","versions":[1]},{"name":"sonusAdmin","versions":[1]},{"name":"sonusSmartPlaylists","versions":[1]}]}}"#;
+        assert!(expect.ends_with(end), "{expect}");
         assert_eq!(merged(JSON, OURS), expect);
         // JSONP: the same inside its call
         assert_eq!(merged(&format!("cb({JSON})"), OURS), format!("cb({expect})"));
@@ -185,12 +190,12 @@ mod tests {
         let empty = r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[]}}"#;
         assert_eq!(
             merged(empty, OURS),
-            r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[{"name":"sonusConnect","versions":[2]},{"name":"sonusAdmin","versions":[1]}]}}"#
+            r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[{"name":"sonusConnect","versions":[2]},{"name":"sonusAdmin","versions":[1]},{"name":"sonusSmartPlaylists","versions":[1]}]}}"#
         );
         // with the playback library, its extension comes last
         assert_eq!(
             merged(empty, OURS_WITH_RENDITIONS),
-            r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[{"name":"sonusConnect","versions":[2]},{"name":"sonusAdmin","versions":[1]},{"name":"sonusRenditions","versions":[1]}]}}"#
+            r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[{"name":"sonusConnect","versions":[2]},{"name":"sonusAdmin","versions":[1]},{"name":"sonusSmartPlaylists","versions":[1]},{"name":"sonusRenditions","versions":[1]}]}}"#
         );
     }
 
@@ -199,7 +204,10 @@ mod tests {
         let odd = r#"{"subsonic-response":{"openSubsonicExtensions":[{"name":"a]\"[","versions":[1]},{"name":"sonusConnect","versions":[1]}],"after":"]"}}"#;
         assert_eq!(
             merged(odd, OURS),
-            odd.replace(r#"{"name":"sonusConnect","versions":[1]}]"#, r#"{"name":"sonusConnect","versions":[1,2]},{"name":"sonusAdmin","versions":[1]}]"#)
+            odd.replace(
+                r#"{"name":"sonusConnect","versions":[1]}]"#,
+                r#"{"name":"sonusConnect","versions":[1,2]},{"name":"sonusAdmin","versions":[1]},{"name":"sonusSmartPlaylists","versions":[1]}]"#
+            )
         );
     }
 
