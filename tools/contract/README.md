@@ -282,6 +282,14 @@ believes the gateway's user header and nobody else's. A server stopped with `sto
 folder; `startGatewayOnGolden({ copy: server.copy })` starts one on it again (a restart). `startGateway(url)` is the other way, the gateway in front of a
 server that runs on its own: then it only passes requests through.
 
+### Covers: `covers.mjs`
+
+`node tools/contract/covers.mjs [--keep] [--only <settings>]` makes a library of about a hundred songs where a cover is hard
+to pick (every format with several pictures of several types, ID3v2.2 to 2.4, image files that compete, folders of discs,
+artists' pictures at every place one is looked for, uploads, playlists with pictures of their own), lets the frozen
+Navidrome scan it and settle every cover under three sets of settings, and runs `sonus-server artwork-check` on each
+database: 0 different is expected.
+
 ### Smart playlists: `smart-playlists.mjs`
 
 Puts some two thousand sets of rules into a copy of a database and writes the corpus that reads each playlist; `diff.mjs --db`

@@ -390,7 +390,7 @@ fn leading_id3v2_len<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<u6
 
 /// Where the ID3v2 chunk of a WAV (`id3 `/`ID3 `, RIFF/WAVE) or AIFF (`ID3 `, FORM/AIFF or AIFC) file is:
 /// its body's offset and length (cut at the end of the file). `None` for a file that is not RIFF/FORM.
-fn riff_id3_chunk<R: Read + Seek>(reader: &mut R, file_len: u64, big_endian: bool) -> Option<(u64, u64)> {
+pub(super) fn riff_id3_chunk<R: Read + Seek>(reader: &mut R, file_len: u64, big_endian: bool) -> Option<(u64, u64)> {
     let mut head = [0u8; 12];
     reader.seek(SeekFrom::Start(0)).ok()?;
     reader.read_exact(&mut head).ok()?;

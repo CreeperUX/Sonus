@@ -4,6 +4,7 @@
 #![deny(unsafe_code)]
 
 pub mod admin;
+pub mod artwork;
 pub mod auth;
 pub mod config;
 pub mod connect;

@@ -9,6 +9,7 @@ pub mod asf;
 pub mod dff;
 pub mod dsf;
 pub mod lofty_reader;
+pub mod pictures;
 pub mod taglib_props;
 pub mod tak;
 pub mod tta;
@@ -433,16 +434,86 @@ pub fn read_id3v2_capped_as<R: Read + Seek>(
         warnings.push(format!("an ID3v2.{version} tag of {total} bytes cannot be read, whole or frame by frame: its tags are skipped"));
         return false;
     }
-    // TagLib's frame loop, as `lofty_reader::involved_frames` follows it: the extended header skipped by
-    // `SynchData::toUInt` of its first 4 bytes when that fits, a footer off the end, more than 10 bytes left; a frame
-    // past the tag, an invalid ID or a short frame with a data length indicator stops the parse; size zero is dropped.
+    let Some(walked) = walk_id3v2(reader, start, end, &h) else { return false };
+    let (hdr_len, id_len) = (walked.header, if version == 2 { 3 } else { 4 });
+    let mut kept: Vec<Vec<u8>> = Vec::new();
+    let mut kept_len = 0u64;
+    let mut skipped_pictures = 0u64;
+    let mut skipped_other = 0u64;
+    for frame in &walked.frames {
+        let whole = hdr_len + frame.size;
+        if kept_len.saturating_add(whole) <= MAX_TAG_ALLOCATION as u64 - 10 {
+            let Some(bytes) = read_frame(reader, frame.pos, whole) else { break };
+            kept_len += whole;
+            kept.push(bytes);
+        } else if frame.picture {
+            *has_picture = true;
+            skipped_pictures += frame.size;
+        } else {
+            skipped_other += frame.size;
+        }
+    }
+    if skipped_pictures > 0 {
+        warnings.push(format!("embedded picture data of {skipped_pictures} bytes is over the {MAX_TAG_ALLOCATION}-byte cap: skipped, the other tags are kept"));
+    }
+    if skipped_other > 0 {
+        warnings.push(format!("ID3v2 frames of {skipped_other} bytes are over the {MAX_TAG_ALLOCATION}-byte cap: skipped"));
+    }
+    let all = rebuild_id3v2(version, h[4], flags, &kept);
+    let mut involved = lofty_reader::involved_frames(&all);
+    // TagLib stopped before its date aggregation; the frames it skipped over still count for "not empty"
+    involved.stopped |= walked.stopped;
+    involved.frames = walked.frames.len();
+    if parse_id3v2_bytes(&all, tags, has_picture, lyrics, &involved).is_none() {
+        // Keep the frames `lofty` reads on their own; the involved-people frames still come from the raw ones.
+        let (good, bad): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+            kept.into_iter().partition(|f| lofty_id3v2(&rebuild_id3v2(version, h[4], flags, std::slice::from_ref(f))).is_some());
+        let names: Vec<String> = bad.iter().map(|f| String::from_utf8_lossy(&f[..id_len]).into_owned()).collect();
+        warnings.push(format!("ID3v2 frames the tag reader cannot decode were skipped: {}", names.join(", ")));
+        parse_id3v2_bytes(&rebuild_id3v2(version, h[4], flags, &good), tags, has_picture, lyrics, &involved);
+    }
+    !walked.frames.is_empty()
+}
+
+/// A frame of an ID3v2 tag: where its header is, the size of its body, and whether it holds a picture.
+struct Id3v2Frame {
+    pos: u64,
+    size: u64,
+    picture: bool,
+}
+
+/// The frames TagLib finds in an ID3v2 tag ([`walk_id3v2`]).
+struct Id3v2Frames {
+    /// The length of a frame's header.
+    header: u64,
+    frames: Vec<Id3v2Frame>,
+    /// It stopped before the end of the tag.
+    stopped: bool,
+}
+
+/// `len` bytes at `pos`.
+fn read_frame<R: Read + Seek>(reader: &mut R, pos: u64, len: u64) -> Option<Vec<u8>> {
+    let mut frame = vec![0u8; usize::try_from(len).ok()?];
+    reader.seek(SeekFrom::Start(pos)).ok()?;
+    reader.read_exact(&mut frame).ok()?;
+    Some(frame)
+}
+
+/// Walks the frames of the ID3v2 tag of version 2 to 4 at `start` (its header is `h`; bounded by `end`) without reading
+/// their bodies. TagLib's frame loop, as `lofty_reader::involved_frames` follows it: the extended header skipped by
+/// `SynchData::toUInt` of its first 4 bytes when that fits, a footer off the end, more than 10 bytes left; a frame past
+/// the tag, an invalid ID or a short frame with a data length indicator stops the parse; size zero is dropped. None: the
+/// extended header cannot be read.
+fn walk_id3v2<R: Read + Seek>(reader: &mut R, start: u64, end: u64, h: &[u8; 10]) -> Option<Id3v2Frames> {
+    let (version, flags) = (h[3], h[5]);
+    let body = (u64::from(h[6]) << 21) | (u64::from(h[7]) << 14) | (u64::from(h[8]) << 7) | u64::from(h[9]);
     let body_end = start.saturating_add(10).saturating_add(body).min(end);
     let mut tag_end = body_end;
     let mut pos = start + 10;
     if flags & 0x40 != 0 {
         let mut e = Vec::new();
         if reader.seek(SeekFrom::Start(pos)).is_err() || reader.by_ref().take(4).read_to_end(&mut e).is_err() {
-            return false;
+            return None;
         }
         let ext = lofty_reader::taglib_synch_to_uint(&e) as u64;
         if ext <= body_end - pos {
@@ -454,12 +525,8 @@ pub fn read_id3v2_capped_as<R: Read + Seek>(
     }
     let hdr_len: u64 = if version == 2 { 6 } else { 10 };
     let id_len = if version == 2 { 3 } else { 4 };
-    let mut kept: Vec<Vec<u8>> = Vec::new();
-    let mut kept_len = 0u64;
-    let mut taglib_frames = 0usize;
+    let mut frames = Vec::new();
     let mut stopped = false;
-    let mut skipped_pictures = 0u64;
-    let mut skipped_other = 0u64;
     for _ in 0..MAX_CHUNKS {
         if pos.saturating_add(10) >= tag_end {
             break;
@@ -489,44 +556,10 @@ pub fn read_id3v2_capped_as<R: Read + Seek>(
             pos = frame_end;
             continue;
         }
-        taglib_frames += 1;
-        let is_picture = &fh[..id_len] == if version == 2 { &b"PIC"[..] } else { &b"APIC"[..] };
-        let fits = kept_len.saturating_add(hdr_len).saturating_add(size) <= MAX_TAG_ALLOCATION as u64 - 10;
-        if fits {
-            let mut frame = vec![0u8; (hdr_len + size) as usize];
-            if reader.seek(SeekFrom::Start(pos)).is_err() || reader.read_exact(&mut frame).is_err() {
-                break;
-            }
-            kept_len += hdr_len + size;
-            kept.push(frame);
-        } else if is_picture {
-            *has_picture = true;
-            skipped_pictures += size;
-        } else {
-            skipped_other += size;
-        }
+        frames.push(Id3v2Frame { pos, size, picture: &fh[..id_len] == if version == 2 { &b"PIC"[..] } else { &b"APIC"[..] } });
         pos = frame_end;
     }
-    if skipped_pictures > 0 {
-        warnings.push(format!("embedded picture data of {skipped_pictures} bytes is over the {MAX_TAG_ALLOCATION}-byte cap: skipped, the other tags are kept"));
-    }
-    if skipped_other > 0 {
-        warnings.push(format!("ID3v2 frames of {skipped_other} bytes are over the {MAX_TAG_ALLOCATION}-byte cap: skipped"));
-    }
-    let all = rebuild_id3v2(version, h[4], flags, &kept);
-    let mut involved = lofty_reader::involved_frames(&all);
-    // TagLib stopped before its date aggregation; the frames it skipped over still count for "not empty"
-    involved.stopped |= stopped;
-    involved.frames = taglib_frames;
-    if parse_id3v2_bytes(&all, tags, has_picture, lyrics, &involved).is_none() {
-        // Keep the frames `lofty` reads on their own; the involved-people frames still come from the raw ones.
-        let (good, bad): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
-            kept.into_iter().partition(|f| lofty_id3v2(&rebuild_id3v2(version, h[4], flags, std::slice::from_ref(f))).is_some());
-        let names: Vec<String> = bad.iter().map(|f| String::from_utf8_lossy(&f[..id_len]).into_owned()).collect();
-        warnings.push(format!("ID3v2 frames the tag reader cannot decode were skipped: {}", names.join(", ")));
-        parse_id3v2_bytes(&rebuild_id3v2(version, h[4], flags, &good), tags, has_picture, lyrics, &involved);
-    }
-    taglib_frames > 0
+    Some(Id3v2Frames { header: hdr_len, frames, stopped })
 }
 
 /// Reads an ID3v2 tag starting at the current stream position (if `"ID3"` magic is present)
@@ -604,6 +637,13 @@ pub struct TrailingApe {
 /// [`stream_ape_items`]: `lofty`'s `ApeTag` drops every empty item, which TagLib keeps (an empty `COVER ART (FRONT)`
 /// is a picture; an empty item replaces an earlier one of its key).
 pub fn read_trailing_ape<R: Read + Seek>(reader: &mut R, file_len: u64, id3v1: bool) -> (Option<TrailingApe>, u64) {
+    read_trailing_ape_with(reader, file_len, id3v1, None)
+}
+
+/// The binary picture items of an APEv2 tag, by upper-cased key: only for who asks for them.
+type ApePictures = BTreeMap<String, Vec<u8>>;
+
+fn read_trailing_ape_with<R: Read + Seek>(reader: &mut R, file_len: u64, id3v1: bool, pictures: Option<&mut ApePictures>) -> (Option<TrailingApe>, u64) {
     let mut audio_end = if id3v1 { file_len - 128 } else { file_len };
     let mut footer = [0u8; 32];
     if audio_end < 32 || reader.seek(SeekFrom::Start(audio_end - 32)).is_err() || reader.read_exact(&mut footer).is_err() || &footer[0..8] != b"APETAGEX" {
@@ -621,7 +661,7 @@ pub fn read_trailing_ape<R: Read + Seek>(reader: &mut R, file_len: u64, id3v1: b
     audio_end = if total_ape_len <= audio_end { audio_end - total_ape_len } else { items_start };
     let mut ape = TrailingApe::default();
     if reader.seek(SeekFrom::Start(items_start)).is_ok() {
-        ape.kept = stream_ape_items(reader, items_start, tag_size - 32, item_count, &mut ape.tags, &mut ape.has_picture);
+        ape.kept = stream_ape_items(reader, items_start, tag_size - 32, item_count, &mut ape.tags, &mut ape.has_picture, pictures);
     }
     (Some(ape), audio_end)
 }
@@ -631,8 +671,17 @@ pub fn read_trailing_ape<R: Read + Seek>(reader: &mut R, file_len: u64, id3v1: b
 /// that counts (TagLib reads it whole, Go stores only that it is there, `has_cover_art`). Text values are read while
 /// they fit within `MAX_TAG_ALLOCATION` together (the limit, decision 6e). An item whose key TagLib refuses
 /// (`isKeyValid`: 2 to 255 printable ASCII characters, not `ID3`, `TAG`, `OGGS` or `MP+`) is skipped and does not
-/// count. Then [`apply_ape_items`]. How many items TagLib keeps (none: its tag is empty, its ID3v1 fallback applies).
-fn stream_ape_items<R: Read + Seek>(reader: &mut R, start: u64, len: u64, item_count: u32, tags: &mut RawTags, has_picture: &mut bool) -> u32 {
+/// count. `pictures`: takes the picture items' bytes, those within the limit (a larger one is taken as empty). Then
+/// [`apply_ape_items`]. How many items TagLib keeps (none: its tag is empty, its ID3v1 fallback applies).
+fn stream_ape_items<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    len: u64,
+    item_count: u32,
+    tags: &mut RawTags,
+    has_picture: &mut bool,
+    mut pictures: Option<&mut ApePictures>,
+) -> u32 {
     let end = start.saturating_add(len);
     let mut pos = start;
     let mut held = 0usize;
@@ -676,6 +725,13 @@ fn stream_ape_items<R: Read + Seek>(reader: &mut R, start: u64, len: u64, item_c
             }
             held += val.len();
             Some(ApeValue::Text(val))
+        } else if let (1, true, Some(pictures)) = (item_type, ape_picture_key(&String::from_utf8_lossy(&key)), pictures.as_deref_mut()) {
+            let mut val = vec![0u8; if val_size as usize <= MAX_TAG_ALLOCATION { val_size as usize } else { 0 }];
+            if reader.read_exact(&mut val).is_err() || reader.seek(SeekFrom::Start(pos + val_size)).is_err() {
+                break;
+            }
+            pictures.insert(String::from_utf8_lossy(&key).to_ascii_uppercase(), val);
+            Some(ApeValue::Binary)
         } else {
             if reader.seek(SeekFrom::Current(val_size as i64)).is_err() {
                 break;
@@ -684,7 +740,11 @@ fn stream_ape_items<R: Read + Seek>(reader: &mut R, start: u64, len: u64, item_c
         };
         if let Some(value) = value {
             // the key is printable ASCII (`ape_key_valid`)
-            items.insert(String::from_utf8_lossy(&key).to_ascii_uppercase(), value);
+            let key = String::from_utf8_lossy(&key).to_ascii_uppercase();
+            if let (Some(pictures), false) = (pictures.as_deref_mut(), matches!(value, ApeValue::Binary)) {
+                pictures.remove(&key); // the last of a key wins, whatever its kind
+            }
+            items.insert(key, value);
         }
         pos += val_size;
     }

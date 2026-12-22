@@ -580,6 +580,19 @@ host or path with characters Go's `url.URL` would escape, leaves the answer to N
 - **Lyrics files** beside a song are read by the song's own path with another suffix, inside the library's folder, up to
   1 MiB; the request names a song, never a file.
 
+## Finding covers
+
+`src/artwork/find.rs` and `src/scanner/tags/pictures.rs` look for the pictures of albums, artists, playlists and songs, for the
+`artwork-check` command only so far (and for the discs' covers, as before).
+
+- **Which files**: the image files and songs the scanner's rows name, under their library's folder (a path that would leave it
+  is not opened); an artist's folder and at most two above it, never above the library's; uploads in the data folder;
+  `ArtistImageFolder`; an image beside a playlist's file or named in it. Only files with an image's extension are opened as
+  images. No request names any of them.
+- **How much**: a picture over `MaxImageSize` is not taken, one in a song over 20 MiB is not read. Of an image only the header
+  is decoded, and one that claims more than 64 million pixels is refused.
+- **Outside**: nobody is asked, and an address in a playlist's file is not opened.
+
 ## Smart playlists
 
 A smart playlist's rules (`playlist.rules`) come from a user or from a `.nsp` file, and become SQL (`src/library/smart.rs`).

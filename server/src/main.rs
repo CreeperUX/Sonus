@@ -73,6 +73,20 @@ async fn main() -> ExitCode {
             }
         };
     }
+    // `sonus-server artwork-check`: would the covers found here be Navidrome's (artwork/check.rs)
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|first| first == sonus_server::artwork::check::COMMAND) {
+        return match sonus_server::artwork::check::run(args.collect(), &|name| std::env::var(name).ok()) {
+            Ok((said, code)) => {
+                println!("{said}");
+                ExitCode::from(code)
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let mut args = std::env::args_os().skip(1);
     if args.next().is_some_and(|first| first == sonus_server::enrol::COMMAND) {
         return match sonus_server::enrol::run(args.collect(), &|name| std::env::var(name).ok()) {
