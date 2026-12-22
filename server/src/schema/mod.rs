@@ -434,7 +434,7 @@ fn back_up(conn: &Connection, path: &Path, at: i64) -> Result<PathBuf, String> {
         fs::rename(&making, &backup).map_err(io)
     })();
     if made.is_ok() {
-        thin_out(path, at);
+        thin_out(path, at, &backup);
     }
     made.map_err(|e: String| {
         let _ = fs::remove_file(&making);
@@ -443,17 +443,32 @@ fn back_up(conn: &Connection, path: &Path, at: i64) -> Result<PathBuf, String> {
     Ok(backup)
 }
 
-/// Keeps the newest three backups of one version: a server killed in the middle of a change, again and again, leaves one
-/// each time, since only a change that fails by itself takes its own away.
-fn thin_out(path: &Path, at: i64) {
+/// `20261222T013015Z`, the end of a backup's name.
+fn is_time(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 => b == b'T',
+            15 => b == b'Z',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+/// Keeps three backups of one version, the one just made (`new`, whatever the clock says) and the newest two others: a
+/// server killed in the middle of a change, again and again, leaves one each time, since only a change that fails by
+/// itself takes its own away. Only files named exactly as `back_up` names them are counted or removed.
+fn thin_out(path: &Path, at: i64, new: &Path) {
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return };
     let prefix = format!("{}.before-structure-{at}-", name.to_string_lossy());
     let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
     let Ok(entries) = fs::read_dir(folder) else { return };
     // (the names end in the time, so they sort by it)
-    let mut backups: Vec<String> = entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| n.starts_with(&prefix)).collect();
+    let mut backups: Vec<String> = entries
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| Some(n.as_str()) != new.file_name().and_then(|n| n.to_str()))
+        .filter(|n| n.strip_prefix(&prefix).is_some_and(is_time))
+        .collect();
     backups.sort();
-    for old in backups.iter().rev().skip(3) {
+    for old in backups.iter().rev().skip(2) {
         info!(backup = old, "an older backup of the same version is removed");
         let _ = fs::remove_file(folder.join(old));
     }

@@ -352,12 +352,27 @@ fn a_backup_is_kept_only_when_something_changed() {
     for day in 1..=5 {
         std::fs::copy(dir.db(), beside(&dir.db(), &format!(".before-structure-1-2026010{day}T000000Z"))).unwrap();
     }
-    std::fs::write(beside(&dir.db(), ".before-structure-2-20260101T000000Z"), b"another version's").unwrap();
+    // not this server's to count or remove: another version's, a copy somebody named, what SQLite left beside one
+    let others = ["-2-20260101T000000Z", "-1-20260101T000000Z-keep", "-1-20260105T000000Z-wal"];
+    for other in others {
+        std::fs::write(beside(&dir.db(), &format!(".before-structure{other}")), b"x").unwrap();
+    }
     migrate_file(&dir.db(), &[note]).unwrap();
     let left = dir.files();
-    assert_eq!(left.iter().filter(|f| f.contains(".before-structure-1-")).count(), 3, "{left:?}");
+    assert_eq!(left.iter().filter(|f| f.contains(".before-structure-1-") && f.ends_with('Z')).count(), 3, "{left:?}");
     assert!(left.iter().any(|f| f.ends_with("-1-20260105T000000Z")) && !left.iter().any(|f| f.ends_with("-1-20260103T000000Z")), "{left:?}");
-    assert!(left.iter().any(|f| f.contains("-2-")));
+    assert!(others.iter().all(|other| left.iter().any(|f| f.ends_with(other))), "{left:?}");
+
+    // a clock set back: the one just made sorts first, and is kept
+    let dir = Dir::new("migrate-clock");
+    drop(with_a_user(&dir.db()));
+    for day in 1..=4 {
+        std::fs::copy(dir.db(), beside(&dir.db(), &format!(".before-structure-1-2099010{day}T000000Z"))).unwrap();
+    }
+    migrate_file(&dir.db(), &[note]).unwrap();
+    let left = dir.files();
+    assert_eq!(left.iter().filter(|f| f.contains("-1-2099")).count(), 2, "{left:?}");
+    assert_eq!(left.iter().filter(|f| f.contains(".before-structure-1-") && !f.contains("-1-2099")).count(), 1, "{left:?}");
 }
 
 /// `artist` made anew, as SQLite's own instructions do it: `keep` its rows' rowids or not, put its triggers back or not.
