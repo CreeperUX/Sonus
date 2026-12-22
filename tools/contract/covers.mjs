@@ -154,6 +154,8 @@ function library() {
   put('Tags/Bad ID3 before FLAC/1.flac', Buffer.concat([id3(made('Bad ID3 before FLAC'), [], { before: [Buffer.concat([latin1('RVA2'), synchsafe(1), Buffer.from([0, 0, 65])])] }), FORMATS.flac(made('Bad ID3 before FLAC'), [{ data: jpg() }])]));
   put('Tags/oga/1.oga', FORMATS.ogg(made('oga'), [{ data: jpg() }]));
   put('Tags/Opus called ogg/1.ogg', FORMATS.opus(made('Opus called ogg'), [{ data: jpg() }]));
+  put('Tags/Vorbis called opus/1.opus', FORMATS.ogg(made('Vorbis called opus'), [{ data: jpg() }]));
+  put('Tags/FLAC called ogg/1.ogg', FORMATS.flac(made('FLAC called ogg'), [{ data: jpg() }]));
   // the songs of an album: the first with a picture stands for it
   song('Songs/Second has it/1.mp3'); song('Songs/Second has it/2.mp3', [{ data: jpg() }]); song('Songs/Second has it/3.flac', [{ data: jpg() }]);
   // image files that compete
@@ -263,6 +265,8 @@ async function settle(name, settings, exe) {
   try { said = execFileSync('cargo', cargoRunArgs(join(root, 'server/Cargo.toml'), { extra: ['--', 'artwork-check', '--db', file, '--songs', '1000', '--list', '60'] }), { env: { ...ours, ...env }, cwd: data, stdio: ['ignore', 'pipe', 'inherit'] }).toString(); }
   catch (e) { said = e.stdout?.toString() ?? String(e); code = e.status ?? 2; }
   console.log(`\n== ${name}: ${songs_(rows)}\n${said.trim()}`);
+  // nothing was touched since, so nothing may be excused
+  if (!/\d+ compared, 0 changed or gone since, 0 gone or not looked for/.test(said)) { console.log('something was left out'); code ||= 1; }
   if (failed.length) console.log(`Navidrome could not settle ${failed.length}: ${failed.map(f => `${f.item_kind} ${f.item_id} ${f.trace}`).join('\n  ')}`);
   return code;
 }

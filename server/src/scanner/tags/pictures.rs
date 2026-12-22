@@ -75,8 +75,8 @@ fn rank(kind: &str) -> u8 {
     }
 }
 
-/// The best picture so far (`findBestImageIndex`: the first of the earliest type), so that no more than one is held. Its
-/// bytes; None: it is larger than is read.
+/// The best picture so far (`findBestImageIndex`: the first of the earliest type). Its bytes; None: it is larger than is
+/// read.
 #[derive(Debug, Default)]
 struct Best(Option<(u8, Option<Vec<u8>>)>);
 
@@ -137,7 +137,7 @@ fn best(path: &Path) -> Result<Best, NoPicture> {
         }
         // its PICTURE blocks and nothing else (measured: lofty_reader::parse_flac)
         "flac" => found.offer_all(lofty_reader::flac_file(&mut reader, len).map_err(refused)?.pictures().iter().map(|(picture, _)| picture)),
-        "ogg" | "oga" | "opus" | "spx" => ogg(&mut reader, &ext, &mut found).map_err(refused)?,
+        "ogg" | "oga" | "opus" | "spx" => ogg(&mut reader, len, &mut found).map_err(refused)?,
         "m4a" | "m4b" | "m4p" | "m4r" | "mp4" | "alac" => {
             let file = Mp4File::read_from(&mut reader, default_parse_options()).map_err(refused)?;
             // TagLib names every MP4 cover a front cover: the first
@@ -162,20 +162,18 @@ fn best(path: &Path) -> Result<Best, NoPicture> {
     Ok(found)
 }
 
-/// An Ogg file by what its first page says it holds, whatever its name (as `lofty_reader::parse_ogg`).
-fn ogg<R: Read + Seek>(reader: &mut R, ext: &str, found: &mut Best) -> Result<(), LoftyError> {
+/// An Ogg file by what its first page says it holds, whatever its name; it may be a plain FLAC, too (as the scanner's
+/// reader goes by the content where the name is wrong).
+fn ogg<R: Read + Seek>(reader: &mut R, len: u64, found: &mut Best) -> Result<(), LoftyError> {
     let mut head = Vec::new();
     reader.by_ref().take(64).read_to_end(&mut head)?;
     reader.seek(SeekFrom::Start(0))?;
     let holds = head.get(26).map(|segments| 27 + usize::from(*segments)).and_then(|at| head.get(at..at + 8)).unwrap_or_default();
     let options = default_parse_options();
-    match (holds, ext) {
-        (b"OpusHead", _) | (_, "opus") => {
-            found.offer_all(OpusFile::read_from(reader, options)?.vorbis_comments().pictures().iter().map(|(picture, _)| picture))
-        }
-        (b"Speex   ", _) | (_, "spx") => {
-            found.offer_all(SpeexFile::read_from(reader, options)?.vorbis_comments().pictures().iter().map(|(picture, _)| picture))
-        }
+    match holds {
+        _ if head.starts_with(b"fLaC") => found.offer_all(lofty_reader::flac_file(reader, len)?.pictures().iter().map(|(picture, _)| picture)),
+        b"OpusHead" => found.offer_all(OpusFile::read_from(reader, options)?.vorbis_comments().pictures().iter().map(|(picture, _)| picture)),
+        b"Speex   " => found.offer_all(SpeexFile::read_from(reader, options)?.vorbis_comments().pictures().iter().map(|(picture, _)| picture)),
         _ => found.offer_all(VorbisFile::read_from(reader, options)?.vorbis_comments().pictures().iter().map(|(picture, _)| picture)),
     }
     Ok(())

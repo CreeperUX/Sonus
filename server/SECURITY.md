@@ -590,9 +590,10 @@ host or path with characters Go's `url.URL` would escape, leaves the answer to N
   decides what they lead to); an artist's folder and at most two above it, never above the library's; uploads in the data
   folder; `ArtistImageFolder`; an image beside a playlist's file or named in it. Only files with an image's extension are
   opened as images, and only regular files (a pipe would be waited for). No request names any of them.
-- **How much**: of an image file no more than `MaxImageSize` is read, whatever size it says it has; a picture in a song over
-  20 MiB is not read, and no more than one of a tag's pictures is held. Of an image only the header is decoded, and one that
-  claims more than 64 million pixels is refused.
+- **How much**: of an image file no more than `MaxImageSize` is read, whatever size it says it has (a disc's: up to 64 MiB, by
+  the size it says). A picture in a song over 20 MiB is not read; a FLAC, Ogg or MP4 file's pictures are all in memory at
+  once, however many there are, so a file made for it can take as much memory as it is large. Of an image only the header is
+  decoded, and one that claims more than 64 million pixels is refused.
 - **Outside**: nobody is asked, and an address in a playlist's file is not opened.
 
 ## Smart playlists

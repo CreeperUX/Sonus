@@ -160,7 +160,7 @@ fn library_away(conn: &Connection) -> rusqlite::Result<Option<String>> {
 fn compare(noted: &Noted, now: &Now) -> (Verdict, Vec<String>) {
     let mut found = Vec::new();
     // what was noted from a file that is no longer there can only be another thing now
-    if !noted.path.is_empty() && !Path::new(&noted.path).exists() {
+    if !noted.path.is_empty() && matches!(Path::new(&noted.path).try_exists(), Ok(false)) {
         let now = now.picture.as_ref().map_or("nothing".to_string(), |picture| format!("\"{}\" ({})", picture.source, picture.path));
         return (Verdict::ChangedSince, vec![format!("{} is gone; found now: {now}", noted.path)]);
     }

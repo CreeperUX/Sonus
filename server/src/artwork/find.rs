@@ -226,12 +226,12 @@ fn stem(name: &str) -> &str {
     name.rfind('.').map_or(name, |at| &name[..at])
 }
 
-/// Letters by which `strings.EqualFold` tells texts apart: one for each of a letter's cases.
+/// Letters by which `strings.EqualFold` tells texts apart: one for each of a letter's cases (a Turkish `ı` has no other).
 fn folded(text: &str) -> String {
     fn one(mut cases: impl Iterator<Item = char>, or: char) -> char {
         cases.next().filter(|_| cases.next().is_none()).unwrap_or(or)
     }
-    text.chars().map(|c| one(c.to_uppercase(), c)).map(|c| one(c.to_lowercase(), c)).collect()
+    text.chars().map(|c| if c == 'ı' { c } else { one(one(c.to_uppercase(), c).to_lowercase(), c) }).collect()
 }
 
 /// The image in `folder` called `name`, in any letter case.
@@ -709,6 +709,8 @@ mod tests {
     fn letters_in_any_case() {
         assert_eq!(folded("BEYONCÉ ΜΣſ"), folded("beyoncé μσS"));
         assert_ne!(folded("straße"), folded("STRASSE"), "one letter is one letter");
+        assert_ne!(folded("Sıla"), folded("Sila"));
+        assert_eq!(folded("SILA"), folded("sila"));
     }
 
     /// A database that is deleted with it.
