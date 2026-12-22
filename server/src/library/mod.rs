@@ -33,6 +33,7 @@ pub mod resize;
 pub mod scanning;
 pub mod search;
 pub mod similar;
+pub mod smart;
 pub mod stream;
 pub mod transcode;
 pub mod transcoder;
@@ -160,6 +161,8 @@ pub struct Library {
     session_signer: std::sync::OnceLock<crate::jwt::Signer>,
     /// Asks Deezer about artists; none: outside services are off, or this build has no HTTPS.
     asking: std::sync::OnceLock<Arc<artistinfo::Asking>>,
+    /// What the rules of smart playlists may name; until it is given (`set_tags`): Navidrome's default tags.
+    fields: std::sync::OnceLock<Arc<smart::Fields>>,
 }
 
 /// The parameter a client sends when it follows a redirect to the R2 mirror (and falls back to `0` when that fails).
@@ -314,7 +317,17 @@ impl Library {
             scan: std::sync::OnceLock::new(),
             session_signer: std::sync::OnceLock::new(),
             asking: std::sync::OnceLock::new(),
+            fields: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The tags the scanner reads, which smart playlists' rules may name. Once: a second call changes nothing.
+    pub fn set_tags(&self, tags: &crate::scanner::mappings::TagMappings) {
+        let _ = self.fields.set(Arc::new(smart::Fields::new(tags)));
+    }
+
+    fn fields(&self) -> Arc<smart::Fields> {
+        self.fields.get_or_init(|| Arc::new(smart::Fields::new(&crate::admin::maintenance::default_mappings()))).clone()
     }
 
     /// Lets the library ask Deezer about artists. Once: a second call changes nothing.
@@ -527,6 +540,11 @@ impl Library {
         // what an artist's page shows is asked for first, when it is not known yet
         if let (true, Some(asking), Ok(id)) = (method == "getArtistInfo2", self.asking.get(), std::str::from_utf8(params.get("id"))) {
             asking.before_answer(id).await;
+        }
+        // a smart playlist is filled anew first, when that is due
+        if let (true, Ok(id)) = (method == "getPlaylist", std::str::from_utf8(params.get("id"))) {
+            let (db, options, fields, user_id, id) = (self.db.clone(), self.options.clone(), self.fields(), user.user_id.clone(), id.to_string());
+            let _ = tokio::task::spawn_blocking(move || smart::refresh_when_due(&db, &options, &fields, &user_id, &id)).await;
         }
         let report_real_path = player.as_ref().is_some_and(|player| player.report_real_path);
         let if_none_match = headers.get(header::IF_NONE_MATCH).and_then(|value| value.to_str().ok()).map(str::to_string);

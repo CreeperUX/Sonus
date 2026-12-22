@@ -282,6 +282,11 @@ believes the gateway's user header and nobody else's. A server stopped with `sto
 folder; `startGatewayOnGolden({ copy: server.copy })` starts one on it again (a restart). `startGateway(url)` is the other way, the gateway in front of a
 server that runs on its own: then it only passes requests through.
 
+### Smart playlists: `smart-playlists.mjs`
+
+Puts some two thousand sets of rules into a copy of a database and writes the corpus that reads each playlist; `diff.mjs --db`
+then lets both servers fill them and compares song by song. Its first lines say how.
+
 ### The corpora
 
 | File | |

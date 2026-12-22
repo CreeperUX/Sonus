@@ -580,6 +580,16 @@ host or path with characters Go's `url.URL` would escape, leaves the answer to N
 - **Lyrics files** beside a song are read by the song's own path with another suffix, inside the library's folder, up to
   1 MiB; the request names a song, never a file.
 
+## Smart playlists
+
+A smart playlist's rules (`playlist.rules`) come from a user or from a `.nsp` file, and become SQL (`src/library/smart.rs`).
+
+- **Names** in a rule (field, operator, sort key) are looked up in tables of this server; what is written into the query is
+  the table's own text, never the rule's. Tag names come from the scanner's configuration and are quoted.
+- **Values** are parameters of the query. Rules are nested at most 50 deep; one tag's conditions are looked up in batches of 350.
+- **Whose eyes**: the query runs for the playlist's owner: their stars and plays, their libraries, and of other playlists
+  only their own and public ones. Only the owner's read fills it; others see what that left.
+
 ## Media: transcoding
 
 `src/library/transcode.rs` (the decision, ffmpeg's arguments), `src/library/transcoder.rs` (the processes, the caps,

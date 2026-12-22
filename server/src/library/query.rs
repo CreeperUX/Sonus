@@ -507,7 +507,7 @@ impl Participants {
 }
 
 /// Navidrome's roles (`model.AllRoles`): participants of any other make its JSON decoding fail.
-const ROLES: [&str; 14] = [
+pub(super) const ROLES: [&str; 14] = [
     "artist",
     "albumartist",
     "composer",

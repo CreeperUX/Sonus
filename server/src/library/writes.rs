@@ -290,7 +290,7 @@ fn enqueue_cover(conn: &Connection, id: &str) -> QueryResult<()> {
 
 /// `refreshCounters`: the playlist's length, size and number of songs from its tracks that are there (Navidrome reads
 /// the sums into float32s, and writes those).
-fn refresh_counters(conn: &Connection, id: &str) -> QueryResult<()> {
+pub(super) fn refresh_counters(conn: &Connection, id: &str) -> QueryResult<()> {
     let (duration, size, count): (f64, f64, f64) = conn.query_row(
         "SELECT coalesce(sum(duration), 0), coalesce(sum(size), 0), count(*) FROM media_file JOIN playlist_tracks f ON f.media_file_id = media_file.id WHERE playlist_id = ?1",
         [id],

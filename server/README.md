@@ -381,7 +381,7 @@ between requests:
 | `search3` | nothing typed (`query=` empty, missing, `""` or `*`) lists everything in the tables' own order, paged by `songCount`/`songOffset` and the like: how Sonus clients read the whole library; words go through FTS5 with Navidrome's query building and BM25 ranking; Chinese, Japanese and Korean text, and text FTS5 would lose (`1+`, `!!!`), through LIKE; a MusicBrainz id is looked up as one; one character finds nothing; a count of 0 asks for none of that kind |
 | `getStarred2` | the artists, albums and songs the user starred, the latest first |
 | `getPlaylists` | the user's playlists and everyone's public ones (an admin: all), by name; smart playlists as they were last filled, with `validUntil` |
-| `getPlaylist` | a plain playlist with its songs in order (the ones that are still there, counted and timed anew); 10 without an id, 70 `playlist not found` (someone else's private one too) |
+| `getPlaylist` | a playlist with its songs in order (the ones that are still there, counted and timed anew), a smart one filled anew first when that is due ([below](#smart-playlists)); 10 without an id, 70 `playlist not found` (someone else's private one too) |
 | `getPlayQueue` | the saved queue with its songs, the current one and the position; the user's name and a zero time when none is saved |
 | `getLyricsBySongId` | the lyrics Navidrome read from the song's tags when it scanned (the song's row), with their line times, language and offset, or a lyrics file beside the song (`.lrc`, `.elrc`, `.srt`, `.txt`), whichever comes first in `LyricsPriority`; an empty list for a song without any; 10 without an id, 70 `data not found` |
 | `getLyrics` | the same lyrics as one text, for the song of that `artist` and `title`; an empty text when there are none |
@@ -408,8 +408,7 @@ stored with, floats as Go formats them, `<`, `>` and `&` escaped as `\u003c`…
 | asks for XML or JSONP (`f` is not `json`) | the roadmap's decision 1: JSON only |
 | carries `musicFolderId` | Sonus clients do not send it; it changes the list and has an error of its own |
 | `getAlbumList2` with an `offset` and a `size` of 0 or less | Navidrome's query fails there (an OFFSET without a LIMIT), and its answer says so |
-| `getPlaylist` of a smart playlist | Navidrome fills a smart playlist anew when it is read (after its refresh delay, for its owner): a write, with the rules' translation into SQL, which stays Navidrome's |
-| `getPlaylists` when a smart playlist has a refresh delay of its own, or rules Navidrome's decoder would refuse | its `validUntil`, or Navidrome's error, is Navidrome's to make |
+| `getPlaylist` or `getPlaylists` with a smart playlist whose rules nobody can read | Navidrome's error is Navidrome's to make |
 | `search3` or `getStarred2` that would show an artist with a picture, or one whose picture is not resolved yet | such an artist carries `artistImageUrl`, a public link signed with a secret this server does not read. No Sonus client reads that field, so it is not made here (decided 2026-11-25): these searches stay Navidrome's, and the field goes when Navidrome is retired. A search that asks for no artists (`artistCount=0`, as the clients' library sync does) is not touched by this |
 | `getLyricsBySongId` or `getLyrics` of a song with a `.ttml` or `.yaml` file beside it (in `LyricsPriority`, before what has lyrics), with a plugin as a source, or with `enhanced=true` | formats only Navidrome reads; enhanced lyrics (other kinds, word timings) are not something Sonus clients ask for |
 | `getCoverArt` of a disc (`dc-…`), of a song or album without artwork state yet, of an item known to have no picture, of an id without its kind | a disc's cover is found by a walk through the album's folders at every request; a picture without state is looked for (and noted: a write); no picture is Navidrome's placeholder |
@@ -441,6 +440,18 @@ goes by what the library says: songs that share an artist, a genre, or a playlis
 counts for less the more songs it holds, what the user likes or plays for a little more; then songs are drawn at random by
 that, at most a third by one artist while there are others. A song that shares nothing with any other gets songs from the
 whole library. Never the song itself, nor a song whose file is gone.
+
+### Smart playlists
+
+`src/library/smart.rs` (3.7 there). A smart playlist's songs are picked by rules (`playlist.rules`, the format of `.nsp`
+files). When its owner reads it and its songs are older than `SmartPlaylistRefreshDelay` (or the delay the rules set), the
+rules are turned into a query, the way Navidrome does it, and the songs, their number and length written anew, the smart
+playlists the rules name first; for anybody else it stays as it was last filled. All of it is one transaction. Which fields
+and rules there are comes from fixed tables and the scanner's tag names; values are only ever parameters of the query.
+
+One thing differs on purpose: rules that cannot be followed (a field that does not exist) leave the songs as they were, and
+the log says why; Navidrome empties the playlist first. `tools/contract/smart-playlists.mjs` compares the two servers over
+a few thousand rules.
 
 ### What still goes to Navidrome, counted
 
