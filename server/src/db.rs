@@ -209,7 +209,7 @@ pub fn check_schema(conn: &Connection) -> Result<(), String> {
             .into());
     }
     // changed since by a server that no longer runs Navidrome: neither this server nor its Navidrome knows it
-    crate::schema::check_known(conn)?;
+    crate::schema::check_current(conn)?;
     let libraries: i64 = conn.query_row("SELECT count(*) FROM library", [], |r| r.get(0)).map_err(sql)?;
     if libraries != 1 {
         return Err(format!("Navidrome's database has {libraries} libraries: the Sonus server supports exactly one"));

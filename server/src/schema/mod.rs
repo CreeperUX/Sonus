@@ -6,7 +6,7 @@
 //! one of [`MIGRATIONS`].
 //!
 //! In use now, neither changing anything in a database:
-//! - [`check_known`], before Navidrome is started and with every schema check: a database whose structure a newer server
+//! - [`check_file`], before Navidrome is started, and [`check_current`], with every schema check: a database whose structure a newer server
 //!   has already changed is refused, by this server and so by the last one that still runs Navidrome. Going back past a
 //!   change means going back to the backup made before it.
 //! - `sonus-server schema-check`: is this database the baseline, statement by statement?
@@ -18,7 +18,7 @@
 //! - [`migrate_file`]: the migrations a database lacks, each in one transaction with its version, after a backup, while
 //!   nobody else has the database open. Before the first and after each, the structure must be the one its version means.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -51,10 +51,12 @@ pub struct Migration {
     /// What it does, for the log.
     pub name: &'static str,
     /// The change, in the transaction that also records its version. It must do the same to a database without rows: that
-    /// is how the structure of its version is known. Foreign keys are not enforced meanwhile, so a table can be made anew
-    /// under its name; no row may be left pointing at nothing. `media_file`, `album` and `artist` made anew must keep
-    /// their rows' rowids, which the search index knows them by, and get their triggers back. All of it is checked before
-    /// the change is kept.
+    /// is how the structure of its version is known. Foreign keys are not enforced meanwhile, so a table can be made anew:
+    /// the new one under another name, the rows copied, the old one dropped, the new one renamed. (Renaming the old one
+    /// first would turn the other tables' foreign keys to it.) No row may be left pointing at nothing. `media_file`,
+    /// `album` and `artist` made anew must keep their rows' rowids, which the search index knows them by, and get their
+    /// triggers back. All of that is checked before the change is kept. Not checked: that the index has the right words, so
+    /// the text of these three is changed only with their triggers in place.
     pub up: fn(&Transaction) -> rusqlite::Result<()>,
 }
 
@@ -77,10 +79,18 @@ pub fn version(conn: &Connection) -> rusqlite::Result<Option<i64>> {
     conn.query_row("SELECT version FROM sonus_server_schema WHERE part = ?1", [PART], |r| r.get(0)).optional()
 }
 
-/// Refuses a database whose structure a newer server changed (part of `db::check_schema`). An older version is not
-/// refused: the migrations start from it.
-pub fn check_known(conn: &Connection) -> Result<(), String> {
-    refuse_newer(conn, MIGRATIONS)
+/// Refuses a database whose structure is not the one this server works with (part of `db::check_schema`): one a newer
+/// server changed, or, once there are migrations, one that lacks some. While it is Navidrome's, that is the baseline.
+pub fn check_current(conn: &Connection) -> Result<(), String> {
+    current(conn, MIGRATIONS)
+}
+
+fn current(conn: &Connection, migrations: &[Migration]) -> Result<(), String> {
+    refuse_newer(conn, migrations)?;
+    match version(conn).map_err(|e| format!("cannot read the version of the library's structure: {e}"))? {
+        Some(v) if v < latest(migrations) => Err(format!("the library's structure is still at version {v}: it was not brought to {}", latest(migrations))),
+        _ => Ok(()),
+    }
 }
 
 fn refuse_newer(conn: &Connection, migrations: &[Migration]) -> Result<(), String> {
@@ -96,20 +106,24 @@ fn refuse_newer(conn: &Connection, migrations: &[Migration]) -> Result<(), Strin
     }
 }
 
-/// [`check_known`] on a database file, before Navidrome is started on it: Navidrome finds its own migrations all there
-/// and would write into tables it does not know. No file, or one that cannot be read: for Navidrome to say. One that
-/// another program keeps locked is refused: a newer server may be changing it.
+/// Refuses a database file whose structure a newer server changed, before Navidrome is started on it: Navidrome finds its
+/// own migrations all there and would write into tables it does not know. No file, or one that cannot be read: for
+/// Navidrome to say. One that another program keeps locked is refused: a newer server may be changing it.
 pub fn check_file(path: &Path) -> Result<(), String> {
+    check_file_within(path, BUSY_TIMEOUT)
+}
+
+fn check_file_within(path: &Path, wait: Duration) -> Result<(), String> {
     if !path.is_file() {
         return Ok(());
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let read = Connection::open_with_flags(path, flags).and_then(|conn| {
-        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.busy_timeout(wait)?;
         version(&conn).map(|_| conn)
     });
     match read {
-        Ok(conn) => check_known(&conn),
+        Ok(conn) => refuse_newer(&conn, MIGRATIONS),
         Err(rusqlite::Error::SqliteFailure(e, _)) if matches!(e.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
             Err(format!("{} is locked by another program: is another server running on it?", path.display()))
         }
@@ -265,10 +279,11 @@ fn one_line(sql: &str) -> String {
 pub fn take_over(conn: &mut Connection) -> Result<bool, String> {
     let failed = |e: rusqlite::Error| format!("cannot take the library's structure over: {e}");
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
-    db::check_schema(&tx)?;
+    refuse_newer(&tx, MIGRATIONS)?;
     if version(&tx).map_err(failed)?.is_some() {
         return Ok(false);
     }
+    db::check_schema(&tx)?;
     let differences = differences(&tx)?;
     if !differences.is_empty() {
         return Err(format!(
@@ -302,11 +317,15 @@ const TRANSCODINGS: [(&str, &str, i64, &str); 4] = [
 /// first-start mark) is the caller's. All of it is one transaction, so there is a whole database or none.
 pub fn create(path: &Path, music: &str) -> Result<(), String> {
     let failed = |e: rusqlite::Error| format!("make the database {}: {e}", path.display());
-    if !path.exists() {
-        // what is left of a database whose file is gone is somebody's to look at, not to be opened with another
-        if let Some(left) = SIDECARS.iter().map(|suffix| beside(path, suffix)).find(|file| file.exists()) {
-            return Err(format!("{} is there without its database: move it away first", left.display()));
-        }
+    // what is left of a database whose file is gone is somebody's to look at: SQLite would delete it, or take it for part
+    // of the new one. (A try that was cut short leaves a -journal beside its file, which undoes it.)
+    let left: &[&str] = match fs::metadata(path) {
+        Err(_) => &SIDECARS,
+        Ok(file) if file.len() == 0 => &["-wal", "-shm"],
+        Ok(_) => &[],
+    };
+    if let Some(left) = left.iter().map(|suffix| beside(path, suffix)).find(|file| file.exists()) {
+        return Err(format!("{} is there without its database: move it away first", left.display()));
     }
     let mut conn = Connection::open(path).map_err(failed)?;
     conn.busy_timeout(BUSY_TIMEOUT).map_err(failed)?;
@@ -414,11 +433,30 @@ fn back_up(conn: &Connection, path: &Path, at: i64) -> Result<PathBuf, String> {
         fs::set_permissions(&making, original.permissions()).map_err(io)?;
         fs::rename(&making, &backup).map_err(io)
     })();
+    if made.is_ok() {
+        thin_out(path, at);
+    }
     made.map_err(|e: String| {
         let _ = fs::remove_file(&making);
         format!("back {} up before its structure changes: {e}; nothing was changed", path.display())
     })?;
     Ok(backup)
+}
+
+/// Keeps the newest three backups of one version: a server killed in the middle of a change, again and again, leaves one
+/// each time, since only a change that fails by itself takes its own away.
+fn thin_out(path: &Path, at: i64) {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return };
+    let prefix = format!("{}.before-structure-{at}-", name.to_string_lossy());
+    let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+    let Ok(entries) = fs::read_dir(folder) else { return };
+    // (the names end in the time, so they sort by it)
+    let mut backups: Vec<String> = entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| n.starts_with(&prefix)).collect();
+    backups.sort();
+    for old in backups.iter().rev().skip(3) {
+        info!(backup = old, "an older backup of the same version is removed");
+        let _ = fs::remove_file(folder.join(old));
+    }
 }
 
 /// The version the database is at, when `migrations` can start from it.
@@ -472,7 +510,14 @@ fn migrate(conn: &mut Connection, migrations: &[Migration]) -> Result<Vec<i64>, 
         }
         let before = Links::of(&tx).map_err(sql)?;
         (m.up)(&tx).map_err(sql)?;
-        before.kept(&tx).map_err(failed)?;
+        let after = Links::of(&tx).map_err(sql)?;
+        before.kept(&after, &tx).map_err(failed)?;
+        for (table, rows) in &before.counts {
+            let now = after.counts.get(table).copied().unwrap_or(0);
+            if now != *rows {
+                info!(version = m.version, table, before = rows, now, "this change leaves a table with another number of rows");
+            }
+        }
         let differences = differences_from(&expected(up_to(migrations, m.version))?, &tx)?;
         if !differences.is_empty() {
             return Err(failed(format!("it made another structure than on a database without rows: {}", differences.join("; "))));
@@ -494,46 +539,83 @@ const SEARCHED: [&str; 3] = ["media_file", "album", "artist"];
 
 /// What ties the rows together and SQLite does not look after while a migration runs.
 struct Links {
-    /// Rows whose foreign key points at nothing: the table, the row, the table it points to, which of its keys.
-    orphans: BTreeSet<(String, Option<i64>, String, i64)>,
+    /// Rows whose foreign key points at nothing, and how many: the table, the table it points to, the columns and what is in
+    /// them. Not the rowid, which a table made anew may give anew.
+    orphans: BTreeMap<(String, String, String), i64>,
     /// Each searched table's rows: id to rowid.
     rows: Vec<HashMap<String, i64>>,
-    /// Rows without words in the index, and words without a row.
-    strays: i64,
+    /// For each searched table, rows without words in the index and words without a row.
+    strays: Vec<i64>,
+    /// How many rows every table has.
+    counts: BTreeMap<String, i64>,
 }
 
 impl Links {
     fn of(conn: &Connection) -> rusqlite::Result<Links> {
-        let orphans = conn
+        let mut orphans = BTreeMap::new();
+        let found: Vec<(String, Option<i64>, String, i64)> = conn
             .prepare("SELECT \"table\", rowid, parent, fkid FROM pragma_foreign_key_check")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        for (table, rowid, parent, key) in found {
+            let columns: Vec<String> = conn
+                .prepare("SELECT \"from\" FROM pragma_foreign_key_list(?1) WHERE id = ?2 ORDER BY seq")?
+                .query_map(params![table, key], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let holds: Option<String> = match rowid {
+                Some(rowid) => {
+                    let values = columns.iter().map(|c| format!("quote({})", quoted(c))).collect::<Vec<_>>().join(" || ',' || ");
+                    conn.query_row(&format!("SELECT {values} FROM {} WHERE rowid = ?1", quoted(&table)), [rowid], |r| r.get(0)).optional()?
+                }
+                None => None, // a table without rowids: counted only
+            };
+            *orphans.entry((table, parent, format!("{} = {}", columns.join(","), holds.unwrap_or_default()))).or_insert(0) += 1;
+        }
         let mut rows = Vec::new();
-        let mut strays = 0;
+        let mut strays = Vec::new();
         for table in SEARCHED {
             rows.push(
                 conn.prepare(&format!("SELECT id, rowid FROM {table}"))?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?,
             );
-            strays += conn.query_row(
+            strays.push(conn.query_row(
                 &format!(
                     "SELECT (SELECT count(*) FROM {table} WHERE rowid NOT IN (SELECT id FROM {table}_fts_docsize))
                           + (SELECT count(*) FROM {table}_fts_docsize WHERE id NOT IN (SELECT rowid FROM {table}))"
                 ),
                 [],
-                |r| r.get::<_, i64>(0),
-            )?;
+                |r| r.get(0),
+            )?);
         }
-        Ok(Links { orphans, rows, strays })
+        let mut counts = BTreeMap::new();
+        for ((kind, name), object) in objects(conn)? {
+            if kind == "table" && !normal(&object.sql).starts_with("create virtual table") {
+                let n = conn.query_row(&format!("SELECT count(*) FROM {}", quoted(&name)), [], |r| r.get(0))?;
+                counts.insert(name, n);
+            }
+        }
+        Ok(Links { orphans, rows, strays, counts })
     }
 
-    /// Whether they are as good after a migration as before.
-    fn kept(&self, conn: &Connection) -> Result<(), String> {
-        let now = Links::of(conn).map_err(|e| e.to_string())?;
-        let lost = now.orphans.difference(&self.orphans).count();
+    /// Whether they are as good after a migration (`now`, in `conn`) as before.
+    fn kept(&self, now: &Links, conn: &Connection) -> Result<(), String> {
+        // a foreign key to a table that is not there fails only when a row is written: with no rows, nothing else tells
+        let nowhere: Option<(String, String)> = conn
+            .query_row(
+                "SELECT m.name, k.\"table\" FROM sqlite_master m, pragma_foreign_key_list(m.name) k WHERE m.type = 'table'
+                 AND NOT EXISTS (SELECT 1 FROM sqlite_master p WHERE p.type = 'table' AND p.name = k.\"table\" COLLATE NOCASE)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((table, parent)) = nowhere {
+            return Err(format!("{table} would point to a table {parent}, which is not there"));
+        }
+        let lost: i64 = now.orphans.iter().map(|(key, n)| (n - self.orphans.get(key).copied().unwrap_or(0)).max(0)).sum();
         if lost > 0 {
             return Err(format!("it would leave {lost} rows pointing at nothing"));
         }
-        for (table, (before, now)) in SEARCHED.iter().zip(self.rows.iter().zip(&now.rows)) {
+        for (i, table) in SEARCHED.iter().enumerate() {
             let triggers: i64 = conn
                 .query_row(
                     "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1 AND name IN (?1 || '_fts_ai', ?1 || '_fts_ad', ?1 || '_fts_au')",
@@ -544,15 +626,19 @@ impl Links {
             if triggers != 3 {
                 return Err(format!("the triggers that keep the search index of {table} are gone"));
             }
-            if before.iter().any(|(id, rowid)| now.get(id).is_some_and(|n| n != rowid)) {
+            if self.rows[i].iter().any(|(id, rowid)| now.rows[i].get(id).is_some_and(|n| n != rowid)) {
                 return Err(format!("rows of {table} have other rowids, so the search would find others"));
             }
-        }
-        if now.strays > self.strays {
-            return Err(format!("{} rows are not in the search index as they should be", now.strays - self.strays));
+            if now.strays[i] > self.strays[i] {
+                return Err(format!("{} rows of {table} are not in the search index as they should be", now.strays[i] - self.strays[i]));
+            }
         }
         Ok(())
     }
+}
+
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// The subcommand's name, the first argument.

@@ -94,13 +94,25 @@ fn a_new_database_is_the_baseline_and_one_this_server_opens() {
 #[test]
 fn a_new_database_is_whole_or_not_there() {
     let dir = Dir::new("create-again");
-    // a try that ended halfway: what it wrote is undone, and the next one makes the database
-    let half = Connection::open(dir.db()).unwrap();
-    half.execute_batch("BEGIN; CREATE TABLE library (id INTEGER)").unwrap();
-    drop(half);
+    // a server killed halfway: part of the database is in the file, and what undoes it beside it
+    {
+        let other = Dir::new("create-killed");
+        let half = Connection::open(other.db()).unwrap();
+        half.execute_batch(&format!("PRAGMA cache_size = 5; BEGIN; {BASELINE_SQL}")).unwrap();
+        std::fs::copy(other.db(), dir.db()).unwrap();
+        std::fs::copy(beside(&other.db(), "-journal"), beside(&dir.db(), "-journal")).unwrap();
+        assert!(std::fs::metadata(dir.db()).unwrap().len() > 4096);
+    }
     create(&dir.db(), "/music").unwrap();
     let conn = Connection::open(dir.db()).unwrap();
     assert_eq!(differences(&conn).unwrap(), Vec::<String>::new());
+    // an empty file is no database; what is beside it may be all that is left of one
+    std::fs::write(dir.0.join("empty.db"), b"").unwrap();
+    std::fs::write(dir.0.join("empty.db-wal"), b"somebody's").unwrap();
+    assert!(create(&dir.0.join("empty.db"), "/music").unwrap_err().contains("empty.db-wal is there without its database"));
+    assert_eq!(std::fs::read(dir.0.join("empty.db-wal")).unwrap(), b"somebody's");
+    std::fs::remove_file(dir.0.join("empty.db-wal")).unwrap();
+    create(&dir.0.join("empty.db"), "/music").unwrap();
 }
 
 #[test]
@@ -235,10 +247,12 @@ fn migrations_run_in_order_each_whole_after_a_backup() {
     // a server that knows more takes an older version as it is: the migrations start from it
     refuse_newer(&was, &two).unwrap();
     refuse_newer(&conn, &two).unwrap();
+    current(&conn, &two).unwrap();
+    assert!(current(&was, &two).unwrap_err().contains("still at version 1"), "but it does not work with it before they ran");
     // done once; a server that knows less refuses the database, by every way in
     assert_eq!(migrate_file(&dir.db(), &two).unwrap(), Vec::<i64>::new());
     assert!(migrate_file(&dir.db(), &two[..1]).unwrap_err().contains("version 3"));
-    assert!(check_known(&conn).unwrap_err().contains("version 3"));
+    assert!(check_current(&conn).unwrap_err().contains("version 3"));
     assert!(db::check_schema(&conn).unwrap_err().contains("version 3"));
     assert!(check_file(&dir.db()).unwrap_err().contains("delete navidrome.db-wal"));
 
@@ -266,12 +280,54 @@ fn nobody_else_has_the_database_open_while_it_changes() {
     assert_eq!(version(&other).unwrap(), Some(BASELINE));
     drop(other);
     assert_eq!(dir.files(), ["navidrome.db"], "no backup of a database that did not change");
+    // and while it changes, nobody can even read it
+    fn locked_out(tx: &Transaction) -> rusqlite::Result<()> {
+        // (the database in memory that shows the structure has no file)
+        let file: String = tx.query_row("SELECT file FROM pragma_database_list WHERE name = 'main'", [], |r| r.get(0))?;
+        if !file.is_empty() {
+            let other = Connection::open(file)?;
+            other.busy_timeout(Duration::ZERO)?;
+            let read = other.query_row("SELECT count(*) FROM user", [], |r| r.get::<_, i64>(0));
+            assert!(matches!(&read, Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::DatabaseBusy), "{read:?}");
+        }
+        user_anew(tx)
+    }
+    let one = [migration(2, "a note for every user", locked_out)];
     // what a try that was cut short left of its backup is written anew
     std::fs::write(beside(&dir.db(), ".before-structure-1.making"), b"half a backup").unwrap();
     assert_eq!(migrate_file(&dir.db(), &one).unwrap(), [2]);
     assert_eq!(dir.files().len(), 2, "{:?}", dir.files());
     assert!(!dir.files().iter().any(|f| f.ends_with(".making")));
     Connection::open(dir.db()).unwrap().execute_batch("UPDATE user SET note = 'x'").unwrap(); // and it is free again
+}
+
+#[test]
+fn a_database_somebody_keeps_locked_is_not_for_navidrome_either() {
+    let dir = Dir::new("locked");
+    let other = with_a_user(&dir.db());
+    let soon = Duration::from_millis(50);
+    check_file_within(&dir.db(), soon).unwrap();
+    other.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE").unwrap();
+    assert!(check_file_within(&dir.db(), soon).unwrap_err().contains("is locked by another program"));
+    other.execute_batch("COMMIT").unwrap();
+    drop(other);
+    check_file_within(&dir.db(), soon).unwrap();
+    // nothing there, or nothing of SQLite's: not for this check to say
+    check_file_within(&dir.0.join("none.db"), soon).unwrap();
+    std::fs::write(dir.0.join("notes.db"), b"not a database at all, but somebody's file").unwrap();
+    check_file_within(&dir.0.join("notes.db"), soon).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_backup_is_as_private_as_the_database() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::new("backup-mode");
+    drop(with_a_user(&dir.db()));
+    std::fs::set_permissions(dir.db(), std::fs::Permissions::from_mode(0o640)).unwrap();
+    migrate_file(&dir.db(), &[migration(2, "nothing", |_| Ok(()))]).unwrap();
+    let backup = dir.files().into_iter().find(|f| f.contains(".before-structure-1-")).unwrap();
+    assert_eq!(std::fs::metadata(dir.0.join(backup)).unwrap().permissions().mode() & 0o777, 0o640);
 }
 
 #[test]
@@ -289,32 +345,54 @@ fn a_backup_is_kept_only_when_something_changed() {
     assert_eq!((version(&Connection::open(dir.db()).unwrap()).unwrap(), kept(&dir)), (Some(2), 1), "version 2 stays, and so does the way back");
     assert!(migrate_file(&dir.db(), &[note, fails(3)]).is_err());
     assert_eq!(dir.files().iter().filter(|f| f.contains(".before-structure-")).count(), 1);
+
+    // a server killed in the middle takes none away: the newest three of a version are enough
+    let dir = Dir::new("migrate-killed");
+    drop(with_a_user(&dir.db()));
+    for day in 1..=5 {
+        std::fs::copy(dir.db(), beside(&dir.db(), &format!(".before-structure-1-2026010{day}T000000Z"))).unwrap();
+    }
+    std::fs::write(beside(&dir.db(), ".before-structure-2-20260101T000000Z"), b"another version's").unwrap();
+    migrate_file(&dir.db(), &[note]).unwrap();
+    let left = dir.files();
+    assert_eq!(left.iter().filter(|f| f.contains(".before-structure-1-")).count(), 3, "{left:?}");
+    assert!(left.iter().any(|f| f.ends_with("-1-20260105T000000Z")) && !left.iter().any(|f| f.ends_with("-1-20260103T000000Z")), "{left:?}");
+    assert!(left.iter().any(|f| f.contains("-2-")));
 }
 
-/// `artist` made anew with its rows in another order: `keep` its rowids or not, and put its triggers back or not.
+/// `artist` made anew, as SQLite's own instructions do it: `keep` its rows' rowids or not, put its triggers back or not.
 fn artist_anew(tx: &Transaction, keep: bool, triggers: bool) -> rusqlite::Result<()> {
     let sql: String = tx.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'artist'", [], |r| r.get(0))?;
     let others: Vec<String> = tx
         .prepare("SELECT sql FROM sqlite_master WHERE tbl_name = 'artist' AND type <> 'table' AND sql IS NOT NULL")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    tx.execute_batch("ALTER TABLE artist RENAME TO artist_old")?;
-    for name in ["ai", "ad", "au"] {
-        tx.execute_batch(&format!("DROP TRIGGER artist_fts_{name}"))?;
-    }
-    tx.execute_batch(&sql)?;
+    tx.execute_batch(&sql.replacen("artist", "artist_new", 1))?;
+    let columns: String = tx.query_row("SELECT group_concat(name) FROM pragma_table_info('artist')", [], |r| r.get(0))?;
     if keep {
-        tx.execute_batch("INSERT INTO artist SELECT * FROM artist_old WHERE 0")?;
-        let columns: String = tx.query_row("SELECT group_concat(name) FROM pragma_table_info('artist')", [], |r| r.get(0))?;
-        tx.execute_batch(&format!("INSERT INTO artist (rowid, {columns}) SELECT rowid, {columns} FROM artist_old"))?;
+        tx.execute_batch(&format!("INSERT INTO artist_new (rowid, {columns}) SELECT rowid, {columns} FROM artist"))?;
     } else {
-        tx.execute_batch("INSERT INTO artist SELECT * FROM artist_old ORDER BY name DESC")?;
+        tx.execute_batch(&format!("INSERT INTO artist_new ({columns}) SELECT {columns} FROM artist ORDER BY name DESC"))?;
     }
-    tx.execute_batch("DROP TABLE artist_old")?;
+    tx.execute_batch("DROP TABLE artist; ALTER TABLE artist_new RENAME TO artist")?;
     for sql in others.iter().filter(|sql| triggers || !sql.to_uppercase().starts_with("CREATE TRIGGER")) {
         tx.execute_batch(sql)?;
     }
     Ok(())
+}
+
+/// The wrong way round: the tables that point to `artist` follow it to its other name.
+fn artist_renamed_away(tx: &Transaction) -> rusqlite::Result<()> {
+    let sql: String = tx.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'artist'", [], |r| r.get(0))?;
+    let others: Vec<String> = tx
+        .prepare("SELECT sql FROM sqlite_master WHERE tbl_name = 'artist' AND type <> 'table' AND sql IS NOT NULL")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    tx.execute_batch("ALTER TABLE artist RENAME TO artist_old")?;
+    tx.execute_batch(&sql)?;
+    let columns: String = tx.query_row("SELECT group_concat(name) FROM pragma_table_info('artist')", [], |r| r.get(0))?;
+    tx.execute_batch(&format!("INSERT INTO artist (rowid, {columns}) SELECT rowid, {columns} FROM artist_old; DROP TABLE artist_old"))?;
+    others.iter().try_for_each(|sql| tx.execute_batch(sql))
 }
 
 #[test]
@@ -336,16 +414,22 @@ fn a_migration_never_breaks_the_search() {
             migration(2, "a row nobody indexed", |tx| {
                 tx.execute_batch("INSERT INTO artist_fts(artist_fts, rowid, name, sort_artist_name, search_normalized) VALUES ('delete', 1, 'Aurora', '', '')")
             }),
-            "1 rows are not in the search index",
+            "1 rows of artist are not in the search index",
         ),
+        (migration(2, "renamed away", artist_renamed_away), "would point to a table artist_old, which is not there"),
     ] {
         let err = migrate(&mut conn, &[up]).unwrap_err();
         assert!(err.contains(says), "{}: {err}", up.name);
         assert_eq!((version(&conn).unwrap(), found(&conn, "aurora").as_deref()), (Some(BASELINE), Some("Aurora")), "{}", up.name);
     }
+    // an album of one of them, so that a row points to the table made anew
+    conn.execute_batch("INSERT INTO library_artist (library_id, artist_id) VALUES (1, 'a1')").unwrap();
     // done right, it is kept, and new rows are found too
     assert_eq!(migrate(&mut conn, &[migration(2, "artist anew", |tx| artist_anew(tx, true, true))]).unwrap(), [2]);
-    conn.execute_batch("INSERT INTO artist (id, name) VALUES ('a4', 'Dune')").unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON; INSERT INTO artist (id, name) VALUES ('a4', 'Dune'); INSERT INTO library_artist (library_id, artist_id) VALUES (1, 'a4')",
+    )
+    .unwrap();
     for name in ["Aurora", "Beacon", "Cinder", "Dune"] {
         assert_eq!(found(&conn, name).as_deref(), Some(name));
     }
@@ -384,7 +468,25 @@ fn a_migration_that_fails_leaves_the_version_before_it() {
     });
     assert!(migrate(&mut conn, &[note, depends]).unwrap_err().contains("the table extra does not belong there"));
     assert_eq!(version(&conn).unwrap(), Some(2));
-    assert_eq!(migrate(&mut conn, &[note, migration(3, "nothing", |_| Ok(()))]).unwrap(), [3]);
+    // one that was there before may stay, also when its table is made anew and gives it another rowid
+    conn.execute_batch("INSERT INTO annotation (user_id, item_id, item_type) VALUES ('u7', 's2', 'media_file'); DELETE FROM annotation WHERE user_id = 'u1'")
+        .unwrap();
+    let anew = migration(3, "annotation anew", |tx| {
+        let sql: String = tx.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'annotation'", [], |r| r.get(0))?;
+        let indexes: Vec<String> = tx
+            .prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'annotation' AND sql IS NOT NULL")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.execute_batch(&sql.replacen("annotation", "annotation_new", 1))?;
+        tx.execute_batch(
+            "INSERT INTO annotation_new SELECT * FROM annotation ORDER BY item_id; DROP TABLE annotation; ALTER TABLE annotation_new RENAME TO annotation",
+        )?;
+        indexes.iter().try_for_each(|sql| tx.execute_batch(sql))
+    });
+    let rowid = |conn: &Connection| conn.query_row("SELECT rowid FROM annotation", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(rowid(&conn), 2);
+    assert_eq!(migrate(&mut conn, &[note, anew]).unwrap(), [3]);
+    assert_eq!(rowid(&conn), 1);
     assert!(!enforced(&conn), "as the connection had it");
 }
 
