@@ -48,7 +48,8 @@ finish() {
   docker ps -aq --filter "label=$LABEL" | xargs -r docker rm -f >/dev/null 2>&1
   docker network rm "$NAME" >/dev/null 2>&1
   # only the folder this run made: its name is this run's
-  case "$WORK" in */"$NAME") rm -rf -- "$WORK" ;; esac
+  # (again a few times: on Unraid's /mnt/user a file still open somewhere keeps its folder for a moment)
+  case "$WORK" in */"$NAME") for _ in 1 2 3 4 5; do rm -rf -- "$WORK" 2>/dev/null && break; sleep 1; done ;; esac
   [ -n "$WORK" ] && [ -e "$WORK" ] && echo "!! the work folder $WORK is still there"
   exit "$code"
 }
@@ -78,7 +79,9 @@ folder="${RENDITIONS:-/data/sonus-renditions}"; best=""; host=""
 while IFS='|' read -r to from; do
   case "$folder/" in "$to"/*) [ ${#to} -gt ${#best} ] && { best="$to"; host="$from${folder#"$to"}"; } ;; esac
 done <<<"$(insp '{{range .Mounts}}{{.Destination}}|{{.Source}}{{println}}{{end}}')"
-[ -n "$host" ] && case "$(realpath -m "$host")/" in "$(realpath -m "$MUSIC")"/*) stop "the playback library's folder ($folder) is inside the music: the Rust scanner would not scan; move it first (SONUS_RENDITIONS_DIR)" ;; esac
+# (Unraid shows one folder as /mnt/user/<share>/... and as /mnt/<pool>/<share>/...: compared from the share on)
+shared() { local p; p="$(realpath -m "$1")"; case "$p" in /mnt/*/*) p="${p#/mnt/*/}"; echo "/mnt/*/$p" ;; *) echo "$p" ;; esac; }
+[ -n "$host" ] && case "$(shared "$host")/" in "$(shared "$MUSIC")"/*) stop "the playback library's folder ($folder) is inside the music: the Rust scanner would not scan; move it first (SONUS_RENDITIONS_DIR)" ;; esac
 live_sql() { sqlite3 -readonly -cmd '.timeout 15000' "$DATA/navidrome.db" "$1"; }
 [ "$(live_sql 'SELECT count(*) FROM library')" = 1 ] || stop "the database has not exactly one library"
 [ "$(live_sql "SELECT count(*) FROM library WHERE last_scan_started_at NOT LIKE '0001-01-01%'")" = 0 ] || stop "a scan is running (or was interrupted) on $CONTAINER: try again later"
@@ -143,14 +146,15 @@ for kind in quick full; do
   if [ $code -eq 0 ]; then ok "Rust's $kind scan, $(($(now_ms) - t)) ms"; else bad "Rust's $kind scan (exit $code): $(grep -m1 -vE '^(Navidrome config|settings)' "$WORK/report/rust-$kind.txt" | cut -c1-200)"; fi
   say "          $(grep -E '^(garbage collection|final steps|phase 1)' "$WORK/report/rust-$kind.txt" | tr '\n' ';')"
 done
-tool scan --db /work/rust-quick/rust.db --music /music $DFF > "$WORK/report/rust-quick-again.txt" 2>&1
-check "a second quick scan finds nothing to do" grep -q 'no changes detected' "$WORK/report/rust-quick-again.txt"
+# (folders without music come in and are collected again on every quick scan, Go's too: what counts is what is left)
+mkdir -p "$WORK/copies/rust-once" && cp "$WORK/copies/rust-quick/rust.db" "$WORK/copies/rust-once/rust.db" || stop "copy for the second scan"
+tool scan --db /work/rust-quick/rust.db --music /music $DFF > "$WORK/report/rust-quick-again.txt" 2>&1; again=$?
 
 echo "== 3. Go against Rust, and each scan's before against after"
 differences() { sed -n 's/^differences: \([0-9][0-9]*\).*/\1/p' "$WORK/report/$1.txt" | head -1; }
 compare() { # (cells of the tables that hold secrets are never kept; no scan writes them)
   local name="$1"; shift
-  tool scan-compare-copies "$@" --max-diffs 100000 2>&1 | grep -vE '^  (user|user_props|player|transcoding|sonus_[a-z_]+) |^  property .*([Ss]ecret|[Kk]ey|JWT)' > "$WORK/report/$name.txt"
+  tool scan-compare-copies "$@" --max-diffs 100000 2>&1 | grep -avE '^  (user|user_props|player|transcoding|share|plugin|sonus_[a-z_]+) |^  property .*([Ss]ecret|[Kk]ey|JWT)' > "$WORK/report/$name.txt"
 }
 for kind in quick full; do
   compare "go-vs-rust-$kind" --source /work/src/source.db --go "/work/go-$kind/navidrome.db" --rust "/work/rust-$kind/rust.db"
@@ -161,6 +165,9 @@ for kind in quick full; do
   # Go writes a few rows by chance (docs/scanner.md 4.8): a handful is looked at by hand, more is a failure
   if [ -z "$d" ]; then bad "the $kind scans could not be compared"; elif [ "$d" -eq 0 ]; then ok "the $kind scans wrote the same"; elif [ "$d" -le 10 ]; then say "  look    the $kind scans differ in $d places: $(sed -n '/^differences/,$p' "$WORK/report/go-vs-rust-$kind.txt" | sed -n 2,4p | cut -c1-160 | tr '\n' ';')"; else bad "the $kind scans differ in $d places"; fi
 done
+
+compare before-after-again --before /work/rust-once/rust.db --after /work/rust-quick/rust.db
+if [ "$again" = 0 ] && [ "$(differences before-after-again)" = 0 ]; then ok "a second quick scan leaves the database as it was"; else bad "a second quick scan (exit $again) changed the database: $(differences before-after-again) differences"; fi
 
 echo "== 4. the owner's data before and after the Rust scans"
 SRC="$WORK/copies/src/source.db"
