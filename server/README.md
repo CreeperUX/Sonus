@@ -388,7 +388,7 @@ between requests:
 | `getUser` | what the signed-in user may do (`adminRole`, …); 50 for anybody else's name |
 | `getArtistInfo2` | an artist's biography and the similar artists stored with them ([below](#an-artists-biography)) |
 | `getSimilarSongs2` | songs like a song, album, artist or playlist, from this library alone ([below](#songs-like-a-song)) |
-| `getCoverArt` | a picture Navidrome has settled (below): as it is, or resized once Navidrome has resized it; `ETag`, `Last-Modified`, `Cache-Control` (kept for good when asked for by its hash), 304 for what the client has |
+| `getCoverArt` | the item's picture (below), as it is or resized; `ETag`, `Last-Modified`, `Cache-Control` (kept for good when asked for by its hash), 304 for what the client has; a placeholder for an item without one |
 | `getScanStatus` | with `SONUS_SCANNER=go`, **not answered here**: whether a scan runs, and how far it is, are in Navidrome's memory, not in the database, so it goes to Navidrome. With `rust`, answered here (and `startScan` too), in every format and whatever signs it in |
 
 Each also as `<method>.view`, by GET or as a form post, for any way of signing in the gateway checks.
@@ -411,9 +411,7 @@ stored with, floats as Go formats them, `<`, `>` and `&` escaped as `\u003c`…
 | `getPlaylist` or `getPlaylists` with a smart playlist whose rules nobody can read | Navidrome's error is Navidrome's to make |
 | `search3` or `getStarred2` that would show an artist with a picture, or one whose picture is not resolved yet | such an artist carries `artistImageUrl`, a public link signed with a secret this server does not read. No Sonus client reads that field, so it is not made here (decided 2026-11-25): these searches stay Navidrome's, and the field goes when Navidrome is retired. A search that asks for no artists (`artistCount=0`, as the clients' library sync does) is not touched by this |
 | `getLyricsBySongId` or `getLyrics` of a song with a `.ttml` or `.yaml` file beside it (in `LyricsPriority`, before what has lyrics), with a plugin as a source, or with `enhanced=true` | formats only Navidrome reads; enhanced lyrics (other kinds, word timings) are not something Sonus clients ask for |
-| `getCoverArt` of a disc (`dc-…`), of a song or album without artwork state yet, of an item known to have no picture, of an id without its kind | a disc's cover is found by a walk through the album's folders at every request; a picture without state is looked for (and noted: a write); no picture is Navidrome's placeholder |
-| `getCoverArt` resized, the first time for that picture and size | resizing and its cache are Navidrome's (phase 5); from the second time on the cached picture is served here |
-| `getCoverArt` when the picture's file changed since Navidrome hashed it, or is not where the state says | Navidrome looks again, and corrects its state |
+| `getCoverArt` of a radio (`ra-…`), or in a new size with `EnableWebPEncoding` | radios are not a part of Sonus; the encoder is Navidrome's |
 | `search3` with `Search.Backend = legacy` or `Search.FullString` on | Navidrome's older search over another column |
 | comes from a player with a transcoding set | songs then carry `transcodedSuffix` and a content type from Go's tables |
 | comes from a player with `ReportRealPath`, on Windows | Go builds the path by Windows' rules there; on Linux (the image) it is answered here |
@@ -444,17 +442,21 @@ whole library. Never the song itself, nor a song whose file is gone.
 ### Finding covers
 
 `src/artwork/` (3.1 in `docs/navidrome-retirement.md`). Navidrome looks for the covers in the background and notes what it
-found; this server answers `getCoverArt` from those notes. The rules by which a picture is found are here now, too:
-`find.rs` (which picture an album, artist, playlist or song gets, and in what order it is looked for), `folders.rs` (the
-folders of an album and their images; the discs' covers go by it as well) and `src/scanner/tags/pictures.rs` (the picture
-in a song's file: MP3, FLAC, MP4, Ogg, WAV, AIFF, DSF, DSDIFF, Monkey's Audio, WavPack, Musepack). Nothing uses them to
-write yet.
+found; this server answers `getCoverArt` from those notes. Where nothing is noted yet (a new album nobody got to), it looks for
+the picture itself while the client waits: `find.rs` (which picture an album, artist, playlist or song gets, and in what order
+it is looked for), `folders.rs` (the folders of an album and their images; the discs' covers go by it as well) and
+`src/scanner/tags/pictures.rs` (the picture in a song's file: MP3, FLAC, MP4, Ogg, WAV, AIFF, DSF, DSDIFF, Monkey's Audio,
+WavPack, Musepack). Nobody outside is asked, and nothing is noted: `queue.rs` puts the item in `artwork_queue` a moment later,
+as Navidrome does, and Navidrome's worker settles it (not while the library's folder is away: the worker would give up and
+note that there is no picture). An item whose noted picture cannot be shown any more (its file changed or is gone) is queued,
+too, and has the placeholder until then.
 
 `sonus-server artwork-check --db <a copy of navidrome.db>` looks for every cover the copy has noted and says which would be
 another one: the source, the file and its time, the picture's hash, kind and size, and the way there. It only reads, and asks
 nobody outside. It fails when nothing could be compared (a library's folder is away or empty), and counts what it had to leave
 out: files changed or gone since, items Navidrome has not settled. Its settings (`CoverArtPriority`, `ArtistArtPriority`, the music's folder in the database, …) are those of
-the server it is run as. `tools/contract/covers.mjs` runs it on a library of the hard cases, settled by the real Navidrome.
+the server it is run as. `tools/contract/covers.mjs` runs it on a library of the hard cases, settled by the real Navidrome, and
+asks both servers for every cover of a copy where nothing is noted.
 
 ### Smart playlists
 
@@ -483,7 +485,7 @@ would store them in (`Criteria::marshal`): either server can read and fill the p
 `src/leftovers.rs`. Once a day, and when the server stops, the log says which requests Navidrome still answered: the
 method or the kind of path, the reason, how often. No users, parameters or addresses.
 
-**Covers.** A cover is served here when Navidrome's artwork state names its picture (`item_artwork`, with the
+**Covers.** A cover is served from what Navidrome noted when its artwork state names its picture (`item_artwork`, with the
 picture's row in `artwork`), the item is there for this user, and the bytes are where that state says
 (`media.rs`): the picture's own file (a cover in a folder, an uploaded one), read only while its change time is the
 one Navidrome noted when it hashed it; or Navidrome's image store (`<DataFolder>/artwork/hashed/`, for pictures taken
@@ -543,7 +545,7 @@ Where it knowingly differs from Navidrome:
   The order itself is another than Navidrome's would have been (both are random).
 - **`contributors`** (a song's composers, performers, …) and an artist's **`roles`** come sorted by role; Go lists the
   roles from a map, in another order every time.
-- **A cover is read into memory** before it is sent (at most 64 MiB; a larger one is Navidrome's to stream), and a
+- **A cover is read into memory** before it is sent (at most 64 MiB; a larger one is not shown), and a
   resized cover read from Navidrome's cache does not count as a use in Navidrome's own bookkeeping of that cache.
 - **A search whose query fails in SQLite** (none was found: Navidrome's query building is what guards FTS5's syntax,
   and it is ported with its tests) would go to Navidrome, which logs the error and answers with empty lists.
@@ -666,7 +668,7 @@ two resizes at once (`SECURITY.md`).
 |---|---|
 | Placeholders | no id, an item settled without a picture, an item the user does not see or that is gone: Navidrome's own album or artist placeholder, `Cache-Control: no-store`, no validators |
 | A short answer | a picture within Go's 2048-byte buffer goes out with its `Content-Length`, a longer one chunked, as Go's server sends it |
-| Not the same | the bytes of a resize (another encoder, other pixels at the edges of the scaling): the same format, width and height; a square over 8192 × 8192 (a picture of extreme shape): the original here, where Navidrome allocates the canvas (`SECURITY.md`) |
+| Not the same | an animated GIF in another size is its first picture (Navidrome has ffmpeg make an animated WebP of it); a file that is no picture is sent as `application/octet-stream`, whatever Go would call it; the bytes of a resize (another encoder, other pixels at the edges of the scaling): the same format, width and height; a square over 8192 × 8192 (a picture of extreme shape): the original here, where Navidrome allocates the canvas (`SECURITY.md`) |
 
 **Part 3b: disc covers, and a song's falling back** (`src/library/disc.rs`). A disc's cover (`dc-<album>:<disc>`) is
 looked for at every request, as Navidrome does (`core/artwork/disc.go`): the album's folders' image files (with its
@@ -691,11 +693,7 @@ come over. Without the secret, or for an address Go would write otherwise, the a
 `SONUS_RETIRE_LEGACY_UI` on, `/share/img` answers `404` with the rest of `/share`, so the links lead nowhere; they are
 still written, until Navidrome is gone (`docs/navidrome-retirement.md`, section 4).
 
-**Navidrome's still (covers):** a picture with no artwork state yet (albums, artists, playlists, and a song with a
-picture of its own: Navidrome resolves it and queues the result, a write), an embedded picture in a format lofty does
-not read as TagLib (or a file it cannot read), a listed image file that cannot be opened, a disc id without a number,
-an animated GIF resized, `EnableWebPEncoding`, a size that scales the picture to nothing, a picture whose bytes are not
-where its state says (Navidrome looks again, a write).
+**Navidrome's still (covers):** a radio's, and new sizes with `EnableWebPEncoding`.
 
 **Navidrome's still:** a transcoding with a command of its own (the owner's template), several ranges in one request
 (its multipart answer has a random boundary), a song whose file cannot be opened or is not a regular file (Navidrome's error names the path), a

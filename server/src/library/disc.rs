@@ -16,10 +16,11 @@ use rusqlite::{Connection, OptionalExtension};
 
 use super::query::{QueryError, Viewer};
 use super::stream::inside_library;
-use crate::artwork::find::slashes;
+use crate::artwork::find::{folded, slashes};
 use crate::artwork::folders::{self, glob, json_strings};
+use crate::artwork::read_file;
 use crate::gotime;
-use crate::scanner::tags::pictures::{self, NoPicture};
+use crate::scanner::tags::pictures;
 
 /// `DiscArtworkID`.
 pub fn disc_id(album_id: &str, disc: i64) -> String {
@@ -56,16 +57,7 @@ pub struct DiscReader {
     pub cache_time: DateTime<Utc>,
 }
 
-/// What the walk found.
-#[derive(Debug, PartialEq)]
-pub enum Selected {
-    Picture(Vec<u8>),
-    /// Nothing: the album's cover is served instead.
-    Exhausted,
-    Navidromes(&'static str),
-}
-
-/// `newDiscArtworkReader`. None: the album is not there for this user (Navidrome's 70). Err: Navidrome's to answer.
+/// `newDiscArtworkReader`. None: the album is not there for this user (Navidrome's 70). Err: its rows cannot be read.
 pub fn load(conn: &Connection, viewer: &Viewer, album_id: &str, disc: i64) -> Result<Result<Option<DiscReader>, &'static str>, QueryError> {
     // the album as the user may read it
     let mut sql = "SELECT album.folder_ids, album.discs, album.updated_at, album.imported_at, album.library_id, library.path FROM album \
@@ -155,19 +147,13 @@ fn disc_number_in(pattern: &str, name: &str) -> Option<i64> {
 const MAX_PICTURE_BYTES: u64 = 64 << 20;
 
 impl DiscReader {
-    fn open(&self, rel: &str) -> Result<Vec<u8>, &'static str> {
-        if !inside_library(rel) {
-            return Err("an image path that leaves the library's folder");
-        }
-        let path = self.root.join(rel);
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() <= MAX_PICTURE_BYTES => std::fs::read(&path).map_err(|_| "a disc image that cannot be read"),
-            _ => Err("a disc image that cannot be opened: Navidrome goes on with the next candidate"),
-        }
+    /// An image of the album's folders. None: it cannot be read, and the next one is tried.
+    fn open(&self, rel: &str) -> Option<Vec<u8>> {
+        inside_library(rel).then(|| read_file(&self.root.join(rel), MAX_PICTURE_BYTES)).flatten()
     }
 
-    /// `selectImage`: the first candidate of `priority` with a picture.
-    pub fn select(&self, priority: &str) -> Selected {
+    /// `selectImage`: the first candidate of `priority` with a picture that can be read. None: the album's cover is shown.
+    pub fn select(&self, priority: &str) -> Option<Vec<u8>> {
         for pattern in priority.to_lowercase().split(',') {
             let pattern = pattern.trim();
             if pattern.is_empty() || pattern == "external" {
@@ -175,42 +161,30 @@ impl DiscReader {
             }
             let found = match pattern {
                 "embedded" => {
-                    if self.first_track.is_empty() {
+                    if !inside_library(&self.first_track) {
                         continue;
                     }
-                    if !inside_library(&self.first_track) {
-                        return Selected::Navidromes("a song path that leaves the library's folder");
-                    }
-                    match pictures::picture(&self.root.join(&self.first_track), MAX_PICTURE_BYTES) {
-                        Ok(bytes) => Some(Ok(bytes)),
-                        Err(NoPicture::None) => None,
-                        Err(NoPicture::TooLarge) => return Selected::Navidromes("an embedded picture over the size this server reads: Navidrome's"),
-                        Err(NoPicture::Unreadable(_)) => {
-                            return Selected::Navidromes("a song file whose pictures cannot be read here: Navidrome asks TagLib and ffmpeg");
-                        }
-                    }
+                    pictures::picture(&self.root.join(&self.first_track), MAX_PICTURE_BYTES).ok()
                 }
                 "discsubtitle" => {
                     if self.subtitle.is_empty() {
                         continue;
                     }
-                    self.img_files.iter().find(|file| stem(file).eq_ignore_ascii_case(&self.subtitle)).map(|file| self.open(file))
+                    self.img_files.iter().filter(|file| folded(stem(file)) == folded(&self.subtitle)).find_map(|file| self.open(file))
                 }
                 _ if self.img_files.is_empty() => continue,
                 _ => self.matching(pattern),
             };
-            match found {
-                Some(Ok(bytes)) => return Selected::Picture(bytes),
-                Some(Err(why)) => return Selected::Navidromes(why),
-                None => {}
+            if found.is_some() {
+                return found;
             }
         }
-        Selected::Exhausted
+        None
     }
 
     /// `fromExternalFile`: a file numbered for this disc first, else the first that matches (in a multi-folder album,
     /// only in this disc's folders).
-    fn matching(&self, pattern: &str) -> Option<Result<Vec<u8>, &'static str>> {
+    fn matching(&self, pattern: &str) -> Option<Vec<u8>> {
         let literal = !pattern.contains(['*', '?', '[']);
         let mut fallbacks = Vec::new();
         for file in &self.img_files {
@@ -223,7 +197,10 @@ impl DiscReader {
                     if number != self.disc {
                         continue;
                     }
-                    return Some(self.open(file));
+                    match self.open(file) {
+                        None => continue,
+                        found => return found,
+                    }
                 }
             }
             let dir = file.rfind('/').map(|at| &file[..at]).unwrap_or(".");
@@ -232,7 +209,7 @@ impl DiscReader {
             }
             fallbacks.push(file);
         }
-        fallbacks.first().map(|file| self.open(file))
+        fallbacks.into_iter().find_map(|file| self.open(file))
     }
 }
 
@@ -245,6 +222,7 @@ fn stem(file: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scanner::tags::pictures::NoPicture;
 
     #[test]
     fn disc_ids_are_read_as_navidrome_reads_them() {
@@ -297,7 +275,7 @@ mod tests {
         let song = dir.join("one.flac");
         std::fs::write(&song, flac_with_picture(&picture)).unwrap();
         assert_eq!(pictures::picture(&song, 2000), Ok(picture.clone()), "within the limit: the picture's bytes");
-        assert_eq!(pictures::picture(&song, 999), Err(NoPicture::TooLarge), "over it: Navidrome's");
+        assert_eq!(pictures::picture(&song, 999), Err(NoPicture::TooLarge), "over it");
         let bare = dir.join("bare.flac");
         let mut no_picture = flac_with_picture(&[]);
         no_picture.truncate(42);

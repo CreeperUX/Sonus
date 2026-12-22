@@ -17,6 +17,7 @@ use super::browse::{int_or, parse_int, required, required_int, string};
 use super::catalog::{Rules, playlist_filter};
 use super::query::{QueryResult, Viewer, text, truthy};
 use super::{NOT_FOUND, Reply, Scope};
+use crate::artwork::{Kind, queue};
 use crate::gotime;
 use crate::subsonic::respond::{AUTHORIZATION_FAIL, GENERIC, MISSING_PARAMETER};
 
@@ -288,14 +289,7 @@ fn writable(scope: &Scope, id: &str) -> QueryResult<Result<PlaylistRow, Reply>> 
 
 /// `enqueueCoverRebuild`: Navidrome's artwork worker (it polls its queue every 5 s) makes the playlist's cover anew.
 pub(super) fn enqueue_cover(conn: &Connection, id: &str) -> QueryResult<()> {
-    let now = gotime::now_local();
-    conn.prepare_cached(
-        "INSERT INTO artwork_queue (item_kind, item_id, image_type, priority, attempts, retry_at, enqueued_at) VALUES ('pl', ?1, 'primary', 50, 0, ?2, ?2) \
-         ON CONFLICT (item_kind, item_id, image_type) DO UPDATE SET priority = MAX(priority, excluded.priority), retry_at = excluded.retry_at, \
-         attempts = 0, enqueued_at = excluded.enqueued_at, trace = '[]'",
-    )?
-    .execute(params![id, now])?;
-    Ok(())
+    Ok(queue::start_over(conn, Kind::Playlist, id, queue::SCAN)?)
 }
 
 /// `refreshCounters`: the playlist's length, size and number of songs from its tracks that are there (Navidrome reads

@@ -1,10 +1,12 @@
 //! Ported from Navidrome (GPL-3.0), © the Navidrome authors.
 //!
-//! A cover's bytes (`getCoverArt`: `server/subsonic/media_retrieval.go`, `core/artwork`, `server/imghttp`), from what
-//! Navidrome has stored and nothing else: a cover is served when Navidrome's artwork state names its picture
-//! (`item_artwork`, `artwork`) and the bytes are where that state says: the picture's file, Navidrome's image store, or,
-//! resized, Navidrome's cache of resized pictures. A picture that must be looked for or taken out of an audio file is
-//! Navidrome's work.
+//! A cover's bytes (`getCoverArt`: `server/subsonic/media_retrieval.go`, `core/artwork/artwork.go`, `server/imghttp`).
+//! First what is noted: the picture the artwork state names (`item_artwork`, `artwork`), from where that state says it is:
+//! its own file, the image store, or, resized, the cache of resized pictures. Where nothing is noted yet, the picture is
+//! looked for in the files right now (artwork/find.rs; nobody outside is asked) and shown, and the item is queued so that
+//! it is settled (artwork/queue.rs); so is one whose noted picture cannot be shown any more. Nothing is noted here itself.
+//!
+//! Left to Navidrome: a radio's picture, and new sizes while it encodes them as WebP (`EnableWebPEncoding`).
 
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -14,16 +16,18 @@ use rusqlite::OptionalExtension;
 use rusqlite::types::Value;
 use sha1::{Digest, Sha1};
 
-use crate::artwork::max_image_bytes;
+use crate::artwork::{Kind, find, max_image_bytes, queue, read_file};
 use crate::config::LibraryOptions;
 use crate::gotime;
+use crate::subsonic::respond::GENERIC;
 
 use super::browse::{int_or, string};
 use super::lyrics::extension;
 use super::query::{self, Cond, ListOptions, QueryError, Song, Viewer};
+use super::writes::{self, Item};
 use super::{NOT_FOUND, Reply, Scope, entities};
 
-/// A cover art id as Navidrome's `model.ParseArtworkID` reads it, for the kinds whose picture has a state row.
+/// A cover art id as Navidrome's `model.ParseArtworkID` reads it.
 #[derive(Debug, PartialEq)]
 struct CoverId<'a> {
     kind: &'a str,
@@ -39,15 +43,10 @@ fn is_image_hash(text: &str) -> bool {
 
 fn parse_cover_id(text: &str) -> Option<CoverId<'_>> {
     let (kind, rest) = text.split_once('-')?;
-    // albums, songs, playlists, artists, discs (found by a walk through the album's folders: disc.rs); a radio's,
-    // and an id that names an item without its kind, are Navidrome's
-    if !["al", "mf", "pl", "ar", "dc"].contains(&kind) {
+    if !["al", "mf", "pl", "ar", "dc", "ra"].contains(&kind) {
         return None;
     }
     let (id, suffix) = rest.split_once('_').unwrap_or((rest, ""));
-    if id.is_empty() {
-        return None;
-    }
     Some(CoverId { kind, id, hash: if is_image_hash(suffix) { suffix } else { "" } })
 }
 
@@ -118,11 +117,7 @@ fn mtime_nanos(path: &Path) -> Option<i64> {
 const MAX_PICTURE_BYTES: u64 = 64 << 20;
 
 fn read_picture(path: &Path) -> Option<Vec<u8>> {
-    let size = std::fs::metadata(path).ok()?.len();
-    if size == 0 || size > MAX_PICTURE_BYTES {
-        return None;
-    }
-    std::fs::read(path).ok()
+    read_file(path, MAX_PICTURE_BYTES).filter(|bytes| !bytes.is_empty())
 }
 
 /// `openOriginal`: the picture's bytes, only while the file they came from is as it was when Navidrome hashed it.
@@ -156,8 +151,7 @@ fn resized(options: &LibraryOptions, key: &str) -> Option<Vec<u8>> {
     read_picture(&path)
 }
 
-/// The content type Go's `http.DetectContentType` gives a picture's first bytes, for the kinds of picture
-/// Navidrome stores. None: something else, which Navidrome's answer is to name.
+/// The content type Go's `http.DetectContentType` gives a picture's first bytes. None: no picture it knows.
 fn sniff(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some("image/jpeg");
@@ -171,7 +165,19 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 14 && bytes.starts_with(b"RIFF") && &bytes[8..14] == b"WEBPVP" {
         return Some("image/webp");
     }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    if bytes.starts_with(&[0, 0, 1, 0]) || bytes.starts_with(&[0, 0, 2, 0]) {
+        return Some("image/x-icon");
+    }
     None
+}
+
+/// The content type a picture is sent with. A file that is none, whatever it is called, is sent as bytes and nothing else
+/// (Go would say `text/html` of a page).
+pub fn content_type(bytes: &[u8]) -> &'static str {
+    sniff(bytes).unwrap_or("application/octet-stream")
 }
 
 /// `ifNoneMatch` (`server/imghttp`): RFC 9110's weak comparison.
@@ -255,8 +261,18 @@ const ARTIST_PLACEHOLDER: &[u8] = include_bytes!("../assets/artist-placeholder.w
 
 /// `placeholderImage`: never cached, no validators (`imghttp.WriteImageHeaders`).
 fn placeholder(kind: &str) -> Reply {
-    let body = if kind == "ar" { ARTIST_PLACEHOLDER } else { ALBUM_PLACEHOLDER };
-    Reply::Bytes { content_type: "image/webp", body: body.to_vec(), headers: vec![(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))] }
+    let (body, headers) = placeholder_image(kind == "ar");
+    Reply::Bytes { content_type: "image/webp", body, headers }
+}
+
+/// The placeholder of an artist or of anything else, a WebP, and its headers.
+pub fn placeholder_image(artist: bool) -> (Vec<u8>, Vec<(HeaderName, HeaderValue)>) {
+    let body = if artist { ARTIST_PLACEHOLDER } else { ALBUM_PLACEHOLDER };
+    (body.to_vec(), vec![(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))])
+}
+
+fn not_found() -> Reply {
+    Reply::error(NOT_FOUND, "Artwork not found")
 }
 
 /// A cover to resize once the database is let go (mod.rs): the original's bytes and what the answer carries.
@@ -268,32 +284,54 @@ pub struct PendingResize {
     /// The cache key (`h-` and the representation tag).
     pub key: String,
     pub headers: Vec<(HeaderName, HeaderValue)>,
-    /// The original picture's hash when the R2 mirror keeps it (empty: a disc's): the resized one is offered to it.
+    /// The original picture's hash when the R2 mirror keeps it (empty: a disc's, or one not settled yet): the resized one is
+    /// offered to it.
     pub cover: String,
 }
 
-/// `getCoverArt`: a picture Navidrome has settled, as it is or resized; a placeholder where Navidrome gives one.
+/// `getCoverArt`: an item's picture, as it is or resized; a placeholder for an item without one.
 pub fn get_cover_art(scope: &Scope) -> Result<Reply, QueryError> {
     let params = scope.params;
     let text = match string(params, "id") {
-        Ok(Some(text)) => text,
-        // no id: the album placeholder (an empty id resolves to nothing to serve)
-        Ok(None) => return Ok(placeholder("al")),
-        Err(_) => return Ok(Reply::Navidrome("an id that is not text")),
-    };
-    let Some(id) = parse_cover_id(text) else {
-        return Ok(Reply::Navidrome("a radio's cover, or an id without its kind: Navidrome finds those"));
+        Ok(Some(text)) if !text.is_empty() => text,
+        // no id: the album placeholder
+        Ok(_) => return Ok(placeholder("al")),
+        // no item's
+        Err(_) => return Ok(not_found()),
     };
     let size = int_or(params, "size", 0).max(0);
     let square = std::str::from_utf8(params.get("square")).map(|v| ["true", "on", "1"].contains(&v.to_lowercase().as_str())).unwrap_or(false);
-    // the hash the client asked for decides the caching of whatever picture answers, as in imghttp
-    serve(scope, id.kind, id.id, size, square, id.hash)
+    match parse_cover_id(text) {
+        Some(id) if id.id.is_empty() => Ok(placeholder(id.kind)),
+        // the hash the client asked for decides the caching of whatever picture answers, as in imghttp
+        Some(id) => serve(scope, id.kind, id.id, size, square, id.hash),
+        None => serve_item(scope, text, size, square),
+    }
+}
+
+/// An item's own id, without its kind (`GetEntityByID`, `CoverArtID`).
+fn serve_item(scope: &Scope, item: &str, size: i64, square: bool) -> Result<Reply, QueryError> {
+    let kind = match writes::find(scope.conn, scope.viewer, item)? {
+        None => return Ok(not_found()),
+        Some(Item::Artist) => "ar",
+        Some(Item::Album) => "al",
+        Some(Item::Playlist) => "pl",
+        Some(Item::Song) => match song(scope, item)? {
+            Some(s) if s.has_cover_art && scope.options.enable_media_file_cover_art => "mf",
+            Some(s) => return serve(scope, cover_kind(&s), &cover_item(&s), size, square, ""),
+            None => "ra",
+        },
+    };
+    serve(scope, kind, item, size, square, "")
 }
 
 /// `Artwork.Get` for one id: a settled picture, a disc's (looked for now), a song's falling back to its disc's or
 /// album's, or a placeholder.
 fn serve(scope: &Scope, kind: &str, item: &str, size: i64, square: bool, requested: &str) -> Result<Reply, QueryError> {
     let options = scope.options;
+    if kind == "ra" {
+        return Ok(Reply::Navidrome("a radio's cover"));
+    }
     if kind == "dc" {
         return serve_disc(scope, item, size, square, requested);
     }
@@ -303,23 +341,11 @@ fn serve(scope: &Scope, kind: &str, item: &str, size: i64, square: bool, request
     }
     let id = CoverId { kind, id: item, hash: requested };
     let Some(state) = state_of(scope, &id)? else {
-        if kind == "mf" {
-            // no row: a song that has a picture of its own is looked for (Navidrome's provisional read, which writes
-            // to the queue); one that has none shows its disc's or album's
-            return match song(scope, item)? {
-                None => Ok(Reply::error(NOT_FOUND, "Artwork not found")),
-                Some(s) if s.has_cover_art => Ok(Reply::Navidrome("a song's own picture with no state yet: Navidrome takes it out of the file")),
-                Some(s) => serve(scope, cover_kind(&s), &cover_item(&s), size, square, requested),
-            };
-        }
-        return Ok(Reply::Navidrome("no artwork state yet: Navidrome looks for the picture and notes what it finds"));
+        return serve_unsettled(scope, kind, item, size, square, requested);
     };
     if state.absent {
         // settled absent: the kind's placeholder; a song's falls back to its disc's and album's cover
         return if kind == "mf" { serve_song_fallback(scope, item, size, square, requested) } else { Ok(placeholder(kind)) };
-    }
-    if state.hash.is_empty() {
-        return Ok(Reply::Navidrome("a picture Navidrome cannot find: it looks again (a write)"));
     }
     if !item_exists(scope, &id)? {
         // serveHash: the picture of an item this user does not see is never served
@@ -328,19 +354,67 @@ fn serve(scope: &Scope, kind: &str, item: &str, size: i64, square: bool, request
     let file_backed = state.source == "folder" || state.source == "upload";
     let is_image_file =
         entities::content_type(extension(&state.source_path.replace('\\', "/")).trim_start_matches('.')).is_some_and(|kind| kind.starts_with("image/"));
-    if file_backed && !is_image_file {
-        return Ok(Reply::Navidrome("a stored source that is not a picture: Navidrome looks again"));
-    }
-    let Some(updated) = gotime::parse(&state.updated_at) else {
-        return Ok(Reply::Navidrome("artwork state without its time: Navidrome's error"));
+    // `dangling`: what is noted cannot be shown; it is looked for anew, and until then there is the placeholder
+    let dangling = || {
+        want(scope, kind, item, queue::SCAN);
+        Ok(placeholder(kind))
     };
+    if state.hash.is_empty() || (file_backed && !is_image_file) {
+        return dangling();
+    }
     let etag = if size == 0 && !square { state.hash.clone() } else { representation_tag(&state.hash, size, square, options) };
-    let Some(headers) = image_headers(&etag, Some(updated), requested, &state.hash) else { return Ok(Reply::Navidrome("a validator no header carries")) };
+    let headers = image_headers(&etag, gotime::parse(&state.updated_at), requested, &state.hash);
     let original = || original(options, &state);
-    let missing = "the picture's bytes are not where Navidrome's state says: Navidrome looks again";
     match source(scope, &etag, size, square, headers, &original, Some(&state.hash)) {
         Served::Reply(reply) => Ok(reply),
-        Served::Missing | Served::TooBig => Ok(Reply::Navidrome(missing)),
+        Served::Missing | Served::TooBig => dangling(),
+    }
+}
+
+/// Queues an item, once the answer is sent.
+fn want(scope: &Scope, kind: &str, item: &str, priority: i64) {
+    if let Some(kind) = Kind::of(kind) {
+        scope.wanted.borrow_mut().push(queue::Wanted { kind, id: item.to_string(), priority });
+    }
+}
+
+/// `provisional`, `provisionalEmbedded`: an item nothing is noted of. Its picture is looked for in the files, and shown if
+/// there is one; either way the item is queued. A song without one that can be shown has its disc's or album's.
+fn serve_unsettled(scope: &Scope, kind: &str, item: &str, size: i64, square: bool, requested: &str) -> Result<Reply, QueryError> {
+    let song = if kind == "mf" { song(scope, item)? } else { None };
+    let instead = |song: &Option<Song>| match song {
+        Some(s) => serve(scope, cover_kind(s), &cover_item(s), size, square, requested),
+        None => Ok(placeholder(kind)),
+    };
+    if kind == "mf" {
+        match &song {
+            None => return Ok(not_found()),
+            Some(s) if !s.has_cover_art => return instead(&song),
+            Some(_) => {}
+        }
+    }
+    let Some(of) = Kind::of(kind) else { return Ok(not_found()) };
+    let found = match find::local(scope.conn, scope.viewer, scope.options, of, item)? {
+        Ok(None) => return Ok(not_found()),
+        Ok(Some(found)) => found,
+        Err(why) => {
+            tracing::warn!(kind, item, why, "a cover cannot be looked for");
+            return instead(&song);
+        }
+    };
+    if !matches!(found.broken, Some((find::AWAY, _))) {
+        want(scope, kind, item, queue::BUMP);
+    }
+    let Some(picture) = found.picture else { return instead(&song) };
+    let hash = crate::artwork::hash(&picture.bytes);
+    let etag = if size == 0 && !square { hash.clone() } else { representation_tag(&hash, size, square, scope.options) };
+    let made = (picture.mtime > 0).then(|| chrono::DateTime::from_timestamp_nanos(picture.mtime));
+    let headers = image_headers(&etag, made, requested, &hash);
+    let bytes = std::cell::RefCell::new(Some(picture.bytes));
+    // (not one of the mirror's until it is settled)
+    match source(scope, &etag, size, square, headers, &|| bytes.take(), None) {
+        Served::Reply(reply) => Ok(reply),
+        Served::Missing | Served::TooBig => instead(&song),
     }
 }
 
@@ -408,23 +482,24 @@ fn source(
             }
         }
     };
-    let Some(content_type) = sniff(&bytes) else { return Served::Reply(Reply::Navidrome("a picture of a kind Go would name")) };
     if not_modified() {
         return Served::Reply(Reply::NotModified { headers });
     }
-    Served::Reply(Reply::Bytes { content_type, body: bytes, headers })
+    Served::Reply(Reply::Bytes { content_type: content_type(&bytes), body: bytes, headers })
 }
 
 /// `imghttp.WriteImageHeaders` for a picture that is no placeholder: the validator, its time, and immutable only for
 /// the client that asked for this very picture's hash.
-fn image_headers(etag: &str, updated: Option<chrono::DateTime<chrono::Utc>>, requested: &str, hash: &str) -> Option<Vec<(HeaderName, HeaderValue)>> {
-    let mut headers = vec![(header::ETAG, HeaderValue::from_str(&format!("\"{etag}\"")).ok()?)];
-    if let Some(updated) = updated {
-        headers.push((header::LAST_MODIFIED, HeaderValue::from_str(&updated.format("%a, %d %b %Y %H:%M:%S GMT").to_string()).ok()?));
+fn image_headers(etag: &str, updated: Option<chrono::DateTime<chrono::Utc>>, requested: &str, hash: &str) -> Vec<(HeaderName, HeaderValue)> {
+    // (a disc's validator has the settings' own words in it: one no header can carry is left out)
+    let validator = HeaderValue::from_bytes(format!("\"{etag}\"").as_bytes()).ok();
+    let mut headers: Vec<_> = validator.into_iter().map(|validator| (header::ETAG, validator)).collect();
+    if let Some(updated) = updated.and_then(|updated| HeaderValue::from_str(&updated.format("%a, %d %b %Y %H:%M:%S GMT").to_string()).ok()) {
+        headers.push((header::LAST_MODIFIED, updated));
     }
     let caching = if !requested.is_empty() && requested == hash { "public, max-age=31536000, immutable" } else { "public, no-cache" };
     headers.push((header::CACHE_CONTROL, HeaderValue::from_static(caching)));
-    Some(headers)
+    headers
 }
 
 /// A song as the user may read it: whether it has a picture of its own, its disc and its album.
@@ -445,7 +520,7 @@ fn cover_item(song: &Song) -> String {
 /// A song without a picture of its own shown: its disc's or album's (`serveMediaFile`).
 fn serve_song_fallback(scope: &Scope, item: &str, size: i64, square: bool, requested: &str) -> Result<Reply, QueryError> {
     match song(scope, item)? {
-        None => Ok(Reply::error(NOT_FOUND, "Artwork not found")),
+        None => Ok(not_found()),
         Some(s) => serve(scope, cover_kind(&s), &cover_item(&s), size, square, requested),
     }
 }
@@ -455,41 +530,26 @@ fn serve_song_fallback(scope: &Scope, item: &str, size: i64, square: bool, reque
 fn serve_disc(scope: &Scope, item: &str, size: i64, square: bool, requested: &str) -> Result<Reply, QueryError> {
     let options = scope.options;
     let Some((album_id, number)) = super::disc::parse_disc_id(item) else {
-        return Ok(Reply::Navidrome("a disc id Navidrome cannot read: its error"));
+        return Ok(Reply::error(GENERIC, format!("Internal Server Error: invalid disc artwork id '{item}': invalid disc artwork id")));
     };
     let reader = match super::disc::load(scope.conn, scope.viewer, album_id, number)? {
         Ok(Some(reader)) => reader,
-        Ok(None) => return Ok(Reply::error(NOT_FOUND, "Artwork not found")),
-        Err(why) => return Ok(Reply::Navidrome(why)),
+        Ok(None) => return Ok(not_found()),
+        Err(why) => {
+            tracing::warn!(album_id, number, why, "a disc's cover cannot be looked for: its album's is shown");
+            return serve(scope, "al", album_id, size, square, requested);
+        }
     };
-    let Some(nanos) = reader.cache_time.timestamp_nanos_opt() else { return Ok(Reply::Navidrome("a disc's time out of Go's range")) };
+    let nanos = reader.cache_time.timestamp_nanos_opt().unwrap_or_default();
     // the cache key: the id, the newest time of the album and its images, and the priority
     let key = format!("{item}|{nanos}|{}", options.disc_art_priority);
     let etag = representation_tag(&key, size, square, options);
-    let Some(headers) = image_headers(&etag, Some(reader.cache_time), requested, "") else { return Ok(Reply::Navidrome("a validator no header carries")) };
-    let selected = std::cell::RefCell::new(None);
-    let open = || {
-        let picked = reader.select(&options.disc_art_priority);
-        let bytes = match &picked {
-            super::disc::Selected::Picture(bytes) => Some(bytes.clone()),
-            _ => None,
-        };
-        *selected.borrow_mut() = Some(picked);
-        bytes
-    };
-    match source(scope, &etag, size, square, headers, &open, None) {
+    let headers = image_headers(&etag, Some(reader.cache_time), requested, "");
+    match source(scope, &etag, size, square, headers, &|| reader.select(&options.disc_art_priority), None) {
         Served::Reply(reply) => Ok(reply),
         // nothing for the disc (or too big to resize): the album's cover
-        Served::Missing | Served::TooBig => match selected.into_inner() {
-            Some(super::disc::Selected::Navidromes(why)) => Ok(Reply::Navidrome(why)),
-            _ => serve(scope, "al", album_id, size, square, requested),
-        },
+        Served::Missing | Served::TooBig => serve(scope, "al", album_id, size, square, requested),
     }
-}
-
-/// The content type Go's server sniffs for a picture's first bytes (pub for the resized answers).
-pub fn sniff_picture(bytes: &[u8]) -> Option<&'static str> {
-    sniff(bytes)
 }
 
 #[cfg(test)]
@@ -507,8 +567,9 @@ mod tests {
         assert_eq!(parse_cover_id("al-abc_9046B47AC73F2574").unwrap().hash, "", "a hash is lowercase");
         assert_eq!(parse_cover_id("ar-a-b_c_d"), Some(CoverId { kind: "ar", id: "a-b", hash: "" }));
         assert_eq!(parse_cover_id("dc-abc:1"), Some(CoverId { kind: "dc", id: "abc:1", hash: "" }), "a disc: looked for here (disc.rs)");
-        for navidromes in ["ra-abc", "abc", "", "al-", "xx-abc", "al"] {
-            assert_eq!(parse_cover_id(navidromes), None, "{navidromes}");
+        assert_eq!(parse_cover_id("al-"), Some(CoverId { kind: "al", id: "", hash: "" }));
+        for no_kind in ["abc", "", "xx-abc", "al", "123e4567-e89b"] {
+            assert_eq!(parse_cover_id(no_kind), None, "{no_kind}: an item's own id, or nobody's");
         }
     }
 

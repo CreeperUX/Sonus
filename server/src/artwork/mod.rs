@@ -4,10 +4,13 @@
 //! and their images, `folders.rs`), as Navidrome does in the background (`core/artwork`), so that the same item gets the
 //! same picture under the same hash. Design: docs/navidrome-retirement.md, 3.1.
 //!
-//! So far this only finds pictures: nothing here writes, and nothing asks anybody outside. `check.rs` compares what it
-//! finds with what Navidrome noted in a copy of the database.
+//! `getCoverArt` (library/media.rs) shows what was found and noted before, and what is found here where nothing is noted yet;
+//! `queue.rs` then asks for it to be looked for in earnest, which is still Navidrome's work. Nothing here asks anybody
+//! outside. `check.rs` compares what is found here with what Navidrome noted in a copy of the database.
 
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{Cursor, Read};
+use std::path::Path;
 
 use image::{ImageFormat, ImageReader};
 
@@ -17,6 +20,7 @@ use crate::scanner::gojson;
 pub mod check;
 pub mod find;
 pub mod folders;
+pub mod queue;
 
 /// What a cover is of (`model.Kind`), for the kinds whose picture is noted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -149,6 +153,17 @@ pub fn describe(bytes: &[u8]) -> Result<Option<Described>, String> {
         return Err(format!("image dimensions {width}x{height} exceed pixel cap {MAX_PIXELS}"));
     }
     Ok(Some(Described { mime, width, height }))
+}
+
+/// A file's bytes. None: it is not there or cannot be read, it is no regular file (a pipe would be waited for), or it has
+/// more than `limit`, whatever size it says it has.
+pub fn read_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.take(limit.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    Some(bytes).filter(|bytes| bytes.len() as u64 <= limit)
 }
 
 #[cfg(test)]

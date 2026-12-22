@@ -34,7 +34,7 @@ use crate::scanner::tags::pictures::{self, NoPicture};
 use crate::scanner::walk::is_image_file;
 
 use super::folders::{self, compare_image_files, glob, json_strings};
-use super::{Outcome, Trace, max_image_bytes};
+use super::{Kind, Outcome, Trace, max_image_bytes};
 
 /// A picture that was found.
 #[derive(Debug, PartialEq)]
@@ -89,7 +89,7 @@ impl Walk {
     fn enter(root: &str) -> Option<Next> {
         match std::fs::metadata(root) {
             Ok(_) => None,
-            Err(e) => Some(Next::Broken("resolve", format!("the library's folder {root}: {e}"))),
+            Err(e) => Some(Next::Broken(AWAY, format!("the library's folder {root}: {e}"))),
         }
     }
 
@@ -227,7 +227,7 @@ fn stem(name: &str) -> &str {
 }
 
 /// Letters by which `strings.EqualFold` tells texts apart: one for each of a letter's cases (a Turkish `ı` has no other).
-fn folded(text: &str) -> String {
+pub(crate) fn folded(text: &str) -> String {
     fn one(mut cases: impl Iterator<Item = char>, or: char) -> char {
         cases.next().filter(|_| cases.next().is_none()).unwrap_or(or)
     }
@@ -629,6 +629,49 @@ impl Song {
         }
         Next::Over
     }
+}
+
+/// The step at which a library's folder is not there: nothing can be said of the item, not even that it is to be looked for.
+pub const AWAY: &str = "resolve";
+
+/// What is found of an item without asking anybody outside.
+#[derive(Debug)]
+pub struct Local {
+    pub picture: Option<Picture>,
+    pub trace: Trace,
+    /// Something that could not be read comes before the end of the way: that there is no picture is not certain.
+    pub unreadable: bool,
+    /// There is a picture and it cannot be taken, or the library's folder is away ([`AWAY`]): in what step, and why.
+    pub broken: Option<(&'static str, String)>,
+    /// Outside would have been asked: nothing before it had a picture.
+    pub outside: bool,
+}
+
+/// Looks for an item's picture in the files. None: no such item for this user, or a radio, whose picture is not looked for
+/// here.
+pub fn local(conn: &Connection, viewer: &Viewer, options: &LibraryOptions, kind: Kind, id: &str) -> Loaded<Local> {
+    fn go_on(mut next: impl FnMut(&mut Walk) -> Next) -> Local {
+        let (mut walk, mut outside) = (Walk::default(), false);
+        let (picture, broken) = loop {
+            match next(&mut walk) {
+                Next::Found(picture) => break (Some(picture), None),
+                Next::Broken(stage, why) => break (None, Some((stage, why))),
+                Next::Over => break (None, None),
+                Next::Outside => {
+                    outside = true;
+                    walk.trace.add("external", Outcome::Skipped, "");
+                }
+            }
+        };
+        Local { picture, trace: walk.trace, unreadable: walk.unreadable, broken, outside }
+    }
+    Ok(match kind {
+        Kind::Album => album(conn, viewer, id)?.map(|found| found.map(|album| go_on(|walk| album.next(walk, options)))),
+        Kind::Artist => artist(conn, viewer, options, id)?.map(|found| found.map(|artist| go_on(|walk| artist.next(walk, options)))),
+        Kind::Playlist => playlist(conn, viewer, options, id)?.map(|found| found.map(|playlist| go_on(|walk| playlist.next(walk, options)))),
+        Kind::Song => song(conn, viewer, id)?.map(|found| found.map(|song| go_on(|walk| song.next(walk, options)))),
+        Kind::Radio => Ok(None),
+    })
 }
 
 #[cfg(test)]

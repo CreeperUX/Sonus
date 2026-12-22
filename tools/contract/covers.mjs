@@ -8,6 +8,9 @@
 // `sonus-server artwork-check` compares (server/src/artwork/check.rs): the source, the file and its time, the picture's
 // hash, kind and size, and the way there. Nobody outside is asked by either side (EnableExternalServices=false).
 //
+// Then `getCoverArt` for every item of a copy where nothing is noted, asked of both servers (diff.mjs): each looks for the
+// picture while the client waits (server/src/library/media.rs). The copy takes no notes, so that it stays that way.
+//
 // Not here, because the two differ on purpose: a picture that is broken after its header (Navidrome decodes it whole and
 // gives up on it), one only ffmpeg finds, and one in a WMA file.
 import { execFileSync } from 'node:child_process';
@@ -267,7 +270,34 @@ async function settle(name, settings, exe) {
   console.log(`\n== ${name}: ${songs_(rows)}\n${said.trim()}`);
   // nothing was touched since, so nothing may be excused
   if (!/\d+ compared, 0 changed or gone since, 0 gone or not looked for/.test(said)) { console.log('something was left out'); code ||= 1; }
+  code = Math.max(code, answers(file, settings));
   if (failed.length) console.log(`Navidrome could not settle ${failed.length}: ${failed.map(f => `${f.item_kind} ${f.item_id} ${f.trace}`).join('\n  ')}`);
+  return code;
+}
+/** Every cover asked of both servers where nothing is noted: 0, the same. */
+function answers(file, settings) {
+  const copy = `${file}.nothing-noted.db`, corpus = `${file}.covers.json`;
+  cpSync(file, copy);
+  const db = new DatabaseSync(copy);
+  // (the Sonus server takes a database with one library only)
+  for (const { name } of db.prepare("SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c ON c.name = 'library_id' WHERE m.type = 'table'").all()) db.exec(`DELETE FROM "${name}" WHERE library_id <> 1`);
+  db.exec(`DELETE FROM library WHERE id <> 1; DELETE FROM item_artwork; DELETE FROM artwork; DELETE FROM artwork_queue;
+    CREATE TRIGGER nothing_is_noted BEFORE INSERT ON item_artwork BEGIN SELECT RAISE(IGNORE); END;`);
+  const ids = sql => db.prepare(sql).all().map(r => r.id);
+  const items = { al: ids('SELECT id FROM album'), ar: ids('SELECT id FROM artist'), pl: ids('SELECT id FROM playlist'), mf: ids('SELECT id FROM media_file'),
+    dc: ids("SELECT DISTINCT album_id || ':' || disc_number AS id FROM media_file WHERE disc_number > 0") };
+  db.close();
+  const requests = Object.entries(items).flatMap(([kind, list]) => list.map(id => ({ name: `${kind}-${id}`, method: 'getCoverArt', params: { id: `${kind}-${id}` } })));
+  requests.push(...[items.al, items.ar, items.pl, items.mf].flat().map(id => ({ name: `${id}`, method: 'getCoverArt', params: { id } })));
+  // sizes: the two encoders differ, all else is the same
+  requests.push(...items.al.map(id => ({ name: `al-${id}, 100`, method: 'getCoverArt', params: { id: `al-${id}`, size: 100 },
+    volatile: ['@sha256', '@length', '@headers.content-length', '@headers.transfer-encoding'] })));
+  writeFileSync(corpus, JSON.stringify({ volatile: [], requests }));
+  const env = Object.entries(settings).flatMap(([k, v]) => ['--env', `${k}=${v}`]);
+  let said, code = 0;
+  try { said = execFileSync(process.execPath, [join(root, 'tools/contract/diff.mjs'), '--db', copy, '--corpus', corpus, ...env], { stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 1 << 28 }).toString(); }
+  catch (e) { said = e.stdout?.toString() ?? String(e); code = 1; }
+  console.log(said.split('\n').filter(line => /✗|requests:|^ +(json|status|headers|sha|length|\()|getCoverArt:|answered by/.test(line)).slice(0, 80).join('\n'));
   return code;
 }
 const songs_ = rows => `${rows('SELECT count(*) n FROM media_file')[0].n} songs, ${rows('SELECT count(*) n FROM album')[0].n} albums, ${rows('SELECT count(*) n FROM artist')[0].n} artists, ${rows('SELECT count(*) n FROM playlist')[0].n} playlists`;

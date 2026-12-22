@@ -53,6 +53,7 @@ use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Response, StatusCode};
 use tracing::{debug, warn};
 
+use crate::artwork::queue;
 use crate::config::LibraryOptions;
 use crate::db::Db;
 use crate::gateway::Body;
@@ -168,6 +169,8 @@ pub struct Library {
     /// What the rules of smart playlists may name; until it is given (`set_tags`): Navidrome's default tags.
     fields: std::sync::OnceLock<Arc<smart::Fields>>,
     fills: Arc<smart::Fills>,
+    /// The covers somebody looked at that are still to be settled.
+    wants: Arc<queue::Wants>,
 }
 
 /// The parameter a client sends when it follows a redirect to the R2 mirror (and falls back to `0` when that fails).
@@ -270,6 +273,8 @@ pub struct Scope<'a> {
     pub renditions: Option<&'a crate::renditions::Renditions>,
     /// Whether this request may be sent to the mirror: it asked (`sonusMirror=1`), from where the owner allows.
     pub redirect: bool,
+    /// The items whose picture is to be looked for once the answer is there.
+    pub wanted: &'a std::cell::RefCell<Vec<queue::Wanted>>,
 }
 
 impl Scope<'_> {
@@ -324,6 +329,7 @@ impl Library {
             asking: std::sync::OnceLock::new(),
             fields: std::sync::OnceLock::new(),
             fills: Arc::default(),
+            wants: Arc::default(),
         }
     }
 
@@ -578,6 +584,7 @@ impl Library {
         let renditions = self.renditions.get().cloned();
         let redirect = params.get(MIRROR_PARAM) == b"1" && mirror.as_ref().is_some_and(|mirror| mirror.sends(address));
         let reply = tokio::task::spawn_blocking(move || {
+            let wanted = std::cell::RefCell::default();
             let run = |conn: &rusqlite::Connection| {
                 let Some(viewer) = Viewer::load(conn, &user_id)? else { return Ok(Ok(Reply::Navidrome("the user is gone"))) };
                 let scope = Scope {
@@ -599,22 +606,29 @@ impl Library {
                     mirror: mirror.as_deref(),
                     renditions: renditions.as_deref(),
                     redirect,
+                    wanted: &wanted,
                 };
                 Ok(browse::answer(method, &scope))
             };
             // a write: one BEGIN IMMEDIATE transaction, committed when the method answers (an error answer has
             // written nothing), rolled back when it fails
-            if writing {
+            let reply = if writing {
                 // kept when the method answered (an error answer has written nothing either way); a failure or a
                 // request left to Navidrome is rolled back, and Navidrome then does the whole write itself
                 db.write_blocking_if(|tx| run(tx), |reply| matches!(reply, Ok(r) if !matches!(r, Reply::Navidrome(_))))
             } else {
                 db.read_blocking(run)
-            }
+            };
+            reply.map(|reply| reply.map(|reply| (reply, wanted.into_inner())))
         })
         .await;
         let reply = match reply {
-            Ok(Ok(Ok(reply))) => reply,
+            Ok(Ok(Ok((reply, wanted)))) => {
+                if !matches!(reply, Reply::Navidrome(_)) {
+                    self.wants.add(&self.db, wanted);
+                }
+                reply
+            }
             Ok(Ok(Err(QueryError::Unreadable(what)))) => {
                 warn!(method, what, "the library cannot read a row as Navidrome does: Navidrome answers");
                 return Err("a row this server does not read as Navidrome does");
@@ -634,7 +648,7 @@ impl Library {
             Reply::Error { .. } if !json => Err("an error answer in a format other than JSON"),
             Reply::Media(media) => Ok(self.media(media, headers, player.as_ref())),
             Reply::Transcode(pending) => self.transcode(*pending, headers, player.as_ref(), json).await,
-            Reply::Resize(pending) => self.resize(*pending, headers).await,
+            Reply::Resize(pending) => Ok(self.resize(*pending, headers).await),
             Reply::Redirect(link) => self.redirect(&link, headers, player.as_ref()),
             Reply::Error { code, message } => {
                 let (content_type, body) = respond::render(&self.envelope, &Format::Json, &Payload::Error { code, message: &message });
@@ -789,7 +803,7 @@ fn transcoder_settings(options: &LibraryOptions) -> transcoder::Settings {
 /// How many covers are resized at once: each decode may take up to `resize::MAX_PIXELS` × 4 bytes.
 const RESIZES: usize = 2;
 
-/// How long a resize waits for its turn (Navidrome gives `getCoverArt` 10 s) before it is left to Navidrome.
+/// How long a resize waits for its turn (Navidrome gives `getCoverArt` 10 s) before the placeholder is shown.
 const RESIZE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The cache of covers resized here: `<CacheFolder>/sonus-images`, `ImageCacheSize` (Navidrome's; `0`: none).
@@ -832,23 +846,28 @@ fn file_body(file: std::fs::File, length: u64) -> Body {
 
 impl Library {
     /// A cover resized here (`resizedItem.Reader`): the new bytes, or the original's where Navidrome keeps it as it
-    /// is, kept in the cache under the representation's key either way, sent with the picture's headers.
-    async fn resize(&self, pending: media::PendingResize, request: &HeaderMap) -> Result<Response<Body>, &'static str> {
+    /// is, kept in the cache under the representation's key either way, sent with the picture's headers. The placeholder,
+    /// which no client keeps, when it cannot be made now.
+    async fn resize(&self, pending: media::PendingResize, request: &HeaderMap) -> Response<Body> {
+        let not_now = |why: &str| {
+            warn!(why, "a cover could not be resized: a placeholder is shown");
+            let (body, headers) = media::placeholder_image(false);
+            self.picture(StatusCode::OK, Some("image/webp"), body, request, headers)
+        };
         let Ok(Ok(permit)) = tokio::time::timeout(RESIZE_WAIT, self.resizing.clone().acquire_owned()).await else {
-            return Err("every resize is busy for too long: Navidrome's");
+            return not_now("every resize is busy for too long");
         };
         let media::PendingResize { original, size, square, quality, key, headers, cover } = pending;
         let made = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             match resize::resize(&original, size, square, quality) {
-                resize::Resized::Bytes(bytes) => Ok(bytes),
-                resize::Resized::Original => Ok(original),
-                resize::Resized::Navidromes(why) => Err(why),
+                resize::Resized::Bytes(bytes) => bytes,
+                resize::Resized::Original => original,
             }
         })
-        .await
-        .map_err(|_| "the resize did not finish")??;
-        let Some(content_type) = media::sniff_picture(&made) else { return Err("a picture of a kind Go would name") };
+        .await;
+        let Ok(made) = made else { return not_now("the resize did not finish") };
+        let content_type = media::content_type(&made);
         if let Some(cache) = &self.images {
             if let Some(mut entry) = cache.clone().begin(&key) {
                 if entry.write(&made).await {
@@ -860,7 +879,7 @@ impl Library {
         if let Some(mirror) = self.mirror.get().filter(|_| !cover.is_empty()) {
             mirror.offer_resized(key.strip_prefix("h-").unwrap_or(&key), &cover, &made, content_type);
         }
-        Ok(self.picture(StatusCode::OK, Some(content_type), made, request, headers))
+        self.picture(StatusCode::OK, Some(content_type), made, request, headers)
     }
 
     /// `302 Found` to the mirror: the presigned link as `Location`, never stored by anyone between (it opens the

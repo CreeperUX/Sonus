@@ -24,68 +24,8 @@ pub enum Resized {
     /// New bytes.
     Bytes(Vec<u8>),
     /// The original bytes, as Navidrome serves them when the picture is within the size, animated, or cannot be
-    /// read.
+    /// read; here also when it is so thin that the size leaves nothing of it.
     Original,
-    /// Navidrome's to make: an animated GIF (ffmpeg turns it into an animated WebP), or a size that leaves nothing.
-    Navidromes(&'static str),
-}
-
-/// `isAnimatedGIF`: more than one image descriptor.
-pub fn is_animated_gif(data: &[u8]) -> bool {
-    if !data.starts_with(b"GIF") {
-        return false;
-    }
-    let mut pos = 13usize;
-    if pos >= data.len() {
-        return false;
-    }
-    if data.len() > 10 && data[10] & 0x80 != 0 {
-        pos += 3 * (1 << ((data[10] & 0x07) + 1));
-    }
-    let skip_blocks = |mut pos: usize| {
-        while pos < data.len() {
-            let size = data[pos] as usize;
-            pos += 1;
-            if size == 0 {
-                break;
-            }
-            pos += size;
-        }
-        pos
-    };
-    let mut frames = 0;
-    while pos < data.len() {
-        match data[pos] {
-            0x2C => {
-                frames += 1;
-                if frames > 1 {
-                    return true;
-                }
-                pos += 1;
-                if pos + 8 >= data.len() {
-                    return false;
-                }
-                pos += 8;
-                let packed = data[pos];
-                pos += 1;
-                if packed & 0x80 != 0 {
-                    pos += 3 * (1 << ((packed & 0x07) + 1));
-                }
-                pos += 1;
-                pos = skip_blocks(pos);
-            }
-            0x21 => {
-                pos += 1;
-                if pos >= data.len() {
-                    return false;
-                }
-                pos += 1;
-                pos = skip_blocks(pos);
-            }
-            _ => return false,
-        }
-    }
-    false
 }
 
 /// `isAnimatedWebP`: an `ANMF` chunk anywhere.
@@ -126,9 +66,7 @@ pub fn square_fits(size: u32) -> bool {
 
 /// `resizeImageData` without WebP encoding (Navidrome's when `EnableWebPEncoding` is on).
 pub fn resize(data: &[u8], size: u32, square: bool, quality: u8) -> Resized {
-    if is_animated_gif(data) {
-        return Resized::Navidromes("an animated GIF, which Navidrome turns into an animated WebP");
-    }
+    // (an animated GIF is its first picture, as in Navidrome without ffmpeg, which makes an animated WebP of it)
     if is_animated_webp(data) || is_animated_png(data) {
         return Resized::Original;
     }
@@ -154,7 +92,7 @@ pub fn resize(data: &[u8], size: u32, square: bool, quality: u8) -> Resized {
     let scale = f64::from(size) / f64::from(original);
     let (fit_w, fit_h) = ((f64::from(width) * scale) as u32, (f64::from(height) * scale) as u32);
     if fit_w == 0 || fit_h == 0 {
-        return Resized::Navidromes("a size that scales the picture to nothing");
+        return Resized::Original;
     }
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(width);
@@ -239,7 +177,7 @@ mod tests {
         let mut bomb = picture(ImageFormat::Png, 1, 1);
         bomb[16..24].copy_from_slice(&[0, 0, 0x40, 0, 0, 0, 0x40, 0]); // 16384 × 16384 in the IHDR
         assert_eq!(resize(&bomb, 100, false, 75), Resized::Original);
-        assert!(matches!(resize(&picture(ImageFormat::Jpeg, 1000, 1), 10, false, 75), Resized::Navidromes(_)), "scaled to nothing");
+        assert_eq!(resize(&picture(ImageFormat::Jpeg, 1000, 1), 10, false, 75), Resized::Original, "scaled to nothing");
         // a picture within the pixel cap whose square canvas is not: 9000 × 1 asked for as a 9000 square would be
         // 81 M pixels (324 MB); the original instead, nothing allocated
         let thin = picture(ImageFormat::Png, 9000, 1);
@@ -252,16 +190,13 @@ mod tests {
 
     #[test]
     fn animations_are_found_as_navidrome_finds_them() {
-        // two image descriptors after an extension block
-        let mut gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
-        for _ in 0..2 {
-            gif.extend_from_slice(b"\x21\xF9\x04\x00\x00\x00\x00\x00");
-            gif.extend_from_slice(b"\x2C\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00");
-        }
-        gif.push(0x3B);
-        assert!(is_animated_gif(&gif));
-        assert!(!is_animated_gif(&picture(ImageFormat::Gif, 4, 4)));
-        assert!(matches!(resize(&gif, 1, false, 75), Resized::Navidromes(_)));
+        // of a GIF its first picture
+        let mut gif = Vec::new();
+        let frames = [[255, 0, 0, 255], [0, 0, 255, 255]].map(|colour| image::Frame::new(image::RgbaImage::from_pixel(8, 8, image::Rgba(colour))));
+        image::codecs::gif::GifEncoder::new(&mut gif).encode_frames(frames).unwrap();
+        let Resized::Bytes(small) = resize(&gif, 4, true, 75) else { panic!("resized") };
+        let small = image::load_from_memory(&small).unwrap().to_rgba8();
+        assert_eq!((small.dimensions(), small.get_pixel(2, 2).0[0] > 200, small.get_pixel(2, 2).0[2] < 50), ((4, 4), true, true));
         assert!(is_animated_webp(b"RIFF\0\0\0\0WEBPVP8X....ANMF...."));
         assert!(!is_animated_webp(b"RIFF\0\0\0\0WEBPVP8 ...."));
         let mut apng = picture(ImageFormat::Png, 2, 2);

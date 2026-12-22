@@ -386,9 +386,10 @@ proxy's user are still Navidrome's, as for every Subsonic method.
 - the image store's and the cache's paths are built from the picture's hash, which is taken from the database and
   must be 16 hexadecimal digits before it is used, and from a SHA-1 of the cache key.
 
-What is read is sent only when its first bytes are a JPEG, PNG, GIF or WebP picture, with `nosniff`. A file is read
+What is read is sent under the content type its first bytes name (JPEG, PNG, GIF, WebP, BMP, ICO), anything else as
+`application/octet-stream` (never as a page, whatever Go would call it), always with `nosniff`. A file is read
 whole into memory before it is sent, at most 64 MiB; a signed-in user can ask for many at once, as they can of
-Navidrome.
+Navidrome. A cover nothing is noted of is looked for in the files at the request: "Finding covers".
 
 **What is typed into a search.** It never becomes SQL: it is bound as an argument, either inside LIKE patterns or as
 one FTS5 MATCH expression. The expression is built by a port of Navidrome's `buildFTS5Query`, which keeps only
@@ -445,7 +446,8 @@ let through gets here, as the user it signed in as, the same path as the reads.
   admin: any), as Navidrome's `checkWritable`; one the user does not see is "not found", someone else's they see
   (public) is refused (50). The songs added are only those the user can read (Navidrome's `keepAccessible`), so a
   playlist cannot be used to learn of songs in a library the user is not granted. `artwork_queue`: one row per
-  changed playlist, for Navidrome's artwork worker, as Navidrome writes it. A smart playlist's songs are never changed
+  changed playlist, for Navidrome's artwork worker, as Navidrome writes it (and one per item whose cover somebody asked for
+  and nothing is noted of, or cannot be shown: only items the user can see, at most one row each). A smart playlist's songs are never changed
   this way. A playlist with an uploaded cover being deleted (a file) stays Navidrome's.
 - An item is looked up as the user sees it (the library filter; a playlist their own or public, all for an admin), as
   Navidrome's `GetEntityByID` does: what a user cannot see they cannot star or rate (a rating answers 70, a star skips
@@ -507,15 +509,15 @@ artwork state says (its folder file, with the modification time Navidrome noted,
 size (above): no path from the client, which names an item by kind and id.
 
 **Decompression bombs.** At most `MaxImageSize` bytes (Navidrome's setting, default 20 MB) are taken to resize; a
-larger picture is Navidrome's. Before anything is decoded the picture's declared width and height are read, and a
+larger picture is not shown in other sizes (the placeholder is). Before anything is decoded the picture's declared width and height are read, and a
 canvas over 64 Mi pixels (Navidrome's `maxImagePixels`) is not decoded at all: the original is served as it is, as
 Navidrome does. The decoder is also told the declared size as its limit and a cap on what it may allocate, so a file
 whose frames claim more than its header cannot make it allocate more. Only JPEG, PNG, GIF and WebP are decoded (the
-`image` crate, pure Rust); anything else is served as it is. An animated GIF (which Navidrome turns into an animated
-WebP with ffmpeg) is Navidrome's; animated WebP and PNG are served as they are.
+`image` crate, pure Rust); anything else is served as it is. Of an animated GIF (which Navidrome turns into an animated
+WebP with ffmpeg) the first picture is taken; animated WebP and PNG are served as they are.
 
 **CPU and memory.** At most two resizes at once, on blocking threads; a request waits at most 10 s for its turn
-(Navidrome gives `getCoverArt` 10 s), then goes to Navidrome. A fitted output is never larger than the size asked for
+(Navidrome gives `getCoverArt` 10 s), then gets the placeholder, which no client keeps. A fitted output is never larger than the size asked for
 nor than the picture (never enlarged), so it is at most the original's pixel count. A **square** is a canvas of
 size × size whatever the picture's own area, so a picture of extreme shape (65535 × 1, within the pixel cap) asked for
 as a square at its own size would need gigabytes: a square canvas over 64 Mi pixels (above 8192 × 8192) is never
@@ -531,14 +533,11 @@ covers is still read first and never written.
 scanner listed in the album's folders (rows of `folder`: path, name, `image_files`), the file named by
 `DiscArtPriority`'s patterns or the disc's subtitle, else the picture embedded in the disc's first song. The client
 names the album and the disc number only; every path read is the library's folder joined with the scanner's relative
-path, checked to stay inside it (`inside_library`), opened only when it is a regular file of at most 64 MiB. A song's
-embedded picture is read with lofty (pure Rust) for mp3, flac, m4a, ogg and opus only; anything else, or a file lofty
-cannot read, is Navidrome's (which then asks TagLib and ffmpeg). lofty refuses any single allocation over 16 MiB while
-it reads a tag (its default `allocation_limit`), so an oversized picture frame fails the read (Navidrome's) rather
-than being taken into memory; a picture is also taken only up to 64 MiB, as a file is. Navidrome bounds neither:
-TagLib reads the picture whole, a full-size answer serves it, and a resize over `MaxImageSize` fails so the disc shows
-its album's cover (which this server does too: the resize path applies `MaxImageSize` to any picture). A file that is listed but cannot be opened is
-Navidrome's (it goes on with the next candidate), so an I/O fault never changes which picture is chosen. The patterns
+path, checked to stay inside it (`inside_library`), opened only when it is a regular file, and at most 64 MiB of it are
+read. The picture in a song is read as in "Finding covers". Navidrome bounds neither: TagLib reads the picture whole, a
+full-size answer serves it, and a resize over `MaxImageSize` fails so the disc shows its album's cover (which this server
+does too: the resize path applies `MaxImageSize` to any picture). A file that is listed but cannot be read is passed over,
+as Navidrome does: the next candidate is shown, else the album's cover. The patterns
 are the owner's setting, matched as Go's `filepath.Match` (a malformed one matches nothing).
 
 **Placeholders.** Navidrome's two placeholder pictures are compiled in and served as they are, with
@@ -582,16 +581,15 @@ host or path with characters Go's `url.URL` would escape, leaves the answer to N
 
 ## Finding covers
 
-`src/artwork/find.rs` and `src/scanner/tags/pictures.rs` look for the pictures of albums, artists, playlists and songs, for the
-`artwork-check` command only so far (and for the discs' covers, as before).
+`src/artwork/find.rs` and `src/scanner/tags/pictures.rs` look for the pictures of albums, artists, playlists and songs: at a
+`getCoverArt` request for an item nothing is noted of, and for the `artwork-check` command.
 
 - **Which files**: the image files and songs the scanner's rows name, under their library's folder (a path that would leave it
   by `..` or by being absolute is not opened; links are followed, as Navidrome does, so whoever may write into the library
   decides what they lead to); an artist's folder and at most two above it, never above the library's; uploads in the data
   folder; `ArtistImageFolder`; an image beside a playlist's file or named in it. Only files with an image's extension are
   opened as images, and only regular files (a pipe would be waited for). No request names any of them.
-- **How much**: of an image file no more than `MaxImageSize` is read, whatever size it says it has (a disc's: up to 64 MiB, by
-  the size it says). A picture in a song over 20 MiB is not read; a FLAC, Ogg or MP4 file's pictures are all in memory at
+- **How much**: of an image file no more than `MaxImageSize` is read, whatever size it says it has (a disc's: 64 MiB). A picture in a song over 20 MiB is not read; a FLAC, Ogg or MP4 file's pictures are all in memory at
   once, however many there are, so a file made for it can take as much memory as it is large. Of an image only the header is
   decoded, and one that claims more than 64 million pixels is refused.
 - **Outside**: nobody is asked, and an address in a playlist's file is not opened.
@@ -1035,7 +1033,7 @@ be kept from scanning.
   writes (above) write `annotation` (the
   user's own rows), the `average_rating` of `media_file`, `album`, `artist` and `playlist`, `playqueue` (the user's
   own row), `playlist` and `playlist_tracks` (the user's own playlists, an admin's: any), `artwork_queue` (a changed
-  playlist's cover) and `scrobbles` (the user's own plays), and read `radio` to find an id as Navidrome does and
+  playlist's cover, a cover to be looked for) and `scrobbles` (the user's own plays), and read `radio` to find an id as Navidrome does and
   `player.scrobble_enabled` for a stopped playback. Covers read `item_artwork` and `artwork`, and files:
   the pictures Navidrome's state names, its image store and its cache of resized pictures. Streams read `media_file`
   and `library` as `getSong` does, `player.max_bit_rate` and `transcoding_id`, `transcoding` (a player's row, and a format's command and default bit

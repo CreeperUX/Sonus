@@ -20,8 +20,8 @@ use crate::gotime;
 use crate::library::query::Viewer;
 use crate::scanner::tempdb::ReadOnlyInputDb;
 
-use super::find::{self, Loaded, Next, Picture, Walk};
-use super::{Kind, Outcome, Trace, describe, hash};
+use super::find::{self, Local};
+use super::{Kind, describe, hash};
 
 pub const COMMAND: &str = "artwork-check";
 
@@ -47,16 +47,6 @@ struct Noted {
     trace: String,
     /// Kind, width, height and bytes. None: its hash is in no row.
     picture: Option<(String, i64, i64, i64)>,
-}
-
-/// What is found of an item now.
-struct Now {
-    picture: Option<Picture>,
-    trace: Trace,
-    unreadable: bool,
-    broken: Option<String>,
-    /// Outside would have been asked, and nothing before it had a picture.
-    outside: bool,
 }
 
 /// How an item came out.
@@ -87,35 +77,8 @@ impl Verdict {
     }
 }
 
-/// Goes on past outside: nobody is asked.
-fn walk(mut next: impl FnMut(&mut Walk) -> Next) -> Now {
-    let mut walk = Walk::default();
-    let mut outside = false;
-    loop {
-        let end = |picture, broken, walk: Walk| Now { picture, trace: walk.trace, unreadable: walk.unreadable, broken, outside };
-        match next(&mut walk) {
-            Next::Found(picture) => return end(Some(picture), None, walk),
-            Next::Broken(stage, why) => return end(None, Some(format!("{stage}: {why}")), walk),
-            Next::Over => return end(None, None, walk),
-            Next::Outside => {
-                outside = true;
-                walk.trace.add("external", Outcome::Skipped, "");
-            }
-        }
-    }
-}
-
-fn look(conn: &Connection, viewer: &Viewer, options: &LibraryOptions, kind: Kind, id: &str) -> Result<Option<Now>, String> {
-    fn loaded<T>(got: Loaded<T>) -> Result<Option<T>, String> {
-        got.map_err(|e| format!("{e:?}"))?.map_err(str::to_string)
-    }
-    Ok(match kind {
-        Kind::Album => loaded(find::album(conn, viewer, id))?.map(|album| walk(|w| album.next(w, options))),
-        Kind::Artist => loaded(find::artist(conn, viewer, options, id))?.map(|artist| walk(|w| artist.next(w, options))),
-        Kind::Playlist => loaded(find::playlist(conn, viewer, options, id))?.map(|playlist| walk(|w| playlist.next(w, options))),
-        Kind::Song => loaded(find::song(conn, viewer, id))?.map(|song| walk(|w| song.next(w, options))),
-        Kind::Radio => None,
-    })
+fn look(conn: &Connection, viewer: &Viewer, options: &LibraryOptions, kind: Kind, id: &str) -> Result<Option<Local>, String> {
+    find::local(conn, viewer, options, kind, id).map_err(|e| format!("{e:?}"))?.map_err(str::to_string)
 }
 
 /// The steps of a trace as text, those outside taken together: whom Navidrome asked there is not looked at here.
@@ -157,7 +120,7 @@ fn library_away(conn: &Connection) -> rusqlite::Result<Option<String>> {
 }
 
 /// Compares what is found now with what was noted; what differs, in words.
-fn compare(noted: &Noted, now: &Now) -> (Verdict, Vec<String>) {
+fn compare(noted: &Noted, now: &Local) -> (Verdict, Vec<String>) {
     let mut found = Vec::new();
     // what was noted from a file that is no longer there can only be another thing now
     if !noted.path.is_empty() && matches!(Path::new(&noted.path).try_exists(), Ok(false)) {
@@ -185,8 +148,8 @@ fn compare(noted: &Noted, now: &Now) -> (Verdict, Vec<String>) {
         return (if found.is_empty() { Verdict::AsFarAsSeen } else { Verdict::Different }, found);
     }
     let Some(picture) = &now.picture else {
-        if let Some(why) = &now.broken {
-            found.push(format!("a picture that cannot be taken: {why}"));
+        if let Some((stage, why)) = &now.broken {
+            found.push(format!("a picture that cannot be taken: {stage}: {why}"));
         }
         if !(noted.source.is_empty() || noted.source == "generated") {
             found.push(format!("noted from {} ({}), nothing found now", noted.source, noted.path));
@@ -328,10 +291,10 @@ pub fn run(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Result<
         let ids: Vec<String> = conn.prepare(sql).and_then(|mut s| s.query_map([songs as i64], |r| r.get(0))?.collect()).map_err(failed)?;
         for id in ids {
             match look(conn, &viewer, &options, Kind::Song, &id)? {
-                Some(Now { picture: Some(_), .. }) => taken.0 += 1,
+                Some(Local { picture: Some(_), .. }) => taken.0 += 1,
                 now => {
                     let path: Option<String> = conn.query_row("SELECT path FROM media_file WHERE id = ?1", [&id], |r| r.get(0)).optional().map_err(failed)?;
-                    let why = now.and_then(|now| now.broken).unwrap_or_else(|| "no picture found".into());
+                    let why = now.and_then(|now| now.broken).map(|(_, why)| why).unwrap_or_else(|| "no picture found".into());
                     taken.1.push(format!("{id} {}: {why}", path.unwrap_or_default()));
                 }
             }
@@ -383,6 +346,8 @@ pub fn run(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use super::super::find::Picture;
+    use super::super::{Outcome, Trace};
     use super::*;
 
     const AT: i64 = 1_800_000_000_000_000_000;
@@ -401,10 +366,10 @@ mod tests {
         }
     }
 
-    fn now(path: &str, bytes: &[u8], mtime: i64) -> Now {
+    fn now(path: &str, bytes: &[u8], mtime: i64) -> Local {
         let mut trace = Trace::default();
         trace.add("cover.*", Outcome::Hit, path);
-        Now {
+        Local {
             picture: Some(Picture { bytes: bytes.to_vec(), source: "folder", path: path.into(), mtime }),
             trace,
             unreadable: false,
@@ -417,7 +382,7 @@ mod tests {
     fn what_is_excused_and_what_is_not() {
         let file = std::env::current_exe().unwrap().to_string_lossy().into_owned();
         let (one, other) = (b"one".as_slice(), b"another".as_slice());
-        let verdict = |noted: &Noted, now: &Now| compare(noted, now).0;
+        let verdict = |noted: &Noted, now: &Local| compare(noted, now).0;
         assert_eq!(compare(&noted(&file, one), &now(&file, one, AT - 9)), (Verdict::Same, vec![]));
         assert_eq!(verdict(&noted(&file, one), &now(&file, other, AT - 9)), Verdict::Different);
         assert_eq!(verdict(&noted(&file, one), &now(&file, other, AT + 1)), Verdict::ChangedSince, "written after it was noted");
@@ -431,7 +396,7 @@ mod tests {
         assert_eq!(verdict(&way, &now(&file, other, AT + 1)), Verdict::Different);
         assert_eq!(verdict(&noted("/nowhere/cover.jpg", one), &now(&file, other, AT)), Verdict::ChangedSince);
         // a playlist's own picture that cannot be read is not "put together"
-        let nothing = |unreadable| Now { picture: None, trace: Trace::default(), unreadable, broken: None, outside: false };
+        let nothing = |unreadable| Local { picture: None, trace: Trace::default(), unreadable, broken: None, outside: false };
         let list = Noted { kind: Kind::Playlist, source: "generated".into(), path: String::new(), mtime: 0, trace: "[]".into(), ..noted("", one) };
         assert_eq!(verdict(&list, &nothing(false)), Verdict::AsFarAsSeen);
         assert_eq!(verdict(&list, &nothing(true)), Verdict::Different);

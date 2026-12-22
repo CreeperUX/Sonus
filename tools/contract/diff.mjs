@@ -405,7 +405,7 @@ export async function startPairOnDatabase(file, { env = {}, navidrome, release =
 export async function stateReport(files, { since, before, quiet = false, log = console.log }) {
   const { dumpState, compareState, counts, settle } = await import('./db-state.mjs');
   const left = await settle(files);
-  if (left.some(n => n)) log(`  (playlists still in Navidrome's artwork queues after 30 s: ${left.join(' / ')})`);
+  if (left.some(n => n)) log(`  (items still in Navidrome's artwork queues after two minutes: ${left.join(' / ')})`);
   const [sa, sb] = files.map(f => dumpState(f, { since, before }));
   const diffs = compareState(sa, sb);
   log(`
