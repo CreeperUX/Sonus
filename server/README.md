@@ -451,8 +451,17 @@ fixed tables and the scanner's tag names; values are only ever parameters of the
 
 Two things differ on purpose. Rules that cannot be followed (a field that does not exist) leave the songs as they were, and
 the log says why; Navidrome empties the playlist first. And the songs are looked up before anything is written, for ten
-seconds at most, so that no other writer waits for somebody's rules; what takes longer keeps its songs, too. `tools/contract/smart-playlists.mjs` compares the two servers over
-a few thousand rules.
+seconds at most, so that no other writer waits for somebody's rules; what takes longer keeps its songs, too.
+`tools/contract/smart-playlists.mjs` compares the two servers over a few thousand rules.
+
+### The rules of smart playlists
+
+`src/library/smart/edit.rs`: `getSonusSmartPlaylist`, `previewSonusSmartPlaylist` and `saveSonusSmartPlaylist`, methods of
+this server's own (the extension `sonusSmartPlaylists`; `docs/protocol/smart-playlists.md`). They are beside Subsonic's, not
+under `/sonus/v1`, because the client that plays uses them with the sign-in it already has. Users change their own; one that
+follows a `.nsp` file (`sync`) is the file's. Saving looks the songs up first and then writes rules and songs in one
+transaction, so rules that cannot be followed or take too long change nothing. The rules are stored in the bytes Navidrome
+would store them in (`Criteria::marshal`): either server can read and fill the playlist.
 
 ### What still goes to Navidrome, counted
 
@@ -565,9 +574,9 @@ reads them back the same:
 - **A playlist's cover** is made by Navidrome's artwork worker, which polls its queue every 5 s: a change to a
   playlist's songs queues it there, as Navidrome's own change does, and the new cover (and its id in answers) shows a
   few seconds later. Navidrome picks the grid's albums at random, so two servers (or two runs) make different covers.
-- **Smart playlists stay Navidrome's** (any write to one: Navidrome writes its rules back as it marshals them, and
-  leaves its counters to the next evaluation), and so does deleting a playlist with an uploaded cover (Navidrome
-  removes the file).
+- **A smart playlist** can be renamed and deleted; its songs are nobody's to change (50). Its rules and counters stay as they
+  are then. Its rules are changed by a method of this server's own ([below](#the-rules-of-smart-playlists)). One whose rules
+  nobody can read stays Navidrome's, and so does deleting a playlist with an uploaded cover (Navidrome removes the file).
 - **What is playing now is kept here** (`playing.rs`), in memory, as Navidrome kept it in its own: `scrobble`
   without `submission`, `reportPlayback` and `getNowPlaying` moved together (roadmap principle 2). `reportPlayback` is
   taken although no Sonus client sends it: Navidrome's own web UI reports its playback with it, and left with
@@ -891,7 +900,7 @@ moved: the two do not see each other.
 |---|---|
 | `rest/connect?protocol=2`, `rest/connect.view?protocol=2` (a WebSocket) | answered here |
 | `rest/connect` without `protocol=2` | version 1: the sign-in is checked here, Navidrome answers, as any Subsonic method |
-| `rest/getOpenSubsonicExtensions` | Navidrome's answer with this server's extensions merged in: `sonusConnect` is `[1, 2]`, and `sonusAdmin` `[1]` (the admin API, `/sonus/v1`) is added at the end (`sonusRenditions` after it when the playback library is on). Only that changes: the rest of the answer is Navidrome's bytes, in JSON, JSONP and XML (asked of Navidrome uncompressed, and answered uncompressed) |
+| `rest/getOpenSubsonicExtensions` | Navidrome's answer with this server's extensions merged in: `sonusConnect` is `[1, 2]`, and `sonusAdmin` `[1]` (the admin API, `/sonus/v1`) and `sonusSmartPlaylists` `[1]` are added at the end (`sonusRenditions` after them when the playback library is on). Only that changes: the rest of the answer is Navidrome's bytes, in JSON, JSONP and XML (asked of Navidrome uncompressed, and answered uncompressed) |
 
 - **The sign-in** is a Subsonic request's, in the query: `u` with `t`/`s` or `p`, or `apiKey`, plus `v` and `c`,
   checked by the same code as every Subsonic request (`Subsonic::sign_in`): app passwords, the two-step rule, the
@@ -1161,7 +1170,7 @@ pushes linux/amd64 and linux/arm64, tagged `latest`, the Cargo version and `sha-
   what stays Navidrome's (an artist with a picture, the older search); `getStarred2` (the latest first, nothing
   starred); `getPlaylists` in Navidrome's bytes (who sees what, `readonly`, `validUntil` and
   `SmartPlaylistRefreshDelay`, the minimal and legacy clients); `getPlaylist` (the order, songs that are gone,
-  someone else's private one, a synced one, smart ones going to Navidrome); `getPlayQueue` (the current song among
+  someone else's private one, a synced one, smart ones filled by their owner's read); `getPlayQueue` (the current song among
   what is left, none saved, all gone); `getLyricsBySongId` in Navidrome's bytes, with real lyrics files on disk going
   to Navidrome, `LyricsPriority`, `enhanced`; `getCoverArt` with real files: a folder's cover and one from the image
   store as they are, the headers, 304, the resize cache (an entry without its marker is not served, each size and

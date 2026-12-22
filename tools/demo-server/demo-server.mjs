@@ -36,6 +36,7 @@ import { wav } from './synth.mjs';
 import { EventEmitter } from 'node:events';
 import { attachConnect } from './connect.mjs';
 import { attachConnect2, isV2, EXTENSION as CONNECT } from './connect2.mjs';
+import { pick as pickByRules } from './smart.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..'); // the repository (web/, assets/)
 const port = Number(process.argv.slice(2).find(a => /^\d+$/.test(a)) || 4533);
@@ -158,7 +159,12 @@ const OK = { status: 'ok', version: '1.16.1', type: 'navidrome', serverVersion: 
 const ok = (extra = {}) => ({ ...OK, ...extra });
 const err = (code, message) => ({ ...OK, status: 'failed', error: { code, message } });
 const many = (q, k) => q.getAll(k).flatMap(v => (v === '' ? [] : [v]));
-const plOut = p => ({ id: p.id, name: p.name, owner: p.owner, public: p.public, comment: p.comment, songCount: p.entries.length, duration: p.entries.reduce((s, id) => s + (songs.get(id)?.duration ?? 0), 0), created: iso(p.created), changed: iso(p.changed) });
+const plOut = p => ({ id: p.id, name: p.name, owner: p.owner, public: p.public, comment: p.comment, songCount: p.entries.length, duration: p.entries.reduce((s, id) => s + (songs.get(id)?.duration ?? 0), 0), created: iso(p.created), changed: iso(p.changed), ...(p.rules ? { readonly: true, validUntil: iso(Date.now() + 5000) } : {}) });
+
+// smart playlists (tools/demo-server/smart.mjs)
+const listOf = id => playlists.find(p => p.id === id)?.entries ?? [];
+const pickSongs = rules => pickByRules(rules, [...songs.values()].map(t => ({ ...song(t), ...t, suffix: SUFFIX[t.codec] ?? 'flac', path: song(t).path })), listOf);
+const smartOut = (p, me) => ({ id: p.id, name: p.name, comment: p.comment, public: p.public, owner: p.owner, editable: p.owner === me, ...(p.owner === me ? {} : { readOnly: 'owner' }), rules: p.rules });
 
 /** Who these parameters sign in as: { user }, or { error } (the Subsonic error to answer). */
 function signIn(q) {
@@ -177,7 +183,7 @@ function signIn(q) {
 const auth = q => signIn(q).error ?? null;
 
 function api(method, q) {
-  if (method === 'getOpenSubsonicExtensions') return ok({ openSubsonicExtensions: [{ name: 'songLyrics', versions: [1] }, { name: 'formPost', versions: [1] }, CONNECT, API_KEY, DEVICE_LOGIN] });
+  if (method === 'getOpenSubsonicExtensions') return ok({ openSubsonicExtensions: [{ name: 'songLyrics', versions: [1] }, { name: 'formPost', versions: [1] }, CONNECT, API_KEY, DEVICE_LOGIN, { name: 'sonusSmartPlaylists', versions: [1] }] });
   const who = signIn(q); if (who.error) return who.error;
   const me = who.user;
   switch (method) {
@@ -212,12 +218,12 @@ function api(method, q) {
     case 'getAlbum': { const a = albums.get(q.get('id')); return a ? ok({ album: { ...album(a), song: albumSongs(a.id).map(song) } }) : err(70, 'Album not found'); }
     case 'getSong': { const t = songs.get(q.get('id')); return t ? ok({ song: song(t) }) : err(70, 'Song not found'); }
     case 'getPlaylists': return ok({ playlists: { playlist: playlists.filter(p => p.owner === me || p.public).map(plOut) } });
-    case 'getPlaylist': { const p = playlists.find(x => x.id === q.get('id')); return p ? ok({ playlist: { ...plOut(p), entry: p.entries.map(id => song(songs.get(id))) } }) : err(70, 'Playlist not found'); }
+    case 'getPlaylist': { const p = playlists.find(x => x.id === q.get('id')); if (p?.rules && p.owner === me) p.entries = pickSongs(p.rules); return p ? ok({ playlist: { ...plOut(p), entry: p.entries.map(id => song(songs.get(id))) } }) : err(70, 'Playlist not found'); }
     case 'createPlaylist': {
       const ids = many(q, 'songId').filter(id => songs.has(id)), existing = q.get('playlistId');
       if (existing) {
         const p = playlists.find(x => x.id === existing); if (!p) return err(70, 'Playlist not found');
-        if (p.owner !== me) return err(50, 'Not the owner');
+        if (p.owner !== me || p.rules) return err(50, 'Not the owner');
         p.entries = ids; p.changed = Date.now(); return ok({ playlist: { ...plOut(p), entry: p.entries.map(id => song(songs.get(id))) } });
       }
       if (!q.get('name')) return err(10, 'Required parameter is missing: name');
@@ -237,6 +243,18 @@ function api(method, q) {
       const i = playlists.findIndex(x => x.id === q.get('id')); if (i < 0) return err(70, 'Playlist not found');
       if (playlists[i].owner !== me) return err(50, 'Not the owner');
       playlists.splice(i, 1); return ok();
+    }
+    case 'getSonusSmartPlaylist': { const p = playlists.find(x => x.id === q.get('id') && (x.owner === me || x.public)); return !p ? err(70, 'data not found') : p.rules ? ok({ sonusSmartPlaylist: smartOut(p, me) }) : err(0, 'not a smart playlist'); }
+    case 'previewSonusSmartPlaylist': case 'saveSonusSmartPlaylist': {
+      let ids; try { ids = pickSongs(q.get('rules') ?? ''); } catch (e) { return err(0, `the rules cannot be followed: ${e.message}`); }
+      if (method === 'previewSonusSmartPlaylist') return ok({ sonusSmartPreview: { songCount: ids.length, duration: ids.reduce((s, id) => s + songs.get(id).duration, 0), songId: ids.slice(0, 500) } });
+      const id = q.get('id'), p = id ? playlists.find(x => x.id === id) : addPlaylist(q.get('name'), me, []);
+      if (!p) return err(70, 'data not found');
+      if (p.owner !== me) return err(50, 'Not the owner');
+      Object.assign(p, { entries: ids, rules: q.get('rules'), changed: Date.now() });
+      for (const k of ['name', 'comment']) if (q.has(k)) p[k] = q.get(k);
+      if (q.has('public')) p.public = q.get('public') === 'true';
+      return ok({ sonusSmartPlaylist: smartOut(p, me) });
     }
     case 'star': case 'unstar': { for (const id of many(q, 'id')) { const t = songs.get(id); if (t) t.starred = method === 'star' ? Date.now() : null; } return ok(); }
     case 'getStarred2': return ok({ starred2: { song: [...songs.values()].filter(t => t.starred).map(song), album: [], artist: [] } });

@@ -633,3 +633,37 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 .cm-now-where { justify-content: center; }
 .cm-panel-where { padding: 0 4px 8px; }
 .cm-output[data-elsewhere] .ui-device-button, .ui-pb-volume[data-remote] { color: var(--cx-accent-text); }
+
+/* ---------------------------------------------------------------- smart playlists: the editor, and the rules in words */
+.cm-query { align-items: baseline; }
+.cm-query-words { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+.cm-smart-problem { margin: 0 0 12px; color: var(--cx-bad); font-size: var(--cx-fs-sm); }
+.cm-smart .cm-pad > .cm-set-status { margin: 0 0 16px; }
+.cm-smart-draft { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 16px; padding: 8px 12px 8px 24px; border-radius: 8px; background: var(--cm-raise); }
+.cm-smart .cm-set > .ui-field, .cm-smart .cm-set > .ui-switch-row { margin-top: 12px; max-width: 32rem; }
+.cm-smart-match { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 8px 0 12px; }
+.cm-smart-rules { display: grid; gap: 10px; margin: 0 0 12px; padding: 0; list-style: none; }
+.cm-smart-rule { display: grid; grid-template-columns: 9.5rem 10.5rem minmax(0, 1fr) auto; align-items: start; gap: 8px; }
+.cm-smart-rule[data-kind="group"], .cm-smart-rule[data-kind="raw"] { grid-template-columns: minmax(0, 1fr) auto; }
+.cm-smart-rule > * { min-width: 0; }
+.cm-smart-remove { grid-column: -2 / -1; }
+.cm-smart-group { padding: 4px 12px 12px; border: 1px solid var(--cx-faint); border-radius: 8px; }
+.cm-smart-group .cm-smart-rules { margin-bottom: 10px; }
+.cm-smart-raw { display: grid; gap: 4px; color: var(--cx-muted); font-size: var(--cx-fs-sm); }
+.cm-smart-raw code { overflow-wrap: anywhere; color: var(--cx-text); font: var(--cx-fs-sm)/1.4 var(--cx-font-mono); }
+.cm-smart-range { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: start; gap: 8px; }
+.cm-smart-range > span { line-height: 2.4; color: var(--cx-muted); }
+.cm-smart-more { display: flex; flex-wrap: wrap; gap: 8px; }
+.cm-smart-order { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); align-items: start; gap: 12px; margin-top: 12px; }
+.cm-smart-order [hidden], .cm-smart-songs[hidden] { display: none; }
+.cm-smart-order + .cm-set-status:not(:empty) { margin-top: 12px; }
+.cm-smart-actions { margin: 0 0 24px; }
+.cm-smart .cm-login-error:not([hidden]) { margin: 0 0 12px; }
+.cm-smart-songs { margin: 12px -12px 0; }
+@media (max-width: 760px) {
+  .cm-smart-rule { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+  .cm-smart-rule > .cm-smart-value { grid-column: 1 / -1; grid-row: 2; }
+  .cm-smart-rule > .cm-smart-remove { grid-column: 3; grid-row: 1; }
+  .cm-smart-rule[data-kind="group"] > .cm-smart-remove, .cm-smart-rule[data-kind="raw"] > .cm-smart-remove { grid-column: 2; }
+  .cm-smart-group { padding-inline: 8px; }
+}

@@ -189,6 +189,24 @@ test('Rust /sonus/v1 step 2 writes read back identically through Go /api, and no
   assert.equal(goSmart1.comment, 'by Rust');
   assert.deepEqual(goSmart1.rules, goSmart0.rules, 'the rules Go reads are the same');
   assert.notEqual(goSmart1.updatedAt, goSmart0.updatedAt);
+  // a smart playlist made here (docs/protocol/smart-playlists.md): Go reads the rules, picks the same songs, and writes
+  // them back as they are stored
+  const made = await fetch(`${rust.url}/rest/saveSonusSmartPlaylist`, { method: 'POST', body: new URLSearchParams({ u: admin.username, p: admin.password, v: '1.16.1', c: 'step2-test', f: 'json', name: 'Made by Rust', comment: 'a & b', public: 'true',
+    rules: JSON.stringify({ any: [{ contains: { title: 'a <b> & "c"' } }, { all: [{ gt: { duration: 0.5 } }, { isNot: { loved: true } }] }, { inTheLast: { dateadded: 30 } }], sort: '-title,album', limit: 12 }) }) })
+    .then(r => r.json()).then(j => j['subsonic-response'].sonusSmartPlaylist);
+  assert.ok(made?.id, 'a smart playlist was made');
+  const stored = () => sql('SELECT typeof(rules) AS kind, CAST(rules AS TEXT) AS rules, song_count FROM playlist WHERE id = ?', made.id)[0], tracks = () => sql('SELECT media_file_id FROM playlist_tracks WHERE playlist_id = ? ORDER BY id', made.id).map(r => r.media_file_id);
+  const rulesOfRust = stored().rules, kindOfRust = stored().kind, songsOfRust = tracks();
+  assert.equal(songsOfRust.length, 12); assert.equal(stored().song_count, 12); assert.equal(made.rules, rulesOfRust);
+  const goMade = await goPl(made.id);
+  assert.deepEqual([goMade.name, goMade.comment, goMade.public, goMade.ownerName, goMade.songCount], ['Made by Rust', 'a & b', true, admin.username, 12]);
+  assert.deepEqual(goMade.rules, JSON.parse(rulesOfRust));
+  sql('UPDATE playlist SET evaluated_at = NULL WHERE id = ?', made.id);
+  assert.deepEqual((await goRest('getPlaylist', `&id=${made.id}`)).playlist.entry.map(s => s.id), songsOfRust, 'Go picks the same songs, in the same order');
+  assert.deepEqual(tracks(), songsOfRust);
+  assert.equal((await goRest('updatePlaylist', `&playlistId=${made.id}&name=Renamed+by+Go`)).status, 'ok');
+  assert.deepEqual([stored().rules, stored().kind], [rulesOfRust, kindOfRust], 'the bytes Go writes the rules in');
+
   assert.equal((await sonus(rust.url, 'DELETE', `/playlists/${own}`, { token: adminToken })).status, 204);
   assert.equal((await goApi(rust.navidrome, `/playlist/${own}`, goToken)).status, 404);
 

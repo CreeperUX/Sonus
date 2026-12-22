@@ -62,10 +62,11 @@
  * @typedef {Object} Playlist
  * @property {string} id
  * @property {string} name
- * @property {'liked' | 'user' | 'auto' | 'library'} kind   'auto': one you can only play (another user's, or a smart playlist).
+ * @property {'liked' | 'user' | 'auto' | 'library'} kind   'auto': one whose songs you cannot change (another user's, a smart playlist, one that follows a file).
+ * @property {boolean} [smart]        Its songs are picked by rules.
+ * @property {boolean} [mine]         It is this user's own.
  * @property {string[]} trackIds
  * @property {string} [description]
- * @property {string} [query]         A smart playlist's rules, when the server says them.
  * @property {boolean} [pinned]
  * @property {number} updated
  */
@@ -173,6 +174,11 @@
  * @property {(trackId: string, signal?: AbortSignal) => Promise<Array<{ time?: number, text: string }> | null>} lyrics
  * @property {(query: string) => Promise<{ tracks: string[], albums: string[], artists: string[], playlists: string[] }>} search   Ids.
  * @property {(entryId: string) => Promise<void>} [playQueueEntry]   Plays a queue entry at once (otherwise the app moves it to the front and skips).
+ * @property {(id: string) => Promise<void>} [playlistReload]   Reads one playlist again (a smart one's songs are picked when it is read).
+ * @property {() => boolean} [canEditSmart]   The server has the methods for smart playlists' rules (docs/protocol/smart-playlists.md); then also:
+ * @property {(id: string) => Promise<{ id: string, name: string, comment: string, public: boolean, owner: string, editable: boolean, readOnly?: 'file' | 'owner', rules: string, problem?: string }>} [smartRules]
+ * @property {(o: { id?: string, rules: string }, signal?: AbortSignal) => Promise<{ count: number, duration: number, trackIds: string[] }>} [smartPreview]   Saves nothing; at most the first 500 songs.
+ * @property {(o: { id?: string, name?: string, comment?: string, public?: boolean, rules?: string }) => Promise<Playlist>} [smartSave]   Without `id`: a new one, which needs a name and rules; with it, what is not given stays.
  * @property {() => void} [goOnline]   Tries to reconnect after a lost connection.
  * @property {{ replayGain?: boolean }} [capabilities]   false hides a control the player cannot change.
  */

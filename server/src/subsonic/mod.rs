@@ -134,6 +134,9 @@ const PROTECTED: &[&str] = &[
     "hls",
     "getSonusRenditions",
     "getSonusLibraryHealth",
+    "getSonusSmartPlaylist",
+    "previewSonusSmartPlaylist",
+    "saveSonusSmartPlaylist",
 ];
 
 /// The protected method a path under `/rest/` names (`ping`, `ping.view`), exactly as Navidrome's router matches it.

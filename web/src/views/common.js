@@ -165,7 +165,7 @@ export function cardProps(ctx, ref, layout = 'tile') {
   }
   if (ref.type === 'playlist') {
     const p = ctx.playlist(ref.id); if (!p) return null;
-    const kind = p.kind === 'auto' ? t.kindAuto : p.kind === 'library' ? t.kindLibrary : t.kindPlaylist;
+    const kind = p.smart ? t.kindSmart : p.kind === 'auto' ? t.kindAuto : p.kind === 'library' ? t.kindLibrary : t.kindPlaylist;
     return { title: p.name, subtitle: `${kind} · ${t.nSongs(p.trackIds.length)}`, artwork: { src: ctx.playlistArt(p), alt: '', placeholder: p.kind === 'liked' ? 'heart-filled' : p.kind === 'library' ? 'library' : 'playlist' },
       playing: ctx.isContextPlaying('playlist', p.id), onOpen: () => ctx.go(`/playlist/${p.id}`), onPlay: () => ctx.togglePlayContext('playlist', p.id), playLabel: t.playX(p.name),
       menu: () => [{ id: 'queue', label: t.addQueue, icon: 'queue' }, { id: 'next', label: t.playNext, icon: 'skip-next' }], onMenu: e => ctx.onTrackMenu(e.item, p.trackIds), _special: p.kind };

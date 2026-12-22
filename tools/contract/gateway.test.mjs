@@ -356,11 +356,11 @@ test('Sonus Connect version 2: the session is kept across a restart, in tables o
   };
 
   // the list of extensions: Navidrome's own, in each format, with version 2 beside sonusConnect's version 1, and the
-  // admin API (sonusAdmin, which Navidrome does not know) after the list's last extension
+  // server's own (sonusAdmin and sonusSmartPlaylists, which Navidrome does not know) after the list's last extension
   const insert = (text, at, added) => text.slice(0, at) + added + text.slice(at);
-  const lastJson = t => insert(t, t.lastIndexOf(']}}'), ',{"name":"sonusAdmin","versions":[1]}'); // the list ends the answer
+  const lastJson = t => insert(t, t.lastIndexOf(']}}'), ',{"name":"sonusAdmin","versions":[1]},{"name":"sonusSmartPlaylists","versions":[1]}'); // the list ends the answer
   const END = '</openSubsonicExtensions>';
-  const lastXml = t => insert(t, t.lastIndexOf(END) + END.length, '<openSubsonicExtensions name="sonusAdmin"><versions>1</versions></openSubsonicExtensions>');
+  const lastXml = t => insert(t, t.lastIndexOf(END) + END.length, ['sonusAdmin', 'sonusSmartPlaylists'].map(name => `<openSubsonicExtensions name="${name}"><versions>1</versions></openSubsonicExtensions>`).join(''));
   for (const [format, version1, both, admin] of [
     ['f=json', '{"name":"sonusConnect","versions":[1]}', '{"name":"sonusConnect","versions":[1,2]}', lastJson],
     ['f=jsonp&callback=cb', '{"name":"sonusConnect","versions":[1]}', '{"name":"sonusConnect","versions":[1,2]}', lastJson],

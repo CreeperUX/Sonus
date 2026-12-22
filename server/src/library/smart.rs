@@ -12,6 +12,7 @@
 //! writers do not wait for somebody's rules.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,8 @@ use crate::scanner::mappings::{TagMappings, TagType};
 use super::catalog::{self, Playlist};
 use super::query::{Cond, QueryError, QueryResult, ROLES, Viewer};
 use super::writes::refresh_counters;
+
+pub mod edit;
 
 // ---------------------------------------------------------------- the fields
 
@@ -661,9 +664,9 @@ fn from(joins: &HashSet<Join>, viewer: &Viewer) -> Cond {
 
 // ---------------------------------------------------------------- filling a playlist
 
-/// The rules as a playlist's row has them, with the playlists they name by a relative path found from the playlist's own
-/// file (`NormalizedRules`).
-fn rules_of(playlist: &Playlist) -> Built<Criteria> {
+/// The rules of a playlist that comes from the file at `path` (empty: from none), with the playlists they name by a relative
+/// path found from there (`NormalizedRules`).
+fn read_rules(rules: &str, path: &str) -> Built<Criteria> {
     fn resolve(rule: &mut Expression, from: &str) {
         match rule {
             Expression::All(list) | Expression::Any(list) => list.iter_mut().for_each(|rule| resolve(rule, from)),
@@ -677,8 +680,8 @@ fn rules_of(playlist: &Playlist) -> Built<Criteria> {
             Expression::Op(..) => {}
         }
     }
-    let mut criteria = Criteria::from_json(&playlist.rules)?;
-    resolve(&mut criteria.expression, &playlist.path);
+    let mut criteria = Criteria::from_json(rules)?;
+    resolve(&mut criteria.expression, path);
     Ok(criteria)
 }
 
@@ -755,6 +758,10 @@ pub struct Fills {
     /// `FILL_TIME`; another in tests.
     time: Duration,
     turns: Arc<tokio::sync::Semaphore>,
+    /// How many users try rules out or save them at once (edit.rs), and each of them one at a time: apart from the turns
+    /// above, so that nobody's rules keep others from their playlists.
+    trying: Arc<tokio::sync::Semaphore>,
+    trying_by: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
     /// The playlists whose rules (their hash) took too long, until when they are left alone.
     rests: Mutex<HashMap<String, (u64, Instant)>>,
     /// The rules (their hash) that cannot be followed, by playlist: said once each.
@@ -763,7 +770,8 @@ pub struct Fills {
 
 impl Default for Fills {
     fn default() -> Self {
-        Fills { time: FILL_TIME, turns: Arc::new(tokio::sync::Semaphore::new(TURNS)), rests: Mutex::default(), said: Mutex::default() }
+        let turns = || Arc::new(tokio::sync::Semaphore::new(TURNS));
+        Fills { time: FILL_TIME, turns: turns(), trying: turns(), trying_by: Mutex::default(), rests: Mutex::default(), said: Mutex::default() }
     }
 }
 
@@ -790,6 +798,8 @@ struct Filling<'a> {
     fills: &'a Fills,
     /// When looking up has to be over.
     until: Instant,
+    /// Set when nobody waits for it any more.
+    gone: Option<&'a Arc<AtomicBool>>,
 }
 
 /// A playlist being filled: what its row said, and the playlists its rules name, which come first.
@@ -815,9 +825,9 @@ impl Fills {
                     Ok(Some(viewer)) => viewer,
                     _ => return false,
                 };
-                let filling = Filling { db: &db, options: &options, fields: &fields, viewer, fills: &fills, until: Instant::now() + fills.time };
+                let filling = Filling { db: &db, options: &options, fields: &fields, viewer, fills: &fills, until: Instant::now() + fills.time, gone: None };
                 if fill {
-                    filling.fill(&id);
+                    filling.fill(vec![id.clone()], None);
                 }
                 !fill && matches!(filling.open(&id, &[]), Ok(Some(_)))
             })
@@ -856,11 +866,20 @@ fn sqlite(e: QueryError) -> rusqlite::Error {
 
 impl Filling<'_> {
     /// `refreshSmartPlaylistTree`, without calling itself: a chain of playlists may be long.
-    fn fill(&self, id: &str) {
-        let mut seen = HashSet::from([id.to_string()]);
+    ///
+    /// `ids`: the playlists to fill, one after the other. `held`: one whose rules are being changed. It is not filled, and
+    /// neither are the playlists that need its songs, whichever way: what it will hold is not known yet. True: there were
+    /// such playlists, which stay as they are.
+    fn fill(&self, ids: Vec<String>, held: Option<&str>) -> bool {
+        let mut seen: HashSet<String> = HashSet::new();
+        // the held one, and those that need it
+        let mut waiting: HashSet<String> = held.iter().map(|id| id.to_string()).collect();
         let mut open: Vec<Open> = Vec::new();
-        let mut next = Some(id.to_string());
+        let (mut ids, mut next) = (ids.into_iter(), None::<String>);
         loop {
+            if self.is_over() {
+                break;
+            }
             if let Some(id) = next.take() {
                 let above: Vec<String> = open.iter().map(|playlist| playlist.id.clone()).collect();
                 match self.open(&id, &above) {
@@ -869,31 +888,47 @@ impl Filling<'_> {
                     Err(e) => warn!(playlist = id, error = %e, "a smart playlist could not be read"),
                 }
             }
-            let Some(playlist) = open.last_mut() else { return };
+            let Some(playlist) = open.last_mut() else {
+                next = ids.next().filter(|id| !waiting.contains(id) && seen.len() < MAX_PLAYLISTS && seen.insert(id.clone()));
+                if next.is_none() && ids.len() == 0 {
+                    break;
+                }
+                continue;
+            };
             if let Some(named) = playlist.named.next() {
-                if seen.len() < MAX_PLAYLISTS && seen.insert(named.clone()) {
+                // (one still open further up may turn out to need it, too)
+                let further_up = || open[..open.len() - 1].iter().any(|playlist| playlist.id == named);
+                if waiting.contains(&named) || (held.is_some() && further_up()) {
+                    waiting.extend(open.iter().map(|playlist| playlist.id.clone()));
+                } else if seen.len() < MAX_PLAYLISTS && seen.insert(named.clone()) {
                     next = Some(named);
                 }
                 continue;
             }
             let playlist = open.pop().expect("the last one");
-            // the ones before it took all the time: it was not slow itself, and comes first at another read
-            if Instant::now() >= self.until {
-                return;
+            if waiting.contains(&playlist.id) {
+                continue;
             }
-            let Err(e) = self.look_up(&playlist).and_then(|songs| self.write_down(&playlist, &songs)) else { continue };
+            // the ones before it took all the time: it was not slow itself, and comes first at another read
+            if self.is_over() {
+                break;
+            }
+            let picked = look_up(self.db, &playlist.query, &playlist.criteria, self.until, self.gone);
+            let Err(e) = picked.and_then(|picked| self.write_down(&playlist, &picked)) else { continue };
             match code(&e) {
+                // nobody waits any more: that says nothing about its rules
+                Some(ErrorCode::OperationInterrupted) if self.has_gone() => break,
                 // out of time: not this one again for a while. What names it is filled at the next read, with the songs
                 // this one has
                 Some(ErrorCode::OperationInterrupted) => {
                     warn!(playlist = playlist.id, "a smart playlist's rules take too long: it keeps the songs it had, for {} min", REST.as_secs() / 60);
                     remember(&self.fills.rests, &playlist.id, (hash(&playlist.rules), Instant::now() + REST));
-                    return;
+                    break;
                 }
                 // somebody else is writing: the others would wait, too
                 Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
                     debug!(playlist = playlist.id, "the database is busy: a smart playlist is filled at another read");
-                    return;
+                    break;
                 }
                 // the disk or the database, whatever the rules
                 Some(
@@ -912,6 +947,16 @@ impl Filling<'_> {
                 Some(_) => self.fills.say(&playlist.id, &playlist.rules, &brief(&e)),
             }
         }
+        waiting.len() > usize::from(held.is_some())
+    }
+
+    fn has_gone(&self) -> bool {
+        self.gone.is_some_and(|gone| gone.load(Ordering::Relaxed))
+    }
+
+    /// Nothing more is looked up: the time is over, or nobody waits.
+    fn is_over(&self) -> bool {
+        self.has_gone() || Instant::now() >= self.until
     }
 
     /// A playlist whose songs are due to be looked up (`shouldRefreshSmartPlaylist`), with its query; None: it stays as it
@@ -921,7 +966,7 @@ impl Filling<'_> {
         self.db.read_blocking(|conn| {
             let found = catalog::playlists(conn, &self.viewer, self.options, Some(id), None).map_err(sqlite)?;
             let Some(playlist) = found.into_iter().next().filter(|playlist| !playlist.rules.is_empty()) else { return Ok(None) };
-            let Ok(criteria) = rules_of(&playlist) else { return Ok(None) };
+            let Ok(criteria) = read_rules(&playlist.rules, &playlist.path) else { return Ok(None) };
             if !is_due(&playlist, &criteria, self.options, &self.viewer) || self.fills.rests(id, &playlist.rules) {
                 return Ok(None);
             }
@@ -938,46 +983,63 @@ impl Filling<'_> {
         })
     }
 
-    /// The songs the rules pick, each with its place, looked up without the write lock and within the time there is.
-    fn look_up(&self, playlist: &Open) -> Result<Vec<(i64, String)>, DbError> {
-        let (query, criteria) = (&playlist.query, &playlist.criteria);
-        self.db.read_blocking(|conn| {
-            within(conn, self.until, || {
-                let limit = limit(conn, criteria, query)?;
-                let mut sql = format!(
-                    "SELECT row_number() over (order by {order}) as id, media_file.id as media_file_id {from} WHERE {filter} ORDER BY {order}",
-                    order = query.order_by,
-                    from = query.from.sql,
-                    filter = query.filter.sql
-                );
-                if limit > 0 {
-                    sql.push_str(&format!(" LIMIT {limit} OFFSET {}", criteria.offset.max(0)));
-                }
-                let args = query.from.args.iter().chain(&query.filter.args);
-                conn.prepare(&sql)?.query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
-            })
-        })
-    }
-
     /// Writes a playlist's songs down, with their number and length and the time. Nothing, when the playlist was changed or
     /// filled since it was read.
-    fn write_down(&self, playlist: &Open, songs: &[(i64, String)]) -> Result<(), DbError> {
+    fn write_down(&self, playlist: &Open, picked: &[Picked]) -> Result<(), DbError> {
         self.db.write_blocking_within(WRITE_WAIT, |tx| {
             let now = catalog::playlists(tx, &self.viewer, self.options, Some(&playlist.id), None).map_err(sqlite)?;
             if !now.first().is_some_and(|now| now.rules == playlist.rules && now.evaluated_at == playlist.evaluated_at && now.owner_id == self.viewer.id) {
                 return Ok(());
             }
-            tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", [&playlist.id])?;
-            let mut insert = tx.prepare("INSERT INTO playlist_tracks (id, playlist_id, media_file_id) VALUES (?1, ?2, ?3)")?;
-            for (place, song) in songs {
-                insert.execute((place, &playlist.id, song))?;
-            }
-            refresh_counters(tx, &playlist.id).map_err(sqlite)?;
-            tx.execute("UPDATE playlist SET evaluated_at = updated_at WHERE id = ?1", [&playlist.id])?;
-            debug!(playlist = playlist.id, songs = songs.len(), "filled a smart playlist anew");
+            put_songs(tx, &playlist.id, picked)?;
+            debug!(playlist = playlist.id, songs = picked.len(), "filled a smart playlist anew");
             Ok(())
         })
     }
+}
+
+/// A song the rules pick.
+struct Picked {
+    place: i64,
+    song: String,
+    /// Its file is there: a missing song is kept in the playlist, and not shown.
+    there: bool,
+    duration: f64,
+}
+
+/// The songs the rules pick, looked up without the write lock and within the time there is, or until nobody waits for them
+/// any more (`gone`).
+fn look_up(db: &Db, query: &Query, criteria: &Criteria, until: Instant, gone: Option<&Arc<AtomicBool>>) -> Result<Vec<Picked>, DbError> {
+    db.read_blocking(|conn| {
+        within(conn, until, gone, || {
+            let limit = limit(conn, criteria, query)?;
+            let mut sql = format!(
+                "SELECT row_number() over (order by {order}) as id, media_file.id as media_file_id, coalesce(media_file.missing, 0) = 0, \
+                 cast(coalesce(media_file.duration, 0) as real) {from} WHERE {filter} ORDER BY {order}",
+                order = query.order_by,
+                from = query.from.sql,
+                filter = query.filter.sql
+            );
+            if limit > 0 {
+                sql.push_str(&format!(" LIMIT {limit} OFFSET {}", criteria.offset.max(0)));
+            }
+            let args = query.from.args.iter().chain(&query.filter.args);
+            let picked = |r: &rusqlite::Row| Ok(Picked { place: r.get(0)?, song: r.get(1)?, there: r.get(2)?, duration: r.get(3)? });
+            conn.prepare(&sql)?.query_map(params_from_iter(args), picked)?.collect()
+        })
+    })
+}
+
+/// The playlist's songs replaced by these, with their number and length, and now as the time it was filled.
+fn put_songs(tx: &Connection, id: &str, picked: &[Picked]) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", [id])?;
+    let mut insert = tx.prepare("INSERT INTO playlist_tracks (id, playlist_id, media_file_id) VALUES (?1, ?2, ?3)")?;
+    for picked in picked {
+        insert.execute((picked.place, id, &picked.song))?;
+    }
+    refresh_counters(tx, id).map_err(sqlite)?;
+    tx.execute("UPDATE playlist SET evaluated_at = updated_at WHERE id = ?1", [id])?;
+    Ok(())
 }
 
 /// What SQLite says of a query that was stopped.
@@ -1000,18 +1062,28 @@ fn code(e: &DbError) -> Option<ErrorCode> {
     }
 }
 
-/// Runs a query that is stopped when its time is over (`SQLITE_INTERRUPT`).
-fn within<T>(conn: &Connection, until: Instant, query: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
-    let (stop, mut left) = (conn.get_interrupt_handle(), until.saturating_duration_since(Instant::now()));
-    if left.is_zero() {
+/// Runs a query that is stopped when its time is over, or when nobody waits for it any more (`SQLITE_INTERRUPT`).
+fn within<T>(conn: &Connection, until: Instant, gone: Option<&Arc<AtomicBool>>, query: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    let (stop, gone) = (conn.get_interrupt_handle(), gone.cloned());
+    let left = move || {
+        let left = until.saturating_duration_since(Instant::now());
+        match &gone {
+            Some(gone) if gone.load(Ordering::Relaxed) => Duration::ZERO,
+            // looked at now and then
+            Some(_) => left.min(Duration::from_millis(100)),
+            None => left,
+        }
+    };
+    if left().is_zero() {
         return Err(interrupted());
     }
     let (over, wait) = std::sync::mpsc::channel::<()>();
     let clock = std::thread::Builder::new().name("smart-playlist-clock".into()).spawn(move || {
         // again and again until the query is over: SQLite forgets an interrupt that comes between two statements
-        while wait.recv_timeout(left) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-            stop.interrupt();
-            left = Duration::from_millis(20);
+        while wait.recv_timeout(left().max(Duration::from_millis(20))) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            if left().is_zero() {
+                stop.interrupt();
+            }
         }
     });
     // no clock, no query: nothing would end it
@@ -1287,12 +1359,12 @@ mod tests {
     #[tokio::test]
     async fn no_time_left_is_no_query_and_a_turn_lasts_as_long_as_its_work() {
         let library = Library::new(2000);
-        let past = library.db.read_blocking(|conn| within(conn, Instant::now(), || Ok(())));
+        let past = library.db.read_blocking(|conn| within(conn, Instant::now(), None, || Ok(())));
         assert_eq!(past.err().and_then(|e| code(&e)), Some(ErrorCode::OperationInterrupted));
         // stopped however often a statement starts anew
         let started = Instant::now();
         let busy = library.db.read_blocking(|conn| {
-            within(conn, Instant::now() + Duration::from_millis(100), || {
+            within(conn, Instant::now() + Duration::from_millis(100), None, || {
                 loop {
                     conn.query_row("SELECT count(*) FROM media_file a, media_file b WHERE a.title < b.title", [], |r| r.get::<_, i64>(0))?;
                 }
@@ -1345,22 +1417,225 @@ mod tests {
         assert_eq!(library.read(&fills, "mine").await.len(), 3);
     }
 
+    #[tokio::test]
+    async fn rules_that_take_too_long_are_not_saved() {
+        let library = Library::new(2000);
+        library.playlist("mine", r#"{"all":[{"is":{"title":"song-00007"}}]}"#);
+        let slow = format!(r#"{{"all":[{}]}}"#, vec![r#"{"contains":{"genre":""}}"#; 800].join(","));
+        let fills = Arc::new(Fills { time: Duration::from_millis(300), ..Fills::default() });
+        assert_eq!(library.read(&fills, "mine").await, ["song-00007"]);
+        let ask = async |method: &'static str, query: String| {
+            let params = crate::subsonic::params::Params::parse(query.as_bytes(), None).unwrap();
+            fills.edit(&library.db, &library.options, &library.fields, "me", method, &params).await
+        };
+        let started = Instant::now();
+        for (method, query) in [
+            ("previewSonusSmartPlaylist", format!("rules={slow}")),
+            ("saveSonusSmartPlaylist", format!("id=mine&name=other&rules={slow}")),
+            ("saveSonusSmartPlaylist", format!("name=new&rules={slow}")),
+        ] {
+            assert_eq!(ask(method, query).await, Err(edit::Refused::TooLong), "{method}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        let all: String = library
+            .db
+            .read_blocking(|conn| conn.query_row("SELECT group_concat(name || length(rules) || song_count) FROM playlist", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(all, format!("mine{}1", r#"{"all":[{"is":{"title":"song-00007"}}]}"#.len()));
+        // more songs than a preview names are counted all the same
+        let preview = ask("previewSonusSmartPlaylist", r#"rules={"all":[{"is":{"filetype":"mp3"}}]}"#.into()).await.unwrap();
+        assert!(preview.starts_with(r#""sonusSmartPreview":{"songCount":2000,"duration":120000,"songId":["#), "{}", &preview[..90]);
+        assert_eq!(preview.matches("song-").count(), 500);
+        assert_eq!((fills.turns.available_permits(), fills.trying.available_permits()), (TURNS, TURNS));
+    }
+
+    #[tokio::test]
+    async fn trying_rules_out_keeps_nobody_from_their_playlists() {
+        let library = Library::new(2000);
+        library.playlist("mine", r#"{"all":[{"is":{"title":"song-00007"}}]}"#);
+        let slow = format!(r#"rules={{"all":[{}]}}"#, vec![r#"{"contains":{"genre":""}}"#; 800].join(","));
+        let fills = Arc::<Fills>::default();
+        let ask = |query: String| {
+            let (fills, db, options, fields) = (fills.clone(), library.db.clone(), library.options.clone(), library.fields.clone());
+            tokio::spawn(async move {
+                let params = crate::subsonic::params::Params::parse(query.as_bytes(), None).unwrap();
+                fills.edit(&db, &options, &fields, "me", "previewSonusSmartPlaylist", &params).await
+            })
+        };
+        // one user's questions wait for each other, and take none of the turns for filling
+        let (first, second) = (ask(slow.clone()), ask(slow));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while fills.trying.available_permits() == TURNS {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("one is asked");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!((fills.turns.available_permits(), fills.trying.available_permits()), (TURNS, TURNS - 1));
+        assert_eq!(library.read(&fills, "mine").await, ["song-00007"]);
+        // a client that leaves stops its question long before its time is over
+        first.abort();
+        second.abort();
+        let started = Instant::now();
+        assert_eq!(
+            ask(r#"rules={"all":[{"is":{"title":"song-00003"}}]}"#.into()).await.unwrap().unwrap(),
+            r#""sonusSmartPreview":{"songCount":1,"duration":60,"songId":["song-00003"]}"#
+        );
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn the_playlists_rules_name_are_filled_before_they_are_tried_or_saved() {
+        let library = Library::new(5);
+        library.playlist("named", r#"{"all":[{"is":{"title":"song-00002"}}]}"#);
+        let fills = Arc::<Fills>::default();
+        let rules = r#"rules={"any":[{"inPlaylist":{"id":"named"}},{"is":{"title":"song-00004"}}],"refreshDelay":"24h"}"#;
+        for (method, query) in [("previewSonusSmartPlaylist", rules.to_string()), ("saveSonusSmartPlaylist", format!("name=new&{rules}"))] {
+            library.db.write_blocking(|tx| tx.execute_batch("DELETE FROM playlist_tracks; UPDATE playlist SET evaluated_at = NULL")).unwrap();
+            let params = crate::subsonic::params::Params::parse(query.as_bytes(), None).unwrap();
+            let said = fills.edit(&library.db, &library.options, &library.fields, "me", method, &params).await.unwrap();
+            assert!(method.starts_with("save") || said.contains(r#""songId":["song-00002","song-00004"]"#), "{said}");
+        }
+        let saved: i64 = library.db.read_blocking(|conn| conn.query_row("SELECT song_count FROM playlist WHERE name = 'new'", [], |r| r.get(0))).unwrap();
+        assert_eq!(saved, 2);
+        // two that name each other: what the old rules had picked is not picked by way of the other one
+        library.playlist("one", r#"{"any":[{"inPlaylist":{"id":"other"}},{"is":{"title":"song-00001"}}],"sort":"title"}"#);
+        library.playlist("other", r#"{"any":[{"inPlaylist":{"id":"one"}},{"is":{"title":"song-00002"}}],"sort":"title"}"#);
+        assert_eq!(library.read(&fills, "one").await, ["song-00001", "song-00002"]);
+        library.db.write_blocking(|tx| tx.execute("UPDATE playlist SET evaluated_at = NULL", [])).unwrap();
+        let query = r#"id=one&rules={"any":[{"inPlaylist":{"id":"other"}},{"is":{"title":"song-00003"}}],"sort":"title"}"#;
+        let params = crate::subsonic::params::Params::parse(query.as_bytes(), None).unwrap();
+        fills.edit(&library.db, &library.options, &library.fields, "me", "saveSonusSmartPlaylist", &params).await.unwrap();
+        assert_eq!(library.read(&fills, "one").await, ["song-00002", "song-00003"]);
+    }
+
+    #[tokio::test]
+    async fn a_playlist_that_needs_the_one_being_changed_stays_as_it_is() {
+        let library = Library::new(6);
+        let fills = Arc::<Fills>::default();
+        library.playlist("held", r#"{"any":[{"is":{"title":"song-00001"}}]}"#);
+        // needs it directly, by way of that one, and as what it is not
+        library.playlist("near", r#"{"any":[{"inPlaylist":{"id":"held"}},{"is":{"title":"song-00002"}}],"sort":"title","refreshDelay":"24h"}"#);
+        library.playlist("far", r#"{"any":[{"inPlaylist":{"id":"near"}},{"is":{"title":"song-00003"}}],"sort":"title","refreshDelay":"24h"}"#);
+        library.playlist("not", r#"{"all":[{"notInPlaylist":{"id":"held"}}],"sort":"title","refreshDelay":"24h"}"#);
+        library.playlist("other", r#"{"any":[{"is":{"title":"song-00005"}}],"refreshDelay":"24h"}"#);
+        let near = ["song-00001", "song-00002"];
+        assert_eq!(library.read(&fills, "near").await, near);
+        assert_eq!(library.read(&fills, "far").await, ["song-00001", "song-00002", "song-00003"]);
+        let not = library.read(&fills, "not").await;
+        assert_eq!(not.len(), 5);
+        library.db.write_blocking(|tx| tx.execute("UPDATE playlist SET evaluated_at = NULL", [])).unwrap();
+
+        let ask = async |method: &'static str, rules: &str| {
+            let params = crate::subsonic::params::Params::parse(format!("id=held&rules={rules}").as_bytes(), None).unwrap();
+            fills.edit(&library.db, &library.options, &library.fields, "me", method, &params).await
+        };
+        let held = |id: &str| -> Vec<String> {
+            let rows = library.db.read_blocking(|conn| {
+                conn.prepare("SELECT media_file_id FROM playlist_tracks WHERE playlist_id = ?1 ORDER BY id")?.query_map([id], |r| r.get(0))?.collect()
+            });
+            rows.unwrap()
+        };
+        let names = |more: &str| {
+            let named = ["far", "near", "not", "other"].map(|id| format!(r#"{{"inPlaylist":{{"id":"{id}"}}}}"#)).join(",");
+            format!(r#"{{"any":[{named},{{"is":{{"title":"song-00004"}}}}]{more}}}"#)
+        };
+        // tried out, or refused: the others hold what they held, and only the one that needs nothing is filled
+        for (method, rules, fine) in [("previewSonusSmartPlaylist", names(""), true), ("saveSonusSmartPlaylist", names("").replace("title", "nonsense"), false)]
+        {
+            assert_eq!(ask(method, &rules).await.is_ok(), fine, "{method}");
+            assert_eq!((held("near"), held("far").len(), held("not")), (near.map(String::from).to_vec(), 3, not.clone()), "{method}");
+        }
+        assert_eq!(held("other"), ["song-00005"]);
+        // saved: due at once, so that the next read goes the whole round, as Navidrome's
+        ask("saveSonusSmartPlaylist", &names(r#","sort":"title","refreshDelay":"24h""#)).await.unwrap();
+        let read = library.read(&fills, "held").await;
+        assert_eq!(read, ["song-00000", "song-00001", "song-00002", "song-00003", "song-00004", "song-00005"], "what is not in an empty one is everything");
+        assert_eq!(held("near"), ["song-00002"], "filled while the held one is empty");
+        let due: i64 = library.db.read_blocking(|conn| conn.query_row("SELECT count(*) FROM playlist WHERE evaluated_at IS NULL", [], |r| r.get(0))).unwrap();
+        assert_eq!(due, 0);
+    }
+
+    #[tokio::test]
+    async fn a_round_that_needs_the_one_being_changed_stays_as_it_is_too() {
+        let library = Library::new(6);
+        let fills = Arc::<Fills>::default();
+        // "round" comes to "back" before it comes to "held", whichever is asked for first: each way once
+        library.playlist("held", r#"{"any":[{"is":{"title":"song-00001"}}]}"#);
+        for (round, back) in [("round", "back"), ("round-z", "z-back")] {
+            library.playlist(round, &format!(r#"{{"any":[{{"inPlaylist":{{"id":"{back}"}}}},{{"inPlaylist":{{"id":"held"}}}}]}}"#));
+            library.playlist(back, &format!(r#"{{"any":[{{"inPlaylist":{{"id":"{round}"}}}},{{"is":{{"title":"song-00002"}}}}]}}"#));
+            library.read(&fills, round).await;
+            library.db.write_blocking(|tx| tx.execute("UPDATE playlist SET evaluated_at = NULL", [])).unwrap();
+            assert_eq!(library.read(&fills, back).await.len(), 2, "both songs, by way of the other");
+        }
+        library.db.write_blocking(|tx| tx.execute("UPDATE playlist SET evaluated_at = NULL", [])).unwrap();
+        let all = || -> Vec<(String, String)> {
+            let rows = library.db.read_blocking(|conn| {
+                conn.prepare("SELECT playlist_id, media_file_id FROM playlist_tracks ORDER BY playlist_id, id")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            });
+            rows.unwrap()
+        };
+        let before = all();
+        let query = r#"id=held&rules={"any":[{"inPlaylist":{"id":"round"}},{"inPlaylist":{"id":"round-z"}}]}"#;
+        let params = crate::subsonic::params::Params::parse(query.as_bytes(), None).unwrap();
+        fills.edit(&library.db, &library.options, &library.fields, "me", "previewSonusSmartPlaylist", &params).await.unwrap();
+        assert_eq!(all(), before);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_says_nothing_about_a_playlists_rules() {
+        let library = Library::new(2000);
+        let rules = format!(r#"{{"all":[{}]}}"#, vec![r#"{"contains":{"genre":""}}"#; 800].join(","));
+        library.playlist("slow", &rules);
+        let (fills, gone) = (Fills::default(), Arc::new(AtomicBool::new(false)));
+        let viewer = library.db.read_blocking(|conn| Viewer::load(conn, "me")).unwrap().unwrap();
+        let filling = Filling {
+            db: &library.db,
+            options: &library.options,
+            fields: &library.fields,
+            viewer,
+            fills: &fills,
+            until: Instant::now() + FILL_TIME,
+            gone: Some(&gone),
+        };
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| filling.fill(vec!["slow".into()], None));
+            std::thread::sleep(Duration::from_millis(100));
+            gone.store(true, Ordering::Relaxed);
+        });
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(!fills.rests("slow", &rules));
+    }
+
     #[test]
     fn a_playlist_changed_meanwhile_is_left_alone() {
         let library = Library::new(3);
         library.playlist("mine", r#"{"all":[{"is":{"filetype":"mp3"}}],"sort":"title"}"#);
         let fills = Fills::default();
         let viewer = library.db.read_blocking(|conn| Viewer::load(conn, "me")).unwrap().unwrap();
-        let filling = Filling { db: &library.db, options: &library.options, fields: &library.fields, viewer, fills: &fills, until: Instant::now() + FILL_TIME };
+        let filling = Filling {
+            db: &library.db,
+            options: &library.options,
+            fields: &library.fields,
+            viewer,
+            fills: &fills,
+            until: Instant::now() + FILL_TIME,
+            gone: None,
+        };
         let playlist = filling.open("mine", &[]).unwrap().unwrap();
-        let songs = filling.look_up(&playlist).unwrap();
+        let songs = look_up(filling.db, &playlist.query, &playlist.criteria, filling.until, None).unwrap();
         assert_eq!(songs.len(), 3);
         library.db.write_blocking(|tx| tx.execute(r#"UPDATE playlist SET rules = '{"all":[{"is":{"title":"song-00001"}}]}' WHERE id = 'mine'"#, [])).unwrap();
         filling.write_down(&playlist, &songs).unwrap();
         let rows =
             |library: &Library| library.db.read_blocking(|conn| conn.query_row("SELECT count(*) FROM playlist_tracks", [], |r| r.get::<_, i64>(0))).unwrap();
         assert_eq!(rows(&library), 0, "the songs of the old rules are nobody's");
-        filling.fill("mine");
+        filling.fill(vec!["mine".into()], None);
         assert_eq!(rows(&library), 1);
     }
 }

@@ -445,8 +445,8 @@ let through gets here, as the user it signed in as, the same path as the reads.
   admin: any), as Navidrome's `checkWritable`; one the user does not see is "not found", someone else's they see
   (public) is refused (50). The songs added are only those the user can read (Navidrome's `keepAccessible`), so a
   playlist cannot be used to learn of songs in a library the user is not granted. `artwork_queue`: one row per
-  changed playlist, for Navidrome's artwork worker, as Navidrome writes it. Smart playlists, and a playlist with an
-  uploaded cover being deleted (a file), stay Navidrome's.
+  changed playlist, for Navidrome's artwork worker, as Navidrome writes it. A smart playlist's songs are never changed
+  this way. A playlist with an uploaded cover being deleted (a file) stays Navidrome's.
 - An item is looked up as the user sees it (the library filter; a playlist their own or public, all for an admin), as
   Navidrome's `GetEntityByID` does: what a user cannot see they cannot star or rate (a rating answers 70, a star skips
   it), so a write tells them nothing they could not read.
@@ -594,6 +594,11 @@ A smart playlist's rules (`playlist.rules`) come from a user or from a `.nsp` fi
   playlist, which waits 2 seconds for the lock at most, and not at all for rules that cannot be followed.
 - **Whose eyes**: the query runs for the playlist's owner: their stars and plays, their libraries, and of other playlists
   only their own and public ones. Only the owner's read fills it; others see what that left.
+- **Trying out and saving** (`src/library/smart/edit.rs`) follow the same tables, limits and time and run with the signed-in
+  user's eyes. They have turns of their own (two users at once, one request of each), so that nobody's rules keep others
+  from filling their playlists; a preview stops when its client leaves. Rules are 100 KiB at most. Only the owner saves, an admin does not save
+  another's; this is checked again in the transaction that writes. A preview names songs by their ids only, which the
+  user's own libraries hold. Whoever sees a public smart playlist sees its rules, as in Navidrome.
 
 ## Media: transcoding
 
