@@ -280,6 +280,42 @@ fn a_database_of_another_schema_stops_the_server() {
     assert!(!log.contains("sign-ins are checked here"), "{log}");
 }
 
+/// Refused before Navidrome could open it: Navidrome sees its own migrations all there, and would write into it.
+#[test]
+fn a_database_a_newer_server_changed_never_reaches_navidrome() {
+    if as_fake_navidrome() {
+        return;
+    }
+    let data = std::env::temp_dir().join(format!("sonus-server-test-newer-data-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(&data).unwrap();
+    let file = data.join("navidrome.db");
+    sonus_server::schema::create(&file, "/music").unwrap();
+    let set = |version: i64| {
+        rusqlite::Connection::open(&file).unwrap().execute("UPDATE sonus_server_schema SET version = ?1 WHERE part = 'library'", [version]).unwrap();
+        std::fs::read(&file).unwrap()
+    };
+    let before = set(2);
+    let folder = data.to_string_lossy().into_owned();
+    for scanner in ["go", "rust"] {
+        let mut run = Run::start(
+            &format!("newer-{scanner}"),
+            None,
+            &[("ND_ADDRESS", "127.0.0.1"), ("ND_PORT", "{port}"), ("ND_DATAFOLDER", &folder), ("SONUS_SCANNER", scanner)],
+        );
+        assert_eq!(run.wait().code(), Some(1), "{scanner}: {}", run.log());
+        assert!(run.log().contains("version 2") && run.log().contains("before-structure"), "{scanner}: {}", run.log());
+        assert!(!run.dir.join("navidrome.env").exists(), "{scanner}: Navidrome was not started");
+        assert!(std::fs::read(&file).unwrap() == before, "{scanner}: nothing was written");
+    }
+    // taken over and not changed since: Navidrome still runs on it
+    set(1);
+    let run = Run::start("taken-over", None, &[("ND_ADDRESS", "127.0.0.1"), ("ND_PORT", "{port}"), ("ND_DATAFOLDER", &folder)]);
+    run.navidrome_env();
+    drop(run);
+    std::fs::remove_dir_all(&data).ok();
+}
+
 #[test]
 fn navidrome_that_cannot_start_stops_the_gateway() {
     if as_fake_navidrome() {

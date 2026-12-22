@@ -203,7 +203,7 @@ fn the_watch_command_scans_each_batch_into_the_copy() {
     fs::create_dir_all(dir.join("src")).unwrap();
     let source = dir.join("src").join("go.db");
     let conn = Connection::open(&source).unwrap();
-    conn.execute_batch(include_str!("scanner_write_schema.sql")).unwrap();
+    conn.execute_batch(sonus_server::schema::BASELINE_SQL).unwrap();
     conn.execute("INSERT INTO goose_db_version (version_id, is_applied) VALUES (0, 1), (?1, 1)", [sonus_server::db::SCHEMA_VERSION]).unwrap();
     conn.execute(
         "INSERT INTO library (id, name, path, remote_path, last_scan_at, updated_at, created_at) VALUES (1, 'Music Library', ?1, '', '0000-00-00 00:00:00', '2026-01-01 00:00:00+00:00', '2026-01-01 00:00:00+00:00')",

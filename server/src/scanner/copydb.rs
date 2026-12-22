@@ -429,7 +429,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let conn = Connection::open(path).unwrap();
         conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
-        conn.execute_batch(include_str!("../../tests/scanner_write_schema.sql")).unwrap();
+        conn.execute_batch(crate::schema::BASELINE_SQL).unwrap();
         conn.execute("INSERT INTO goose_db_version (version_id, is_applied) VALUES (0, 1), (?1, 1)", [crate::db::SCHEMA_VERSION]).unwrap();
         conn.execute(
             "INSERT INTO library (id, name, path, remote_path, last_scan_at, updated_at, created_at) VALUES (1, 'Music Library', ?1, '', '0000-00-00 00:00:00', '2026-01-01 00:00:00+00:00', '2026-01-01 00:00:00+00:00')",

@@ -208,6 +208,8 @@ pub fn check_schema(conn: &Connection) -> Result<(), String> {
                     Navidrome on it once"
             .into());
     }
+    // changed since by a server that no longer runs Navidrome: neither this server nor its Navidrome knows it
+    crate::schema::check_known(conn)?;
     let libraries: i64 = conn.query_row("SELECT count(*) FROM library", [], |r| r.get(0)).map_err(sql)?;
     if libraries != 1 {
         return Err(format!("Navidrome's database has {libraries} libraries: the Sonus server supports exactly one"));
@@ -283,6 +285,20 @@ mod tests {
         let old = schema(SCHEMA_VERSION, true, 1, false);
         old.execute_batch("CREATE TABLE sonus_two_factor (a); CREATE TABLE sonus_recovery_code (a); CREATE TABLE sonus_app_password (id TEXT);").unwrap();
         assert!(check_schema(&old).unwrap_err().contains("secret_hash"));
+
+        // taken over at the baseline: still the same structure; changed by a newer server: refused
+        let taken = schema(SCHEMA_VERSION, true, 1, true);
+        taken
+            .execute_batch(
+                "CREATE TABLE sonus_server_schema (part TEXT PRIMARY KEY, version INTEGER NOT NULL); INSERT INTO sonus_server_schema VALUES ('connect', 1);",
+            )
+            .unwrap();
+        check_schema(&taken).unwrap();
+        taken.execute_batch("INSERT INTO sonus_server_schema VALUES ('library', 1)").unwrap();
+        check_schema(&taken).unwrap();
+        taken.execute_batch("UPDATE sonus_server_schema SET version = 2 WHERE part = 'library'").unwrap();
+        let err = check_schema(&taken).unwrap_err();
+        assert!(err.contains("version 2") && err.contains("before-structure"), "{err}");
     }
 
     #[test]

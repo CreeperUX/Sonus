@@ -132,7 +132,16 @@ code 1, Navidrome stopped first) when it is not the one it knows:
   cannot be opened with `PasswordEncryptionKey`;
 - the file cannot be opened, or this build's SQLite lacks FTS5 or the JSON functions (it has both: `src/db.rs` tests it).
 
-Until that check is done, Subsonic requests that need a sign-in and everything under `/auth` are answered 503 with
+One check comes before Navidrome is started: a database whose structure a newer Sonus server, one without Navidrome, has
+changed (`src/schema`, `docs/scanner.md` §5.4). Navidrome would not notice and write into it, so the server stops at once
+(exit code 1); go back to that server, or to the backup it made before the change. `sonus-server schema-check`, which only
+reads, says whose the structure is and whether it is what the frozen Navidrome makes:
+
+```sh
+docker exec <container> /app/sonus-server schema-check
+```
+
+Until the checks are done, Subsonic requests that need a sign-in and everything under `/auth` are answered 503 with
 `Retry-After`, as while Navidrome starts: credentials are not handed to Navidrome in the meantime.
 
 At start the server also makes one Subsonic request to Navidrome itself, a sign-in as nobody

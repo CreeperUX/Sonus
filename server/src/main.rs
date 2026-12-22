@@ -59,6 +59,20 @@ async fn main() -> ExitCode {
             }
         };
     }
+    // `sonus-server schema-check`: is the library's database as the frozen Navidrome makes it (schema/mod.rs)
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|first| first == sonus_server::schema::COMMAND) {
+        return match sonus_server::schema::run_check(args.collect(), &|name| std::env::var(name).ok()) {
+            Ok((said, code)) => {
+                println!("{said}");
+                ExitCode::from(code)
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let mut args = std::env::args_os().skip(1);
     if args.next().is_some_and(|first| first == sonus_server::enrol::COMMAND) {
         return match sonus_server::enrol::run(args.collect(), &|name| std::env::var(name).ok()) {
@@ -105,6 +119,15 @@ async fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    // A database whose structure a newer server changed is not for this server's Navidrome: refused before it is started
+    // (the other checks of the database wait until Navidrome has migrated it).
+    if config.navidrome.is_some() {
+        if let Err(e) = sonus_server::db::locate(&config.shared.data_folder, &config.shared.db_path).and_then(|path| sonus_server::schema::check_file(&path)) {
+            error!("{e}");
+            return ExitCode::from(1);
+        }
+    }
 
     // Navidrome's scanner settings as its config file and environment set them (which tags are an album's, and the
     // Rust scanner's own settings). With the Rust scanner they must be Navidrome's own: other ones (its PIDs) would

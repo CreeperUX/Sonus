@@ -163,6 +163,12 @@ for i in $(seq 1 30); do
 done
 test -n "$HAS_LOUD"
 
+# The database this image's Navidrome made is the baseline this server knows (src/schema, docs/scanner.md 5.4), read
+# beside the running server
+docker exec "$CID" /app/sonus-server schema-check | tee "$WORK/schema.txt"
+grep -q "the same as the frozen Navidrome makes it" "$WORK/schema.txt"
+grep -q "Navidrome's (not taken over)" "$WORK/schema.txt"
+
 # The switch that retires Navidrome's own interface (docs/sonus-admin.md 8), in a second container on an empty data
 # folder: /api and /share answer 404 from the gateway, /app/ goes to the new page, Subsonic and the page are as before
 mkdir -p "$WORK/retired"
