@@ -877,6 +877,10 @@ impl Filling<'_> {
                 continue;
             }
             let playlist = open.pop().expect("the last one");
+            // the ones before it took all the time: it was not slow itself, and comes first at another read
+            if Instant::now() >= self.until {
+                return;
+            }
             let Err(e) = self.look_up(&playlist).and_then(|songs| self.write_down(&playlist, &songs)) else { continue };
             match code(&e) {
                 // out of time: not this one again for a while. What names it is filled at the next read, with the songs
@@ -891,7 +895,21 @@ impl Filling<'_> {
                     debug!(playlist = playlist.id, "the database is busy: a smart playlist is filled at another read");
                     return;
                 }
-                _ => self.fills.say(&playlist.id, &playlist.rules, &e.to_string()),
+                // the disk or the database, whatever the rules
+                Some(
+                    ErrorCode::DiskFull
+                    | ErrorCode::SystemIoFailure
+                    | ErrorCode::DatabaseCorrupt
+                    | ErrorCode::NotADatabase
+                    | ErrorCode::ReadOnly
+                    | ErrorCode::OutOfMemory
+                    | ErrorCode::CannotOpen,
+                )
+                | None => {
+                    warn!(playlist = playlist.id, error = %brief(&e), "a smart playlist could not be filled anew: it keeps the songs it had");
+                }
+                // a query SQLite refuses (too many conditions, a text too long)
+                Some(_) => self.fills.say(&playlist.id, &playlist.rules, &brief(&e)),
             }
         }
     }
@@ -965,6 +983,14 @@ impl Filling<'_> {
 /// What SQLite says of a query that was stopped.
 fn interrupted() -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT), Some("out of time".into()))
+}
+
+/// An error in few words: some of SQLite's carry the whole query.
+fn brief(e: &DbError) -> String {
+    match e {
+        DbError::Sqlite(rusqlite::Error::SqlInputError { msg, .. }) => msg.clone(),
+        e => e.to_string().chars().take(300).collect(),
+    }
 }
 
 fn code(e: &DbError) -> Option<ErrorCode> {
@@ -1280,16 +1306,24 @@ mod tests {
         library.playlist("slow", &format!(r#"{{"all":[{}]}}"#, vec![r#"{"contains":{"genre":""}}"#; 800].join(",")));
         let fills = Arc::new(Fills { time: Duration::from_millis(1500), ..Fills::default() });
         // the client leaves at once
-        let left = tokio::time::timeout(Duration::from_millis(200), library.read(&fills, "slow")).await;
-        assert!(left.is_err(), "it was still being looked up");
+        let client = {
+            let (fills, db, options, fields) = (fills.clone(), library.db.clone(), library.options.clone(), library.fields.clone());
+            tokio::spawn(async move { fills.when_due(&db, &options, &fields, "me", "slow").await })
+        };
+        let free = async |n: usize| {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while fills.turns.available_permits() != n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("a turn taken, or given back");
+        };
+        free(TURNS - 1).await;
+        client.abort();
+        assert!(client.await.is_err_and(|e| e.is_cancelled()), "it was still being looked up");
         assert_eq!(fills.turns.available_permits(), TURNS - 1, "the turn is not free before the work is over");
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while fills.turns.available_permits() < TURNS {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the work ends");
+        free(TURNS).await;
     }
 
     #[tokio::test]
