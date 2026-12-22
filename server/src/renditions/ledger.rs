@@ -2,7 +2,7 @@
 //! Navidrome's database (`db.rs`). Deleting this database and the renditions folder simply triggers regeneration while
 //! the server continues streaming originals in the meantime (`docs/streaming-renditions.md`, section 4).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -507,13 +507,7 @@ impl Ledger {
     }
 
     pub fn apply_loudness(&self, changes: &[LoudnessChange]) -> Result<(), String> {
-        self.apply_loudness_with_albums(changes, &BTreeSet::new(), 0)
-    }
-
-    /// `apply_loudness`, and the loudness of `albums` worked out again from the tracks they then have, all or nothing:
-    /// a song's new album without its loudness would never be noticed again.
-    pub fn apply_loudness_with_albums(&self, changes: &[LoudnessChange], albums: &BTreeSet<String>, now: i64) -> Result<(), String> {
-        if changes.is_empty() && albums.is_empty() {
+        if changes.is_empty() {
             return Ok(());
         }
         self.with(|conn| {
@@ -555,10 +549,66 @@ impl Ledger {
                     }
                 }
             }
-            for album_id in albums.iter().filter(|a| !a.is_empty()) {
+            tx.commit()
+        })
+    }
+
+    /// Works out again every album whose loudness is not that of the tracks it has now, whatever made it so (a song that
+    /// joined or left it, is gone or is back), and forgets the loudness of albums without tracks. An album that waits for
+    /// a track to be measured keeps the one it has until then, which works it out again: a replaced file leaves no gap.
+    /// Returns how many changed; nothing is written when none did.
+    pub fn refresh_album_loudness(&self, now: i64) -> Result<usize, String> {
+        self.with(|conn| {
+            #[derive(Default)]
+            struct Tracks {
+                measured: Vec<(f64, f64, f64)>,
+                waiting: bool,
+            }
+            let mut albums: BTreeMap<String, Tracks> = BTreeMap::new();
+            let mut stmt = conn.prepare("SELECT album_id, state, duration, lufs, peak FROM sonus_track_loudness WHERE album_id != ''")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let state: String = r.get(1)?;
+                let measured: (Option<f64>, Option<f64>) = (r.get(3)?, r.get(4)?);
+                let album = albums.entry(r.get(0)?).or_default();
+                match (State::parse(&state), measured) {
+                    (Some(State::Ready), (Some(lufs), Some(peak))) => album.measured.push((r.get(2)?, lufs, peak)),
+                    (Some(State::Pending), _) => album.waiting = true,
+                    _ => {}
+                }
+            }
+            drop(rows);
+            drop(stmt);
+            let mut stmt = conn.prepare("SELECT album_id, lufs, peak, track_count FROM sonus_album_loudness")?;
+            let stored = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, i64>(3)?))))?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+            drop(stmt);
+            let same = |a: &(f64, f64, i64), b: &(f64, f64, i64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6 && a.2 == b.2;
+            let stale: BTreeSet<&String> = albums
+                .keys()
+                .chain(stored.keys())
+                .filter(|id| {
+                    let (now_has, was) = (albums.get(*id), stored.get(*id));
+                    if was.is_some() && now_has.is_some_and(|a| a.waiting) {
+                        return false;
+                    }
+                    match (now_has.and_then(|a| combine_loudness(&a.measured)), was) {
+                        (Some(is), Some(was)) => !same(&is, was),
+                        (None, None) => false,
+                        _ => true,
+                    }
+                })
+                .collect();
+            if stale.is_empty() {
+                return Ok(0);
+            }
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for album_id in &stale {
                 recompute_album_loudness(&tx, album_id, now)?;
             }
-            tx.commit()
+            tx.commit()?;
+            Ok(stale.len())
         })
     }
 
@@ -765,7 +815,7 @@ impl Ledger {
     }
 }
 
-/// Duration-weighted mean loudness energy across all ready tracks in `album_id`, plus maximum linear peak.
+/// Writes `album_id`'s loudness from all its ready tracks (`combine_loudness`); without any, it has none.
 fn recompute_album_loudness(tx: &rusqlite::Transaction<'_>, album_id: &str, now: i64) -> rusqlite::Result<()> {
     let mut stmt = tx.prepare(
         "SELECT duration, lufs, peak FROM sonus_track_loudness
@@ -774,14 +824,30 @@ fn recompute_album_loudness(tx: &rusqlite::Transaction<'_>, album_id: &str, now:
     let tracks: Vec<(f64, f64, f64)> =
         stmt.query_map([album_id], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?)))?.collect::<rusqlite::Result<_>>()?;
     drop(stmt);
-    if tracks.is_empty() {
+    let Some((album_lufs, max_peak, track_count)) = combine_loudness(&tracks) else {
         tx.execute("DELETE FROM sonus_album_loudness WHERE album_id = ?1", [album_id])?;
         return Ok(());
+    };
+    tx.execute(
+        "INSERT INTO sonus_album_loudness (album_id, lufs, peak, track_count, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(album_id) DO UPDATE
+           SET lufs = excluded.lufs, peak = excluded.peak, track_count = excluded.track_count, updated_at = excluded.updated_at",
+        params![album_id, album_lufs, max_peak, track_count, now],
+    )?;
+    Ok(())
+}
+
+/// An album's loudness from its tracks' (duration, LUFS, peak): the energy's mean weighted by duration, the highest peak,
+/// and how many they are. None without tracks.
+fn combine_loudness(tracks: &[(f64, f64, f64)]) -> Option<(f64, f64, i64)> {
+    if tracks.is_empty() {
+        return None;
     }
     let mut energy_sum = 0.0f64;
     let mut weight_sum = 0.0f64;
     let mut max_peak = 0.0f64;
-    for &(duration, lufs, peak) in &tracks {
+    for &(duration, lufs, peak) in tracks {
         let weight = if duration.is_finite() && duration > 0.0 { duration } else { 1.0 };
         energy_sum += 10f64.powf(lufs / 10.0) * weight;
         weight_sum += weight;
@@ -796,14 +862,7 @@ fn recompute_album_loudness(tx: &rusqlite::Transaction<'_>, album_id: &str, now:
     } else {
         -70.0
     };
-    tx.execute(
-        "INSERT INTO sonus_album_loudness (album_id, lufs, peak, track_count, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(album_id) DO UPDATE
-           SET lufs = excluded.lufs, peak = excluded.peak, track_count = excluded.track_count, updated_at = excluded.updated_at",
-        params![album_id, album_lufs, max_peak, tracks.len() as i64, now],
-    )?;
-    Ok(())
+    Some((album_lufs, max_peak, tracks.len() as i64))
 }
 
 fn read_row(r: &rusqlite::Row) -> rusqlite::Result<Option<Row>> {

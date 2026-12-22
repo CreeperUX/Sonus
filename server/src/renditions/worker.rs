@@ -7,7 +7,7 @@
 //! - measures EBU R128 loudness & true peak per song and aggregates album loudness;
 //! - deletes renditions for removed songs after a 7-day grace period, protected by the deletion brake.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -364,19 +364,15 @@ impl Worker {
                 info!(orphans = newly_recorded, "playback library: recorded untracked orphan rendition files for grace-period cleanup");
             }
 
-            // Reconcile track loudness rows (one per song + version). An album's loudness is that of the tracks it has now:
-            // it is worked out again when a song joins or leaves it, is gone or is back.
+            // Reconcile track loudness rows (one per song + version)
             let existing_loudness: HashMap<(String, String), TrackLoudness> =
                 ledger.all_loudness()?.into_iter().map(|r| ((r.song_id.clone(), r.version.clone()), r)).collect();
             let mut l_changes = Vec::new();
-            let mut albums: BTreeSet<String> = BTreeSet::new();
-            let album_now: HashMap<&str, &str> = wanted_songs.values().map(|s| (s.song_id.as_str(), s.album_id.as_str())).collect();
             for ((song_id, version), song) in &wanted_songs {
                 let row = existing_loudness.get(&(song_id.clone(), version.clone()));
-                if let Some(row) = row.filter(|row| row.album_id != song.album_id) {
+                if row.is_some_and(|row| row.album_id != song.album_id) {
                     // the file is the same, so it is not measured again: without this it would count for its old album
                     l_changes.push(LoudnessChange::Album { song_id: song_id.clone(), version: version.clone(), album_id: song.album_id.clone() });
-                    albums.extend([row.album_id.clone(), song.album_id.clone()]);
                 }
                 match row {
                     None => l_changes.push(LoudnessChange::Add {
@@ -388,7 +384,6 @@ impl Worker {
                     Some(row) if row.state == State::Deleting => {
                         let restore = if row.lufs.is_some() { State::Ready } else { State::Pending };
                         l_changes.push(LoudnessChange::Keep { song_id: song_id.clone(), version: version.clone(), state: restore });
-                        albums.insert(song.album_id.clone());
                     }
                     Some(_) => {}
                 }
@@ -403,15 +398,16 @@ impl Worker {
                     }
                     State::Pending | State::Ready | State::Failed => {
                         l_changes.push(LoudnessChange::Gone { song_id: song_id.clone(), version: version.clone(), since: now });
-                        // (a file replaced in its album counts until its new version is measured, which does this too)
-                        if album_now.get(song_id.as_str()) != Some(&row.album_id.as_str()) {
-                            albums.insert(row.album_id.clone());
-                        }
                     }
                     State::Deleting => {}
                 }
             }
-            ledger.apply_loudness_with_albums(&l_changes, &albums, now)?;
+            ledger.apply_loudness(&l_changes)?;
+            // an album's loudness is that of the tracks it has now
+            let albums = ledger.refresh_album_loudness(now)?;
+            if albums > 0 {
+                info!(albums, "playback library: album loudness worked out again for the songs the albums have now");
+            }
 
             Ok((counts, wanted_songs))
         })

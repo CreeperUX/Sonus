@@ -1260,9 +1260,9 @@ async fn songs_that_change_album_take_their_loudness_along() {
     let counts = worker.reconcile().await.unwrap();
     assert_eq!((counts.added, counts.gone), (0, 0), "nothing is made again");
     assert_eq!(album("al-1"), Some((2, mix(&[(300.0, -16.0), (80.0, -20.0)]), 0.8)), "the album it left");
-    assert_eq!(album("al-2"), Some((2, mix(&[(200.0, -12.0), (100.0, -10.0)]), 0.9)), "the album it joined");
+    assert_eq!(album("al-2"), Some((1, -12.0, 0.7)), "the album it joined waits for the song not measured yet");
     measure("s-late", "al-2", -8.0, 0.95);
-    assert_eq!(album("al-2"), Some((3, mix(&[(200.0, -12.0), (100.0, -10.0), (50.0, -8.0)]), 0.95)), "measured after it moved");
+    assert_eq!(album("al-2"), Some((3, mix(&[(200.0, -12.0), (100.0, -10.0), (50.0, -8.0)]), 0.95)), "all three");
 
     // a song gone for a while comes back in the other album; an album all songs left has no loudness
     w.conn().execute("UPDATE media_file SET missing = 1 WHERE id = 's-back'", []).unwrap();
@@ -1294,6 +1294,39 @@ async fn songs_that_change_album_take_their_loudness_along() {
     worker.reconcile().await.unwrap();
     assert_eq!(album("al-2"), Some((4, mix(&[(200.0, -9.0), (100.0, -10.0), (300.0, -16.0), (80.0, -20.0)]), 0.9)));
     assert_eq!(album("al-3"), None, "not measured yet");
+    // a replaced file that is gone before it was measured, or that cannot be measured: its old version counts no more
+    let write = |id: &str, bytes: &[u8]| {
+        std::fs::write(w.music.join(format!("m/{id}.mp3")), bytes).unwrap();
+        Stamp::of(&w.music.join(format!("m/{id}.mp3"))).unwrap().version()
+    };
+    write("s-back", b"replaced, then deleted");
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-2").unwrap().0, 4, "waiting for the new file");
+    w.conn().execute("UPDATE media_file SET missing = 1 WHERE id = 's-back'", []).unwrap();
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-2"), Some((3, mix(&[(200.0, -9.0), (100.0, -10.0), (300.0, -16.0)]), 0.9)));
+    let broken = write("s-a2", b"no sound in it");
+    worker.reconcile().await.unwrap();
+    w.ledger.mark_loudness_failed("s-a2", &broken, 3, 0, true, "decode error").unwrap();
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-2"), Some((2, mix(&[(200.0, -9.0), (100.0, -10.0)]), 0.9)));
+    // what an earlier version left wrong is put right: a wrong value, a missing one, one of an album that is no more
+    let ledger = Connection::open(w.database.with_file_name("sonus-renditions.db")).unwrap();
+    ledger
+        .execute_batch("UPDATE sonus_album_loudness SET lufs = -30.0, track_count = 9; INSERT INTO sonus_album_loudness VALUES ('al-gone', -1.0, 1.0, 1, 0);")
+        .unwrap();
+    worker.reconcile().await.unwrap();
+    assert_eq!((album("al-2").unwrap().0, album("al-gone")), (2, None));
+    ledger.execute_batch("DELETE FROM sonus_album_loudness;").unwrap();
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-2"), Some((2, mix(&[(200.0, -9.0), (100.0, -10.0)]), 0.9)));
+    // everything gone (a disk not mounted) and back
+    w.conn().execute("UPDATE media_file SET missing = 1", []).unwrap();
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-2"), None);
+    w.conn().execute("UPDATE media_file SET missing = 0 WHERE id IN ('s-b1', 's-a1')", []).unwrap();
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-2"), Some((2, mix(&[(200.0, -9.0), (100.0, -10.0)]), 0.9)));
     // settled: the next reconcile writes nothing
     let settled = w.ledger.get_album_loudness("al-2").unwrap().unwrap().updated_at;
     *w.clock.lock().unwrap() += chrono::Duration::seconds(900);
