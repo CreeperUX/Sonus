@@ -586,7 +586,11 @@ A smart playlist's rules (`playlist.rules`) come from a user or from a `.nsp` fi
 
 - **Names** in a rule (field, operator, sort key) are looked up in tables of this server; what is written into the query is
   the table's own text, never the rule's. Tag names come from the scanner's configuration and are quoted.
-- **Values** are parameters of the query. Rules are nested at most 50 deep; one tag's conditions are looked up in batches of 350.
+- **Values** are parameters of the query.
+- **Cost**: at most 5,000 rules, nested at most 50 deep. The songs are looked up on a connection that only reads, so nobody
+  waits for it, and stopped after 10 seconds for all of a read's playlists together (at most 100); a playlist that took
+  longer is left alone for 10 minutes. Two reads fill playlists at once. Writing the songs down is a short transaction per
+  playlist, which waits 2 seconds for the lock at most, and not at all for rules that cannot be followed.
 - **Whose eyes**: the query runs for the playlist's owner: their stars and plays, their libraries, and of other playlists
   only their own and public ones. Only the owner's read fills it; others see what that left.
 

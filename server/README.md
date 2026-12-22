@@ -446,11 +446,12 @@ whole library. Never the song itself, nor a song whose file is gone.
 `src/library/smart.rs` (3.7 there). A smart playlist's songs are picked by rules (`playlist.rules`, the format of `.nsp`
 files). When its owner reads it and its songs are older than `SmartPlaylistRefreshDelay` (or the delay the rules set), the
 rules are turned into a query, the way Navidrome does it, and the songs, their number and length written anew, the smart
-playlists the rules name first; for anybody else it stays as it was last filled. All of it is one transaction. Which fields
-and rules there are comes from fixed tables and the scanner's tag names; values are only ever parameters of the query.
+playlists the rules name first; for anybody else it stays as it was last filled. Which fields and rules there are comes from
+fixed tables and the scanner's tag names; values are only ever parameters of the query.
 
-One thing differs on purpose: rules that cannot be followed (a field that does not exist) leave the songs as they were, and
-the log says why; Navidrome empties the playlist first. `tools/contract/smart-playlists.mjs` compares the two servers over
+Two things differ on purpose. Rules that cannot be followed (a field that does not exist) leave the songs as they were, and
+the log says why; Navidrome empties the playlist first. And the songs are looked up before anything is written, for ten
+seconds at most, so that no other writer waits for somebody's rules; what takes longer keeps its songs, too. `tools/contract/smart-playlists.mjs` compares the two servers over
 a few thousand rules.
 
 ### What still goes to Navidrome, counted

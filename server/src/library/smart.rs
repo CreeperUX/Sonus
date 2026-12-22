@@ -7,11 +7,13 @@
 //! Which fields and operators there are is decided by the tables below and the server's own tag names; a rule's values only
 //! ever reach the database as parameters.
 //!
-//! Unlike Navidrome's, a playlist whose rules cannot be turned into a query keeps the songs it had: Navidrome empties it
-//! first and finds out afterwards.
+//! Two things differ from Navidrome on purpose. A playlist whose rules cannot be followed keeps the songs it had: Navidrome
+//! empties it first and finds out afterwards. And the songs are looked up before anything is written, within a time: other
+//! writers do not wait for somebody's rules.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, params_from_iter};
@@ -20,7 +22,7 @@ use tracing::{debug, warn};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::config::LibraryOptions;
-use crate::db::Db;
+use crate::db::{Db, DbError};
 use crate::gotime;
 use crate::scanner::criteria::{Criteria, Expression, to_bool};
 use crate::scanner::mappings::{TagMappings, TagType};
@@ -204,6 +206,11 @@ impl Fields {
 
 // ---------------------------------------------------------------- rules to a query
 
+/// How deep groups may be nested, and how many rules there may be: SQLite bounds an expression's depth, and so does this
+/// server's stack.
+const MAX_DEPTH: usize = 50;
+const MAX_RULES: usize = 5000;
+
 /// Err: why rules cannot be turned into a query, in words for whoever wrote them.
 type Built<T> = Result<T, String>;
 
@@ -368,26 +375,37 @@ fn finish(part: Part) -> Cond {
 struct Rules<'a> {
     fields: &'a Fields,
     viewer: &'a Viewer,
+    /// Playlists that count as empty: the ones being filled.
+    empty: &'a [&'a str],
+    /// How many rules there were so far.
+    count: usize,
     /// The joins the conditions need.
     joins: HashSet<Join>,
 }
 
 impl Rules<'_> {
     /// `exprSQL`.
-    fn part(&mut self, rule: &Expression) -> Built<Part> {
+    fn part(&mut self, rule: &Expression, depth: usize) -> Built<Part> {
+        if depth > MAX_DEPTH {
+            return Err(format!("groups are nested more than {MAX_DEPTH} deep"));
+        }
         let (op, values) = match rule {
             Expression::All(list) => {
-                let parts = list.iter().map(|rule| self.part(rule)).collect::<Built<Vec<_>>>()?;
+                let parts = list.iter().map(|rule| self.part(rule, depth + 1)).collect::<Built<Vec<_>>>()?;
                 let conds = merge(parts, true);
                 return Ok(Part::Plain(if conds.is_empty() { Cond::new("(1=1)", Vec::new()) } else { Cond::and(conds) }));
             }
             Expression::Any(list) => {
-                let parts = list.iter().map(|rule| self.part(rule)).collect::<Built<Vec<_>>>()?;
+                let parts = list.iter().map(|rule| self.part(rule, depth + 1)).collect::<Built<Vec<_>>>()?;
                 let conds = merge(parts, false);
                 return Ok(Part::Plain(if conds.is_empty() { Cond::new("(1=0)", Vec::new()) } else { Cond::or(conds) }));
             }
             Expression::Op(op, values) => (*op, values),
         };
+        self.count += 1;
+        if self.count > MAX_RULES {
+            return Err(format!("there are more than {MAX_RULES} rules"));
+        }
         match op {
             "is" => self.compare(values, Compare::Is),
             "isNot" => self.compare(values, Compare::IsNot),
@@ -489,6 +507,10 @@ impl Rules<'_> {
         let mut conds = vec![which];
         if !self.viewer.is_admin {
             conds.push(Cond::or(vec![Cond::eq("playlist.public", Sql::Integer(1)), Cond::eq("playlist.owner_id", Sql::Text(self.viewer.id.clone()))]));
+        }
+        if !self.empty.is_empty() {
+            let empty = self.empty.iter().map(|id| Sql::Text(id.to_string())).collect::<Vec<_>>();
+            conds.push(Cond::new(format!("pl.playlist_id NOT IN ({})", vec!["?"; empty.len()].join(",")), empty));
         }
         let which = Cond::and(conds);
         let not = if negate { "NOT " } else { "" };
@@ -602,10 +624,10 @@ struct Query {
     order_by: String,
 }
 
-/// Turns rules into a query. Nothing is asked of the database.
-fn build(criteria: &Criteria, fields: &Fields, viewer: &Viewer) -> Built<Query> {
-    let mut rules = Rules { fields, viewer, joins: HashSet::new() };
-    let mut filter = finish(rules.part(&criteria.expression)?);
+/// Turns rules into a query. Nothing is asked of the database. `empty`: playlists that count as empty.
+fn build(criteria: &Criteria, fields: &Fields, viewer: &Viewer, empty: &[&str]) -> Built<Query> {
+    let mut rules = Rules { fields, viewer, empty, count: 0, joins: HashSet::new() };
+    let mut filter = finish(rules.part(&criteria.expression, 1)?);
     if let Some(library) = viewer.library_filter("media_file") {
         filter = Cond { sql: format!("{} AND {}", library.sql, filter.sql), args: library.args.into_iter().chain(filter.args).collect() };
     }
@@ -712,69 +734,233 @@ fn is_due(playlist: &Playlist, criteria: &Criteria, options: &LibraryOptions, vi
     }
 }
 
-/// Fills a smart playlist anew when that is due, before its owner reads it, the smart playlists its rules name first. In
-/// one transaction: when it fails, every playlist keeps the songs it had. Blocking.
-pub fn refresh_when_due(db: &Db, options: &LibraryOptions, fields: &Fields, user_id: &str, id: &str) {
-    // looked at first without the write lock, which most reads then never need
-    let due = db.read_blocking(|conn| {
-        let Some(viewer) = Viewer::load(conn, user_id)? else { return Ok(false) };
-        let found = catalog::playlists(conn, &viewer, options, Some(id), None).unwrap_or_default();
-        Ok(found.first().is_some_and(|p| !p.rules.is_empty() && rules_of(p).is_ok_and(|criteria| is_due(p, &criteria, options, &viewer))))
-    });
-    if !matches!(due, Ok(true)) {
-        return;
-    }
-    let filled = db.write_blocking(|tx| {
-        let Some(viewer) = Viewer::load(tx, user_id)? else { return Ok(()) };
-        refresh(tx, options, fields, &viewer, id, &mut HashSet::new()).map_err(|e| match e {
-            QueryError::Sqlite(e) => e,
-            QueryError::Unreadable(what) => rusqlite::Error::ToSqlConversionFailure(what.into()),
-        })
-    });
-    if let Err(e) = filled {
-        warn!(playlist = id, error = %e, "a smart playlist could not be filled anew: it keeps the songs it had");
+/// How many playlists one read fills at most, the ones its rules name included; the rest are taken as they are.
+const MAX_PLAYLISTS: usize = 100;
+/// How long the songs of one read's playlists may take to look up.
+const FILL_TIME: Duration = Duration::from_secs(10);
+/// How long a playlist that took too long is left alone.
+const REST: Duration = Duration::from_secs(10 * 60);
+/// How long a filled playlist waits for the database to be written down; then it keeps the songs it had.
+const WRITE_WAIT: Duration = Duration::from_secs(2);
+/// How many reads fill playlists at once.
+const TURNS: usize = 2;
+/// How many playlists are remembered at most, to rest or for what was said of them.
+const REMEMBERED: usize = 1000;
+
+/// Fills smart playlists anew when their owners read them.
+///
+/// The songs are looked up first, without holding anybody up, and then written down in a short transaction of their own per
+/// playlist, provided nobody changed or filled it meanwhile. Looking them up is bounded in time: rules may ask for a lot.
+pub struct Fills {
+    /// `FILL_TIME`; another in tests.
+    time: Duration,
+    turns: tokio::sync::Semaphore,
+    /// The playlists that took too long, until when they are left alone.
+    rests: Mutex<HashMap<String, Instant>>,
+    /// The rules that cannot be followed, by playlist: said once each.
+    said: Mutex<HashMap<String, String>>,
+}
+
+impl Default for Fills {
+    fn default() -> Self {
+        Fills { time: FILL_TIME, turns: tokio::sync::Semaphore::new(TURNS), rests: Mutex::default(), said: Mutex::default() }
     }
 }
 
-/// `refreshSmartPlaylistTree`.
-fn refresh(conn: &Connection, options: &LibraryOptions, fields: &Fields, viewer: &Viewer, id: &str, visited: &mut HashSet<String>) -> QueryResult<()> {
-    if !visited.insert(id.to_string()) {
-        return Ok(());
+/// Puts an entry into one of the maps above, which start over when they are full.
+fn remember<T>(map: &Mutex<HashMap<String, T>>, id: &str, what: T) {
+    let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= REMEMBERED {
+        map.clear();
     }
-    let found = catalog::playlists(conn, viewer, options, Some(id), None)?;
-    let Some(playlist) = found.first().filter(|playlist| !playlist.rules.is_empty()) else { return Ok(()) };
-    let criteria = match rules_of(playlist) {
-        Ok(criteria) if is_due(playlist, &criteria, options, viewer) => criteria,
-        _ => return Ok(()),
-    };
-    let query = match build(&criteria, fields, viewer) {
-        Ok(query) => query,
-        Err(why) => {
-            warn!(playlist = id, why, "a smart playlist's rules cannot be followed: it keeps the songs it had");
-            return Ok(());
+    map.insert(id.to_string(), what);
+}
+
+/// One read's work.
+struct Filling<'a> {
+    db: &'a Db,
+    options: &'a LibraryOptions,
+    fields: &'a Fields,
+    viewer: Viewer,
+    fills: &'a Fills,
+    /// When looking up has to be over.
+    until: Instant,
+}
+
+/// A playlist being filled: what its row said, and the playlists its rules name, which come first.
+struct Open {
+    id: String,
+    rules: String,
+    evaluated_at: String,
+    criteria: Criteria,
+    query: Query,
+    named: std::vec::IntoIter<String>,
+}
+
+impl Fills {
+    /// Before the owner of a smart playlist reads it: its songs looked up anew, when that is due, those of the smart
+    /// playlists its rules name first. Whatever goes wrong, a playlist keeps the songs it had.
+    pub async fn when_due(self: &Arc<Self>, db: &Arc<Db>, options: &Arc<LibraryOptions>, fields: &Arc<Fields>, user_id: &str, id: &str) {
+        let run = |fill: bool| {
+            let (fills, db, options, fields, user_id, id) = (self.clone(), db.clone(), options.clone(), fields.clone(), user_id.to_string(), id.to_string());
+            tokio::task::spawn_blocking(move || {
+                let viewer = match db.read_blocking(|conn| Viewer::load(conn, &user_id)) {
+                    Ok(Some(viewer)) => viewer,
+                    _ => return false,
+                };
+                let filling = Filling { db: &db, options: &options, fields: &fields, viewer, fills: &fills, until: Instant::now() + fills.time };
+                if fill {
+                    filling.fill(&id);
+                }
+                !fill && matches!(filling.open(&id, &[]), Ok(Some(_)))
+            })
+        };
+        // most reads find nothing to do, and need no turn
+        if !run(false).await.unwrap_or(false) {
+            return;
         }
-    };
-    conn.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", [id])?;
-    for child in children(conn, viewer, &criteria)? {
-        refresh(conn, options, fields, viewer, &child, visited)?;
+        let Ok(Ok(_turn)) = tokio::time::timeout(FILL_TIME, self.turns.acquire()).await else { return };
+        let _ = run(true).await;
     }
-    let limit = limit(conn, &criteria, &query)?;
-    let mut sql = format!(
-        "INSERT INTO playlist_tracks (id, playlist_id, media_file_id) \
-         SELECT row_number() over (order by {order}) as id, ? as playlist_id, media_file.id as media_file_id {from} WHERE {filter} ORDER BY {order}",
-        order = query.order_by,
-        from = query.from.sql,
-        filter = query.filter.sql
-    );
-    if limit > 0 {
-        sql.push_str(&format!(" LIMIT {limit} OFFSET {}", criteria.offset.max(0)));
+
+    fn rests(&self, id: &str) -> bool {
+        self.rests.lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|until| Instant::now() < *until)
     }
-    let args = std::iter::once(Sql::Text(id.to_string())).chain(query.from.args).chain(query.filter.args);
-    let songs = conn.prepare(&sql)?.execute(params_from_iter(args))?;
-    refresh_counters(conn, id)?;
-    conn.execute("UPDATE playlist SET evaluated_at = updated_at WHERE id = ?1", [id])?;
-    debug!(playlist = id, songs, "filled a smart playlist anew");
-    Ok(())
+}
+
+/// A row that cannot be read, among SQLite's errors.
+fn sqlite(e: QueryError) -> rusqlite::Error {
+    match e {
+        QueryError::Sqlite(e) => e,
+        QueryError::Unreadable(what) => rusqlite::Error::ToSqlConversionFailure(what.into()),
+    }
+}
+
+impl Filling<'_> {
+    /// `refreshSmartPlaylistTree`, without calling itself: a chain of playlists may be long.
+    fn fill(&self, id: &str) {
+        let mut seen = HashSet::from([id.to_string()]);
+        let mut open: Vec<Open> = Vec::new();
+        let mut next = Some(id.to_string());
+        loop {
+            if let Some(id) = next.take() {
+                let above: Vec<String> = open.iter().map(|playlist| playlist.id.clone()).collect();
+                match self.open(&id, &above) {
+                    Ok(Some(playlist)) => open.push(playlist),
+                    Ok(None) => {}
+                    Err(e) => warn!(playlist = id, error = %e, "a smart playlist could not be read"),
+                }
+            }
+            let Some(playlist) = open.last_mut() else { return };
+            if let Some(named) = playlist.named.next() {
+                if seen.len() < MAX_PLAYLISTS && seen.insert(named.clone()) {
+                    next = Some(named);
+                }
+                continue;
+            }
+            let playlist = open.pop().expect("the last one");
+            if let Err(e) = self.look_up(&playlist).and_then(|songs| self.write_down(&playlist, &songs)) {
+                warn!(playlist = playlist.id, error = %e, "a smart playlist could not be filled anew: it keeps the songs it had");
+                if Instant::now() >= self.until {
+                    // out of time: it, and what waits for it, not again for a while
+                    for id in open.iter().map(|above| &above.id).chain([&playlist.id]) {
+                        remember(&self.fills.rests, id, Instant::now() + REST);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A playlist whose songs are due to be looked up (`shouldRefreshSmartPlaylist`), with its query; None: it stays as it
+    /// is. `above`: the playlists being filled that led here, which hold nothing until they are filled (Navidrome has
+    /// emptied them by then).
+    fn open(&self, id: &str, above: &[String]) -> Result<Option<Open>, DbError> {
+        if self.fills.rests(id) {
+            return Ok(None);
+        }
+        self.db.read_blocking(|conn| {
+            let found = catalog::playlists(conn, &self.viewer, self.options, Some(id), None).map_err(sqlite)?;
+            let Some(playlist) = found.into_iter().next().filter(|playlist| !playlist.rules.is_empty()) else { return Ok(None) };
+            let Ok(criteria) = rules_of(&playlist) else { return Ok(None) };
+            if !is_due(&playlist, &criteria, self.options, &self.viewer) {
+                return Ok(None);
+            }
+            let empty: Vec<&str> = above.iter().map(String::as_str).chain([id]).collect();
+            let query = match build(&criteria, self.fields, &self.viewer, &empty) {
+                Ok(query) => query,
+                Err(why) => {
+                    let known = self.fills.said.lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|rules| *rules == playlist.rules);
+                    if !known {
+                        warn!(playlist = id, why, "a smart playlist's rules cannot be followed: it keeps the songs it had");
+                        remember(&self.fills.said, id, playlist.rules);
+                    }
+                    return Ok(None);
+                }
+            };
+            let named = children(conn, &self.viewer, &criteria).map_err(sqlite)?.into_iter();
+            Ok(Some(Open { id: playlist.id, rules: playlist.rules, evaluated_at: playlist.evaluated_at, criteria, query, named }))
+        })
+    }
+
+    /// The songs the rules pick, each with its place, looked up without the write lock and within the time there is.
+    fn look_up(&self, playlist: &Open) -> Result<Vec<(i64, String)>, DbError> {
+        let (query, criteria) = (&playlist.query, &playlist.criteria);
+        self.db.read_blocking(|conn| {
+            within(conn, self.until, || {
+                let limit = limit(conn, criteria, query)?;
+                let mut sql = format!(
+                    "SELECT row_number() over (order by {order}) as id, media_file.id as media_file_id {from} WHERE {filter} ORDER BY {order}",
+                    order = query.order_by,
+                    from = query.from.sql,
+                    filter = query.filter.sql
+                );
+                if limit > 0 {
+                    sql.push_str(&format!(" LIMIT {limit} OFFSET {}", criteria.offset.max(0)));
+                }
+                let args = query.from.args.iter().chain(&query.filter.args);
+                conn.prepare(&sql)?.query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+            })
+        })
+    }
+
+    /// Writes a playlist's songs down, with their number and length and the time. Nothing, when the playlist was changed or
+    /// filled since it was read.
+    fn write_down(&self, playlist: &Open, songs: &[(i64, String)]) -> Result<(), DbError> {
+        self.db.write_blocking_within(WRITE_WAIT, |tx| {
+            let now = catalog::playlists(tx, &self.viewer, self.options, Some(&playlist.id), None).map_err(sqlite)?;
+            if !now.first().is_some_and(|now| now.rules == playlist.rules && now.evaluated_at == playlist.evaluated_at && now.owner_id == self.viewer.id) {
+                return Ok(());
+            }
+            tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", [&playlist.id])?;
+            let mut insert = tx.prepare("INSERT INTO playlist_tracks (id, playlist_id, media_file_id) VALUES (?1, ?2, ?3)")?;
+            for (place, song) in songs {
+                insert.execute((place, &playlist.id, song))?;
+            }
+            refresh_counters(tx, &playlist.id).map_err(sqlite)?;
+            tx.execute("UPDATE playlist SET evaluated_at = updated_at WHERE id = ?1", [&playlist.id])?;
+            debug!(playlist = playlist.id, songs = songs.len(), "filled a smart playlist anew");
+            Ok(())
+        })
+    }
+}
+
+/// Runs a query that is stopped when its time is over (`SQLITE_INTERRUPT`).
+fn within<T>(conn: &Connection, until: Instant, query: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    let (stop, left) = (conn.get_interrupt_handle(), until.saturating_duration_since(Instant::now()));
+    let (over, wait) = std::sync::mpsc::channel::<()>();
+    let clock = std::thread::Builder::new().name("smart-playlist-clock".into()).spawn(move || {
+        if wait.recv_timeout(left) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            stop.interrupt();
+        }
+    });
+    // no clock, no query: nothing would end it
+    let clock = clock.map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+    let result = query();
+    // the clock is gone before the connection is used for anything else
+    drop(over);
+    let _ = clock.join();
+    result
 }
 
 /// `refreshChildPlaylists`: the playlists the rules name that the user may see.
@@ -802,7 +988,7 @@ fn children(conn: &Connection, viewer: &Viewer, criteria: &Criteria) -> QueryRes
 }
 
 /// `EffectiveLimit`: the limit set, or that part of the songs that match, at least one; 0: no limit.
-fn limit(conn: &Connection, criteria: &Criteria, query: &Query) -> QueryResult<i64> {
+fn limit(conn: &Connection, criteria: &Criteria, query: &Query) -> rusqlite::Result<i64> {
     if criteria.limit != 0 || criteria.limit_percent <= 0 {
         return Ok(criteria.limit.max(0));
     }
@@ -825,7 +1011,7 @@ mod tests {
     }
 
     fn query(rules: &str) -> Built<Query> {
-        build(&Criteria::from_json(rules)?, &fields(), &viewer(true))
+        build(&Criteria::from_json(rules)?, &fields(), &viewer(true), &[])
     }
 
     fn filter(rules: &str) -> (String, Vec<Sql>) {
@@ -861,8 +1047,9 @@ mod tests {
             "((media_file.lyrics IS NOT NULL AND media_file.lyrics <> ? AND media_file.lyrics <> ?))"
         );
         // another's private playlists are nobody else's to look into
-        let mine = build(&Criteria::from_json(r#"{"all":[{"inPlaylist":{"id":"p"}}]}"#).unwrap(), &fields(), &viewer(false)).unwrap();
+        let mine = build(&Criteria::from_json(r#"{"all":[{"inPlaylist":{"id":"p"}}]}"#).unwrap(), &fields(), &viewer(false), &["me", "above"]).unwrap();
         assert!(mine.filter.sql.contains("(playlist.public = ? OR playlist.owner_id = ?)"), "{}", mine.filter.sql);
+        assert!(mine.filter.sql.contains("pl.playlist_id NOT IN (?,?)"), "the ones being filled hold nothing: {}", mine.filter.sql);
     }
 
     #[test]
@@ -885,7 +1072,9 @@ mod tests {
             assert!(said.contains(why), "{rules}: {said}");
         }
         let deep = format!("{}{}{}", r#"{"all":["#.repeat(60), r#"{"is":{"title":"A"}}"#, "]}".repeat(60));
-        assert!(query(&deep).is_err(), "no deeper than SQLite and the stack bear");
+        assert!(query(&deep).map(|q| q.filter.sql).expect_err("deep").contains("50 deep"), "no deeper than SQLite and the stack bear");
+        let many = format!(r#"{{"any":[{}]}}"#, vec![r#"{"is":{"title":"A"}}"#; 5001].join(","));
+        assert!(query(&many).map(|q| q.filter.sql).expect_err("many").contains("5000 rules"));
     }
 
     #[test]
@@ -927,5 +1116,137 @@ mod tests {
         assert_eq!(slashes(resolve_path("/music//a/../b.nsp", "/x/y.nsp")), "/music/b.nsp");
         assert_eq!(slashes(resolve_path("../../../b.nsp", "/x/y.nsp")), "/b.nsp");
         assert_eq!(slashes(resolve_path("b.nsp", "")), "b.nsp", "made here, it has no folder");
+    }
+
+    /// A library made for the test: `songs` songs by one artist, and the user "me".
+    struct Library {
+        dir: std::path::PathBuf,
+        db: Arc<Db>,
+        options: Arc<LibraryOptions>,
+        fields: Arc<Fields>,
+    }
+
+    impl Library {
+        fn new(songs: usize) -> Library {
+            let dir = std::env::temp_dir().join(format!("sonus-smart-{}", crate::id::random_hex(8).unwrap()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("navidrome.db");
+            crate::schema::create(&file, "/music").unwrap();
+            let db = Db::open(&file).unwrap();
+            db.write_blocking(|tx| {
+                tx.execute(
+                    "INSERT INTO user (id, user_name, name, email, password, is_admin, created_at, updated_at) VALUES ('me', 'me', 'me', '', '', 1, '', '')",
+                    [],
+                )?;
+                let mut add =
+                    tx.prepare("INSERT INTO media_file (id, title, path, suffix, duration, library_id, tags) VALUES (?1, ?1, ?1, 'mp3', 60, 1, ?2)")?;
+                for i in 0..songs {
+                    add.execute((format!("song-{i:05}"), r#"{"genre":[{"id":"g","value":"Rock"}]}"#))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            Library { dir, db, options: Arc::default(), fields: Arc::new(fields()) }
+        }
+
+        fn playlist(&self, id: &str, rules: &str) {
+            self.db.write_blocking(|tx| tx.execute("INSERT INTO playlist (id, name, owner_id, rules) VALUES (?1, ?1, 'me', ?2)", (id, rules))).unwrap();
+        }
+
+        async fn read(&self, fills: &Arc<Fills>, id: &str) -> Vec<String> {
+            fills.when_due(&self.db, &self.options, &self.fields, "me", id).await;
+            let songs = self.db.read_blocking(|conn| {
+                conn.prepare("SELECT media_file_id FROM playlist_tracks WHERE playlist_id = ?1 ORDER BY id")?.query_map([id], |r| r.get(0))?.collect()
+            });
+            songs.unwrap()
+        }
+    }
+
+    impl Drop for Library {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_chain_of_playlists_ends() {
+        let library = Library::new(3);
+        library
+            .db
+            .write_blocking(|tx| {
+                let mut add = tx.prepare("INSERT INTO playlist (id, name, owner_id, rules) VALUES (?1, ?1, 'me', ?2)")?;
+                for i in 0..5000 {
+                    add.execute((format!("p{i}"), format!(r#"{{"any":[{{"inPlaylist":{{"id":"p{}"}}}},{{"is":{{"title":"song-00001"}}}}]}}"#, i + 1)))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(library.read(&Arc::default(), "p0").await, ["song-00001"]);
+        let filled: i64 =
+            library.db.read_blocking(|conn| conn.query_row("SELECT count(*) FROM playlist WHERE evaluated_at IS NOT NULL", [], |r| r.get(0))).unwrap();
+        assert_eq!(filled, MAX_PLAYLISTS as i64);
+    }
+
+    #[tokio::test]
+    async fn rules_that_take_too_long_are_stopped_and_left_alone_for_a_while() {
+        let library = Library::new(2000);
+        library.playlist("quick", r#"{"all":[{"is":{"title":"song-00007"}}]}"#);
+        library.playlist("slow", &format!(r#"{{"all":[{{"inPlaylist":{{"id":"quick"}}}},{}]}}"#, vec![r#"{"contains":{"genre":""}}"#; 800].join(",")));
+        library.playlist(
+            "slower",
+            &format!(r#"{{"any":[{{"inPlaylist":{{"id":"slow"}}}},{{"all":[{}]}}]}}"#, vec![r#"{"contains":{"genre":""}}"#; 800].join(",")),
+        );
+        library
+            .db
+            .write_blocking(|tx| tx.execute("INSERT INTO playlist_tracks (id, playlist_id, media_file_id) VALUES (1, 'slower', 'song-00001')", []))
+            .unwrap();
+        let fills = Arc::new(Fills { time: Duration::from_millis(300), ..Fills::default() });
+        let started = Instant::now();
+        assert_eq!(library.read(&fills, "slower").await, ["song-00001"], "the songs it had");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(fills.rests("slower"));
+        // nobody waits for it again meanwhile, and what took no time is done
+        let started = Instant::now();
+        library.read(&fills, "slower").await;
+        assert!(started.elapsed() < Duration::from_millis(250), "{:?}", started.elapsed());
+        assert_eq!(library.read(&fills, "quick").await, ["song-00007"]);
+    }
+
+    #[tokio::test]
+    async fn a_playlist_does_not_wait_long_for_other_writers() {
+        let library = Library::new(3);
+        library.playlist("mine", r#"{"all":[{"is":{"filetype":"mp3"}}],"sort":"title"}"#);
+        library.playlist("wrong", r#"{"all":[{"is":{"nonsense":1}}]}"#);
+        let other = Connection::open(library.db.path()).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let fills: Arc<Fills> = Arc::default();
+        let started = Instant::now();
+        assert!(library.read(&fills, "mine").await.is_empty(), "not filled yet");
+        assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+        // rules that cannot be followed ask for no lock at all
+        let started = Instant::now();
+        library.read(&fills, "wrong").await;
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(library.read(&fills, "mine").await.len(), 3);
+    }
+
+    #[test]
+    fn a_playlist_changed_meanwhile_is_left_alone() {
+        let library = Library::new(3);
+        library.playlist("mine", r#"{"all":[{"is":{"filetype":"mp3"}}],"sort":"title"}"#);
+        let fills = Fills::default();
+        let viewer = library.db.read_blocking(|conn| Viewer::load(conn, "me")).unwrap().unwrap();
+        let filling = Filling { db: &library.db, options: &library.options, fields: &library.fields, viewer, fills: &fills, until: Instant::now() + FILL_TIME };
+        let playlist = filling.open("mine", &[]).unwrap().unwrap();
+        let songs = filling.look_up(&playlist).unwrap();
+        assert_eq!(songs.len(), 3);
+        library.db.write_blocking(|tx| tx.execute(r#"UPDATE playlist SET rules = '{"all":[{"is":{"title":"song-00001"}}]}' WHERE id = 'mine'"#, [])).unwrap();
+        filling.write_down(&playlist, &songs).unwrap();
+        let rows =
+            |library: &Library| library.db.read_blocking(|conn| conn.query_row("SELECT count(*) FROM playlist_tracks", [], |r| r.get::<_, i64>(0))).unwrap();
+        assert_eq!(rows(&library), 0, "the songs of the old rules are nobody's");
+        filling.fill("mine");
+        assert_eq!(rows(&library), 1);
     }
 }

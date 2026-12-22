@@ -163,6 +163,7 @@ pub struct Library {
     asking: std::sync::OnceLock<Arc<artistinfo::Asking>>,
     /// What the rules of smart playlists may name; until it is given (`set_tags`): Navidrome's default tags.
     fields: std::sync::OnceLock<Arc<smart::Fields>>,
+    fills: Arc<smart::Fills>,
 }
 
 /// The parameter a client sends when it follows a redirect to the R2 mirror (and falls back to `0` when that fails).
@@ -318,6 +319,7 @@ impl Library {
             session_signer: std::sync::OnceLock::new(),
             asking: std::sync::OnceLock::new(),
             fields: std::sync::OnceLock::new(),
+            fills: Arc::default(),
         }
     }
 
@@ -543,8 +545,7 @@ impl Library {
         }
         // a smart playlist is filled anew first, when that is due
         if let (true, Ok(id)) = (method == "getPlaylist", std::str::from_utf8(params.get("id"))) {
-            let (db, options, fields, user_id, id) = (self.db.clone(), self.options.clone(), self.fields(), user.user_id.clone(), id.to_string());
-            let _ = tokio::task::spawn_blocking(move || smart::refresh_when_due(&db, &options, &fields, &user_id, &id)).await;
+            self.fills.when_due(&self.db, &self.options, &self.fields(), &user.user_id, id).await;
         }
         let report_real_path = player.as_ref().is_some_and(|player| player.report_real_path);
         let if_none_match = headers.get(header::IF_NONE_MATCH).and_then(|value| value.to_str().ok()).map(str::to_string);

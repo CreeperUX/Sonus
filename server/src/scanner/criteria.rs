@@ -187,25 +187,11 @@ const OPERATORS: &[(&str, &str)] = &[
 /// `fields.go`: the fields `normalizeBoolFields` turns into booleans (looked up lower-cased).
 const BOOLEAN_FIELDS: &[&str] = &["hascoverart", "compilation", "missing", "loved", "albumloved", "artistloved"];
 
-/// How deep `all` and `any` may be nested when rules are followed: SQLite bounds an expression's depth, and so does this
-/// server's stack.
-const MAX_DEPTH: usize = 50;
-
 impl Criteria {
     /// The rules as `playlist.rules` holds them.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        fn depth(rule: &Expression) -> usize {
-            match rule {
-                Expression::All(list) | Expression::Any(list) => 1 + list.iter().map(depth).max().unwrap_or(0),
-                Expression::Op(..) => 1,
-            }
-        }
         let ordered: Ordered = serde_json::from_str(text).map_err(|e| format!("rules that are not JSON: {e}"))?;
-        let criteria = Criteria::from_fields(ordered.0)?;
-        if depth(&criteria.expression) > MAX_DEPTH {
-            return Err(format!("rules nested more than {MAX_DEPTH} deep"));
-        }
-        Ok(criteria)
+        Criteria::from_fields(ordered.0)
     }
 
     /// `Criteria.UnmarshalJSON` over the top-level members in their order: the struct's fields matched as
