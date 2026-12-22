@@ -369,7 +369,12 @@ impl Worker {
                 ledger.all_loudness()?.into_iter().map(|r| ((r.song_id.clone(), r.version.clone()), r)).collect();
             let mut l_changes = Vec::new();
             for ((song_id, version), song) in &wanted_songs {
-                match existing_loudness.get(&(song_id.clone(), version.clone())) {
+                let row = existing_loudness.get(&(song_id.clone(), version.clone()));
+                if row.is_some_and(|row| row.album_id != song.album_id) {
+                    // the file is the same, so it is not measured again: without this it would count for its old album
+                    l_changes.push(LoudnessChange::Album { song_id: song_id.clone(), version: version.clone(), album_id: song.album_id.clone() });
+                }
+                match row {
                     None => l_changes.push(LoudnessChange::Add {
                         song_id: song_id.clone(),
                         version: version.clone(),
@@ -398,6 +403,11 @@ impl Worker {
                 }
             }
             ledger.apply_loudness(&l_changes)?;
+            // an album's loudness is that of the tracks it has now
+            let albums = ledger.refresh_album_loudness(now)?;
+            if albums > 0 {
+                info!(albums, "playback library: album loudness worked out again for the songs the albums have now");
+            }
 
             Ok((counts, wanted_songs))
         })

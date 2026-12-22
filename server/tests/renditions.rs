@@ -1229,6 +1229,112 @@ async fn low_disk_space_pauses_generation_and_album_loudness_recomputes() {
 }
 
 #[tokio::test]
+async fn songs_that_change_album_take_their_loudness_along() {
+    let w = World::new(true).await;
+    let worker = w.worker(PathBuf::from("nonexistent-ffmpeg"));
+    let mut versions = std::collections::HashMap::new();
+    for (id, duration) in [("s-a1", 100.0), ("s-a2", 300.0), ("s-b1", 200.0), ("s-late", 50.0), ("s-back", 80.0)] {
+        let stamp = w.add_song(id, &format!("m/{id}.mp3"), "mp3", "mp3", 44100, 0, 320, duration, id.as_bytes());
+        w.seed_ready_rendition(id, &stamp.version(), Tier::High, 48000, 0, 480_000, b"ogg-high");
+        w.seed_ready_rendition(id, &stamp.version(), Tier::Normal, 48000, 0, 480_000, b"ogg-normal");
+        versions.insert(id, stamp.version());
+    }
+    let to_album = |ids: &str, album: &str| w.conn().execute(&format!("UPDATE media_file SET album_id = '{album}' WHERE id IN ({ids})"), []).unwrap();
+    let album = |id: &str| w.ledger.get_album_loudness(id).unwrap().map(|a| (a.track_count, (a.lufs * 100.0).round() / 100.0, a.peak));
+    let measure = |id: &str, album: &str, lufs: f64, peak: f64| w.ledger.record_track_loudness(id, &versions[id], album, lufs, peak, 1_700_000_000).unwrap();
+    // energy, weighted by duration, as the ledger combines it
+    let mix = |tracks: &[(f64, f64)]| {
+        let (energy, weight) = tracks.iter().fold((0.0, 0.0), |(e, w), (duration, lufs)| (e + 10f64.powf(lufs / 10.0) * duration, w + duration));
+        (10.0 * (energy / weight).log10() * 100.0).round() / 100.0
+    };
+    to_album("'s-b1'", "al-2");
+    worker.reconcile().await.unwrap();
+    measure("s-a1", "al-1", -10.0, 0.9);
+    measure("s-a2", "al-1", -16.0, 0.8);
+    measure("s-back", "al-1", -20.0, 0.5);
+    measure("s-b1", "al-2", -12.0, 0.7);
+    assert_eq!(album("al-1"), Some((3, mix(&[(100.0, -10.0), (300.0, -16.0), (80.0, -20.0)]), 0.9)));
+
+    // a full scan joins the two albums, one song (not measured yet) with them; the files are the same
+    to_album("'s-a1', 's-late'", "al-2");
+    let counts = worker.reconcile().await.unwrap();
+    assert_eq!((counts.added, counts.gone), (0, 0), "nothing is made again");
+    assert_eq!(album("al-1"), Some((2, mix(&[(300.0, -16.0), (80.0, -20.0)]), 0.8)), "the album it left");
+    assert_eq!(album("al-2"), Some((1, -12.0, 0.7)), "the album it joined waits for the song not measured yet");
+    measure("s-late", "al-2", -8.0, 0.95);
+    assert_eq!(album("al-2"), Some((3, mix(&[(200.0, -12.0), (100.0, -10.0), (50.0, -8.0)]), 0.95)), "all three");
+
+    // a song gone for a while comes back in the other album; an album all songs left has no loudness
+    w.conn().execute("UPDATE media_file SET missing = 1 WHERE id = 's-back'", []).unwrap();
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-1"), Some((1, -16.0, 0.8)), "without the one that is gone");
+    w.conn().execute("UPDATE media_file SET missing = 0 WHERE id = 's-back'", []).unwrap();
+    to_album("'s-back', 's-a2'", "al-2");
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-1"), None);
+    assert_eq!(album("al-2"), Some((5, mix(&[(200.0, -12.0), (100.0, -10.0), (50.0, -8.0), (300.0, -16.0), (80.0, -20.0)]), 0.95)));
+    for id in ["s-a1", "s-a2", "s-late", "s-back"] {
+        for tier in [Tier::High, Tier::Normal] {
+            let row = w.ledger.get(id, &versions[id], tier).unwrap().unwrap();
+            assert_eq!((row.state, row.album_id.as_str()), (State::Ready, "al-2"), "{id}: not made again, and in its album");
+        }
+    }
+    // a replaced file: the album keeps its loudness until the new one is measured
+    let before = album("al-2");
+    std::fs::write(w.music.join("m/s-b1.mp3"), b"another recording").unwrap();
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-2"), before);
+    let replaced = Stamp::of(&w.music.join("m/s-b1.mp3")).unwrap().version();
+    assert_ne!(replaced, versions["s-b1"]);
+    w.ledger.record_track_loudness("s-b1", &replaced, "al-2", -9.0, 0.6, 1_700_000_000).unwrap();
+    assert_eq!(album("al-2"), Some((5, mix(&[(200.0, -9.0), (100.0, -10.0), (50.0, -8.0), (300.0, -16.0), (80.0, -20.0)]), 0.95)));
+    // tagged anew into another album, so the file is another too: the old album is without it at once
+    std::fs::write(w.music.join("m/s-late.mp3"), b"the same song, other tags").unwrap();
+    to_album("'s-late'", "al-3");
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-2"), Some((4, mix(&[(200.0, -9.0), (100.0, -10.0), (300.0, -16.0), (80.0, -20.0)]), 0.9)));
+    assert_eq!(album("al-3"), None, "not measured yet");
+    // a replaced file that is gone before it was measured, or that cannot be measured: its old version counts no more
+    let write = |id: &str, bytes: &[u8]| {
+        std::fs::write(w.music.join(format!("m/{id}.mp3")), bytes).unwrap();
+        Stamp::of(&w.music.join(format!("m/{id}.mp3"))).unwrap().version()
+    };
+    write("s-back", b"replaced, then deleted");
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-2").unwrap().0, 4, "waiting for the new file");
+    w.conn().execute("UPDATE media_file SET missing = 1 WHERE id = 's-back'", []).unwrap();
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-2"), Some((3, mix(&[(200.0, -9.0), (100.0, -10.0), (300.0, -16.0)]), 0.9)));
+    let broken = write("s-a2", b"no sound in it");
+    worker.reconcile().await.unwrap();
+    w.ledger.mark_loudness_failed("s-a2", &broken, 3, 0, true, "decode error").unwrap();
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-2"), Some((2, mix(&[(200.0, -9.0), (100.0, -10.0)]), 0.9)));
+    // what an earlier version left wrong is put right: a wrong value, a missing one, one of an album that is no more
+    let ledger = Connection::open(w.database.with_file_name("sonus-renditions.db")).unwrap();
+    ledger
+        .execute_batch("UPDATE sonus_album_loudness SET lufs = -30.0, track_count = 9; INSERT INTO sonus_album_loudness VALUES ('al-gone', -1.0, 1.0, 1, 0);")
+        .unwrap();
+    worker.reconcile().await.unwrap();
+    assert_eq!((album("al-2").unwrap().0, album("al-gone")), (2, None));
+    ledger.execute_batch("DELETE FROM sonus_album_loudness;").unwrap();
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-2"), Some((2, mix(&[(200.0, -9.0), (100.0, -10.0)]), 0.9)));
+    // everything gone (a disk not mounted) and back
+    w.conn().execute("UPDATE media_file SET missing = 1", []).unwrap();
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-2"), None);
+    w.conn().execute("UPDATE media_file SET missing = 0 WHERE id IN ('s-b1', 's-a1')", []).unwrap();
+    worker.reconcile().await.unwrap();
+    assert_eq!(album("al-2"), Some((2, mix(&[(200.0, -9.0), (100.0, -10.0)]), 0.9)));
+    // settled: the next reconcile writes nothing
+    let settled = w.ledger.get_album_loudness("al-2").unwrap().unwrap().updated_at;
+    *w.clock.lock().unwrap() += chrono::Duration::seconds(900);
+    worker.reconcile().await.unwrap();
+    assert_eq!(w.ledger.get_album_loudness("al-2").unwrap().unwrap().updated_at, settled);
+}
+
+#[tokio::test]
 async fn real_ffmpeg_pending_fallback_honours_format_and_transcodes_lossy_tiers() {
     let Some(ffmpeg) = local_ffmpeg() else {
         eprintln!("skipping real_ffmpeg fallback test: ffmpeg binary not found");
