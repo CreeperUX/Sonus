@@ -100,28 +100,30 @@ impl Asking {
         if self.resting() {
             return;
         }
-        let mut over = {
+        let (mut over, place) = {
             let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
             match busy.get(&artist.id) {
                 // somebody else is looking at them too: the same answer serves both
-                Some(asked) => asked.clone(),
+                Some(asked) => (asked.clone(), None),
                 None if busy.len() >= WAITING => return,
                 None => {
                     let (sender, receiver) = watch::channel(());
                     busy.insert(artist.id.clone(), receiver.clone());
-                    let place = Place { asking: self.clone(), id: artist.id, _over: sender };
-                    // on its own: it goes on when the client does not wait
-                    tokio::spawn(async move {
-                        let _turn = place.asking.turn.lock().await;
-                        // (the one before may have found Deezer away)
-                        if !place.asking.resting() {
-                            place.asking.ask(&place.id, &name).await;
-                        }
-                    });
-                    receiver
+                    (receiver, Some(Place { asking: self.clone(), id: artist.id, _over: sender }))
                 }
             }
         };
+        // on its own: it goes on when the client does not wait. (Not under the lock: a runtime that is closing drops the
+        // task, and with it the place, right here.)
+        if let Some(place) = place {
+            tokio::spawn(async move {
+                let _turn = place.asking.turn.lock().await;
+                // (the one before may have found Deezer away)
+                if !place.asking.resting() {
+                    place.asking.ask(&place.id, &name).await;
+                }
+            });
+        }
         if at.is_none() {
             // nothing is ever sent: the channel closes when the asking is over
             let _ = tokio::time::timeout(FIRST_WAIT, over.changed()).await;

@@ -19,6 +19,7 @@ use hyper::{Request, StatusCode};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde_json::{Value, json};
+use tracing::info;
 
 use crate::mirror::s3::{Connector, connector, transport_reason};
 
@@ -32,8 +33,8 @@ const MAX_ANSWER: usize = 2 << 20;
 const REQUEST_TIME: Duration = Duration::from_secs(10);
 /// Between the starts of two requests.
 const PACE: Duration = Duration::from_millis(500);
-/// Deezer's "Quota limit exceeded", which comes with HTTP 200.
-const QUOTA: i64 = 4;
+/// Deezer's "Quota limit exceeded" and "Service busy", which come with HTTP 200.
+const NOT_NOW: [i64; 2] = [4, 700];
 
 /// Why there is no answer.
 #[derive(Debug, PartialEq)]
@@ -41,7 +42,7 @@ pub enum Failure {
     /// Deezer cannot be asked now: not reached, over the quota, or not answering as it does.
     Away(String),
     /// Deezer answered this one request with an error of its own.
-    Refused,
+    Refused(String),
 }
 
 fn away(why: impl Into<String>) -> Failure {
@@ -98,7 +99,10 @@ impl Deezer {
         let query = format!("q={}&order=RANKING&limit={SEARCH_LIMIT}", encode(name));
         let found = match self.ask(Request::get(format!("{}/search/artist?{query}", self.hosts.api)), Bytes::new()).await {
             Ok(found) => found,
-            Err(Failure::Refused) => return Ok(None),
+            Err(Failure::Refused(why)) => {
+                info!(why, "Deezer refused to look for an artist");
+                return Ok(None);
+            }
             Err(Failure::Away(why)) => return Err(why),
         };
         let found = found.get("data").and_then(Value::as_array).ok_or("an artist search without a list")?;
@@ -107,7 +111,8 @@ impl Deezer {
             match self.biography_in(id, language).await {
                 Ok(Some(text)) => return Ok(Some(text)),
                 // none in this language, or an error about this artist: the next
-                Ok(None) | Err(Failure::Refused) => {}
+                Ok(None) => {}
+                Err(Failure::Refused(why)) => info!(why, "Deezer refused an artist's biography"),
                 Err(Failure::Away(why)) => return Err(why),
             }
         }
@@ -127,7 +132,7 @@ impl Deezer {
             .header(AUTHORIZATION, format!("Bearer {token}"));
         let answer = self.ask(request, Bytes::from(body.to_string())).await?;
         if answer.get("errors").and_then(Value::as_array).is_some_and(|errors| !errors.is_empty()) {
-            return Err(Failure::Refused);
+            return Err(Failure::Refused("the biography was answered with an error".into()));
         }
         let full = answer.pointer("/data/artist/bio/full").and_then(Value::as_str).unwrap_or("");
         Ok(Some(plain_text(full)).filter(|text| !text.is_empty()))
@@ -142,7 +147,9 @@ impl Deezer {
             }
         }
         let answer = self.ask(Request::get(format!("{}/login/anonymous?jo=p&rto=c", self.hosts.auth)).header(ACCEPT, "application/json"), Bytes::new()).await;
-        let answer = answer.map_err(|e| if e == Failure::Refused { away("Deezer refused a token") } else { e })?;
+        let answer = answer.map_err(|e| match e {
+            Failure::Refused(why) | Failure::Away(why) => away(format!("no token: {why}")),
+        })?;
         let token = answer.get("jwt").and_then(Value::as_str).filter(|jwt| !jwt.is_empty()).ok_or_else(|| away("Deezer gave no token"))?;
         let ends = expiry(token).filter(|ends| *ends > now + 60).ok_or_else(|| away("Deezer gave a token without a time, or one that is over"))?;
         *self.token.lock().expect("the token's lock") = Some((token.to_string(), ends));
@@ -167,10 +174,14 @@ impl Deezer {
         let json: Option<Value> = serde_json::from_slice(&bytes).ok();
         // before the status: a request over the quota is answered 200, and would read as "nothing found"
         if let Some(code) = json.as_ref().and_then(|json| json.pointer("/error/code")).and_then(Value::as_i64) {
-            return Err(if code == QUOTA { away("Deezer's quota is used up for now") } else { Failure::Refused });
+            let why = format!("Deezer's error {code}");
+            return Err(if NOT_NOW.contains(&code) { Failure::Away(why) } else { Failure::Refused(why) });
         }
         if status != StatusCode::OK {
-            return Err(away(format!("HTTP {status}")));
+            // about this one request, not about Deezer
+            let refused = [StatusCode::BAD_REQUEST, StatusCode::NOT_FOUND, StatusCode::URI_TOO_LONG].contains(&status);
+            let why = format!("HTTP {status}");
+            return Err(if refused { Failure::Refused(why) } else { Failure::Away(why) });
         }
         json.ok_or_else(|| away("an answer that is not JSON"))
     }
