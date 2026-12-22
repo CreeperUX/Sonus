@@ -896,7 +896,9 @@ impl Filling<'_> {
                 continue;
             };
             if let Some(named) = playlist.named.next() {
-                if waiting.contains(&named) {
+                // (one still open further up may turn out to need it, too)
+                let further_up = || open[..open.len() - 1].iter().any(|playlist| playlist.id == named);
+                if waiting.contains(&named) || (held.is_some() && further_up()) {
                     waiting.extend(open.iter().map(|playlist| playlist.id.clone()));
                 } else if seen.len() < MAX_PLAYLISTS && seen.insert(named.clone()) {
                     next = Some(named);
@@ -1553,6 +1555,35 @@ mod tests {
         assert_eq!(held("near"), ["song-00002"], "filled while the held one is empty");
         let due: i64 = library.db.read_blocking(|conn| conn.query_row("SELECT count(*) FROM playlist WHERE evaluated_at IS NULL", [], |r| r.get(0))).unwrap();
         assert_eq!(due, 0);
+    }
+
+    #[tokio::test]
+    async fn a_round_that_needs_the_one_being_changed_stays_as_it_is_too() {
+        let library = Library::new(6);
+        let fills = Arc::<Fills>::default();
+        // "round" comes to "back" before it comes to "held", whichever is asked for first: each way once
+        library.playlist("held", r#"{"any":[{"is":{"title":"song-00001"}}]}"#);
+        for (round, back) in [("round", "back"), ("round-z", "z-back")] {
+            library.playlist(round, &format!(r#"{{"any":[{{"inPlaylist":{{"id":"{back}"}}}},{{"inPlaylist":{{"id":"held"}}}}]}}"#));
+            library.playlist(back, &format!(r#"{{"any":[{{"inPlaylist":{{"id":"{round}"}}}},{{"is":{{"title":"song-00002"}}}}]}}"#));
+            library.read(&fills, round).await;
+            library.db.write_blocking(|tx| tx.execute("UPDATE playlist SET evaluated_at = NULL", [])).unwrap();
+            assert_eq!(library.read(&fills, back).await.len(), 2, "both songs, by way of the other");
+        }
+        library.db.write_blocking(|tx| tx.execute("UPDATE playlist SET evaluated_at = NULL", [])).unwrap();
+        let all = || -> Vec<(String, String)> {
+            let rows = library.db.read_blocking(|conn| {
+                conn.prepare("SELECT playlist_id, media_file_id FROM playlist_tracks ORDER BY playlist_id, id")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            });
+            rows.unwrap()
+        };
+        let before = all();
+        let query = r#"id=held&rules={"any":[{"inPlaylist":{"id":"round"}},{"inPlaylist":{"id":"round-z"}}]}"#;
+        let params = crate::subsonic::params::Params::parse(query.as_bytes(), None).unwrap();
+        fills.edit(&library.db, &library.options, &library.fields, "me", "previewSonusSmartPlaylist", &params).await.unwrap();
+        assert_eq!(all(), before);
     }
 
     #[tokio::test]

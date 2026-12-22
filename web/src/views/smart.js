@@ -114,11 +114,11 @@ export function smartView(holder, route, ctx) {
       rows.set(node, { check() { if (value?.unread?.()) return false; const what = lacks(node), { min, max } = boundsOf(node); value?.error({ empty: w.fillIn, range: w.fillRange, bounds: w.fillBounds(min, max) }[what] ?? null); return !what; }, focus: () => value?.focus() });
       return { focus: () => li.querySelector('select, button')?.focus() };
     }
+    /** What cannot be read as a number: the field says so itself, and goes on showing what was typed. */
+    function unread(...fields) { return () => fields.some(c => c.input.value.trim() && Number.isNaN(ctx.S.format.parseNumber(c.input.value))); }
     /** What a condition compares with. null: nothing to fill in. (An update of a field draws it anew: always with its value.) */
     function valueControl(into, parts, f, node) {
       const set = v => { node.value = v; one?.update({ value: v, error: null }); changed(); };
-      // what cannot be read as a number: the field says so itself, and shows what was typed
-      const unread = (...fields) => () => fields.some(c => c.input.value.trim() && Number.isNaN(ctx.S.format.parseNumber(c.input.value)));
       const wrap = c => ({ error: error => c.update({ value: node.value, error }), focus: () => c.focus() });
       let one = null;
       if (f.type === 'flag' || node.op === 'isPresent' || node.op === 'isMissing') { into.remove(); return null; }
@@ -142,7 +142,7 @@ export function smartView(holder, route, ctx) {
         suffix: w.units[days ? 'days' : f.unit], onInput: e => onInput(e.value), onChange: e => onInput(e.value) }, ctx.S));
       if (node.op !== 'inTheRange') { one = number(w.value, node.value, v => { if (v !== node.value) set(v); }); return { ...wrap(one), unread: unread(one) }; }
       into.classList.add('cm-smart-range');
-      const redraw = error => ends.forEach((end, i) => end.update({ value: node.value[i], error: i ? null : error }));
+      const redraw = error => ends.forEach((end, i) => { if (!unread(end)()) end.update({ value: node.value[i], error: i ? null : error }); });
       const ends = [w.from, w.to].map((label, i) => {
         if (i) into.append(h('span', { 'aria-hidden': 'true' }, w.to));
         return number(label, node.value[i], v => { if (v === node.value[i]) return; node.value = node.value.map((x, j) => (j === i ? v : x)); redraw(null); changed(); });
@@ -193,6 +193,7 @@ export function smartView(holder, route, ctx) {
       if (empty) { conditions.querySelector('.cm-smart-more button').focus(); return; }
       if (wrong.length) { wrong[0].focus(); return; }
       const most = model.limit?.kind === 'percent' ? 100 : Infinity;
+      if (model.limit && unread(limitN)()) { limitN.focus(); return; }
       if (model.limit && !(model.limit.n > 0 && model.limit.n <= most)) { limitN.update({ value: model.limit.n, error: model.limit.n === null ? w.fillIn : w.fillBounds(1, most) }); limitN.focus(); return; }
       saving = true; saveButton.update({ busy: true });
       try {
