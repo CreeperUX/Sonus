@@ -243,7 +243,9 @@
 - **切换**：关掉 Go 的扫描器（`Scanner.Enabled=false`），由网关接管 `startScan` 和 `getScanStatus`。
 - **移交**：表结构的管理权交给 Rust，以冻结时的结构为起点，之后用 Rust 自己的迁移（代码已写好，阶段 8 启用：`docs/scanner.md` 5.4 节）。
 
-### 阶段 8：Go 退役（M）
+### 阶段 8：Go 退役（L）
+
+设计、步骤和要主人定的事见 `docs/navidrome-retirement.md`（2026-12-22）。核对代码后发现，**找封面、存封面的后台工作也还在 Go 里**，下面原来没有列。
 
 - **剩下的接口**：
   - 艺人简介和图片（`getArtistInfo2`）：移植，数据来自 Deezer（不需要密钥）。
