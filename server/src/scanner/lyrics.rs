@@ -67,7 +67,7 @@ static ENHANCED_LRC_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<([0-9]{
 
 /// Parses raw lyrics content (LRC / Enhanced LRC / plain text), returning non-empty `Lyrics`.
 pub fn parse_lyrics(language: &str, raw_text: &str) -> Option<Lyrics> {
-    let text = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
+    let text = super::text::sanitize_text(raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text));
     // Normalize CRLF / CR to LF
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
 

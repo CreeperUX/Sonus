@@ -136,6 +136,9 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
         base_path: base_path.to_string(),
         public_signer,
     });
+    if shared.library.deezer && crate::deezer::AVAILABLE {
+        library.set_deezer(crate::deezer::Deezer::new(crate::deezer::Hosts::default(), shared.library.deezer_languages.clone()));
+    }
     let auth = Arc::new(Auth::new(auth::Setup {
         db: opened.clone(),
         keys: keys.clone(),

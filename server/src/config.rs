@@ -266,6 +266,24 @@ pub struct LibraryOptions {
     pub base_url: String,
     /// `Subsonic.DefaultReportRealPath` (default off): a new player's `ReportRealPath`.
     pub default_report_real_path: bool,
+    /// `EnableDownloads`, `EnableSharing`, `EnableArtworkUpload` (all on by default), and who may use the jukebox
+    /// (`Jukebox.Enabled`, off; `Jukebox.AdminOnly`, on): only what `getUser` says the user may do.
+    pub enable_downloads: bool,
+    pub enable_sharing: bool,
+    pub enable_artwork_upload: bool,
+    pub jukebox: Jukebox,
+    /// Whether Deezer may be asked about artists: `EnableExternalServices`, `Deezer.Enabled` and `Agents` naming it
+    /// (all so by default); and `Deezer.Language`, the languages to ask for in order (default `en`).
+    pub deezer: bool,
+    pub deezer_languages: Vec<String>,
+}
+
+/// Who may use Navidrome's jukebox.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Jukebox {
+    Off,
+    Admins,
+    Everyone,
 }
 
 impl Default for LibraryOptions {
@@ -304,8 +322,20 @@ impl Default for LibraryOptions {
             share_url: String::new(),
             base_url: String::new(),
             default_report_real_path: false,
+            enable_downloads: true,
+            enable_sharing: true,
+            enable_artwork_upload: true,
+            jukebox: Jukebox::Off,
+            deezer: true,
+            deezer_languages: vec!["en".into()],
         }
     }
+}
+
+/// Navidrome's `parseLanguages`: comma-separated, `en` when none is named.
+fn languages(text: &str) -> Vec<String> {
+    let named: Vec<String> = text.split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_string).collect();
+    if named.is_empty() { vec!["en".into()] } else { named }
 }
 
 impl std::fmt::Debug for Shared {
@@ -563,6 +593,19 @@ impl Config {
                     share_url: nd.get("shareurl")?.unwrap_or_default(),
                     base_url: nd.get("baseurl")?.unwrap_or_default(),
                     default_report_real_path: nd.get_bool("subsonic.defaultreportrealpath")?.unwrap_or(false),
+                    enable_downloads: nd.get_bool("enabledownloads")?.unwrap_or(d.enable_downloads),
+                    enable_sharing: nd.get_bool("enablesharing")?.unwrap_or(d.enable_sharing),
+                    enable_artwork_upload: nd.get_bool("enableartworkupload")?.unwrap_or(d.enable_artwork_upload),
+                    jukebox: match (nd.get_bool("jukebox.enabled")?.unwrap_or(false), nd.get_bool("jukebox.adminonly")?.unwrap_or(true)) {
+                        (false, _) => Jukebox::Off,
+                        (true, true) => Jukebox::Admins,
+                        (true, false) => Jukebox::Everyone,
+                    },
+                    // Navidrome splits `Agents` at its commas and takes each name as it is, spaces included
+                    deezer: nd.get_bool("enableexternalservices")?.unwrap_or(true)
+                        && nd.get_bool("deezer.enabled")?.unwrap_or(true)
+                        && nd.get("agents")?.is_none_or(|agents| agents.split(',').any(|name| name == "deezer")),
+                    deezer_languages: languages(&nd.get("deezer.language")?.unwrap_or_default()),
                 }
             },
         };
@@ -1059,6 +1102,18 @@ EnableUserEditing = false
         // anything but "normalized" counts plays as they are; a yes-or-no setting must be one
         assert!(!load(&[("ND_ALBUMPLAYCOUNTMODE", "Normalized")], &[], None).unwrap().shared.library.normalized_album_play_count);
         assert!(load(&[("ND_PREFERSORTTAGS", "maybe")], &[], None).is_err());
+        // who may ask outside, and in which languages
+        let outside = |env: &[(&str, &str)], file: Option<&'static str>| load(env, &[], file).unwrap().shared.library;
+        assert!(outside(&[], None).deezer);
+        assert_eq!(outside(&[], None).deezer_languages, ["en"]);
+        assert!(!outside(&[("ND_ENABLEEXTERNALSERVICES", "false")], None).deezer);
+        assert!(!outside(&[("ND_DEEZER_ENABLED", "false")], None).deezer);
+        assert!(!outside(&[("ND_AGENTS", "lastfm,listenbrainz")], None).deezer);
+        assert!(outside(&[("ND_AGENTS", "lastfm,deezer")], None).deezer);
+        assert!(!outside(&[], Some("Agents = ''")).deezer, "no agent at all");
+        assert_eq!(outside(&[("ND_DEEZER_LANGUAGE", " zh, ,en ")], None).deezer_languages, ["zh", "en"]);
+        assert_eq!(outside(&[("ND_JUKEBOX_ENABLED", "true"), ("ND_JUKEBOX_ADMINONLY", "false")], None).jukebox, Jukebox::Everyone);
+        assert_eq!(outside(&[("ND_JUKEBOX_ENABLED", "true")], None).jukebox, Jukebox::Admins);
         assert!(!load(&[("ND_SEARCH_FULLSTRING", "false")], &[], Some("SearchFullString = true")).unwrap().shared.library.search_full_string);
     }
 

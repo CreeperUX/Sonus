@@ -192,6 +192,17 @@ async fn main() -> ExitCode {
         let _ = stop_rx.wait_for(|stop| *stop).await;
     }));
 
+    // what still goes to Navidrome, once a day (docs/navidrome-retirement.md 3.5)
+    if checks_sign_ins {
+        let counting = connect_owner.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(sonus_server::leftovers::EVERY).await;
+                counting.leftovers().report();
+            }
+        });
+    }
+
     // the Rust scanner scans (SONUS_SCANNER=rust): what Navidrome's start-up would scan for whatever its settings say
     // is scanned here first, before Navidrome starts and could. Clients are answered 503 meanwhile; while it cannot be
     // done (the music not mounted yet, a setting it refuses), it is tried again, never skipped: Navidrome would scan.
@@ -350,6 +361,9 @@ async fn main() -> ExitCode {
     };
     // the admin event streams never end on their own: ended here, so the graceful shutdown need not wait for them
     connect_owner.close_admin_streams();
+    if checks_sign_ins {
+        connect_owner.leftovers().report();
+    }
     let _ = stop_tx.send(true);
     if tokio::time::timeout(Duration::from_secs(12), server).await.is_err() {
         warn!("connections still open: leaving them");

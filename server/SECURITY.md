@@ -556,13 +556,29 @@ only, never logged, and used only to sign `{"id": "ar-<artist>_<hash>", "iss": "
 makes (no expiry, as Navidrome's). What such a token grants is Navidrome's own: anyone holding the link sees that one
 artist's picture, served by Navidrome. Without the secret (not made yet, or not to be opened), those answers stay
 Navidrome's. With `SONUS_RETIRE_LEGACY_UI` on, `/share/img/` is refused with the rest of `/share` (the owner's
-decision, 2026-12-02), and these links answer `404`; the links are still written (phase 8 revisits artist pictures).
+decision, 2026-12-02), and these links answer `404`; the links are still written (until Navidrome is gone, `docs/navidrome-retirement.md`).
 
 The link's address is Navidrome's: `ShareURL`, else `BaseURL`'s host, else the request's own address
 (`X-Forwarded-Host` / `Host`, `X-Forwarded-Proto` / `X-Forwarded-Scheme`), headers the gateway passes on to Navidrome
 as they came. So, as with Navidrome, a client can choose the host written into its own answer (only its own: nothing
 is stored or shown to anyone else); setting `BaseURL` or `ShareURL` fixes it. A scheme other than `http`/`https`, or a
 host or path with characters Go's `url.URL` would escape, leaves the answer to Navidrome.
+
+## Asking Deezer about artists
+
+`getArtistInfo2` may make this server ask Deezer for an artist's biography (`src/deezer.rs`), as Navidrome did.
+
+- **What goes out**: the artist's name, as the library has it, to `api.deezer.com`, and Deezer's own number of the artist to
+  `pipe.deezer.com`, with an anonymous token from `auth.deezer.com`. No user, no address, no song. The three hosts are in the
+  code: neither a request nor an answer can name another, and redirects are not followed.
+- **Who can make it ask**: a signed-in user, by looking at an artist that is in the database; the name asked for is the
+  database's, never the request's. One artist is asked about once a day; at most 50 wait at a time, two requests a second go
+  out, and a failure stops them all for ten minutes. A request waits for it 8 seconds at most, and only the first time.
+- **What comes back** is read up to 2 MB and 10 seconds, parsed as JSON, and stored as plain text: every tag is taken out.
+  Clients show it as text.
+- **Off**: `EnableExternalServices = false`, `Deezer.Enabled = false`, or `Agents` without `deezer`: then nothing is asked.
+- **Lyrics files** beside a song are read by the song's own path with another suffix, inside the library's folder, up to
+  8 MB; the request names a song, never a file.
 
 ## Media: transcoding
 
