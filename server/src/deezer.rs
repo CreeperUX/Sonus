@@ -1,8 +1,9 @@
 //! Ported from Navidrome (GPL-3.0), © the Navidrome authors.
 //!
 //! What Deezer says about an artist (`adapters/deezer`): so far their biography. No key or account is needed, and nothing
-//! but the artist's name leaves the server. Only Deezer's three addresses below are ever asked, over HTTPS, one request
-//! at a time and at most two a second; answers are bounded in size and time, and redirects are not followed.
+//! but the artist's name leaves the server. Only Deezer's three addresses below are ever asked, over HTTPS, at most two
+//! requests a second (`library/artistinfo.rs` asks about one artist at a time); answers are bounded in size and time, and
+//! redirects are not followed.
 //!
 //! The biography comes from the interface of Deezer's own web player, which Deezer documents nowhere: when it changes,
 //! biographies stop coming and nothing else does.
@@ -33,6 +34,19 @@ const REQUEST_TIME: Duration = Duration::from_secs(10);
 const PACE: Duration = Duration::from_millis(500);
 /// Deezer's "Quota limit exceeded", which comes with HTTP 200.
 const QUOTA: i64 = 4;
+
+/// Why there is no answer.
+#[derive(Debug, PartialEq)]
+pub enum Failure {
+    /// Deezer cannot be asked now: not reached, over the quota, or not answering as it does.
+    Away(String),
+    /// Deezer answered this one request with an error of its own.
+    Refused,
+}
+
+fn away(why: impl Into<String>) -> Failure {
+    Failure::Away(why.into())
+}
 
 /// Where Deezer is.
 #[derive(Debug, Clone)]
@@ -78,22 +92,29 @@ impl Deezer {
         self
     }
 
-    /// The artist's biography as plain text. None: Deezer has no artist of that name, or no biography of them. Err: it
-    /// could not be asked, or did not answer as it does, so nothing is known.
+    /// The artist's biography as plain text. None: Deezer has no artist of that name, or no biography of them, or answers
+    /// about them with an error. Err: it could not be asked, so nothing is known, and why.
     pub async fn biography(&self, name: &str) -> Result<Option<String>, String> {
         let query = format!("q={}&order=RANKING&limit={SEARCH_LIMIT}", encode(name));
-        let found = self.ask(Request::get(format!("{}/search/artist?{query}", self.hosts.api)), Bytes::new()).await?;
+        let found = match self.ask(Request::get(format!("{}/search/artist?{query}", self.hosts.api)), Bytes::new()).await {
+            Ok(found) => found,
+            Err(Failure::Refused) => return Ok(None),
+            Err(Failure::Away(why)) => return Err(why),
+        };
         let found = found.get("data").and_then(Value::as_array).ok_or("an artist search without a list")?;
         let Some(id) = best(found, name) else { return Ok(None) };
         for language in &self.languages {
-            if let Some(text) = self.biography_in(id, language).await? {
-                return Ok(Some(text));
+            match self.biography_in(id, language).await {
+                Ok(Some(text)) => return Ok(Some(text)),
+                // none in this language, or an error about this artist: the next
+                Ok(None) | Err(Failure::Refused) => {}
+                Err(Failure::Away(why)) => return Err(why),
             }
         }
         Ok(None)
     }
 
-    async fn biography_in(&self, artist: i64, language: &str) -> Result<Option<String>, String> {
+    async fn biography_in(&self, artist: i64, language: &str) -> Result<Option<String>, Failure> {
         let token = self.token().await?;
         let body = json!({
             "operationName": "ArtistBio",
@@ -106,51 +127,52 @@ impl Deezer {
             .header(AUTHORIZATION, format!("Bearer {token}"));
         let answer = self.ask(request, Bytes::from(body.to_string())).await?;
         if answer.get("errors").and_then(Value::as_array).is_some_and(|errors| !errors.is_empty()) {
-            return Err("Deezer answered the biography with an error".into());
+            return Err(Failure::Refused);
         }
         let full = answer.pointer("/data/artist/bio/full").and_then(Value::as_str).unwrap_or("");
         Ok(Some(plain_text(full)).filter(|text| !text.is_empty()))
     }
 
     /// The anonymous token, a new one a minute before the last ends.
-    async fn token(&self) -> Result<String, String> {
+    async fn token(&self) -> Result<String, Failure> {
         let now = chrono::Utc::now().timestamp();
         if let Some((token, ends)) = self.token.lock().expect("the token's lock").as_ref() {
             if now < ends - 60 {
                 return Ok(token.clone());
             }
         }
-        let answer = self.ask(Request::get(format!("{}/login/anonymous?jo=p&rto=c", self.hosts.auth)).header(ACCEPT, "application/json"), Bytes::new()).await?;
-        let token = answer.get("jwt").and_then(Value::as_str).filter(|jwt| !jwt.is_empty()).ok_or("Deezer gave no token")?;
-        let ends = expiry(token).filter(|ends| *ends > now + 60).ok_or("Deezer gave a token without a time, or one that is over")?;
+        let answer = self.ask(Request::get(format!("{}/login/anonymous?jo=p&rto=c", self.hosts.auth)).header(ACCEPT, "application/json"), Bytes::new()).await;
+        let answer = answer.map_err(|e| if e == Failure::Refused { away("Deezer refused a token") } else { e })?;
+        let token = answer.get("jwt").and_then(Value::as_str).filter(|jwt| !jwt.is_empty()).ok_or_else(|| away("Deezer gave no token"))?;
+        let ends = expiry(token).filter(|ends| *ends > now + 60).ok_or_else(|| away("Deezer gave a token without a time, or one that is over"))?;
         *self.token.lock().expect("the token's lock") = Some((token.to_string(), ends));
         Ok(token.to_string())
     }
 
     /// One request, in its turn: the JSON it is answered with.
-    async fn ask(&self, request: hyper::http::request::Builder, body: Bytes) -> Result<Value, String> {
+    async fn ask(&self, request: hyper::http::request::Builder, body: Bytes) -> Result<Value, Failure> {
         {
             let mut next = self.next.lock().await;
             tokio::time::sleep_until(*next).await;
             *next = tokio::time::Instant::now() + self.pace;
         }
-        let request = request.header(USER_AGENT, "sonus-server").body(Full::new(body)).map_err(|e| format!("cannot make the request: {e}"))?;
+        let request = request.header(USER_AGENT, "sonus-server").body(Full::new(body)).map_err(|e| away(format!("cannot make the request: {e}")))?;
         let answer = async {
-            let response = self.client.request(request).await.map_err(|e| transport_reason(&e))?;
+            let response = self.client.request(request).await.map_err(|e| away(transport_reason(&e)))?;
             let status = response.status();
-            let bytes = Limited::new(response.into_body(), MAX_ANSWER).collect().await.map_err(|e| format!("the answer broke off: {e}"))?.to_bytes();
-            Ok::<_, String>((status, bytes))
+            let bytes = Limited::new(response.into_body(), MAX_ANSWER).collect().await.map_err(|e| away(format!("the answer broke off: {e}")))?.to_bytes();
+            Ok::<_, Failure>((status, bytes))
         };
-        let (status, bytes) = tokio::time::timeout(REQUEST_TIME, answer).await.map_err(|_| format!("no answer in {} s", REQUEST_TIME.as_secs()))??;
+        let (status, bytes) = tokio::time::timeout(REQUEST_TIME, answer).await.map_err(|_| away(format!("no answer in {} s", REQUEST_TIME.as_secs())))??;
         let json: Option<Value> = serde_json::from_slice(&bytes).ok();
         // before the status: a request over the quota is answered 200, and would read as "nothing found"
         if let Some(code) = json.as_ref().and_then(|json| json.pointer("/error/code")).and_then(Value::as_i64) {
-            return Err(if code == QUOTA { "Deezer's quota is used up for now".into() } else { format!("Deezer's error {code}") });
+            return Err(if code == QUOTA { away("Deezer's quota is used up for now") } else { Failure::Refused });
         }
         if status != StatusCode::OK {
-            return Err(format!("HTTP {status}"));
+            return Err(away(format!("HTTP {status}")));
         }
-        json.ok_or_else(|| "an answer that is not JSON".into())
+        json.ok_or_else(|| away("an answer that is not JSON"))
     }
 }
 
@@ -258,7 +280,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "asks Deezer itself, over the network"]
     async fn deezer_still_answers_as_it_did() {
-        assert!(AVAILABLE, "build with the tls feature");
+        if !AVAILABLE {
+            panic!("build with the tls feature");
+        }
         let deezer = Deezer::new(Hosts::default(), vec!["en".into()]);
         let known = deezer.biography("Daft Punk").await.expect("Deezer answers").expect("a biography");
         println!("{} characters: {}…", known.chars().count(), known.chars().take(80).collect::<String>());

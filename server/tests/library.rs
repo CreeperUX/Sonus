@@ -2456,10 +2456,17 @@ async fn fake_deezer() -> FakeDeezer {
             let header = |name: header::HeaderName| parts.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
             let body = body_bytes(body).await;
             record.lock().unwrap().push(format!("{target} {} {}", header(header::ACCEPT_LANGUAGE), header(header::AUTHORIZATION)));
+            if target.starts_with("/search/artist?q=Slow&") {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
             let answer = if over.load(Ordering::Relaxed) {
                 r#"{"error":{"type":"Exception","message":"Quota limit exceeded","code":4}}"#.to_string()
             } else if target.starts_with("/search/artist?q=Zed&") {
                 r#"{"data":[{"id":7,"name":"Zed Tribute","nb_fan":900},{"id":42,"name":"ZED","nb_fan":3}],"total":2}"#.to_string()
+            } else if target.starts_with("/search/artist?q=Odd&") {
+                r#"{"data":[{"id":13,"name":"Odd","nb_fan":1}],"total":1}"#.to_string()
+            } else if target.starts_with("/search/artist?q=Bad&") {
+                r#"{"error":{"type":"ParameterException","message":"Wrong parameter","code":500}}"#.to_string()
             } else if target.starts_with("/search/artist") {
                 r#"{"data":[],"total":0}"#.to_string()
             } else if target.starts_with("/login/anonymous") {
@@ -2467,6 +2474,9 @@ async fn fake_deezer() -> FakeDeezer {
                 format!(r#"{{"jwt":"h.{}.s"}}"#, base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims))
             } else {
                 let asked: Value = serde_json::from_slice(&body).unwrap();
+                if asked["variables"]["artistId"] == "13" {
+                    return Response::new(full(r#"{"data":{"artist":null},"errors":[{"message":"Artist not found"}]}"#));
+                }
                 assert_eq!(asked["variables"]["artistId"], "42", "the artist of that name");
                 let full = if header(header::ACCEPT_LANGUAGE) == "en" { "<p>Zed is a <b>band</b> &amp; more.</p>" } else { "" };
                 serde_json::json!({ "data": { "artist": { "bio": { "full": full } } } }).to_string()
@@ -2514,6 +2524,28 @@ async fn an_artists_biography_is_asked_for_once_and_kept() {
     // an artist Deezer does not know: noted, so it is not asked at every look
     assert_eq!(info("ar-Abe").await, nothing());
     assert_eq!(info("ar-Abe").await, nothing());
+    assert_eq!(asked().len(), 1);
+    // one Deezer answers about with an error of its own: noted like one it does not know, and others are still asked about
+    for name in ["Odd", "Bad", "Slow"] {
+        w.db().execute("INSERT INTO artist (id, name, order_artist_name) VALUES ('ar-' || ?1, ?1, lower(?1))", [name]).unwrap();
+        w.db().execute("INSERT INTO library_artist (library_id, artist_id, stats) VALUES (1, 'ar-' || ?1, '{}')", [name]).unwrap();
+    }
+    assert_eq!(info("ar-Odd").await, nothing());
+    assert_eq!(asked().len(), 3, "the search and both languages");
+    assert_eq!(info("ar-Bad").await, nothing());
+    assert_eq!(asked().len(), 1);
+    for id in ["ar-Odd", "ar-Bad"] {
+        assert_eq!(info(id).await, nothing());
+    }
+    assert!(asked().is_empty());
+    // two who look at the same new artist wait for the same answer
+    let started = std::time::Instant::now();
+    let (_, late) = tokio::join!(info("ar-Slow"), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        info("ar-Slow").await;
+        started.elapsed()
+    });
+    assert!(late >= Duration::from_millis(300), "the second waited too: {late:?}");
     assert_eq!(asked().len(), 1);
     // over the quota: what is stored stays, its time too, and Deezer is left alone for a while
     fake.broken.store(true, Ordering::Relaxed);

@@ -8,13 +8,14 @@
 //! Unlike Navidrome's, the answer has no links to pictures: they led to `/share/img`, which Sonus clients never open. Its
 //! `lastFmUrl` and similar artists are the stored ones, no longer asked for (`docs/navidrome-retirement.md`, 3.2).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Utc};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension};
+use tokio::sync::watch;
 use tracing::{debug, warn};
 
 use crate::db::Db;
@@ -40,10 +41,26 @@ const WAITING: usize = 50;
 pub struct Asking {
     db: Arc<Db>,
     deezer: Deezer,
-    /// The artists being asked about.
-    busy: Mutex<HashSet<String>>,
+    /// The artists being asked about or waiting for it; each channel closes when that is over.
+    busy: Mutex<HashMap<String, watch::Receiver<()>>>,
+    /// One artist at a time.
+    turn: tokio::sync::Mutex<()>,
     /// Until when nothing is asked, after a failure.
     rests: Mutex<Option<Instant>>,
+}
+
+/// An artist's place in `busy`, given up however the asking ends.
+struct Place {
+    asking: Arc<Asking>,
+    id: String,
+    _over: watch::Sender<()>,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        // (a lock poisoned by a panic elsewhere is still a map)
+        self.asking.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
 }
 
 /// An artist's row, as far as asking goes.
@@ -55,7 +72,7 @@ struct Asked {
 
 impl Asking {
     pub fn new(db: Arc<Db>, deezer: Deezer) -> Arc<Asking> {
-        Arc::new(Asking { db, deezer, busy: Mutex::new(HashSet::new()), rests: Mutex::new(None) })
+        Arc::new(Asking { db, deezer, busy: Mutex::new(HashMap::new()), turn: tokio::sync::Mutex::new(()), rests: Mutex::new(None) })
     }
 
     /// Sees to it, before an answer about `id` (an artist, or a song or album of theirs), that what is stored is fresh:
@@ -80,24 +97,40 @@ impl Asking {
         if at.is_some_and(|at| Utc::now() - at < GOOD_FOR) {
             return;
         }
-        if self.rests.lock().expect("the rest's lock").is_some_and(|until| Instant::now() < until) {
+        if self.resting() {
             return;
         }
-        {
-            let mut busy = self.busy.lock().expect("the artists' lock");
-            if busy.len() >= WAITING || !busy.insert(artist.id.clone()) {
-                return;
+        let mut over = {
+            let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+            match busy.get(&artist.id) {
+                // somebody else is looking at them too: the same answer serves both
+                Some(asked) => asked.clone(),
+                None if busy.len() >= WAITING => return,
+                None => {
+                    let (sender, receiver) = watch::channel(());
+                    busy.insert(artist.id.clone(), receiver.clone());
+                    let place = Place { asking: self.clone(), id: artist.id, _over: sender };
+                    // on its own: it goes on when the client does not wait
+                    tokio::spawn(async move {
+                        let _turn = place.asking.turn.lock().await;
+                        // (the one before may have found Deezer away)
+                        if !place.asking.resting() {
+                            place.asking.ask(&place.id, &name).await;
+                        }
+                    });
+                    receiver
+                }
             }
-        }
-        // on its own: it goes on when the client does not wait
-        let asking = self.clone();
-        let task = tokio::spawn(async move {
-            asking.ask(&artist.id, &name).await;
-            asking.busy.lock().expect("the artists' lock").remove(&artist.id);
-        });
+        };
         if at.is_none() {
-            let _ = tokio::time::timeout(FIRST_WAIT, task).await;
+            // nothing is ever sent: the channel closes when the asking is over
+            let _ = tokio::time::timeout(FIRST_WAIT, over.changed()).await;
         }
+    }
+
+    /// Whether Deezer is left alone after a failure.
+    fn resting(&self) -> bool {
+        self.rests.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|until| Instant::now() < until)
     }
 
     async fn ask(&self, id: &str, name: &str) {
@@ -105,11 +138,8 @@ impl Asking {
             Ok(biography) => biography,
             Err(why) => {
                 // nothing is known: what is stored stays as it is, its time too, so it is asked again
-                let mut rests = self.rests.lock().expect("the rest's lock");
-                if rests.is_none_or(|until| Instant::now() >= until) {
-                    warn!(why, "Deezer could not be asked about an artist; not asked again for {} min", REST.as_secs() / 60);
-                }
-                *rests = Some(Instant::now() + REST);
+                warn!(why, "Deezer could not be asked about an artist; nothing is asked for {} min", REST.as_secs() / 60);
+                *self.rests.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + REST);
                 return;
             }
         };

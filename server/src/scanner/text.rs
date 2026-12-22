@@ -126,19 +126,19 @@ pub fn sanitize_text(text: &str) -> String {
         }
         match first {
             Some(c) if c.is_ascii_alphabetic() => {
-                // up to the ">" outside of quotes; without one the rest is no text either
-                let mut quote = None;
-                let end = tag.char_indices().skip(1).find(|(_, c)| match (quote, c) {
-                    (Some(q), c) if q == *c => {
-                        quote = None;
-                        false
+                // up to the ">" outside of an attribute's quotes, which open only after its "=" (an apostrophe elsewhere
+                // is a letter like any other: <Don't stop>); without one the rest is no text either
+                let (mut quote, mut after_equals) = (None, false);
+                let end = tag.char_indices().skip(1).find(|(_, c)| {
+                    match quote {
+                        Some(q) if q == *c => quote = None,
+                        Some(_) => {}
+                        None if after_equals && matches!(c, '"' | '\'') => quote = Some(*c),
+                        None if *c == '>' => return true,
+                        None => {}
                     }
-                    (Some(_), _) => false,
-                    (None, '"' | '\'') => {
-                        quote = Some(*c);
-                        false
-                    }
-                    (None, c) => *c == '>',
+                    after_equals = *c == '=' || (after_equals && c.is_ascii_whitespace());
+                    false
                 });
                 let Some((end, _)) = end else { return out };
                 let inner = &tag[if closing { 2 } else { 1 }..end];
@@ -162,7 +162,10 @@ pub fn sanitize_text(text: &str) -> String {
             }
             // a comment, a declaration, a closing tag without a name
             Some(_) if closing || matches!(after, Some('!' | '?')) => {
-                let end = if tag.starts_with("<!--") { tag[4..].find("-->").map(|at| at + 7) } else { tag.find('>').map(|at| at + 1) };
+                let end = match tag.strip_prefix("<!--") {
+                    Some(comment) => comment.find("-->").map(|at| at + 7),
+                    None => tag.find('>').map(|at| at + 1),
+                };
                 let Some(end) = end else { return out };
                 rest = &tag[end..];
             }
@@ -181,15 +184,17 @@ pub fn sanitize_text(text: &str) -> String {
     out
 }
 
-/// HTML's entities replaced by what they stand for: the numbered ones and the names texts use, with their semicolon.
+/// HTML's entities replaced by what they stand for, as Go's `html.UnescapeString`: the numbered ones, and the names of
+/// Latin letters and punctuation. (Go knows two thousand more names, and some without their semicolon.)
 pub fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let stands_for = rest[1..].find(';').filter(|end| *end <= 10).and_then(|end| Some((entity(&rest[1..=end])?, end + 2)));
-        match stands_for {
+        // no name is longer than this: a text of nothing but "&" is not searched to its end each time
+        let end = rest.as_bytes()[1..].iter().take(10).position(|b| *b == b';');
+        match end.and_then(|end| Some((entity(&rest[1..1 + end])?, end + 2))) {
             Some((c, length)) => {
                 out.push(c);
                 rest = &rest[length..];
@@ -204,12 +209,31 @@ pub fn unescape(text: &str) -> String {
     out
 }
 
+/// What the numbers 128 to 159 stand for: Windows' characters, as browsers and Go read them.
+const WINDOWS_1252: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š',
+    '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+];
+
+/// The names of the characters 160 to 255, in their order.
+const LATIN_1: [&str; 96] = [
+    "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf", "laquo", "not", "shy", "reg", "macr", "deg", "plusmn", "sup2",
+    "sup3", "acute", "micro", "para", "middot", "cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest", "Agrave", "Aacute", "Acirc",
+    "Atilde", "Auml", "Aring", "AElig", "Ccedil", "Egrave", "Eacute", "Ecirc", "Euml", "Igrave", "Iacute", "Icirc", "Iuml", "ETH", "Ntilde", "Ograve",
+    "Oacute", "Ocirc", "Otilde", "Ouml", "times", "Oslash", "Ugrave", "Uacute", "Ucirc", "Uuml", "Yacute", "THORN", "szlig", "agrave", "aacute", "acirc",
+    "atilde", "auml", "aring", "aelig", "ccedil", "egrave", "eacute", "ecirc", "euml", "igrave", "iacute", "icirc", "iuml", "eth", "ntilde", "ograve",
+    "oacute", "ocirc", "otilde", "ouml", "divide", "oslash", "ugrave", "uacute", "ucirc", "uuml", "yacute", "thorn", "yuml",
+];
+
 fn entity(name: &str) -> Option<char> {
     if let Some(number) = name.strip_prefix('#') {
         let code = match number.strip_prefix(['x', 'X']) {
             Some(hex) => u32::from_str_radix(hex, 16).ok()?,
             None => number.parse().ok()?,
         };
+        if (128..160).contains(&code) {
+            return Some(WINDOWS_1252[code as usize - 128]);
+        }
         return Some(char::from_u32(code).filter(|c| *c != '\0').unwrap_or('\u{fffd}'));
     }
     Some(match name {
@@ -218,32 +242,25 @@ fn entity(name: &str) -> Option<char> {
         "gt" => '>',
         "quot" => '"',
         "apos" => '\'',
-        "nbsp" => '\u{a0}',
-        "copy" => '©',
-        "reg" => '®',
         "trade" => '™',
         "hellip" => '…',
         "mdash" => '—',
         "ndash" => '–',
         "lsquo" => '‘',
         "rsquo" => '’',
+        "sbquo" => '‚',
         "ldquo" => '“',
         "rdquo" => '”',
-        "laquo" => '«',
-        "raquo" => '»',
-        "middot" => '·',
+        "bdquo" => '„',
+        "lsaquo" => '‹',
+        "rsaquo" => '›',
         "bull" => '•',
-        "deg" => '°',
-        "eacute" => 'é',
-        "egrave" => 'è',
-        "agrave" => 'à',
-        "ccedil" => 'ç',
-        "auml" => 'ä',
-        "ouml" => 'ö',
-        "uuml" => 'ü',
-        "szlig" => 'ß',
-        "ntilde" => 'ñ',
-        _ => return None,
+        "euro" => '€',
+        "OElig" => 'Œ',
+        "oelig" => 'œ',
+        "Scaron" => 'Š',
+        "scaron" => 'š',
+        _ => return LATIN_1.iter().position(|known| *known == name).and_then(|at| char::from_u32(160 + at as u32)),
     })
 }
 
@@ -433,6 +450,12 @@ mod tests {
         assert_eq!(sanitize_text("<font color=\"a>b\">One</font> <i>two</i><br/><SPAN class='x'>three</SPAN>"), "One <i>two</i><br/><span>three</span>");
         assert_eq!(sanitize_text("a<script>if (x < 1) alert('<b>')</script>b<style>c</style>d<!-- <e> -->f</ >g"), "abdfg");
         assert_eq!(sanitize_text("<00:01.00>Word &amp; &#39;word&#x27; &nbsp;&amp;lt; &unknown; &"), "<00:01.00>Word & 'word' \u{a0}&lt; &unknown; &");
+        // an apostrophe opens no quote, unless after an attribute's "="
+        assert_eq!(sanitize_text("Hey <Don't stop>\nLine two\nLine three"), "Hey \nLine two\nLine three");
+        assert_eq!(sanitize_text("<Guns N' Roses>\nI can't"), "\nI can't");
+        assert_eq!(sanitize_text("<font color = 'a>b' x>One</font>"), "One");
+        assert_eq!(sanitize_text("don&#146;t &#133; &Eacute;t&eacute; &oacute;&yuml;&nbsp;&times; &euro;"), "don’t … Été óÿ\u{a0}× €");
+        assert_eq!(sanitize_text(&"&".repeat(200_000)).len(), 200_000);
         assert_eq!(sanitize_text("cut <i"), "cut ");
         assert_eq!(sanitize_text("歌<x>词"), "歌词");
     }

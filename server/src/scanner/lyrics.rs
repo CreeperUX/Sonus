@@ -65,6 +65,10 @@ static BG_TAG_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[bg:(.*)\]$"
 static UNKNOWN_TAG_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[[A-Za-z][^\]\:]*:[^\]]*\]").expect("regex"));
 static ENHANCED_LRC_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<([0-9]{1,2}:)?([0-9]{1,2}):([0-9]{1,2})(\.[0-9]{1,3})?>").expect("regex"));
 
+/// The most text the lines of one set of lyrics may hold together: a line is written once per time it has, so a small
+/// file of a thousand times before a long text would otherwise need gigabytes. Lines past it are left out.
+const MAX_LINES_TEXT: usize = 16 << 20;
+
 /// Parses raw lyrics content (LRC / Enhanced LRC / plain text), returning non-empty `Lyrics`.
 pub fn parse_lyrics(language: &str, raw_text: &str) -> Option<Lyrics> {
     let text = super::text::sanitize_text(raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text));
@@ -85,12 +89,17 @@ pub fn parse_lyrics(language: &str, raw_text: &str) -> Option<Lyrics> {
     let mut timestamps = Vec::<i64>::new();
     let mut pending_bg = Vec::<String>::new();
 
-    let flush_line = |prior_line: &str, timestamps: &mut Vec<i64>, pending_bg: &mut Vec<String>, has_bg: &mut bool, structured_lines: &mut Vec<Line>| {
+    let mut held = 0usize;
+    let mut flush_line = |prior_line: &str, timestamps: &mut Vec<i64>, pending_bg: &mut Vec<String>, has_bg: &mut bool, structured_lines: &mut Vec<Line>| {
         let (value, cues) = parse_enhanced_line(prior_line);
         let (value, cues, merged) = merge_bg_layers(value, cues, pending_bg);
         *has_bg = *has_bg || merged;
         let first_ts = timestamps.first().copied().unwrap_or(0);
         for &ts in timestamps.iter() {
+            held += value.len() + size_of::<Line>() + cues.len() * size_of::<Cue>();
+            if held > MAX_LINES_TEXT {
+                break;
+            }
             structured_lines.push(Line { start: Some(ts), end: None, value: value.clone(), cue: shift_elrc_cues(&cues, ts - first_ts) });
         }
         timestamps.clear();

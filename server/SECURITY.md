@@ -572,13 +572,13 @@ host or path with characters Go's `url.URL` would escape, leaves the answer to N
   `pipe.deezer.com`, with an anonymous token from `auth.deezer.com`. No user, no address, no song. The three hosts are in the
   code: neither a request nor an answer can name another, and redirects are not followed.
 - **Who can make it ask**: a signed-in user, by looking at an artist that is in the database; the name asked for is the
-  database's, never the request's. One artist is asked about once a day; at most 50 wait at a time, two requests a second go
-  out, and a failure stops them all for ten minutes. A request waits for it 8 seconds at most, and only the first time.
+  database's, never the request's. One artist is asked about once a day; at most 50 wait at a time, one is asked about at a
+  time with at most two requests a second, and when Deezer cannot be reached all of them stop for ten minutes. A request waits for it 8 seconds at most, and only the first time.
 - **What comes back** is read up to 2 MB and 10 seconds, parsed as JSON, and stored as plain text: every tag is taken out.
   Clients show it as text.
 - **Off**: `EnableExternalServices = false`, `Deezer.Enabled = false`, or `Agents` without `deezer`: then nothing is asked.
 - **Lyrics files** beside a song are read by the song's own path with another suffix, inside the library's folder, up to
-  8 MB; the request names a song, never a file.
+  1 MiB; the request names a song, never a file.
 
 ## Media: transcoding
 

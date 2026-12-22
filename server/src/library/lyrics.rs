@@ -111,7 +111,7 @@ enum Found {
 }
 
 /// The most a lyrics file may be; a longer one is passed over (Navidrome reads any).
-const MAX_FILE: u64 = 8 << 20;
+const MAX_FILE: u64 = 1 << 20;
 
 /// A lyrics file's bytes: None when it is not there or cannot be read.
 fn read_file(path: &Path) -> Option<Vec<u8>> {
@@ -367,7 +367,6 @@ mod tests {
         }
         assert_eq!(find(&[song("a/b.mp3", STORED)], "", &nothing_there), Found::None);
         // a file without a line of lyrics is passed over
-        assert_eq!(only(find(&s, PRIORITY, &|_| Some(b" \n \n".to_vec()).filter(|_| false))).lang, "eng");
         assert_eq!(only(find(&s, ".txt,embedded", &|_| Some(b" \n \n".to_vec()))).lang, "eng");
         // several songs: every one is asked for a source before the next source
         let two = [song("a/b.mp3", "[]"), song("c/d.mp3", STORED)];
