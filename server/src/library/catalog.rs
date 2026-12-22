@@ -394,6 +394,8 @@ pub struct Playlist {
     pub sync: bool,
     pub owner_id: String,
     pub owner_name: String,
+    /// The file it comes from, empty for one made here.
+    pub path: String,
     /// The smart playlist's rules as stored, empty for a plain playlist.
     pub rules: String,
     /// When a smart playlist was last filled, as stored.
@@ -406,10 +408,10 @@ pub struct Playlist {
 pub enum Rules {
     /// No rules: a list of songs someone put together.
     Plain,
-    /// A smart playlist that is refreshed after Navidrome's `SmartPlaylistRefreshDelay`.
-    Smart,
-    /// A smart playlist with a refresh delay of its own, or rules this server does not read as Navidrome does.
-    Navidromes,
+    /// A smart playlist, with the refresh delay its rules set; none: Navidrome's `SmartPlaylistRefreshDelay`.
+    Smart(Option<Duration>),
+    /// Rules nobody can read: Navidrome's decoder fails, and so does its answer.
+    Unreadable,
 }
 
 impl Playlist {
@@ -417,16 +419,13 @@ impl Playlist {
         if self.rules.is_empty() {
             return Rules::Plain;
         }
-        let Ok(serde_json::Value::Object(rules)) = serde_json::from_str::<serde_json::Value>(&self.rules) else { return Rules::Navidromes };
-        let filled = |key: &str| rules.get(key).and_then(|list| list.as_array()).is_some_and(|list| !list.is_empty());
-        // both keys, or neither with rules in it: Navidrome's decoder fails, and so does its answer
-        if rules.contains_key("all") && rules.contains_key("any") || !(filled("all") || filled("any")) {
-            return Rules::Navidromes;
+        // (JSON's null is no rules)
+        if self.rules.trim() == "null" {
+            return Rules::Plain;
         }
-        match rules.get("refreshDelay") {
-            None => Rules::Smart,
-            Some(serde_json::Value::String(delay)) if delay.is_empty() => Rules::Smart,
-            Some(_) => Rules::Navidromes,
+        match super::smart::delay_of(&self.rules) {
+            Ok(delay) => Rules::Smart(delay),
+            Err(_) => Rules::Unreadable,
         }
     }
 
@@ -454,6 +453,7 @@ fn playlist_from(row: &Row) -> Playlist {
         sync: boolean(row, "sync"),
         owner_id: text(row, "owner_id"),
         owner_name: text(row, "owner_name"),
+        path: text(row, "path"),
         rules: text(row, "rules"),
         evaluated_at: text(row, "evaluated_at"),
         image: ItemImage::default(),
@@ -739,12 +739,12 @@ mod tests {
     fn stored_rules_and_statistics() {
         let with = |rules: &str| Playlist { rules: rules.into(), evaluated_at: "2026-11-24 23:42:33.9197185+01:00".into(), ..Playlist::default() };
         assert_eq!(with("").rules(), Rules::Plain);
-        assert_eq!(with(r#"{"all":[{"is":{"suffix":"flac"}}],"sort":"title"}"#).rules(), Rules::Smart);
-        assert_eq!(with(r#"{"any":[{"gt":{"rating":3}}]}"#).rules(), Rules::Smart);
-        assert_eq!(with(r#"{"all":[{"is":{"suffix":"flac"}}],"refreshDelay":"1h"}"#).rules(), Rules::Navidromes);
-        assert_eq!(with(r#"{"all":[],"sort":"title"}"#).rules(), Rules::Navidromes, "no rules: Navidrome's decoder fails");
-        assert_eq!(with(r#"{"all":[{"a":1}],"any":[]}"#).rules(), Rules::Navidromes);
-        assert_eq!(with("not json").rules(), Rules::Navidromes);
+        assert_eq!(with(r#"{"all":[{"is":{"suffix":"flac"}}],"sort":"title"}"#).rules(), Rules::Smart(None));
+        assert_eq!(with(r#"{"any":[{"gt":{"rating":3}}]}"#).rules(), Rules::Smart(None));
+        assert_eq!(with(r#"{"all":[{"is":{"suffix":"flac"}}],"refreshDelay":"1h"}"#).rules(), Rules::Smart(Some(Duration::from_secs(3600))));
+        assert_eq!(with(r#"{"all":[],"sort":"title"}"#).rules(), Rules::Unreadable, "no rules: Navidrome's decoder fails");
+        assert_eq!(with(r#"{"all":[{"a":1}],"any":[]}"#).rules(), Rules::Unreadable);
+        assert_eq!(with("not json").rules(), Rules::Unreadable);
         let smart = with(r#"{"all":[{"is":{"suffix":"flac"}}]}"#);
         assert_eq!(smart.valid_until(Duration::from_secs(5)).as_deref(), Some("2026-11-24T23:42:38.9197185+01:00"));
         assert_eq!(Playlist::default().valid_until(Duration::from_secs(5)), None, "never filled: no validUntil");

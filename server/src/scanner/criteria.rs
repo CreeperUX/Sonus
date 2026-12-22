@@ -144,7 +144,7 @@ impl<'de> Deserialize<'de> for Ordered {
 
 /// One expression of the rules (`criteria.Expression`).
 #[derive(Debug, Clone, PartialEq)]
-enum Expression {
+pub enum Expression {
     /// An operator (`is`, `contains`, `inTheRange`, …) and its decoded map (`map[string]any`).
     Op(&'static str, serde_json::Map<String, Value>),
     All(Vec<Expression>),
@@ -153,14 +153,14 @@ enum Expression {
 
 /// `criteria.Criteria`.
 #[derive(Debug, Clone, PartialEq)]
-struct Criteria {
-    expression: Expression,
-    sort: String,
-    order: String,
-    limit: i64,
-    limit_percent: i64,
-    offset: i64,
-    refresh_delay_ns: i64,
+pub struct Criteria {
+    pub expression: Expression,
+    pub sort: String,
+    pub order: String,
+    pub limit: i64,
+    pub limit_percent: i64,
+    pub offset: i64,
+    pub refresh_delay_ns: i64,
 }
 
 /// The operators `unmarshalExpression` knows, by lower-cased key, with the name `marshalExpression` writes.
@@ -188,6 +188,12 @@ const OPERATORS: &[(&str, &str)] = &[
 const BOOLEAN_FIELDS: &[&str] = &["hascoverart", "compilation", "missing", "loved", "albumloved", "artistloved"];
 
 impl Criteria {
+    /// The rules as `playlist.rules` holds them.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let ordered: Ordered = serde_json::from_str(text).map_err(|e| format!("rules that are not JSON: {e}"))?;
+        Criteria::from_fields(ordered.0)
+    }
+
     /// `Criteria.UnmarshalJSON` over the top-level members in their order: the struct's fields matched as
     /// `encoding/json` matches them (any case; a later member wins), `all` and `any` never both, `limitPercent`
     /// clamped to 0..=100.
@@ -363,7 +369,7 @@ fn conjunction(name: &str, value: &Value) -> Option<Expression> {
 }
 
 /// `criteria.ToBool`: a bool, a `strconv.ParseBool` string, or the number 0 or 1.
-fn to_bool(v: &Value) -> Option<bool> {
+pub fn to_bool(v: &Value) -> Option<bool> {
     match v {
         Value::Bool(b) => Some(*b),
         Value::String(s) => match s.as_str() {

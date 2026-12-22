@@ -506,12 +506,14 @@ pub fn playlist_members(j: &mut Json, playlist: &Playlist, song_count: i64, dura
     if is_client_in_list(&options.legacy_clients, context.client) {
         return;
     }
-    if playlist.rules() == Rules::Plain {
+    match playlist.rules() {
         // someone else's, or one Navidrome keeps in step with a file
-        j.boolean("readonly", playlist.owner_id != viewer_id || playlist.sync);
-    } else {
-        j.boolean("readonly", true);
-        j.time_some("validUntil", playlist.valid_until(options.smart_playlist_refresh_delay).as_deref());
+        Rules::Plain => j.boolean("readonly", playlist.owner_id != viewer_id || playlist.sync),
+        rules => {
+            let own = if let Rules::Smart(delay) = rules { delay } else { None };
+            j.boolean("readonly", true);
+            j.time_some("validUntil", playlist.valid_until(own.unwrap_or(options.smart_playlist_refresh_delay)).as_deref());
+        }
     }
 }
 

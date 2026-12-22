@@ -114,6 +114,24 @@ impl Db {
         result.map_err(DbError::Sqlite)
     }
 
+    /// `write_blocking`, waiting for the write lock no longer than `wait` (Navidrome's 15 s otherwise): for a write that
+    /// can as well be done another time.
+    pub fn write_blocking_within<T>(&self, wait: Duration, f: impl FnOnce(&Transaction) -> rusqlite::Result<T>) -> Result<T, DbError> {
+        let mut conn = self.take()?;
+        let result = (|| {
+            conn.busy_timeout(wait)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let value = f(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        })();
+        // a connection that would go on waiting so little is not kept
+        if conn.busy_timeout(BUSY_TIMEOUT).is_ok() {
+            self.put_back(conn);
+        }
+        result.map_err(DbError::Sqlite)
+    }
+
     /// `write_blocking`, committed only when `commit` says so of what `f` returned (else rolled back): for a write
     /// whose outcome is an answer that may say nothing is to be kept.
     pub fn write_blocking_if<T>(&self, f: impl FnOnce(&Transaction) -> rusqlite::Result<T>, commit: impl FnOnce(&T) -> bool) -> Result<T, DbError> {

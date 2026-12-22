@@ -651,7 +651,7 @@ fn add_lists(conn: &Connection) {
     };
     playlist("pl-own", "Road Trip", "id-alice", false, None);
     playlist("pl-shared", "Shared Picks", "id-root", true, None);
-    playlist("pl-smart", "All FLAC", "id-root", true, Some(r#"{"all":[{"is":{"suffix":"flac"}}],"sort":"title"}"#));
+    playlist("pl-smart", "All FLAC", "id-root", true, Some(r#"{"all":[{"is":{"filetype":"flac"}}],"sort":"title"}"#));
     playlist("pl-secret", "Secret", "id-root", false, None);
     for (playlist, position, song) in [("pl-own", 1, "s-2"), ("pl-own", 2, "s-gone"), ("pl-own", 3, "s-1"), ("pl-shared", 1, "s-3"), ("pl-smart", 1, "s-1")] {
         conn.execute("INSERT INTO playlist_tracks (id, playlist_id, media_file_id) VALUES (?1, ?2, ?3)", (position, playlist, song)).unwrap();
@@ -830,8 +830,8 @@ async fn playlists_a_user_may_see() {
     let slow = world_with(LibraryOptions { smart_playlist_refresh_delay: Duration::from_secs(3600), ..LibraryOptions::default() }, true).await;
     add_lists(&slow.db());
     assert_eq!(slow.here(&format!("/rest/getPlaylists?{ALICE}")).await.1["playlists"]["playlist"][0]["validUntil"], "2026-11-25T00:42:33.5+01:00");
-    // a smart playlist with a delay of its own, or rules Navidrome's decoder refuses: Navidrome's list
-    w.db().execute(r#"UPDATE playlist SET rules = '{"all":[{"is":{"suffix":"flac"}}],"refreshDelay":"1h"}' WHERE id = 'pl-smart'"#, []).unwrap();
+    // rules nobody can read: Navidrome's error
+    w.db().execute("UPDATE playlist SET rules = '{\"all\":[]}' WHERE id = 'pl-smart'", []).unwrap();
     w.navidromes(&format!("/rest/getPlaylists?{ALICE}")).await;
 }
 
@@ -862,9 +862,8 @@ async fn a_playlist_with_its_songs() {
     // a playlist Navidrome keeps in step with a file is read-only for its owner too
     w.db().execute("UPDATE playlist SET sync = TRUE WHERE id = 'pl-own'", []).unwrap();
     assert_eq!(w.here(&format!("/rest/getPlaylist?{ALICE}&id=pl-own")).await.1["playlist"]["readonly"], true);
-    // a smart playlist: Navidrome fills it when it is read, which writes its songs
-    w.navidromes(&format!("/rest/getPlaylist?{ALICE}&id=pl-smart")).await;
-    w.navidromes(&format!("/rest/getPlaylist?{ADMIN}&id=pl-smart")).await;
+    // a smart playlist somebody else fills: as it was last filled
+    assert_eq!(ids(&w.here(&format!("/rest/getPlaylist?{ALICE}&id=pl-smart")).await.1["playlist"]["entry"]), ["s-1"]);
 }
 
 #[tokio::test]
@@ -2580,4 +2579,89 @@ async fn an_artists_page_shows_what_is_stored() {
     assert_eq!(w.get(&format!("/rest/getArtistInfo2?{ALICE}")).await.1, failed(10, "missing parameter: 'id'"));
     let asked_at: Option<String> = w.db().query_row("SELECT external_info_updated_at FROM artist WHERE id = 'ar-Zed'", [], |r| r.get(0)).unwrap();
     assert_eq!(asked_at, None);
+}
+
+#[tokio::test]
+async fn a_smart_playlist_is_filled_anew_when_its_owner_reads_it() {
+    let w = world_with_likeness().await;
+    let rules = |id: &str, rules: &str| {
+        w.db().execute("UPDATE playlist SET rules = ?2, evaluated_at = NULL WHERE id = ?1", (id, rules)).unwrap();
+    };
+    let songs = async |who: &str, id: &str| {
+        let playlist = w.here(&format!("/rest/getPlaylist?{who}&id={id}")).await.1["playlist"].clone();
+        ids(&playlist["entry"]).into_iter().map(str::to_string).collect::<Vec<_>>()
+    };
+    let stored = |id: &str| -> Vec<String> {
+        let db = w.db();
+        let mut statement = db.prepare("SELECT media_file_id FROM playlist_tracks WHERE playlist_id = ?1 ORDER BY id").unwrap();
+        statement.query_map([id], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+
+    // the owner's read writes the songs, the counters and the time; for anybody else it stays as it was
+    rules("pl-smart", r#"{"all":[{"is":{"filetype":"mp3"}}],"sort":"title","order":"desc"}"#);
+    assert_eq!(songs(ALICE, "pl-smart").await, ["s-1"], "alice does not fill root's");
+    assert_eq!(songs(ADMIN, "pl-smart").await, ["s-2", "z-1", "z-2"]);
+    assert_eq!(stored("pl-smart"), ["s-2", "z-1", "z-3", "z-2"], "a missing song is one of them, and not shown");
+    let (count, same): (i64, bool) =
+        w.db().query_row("SELECT song_count, evaluated_at = updated_at FROM playlist WHERE id = 'pl-smart'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((count, same), (4, true));
+    assert_eq!(songs(ALICE, "pl-smart").await, ["s-2", "z-1", "z-2"]);
+
+    // not again before the delay is over (5 s, or the playlist's own)
+    w.db().execute_batch("UPDATE media_file SET suffix = 'flac' WHERE id = 'z-1'").unwrap();
+    assert_eq!(songs(ADMIN, "pl-smart").await, ["s-2", "z-1", "z-2"]);
+    w.db().execute_batch("UPDATE playlist SET evaluated_at = '2026-01-01 10:00:00+01:00' WHERE id = 'pl-smart'").unwrap();
+    assert_eq!(songs(ADMIN, "pl-smart").await, ["s-2", "z-2"]);
+    let hour = format!("{}", (chrono::Utc::now() - chrono::TimeDelta::minutes(30)).format("%Y-%m-%d %H:%M:%S+00:00"));
+    w.db()
+        .execute(r#"UPDATE playlist SET rules = '{"all":[{"is":{"filetype":"flac"}}],"refreshDelay":"1h"}', evaluated_at = ?1 WHERE id = 'pl-smart'"#, [&hour])
+        .unwrap();
+    assert_eq!(songs(ADMIN, "pl-smart").await, ["s-2", "z-2"], "half an hour old, good for an hour");
+    let until = w.here(&format!("/rest/getPlaylists?{ADMIN}")).await.1["playlists"]["playlist"][0]["validUntil"].clone();
+    assert!(until.as_str().unwrap() > chrono::Utc::now().format("%Y-%m-%dT%H").to_string().as_str(), "{until}");
+
+    // rules that cannot be followed: the songs it had, not none
+    for wrong in [
+        r#"{"all":[{"is":{"nonsense":1}}]}"#,
+        r#"{"all":[{"gt":{"title":null}}]}"#,
+        r#"{"all":[{"inTheRange":{"year":[1]}}]}"#,
+        r#"{"all":[{"is":{"filetype":{"a":1}}}]}"#,
+        r#"{"all":[{"inTheLast":{"dateadded":"' OR 1=1"}}]}"#,
+    ] {
+        rules("pl-smart", wrong);
+        assert_eq!(songs(ADMIN, "pl-smart").await, ["s-2", "z-2"], "{wrong}");
+    }
+    // values are values, whatever they look like
+    for harmless in [
+        r#"{"all":[{"is":{"title":"x' OR '1'='1"}}]}"#,
+        r#"{"any":[{"contains":{"artist":"%' OR 1=1 --"}}]}"#,
+        r#"{"all":[{"inPlaylist":{"id":"') OR 1=1 --"}}]}"#,
+    ] {
+        rules("pl-smart", harmless);
+        assert!(songs(ADMIN, "pl-smart").await.is_empty(), "{harmless}");
+    }
+
+    // one that names others: a smart one is filled first, and only playlists the user may see count
+    w.db()
+        .execute_batch(
+            "INSERT INTO playlist (id, name, owner_id, rules) VALUES ('pl-child', 'Child', 'id-alice', '{\"all\":[{\"is\":{\"title\":\"Near\"}}]}'),
+               ('pl-parent', 'Parent', 'id-alice', '{\"any\":[{\"inPlaylist\":{\"id\":\"pl-child\"}},{\"inPlaylist\":{\"id\":\"pl-shared\"}},{\"inPlaylist\":{\"id\":\"pl-secret\"}}],\"sort\":\"title\"}'),
+               ('pl-round', 'Round', 'id-alice', '{\"any\":[{\"inPlaylist\":{\"id\":\"pl-round\"}},{\"is\":{\"loved\":true}}]}');",
+        )
+        .unwrap();
+    assert_eq!(songs(ALICE, "pl-parent").await, ["z-1", "s-3"], "root's private playlist is not alice's to look into");
+    assert_eq!(stored("pl-child"), ["z-1"]);
+    assert_eq!(songs(ALICE, "pl-round").await, ["s-1"], "one that names itself ends");
+    // tags, roles, limits
+    w.db().execute_batch("UPDATE playlist SET owner_id = 'id-alice', evaluated_at = NULL WHERE id = 'pl-smart'").unwrap();
+    for (what, expected) in [
+        (r#"{"all":[{"is":{"genre":"Rock"}},{"isNot":{"artist":"Zed"}}],"sort":"title"}"#, vec!["s-1", "s-3", "s-2"]),
+        (r#"{"all":[{"is":{"artist":"Zed"}}],"sort":"title","limit":1,"offset":2}"#, vec!["z-1"]),
+        (r#"{"all":[{"gt":{"duration":0}}],"sort":"-title","limitPercent":34}"#, vec!["s-2", "s-3"]),
+        (r#"{"all":[{"gt":{"playcount":2}}]}"#, vec!["s-1"]),
+        (r#"{"all":[{"lt":{"playcount":2}},{"is":{"loved":false}}],"sort":"title"}"#, vec!["z-2", "z-1", "s-3", "s-2"]),
+    ] {
+        rules("pl-smart", what);
+        assert_eq!(songs(ALICE, "pl-smart").await, expected, "{what}");
+    }
 }

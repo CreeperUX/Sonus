@@ -580,6 +580,21 @@ host or path with characters Go's `url.URL` would escape, leaves the answer to N
 - **Lyrics files** beside a song are read by the song's own path with another suffix, inside the library's folder, up to
   1 MiB; the request names a song, never a file.
 
+## Smart playlists
+
+A smart playlist's rules (`playlist.rules`) come from a user or from a `.nsp` file, and become SQL (`src/library/smart.rs`).
+
+- **Names** in a rule (field, operator, sort key) are looked up in tables of this server; what is written into the query is
+  the table's own text, never the rule's. Tag names come from the scanner's configuration and are quoted.
+- **Values** are parameters of the query.
+- **Cost**: at most 5,000 rules, nested at most 50 deep. The songs are looked up on a connection that only reads, so nobody
+  waits for it, and stopped after 10 seconds for all of a read's playlists together (at most 100); a playlist that took
+  longer is left alone for 10 minutes, or until its rules change. Two reads fill playlists at once, and a client that leaves
+  does not free its turn before the work is over. Writing the songs down is a short transaction per
+  playlist, which waits 2 seconds for the lock at most, and not at all for rules that cannot be followed.
+- **Whose eyes**: the query runs for the playlist's owner: their stars and plays, their libraries, and of other playlists
+  only their own and public ones. Only the owner's read fills it; others see what that left.
+
 ## Media: transcoding
 
 `src/library/transcode.rs` (the decision, ffmpeg's arguments), `src/library/transcoder.rs` (the processes, the caps,

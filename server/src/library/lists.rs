@@ -106,8 +106,8 @@ pub fn get_starred2(scope: &Scope) -> Result<Reply, QueryError> {
 pub fn get_playlists(scope: &Scope) -> Result<Reply, QueryError> {
     let order = query::build_sort_order(Table::Playlist, "name", "", scope.options);
     let playlists = catalog::playlists(scope.conn, scope.viewer, scope.options, None, Some(&order))?;
-    if playlists.iter().any(|playlist| playlist.rules() == Rules::Navidromes) {
-        return Ok(Reply::Navidrome("a smart playlist with rules this server does not read as Navidrome does"));
+    if playlists.iter().any(|playlist| playlist.rules() == Rules::Unreadable) {
+        return Ok(Reply::Navidrome("a smart playlist whose rules cannot be read: Navidrome's error"));
     }
     let mut j = Json::new();
     j.key("playlists");
@@ -121,8 +121,7 @@ pub fn get_playlists(scope: &Scope) -> Result<Reply, QueryError> {
     Ok(Reply::ok(j.finish()))
 }
 
-/// `getPlaylist`: a playlist with its songs. A smart playlist is Navidrome's: reading it may fill it anew, which
-/// writes its songs.
+/// `getPlaylist`: a playlist with its songs. (A smart playlist was filled anew just before, when that was due: smart.rs.)
 pub fn get_playlist(scope: &Scope) -> Result<Reply, QueryError> {
     let id = match string(scope.params, "id") {
         Ok(Some(id)) => id,
@@ -136,8 +135,8 @@ pub fn get_playlist(scope: &Scope) -> Result<Reply, QueryError> {
 pub fn playlist_answer(scope: &Scope, id: &str) -> Result<Reply, QueryError> {
     let found = catalog::playlists(scope.conn, scope.viewer, scope.options, Some(id), None)?;
     let Some(playlist) = found.first() else { return Ok(Reply::error(NOT_FOUND, "playlist not found")) };
-    if playlist.rules() != Rules::Plain {
-        return Ok(Reply::Navidrome("a smart playlist: Navidrome refreshes it when it is read"));
+    if playlist.rules() == Rules::Unreadable {
+        return Ok(Reply::Navidrome("a smart playlist whose rules cannot be read: Navidrome's error"));
     }
     let songs = catalog::playlist_songs(scope.conn, scope.viewer, scope.options, id)?;
     if !entities::songs_are_answerable(&songs) {
