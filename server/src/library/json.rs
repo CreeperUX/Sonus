@@ -118,6 +118,11 @@ impl Json {
         }
     }
 
+    pub fn int_value(&mut self, value: i64) {
+        self.comma();
+        self.out.push_str(&value.to_string());
+    }
+
     pub fn int(&mut self, name: &str, value: i64) {
         self.key(name);
         self.out.push_str(&value.to_string());

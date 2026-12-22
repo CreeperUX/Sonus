@@ -270,9 +270,11 @@ request again, later, is the one the Rust server answers from that cache.
 **Expected differences.** Where the Rust server is meant to answer differently from Navidrome alone, the difference
 is written down in `diff.mjs` (`EXPECTED`) and applied to Navidrome's answer before the comparison, so the two must
 then be the same and nothing else about that answer is hidden. `--go-vs-gateway` applies them and says so at the
-top of its output; `--go-vs-go` and `--a/--b` apply none. So far two, both in `getOpenSubsonicExtensions`: it lists
+top of its output; `--go-vs-go` and `--a/--b` apply none. So far three. Two in `getOpenSubsonicExtensions`: it lists
 `sonusConnect` as `[1, 2]` from the Rust server (it speaks version 2 itself), `[1]` from Navidrome alone; and the Rust
-server adds `sonusAdmin` `[1]` (the admin API, `/sonus/v1`) at the end of the list.
+server adds `sonusAdmin` `[1]` (the admin API, `/sonus/v1`) at the end of the list. And `getArtistInfo2` has no links to
+pictures from the Rust server (`--db` applies this one too). Which songs `getSimilarSongs2` answers with is not compared:
+the Rust server picks them its own way, and at random (`docs/navidrome-retirement.md`, 3.3).
 
 `--go-vs-gateway` and `--through-gateway` run the Rust server as its image runs it (`startGatewayOnGolden` in
 `diff.mjs`): `cargo run`, which starts Navidrome itself (`SONUS_NAVIDROME_BIN`) with the golden settings, so Navidrome

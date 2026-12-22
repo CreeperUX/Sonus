@@ -72,6 +72,8 @@ export const ANSWERED_BY_RUST = [
   'scrobble', 'getNowPlaying', 'reportPlayback',
   // phase 5: media
   'stream',
+  // phase 8 (docs/navidrome-retirement.md)
+  'getLyrics', 'getUser', 'getArtistInfo2', 'getSimilarSongs2',
 ];
 /** The methods whose answer is the media itself, whatever format the request names. */
 const MEDIA = ['getCoverArt', 'stream'];
@@ -251,6 +253,14 @@ export const EXPECTED = {
     apply(answerOfA) {
       const list = answerOfA.json?.['subsonic-response']?.openSubsonicExtensions;
       if (Array.isArray(list) && !list.some(e => e.name === 'sonusAdmin')) list.push({ name: 'sonusAdmin', versions: [1] });
+    },
+  },
+  /** Links to an artist's picture under /share/img, which no Sonus client opens (docs/navidrome-retirement.md, 3.2). */
+  artistInfoWithoutPictures: {
+    what: 'getArtistInfo2: no links to pictures from the Rust server',
+    apply(answerOfA) {
+      const info = answerOfA.json?.['subsonic-response']?.artistInfo2;
+      if (info) for (const key of ['smallImageUrl', 'mediumImageUrl', 'largeImageUrl']) delete info[key];
     },
   },
 };
@@ -498,7 +508,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       console.log(`Before: ${show(pair.holds())}`);
       // quiet: request names and paths only (the database may be private); one server at a time, for the timings
       const before = values.state ? (await import('./db-state.mjs')).knownIds(pair.files[0]) : null, since = Date.now();
-      const report = await runDiff({ a: pair.a, b: pair.b, manifest: pair.manifest, corpus, only: values.only, whoAnswered: values.release ? false : 'count', quiet: true, sequential: true });
+      const report = await runDiff({ a: pair.a, b: pair.b, manifest: pair.manifest, corpus, only: values.only, whoAnswered: values.release ? false : 'count', quiet: true, sequential: true, expected: [EXPECTED.artistInfoWithoutPictures] });
       if (values.state) report.state = await stateReport(pair.files, { since, before, quiet: true });
       report.passedToNavidrome = passThroughReasons(pair.gatewayLog());
       if (values.release) {
@@ -535,7 +545,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         const gw = await startGatewayOnGolden(); stops.push(gw.stop);
         files.push(join(gw.data, 'navidrome.db'));
         b = gw.url;
-        expected = [EXPECTED.connectVersion2, EXPECTED.adminApi];
+        expected = [EXPECTED.connectVersion2, EXPECTED.adminApi, EXPECTED.artistInfoWithoutPictures];
         whoAnswered = true;
         console.log(`A: Navidrome ${manifest.server.serverVersion} at ${a}\nB: the Rust server at ${b}, running its own Navidrome on another copy of the golden database\n`);
       } else {

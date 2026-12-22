@@ -29,6 +29,7 @@ use tracing::{debug, warn};
 use crate::admin::{self, Admin};
 use crate::auth::{self, Auth};
 use crate::connect::{self, Connect};
+use crate::leftovers::{self, Leftovers};
 use crate::library::{self, Library};
 use crate::routes::{self, Local};
 use crate::subsonic::{self, Subsonic};
@@ -91,6 +92,8 @@ struct Inner {
     library: OnceLock<Arc<Library>>,
     /// The web client served here, and the switch that retires Navidrome's own (web.rs).
     web: OnceLock<Arc<Web>>,
+    /// What still goes to Navidrome, for the daily summary.
+    leftovers: Leftovers,
 }
 
 impl Gateway {
@@ -110,6 +113,7 @@ impl Gateway {
                 connect: OnceLock::new(),
                 library: OnceLock::new(),
                 web: OnceLock::new(),
+                leftovers: Leftovers::default(),
             }),
         }
     }
@@ -151,6 +155,11 @@ impl Gateway {
     /// The library, when the gateway answers its reads.
     pub fn library(&self) -> Option<&Library> {
         self.inner.library.get().map(|library| &**library)
+    }
+
+    /// What still goes to Navidrome, counted.
+    pub fn leftovers(&self) -> &Leftovers {
+        &self.inner.leftovers
     }
 
     /// Sonus Connect, when the gateway answers it.
@@ -246,6 +255,13 @@ impl Gateway {
         if merge_extensions {
             headers.remove(header::ACCEPT_ENCODING);
         }
+        // what the daily summary calls this request, should it go on to Navidrome
+        let (mut what, mut why) = match &local {
+            Some(Local::Subsonic(name)) if user.is_some() => (*name, "a trusted proxy's user"),
+            Some(Local::Subsonic(name)) => (*name, "Navidrome's method"),
+            Some(Local::Extensions) => ("getOpenSubsonicExtensions", "Navidrome's list, this server's added"),
+            _ => ("", "Navidrome's"),
+        };
         let body: Body = match local {
             // Sonus Connect version 2: its WebSocket is answered here, for the user the query's credentials sign in
             // (a trusted proxy's user header does not open it)
@@ -319,7 +335,18 @@ impl Gateway {
                     subsonic::Outcome::Untouched(body) if settings.rust_scanner && library::scanning::METHODS.contains(&subsonic_method) => {
                         return subsonic.unreadable(&parts.method, &headers, parts.uri.query(), body).await;
                     }
-                    subsonic::Outcome::Untouched(body) | subsonic::Outcome::Session { body, .. } | subsonic::Outcome::Unheaderable { body, .. } => body,
+                    subsonic::Outcome::Untouched(body) => {
+                        why = "a query or form read by Go's rules";
+                        body
+                    }
+                    subsonic::Outcome::Session { body, .. } => {
+                        why = "signed with a web session";
+                        body
+                    }
+                    subsonic::Outcome::Unheaderable { body, .. } => {
+                        why = "a user name no header can carry";
+                        body
+                    }
                     subsonic::Outcome::SignedIn { path_and_query: stripped, body, content_length, user: signed_in, who, params } => {
                         // the library's reads are answered here (library/mod.rs), unless it leaves one to Navidrome
                         if let Some(library) =
@@ -334,11 +361,14 @@ impl Gateway {
                                 user_header: &signed_in,
                                 headers: &headers,
                             };
-                            if let library::Answer::Here(response) = library.handle(request).await {
-                                // Navidrome's UpdateLastAccessMiddleware, for the requests it no longer sees
-                                subsonic.touch_last_access(&who.user_id).await;
-                                debug!(%method, path, status = response.status().as_u16(), ms = started.elapsed().as_millis() as u64, %client, "answered here");
-                                return response;
+                            match library.handle(request).await {
+                                library::Answer::Here(response) => {
+                                    // Navidrome's UpdateLastAccessMiddleware, for the requests it no longer sees
+                                    subsonic.touch_last_access(&who.user_id).await;
+                                    debug!(%method, path, status = response.status().as_u16(), ms = started.elapsed().as_millis() as u64, %client, "answered here");
+                                    return response;
+                                }
+                                library::Answer::Navidrome(reason) => why = reason,
                             }
                         }
                         path_and_query = stripped;
@@ -378,6 +408,12 @@ impl Gateway {
             headers.insert(header::UPGRADE, protocol.clone());
         }
 
+        if what.is_empty() {
+            what = leftovers::path_kind(parts.uri.path().strip_prefix(settings.base_path.trim_end_matches('/')).unwrap_or("\u{0}"));
+        }
+        if settings.checks_sign_ins {
+            self.inner.leftovers.count(what, why);
+        }
         let mut upstream_req = Request::new(body);
         *upstream_req.method_mut() = parts.method;
         *upstream_req.uri_mut() = uri;

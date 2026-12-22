@@ -11,7 +11,7 @@ browser sign-in for apps), on Navidrome's own database, which the server opens b
 **Sonus Connect version 2 is answered here** ([below](#sonus-connect-version-2): one playback session per user, kept
 in the database); and phase 3: **the library's reads `ping`, `getSong`, `getAlbum`, `getAlbumList2`, `search3`,
 `getStarred2`, `getPlaylists`, `getPlaylist`, `getPlayQueue`, `getLyricsBySongId` and `getCoverArt` are answered
-here** from Navidrome's database and what it has stored on disk ([below](#the-librarys-reads)). Everything else is still Navidrome's. It reads
+here** (since phase 8 also `getLyrics`, `getUser`, `getArtistInfo2` and `getSimilarSongs2`) from Navidrome's database and what it has stored on disk ([below](#the-librarys-reads)). Everything else is still Navidrome's. It reads
 Navidrome's own settings (`navidrome.toml`, `ND_*`, the command line), has unit and integration tests, and passes the
 contract suite and the differential corpora of `tools/contract` in front of the real frozen Navidrome
 ([below](#checked-against-the-real-navidrome)). The image `ghcr.io/creeperux/sonus-server` is built by CI
@@ -383,7 +383,11 @@ between requests:
 | `getPlaylists` | the user's playlists and everyone's public ones (an admin: all), by name; smart playlists as they were last filled, with `validUntil` |
 | `getPlaylist` | a plain playlist with its songs in order (the ones that are still there, counted and timed anew); 10 without an id, 70 `playlist not found` (someone else's private one too) |
 | `getPlayQueue` | the saved queue with its songs, the current one and the position; the user's name and a zero time when none is saved |
-| `getLyricsBySongId` | the lyrics Navidrome read from the song's tags when it scanned (the song's row), with their line times, language and offset; an empty list for a song without any; 10 without an id, 70 `data not found` |
+| `getLyricsBySongId` | the lyrics Navidrome read from the song's tags when it scanned (the song's row), with their line times, language and offset, or a lyrics file beside the song (`.lrc`, `.elrc`, `.srt`, `.txt`), whichever comes first in `LyricsPriority`; an empty list for a song without any; 10 without an id, 70 `data not found` |
+| `getLyrics` | the same lyrics as one text, for the song of that `artist` and `title`; an empty text when there are none |
+| `getUser` | what the signed-in user may do (`adminRole`, …); 50 for anybody else's name |
+| `getArtistInfo2` | an artist's biography and the similar artists stored with them ([below](#an-artists-biography)) |
+| `getSimilarSongs2` | songs like a song, album, artist or playlist, from this library alone ([below](#songs-like-a-song)) |
 | `getCoverArt` | a picture Navidrome has settled (below): as it is, or resized once Navidrome has resized it; `ETag`, `Last-Modified`, `Cache-Control` (kept for good when asked for by its hash), 304 for what the client has |
 | `getScanStatus` | with `SONUS_SCANNER=go`, **not answered here**: whether a scan runs, and how far it is, are in Navidrome's memory, not in the database, so it goes to Navidrome. With `rust`, answered here (and `startScan` too), in every format and whatever signs it in |
 
@@ -407,7 +411,7 @@ stored with, floats as Go formats them, `<`, `>` and `&` escaped as `\u003c`…
 | `getPlaylist` of a smart playlist | Navidrome fills a smart playlist anew when it is read (after its refresh delay, for its owner): a write, with the rules' translation into SQL, which stays Navidrome's |
 | `getPlaylists` when a smart playlist has a refresh delay of its own, or rules Navidrome's decoder would refuse | its `validUntil`, or Navidrome's error, is Navidrome's to make |
 | `search3` or `getStarred2` that would show an artist with a picture, or one whose picture is not resolved yet | such an artist carries `artistImageUrl`, a public link signed with a secret this server does not read. No Sonus client reads that field, so it is not made here (decided 2026-11-25): these searches stay Navidrome's, and the field goes when Navidrome is retired. A search that asks for no artists (`artistCount=0`, as the clients' library sync does) is not touched by this |
-| `getLyricsBySongId` of a song with a lyrics file beside it (`.lrc`, `.ttml`, … in `LyricsPriority`, before `embedded`), with a plugin as a source, or with `enhanced=true` | Navidrome reads and parses such a file at every request; enhanced lyrics (other kinds, word timings) are not something Sonus clients ask for |
+| `getLyricsBySongId` or `getLyrics` of a song with a `.ttml` or `.yaml` file beside it (in `LyricsPriority`, before what has lyrics), with a plugin as a source, or with `enhanced=true` | formats only Navidrome reads; enhanced lyrics (other kinds, word timings) are not something Sonus clients ask for |
 | `getCoverArt` of a disc (`dc-…`), of a song or album without artwork state yet, of an item known to have no picture, of an id without its kind | a disc's cover is found by a walk through the album's folders at every request; a picture without state is looked for (and noted: a write); no picture is Navidrome's placeholder |
 | `getCoverArt` resized, the first time for that picture and size | resizing and its cache are Navidrome's (phase 5); from the second time on the cached picture is served here |
 | `getCoverArt` when the picture's file changed since Navidrome hashed it, or is not where the state says | Navidrome looks again, and corrects its state |
@@ -417,6 +421,31 @@ stored with, floats as Go formats them, `<`, `>` and `&` escaped as `\u003c`…
 | would show a song whose suffix is not in Navidrome's own list of types (`resources/mime_types.yaml`, plus `.dff` from the data folder's overlay: `navidrome-overlay/`, `docs/scanner.md` §6.1.1) | Go asks the operating system for its content type |
 | names a parameter that is not UTF-8 text, or a row holds JSON this server does not read as Go's decoders do (a participant's role Navidrome does not know, …) | Navidrome's answer, error or not, is its own |
 | could not be read from the database, or Navidrome registered no player for it, or its user is gone | Navidrome answers, or fails, as it would |
+
+### An artist's biography
+
+`src/library/artistinfo.rs`, `src/deezer.rs` (phase 8, `docs/navidrome-retirement.md` 3.2). The biography is in the
+artist's row. Somebody looking at an artist for the first time waits, up to 8 seconds, while Deezer is asked for it; once
+it is a day old it is asked for again behind the answer. Only the artist's name goes out, to Deezer's three addresses,
+over HTTPS, at most two requests a second; after a failure nothing is asked for ten minutes and what is stored stays.
+`EnableExternalServices`, `Deezer.Enabled`, `Agents` (it must name `deezer`) and `Deezer.Language` are Navidrome's
+settings and mean the same. `lastFmUrl` and the similar artists are the ones Navidrome stored, not asked for any more, and
+there are no links to pictures (Navidrome's led to `/share/img`, which no Sonus client opens).
+
+`cargo test --lib deezer -- --ignored` asks Deezer itself, to see whether it still answers as it did.
+
+### Songs like a song
+
+`src/library/similar.rs` (3.3 there). Navidrome asks Deezer for related artists and looks for their songs here; this server
+goes by what the library says: songs that share an artist, a genre, or a playlist the user may see. A genre or playlist
+counts for less the more songs it holds, what the user likes or plays for a little more; then songs are drawn at random by
+that, at most a third by one artist while there are others. A song that shares nothing with any other gets songs from the
+whole library. Never the song itself, nor a song whose file is gone.
+
+### What still goes to Navidrome, counted
+
+`src/leftovers.rs`. Once a day, and when the server stops, the log says which requests Navidrome still answered: the
+method or the kind of path, the reason, how often. No users, parameters or addresses.
 
 **Covers.** A cover is served here when Navidrome's artwork state names its picture (`item_artwork`, with the
 picture's row in `artwork`), the item is there for this user, and the bytes are where that state says
@@ -624,7 +653,7 @@ request's (`X-Forwarded-Host`, `X-Forwarded-Proto`/`-Scheme`, `Host`). The link 
 (its `/share/img` route). This reverses phase 3's "艺人图片链接不做": the brief for phase 5 asks for these searches to
 come over. Without the secret, or for an address Go would write otherwise, the answer stays Navidrome's. With
 `SONUS_RETIRE_LEGACY_UI` on, `/share/img` answers `404` with the rest of `/share`, so the links lead nowhere; they are
-still written (phase 8's `getArtistInfo2` port revisits artist pictures).
+still written, until Navidrome is gone (`docs/navidrome-retirement.md`, section 4).
 
 **Navidrome's still (covers):** a picture with no artwork state yet (albums, artists, playlists, and a song with a
 picture of its own: Navidrome resolves it and queues the result, a write), an embedded picture in a format lofty does

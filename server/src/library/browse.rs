@@ -7,12 +7,13 @@
 use hyper::header::{HeaderName, HeaderValue};
 use rusqlite::types::Value;
 
+use crate::config::Jukebox;
 use crate::subsonic::params::Params;
-use crate::subsonic::respond::{GENERIC, MISSING_PARAMETER};
+use crate::subsonic::respond::{AUTHORIZATION_FAIL, GENERIC, MISSING_PARAMETER};
 
 use super::json::Json;
 use super::query::{self, Cond, ListOptions, QueryError, Table, not_missing};
-use super::{NOT_FOUND, Reply, Scope, entities, lists, media, playing, seeded_order, writes};
+use super::{NOT_FOUND, Reply, Scope, artistinfo, entities, lists, lyrics, media, playing, seeded_order, similar, writes};
 
 /// The answer of one of `super::METHODS`.
 pub fn answer(method: &str, scope: &Scope) -> Result<Reply, QueryError> {
@@ -26,7 +27,11 @@ pub fn answer(method: &str, scope: &Scope) -> Result<Reply, QueryError> {
         "getPlaylists" => lists::get_playlists(scope),
         "getPlaylist" => lists::get_playlist(scope),
         "getPlayQueue" => lists::get_play_queue(scope),
-        "getLyricsBySongId" => media::get_lyrics_by_song_id(scope),
+        "getLyricsBySongId" => lyrics::get_lyrics_by_song_id(scope),
+        "getLyrics" => lyrics::get_lyrics(scope),
+        "getUser" => get_user(scope),
+        "getArtistInfo2" => artistinfo::get_artist_info2(scope),
+        "getSimilarSongs2" => similar::get_similar_songs2(scope),
         "getCoverArt" => media::get_cover_art(scope),
         "stream" => super::stream::stream(scope),
         "star" => writes::star(scope, true),
@@ -78,6 +83,42 @@ pub(super) fn required_int(params: &Params, name: &str) -> Result<i64, Reply> {
 /// `req.Params.IntOr`: the default when missing or not a number.
 pub fn int_or(params: &Params, name: &str, default: i64) -> i64 {
     std::str::from_utf8(params.get(name)).ok().and_then(parse_int).unwrap_or(default)
+}
+
+/// `getUser`: what the signed-in user may do; nobody is told about another user.
+fn get_user(scope: &Scope) -> Result<Reply, QueryError> {
+    let (viewer, options) = (scope.viewer, scope.options);
+    let asked = match required(scope.params, "username") {
+        Ok(name) => name,
+        Err(reply) => return Ok(reply),
+    };
+    if asked.to_lowercase() != viewer.name.to_lowercase() {
+        return Ok(Reply::error(AUTHORIZATION_FAIL, "User is not authorized for the given operation"));
+    }
+    let email: String = scope.conn.query_row("SELECT coalesce(email, '') FROM user WHERE id = ?1", [&viewer.id], |r| r.get(0))?;
+    let mut j = Json::new();
+    j.key("user");
+    j.begin_object();
+    j.string("username", &viewer.name);
+    j.string_ne("email", &email);
+    j.boolean("scrobblingEnabled", true);
+    j.boolean("adminRole", viewer.is_admin);
+    j.boolean("settingsRole", false);
+    j.boolean("downloadRole", options.enable_downloads);
+    j.boolean("uploadRole", false);
+    j.boolean("playlistRole", false);
+    j.boolean("coverArtRole", options.enable_artwork_upload || viewer.is_admin);
+    j.boolean("commentRole", false);
+    j.boolean("podcastRole", false);
+    j.boolean("streamRole", true);
+    j.boolean("jukeboxRole", options.jukebox == Jukebox::Everyone || (options.jukebox == Jukebox::Admins && viewer.is_admin));
+    j.boolean("shareRole", options.enable_sharing);
+    j.boolean("videoConversionRole", false);
+    if !viewer.libraries.is_empty() {
+        j.array("folder", &viewer.libraries, |j, id| j.int_value(*id));
+    }
+    j.end_object();
+    Ok(Reply::ok(j.finish()))
 }
 
 /// `getSong`.

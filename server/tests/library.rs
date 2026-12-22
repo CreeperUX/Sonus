@@ -21,6 +21,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use sonus_server::config::{LibraryOptions, TwoFactor};
 use sonus_server::db::Db;
+use sonus_server::deezer::{Deezer, Hosts};
 use sonus_server::jwt::{Claims, Signer};
 use sonus_server::library::{self, Library};
 use sonus_server::mirror::Mirror;
@@ -158,7 +159,7 @@ async fn world_with(options: LibraryOptions, registers: bool) -> World {
 }
 
 async fn world_with_mirror(options: LibraryOptions, registers: bool, mirror: Option<Arc<Mirror>>) -> World {
-    world_full(options, registers, mirror, None, None, "").await
+    world_full(options, registers, mirror, None, None, "", None).await
 }
 
 async fn world_with_playback(
@@ -167,7 +168,7 @@ async fn world_with_playback(
     mirror: Option<Arc<Mirror>>,
     renditions: Option<Arc<sonus_server::renditions::ledger::Ledger>>,
 ) -> World {
-    world_full(options, registers, mirror, renditions, None, "").await
+    world_full(options, registers, mirror, renditions, None, "", None).await
 }
 
 /// The world, its scan control the Rust scanner's (`SONUS_SCANNER=rust`) when `scan` is given, behind the proxies
@@ -179,6 +180,7 @@ async fn world_full(
     renditions: Option<Arc<sonus_server::renditions::ledger::Ledger>>,
     scan: Option<Arc<dyn ScanController>>,
     trusted: &'static str,
+    deezer: Option<Deezer>,
 ) -> World {
     let (dir, file) = make_database();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -213,6 +215,9 @@ async fn world_full(
     let library = Library::new(library::Setup { db, options, envelope, frame_options: "DENY".into(), base_path: String::new(), public_signer: None });
     if let Some(mirror) = mirror {
         library.set_mirror(mirror);
+    }
+    if let Some(deezer) = deezer {
+        library.set_deezer(deezer);
     }
     if let Some(ledger) = renditions {
         library.set_renditions(Arc::new(sonus_server::renditions::Renditions::new(ledger, dir.join("playback"))));
@@ -410,6 +415,7 @@ async fn what_is_navidromes_goes_to_navidrome_signed_in() {
     // methods not taken over
     w.navidromes(&format!("/rest/getAlbumList?{ALICE}&type=newest")).await;
     w.navidromes(&format!("/rest/getArtists?{ALICE}")).await;
+    w.navidromes(&format!("/rest/getTopSongs?{ALICE}&artist=Abe")).await;
     // a song whose content type Go would ask the operating system for, alone and in its album
     w.navidromes(&format!("/rest/getSong?{ALICE}&id=s-x")).await;
     w.navidromes(&format!("/rest/getAlbum?{ALICE}&id=al-10")).await;
@@ -1160,17 +1166,35 @@ async fn lyrics_from_the_songs_row() {
     assert_eq!(w.get(&format!("/rest/getLyricsBySongId?{ALICE}")).await.1, failed(10, "missing parameter: 'id'"));
     assert_eq!(w.get(&format!("/rest/getLyricsBySongId?{ALICE}&id=nope")).await.1, failed(70, "data not found"));
     assert_eq!(w.get(&format!("/rest/getLyricsBySongId?{BOB}&id=s-1")).await.1, failed(70, "data not found"), "not a song bob may see");
-    // a lyrics file beside the song comes first in LyricsPriority, and Navidrome parses it
+    // a lyrics file beside the song comes first in LyricsPriority
     std::fs::write(music.join("a").join("One.lrc"), "[00:01.00]From the file").unwrap();
-    w.navidromes(&format!("/rest/getLyricsBySongId?{ALICE}&id=s-1")).await;
-    w.here(&format!("/rest/getLyricsBySongId?{ALICE}&id=s-2")).await;
-    std::fs::write(music.join("a").join("Three.txt"), "words").unwrap();
+    assert_eq!(
+        w.here(&format!("/rest/getLyricsBySongId?{ALICE}&id=s-1")).await.1["lyricsList"]["structuredLyrics"],
+        serde_json::json!([{"displayArtist": "Abe", "displayTitle": "One", "lang": "xxx", "line": [{"start": 1000, "value": "From the file"}], "synced": true}])
+    );
+    std::fs::write(music.join("a").join("Three.txt"), "words\nand more").unwrap();
+    assert_eq!(
+        w.here(&format!("/rest/getLyricsBySongId?{ALICE}&id=s-3")).await.1["lyricsList"]["structuredLyrics"][0]["line"],
+        serde_json::json!([{"value": "words"}, {"value": "and more"}])
+    );
+    // one in a format only Navidrome reads
+    std::fs::write(music.join("a").join("Three.ttml"), "<tt/>").unwrap();
     w.navidromes(&format!("/rest/getLyricsBySongId?{ALICE}&id=s-3")).await;
-    // enhanced lyrics (other kinds, word timings), and rows Go's decoder refuses
+    std::fs::remove_file(music.join("a").join("Three.ttml")).unwrap();
+    // enhanced lyrics (other kinds, word timings)
     w.navidromes(&format!("/rest/getLyricsBySongId?{ALICE}&id=s-2&enhanced=true")).await;
     w.here(&format!("/rest/getLyricsBySongId?{ALICE}&id=s-2&enhanced=false")).await;
+    // the older method finds the song by its artist and title, and answers one text
+    let by_name = |artist: &str, title: &str| format!("/rest/getLyrics?{ALICE}&artist={artist}&title={title}");
+    assert_eq!(w.get(&by_name("Abe", "One")).await.1, format!("{OK},\"lyrics\":{{\"artist\":\"Abe\",\"title\":\"One\",\"value\":\"From the file\\n\"}}}}}}"));
+    assert_eq!(w.here(&by_name("Abe", "Two")).await.1["lyrics"]["value"], "la\n");
+    for (artist, title) in [("Zed", "One"), ("Abe", "one"), ("", "One"), ("Abe", ""), ("Abe", "Nothing")] {
+        assert_eq!(w.get(&by_name(artist, title)).await.1, format!("{OK},\"lyrics\":{{\"value\":\"\"}}}}}}"), "{artist}, {title}");
+    }
+    assert_eq!(w.here(&format!("/rest/getLyrics?{BOB}&artist=Abe&title=One")).await.1["lyrics"]["value"], "", "not a song bob may see");
+    // a row Go's decoder refuses is passed over, as Navidrome passes over it
     w.db().execute("UPDATE media_file SET lyrics = '{' WHERE id = 's-2'", []).unwrap();
-    w.navidromes(&format!("/rest/getLyricsBySongId?{ALICE}&id=s-2")).await;
+    assert_eq!(w.get(&format!("/rest/getLyricsBySongId?{ALICE}&id=s-2")).await.1, format!("{OK},\"lyricsList\":{{}}}}}}"));
     // with "embedded" first, the row wins over the file
     let embedded_first = world_with(LibraryOptions { lyrics_priority: "embedded,.lrc".into(), ..LibraryOptions::default() }, true).await;
     embedded_first.db().execute("UPDATE library SET path = ?1", [music.to_string_lossy()]).unwrap();
@@ -2125,7 +2149,7 @@ impl ScanController for StubScan {
 
 async fn world_with_scan() -> (World, Arc<StubScan>) {
     let stub = Arc::new(StubScan::default());
-    let w = world_full(LibraryOptions::default(), true, None, None, Some(stub.clone() as Arc<dyn ScanController>), "127.0.0.1/32").await;
+    let w = world_full(LibraryOptions::default(), true, None, None, Some(stub.clone() as Arc<dyn ScanController>), "127.0.0.1/32", None).await;
     (w, stub)
 }
 
@@ -2325,4 +2349,235 @@ async fn with_navidromes_scanner_its_scan_methods_stay_its_own() {
     let request = Request::builder().method("POST").uri("/api/library").body(full("{}")).unwrap();
     let (status, _, _) = w.request(request).await;
     assert_eq!(status, StatusCode::OK, "Navidrome's to answer");
+}
+
+#[tokio::test]
+async fn a_user_is_told_about_themself() {
+    let w = world().await;
+    let roles = |admin: bool, cover: bool| {
+        format!(
+            "\"scrobblingEnabled\":true,\"adminRole\":{admin},\"settingsRole\":false,\"downloadRole\":true,\"uploadRole\":false,\"playlistRole\":false,\"coverArtRole\":{cover},\
+             \"commentRole\":false,\"podcastRole\":false,\"streamRole\":true,\"jukeboxRole\":false,\"shareRole\":true,\"videoConversionRole\":false"
+        )
+    };
+    w.db().execute("UPDATE user SET email = 'alice@example.org' WHERE user_name = 'alice'", []).unwrap();
+    assert_eq!(
+        w.get(&format!("/rest/getUser?{ALICE}&username=ALICE")).await.1,
+        format!("{OK},\"user\":{{\"username\":\"alice\",\"email\":\"alice@example.org\",{},\"folder\":[1]}}}}}}", roles(false, true))
+    );
+    w.db().execute("UPDATE user SET email = '' WHERE user_name = 'root'", []).unwrap();
+    assert_eq!(w.get(&format!("/rest/getUser?{ADMIN}&username=root")).await.1, format!("{OK},\"user\":{{\"username\":\"root\",{}}}}}}}", roles(true, true)));
+    assert_eq!(w.get(&format!("/rest/getUser?{ADMIN}&username=alice")).await.1, failed(50, "User is not authorized for the given operation"));
+    assert_eq!(w.get(&format!("/rest/getUser?{ALICE}")).await.1, failed(10, "missing parameter: 'username'"));
+}
+
+/// The links between songs and artists the scanner writes, two artists, and playlists (`add_lists`).
+async fn world_with_likeness() -> World {
+    let w = world_with_lists().await;
+    w.db()
+        .execute_batch(
+            "CREATE TABLE media_file_artists (media_file_id varchar not null, artist_id varchar not null, role varchar default '' not null,
+               sub_role varchar default '' not null, unique (artist_id, media_file_id, role, sub_role));
+             INSERT INTO media_file_artists (media_file_id, artist_id, role) SELECT id, artist_id, 'artist' FROM media_file;
+             INSERT INTO media_file_artists (media_file_id, artist_id, role) SELECT id, album_artist_id, 'albumartist' FROM media_file;
+             DELETE FROM media_file WHERE id = 's-x';",
+        )
+        .unwrap();
+    // Zed's songs: one in a playlist with s-1, one that shares nothing with anything
+    for (id, title) in [("z-1", "Near"), ("z-2", "Far"), ("z-3", "Gone")] {
+        add_song(&w.db(), id, title, "al-2", 1, "mp3");
+    }
+    w.db()
+        .execute_batch(
+            "INSERT INTO playlist_tracks (id, playlist_id, media_file_id) VALUES (4, 'pl-own', 'z-1'), (1, 'pl-secret', 's-1'), (2, 'pl-secret', 'z-2');
+             INSERT INTO media_file_artists (media_file_id, artist_id, role) SELECT id, artist_id, 'artist' FROM media_file WHERE id LIKE 'z-%';
+             INSERT INTO playlist_tracks (id, playlist_id, media_file_id) VALUES (5, 'pl-own', 'z-3');
+             UPDATE media_file SET missing = 1 WHERE id = 'z-3';",
+        )
+        .unwrap();
+    w
+}
+
+#[tokio::test]
+async fn songs_like_a_song_come_from_the_library() {
+    let w = world_with_likeness().await;
+    let like = async |who: &str, rest: &str| {
+        let answer = w.here(&format!("/rest/getSimilarSongs2?{who}&{rest}")).await.1;
+        let mut found: Vec<String> = ids(&answer["similarSongs2"]["song"]).into_iter().map(str::to_string).collect();
+        found.sort();
+        found
+    };
+    // s-1: Abe's other songs, and what shares a playlist alice may see with it; not itself, not a missing song, not
+    // what only a playlist she may not see has
+    for _ in 0..5 {
+        assert_eq!(like(ALICE, "id=s-1&count=50").await, ["s-2", "s-3", "z-1"]);
+    }
+    // an admin sees every playlist
+    assert_eq!(like(ADMIN, "id=s-1").await, ["s-2", "s-3", "z-1", "z-2"]);
+    assert_eq!(like(ALICE, "id=s-1&count=2").await.len(), 2);
+    assert!(like(ALICE, "id=s-1&count=0").await.is_empty());
+    assert!(like(ALICE, "id=s-1&count=-1").await.is_empty());
+    // a genre alone
+    w.db()
+        .execute_batch(
+            "DELETE FROM playlist_tracks; INSERT OR IGNORE INTO media_file_tags (media_file_id, tag_id) VALUES ('s-1', 'g-rock'), ('z-2', 'g-rock');",
+        )
+        .unwrap();
+    assert_eq!(like(ALICE, "id=s-1").await, ["s-2", "s-3", "z-2"]);
+    // an album, an artist, a playlist: by their songs, which are left out
+    assert_eq!(like(ALICE, "id=al-b").await, ["s-3", "z-2"]);
+    assert_eq!(like(ALICE, "id=ar-Zed").await, ["s-1"], "z-1 and z-2 stand for Zed; z-2 shares a genre with s-1");
+    // a song that shares nothing: songs from the whole library
+    w.db().execute_batch("DELETE FROM media_file_tags; DELETE FROM media_file_artists;").unwrap();
+    assert_eq!(like(ALICE, "id=z-1").await, ["s-1", "s-2", "s-3", "z-2"]);
+    // whose it is not
+    assert_eq!(w.get(&format!("/rest/getSimilarSongs2?{ALICE}&id=nope")).await.1, failed(70, "data not found"));
+    assert_eq!(w.get(&format!("/rest/getSimilarSongs2?{BOB}&id=s-1")).await.1, failed(70, "data not found"), "not a song bob may see");
+    assert_eq!(w.get(&format!("/rest/getSimilarSongs2?{ALICE}&id=pl-secret")).await.1, failed(70, "data not found"), "not a playlist alice may see");
+    assert_eq!(w.get(&format!("/rest/getSimilarSongs2?{ALICE}")).await.1, failed(10, "missing parameter: 'id'"));
+}
+
+/// A stand-in for Deezer's three addresses: what was asked, and whether it is over its quota.
+struct FakeDeezer {
+    asked: Arc<Mutex<Vec<String>>>,
+    broken: Arc<std::sync::atomic::AtomicBool>,
+    at: Hosts,
+}
+
+async fn fake_deezer() -> FakeDeezer {
+    use base64::Engine;
+    let (asked, broken) = (Arc::new(Mutex::new(Vec::new())), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let (record, over) = (asked.clone(), broken.clone());
+    let server = upstream(move |req: Request<Incoming>| {
+        let (record, over) = (record.clone(), over.clone());
+        async move {
+            let (parts, body) = req.into_parts();
+            let target = parts.uri.path_and_query().map(|p| p.to_string()).unwrap_or_default();
+            let header = |name: header::HeaderName| parts.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let body = body_bytes(body).await;
+            record.lock().unwrap().push(format!("{target} {} {}", header(header::ACCEPT_LANGUAGE), header(header::AUTHORIZATION)));
+            if target.starts_with("/search/artist?q=Slow&") {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let answer = if over.load(Ordering::Relaxed) {
+                r#"{"error":{"type":"Exception","message":"Quota limit exceeded","code":4}}"#.to_string()
+            } else if target.starts_with("/search/artist?q=Zed&") {
+                r#"{"data":[{"id":7,"name":"Zed Tribute","nb_fan":900},{"id":42,"name":"ZED","nb_fan":3}],"total":2}"#.to_string()
+            } else if target.starts_with("/search/artist?q=Odd&") {
+                r#"{"data":[{"id":13,"name":"Odd","nb_fan":1}],"total":1}"#.to_string()
+            } else if target.starts_with("/search/artist?q=Bad&") {
+                r#"{"error":{"type":"ParameterException","message":"Wrong parameter","code":500}}"#.to_string()
+            } else if target.starts_with("/search/artist") {
+                r#"{"data":[],"total":0}"#.to_string()
+            } else if target.starts_with("/login/anonymous") {
+                let claims = format!(r#"{{"exp":{}}}"#, chrono::Utc::now().timestamp() + 600);
+                format!(r#"{{"jwt":"h.{}.s"}}"#, base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims))
+            } else {
+                let asked: Value = serde_json::from_slice(&body).unwrap();
+                if asked["variables"]["artistId"] == "13" {
+                    return Response::new(full(r#"{"data":{"artist":null},"errors":[{"message":"Artist not found"}]}"#));
+                }
+                assert_eq!(asked["variables"]["artistId"], "42", "the artist of that name");
+                let full = if header(header::ACCEPT_LANGUAGE) == "en" { "<p>Zed is a <b>band</b> &amp; more.</p>" } else { "" };
+                serde_json::json!({ "data": { "artist": { "bio": { "full": full } } } }).to_string()
+            };
+            Response::new(full(answer))
+        }
+    })
+    .await;
+    let at = format!("http://{server}");
+    FakeDeezer { asked, broken, at: Hosts { api: at.clone(), auth: at.clone(), pipe: at } }
+}
+
+#[tokio::test]
+async fn an_artists_biography_is_asked_for_once_and_kept() {
+    let fake = fake_deezer().await;
+    let deezer = Deezer::new(fake.at.clone(), vec!["zh".into(), "en".into()]).with_pace(Duration::ZERO);
+    let w = world_full(LibraryOptions::default(), true, None, None, None, "", Some(deezer)).await;
+    add_lists(&w.db());
+    let asked = || std::mem::take(&mut *fake.asked.lock().unwrap());
+    let info = async |id: &str| w.here(&format!("/rest/getArtistInfo2?{ALICE}&id={id}")).await.1["artistInfo2"].clone();
+    let column = |what: &str| -> Option<String> { w.db().query_row(&format!("SELECT {what} FROM artist WHERE id = 'ar-Zed'"), [], |r| r.get(0)).unwrap() };
+
+    // the first look waits for the answer: the name searched for, a token, the languages in order
+    assert_eq!(info("ar-Zed").await, serde_json::json!({ "biography": "Zed is a band & more." }));
+    let first = asked();
+    assert_eq!(first.len(), 4, "{first:?}");
+    assert!(first[0].starts_with("/search/artist?q=Zed&order=RANKING&limit=50 "), "{first:?}");
+    assert!(first[1].starts_with("/login/anonymous?"));
+    assert!(first[2].starts_with("/api zh Bearer h.") && first[3].starts_with("/api en Bearer h."), "{first:?}");
+    // kept: nothing more is asked, whether by the artist, an album or a song of theirs
+    for id in ["ar-Zed", "al-2", "s-x"] {
+        assert_eq!(info(id).await["biography"], "Zed is a band & more.", "{id}");
+    }
+    assert!(asked().is_empty());
+    // a day later the stored one is answered, and Deezer asked again behind it (the token is still good)
+    w.db().execute("UPDATE artist SET biography = 'Old.', external_info_updated_at = '2026-01-01 10:00:00+01:00' WHERE id = 'ar-Zed'", []).unwrap();
+    assert_eq!(info("ar-Zed").await["biography"], "Old.");
+    within("the new biography", async {
+        while column("biography").as_deref() != Some("Zed is a band & more.") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(asked().len(), 3);
+    // an artist Deezer does not know: noted, so it is not asked at every look
+    assert_eq!(info("ar-Abe").await, nothing());
+    assert_eq!(info("ar-Abe").await, nothing());
+    assert_eq!(asked().len(), 1);
+    // one Deezer answers about with an error of its own: noted like one it does not know, and others are still asked about
+    for name in ["Odd", "Bad", "Slow"] {
+        w.db().execute("INSERT INTO artist (id, name, order_artist_name) VALUES ('ar-' || ?1, ?1, lower(?1))", [name]).unwrap();
+        w.db().execute("INSERT INTO library_artist (library_id, artist_id, stats) VALUES (1, 'ar-' || ?1, '{}')", [name]).unwrap();
+    }
+    assert_eq!(info("ar-Odd").await, nothing());
+    assert_eq!(asked().len(), 3, "the search and both languages");
+    assert_eq!(info("ar-Bad").await, nothing());
+    assert_eq!(asked().len(), 1);
+    for id in ["ar-Odd", "ar-Bad"] {
+        assert_eq!(info(id).await, nothing());
+    }
+    assert!(asked().is_empty());
+    // two who look at the same new artist wait for the same answer
+    let started = std::time::Instant::now();
+    let (_, late) = tokio::join!(info("ar-Slow"), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        info("ar-Slow").await;
+        started.elapsed()
+    });
+    assert!(late >= Duration::from_millis(300), "the second waited too: {late:?}");
+    assert_eq!(asked().len(), 1);
+    // over the quota: what is stored stays, its time too, and Deezer is left alone for a while
+    fake.broken.store(true, Ordering::Relaxed);
+    w.db().execute("UPDATE artist SET external_info_updated_at = NULL WHERE id IN ('ar-Zed', 'ar-Abe')", []).unwrap();
+    assert_eq!(info("ar-Zed").await["biography"], "Zed is a band & more.");
+    assert_eq!(column("external_info_updated_at"), None);
+    assert_eq!(info("ar-Abe").await, nothing());
+    assert_eq!(asked().len(), 1);
+}
+
+#[tokio::test]
+async fn an_artists_page_shows_what_is_stored() {
+    // without outside services nothing is asked
+    let w = world_with_lists().await;
+    w.db()
+        .execute_batch(
+            "UPDATE artist SET biography = 'A <b>band</b>.', external_url = 'https://example.org/abe', mbz_artist_id = 'mbz-1',
+               similar_artists = '[{\"name\":\"Nobody here\"},{\"id\":\"ar-gone\",\"name\":\"Gone\"},{\"id\":\"ar-Zed\",\"name\":\"Zed\"}]' WHERE id = 'ar-Abe';
+             INSERT INTO artist (id, name) VALUES ('ar-va', 'Various Artists');",
+        )
+        .unwrap();
+    let info = w.here(&format!("/rest/getArtistInfo2?{ALICE}&id=ar-Abe")).await.1["artistInfo2"].clone();
+    assert_eq!(
+        (&info["biography"], &info["musicBrainzId"], &info["lastFmUrl"]),
+        (&"A <b>band</b>.".into(), &"mbz-1".into(), &"https://example.org/abe".into())
+    );
+    assert_eq!(ids(&info["similarArtist"]), ["ar-Zed"], "those in the library");
+    assert_eq!(info["similarArtist"][0]["albumCount"], 2);
+    assert!(info.get("largeImageUrl").is_none(), "no links to pictures nobody opens");
+    assert!(w.here(&format!("/rest/getArtistInfo2?{ALICE}&id=ar-Abe&count=0")).await.1["artistInfo2"].get("similarArtist").is_none());
+    assert_eq!(w.get(&format!("/rest/getArtistInfo2?{ALICE}&id=nope")).await.1, failed(70, "data not found"));
+    assert_eq!(w.get(&format!("/rest/getArtistInfo2?{ALICE}")).await.1, failed(10, "missing parameter: 'id'"));
+    let asked_at: Option<String> = w.db().query_row("SELECT external_info_updated_at FROM artist WHERE id = 'ar-Zed'", [], |r| r.get(0)).unwrap();
+    assert_eq!(asked_at, None);
 }

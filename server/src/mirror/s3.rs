@@ -39,10 +39,11 @@ const ANSWER_LIMIT: usize = 4 * 1024 * 1024;
 const REQUEST_TIME: Duration = Duration::from_secs(60);
 const SLOWEST_BYTES_PER_SECOND: u64 = 64 * 1024;
 
+/// The connector of this server's HTTPS clients (Deezer's, deezer.rs, too).
 #[cfg(feature = "tls")]
-type Connector = hyper_rustls::HttpsConnector<HttpConnector>;
+pub(crate) type Connector = hyper_rustls::HttpsConnector<HttpConnector>;
 #[cfg(not(feature = "tls"))]
-type Connector = HttpConnector;
+pub(crate) type Connector = HttpConnector;
 
 type Body = BoxBody<Bytes, std::io::Error>;
 
@@ -418,7 +419,7 @@ impl S3 {
 }
 
 #[cfg(feature = "tls")]
-fn connector() -> Connector {
+pub(crate) fn connector() -> Connector {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_connect_timeout(Some(Duration::from_secs(15)));
@@ -431,7 +432,7 @@ fn connector() -> Connector {
 }
 
 #[cfg(not(feature = "tls"))]
-fn connector() -> Connector {
+pub(crate) fn connector() -> Connector {
     let mut http = HttpConnector::new();
     http.set_connect_timeout(Some(Duration::from_secs(15)));
     http
@@ -441,7 +442,7 @@ fn connector() -> Connector {
 pub const TLS: bool = cfg!(feature = "tls");
 
 /// The error's chain, without the request (whose URL is harmless, but whose headers are not).
-fn transport_reason(error: &hyper_util::client::legacy::Error) -> String {
+pub(crate) fn transport_reason(error: &hyper_util::client::legacy::Error) -> String {
     let mut reason = error.to_string();
     let mut source = std::error::Error::source(error);
     while let Some(cause) = source {

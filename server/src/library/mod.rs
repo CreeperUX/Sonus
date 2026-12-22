@@ -14,6 +14,7 @@
 //! `browse.rs` has the methods; `query.rs` the queries; `entities.rs` the albums and songs as JSON; `json.rs` Go's
 //! JSON; `player.rs` the player a request comes from; `stream.rs` a song's file (phase 5).
 
+pub mod artistinfo;
 pub mod browse;
 pub mod catalog;
 pub mod disc;
@@ -22,6 +23,7 @@ pub mod filecache;
 pub mod json;
 pub mod links;
 pub mod lists;
+pub mod lyrics;
 pub mod media;
 pub mod natural;
 pub mod player;
@@ -30,6 +32,7 @@ pub mod query;
 pub mod resize;
 pub mod scanning;
 pub mod search;
+pub mod similar;
 pub mod stream;
 pub mod transcode;
 pub mod transcoder;
@@ -70,6 +73,11 @@ pub const METHODS: &[&str] = &[
     "getPlaylist",
     "getPlayQueue",
     "getLyricsBySongId",
+    // phase 8 (docs/navidrome-retirement.md): what clients still asked Navidrome for
+    "getLyrics",
+    "getUser",
+    "getArtistInfo2",
+    "getSimilarSongs2",
     "getCoverArt",
     // phase 4: writes (writes.rs)
     "star",
@@ -150,6 +158,8 @@ pub struct Library {
     /// The session secret: a scan method signed with a web session (`jwt`), which the Subsonic check leaves to
     /// Navidrome, is checked here instead while scan control is the Rust scanner's.
     session_signer: std::sync::OnceLock<crate::jwt::Signer>,
+    /// Asks Deezer about artists; none: outside services are off, or this build has no HTTPS.
+    asking: std::sync::OnceLock<Arc<artistinfo::Asking>>,
 }
 
 /// The parameter a client sends when it follows a redirect to the R2 mirror (and falls back to `0` when that fails).
@@ -303,7 +313,13 @@ impl Library {
             renditions: std::sync::OnceLock::new(),
             scan: std::sync::OnceLock::new(),
             session_signer: std::sync::OnceLock::new(),
+            asking: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Lets the library ask Deezer about artists. Once: a second call changes nothing.
+    pub fn set_deezer(&self, deezer: crate::deezer::Deezer) {
+        let _ = self.asking.set(artistinfo::Asking::new(self.db.clone(), deezer));
     }
 
     /// Gives the library the R2 mirror. Once: a second call changes nothing.
@@ -508,6 +524,10 @@ impl Library {
             }
             Some(player)
         };
+        // what an artist's page shows is asked for first, when it is not known yet
+        if let (true, Some(asking), Ok(id)) = (method == "getArtistInfo2", self.asking.get(), std::str::from_utf8(params.get("id"))) {
+            asking.before_answer(id).await;
+        }
         let report_real_path = player.as_ref().is_some_and(|player| player.report_real_path);
         let if_none_match = headers.get(header::IF_NONE_MATCH).and_then(|value| value.to_str().ok()).map(str::to_string);
 

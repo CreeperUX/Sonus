@@ -1,15 +1,10 @@
 //! Ported from Navidrome (GPL-3.0), © the Navidrome authors.
 //!
-//! What is read beside the tables: a song's lyrics (`getLyricsBySongId`: `server/subsonic/lyrics.go`,
-//! `core/lyrics`) and a cover's bytes (`getCoverArt`: `server/subsonic/media_retrieval.go`, `core/artwork`,
-//! `server/imghttp`). Both answer from what Navidrome has stored and nothing else:
-//!
-//! - **Lyrics** come from the song's row (the lyrics Navidrome read from the file's tags when it scanned). Navidrome
-//!   looks for lyrics files beside the song first (`LyricsPriority`), and parses them when asked: a song with such a
-//!   file is Navidrome's to answer.
-//! - **A cover** is served when Navidrome's artwork state names its picture (`item_artwork`, `artwork`) and the
-//!   bytes are where that state says: the picture's file, Navidrome's image store, or, resized, Navidrome's cache of
-//!   resized pictures. A picture that must be looked for, taken out of an audio file or resized is Navidrome's work.
+//! A cover's bytes (`getCoverArt`: `server/subsonic/media_retrieval.go`, `core/artwork`, `server/imghttp`), from what
+//! Navidrome has stored and nothing else: a cover is served when Navidrome's artwork state names its picture
+//! (`item_artwork`, `artwork`) and the bytes are where that state says: the picture's file, Navidrome's image store, or,
+//! resized, Navidrome's cache of resized pictures. A picture that must be looked for or taken out of an audio file is
+//! Navidrome's work.
 
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -21,184 +16,11 @@ use sha1::{Digest, Sha1};
 
 use crate::config::LibraryOptions;
 use crate::gotime;
-use crate::subsonic::respond::MISSING_PARAMETER;
 
 use super::browse::{int_or, string};
-use super::json::Json;
+use super::lyrics::extension;
 use super::query::{self, Cond, ListOptions, QueryError, Song, Viewer};
 use super::{NOT_FOUND, Reply, Scope, entities};
-
-// ---------------------------------------------------------------- lyrics
-
-/// One set of lyrics as Navidrome stores it in a song's row (`model.Lyrics`), as far as the plain answer shows it.
-#[derive(Debug, Clone, PartialEq)]
-struct Lyrics {
-    display_artist: String,
-    display_title: String,
-    kind: String,
-    lang: String,
-    lines: Vec<(Option<i64>, String)>,
-    offset: Option<i64>,
-    synced: bool,
-}
-
-/// `MediaFile.StructuredLyrics`: the stored JSON, read as Go's decoder reads it. None: not what Navidrome wrote
-/// (its decoder would fail, and Navidrome would look on).
-fn parse_lyrics(stored: &str) -> Option<Vec<Lyrics>> {
-    let json: serde_json::Value = serde_json::from_str(stored).ok()?;
-    let list = match json {
-        serde_json::Value::Null => return Some(Vec::new()),
-        serde_json::Value::Array(list) => list,
-        _ => return None,
-    };
-    let text = |object: &serde_json::Value, key: &str| match object.get(key) {
-        None | Some(serde_json::Value::Null) => Some(String::new()),
-        Some(serde_json::Value::String(value)) => Some(value.clone()),
-        _ => None,
-    };
-    let number = |object: &serde_json::Value, key: &str| match object.get(key) {
-        None | Some(serde_json::Value::Null) => Some(None),
-        Some(value) => value.as_i64().filter(|_| !value.is_f64()).map(Some),
-    };
-    let mut all = Vec::with_capacity(list.len());
-    for item in &list {
-        if !item.is_object() {
-            return None;
-        }
-        let lines = match item.get("line") {
-            None | Some(serde_json::Value::Null) => Vec::new(),
-            Some(serde_json::Value::Array(lines)) => lines
-                .iter()
-                .map(|line| if line.is_object() { Some((number(line, "start")?, text(line, "value")?)) } else { None })
-                .collect::<Option<Vec<_>>>()?,
-            _ => return None,
-        };
-        let synced = match item.get("synced") {
-            None | Some(serde_json::Value::Null) => false,
-            Some(serde_json::Value::Bool(synced)) => *synced,
-            _ => return None,
-        };
-        all.push(Lyrics {
-            display_artist: text(item, "displayArtist")?,
-            display_title: text(item, "displayTitle")?,
-            kind: text(item, "kind")?,
-            lang: text(item, "lang")?,
-            lines,
-            offset: number(item, "offset")?,
-            synced,
-        });
-    }
-    Some(all)
-}
-
-/// Where a song's lyrics come from, following `LyricsPriority` as `getLyricsForCandidates` does.
-#[derive(Debug, PartialEq)]
-enum LyricsSource {
-    /// The song's row.
-    Stored(Vec<Lyrics>),
-    /// No source has any.
-    None,
-    /// A lyrics file beside the song, a plugin, or a row this server does not read as Navidrome does.
-    Navidromes(&'static str),
-}
-
-/// Go's `path.Ext`: from the last dot of the last element on.
-fn extension(path: &str) -> &str {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.rfind('.').map(|at| &name[at..]).unwrap_or("")
-}
-
-fn lyrics_source(song: &Song, priority: &str, exists: &dyn Fn(&Path) -> Option<bool>) -> LyricsSource {
-    for pattern in priority.split(',') {
-        let pattern = pattern.trim();
-        if pattern.is_empty() {
-            continue;
-        }
-        if pattern.eq_ignore_ascii_case("embedded") {
-            if song.lyrics.is_empty() {
-                continue;
-            }
-            match parse_lyrics(&song.lyrics) {
-                Some(list) if !list.is_empty() => return LyricsSource::Stored(list),
-                Some(_) => continue,
-                None => return LyricsSource::Navidromes("stored lyrics this server does not read as Navidrome does"),
-            }
-        }
-        if pattern.starts_with('.') {
-            // fromExternalFile: the song's path with this suffix for its extension, in the library's folder
-            let stem = &song.path[..song.path.len() - extension(&song.path).len()];
-            let beside = Path::new(&song.library_path).join(format!("{stem}{pattern}"));
-            match exists(&beside) {
-                Some(false) => continue,
-                // there, or not to be known: Navidrome reads and parses it, or says why it cannot
-                _ => return LyricsSource::Navidromes("a lyrics file beside the song, which Navidrome parses"),
-            }
-        }
-        return LyricsSource::Navidromes("a lyrics source that is a plugin");
-    }
-    LyricsSource::None
-}
-
-/// Whether a file is there: None when that cannot be told (no permission, a path the system refuses).
-fn file_exists(path: &Path) -> Option<bool> {
-    match std::fs::metadata(path) {
-        Ok(_) => Some(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
-        Err(_) => None,
-    }
-}
-
-/// `getLyricsBySongId`: the song's lyrics with their line times, as OpenSubsonic's `songLyrics` has them.
-pub fn get_lyrics_by_song_id(scope: &Scope) -> Result<Reply, QueryError> {
-    let params = scope.params;
-    let id = match string(params, "id") {
-        Ok(Some(id)) => id,
-        Ok(None) => return Ok(Reply::error(MISSING_PARAMETER, "missing parameter: 'id'")),
-        Err(reply) => return Ok(reply),
-    };
-    // `enhanced` adds the other kinds of lyrics, word timings and who sings: not something Sonus clients ask for
-    let enhanced = std::str::from_utf8(params.get("enhanced")).map(|v| ["true", "on", "1"].contains(&v.to_lowercase().as_str())).unwrap_or(true);
-    if enhanced {
-        return Ok(Reply::Navidrome("enhanced lyrics, which Sonus clients do not ask for"));
-    }
-    let list = ListOptions { filter: Some(Cond::eq("media_file.id", Value::Text(id.to_string()))), ..ListOptions::default() };
-    let songs = query::songs(scope.conn, scope.viewer, scope.options, &list)?;
-    // Navidrome's own words for a song that is not there, here: the repository's error as the handler passes it on
-    let Some(song) = songs.first() else { return Ok(Reply::error(NOT_FOUND, "data not found")) };
-    let lyrics = match lyrics_source(song, &scope.options.lyrics_priority, &file_exists) {
-        LyricsSource::Stored(lyrics) => lyrics,
-        LyricsSource::None => Vec::new(),
-        LyricsSource::Navidromes(why) => return Ok(Reply::Navidrome(why)),
-    };
-    let mut j = Json::new();
-    j.key("lyricsList");
-    j.begin_object();
-    // buildLyricsList without `enhanced`: the main lyrics only (a kind left blank is the main one)
-    let main: Vec<&Lyrics> = lyrics.iter().filter(|l| l.kind.trim().is_empty() || l.kind == "main").collect();
-    j.array_ne("structuredLyrics", &main, |j, lyrics| {
-        j.begin_object();
-        j.string_ne("displayArtist", if lyrics.display_artist.is_empty() { &song.artist } else { &lyrics.display_artist });
-        j.string_ne("displayTitle", if lyrics.display_title.is_empty() { &song.title } else { &lyrics.display_title });
-        j.string("lang", &lyrics.lang);
-        j.array("line", &lyrics.lines, |j, (start, value)| {
-            j.begin_object();
-            if let Some(start) = start {
-                j.int("start", *start);
-            }
-            j.string("value", value);
-            j.end_object();
-        });
-        if let Some(offset) = lyrics.offset {
-            j.int("offset", offset);
-        }
-        j.boolean("synced", lyrics.synced);
-        j.end_object();
-    });
-    j.end_object();
-    Ok(Reply::ok(j.finish()))
-}
-
-// ---------------------------------------------------------------- covers
 
 /// A cover art id as Navidrome's `model.ParseArtworkID` reads it, for the kinds whose picture has a state row.
 #[derive(Debug, PartialEq)]
@@ -677,60 +499,6 @@ pub fn sniff_picture(bytes: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn song(path: &str, lyrics: &str) -> Song {
-        Song { library_path: "/music".into(), path: path.into(), lyrics: lyrics.into(), ..Song::default() }
-    }
-
-    const PRIORITY: &str = ".ttml,.yaml,.yml,.elrc,.lrc,.srt,.txt,embedded";
-    const STORED: &str = r#"[{"lang":"eng","line":[{"start":500,"value":"One"},{"value":"Two"}],"offset":-250,"synced":true}]"#;
-
-    #[test]
-    fn stored_lyrics_are_read_as_navidrome_reads_them() {
-        let lyrics = parse_lyrics(STORED).unwrap();
-        assert_eq!(lyrics.len(), 1);
-        assert_eq!((lyrics[0].lang.as_str(), lyrics[0].offset, lyrics[0].synced), ("eng", Some(-250), true));
-        assert_eq!(lyrics[0].lines, [(Some(500), "One".to_string()), (None, "Two".to_string())]);
-        assert_eq!(parse_lyrics("[]").unwrap(), []);
-        assert_eq!(parse_lyrics("null").unwrap(), []);
-        // what Go's decoder refuses
-        assert!(parse_lyrics("").is_none());
-        assert!(parse_lyrics("{}").is_none());
-        assert!(parse_lyrics(r#"[{"line":[{"start":1.5,"value":"x"}]}]"#).is_none(), "a time that is not a whole number");
-        assert!(parse_lyrics(r#"[{"line":[{"start":"1","value":"x"}]}]"#).is_none());
-        assert!(parse_lyrics(r#"[{"lang":5}]"#).is_none());
-        assert!(parse_lyrics(r#"[{"synced":"yes"}]"#).is_none());
-    }
-
-    #[test]
-    fn lyrics_come_from_the_row_unless_a_file_beside_the_song_comes_first() {
-        let nothing_there = |_: &Path| Some(false);
-        let s = song("Artist/Album/01 - Song.flac", STORED);
-        assert!(matches!(lyrics_source(&s, PRIORITY, &nothing_there), LyricsSource::Stored(list) if list.len() == 1));
-        // a file with one of the suffixes before "embedded": Navidrome's, which parses it
-        let asked = std::cell::RefCell::new(Vec::new());
-        let lrc = |path: &Path| {
-            asked.borrow_mut().push(path.to_string_lossy().replace('\\', "/"));
-            Some(path.extension().is_some_and(|e| e == "lrc"))
-        };
-        assert!(matches!(lyrics_source(&s, PRIORITY, &lrc), LyricsSource::Navidromes(_)));
-        assert_eq!(asked.borrow()[0], "/music/Artist/Album/01 - Song.ttml", "the song's path with the suffix for its extension");
-        assert_eq!(asked.borrow().last().unwrap(), "/music/Artist/Album/01 - Song.lrc", "in the order of LyricsPriority, no further than the first found");
-        // whether it is there cannot be told: Navidrome's
-        assert!(matches!(lyrics_source(&s, PRIORITY, &|_| None), LyricsSource::Navidromes(_)));
-        // embedded first: the row wins, files are not looked for
-        assert!(matches!(lyrics_source(&s, "embedded,.lrc", &|_| panic!("not looked for")), LyricsSource::Stored(_)));
-        // no lyrics in the row: the files after it still count
-        let bare = song("a/b.mp3", "[]");
-        assert_eq!(lyrics_source(&bare, PRIORITY, &nothing_there), LyricsSource::None);
-        assert!(matches!(lyrics_source(&bare, "Embedded , .txt", &|_| Some(true)), LyricsSource::Navidromes(_)));
-        assert_eq!(lyrics_source(&bare, "", &nothing_there), LyricsSource::None);
-        // a plugin's name, and a row Go would not read
-        assert!(matches!(lyrics_source(&bare, "lrclib,embedded", &nothing_there), LyricsSource::Navidromes(_)));
-        assert!(matches!(lyrics_source(&song("a/b.mp3", "{"), "embedded", &nothing_there), LyricsSource::Navidromes(_)));
-        assert_eq!(extension("a.b/c"), "");
-        assert_eq!(extension("a/b.tar.gz"), ".gz");
-    }
 
     #[test]
     fn cover_ids_are_read_as_navidrome_reads_them() {
