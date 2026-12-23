@@ -40,12 +40,16 @@ public sealed record PlaybackSession
     public bool StopAfterCurrent { get; init; }
     public ConnectContext? Context { get; init; }
     public long QueueRev { get; init; }
+    /// <summary>The number of this play: another whenever a song begins, the same one again included (0: an older server).</summary>
+    public long Play { get; init; }
 
-    /// <summary>The position at the server's time <paramref name="serverNow"/> (it moves on while playing).</summary>
+    /// <summary>The position at the server's time <paramref name="serverNow"/>. While playing it moves on, up to the song's
+    /// end: the library's length, or the position the active device said last when that is further (a file can be longer
+    /// than the library says).</summary>
     public long PositionAt(long serverNow)
     {
         long p = Playing ? PositionMs + Math.Max(0, serverNow - At) : PositionMs;
-        return DurationMs > 0 ? Math.Min(p, DurationMs) : p;
+        return DurationMs > 0 ? Math.Min(p, Math.Max(DurationMs, PositionMs)) : p;
     }
 }
 
@@ -60,8 +64,9 @@ public sealed record SessionQueue(long QueueRev, IReadOnlyList<string> Order, in
 /// <summary>One of the user's connected devices (this one included).</summary>
 public sealed record SessionDevice(string Id, string Name, string Kind, string Client, bool CanPlay, long ConnectedAt, double Volume, bool Muted);
 
-/// <summary>What a device that was active and kept playing through a network loss says when it reconnects.</summary>
-public sealed record SessionResume(long Rev, bool Playing, long PositionMs);
+/// <summary>What a device that was active and kept playing through a network loss says when it reconnects; the key is the
+/// entry it means (one that went on to the next song by itself names the entry the session still has).</summary>
+public sealed record SessionResume(long Rev, bool Playing, long PositionMs, string? Key = null);
 
 /// <summary>The server's answer to a message: applied (the session's rev then), or an error code and message.</summary>
 public sealed record SessionReply(bool Ok, long Rev, string? Code = null, string? Message = null);
@@ -84,13 +89,13 @@ public static class SessionModes
     };
 
     /// <summary>At most <paramref name="limit"/> songs of a context (the protocol's limit): a window of them in their own
-    /// order that holds the start song (from 100 before it), or the first ones. The server does the same.</summary>
-    public static IReadOnlyList<string> Window(IReadOnlyList<string> ids, string? startId, int limit = 10_000)
+    /// order that holds the start song (from 100 before it), or the first ones. The server does the same. With them the place
+    /// of the start song in the window: the copy at <paramref name="startIndex"/> when that is the song, else its first one.</summary>
+    public static (IReadOnlyList<string> Ids, int? StartIndex) Window(IReadOnlyList<string> ids, string? startId, int? startIndex = null, int limit = 10_000)
     {
-        if (ids.Count <= limit) return ids;
-        int at = startId is null ? -1 : ids.ToList().IndexOf(startId);
-        int from = at < 0 ? 0 : Math.Max(0, Math.Min(at - 100, ids.Count - limit));
-        return ids.Skip(from).Take(limit).ToList();
+        int at = startId is null ? -1 : startIndex is { } i && i >= 0 && i < ids.Count && ids[i] == startId ? i : ids.ToList().IndexOf(startId);
+        int from = ids.Count <= limit || at < 0 ? 0 : Math.Max(0, Math.Min(at - 100, ids.Count - limit));
+        return (ids.Count <= limit ? ids : ids.Skip(from).Take(limit).ToList(), at < 0 ? null : at - from);
     }
 }
 
@@ -116,6 +121,7 @@ public sealed partial class SessionClient : IAsyncDisposable
     private Task? _loop;
     private long _offset; // server clock − ours, ms
     private int _refs;
+    private volatile IReadOnlySet<string> _can = new HashSet<string>();
     private CancellationTokenSource _wake = new(); // cuts the wait between two attempts short
 
     /// <param name="deviceId">This device's own id, made once per installation and kept (<see cref="NewDeviceId"/>).</param>
@@ -140,6 +146,9 @@ public sealed partial class SessionClient : IAsyncDisposable
 
     public string DeviceId { get; }
     public bool IsConnected { get; private set; }
+    /// <summary>Whether the server does something the first version 2 did not (<c>welcome</c>'s <c>can</c>): <c>arrange</c>,
+    /// <c>startIndex</c>, <c>counts</c>, <c>marks</c>.</summary>
+    public bool ServerCan(string what) => _can.Contains(what);
     /// <summary>The session as last heard (kept while reconnecting).</summary>
     public PlaybackSession Session { get; private set; } = new();
     public SessionQueue Queue { get; private set; } = SessionQueue.Empty;
@@ -148,7 +157,10 @@ public sealed partial class SessionClient : IAsyncDisposable
     public bool IsActive => Session.ActiveDevice == DeviceId;
 
     /// <summary>The server's clock now (ms since the Unix epoch), for <see cref="PlaybackSession.PositionAt"/>.</summary>
-    public long ServerNow => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + Interlocked.Read(ref _offset);
+    public long ServerNow => ServerTimeOf(DateTimeOffset.UtcNow);
+
+    /// <summary>The server's clock (ms) at that time of this device's.</summary>
+    public long ServerTimeOf(DateTimeOffset here) => here.ToUnixTimeMilliseconds() + Interlocked.Read(ref _offset);
 
     /// <summary>Asked on every (re)connect: what to say as <c>resume</c> (null: nothing). Called on a background thread.</summary>
     public Func<SessionResume?>? Resume { get; set; }
@@ -163,6 +175,8 @@ public sealed partial class SessionClient : IAsyncDisposable
     public event Action? DevicesChanged;
     /// <summary>Another device changed this one's volume (volume, muted, from whom).</summary>
     public event Action<double?, bool?, string>? VolumeAsked;
+    /// <summary>A like, a rating or a play of the user was written on the server (docs/protocol/connect.md, Marks).</summary>
+    public event Action? MarksChanged;
     /// <summary>An error from the server (code, message), also those answering a message that is waited for.</summary>
     public event Action<string, string>? Failed;
 
@@ -175,9 +189,13 @@ public sealed partial class SessionClient : IAsyncDisposable
     /// refused it (code "offline" without a connection, "timeout" without an answer).</summary>
     public Task<SessionReply> CommandAsync(string action, object? fields = null) => RequestAsync("command", fields, ("action", action));
 
-    /// <summary>A report (the active device only): what really happened to the entry <paramref name="key"/>.</summary>
-    public Task<SessionReply> ReportAsync(string evt, string key, long positionMs, long rev, long? durationMs = null, SessionNow? now = null) =>
-        RequestAsync("report", new { key, positionMs, rev, durationMs, now }, ("event", evt));
+    /// <summary>A report (the active device only): what really happened to the entry <paramref name="key"/>, and how long
+    /// this device has made sound in its play.</summary>
+    public Task<SessionReply> ReportAsync(string evt, string key, long positionMs, long rev, long? durationMs = null, SessionNow? now = null, SessionHeard? heard = null) =>
+        RequestAsync("report", new { key, positionMs, rev, durationMs, now, heard }, ("event", evt));
+
+    /// <summary>How long this device made sound in a play, and nothing else (any device: one that just left a song).</summary>
+    public Task<SessionReply> HeardAsync(SessionHeard heard) => RequestAsync("report", new { heard }, ("event", "heard"));
 
     /// <summary>This device's own volume, on every change.</summary>
     public Task<SessionReply> DeviceAsync(double volume, bool muted) => RequestAsync("device", new { volume, muted });
@@ -230,7 +248,7 @@ public sealed partial class SessionClient : IAsyncDisposable
             {
                 await ws.ConnectAsync(Address(), stop).ConfigureAwait(false);
                 _ws = ws;
-                var hello = new JsonObject { ["type"] = "hello", ["deviceId"] = DeviceId, ["name"] = _name, ["kind"] = _kind, ["canPlay"] = _canPlay, ["client"] = _clientName };
+                var hello = new JsonObject { ["type"] = "hello", ["deviceId"] = DeviceId, ["name"] = _name, ["kind"] = _kind, ["canPlay"] = _canPlay, ["client"] = _clientName, ["can"] = new JsonArray("marks") };
                 if (VolumeNow is { } said) { var (volume, muted) = said(); hello["volume"] = Math.Round(volume, 3); hello["muted"] = muted; }
                 if (Resume?.Invoke() is { } resume) hello["resume"] = JsonSerializer.SerializeToNode(resume, Json);
                 if (await SendAsync(ws, hello).ConfigureAwait(false)) await ReceiveAsync(ws, stop, () => wait = TimeSpan.FromSeconds(1)).ConfigureAwait(false);
@@ -276,6 +294,7 @@ public sealed partial class SessionClient : IAsyncDisposable
         switch (type)
         {
             case "welcome":
+                _can = Strings(root, "can");
                 Queue = Read<SessionQueue>(root, "queue") ?? SessionQueue.Empty;
                 Session = Read<PlaybackSession>(root, "session") ?? new();
                 Devices = Read<List<SessionDevice>>(root, "devices") ?? [];
@@ -292,6 +311,9 @@ public sealed partial class SessionClient : IAsyncDisposable
             case "devices":
                 Devices = Read<List<SessionDevice>>(root, "devices") ?? [];
                 DevicesChanged?.Invoke();
+                break;
+            case "marks":
+                MarksChanged?.Invoke();
                 break;
             case "deviceCommand":
                 if (root.TryGetProperty("action", out var a) && a.GetString() == "volume")
@@ -313,6 +335,9 @@ public sealed partial class SessionClient : IAsyncDisposable
 
     private static T? Read<T>(JsonElement root, string name) where T : class =>
         root.TryGetProperty(name, out var e) && e.ValueKind != JsonValueKind.Null ? e.Deserialize<T>(Json) : null;
+
+    private static HashSet<string> Strings(JsonElement root, string name) =>
+        root.TryGetProperty(name, out var e) && e.ValueKind == JsonValueKind.Array ? e.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToHashSet() : [];
 
     private static string? Ref(JsonElement root) => root.TryGetProperty("ref", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
 

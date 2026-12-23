@@ -373,6 +373,47 @@ public class PlayQueueTests
     }
 
     [Fact]
+    public void ASongAListHoldsTwicePlaysFromTheCopyThatWasPicked() // rule P3
+    {
+        var q = Queue(5);
+        string[] ids = ["t1", "t2", "nope", "t1", "t3"];
+        Assert.Equal("t1", q.Start(Ctx, ids, "t1", startIndex: 3));
+        Assert.Equal((2, "c2:t1", "t3"), (q.Pointer, q.CurrentKey, q.Peek()));
+        q.SetOrder(PlaybackOrder.ShuffleTracks);
+        q.SetOrder(PlaybackOrder.Default);
+        Assert.Equal((2, "t3"), (q.Pointer, q.Peek()));
+        // taken over from another device: the copy that plays there
+        Assert.Equal("t1", q.Adopt(Ctx, ids, "t1", 3));
+        Assert.Equal("t3", q.Peek());
+        Assert.Equal("t1", q.Adopt(Ctx, ids, "t1"));
+        Assert.Equal("t2", q.Peek());
+    }
+
+    [Fact]
+    public void AnAlbumShuffledFromTheStartComesBackInItsOwnOrderWithWhatWasDraggedIn()
+    {
+        var q = new PlayQueue(id => Tracks.GetValueOrDefault(id), new Random(4)) { Order = PlaybackOrder.ShuffleTracks };
+        q.Add(["t9"]);
+        q.Start(Ctx, ["t0", "t1", "t2", "t3"], "t1");
+        var entries = q.Entries.Select(e => e.Id).ToList();
+        q.Move([.. entries.Skip(1), entries[0]], [entries[0]], manual: false);
+        q.SetOrder(PlaybackOrder.Default);
+        Assert.Equal(["t0", "t1", "t9", "t2", "t3"], q.ContextIds); // still to come: right after the context's song (rule Q4)
+    }
+
+    [Fact]
+    public void AlbumsAreArrangedAnewFromTracksInDisorder() // B19
+    {
+        var q = Queue(6);
+        q.Start(Ctx, All, "t5");
+        q.SetOrder(PlaybackOrder.ShuffleTracks);
+        q.SetOrder(PlaybackOrder.ShuffleAlbums);
+        Assert.Equal(["t4", "t5", "t6", "t7"], q.ContextIds.Take(4));
+        Assert.Equal(1, q.Pointer);
+        Assert.Equal(["t0", "t1", "t2", "t3"], q.ContextIds.Where(id => Tracks[id].AlbumId == "al0"));
+    }
+
+    [Fact]
     public void UnknownSongsAreLeftOut()
     {
         var q = Queue();

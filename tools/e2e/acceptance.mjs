@@ -350,12 +350,21 @@ try {
       await until(async () => { const s = await state(); return s.engineTrack === pt[0] && s.engine === 'Playing'; }, 'back to playable track 0', 10000);
     });
     else skip('FLAC 开播立刻跳进度（仅要求新核心通过，1 秒内出声）', '旧核心（Media Foundation）开播立刻跳 FLAC 已知失败');
-    await check('播过一半计一次播放（scrobble），服务器和界面都 +1', async () => {
-      const before = (await api('getSong', { id: pt[0] })).song.playCount ?? 0;
-      const d = (await state()).duration;
-      await app.send(`do seek ${Math.min(d / 2 + 2, 245)}`);
-      await until(async () => (await api('getSong', { id: pt[0] })).song.playCount === before + 1, 'server +1', 8000);
-      await until(async () => JSON.parse(await app.send(`do track ${pt[0]}`)).PlayCount === before + 1, 'app +1');
+    await check('真的听了一半才算播放一次：拖过去的不算，听够了服务器和界面都 +1', async () => {
+      // the shortest song there is: half of it has to be heard (rule T10)
+      const song = (await api('search3', { query: '', songCount: 500 })).searchResult3.song.filter(x => ['flac', 'mp3', 'opus', 'wav'].includes(x.suffix) && x.duration >= 30 && x.id !== cat.missing).sort((a, b) => a.duration - b.duration)[0];
+      const count = async () => (await api('getSong', { id: song.id })).song.playCount ?? 0;
+      const before = await count();
+      await app.send(`do play album ${song.albumId} ${song.id}`);
+      await until(async () => { const s = await state(); return s.engineTrack === song.id && s.engine === 'Playing'; }, 'plays', 10000);
+      await app.send(`do seek ${Math.floor(song.duration / 2) + 5}`);
+      await sleep(3000);
+      assert(await count() === before, '拖过一半就算了一次');
+      await app.send('do seek 0');
+      await until(async () => await count() === before + 1, 'server +1', (Math.min(song.duration / 2, 240) + 10) * 1000);
+      await until(async () => JSON.parse(await app.send(`do track ${song.id}`)).PlayCount === before + 1, 'app +1', 8000);
+      await app.send(`do play album ${cat.playable.id} 0`);
+      await until(async () => { const s = await state(); return s.engineTrack === pt[0] && s.engine === 'Playing'; }, 'back to playable track 0', 10000);
     });
     await check('无缝切歌：下一首提前载入，播完自动接上', async () => {
       const d = (await state()).duration;

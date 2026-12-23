@@ -16,8 +16,6 @@ public sealed class SessionService : IDisposable
     private readonly MusicService _music;
     private readonly DispatcherQueue _ui;
     private readonly SessionClient _client;
-    // reports made while the connection was down (the active device plays on): said when it is back, if still active
-    private readonly List<(string Event, string Key, long PositionMs, long? DurationMs, SessionNow? Now)> _pending = [];
     private long _appliedRev = -1, _appliedQueueRev = -1;
     private double _sentVolume = -1;
     private bool _sentMuted, _disposed;
@@ -29,7 +27,7 @@ public sealed class SessionService : IDisposable
         if (!SessionClient.IsValidId(settings.ConnectDeviceId)) { settings.ConnectDeviceId = SessionClient.NewDeviceId(); settings.Save(); }
         _client = new SessionClient(music.Client, settings.ConnectDeviceId!, name, "desktop", canPlay: true, $"Sonus {Updates.UpdateService.Current.ToString(3)} (Windows)")
         {
-            Resume = ResumeState,
+            Resume = () => _client!.IsActive ? _music.StillPlays(_client.Session) : null,
             VolumeNow = () => (_music.Volume, _music.Muted),
         };
         _client.ConnectionChanged += on => UiThread.Post(_ui, "session connection", () => OnConnection(on));
@@ -42,6 +40,7 @@ public sealed class SessionService : IDisposable
             if (muted is { } m) _music.SetMuted(m);
             if (volume is { } v) _music.SetVolume(v);
         });
+        _client.MarksChanged += () => UiThread.Post(_ui, "marks", () => { if (!_disposed) _music.LookForMarks(); });
         _client.Failed += (code, message) => UiThread.Post(_ui, "session error", () => OnError(code, message));
         music.AttachSession(this);
         music.PlayerChanged += SayVolume;
@@ -54,6 +53,11 @@ public sealed class SessionService : IDisposable
     public PlaybackSession Session => _client.Session;
     public IReadOnlyList<SessionDevice> Devices => _client.Devices;
     public long ServerNow => _client.ServerNow;
+    public long ServerTimeOf(DateTimeOffset here) => _client.ServerTimeOf(here);
+    /// <summary>Whether the server does something the first version 2 did not (<see cref="SessionClient.ServerCan"/>).</summary>
+    public bool ServerCan(string what) => _client.ServerCan(what);
+    /// <summary>The rev of the session this device followed last: what its reports are about.</summary>
+    public long FollowedRev => _appliedRev;
 
     /// <summary>This device plays the session.</summary>
     public bool IsActiveHere => _client.IsActive;
@@ -92,24 +96,14 @@ public sealed class SessionService : IDisposable
         if (_disposed) return;
         if (on)
         {
-            _appliedRev = -1; // the welcome's session is applied whatever its rev
-            Apply();
-            // what happened while the connection was down, in order (the server ignores what no longer applies)
-            if (IsActiveHere) foreach (var r in _pending) _ = _client.ReportAsync(r.Event, r.Key, r.PositionMs, Session.Rev, r.DurationMs, r.Now);
-            _pending.Clear();
+            // Nothing was asked of the session while the connection was down: what this device does is the truth, and is told
+            // now. Otherwise the session as it is now is followed first, whatever its rev: a command given meanwhile wins.
+            if (!IsActiveHere || Session.Rev != _appliedRev || _client.Queue.QueueRev != _appliedQueueRev) { _appliedRev = -1; Apply(); }
+            _music.SessionIsBack();
             _sentVolume = -1; SayVolume();
         }
         Log.Write($"[session] {(on ? "connected" : "connection lost")} as {Id}");
         Changed?.Invoke();
-    }
-
-    /// <summary>On reconnecting: this device was the active one and still plays (a short network loss).</summary>
-    private SessionResume? ResumeState()
-    {
-        if (!_client.IsActive) return null;
-        var e = _music.Engine;
-        if (e.CurrentId is null) return null;
-        return new SessionResume(_client.Session.Rev, e.State is Playback.EngineState.Playing or Playback.EngineState.Loading, (long)(e.Position * 1000));
     }
 
     private void OnError(string code, string message)
@@ -123,55 +117,67 @@ public sealed class SessionService : IDisposable
 
     // ---------------------------------------------------------------- what this device does: commands
     /// <summary>A command for the session; a refusal comes back as a toast. While the connection is down it is tried again
-    /// at once and the command waits a few seconds for it.</summary>
-    public async void Send(string action, object? fields = null)
+    /// at once and the command waits a few seconds for it. <paramref name="fields"/> are put together once there is a
+    /// connection: they can depend on what the server can do.</summary>
+    public async Task<SessionReply> SendAsync(string action, Func<object?>? fields = null)
     {
-        if (_disposed) return;
+        var offline = new SessionReply(false, Session.Rev, "offline");
+        if (_disposed) return offline;
         if (!IsConnected)
         {
             _client.ReconnectNow();
             for (int i = 0; i < 60 && !IsConnected && !_disposed; i++) await Task.Delay(50);
-            if (_disposed) return;
-            if (!IsConnected) { SayOffline(); return; }
+            if (_disposed) return offline;
+            if (!IsConnected) { SayOffline(); return offline; }
         }
-        _ = _client.CommandAsync(action, fields);
+        var reply = await _client.CommandAsync(action, fields?.Invoke());
+        // (what the server refuses it says itself: OnError)
+        if (!_disposed && reply.Code == "timeout") _music.RaiseToast(new("服务器没有回应，稍后再试。", true));
+        else if (!_disposed && reply.Code == "offline" && !IsConnected) SayOffline();
+        return reply;
     }
+
+    public void Send(string action, object? fields = null) => _ = SendAsync(action, () => fields);
 
     /// <summary>The server answers again (MusicService's requests): the session's connection is tried at once too.</summary>
     private void OnServerReachable() { if (!_disposed && _music.IsOnline && !IsConnected) _client.ReconnectNow(); }
 
     public void SayOffline() => _music.RaiseToast(new("正在重新连接服务器，稍后再试。", true));
 
-    /// <summary>Plays a context (rule 3): the server arranges it, unless shuffling by album or folder, which this device
-    /// does (the server may not know albums and folders).</summary>
-    public void PlayContext(PlayContext context, IReadOnlyList<string> ids, string? startId, bool shuffle)
+    /// <summary>Plays a context (rule 3), from the copy of <paramref name="startId"/> at <paramref name="startIndex"/>. The
+    /// server arranges it; one from before it could (its <c>can</c> has no <c>arrange</c>) gets albums and folders arranged
+    /// by this device.</summary>
+    public void PlayContext(PlayContext context, IReadOnlyList<string> ids, string? startId, int? startIndex, bool shuffle) => _ = SendAsync("playContext", () =>
     {
-        var known = SessionModes.Window(ids.Where(id => _music.Library.Track(id) is not null).ToList(), startId);
-        if (known.Count == 0) return;
-        var order = _music.Queue.Order;
+        var (songs, at) = SessionModes.Window(ids, startId, startIndex);
+        string? start = startId;
         IReadOnlyList<string>? arranged = null;
-        if (order is PlaybackOrder.ShuffleAlbums or PlaybackOrder.ShuffleFolders)
+        if (!ServerCan("arrange") && _music.Queue.Order is PlaybackOrder.ShuffleAlbums or PlaybackOrder.ShuffleFolders)
         {
-            var q = new PlayQueue(id => _music.Library.Track(id)) { Order = order };
-            startId = q.Start(context, known, startId, shuffle) ?? startId;
+            var q = new PlayQueue(id => _music.Library.Track(id)) { Order = _music.Queue.Order };
+            start = q.Start(context, songs, startId, shuffle, at) ?? startId;
             arranged = q.ContextIds;
         }
-        Send("playContext", new { context = new { kind = context.Kind, id = context.Id, label = context.Label }, ids = known, startId, shuffle = shuffle ? true : (bool?)null, order = arranged });
-    }
+        return new
+        {
+            context = new { kind = context.Kind, id = context.Id, label = context.Label }, ids = songs, startId = start,
+            startIndex = ServerCan("startIndex") ? at : null, shuffle = shuffle ? true : (bool?)null, order = arranged,
+        };
+    });
 
-    public void SetMode(PlaybackOrder order)
+    public void SetMode(PlaybackOrder order) => _ = SendAsync("mode", () =>
     {
         IReadOnlyList<string>? arranged = null;
-        if (order is PlaybackOrder.ShuffleAlbums or PlaybackOrder.ShuffleFolders && _client.Queue.Order.Count > 0)
+        if (!ServerCan("arrange") && order is PlaybackOrder.ShuffleAlbums or PlaybackOrder.ShuffleFolders && _client.Queue.Order.Count > 0)
         {
             var q = new PlayQueue(id => _music.Library.Track(id));
-            var cq = _client.Queue;
-            q.Mirror(null, cq.Order, cq.Pointer, cq.Manual.Select(m => (m.Key, m.TrackId)).ToList(), Session.Current?.TrackId, SessionModes.Parse(Session.Mode), Session.StopAfterCurrent);
+            var (cq, now) = (_client.Queue, Session);
+            q.Mirror(null, cq.Order, cq.Pointer, cq.Manual.Select(m => (m.Key, m.TrackId)).ToList(), now.Current?.TrackId, now.Current?.Key, SessionModes.Parse(now.Mode), now.StopAfterCurrent);
             q.SetOrder(order);
             arranged = q.ContextIds;
         }
-        Send("mode", new { mode = SessionModes.Of(order), order = arranged });
-    }
+        return new { mode = SessionModes.Of(order), order = arranged };
+    });
 
     /// <summary>Moves playback to that device (rule 4); the one it leaves stops. Playing as before unless said.</summary>
     public void Transfer(string deviceId, bool? play = null) => Send("transfer", new { to = deviceId, play });
@@ -189,20 +195,23 @@ public sealed class SessionService : IDisposable
     }
 
     // ---------------------------------------------------------------- what this device's engine does: reports
-    /// <summary>A report about the entry <paramref name="key"/> (the active device only); kept for later while offline.</summary>
-    public void Report(string evt, string key, double position, double? duration = null, SessionNow? now = null)
+    /// <summary>A report about the entry <paramref name="key"/> (the active device only). Nothing is kept while the connection
+    /// is down: what this device does then is told when it is back (MusicService.SessionIsBack).</summary>
+    public void Report(string evt, string key, double position, double? duration = null, SessionNow? now = null, SessionHeard? heard = null)
     {
-        if (_disposed || !IsActiveHere) return;
-        long ms = (long)Math.Max(0, position * 1000);
+        if (_disposed || !IsActiveHere || !IsConnected) return;
         long? durationMs = duration is { } d && d > 0 ? (long)(d * 1000) : null;
-        if (!IsConnected)
-        {
-            // the last of playing / paused / position is enough; endings are all kept
-            if (evt is "playing" or "paused" or "position") _pending.RemoveAll(p => p.Event is "playing" or "paused" or "position");
-            if (_pending.Count < 50) _pending.Add((evt, key, ms, durationMs, now));
-            return;
-        }
-        _ = _client.ReportAsync(evt, key, ms, Session.Rev, durationMs, now);
+        _ = ToldAsync(_client.ReportAsync(evt, key, (long)Math.Max(0, position * 1000), _appliedRev, durationMs, now, heard), heard);
+    }
+
+    /// <summary>How long this device made sound in a play (any device: one that just left a song).</summary>
+    public void Tell(SessionHeard heard) { if (IsConnected) _ = ToldAsync(_client.HeardAsync(heard), heard); }
+
+    /// <summary>The server takes what was heard also when it refuses the rest of the report.</summary>
+    private async Task ToldAsync(Task<SessionReply> sent, SessionHeard? heard)
+    {
+        var reply = await sent;
+        if (heard is not null && reply.Code is not ("offline" or "timeout")) _music.Heard.Told(heard);
     }
 
     /// <summary>This device's volume, for the others' pickers (on every change).</summary>
@@ -219,6 +228,7 @@ public sealed class SessionService : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
+        _music.LeaveSession(); // the last of what was heard, while there is a connection
         _disposed = true;
         _music.PlayerChanged -= SayVolume;
         _music.ConnectionChanged -= OnServerReachable;

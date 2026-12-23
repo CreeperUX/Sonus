@@ -16,6 +16,8 @@ namespace Sonus.Controls;
 public sealed class TrackRow(Track track, int index) : INotifyPropertyChanged
 {
     public Track Track { get; } = track;
+    /// <summary>Its place in the list it was made from: which copy it is of a song that is there twice.</summary>
+    public int Place { get; set; }
     private int _index = index;
     public int Index { get => _index; set { if (_index == value) return; _index = value; Raise(nameof(IndexText)); } }
     public string Title => Track.Title;
@@ -231,10 +233,13 @@ public sealed class TrackList : UserControl
     public void SetIds(IReadOnlyList<string> ids)
     {
         var rows = new List<TrackRow>(ids.Count);
-        int i = 0;
+        int i = 0, place = -1;
         foreach (var id in ids)
+        {
+            place++;
             if (_music.Library.Track(id) is { } t)
-                rows.Add(new TrackRow(t, _covers ? ++i : t.Number > 0 && ContextKind == "album" ? t.Number : ++i) { Cover = _covers ? _music.CoverUrl(t.AlbumId, 96) : null });
+                rows.Add(new TrackRow(t, _covers ? ++i : t.Number > 0 && ContextKind == "album" ? t.Number : ++i) { Place = place, Cover = _covers ? _music.CoverUrl(t.AlbumId, 96) : null });
+        }
         if (ContextKind != "album") for (int k = 0; k < rows.Count; k++) rows[k].Index = k + 1;
 
         // the same songs (the same objects: a reloaded library has new ones) at the start and at the end stay
@@ -252,7 +257,7 @@ public sealed class TrackList : UserControl
         {
             for (int k = 0; k < removed; k++) old.RemoveAt(prefix);
             for (int k = 0; k < added; k++) old.Insert(prefix + k, rows[prefix + k]);
-            for (int k = 0; k < old.Count; k++) old[k].Index = rows[k].Index;
+            for (int k = 0; k < old.Count; k++) (old[k].Index, old[k].Place) = (rows[k].Index, rows[k].Place);
         }
         if (_columns is not null) _columns.Visibility = _rows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         SyncState();
@@ -291,7 +296,7 @@ public sealed class TrackList : UserControl
     {
         var ids = _contextIds?.Invoke() ?? Ids;
         string kind = ContextKind == "artist-popular" ? "artist" : ContextKind;
-        _music.PlayContext(kind, ContextId, r.Track.Id, ids: ids);
+        _music.PlayContext(kind, ContextId, r.Track.Id, ids: ids, index: r.Place);
     }
 
     private void ShowMenu(TrackRow r, FrameworkElement anchor, Windows.Foundation.Point? at)
@@ -318,12 +323,19 @@ public sealed class TrackList : UserControl
 /// <summary>The song menu: queue, play next, add to playlist, radio, like, go to artist / album, properties, remove.</summary>
 public static class TrackMenu
 {
+    /// <summary>Queues songs by hand and says so once they are in the queue (rule M3: not before the server has them).</summary>
+    public static void Enqueue(MusicService music, IShell shell, IReadOnlyList<string> ids, bool next = false) => _ = shell.Run(async () =>
+    {
+        if (ids.Count == 0 || !await music.QueueAddAsync(ids, next)) return;
+        shell.ShowToast(new(next ? "将在下一首播放" : ids.Count > 1 ? $"已将 {ids.Count} 首加入播放队列" : "已加入播放队列"));
+    });
+
     public static MenuFlyout Build(MusicService music, IShell shell, IReadOnlyList<string> ids, string? playlistId = null)
     {
         var menu = new MenuFlyout();
         var one = ids.Count == 1 ? music.Library.Track(ids[0]) : null;
-        menu.Items.Add(Ui.Item("加入播放队列", Glyphs.Queue, () => { music.QueueAdd(ids); shell.ShowToast(new(ids.Count > 1 ? $"已将 {ids.Count} 首加入播放队列" : "已加入播放队列")); }));
-        menu.Items.Add(Ui.Item("下一首播放", Glyphs.Next, () => { music.QueueAdd(ids, next: true); shell.ShowToast(new("将在下一首播放")); }));
+        menu.Items.Add(Ui.Item("加入播放队列", Glyphs.Queue, () => Enqueue(music, shell, ids)));
+        menu.Items.Add(Ui.Item("下一首播放", Glyphs.Next, () => Enqueue(music, shell, ids, next: true)));
         var add = new MenuFlyoutSubItem { Text = "加入歌单", Icon = KitIcon.Element(Glyphs.Add) };
         add.Items.Add(Ui.Item("新建歌单", Glyphs.Add, () => _ = shell.Run(async () =>
         {

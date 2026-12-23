@@ -61,6 +61,14 @@ public class ConnectSessionTests
             Assert.Contains("\"dropped\":true", r);
         }
 
+        /// <summary>The plays the server counted.</summary>
+        public async Task<List<string>> PlaysAsync()
+        {
+            using var http = new HttpClient();
+            using var log = System.Text.Json.JsonDocument.Parse(await http.GetStringAsync($"{Url}/__test/log"));
+            return log.RootElement.GetProperty("plays").EnumerateArray().Select(p => p.GetProperty("trackId").GetString()!).ToList();
+        }
+
         public async ValueTask DisposeAsync()
         {
             foreach (var d in _devices) await d.DisposeAsync();
@@ -102,6 +110,58 @@ public class ConnectSessionTests
         // the position moves on while it plays, on the server's clock
         await Task.Delay(400);
         Assert.InRange(phone.Session.PositionAt(phone.ServerNow), 300, 3000);
+    }
+
+    [Fact]
+    public async Task ThePickedCopyPlaysAndTheServerArrangesAndCounts()
+    {
+        await using var demo = await Demo.StartAsync();
+        var pc = await demo.DeviceAsync("tests-pc-0009", "书房电脑");
+        Assert.All(new[] { "arrange", "startIndex", "counts" }, what => Assert.True(pc.ServerCan(what), what));
+        Assert.False(pc.ServerCan("nonsense"));
+        await pc.CommandAsync("playContext", new { context = Album, ids = new[] { "t21", "t22", "t21", "t23" }, startId = "t21", startIndex = 2 });
+        await Until(() => pc.Session.Current?.Key == "c2:t21", "the second copy");
+        Assert.Equal("t23", pc.Session.Next);
+        long play = pc.Session.Play;
+        Assert.True(play > 0);
+        // half of it was heard: the server writes the play, once, whatever is said after
+        long half = pc.Session.DurationMs / 2 + 1000;
+        Assert.True((await pc.ReportAsync("playing", "c2:t21", 5000, pc.Session.Rev, heard: new(play, "t21", 5000, "run"))).Ok);
+        Assert.Empty(await demo.PlaysAsync());
+        Assert.True((await pc.HeardAsync(new(play, "t21", half, "run"))).Ok);
+        Assert.True((await pc.ReportAsync("ended", "c2:t21", half * 2, pc.Session.Rev, heard: new(play, "t21", half * 2, "run"))).Ok);
+        Assert.Equal(["t21"], await demo.PlaysAsync());
+        await Until(() => pc.Session.Current?.TrackId == "t23", "the next song");
+        Assert.Equal(play + 1, pc.Session.Play);
+        // albums stay together without an order from here, also from a shuffled context
+        await pc.CommandAsync("mode", new { mode = "shuffleTracks" });
+        Assert.True((await pc.CommandAsync("mode", new { mode = "shuffleAlbums" })).Ok);
+        await Until(() => pc.Session.Mode == "shuffleAlbums", "the mode");
+        Assert.Equal(["t21", "t22", "t21", "t23"], pc.Queue.Order); // one album: as the list has it
+    }
+
+    [Fact]
+    public async Task ADeviceThatWentOnByItselfWhileAwayGoesThroughTheEndsOneByOne()
+    {
+        await using var demo = await Demo.StartAsync();
+        var pc = await demo.DeviceAsync("tests-pc-0010", "书房电脑");
+        // it finished t20 and plays t21 when it is back: it names the entry the session still has, at its end
+        pc.Resume = () => new SessionResume(pc.Session.Rev, true, pc.Session.DurationMs, "c0:t20");
+        await pc.CommandAsync("playContext", new { context = Album, ids = Songs, startId = "t20" });
+        await Until(() => pc.IsActive, "active");
+        long play = pc.Session.Play;
+        var follow = new SessionFollow();
+        Assert.Equal(FollowStep.Load, follow.Follow(pc.Session.Current!, play));
+        await demo.DropAsync(pc, holdMs: GraceMs + 1000);
+        follow.WentOn("t21");
+        await Until(() => !pc.IsConnected, "gone");
+        await Until(() => pc.IsConnected, "pc back", 15_000);
+        Assert.True(pc.IsActive); // the resume was taken
+        Assert.Equal(FollowStep.Wait, follow.Follow(pc.Session.Current!, pc.Session.Play));
+        Assert.True((await pc.ReportAsync("ended", follow.Key!, pc.Session.DurationMs, pc.Session.Rev)).Ok);
+        await Until(() => pc.Session.Current?.TrackId == "t21", "the session follows");
+        Assert.Equal(FollowStep.There, follow.Follow(pc.Session.Current!, pc.Session.Play));
+        Assert.True(pc.Session.Playing);
     }
 
     [Fact]

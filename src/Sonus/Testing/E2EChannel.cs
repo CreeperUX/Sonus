@@ -362,7 +362,7 @@ internal static class E2EChannel
                 return "ok";
             case "original": m.SetAlwaysOriginal(Arg(1) == "on"); return "ok";
             case "core": m.SetPlaybackCore(Enum.Parse<Sonus.Core.Audio.AudioCore>(Arg(1), ignoreCase: true)); return "ok";
-            case "queue": m.QueueAdd(p.Skip(1), next: false); return "ok";
+            case "queue": _ = m.QueueAddAsync(p.Skip(1).ToList()); return "ok";
             case "clearqueue": m.QueueClear(manual: true); return "ok"; // the songs queued by hand (a run against a server that keeps them)
             case "like": _ = m.SetLikedAsync(Arg(1), Arg(2) == "on"); return "ok";
             case "radio": _ = m.StartRadioAsync(Arg(1)); return "ok";

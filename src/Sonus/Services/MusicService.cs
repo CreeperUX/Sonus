@@ -28,10 +28,16 @@ public sealed class MusicService : IDisposable
     private readonly DispatcherQueue _ui;
     private readonly AppSettings _settings;
     private readonly DispatcherQueueTimer _tick;
-    private DateTimeOffset _started;
-    private bool _counted;
     private DateTimeOffset _savedAt = DateTimeOffset.MinValue, _refreshedAt = DateTimeOffset.MinValue;
     private DispatcherQueueTimer? _saveTimer;
+    private DispatcherQueueTimer? _marksTimer;
+    private readonly MarksFollower _marks;
+    private int _reads;                 // how often the library was read: an answer about its marks belongs to one reading
+    private DateTimeOffset _readAt;     // from before it was read first
+    private int _loads;                 // what the engine was given to do: something that waits meanwhile is about that no more
+    private int _askedFor = -1;         // the load whose failure the server is being asked about
+    private long _askedAt;              // the last time the server was asked whether it is there, while a song waited for sound
+    private (string Id, double At)? _retried; // the place where a song was tried once more after the network was away
     private readonly record struct CachedRenditions(SongRenditions Data, long FetchedTickMs);
     private const long RenditionsTtlIncompleteMs = 30_000;
     private const long RenditionsTtlCompleteMs = 600_000;
@@ -65,6 +71,7 @@ public sealed class MusicService : IDisposable
         _tick.Interval = TimeSpan.FromMilliseconds(250);
         _tick.Tick += (_, _) => UiThread.Run("the player's tick", OnTick);
         _tick.Start();
+        _marks = MarksOfOthers();
         ReplayGain = settings.ReplayGain;
         WifiQuality = settings.WifiQuality;
         CellularQuality = settings.CellularQuality;
@@ -86,6 +93,7 @@ public sealed class MusicService : IDisposable
         _disposed = true;
         _tick.Stop();
         _saveTimer?.Stop();
+        _marksTimer?.Stop();
         Client.ConnectionChanged -= OnConnection;
         try { Windows.Networking.Connectivity.NetworkInformation.NetworkStatusChanged -= OnNetworkStatusChanged; } catch { }
         LibraryChanged = PlaylistsChanged = PlayerChanged = QueueChanged = ConnectionChanged = null;
@@ -145,6 +153,7 @@ public sealed class MusicService : IDisposable
         var clock = System.Diagnostics.Stopwatch.StartNew();
         Server = await Client.ConnectAsync();
         long connected = clock.ElapsedMilliseconds;
+        _readAt = DateTimeOffset.UtcNow;
         // the library and the playlists at the same time (songs of playlists are matched against the library afterwards)
         var library = Client.LoadLibraryAsync();
         var playlists = Client.GetPlaylistsAsync(Remember);
@@ -220,6 +229,7 @@ public sealed class MusicService : IDisposable
             {
                 _renditions.Clear();
                 Library = await Client.LoadLibraryAsync();
+                _reads++;
                 LibraryChanged?.Invoke();
             }
             var server = await Client.GetPlaylistsAsync(Remember);
@@ -228,7 +238,41 @@ public sealed class MusicService : IDisposable
             PlaylistsChanged?.Invoke();
         }
         catch (Exception ex) when (ex is ServerUnreachableException or SubsonicException) { Log.Write($"refresh: {ex.Message}"); }
+        LookForMarks();
     }
+
+    // ---------------------------------------------------------------- likes and plays from the user's other devices
+    /// <summary>Takes over what the user likes and plays on other devices, and what the server counts itself (rule L1;
+    /// docs/protocol/connect.md, Marks), without reading the library again.</summary>
+    private MarksFollower MarksOfOthers()
+    {
+        int reading = 0;
+        return new(since => { reading = _reads; return Client.MarksAsync(since); }, (answer, skip) =>
+        {
+            if (_disposed || reading != _reads) return false; // about songs that were read anew meanwhile
+            bool news = false;
+            foreach (var m in answer.Songs)
+            {
+                if (Library.Track(m.Id) is not { } t || skip(m.Id) || !t.Take(m)) continue;
+                news = true;
+                TrackChanged?.Invoke(t);
+            }
+            if (news) RebuildSpecialPlaylists();
+            return true;
+        }, (after, run) =>
+        {
+            if (_disposed) return;
+            _marksTimer?.Stop();
+            _marksTimer = _ui.CreateTimer();
+            _marksTimer.Interval = after;
+            _marksTimer.IsRepeating = false;
+            _marksTimer.Tick += (_, _) => UiThread.Run("marks", () => { if (!_disposed) run(); });
+            _marksTimer.Start();
+        });
+    }
+
+    /// <summary>Asks what changed, on a server that can say (one without Connect's marks shows it after the next start).</summary>
+    internal void LookForMarks() { if (!_disposed && Session?.ServerCan("marks") == true) _marks.Want(); }
 
     /// <summary>The window came to the front: refresh at most once a minute.</summary>
     public void OnActivated()
@@ -260,17 +304,22 @@ public sealed class MusicService : IDisposable
     public bool IsContext(string kind, string id) => Queue.Context is { } c && c.Kind == kind && c.Id == id;
     public bool IsContextPlaying(string kind, string id) => IsContext(kind, id) && IsActive;
 
-    public void PlayContext(string kind, string id, string? trackId = null, bool shuffle = false, IReadOnlyList<string>? ids = null)
+    /// <param name="index">The place of <paramref name="trackId"/> in the list that was picked: a list may hold it twice (rule P3).</param>
+    public void PlayContext(string kind, string id, string? trackId = null, bool shuffle = false, IReadOnlyList<string>? ids = null, int? index = null)
     {
         var (context, list) = ContextOf(kind, id, ids);
-        Play(context, list, trackId, shuffle);
+        Play(context, list, trackId, shuffle, index);
     }
 
-    public void Play(PlayContext context, IReadOnlyList<string> ids, string? trackId = null, bool shuffle = false)
+    public void Play(PlayContext context, IReadOnlyList<string> ids, string? trackId = null, bool shuffle = false, int? index = null)
     {
-        if (Session is { } session) { session.PlayContext(context, ids, trackId, shuffle); return; }
+        // without the songs this library does not have; the picked one's place is then among the rest
+        int? at = index is { } i && i >= 0 && i < ids.Count && ids[i] == trackId ? ids.Take(i).Count(x => Library.Track(x) is not null) : null;
+        var known = ids.Where(x => Library.Track(x) is not null).ToList();
+        if (known.Count == 0) return;
+        if (Session is { } session) { session.PlayContext(context, known, trackId, at, shuffle); return; }
         _failures = 0;
-        if (Queue.Start(context, ids, trackId, shuffle) is { } start)
+        if (Queue.Start(context, known, trackId, shuffle, at) is { } start)
         {
             SaveOrder();
             EnsureRenditions([start, .. Queue.Entries.Take(19).Select(e => e.TrackId)]);
@@ -287,8 +336,21 @@ public sealed class MusicService : IDisposable
 
     public void TogglePlay()
     {
-        if (Current is null) { PlayContext("playlist", Playlist("liked")?.Entries.Count > 0 ? "liked" : "library"); return; }
+        if (Queue.Current is null)
+        {
+            // nothing loaded: the songs queued by hand first (rule P6)
+            if (Queue.Entries.Any(e => e.Manual)) PlayQueued();
+            else PlayContext("playlist", Playlist("liked")?.Entries.Count > 0 ? "liked" : "library");
+            return;
+        }
         if (IsActive) Pause(); else Resume();
+    }
+
+    private void PlayQueued()
+    {
+        if (Command("play")) return;
+        _failures = 0;
+        if (Queue.Next() is { } id) Load(id, autoplay: true);
     }
 
     private double EnginePosition => Engine.Position;
@@ -383,17 +445,14 @@ public sealed class MusicService : IDisposable
 
     private void Load(string trackId, bool autoplay, double at = 0, bool useTimeOffset = false, bool preservePlaybackStats = false)
     {
-        if (Library.Track(trackId) is not { } t) { SetState(PlayerState.Error, "这首歌已不在媒体库中。"); return; }
-        if (!preservePlaybackStats)
-        {
-            _counted = false;
-            _started = DateTimeOffset.Now;
-            _suppressNextNowPlaying = false;
-        }
-        else
-        {
-            _suppressNextNowPlaying = true;
-        }
+        Listen();
+        _heard.Moved();
+        _loads++;
+        _stopped = null; _fetching = null;
+        if (Library.Track(trackId) is not { } t) { Engine.Stop(); StopHere(StoppedHere.Report.Nothing, "这首歌已不在音乐库中。"); return; }
+        // (with a session whose server counts, the play is the session's: ApplySession)
+        if (!preservePlaybackStats && !ServerCounts) _heard.Begin(trackId);
+        _suppressNextNowPlaying = preservePlaybackStats;
         _bufferingSinceTick = 0;
         _downgradedThisStall = false;
         int timeOffset = useTimeOffset && at >= 1 ? (int)Math.Floor(at) : 0;
@@ -428,9 +487,10 @@ public sealed class MusicService : IDisposable
         Load(cur.Id, autoplay: autoplay, at: targetSeconds, useTimeOffset: offset, preservePlaybackStats: true);
     }
 
-    /// <summary>What to load after <paramref name="current"/>: what the queue (or the session) says follows.</summary>
+    /// <summary>What to load after <paramref name="current"/>: what the queue (or the session) says follows. Once this device
+    /// has gone on by itself without a connection, that is what its copy of the session's queue says.</summary>
     private EngineItem? PreloadFor(string current) =>
-        (Session is not null ? _session?.Next : Queue.Peek()) is { } n && n != current && Library.Track(n) is { } nt ? ItemFor(nt) : null;
+        (Session is { } s && (s.IsConnected || !_follow.IsBehind) ? _follow.IsBehind ? null : _session?.Next : Queue.Peek()) is { } n && n != current && Library.Track(n) is { } nt ? ItemFor(nt) : null;
 
     private void RefreshPreload()
     {
@@ -440,7 +500,15 @@ public sealed class MusicService : IDisposable
 
     private void OnEnded()
     {
-        if (Session is { } s) { if (s.IsActiveHere && _engineKey is { } key) s.Report("ended", key, Duration); return; } // the session says what follows
+        // (a song whose length nobody knew is as long as it was)
+        CountHeard(id => LengthOf(id) is > 0 and var known ? known : Engine.CurrentId == id ? Position : 0);
+        if (Session is { } s)
+        {
+            if (!s.IsActiveHere || _follow.Key is null) return;
+            if (_follow.Ended()) SayEnded(); // the session says what follows
+            if (!s.IsConnected) Stop();      // until the connection is back
+            return;
+        }
         if (Queue.Next(ended: true) is { } id) Load(id, autoplay: true); else Stop();
     }
 
@@ -449,12 +517,13 @@ public sealed class MusicService : IDisposable
         if (Session is { } s)
         {
             // the engine went on by itself to the preloaded song (gapless): the session moves there on the report
-            if (!s.IsActiveHere) return;
-            if (_engineKey is { } key) s.Report("ended", key, Duration);
-            _advancedTo = id;
+            if (!s.IsActiveHere || _follow.Key is null) return;
+            CountHeard(LengthOf);
+            if (!_follow.IsBehind) SayEnded();
+            _follow.WentOn(id);
+            if (ServerCounts) _heard.WentOn(id); else _heard.Begin(id);
             if (!s.IsConnected && Queue.Peek() == id) Queue.Next(ended: true); // shown at once while the server can't be told
-            _counted = false;
-            _started = DateTimeOffset.Now;
+            Position = EnginePosition;
             NoteSmoothTrackAdvance();
             EnsureRenditions(id, _session?.Next);
             ApplyVolume(Library.Track(id));
@@ -465,13 +534,78 @@ public sealed class MusicService : IDisposable
         // The engine moved on by itself (gapless): move the queue there too, then load what comes after
         if (Queue.Peek() == id) Queue.Next(ended: true);
         else if (Queue.Current != id) { Load(Queue.Next(ended: true) ?? id, autoplay: true); return; }
-        _counted = false;
-        _started = DateTimeOffset.Now;
+        CountHeard(LengthOf);
+        _heard.Begin(id);
+        Position = EnginePosition;
         NoteSmoothTrackAdvance();
         EnsureRenditions(id, Queue.Peek());
         ApplyVolume(Current);
         SetState(PlayerState.Playing);
         NowPlaying();
+    }
+
+    // ---------------------------------------------------------------- what was heard, and who counts it
+    private readonly HeardPlays _heard = new();
+    internal HeardPlays Heard => _heard;
+
+    /// <summary>The session's server counts the plays, by what the devices say they heard (docs/protocol/connect.md, Plays);
+    /// otherwise this device counts its own.</summary>
+    private bool ServerCounts => Session?.ServerCan("counts") == true;
+
+    private double LengthOf(string id) => Library.Track(id) is { Duration: > 0 } t ? t.Duration : Engine.CurrentId == id ? Engine.Duration ?? 0 : 0;
+
+    /// <summary>Looks where the sound is: four times a second, and before it is moved or taken away.</summary>
+    private void Listen()
+    {
+        _heard.Sample(Engine.State == EngineState.Playing ? Engine.CurrentId : null, EnginePosition);
+        CountHeard(LengthOf);
+    }
+
+    private void CountHeard(Func<string, double> lengthOf)
+    {
+        foreach (var p in _heard.TakeCounted(lengthOf))
+        {
+            if (p.Number is null) { _ = CountPlay(p); continue; }
+            // the server's: told at once, so that it counts now; its marks bring the new count, where it has them
+            TellHeard();
+            if (Session?.ServerCan("marks") != true) ShowPlay(p);
+        }
+    }
+
+    private async Task CountPlay(HeardPlay p)
+    {
+        try
+        {
+            await _marks.OwnAsync(p.TrackId, async () =>
+            {
+                await Client.ScrobbleAsync(p.TrackId, submission: true, p.At);
+                ShowPlay(p);
+            });
+        }
+        catch (Exception ex) when (ex is ServerUnreachableException or SubsonicException or JsonException) { Log.Write($"scrobble: {ex.Message}"); }
+    }
+
+    private void ShowPlay(HeardPlay p)
+    {
+        if (_disposed || Library.Track(p.TrackId) is not { } t) return;
+        t.PlayCount++;
+        t.LastPlayed = p.At;
+        TrackChanged?.Invoke(t);
+    }
+
+    /// <summary>Tells the server what it does not know yet of the plays that have a number.</summary>
+    private void TellHeard(bool over = false)
+    {
+        if (ServerCounts && Session is { IsConnected: true } s) foreach (var h in _heard.Untold(over)) s.Tell(h);
+    }
+
+    /// <summary>The connection to the session is about to be closed for good.</summary>
+    internal void LeaveSession()
+    {
+        Listen();
+        _heard.Leave();
+        CountHeard(LengthOf);
+        TellHeard();
     }
 
     private void OnOutputDeviceFallback(string? deviceId)
@@ -501,28 +635,16 @@ public sealed class MusicService : IDisposable
             case EngineState.Paused: SetState(PlayerState.Paused); ScheduleSave(soon: true); SayHere("paused"); break;
             case EngineState.Loading: SetState(PlayerState.Loading); break;
             case EngineState.Error:
+                if (State == PlayerState.Error) break; // (said already)
                 if (Engine.ErrorIsOutputDevice)
                 {
-                    // Output device failures are hardware/system issues, not bad tracks: keep track & position intact
-                    // and report paused (not failed) to any Connect session so the server does not skip the track.
+                    // the output device is no fault of the song's: it stays where it is, to be tried again (rule T9)
                     string msg = Engine.Error ?? "音频输出设备不可用";
-                    SetState(PlayerState.Error, msg);
+                    StopHere(StoppedHere.Report.Paused, msg);
                     Toast?.Invoke(new(msg, true));
-                    SayHere("paused");
                     break;
                 }
-                if (Engine.ErrorIsNetwork)
-                {
-                    // Network/transport failures are not unplayable tracks: stop with retry instead of cascade-skipping.
-                    string msg = $"无法播放“{Current?.Title}”：{Engine.Error}";
-                    SetState(PlayerState.Error, msg);
-                    Toast?.Invoke(new(Engine.Error ?? "网络连接中断，已停止播放", true));
-                    SayHere("paused");
-                    break;
-                }
-                if (Session is null && SkipUnplayable()) break;
-                SetState(PlayerState.Error, $"无法播放“{Current?.Title}”：{Engine.Error}");
-                SayHere("failed"); // with a session: the server skips it and says so
+                _ = GiveUpAsync(Engine.Error, Engine.ErrorIsNetwork);
                 break;
             case EngineState.Stopped when State is not PlayerState.Error: break; // Ended decides what follows
         }
@@ -530,20 +652,78 @@ public sealed class MusicService : IDisposable
 
     private int _failures; // songs in a row that could not play
 
+    private StoppedHere? _stopped; // the current song stopped here with an error, and what the session was told of it
+
+    /// <summary>
+    /// The engine could not go on. A server that is not there is no fault of the song's (rule T9): it stays where it is, to
+    /// be tried again. With a server that answers it is the song's (rule T8), but once more from the same place first when
+    /// the network was away for a moment.
+    /// </summary>
+    private async Task GiveUpAsync(string? why, bool network)
+    {
+        int load = _loads;
+        if (_askedFor == load || (Engine.CurrentId ?? Queue.Current) is not { } id) return;
+        _askedFor = load;
+        double at = Position;
+        if (State == PlayerState.Playing) SetState(PlayerState.Loading);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        bool there = await Client.AnswersAsync(TimeSpan.FromSeconds(5));
+        if (_disposed || load != _loads) return;
+        if (!there) { ServerGone(); return; }
+        bool paused = State == PlayerState.Paused || (Session is { IsConnected: true } && _session?.Playing != true);
+        if ((network || clock.ElapsedMilliseconds > 2000) && !(_retried is { } r && r.Id == id && Math.Abs(r.At - at) < 1))
+        {
+            Log.Write($"[play] {id} stopped at {at:0} s ({why}), the server is there: once more");
+            _retried = (id, at);
+            LoadAt(id, autoplay: !paused, at, samePlay: true);
+            return;
+        }
+        if (Session is null && !paused && SkipUnplayable()) return;
+        // (with a session: the server skips it and says so)
+        StopHere(paused || Session is null ? StoppedHere.Report.Nothing : StoppedHere.Report.Failed, $"无法播放“{Library.Track(id)?.Title}”：{why}");
+    }
+
+    /// <summary>The current song waits for sound: is the server there at all? A player may wait for ever and say nothing.</summary>
+    private async Task AskAsync()
+    {
+        int load = _loads;
+        if (await Client.AnswersAsync(TimeSpan.FromSeconds(5)) || _disposed || load != _loads || State != PlayerState.Loading) return;
+        ServerGone();
+    }
+
+    private void ServerGone()
+    {
+        string message = $"连不上服务器，{NameOfCurrent}停在这里。";
+        _loads++;
+        Engine.Stop();
+        StopHere(StoppedHere.Report.Paused, message);
+        if (Client.IsOnline) Toast?.Invoke(new(message, true)); // (else: said when the connection was lost)
+    }
+
+    private string NameOfCurrent => Current is { } t ? $"“{t.Title}”" : "这首歌";
+
+    /// <summary>The current song stops here with an error, and the session is told what that is for it.</summary>
+    private void StopHere(StoppedHere.Report said, string message)
+    {
+        _stopped = new StoppedHere(said, Session?.FollowedRev ?? 0);
+        SetState(PlayerState.Error, message);
+        if (said == StoppedHere.Report.Paused) SayHere("paused");
+        else if (said == StoppedHere.Report.Failed) SayHere("failed");
+    }
+
     /// <summary>A song that can't play is skipped, as Spotify does (the next song: repeat one does not loop on it), with a
     /// toast that names it; after five in a row, or at the end, it stops on the error with 重试. True when it skipped.</summary>
     private bool SkipUnplayable()
     {
-        string name = Current is { } t ? $"“{t.Title}”" : "这首歌";
-        if (++_failures >= 5)
+        string name = NameOfCurrent;
+        if (++_failures < 5 && Queue.Next() is { } next)
         {
-            Toast?.Invoke(new($"无法播放{name}；连续 {_failures} 首都无法播放，已停止播放。", true));
-            return false;
+            Toast?.Invoke(new($"无法播放{name}，已跳到下一首。"));
+            Load(next, autoplay: true);
+            return true;
         }
-        if (Queue.Next() is not { } next) return false;
-        Toast?.Invoke(new($"无法播放{name}，已跳到下一首。"));
-        Load(next, autoplay: true);
-        return true;
+        Toast?.Invoke(new(_failures >= 5 ? $"无法播放{name}；连续 {_failures} 首都无法播放，已停止播放。" : $"无法播放{name}，后面没有歌曲了。", true));
+        return false;
     }
 
     private void NowPlaying(Track? song = null)
@@ -561,12 +741,14 @@ public sealed class MusicService : IDisposable
             if (State == PlayerState.Playing && _session is { } s) { Position = s.PositionAt(Session!.ServerNow) / 1000.0; PositionChanged?.Invoke(Position); }
             return;
         }
+        Listen();
         if (Session is not null && _sayPositionAt > 0 && Environment.TickCount64 >= _sayPositionAt) { _sayPositionAt = 0; SayHere("position"); } // a seek done
         // Monitor sustained buffering stalls; only auto-downgrade when the active network setting is Auto
         if (State == PlayerState.Loading && Engine.State == EngineState.Loading)
         {
             long now = Environment.TickCount64;
             if (_bufferingSinceTick == 0) _bufferingSinceTick = now;
+            else if (now - Math.Max(_bufferingSinceTick, _askedAt) >= 10_000) { _askedAt = now; _ = AskAsync(); }
             else if (!_downgradedThisStall && now - _bufferingSinceTick >= 4500 && Client.SupportsRenditions && !AlwaysOriginal && ActiveNetworkQuality == AudioQuality.Auto && _autoDowngradeSteps < QualityPolicy.MaxAutoDowngradeSteps(IsMeteredNetwork))
             {
                 _downgradedThisStall = true;
@@ -585,47 +767,41 @@ public sealed class MusicService : IDisposable
         if (State != PlayerState.Playing) return;
         Position = EnginePosition;
         PositionChanged?.Invoke(Position);
-        double d = Duration;
-        if (!_counted && d > 0 && Position >= Math.Min(240, d / 2) && Current is { } t)
-        {
-            _counted = true; // a play counts past half the song or four minutes
-            _ = CountPlay(t, _started);
-        }
         if (DateTimeOffset.Now - _savedAt > TimeSpan.FromSeconds(30)) ScheduleSave(soon: true); // the position, for another device
         if (Session is not null && Environment.TickCount64 - _saidAt > 30_000) SayHere("position"); // at least every 30 s
     }
 
-    private async Task CountPlay(Track t, DateTimeOffset started)
-    {
-        try
-        {
-            await Client.ScrobbleAsync(t.Id, submission: true, started);
-            t.PlayCount++;
-            t.LastPlayed = DateTimeOffset.Now;
-            TrackChanged?.Invoke(t);
-        }
-        catch (Exception ex) when (ex is ServerUnreachableException or SubsonicException) { Log.Write($"scrobble: {ex.Message}"); }
-    }
-
     public void Pause()
     {
-        if (Command("pause", engineOffline: true)) return;
+        if (Command("pause", engineOffline: true) || State == PlayerState.Error) return;
+        Listen();
         Engine.Pause(); SetState(PlayerState.Paused); ScheduleSave(soon: true);
     }
 
     public void Resume()
     {
-        if (Session is { } s)
-        {
-            // a song that failed here: tried again here
-            if (s.IsActiveHere && State == PlayerState.Error && Queue.Current is { } again) { LoadAt(again, autoplay: true, at: Position, samePlay: Engine.CurrentId == again); return; }
-            if (Command("play", engineOffline: true)) return;
-        }
+        // through the session, a song that stopped here with an error too: it has to say "playing" before the sound starts
+        if (Session is { } s && (s.IsConnected || !s.IsActiveHere)) { _ = PlaySessionAsync(s); return; }
         if (Queue.Current is not { } id) return;
         _failures = 0;
-        if (State is PlayerState.Error or PlayerState.Stopped || Engine.CurrentId != id) { LoadAt(id, autoplay: true, at: State == PlayerState.Stopped ? 0 : Position, samePlay: State == PlayerState.Error && Engine.CurrentId == id); return; }
+        if (State is PlayerState.Error or PlayerState.Stopped || Engine.CurrentId != id)
+        {
+            _follow.Restarted();
+            LoadAt(id, autoplay: true, at: State == PlayerState.Stopped ? 0 : Position, samePlay: State == PlayerState.Error && _heard.Current?.TrackId == id);
+            return;
+        }
         Engine.Play();
         SetState(PlayerState.Loading);
+    }
+
+    private async Task PlaySessionAsync(SessionService s)
+    {
+        // The session that answers has this device try again (FollowHere). None comes when it was playing already: it had
+        // not heard yet that the song stopped here.
+        _stopped?.PlayAsked();
+        var reply = await s.SendAsync("play");
+        if (reply.Ok && !_disposed && _stopped is not null && s.IsActiveHere && _session is { Playing: true, Current: { } cur } && cur.Key == _follow.Key)
+            LoadEntry(cur, play: true, Position, samePlay: true);
     }
 
     public void Next()
@@ -645,6 +821,8 @@ public sealed class MusicService : IDisposable
 
     public void Stop()
     {
+        Listen();
+        _loads++;
         Engine.Stop();
         Position = 0;
         SetState(PlayerState.Stopped);
@@ -655,15 +833,25 @@ public sealed class MusicService : IDisposable
     {
         if (Command("seek", new { positionMs = (long)(Math.Max(0, seconds) * 1000) }, engineOffline: true)) { Position = Math.Max(0, seconds); PositionChanged?.Invoke(Position); return; }
         Position = Math.Clamp(seconds, 0, Duration > 0 ? Duration : seconds);
+        if (State == PlayerState.Error) { PositionChanged?.Invoke(Position); return; } // where it is tried again
         if (Current is { } cur && Engine.CurrentId == cur.Id && IsLiveTranscodeUnseekable)
         {
             SeekLiveTranscode(cur, Position, autoplay: State is PlayerState.Playing or PlayerState.Loading);
             ScheduleSave();
             return;
         }
-        Engine.Seek(Position);
-        PositionChanged?.Invoke(Position);
+        MoveTo(Position);
         ScheduleSave();
+    }
+
+    /// <summary>Moves the sound (what it jumps over is not heard).</summary>
+    private void MoveTo(double seconds)
+    {
+        Listen();
+        _heard.Moved();
+        Engine.Seek(seconds);
+        Position = seconds;
+        PositionChanged?.Invoke(seconds);
     }
 
     public void SetVolume(double v)
@@ -843,7 +1031,19 @@ public sealed class MusicService : IDisposable
     }
 
     // ---------------------------------------------------------------- the queue
-    public void QueueAdd(IEnumerable<string> ids, bool next = false) { if (!Command("add", new { ids = ids.ToList(), next })) Queue.Add(ids, next); }
+    /// <summary>True once the songs are in the queue (with a session: when the server has taken them; a refusal it says itself).</summary>
+    public async Task<bool> QueueAddAsync(IReadOnlyList<string> ids, bool next = false)
+    {
+        if (Session is { } s) return (await s.SendAsync("add", () => new { ids, next })).Ok;
+        Queue.Add(ids, next);
+        return true;
+    }
+    /// <summary>A drag in the queue panel: every entry in the new order, the moved ones, and whose section they are in now.</summary>
+    public async Task QueueMoveAsync(QueueMove move)
+    {
+        if (Session is { } s) await s.SendAsync("move", () => new { order = move.Order, keys = move.Keys, manual = move.Manual });
+        else Queue.Move(move.Order, move.Keys, move.Manual);
+    }
     public void QueueRemove(IEnumerable<string> entryIds) { if (!Command("remove", new { entries = entryIds.ToList() })) Queue.Remove(entryIds); }
     public void QueueClear(bool manual) { if (!Command("clear", new { manual })) Queue.Clear(manual); }
     public void QueueJump(string entryId) { if (!Command("jump", new { entry = entryId }) && Queue.Jump(entryId) is { } id) { _failures = 0; Load(id, autoplay: true); } }
@@ -912,7 +1112,7 @@ public sealed class MusicService : IDisposable
     public bool TakeOver(PlayContext context, IReadOnlyList<string> ids, int index, double position, bool play)
     {
         string? current = index >= 0 && index < ids.Count ? ids[index] : null;
-        if (current is null || Queue.Adopt(context, ids, current) is not { } id) return false;
+        if (current is null || Queue.Adopt(context, ids, current, index) is not { } id) return false;
         LoadAt(id, autoplay: play, at: Math.Max(0, position));
         return true;
     }
@@ -923,9 +1123,9 @@ public sealed class MusicService : IDisposable
     internal void AttachSession(SessionService session) => Session = session;
 
     private PlaybackSession? _session;   // the session as last applied
-    private string? _engineKey;          // the session entry the engine has loaded
-    private string? _advancedTo;         // the song the engine went on to by itself (gapless), until the session follows
-    private bool _loadedSaid;            // `loaded` was reported for _engineKey
+    private readonly SessionFollow _follow = new(); // the entry the engine has loaded, and what it went on to by itself
+    private string? _fetching;           // the entry whose song this device had not read yet: it is asked for
+    private bool _loadedSaid;            // `loaded` was reported for the entry
     private long _saidAt, _sayPositionAt;
 
     /// <summary>With a session, another device plays it (or none does): this one shows it and its engine is silent.</summary>
@@ -952,18 +1152,31 @@ public sealed class MusicService : IDisposable
     {
         if (_disposed) return;
         _session = s;
+        Listen();
+        if (here && ServerCounts && s.Current is { } play) _heard.Follow(play.TrackId, s.Play);
         var context = s.Context is { } c ? new PlayContext(c.Kind ?? "queue", c.Id ?? "", c.Label ?? "") : null;
-        Queue.Mirror(context, q.Order, q.Pointer, q.Manual.Select(m => (m.Key, m.TrackId)).ToList(), s.Current?.TrackId, SessionModes.Parse(s.Mode), s.StopAfterCurrent);
+        Queue.Mirror(context, q.Order, q.Pointer, q.Manual.Select(m => (m.Key, m.TrackId)).ToList(), s.Current?.TrackId, s.Current?.Key, SessionModes.Parse(s.Mode), s.StopAfterCurrent);
         if (s.Current is { } cur)
             EnsureRenditions([cur.TrackId, .. Queue.Entries.Take(19).Select(e => e.TrackId)]);
         if (here) FollowHere(s); else ShowElsewhere(s);
+        TellHeard(over: true); // of a song just left
         PlayerChanged?.Invoke();
+    }
+
+    /// <summary>The engine plays nothing of the session any more.</summary>
+    private void Silence()
+    {
+        if (_follow.Key is not null || Engine.CurrentId is not null) Engine.Stop();
+        _loads++;
+        _follow.Leave();
+        _stopped = null; _fetching = null;
+        _heard.Leave();
+        CountHeard(LengthOf);
     }
 
     private void ShowElsewhere(PlaybackSession s)
     {
-        if (_engineKey is not null || Engine.CurrentId is not null) Engine.Stop(); // the device playback left stops at once
-        _engineKey = null; _advancedTo = null;
+        Silence(); // the device playback left stops at once
         State = s.Current is null ? PlayerState.Stopped : s.Playing ? PlayerState.Playing : PlayerState.Paused;
         Error = null;
         Position = s.PositionAt(Session!.ServerNow) / 1000.0;
@@ -976,36 +1189,45 @@ public sealed class MusicService : IDisposable
     {
         if (s.Current is not { } cur)
         {
-            if (_engineKey is not null) Engine.Stop();
-            _engineKey = null; _advancedTo = null; Position = 0;
+            Silence();
+            Position = 0;
             SetState(PlayerState.Stopped);
             return;
         }
         double want = s.PositionAt(Session!.ServerNow) / 1000.0;
-        if (cur.Key != _engineKey)
+        var step = _follow.Follow(cur, s.Play);
+        switch (step)
         {
-            if (_advancedTo is not null && _advancedTo == cur.TrackId && Engine.CurrentId == cur.TrackId)
-            {
-                // the engine is there already (it went on by itself): only the entry is new
-                _engineKey = cur.Key; _advancedTo = null; _loadedSaid = false;
-                if (Engine.State == EngineState.Playing) SayHere("playing");
-            }
-            else
-            {
-                _engineKey = cur.Key; _advancedTo = null; _loadedSaid = false;
-                LoadAt(cur.TrackId, autoplay: s.Playing, at: want);
-                if (State == PlayerState.Error) SayHere("failed"); // not in this library
+            case FollowStep.Wait: return;
+            case FollowStep.Past: SayEnded(); return;
+            case FollowStep.There:
+                // the engine is there already (it went on by itself), maybe for long: where it is is told, not followed
+                _loadedSaid = false;
+                if (!s.Playing && Engine.State is EngineState.Playing or EngineState.Loading) { Engine.Pause(); SetState(PlayerState.Paused); }
+                else SayState();
+                RefreshPreload();
                 return;
-            }
+            case FollowStep.Load:
+                _loadedSaid = false;
+                LoadEntry(cur, s.Playing, want);
+                return;
         }
-        else if (_advancedTo is not null) return; // the session has not yet followed the engine to the next song
+        if (_fetching == cur.Key) return;
+        if (_stopped is { } stopped)
+        {
+            var next = stopped.Follow(s.Playing, s.Rev);
+            if (next == StoppedHere.Step.TryAgain || (step == FollowStep.Again && s.Playing)) LoadEntry(cur, play: true, want, samePlay: step == FollowStep.Same);
+            else if (next == StoppedHere.Step.SayPaused) SayHere("paused");
+            else if (!s.Playing) { Position = want; PositionChanged?.Invoke(want); } // where it goes on from
+            return;
+        }
         switch (Engine.State)
         {
-            case EngineState.Error: return; // reported: the session moves on
+            case EngineState.Error: return; // what becomes of it is being found out (GiveUpAsync)
             case EngineState.Stopped:
                 // the song ended here: played again from the session's position when the session plays on (repeat one,
                 // play after the end); near its end the session has not yet heard of it
-                if (s.Playing && (Duration <= 0 || want < Duration - 2)) { LoadAt(cur.TrackId, autoplay: true, at: want); return; }
+                if (s.Playing && (step == FollowStep.Again || Duration <= 0 || want < Duration - 2)) { LoadEntry(cur, play: true, want); return; }
                 if (!s.Playing) { Position = want; SetState(PlayerState.Paused); PositionChanged?.Invoke(want); }
                 return;
         }
@@ -1017,21 +1239,56 @@ public sealed class MusicService : IDisposable
                 _sayPositionAt = Environment.TickCount64 + 500;
                 return;
             }
-            Engine.Seek(want);
-            Position = want;
-            PositionChanged?.Invoke(want);
+            MoveTo(want);
             _sayPositionAt = Environment.TickCount64 + 500;
         }
         if (s.Playing && Engine.State == EngineState.Paused) { Engine.Play(); SetState(PlayerState.Loading); }
-        else if (!s.Playing && Engine.State is EngineState.Playing or EngineState.Loading) { Engine.Pause(); SetState(PlayerState.Paused); }
+        else if (!s.Playing && Engine.State is EngineState.Playing or EngineState.Loading) { Listen(); Engine.Pause(); SetState(PlayerState.Paused); }
         RefreshPreload();
     }
 
-    /// <summary>What the engine really did, for the session (the active device only): `loaded` first for a new entry.</summary>
+    /// <summary>Loads the session's current entry. A song this device has not read yet (an album added since) is asked for
+    /// first, and nothing sounds meanwhile: the old song must not play on under its name.</summary>
+    private void LoadEntry(SessionCurrent cur, bool play, double at, bool samePlay = false)
+    {
+        _follow.Restarted();
+        if (Library.Track(cur.TrackId) is not null) { LoadAt(cur.TrackId, play, at, samePlay); return; }
+        Listen();
+        _heard.Moved();
+        _loads++;
+        Engine.Stop();
+        _stopped = null;
+        Position = at;
+        SetState(play ? PlayerState.Loading : PlayerState.Paused);
+        _ = FetchEntryAsync(cur);
+    }
+
+    private async Task FetchEntryAsync(SessionCurrent cur)
+    {
+        _fetching = cur.Key;
+        int load = _loads;
+        JsonElement? song = null;
+        bool there = true;
+        try { song = await Client.SongAsync(cur.TrackId); }
+        catch (Exception ex) when (ex is ServerUnreachableException or SubsonicException or JsonException) { there = false; }
+        if (_disposed || load != _loads) return;
+        _fetching = null;
+        if (!there) { ServerGone(); return; }
+        if (song is { } found) { Remember(found); MergeUnknown(); RebuildSpecialPlaylists(); }
+        if (_session is not { } s) return;
+        if (Library.Track(cur.TrackId) is not null) LoadAt(cur.TrackId, s.Playing, s.PositionAt(Session!.ServerNow) / 1000.0);
+        else StopHere(s.Playing ? StoppedHere.Report.Failed : StoppedHere.Report.Nothing, "这首歌已不在音乐库中。");
+        if (song is not null && DateTimeOffset.Now - _refreshedAt > TimeSpan.FromMinutes(1)) await RefreshAsync(); // there may be more new ones
+    }
+
+    /// <summary>What the engine really did, for the session (the active device only): `loaded` first for a new entry. Nothing
+    /// while the session is at a song the engine has left; and nothing is kept while the connection is down
+    /// (<see cref="SessionIsBack"/>).</summary>
     private void SayHere(string evt)
     {
-        if (Session is not { } s || !s.IsActiveHere || _engineKey is not { } key) return;
-        double pos = EnginePosition;
+        if (Session is not { IsActiveHere: true, IsConnected: true } s || _follow.Key is not { } key || _follow.IsBehind) return;
+        Listen();
+        double pos = State == PlayerState.Error ? Position : EnginePosition;
         if (!_loadedSaid && evt != "failed")
         {
             _loadedSaid = true;
@@ -1040,8 +1297,47 @@ public sealed class MusicService : IDisposable
             s.Report("loaded", key, pos, t is { Duration: > 0 } ? t.Duration : Engine.Duration,
                 t is null ? null : new SessionNow(t.Title, t.Artist, t.Album, t.AlbumId, Library.Album(t.AlbumId)?.CoverArt ?? t.CoverArt));
         }
-        s.Report(evt, key, pos);
+        s.Report(evt, key, pos, heard: HeardHere);
         _saidAt = Environment.TickCount64;
+    }
+
+    /// <summary>The session's entry has ended here.</summary>
+    private void SayEnded()
+    {
+        if (Session is { } s && _follow.Key is { } key) s.Report("ended", key, _session is { DurationMs: > 0 } now ? now.DurationMs / 1000.0 : Position, heard: HeardHere);
+    }
+
+    private SessionHeard? HeardHere => ServerCounts ? _heard.Saying(_follow.Play) : null;
+
+    /// <summary>What this device does now, for a session that may think otherwise.</summary>
+    private void SayState()
+    {
+        string? evt = _stopped is { } stopped ? stopped.Said switch
+            {
+                StoppedHere.Report.Paused => "paused",
+                StoppedHere.Report.Failed when _session?.Playing == true => "failed",
+                _ => null,
+            }
+            : Engine.State switch { EngineState.Playing => "playing", EngineState.Paused => "paused", _ => null };
+        if (evt is not null) SayHere(evt);
+    }
+
+    /// <summary>The connection to the session is there (again): what happened here meanwhile is told, once and as it is now.</summary>
+    internal void SessionIsBack()
+    {
+        if (_disposed || Session is not { } s) return;
+        if (s.IsActiveHere) { if (_follow.IsBehind) SayEnded(); else SayState(); }
+        TellHeard();
+        if (s.ServerCan("marks")) { _marks.From(s.ServerTimeOf(_readAt)); LookForMarks(); }
+    }
+
+    /// <summary>What this device says when it reconnects: it plays on, at the entry the session still has (its end, when the
+    /// engine has gone on to the next by itself). Called on the connection's thread.</summary>
+    internal SessionResume? StillPlays(PlaybackSession s)
+    {
+        if (_follow.Key is not { } key || (Engine.CurrentId is null && _stopped is null && !_follow.IsBehind)) return null;
+        double at = _follow.IsBehind && s.DurationMs > 0 ? s.DurationMs / 1000.0 : State == PlayerState.Error ? Position : EnginePosition;
+        return new SessionResume(s.Rev, Engine.State is EngineState.Playing or EngineState.Loading, (long)(at * 1000), key);
     }
 
     // ---------------------------------------------------------------- likes and playlists
@@ -1065,11 +1361,14 @@ public sealed class MusicService : IDisposable
         bool server = !liked; // what the server has
         try
         {
-            while (_likeWanted[trackId] is var want && want != server)
+            await _marks.OwnAsync(trackId, async () =>
             {
-                await Client.SetStarredAsync(trackId, want);
-                server = want;
-            }
+                while (_likeWanted[trackId] is var want && want != server)
+                {
+                    await Client.SetStarredAsync(trackId, want);
+                    server = want;
+                }
+            });
         }
         catch
         {

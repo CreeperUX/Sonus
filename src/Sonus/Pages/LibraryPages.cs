@@ -123,7 +123,7 @@ public sealed class AlbumPage : View
             new Artwork(220, false, Glyphs.Album, 8) { Url = music.CoverUrl(a.Id, 600) }));
         var first = music.Library.Track(a.TrackIds.FirstOrDefault());
         var more = new MenuFlyout();
-        more.Items.Add(Ui.Item("加入播放队列", Glyphs.Queue, () => { music.QueueAdd(a.TrackIds); shell.ShowToast(new($"已将 {a.TrackIds.Count} 首加入播放队列")); }));
+        more.Items.Add(Ui.Item("加入播放队列", Glyphs.Queue, () => TrackMenu.Enqueue(music, shell, a.TrackIds)));
         more.Items.Add(Ui.Item("查看艺人", Glyphs.Artist, () => shell.Navigate($"artist:{a.ArtistId}")));
         body.Children.Add(Hero.Actions(music, "album", a.Id, a.Title, more, sync => On(() => music.PlayerChanged += sync, () => music.PlayerChanged -= sync)));
         if (first is not null) body.Children.Add(QualityBadges(first));
@@ -234,7 +234,7 @@ public sealed class ArtistPage : View
         body.Children.Add(Hero.Build($"艺人 · {a.Genre}", a.Name, [Hero.Fact($"{albums.Count} 张专辑"), Hero.Fact(Formats.Songs(ids.Count)), Hero.Fact(Formats.Plays(plays))],
             new Artwork(200, true, Glyphs.Artist) { Url = music.CoverUrl(albums.FirstOrDefault()?.Id, 600) }));
         var more = new MenuFlyout();
-        more.Items.Add(Ui.Item("加入播放队列", Glyphs.Queue, () => { music.QueueAdd(ids); shell.ShowToast(new($"已将 {ids.Count} 首加入播放队列")); }));
+        more.Items.Add(Ui.Item("加入播放队列", Glyphs.Queue, () => TrackMenu.Enqueue(music, shell, ids)));
         body.Children.Add(Hero.Actions(music, "artist", a.Id, a.Name, more, sync => On(() => music.PlayerChanged += sync, () => music.PlayerChanged -= sync)));
 
         var top = ids.OrderByDescending(t => music.Library.Track(t)?.PlayCount ?? 0).ToList();

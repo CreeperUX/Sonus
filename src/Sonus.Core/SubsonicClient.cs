@@ -299,6 +299,36 @@ public sealed class SubsonicClient
     }
 
     /// <summary>
+    /// Whether the server is there at all (rule T9 of docs/experience/README.md): it gives a Subsonic answer, a refusal
+    /// included. No answer in time, one that is not Subsonic's, or an HTTP error (a proxy whose server is gone) is none.
+    /// </summary>
+    public async Task<bool> AnswersAsync(TimeSpan wait)
+    {
+        using var limit = new CancellationTokenSource(wait);
+        try { await CallAsync("ping", null, cancel: limit.Token).ConfigureAwait(false); return true; }
+        catch (SubsonicException ex) { return ex.HttpStatus == 0; }
+        catch (Exception ex) when (ex is ServerUnreachableException or JsonException or HttpRequestException or IOException) { return false; }
+        catch (OperationCanceledException) { SetOnline(false); return false; }
+    }
+
+    /// <summary>One song as the server has it; null when it has none by that id.</summary>
+    public async Task<JsonElement?> SongAsync(string id, CancellationToken cancel = default)
+    {
+        try { return Obj(await CallAsync("getSong", P(("id", id)), cancel: cancel).ConfigureAwait(false), "song") is { ValueKind: JsonValueKind.Object } song ? song : null; }
+        catch (SubsonicException ex) when (ex.HttpStatus == 0) { return null; }
+    }
+
+    /// <summary>The songs whose like or plays may have changed since <paramref name="since"/>, each as it is now, and what to
+    /// ask with the next time (docs/protocol/connect.md, Marks; a server whose Connect says <c>marks</c>).</summary>
+    public async Task<Connect.SonusMarks> MarksAsync(string? since, CancellationToken cancel = default)
+    {
+        var r = Obj(await CallAsync("getSonusMarks", P(("since", since)), cancel: cancel).ConfigureAwait(false), "sonusMarks");
+        if (r.ValueKind != JsonValueKind.Object) throw new JsonException("no sonusMarks in the answer");
+        return new(Str(r, "next"), Array(r, "song").Where(s => Str(s, "id") is not null)
+            .Select(s => new Connect.SongMarks(Str(s, "id")!, Date(s, "starred"), Int(s, "playCount"), Date(s, "played"))).ToList());
+    }
+
+    /// <summary>
     /// Every page of a list, in order. 500 are asked for per page; a server that gives fewer (some cap it) has its own page
     /// size, learnt from the first two answers. Then three pages are asked for at a time (a remote server's round trips add
     /// up: a library of 2,400 songs is five pages); it ends at the first page that is not full.

@@ -43,6 +43,14 @@ public sealed class Track
     public bool Liked { get; set; }
     public DateTimeOffset? StarredAt { get; set; }
 
+    /// <summary>Takes over the like and the plays as the server has them now; true when that was news.</summary>
+    public bool Take(Connect.SongMarks now)
+    {
+        if (Liked == (now.StarredAt is not null) && StarredAt == now.StarredAt && PlayCount == now.PlayCount && LastPlayed == now.LastPlayed) return false;
+        (Liked, StarredAt, PlayCount, LastPlayed) = (now.StarredAt is not null, now.StarredAt, now.PlayCount, now.LastPlayed);
+        return true;
+    }
+
     public bool IsLossless => BitDepth > 0;
     public bool IsHiRes => BitDepth > 16 || SampleRate > 48000;
 }
