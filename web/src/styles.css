@@ -6,13 +6,14 @@ html, body { margin: 0; height: 100%; }
 body { background: #040607; }
 #app { height: 100dvh; }
 
-.cm { --cm-bg: var(--sonus-window); --cm-radius: var(--sonus-corner-panel); --cm-raise: var(--sonus-raised); --cm-raise-hi: var(--sonus-raised-hi); --cm-hover: var(--sonus-hover); --cm-tint: var(--sonus-tint-neutral); --cm-tint-deep: #1d2124; --cm-mix: var(--sonus-tint-top-mix); --cm-hero-text: #fff; --cm-hero-muted: rgba(255, 255, 255, .78); }
+.cm { --cm-bg: var(--sonus-window); --cm-radius: var(--sonus-corner-panel); --cm-raise: var(--sonus-raised); --cm-raise-hi: var(--sonus-raised-hi); --cm-hover: var(--sonus-hover); --cm-mix: var(--sonus-tint-top-mix); --cm-hero-text: #fff; --cm-hero-muted: rgba(255, 255, 255, .78); }
 .cm[data-theme="light"] { --cm-hero-text: #111416; --cm-hero-muted: rgba(17, 20, 22, .84); }
 @media (prefers-color-scheme: light) { .cm:not([data-theme]) { --cm-hero-text: #111416; --cm-hero-muted: rgba(17, 20, 22, .84); } }
 body:has(.cm[data-theme="light"]) { background: #dad4ca; }
 @media (prefers-color-scheme: light) { body:has(.cm:not([data-theme])) { background: #dad4ca; } }
-/* the bars sit on the darker page colour, not on a panel: their secondary text needs more weight in the light theme */
-.cm :is(.ui-ws-top, .ui-ws-bottom) { --cx-muted: var(--sonus-muted-on-window); --cx-quiet: var(--sonus-quiet-on-window); }
+/* the bars sit on the darker page colour, not on a panel, and a page with its cover's colour is as dark: text needs more weight there in the light theme */
+:is(.cm :is(.ui-ws-top, .ui-ws-bottom), .cm-tinted) { --cx-accent-text: var(--sonus-accent-text-on-window); --cx-muted: var(--sonus-muted-on-window); --cx-quiet: var(--sonus-quiet-on-window); }
+@media print, (forced-colors: active) { :is(.cm :is(.ui-ws-top, .ui-ws-bottom), .cm-tinted) { --cx-accent-text: inherit; --cx-muted: inherit; --cx-quiet: inherit; } } /* (the kit has its own there) */
 
 /* ---------------------------------------------------------------- the workspace as floating panels */
 .cm .ui-ws { background: var(--cm-bg); }
@@ -146,6 +147,15 @@ body:has(.cm[data-theme="light"]) { background: #dad4ca; }
 @property --cm-tint { syntax: "<color>"; inherits: true; initial-value: #3a4148; }
 @property --cm-tint-deep { syntax: "<color>"; inherits: true; initial-value: #1d2124; }
 :is(.cm-view, .cm-panel) { transition: --cm-tint var(--sonus-motion-tint), --cm-tint-deep var(--sonus-motion-tint); }
+/* (views/common.js, tint(): the light theme's is never darker than text can stand) */
+/* Now playing on a phone is dark in both themes; an artist's page ends a banner with white text on it: the darker colour stays */
+:is(.cm-view, .cm-panel) { --cm-tint: var(--cm-dark-tint); --cm-tint-deep: var(--cm-dark-tint-deep); }
+.cm[data-theme="light"] :is(.cm-view, .cm-panel):not([data-theme="dark"]) { --cm-tint: var(--cm-light-tint); }
+.cm[data-theme="light"] :is(.cm-view, .cm-panel):not([data-theme="dark"], .cm-artist) { --cm-tint-deep: var(--cm-light-tint-deep); }
+@media (prefers-color-scheme: light) {
+  .cm:not([data-theme]) :is(.cm-view, .cm-panel):not([data-theme="dark"]) { --cm-tint: var(--cm-light-tint); }
+  .cm:not([data-theme]) :is(.cm-view, .cm-panel):not([data-theme="dark"], .cm-artist) { --cm-tint-deep: var(--cm-light-tint-deep); }
+}
 .cm-tinted::before { content: ""; position: absolute; z-index: -1; inset: 0 0 auto; height: var(--sonus-tint-height); background: linear-gradient(color-mix(in srgb, var(--cm-tint) var(--cm-mix), var(--cx-panel)), color-mix(in srgb, var(--cm-tint-deep) var(--sonus-tint-middle-mix), var(--cx-panel)) var(--sonus-tint-middle), var(--cx-panel)); pointer-events: none; }
 
 /* header */
@@ -184,8 +194,8 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 
 /* the sticky title bar */
 .cm-sticky { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 12px; height: 64px; margin-bottom: -64px; padding: 0 var(--sonus-space-page-edge); background: color-mix(in srgb, var(--cm-tint-deep) 85%, var(--cx-panel)); color: var(--cm-hero-text); opacity: 0; translate: 0 -8px; pointer-events: none; transition: opacity var(--cx-motion-control), translate var(--cx-motion-control) var(--cx-ease-out); }
-[data-theme="light"] .cm-sticky { background: color-mix(in srgb, var(--cm-tint) 30%, var(--cx-panel)); }
-@media (prefers-color-scheme: light) { .cm:not([data-theme]) .cm-sticky { background: color-mix(in srgb, var(--cm-tint) 30%, var(--cx-panel)); } }
+[data-theme="light"] .cm-sticky { background: color-mix(in srgb, var(--cm-tint) var(--cm-mix), var(--cx-panel)); }
+@media (prefers-color-scheme: light) { .cm:not([data-theme]) .cm-sticky { background: color-mix(in srgb, var(--cm-tint) var(--cm-mix), var(--cx-panel)); } }
 .cm-sticky[data-shown] { opacity: 1; translate: 0 0; pointer-events: auto; }
 .cm-sticky-title { overflow: hidden; font: 700 var(--cx-text-2xl)/1.2 var(--cx-font-display); text-overflow: ellipsis; white-space: nowrap; }
 

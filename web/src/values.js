@@ -6,6 +6,7 @@ export const TINT = Object.freeze({
   sample: 12,                                         // the cover is scaled to this many pixels each way, and their average taken
   luminance: Object.freeze([0.2126, 0.7152, 0.0722]), // how much red, green and blue count for the brightness
   maxLuminance: 120,                                  // of 255: a brighter colour is darkened to it
+  lightMinLuminance: 120,                             // of 255, in the light theme: a darker colour is mixed with white up to it
   height: 420,                                        // the panel's own colour is reached here
   middle: 0.55,                                       // where the middle is, of the height
   middleShade: 0.5,                                   // how much darker the colour is there

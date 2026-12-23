@@ -54,7 +54,9 @@ data class SonusPalette(
     val tile: Color,
     /** Tile under the pointer. */
     val tileHover: Color,
-    /** Secondary text on the top bar and the playback bar. */
+    /** The accent as text on the top bar and the playback bar, and on a page that takes its cover's colour. */
+    val accentTextOnWindow: Color,
+    /** Secondary text there. */
     val mutedOnWindow: Color,
     /** Text less important still, on the same bars. */
     val quietOnWindow: Color,
@@ -92,7 +94,8 @@ object SonusValues {
         hover = Color(0x12EFEBE5),
         onPlay = Color(0xFF111416),
         tile = Color(0x17F4F1EB),
-        tileHover = Color(0x2BF4F1EB),
+        tileHover = Color(0x26F4F1EB),
+        accentTextOnWindow = Color(0xFFF8B700),
         mutedOnWindow = Color(0xFFA9B0B3),
         quietOnWindow = Color(0xFF839196),
         play = Color(0xFFF4F1EB),
@@ -123,7 +126,8 @@ object SonusValues {
         hover = Color(0x0F050607),
         onPlay = Color(0xFFF8F6F1),
         tile = Color(0x17111416),
-        tileHover = Color(0x2B111416),
+        tileHover = Color(0x26111416),
+        accentTextOnWindow = Color(0xFF5A3F00),
         mutedOnWindow = Color(0xFF43484B),
         quietOnWindow = Color(0xFF4B5053),
         play = Color(0xFF111416),
@@ -134,19 +138,20 @@ object SonusValues {
 
     /** How a page takes its cover's colour (V2). */
     object Tint {
-        val neutral = Color(0xFF3A4148)    // a page without a cover (V2)
-        const val SAMPLE = 12              // the cover is scaled to this many pixels each way, and their average taken
-        const val LUMINANCE_RED = 0.2126   // how much red, green and blue count for the brightness
+        val neutral = Color(0xFF3A4148)      // a page without a cover (V2)
+        const val SAMPLE = 12                // the cover is scaled to this many pixels each way, and their average taken
+        const val LUMINANCE_RED = 0.2126     // how much red, green and blue count for the brightness
         const val LUMINANCE_GREEN = 0.7152
         const val LUMINANCE_BLUE = 0.0722
-        const val MAX_LUMINANCE = 120f     // of 255: a brighter colour is darkened to it
-        val height = 420.dp                // the panel's own colour is reached here
-        const val TOP_MIX_DARK = 0.66f     // how much of the colour is mixed into the panel at the top
-        const val TOP_MIX_LIGHT = 0.3f
-        const val MIDDLE = 0.55f           // where the middle is, of the height
-        const val MIDDLE_SHADE = 0.5f      // how much darker the colour is there
-        const val MIDDLE_MIX_DARK = 0.46f  // how much of that darker colour is mixed into the panel there
-        const val MIDDLE_MIX_LIGHT = 0.21f
+        const val MAX_LUMINANCE = 120f       // of 255: a brighter colour is darkened to it
+        const val LIGHT_MIN_LUMINANCE = 120f // of 255, in the light theme: a darker colour is mixed with white up to it
+        val height = 420.dp                  // the panel's own colour is reached here
+        const val TOP_MIX_DARK = 0.66f       // how much of the colour is mixed into the panel at the top
+        const val TOP_MIX_LIGHT = 0.27f
+        const val MIDDLE = 0.55f             // where the middle is, of the height
+        const val MIDDLE_SHADE = 0.5f        // how much darker the colour is there
+        const val MIDDLE_MIX_DARK = 0.46f    // how much of that darker colour is mixed into the panel there
+        const val MIDDLE_MIX_LIGHT = 0.18f
     }
 
     /** Heights and widths; one name when a phone and a tablet have the same. */
