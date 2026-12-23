@@ -35,6 +35,15 @@ public static class QueueMoves
         return entries[to].Manual == manual ? Moved(entries, from, to, manual) : Moved(entries, from, from, !manual);
     }
 
+    /// <summary>Where a song that is let go at this height goes: beside the nearest row, before or after it. The gap between two
+    /// rows is as good as they are.</summary>
+    public static (int Row, bool After)? Beside(IReadOnlyList<(double Top, double Bottom)> rows, double y)
+    {
+        if (rows.Count == 0) return null;
+        int near = Enumerable.Range(0, rows.Count).MinBy(i => Math.Max(Math.Max(rows[i].Top - y, y - rows[i].Bottom), 0));
+        return (near, y > (rows[near].Top + rows[near].Bottom) / 2);
+    }
+
     private static int Find(IReadOnlyList<QueueEntry> entries, string key)
     {
         for (int i = 0; i < entries.Count; i++) if (entries[i].Id == key) return i;

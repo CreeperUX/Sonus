@@ -74,4 +74,17 @@ public class QueueMovesTests
         Assert.True(Step("n", -1)); // with none queued by hand it is the first one
         Assert.Equal("+n a c", Shown);
     }
+
+    [Fact]
+    public void ASongLetGoInAGapGoesBesideTheNearestRow()
+    {
+        (double, double)[] rows = [(40, 88), (96, 144), (200, 248)]; // a gap of 8, then a heading
+        Assert.Null(QueueMoves.Beside([], 10));
+        Assert.Equal((0, false), QueueMoves.Beside(rows, 0));
+        Assert.Equal((0, false), QueueMoves.Beside(rows, 63));
+        Assert.Equal((0, true), QueueMoves.Beside(rows, 65));
+        Assert.Equal((0, true), QueueMoves.Beside(rows, 91));  // the gap: behind the one above it,
+        Assert.Equal((1, false), QueueMoves.Beside(rows, 93)); // or before the one below it, which is the same
+        Assert.Equal((2, true), QueueMoves.Beside(rows, 900));
+    }
 }

@@ -14,6 +14,7 @@ public static class Menus
     /// <paramref name="shown"/>, when it can be taken out of it; <paramref name="queued"/>: its entry, in the queue panel.</summary>
     public static void Song(IList<MenuFlyoutItemBase> menu, MusicService music, IShell shell, Track t, string? playlistId = null, int index = -1, IReadOnlyList<string>? shown = null, QueueEntry? queued = null)
     {
+        t = music.Library.Track(t.Id) ?? t; // (the library may have been read again since the row was made)
         if (queued is not null)
         {
             menu.Add(Ui.Item("立即播放", Glyphs.Play, () => music.QueueJump(queued.Id)));
