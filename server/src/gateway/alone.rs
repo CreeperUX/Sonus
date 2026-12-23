@@ -21,8 +21,8 @@ use super::{Body, Gateway, drain, starting};
 use crate::connect::{self, extensions};
 use crate::routes::{self, Local};
 use crate::subsonic::params::Params;
-use crate::subsonic::{self, SignedIn, Subsonic, respond};
-use crate::{admin, auth, library, secrets};
+use crate::subsonic::{self, Subsonic, respond};
+use crate::{admin, auth, library};
 
 /// A request, its headers as a request to Navidrome would have them (the client's address decided, `gateway.rs`).
 pub(super) struct Asked<'a> {
@@ -115,15 +115,16 @@ impl Gateway {
             }
             subsonic::Outcome::Unheaderable { body, who, params } | subsonic::Outcome::SignedIn { body, who, params, .. } => (who, params, body),
         };
+        let Some(library) = self.inner.library.get() else { return starting() };
         let response = if library::answers(method) || library::scanning::METHODS.contains(&method) {
-            let Some(library) = self.inner.library.get() else { return starting() };
             let request = library::Request {
                 client,
                 method,
                 http_method: http_method.as_str(),
                 params: &params,
                 user: &who,
-                user_header: &name_in_a_header(&who, &params),
+                // as the request gives it (the account's own for an API key): the player's cookie is named after its bytes
+                user_header: if params.has("apiKey") { who.user_name.as_bytes() } else { params.get("u") },
                 headers,
             };
             match library.handle(request).await {
@@ -136,7 +137,10 @@ impl Gateway {
             }
         } else {
             drain(unread).await;
-            unsupported(subsonic, method, &params, headers)
+            match method {
+                "connect" => connect_version_1(subsonic, &params, headers),
+                _ => library.unsupported(method, &params, headers),
+            }
         };
         // Navidrome's UpdateLastAccessMiddleware
         subsonic.touch_last_access(&who.user_id).await;
@@ -144,36 +148,11 @@ impl Gateway {
     }
 }
 
-/// A Subsonic method this server does not have. Sonus Connect version 1 is refused before its WebSocket opens, with a status
-/// that says it is gone for good: a version 1 client tries again after any refusal, less and less often (every 30 s in
-/// the end), but every second after a connection that opened and was closed.
-fn unsupported(subsonic: &Subsonic, method: &str, params: &Params, headers: &HeaderMap) -> Response<Body> {
-    if method == "connect" {
-        let mut response = subsonic.refuse(params, headers, respond::GENERIC, "Sonus Connect version 1 is not supported by this server: protocol=2 is");
-        *response.status_mut() = StatusCode::GONE;
-        return response;
-    }
-    subsonic.refuse(params, headers, respond::GENERIC, &format!("{method} is not supported by this server"))
-}
-
-/// The user's name as the request gives it (the account's own for an API key), which the player's cookie is named after. A
-/// name with a control character is no header's value: its bytes in hexadecimal, which always are one, stand for it.
-fn name_in_a_header(who: &SignedIn, params: &Params) -> HeaderValue {
-    let name = if params.has("apiKey") { who.user_name.as_bytes() } else { params.get("u") };
-    HeaderValue::from_bytes(name).or_else(|_| HeaderValue::from_str(&secrets::hex(name))).unwrap_or(HeaderValue::from_static("-"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn any_name_names_a_cookie() {
-        let who = SignedIn { user_id: "u1".into(), user_name: "a\u{1}b".into() };
-        let named = |query: &str| name_in_a_header(&who, &Params::parse(query.as_bytes(), None).unwrap());
-        assert_eq!(named("u=ALICE"), "ALICE", "as the request writes it");
-        assert_eq!(named("u=%20alice%09").as_bytes(), b" alice\t");
-        assert_eq!(named("u=a%01b"), "610162");
-        assert_eq!(named("apiKey=x"), "610162", "an API key's user, as the database has them");
-    }
+/// Sonus Connect version 1 is refused before its WebSocket opens, with a status that says it is gone for good: a version 1
+/// client tries again after any refusal, less and less often (every 30 s in the end), but every second after a connection
+/// that opened and was closed.
+fn connect_version_1(subsonic: &Subsonic, params: &Params, headers: &HeaderMap) -> Response<Body> {
+    let mut response = subsonic.refuse(params, headers, respond::GENERIC, "Sonus Connect version 1 is not supported by this server: protocol=2 is");
+    *response.status_mut() = StatusCode::GONE;
+    response
 }
