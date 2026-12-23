@@ -103,8 +103,7 @@ import Foundation
     var loads = 0
     /// How much of the song had been heard (ms) when it was tried once more after the network had been away.
     var retriedAfter: Double?
-    /// The position (ms) this device said last, until the session has it; and the session's `at` while that is its position.
-    var said: Int?, ownAt: Double?
+    var ownPosition = OwnPosition()
     /// It is to sound and does not: while it loads, after a seek, or for want of data.
     var waitingSince: TimeInterval?, askedAt = -TimeInterval.infinity
     /// A seek is under way in the player.

@@ -1,5 +1,23 @@
 import Foundation
 
+/// Whether the session's position is still the one this device reported (docs/protocol/connect.md, What each device does with a
+/// session). Its clock is off then, by the way to the server and by what was waited for data, and is nothing to seek for.
+struct OwnPosition {
+    /// Said, and not seen in a session yet: several may be on their way on a slow connection. (One the server refused, because
+    /// somebody had just moved the song, never comes back.)
+    private var said: [(ms: Int, time: TimeInterval)] = []
+    private var taken: (ms: Int, at: Double)?
+    private static let patience: TimeInterval = 10
+
+    mutating func say(_ ms: Int, now: TimeInterval) { said.append((ms: ms, time: now)) }
+    mutating func holds(for session: ConnectState, now: TimeInterval) -> Bool {
+        said.removeAll { now - $0.time > Self.patience }
+        if let i = said.firstIndex(where: { session.isAt($0.ms) }) { taken = (ms: said[i].ms, at: session.at); said.removeSubrange(...i) }
+        // Both: a seek may reach the server in the same millisecond as the report, and somebody may seek to the same place later.
+        return taken.map { session.at == $0.at && session.isAt($0.ms) } ?? false
+    }
+}
+
 /// What this device's player does to match the session (docs/protocol/connect.md, What each device does with a session).
 enum SessionFollow {
     /// The player as it is.
@@ -32,8 +50,7 @@ enum SessionFollow {
     }
 
     /// `want`: where the session is now. `jumped`: somebody moved it since the last one, so a song that still loads is moved too.
-    /// `own`: the position is still the one this device reported. The session's clock is then off only by the way to the server
-    /// and by the waits for data: nothing to seek for, or on a slow connection each answer would pull the player back.
+    /// `own`: the position is still the one this device reported (OwnPosition).
     static func step(_ session: ConnectState, deviceID: String, player: Player, want: Double, jumped: Bool = false, own: Bool = false) -> Step {
         guard session.activeDevice == deviceID, let key = session.key, let trackID = session.trackID else {
             return player.key == nil && player.phase == .none ? .idle : .stop

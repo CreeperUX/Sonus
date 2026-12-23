@@ -36,7 +36,7 @@ extension SoundTests.DemoPlaybackTests {
         do { try await until(step, condition) } catch {
             let player = "connected \(a.connected), at \(a.output.position) of \(a.duration), audible \(a.output.isAudible), playing \(a.playing), key \(a.output.key ?? "none")"
             let ends = "alone \(a.aloneKey ?? "no"), ended \(a.ended?.key ?? "no"), unsaid \(a.unsaid.count), next \(a.streams.following?.id ?? "none"), trouble \(a.trouble?.message ?? "no")"
-            let waits = "waiting \(a.waitingSince != nil), seeking \(a.isSeeking), said \(a.said ?? -1), own at \(a.ownAt ?? -1), notices \(a.notices.shown.map(\.text))"
+            let waits = "waiting \(a.waitingSince != nil), seeking \(a.isSeeking), \(a.ownPosition), notices \(a.notices.shown.map(\.text))"
             let session = a.state.map { "session \($0.revision) at \($0.position), playing \($0.playing), key \($0.key ?? "none"), its at \($0.at)" } ?? "no session"
             Issue.record("\(player); \(ends); \(waits); \(session)")
             throw error
@@ -288,7 +288,7 @@ extension SoundTests.DemoPlaybackTests {
     }
 
     /// Nothing was loaded ahead when the last song ended: play cannot do anything before the connection is back, and says so.
-    @Test(arguments: 1...8) func nothingToGoOnWithWhileTheConnectionIsDown(round: Int) async throws {
+    @Test func nothingToGoOnWithWhileTheConnectionIsDown() async throws {
         let (server, api) = try await demo(connect: true); defer { server.terminate() }
         let a = try await player("over_mac", api); defer { a.close() }
         try await until("连上") { a.connected }

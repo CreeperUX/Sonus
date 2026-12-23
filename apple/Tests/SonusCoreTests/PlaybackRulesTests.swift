@@ -27,15 +27,25 @@ import Testing
 }
 
 @Test func aPositionOfItsOwnIsNoReasonToSeek() throws {
-    var model = ConnectModel(deviceID: "a")
-    func session(_ rev: Int, at: Int) -> String {
-        #"{"rev":\#(rev),"activeDevice":"a","current":{"key":"q1","trackId":"s"},"playing":true,"positionMs":60250,"at":\#(at),"durationMs":200000}"#
+    func session(ms: Int, at: Int) throws -> ConnectState {
+        var model = ConnectModel(deviceID: "a")
+        let session = #"{"rev":1,"activeDevice":"a","current":{"key":"q1","trackId":"s"},"playing":true,"positionMs":\#(ms),"at":\#(at),"durationMs":200000}"#
+        let queue = #"{"queueRev":1,"pointer":0,"order":["s"],"manual":[]}"#
+        _ = model.receive(Data(#"{"type":"welcome","version":2,"deviceId":"a","serverTime":10000,"session":\#(session),"queue":\#(queue),"devices":[]}"#.utf8))
+        return try #require(model.state)
     }
-    let welcome = #"{"type":"welcome","version":2,"deviceId":"a","serverTime":10000,"session":\#(session(1, at: 6000)),"queue":{"queueRev":1,"pointer":0,"order":["s"],"manual":[]},"devices":[]}"#
-    _ = model.receive(Data(welcome.utf8))
-    let state = try #require(model.state) // (the server's clock says 64.25 by now)
-    #expect(state.isAt(60_250) && !state.isAt(60_251) && state.at == 6000)
-    let player = SessionFollow.Player(key: "q1", phase: .playing, position: 60.5)
+    var own = OwnPosition()
+    #expect(try !own.holds(for: session(ms: 0, at: 5000), now: 1)) // nothing was said yet
+    own.say(60_250, now: 1); own.say(60_900, now: 1.6)
+    #expect(try own.holds(for: session(ms: 60_250, at: 6000), now: 4)) // the answer to the first is here, the second on its way
+    #expect(try own.holds(for: session(ms: 60_250, at: 6000), now: 4.1)) // the queue changed, say
+    #expect(try !own.holds(for: session(ms: 20_000, at: 6000), now: 4.2)) // a seek in the same millisecond
+    #expect(try own.holds(for: session(ms: 60_900, at: 6600), now: 4.4))
+    #expect(try !own.holds(for: session(ms: 60_900, at: 9000), now: 5)) // the same place, said by somebody else
+    own.say(0, now: 5)
+    #expect(try !own.holds(for: session(ms: 0, at: 20_000), now: 16)) // it was refused, and this is another's
+
+    let state = try session(ms: 60_250, at: 6000), player = SessionFollow.Player(key: "q1", phase: .playing, position: 60.5)
     #expect(SessionFollow.step(state, deviceID: "a", player: player, want: 64.25, own: true) == .adjust(seek: nil, play: true))
     #expect(SessionFollow.step(state, deviceID: "a", player: player, want: 64.25) == .adjust(seek: 64.25, play: true))
 }
