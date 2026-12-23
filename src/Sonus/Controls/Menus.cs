@@ -10,9 +10,9 @@ namespace Sonus.Controls;
 /// </summary>
 public static class Menus
 {
-    /// <summary>A song's menu. <paramref name="playlistId"/>: the playlist it is shown in, at <paramref name="index"/>, when it
-    /// can be taken out of it; <paramref name="queued"/>: its entry, in the queue panel.</summary>
-    public static void Song(IList<MenuFlyoutItemBase> menu, MusicService music, IShell shell, Track t, string? playlistId = null, int index = -1, QueueEntry? queued = null)
+    /// <summary>A song's menu. <paramref name="playlistId"/>: the playlist it is shown in, at <paramref name="index"/> of
+    /// <paramref name="shown"/>, when it can be taken out of it; <paramref name="queued"/>: its entry, in the queue panel.</summary>
+    public static void Song(IList<MenuFlyoutItemBase> menu, MusicService music, IShell shell, Track t, string? playlistId = null, int index = -1, IReadOnlyList<string>? shown = null, QueueEntry? queued = null)
     {
         if (queued is not null)
         {
@@ -26,10 +26,8 @@ public static class Menus
         if (playlistId is not null && music.Playlist(playlistId) is { Kind: PlaylistKind.User or PlaylistKind.Liked } pl)
             menu.Add(Ui.Item(pl.Kind == PlaylistKind.Liked ? "从我喜欢的音乐中移除" : "从歌单中移除", Glyphs.Delete, () => _ = shell.Run(async () =>
             {
-                var before = pl.Entries.ToList();
-                await music.RemoveFromPlaylistAsync(pl.Id, index, t.Id);
-                shell.ShowToast(new("已移除 1 首", ActionLabel: "撤销",
-                    Action: () => _ = shell.Run(() => pl.Kind == PlaylistKind.Liked ? music.SetLikedAsync(t.Id, true) : music.SetPlaylistAsync(pl.Id, before))));
+                var undo = await music.RemoveFromPlaylistAsync(pl.Id, index, t.Id, shown);
+                shell.ShowToast(new("已移除 1 首", ActionLabel: "撤销", Action: () => _ = shell.Run(undo)));
             })));
         menu.Add(Ui.Item("开始电台", Glyphs.Radio, () => _ = shell.Run(async () => { if (!await music.StartRadioAsync(t.Id)) shell.ShowToast(new("没有找到相似的歌曲。")); })));
         menu.Add(Ui.Item(t.Liked ? "取消喜欢" : "喜欢", t.Liked ? Glyphs.HeartFill : Glyphs.Heart, () => _ = shell.Run(() => music.SetLikedAsync(t.Id, !t.Liked))));

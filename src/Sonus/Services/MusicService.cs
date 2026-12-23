@@ -283,10 +283,7 @@ public sealed class MusicService : IDisposable
                 RefreshPreload();
                 LibraryChanged?.Invoke();
             }
-            var server = await Client.GetPlaylistsAsync(Remember);
-            MergeUnknown();
-            Playlists = [LikedPlaylist(), LibraryPlaylist(), .. server];
-            PlaylistsChanged?.Invoke();
+            await ReadPlaylistsAsync();
         }
         catch (Exception ex) when (ex is ServerUnreachableException or SubsonicException) { Log.Write($"refresh: {ex.Message}"); }
         LookForMarks();
@@ -1515,19 +1512,16 @@ public sealed class MusicService : IDisposable
     public async Task<Playlist> CreatePlaylistAsync(string name, IReadOnlyList<string> trackIds)
     {
         string? id = await Client.CreatePlaylistAsync(name, trackIds);
-        var server = await Client.GetPlaylistsAsync(Remember);
-        MergeUnknown();
-        Playlists = [LikedPlaylist(), LibraryPlaylist(), .. server];
-        PlaylistsChanged?.Invoke();
-        return (id is not null ? Playlist(id) : server.Where(p => p.Name == name).MaxBy(p => p.Changed)) ?? throw new InvalidOperationException("歌单已创建，但没能读回来。");
+        if (id is not null) _playlistChanges[id] = ++_changes;
+        await ReadPlaylistsAsync();
+        return (id is not null ? Playlist(id) : Playlists.Where(p => p.Kind == PlaylistKind.User && p.Name == name).MaxBy(p => p.Changed)) ?? throw new InvalidOperationException("歌单已创建，但没能读回来。");
     }
 
     public async Task RenamePlaylistAsync(string id, string name)
     {
-        var p = Own(id, songs: false);
+        Own(id, songs: false);
         await Client.UpdatePlaylistAsync(id, name: name);
-        p.Name = name; p.Changed = Now;
-        PlaylistsChanged?.Invoke();
+        Show(id, name: name);
     }
 
     public async Task DeletePlaylistAsync(string id)
@@ -1535,45 +1529,112 @@ public sealed class MusicService : IDisposable
         Own(id, songs: false);
         await Client.DeletePlaylistAsync(id);
         Playlists.RemoveAll(p => p.Id == id);
-        PlaylistsChanged?.Invoke();
+        Show(id);
     }
 
     public async Task AddToPlaylistAsync(string id, IReadOnlyList<string> trackIds)
     {
         if (id == "liked") { foreach (var t in trackIds) await SetLikedAsync(t, true); return; }
-        var p = Own(id);
-        await Client.UpdatePlaylistAsync(id, add: trackIds);
-        Show(p, [.. p.Entries, .. trackIds]);
+        Own(id);
+        await InTurnAsync(id, async () =>
+        {
+            await Client.UpdatePlaylistAsync(id, add: trackIds);
+            List<string> now;
+            try { now = await SongsOfAsync(id); } // as the server has it: another device may have changed it, too
+            catch (Exception ex) when (ex is ServerUnreachableException or SubsonicException or JsonException) { now = [.. Playlist(id)?.Entries ?? [], .. trackIds]; }
+            Show(id, now);
+        });
     }
 
-    /// <summary>Takes one song out of a playlist: the one shown at <paramref name="index"/>, not another copy of it.</summary>
-    public async Task RemoveFromPlaylistAsync(string id, int index, string trackId)
+    /// <summary>Takes one song out of a playlist: the one at <paramref name="index"/> of <paramref name="shown"/> (the songs
+    /// as the person sees them; null: as they are known here), not another copy of it. Returns what takes it back: the song at
+    /// its place again, whatever has changed since.</summary>
+    public async Task<Func<Task>> RemoveFromPlaylistAsync(string id, int index, string trackId, IReadOnlyList<string>? shown = null)
     {
-        if (id == "liked") { await SetLikedAsync(trackId, false); return; }
-        var p = Own(id);
-        int at = p.Find(index, trackId);
-        if (at < 0) return;
-        await Client.UpdatePlaylistAsync(id, removeIndexes: [at]);
-        var entries = p.Entries.ToList();
-        entries.RemoveAt(at);
-        Show(p, entries);
+        if (id == "liked") { await SetLikedAsync(trackId, false); return () => SetLikedAsync(trackId, true); }
+        shown ??= Own(id).Entries;
+        List<string> left = [];
+        int at = -1;
+        await ChangePlaylistAsync(id, async now =>
+        {
+            at = PlaylistPlaces.Of(shown, now, index);
+            if (at < 0 || now[at] != trackId) return null;
+            await Client.UpdatePlaylistAsync(id, removeIndexes: [at]);
+            left = [.. now[..at], .. now[(at + 1)..]];
+            return left;
+        });
+        return () => ChangePlaylistAsync(id, now => RewriteAsync(id, PlaylistPlaces.PutBack(left, now, at, trackId)));
     }
 
-    /// <summary>A playlist's songs in another order: the one shown at <paramref name="from"/> now sits before the one at
-    /// <paramref name="before"/> (null: at the end).</summary>
-    public Task MoveInPlaylistAsync(string id, int from, int? before) => SetPlaylistAsync(id, Own(id).Moved(from, before));
-
-    /// <summary>A playlist holds exactly these songs (after a move, or Undo).</summary>
-    public async Task SetPlaylistAsync(string id, List<string> entries)
+    /// <summary>A playlist's songs in another order: the one at <paramref name="from"/> of <paramref name="shown"/> now sits
+    /// before the one at <paramref name="before"/> (null: at the end).</summary>
+    public Task MoveInPlaylistAsync(string id, int from, int? before, IReadOnlyList<string>? shown = null)
     {
-        var p = Own(id);
-        await Client.OverwritePlaylistAsync(id, entries);
-        Show(p, entries);
+        shown ??= Own(id).Entries;
+        return ChangePlaylistAsync(id, async now => PlaylistPlaces.Moved(shown, now, from, before) is { } moved ? await RewriteAsync(id, moved) : null);
     }
 
-    private void Show(Playlist p, List<string> entries)
+    private async Task<List<string>?> RewriteAsync(string id, List<string> songs) { await Client.OverwritePlaylistAsync(id, songs); return songs; }
+
+    private async Task<List<string>> SongsOfAsync(string id)
     {
-        p.Entries = entries; p.Changed = Now;
+        var songs = await Client.PlaylistSongsAsync(id, Remember);
+        MergeUnknown();
+        return songs;
+    }
+
+    /// <summary>A change that goes by places: made to the playlist as the server has it now, since another device may have
+    /// changed it. <paramref name="change"/> makes it and returns the songs after it; null: the song it is about is gone.</summary>
+    private Task ChangePlaylistAsync(string id, Func<List<string>, Task<List<string>?>> change) => InTurnAsync(id, async () =>
+    {
+        Own(id);
+        var now = await SongsOfAsync(id);
+        List<string>? changed = null;
+        try { changed = await change(now); }
+        finally { if (changed is not null || Playlist(id)?.Entries.SequenceEqual(now) == false) Show(id, changed ?? now); }
+        if (changed is null) throw new InvalidOperationException("这个歌单刚刚在别处改过，现在显示的是新的。请再试一次。");
+    });
+
+    private readonly Dictionary<string, Task> _playlistTurns = []; // playlist → the end of its last change under way
+
+    /// <summary>One change of a playlist after the other: each begins with the songs the one before left.</summary>
+    private async Task InTurnAsync(string id, Func<Task> change)
+    {
+        var before = _playlistTurns.GetValueOrDefault(id);
+        var done = new TaskCompletionSource();
+        _playlistTurns[id] = done.Task;
+        try
+        {
+            if (before is not null) await before;
+            await change();
+        }
+        finally
+        {
+            if (_playlistTurns[id] == done.Task) _playlistTurns.Remove(id);
+            done.SetResult();
+        }
+    }
+
+    private readonly Dictionary<string, int> _playlistChanges = []; // playlist → the number of its last change here
+    private int _changes;
+
+    /// <summary>A playlist was changed here (its songs, its name, or it is gone): it shows as it is now.</summary>
+    private void Show(string id, List<string>? entries = null, string? name = null)
+    {
+        _playlistChanges[id] = ++_changes;
+        if (Playlist(id) is { } p) { p.Entries = entries ?? p.Entries; p.Name = name ?? p.Name; p.Changed = Now; }
+        PlaylistsChanged?.Invoke();
+    }
+
+    /// <summary>Reads the playlists from the server. What was changed here meanwhile is newer than what it answers.</summary>
+    private async Task ReadPlaylistsAsync()
+    {
+        int began = _changes;
+        bool Newer(string id) => _playlistChanges.GetValueOrDefault(id) > began;
+        var server = await Client.GetPlaylistsAsync(Remember);
+        MergeUnknown();
+        Playlists = [LikedPlaylist(), LibraryPlaylist(), .. server.Select(p => Newer(p.Id) ? Playlist(p.Id) : p).OfType<Playlist>(),
+            .. Playlists.Where(p => Newer(p.Id) && server.TrueForAll(x => x.Id != p.Id))];
         PlaylistsChanged?.Invoke();
     }
 
