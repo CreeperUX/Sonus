@@ -61,8 +61,10 @@ extension MusicStore {
 
     /// The liked songs, the latest first. Those the library does not have (any more) are left out.
     public func likedSongs() -> [Song] {
-        likes.compactMap { id, since in byID[id].map { (song: $0, since: ServerTime.date(since) ?? .distantPast) } }
-            .sorted { $0.since != $1.since ? $0.since > $1.since : $0.song.id < $1.song.id }.map { $0.song }
+        var liked: [(song: Song, since: Date)] = []
+        for (id, since) in likes { if let song = byID[id] { liked.append((song: song, since: ServerTime.date(since) ?? .distantPast)) } }
+        liked.sort { a, b in a.since == b.since ? a.song.id < b.song.id : a.since > b.since }
+        return liked.map { $0.song }
     }
 
     /// Asks what the user liked and played elsewhere. A server that does not say so on its Connect lists the likes.

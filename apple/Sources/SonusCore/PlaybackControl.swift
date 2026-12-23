@@ -18,7 +18,7 @@ extension MusicStore {
         }
     }
     /// The same, from a button: what went wrong is said, `done` follows what the server did.
-    private func command(_ action: String, _ args: @escaping () -> [String: Any] = { [:] }, done: @escaping () -> Void = {}) {
+    private func command(_ action: String, with args: @escaping () -> [String: Any] = { [:] }, done: @escaping () -> Void = {}) {
         Task {
             do { try await ask(action, args); done() } catch { notices.say(error) }
         }
@@ -50,14 +50,14 @@ extension MusicStore {
         }
         sentList = ids
         let window = LocalQueue.window(ids, startingAt: start, index: index)
-        command("playContext") { [self] in
+        command("playContext", with: { [self] in
             var args: [String: Any] = ["context": ["kind": context.kind, "id": context.id, "label": context.label], "ids": window.ids]
             args["startId"] = start
             if link?.can("startIndex") == true { args["startIndex"] = window.start }
             if shuffle { args["shuffle"] = true }
             args["order"] = arranged(shuffle ? .shuffleTracks : playbackOrder, window.ids, start: start, index: window.start)
             return args
-        }
+        })
     }
     /// A song in a list, from the first copy of it on.
     public func play(_ song: Song, in songs: [Song]) {
@@ -99,17 +99,17 @@ extension MusicStore {
         guard link != nil else {
             queue.setMode(order, group: group(for: order)); keepOrder(); refreshQueue(); save(); return
         }
-        command("mode") { [self] in
+        command("mode", with: { [self] in
             var args: [String: Any] = ["mode": order.rawValue]
             args["order"] = arranged(order, ownOrder, start: sessionQueue.contextSong, index: nil)
             return args
-        }
+        })
     }
     /// Without Connect the order is this app's to keep (rule T11).
     private func keepOrder() { defaults?.set(queue.mode.rawValue, forKey: "SonusPlaybackOrder") }
 
     public func setStopAfterCurrent(_ on: Bool) {
-        if link != nil { command("stopAfterCurrent") { ["on": on] } } else { queue.stopAfterCurrent = on; updatePreload() }
+        if link != nil { command("stopAfterCurrent", with: { ["on": on] }) } else { queue.stopAfterCurrent = on; updatePreload() }
     }
 
     // MARK: The queue
@@ -123,7 +123,7 @@ extension MusicStore {
     }
     private func add(_ ids: [String], next: Bool, done: @escaping () -> Void = {}) {
         guard link != nil else { queue.add(ids, next: next); refreshQueue(); save(); done(); return }
-        command("add", { ["ids": ids, "next": next] }, done: done)
+        command("add", with: { ["ids": ids, "next": next] }, done: done)
     }
 
     public func move(_ move: QueueMove) {
@@ -148,11 +148,11 @@ extension MusicStore {
     private static let queueMoved = "队列已变化，请重新拖动。"
 
     public func jump(to entry: PlaybackQueueEntry) {
-        if link != nil { command("jump") { ["entry": entry.id] }; return }
+        if link != nil { command("jump", with: { ["entry": entry.id] }); return }
         if queue.jump(entry.id) != nil { failures = 0; localLoad() }
     }
     public func remove(_ entry: PlaybackQueueEntry) {
-        if link != nil { command("remove") { ["entries": [entry.id]] }; return }
+        if link != nil { command("remove", with: { ["entries": [entry.id]] }); return }
         queue.remove([entry.id]); refreshQueue(); save()
     }
     /// The songs queued by hand, which can be taken back; or the rest of the list (rules Q2 and W6).
@@ -165,7 +165,7 @@ extension MusicStore {
             else { self.notices.say("已清除 \(gone.count) 首") }
         }
         guard link != nil else { queue.clear(manual: manual); refreshQueue(); save(); done(); return }
-        command("clear", { ["manual": manual] }, done: done)
+        command("clear", with: { ["manual": manual] }, done: done)
     }
 
     // MARK: The transport
@@ -218,7 +218,7 @@ extension MusicStore {
         guard seconds.isFinite, current != nil else { return }
         let p = max(0, duration > 0 ? min(duration, seconds) : seconds)
         if link != nil && !isOnItsOwn {
-            if let ms = ConnectMessage.milliseconds(p) { command("seek") { ["positionMs": ms] } }
+            if let ms = ConnectMessage.milliseconds(p) { command("seek", with: { ["positionMs": ms] }) }
             return
         }
         listen()
@@ -227,7 +227,7 @@ extension MusicStore {
 
     // MARK: Devices
 
-    public func transfer(to id: String) { command("transfer") { ["to": id] } }
+    public func transfer(to id: String) { command("transfer", with: { ["to": id] }) }
     #if os(macOS)
     public func selectOutput(_ uid: String?) { output.outputDeviceUID = uid }
     #endif
@@ -242,7 +242,7 @@ extension MusicStore {
         } else if link != nil {
             var args: [String: Any] = ["device": id]
             args["volume"] = level; args["muted"] = muted
-            command("volume") { args }
+            command("volume", with: { args })
         }
     }
     /// The device that sounds, louder or softer (rules T7 and C5): `steps` of 5 %.
