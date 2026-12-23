@@ -157,14 +157,14 @@ struct DesktopShellLibrary: View {
                     Button("新建歌单") { actions.createPlaylist() }
                     if let page = actions.rulesPage(nil) { Button("在网页中新建智能歌单") { openURL(page) } }
                 } label: { Image(systemName: "plus").frame(width: 28, height: 28) } primaryAction: { actions.createPlaylist() }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("新建歌单").help("新建歌单")
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Brand.muted).accessibilityLabel("新建歌单").help("新建歌单")
                 Menu {
                     Button("全部歌曲") { actions.navigate(.songs) }
                     Button("全部专辑") { actions.navigate(.albums) }
                     Button("全部艺人") { actions.navigate(.artists) }
                     Button("全部歌单") { actions.navigate(.playlists) }
                 } label: { Image(systemName: "ellipsis.circle").font(.system(size: 17)) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Brand.muted)
                 .accessibilityLabel("浏览音乐库").help("浏览音乐库")
             }
         }
@@ -198,7 +198,7 @@ struct DesktopShellLibrary: View {
                         ForEach(ShellLibrarySort.allCases, id: \.self) { Text(verbatim: $0.rawValue).tag($0) }
                     }
                 } label: { Label(sort.rawValue, systemImage: "arrow.up.arrow.down") }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("排序，\(sort.rawValue)")
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Brand.muted).accessibilityLabel("排序，\(sort.rawValue)")
             }
             .font(.system(size: 12)).foregroundStyle(Brand.muted).frame(height: 30)
         }

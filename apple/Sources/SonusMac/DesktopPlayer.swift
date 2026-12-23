@@ -12,6 +12,28 @@ enum DesktopRoute: Hashable {
     }
 }
 
+#if DEBUG
+extension DesktopRoute {
+    /// For the pictures of tools/capture-pages.sh: `albums`, `album:<id>`, `search:<words>`…
+    init?(named name: String) {
+        let parts = name.split(separator: ":", maxSplits: 1).map(String.init)
+        switch (parts.first ?? "", parts.count > 1 ? parts[1] : nil) {
+        case ("albums", nil): self = .albums
+        case ("songs", nil): self = .songs
+        case ("liked", nil): self = .liked
+        case ("settings", nil): self = .settings
+        case ("lyrics", nil): self = .lyrics
+        case ("search", let words?): self = .search(words)
+        case ("album", let id?): self = .album(.server(id))
+        case ("artist", let id?): self = .artist(id)
+        case ("playlist", let id?): self = .playlist(id)
+        case ("genre", let id?): self = .genre(id)
+        default: return nil
+        }
+    }
+}
+#endif
+
 struct DesktopPlayer: View {
     let store: MusicStore
     @StateObject private var covers = CoverCache()
@@ -93,6 +115,11 @@ struct DesktopPlayer: View {
         }
         .task { await extras.refresh(store: store) }
         .onReceive(store.$songs) { songs = $0 }
+        #if DEBUG
+        .onReceive(NotificationCenter.default.publisher(for: VisualCheck.visit)) { note in
+            if let page = note.object as? String, let route = DesktopRoute(named: page) { navigate(route) }
+        }
+        #endif
         .task(id: songs) { [songs] in
             let next = await DesktopShellWorker.shared.catalog(songs: songs)
             if !Task.isCancelled { catalog = next }
@@ -173,16 +200,7 @@ struct DesktopShellHistory {
 
     init() {
         #if DEBUG
-        let args = ProcessInfo.processInfo.arguments
-        if let flag = args.firstIndex(of: "--sonus-page"), let page = args.dropFirst(flag + 1).first {
-            if page == "albums" { visit(.albums) }
-            if page == "settings" { visit(.settings) }
-            if page == "lyrics" { visit(.lyrics) }
-            if page.hasPrefix("artist:"), page.count > 7 { visit(.artist(String(page.dropFirst(7)))) }
-            if page.hasPrefix("playlist:"), page.count > 9 { visit(.playlist(String(page.dropFirst(9)))) }
-            if page.hasPrefix("search:") { visit(.search(String(page.dropFirst(7)))) }
-            if page.hasPrefix("album:"), page.count > 6 { visit(.album(.server(String(page.dropFirst(6))))) }
-        }
+        if let page = VisualCheck.argument("--sonus-page"), let route = DesktopRoute(named: page) { visit(route) }
         #endif
     }
 

@@ -48,7 +48,7 @@ node tools/demo-server/demo-server.mjs
 
 **0.2.0 的验收边界：** 音频测试使用真正的 WAV、FLAC、Ogg/Opus 与 MP3。验证了队列自然交接、解码后的首尾 PCM、增益、强 ETag 变化时不混拼以及实时转码的 `timeOffset`。这不是扬声器/DAC 回环录音，不能保证每种设备和编码组合都逐采样无缝。对不可寻址的流，每个播放项用单次 GET 和匿名临时文件供解码器重复读取（上限 512 MiB）；服务端不报长度且解码器需要长度时，启动可能等待该次转码完成。本轮没有 Windows/Android 真机互操作、蓝牙热切换或 iOS 构建实测。正式签名/公证后的安装升级需在持有发布凭据的环境另验，当前开发包不是正式更新包。
 
-[1440 点宽窗：Web 与 Mac 并排](docs/parity-wide.jpg) · [820 点窄窗：Web 与 Mac 并排](docs/parity-narrow.jpg) · [Mac 遥控 Web 播放实拍](docs/web-handoff.jpg)。这些是 0.2.1 用同一演示曲库拍的，之后界面改过。现在的样子：GitHub 的「Apple 客户端」每次运行都用演示数据给十一个页面各拍一张，存在那次运行的 `mac-pages` 里；在 Mac 上可以自己拍：
+[1440 点宽窗：Web 与 Mac 并排](docs/parity-wide.jpg) · [820 点窄窗：Web 与 Mac 并排](docs/parity-narrow.jpg) · [Mac 遥控 Web 播放实拍](docs/web-handoff.jpg)。这些是 0.2.1 用同一演示曲库拍的，之后界面改过。现在的样子：GitHub 的「Apple 客户端」每次运行都用演示数据给十二个页面各拍一张，存在那次运行的 `mac-pages` 里；在 Mac 上可以自己拍：
 
 ```bash
 sh apple/build-app.sh debug && sh apple/tools/capture-pages.sh 新输出目录

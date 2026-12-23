@@ -35,7 +35,7 @@ struct DesktopItem: Identifiable {
         Self(route: .liked, title: "我喜欢的音乐", subtitle: Words.songs(count), coverID: nil, tracks: [], count: count)
     }
     static func library(_ songs: [Song]) -> Self {
-        Self(route: .songs, title: "音乐库", subtitle: Words.songs(songs.count), coverID: nil, tracks: songs, count: songs.count)
+        Self(route: .songs, title: "全部歌曲", subtitle: Words.songs(songs.count), coverID: nil, tracks: songs, count: songs.count)
     }
     /// What its songs come from, as the other clients name it.
     var context: PlaybackContext {

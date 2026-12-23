@@ -7,13 +7,16 @@ mkdir -p "$1"
 out=$(CDPATH= cd -- "$1" && pwd)
 port=${SONUS_DEMO_PORT:-4561}
 app="$root/.build/debug-app/Sonus.app"
-SONUS_DEMO_CONNECT=2 node "$root/../tools/demo-server/demo-server.mjs" "$port" > /dev/null &
-server=$!
-trap 'kill "$server" 2>/dev/null || true' EXIT
-sleep 2
+server=
+trap '[ -z "$server" ] || kill "$server" 2>/dev/null || true' EXIT
 # 名字 页面 主题 宽 其他参数
 while read -r name page theme width more; do
     [ -n "$name" ] || continue
+    # 每张图一个新的服务：上一张放的歌和加的队列不会留下来。
+    port=$((port + 1))
+    SONUS_DEMO_CONNECT=2 node "$root/../tools/demo-server/demo-server.mjs" "$port" > /dev/null < /dev/null &
+    server=$!
+    sleep 1
     # 用 open 启动，和平常一样。没有 NSTreatUnknownArgumentsAsOpen，AppKit 会把页面的名字当成要打开的文件，就不开窗口了。
     # 每张最多等 30 秒。
     # shellcheck disable=SC2086
@@ -29,16 +32,19 @@ while read -r name page theme width more; do
         [ -z "${CI:-}" ] || screencapture -x "$out/$name-screen.png" || true
     fi
     pkill -f -- "--visual-check --sonus-page" 2>/dev/null || true
+    kill "$server" 2>/dev/null || true
+    server=
 done <<'PAGES'
-home-dark home dark 1440 --play
-home-light home light 1440 --play
-album-dark album:al0 dark 1440 --play
+home-dark home dark 1440 --play al0
+home-light home light 1440 --play al0
+album-dark album:al0 dark 1440 --play al0
+album-playing-dark home dark 1440 --play al4 --song 9 --then album:al4
 artist-light artist:ar0 light 1440
 playlist-dark playlist:pl1 dark 1000
 search-dark search:月 dark 1440
-lyrics-dark lyrics dark 1440 --play
+lyrics-dark lyrics dark 1440 --play al3
 settings-light settings light 1100
-narrow-dark home dark 700 --play
-queue-dark album:al0 dark 1440 --play --panel queue
-devices-light home light 1440 --play --panel devices
+narrow-dark home dark 700 --play al0
+queue-dark album:al0 dark 1440 --play al0 --panel queue
+devices-light home light 1440 --play al0 --panel devices
 PAGES

@@ -10,8 +10,7 @@ enum InspectorPage: String, CaseIterable {
     static var first: Self {
         #if DEBUG
         // For the pictures of tools/capture-pages.sh.
-        let args = ProcessInfo.processInfo.arguments
-        if let flag = args.firstIndex(of: "--panel"), let page = args.dropFirst(flag + 1).first { return page == "queue" ? .queue : page == "devices" ? .devices : .now }
+        if let page = VisualCheck.argument("--panel") { return page == "queue" ? .queue : page == "devices" ? .devices : .now }
         #endif
         return .now
     }
@@ -217,7 +216,7 @@ private struct PlaybackQueue: View {
                 }
                 .accessibilityLabel(Text(verbatim: "\(song.title)，\(song.artist)")).accessibilityHint("双击或按回车播放").accessibilityAction(.default, play)
             Menu { menu } label: { Image(systemName: "ellipsis").frame(width: 28, height: 28) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().opacity(active ? 1 : 0.01)
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Brand.muted).opacity(active ? 1 : 0.01)
                 .accessibilityLabel(Text("\(song.title) 的更多选项")).help("更多选项")
         }.frame(height: 48).background(focused == entry.id ? Brand.raised : hovered == entry.id ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6))
             .onHover { inside in if inside { hovered = entry.id } else if hovered == entry.id { hovered = nil } }

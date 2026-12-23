@@ -6,6 +6,12 @@ import SonusCore
 @MainActor enum VisualCheck {
     static let enabled = CommandLine.arguments.contains("--visual-check")
     static var port: UInt16 { UInt16(ProcessInfo.processInfo.environment["SONUS_DEMO_PORT"] ?? "") ?? 4533 }
+    /// Asks the window for a page, by the name DesktopRoute(named:) knows.
+    static let visit = Notification.Name("SonusVisualCheckVisit")
+    static func argument(_ name: String) -> String? {
+        let args = CommandLine.arguments
+        return args.firstIndex(of: name).flatMap { args.dropFirst($0 + 1).first }
+    }
     enum Failure: Error { case noWindow, invalidOutput, noBitmap, transferTimeout }
     private static func wait(_ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(12))
@@ -21,12 +27,15 @@ import SonusCore
         let w = min(2200, max(640, Int(env["SONUS_CAPTURE_WIDTH"] ?? "") ?? 1440))
         let h = min(1400, max(500, Int(env["SONUS_CAPTURE_HEIGHT"] ?? "") ?? 860))
         window.setContentSize(NSSize(width: w, height: h)); window.orderFront(nil)
-        // 静音播放第一张专辑，再手动加入两首，让播放栏、列表标记和队列都有内容。
-        if CommandLine.arguments.contains("--play") {
-            let album = store.songs.prefix(8)
-            store.play(Array(album), from: PlaybackContext(kind: "album", id: album.first?.albumId ?? "", label: album.first?.album ?? ""), at: 1)
+        // 静音播放这张专辑的第二首（或 --song 说的那首），跳到 40 秒，再手动加入两首，让播放栏、歌词、列表标记和队列都有内容。
+        if let id = argument("--play") {
+            let album = store.songs.filter { $0.albumId == id }
+            store.play(album, from: PlaybackContext(kind: "album", id: id, label: album.first?.album ?? ""), at: argument("--song").flatMap { Int($0) } ?? 1)
             try await wait { store.playing && store.position > 0.5 }
+            store.seek(40); try await wait { store.position > 40 }
             store.enqueue(Array(store.songs.suffix(2))); try await wait { store.queueEntries.contains(where: \.manual) }
+            // 放起来以后再打开一页：正在放的歌应该在中间（N5）。
+            if let page = argument("--then") { NotificationCenter.default.post(name: visit, object: page) }
         }
         let handoff = CommandLine.arguments.contains("--check-web-handoff")
         if handoff { try await wait { store.connected && store.playing && store.activeDeviceName != nil } }

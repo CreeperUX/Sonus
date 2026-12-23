@@ -80,7 +80,7 @@ extension DesktopPage {
     func actionRow(_ item: DesktopItem, songs: [Song]) -> some View {
         playRow(item.title, songs: songs, from: item.context) {
             Menu { DesktopItemMenu(item: item, onPage: true) } label: { Image(systemName: "ellipsis").font(.system(size: 16)).frame(width: 32, height: 32) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel(Text("\(item.title) 的更多选项")).help("更多选项")
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Brand.text).accessibilityLabel(Text("\(item.title) 的更多选项")).help("更多选项")
         }
     }
     func playRow<More: View>(_ name: String, songs: [Song], from context: PlaybackContext, @ViewBuilder more: () -> More) -> some View {
@@ -342,7 +342,7 @@ private struct DesktopTracks: View {
             }
             Text(verbatim: song.duration > 0 ? playbackTime(song.duration) : "–:––").font(.system(size: 12)).monospacedDigit().foregroundStyle(Brand.muted).frame(minWidth: 44, alignment: .trailing)
             Menu { menu(song, position) } label: { Image(systemName: "ellipsis").frame(width: 28, height: 28) }
-                .fixedSize().menuStyle(.borderlessButton).menuIndicator(.hidden).opacity(active ? 1 : 0.01)
+                .fixedSize().menuStyle(.borderlessButton).menuIndicator(.hidden).tint(Brand.muted).opacity(active ? 1 : 0.01)
                 .accessibilityLabel(Text("\(song.title) 的更多选项")).help("更多选项")
         }.padding(.horizontal, 8).frame(height: compact ? 50 : 54)
             .background(focused == position ? Brand.raised : hovered == position ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6))
