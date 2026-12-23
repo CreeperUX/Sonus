@@ -35,15 +35,16 @@ import Testing
         return try #require(model.state)
     }
     var own = OwnPosition()
-    #expect(try !own.holds(for: session(ms: 0, at: 5000), now: 1)) // nothing was said yet
+    func isOwn(_ ms: Int, at: Int, now: Double) throws -> Bool { try own.holds(for: session(ms: ms, at: at), now: now) }
+    #expect(try !isOwn(0, at: 5000, now: 1)) // nothing was said yet
     own.say(60_250, now: 1); own.say(60_900, now: 1.6)
-    #expect(try own.holds(for: session(ms: 60_250, at: 6000), now: 4)) // the answer to the first is here, the second on its way
-    #expect(try own.holds(for: session(ms: 60_250, at: 6000), now: 4.1)) // the queue changed, say
-    #expect(try !own.holds(for: session(ms: 20_000, at: 6000), now: 4.2)) // a seek in the same millisecond
-    #expect(try own.holds(for: session(ms: 60_900, at: 6600), now: 4.4))
-    #expect(try !own.holds(for: session(ms: 60_900, at: 9000), now: 5)) // the same place, said by somebody else
+    #expect(try isOwn(60_250, at: 6000, now: 4)) // the answer to the first is here, the second on its way
+    #expect(try isOwn(60_250, at: 6000, now: 4.1)) // the queue changed, say
+    #expect(try !isOwn(20_000, at: 6000, now: 4.2)) // a seek in the same millisecond
+    #expect(try isOwn(60_900, at: 6600, now: 4.4))
+    #expect(try !isOwn(60_900, at: 9000, now: 5)) // the same place, said by somebody else
     own.say(0, now: 5)
-    #expect(try !own.holds(for: session(ms: 0, at: 20_000), now: 16)) // it was refused, and this is another's
+    #expect(try !isOwn(0, at: 20_000, now: 16)) // it was refused, and this is another's
 
     let state = try session(ms: 60_250, at: 6000), player = SessionFollow.Player(key: "q1", phase: .playing, position: 60.5)
     #expect(SessionFollow.step(state, deviceID: "a", player: player, want: 64.25, own: true) == .adjust(seek: nil, play: true))
