@@ -1,7 +1,6 @@
 // Parts the views share: the coloured header, the action row, the sticky title bar, track lists, shelves of cards,
 // filter chips, file information and the Properties dialog.
 import { h, ic, playButton, audioSummary, isHiRes, isLossless, fitCount, shade } from '../dom.js';
-import { orderToBar } from '../api/contract.js';
 import { readCover } from '../api/mirror.js';
 
 /** Collects what a view must undo: kit handles, listeners, observers. */
@@ -67,10 +66,9 @@ export function actionRow(ctx, bag, { kind, id, label, ids, shuffle = true, extr
   const playing = () => ctx.isContextPlaying(kind, id);
   const play = playButton({ label: t.playX(label), playing: playing(), onClick: () => ctx.togglePlayContext(kind, id, { ids: ids?.() }) });
   const row = h('div', { class: 'cm-actions' }, play);
-  let shuf = null;
   if (shuffle) {
-    shuf = bag.add(ctx.UI.createToggleButton(row, { label: t.shuffleX(label), icon: 'shuffle', iconOnly: true, variant: 'ghost', pressed: orderToBar(ctx.player.order).shuffle,
-      onPressedChange: e => ctx.run(ctx.adapter.setOrder(e.pressed ? 'shuffle-tracks' : 'default')) }, ctx.S));
+    // shuffles by song (or goes on shuffling as it is set) and plays (rule P5); the bar's button only sets the order
+    const shuf = bag.add(ctx.UI.createIconButton(row, { label: t.shuffleX(label), icon: 'shuffle', variant: 'ghost', onClick: () => ctx.playContext(kind, id, { ids: ids?.(), shuffle: true }) }, ctx.S));
     shuf.element.classList.add('cm-action-icon');
   }
   for (const x of extra) row.append(x);
@@ -78,7 +76,7 @@ export function actionRow(ctx, bag, { kind, id, label, ids, shuffle = true, extr
     const mb = bag.add(ctx.UI.createMenuButton(row, { label: t.moreX(label), icon: 'more', iconOnly: true, variant: 'ghost', items: menu, onSelect: e => onMenu?.(e.item) }, ctx.S));
     mb.element.classList.add('cm-action-icon');
   }
-  const sync = () => { play.set({ playing: playing(), label: playing() ? t.pauseX(label) : t.playX(label) }); shuf?.update({ pressed: orderToBar(ctx.player.order).shuffle }); };
+  const sync = () => { play.set({ playing: playing(), label: playing() ? t.pauseX(label) : t.playX(label) }); };
   bag.add(ctx.on('player', sync));
   return { root: row, play, sync };
 }
@@ -107,25 +105,35 @@ export function stickyBar(holder, ctx, bag, titleEl, { title, kind, id, ids }) {
  * follows likes, and opens the shared track menu (for every selected row when the menu's row is selected).
  */
 export function trackList(container, ctx, bag, o) {
-  let ids = o.ids;
+  let ids = o.ids, sorted = false, touch = false;
+  /** Plays the list as it is on the screen, from this row (rule P2): sorted by a column, in that order. */
+  function play(id) {
+    const all = sorted ? list.table.rows.map(r => r.id) : o.contextIds ? o.contextIds() : ids;
+    ctx.playContext(o.kind, o.id, { trackId: id, ids: all, index: all.indexOf(id) });
+  }
   const tracks = () => ids.map(id => ctx.kitTrack(ctx.track(id), { numbered: !!o.numbered })).filter(Boolean);
   const targets = id => { const sel = list.selected; return sel.length > 1 && sel.includes(id) ? sel : [id]; };
   const list = bag.add(ctx.M.createTrackList(container, {
     tracks: tracks(), label: o.label, columns: o.columns || ['index', 'title', 'album', 'like', 'duration'], virtual: o.virtual ?? false, height: o.height,
     selectable: o.selectable ?? false, // rows are selected only while a playlist is being edited (playlist.js)
     current: ctx.player.trackId, playing: ctx.isActive(), groupBy: o.groupBy, groupLabel: o.groupLabel, reorderable: !!o.onReorder, sortable: o.sortable ?? true,
-    onPlay: e => ctx.playContext(o.kind, o.id, { trackId: e.id, ids: o.contextIds ? o.contextIds() : ids }),
+    onPlay: e => { if (!(touch && e.via === 'double-click')) play(e.id); }, // (the first tap of two played it)
     onPause: () => ctx.run(ctx.adapter.pause()),
     onLike: e => ctx.setLiked(e.id, e.liked),
     menu: t => ctx.trackMenu(targets(t.id), { playlistId: o.playlistId }),
     onMenu: e => ctx.onTrackMenu(e.item, targets(e.track.id), { playlistId: o.playlistId }),
-    onReorder: o.onReorder, onSortChange: o.onSortChange, empty: o.empty, stacked: 'auto', animateRows: !!o.onReorder,
+    onReorder: o.onReorder, onSortChange: e => { sorted = !!e; o.onSortChange?.(e); }, empty: o.empty, stacked: 'auto', animateRows: !!o.onReorder,
   }, ctx.S));
+  // a finger plays a song with one tap (rule P1): there is no pointer to rest on a row, and nothing to select by
+  list.root.addEventListener('pointerdown', e => { touch = e.pointerType === 'touch'; }, true);
+  list.table.update({ onRowClick: e => {
+    if (touch && !list.root.closest('[data-editing]') && !(e.key === ctx.player.trackId && ctx.isActive())) play(e.key);
+  } });
   // The kit table re-renders all its rows on every update; with a row focused (after a double-click) Chromium then
   // resets the main area's scroll position to the top. Keep it where it was (restored before the next paint).
   const update = n => { const main = ctx.ws.main, top = main.scrollTop; list.update(n); if (Math.abs(main.scrollTop - top) > 1) main.scrollTop = top; };
   bag.add(ctx.on('player', ({ player, prev }) => { if (player.trackId !== prev?.trackId || player.state !== prev?.state) update({ current: player.trackId, playing: ctx.isActive() }); }));
-  bag.add(ctx.on('track', tr => { if (ids.includes(tr.id)) update({ tracks: tracks() }); }));
+  bag.add(ctx.on('tracks', changed => { if (ids.some(id => changed.has(id))) update({ tracks: tracks() }); }));
   // Opening a list that holds the song that is playing: bring its row to the middle of the main area. Rows of a long
   // list are laid out with estimated heights until they come near the screen, so it is corrected over two more frames.
   function revealCurrent() {

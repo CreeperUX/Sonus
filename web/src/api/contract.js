@@ -125,12 +125,13 @@
  *   | { type: 'position', position: number }
  *   | { type: 'queue', queue: QueueEntry[] }
  *   | { type: 'playlists', playlists: Playlist[] }
- *   | { type: 'track', track: Track }
+ *   | { type: 'tracks', tracks: Track[] }
  *   | { type: 'outputs', outputs: Output[] }
  *   | { type: 'connection', status: 'online' | 'offline' | 'connecting' }
  *   | { type: 'library', library: { tracks: Track[], albums: Album[], artists: Artist[] }, changed: boolean }
  *   | { type: 'error', message: string, retry?: () => void }} AdapterEvent
- * 'position' arrives about four times a second while playing and changes nothing else. 'library' replaces the whole
+ * 'position' arrives about four times a second while playing and changes nothing else. 'tracks': likes or plays of these
+ * songs changed, here or on another device. 'library' replaces the whole
  * library (a real one changes while the app runs); `changed` says the set of tracks changed, not only their details.
  */
 
@@ -144,7 +145,7 @@
  * @property {() => Output[]} outputs
  * @property {(listener: (event: AdapterEvent) => void) => () => void} subscribe
  *
- * @property {(o: { context: PlayContext, trackId?: string, shuffle?: boolean }) => Promise<void>} play
+ * @property {(o: { context: PlayContext, trackId?: string, index?: number, shuffle?: boolean }) => Promise<void>} play   `index`: where in the context's trackIds the song to start with stands.
  * @property {() => Promise<void>} pause
  * @property {() => Promise<void>} resume
  * @property {() => Promise<void>} next
@@ -168,7 +169,7 @@
  * @property {(id: string) => Promise<void>} playlistDelete
  * @property {(id: string, trackIds: string[]) => Promise<void>} playlistAdd
  * @property {(id: string, trackIds: string[], move?: { keys: string[], before: string | null }) => Promise<void>} playlistReorder   The full new order, and the move that made it (keys now sit before `before`; null: at the end). Without `move`, an adapter restores what it can (Undo).
- * @property {(id: string, trackIds: string[]) => Promise<void>} playlistRemove
+ * @property {(id: string, trackIds: string[]) => Promise<(() => Promise<void>) | undefined>} playlistRemove   Resolves with what takes it back.
  *
  * @property {(albumId: string, signal?: AbortSignal) => Promise<string | null>} artwork   A URL, or null for none.
  * @property {(trackId: string, signal?: AbortSignal) => Promise<Array<{ time?: number, text: string }> | null>} lyrics
