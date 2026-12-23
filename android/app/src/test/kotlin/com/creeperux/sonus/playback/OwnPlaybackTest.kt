@@ -81,6 +81,17 @@ class OwnPlaybackTest {
     }
 
     @Test
+    fun aServerThatNeverAnswersIsGoneToo() = desk { d ->
+        val a = d.album.trackIds[0]
+        d.hang()
+        d.playAlbum()
+        d.run(8)
+        assertThat(d.status).isEqualTo(PlayerStatus.Loading)
+        d.until("it stops, long before the stream would give up", within = 30) { d.status == PlayerStatus.Error }
+        assertThat(d.playback.state.value.error).isEqualTo("连不上服务器，“${d.title(a)}”停在这里。")
+    }
+
+    @Test
     fun aNetworkThatWasAwayForAMomentIsNoMatter() = desk { d ->
         val a = d.album.trackIds[0]
         d.playAlbum()

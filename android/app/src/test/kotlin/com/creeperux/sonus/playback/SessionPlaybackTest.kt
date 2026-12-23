@@ -17,6 +17,12 @@ import org.junit.runner.RunWith
 class SessionPlaybackTest {
     private fun PlayerDesk.said() = toasts.map { it.text }
 
+    private fun context(album: String, ids: List<String>, start: String) = buildJsonObject {
+        putJsonObject("context") { put("kind", "album"); put("id", album); put("label", "X") }
+        putJsonArray("ids") { ids.forEach { add(JsonPrimitive(it)) } }
+        put("startId", start)
+    }
+
     private fun desk(old: Boolean = false, graceMs: Int = 60_000, test: (PlayerDesk) -> Unit) = PlayerDesk(old = old, graceMs = graceMs).use(test)
 
     @Test
@@ -172,6 +178,24 @@ class SessionPlaybackTest {
     }
 
     @Test
+    fun aSongThatFailsWhileTheSessionIsPausedStaysUntilPlayIsPressed() = desk { d ->
+        val (album, at) = d.broken
+        val gone = album.trackIds[at]
+        d.other()
+        // another device plays it, and playback comes here paused
+        assertThat(d.ask("playContext", context(album.id, album.trackIds, gone)).ok).isTrue()
+        assertThat(d.ask("transfer", buildJsonObject { put("to", "test-player-01"); put("play", false) }).ok).isTrue()
+        d.until("it cannot play") { d.status == PlayerStatus.Error }
+        d.run(20)
+        assertThat(d.session.current?.trackId).isEqualTo(gone) // the session was not made to skip it
+        assertThat(d.toasts).isEmpty()
+        assertThat(d.ask("play").ok).isTrue()
+        d.untilPlaying(album.trackIds[at + 1]) // tried again, and skipped now
+        d.until("said") { d.toasts.isNotEmpty() }
+        assertThat(d.said().single()).startsWith("无法播放“${d.title(gone)}”")
+    }
+
+    @Test
     fun aServerThatIsGoneIsNoSongThatCannotPlay() = desk { d ->
         val a = d.album.trackIds[0]
         d.playAlbum()
@@ -281,14 +305,7 @@ class SessionPlaybackTest {
         d.other()
         d.playAlbum()
         d.untilPlaying(a)
-        d.ask(
-            "playContext",
-            buildJsonObject {
-                putJsonObject("context") { put("kind", "album"); put("id", d.album.id); put("label", "X") }
-                putJsonArray("ids") { d.album.trackIds.forEach { add(JsonPrimitive(it)) } }
-                put("startId", b)
-            },
-        )
+        d.ask("playContext", context(d.album.id, d.album.trackIds, b))
         d.untilPlaying(b)
         assertThat(d.session.activeDevice).isEqualTo("test-player-01")
     }

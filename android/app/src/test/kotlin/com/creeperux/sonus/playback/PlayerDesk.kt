@@ -163,6 +163,11 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         hook("break")
     }
 
+    /** The server takes requests and answers none. */
+    fun hang() {
+        hook("hang")
+    }
+
     /** This device's connection to the session breaks (nothing else does), and cannot come back before [connectAgain]. */
     fun cutConnect() {
         hook("connect2/drop?device=test-player-01&hold=${3_600_000L * SPEED}")
