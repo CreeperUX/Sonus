@@ -3,7 +3,7 @@ on:
   push:
     branches: ['release/*-candidate']
   pull_request:
-    paths: ['web/**', 'docs/protocol/connect-vectors.json', 'tools/server/r2-preflight*', '.github/workflows/web.yml']
+    paths: ['web/**', 'docs/protocol/connect-vectors.json', 'docs/experience/behaviour-vectors.json', 'tools/server/r2-preflight*', '.github/workflows/web.yml']
   workflow_dispatch:
 permissions:
   contents: read
