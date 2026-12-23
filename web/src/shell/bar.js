@@ -80,7 +80,7 @@ export function mountBar(slot, ctx) {
 
   ctx.on('player', () => { bar.update(state()); volumeLabel(); syncBadge(); });
   ctx.on('position', pos => bar.update({ position: pos }));
-  ctx.on('track', tr => { if (tr.id === ctx.player.trackId) bar.update({ liked: !!tr.liked }); });
+  ctx.on('tracks', ids => { if (ids.has(ctx.player.trackId)) bar.update({ liked: !!ctx.currentTrack()?.liked }); });
   const syncActions = () => bar.update({ actions: actions() });
   ctx.on('route', syncActions); ctx.on('layout', syncActions); ctx.on('panel', syncActions);
 }

@@ -136,7 +136,7 @@ export function mountPanel(slot, ctx) {
   ctx.on('player', ({ player, prev }) => {
     if (player.trackId !== prev?.trackId || player.state !== prev?.state || player.context?.label !== prev?.context?.label) { renderNow(); renderQueue(); sync(); }
   });
-  ctx.on('track', tr => { if (tr.id === ctx.player.trackId) renderNow(); });
+  ctx.on('tracks', ids => { if (ids.has(ctx.player.trackId)) renderNow(); });
   ctx.on('position', pos => lyrics.update({ position: pos }));
   ctx.on('queue', () => { renderQueue(); renderNext(); });
 }

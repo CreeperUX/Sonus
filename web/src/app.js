@@ -135,13 +135,14 @@ function contextOf(kind, id, ids) {
 }
 ctx.isContext = (kind, id) => ctx.player.context?.kind === kind && ctx.player.context?.id === id;
 ctx.isContextPlaying = (kind, id) => ctx.isContext(kind, id) && ctx.isActive();
-ctx.playContext = (kind, id, { trackId, shuffle, ids } = {}) => ctx.run(adapter.play({ context: contextOf(kind, id, ids), trackId, shuffle }));
+ctx.playContext = (kind, id, { trackId, index, shuffle, ids } = {}) => ctx.run(adapter.play({ context: contextOf(kind, id, ids), trackId, index, shuffle }));
 ctx.togglePlayContext = (kind, id, o = {}) => {
   if (ctx.isContext(kind, id) && !o.trackId) return ctx.run(ctx.isActive() ? adapter.pause() : adapter.resume());
   return ctx.playContext(kind, id, o);
 };
 ctx.togglePlay = () => {
-  if (!ctx.player.trackId) { const liked = ctx.playlist('liked'); return ctx.playContext('playlist', liked?.trackIds.length ? 'liked' : 'library'); }
+  // nothing loaded: the songs queued by hand, else Liked Songs, else everything (rule P6)
+  if (!ctx.player.trackId && !ctx.queue.some(e => e.section === 'queue')) { const liked = ctx.playlist('liked'); return ctx.playContext('playlist', liked?.trackIds.length ? 'liked' : 'library'); }
   return ctx.run(ctx.isActive() ? adapter.pause() : adapter.resume());
 };
 ctx.setLiked = (id, liked) => ctx.run(adapter.setLiked(id, liked));
@@ -150,10 +151,11 @@ ctx.startRadio = trackId => ctx.run(adapter.similar(trackId).then(ids => {
   if (ids.length < 2) { UI.toast({ message: ctx.t.radioEmpty }, ctx.S); return; }
   return adapter.play({ context: { kind: 'radio', id: trackId, label: ctx.t.radioOf(ctx.track(trackId)?.title ?? ''), trackIds: ids }, trackId });
 }));
-/** Runs an adapter request; a failure becomes a toast (with Retry when it is worth trying again). */
-ctx.run = (promise, { retry } = {}) => Promise.resolve(promise).catch(err => {
-  if (err?.name === 'AbortError') return;
-  UI.toast({ kind: 'fail', message: err?.message || String(err), retry }, ctx.S);
+/** Runs an adapter request; a failure becomes a toast (with Retry when it is worth trying again). Resolves true when it
+ *  was done: what says so to the user waits for that (rule M3). */
+ctx.run = (promise, { retry } = {}) => Promise.resolve(promise).then(() => true, err => {
+  if (err?.name !== 'AbortError') UI.toast({ kind: 'fail', message: err?.message || String(err), retry }, ctx.S);
+  return false;
 });
 
 // ---------------------------------------------------------------- the track menu (rows, the bar, Now playing)
@@ -175,15 +177,14 @@ ctx.trackMenu = (ids, { playlistId } = {}) => {
 };
 ctx.onTrackMenu = async (item, ids, { playlistId } = {}) => {
   const t = ctx.t, id = item.id, one = ctx.track(ids[0]);
-  if (id === 'remove') { // Undo puts the order from before the removal back
-    const before = [...(ctx.playlist(playlistId)?.trackIds || [])];
-    await ctx.run(adapter.playlistRemove(playlistId, ids));
-    UI.toast({ message: t.removed(ids.length), undo: () => ctx.run(adapter.playlistReorder(playlistId, before)) }, ctx.S);
+  if (id === 'remove') { // Undo puts the playlist from before the removal back
+    let undo;
+    if (await ctx.run(adapter.playlistRemove(playlistId, ids).then(u => { undo = u; }))) UI.toast({ message: t.removed(ids.length), undo: undo && (() => ctx.run(undo())) }, ctx.S);
     return;
   }
-  if (id === 'queue' || id === 'next') { await ctx.run(adapter.queueAdd(ids, { next: id === 'next' })); UI.toast({ kind: 'ok', message: t.addedQueue(ids.length) }, ctx.S); }
+  if (id === 'queue' || id === 'next') { if (await ctx.run(adapter.queueAdd(ids, { next: id === 'next' }))) UI.toast({ kind: 'ok', message: t.addedQueue(ids.length) }, ctx.S); }
   else if (id === 'pl:@new') { const p = await adapter.playlistCreate(t.newPlaylistName(ctx.playlists.filter(x => x.kind === 'user').length + 1), ids).catch(e => ctx.run(Promise.reject(e))); if (p) { UI.toast({ kind: 'ok', message: t.created(p.name), action: { label: t.playlists, onClick: () => ctx.go(`/playlist/${p.id}`) } }, ctx.S); } }
-  else if (id.startsWith('pl:')) { const p = ctx.playlist(id.slice(3)); await ctx.run(adapter.playlistAdd(p.id, ids)); UI.toast({ kind: 'ok', message: t.addedPlaylist(ids.length, p.name) }, ctx.S); }
+  else if (id.startsWith('pl:')) { const p = ctx.playlist(id.slice(3)); if (await ctx.run(adapter.playlistAdd(p.id, ids))) UI.toast({ kind: 'ok', message: t.addedPlaylist(ids.length, p.name) }, ctx.S); }
   else if (id === 'like') ctx.setLiked(one.id, !one.liked);
   else if (id === 'artist') ctx.go(`/artist/${one.artistId}`);
   else if (id === 'album') ctx.go(`/album/${one.albumId}`);
@@ -197,7 +198,7 @@ adapter.subscribe(e => {
   else if (e.type === 'position') { ctx.player = { ...ctx.player, position: e.position }; ctx.emit('position', e.position); }
   else if (e.type === 'queue') { ctx.queue = e.queue; ctx.emit('queue', e.queue); }
   else if (e.type === 'playlists') { ctx.playlists = e.playlists; ctx.emit('playlists', e.playlists); }
-  else if (e.type === 'track') { ctx.lib.tracks.set(e.track.id, e.track); ctx.lib.trackList = ctx.lib.trackList.map(t => (t.id === e.track.id ? e.track : t)); ctx.emit('track', e.track); }
+  else if (e.type === 'tracks') { for (const t of e.tracks) ctx.lib.tracks.set(t.id, t); ctx.lib.trackList = ctx.lib.trackList.map(t => ctx.lib.tracks.get(t.id)); ctx.emit('tracks', new Set(e.tracks.map(t => t.id))); }
   else if (e.type === 'outputs') { ctx.outputs = e.outputs; ctx.emit('outputs', e.outputs); }
   else if (e.type === 'devices') { ctx.devices = e.devices; ctx.emit('devices', e.devices); } // Sonus Connect: the user's devices
   else if (e.type === 'notice') { if (ctx.S && ctx.ready) UI.toast({ kind: e.kind, message: e.message }, ctx.S); }
@@ -336,6 +337,12 @@ async function start() {
   ctx.motion = createAppMotion(ctx, root);
 
   // keys: Space plays or pauses, Ctrl + ← → change track, Ctrl + ↑ ↓ the volume, Ctrl + K searches, Alt + ← → navigate
+  // a button that was reached with the keyboard has Space to itself (rule I1); one that was only clicked does not
+  const BUTTON = 'button, [role="button"], summary, input';
+  let clicked = null;
+  document.addEventListener('pointerdown', e => { clicked = e.target.closest?.(BUTTON) ?? null; }, true);
+  document.addEventListener('keydown', e => { if (e.key === 'Tab') clicked = null; }, true);
+  document.body.addEventListener('keydown', e => { const b = e.key === ' ' && e.target.closest?.(BUTTON); if (b && b !== clicked) e.stopPropagation(); });
   const keys = ctx.keys = P.createShortcuts(ctx.S);
   const g = t.player;
   keys.register({ id: 'play', keys: 'space', label: `${t.play} / ${t.pause}`, group: g, handler: e => { e.preventDefault(); ctx.togglePlay(); } });
