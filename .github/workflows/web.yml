@@ -3,7 +3,19 @@ on:
   push:
     branches: ['release/*-candidate']
   pull_request:
-    paths: ['web/**', 'docs/protocol/connect-vectors.json', 'docs/experience/behaviour-vectors.json', 'tools/server/r2-preflight*', '.github/workflows/web.yml']
+    paths:
+      - 'web/**'
+      - 'docs/protocol/connect-vectors.json'
+      - 'docs/experience/behaviour-vectors.json'
+      - 'tools/server/r2-preflight*'
+      - '.github/workflows/web.yml'
+      # the values every client shares: the file, its generator, and what it writes (the web's are in web/)
+      - 'docs/experience/values.json'
+      - 'tools/values/**'
+      - 'src/Sonus/Values.xaml'
+      - 'src/Sonus/Controls/SonusValues.g.cs'
+      - 'android/app/src/main/kotlin/com/creeperux/sonus/ui/theme/SonusValues.kt'
+      - 'apple/Sources/SonusCore/SonusValues.swift'
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,3 +34,7 @@ jobs:
         run: node --test tools/server/r2-preflight.test.mjs
       - name: 运行 Web 单元测试和 Connect 协议向量
         run: node --test web/test/*.test.mjs
+      - name: 检查各端生成的数值代码与 docs/experience/values.json 一致
+        run: |
+          node tools/values/generate.mjs --check
+          node --test tools/values/*.test.mjs
