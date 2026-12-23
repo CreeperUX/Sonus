@@ -4,7 +4,7 @@
 //!
 //! Pure: what the library has and the random numbers come from the caller.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -254,21 +254,73 @@ impl PlayQueue {
         self.at(at as usize)
     }
 
+    /// A new playback order. The song that plays goes on; the context goes on from where it is: `context[pointer]`,
+    /// which is not the song that plays while a hand-queued one does.
     pub fn set_order(&mut self, order: Mode, arranged: Option<&[Id]>, library: &dyn Library, random: Random) {
         let was = self.order;
         self.order = order;
-        if !self.context.is_empty() && (order.shuffled() || was.shuffled()) {
-            // back from shuffling: the context's own order, without the songs removed from the queue meanwhile
-            let basis: Vec<Id> = if order.shuffled() {
-                self.context.clone()
-            } else {
-                let in_context: HashSet<&str> = self.context.iter().map(|id| &**id).collect();
-                let mut seen = HashSet::new();
-                self.source.iter().filter(|id| in_context.contains(&***id) && seen.insert(&***id)).cloned().collect()
-            };
-            let current = self.current.clone();
-            self.context = self.arrange(&basis, order, current.as_ref(), arranged, library, random);
-            self.pointer = current.and_then(|c| self.context.iter().position(|id| *id == c)).unwrap_or(0) as i64;
+        if self.context.is_empty() || !(order.shuffled() || was.shuffled()) {
+            return;
+        }
+        if !order.shuffled() {
+            self.unshuffle();
+            return;
+        }
+        let at = usize::try_from(self.pointer).ok().and_then(|i| self.context.get(i)).cloned();
+        self.context = self.arrange(&self.context, order, at.as_ref(), arranged, library, random);
+        // (-1: before any, or an arranged order without it: nothing of it has played)
+        self.pointer = at.and_then(|at| self.context.iter().position(|id| *id == at)).map_or(-1, |i| i as i64);
+    }
+
+    /// Back from shuffling: the context's own order, without the songs removed from the queue meanwhile. The songs that
+    /// were dragged into it are not in that order: those still to come follow where the context is, those that played
+    /// stay behind the song they followed.
+    fn unshuffle(&mut self) {
+        let own: HashSet<&Id> = self.source.iter().collect();
+        let here: HashSet<&Id> = self.context.iter().collect();
+        // a song of the own order (none: the start) and the dragged songs behind it
+        let mut after: HashMap<Option<&Id>, Vec<&Id>> = HashMap::new();
+        let (mut last, mut played) = (None, 0);
+        for (i, id) in self.context.iter().enumerate() {
+            let has_played = i as i64 <= self.pointer;
+            if !own.contains(id) {
+                let behind = after.entry(last).or_default();
+                behind.push(id);
+                if has_played {
+                    played = behind.len();
+                }
+            } else if has_played {
+                (last, played) = (Some(id), 0);
+            }
+        }
+        let mut context: Vec<Id> = Vec::with_capacity(self.context.len());
+        let mut seen = HashSet::new();
+        let mut at = -1;
+        for id in std::iter::once(None).chain(self.source.iter().filter(|id| here.contains(id) && seen.insert(*id)).map(Some)) {
+            context.extend(id.cloned());
+            if id == last {
+                at = context.len() as i64 - 1 + played as i64;
+            }
+            context.extend(after.get(&id).into_iter().flatten().map(|id| (*id).clone()));
+        }
+        (self.context, self.pointer) = (context, at);
+        self.keep_dragged();
+    }
+
+    /// The songs that were dragged into the context become part of its own order, each behind the song it follows, so
+    /// that shuffling and back finds them where they were put. Only while the context is in its own order.
+    fn keep_dragged(&mut self) {
+        let mut own: HashSet<Id> = self.source.iter().cloned().collect();
+        if self.context.iter().all(|id| own.contains(id)) {
+            return;
+        }
+        let mut before: Option<&Id> = None;
+        for id in &self.context {
+            if own.insert(id.clone()) {
+                let at = before.and_then(|before| self.source.iter().position(|other| other == before)).map_or(0, |i| i + 1);
+                self.source.insert(at, id.clone());
+            }
+            before = Some(id);
         }
     }
 
@@ -292,7 +344,7 @@ impl PlayQueue {
     /// A drag in the queue panel: `order` is every entry key in the new order, `keys` the moved ones, now in
     /// `manual`'s section.
     pub fn move_entries(&mut self, order: &[Id], keys: &[Id], manual: bool) {
-        let entries: std::collections::HashMap<String, Entry> = self.entries().into_iter().map(|e| (e.key.clone(), e)).collect();
+        let entries: HashMap<String, Entry> = self.entries().into_iter().map(|e| (e.key.clone(), e)).collect();
         let moved: HashSet<&str> = keys.iter().map(|k| &**k).collect();
         let placed: Vec<Entry> = order
             .iter()
@@ -311,6 +363,9 @@ impl PlayQueue {
         self.manual = queued;
         self.context.truncate(self.upcoming());
         self.context.extend(placed.iter().filter(|e| !e.manual).map(|e| e.track_id.clone()));
+        if !self.order.shuffled() {
+            self.keep_dragged();
+        }
     }
 
     pub fn remove(&mut self, entry_keys: &[Id]) {

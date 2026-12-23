@@ -90,6 +90,18 @@ by hand (**manual**), which play before the context continues.
 
 The server also keeps the context in its own order (to come back from shuffling); devices never need it.
 
+**A new order** (`mode`, when shuffling starts, changes or stops) never loses the context's place. The context goes on from
+`order[pointer]`, its own song, which is not the song that plays while a hand-queued one does: shuffling puts that song
+first, and in every order the pointer is where that song now is. An order arranged by the sender that does not hold it has
+the pointer at -1: nothing of it has played.
+
+**Back from shuffling** the context is in its own order again, without the songs removed from the queue meanwhile. Songs
+dragged into the context (`move`) from those queued by hand stay in it: dragged while the context was in its own order,
+they are part of that order, each behind the song it followed there; dragged while it was shuffled, those still to come
+follow the context's song, and those that played (or play) stay behind the song they followed. From then on they are part
+of the context's own order. (Songs are told apart by their id here: of a song that the context holds twice, one copy is
+left after shuffling.)
+
 **The 10 000.** `playContext` takes a window of the `ids` it is sent, and of `order` when it is used: all of them up
 to 10 000; of a longer list, 10 000 in their own order that hold `startId`, from 100 before it (or the first 10 000
 without `startId`). Senders window the same way, so the song they start with is in it. Of the window, the songs the
@@ -190,7 +202,7 @@ the one exception is `remove`, below.
 | `move` | `order`, `keys`, `manual` | a drag in the queue panel (`PlayQueue.Move`). All or nothing: `order` must list exactly the current entries and `keys` must be among them, else `error stale` (`PlayQueue.Move` drops entries missing from `order`, so a move made on an older queue would delete what was queued since) |
 | `remove` | `entries` | `PlayQueue.Remove`. Keys that no longer match are answered `error stale` with `entries` (those keys); the others are removed all the same. Keys are compared as text, so a client sends them exactly as it got them (see Entries) |
 | `clear` | `manual` | the hand-queued songs, or the rest of the context (`PlayQueue.Clear`) |
-| `mode` | `mode`, `order?` | the playback order (`PlayQueue.SetOrder`); `order` as for `playContext` when shuffling by album or folder (required then, unless the context is empty), bounded as in The 10 000 |
+| `mode` | `mode`, `order?` | the playback order (`PlayQueue.SetOrder`; see A new order, above); `order` as for `playContext` when shuffling by album or folder (required then, unless the context is empty), bounded as in The 10 000 |
 | `stopAfterCurrent` | `on` | |
 | `transfer` | `to`, `play?` | the only way to change the active device (rule 4): `to` becomes active at the current position, playing as before or as `play` says; the device it leaves stops. `to` may be the sender ("play here") |
 | `volume` | `device`, `volume?`, `muted?` | that device's volume (rule 8): the server passes it to that device as `deviceCommand` |

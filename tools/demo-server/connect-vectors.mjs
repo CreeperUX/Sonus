@@ -106,6 +106,45 @@ const CASES = [
     [381_000, PC, cmd('playContext', { context: { kind: 'playlist', id: 'pl1', label: 'Mix' }, ids: ['t9', 't1', 't5'], shuffle: true })],
     [382_000, PC, cmd('mode', { mode: 'sideways' })],
   ] },
+  { name: 'a new order while a hand-queued song plays: the context goes on from where it was', random: [4, 2, 5, 1, 3, 1, 1, 6, 2, 0, 3, 2, 1], steps: [
+    [0, PC, hello(PC, '书房电脑')],
+    [1000, PC, cmd('playContext', { context: album, ids: all.slice(0, 8), startId: 't3' })],
+    [2000, PC, cmd('add', { ids: ['t9'] })],
+    [3000, PC, cmd('next')],
+    [4000, PC, cmd('mode', { mode: 'shuffleTracks' })],
+    [5000, PC, cmd('mode', { mode: 'default' })],
+    [6000, PC, cmd('next')],
+    // a hand-queued song that the context holds, too: its place there is not where the context is
+    [7000, PC, cmd('add', { ids: ['t6'] })],
+    [8000, PC, cmd('next')],
+    [9000, PC, cmd('mode', { mode: 'shuffleTracks' })],
+    [10_000, PC, cmd('mode', { mode: 'repeatAll' })],
+    [11_000, PC, cmd('previous')],
+    [12_000, PC, cmd('mode', { mode: 'shuffleTracks' })],
+    [13_000, PC, cmd('next')],
+  ] },
+  { name: 'songs dragged into a shuffled context are still there when the shuffling ends', random: [3, 1, 2, 1, 0, 2, 4, 1, 3, 0, 1, 2, 6, 3, 5, 0, 2, 1], steps: [
+    [0, PC, hello(PC, '书房电脑')],
+    [1000, PC, cmd('playContext', { context: album, ids: all.slice(0, 6), startId: 't2', shuffle: true })],
+    [2000, PC, cmd('add', { ids: ['t8', 't9', 't7'] })],
+    // t8 and t9 dragged behind the first song to come
+    [3000, PC, s => { const k = s.queue.entries.map(e => e.key); return cmd('move', { order: [k[2], k[3], k[0], k[1], ...k.slice(4)], keys: [k[0], k[1]], manual: false }); }],
+    [4000, PC, cmd('mode', { mode: 'default' })],
+    // t7 dragged before the last song, in the context's own order: there it is again after shuffling and back
+    [5000, PC, s => { const k = s.queue.entries.map(e => e.key); return cmd('move', { order: [...k.slice(1, -1), k[0], k.at(-1)], keys: [k[0]], manual: false }); }],
+    [6000, PC, cmd('mode', { mode: 'shuffleTracks' })],
+    [7000, PC, cmd('mode', { mode: 'repeatAll' })],
+    // t6 dragged to the front of the shuffled context, and played there: it stays behind the song it followed
+    [8000, PC, cmd('mode', { mode: 'shuffleTracks' })],
+    [9000, PC, cmd('add', { ids: ['t6'] })],
+    [10_000, PC, cmd('next')],
+    [11_000, PC, cmd('previous')],
+    [12_000, PC, cmd('add', { ids: ['t6'] })],
+    [13_000, PC, s => { const k = s.queue.entries.map(e => e.key); return cmd('move', { order: k, keys: [k[0]], manual: false }); }],
+    [14_000, PC, cmd('next')],
+    [15_000, PC, cmd('mode', { mode: 'default' })],
+    [16_000, PC, cmd('next')],
+  ] },
   { name: 'stop after current: the song plays to its end, the session stops at its start', random: [], steps: [
     [0, PC, hello(PC, '书房电脑')],
     [1000, PC, cmd('playContext', { context: album, ids: all.slice(0, 4), startId: 't1' })],
@@ -126,6 +165,15 @@ const CASES = [
     [6000, PC, cmd('mode', { mode: 'shuffleFolders', order: ['t8', 't9', 't5', 't6', 't7', 't4', 't0', 't1', 't2', 't3'] })],
     [7000, PC, cmd('next')],
     [8000, PC, cmd('playContext', { context: album, ids: all, shuffle: true, order: ['t0', 't1', 't2', 't3', 't8', 't9', 't4', 't5', 't6', 't7'] })],
+    // while a hand-queued song plays, the context is where it was in the new order, too
+    [9000, PC, cmd('next')],
+    [10_000, PC, cmd('add', { ids: ['t9'] })],
+    [11_000, PC, cmd('next')],
+    [12_000, PC, cmd('mode', { mode: 'shuffleAlbums', order: ['t0', 't1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9'] })],
+    [13_000, PC, cmd('next')],
+    // an order without the context's song: nothing of it has played
+    [14_000, PC, cmd('mode', { mode: 'shuffleFolders', order: ['t8', 't9', 't4'] })],
+    [15_000, PC, cmd('next')],
   ] },
   { name: 'a transfer moves playback; the device it leaves is a remote; play here', random: [], steps: [
     [0, PC, hello(PC, '书房电脑')],

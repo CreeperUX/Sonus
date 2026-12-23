@@ -106,15 +106,46 @@ export class PlayQueue {
     return this.#at(at);
   }
 
+  /** A new playback order. The song that plays goes on; the context goes on from where it is: `context[pointer]`, which
+   *  is not the song that plays while a hand-queued one does. */
   setOrder(order, arranged = null) {
     const was = this.order;
     this.order = order;
-    if (this.context.length > 0 && (shuffled(order) || shuffled(was))) {
-      // back from shuffling: the context's own order, without the songs removed from the queue meanwhile
-      const basis = shuffled(order) ? this.context : [...new Set(this.source.filter(id => this.context.includes(id)))];
-      this.context = this.#arrange(basis, order, this.current, arranged);
-      this.pointer = Math.max(0, this.current == null ? 0 : this.context.indexOf(this.current));
+    if (this.context.length === 0 || !(shuffled(order) || shuffled(was))) return;
+    if (!shuffled(order)) { this.#unshuffle(); return; }
+    const at = this.context[this.pointer] ?? null;
+    this.context = this.#arrange(this.context, order, at, arranged);
+    this.pointer = this.context.indexOf(at); // (-1: before any, or an arranged order without it: nothing of it has played)
+  }
+
+  /** Back from shuffling: the context's own order, without the songs removed from the queue meanwhile. The songs that were
+   *  dragged into it are not in that order: those still to come follow where the context is, those that played stay behind
+   *  the song they followed. */
+  #unshuffle() {
+    const own = new Set(this.source), here = new Set(this.context);
+    const after = new Map([[null, []]]); // a song of the own order (null: the start) → the dragged songs behind it
+    let last = null, played = 0;
+    this.context.forEach((id, i) => {
+      if (!own.has(id)) { const n = after.get(last).push(id); if (i <= this.pointer) played = n; }
+      else if (i <= this.pointer) { last = id; played = 0; if (!after.has(id)) after.set(id, []); }
+    });
+    this.context = [...after.get(null), ...[...own].filter(id => here.has(id)).flatMap(id => [id, ...(after.get(id) ?? [])])];
+    this.pointer = (last === null ? -1 : this.context.indexOf(last)) + played;
+    this.#keepDragged();
+  }
+
+  /** The songs that were dragged into the context become part of its own order, each behind the song it follows, so that
+   *  shuffling and back finds them where they were put. Only while the context is in its own order. */
+  #keepDragged() {
+    const own = new Set(this.source);
+    if (this.context.every(id => own.has(id))) return;
+    const source = [...this.source];
+    let before = null;
+    for (const id of this.context) {
+      if (!own.has(id)) { source.splice(before === null ? 0 : source.indexOf(before) + 1, 0, id); own.add(id); }
+      before = id;
     }
+    this.source = source;
   }
 
   add(trackIds, next = false, room = Infinity) {
@@ -129,6 +160,7 @@ export class PlayQueue {
     const placed = order.filter(k => entries.has(k)).map(k => (keys.includes(k) ? { ...entries.get(k), manual } : entries.get(k)));
     this.manual = placed.filter(e => e.manual).map(e => (e.key.startsWith('q') ? { key: e.key, trackId: e.trackId } : { key: `q${++this.nextId}`, trackId: e.trackId }));
     this.context = [...this.context.slice(0, this.pointer + 1), ...placed.filter(e => !e.manual).map(e => e.trackId)];
+    if (!shuffled(this.order)) this.#keepDragged();
   }
 
   remove(entryKeys) {

@@ -3899,6 +3899,2374 @@
    ]
   },
   {
+   "name": "a new order while a hand-queued song plays: the context goes on from where it was",
+   "random": [
+    4,
+    2,
+    5,
+    1,
+    3,
+    1,
+    1,
+    6,
+    2,
+    0,
+    3,
+    2,
+    1
+   ],
+   "steps": [
+    {
+     "at": 0,
+     "from": "pc-study-01",
+     "send": {
+      "type": "hello",
+      "deviceId": "pc-study-01",
+      "name": "书房电脑",
+      "kind": "desktop",
+      "canPlay": true,
+      "client": "vectors"
+     },
+     "expect": {
+      "session": {
+       "rev": 0,
+       "activeDevice": null,
+       "lastDevice": null,
+       "current": null,
+       "next": null,
+       "playing": false,
+       "positionMs": 0,
+       "at": 0,
+       "durationMs": 0,
+       "now": null,
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": null,
+       "queueRev": 0
+      },
+      "queue": {
+       "queueRev": 0,
+       "order": [],
+       "pointer": -1,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": []
+     }
+    },
+    {
+     "at": 1000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "playContext",
+      "action": "playContext",
+      "context": {
+       "kind": "album",
+       "id": "al0",
+       "label": "Orbit"
+      },
+      "ids": [
+       "t0",
+       "t1",
+       "t2",
+       "t3",
+       "t4",
+       "t5",
+       "t6",
+       "t7"
+      ],
+      "startId": "t3"
+     },
+     "expect": {
+      "session": {
+       "rev": 1,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c3:t3",
+        "trackId": "t3",
+        "manual": false
+       },
+       "next": "t4",
+       "playing": true,
+       "positionMs": 0,
+       "at": 1000,
+       "durationMs": 183000,
+       "now": {
+        "title": "Song 3",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 1
+      },
+      "queue": {
+       "queueRev": 1,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+        "t5",
+        "t6",
+        "t7"
+       ],
+       "pointer": 3,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "playContext",
+         "rev": 1
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 2000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "add",
+      "action": "add",
+      "ids": [
+       "t9"
+      ]
+     },
+     "expect": {
+      "session": {
+       "rev": 2,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c3:t3",
+        "trackId": "t3",
+        "manual": false
+       },
+       "next": "t9",
+       "playing": true,
+       "positionMs": 0,
+       "at": 1000,
+       "durationMs": 183000,
+       "now": {
+        "title": "Song 3",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 2
+      },
+      "queue": {
+       "queueRev": 2,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+        "t5",
+        "t6",
+        "t7"
+       ],
+       "pointer": 3,
+       "manual": [
+        {
+         "key": "q1",
+         "trackId": "t9"
+        }
+       ]
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "add",
+         "rev": 2
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 3000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "next",
+      "action": "next"
+     },
+     "expect": {
+      "session": {
+       "rev": 3,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "q1",
+        "trackId": "t9",
+        "manual": true
+       },
+       "next": "t4",
+       "playing": true,
+       "positionMs": 0,
+       "at": 3000,
+       "durationMs": 189000,
+       "now": {
+        "title": "Song 9",
+        "artist": "Cedar",
+        "album": "Cedar",
+        "albumId": "al2",
+        "coverArt": "al2"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 3
+      },
+      "queue": {
+       "queueRev": 3,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+        "t5",
+        "t6",
+        "t7"
+       ],
+       "pointer": 3,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "next",
+         "rev": 3
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 4000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "shuffleTracks"
+     },
+     "expect": {
+      "session": {
+       "rev": 4,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "q1",
+        "trackId": "t9",
+        "manual": true
+       },
+       "next": "t6",
+       "playing": true,
+       "positionMs": 0,
+       "at": 3000,
+       "durationMs": 189000,
+       "now": {
+        "title": "Song 9",
+        "artist": "Cedar",
+        "album": "Cedar",
+        "albumId": "al2",
+        "coverArt": "al2"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 4
+      },
+      "queue": {
+       "queueRev": 4,
+       "order": [
+        "t3",
+        "t6",
+        "t4",
+        "t7",
+        "t1",
+        "t0",
+        "t2",
+        "t5"
+       ],
+       "pointer": 0,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 4
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 5000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "default"
+     },
+     "expect": {
+      "session": {
+       "rev": 5,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "q1",
+        "trackId": "t9",
+        "manual": true
+       },
+       "next": "t4",
+       "playing": true,
+       "positionMs": 0,
+       "at": 3000,
+       "durationMs": 189000,
+       "now": {
+        "title": "Song 9",
+        "artist": "Cedar",
+        "album": "Cedar",
+        "albumId": "al2",
+        "coverArt": "al2"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 5
+      },
+      "queue": {
+       "queueRev": 5,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+        "t5",
+        "t6",
+        "t7"
+       ],
+       "pointer": 3,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 5
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 6000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "next",
+      "action": "next"
+     },
+     "expect": {
+      "session": {
+       "rev": 6,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c4:t4",
+        "trackId": "t4",
+        "manual": false
+       },
+       "next": "t5",
+       "playing": true,
+       "positionMs": 0,
+       "at": 6000,
+       "durationMs": 184000,
+       "now": {
+        "title": "Song 4",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 6
+      },
+      "queue": {
+       "queueRev": 6,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+        "t5",
+        "t6",
+        "t7"
+       ],
+       "pointer": 4,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "next",
+         "rev": 6
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 7000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "add",
+      "action": "add",
+      "ids": [
+       "t6"
+      ]
+     },
+     "expect": {
+      "session": {
+       "rev": 7,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c4:t4",
+        "trackId": "t4",
+        "manual": false
+       },
+       "next": "t6",
+       "playing": true,
+       "positionMs": 0,
+       "at": 6000,
+       "durationMs": 184000,
+       "now": {
+        "title": "Song 4",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 7
+      },
+      "queue": {
+       "queueRev": 7,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+        "t5",
+        "t6",
+        "t7"
+       ],
+       "pointer": 4,
+       "manual": [
+        {
+         "key": "q2",
+         "trackId": "t6"
+        }
+       ]
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "add",
+         "rev": 7
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 8000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "next",
+      "action": "next"
+     },
+     "expect": {
+      "session": {
+       "rev": 8,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "q2",
+        "trackId": "t6",
+        "manual": true
+       },
+       "next": "t5",
+       "playing": true,
+       "positionMs": 0,
+       "at": 8000,
+       "durationMs": 186000,
+       "now": {
+        "title": "Song 6",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 8
+      },
+      "queue": {
+       "queueRev": 8,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+        "t5",
+        "t6",
+        "t7"
+       ],
+       "pointer": 4,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "next",
+         "rev": 8
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 9000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "shuffleTracks"
+     },
+     "expect": {
+      "session": {
+       "rev": 9,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "q2",
+        "trackId": "t6",
+        "manual": true
+       },
+       "next": "t7",
+       "playing": true,
+       "positionMs": 0,
+       "at": 8000,
+       "durationMs": 186000,
+       "now": {
+        "title": "Song 6",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 9
+      },
+      "queue": {
+       "queueRev": 9,
+       "order": [
+        "t4",
+        "t7",
+        "t5",
+        "t3",
+        "t6",
+        "t2",
+        "t0",
+        "t1"
+       ],
+       "pointer": 0,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 9
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 10000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "repeatAll"
+     },
+     "expect": {
+      "session": {
+       "rev": 10,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "q2",
+        "trackId": "t6",
+        "manual": true
+       },
+       "next": "t5",
+       "playing": true,
+       "positionMs": 0,
+       "at": 8000,
+       "durationMs": 186000,
+       "now": {
+        "title": "Song 6",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "repeatAll",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 10
+      },
+      "queue": {
+       "queueRev": 10,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+        "t5",
+        "t6",
+        "t7"
+       ],
+       "pointer": 4,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 10
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 11000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "previous",
+      "action": "previous"
+     },
+     "expect": {
+      "session": {
+       "rev": 11,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c4:t4",
+        "trackId": "t4",
+        "manual": false
+       },
+       "next": "t5",
+       "playing": true,
+       "positionMs": 0,
+       "at": 11000,
+       "durationMs": 184000,
+       "now": {
+        "title": "Song 4",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "repeatAll",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 10
+      },
+      "queue": {
+       "queueRev": 10,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+        "t5",
+        "t6",
+        "t7"
+       ],
+       "pointer": 4,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "previous",
+         "rev": 11
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 12000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "shuffleTracks"
+     },
+     "expect": {
+      "session": {
+       "rev": 12,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c4:t4",
+        "trackId": "t4",
+        "manual": false
+       },
+       "next": "t7",
+       "playing": true,
+       "positionMs": 0,
+       "at": 11000,
+       "durationMs": 184000,
+       "now": {
+        "title": "Song 4",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 11
+      },
+      "queue": {
+       "queueRev": 11,
+       "order": [
+        "t4",
+        "t7",
+        "t2",
+        "t3",
+        "t5",
+        "t6",
+        "t0",
+        "t1"
+       ],
+       "pointer": 0,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 12
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 13000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "next",
+      "action": "next"
+     },
+     "expect": {
+      "session": {
+       "rev": 13,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c1:t7",
+        "trackId": "t7",
+        "manual": false
+       },
+       "next": "t2",
+       "playing": true,
+       "positionMs": 0,
+       "at": 13000,
+       "durationMs": 187000,
+       "now": {
+        "title": "Song 7",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 12
+      },
+      "queue": {
+       "queueRev": 12,
+       "order": [
+        "t4",
+        "t7",
+        "t2",
+        "t3",
+        "t5",
+        "t6",
+        "t0",
+        "t1"
+       ],
+       "pointer": 1,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "next",
+         "rev": 13
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "songs dragged into a shuffled context are still there when the shuffling ends",
+   "random": [
+    3,
+    1,
+    2,
+    1,
+    0,
+    2,
+    4,
+    1,
+    3,
+    0,
+    1,
+    2,
+    6,
+    3,
+    5,
+    0,
+    2,
+    1
+   ],
+   "steps": [
+    {
+     "at": 0,
+     "from": "pc-study-01",
+     "send": {
+      "type": "hello",
+      "deviceId": "pc-study-01",
+      "name": "书房电脑",
+      "kind": "desktop",
+      "canPlay": true,
+      "client": "vectors"
+     },
+     "expect": {
+      "session": {
+       "rev": 0,
+       "activeDevice": null,
+       "lastDevice": null,
+       "current": null,
+       "next": null,
+       "playing": false,
+       "positionMs": 0,
+       "at": 0,
+       "durationMs": 0,
+       "now": null,
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": null,
+       "queueRev": 0
+      },
+      "queue": {
+       "queueRev": 0,
+       "order": [],
+       "pointer": -1,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": []
+     }
+    },
+    {
+     "at": 1000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "playContext",
+      "action": "playContext",
+      "context": {
+       "kind": "album",
+       "id": "al0",
+       "label": "Orbit"
+      },
+      "ids": [
+       "t0",
+       "t1",
+       "t2",
+       "t3",
+       "t4",
+       "t5"
+      ],
+      "startId": "t2",
+      "shuffle": true
+     },
+     "expect": {
+      "session": {
+       "rev": 1,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t2",
+        "trackId": "t2",
+        "manual": false
+       },
+       "next": "t0",
+       "playing": true,
+       "positionMs": 0,
+       "at": 1000,
+       "durationMs": 182000,
+       "now": {
+        "title": "Song 2",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 1
+      },
+      "queue": {
+       "queueRev": 1,
+       "order": [
+        "t2",
+        "t0",
+        "t5",
+        "t3",
+        "t1",
+        "t4"
+       ],
+       "pointer": 0,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "playContext",
+         "rev": 1
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 2000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "add",
+      "action": "add",
+      "ids": [
+       "t8",
+       "t9",
+       "t7"
+      ]
+     },
+     "expect": {
+      "session": {
+       "rev": 2,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t2",
+        "trackId": "t2",
+        "manual": false
+       },
+       "next": "t8",
+       "playing": true,
+       "positionMs": 0,
+       "at": 1000,
+       "durationMs": 182000,
+       "now": {
+        "title": "Song 2",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 2
+      },
+      "queue": {
+       "queueRev": 2,
+       "order": [
+        "t2",
+        "t0",
+        "t5",
+        "t3",
+        "t1",
+        "t4"
+       ],
+       "pointer": 0,
+       "manual": [
+        {
+         "key": "q1",
+         "trackId": "t8"
+        },
+        {
+         "key": "q2",
+         "trackId": "t9"
+        },
+        {
+         "key": "q3",
+         "trackId": "t7"
+        }
+       ]
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "add",
+         "rev": 2
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 3000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "move",
+      "action": "move",
+      "order": [
+       "q3",
+       "c1:t0",
+       "q1",
+       "q2",
+       "c2:t5",
+       "c3:t3",
+       "c4:t1",
+       "c5:t4"
+      ],
+      "keys": [
+       "q1",
+       "q2"
+      ],
+      "manual": false
+     },
+     "expect": {
+      "session": {
+       "rev": 3,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t2",
+        "trackId": "t2",
+        "manual": false
+       },
+       "next": "t7",
+       "playing": true,
+       "positionMs": 0,
+       "at": 1000,
+       "durationMs": 182000,
+       "now": {
+        "title": "Song 2",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 3
+      },
+      "queue": {
+       "queueRev": 3,
+       "order": [
+        "t2",
+        "t0",
+        "t8",
+        "t9",
+        "t5",
+        "t3",
+        "t1",
+        "t4"
+       ],
+       "pointer": 0,
+       "manual": [
+        {
+         "key": "q3",
+         "trackId": "t7"
+        }
+       ]
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "move",
+         "rev": 3
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 4000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "default"
+     },
+     "expect": {
+      "session": {
+       "rev": 4,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t2",
+        "trackId": "t2",
+        "manual": false
+       },
+       "next": "t7",
+       "playing": true,
+       "positionMs": 0,
+       "at": 1000,
+       "durationMs": 182000,
+       "now": {
+        "title": "Song 2",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 4
+      },
+      "queue": {
+       "queueRev": 4,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t8",
+        "t9",
+        "t3",
+        "t4",
+        "t5"
+       ],
+       "pointer": 2,
+       "manual": [
+        {
+         "key": "q3",
+         "trackId": "t7"
+        }
+       ]
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 4
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 5000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "move",
+      "action": "move",
+      "order": [
+       "c3:t8",
+       "c4:t9",
+       "c5:t3",
+       "c6:t4",
+       "q3",
+       "c7:t5"
+      ],
+      "keys": [
+       "q3"
+      ],
+      "manual": false
+     },
+     "expect": {
+      "session": {
+       "rev": 5,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t2",
+        "trackId": "t2",
+        "manual": false
+       },
+       "next": "t8",
+       "playing": true,
+       "positionMs": 0,
+       "at": 1000,
+       "durationMs": 182000,
+       "now": {
+        "title": "Song 2",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 5
+      },
+      "queue": {
+       "queueRev": 5,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t8",
+        "t9",
+        "t3",
+        "t4",
+        "t7",
+        "t5"
+       ],
+       "pointer": 2,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "move",
+         "rev": 5
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 6000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "shuffleTracks"
+     },
+     "expect": {
+      "session": {
+       "rev": 6,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t2",
+        "trackId": "t2",
+        "manual": false
+       },
+       "next": "t7",
+       "playing": true,
+       "positionMs": 0,
+       "at": 1000,
+       "durationMs": 182000,
+       "now": {
+        "title": "Song 2",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 6
+      },
+      "queue": {
+       "queueRev": 6,
+       "order": [
+        "t2",
+        "t7",
+        "t4",
+        "t5",
+        "t9",
+        "t1",
+        "t3",
+        "t8",
+        "t0"
+       ],
+       "pointer": 0,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 6
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 7000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "repeatAll"
+     },
+     "expect": {
+      "session": {
+       "rev": 7,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t2",
+        "trackId": "t2",
+        "manual": false
+       },
+       "next": "t8",
+       "playing": true,
+       "positionMs": 0,
+       "at": 1000,
+       "durationMs": 182000,
+       "now": {
+        "title": "Song 2",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "repeatAll",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 7
+      },
+      "queue": {
+       "queueRev": 7,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t8",
+        "t9",
+        "t3",
+        "t4",
+        "t7",
+        "t5"
+       ],
+       "pointer": 2,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 7
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 8000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "shuffleTracks"
+     },
+     "expect": {
+      "session": {
+       "rev": 8,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t2",
+        "trackId": "t2",
+        "manual": false
+       },
+       "next": "t4",
+       "playing": true,
+       "positionMs": 0,
+       "at": 1000,
+       "durationMs": 182000,
+       "now": {
+        "title": "Song 2",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 8
+      },
+      "queue": {
+       "queueRev": 8,
+       "order": [
+        "t2",
+        "t4",
+        "t1",
+        "t5",
+        "t3",
+        "t0",
+        "t9",
+        "t7",
+        "t8"
+       ],
+       "pointer": 0,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 8
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 9000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "add",
+      "action": "add",
+      "ids": [
+       "t6"
+      ]
+     },
+     "expect": {
+      "session": {
+       "rev": 9,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t2",
+        "trackId": "t2",
+        "manual": false
+       },
+       "next": "t6",
+       "playing": true,
+       "positionMs": 0,
+       "at": 1000,
+       "durationMs": 182000,
+       "now": {
+        "title": "Song 2",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 9
+      },
+      "queue": {
+       "queueRev": 9,
+       "order": [
+        "t2",
+        "t4",
+        "t1",
+        "t5",
+        "t3",
+        "t0",
+        "t9",
+        "t7",
+        "t8"
+       ],
+       "pointer": 0,
+       "manual": [
+        {
+         "key": "q4",
+         "trackId": "t6"
+        }
+       ]
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "add",
+         "rev": 9
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 10000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "next",
+      "action": "next"
+     },
+     "expect": {
+      "session": {
+       "rev": 10,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "q4",
+        "trackId": "t6",
+        "manual": true
+       },
+       "next": "t4",
+       "playing": true,
+       "positionMs": 0,
+       "at": 10000,
+       "durationMs": 186000,
+       "now": {
+        "title": "Song 6",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 10
+      },
+      "queue": {
+       "queueRev": 10,
+       "order": [
+        "t2",
+        "t4",
+        "t1",
+        "t5",
+        "t3",
+        "t0",
+        "t9",
+        "t7",
+        "t8"
+       ],
+       "pointer": 0,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "next",
+         "rev": 10
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 11000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "previous",
+      "action": "previous"
+     },
+     "expect": {
+      "session": {
+       "rev": 11,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t2",
+        "trackId": "t2",
+        "manual": false
+       },
+       "next": "t4",
+       "playing": true,
+       "positionMs": 0,
+       "at": 11000,
+       "durationMs": 182000,
+       "now": {
+        "title": "Song 2",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 10
+      },
+      "queue": {
+       "queueRev": 10,
+       "order": [
+        "t2",
+        "t4",
+        "t1",
+        "t5",
+        "t3",
+        "t0",
+        "t9",
+        "t7",
+        "t8"
+       ],
+       "pointer": 0,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "previous",
+         "rev": 11
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 12000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "add",
+      "action": "add",
+      "ids": [
+       "t6"
+      ]
+     },
+     "expect": {
+      "session": {
+       "rev": 12,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t2",
+        "trackId": "t2",
+        "manual": false
+       },
+       "next": "t6",
+       "playing": true,
+       "positionMs": 0,
+       "at": 11000,
+       "durationMs": 182000,
+       "now": {
+        "title": "Song 2",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 11
+      },
+      "queue": {
+       "queueRev": 11,
+       "order": [
+        "t2",
+        "t4",
+        "t1",
+        "t5",
+        "t3",
+        "t0",
+        "t9",
+        "t7",
+        "t8"
+       ],
+       "pointer": 0,
+       "manual": [
+        {
+         "key": "q5",
+         "trackId": "t6"
+        }
+       ]
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "add",
+         "rev": 12
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 13000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "move",
+      "action": "move",
+      "order": [
+       "q5",
+       "c1:t4",
+       "c2:t1",
+       "c3:t5",
+       "c4:t3",
+       "c5:t0",
+       "c6:t9",
+       "c7:t7",
+       "c8:t8"
+      ],
+      "keys": [
+       "q5"
+      ],
+      "manual": false
+     },
+     "expect": {
+      "session": {
+       "rev": 13,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t2",
+        "trackId": "t2",
+        "manual": false
+       },
+       "next": "t6",
+       "playing": true,
+       "positionMs": 0,
+       "at": 11000,
+       "durationMs": 182000,
+       "now": {
+        "title": "Song 2",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 12
+      },
+      "queue": {
+       "queueRev": 12,
+       "order": [
+        "t2",
+        "t6",
+        "t4",
+        "t1",
+        "t5",
+        "t3",
+        "t0",
+        "t9",
+        "t7",
+        "t8"
+       ],
+       "pointer": 0,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "move",
+         "rev": 13
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 14000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "next",
+      "action": "next"
+     },
+     "expect": {
+      "session": {
+       "rev": 14,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c1:t6",
+        "trackId": "t6",
+        "manual": false
+       },
+       "next": "t4",
+       "playing": true,
+       "positionMs": 0,
+       "at": 14000,
+       "durationMs": 186000,
+       "now": {
+        "title": "Song 6",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 13
+      },
+      "queue": {
+       "queueRev": 13,
+       "order": [
+        "t2",
+        "t6",
+        "t4",
+        "t1",
+        "t5",
+        "t3",
+        "t0",
+        "t9",
+        "t7",
+        "t8"
+       ],
+       "pointer": 1,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "next",
+         "rev": 14
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 15000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "default"
+     },
+     "expect": {
+      "session": {
+       "rev": 15,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c1:t6",
+        "trackId": "t6",
+        "manual": false
+       },
+       "next": "t8",
+       "playing": true,
+       "positionMs": 0,
+       "at": 14000,
+       "durationMs": 186000,
+       "now": {
+        "title": "Song 6",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 14
+      },
+      "queue": {
+       "queueRev": 14,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t6",
+        "t8",
+        "t9",
+        "t3",
+        "t4",
+        "t7",
+        "t5"
+       ],
+       "pointer": 3,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 15
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 16000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "next",
+      "action": "next"
+     },
+     "expect": {
+      "session": {
+       "rev": 16,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c4:t8",
+        "trackId": "t8",
+        "manual": false
+       },
+       "next": "t9",
+       "playing": true,
+       "positionMs": 0,
+       "at": 16000,
+       "durationMs": 188000,
+       "now": {
+        "title": "Song 8",
+        "artist": "Cedar",
+        "album": "Cedar",
+        "albumId": "al2",
+        "coverArt": "al2"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 15
+      },
+      "queue": {
+       "queueRev": 15,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t6",
+        "t8",
+        "t9",
+        "t3",
+        "t4",
+        "t7",
+        "t5"
+       ],
+       "pointer": 4,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "next",
+         "rev": 16
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
    "name": "stop after current: the song plays to its end, the session stops at its start",
    "random": [],
    "steps": [
@@ -5113,6 +7481,537 @@
          "type": "ack",
          "ref": "playContext",
          "rev": 6
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 9000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "next",
+      "action": "next"
+     },
+     "expect": {
+      "session": {
+       "rev": 7,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c1:t1",
+        "trackId": "t1",
+        "manual": false
+       },
+       "next": "t2",
+       "playing": true,
+       "positionMs": 0,
+       "at": 9000,
+       "durationMs": 181000,
+       "now": {
+        "title": "Song 1",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "shuffleFolders",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 6
+      },
+      "queue": {
+       "queueRev": 6,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t8",
+        "t9",
+        "t4",
+        "t5",
+        "t6",
+        "t7"
+       ],
+       "pointer": 1,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "next",
+         "rev": 7
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 10000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "add",
+      "action": "add",
+      "ids": [
+       "t9"
+      ]
+     },
+     "expect": {
+      "session": {
+       "rev": 8,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c1:t1",
+        "trackId": "t1",
+        "manual": false
+       },
+       "next": "t9",
+       "playing": true,
+       "positionMs": 0,
+       "at": 9000,
+       "durationMs": 181000,
+       "now": {
+        "title": "Song 1",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "shuffleFolders",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 7
+      },
+      "queue": {
+       "queueRev": 7,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t8",
+        "t9",
+        "t4",
+        "t5",
+        "t6",
+        "t7"
+       ],
+       "pointer": 1,
+       "manual": [
+        {
+         "key": "q1",
+         "trackId": "t9"
+        }
+       ]
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "add",
+         "rev": 8
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 11000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "next",
+      "action": "next"
+     },
+     "expect": {
+      "session": {
+       "rev": 9,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "q1",
+        "trackId": "t9",
+        "manual": true
+       },
+       "next": "t2",
+       "playing": true,
+       "positionMs": 0,
+       "at": 11000,
+       "durationMs": 189000,
+       "now": {
+        "title": "Song 9",
+        "artist": "Cedar",
+        "album": "Cedar",
+        "albumId": "al2",
+        "coverArt": "al2"
+       },
+       "mode": "shuffleFolders",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 8
+      },
+      "queue": {
+       "queueRev": 8,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t8",
+        "t9",
+        "t4",
+        "t5",
+        "t6",
+        "t7"
+       ],
+       "pointer": 1,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "next",
+         "rev": 9
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 12000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "shuffleAlbums",
+      "order": [
+       "t0",
+       "t1",
+       "t2",
+       "t3",
+       "t4",
+       "t5",
+       "t6",
+       "t7",
+       "t8",
+       "t9"
+      ]
+     },
+     "expect": {
+      "session": {
+       "rev": 10,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "q1",
+        "trackId": "t9",
+        "manual": true
+       },
+       "next": "t2",
+       "playing": true,
+       "positionMs": 0,
+       "at": 11000,
+       "durationMs": 189000,
+       "now": {
+        "title": "Song 9",
+        "artist": "Cedar",
+        "album": "Cedar",
+        "albumId": "al2",
+        "coverArt": "al2"
+       },
+       "mode": "shuffleAlbums",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 9
+      },
+      "queue": {
+       "queueRev": 9,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+        "t5",
+        "t6",
+        "t7",
+        "t8",
+        "t9"
+       ],
+       "pointer": 1,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 10
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 13000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "next",
+      "action": "next"
+     },
+     "expect": {
+      "session": {
+       "rev": 11,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c2:t2",
+        "trackId": "t2",
+        "manual": false
+       },
+       "next": "t3",
+       "playing": true,
+       "positionMs": 0,
+       "at": 13000,
+       "durationMs": 182000,
+       "now": {
+        "title": "Song 2",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "shuffleAlbums",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 10
+      },
+      "queue": {
+       "queueRev": 10,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+        "t5",
+        "t6",
+        "t7",
+        "t8",
+        "t9"
+       ],
+       "pointer": 2,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "next",
+         "rev": 11
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 14000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "shuffleFolders",
+      "order": [
+       "t8",
+       "t9",
+       "t4"
+      ]
+     },
+     "expect": {
+      "session": {
+       "rev": 12,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c2:t2",
+        "trackId": "t2",
+        "manual": false
+       },
+       "next": "t8",
+       "playing": true,
+       "positionMs": 0,
+       "at": 13000,
+       "durationMs": 182000,
+       "now": {
+        "title": "Song 2",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "shuffleFolders",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 11
+      },
+      "queue": {
+       "queueRev": 11,
+       "order": [
+        "t8",
+        "t9",
+        "t4"
+       ],
+       "pointer": -1,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 12
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 15000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "next",
+      "action": "next"
+     },
+     "expect": {
+      "session": {
+       "rev": 13,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t8",
+        "trackId": "t8",
+        "manual": false
+       },
+       "next": "t9",
+       "playing": true,
+       "positionMs": 0,
+       "at": 15000,
+       "durationMs": 188000,
+       "now": {
+        "title": "Song 8",
+        "artist": "Cedar",
+        "album": "Cedar",
+        "albumId": "al2",
+        "coverArt": "al2"
+       },
+       "mode": "shuffleFolders",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 12
+      },
+      "queue": {
+       "queueRev": 12,
+       "order": [
+        "t8",
+        "t9",
+        "t4"
+       ],
+       "pointer": 0,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "next",
+         "rev": 13
         }
        }
       ]

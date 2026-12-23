@@ -28,6 +28,7 @@
 // apiKeyAuthentication), kept as { server, user, apiKey } and given back to the server on signing out.
 import { orderToBar, barToOrder } from './contract.js';
 import { lower, parseLyrics } from './lyrics.js';
+import { inOwnOrder, unshuffled, withDragged } from './queue.js';
 import { md5 } from './md5.js';
 import { buildStreamParams, computeLoudnessGain, isMeteredConnection, isPendingLiveTranscodeState } from './quality.js';
 import { createAuthApi } from './sonus.js';
@@ -358,6 +359,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     context: null, output: 'default',
   };
   let contextIds = [], pointer = -1, queue = [], qid = 0;
+  let contextSource = []; // without Connect: the context in its own order, to come back to from shuffling
   const RENDITIONS_TTL_INCOMPLETE_MS = 30_000, RENDITIONS_TTL_COMPLETE_MS = 10 * 60_000;
   const renditionsCache = new Map(), renditionsLoading = new Set(), requestedTiers = new Map();
   let autoDowngradeSteps = 0, smoothTracksSinceDowngrade = 0, waitingSince = 0, downgradedThisStall = false;
@@ -1194,7 +1196,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       const ids = context.trackIds.filter(id => T.has(id));
       if (!ids.length) return;
       const start = trackId ?? (ORDERS_SHUFFLE(player.order) || player.order === 'random' ? ids[Math.floor(Math.random() * ids.length)] : ids[0]);
-      contextIds = ordered(ids, player.order, start); pointer = Math.max(0, contextIds.indexOf(start));
+      contextSource = ids; contextIds = ordered(ids, player.order, start); pointer = Math.max(0, contextIds.indexOf(start));
       player.context = { kind: context.kind, id: context.id, label: context.label };
       ensureRenditions(...contextIds.slice(pointer, pointer + 20));
       pushQueue(); load(contextIds[pointer]);
@@ -1242,15 +1244,15 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       player.muted = m; applyVolume(); pushPlayer(); },
     async setOrder(order) {
       if (sess) {
-        const source = appPlaylists().find(p => p.id === player.context?.id)?.trackIds ?? contextIds;
-        await cmd('mode', { mode: modeOf(order), order: contextIds.length ? arranged(source.filter(id => contextIds.includes(id)), order, player.trackId) : undefined });
+        const source = appPlaylists().find(p => p.id === player.context?.id)?.trackIds;
+        await cmd('mode', { mode: modeOf(order), order: contextIds.length ? arranged(inOwnOrder(contextIds, source), order, contextIds[pointer]) : undefined });
         return;
       }
       const was = player.order; player.order = order;
-      if (contextIds.length && (ORDERS_SHUFFLE(order) || ORDERS_SHUFFLE(was))) {
-        const source = appPlaylists().find(p => p.id === player.context?.id)?.trackIds ?? contextIds, c = player.trackId;
-        contextIds = ordered(ORDERS_SHUFFLE(order) ? contextIds : source.filter(id => contextIds.includes(id)), order, c); pointer = Math.max(0, contextIds.indexOf(c));
-      }
+      if (contextIds.length && ORDERS_SHUFFLE(order)) { // the context goes on from its own song, also while a hand-queued one plays
+        const at = contextIds[pointer];
+        contextIds = ordered(contextIds, order, at); pointer = contextIds.indexOf(at);
+      } else if (contextIds.length && ORDERS_SHUFFLE(was)) ({ context: contextIds, source: contextSource, pointer } = unshuffled(contextIds, contextSource, pointer));
       if (preloadId) { unload(audio[1 - cur]); preloadId = null; }
       pushQueue(); pushPlayer();
     },
@@ -1339,6 +1341,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       const placed = order.map(id => { const e = entries.get(id); return keys.includes(id) ? { ...e, section } : e; }).filter(Boolean);
       queue = placed.filter(e => e.section === 'queue').map(e => (e.id.startsWith('q') ? { id: e.id, trackId: e.trackId } : { id: `q${++qid}`, trackId: e.trackId }));
       contextIds = [...contextIds.slice(0, pointer + 1), ...placed.filter(e => e.section === 'context').map(e => e.trackId)];
+      if (!ORDERS_SHUFFLE(player.order)) contextSource = withDragged(contextIds, contextSource);
       if (preloadId) { unload(audio[1 - cur]); preloadId = null; }
       pushQueue();
     },
@@ -1475,7 +1478,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     /** Takes over a saved queue: its song at its position, paused unless `autoplay`. */
     continueQueue(q, label, { autoplay = false } = {}) {
       const ids = q.trackIds.filter(id => T.has(id)); if (!ids.includes(q.current)) return;
-      contextIds = ids; pointer = Math.max(0, ids.indexOf(q.current)); queue = [];
+      contextIds = ids; contextSource = ids; pointer = Math.max(0, ids.indexOf(q.current)); queue = [];
       player.context = { kind: 'queue', id: 'continue', label };
       pushQueue(); load(q.current, { autoplay, at: q.position });
     },

@@ -250,11 +250,17 @@ import Foundation
         }
     }
 
+    /// The song the session's context is at: the one that plays, or the one a hand-queued song came after.
+    private var remoteContextSong: String? {
+        let i = remoteContext.count - queueEntries.filter { !$0.manual }.count - 1
+        return remoteContext.indices.contains(i) ? remoteContext[i] : nil
+    }
+
     public func setPlaybackOrder(_ order: PlaybackOrder) {
         let group = grouping(for: order)
         if link != nil {
             var args: [String: Any] = ["mode": order.rawValue]
-            if order.grouped { args["order"] = order.arrangedGroups(remoteContext, start: current?.id, key: group) }
+            if order.grouped { args["order"] = order.arrangedGroups(remoteContext, start: remoteContextSong, key: group) }
             send("mode", args)
         } else { queue.setMode(order, group: group); refreshQueue(); save() }
     }

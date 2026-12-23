@@ -47,6 +47,38 @@ import Testing
     q.setMode(.random); #expect(q.next() == "X"); #expect(q.following == nil)
 }
 
+@Test func aNewOrderDuringAHandQueuedSongKeepsThePlace() {
+    var q = LocalQueue(); q.start(["A", "B", "C", "D"], at: "B"); q.add("X")
+    #expect(q.next() == "X")
+    q.setMode(.shuffleTracks); #expect(q.entries.count == 3); #expect(!q.upcoming.contains("B"))
+    q.setMode(.default); #expect(q.upcoming == ["C", "D"])
+    #expect(q.previous() == "B"); #expect(q.next() == "C")
+}
+
+@Test func songsDraggedIntoTheContextSurviveShuffling() throws {
+    var q = LocalQueue(); q.start(["A", "B", "C", "D"], at: "A"); q.add("X"); q.add("Y"); q.add("Z")
+    // in the context's own order: there it is again after shuffling and back
+    let drag = try #require(QueueMove(snapshot: q.entries, keys: ["q1"], before: "c2:C", manual: false))
+    let moved = q.move(drag)
+    #expect(moved); #expect(q.upcoming == ["Y", "Z", "B", "X", "C", "D"])
+    q.setMode(.shuffleTracks); q.setMode(.default)
+    #expect(q.upcoming == ["Y", "Z", "B", "X", "C", "D"])
+    // while shuffled: it follows where the context is
+    q.setMode(.shuffleTracks)
+    let late = try #require(QueueMove(snapshot: q.entries, keys: ["q2"], before: nil, manual: false))
+    let movedLate = q.move(late)
+    #expect(movedLate)
+    q.setMode(.repeatAll); #expect(q.upcoming == ["Z", "Y", "B", "X", "C", "D"])
+    // and stays behind the song it followed once it has played
+    q.setMode(.shuffleTracks)
+    let first = try #require(q.entries.first { !$0.manual })
+    let front = try #require(QueueMove(snapshot: q.entries, keys: ["q3"], before: first.id, manual: false))
+    let movedFront = q.move(front)
+    #expect(movedFront); #expect(q.next() == "Z")
+    q.setMode(.default); #expect(q.upcoming == ["Y", "B", "X", "C", "D"])
+    #expect(q.previous() == "A")
+}
+
 @Test func largeContextsIncludeSelectedTrack() {
     let ids = (0..<21_000).map(String.init)
     #expect(LocalQueue.window(ids, startingAt: "9000").first == "8900")
