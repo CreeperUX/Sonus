@@ -709,7 +709,8 @@ reads them back the same:
 - **Rows of a playlist that nobody sees.** `getPlaylist` leaves out a song whose file is missing (a disk that is not mounted
   for a day) or that is in a library the user does not see. Navidrome counts such rows in `songIndexToRemove` all the same, so
   that another song goes than the one the user chose, and `createPlaylist` with a new order deletes them for good. Here a place
-  counts what `getPlaylist` shows, and a rewrite keeps the hidden rows at the places they had. On purpose different.
+  counts what `getPlaylist` shows, and a rewrite keeps the hidden rows at the places they had. On purpose different (the
+  writes corpus of `tools/contract` removes nothing by its place from a playlist with such a row).
 - **Times** are written as Navidrome's driver writes a Go `time.Time`, in the server's local time zone (`gotime.rs`).
 - **Navidrome caches none of these tables** (its persistence layer caches only library paths), so a write made by
   either server is read by the other at once: `tools/contract/writes.test.mjs` checks it both ways, through
