@@ -35,7 +35,7 @@ public sealed class PlaybackBar : UserControl
     private readonly Button _mute;
     private readonly TextBlock _error = Ui.Text("", size: 12, foreground: Ui.Brush("TextPrimaryBrush"));
     private readonly Grid _errorLine = new() { ColumnSpacing = 6, Visibility = Visibility.Collapsed }; // what went wrong, after a mark in the colour of errors
-    private readonly TextBlock _where = Ui.Text("", size: 12, foreground: Ui.Brush("AccentTextBrush"));
+    private readonly TextBlock _where = Ui.Text("", size: 12, foreground: Ui.Brush("AccentTextOnWindowBrush"));
     private readonly TextBlock _qualityText = Ui.Text("", size: 10.5, foreground: Ui.Brush("MutedOnWindowBrush"), bold: true);
     private readonly Border _qualityBadge = new()
     {
@@ -130,6 +130,7 @@ public sealed class PlaybackBar : UserControl
         var songText = _songText = Ui.Column(0, _title, _artist, _qualityBadge, _errorLine, _where);
         songText.VerticalAlignment = VerticalAlignment.Center;
         songText.MaxWidth = 240;
+        songText.MinWidth = SonusValues.Size.MinTarget; // the links of a song and an artist with one letter reach this far: not under the heart
         // the heart sits right after the title, as in foobar2k (not at the far end of the column)
         var song = new Grid { ColumnSpacing = 12 };
         song.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -349,8 +350,8 @@ public sealed class PlaybackBar : UserControl
         var badge = m.QualityBadge;
         bool showBadge = m.State != PlayerState.Error && last is null && !string.IsNullOrEmpty(badge.Text);
         _qualityText.Text = badge.Text;
-        _qualityText.Foreground = badge.IsLossless ? Ui.Brush("AccentTextBrush") : Ui.Brush("MutedOnWindowBrush");
-        _qualityBadge.BorderBrush = badge.IsLossless ? Ui.Brush("AccentTextBrush") : Ui.Brush("SurfaceHoverBrush");
+        _qualityText.Foreground = badge.IsLossless ? Ui.Brush("AccentTextOnWindowBrush") : Ui.Brush("MutedOnWindowBrush");
+        _qualityBadge.BorderBrush = badge.IsLossless ? Ui.Brush("AccentTextOnWindowBrush") : Ui.Brush("SurfaceHoverBrush");
         _qualityBadge.Visibility = showBadge ? Visibility.Visible : Visibility.Collapsed;
         AutomationProperties.SetName(_qualityText, showBadge ? $"当前音质：{badge.Text}" : "");
         ToolTipService.SetToolTip(_qualityBadge, showBadge ? badge.Text : null);
@@ -361,7 +362,7 @@ public sealed class PlaybackBar : UserControl
         string repeatName = order == PlaybackOrder.RepeatTrack ? "单曲循环" : order == PlaybackOrder.RepeatPlaylist ? "列表循环" : "循环播放";
         AutomationProperties.SetName(_repeat, repeatName);
         ToolTipService.SetToolTip(_repeat, repeatName);
-        foreach (var c in new Control[] { _shuffle, _repeat }) { c.IsEnabled = true; c.Foreground = ((ToggleButton)c).IsChecked == true ? Ui.Brush("AccentTextBrush") : Ui.Brush("MutedOnWindowBrush"); }
+        foreach (var c in new Control[] { _shuffle, _repeat }) { c.IsEnabled = true; c.Foreground = ((ToggleButton)c).IsChecked == true ? Ui.Brush("AccentTextOnWindowBrush") : Ui.Brush("MutedOnWindowBrush"); }
         _mute.IsEnabled = true;
         double d = m.Duration;
         _progress.Maximum = d > 0 ? d : 1;
@@ -420,7 +421,7 @@ public sealed class PlaybackBar : UserControl
         _like.Visibility = t is null ? Visibility.Collapsed : Visibility.Visible;
         _title.Visibility = title is null ? Visibility.Collapsed : Visibility.Visible; // no song: no empty links
         Ui.SetIcon(_like, t?.Liked == true ? Glyphs.HeartFill : Glyphs.Heart);
-        _like.Foreground = t?.Liked == true ? Ui.Brush("AccentTextBrush") : Ui.Brush("MutedOnWindowBrush");
+        _like.Foreground = t?.Liked == true ? Ui.Brush("AccentTextOnWindowBrush") : Ui.Brush("MutedOnWindowBrush");
         AutomationProperties.SetName(_like, t?.Liked == true ? "取消喜欢" : "喜欢");
         if (changed)
         {

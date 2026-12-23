@@ -7,8 +7,9 @@ public enum ThemeChoice { System = 0, Dark = 1, Light = 2 }
 /// <summary>Which of the two themes is on.</summary>
 public static class Themes
 {
-    /// <summary>The person's choice, or Windows'. In a high contrast theme it is the dark one: XAML knows no light and dark
-    /// then and takes Values.xaml's "Default" colours, the dark ones, and what is built in code must go with them.</summary>
+    /// <summary>The person's choice, or Windows'. While Windows has a high contrast theme on, it is the dark one: the app has no
+    /// colours made for that, and one set of its own is what goes with those WinUI takes from Windows then. The window has to ask
+    /// XAML for dark as well, which otherwise goes on giving a light window the light colours.</summary>
     public static bool IsLight(ThemeChoice choice, bool systemIsLight, bool highContrast) =>
         !highContrast && choice switch { ThemeChoice.Light => true, ThemeChoice.Dark => false, _ => systemIsLight };
 }
@@ -35,21 +36,34 @@ public readonly record struct Rgb(byte R, byte G, byte B)
     private static double Linear(byte channel) => channel / 255.0 is var v && v <= 0.04045 ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4);
 }
 
+/// <summary>How bright a colour looks, of 255: how much red, green and blue count for it.</summary>
+public readonly record struct Brightness(double Red, double Green, double Blue)
+{
+    public double Of(Rgb c) => Red * c.R + Green * c.G + Blue * c.B;
+}
+
 /// <summary>How a page takes its cover's colour (rule V2); the numbers are the shared ones (SonusValues.Tint).</summary>
 public static class CoverTint
 {
     /// <summary>The average of a small copy of the cover (BGRA pixels), darkened where it is brighter than
-    /// <paramref name="maxLuminance"/> (of 255), so that text is readable on it. <paramref name="red"/>, <paramref name="green"/>
-    /// and <paramref name="blue"/>: how much each counts for the brightness.</summary>
-    public static Rgb From(ReadOnlySpan<byte> bgra, double red, double green, double blue, double maxLuminance)
+    /// <paramref name="most"/>, so that light text is readable on it.</summary>
+    public static Rgb From(ReadOnlySpan<byte> bgra, Brightness brightness, double most)
     {
         long r = 0, g = 0, b = 0;
         int n = bgra.Length / 4;
         if (n == 0) return default;
         for (int i = 0; i + 3 < bgra.Length; i += 4) { b += bgra[i]; g += bgra[i + 1]; r += bgra[i + 2]; }
         var c = new Rgb((byte)(r / n), (byte)(g / n), (byte)(b / n));
-        double luminance = red * c.R + green * c.G + blue * c.B;
-        return luminance > maxLuminance ? c.Darker(1 - maxLuminance / luminance) : c;
+        double bright = brightness.Of(c);
+        return bright > most ? c.Darker(1 - most / bright) : c;
+    }
+
+    /// <summary>The same for the light theme: a colour darker than <paramref name="least"/> is mixed with white up to it. A
+    /// page is then never darker than the window, and the colours named OnWindow can be read on it.</summary>
+    public static Rgb Lightened(Rgb cover, Brightness brightness, double least)
+    {
+        double bright = brightness.Of(cover);
+        return bright < least ? new Rgb(255, 255, 255).Over(cover, (least - bright) / (255 - bright)) : cover;
     }
 
     /// <summary>The page's colours: at its top, the cover's mixed into the panel's; in the middle, a deeper shade of it. Below

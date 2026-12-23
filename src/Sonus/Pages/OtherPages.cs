@@ -247,7 +247,7 @@ public sealed class LyricsPage : View
         // song title and artist at the top (foobar2k's .f2k-lyrics-head), so the page still names what plays when the right panel is closed
         var songTitle = Ui.Link(t.Title, () => Shell.Navigate($"album:{t.AlbumId}"), 22, Ui.Brush("TextPrimaryBrush"), bold: true);
         if (songTitle.Content is TextBlock tb) tb.FontFamily = (FontFamily)Application.Current.Resources["AppDisplayFont"];
-        var artist = Ui.Link(t.Artist, () => Shell.Navigate($"artist:{t.ArtistId}"), 14, Ui.Brush("TextPrimaryBrush")); // (the tint is strongest here: secondary text would be too pale on it)
+        var artist = Ui.Link(t.Artist, () => Shell.Navigate($"artist:{t.ArtistId}"), 14, Ui.Brush("TextPrimaryBrush"), reach: Ui.Reach.Down); // (the tint is strongest here: secondary text would be too pale on it in the dark theme)
         _head.Children.Add(songTitle);
         _head.Children.Add(artist);
         _head.Visibility = Visibility.Visible;
@@ -298,7 +298,7 @@ public sealed class LyricsPage : View
         Follow(Music.Position);
     }
 
-    private const double Unlit = 0.7;   // the lines that are not sung: large text, 3 : 1 or more on every cover's colour in both themes
+    private const double Unlit = 0.66;  // the lines that are not sung, as in the web client: large text, which 3 : 1 is enough for
     private const float Behind = 0.94f; // their size: the sung one comes forward
 
     private double OpacityOf(int line) => line == _lyrics?.Line ? 1 : Unlit;

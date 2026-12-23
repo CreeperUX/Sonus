@@ -44,7 +44,7 @@ public sealed partial class MainWindow : Window, IShell
         SetTitleBar(TopBar);
         AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
         _contrast = Microsoft.UI.System.ThemeSettings.CreateForWindowId(AppWindow.Id);
-        _contrast.Changed += (_, _) => UiThread.Post(DispatcherQueue, "the high contrast setting", ShowTheme);
+        _contrast.Changed += (_, _) => UiThread.Post(DispatcherQueue, "the high contrast setting", ApplyTheme);
         RootGrid.ActualThemeChanged += (_, _) => ShowTheme(); // Windows' theme changed, and the app follows it
         Brushes.Changed += OnThemeShown;
         ApplyTheme();
@@ -404,8 +404,8 @@ public sealed partial class MainWindow : Window, IShell
         }
         if (_updatePill is null)
         {
-            var icon = Ui.Icon(Glyphs.Download, 14, Ui.Brush("AccentTextBrush"));
-            var text = Ui.Text("", size: 12, foreground: Ui.Brush("AccentTextBrush"));
+            var icon = Ui.Icon(Glyphs.Download, 14, Ui.Brush("AccentTextOnWindowBrush"));
+            var text = Ui.Text("", size: 12, foreground: Ui.Brush("AccentTextOnWindowBrush"));
             _updatePill = new Button
             {
                 Content = Ui.Row(8, icon, text), Tag = text, Style = Ui.Style("PillButtonStyle"), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
@@ -593,10 +593,11 @@ public sealed partial class MainWindow : Window, IShell
     }
 
     /// <summary>Gives the window's content the chosen theme (which everything written in XAML and WinUI's own controls take),
-    /// or Windows', and the brushes the colours that go with it.</summary>
+    /// or Windows', and the brushes the colours that go with it. In high contrast both are dark (<see cref="Themes.IsLight"/>).</summary>
     private void ApplyTheme()
     {
-        RootGrid.RequestedTheme = _settings.Theme switch { ThemeChoice.Dark => ElementTheme.Dark, ThemeChoice.Light => ElementTheme.Light, _ => ElementTheme.Default };
+        RootGrid.RequestedTheme = _contrast.HighContrast ? ElementTheme.Dark
+            : _settings.Theme switch { ThemeChoice.Dark => ElementTheme.Dark, ThemeChoice.Light => ElementTheme.Light, _ => ElementTheme.Default };
         ShowTheme();
     }
 
@@ -753,8 +754,8 @@ public sealed partial class MainWindow : Window, IShell
         if (_settingsButton is not null)
         {
             bool onSettings = kind == "settings";
-            _settingsButton.Foreground = onSettings ? Ui.Brush("AccentTextBrush") : Ui.Brush("MutedOnWindowBrush");
-            if (_settingsHover is not null) Ui.Recolor(_settingsHover, onSettings ? "AccentTextBrush" : "TextPrimaryBrush");
+            _settingsButton.Foreground = onSettings ? Ui.Brush("AccentTextOnWindowBrush") : Ui.Brush("MutedOnWindowBrush");
+            if (_settingsHover is not null) Ui.Recolor(_settingsHover, onSettings ? "AccentTextOnWindowBrush" : "TextPrimaryBrush");
         }
         _library?.SetCurrentRoute(_route);
     }

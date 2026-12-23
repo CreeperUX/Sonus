@@ -91,9 +91,8 @@ public sealed class HomePage : View
         {
             bool current = Music.IsContext(r.Type, r.Id);
             Ui.SetPlaying(play, Music.IsContextPlaying(r.Type, r.Id), title);
-            name.Foreground = current ? Ui.Brush("AccentTextBrush") : Ui.Brush("TextPrimaryBrush");
-            bool lit = hover || play.FocusState != FocusState.Unfocused;
-            g.Background = Ui.Brush(current ? lit ? "CurrentSurfaceHoverBrush" : "CurrentSurfaceBrush" : lit ? "SurfaceHoverBrush" : "SurfaceBrush");
+            name.Foreground = current ? Ui.Brush("AccentTextOnWindowBrush") : Ui.Brush("TextPrimaryBrush");
+            g.Background = Ui.Brush(hover || play.FocusState != FocusState.Unfocused ? "SurfaceHoverBrush" : "SurfaceBrush");
             Motion.Reveal(play, hover || current || play.FocusState != FocusState.Unfocused);
         }
         g.PointerEntered += (_, _) => { hover = true; Sync(); };

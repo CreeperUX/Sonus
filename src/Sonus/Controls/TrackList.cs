@@ -30,14 +30,14 @@ public sealed class TrackRow(Track track, int index) : INotifyPropertyChanged
 
     public string IndexText => Index.ToString(System.Globalization.CultureInfo.InvariantCulture);
     /// <summary>The playing row shows level bars in place of its number (moving while it plays), as foobar2k's.</summary>
-    public UIElement? Indicator => IsCurrent ? new EqBars(IsPlaying) : null;
+    public UIElement? Indicator => IsCurrent ? new EqBars(IsPlaying, colour: "AccentTextOnWindowBrush") : null;
     public Visibility NumberVisibility => IsCurrent ? Visibility.Collapsed : Visibility.Visible;
     public UIElement HeartIcon => new KitIcon(Track.Liked ? Glyphs.HeartFill : Glyphs.Heart, 15);
     public UIElement MoreIcon => new KitIcon(Glyphs.More, 16);
-    public Brush TitleBrush => IsCurrent ? Ui.Brush("AccentTextBrush") : Ui.Brush("TextPrimaryBrush");
-    public Brush IndexBrush => IsCurrent ? Ui.Brush("AccentTextBrush") : Ui.Brush("MutedOnWindowBrush");
+    public Brush TitleBrush => IsCurrent ? Ui.Brush("AccentTextOnWindowBrush") : Ui.Brush("TextPrimaryBrush");
+    public Brush IndexBrush => IsCurrent ? Ui.Brush("AccentTextOnWindowBrush") : Ui.Brush("MutedOnWindowBrush");
     public string HeartGlyph => Track.Liked ? Glyphs.HeartFill : Glyphs.Heart;
-    public Brush HeartBrush => Track.Liked ? Ui.Brush("AccentTextBrush") : Ui.Brush("QuietOnWindowBrush");
+    public Brush HeartBrush => Track.Liked ? Ui.Brush("AccentTextOnWindowBrush") : Ui.Brush("QuietOnWindowBrush");
     public string HeartName => (Track.Liked ? "取消喜欢 " : "喜欢 ") + Track.Title;
     public string MoreName => $"{Track.Title} 的更多选项";
 

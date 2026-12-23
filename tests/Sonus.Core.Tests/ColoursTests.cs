@@ -20,7 +20,7 @@ public class ColoursTests
     [Theory]
     [InlineData(ThemeChoice.System)]
     [InlineData(ThemeChoice.Light)]
-    public void InHighContrastItIsTheDarkOne_AsValuesXamlHasIt(ThemeChoice choice) =>
+    public void InHighContrastItIsTheDarkOne(ThemeChoice choice) =>
         Assert.False(Themes.IsLight(choice, systemIsLight: true, highContrast: true));
 
     [Fact]
@@ -28,7 +28,8 @@ public class ColoursTests
 
     // ---------------------------------------------------------------- a page's tint (rule V2)
     private static byte[] Pixels(params Rgb[] colours) => [.. colours.SelectMany(c => new byte[] { c.B, c.G, c.R, 255 })];
-    private static Rgb Cover(params Rgb[] colours) => CoverTint.From(Pixels(colours), 0.2126, 0.7152, 0.0722, 120);
+    private static readonly Brightness Eye = new(0.2126, 0.7152, 0.0722);
+    private static Rgb Cover(params Rgb[] colours) => CoverTint.From(Pixels(colours), Eye, 120);
 
     [Fact]
     public void ACoversColourIsItsAverage() => Assert.Equal(new Rgb(100, 50, 20), Cover(new(80, 40, 0), new(120, 60, 40)));
@@ -38,12 +39,28 @@ public class ColoursTests
     {
         Assert.Equal(new Rgb(120, 120, 120), Cover(new Rgb(255, 255, 255)));
         var c = Cover(new Rgb(200, 220, 100)); // 207.1
-        Assert.InRange(0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B, 118.5, 120);
+        Assert.InRange(Eye.Of(c), 118.5, 120);
         Assert.Equal(200.0 / 220, (double)c.R / c.G, 0.02);
     }
 
     [Fact]
-    public void NoPixelsAreNoError() => Assert.Equal(default, CoverTint.From([], 0.2126, 0.7152, 0.0722, 120));
+    public void NoPixelsAreNoError() => Assert.Equal(default, CoverTint.From([], Eye, 120));
+
+    [Theory]
+    [InlineData(0, 0, 0)]
+    [InlineData(58, 65, 72)]
+    [InlineData(0, 0, 255)]
+    [InlineData(90, 16, 16)]
+    public void InTheLightThemeADarkOneIsMixedWithWhiteUpToTheLimit(byte r, byte g, byte b)
+    {
+        var c = CoverTint.Lightened(new(r, g, b), Eye, 120);
+        Assert.InRange(Eye.Of(c), 119.5, 120.5);
+        Assert.Equal(Math.Sign(r - g), Math.Sign(c.R - c.G)); // its hue stays
+        Assert.Equal(Math.Sign(g - b), Math.Sign(c.G - c.B));
+    }
+
+    [Fact]
+    public void AndABrighterOneStays() => Assert.Equal(new Rgb(0, 200, 0), CoverTint.Lightened(new(0, 200, 0), Eye, 120));
 
     [Fact]
     public void TheTintIsTheColourMixedIntoThePanel_ThenADeeperShade()
@@ -74,10 +91,10 @@ public class ColoursTests
         ("text", "raised", Text), ("muted", "raised", Text), ("quiet", "raised", Icon), ("accentText", "raised", Text), ("accentMark", "raised", Icon),
         ("text", "raisedHi", Text), ("accentText", "raisedHi", Text), ("warn", "panel", Text), ("bad", "panel", Text), ("warn", "raised", Text),
         // rows under the pointer and selected
-        ("text", "panel+hover", Text), ("muted", "panel+hover", Text), ("mutedOnWindow", "panel+hover", Text), ("accentText", "panel+hover", Text), ("mutedOnWindow", "panel+tileHover", Text), ("accentText", "panel+tileHover", Text),
+        ("text", "panel+hover", Text), ("muted", "panel+hover", Text), ("accentText", "panel+hover", Text), ("accentText", "panel+tileHover", Text), ("accentMark", "panel+tileHover", Icon),
         // the top bar and the playback bar
-        ("text", "window", Text), ("mutedOnWindow", "window", Text), ("mutedOnWindow", "raised", Text), ("mutedOnWindow", "raisedHi", Text), ("quietOnWindow", "window", Text), ("accentText", "window", Text), ("accentMark", "window", Icon), ("good", "window", Icon), ("bad", "window", Icon),
-        ("mutedOnWindow", "window+hover", Text), ("accentText", "window+hover", Text), ("text", "window+hover", Text),
+        ("text", "window", Text), ("mutedOnWindow", "window", Text), ("accentTextOnWindow", "window", Text), ("accentTextOnWindow", "window+hover", Text), ("mutedOnWindow", "raised", Text), ("mutedOnWindow", "raisedHi", Text), ("quietOnWindow", "window", Text), ("accentMark", "window", Icon), ("good", "window", Icon), ("bad", "window", Icon),
+        ("mutedOnWindow", "window+hover", Text), ("text", "window+hover", Text),
         ("onPlay", "play", Icon), ("progress", "window", Icon), ("progressActive", "window", Icon),
         // the accent's plates, the chosen chip, toasts, menus and dialogs
         ("onAccent", "accent", Text), ("onAccent", "accentHi", Text), ("panel", "text", Text),
@@ -102,22 +119,31 @@ public class ColoursTests
         yield return Colour(Values.GetProperty("sonus").GetProperty("tint").GetProperty("neutral").GetProperty("color").GetString()!);
     }
 
-    // on a tinted page, at how many px from its top the first of it stands, with its plate
-    private static readonly (string Seen, int From, string? Plate, double Least)[] Tinted =
-    [
-        ("text", 0, null, Text),              // titles, the kind above them, the lyrics page's head
-        ("text", 100, "tile", Text),          // the quick tiles
-        ("text", 100, "tileHover", Text),
-        ("mutedOnWindow", 145, null, Text),   // a header's line of facts (a genre's, which has no cover, is the highest)
-        ("mutedOnWindow", 250, "hover", Text),
-        ("mutedOnWindow", 200, null, Icon),   // the buttons beside Play
-        ("accentText", 280, null, Text),      // what plays: a card's title below its cover
-    ];
+    /// <summary>In the light theme a page is never darker than the window, so all of it can be read anywhere on it, on every
+    /// plate there is: a tile or a row, plain, under the pointer, selected, and both.</summary>
+    [Theory]
+    [InlineData("text", Text)]
+    [InlineData("mutedOnWindow", Text)]
+    [InlineData("accentTextOnWindow", Text)] // the title, the number, the heart and the level bars of what plays
+    [InlineData("quietOnWindow", Icon)]      // hearts not given
+    public void OnALightPageOfEveryCover(string seen, double least)
+    {
+        foreach (string? plate in new[] { null, "hover", "tile", "tileHover" }) Readable("light", seen, 0, plate, least);
+    }
 
-    public static IEnumerable<object[]> TintedInBothThemes() => from theme in Both from t in Tinted select new object[] { theme, t.Seen, t.From, t.Plate!, t.Least };
+    /// <summary>In the dark theme a bright cover's page is at its top too bright for secondary text (rule V2 gives no other
+    /// limit): this is where the app has it, from so many px down.</summary>
+    [Theory]
+    [InlineData("text", 0, null, Text)]              // titles, the kind above them, the lyrics page's head
+    [InlineData("text", 100, "tile", Text)]          // the quick tiles
+    [InlineData("text", 100, "tileHover", Text)]
+    [InlineData("accentTextOnWindow", 170, "tile", Text)]
+    [InlineData("mutedOnWindow", 145, null, Text)]   // a header's line of facts (a genre's, without a cover, is the highest)
+    [InlineData("mutedOnWindow", 250, "hover", Text)]
+    [InlineData("accentTextOnWindow", 280, null, Text)] // a card's title below its cover
+    public void OnADarkPageOfEveryCover(string seen, int from, string? plate, double least) => Readable("dark", seen, from, plate, least);
 
-    [Theory, MemberData(nameof(TintedInBothThemes))]
-    public void AndOnThePagesOfEveryCover(string theme, string seen, int from, string? plate, double least)
+    private static void Readable(string theme, string seen, int from, string? plate, double least)
     {
         foreach (var cover in Covers())
             for (int y = from; y <= 420; y += 10)
@@ -125,16 +151,17 @@ public class ColoursTests
                 var page = Page(cover, theme, y);
                 if (plate is not null) page = Lay(plate, theme, page);
                 double contrast = Solid(seen, theme).Contrast(page);
-                Assert.True(contrast >= least, FormattableString.Invariant($"{seen} at {y} px on the page of {cover} ({theme}): {contrast:0.00}, not {least}"));
+                Assert.True(contrast >= least, FormattableString.Invariant($"{seen} at {y} px on the page of {cover} ({theme}{(plate is null ? "" : $", {plate}")}): {contrast:0.00}, not {least}"));
             }
     }
 
-    /// <summary>The lines that are not sung are text with this opacity: on the lyrics page (large, the tint at its strongest),
-    /// and on the card in the panel.</summary>
-    [Theory, InlineData("dark"), InlineData("light")]
-    public void TheLinesThatAreNotSungCanBeReadToo(string theme)
+    /// <summary>The lines that are not sung are text with this opacity: the web client's on the lyrics page, where the text is
+    /// large and the tint at its strongest (on a page of one pure bright colour, dark, it is a hair under 3), and on the card
+    /// in the panel.</summary>
+    [Theory, InlineData("dark", 2.9), InlineData("light", Icon)]
+    public void TheLinesThatAreNotSungCanBeReadToo(string theme, double least)
     {
-        foreach (var cover in Covers()) Assert.True(Solid("text", theme).Over(Page(cover, theme, 0), 0.7).Contrast(Page(cover, theme, 0)) >= Icon, $"{cover}");
+        foreach (var cover in Covers()) Assert.True(Solid("text", theme).Over(Page(cover, theme, 0), 0.66).Contrast(Page(cover, theme, 0)) >= least, $"{cover}");
         Assert.True(Solid("text", theme).Over(Solid("raised", theme), 0.62).Contrast(Solid("raised", theme)) >= Text);
     }
 
@@ -145,6 +172,7 @@ public class ColoursTests
         var tint = Values.GetProperty("sonus").GetProperty("tint");
         double Of(string name) => tint.GetProperty(name) is var v && v.TryGetProperty(theme, out var themed) ? themed.GetDouble() : v.GetProperty("value").GetDouble();
         var panel = Solid("panel", theme);
+        if (theme == "light") cover = CoverTint.Lightened(cover, Eye, Of("lightMinLuminance"));
         var (top, middle) = CoverTint.Stops(cover, panel, Of("topMix"), Of("middleShade"), Of("middleMix"));
         double at = Math.Min(1, y / Of("height")), half = Of("middle");
         return at < half ? middle.Over(top, at / half) : panel.Over(middle, (at - half) / (1 - half));

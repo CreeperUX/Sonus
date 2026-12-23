@@ -24,22 +24,19 @@ public static class Brushes
         ["HoverBrush"] = p => p.Hover,
         ["SurfaceBrush"] = p => p.Tile,
         ["SurfaceHoverBrush"] = p => p.TileHover,
-        // the tile of what plays: in the light theme its name, in the accent's text colour, is too pale on a tile over a
-        // tinted page (3.5 : 1 over a black cover's), so it gets a card's plate there
-        ["CurrentSurfaceBrush"] = p => IsLight ? p.Raised : p.Tile,
-        ["CurrentSurfaceHoverBrush"] = p => IsLight ? p.RaisedHi : p.TileHover,
         ["LineBrush"] = p => p.Line,
         ["TextPrimaryBrush"] = p => p.Text,
         ["TextSecondaryBrush"] = p => p.Muted,
         ["TextTertiaryBrush"] = p => p.Quiet,
-        // the same two on the window (the top bar and the playback bar) and on the pages, which are tinted: both are darker
-        // than a panel in the light theme
-        ["MutedOnWindowBrush"] = p => p.MutedOnWindow,
-        ["QuietOnWindowBrush"] = p => p.QuietOnWindow,
         ["AccentBrush"] = p => p.Accent,
         ["AccentHiBrush"] = p => p.AccentHi,
         ["AccentTextBrush"] = p => p.AccentText,
         ["AccentMarkBrush"] = p => p.AccentMark,
+        // on the window (the top bar and the playback bar) and on the pages, which are tinted: in the light theme both are
+        // darker than a panel, and what is written there needs more weight
+        ["MutedOnWindowBrush"] = p => p.MutedOnWindow,
+        ["QuietOnWindowBrush"] = p => p.QuietOnWindow,
+        ["AccentTextOnWindowBrush"] = p => p.AccentTextOnWindow,
         ["OnAccentBrush"] = p => p.OnAccent,
         ["PlayBrush"] = p => p.Play,
         ["OnPlayBrush"] = p => p.OnPlay,

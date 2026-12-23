@@ -95,7 +95,7 @@ public sealed class KitIcon : Grid
 
 /// <summary>
 /// What is playing, as foobar2k marks it: three bars rising and falling at their own pace (on the compositor), still while
-/// paused. In the accent colour.
+/// paused. In the accent as a mark, or on a tinted page as text there (<paramref name="colour"/>).
 /// </summary>
 public sealed class EqBars : UserControl
 {
@@ -104,13 +104,13 @@ public sealed class EqBars : UserControl
     private static readonly float[] Rest = [0.45f, 1f, 0.7f];
     private static readonly double[] Periods = [0.82, 1.06, 0.74];
 
-    public EqBars(bool playing, double height = 14)
+    public EqBars(bool playing, double height = 14, string colour = "AccentMarkBrush")
     {
         _playing = playing;
         IsTabStop = false; IsHitTestVisible = false;
         HorizontalAlignment = HorizontalAlignment.Center; VerticalAlignment = VerticalAlignment.Center;
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, Height = height, VerticalAlignment = VerticalAlignment.Center };
-        _bars = [.. Enumerable.Range(0, 3).Select(_ => new Rectangle { Width = 3, Height = height, RadiusX = 1, RadiusY = 1, Fill = Ui.Brush("AccentMarkBrush"), VerticalAlignment = VerticalAlignment.Bottom })];
+        _bars = [.. Enumerable.Range(0, 3).Select(_ => new Rectangle { Width = 3, Height = height, RadiusX = 1, RadiusY = 1, Fill = Ui.Brush(colour), VerticalAlignment = VerticalAlignment.Bottom })];
         foreach (var b in _bars) row.Children.Add(b);
         Content = row;
         Loaded += (_, _) => Start(height);

@@ -57,7 +57,7 @@ public abstract class View : UserControl
     private readonly List<(LinearGradientBrush Brush, Rgb Colour)> _tints = [];
 
     /// <summary>A page's tint in a colour (rule V2): the colour mixed into the panel's at the top, a deeper shade of it in the
-    /// middle, the panel's by the bottom of the tint layer; in the light theme less of it.</summary>
+    /// middle, the panel's by the bottom of the tint layer; in the light theme less of it, and of a dark cover a lighter one.</summary>
     protected Brush Tint(Rgb colour)
     {
         var brush = new LinearGradientBrush
@@ -74,8 +74,9 @@ public abstract class View : UserControl
     {
         var panel = Ui.ToRgb(Brushes.Palette.Panel);
         var (topMix, middleMix) = Brushes.IsLight ? (SonusValues.Tint.TopMixLight, SonusValues.Tint.MiddleMixLight) : (SonusValues.Tint.TopMixDark, SonusValues.Tint.MiddleMixDark);
-        foreach (var (brush, colour) in _tints)
+        foreach (var (brush, cover) in _tints)
         {
+            var colour = Brushes.IsLight ? CoverTint.Lightened(cover, ArtworkColor.Brightness, SonusValues.Tint.LightMinLuminance) : cover;
             var (top, middle) = CoverTint.Stops(colour, panel, topMix, SonusValues.Tint.MiddleShade, middleMix);
             foreach (var (stop, c) in brush.GradientStops.Zip([top, middle, panel])) stop.Color = Ui.ToColor(c);
         }
@@ -195,7 +196,7 @@ public static class Cards
         var artBox = new Grid { Width = size, Height = size };
         artBox.Children.Add(art); artBox.Children.Add(play);
         var titleText = Ui.Text(title, "CardTitleStyle");
-        if (music.IsContext(r.Type, r.Id)) titleText.Foreground = Ui.Brush("AccentTextBrush");
+        if (music.IsContext(r.Type, r.Id)) titleText.Foreground = Ui.Brush("AccentTextOnWindowBrush");
         var text = Ui.Column(2, titleText, Ui.Text(subtitle, "MutedOnPageStyle"));
         var open = new Button
         {
@@ -215,7 +216,7 @@ public static class Cards
         root.PointerExited += (_, _) => { Motion.Reveal(play, music.IsContext(r.Type, r.Id) || play.FocusState != FocusState.Unfocused); Motion.Lift(art, false); };
         play.GotFocus += (_, _) => Motion.Reveal(play, true);
         play.LostFocus += (_, _) => Motion.Reveal(play, music.IsContext(r.Type, r.Id));
-        void Sync() { Ui.SetPlaying(play, music.IsContextPlaying(r.Type, r.Id), title); titleText.Foreground = music.IsContext(r.Type, r.Id) ? Ui.Brush("AccentTextBrush") : Ui.Brush("TextPrimaryBrush"); }
+        void Sync() { Ui.SetPlaying(play, music.IsContextPlaying(r.Type, r.Id), title); titleText.Foreground = music.IsContext(r.Type, r.Id) ? Ui.Brush("AccentTextOnWindowBrush") : Ui.Brush("TextPrimaryBrush"); }
         root.Loaded += (_, _) => music.PlayerChanged += Sync;
         root.Unloaded += (_, _) => music.PlayerChanged -= Sync;
         return root;

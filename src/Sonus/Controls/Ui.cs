@@ -114,7 +114,8 @@ public static class Ui
         return b;
     }
 
-    /// <summary>Checked shows as an amber glyph, not a filled button (lightweight styling of the toggle's template).</summary>
+    /// <summary>Checked shows as an amber glyph, not a filled button (lightweight styling of the toggle's template); the icon
+    /// toggles are all on the top bar and the playback bar.</summary>
     public static void QuietChecked(ToggleButton b, Brush? background = null, Brush? foreground = null)
     {
         var clear = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
@@ -125,7 +126,7 @@ public static class Ui
         b.Resources["ToggleButtonBorderBrushCheckedPointerOver"] = clear;
         b.Resources["ToggleButtonBorderBrushCheckedPressed"] = clear;
         foreach (var k in new[] { "ToggleButtonForegroundChecked", "ToggleButtonForegroundCheckedPointerOver", "ToggleButtonForegroundCheckedPressed" })
-            b.Resources[k] = foreground ?? Brush("AccentTextBrush");
+            b.Resources[k] = foreground ?? Brush("AccentTextOnWindowBrush");
     }
 
     /// <param name="dot">Marks "on" with a dot under the icon as well as the amber (foobar2k's media toggles).</param>
@@ -184,7 +185,7 @@ public static class Ui
     public enum Reach { Both, Up, Down }
 
     /// <summary>A quiet text link (artist and album names). It takes the room of its text, but can be clicked over the least
-    /// height a target has (28).</summary>
+    /// size a target has (28 × 28): past its text above and below, and after a short name.</summary>
     public static HyperlinkButton Link(string text, Action click, double size = SonusValues.FontSize.Secondary, Brush? foreground = null, bool bold = false, Reach reach = Reach.Both)
     {
         var l = new HyperlinkButton
@@ -194,8 +195,10 @@ public static class Ui
         };
         double more = Math.Max(0, SonusValues.Size.MinTarget - Math.Floor(size * 1.3)); // (a line of text is at least 1.3 × its size high)
         var (up, down) = reach switch { Reach.Up => (more, 0.0), Reach.Down => (0.0, more), _ => (Math.Ceiling(more / 2), Math.Ceiling(more / 2)) };
-        l.Padding = new Thickness(0, up, 0, down);
-        l.Margin = new Thickness(0, -up, 0, -down);
+        void Extend(double after) { l.Padding = new Thickness(0, up, after, down); l.Margin = new Thickness(0, -up, -after, -down); }
+        Extend(0);
+        // (the text's width is known once it is laid out, and changes with the song in the playback bar)
+        ((TextBlock)l.Content).SizeChanged += (_, e) => Extend(e.NewSize.Width > 0 ? Math.Ceiling(Math.Max(0, SonusValues.Size.MinTarget - e.NewSize.Width)) : 0);
         // it lights up as text, without a plate
         foreach (var key in new[] { "HyperlinkButtonBackgroundPointerOver", "HyperlinkButtonBackgroundPressed" }) l.Resources[key] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
         AutomationProperties.SetName(l, text);
@@ -289,11 +292,17 @@ public static class Ui
         return menu;
     }
 
-    /// <summary>Gives a ContentDialog the app's colours, and the window's theme: it is not inside the window's content, so it
-    /// would have Windows' theme when another is chosen.</summary>
+    /// <summary>Gives a ContentDialog the app's colours, and the window's theme for as long as it is open: it is not inside the
+    /// window's content, so it would have Windows' theme when another is chosen.</summary>
     public static ContentDialog ThemeDialog(ContentDialog d)
     {
-        d.RequestedTheme = (d.XamlRoot?.Content as FrameworkElement)?.RequestedTheme ?? ElementTheme.Default;
+        if (d.XamlRoot?.Content is FrameworkElement root)
+        {
+            void Follow(FrameworkElement? sender = null, object? args = null) => d.RequestedTheme = root.ActualTheme;
+            Follow();
+            d.Opened += (_, _) => { root.ActualThemeChanged += Follow; Follow(); };
+            d.Closed += (_, _) => root.ActualThemeChanged -= Follow;
+        }
         d.Background = Brush("PanelBrush"); // the buttons' row
         d.BorderBrush = Brush("LineBrush");
         d.Resources["ContentDialogBackground"] = Brush("PanelBrush");
@@ -376,6 +385,9 @@ public static class ArtworkColor
 {
     private static readonly Dictionary<string, Task<Rgb?>> Cache = [];
 
+    /// <summary>How the brightness of a cover's colour is reckoned.</summary>
+    public static readonly Brightness Brightness = new(SonusValues.Tint.LuminanceRed, SonusValues.Tint.LuminanceGreen, SonusValues.Tint.LuminanceBlue);
+
     public static Task<Rgb?> GetAsync(string? url)
     {
         if (url is null) return Task.FromResult<Rgb?>(null);
@@ -395,7 +407,7 @@ public static class ArtworkColor
             var transform = new Windows.Graphics.Imaging.BitmapTransform { ScaledWidth = SonusValues.Tint.Sample, ScaledHeight = SonusValues.Tint.Sample };
             var data = await decoder.GetPixelDataAsync(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8, Windows.Graphics.Imaging.BitmapAlphaMode.Ignore, transform,
                 Windows.Graphics.Imaging.ExifOrientationMode.IgnoreExifOrientation, Windows.Graphics.Imaging.ColorManagementMode.DoNotColorManage);
-            return CoverTint.From(data.DetachPixelData(), SonusValues.Tint.LuminanceRed, SonusValues.Tint.LuminanceGreen, SonusValues.Tint.LuminanceBlue, SonusValues.Tint.MaxLuminance);
+            return CoverTint.From(data.DetachPixelData(), Brightness, SonusValues.Tint.MaxLuminance);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Runtime.InteropServices.COMException or ArgumentException)
         {
