@@ -6,6 +6,7 @@ on:
     paths:
       - 'web/**'
       - 'docs/protocol/connect-vectors.json'
+      - 'docs/experience/behaviour-vectors.json'
       - 'tools/server/r2-preflight*'
       - '.github/workflows/web.yml'
       # the values every client shares: the file, its generator, and what it writes (the web's are in web/)

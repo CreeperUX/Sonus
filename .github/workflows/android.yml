@@ -12,12 +12,14 @@ on:
       - "android/**"
       - "tools/demo-server/**"
       - "docs/protocol/connect-vectors.json"
+      - "docs/experience/behaviour-vectors.json"
       - ".github/workflows/android.yml"
   pull_request:
     paths:
       - "android/**"
       - "tools/demo-server/**"
       - "docs/protocol/connect-vectors.json"
+      - "docs/experience/behaviour-vectors.json"
       - ".github/workflows/android.yml"
   workflow_dispatch:
 
