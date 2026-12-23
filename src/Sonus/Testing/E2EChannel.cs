@@ -174,6 +174,8 @@ internal static class E2EChannel
             {
                 string command = line.Trim();
                 done.SetResult(command.StartsWith("shot ", StringComparison.Ordinal) ? await Shot(command[5..].Trim())
+                    : command == "contrast" ? await Contrast()
+                    : command is "drawing keep" or "drawing compare" ? await Drawing(keep: command.EndsWith("keep", StringComparison.Ordinal))
                     : command == "reentrancy" ? await Reentrancy()
                     : command == "memory" ? await Memory()
                     : Execute(command));
@@ -189,9 +191,26 @@ internal static class E2EChannel
     {
         bool full = path.EndsWith(" full", StringComparison.Ordinal); // "shot x.png full": at the screen's resolution, not half
         if (full) path = path[..^5];
-        if (W?.Content is not FrameworkElement root) return "error: no window";
+        if (await Draw() is not var (canvas, width, height, _)) return "error: no window";
+        using var file = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+        var encoder = await Windows.Graphics.Imaging.BitmapEncoder.CreateAsync(Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId, file);
+        encoder.SetPixelData(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8, Windows.Graphics.Imaging.BitmapAlphaMode.Ignore, (uint)width, (uint)height, 96, 96, canvas);
+        if (!full) { encoder.BitmapTransform.ScaledWidth = (uint)(width / 2); encoder.BitmapTransform.ScaledHeight = (uint)(height / 2); }
+        encoder.BitmapTransform.InterpolationMode = Windows.Graphics.Imaging.BitmapInterpolationMode.Fant;
+        await encoder.FlushAsync();
+        var bytes = new byte[file.Size];
+        file.Seek(0);
+        using (var reader = new Windows.Storage.Streams.DataReader(file)) { await reader.LoadAsync((uint)file.Size); reader.ReadBytes(bytes); }
+        await File.WriteAllBytesAsync(path, bytes);
+        return "saved " + path;
+    }
+
+    /// <summary>The window's content with its open popups on top, as XAML renders them: BGRA pixels, at the screen's scale.</summary>
+    private static async Task<(byte[] Pixels, int Width, int Height, double Scale)?> Draw()
+    {
+        if (W?.Content is not FrameworkElement root) return null;
         var layers = new List<(UIElement Element, Windows.Foundation.Point At)> { (root, new(0, 0)) };
-        foreach (var popup in VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot))
+        foreach (var popup in VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot).Reverse()) // the topmost is the first of them
         {
             if (popup.Child is not FrameworkElement child) continue;
             // a menu that has just opened may not be laid out yet: RenderTargetBitmap refuses an element without a size
@@ -229,17 +248,91 @@ internal static class E2EChannel
                 }
             }
         }
-        using var file = new Windows.Storage.Streams.InMemoryRandomAccessStream();
-        var encoder = await Windows.Graphics.Imaging.BitmapEncoder.CreateAsync(Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId, file);
-        encoder.SetPixelData(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8, Windows.Graphics.Imaging.BitmapAlphaMode.Ignore, (uint)width, (uint)height, 96, 96, canvas);
-        if (!full) { encoder.BitmapTransform.ScaledWidth = (uint)(width / 2); encoder.BitmapTransform.ScaledHeight = (uint)(height / 2); }
-        encoder.BitmapTransform.InterpolationMode = Windows.Graphics.Imaging.BitmapInterpolationMode.Fant;
-        await encoder.FlushAsync();
-        var bytes = new byte[file.Size];
-        file.Seek(0);
-        using (var reader = new Windows.Storage.Streams.DataReader(file)) { await reader.LoadAsync((uint)file.Size); reader.ReadBytes(bytes); }
-        await File.WriteAllBytesAsync(path, bytes);
-        return "saved " + path;
+        return (canvas, width, height, scale);
+    }
+
+    /// <summary>
+    /// "contrast": the texts and icons with too little contrast to what is behind them, measured on what the window draws: 4.5
+    /// is asked of text, 3 of large text (24 px, or 18.66 px bold) and icons (WCAG 2). Of a disabled control nothing is asked.
+    /// With a menu or a dialog open, only what is in it is measured. The first line of the answer is how many were measured.
+    /// </summary>
+    private static async Task<string> Contrast()
+    {
+        if (await Draw() is not var (pixels, width, height, scale) || W?.Content is not UIElement root) return "error: no window";
+        var popups = VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot).Select(p => p.Child).OfType<FrameworkElement>().Where(c => c.ActualWidth > 0).ToList();
+        var parts = popups.Count > 0 ? popups.SelectMany(p => Descend(p, skipCollapsed: true)) : Descend(root, skipCollapsed: true);
+        // what lies under a toast (or its shadow) is not there to be read
+        Windows.Foundation.Rect Bounds(FrameworkElement x) => x.TransformToVisual(root).TransformBounds(new Windows.Foundation.Rect(0, 0, x.ActualWidth, x.ActualHeight));
+        var toasts = Descend(root).OfType<Border>().Where(b => AutomationProperties.GetLiveSetting(b) == AutomationLiveSetting.Polite).ToList();
+        var pale = new List<string>();
+        int measured = 0;
+        foreach (var part in parts)
+        {
+            FrameworkElement e;
+            Brush? brush;
+            string what;
+            double least;
+            if (part is TextBlock { Text.Length: > 0 } t)
+            {
+                bool glyph = t.Text.Length == 1 && t.Text[0] is >= '\uE000' and <= '\uF8FF';
+                (e, brush, what) = (t, t.Foreground, glyph ? $"icon U+{(int)t.Text[0]:X4}" : $"\u201c{(t.Text.Length > 24 ? t.Text[..24] + "…" : t.Text)}\u201d {t.FontSize:0.#} px");
+                least = glyph || t.FontSize >= 24 || t.FontSize >= 18.66 && t.FontWeight.Weight >= 700 ? 3 : 4.5;
+            }
+            else if (part is PathIcon icon) (e, brush, what, least) = (icon, Controls.Ui.Descendant<Microsoft.UI.Xaml.Shapes.Shape>(icon)?.Fill, "icon", 3);
+            else continue;
+            if (brush is not SolidColorBrush { Color: var c } solid) continue;
+
+            // where it is in the window, as far as the scrollers around it show it, and how opaque
+            var at = Bounds(e);
+            double whole = at.Height, opacity = c.A / 255.0 * solid.Opacity;
+            bool disabled = false, toast = false;
+            string of = "";
+            at.Intersect(new Windows.Foundation.Rect(0, 0, width / scale, height / scale));
+            for (DependencyObject? up = e; up is UIElement x && !at.IsEmpty; up = VisualTreeHelper.GetParent(up))
+            {
+                opacity *= x.Opacity;
+                if (x is Control { IsEnabled: false }) disabled = true;
+                if (of.Length == 0 && x is ButtonBase named) of = AutomationProperties.GetName(named);
+                if (x is Border b0 && toasts.Contains(b0)) toast = true;
+                if (x is ScrollContentPresenter view) at.Intersect(Bounds(view));
+            }
+            if (disabled || at.IsEmpty || at.Width < 4 || at.Height < whole / 2 || opacity < 0.05) continue;
+            if (!toast && toasts.Any(over => { var r = Bounds(over); return at.Right > r.Left - 24 && at.Left < r.Right + 24 && at.Bottom > r.Top - 24 && at.Top < r.Bottom + 24; })) continue;
+
+            // what is behind it: the colour most of the frame just around it has
+            var around = new Dictionary<int, (int Count, long R, long G, long B)>();
+            int left = Math.Max(0, (int)(at.Left * scale) - 2), right = Math.Min(width - 1, (int)(at.Right * scale) + 2), top = Math.Max(0, (int)(at.Top * scale) - 2), bottom = Math.Min(height - 1, (int)(at.Bottom * scale) + 2);
+            void Look(int px, int py)
+            {
+                int i = (py * width + px) * 4, key = pixels[i] >> 3 | pixels[i + 1] >> 3 << 5 | pixels[i + 2] >> 3 << 10;
+                var (n, r, g, b) = around.GetValueOrDefault(key);
+                around[key] = (n + 1, r + pixels[i + 2], g + pixels[i + 1], b + pixels[i]);
+            }
+            for (int px = left; px <= right; px++) { Look(px, top); Look(px, bottom); }
+            for (int py = top; py <= bottom; py++) { Look(left, py); Look(right, py); }
+            var (count, red, green, blue) = around.Values.MaxBy(x => x.Count);
+            var behind = new Rgb((byte)(red / count), (byte)(green / count), (byte)(blue / count));
+            var seen = Controls.Ui.ToRgb(c).Over(behind, opacity);
+            double contrast = seen.Contrast(behind);
+            measured++;
+            if (contrast < least) pale.Add(FormattableString.Invariant($"{contrast:0.00} of {least}: {what}{(of.Length > 0 ? $" in {of}" : "")}, #{seen.R:X2}{seen.G:X2}{seen.B:X2} on #{behind.R:X2}{behind.G:X2}{behind.B:X2} at {at.X:0},{at.Y:0}"));
+        }
+        return string.Join(Separator, pale.Prepend(measured.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+    }
+
+    private static byte[] _kept = [];
+
+    /// <summary>"drawing keep" keeps what the window draws now; "drawing compare" says how many of its pixels are of another
+    /// colour since (by more than the rounding of a text's edges): a page that changed its theme against one built in it.</summary>
+    private static async Task<string> Drawing(bool keep)
+    {
+        if (await Draw() is not var (pixels, _, _, _)) return "error: no window";
+        if (keep) { _kept = pixels; return "kept"; }
+        if (_kept.Length != pixels.Length) return "error: nothing of this size kept";
+        int changed = 0;
+        for (int i = 0; i < pixels.Length; i += 4)
+            if (Math.Abs(pixels[i] - _kept[i]) > 16 || Math.Abs(pixels[i + 1] - _kept[i + 1]) > 16 || Math.Abs(pixels[i + 2] - _kept[i + 2]) > 16) changed++;
+        return changed.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
     private static MainWindow? W => App.MainWindow;
@@ -298,6 +391,7 @@ internal static class E2EChannel
         return JsonSerializer.Serialize(new
         {
             syncContext = SynchronizationContext.Current?.GetType().Name, // UiSynchronizationContext, also after signing in again
+            theme = W?.Theme.ToString(), light = Controls.Brushes.IsLight, // the choice, and what is shown
             ready = W?.Ready == true, route = W?.Route, title = W?.Title, view = W?.CurrentView?.GetType().Name,
             track = m?.Queue.Current, trackTitle = m?.Current?.Title, state = m?.State.ToString(), error = m?.Error, position = m?.Position, duration = m?.Duration,
             engine = m?.Engine.State.ToString(), engineCore = m?.Engine.Core.ToString(), engineTrack = m?.Engine.CurrentId, engineNext = m?.Engine.NextId, enginePosition = m?.Engine.Position, engineDuration = m?.Engine.Duration, volume = m?.Engine.Volume, gainMultiplier = m?.Engine.GainMultiplier,
@@ -327,7 +421,7 @@ internal static class E2EChannel
     }
 
     /// <summary>Service actions for setting a scene: "play album al3 2", "seek 30", "pause", "resume", "next", "volume 0.5",
-    /// "order ShuffleTracks", "like t5 on", "replaygain Track", "refresh", "track t5" (JSON of one song).</summary>
+    /// "order ShuffleTracks", "like t5 on", "replaygain Track", "theme Light", "refresh", "track t5" (JSON of one song).</summary>
     private static string Do(string arg)
     {
         if (M is not { } m) return "error: not signed in";
@@ -372,6 +466,7 @@ internal static class E2EChannel
                 async void PlaySearch() { try { var r = await m.SearchAsync(query); m.Play(new PlayContext("search", query, $"搜索“{query}”"), r.Tracks); } catch (Exception ex) { Log.Write($"[e2e] playsearch: {ex.Message}"); } }
                 PlaySearch();
                 return "ok";
+            case "theme": W!.SetTheme(Enum.Parse<ThemeChoice>(Arg(1))); return "ok"; // without leaving the page for the settings
             case "refresh": _ = m.RefreshAsync(); return "ok";
             case "online": _ = m.GoOnlineAsync(); return "ok";
             case "track":
@@ -461,7 +556,7 @@ internal static class E2EChannel
         {
             switch (element)
             {
-                case TextBox box: box.Text = text; return "set: " + name;
+                case TextBox box: box.Text = text; box.SelectAll(); return "set: " + name;
                 case PasswordBox box: box.Password = text; return "set: " + name;
                 case RangeBase range: range.Value = double.Parse(text, System.Globalization.CultureInfo.InvariantCulture); return "set: " + name;
             }
@@ -540,7 +635,7 @@ internal static class E2EChannel
         return "resized";
     }
 
-    /// <summary>Every interactive control on screen: problems only (no name, a click area under 24×24, an icon-only button
+    /// <summary>Every interactive control on screen: problems only (no name, a click area under 28×28, an icon-only button
     /// without a tooltip), as "problem: what [type] at x,y".</summary>
     private static IEnumerable<string> Audit()
     {
@@ -553,7 +648,7 @@ internal static class E2EChannel
             var at = e.TransformToVisual(root).TransformPoint(new Windows.Foundation.Point(0, 0));
             string where = FormattableString.Invariant($"[{e.GetType().Name}] at {at.X:0},{at.Y:0}");
             if (name.Length == 0 && e is not (TextBox { Header: not null } or PasswordBox { Header: not null } or ComboBox { Header: not null })) yield return $"no name: {where}";
-            if (e.ActualWidth < 24 || e.ActualHeight < 24) yield return $"small ({e.ActualWidth:0}×{e.ActualHeight:0}): {name} {where}";
+            if (e.ActualWidth < Controls.SonusValues.Size.MinTarget || e.ActualHeight < Controls.SonusValues.Size.MinTarget) yield return $"small ({e.ActualWidth:0}×{e.ActualHeight:0}): {name} {where}";
             if (e is ButtonBase { Content: string glyph } && glyph.Length == 1 && glyph[0] >= '' && ToolTipService.GetToolTip(e) is null && name.Length == 0) yield return $"icon without tooltip: {where}";
         }
     }

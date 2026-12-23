@@ -11,12 +11,14 @@
 // server (the default) every check is as it always was; against another one the same behaviour is checked with what
 // that server has, and a check the server's library cannot give is reported as skipped, with the reason.
 // Usage: node tools/e2e/acceptance.mjs [--arch=x64|ARM64] [--no-build] [--only=signin,pages,playback,playlists,search,devices,connect,layout,offline,smtc,restart,updates,former,browser] [--exe=<path>]
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync, readFileSync, readdirSync, copyFileSync, existsSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { build, TestApp, instances, sleep, work, exeFor, credentialKept, forgetCredential, mediaSessions, formerCredentialKept, forgetFormerCredential, writeFormerCredential, writeCredential, testCredential, formerCredential } from './e2e.mjs';
 import { startTarget } from './target.mjs';
 import { startFakeGitHub } from './fake-github.mjs';
+import { load } from '../values/values.mjs';
 
 const args = process.argv.slice(2);
 const only = args.find(a => a.startsWith('--only='))?.slice(7).split(',');
@@ -145,6 +147,14 @@ const names = async () => app.names();
 const hasName = async n => (await names()).some(x => x.startsWith(`${n} [`));
 const shot = async name => app.shot(`acc-${name}`);
 const audit = async () => (await app.send('audit')).split('\u001e').filter(Boolean);
+// the colour an icon is drawn in, and the shared one it is to have in the theme that is on (docs/experience/values.json)
+const values = load().color;
+const iconIs = async (icon, value) => {
+  const is = (await app.send(`iconcolor ${icon}`)).toUpperCase(), want = `#FF${values[value][(await state()).light ? 'light' : 'dark'].color.slice(1)}`;
+  assert(is === want, `“${icon}”的图标是 ${is}，不是 ${value} ${want}`);
+};
+/** The texts and icons with too little contrast (4.5; large text and icons 3), measured on what the window drew. */
+const pale = async () => { const [n, ...found] = (await app.send('contrast', 30000)).split('\u001e'); assert(Number(n) > 20, `只量到 ${n} 处`); return found; };
 
 try {
   // ---------------------------------------------------------------- 1. first start and sign-in
@@ -197,11 +207,9 @@ try {
       assert(await hasName('快捷入口'), '没有快捷入口');
       await shot('home');
     });
-    await check('刚启动时图标就是该有的颜色：播放键是深色，其他按钮是灰色', async () => {
-      const color = async name => (await app.send(`iconcolor ${name}`)).toUpperCase();
-      assert((await color('播放')) === '#FF111416', `播放键图标是 ${await color('播放')}`);
-      for (const name of ['上一首', '下一首', '随机播放', '循环播放', '设置'])
-        assert((await color(name)) === '#FFA9B0B3', `${name} 图标是 ${await color(name)}`);
+    await check('刚启动时图标就是该有的颜色：播放键的图标和其他按钮的灰色，都是共用数值里的', async () => {
+      await iconIs('播放', 'onPlay');
+      for (const name of ['上一首', '下一首', '随机播放', '循环播放', '设置']) await iconIs(name, 'mutedOnWindow');
     });
     quiet(app);
   }
@@ -218,7 +226,7 @@ try {
     if (!others) skip('别人的歌单页', '服务器上没有别的用户的公开歌单，也没有第二个测试用户（users.other）');
     if (!cat.genre) skip('流派页', '服务器上的歌都没有流派');
     for (const [route, view, text] of pages) {
-      await check(`${route}：${view} 显示“${text}”，控件都有名称`, async () => {
+      await check(`${route}：${view} 显示“${text}”，控件都有名称，能点的地方都有 28 px`, async () => {
         await app.send(`nav ${route}`);
         await until(async () => (await state()).view === view, view);
         await sleep(900);
@@ -226,7 +234,7 @@ try {
         // a list fills the rows below the window in idle time (the x64 build under emulation takes over a second):
         // their buttons have no song, so no name, until then
         let problems = [];
-        await until(async () => (problems = (await audit()).filter(p => !p.startsWith('small'))).length === 0, 'every control named', 5000).catch(() => {});
+        await until(async () => (problems = await audit()).length === 0, 'every control named, and 28 px to click', 5000).catch(() => {});
         assert(problems.length === 0, problems.slice(0, 3).join(' | '));
         await shot(`page-${route.replace(/[:]/g, '-').replace(/-$/, '')}`);
       });
@@ -267,6 +275,37 @@ try {
       await shot('zoom-90');
       await app.invoke('100%'); await sleep(600);
       assert(Math.abs((await width()) - before) < 2, '没有复原');
+    });
+    await check('主题：没有选过时跟随 Windows；设置里选浅色、深色当场换，选的记在设置里', async () => {
+      const windows = execFileSync('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize', '/v', 'AppsUseLightTheme'], { encoding: 'utf8' }).includes('0x1');
+      const s = await state();
+      assert(s.theme === 'System' && s.light === windows, `${s.theme}，${s.light ? '浅色' : '深色'}；Windows 是${windows ? '浅色' : '深色'}`);
+      await app.send('nav settings'); await sleep(600);
+      for (const [label, theme, light, kept] of [['浅色', 'Light', true, 2], ['深色', 'Dark', false, 1], ['跟随系统', 'System', windows, 0]]) {
+        await app.invoke(`主题：${label}`); await sleep(500);
+        const now = await state();
+        assert(now.theme === theme && now.light === light, `选“${label}”后是 ${now.theme}，${now.light ? '浅色' : '深色'}`);
+        assert(JSON.parse(readFileSync(join(app.data, 'settings.json'), 'utf8')).Theme === kept, '设置文件里没有记下');
+        await iconIs('播放', 'onPlay'); await iconIs('下一首', 'mutedOnWindow'); await iconIs('设置', 'accentText');
+        const found = await pale();
+        assert(found.length === 0, found.slice(0, 3).join(' | '));
+        if (theme !== 'System') await shot(`theme-${theme.toLowerCase()}`);
+      }
+    });
+    await check('换主题时，已经打开的页面整页跟着变：和直接在那个主题里打开的一模一样，文字和图标的对比度都够', async () => {
+      for (const [from, to] of [['Dark', 'Light'], ['Light', 'Dark']]) {
+        for (const route of ['home', `album:${cat.browse.id}`, 'playlist:liked', `search:${cat.search.term}`]) {
+          await app.send(`do theme ${from}`); await app.send(`nav ${route}`); await sleep(1600);
+          await app.send(`do theme ${to}`); await sleep(500);
+          const found = await pale();
+          assert(found.length === 0, `${route}：${found.slice(0, 3).join(' | ')}`);
+          await app.send('drawing keep');
+          await app.send(`nav ${route}`); await sleep(1600);
+          const changed = Number(await app.send('drawing compare'));
+          assert(changed < 400, `${route}（${from} → ${to}）：有 ${changed} 个像素和重新打开的不同`);
+        }
+      }
+      await app.send('do theme System');
     });
     await check('窗口按钮能点：顶栏里可点的部分跟着按钮走，不盖住最小化、最大化、关闭（各种缩放下）', async () => {
       // "buttons 2394; passthrough 797,28,1088,72 1995,28,374,72; end 1995,28,374,72" (window pixels)
@@ -402,13 +441,13 @@ try {
       await until(async () => (await state()).track === pt[1], `previous ${pt[1]}`);
     });
     await check('随机与循环按钮切换播放顺序', async () => {
-      const color = async name => (await app.send(`iconcolor ${name}`)).toUpperCase();
+      const turns = async (icon, value) => { let wrong; await until(async () => { try { await iconIs(icon, value); return true; } catch (e) { wrong = e; return false; } }, '', 5000).catch(() => { throw wrong; }); };
       await app.invoke('随机播放');
       await until(async () => (await state()).order === 'ShuffleTracks', 'shuffle');
-      await until(async () => (await color('随机播放')) === '#FFF8B700', 'the shuffle icon in amber'); // on: the accent
+      await turns('随机播放', 'accentText'); // on: the accent
       await app.invoke('随机播放');
       await until(async () => (await state()).order === 'Default', 'shuffle off');
-      await until(async () => (await color('随机播放')) === '#FFA9B0B3', 'the shuffle icon grey again');
+      await turns('随机播放', 'mutedOnWindow');
       await app.invoke('循环播放'); await until(async () => (await state()).order === 'RepeatPlaylist', 'repeat all');
       await app.invoke('列表循环'); await until(async () => (await state()).order === 'RepeatTrack', 'repeat one');
       await app.invoke('单曲循环'); await until(async () => (await state()).order === 'Default', 'repeat off');
