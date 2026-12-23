@@ -27,5 +27,13 @@ public struct QueueMove: Sendable {
         self.snapshot = snapshot; ordered = remaining; self.keys = moved.map(\.id); self.manual = manual
     }
 
+    /// As it is on the wire: every entry in its new order.
+    init?(snapshot: [PlaybackQueueEntry], order: [String], keys: [String], manual: Bool) {
+        let rows = Dictionary(snapshot.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        ordered = order.compactMap { rows[$0] }
+        guard order.count == snapshot.count, ordered.count == order.count, Set(order).count == order.count, keys.allSatisfy({ rows[$0] != nil }) else { return nil }
+        self.snapshot = snapshot; self.keys = keys; self.manual = manual
+    }
+
     var arguments: [String: Any] { ["order": ordered.map(\.id), "keys": keys, "manual": manual] }
 }

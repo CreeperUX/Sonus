@@ -36,10 +36,10 @@ struct DesktopPage: View {
     @ViewState var naming: DesktopNaming?
     @ViewState var deleting: LibraryPlaylist?
     @ViewState var request: DesktopPlayRequest?
-    @ViewState var actionError: String?
 
     var liked: DesktopItem { .liked(count: extras.liked.count) }
-    var likedTracks: [Song] { index.tracks.filter { extras.liked.contains($0.id) } }
+    /// The latest first (rule L6).
+    var likedTracks: [Song] { store.likedSongs() }
     var playlists: [DesktopItem] { extras.playlists.map(DesktopItem.init) }
 
     private var backdropCover: String? {
@@ -55,7 +55,6 @@ struct DesktopPage: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
-                if let error = actionError ?? extras.errorMessage { SessionMessage(message: error) }
                 switch route {
                 case .home: home
                 case .search(let query): searchPage(query.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -102,22 +101,20 @@ struct DesktopPage: View {
             do {
                 let songs = try await extras.playlistSongs(request.playlistID, store: store)
                 try Task.checkCancellation()
-                if let first = songs.first { store.play(first, in: songs) }
-                else { actionError = "这个歌单还没有歌曲。" }
-            } catch { if !Task.isCancelled { actionError = error.localizedDescription } }
+                if songs.isEmpty { store.notices.say("这个歌单还是空的") } else { store.toggle(songs, from: request.context) }
+            } catch { if !Task.isCancelled { store.notices.say(error) } }
         }
     }
 
+    /// A card's play button, as its page's (rule P4).
     func play(_ item: DesktopItem) {
-        actionError = nil
         request = nil
         switch item.route {
-        case .playlist(let id): request = DesktopPlayRequest(playlistID: id)
-        case .liked: play(likedTracks)
-        default: play(item.tracks)
+        case .playlist(let id): request = DesktopPlayRequest(playlistID: id, context: item.context)
+        case .liked: store.toggle(likedTracks, from: item.context)
+        default: store.toggle(item.tracks, from: item.context)
         }
     }
-    func play(_ songs: [Song]) { if let first = songs.first { store.play(first, in: songs) } }
     func owns(_ list: LibraryPlaylist) -> Bool {
         guard let user = store.libraryAPI?.login.user, !user.isEmpty else { return false }
         return !list.readonly && list.owner == user
@@ -196,7 +193,7 @@ struct DesktopPage: View {
         let songs = index.tracks
         heading("歌曲", page: true)
         if songs.isEmpty { empty("媒体库还没有歌曲", "请先在服务器的媒体库中添加音乐。", symbol: "music.note") }
-        else { actions(songs); trackList(songs) }
+        else { actions(songs, from: .library); trackList(songs, from: .library) }
     }
     @ViewBuilder var playlistsPage: some View {
         HStack { heading("歌单", page: true); Spacer(); Button { naming = .create(nil) } label: { Label("新建歌单", systemImage: "plus") } }
@@ -219,7 +216,7 @@ private struct DesktopBackdrop: View {
     }
 }
 
-struct DesktopPlayRequest { let id = UUID(); let playlistID: String }
+struct DesktopPlayRequest { let id = UUID(); let playlistID: String; let context: PlaybackContext }
 
 enum DesktopNaming: Identifiable {
     case create(Song?), rename(LibraryPlaylist)

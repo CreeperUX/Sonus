@@ -83,10 +83,12 @@ private struct SessionView: View {
     var body: some View {
         Group {
             if restoring {
-                ProgressView("正在恢复登录…")
+                ProgressView("正在载入音乐库…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if store.signedIn {
                 DesktopPlayer(store: store)
+            } else if let reason = store.unreachable {
+                UnreachableView(store: store, reason: reason)
             } else {
                 LoginView(store: store)
             }
@@ -145,6 +147,24 @@ struct SessionMessage: View {
         .padding(10)
         .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// The sign-in is there, the server is not (rule W2).
+private struct UnreachableView: View {
+    @ObservedObject var store: MusicStore
+    let reason: String
+    var body: some View {
+        VStack(spacing: 14) {
+            SonusMark().frame(width: 56, height: 56)
+            Text("无法连接到音乐服务器").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            Text(verbatim: reason).foregroundStyle(Brand.muted).multilineTextAlignment(.center)
+            HStack {
+                Button("重试") { Task { await store.restore() } }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                Button("退出登录") { store.signOut() }
+            }.controlSize(.large).disabled(store.busy)
+            ProgressView().controlSize(.small).opacity(store.busy ? 1 : 0).accessibilityHidden(!store.busy)
+        }.padding(40).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -220,7 +240,11 @@ private struct LoginView: View {
             .padding(24).frame(maxWidth: .infinity).frame(minHeight: geo.size.height)
             }
         }
-        .onAppear { focus = server.isEmpty ? .server : .user }
+        .onAppear {
+            // A sign-in the server no longer takes is asked for again, not begun from nothing.
+            if server.isEmpty, let last = store.lastLogin { server = last.server; user = last.user }
+            focus = server.isEmpty ? .server : user.isEmpty ? .user : .password
+        }
         .onDisappear { authorizationTask?.cancel() }
     }
 
@@ -233,7 +257,7 @@ private struct LoginView: View {
                 let request = try await BrowserAuthorization.start(server: server)
                 try Task.checkCancellation(); flow = request; openURL(request.verificationURL)
                 let login = try await request.wait(); try await store.finishAuthorization(login)
-            } catch { if !Task.isCancelled { store.message = error.localizedDescription } }
+            } catch { if !Task.isCancelled { store.message = MusicStore.signInFailure(error, server: server) } }
         }
     }
 

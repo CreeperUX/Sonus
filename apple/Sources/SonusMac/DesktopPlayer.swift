@@ -16,10 +16,10 @@ struct DesktopPlayer: View {
     let store: MusicStore
     @StateObject private var covers = CoverCache()
     @StateObject private var extras = LibraryExtras()
+    @StateObject private var now = DesktopNowPlaying()
     // Subscribe only to shell inputs. Playback position changes twice a second and
     // must not invalidate the content tree, especially while showing search results.
     @ViewState private var songs: [Song] = []
-    @ViewState private var message: String?
     @ViewState private var catalog = DesktopShellCatalog.empty
     @ViewState private var history = DesktopShellHistory()
     @ViewState private var query = ""
@@ -54,7 +54,6 @@ struct DesktopPlayer: View {
                     }
                     .frame(width: rail ? 80 : 300).shellPanel()
                     VStack(spacing: 0) {
-                        if let message { SessionMessage(message: message).padding(8) }
                         if history.route == .settings {
                             DesktopSettings(store: store)
                         } else {
@@ -67,6 +66,7 @@ struct DesktopPlayer: View {
                     }
                 }
                 .padding(.horizontal, 8)
+                .overlay(alignment: .bottom) { NoticesView(notices: store.notices) }
                 RemotePlaybackBanner(store: store) { show(.devices, docked: docked) }
                 TransportBar(store: store, showDevices: { show(.devices, docked: docked) },
                              showQueue: { show(.queue, docked: docked) }, showNow: { show(.now, docked: docked) })
@@ -76,16 +76,17 @@ struct DesktopPlayer: View {
         }
         .frame(minWidth: 640)
         .background(Brand.window).foregroundStyle(Brand.text).tint(Brand.accentText)
-        .environmentObject(covers).environmentObject(extras)
+        .environmentObject(covers).environmentObject(extras).environmentObject(now)
         .background { shortcuts }
-        .onAppear { query = history.route.searchTerm ?? "" }
+        .onAppear { query = history.route.searchTerm ?? ""; now.watch(store) }
         .onChange(of: scenePhase) { old, new in
             if old == .active { lastActive = Date() }
-            if new == .active && Date().timeIntervalSince(lastActive) >= 60 { refresh() }
+            // Back in front after a minute (rule L1): what changed elsewhere, without reading the whole library for it.
+            guard new == .active && Date().timeIntervalSince(lastActive) >= 60 else { return }
+            Task { await store.refreshIfChanged(); await extras.refresh(store: store, quietly: true) }
         }
         .task { await extras.refresh(store: store) }
         .onReceive(store.$songs) { songs = $0 }
-        .onReceive(store.$message) { message = $0 }
         .task(id: songs) { [songs] in
             let next = await DesktopShellWorker.shared.catalog(songs: songs)
             if !Task.isCancelled { catalog = next }

@@ -1,17 +1,38 @@
 import AVFoundation
 import Foundation
 
+/// Why a song stopped before its end, as far as it changes what to do about it (rule T9).
+enum AudioFailure: Equatable {
+    case song, network, output
+
+    /// The system's players hide the reason under one or two more general ones.
+    static func reason(of error: Error?) -> Self {
+        var next = error as NSError?
+        for _ in 0..<5 {
+            guard let error = next else { break }
+            if error.domain == NSURLErrorDomain, unreachable.contains(error.code) { return .network }
+            // deviceWasDisconnected, deviceNotConnected, deviceInUseByAnotherApplication, mediaServicesWereReset
+            if error.domain == AVFoundationErrorDomain, [-11808, -11814, -11815, -11819].contains(error.code) { return .output }
+            next = error.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return .song
+    }
+    private static let unreachable: Set<Int> = [NSURLErrorTimedOut, NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost,
+        NSURLErrorNetworkConnectionLost, NSURLErrorDNSLookupFailed, NSURLErrorNotConnectedToInternet, NSURLErrorSecureConnectionFailed,
+        NSURLErrorInternationalRoamingOff, NSURLErrorDataNotAllowed]
+}
+
 /// Audio is local. A queue occurrence (Slot), song ID and Connect session key are deliberately distinct.
 @MainActor final class AudioOutput {
     @MainActor private final class Slot {
-        let url: URL, id: String, etag: String?, offset: Double, item: AVPlayerItem, gain: AudioGainControl
+        let serial: Int, url: URL, id: String, etag: String?, offset: Double, item: AVPlayerItem, gain: AudioGainControl
         var key: String?, target: Double?, seekID = 0
         var prepared = false, inserted = false, readyNotified = false
-        var terminal: Bool?
+        var terminal: Bool?, reason = AudioFailure.song
         var setup: Task<Void, Never>?, observation: NSKeyValueObservation?, stallObserver: NSObjectProtocol?
         var endObservers = [NSObjectProtocol](), seekEpoch = 0
-        init(url: URL, id: String, key: String?, etag: String?, offset: Double, item: AVPlayerItem, gain: Double) {
-            self.url = url; self.id = id; self.key = key; self.etag = etag; self.offset = offset
+        init(serial: Int, url: URL, id: String, key: String?, etag: String?, offset: Double, item: AVPlayerItem, gain: Double) {
+            self.serial = serial; self.url = url; self.id = id; self.key = key; self.etag = etag; self.offset = offset
             self.item = item; self.gain = AudioGainControl(gain)
         }
         func cancel() {
@@ -35,6 +56,7 @@ import Foundation
     private var currentObservation: NSKeyValueObservation?
     init(player: AVQueuePlayer? = nil) { self.player = player ?? AVQueuePlayer(); watchCurrentItem() }
     private var active: Slot?, next: Slot?
+    private var serial = 0
     private func watchCurrentItem() {
         // Item readiness and native queue advancement are independent notifications. Either may arrive first.
         currentObservation = player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
@@ -49,10 +71,19 @@ import Foundation
     var onReady: () -> Void = {}, onSeek: () -> Void = {}, onStall: () -> Void = {}
     var onFinish: (Bool) -> Void = { _ in }
     private(set) var finishedKey: String?, finishedPosition: Double = 0
+    private(set) var finishedSource: Int?
+    /// Why it ended before its end.
+    private(set) var finishedReason = AudioFailure.song
     private(set) var wantsPlayback = false
     var key: String? { active?.key }
     var position: Double { active?.position ?? next?.position ?? 0 }
+    /// A next song that can go on by itself is there, or sounds already.
+    var hasNext: Bool { next.map { $0.prepared && $0.terminal != false } ?? false }
     var isAudible: Bool { player.timeControlStatus == .playing }
+    /// What is, or was last, at the player, told apart from any other load of the same song (HeardPlays).
+    var source: Int? { (active ?? next)?.serial }
+    /// The length of what plays, by the file; nil: not known.
+    var duration: Double? { active.flatMap { let d = $0.item.duration.seconds; return d.isFinite && d > 0 ? $0.offset + d : nil } }
     #if os(macOS)
     var outputDeviceUID: String? {
         get { player.audioOutputDeviceUniqueID }
@@ -112,6 +143,9 @@ import Foundation
         return true
     }
 
+    /// The session has an entry of its own for what plays already.
+    func rename(_ key: String) { active?.key = key }
+
     func setGain(_ gain: Double) { active?.gain.set(gain) }
     func setPlaying(_ play: Bool) {
         guard let a = active else { if !play { wantsPlayback = false; player.pause() }; return }
@@ -129,7 +163,7 @@ import Foundation
     func clear() {
         let old = [active, next]; active = nil; next = nil; wantsPlayback = false
         player.pause(); player.removeAllItems(); old.forEach { $0?.cancel() }
-        finishedKey = nil; finishedPosition = 0
+        finishedKey = nil; finishedPosition = 0; finishedReason = .song
     }
 
     private func discardNext() {
@@ -141,11 +175,12 @@ import Foundation
 
     private func makeSlot(_ url: URL, id: String, key: String?, etag: String?, offset: Double, gain: Double) -> Slot {
         let item = AVPlayerItem(asset: assetFactory(url, etag))
-        let s = Slot(url: url, id: id, key: key, etag: etag, offset: offset, item: item, gain: gain)
+        serial += 1
+        let s = Slot(serial: serial, url: url, id: id, key: key, etag: etag, offset: offset, item: item, gain: gain)
         s.observation = item.observe(\.status, options: [.new]) { [weak self, weak s] _, _ in
             Task { @MainActor in
                 guard let self, let s else { return }
-                if s.item.status == .failed { self.terminal(s, false) } else { self.checkReady(s) }
+                if s.item.status == .failed { self.terminal(s, false, s.item.error) } else { self.checkReady(s) }
             }
         }
         observeEnd(s)
@@ -163,9 +198,10 @@ import Foundation
         s.seekEpoch += 1; let epoch = s.seekEpoch
         s.endObservers.forEach(NotificationCenter.default.removeObserver)
         s.endObservers = [(AVPlayerItem.didPlayToEndTimeNotification, true), (AVPlayerItem.failedToPlayToEndTimeNotification, false)].map { name, ended in
-            NotificationCenter.default.addObserver(forName: name, object: s.item, queue: nil) { [weak self, weak s] _ in
+            NotificationCenter.default.addObserver(forName: name, object: s.item, queue: nil) { [weak self, weak s] note in
+                let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
                 Task { @MainActor in
-                    guard let s, s.seekEpoch == epoch else { return }; self?.terminal(s, ended)
+                    guard let s, s.seekEpoch == epoch else { return }; self?.terminal(s, ended, error)
                 }
             }
         }
@@ -182,7 +218,7 @@ import Foundation
                 guard !Task.isCancelled, let self, self.active === s || self.next === s else { return }
                 s.item.audioMix = try AudioGainTap.mix(track: track, control: s.gain, probe: self.pcmProbe?(s.url))
                 s.prepared = true; self.enqueuePrepared()
-            } catch { if !Task.isCancelled { self?.terminal(s, false) } }
+            } catch { if !Task.isCancelled { self?.terminal(s, false, error) } }
         }
     }
 
@@ -221,9 +257,10 @@ import Foundation
         }
     }
 
-    private func terminal(_ s: Slot, _ ended: Bool) {
+    private func terminal(_ s: Slot, _ ended: Bool, _ error: Error? = nil) {
         guard (s === active || s === next), s.terminal == nil else { return }
         s.terminal = ended
+        if !ended { s.reason = .reason(of: error) }
         if s === active { finish(s, ended) }
         else {
             if active == nil { wantsPlayback = false }
@@ -235,7 +272,7 @@ import Foundation
         guard active === s else { return }
         let duration = s.item.duration.seconds
         finishedPosition = ended && duration.isFinite ? s.offset + duration : s.position
-        finishedKey = s.key; active = nil
+        finishedKey = s.key; finishedSource = s.serial; finishedReason = s.reason; active = nil
         // Don't cancel the outgoing asset during AVFoundation's native handoff. Its observers are weak.
         if !ended { player.pause(); discardNext(); player.removeAllItems() }
         if next == nil || next?.terminal != nil { wantsPlayback = false }

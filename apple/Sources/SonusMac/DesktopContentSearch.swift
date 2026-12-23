@@ -93,6 +93,7 @@ extension DesktopPage {
     }
 
     @ViewBuilder fileprivate func searchSections(_ query: String, _ results: DesktopSearchResults) -> some View {
+            let context = PlaybackContext(kind: "search", id: query, label: "搜索“\(query)”")
             if results.count == 0 {
                 heading("搜索", page: true)
                 empty("没有找到“\(query)”", "换个关键词，或检查拼写。", symbol: "magnifyingglass")
@@ -100,7 +101,7 @@ extension DesktopPage {
                 Text("找到 \(results.count) 项").foregroundStyle(Brand.muted)
                 chips(results.categories)
                 switch results.categories.contains(filter) ? filter : "全部" {
-                case "歌曲": heading("歌曲"); trackList(results.songs)
+                case "歌曲": heading("歌曲"); trackList(results.songs, from: context)
                 case "艺人": heading("艺人"); grid(results.artists)
                 case "专辑": heading("专辑"); grid(results.albums)
                 case "歌单": heading("歌单"); grid(results.playlists)
@@ -108,12 +109,12 @@ extension DesktopPage {
                     let layout = width >= 660 && !results.songs.isEmpty ? AnyLayout(HStackLayout(alignment: .top, spacing: 18)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 18))
                     layout {
                         if let best = results.best {
-                            VStack(alignment: .leading, spacing: 10) { heading("最佳结果"); bestCard(best, songs: results.songs) }
+                            VStack(alignment: .leading, spacing: 10) { heading("最佳结果"); bestCard(best, songs: results.songs, from: context) }
                                 .frame(maxWidth: width >= 660 && !results.songs.isEmpty ? min(340, width * 0.39) : .infinity, alignment: .leading)
                         }
                         if !results.songs.isEmpty {
                             VStack(alignment: .leading, spacing: 10) {
-                                heading("歌曲"); trackList(results.songs, limit: 4, compact: true)
+                                heading("歌曲"); trackList(results.songs, from: context, limit: 4, compact: true)
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
@@ -122,15 +123,16 @@ extension DesktopPage {
             }
     }
 
-    private func bestCard(_ best: DesktopSearchResults.Best, songs: [Song]) -> some View {
-        let title: String, caption: String, canPlay: Bool, open: () -> Void, start: () -> Void
+    private func bestCard(_ best: DesktopSearchResults.Best, songs: [Song], from search: PlaybackContext) -> some View {
+        let title: String, caption: String, canPlay: Bool, open: () -> Void, start: () -> Void, context: PlaybackContext?
         switch best {
         case .item(let item):
             title = item.title; caption = item.kind == "专辑" ? "专辑 · " + item.subtitle : item.kind
-            canPlay = item.count > 0; open = { navigate(item.route) }; start = { play(item) }
+            context = item.context; canPlay = item.count > 0; open = { navigate(item.route) }; start = { play(item) }
         case .song(let song):
             title = song.title; caption = song.artist.isEmpty ? "歌曲" : "歌曲 · " + song.artist
-            canPlay = true; open = { store.play(song, in: songs) }; start = open
+            context = nil; canPlay = true
+            open = { store.play(songs, from: search, at: songs.firstIndex { $0.id == song.id }) }; start = open
         }
         return ZStack(alignment: .bottomTrailing) {
             Button(action: open) {
@@ -146,7 +148,7 @@ extension DesktopPage {
                 }.padding(16).padding(.trailing, 34).frame(maxWidth: .infinity, minHeight: 180, alignment: .leading)
                     .contentShape(Rectangle())
             }.buttonStyle(.plain)
-            if canPlay { DesktopPlayDisc(name: title, side: 37, play: start).padding(12) }
+            if canPlay { DesktopPlayDisc(name: title, side: 37, context: context, play: start).padding(12) }
         }.background(Brand.raised, in: RoundedRectangle(cornerRadius: 8))
     }
 }

@@ -10,7 +10,7 @@ extension DemoPlaybackTests {
         let extras = LibraryExtras(); await extras.refresh(store: store)
         let track = try #require(store.songs.first { !extras.liked.contains($0.id) })
         await extras.toggleLike(track, store: store)
-        #expect(try await other.likedIDs().contains(track.id))
+        #expect(try await other.likes()[track.id] != nil)
         await extras.createPlaylist(name: "双端验收", song: track, store: store)
         let list = try #require(try await other.playlists().first { $0.name == "双端验收" })
         await extras.addToPlaylist(list.id, song: track, store: store)

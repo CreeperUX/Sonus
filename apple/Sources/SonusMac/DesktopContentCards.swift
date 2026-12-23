@@ -29,6 +29,17 @@ struct DesktopItem: Identifiable {
     static func liked(count: Int) -> Self {
         Self(route: .liked, title: "我喜欢的音乐", subtitle: "\(count) 首歌曲", coverID: nil, tracks: [], count: count)
     }
+    /// What its songs come from, as the other clients name it.
+    var context: PlaybackContext {
+        switch route {
+        case .album(.server(let id)): return PlaybackContext(kind: "album", id: id, label: title)
+        case .album(.metadata(let album, let artist)): return PlaybackContext(kind: "album", id: album + "\n" + artist, label: title)
+        case .artist(let id): return PlaybackContext(kind: "artist", id: id, label: title)
+        case .playlist(let id): return PlaybackContext(kind: "playlist", id: id, label: title)
+        case .liked: return .liked
+        default: return .library
+        }
+    }
     var artist: Bool { if case .artist = route { return true }; return false }
     var symbol: String {
         switch route { case .artist: return "person.fill"; case .playlist: return "music.note.list"; default: return "opticaldisc" }
@@ -53,15 +64,20 @@ struct DesktopArtwork: View {
     }
 }
 
+/// A page's or a card's play button: what plays already pauses and goes on (rule P4).
 struct DesktopPlayDisc: View {
     let name: String
     var side: CGFloat = 34
+    var context: PlaybackContext? = nil
     let play: () -> Void
+    @EnvironmentObject private var now: DesktopNowPlaying
     var body: some View {
+        let playing = now.playing && context?.isSame(as: now.context) == true
+        let label = (playing ? "暂停 " : "播放 ") + name
         Button(action: play) {
-            Image(systemName: "play.fill").font(.system(size: side * 0.39, weight: .semibold)).offset(x: 1)
+            Image(systemName: playing ? "pause.fill" : "play.fill").font(.system(size: side * 0.39, weight: .semibold)).offset(x: playing ? 0 : 1)
                 .frame(width: side, height: side).foregroundStyle(Brand.onPlayButton).background(Brand.playButton, in: Circle())
-        }.buttonStyle(.plain).help("播放 \(name)").accessibilityLabel(Text("播放 \(name)"))
+        }.buttonStyle(.plain).help(label).accessibilityLabel(Text(verbatim: label))
     }
 }
 
@@ -80,7 +96,7 @@ struct DesktopSleeveCard: View {
                     .buttonStyle(.plain).focused($focused)
                     .accessibilityLabel(Text("打开\(item.kind)：\(item.title)"))
                 if item.count > 0 {
-                    DesktopPlayDisc(name: item.title, play: play).focused($playFocused).padding(6)
+                    DesktopPlayDisc(name: item.title, context: item.context, play: play).focused($playFocused).padding(6)
                         .opacity(hovered || focused || playFocused ? 1 : 0)
                         .allowsHitTesting(hovered || focused || playFocused)
                 }
@@ -114,7 +130,7 @@ private struct DesktopQuickTile: View {
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).focused($focus, equals: .open).accessibilityLabel(Text("打开\(item.title)"))
             if item.count > 0 {
-                DesktopPlayDisc(name: item.title, side: 29, play: play).focused($focus, equals: .play).padding(.horizontal, 8)
+                DesktopPlayDisc(name: item.title, side: 29, context: item.context, play: play).focused($focus, equals: .play).padding(.horizontal, 8)
                     .opacity(hovered || focus != nil ? 1 : 0).allowsHitTesting(hovered || focus != nil)
             }
         }.background(hovered || focus != nil ? Brand.text.opacity(0.16) : Brand.text.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))

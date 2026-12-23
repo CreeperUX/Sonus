@@ -140,7 +140,6 @@ struct DesktopShellLibrary: View {
                     let existing = Set(extras.playlists.map(\.id))
                     await extras.createPlaylist(name: name, store: store)
                     if let added = extras.playlists.first(where: { $0.name == name && !existing.contains($0.id) }) { navigate(.playlist(added.id)) }
-                    else if let reason = extras.errorMessage { store.message = reason }
                 }
             }.disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }

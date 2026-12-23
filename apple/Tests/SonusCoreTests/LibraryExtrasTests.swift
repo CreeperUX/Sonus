@@ -72,9 +72,10 @@ struct LibraryExtrasTests {
         #expect(last.bitDepth == nil && last.played == nil && last.genre == nil && last.samplingRate == 44100)
         #expect(try await extras.lyrics(for: first, store: store) == [.init(seconds: 0, text: "起"), .init(seconds: 1.25, text: "落")])
 
-        async let one: Void = extras.toggleLike(first, store: store)
-        async let two: Void = extras.toggleLike(first, store: store)
-        _ = await (one, two)
+        // A like shows at once; a change of mind meanwhile is sent after it (rule L6).
+        let one = Task { await extras.toggleLike(first, store: store) }
+        while extras.liked.contains(first.id) { await Task.yield() }
+        await extras.toggleLike(first, store: store); await one.value
         #expect(extras.liked == ["t+1"])
         await extras.createPlaylist(name: " 新 + & 曲 ", store: store)
         await extras.addToPlaylist("p", song: first, store: store)
@@ -84,7 +85,7 @@ struct LibraryExtrasTests {
         #expect(await fixture.writes == [["unstar", "id=t+1"], ["star", "id=t+1"], ["createPlaylist", "name=新 + & 曲"],
             ["updatePlaylist", "playlistId=p", "songIdToAdd=t+1"], ["updatePlaylist", "playlistId=p", "name=New"],
             ["updatePlaylist", "playlistId=p", "songIndexToRemove=1"], ["deletePlaylist", "id=p"]])
-        #expect(extras.errorMessage == nil)
+        #expect(store.notices.shown.isEmpty)
     }
 
     @Test(arguments: [true, false]) func legacyLyricsAndPlainServerWrites(advertisesLyrics: Bool) async throws {
@@ -122,9 +123,10 @@ struct LibraryExtrasTests {
             }
         }
         let store = try await store(client), extras = LibraryExtras(); defer { store.close() }
+        await extras.refresh(store: store)
         await extras.toggleLike(Song(id: "t", title: "T"), store: store)
         #expect(extras.liked == ["t"])
-        #expect(extras.errorMessage == APIError.subsonic(50).localizedDescription)
+        #expect(store.notices.shown.map(\.text) == [APIError.subsonic(50).localizedDescription])
     }
 
     @Test func apiKeyDoesNotMixAuthenticationMechanisms() throws {
@@ -159,6 +161,6 @@ struct LibraryExtrasTests {
         await #expect(throws: CancellationError.self) { try await read.value }
         await edit.value
         #expect(extras.playlists.map(\.id) == ["p"] && extras.liked == ["t+1"])
-        #expect(extras.errorMessage == nil); #expect(await fixture.writes.isEmpty)
+        #expect(store.notices.shown.isEmpty); #expect(await fixture.writes.isEmpty)
     }
 }

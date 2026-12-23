@@ -16,6 +16,10 @@ enum Brand {
     static let raised = adaptive(0x20272C, 0xECE7DF), muted = adaptive(0xA9B0B3, 0x5C6265)
     static let text = adaptive(0xF4F1EB, 0x111416), accentText = adaptive(0xF8B700, 0x6C4C00)
     static let accent = adaptive(0xF8B700, 0xF8B700), playButton = text, onPlayButton = adaptive(0x111416, 0xF8F6F1)
+    static let toast = adaptive(0x1B2227, 0xFFFFFF)
+    static let good = adaptive(0x80AB9E, 0x326D5D), warn = adaptive(0xD9A441, 0x805B00)
+    static let bad = adaptive(0xC1877C, 0x944E46), info = adaptive(0x6497A7, 0x406878)
+    static let line = text.opacity(0.14)
     static let gold = Color(nsColor: color(0xFFCE3D)), amber = Color(nsColor: color(0xE69900))
     static let graphite = Color(nsColor: color(0x293338)), ink = Color(nsColor: color(0x111416))
 }

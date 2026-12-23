@@ -72,20 +72,19 @@ struct StructuredLyrics: Decodable {
 /// Server state for library views, independent of the playback queue. Never key by a bare song/playlist ID across logins.
 @MainActor public final class LibraryExtras: ObservableObject {
     @Published public private(set) var playlists: [LibraryPlaylist] = []
+    /// The liked songs, as the store has them (Likes.swift).
     @Published public private(set) var liked: Set<String> = []
-    @Published public var errorMessage: String?
 
     private weak var store: MusicStore?
-    private var loginChanges: AnyCancellable?
+    private var loginChanges: AnyCancellable?, likeChanges: AnyCancellable?
     private var sessionID: UUID?
-    private var loadedLikes = false
-    private var tail: Task<Void, Never>?, jobs: [UUID: Task<Void, Never>] = [:]
+    private var tail: Task<Bool, Never>?, jobs: [UUID: Task<Bool, Never>] = [:]
 
     public init() {}
 
     private func reset() {
         for job in jobs.values { job.cancel() }; jobs.removeAll(); tail = nil
-        sessionID = nil; loadedLikes = false; playlists = []; liked = []; errorMessage = nil
+        sessionID = nil; playlists = []
     }
 
     private func bind(_ store: MusicStore) -> SubsonicAPI? {
@@ -93,18 +92,21 @@ struct StructuredLyrics: Decodable {
             loginChanges?.cancel(); reset(); self.store = store
             loginChanges = store.$signedIn.sink { [weak self, weak store] signedIn in
                 guard let self, let store else { return }
-                self.select(signedIn ? store.libraryAPI : nil, songs: store.songs)
+                self.select(signedIn ? store.libraryAPI : nil)
+            }
+            likeChanges = store.$likes.sink { [weak self] likes in
+                let liked = Set(likes.keys)
+                if let self, self.liked != liked { self.liked = liked }
             }
         }
         let api = store.libraryAPI
-        select(api, songs: store.songs)
+        select(api)
         return api
     }
 
-    private func select(_ api: SubsonicAPI?, songs: [Song]) {
+    private func select(_ api: SubsonicAPI?) {
         guard api?.sessionID != sessionID else { return }
         reset(); sessionID = api?.sessionID
-        if api != nil { liked = Set(songs.filter { $0.starred != nil }.map(\.id)) }
     }
 
     private func check(_ api: SubsonicAPI) throws {
@@ -112,48 +114,44 @@ struct StructuredLyrics: Decodable {
         guard sessionID == api.sessionID, store?.libraryAPI?.sessionID == api.sessionID else { throw CancellationError() }
     }
 
-    // Serialize writes and refreshes in initiation order. Two quick toggles must not both send `star`,
-    // and a slow pre-write refresh must not overwrite a newer successful edit.
-    private func perform(_ store: MusicStore, _ action: @escaping @MainActor (SubsonicAPI) async throws -> Void) async {
-        guard !Task.isCancelled, let api = bind(store) else { return }
+    // Serialize writes and refreshes in initiation order: a slow pre-write refresh must not overwrite a newer successful edit.
+    /// True: it was done. What went wrong is said here, unless nobody asked for it.
+    @discardableResult private func perform(_ store: MusicStore, quietly: Bool = false,
+                                            _ action: @escaping @MainActor (SubsonicAPI) async throws -> Void) async -> Bool {
+        guard !Task.isCancelled, let api = bind(store) else { return false }
         let prior = tail, id = UUID()
-        let task = Task {
-            await prior?.value
-            do {
-                try check(api); errorMessage = nil; try await action(api)
-            } catch {
-                if (try? check(api)) != nil { errorMessage = error.localizedDescription }
+        let task = Task { () -> Bool in
+            _ = await prior?.value
+            defer {
+                jobs[id] = nil
+                if jobs.isEmpty { tail = nil }
             }
-            jobs[id] = nil
-            if jobs.isEmpty { tail = nil }
+            do {
+                try check(api); try await action(api); return true
+            } catch {
+                if !quietly, (try? check(api)) != nil { store.notices.say(error) }
+                return false
+            }
         }
         tail = task; jobs[id] = task
-        await task.value
+        return await task.value
     }
 
-    private func loadLikes(_ api: SubsonicAPI) async throws {
-        let ids = try await api.likedIDs(); try check(api); liked = ids; loadedLikes = true
-    }
     private func loadPlaylists(_ api: SubsonicAPI) async throws {
         let lists = try await api.playlists(); try check(api); playlists = lists
     }
 
-    public func refresh(store: MusicStore) async {
-        await perform(store) { api in
-            do { try await self.loadPlaylists(api) }
-            catch { try self.check(api); self.errorMessage = error.localizedDescription }
-            try self.check(api); try await self.loadLikes(api)
+    /// The playlists, and what the user liked and played on other devices.
+    public func refresh(store: MusicStore, quietly: Bool = false) async {
+        await perform(store, quietly: quietly) { api in
+            try await self.loadPlaylists(api)
+            try await store.refreshMarks()
         }
     }
 
     public func toggleLike(_ song: Song, store: MusicStore) async {
-        await perform(store) { api in
-            if !self.loadedLikes { try await self.loadLikes(api) }
-            let remove = self.liked.contains(song.id)
-            try await api.write(remove ? .unstar : .star, [("id", song.id)])
-            try self.check(api)
-            if remove { self.liked.remove(song.id) } else { self.liked.insert(song.id) }
-        }
+        guard bind(store) != nil else { return }
+        await store.setLiked(song, store.likes[song.id] == nil)
     }
 
     private func read<T>(_ store: MusicStore, _ action: (SubsonicAPI) async throws -> T) async throws -> T {
