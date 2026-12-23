@@ -121,7 +121,7 @@
     { "name": "getAlbumList2 far past the end", "method": "getAlbumList2", "params": { "type": "newest", "size": 5, "offset": 100000 } },
     { "name": "getAlbumList2 a negative offset (none)", "method": "getAlbumList2", "params": { "type": "alphabeticalByName", "size": 3, "offset": -2 } },
     { "name": "getAlbumList2 an offset that is not a number (none)", "method": "getAlbumList2", "params": { "type": "alphabeticalByName", "size": 3, "offset": "x" } },
-    { "name": "getAlbumList2 an offset without a size limit: Navidrome's error", "method": "getAlbumList2", "params": { "type": "alphabeticalByName", "size": 0, "offset": 2 }, "navidrome": "Navidrome's query fails (OFFSET without LIMIT), and its answer says so" },
+    { "name": "getAlbumList2 an offset without a size limit: Navidrome's error", "method": "getAlbumList2", "params": { "type": "alphabeticalByName", "size": 0, "offset": 2 }, "navidrome": "Navidrome's query fails (OFFSET without LIMIT), and its answer says so", "off": "words for a failure" },
     { "name": "getAlbumList2 paged", "method": "getAlbumList2", "params": { "type": "{{$}}", "size": 2, "offset": 1 }, "for": ["newest", "alphabeticalByArtist", "starred", "frequent", "recent", "highest"] },
     { "name": "getAlbumList2 (form post)", "method": "getAlbumList2", "post": true, "params": { "type": "newest", "size": 4, "offset": 2 } },
     { "name": "getAlbumList2.view", "method": "getAlbumList2.view", "params": { "type": "alphabeticalByName", "size": 2 } },
@@ -138,7 +138,7 @@
     { "name": "getAlbumList2 as a user who starred, rated and played nothing", "method": "getAlbumList2", "auth": { "user": "secure", "as": "apiKey" }, "params": { "type": "{{$}}", "size": 50 }, "for": ["newest", "starred", "frequent", "recent", "highest"] },
     { "name": "getAlbumList2 for a legacy client", "method": "getAlbumList2", "params": { "type": "alphabeticalByName", "size": 3, "c": "DSub" } },
     { "name": "getAlbumList2 of a music folder: Navidrome's", "method": "getAlbumList2", "params": { "type": "alphabeticalByName", "size": 3, "musicFolderId": 1 }, "navidrome": "musicFolderId is not something Sonus clients send" },
-    { "name": "getAlbumList2 of a music folder that is not there: Navidrome's", "method": "getAlbumList2", "params": { "type": "alphabeticalByName", "musicFolderId": 99 }, "navidrome": "musicFolderId is not something Sonus clients send" },
+    { "name": "getAlbumList2 of a music folder that is not there: Navidrome's", "method": "getAlbumList2", "params": { "type": "alphabeticalByName", "musicFolderId": 99 }, "navidrome": "musicFolderId is not something Sonus clients send", "off": "one music folder" },
     { "name": "getAlbumList2 without a type, of a music folder (the type comes first)", "method": "getAlbumList2", "params": { "musicFolderId": 99 } },
     { "name": "getAlbumList2 in XML: Navidrome's", "method": "getAlbumList2", "params": { "type": "newest", "size": 2, "f": "xml" }, "headers": { "Accept-Encoding": "identity" }, "off": "JSON only" },
 

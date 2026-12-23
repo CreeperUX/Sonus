@@ -68,6 +68,7 @@ function navidrome(req, res) {
     case '/rest/getSong': return answer({ song: { id: q.get('id') }, xml: '<song id="x"></song>' });
     case '/rest/getStarred2': return answer({ starred2: { artist: [{ id: 'a', artistImageUrl: 'http://x/share/img/y' }] } });
     case '/rest/stream':
+      if (q.has('format')) return answer({ error: { code: 0, message: 'Internal Server Error: ffmpeg: /music/a song.flac' } });
       if (req.headers.range) return res.writeHead(206, { 'Content-Type': 'multipart/byteranges; boundary=random' }).end('--random');
       return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(FILE);
     case '/api/song': return res.writeHead(401, { 'Content-Type': 'application/json' }).end('{"error":"Not authenticated"}');
@@ -76,13 +77,15 @@ function navidrome(req, res) {
 }
 function sonus(req, res) {
   const { pathname, searchParams: q } = new URL(req.url, 'http://x'), answer = members => subsonic(res, q, SONUS, members);
-  if (pathname.startsWith('/rest/') && q.get('f') !== 'json' && pathname === '/rest/getSong') return answer({ error: { code: 0, message: 'This server answers in JSON only' } });
+  if (pathname.startsWith('/rest/') && q.get('f') !== 'json' && pathname === '/rest/getSong') return answer({ error: { code: 0, message: 'this server answers in JSON only (f=json)' } });
   switch (pathname) {
     case '/rest/getOpenSubsonicExtensions': return answer({ openSubsonicExtensions: Object.entries(EXTENSIONS).reverse().map(([name, versions]) => ({ name, versions })) });
-    case '/rest/getMusicFolders': return answer({ error: { code: 0, message: 'This server does not support getMusicFolders' } });
+    case '/rest/getMusicFolders': return answer({ error: { code: 0, message: 'getMusicFolders is not supported by this server' } });
     case '/rest/getSong': return answer({ song: { id: q.get('id') } });
     case '/rest/getStarred2': return answer({ starred2: { artist: [{ id: 'a' }] } });
-    case '/rest/stream': return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(FILE);
+    case '/rest/stream':
+      if (q.has('format')) return answer({ error: { code: 0, message: 'the song could not be transcoded' } });
+      return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(FILE);
     case '/api/song': return res.writeHead(404, { 'Content-Type': 'application/json' }).end('{"error":"Legacy API retired","code":"not_found"}');
     default: return answer({ xml: '' });
   }
@@ -99,6 +102,7 @@ const CORPUS = { volatile: ['subsonic-response.serverVersion'], requests: [
   { name: 'not supported, in XML', method: 'getMusicFolders', params: { f: 'xml' }, off: 'method not supported' },
   { name: 'an artist with a picture', method: 'getStarred2' },
   { name: 'several ranges', method: 'stream', params: { id: 'x' }, headers: { Range: 'bytes=0-1,4-5' }, volatile: ['@sha256', '@headers.content-type'], off: 'several ranges' },
+  { name: 'a transcode that fails', method: 'stream', params: { id: 'x', format: 'opus' } },
   { name: 'the old API', path: '/api/song', off: 'the old interface' },
 ] };
 
@@ -115,7 +119,7 @@ test('the server as it is meant to be: no difference left, and each known one ca
   const { wrong, cameUp, lines } = await run(t);
   assert.deepEqual(wrong, {});
   // (the envelope: in every answer of Navidrome's that has one, those a difference describes among them)
-  assert.deepEqual(cameUp, { envelope: 10, artistImageUrl: 1, extensions: 1, 'JSON only': 2, 'method not supported': 2, 'several ranges': 1, 'the old interface': 1 });
+  assert.deepEqual(cameUp, { envelope: 11, artistImageUrl: 1, 'a failed transcode': 1, extensions: 1, 'JSON only': 2, 'method not supported': 2, 'several ranges': 1, 'the old interface': 1 });
   assert.ok(lines.some(l => /2 {2}method not supported: /.test(l)), lines.join('\n'));
 });
 
@@ -130,7 +134,7 @@ test('an answer otherwise than described is reported, and so is a difference tha
     // answered as Navidrome does, under the server's own name
     if (pathname === '/rest/getMusicFolders' && q.get('f') === 'json') return subsonic(res, q, SONUS, { musicFolders: { musicFolder: [{ id: 1, name: 'Music' }] } });
     // the error is there, but in JSON for a client that asked for XML
-    if (pathname === '/rest/getMusicFolders') { q.set('f', 'json'); return subsonic(res, q, SONUS, { error: { code: 0, message: 'not supported' } }); }
+    if (pathname === '/rest/getMusicFolders') { q.set('f', 'json'); return subsonic(res, q, SONUS, { error: { code: 0, message: 'getMusicFolders is not supported by this server' } }); }
     // the parts instead of the whole file; an extension missing; another song
     if (pathname === '/rest/stream') return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(FILE.subarray(0, 10));
     if (pathname === '/rest/getSong' && q.get('f') === 'json') return subsonic(res, q, SONUS, { song: { id: 'another' } });
@@ -138,7 +142,7 @@ test('an answer otherwise than described is reported, and so is a difference tha
     if (pathname === '/api/song') return res.writeHead(502).end();
     return sonus(req, res);
   });
-  assert.deepEqual(Object.keys(wrong), ['a song', 'a song in XML', 'a song in JSONP', 'not supported', 'not supported, in XML', 'several ranges', 'the old API']);
+  assert.deepEqual(Object.keys(wrong), ['a song', 'a song in XML', 'a song in JSONP', 'not supported', 'not supported, in XML', 'several ranges', 'a transcode that fails', 'the old API']);
   assert.match(wrong['a song'], /song\.id: another/);
   assert.match(wrong['a song in XML'], /error 70, not 0.*words/);
   assert.match(wrong['not supported'], /it does not: the answer is Navidrome's/);

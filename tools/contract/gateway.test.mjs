@@ -319,8 +319,10 @@ test('a player’s settings count for the answers the Rust server gives', { time
   for (const server of [go, rust]) set(server, 'UPDATE player SET report_real_path = 1 WHERE client = ?');
   const [realByGo, realByRust] = [await song(go), await song(rust)];
   assert.notEqual(realByGo.path, madeUpByGo.path);
-  assert.equal(realByRust.path.replace(rust.data, ''), realByGo.path.replace(go.data, ''), 'the same real path');
-  assert.equal(realByRust.by, process.platform === 'win32' ? null : 'rust');
+  // (without Navidrome this server joins them itself on Windows, too, where it runs in tests only: with slashes)
+  const slashes = path => (OFF ? path.replaceAll('\\', '/') : path);
+  assert.equal(slashes(realByRust.path.replace(rust.data, '')), slashes(realByGo.path.replace(go.data, '')), 'the same real path');
+  assert.equal(realByRust.by, process.platform === 'win32' && !OFF ? null : 'rust');
   // and off again
   for (const server of [go, rust]) set(server, 'UPDATE player SET report_real_path = 0 WHERE client = ?');
   assert.deepEqual(await song(rust), madeUpByRust);

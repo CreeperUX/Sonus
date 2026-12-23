@@ -10,7 +10,7 @@
 // manifests/off.json for the suite's tests. A request that meets one says so in its corpus (`"off": "<entry>"`), so an
 // entry hides nothing about any other request. An entry either says which other question Navidrome's answer is the right
 // one to (`instead`), changes Navidrome's answer into the one to give (`apply`), or, where the words are this server's own,
-// says what must hold for them (`check`). A difference that is named and does not come up is reported too.
+// says what is wrong with them (`check`: the request, this server's answer, Navidrome's). A difference that is named and does not come up is reported too.
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -86,7 +86,7 @@ export function checkIdentities({ a, b }) {
   if (!/^\d+\.\d+\.\d+/.test(b.serverVersion ?? '') || b.serverVersion === a.serverVersion) throw new Error(`without Navidrome the server's version is its own, not ${JSON.stringify(b.serverVersion)}`);
 }
 
-/** Applied to every answer of Navidrome's; true where it changed something. */
+/** Applied to every answer of Navidrome's (with the two names, the request and this server's answer); true where it changed something. */
 export const EVERYWHERE = {
   envelope: {
     why: 'the server says what it is: type "sonus" and its own version (3.5). No client goes by the name',
@@ -115,10 +115,21 @@ export const EVERYWHERE = {
       return found;
     },
   },
+  'a failed transcode': {
+    why: "where ffmpeg gives neither server anything (there is none, or it refuses), Navidrome's error names the file and this server's does not",
+    apply(answer, names, r, b) {
+      const [theirs, ours] = [answer, b].map(x => x?.json?.['subsonic-response']?.error);
+      if (r?.method !== 'stream' || theirs?.code !== 0 || ours?.code !== 0 || !/^the song could not be transcoded/.test(ours.message)) return false;
+      theirs.message = ours.message;
+      return true;
+    },
+  },
 };
 
 // ---------------------------------------------------------------- what differs in the answers to some requests
 
+/** What Navidrome fails at too, in words of its own (they quote its query). */
+const failsToo = says => (r, b, a) => [...(envelopeOf(a)?.error?.code === 0 ? [] : ['Navidrome answers it: no failure']), ...refusal(r, b, { code: 0, says })];
 const without = (...names) => r => ({ ...r, params: Object.fromEntries(Object.entries(r.params ?? {}).filter(([k]) => !names.includes(k))) });
 /** A path that has gone: 404, whatever Navidrome says there. */
 const gone = json => (r, b) => [
@@ -142,15 +153,23 @@ export const KNOWN_DIFFERENCES = {
   },
   'method not supported': {
     why: 'only third-party apps ask for it (3.5, 4): a Subsonic error that says so, in the format asked for',
-    check: (r, b) => refusal(r, b, { code: 0, says: /not support/i }),
+    check: (r, b) => refusal(r, b, { code: 0, says: /is not supported by this server/ }),
   },
   'JSON only': {
     why: 'answers are JSON only (4); the error that says so comes in the format asked for, so that an app can show it',
-    check: (r, b) => refusal(r, b, { code: 0, says: /JSON/ }),
+    check: (r, b) => refusal(r, b, { code: 0, says: /JSON only/ }),
   },
   'several ranges': {
     why: 'several ranges in one request get the whole file (3.5): no client asks for them, and HTTP lets a server ignore them',
-    instead: r => ({ ...r, headers: Object.fromEntries(Object.entries(r.headers).filter(([k]) => k !== 'Range')) }),
+    instead: r => ({ ...r, headers: Object.fromEntries(Object.entries(r.headers).filter(([k]) => k.toLowerCase() !== 'range')) }),
+  },
+  'one music folder': {
+    why: 'there is one library (roadmap, decision 4), so `musicFolderId` is not read; Navidrome refuses one that is not there',
+    instead: without('musicFolderId'),
+  },
+  'words for a failure': {
+    why: "Navidrome's query fails (an OFFSET without a LIMIT) and its error quotes it; here it is an error too, without a query to quote",
+    check: failsToo(/^internal error$/i),
   },
   'enhanced lyrics': {
     why: 'songLyrics 2 (word by word) is not spoken (3.5): asked for, the lines come as without it',

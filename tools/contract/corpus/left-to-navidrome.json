@@ -42,7 +42,8 @@
 
     { "name": "XML: getPlaylists", "method": "getPlaylists", "params": { "f": "xml" }, "headers": { "Accept-Encoding": "identity" }, "off": "JSON only" },
     { "name": "XML: an unknown format", "method": "getAlbum", "params": { "id": "{{album.normal}}", "f": "yaml" }, "headers": { "Accept-Encoding": "identity" }, "off": "JSON only" },
-    { "name": "XML: an unknown song", "method": "getSong", "params": { "id": "no-such-song", "f": null }, "headers": { "Accept-Encoding": "identity" }, "off": "JSON only" },
+    { "name": "XML: the method's own error (an error comes in every format)", "method": "getSong", "params": { "id": "no-such-song", "f": null }, "headers": { "Accept-Encoding": "identity" } },
+    { "name": "JSONP: the method's own error", "method": "getPlaylist", "params": { "id": "no-such-playlist", "f": "jsonp", "callback": "cb" }, "headers": { "Accept-Encoding": "identity" } },
     { "name": "JSONP: getPlayQueue", "method": "getPlayQueue", "params": { "f": "jsonp", "callback": "cb" }, "headers": { "Accept-Encoding": "identity" }, "off": "JSON only" },
     { "name": "XML: a form post", "method": "getPlaylists", "post": true, "params": { "f": null }, "headers": { "Accept-Encoding": "identity" }, "off": "JSON only" },
     { "name": "JSONP: ping", "method": "ping", "params": { "f": "jsonp", "callback": "cb" }, "headers": { "Accept-Encoding": "identity" } },

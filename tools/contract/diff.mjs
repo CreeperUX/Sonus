@@ -308,7 +308,7 @@ export async function runDiff({ a, b, manifest, corpus, only, expected = [], off
   const names = off ? { a: await identity(a), b: await identity(b) } : null, cameUp = new Map();
   if (off) checkIdentities(names);
   const count = name => cameUp.set(name, (cameUp.get(name) ?? 0) + 1);
-  const everywhere = answerOf => Object.entries(EVERYWHERE).filter(([, e]) => e.apply(answerOf, names)).map(([name]) => name);
+  const everywhere = (ofA, r, ofB) => Object.entries(EVERYWHERE).filter(([, e]) => e.apply(ofA, names, r, ofB)).map(([name]) => name);
   for (const r of requests) {
     if (r.waitMs) await new Promise(done => setTimeout(done, r.waitMs));
     const known = off ? knownDifference(r) : null;
@@ -328,7 +328,7 @@ export async function runDiff({ a, b, manifest, corpus, only, expected = [], off
       if (answerOf.json && Object.keys(saved).length) answerOf.json = placeholders(answerOf.json, saved);
     }
     for (const e of expected) e.apply(ra);
-    if (off) everywhere(ra).forEach(count);
+    if (off) everywhere(ra, r, rb).forEach(count);
     // '@…' is a path of the whole answer (@sha256, @headers.content-type), anything else one in its JSON
     const inJson = v => (v.startsWith('@') ? v.slice(1) : v.startsWith('json.') ? v : `json.${v}`);
     // (without Navidrome the version is the server's own in every answer; and what is volatile in the answer to this request
@@ -340,11 +340,11 @@ export async function runDiff({ a, b, manifest, corpus, only, expected = [], off
     else {
       // Navidrome's own answer to this very request, which must not be the one given: the difference is there
       const own = known.instead ? await answer(a, r, manifest, savedA) : ra;
-      if (known.instead) everywhere(own);
+      if (known.instead) everywhere(own, r, rb);
       const same = !compare(own, rb, volatile, [], [], unordered).length;
       known.apply?.(ra);
       diffs = same ? [{ path: '(known difference)', a: `“${known.name}” is to come up: ${known.why}`, b: 'it does not: the answer is Navidrome\'s' }]
-        : known.check ? known.check(r, rb).map(wrong => ({ path: `(${known.name})`, a: known.why, b: wrong }))
+        : known.check ? known.check(r, rb, ra).map(wrong => ({ path: `(${known.name})`, a: known.why, b: wrong }))
         : compare(ra, rb, volatile, [], [], unordered);
       if (!diffs.length) count(known.name);
     }
