@@ -175,7 +175,8 @@ async fn world(options: Options) -> World {
             limit: options.limit,
             window,
             base_path: options.base_path.into(),
-            web_client: true,
+            web_client: options.web,
+            alone: true,
             frame_options: "SAMEORIGIN".into(),
             enable_gravatar: false,
             auto_login: String::new(),
@@ -413,7 +414,7 @@ async fn sonus_connect_version_1_is_gone_and_version_2_opens() {
 
 #[tokio::test]
 async fn the_extensions_are_this_servers_own_list() {
-    let w = world(Options::default()).await;
+    let w = world(Options { web: true, ..Options::default() }).await;
     let list = concat!(
         r#"{"name":"formPost","versions":[1]},{"name":"songLyrics","versions":[1]},{"name":"transcodeOffset","versions":[1]},"#,
         r#"{"name":"playbackReport","versions":[1]},{"name":"apiKeyAuthentication","versions":[1]},{"name":"sonusDeviceLogin","versions":[1]},"#,
@@ -446,6 +447,32 @@ async fn the_extensions_are_this_servers_own_list() {
         r#"{"name":"sonusSmartPlaylists","versions":[1]},{"name":"sonusRenditions","versions":[1]}"#,
     );
     assert_eq!(w.get("/rest/getOpenSubsonicExtensions?f=json").await.2, with);
+}
+
+#[tokio::test]
+async fn without_a_web_client_no_app_is_sent_to_its_page() {
+    for web in [true, false] {
+        let w = world(Options { web, ..Options::default() }).await;
+        let list = w.get("/rest/getOpenSubsonicExtensions?f=json").await.2;
+        assert_eq!((list.contains("sonusDeviceLogin"), list.contains("apiKeyAuthentication")), (web, true));
+        let start = Request::post("/auth/device/start").header("content-type", "application/json");
+        let (status, _, body) = w.request(start.body(full(r#"{"client":"Sonus","device":"a phone"}"#)).unwrap()).await;
+        assert_eq!((status == StatusCode::OK, body.contains("/#/device?code=")), (web, web), "{status} {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_that_could_not_be_checked_is_no_wrong_password() {
+    let w = world(Options { limit: 1, ..Options::default() }).await;
+    let signed = format!("/rest/ping?{ALICE}&f=json");
+    let conn = Connection::open(&w.database).unwrap();
+    conn.execute_batch("ALTER TABLE user RENAME TO away").unwrap();
+    // (a client takes 40 for a password that is no longer right, and forgets it)
+    for _ in 0..3 {
+        assert_eq!(w.get(&signed).await.2, error(0, "Internal error"));
+    }
+    conn.execute_batch("ALTER TABLE away RENAME TO user").unwrap();
+    assert!(w.get(&signed).await.2.contains(r#""status":"ok""#), "and none of it counted against the user");
 }
 
 // ---------------------------------------------------------------- everything else

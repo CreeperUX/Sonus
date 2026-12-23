@@ -3156,9 +3156,9 @@ async fn a_database_that_cannot_be_read_says_no_more_than_that() {
     assert_eq!(both.left("a row this server does not read as Navidrome does", "getSong", "id=s-1").await, said);
     w.db().execute_batch("DROP TABLE album").unwrap();
     assert_eq!(both.left("the database could not be read", "getAlbumList2", "type=newest").await, said);
-    // in the format asked for, a picture's too
-    let (_, _, cover) = both.left_with("the database could not be read", "getCoverArt", "c=test&id=al-al-b", &[]).await;
-    assert_eq!(String::from_utf8(cover).unwrap(), xml_failed(0, "the library could not be read"));
+    // in the format asked for, a picture's too, with a status no client keeps a cover from
+    let (status, _, cover) = both.left_with("the database could not be read", "getCoverArt", "c=test&id=al-al-b", &[]).await;
+    assert_eq!((status, String::from_utf8(cover).unwrap()), (StatusCode::SERVICE_UNAVAILABLE, xml_failed(0, "too busy, please retry shortly")));
 }
 
 #[tokio::test]
@@ -3374,6 +3374,15 @@ async fn transcodes_navidrome_would_run_are_run_or_refused_without_it() {
     std::fs::write(tools.join("mode.txt"), "fail").unwrap();
     let (status, _, body) = get("ffmpeg failed before its first byte: Navidrome's error", "f=json&id=s-1&format=opus").await;
     assert_eq!((status, String::from_utf8(body).unwrap()), (StatusCode::OK, failed(0, "the song could not be transcoded")));
+    // asked for in a quality, and in no format: the file as it is, which is what Navidrome, knowing no quality, plays
+    for query in ["f=json&id=s-1&sonusQuality=high", "f=json&id=s-1&sonusQuality=normal&timeOffset=5", "id=s-1&sonusQuality=high&format=raw"] {
+        let (status, headers, body) = get("ffmpeg failed before its first byte: Navidrome's error", query).await;
+        assert_eq!((status, headers["content-type"].to_str().unwrap()), (StatusCode::OK, "audio/flac"), "{query}");
+        assert_eq!(headers["x-sonus-quality"].to_str().unwrap(), "original", "{query}");
+        assert_eq!(body, b"fLaC and then the song", "{query}");
+    }
+    let (_, _, body) = get("ffmpeg failed before its first byte: Navidrome's error", "f=json&id=s-1&sonusQuality=high&format=opus").await;
+    assert_eq!(String::from_utf8(body).unwrap(), failed(0, "the song could not be transcoded"), "a format asked for is the format, or nothing");
     // the song's file is not there
     let (_, _, body) = get("the song's file is not there: Navidrome's error", "f=json&id=s-2&format=opus").await;
     assert_eq!(String::from_utf8(body).unwrap(), failed(70, "data not found"));
@@ -3406,4 +3415,8 @@ async fn covers_navidrome_would_make_are_made_without_it() {
     let (status, headers, body) = both.left_with("a radio's cover", "getCoverArt", "id=ra-1", &[]).await;
     assert_eq!((status, headers["cache-control"].to_str().unwrap()), (StatusCode::OK, "no-store"));
     assert_eq!(body, include_bytes!("../src/assets/album-placeholder.webp"));
+    // the database cannot be read now: no 200, which a client would keep as the cover
+    w.db().execute_batch("ALTER TABLE album RENAME TO gone").unwrap();
+    let (status, headers, _) = both.left_with("the database could not be read", "getCoverArt", "id=al-al-b&size=64", &[]).await;
+    assert_eq!((status, headers["cache-control"].to_str().unwrap()), (StatusCode::SERVICE_UNAVAILABLE, "no-store"));
 }

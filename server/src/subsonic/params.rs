@@ -53,6 +53,15 @@ impl Params {
         self.pairs.iter().filter(|(key, _)| key == name.as_bytes()).map(|(_, value)| value.as_slice()).collect()
     }
 
+    /// These parameters, with `name` once and as `value` (empty: without it).
+    pub fn with(&self, name: &str, value: &[u8]) -> Params {
+        let mut pairs: Pairs = self.pairs.iter().filter(|(key, _)| key != name.as_bytes()).cloned().collect();
+        if !value.is_empty() {
+            pairs.push((name.as_bytes().to_vec(), value.to_vec()));
+        }
+        Params { pairs }
+    }
+
     pub fn has(&self, name: &str) -> bool {
         !self.get(name).is_empty()
     }

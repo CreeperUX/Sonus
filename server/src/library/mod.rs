@@ -276,6 +276,12 @@ impl Reply {
 // Subsonic's error codes used here (the others are in subsonic/respond.rs)
 pub const NOT_FOUND: i32 = 70;
 
+/// Whether a stream is asked for in a quality, and in no format: what is then sent is this server's choice.
+fn asks_for_a_quality_alone(params: &Params) -> bool {
+    let format = params.get("format");
+    params.has("sonusQuality") && (format.is_empty() || format.eq_ignore_ascii_case(b"raw"))
+}
+
 /// What a client is told of a database that cannot be read, without Navidrome: the log has the rest.
 const UNREADABLE: &str = "the library could not be read";
 
@@ -585,6 +591,10 @@ impl Library {
                     true => Format::Json,
                     false => Format::of(request.params.get("f"), request.params.get("callback")),
                 };
+                // (as every cover that could not be read now: a client keeps what comes with a 200 as the cover)
+                if method == "getCoverArt" {
+                    return Answer::Here(self.cover_not_now(left.why, request.headers, &format));
+                }
                 Answer::Here(self.error(&format, code, &message, request.headers, None))
             }
             Err(Left { why, .. }) => {
@@ -781,7 +791,16 @@ impl Library {
             Reply::Navidrome(left) => Err(left),
             Reply::Turn => Err(Left::error("a cover that asks for a turn twice", respond::GENERIC, "the cover could not be read")),
             Reply::Media(media) => Ok(self.media(media, headers, player.as_ref())),
-            Reply::Transcode(pending) => self.transcode(*pending, headers, player.as_ref(), json, &format).await,
+            Reply::Transcode(pending) => match self.transcode(*pending, headers, player.as_ref(), json, &format).await {
+                // Navidrome, which knows no quality, plays the file as it is where ffmpeg gives nothing; so does this server
+                // without it. Asked once more, for the original: nothing of it is transcoded
+                Err(left) if self.options.alone && asks_for_a_quality_alone(params) => {
+                    debug!(why = left.why, "the original is played instead");
+                    let original = params.with("sonusQuality", b"original").with("timeOffset", b"").with("maxBitRate", b"");
+                    Box::pin(self.answer(&Request { params: &original, ..*request })).await
+                }
+                answer => answer,
+            },
             Reply::Resize(pending) => Ok(self.resize(*pending, headers, cover_by, &format).await),
             Reply::Redirect(link) => self.redirect(&link, headers, player.as_ref()),
             Reply::Error { code, message } => {
