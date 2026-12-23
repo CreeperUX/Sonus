@@ -1577,6 +1577,14 @@ async fn a_playlist_is_changed_and_deleted_as_navidrome_does_it() {
     w.here(&set("s-3")).await;
     assert_eq!(tracks(&w.db(), "pl-own"), [(1, "s-3".into()), (2, "s-2".into())]);
     missing(false);
+    // the same for a song of a library that alice does not see (she sees one of two)
+    w.here(&set("s-3,s-2,s-1")).await;
+    w.db().execute_batch("INSERT INTO library (id, name, path) VALUES (2, 'Others', '/others'); DELETE FROM user_library WHERE library_id = 2; UPDATE media_file SET library_id = 2 WHERE id = 's-3';").unwrap();
+    w.here(&format!("/rest/updatePlaylist?{ALICE}&playlistId=pl-own&songIndexToRemove=0")).await;
+    assert_eq!(tracks(&w.db(), "pl-own"), [(1, "s-3".into()), (2, "s-1".into())]);
+    w.here(&set("s-2,s-1,s-3")).await;
+    assert_eq!(tracks(&w.db(), "pl-own"), [(1, "s-3".into()), (2, "s-2".into()), (3, "s-1".into())]);
+    w.db().execute_batch("UPDATE media_file SET library_id = 1 WHERE id = 's-3'; DELETE FROM library WHERE id = 2;").unwrap();
     w.here(&set("s-2,s-gone,s-1")).await;
     // Remove the first (0-based), out of range ones and not numbers left alone, then add
     w.here(&format!(

@@ -218,6 +218,28 @@ scene('a song that waited for data does not jump ahead by as much when the phone
   near(c.element.currentTime, then);
 });
 
+scene('the phone queues a song while this device waits for data: it goes on where it is', { songs: LIST }, async w => {
+  const c = await w.client(), phone = w.phone();
+  await c.play(LIST); await w.run(10_000);
+  c.element.dispatchEvent(new Event('waiting')); await w.run(4000, { stuck: true });
+  await phone({ action: 'add', ids: ['three'] }); await settle(40);
+  near(c.element.currentTime, 10);
+  // but a place that was asked for is gone to
+  await phone({ action: 'seek', positionMs: 0 }); await settle(40);
+  near(c.element.currentTime, 0);
+});
+
+scene('on a connection that is slow, what this device says itself does not pull it back', { songs: LIST }, async w => {
+  const c = await w.client();
+  await c.play(LIST); await w.run(10_000);
+  w.lag = 1000; const before = w.sent.length;
+  c.element.dispatchEvent(new Event('waiting')); await w.run(3000, { stuck: true });
+  c.element.dispatchEvent(new Event('playing')); await w.run(15_000);
+  near(c.element.currentTime, 25);
+  assert.equal(w.sent.slice(before).filter(m => m.event === 'position').length, 1);
+  await w.run(40_000); near(c.element.currentTime, 65); // nor what it says every 30 s
+});
+
 scene('a network that goes away again and again is still no song that cannot play', { songs: LIST }, async w => {
   const c = await w.client(), blip = async () => { c.element.fail(2); c.element.fail(2); await settle(40); };
   await c.play(LIST); await w.run(10_000);

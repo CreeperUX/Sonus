@@ -333,7 +333,10 @@ and what it is now is on its way.
   paused, the mode, and where it plays: "正在「{active device's name}」上播放" when it is another device, the last
   device's name when none plays.
 - **The active device** makes its audio match: load `current` if it is a different entry, seek when the position is
-  more than 1.5 s from where it is, play or pause as `playing` says, preload `next`; then report.
+  more than 1.5 s from where it is, play or pause as `playing` says, preload `next`; then report. It does not seek for a
+  position it reported itself: while `positionMs` and `at` are still what the server made of its own last `position`,
+  `playing` or `paused`, the session's clock is only ahead by the way to the server and by what it waited for data. (On a
+  slow connection each answer would pull it back otherwise, it would report the seek, and so on.)
 - **A device that stops being active** (a transfer to another, or the session moved on without it) stops its audio at
   once and releases it.
 

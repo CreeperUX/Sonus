@@ -369,7 +369,10 @@ fn rows_of(conn: &Connection, viewer: &Viewer, id: &str) -> QueryResult<Vec<Row>
         sql.push_str(&restricted.sql);
         args.extend(restricted.args);
     }
-    sql.push_str(", 0) FROM playlist_tracks t LEFT JOIN media_file f ON f.id = t.media_file_id WHERE t.playlist_id = ? ORDER BY t.id");
+    sql.push_str(
+        " AND EXISTS (SELECT 1 FROM library WHERE library.id = f.library_id), 0) FROM playlist_tracks t \
+         LEFT JOIN media_file f ON f.id = t.media_file_id WHERE t.playlist_id = ? ORDER BY t.id",
+    );
     args.push(rusqlite::types::Value::Text(id.to_string()));
     let mut rows = conn.prepare_cached(&sql)?;
     let rows =
@@ -378,15 +381,34 @@ fn rows_of(conn: &Connection, viewer: &Viewer, id: &str) -> QueryResult<Vec<Row>
 }
 
 /// The new songs of a playlist with the rows that the client was not shown, and so could not name, each at the place it
-/// had. One that is named all the same is where the client put it; one that is no song any more goes, as in Navidrome.
-fn with_hidden(mut songs: Vec<String>, rows: &[Row]) -> Vec<String> {
-    let named: std::collections::HashSet<String> = songs.iter().cloned().collect();
-    for (place, row) in rows.iter().enumerate() {
-        if row.known && !row.shown && !named.contains(&row.song) {
-            songs.insert(place.min(songs.len()), row.song.clone());
+/// had. A copy that is named all the same is where the client put it; one that is no song any more goes, as in Navidrome.
+fn with_hidden(songs: Vec<String>, rows: &[Row]) -> Vec<String> {
+    let mut named = std::collections::HashMap::<&str, usize>::new();
+    for song in &songs {
+        *named.entry(song).or_default() += 1;
+    }
+    let mut hidden = Vec::new(); // (its place, the song)
+    for (place, row) in rows.iter().filter(|row| row.known).enumerate() {
+        if row.shown {
+            continue;
+        }
+        match named.get_mut(&*row.song) {
+            Some(left) if *left > 0 => *left -= 1,
+            _ => hidden.push((place, row.song.clone())),
         }
     }
-    songs
+    let mut all = Vec::with_capacity(songs.len() + hidden.len());
+    let (mut hidden, mut songs) = (hidden.into_iter().peekable(), songs.into_iter());
+    loop {
+        if let Some((_, song)) = hidden.next_if(|(place, _)| *place <= all.len()) {
+            all.push(song);
+        } else if let Some(song) = songs.next() {
+            all.push(song);
+        } else {
+            all.extend(hidden.map(|(_, song)| song));
+            return all;
+        }
+    }
 }
 
 fn insert_tracks(conn: &Connection, id: &str, start: i64, ids: &[String]) -> QueryResult<()> {
