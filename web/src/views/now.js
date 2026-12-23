@@ -2,7 +2,7 @@
 // colour. On a phone it is what the mini player opens (the playback bar and the side panel do not fit there); on a wide
 // window it works as a large "stage" view. It holds no state: it shows the player and sends it commands, like the bar.
 import { h, ic } from '../dom.js';
-import { scope, tint } from './common.js';
+import { scope, tint, showLyrics } from './common.js';
 import { orderToBar, barToOrder } from '../api/contract.js';
 import { formatQualityBadge } from '../api/quality.js';
 import { mountDevicePicker, whereLine } from '../shell/devices.js';
@@ -87,13 +87,7 @@ export function nowView(holder, route, ctx) {
     albumLink.href = `#/album/${c.albumId}`;
     tint(holder, ctx.lib.albums.get(c.albumId)?.color);
     ctx.albumColor(c.albumId).then(col => { if (col && shown === c.id) tint(holder, col); });
-    ctl?.abort(); ctl = new AbortController();
-    const my = ctl;
-    lyrics.update({ lines: null, state: 'loading' });
-    adapter.lyrics(c.id, my.signal).then(lines => {
-      if (my.signal.aborted) return;
-      lyrics.update(lines?.length ? { lines, state: 'ready', position: ctx.player.position } : { lines: [{ text: c.instrumental ? t.instrumental : t.noLyrics }], synced: false, state: 'ready' });
-    }, () => { if (!my.signal.aborted) lyrics.update({ state: 'error' }); });
+    ctl = showLyrics(ctx, lyrics, c, ctl);
   }
   render();
   bag.add(ctx.on('player', render));

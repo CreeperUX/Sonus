@@ -90,7 +90,9 @@ export function settingsView(holder, route, ctx) {
       else a.isAdmin?.().then(yes => { if (yes) adminLink(); });
     }
   }
-  bag.add(UI.createButton(row(accSec), { label: s.signOut, icon: 'logout', variant: 'secondary', onClick: async () => { await a.signOut(); location.replace(`${location.pathname}#/`); location.reload(); } }, ctx.S));
+  bag.add(UI.createButton(row(accSec), { label: s.signOut, icon: 'logout', variant: 'secondary', onClick: async () => {
+    if (!(await ctx.askSignOut())) return;
+    await a.signOut(); location.replace(`${location.pathname}#/`); location.reload(); } }, ctx.S));
 
   // ------------------------------------------------ appearance (this interface)
   const look = section(s.appearance);

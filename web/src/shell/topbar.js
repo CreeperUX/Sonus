@@ -13,7 +13,7 @@ export function mountTopbar(slot, ctx) {
   // Your Library, when it is closed or floats (narrow windows)
   const libBtn = UI.createIconButton(start, { label: t.toggleLibrary, icon: 'library', variant: 'ghost', onClick: () => ctx.ws.toggle('start', { focus: true }) }, ctx.S);
   libBtn.element.classList.add('cm-round', 'cm-lib-toggle');
-  const syncLib = () => { libBtn.element.hidden = ctx.ws.mode === 'wide' && ctx.ws.layout.start.open; libBtn.element.setAttribute('aria-expanded', String(ctx.ws.layout.start.open)); };
+  const syncLib = () => { libBtn.element.hidden = ctx.ws.mode !== 'narrow' && ctx.ws.layout.start.open; libBtn.element.setAttribute('aria-expanded', String(ctx.ws.layout.start.open)); };
   syncLib(); ctx.on('layout', syncLib);
   bar.append(start);
 
@@ -43,7 +43,7 @@ export function mountTopbar(slot, ctx) {
   const renderConn = () => {
     const s = ctx.connection;
     conn.dataset.state = s;
-    const text = s === 'online' ? (ctx.server?.name ?? 'Navidrome') : s === 'connecting' ? t.connecting : t.offline;
+    const text = s === 'online' ? (ctx.server?.name ?? t.connectedShort) : s === 'connecting' ? t.connecting : t.offline;
     conn.replaceChildren(h('span', { class: 'cm-conn-dot', 'aria-hidden': 'true' }), h('span', { class: 'cm-conn-text' }, text));
     conn.title = s === 'online' ? t.connected(`${ctx.server?.version ?? ''} · ${ctx.adapter.account().server.replace(/^https?:\/\//, '')}`) : s === 'offline' ? t.offlineMsg : t.connecting;
     conn.setAttribute('aria-label', conn.title.includes(text) ? conn.title : `${text}：${conn.title}`); // the name starts with what is shown (WCAG 2.5.3)
