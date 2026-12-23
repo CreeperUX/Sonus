@@ -181,6 +181,32 @@ of a session (`welcome`'s `can` has `counts`); what was heard only a device know
 - A client from before sends no `heard` and scrobbles as it always did. A song handed from such a client to a newer one or back, or
   under way while the server is changed for another version, may count twice or not at all.
 
+## Marks
+
+A client has the library in memory. What the user likes, rates and plays on other devices it follows with two things a server has
+whose `can` says `marks`:
+
+- **`marks`** (server → client, `{ "type": "marks" }`): a like, a rating or a play of the user was written, by whichever way a request to
+  this server took, or by the server (Plays). It goes to the devices that say `"can": ["marks"]` in their `hello`, the one that made
+  the change too, half a second after the first change (several are one message; a change after that is another message).
+- **`getSonusMarks`**, a Subsonic method (JSON only): with `since` (a time in ms) the songs, albums and artists whose like, rating or
+  plays may have changed since then, each **as it is now**; without it all that have or had one.
+
+  ```json
+  { "sonusMarks": { "now": 1798047917755,
+      "song":   [ { "id": "…", "starred": "2026-12-23T18:45:17.75+01:00", "userRating": 4, "playCount": 7, "played": "…" } ],
+      "album":  [ … ], "artist": [ … ] } }
+  ```
+
+  Fields as in `getSong`, left out when there is none: an item without `starred` is not liked. `now` is the server's time, to be sent as
+  `since` the next time. An answer holds more than what changed (a day's margin, for plays are written with the time they began):
+  taking it twice does no harm. Only what the user may see.
+
+A client asks when it is told, on every `welcome`, and when it comes to the front after a minute or more; the first time with the
+time from before it read the library. It leaves an item alone while its own change of it is under way, and asks again when it
+changed something itself after it had asked. A scan, or Navidrome beside this server, can change marks, too, without a message:
+asking finds likes and ratings; after a scan the library is read again anyway when its songs changed.
+
 ## Connecting
 
 A WebSocket at `rest/connect?protocol=2` (or `rest/connect.view?protocol=2`), signed in with Subsonic credentials in
@@ -225,7 +251,7 @@ the one exception is `remove`, below.
 
 | type | fields | |
 |---|---|---|
-| `hello` | `deviceId`, `name`, `kind`, `canPlay`, `client`, `volume?`, `muted?`, `resume?` | first message. `volume`/`muted`: this device's volume, as in `device`. `resume: {rev, playing, positionMs, key?}`: this device was active, lost the connection and is still playing (see Grace); `key`: the entry it means |
+| `hello` | `deviceId`, `name`, `kind`, `canPlay`, `client`, `volume?`, `muted?`, `can?`, `resume?` | first message. `volume`/`muted`: this device's volume, as in `device`. `can`: what the client wants to be told (`marks`). `resume: {rev, playing, positionMs, key?}`: this device was active, lost the connection and is still playing (see Grace); `key`: the entry it means |
 | `command` | `action`, …, `rev?` | changes the session (below) |
 | `report` | `event`, `key`, `positionMs`, `durationMs?`, `now?`, `rev`, `heard?` | the active device only: what really happened (below); `heard`: see Plays |
 | `device` | `volume`, `muted` | this device's own volume, on every change |
@@ -280,11 +306,12 @@ song unless the queue changed meanwhile, in which case the device follows the `s
 
 | type | fields | when |
 |---|---|---|
-| `welcome` | `version: 2`, `deviceId`, `serverTime`, `can`, `session`, `queue`, `devices` | answer to `hello`. `can`: what this server does beyond the first version 2: `arrange` (albums and folders without `order`), `startIndex`, `counts` (plays); missing: none of it |
+| `welcome` | `version: 2`, `deviceId`, `serverTime`, `can`, `session`, `queue`, `devices` | answer to `hello`. `can`: what this server does beyond the first version 2: `arrange` (albums and folders without `order`), `startIndex`, `counts` (plays), `marks`; missing: none of it |
 | `session` | `serverTime`, `session` | after every change (to every device of the user, the sender too) |
 | `queue` | `queue` | after every change of the queue (`queueRev`) |
 | `devices` | `serverTime`, `devices` | a device joined, left, or changed its volume |
 | `deviceCommand` | `action: "volume"`, `volume?`, `muted?`, `from` | another device changed this one's volume |
+| `marks` | | a like, a rating or a play of the user changed (see Marks) |
 | `ack` | `ref`, `rev` | a message with `ref` was applied |
 | `error` | `ref?`, `code`, `message`, … | `stale` (an entry key or `rev` that no longer matches; `entries?`: the keys), `cannotPlay`, `nothing`, `notActive` (a report from a device that isn't active), `offline` (a transfer to or `volume` for a device that isn't connected), `unplayable` (`trackId`, `stopped`: the failed song, and whether the session stopped), `invalid` |
 

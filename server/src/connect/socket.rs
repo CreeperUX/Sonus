@@ -62,7 +62,7 @@ where
     };
 
     let (tx, rx) = mpsc::channel::<Frame>(OUTBOX);
-    let link = Link { connection: inner.connection_id(), tx, kill: Arc::new(Notify::new()) };
+    let link = Link { connection: inner.connection_id(), marks: false, tx, kill: Arc::new(Notify::new()) };
     let writer = tokio::spawn(write(sink, rx, link.kill.clone(), inner.setup.ping_every));
 
     let mut reader = Reader { inner: inner.clone(), room: room.clone(), user, link, device: None, stream };

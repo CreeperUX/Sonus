@@ -137,6 +137,7 @@ const PROTECTED: &[&str] = &[
     "hls",
     "getSonusRenditions",
     "getSonusLibraryHealth",
+    "getSonusMarks",
     "getSonusSmartPlaylist",
     "previewSonusSmartPlaylist",
     "saveSonusSmartPlaylist",

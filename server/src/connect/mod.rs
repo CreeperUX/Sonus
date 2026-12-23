@@ -55,6 +55,8 @@ pub const MAX_MESSAGE_BYTES: usize = 1 << 20;
 const OUTBOX: usize = 256;
 /// Connections of one user that have not said hello yet.
 const MAX_WAITING: usize = 8;
+/// What a device is told when the user's likes, ratings or plays changed: it asks `getSonusMarks`.
+const MARKS: &str = r#"{"type":"marks"}"#;
 
 /// RFC 6455, 1.3.
 const WEBSOCKET_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -87,6 +89,8 @@ pub struct Setup {
     /// How often a connection's user is checked to still exist.
     pub user_check_every: Duration,
     pub max_devices: usize,
+    /// Devices are told of changed likes, ratings and plays this long after the first change (so several are one message).
+    pub marks_after: Duration,
     /// A row in Navidrome's scrobble history for every play counted (`EnableScrobbleHistory`).
     pub history: bool,
 }
@@ -103,6 +107,7 @@ impl Setup {
             save_after: Duration::from_millis(700),
             user_check_every: Duration::from_secs(60),
             max_devices: MAX_DEVICES,
+            marks_after: Duration::from_millis(500),
             history: true,
         }
     }
@@ -121,6 +126,8 @@ struct Inner {
     rooms: Mutex<HashMap<String, Arc<Room>>>,
     /// Users whose room has something to write, or may be let go.
     dirty: Mutex<HashSet<String>>,
+    /// Users whose devices are about to be told that their marks changed.
+    marked: Mutex<HashSet<String>>,
     /// Held while sessions are written: a play that two writers took would be written twice.
     writing: Mutex<()>,
     save_soon: Arc<Notify>,
@@ -172,6 +179,8 @@ pub(crate) enum Frame {
 #[derive(Clone)]
 pub(crate) struct Link {
     connection: u64,
+    /// It asked to be told when the user's marks changed (`hello`'s `can`).
+    marks: bool,
     tx: mpsc::Sender<Frame>,
     /// Ends the connection's task without a close frame (it does not read what it is sent).
     kill: Arc<Notify>,
@@ -253,6 +262,7 @@ impl Connect {
             setup,
             rooms: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
+            marked: Mutex::new(HashSet::new()),
             writing: Mutex::new(()),
             save_soon: save_soon.clone(),
             next_connection: AtomicU64::new(1),
@@ -275,6 +285,11 @@ impl Connect {
             }
         });
         Ok(Connect { inner })
+    }
+
+    /// A like, a rating or a play of this user was written by a request: their devices that want to know are told soon.
+    pub fn marks_changed(&self, user_id: &str) {
+        self.inner.marks_changed(user_id);
     }
 
     /// Closes every connection of a deleted user and drops their room from memory.
@@ -449,7 +464,8 @@ impl Inner {
         let mut state = room.lock();
         let (id, out) = self.apply(room, &mut state, |session, env| session.hello(env, msg));
         if let Some(id) = &id {
-            if let Some(old) = state.links.insert(id.clone(), link.clone()) {
+            let marks = msg.get("can").and_then(Value::as_array).is_some_and(|can| can.iter().any(|what| what == "marks"));
+            if let Some(old) = state.links.insert(id.clone(), Link { marks, ..link.clone() }) {
                 old.close(close::REPLACED, "replaced by a newer connection");
             }
             state.waiting = state.waiting.saturating_sub(1);
@@ -545,8 +561,31 @@ impl Inner {
         }
     }
 
+    /// A like, a rating or a play of this user was written: their devices that want to know are told soon.
+    fn marks_changed(self: &Arc<Self>, user_id: &str) {
+        if !self.marked.lock().expect("the marks' lock").insert(user_id.to_string()) {
+            return; // they are about to be
+        }
+        let (inner, user_id) = (self.clone(), user_id.to_string());
+        self.runtime.spawn(async move {
+            tokio::time::sleep(inner.setup.marks_after).await;
+            let _ = tokio::task::spawn_blocking(move || inner.tell_marks(&user_id)).await;
+        });
+    }
+
+    fn tell_marks(&self, user_id: &str) {
+        // (first: a change from here on is told another time)
+        self.marked.lock().expect("the marks' lock").remove(user_id);
+        let Some(room) = self.rooms.lock().expect("the rooms' lock").get(user_id).cloned() else { return };
+        let state = room.lock();
+        for link in state.links.values().filter(|link| link.marks) {
+            // (one that does not read is noticed when it is sent the session)
+            let _ = link.tx.try_send(Frame::Text(MARKS.into()));
+        }
+    }
+
     /// Writes every changed session, and lets go of the rooms nobody needs in memory.
-    fn flush(&self) {
+    fn flush(self: &Arc<Self>) {
         let _one = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         let users: Vec<String> = self.dirty.lock().expect("the dirty lock").drain().collect();
         if users.is_empty() {
@@ -583,6 +622,9 @@ impl Inner {
                         if written {
                             (state.saved_rev, state.saved_heard) = (rev, heard);
                             state.plays.drain(..plays);
+                            if plays > 0 {
+                                self.marks_changed(&room.user_id);
+                            }
                             state.saved_lists = Some(lists);
                         } else if whole {
                             // the user is gone from the database: nothing to keep

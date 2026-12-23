@@ -148,6 +148,9 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
     if let Some(deezer) = &deezer {
         library.set_deezer(deezer.clone());
     }
+    // the user's other devices hear of a like at once
+    let devices = connect.clone();
+    library.set_marked(move |user| devices.marks_changed(user));
     if let Some(tags) = &extras.tag_mappings {
         library.set_tags(tags);
     }

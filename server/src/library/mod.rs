@@ -27,6 +27,7 @@ pub mod json;
 pub mod links;
 pub mod lists;
 pub mod lyrics;
+mod marks;
 pub mod media;
 pub mod natural;
 pub mod player;
@@ -101,6 +102,8 @@ pub const METHODS: &[&str] = &[
     // playback library (renditions/)
     "getSonusRenditions",
     "getSonusLibraryHealth",
+    // likes, ratings and plays from the user's other devices (marks.rs)
+    "getSonusMarks",
     // smart playlists' rules (smart/edit.rs)
     "getSonusSmartPlaylist",
     "previewSonusSmartPlaylist",
@@ -108,7 +111,7 @@ pub const METHODS: &[&str] = &[
 ];
 
 /// Methods defined by Sonus itself (never forwarded to Navidrome; always answered in JSON, no player cookie needed).
-const SONUS_ONLY: &[&str] = &["getSonusRenditions", "getSonusLibraryHealth"];
+const SONUS_ONLY: &[&str] = &["getSonusRenditions", "getSonusLibraryHealth", "getSonusMarks"];
 
 /// The methods whose answer is the media itself, whatever format the request names: an error is rendered in that
 /// format, so one asked for in another than JSON is Navidrome's.
@@ -122,6 +125,9 @@ pub fn answers(method: &str) -> bool {
 /// A response header that says this server answered, in debug builds only (the tests read it): a release build's
 /// answers carry Navidrome's headers and nothing else.
 pub const ANSWERED_HEADER: &str = "x-sonus-answered";
+
+/// What is told a user's id when a mark of theirs was written.
+type Marked = Box<dyn Fn(&str) + Send + Sync>;
 
 pub struct Setup {
     pub db: Arc<Db>,
@@ -161,6 +167,8 @@ pub struct Library {
     passed: AtomicU64,
     /// The R2 mirror, once it runs: clients that ask are sent to it (`stream`, `getCoverArt`).
     mirror: std::sync::OnceLock<Arc<crate::mirror::Mirror>>,
+    /// Told, with the user's id, when a like, a rating or a play was written.
+    marked: std::sync::OnceLock<Marked>,
     /// The playback library, once enabled (`SONUS_RENDITIONS_ENABLED`): serves pre-generated renditions and loudness.
     renditions: std::sync::OnceLock<Arc<crate::renditions::Renditions>>,
     /// Scan control, when it is the Rust scanner's (`SONUS_SCANNER=rust`): Subsonic's scan methods are answered here
@@ -380,6 +388,7 @@ impl Library {
             answered: AtomicU64::new(0),
             passed: AtomicU64::new(0),
             mirror: std::sync::OnceLock::new(),
+            marked: std::sync::OnceLock::new(),
             renditions: std::sync::OnceLock::new(),
             scan: std::sync::OnceLock::new(),
             session_signer: std::sync::OnceLock::new(),
@@ -402,6 +411,12 @@ impl Library {
     /// Lets the library ask Deezer about artists. Once: a second call changes nothing.
     pub fn set_deezer(&self, deezer: Arc<crate::deezer::Deezer>) {
         let _ = self.asking.set(artistinfo::Asking::new(self.db.clone(), deezer));
+    }
+
+    /// What is told, with the user's id, when a like, a rating or a play of theirs was written. Once: a second call changes
+    /// nothing.
+    pub fn set_marked(&self, marked: impl Fn(&str) + Send + Sync + 'static) {
+        let _ = self.marked.set(Box::new(marked));
     }
 
     /// Gives the library the R2 mirror. Once: a second call changes nothing.
@@ -787,6 +802,11 @@ impl Library {
                 _ => return Ok(self.cover_not_now("too many covers at once", headers, &format)),
             };
         };
+        // (a `scrobble` that only says what plays now marks nothing)
+        let marks = ["star", "unstar", "setRating", "reportPlayback"].contains(&method) || (method == "scrobble" && params.get("submission") != b"false");
+        if let (true, Reply::Ok { .. }, Some(marked)) = (marks, &reply, self.marked.get()) {
+            marked(&user.user_id);
+        }
         match reply {
             Reply::Navidrome(left) => Err(left),
             Reply::Turn => Err(Left::error("a cover that asks for a turn twice", respond::GENERIC, "the cover could not be read")),

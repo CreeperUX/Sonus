@@ -13,7 +13,7 @@ use crate::subsonic::respond::{AUTHORIZATION_FAIL, GENERIC, MISSING_PARAMETER};
 
 use super::json::Json;
 use super::query::{self, Cond, ListOptions, QueryError, Table, not_missing};
-use super::{NOT_FOUND, Reply, Scope, artistinfo, entities, lists, lyrics, media, playing, seeded_order, similar, unsupported, writes};
+use super::{NOT_FOUND, Reply, Scope, artistinfo, entities, lists, lyrics, marks, media, playing, seeded_order, similar, unsupported, writes};
 
 /// The answer of one of `super::METHODS`.
 pub fn answer(method: &str, scope: &Scope) -> Result<Reply, QueryError> {
@@ -46,6 +46,7 @@ pub fn answer(method: &str, scope: &Scope) -> Result<Reply, QueryError> {
         "reportPlayback" => playing::report_playback(scope, scope.now_playing, scope.client_id),
         "getSonusRenditions" => crate::renditions::api::get_renditions(scope),
         "getSonusLibraryHealth" => crate::renditions::api::get_health(scope),
+        "getSonusMarks" => marks::get_marks(scope),
         _ => Ok(Reply::left("not a method answered here", Reply::error(GENERIC, unsupported(method)))),
     }
 }

@@ -807,6 +807,29 @@ async fn explicit_goodbye_releases_only_the_sending_connection_without_grace() {
     assert_eq!(taken["activeDevice"], PHONE);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_that_ask_are_told_when_marks_changed() {
+    let world = world(Options { tune: |setup| setup.marks_after = Duration::from_millis(50), ..Options::default() }).await;
+    let hello = |id: &str, can: Value| json!({ "type": "hello", "deviceId": id, "name": id, "kind": "web", "canPlay": true, "client": "test", "can": can });
+    let (mut asks, _) = world.device_with(&alice(), hello("device-asks-1", json!(["marks", "more"]))).await;
+    let (mut old, _) = world.device_with(&alice(), hello("device-old-01", Value::Null)).await;
+    let (mut other, _) = world.device_with(&format!("u=bob&p={BOB_APP}&v=1.16.1&c=test"), hello("device-bobs-1", json!(["marks"]))).await;
+    for _ in 0..5 {
+        world.connect.marks_changed("id-alice");
+    }
+    world.connect.marks_changed("nobody");
+    asks.next("marks").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // one message for all five; the others get none
+    for device in [&mut asks, &mut old, &mut other] {
+        device.send(json!({ "type": "device", "ref": "v", "volume": 0.5 })).await;
+        device.next("ack").await;
+        assert!(device.inbox.iter().all(|m| m["type"] != "marks"), "{:?}", device.inbox);
+    }
+    world.connect.marks_changed("id-alice");
+    asks.next("marks").await;
+}
+
 #[tokio::test]
 async fn a_song_that_was_heard_is_written_as_played_once() {
     let (dir, file) = make_database();
@@ -873,7 +896,7 @@ async fn albums_and_folders_are_arranged_from_the_library() {
     // a file name that is not UTF-8
     world.db().execute("UPDATE media_file SET path = CAST(x'ff2e666c6163' AS TEXT) WHERE id = 's6'", []).unwrap();
     let (mut pc, welcome) = world.device(&alice(), PC, "书房电脑").await;
-    assert_eq!(welcome["can"], json!(["arrange", "startIndex", "counts"]));
+    assert_eq!(welcome["can"], json!(["arrange", "startIndex", "counts", "marks"]));
     let all = ["s1", "s2", "s3", "s4", "s5", "s6"];
     let groups = |of: &'static dyn Fn(&str) -> char| {
         move |order: &[Value]| {
