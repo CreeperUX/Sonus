@@ -21,6 +21,7 @@ public enum SonusValues {
         public let accent: Shade         // the accent
         public let accentHi: Shade       // the accent under the pointer
         public let accentText: Shade     // the accent as text (on a light panel the accent itself is too pale)
+        public let accentMark: Shade     // the accent as a small mark: the position being dragged, the song that plays (on a light panel the accent itself is too pale)
         public let onAccent: Shade       // text and icons on the accent
         public let good: Shade           // going well: connected, done
         public let warn: Shade           // a warning
@@ -34,6 +35,8 @@ public enum SonusValues {
         public let onPlay: Shade         // the icon on play
         public let tile: Shade           // the quick tiles of the home page
         public let tileHover: Shade      // tile under the pointer
+        public let mutedOnWindow: Shade  // secondary text on the top bar and the playback bar
+        public let quietOnWindow: Shade  // text less important still, on the same bars
         public let play: Shade           // the playback bar's play button (V1)
         public let progress: Shade       // the played part of the position (V1)
         public let progressActive: Shade // progress under the pointer or while dragged (V1)
@@ -49,6 +52,7 @@ public enum SonusValues {
         accent: Shade(0xF8B700),
         accentHi: Shade(0xFFC522),
         accentText: Shade(0xF8B700),
+        accentMark: Shade(0xF8B700),
         onAccent: Shade(0x111416),
         good: Shade(0x80AB9E),
         warn: Shade(0xD9A441),
@@ -62,6 +66,8 @@ public enum SonusValues {
         onPlay: Shade(0x111416),
         tile: Shade(0xF4F1EB, 0.09),
         tileHover: Shade(0xF4F1EB, 0.17),
+        mutedOnWindow: Shade(0xA9B0B3),
+        quietOnWindow: Shade(0x839196),
         play: Shade(0xF4F1EB),
         progress: Shade(0xF4F1EB),
         progressActive: Shade(0xF8B700),
@@ -77,6 +83,7 @@ public enum SonusValues {
         accent: Shade(0xF8B700),
         accentHi: Shade(0xFFC522),
         accentText: Shade(0x6C4C00),
+        accentMark: Shade(0x8A6200),
         onAccent: Shade(0x111416),
         good: Shade(0x326D5D),
         warn: Shade(0x805B00),
@@ -88,11 +95,13 @@ public enum SonusValues {
         raisedHi: Shade(0xE3DDD3),
         hover: Shade(0x050607, 0.06),
         onPlay: Shade(0xF8F6F1),
-        tile: Shade(0x111416, 0.08),
-        tileHover: Shade(0x111416, 0.14),
+        tile: Shade(0x111416, 0.09),
+        tileHover: Shade(0x111416, 0.17),
+        mutedOnWindow: Shade(0x43484B),
+        quietOnWindow: Shade(0x4B5053),
         play: Shade(0x111416),
         progress: Shade(0x111416),
-        progressActive: Shade(0xF8B700),
+        progressActive: Shade(0x8A6200),
         pagePlay: Shade(0xF8B700)
     )
 
@@ -157,7 +166,7 @@ public enum SonusValues {
         public static let panelGap: CGFloat = 8       // between the panels
         public static let pageEdge: CGFloat = 24      // from a page's edge to what is on it
         public static let pageEdgePhone: CGFloat = 16
-        public static let cardGap: CGFloat = 20       // between cards
+        public static let cardGap: CGFloat = 24       // between the covers of two cards
         public static let cardGapPhone: CGFloat = 12
     }
 

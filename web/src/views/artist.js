@@ -17,10 +17,10 @@ export function artistView(holder, route, ctx) {
   const { titleEl } = hero(holder, ctx, bag, { kind: `${t.kindArtist} · ${a.genre}`, title: a.name, banner: true, meta: [t.nAlbums(albums.length), t.nSongs(ids.length), t.plays(plays)] });
   stickyBar(holder, ctx, bag, titleEl, { title: a.name, kind: 'artist', id: a.id });
 
-  const body = h('div', { class: 'cm-body' });
+  const body = h('div', { class: 'cm-body' }), ref = { type: 'artist', id: a.id };
   holder.append(body);
   body.append(actionRow(ctx, bag, { kind: 'artist', id: a.id, label: a.name,
-    menu: () => [{ id: 'queue', label: t.addQueue, icon: 'queue' }, { id: 'next', label: t.playNext, icon: 'skip-next' }], onMenu: item => ctx.onTrackMenu(item, ids) }).root);
+    menu: () => ctx.pageMenu(ref), onMenu: item => ctx.onRefMenu(ref, item) }).root);
 
   // popular: five, or ten with "Show more"
   const top = [...ids].sort((x, y) => ctx.track(y).playCount - ctx.track(x).playCount);
@@ -47,7 +47,7 @@ export function artistView(holder, route, ctx) {
   bag.add(() => cards.forEach(c => c.destroy()));
   bag.add(ctx.on('player', () => { for (const c of cards) c.update({ playing: ctx.isContextPlaying('album', c.ref.id) }); }));
 
-  // the biography from the server (Last.fm through Navidrome), when there is one
+  // the biography from the server (Last.fm's), when there is one
   const bioBox = h('section', { class: 'cm-bio', hidden: '' });
   body.append(bioBox);
   const ctl = new AbortController(); bag.add(() => ctl.abort());
@@ -58,7 +58,7 @@ export function artistView(holder, route, ctx) {
     bioBox.hidden = false;
   }).catch(() => {});
 
-  const related = ctx.lib.artistList.filter(x => x.id !== a.id && x.genre === a.genre).concat(ctx.lib.artistList.filter(x => x.id !== a.id && x.genre !== a.genre)).slice(0, 8).map(x => ({ type: 'artist', id: x.id }));
+  const related = ctx.lib.artistList.filter(x => x.id !== a.id && x.genre && x.genre === a.genre).slice(0, 8).map(x => ({ type: 'artist', id: x.id }));
   shelf(body, ctx, bag, { title: t.related, refs: related });
   return { title: a.name, destroy: () => bag.destroy() };
 }

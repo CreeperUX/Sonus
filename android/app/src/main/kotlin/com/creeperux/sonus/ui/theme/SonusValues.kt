@@ -26,6 +26,8 @@ data class SonusPalette(
     val accentHi: Color,
     /** The accent as text (on a light panel the accent itself is too pale). */
     val accentText: Color,
+    /** The accent as a small mark: the position being dragged, the song that plays (on a light panel the accent itself is too pale). */
+    val accentMark: Color,
     /** Text and icons on the accent. */
     val onAccent: Color,
     /** Going well: connected, done. */
@@ -52,6 +54,10 @@ data class SonusPalette(
     val tile: Color,
     /** Tile under the pointer. */
     val tileHover: Color,
+    /** Secondary text on the top bar and the playback bar. */
+    val mutedOnWindow: Color,
+    /** Text less important still, on the same bars. */
+    val quietOnWindow: Color,
     /** The playback bar's play button (V1). */
     val play: Color,
     /** The played part of the position (V1). */
@@ -73,6 +79,7 @@ object SonusValues {
         accent = Color(0xFFF8B700),
         accentHi = Color(0xFFFFC522),
         accentText = Color(0xFFF8B700),
+        accentMark = Color(0xFFF8B700),
         onAccent = Color(0xFF111416),
         good = Color(0xFF80AB9E),
         warn = Color(0xFFD9A441),
@@ -86,6 +93,8 @@ object SonusValues {
         onPlay = Color(0xFF111416),
         tile = Color(0x17F4F1EB),
         tileHover = Color(0x2BF4F1EB),
+        mutedOnWindow = Color(0xFFA9B0B3),
+        quietOnWindow = Color(0xFF839196),
         play = Color(0xFFF4F1EB),
         progress = Color(0xFFF4F1EB),
         progressActive = Color(0xFFF8B700),
@@ -101,6 +110,7 @@ object SonusValues {
         accent = Color(0xFFF8B700),
         accentHi = Color(0xFFFFC522),
         accentText = Color(0xFF6C4C00),
+        accentMark = Color(0xFF8A6200),
         onAccent = Color(0xFF111416),
         good = Color(0xFF326D5D),
         warn = Color(0xFF805B00),
@@ -112,11 +122,13 @@ object SonusValues {
         raisedHi = Color(0xFFE3DDD3),
         hover = Color(0x0F050607),
         onPlay = Color(0xFFF8F6F1),
-        tile = Color(0x14111416),
-        tileHover = Color(0x24111416),
+        tile = Color(0x17111416),
+        tileHover = Color(0x2B111416),
+        mutedOnWindow = Color(0xFF43484B),
+        quietOnWindow = Color(0xFF4B5053),
         play = Color(0xFF111416),
         progress = Color(0xFF111416),
-        progressActive = Color(0xFFF8B700),
+        progressActive = Color(0xFF8A6200),
         pagePlay = Color(0xFFF8B700),
     )
 
@@ -160,8 +172,8 @@ object SonusValues {
         val panelGap = 8.dp        // between the panels
         val pageEdgePhone = 16.dp  // from a page's edge to what is on it
         val pageEdgeTablet = 24.dp
-        val cardGapPhone = 12.dp   // between cards
-        val cardGapTablet = 20.dp
+        val cardGapPhone = 12.dp   // between the covers of two cards
+        val cardGapTablet = 24.dp
     }
 
     /** Corner radii. */

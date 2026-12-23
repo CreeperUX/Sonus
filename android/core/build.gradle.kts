@@ -26,6 +26,9 @@ dependencies {
 }
 
 tasks.test {
+    // the data shared with the other clients: when it changes, the tests run again (the build cache would answer otherwise)
+    inputs.files(listOf("docs/protocol/connect-vectors.json", "docs/experience/behaviour-vectors.json").map { rootProject.projectDir.parentFile.resolve(it) })
+        .withPropertyName("sharedTestData").withPathSensitivity(PathSensitivity.NONE)
     // the demo server test (DemoServerTest) starts tools/demo-server with node when it is on the PATH
     systemProperty("sonus.repo", rootProject.projectDir.parentFile.absolutePath)
     // another checkout's demo server and protocol files (one with a newer demo server than this one has)

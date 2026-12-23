@@ -15,7 +15,7 @@ export function mountPhone(slot, ctx) {
   const art = P.createImage(artBox, { alt: '', lazy: false, placeholder: 'music', shape: 'rounded' }, S);
   const title = h('span', { class: 'cm-mini-title' }), artist = h('span', { class: 'cm-mini-artist' });
   // the third line: where the session plays, while another device plays it (Sonus Connect)
-  const where = whereLine(ctx, 'cm-mini-where').el;
+  const where = whereLine(ctx, 'cm-mini-where', { text: true }).el;
   const open = h('a', { class: 'cm-mini-open', href: '#/now', title: t.openNow }, artBox, h('span', { class: 'cm-mini-text' }, title, artist, where));
   const like = h('button', { type: 'button', class: 'cm-mini-btn', onClick: () => { const c = ctx.currentTrack(); if (c) ctx.setLiked(c.id, !c.liked); } });
   const play = h('button', { type: 'button', class: 'cm-mini-btn cm-mini-play', onClick: () => ctx.togglePlay() });
