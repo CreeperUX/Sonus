@@ -12,6 +12,8 @@ if (!base || !manifestFile) throw new Error('CONTRACT_BASE_URL and CONTRACT_MANI
 export const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
 export const BASE = base.replace(/\/+$/, '');
 export const CLIENT = 'sonus-contract';
+/** The Rust server without Navidrome behind it (manifests/off.json): what was Navidrome's own API is not there. */
+export const alone = manifest.server?.kind === 'sonus';
 
 const primary = manifest.users[manifest.primaryUser];
 /** The primary user (signs in with a token), as Sonus clients sign in. */

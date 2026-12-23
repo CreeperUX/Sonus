@@ -1,0 +1,18 @@
+{
+  "description": "The Rust server without Navidrome (SONUS_NAVIDROME=off): what run.mjs --off puts over the golden database's manifest. The extensions are docs/navidrome-retirement.md 3.5's; knownDifferences lists the suite's tests that hold only while Navidrome runs behind the server, and why (section 4). What differs in single answers is in lib/off.mjs.",
+  "server": {
+    "kind": "sonus",
+    "type": "sonus",
+    "openSubsonicExtensions": ["apiKeyAuthentication", "formPost", "playbackReport", "songLyrics", "sonusConnect", "sonusDeviceLogin", "transcodeOffset"],
+    "extensionVersions": {
+      "apiKeyAuthentication": [1], "formPost": [1], "playbackReport": [1], "songLyrics": [1], "sonusAdmin": [1], "sonusConnect": [2],
+      "sonusDeviceLogin": [1], "sonusSmartPlaylists": [1], "transcodeOffset": [1]
+    }
+  },
+  "knownDifferences": [
+    { "test": "Connect: welcome, then the device list", "why": "Sonus Connect version 1 was Navidrome's; today's clients speak version 2 with a server that has it" },
+    { "test": "Connect: hello names the device; state reaches the others", "why": "Sonus Connect version 1" },
+    { "test": "Connect: a device that leaves is gone from the others’ list", "why": "Sonus Connect version 1" },
+    { "test": "Connect 2: version 1 is still spoken beside it", "why": "Sonus Connect version 1" }
+  ]
+}

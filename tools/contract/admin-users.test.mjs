@@ -8,6 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startGatewayOnGolden } from './diff.mjs';
+import { besideNavidrome } from './lib/off.mjs';
 
 async function login(base, username, password) {
   const res = await fetch(`${base}/auth/login`, {
@@ -45,7 +46,7 @@ async function goApi(goBase, method, path, token) {
   return { status: res.status, json, text };
 }
 
-test('Rust /sonus/v1 user writes read back identically through Go /api and /auth/login, and non-admins are refused', { timeout: 600_000 }, async t => {
+test('Rust /sonus/v1 user writes read back identically through Go /api and /auth/login, and non-admins are refused', { timeout: 600_000, skip: besideNavidrome('it reads every write back') }, async t => {
   const rust = await startGatewayOnGolden({ env: { ND_SONUS_TWOFACTOR: 'off', ND_LOGLEVEL: 'debug' } });
   t.after(() => rust.stop());
   const { admin, listener } = rust.manifest.users;

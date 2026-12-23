@@ -20,10 +20,15 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { startGatewayOnGolden } from '../diff.mjs';
 import { cargoRunArgs } from '../lib/cargo.mjs';
+import { withoutNavidrome } from '../lib/off.mjs';
+import { listUsers, makeUser } from '../lib/users.mjs';
 import { withCode } from '../lib/web.mjs';
 import { send, postJson, totp } from './lib.mjs';
 
 const bearer = token => ({ 'X-ND-Authorization': `Bearer ${token}` });
+/** The session such headers carry. */
+const tokenOf = headers => headers['X-ND-Authorization'].slice('Bearer '.length);
+const off = withoutNavidrome();
 const refusedFor = (response, step) => [response.status, response.json?.twoFactor].join(' ') === `401 ${step}`;
 
 async function withServer(t, options = {}) {
@@ -50,10 +55,10 @@ async function setupToken(url, user) {
 test('D1. the password alone does not set two-step verification up: it takes the enrolment code an admin made', { timeout: 300_000 }, async t => {
   const { url, manifest: { users } } = await withServer(t);
   const admin = await signedIn(url, users.admin);
-  // a user made as admins make them today: through Navidrome's own API, which knows nothing of enrolment codes
+  // a user made as admins make them: through Navidrome's own API, which knows nothing of enrolment codes, or without
+  // Navidrome through /sonus/v1, which makes none unless it is asked to
   const victim = { username: 'newcomer', password: 'handed-over-with-the-code' };
-  const made = await postJson(`${url}/api/user`, { userName: victim.username, name: 'New', password: victim.password, isAdmin: false }, { headers: admin });
-  assert.equal(made.status, 200);
+  const id = await makeUser(url, tokenOf(admin), { ...victim, name: 'New' }, off);
 
   // someone who has the password (and nothing else) gets the setup token, and with it nothing
   const token = await setupToken(url, victim);
@@ -61,12 +66,12 @@ test('D1. the password alone does not set two-step verification up: it takes the
   assert.ok(refusedFor(await setUp({}), 'enrolment'), 'a set-up was started with the password alone');
   assert.ok(refusedFor(await setUp({ enrolmentCode: 'abcd-efgh-jkmn' }), 'enrolment'));
   assert.ok(refusedFor(await setUp({ code: totp('JBSWY3DPEHPK3PXP') }, 'confirm'), 'enrolment'));
-  assert.equal((await postJson(`${url}/auth/2fa/users/${made.json.id}/enrolment-code`, {}, { headers: bearer(token) })).status, 401, 'the setup token made itself a code');
-  assert.equal((await send(`${url}/auth/2fa/users/${made.json.id}`, { headers: admin })).json.enabled, false);
+  assert.equal((await postJson(`${url}/auth/2fa/users/${id}/enrolment-code`, {}, { headers: bearer(token) })).status, 401, 'the setup token made itself a code');
+  assert.equal((await send(`${url}/auth/2fa/users/${id}`, { headers: admin })).json.enabled, false);
 
   // the admin makes the code (with a verification code of their own) and hands it over with the password
-  assert.ok(refusedFor(await postJson(`${url}/auth/2fa/users/${made.json.id}/enrolment-code`, {}, { headers: admin }), 'code'), 'an admin session alone made one');
-  const issued = await withCode(users.admin, code => postJson(`${url}/auth/2fa/users/${made.json.id}/enrolment-code`, { code }, { headers: admin }));
+  assert.ok(refusedFor(await postJson(`${url}/auth/2fa/users/${id}/enrolment-code`, {}, { headers: admin }), 'code'), 'an admin session alone made one');
+  const issued = await withCode(users.admin, code => postJson(`${url}/auth/2fa/users/${id}/enrolment-code`, { code }, { headers: admin }));
   assert.equal(issued.status, 200);
   const enrolmentCode = issued.json.enrolmentCode;
   const begun = await setUp({ enrolmentCode });
@@ -77,7 +82,7 @@ test('D1. the password alone does not set two-step verification up: it takes the
   assert.equal(done.json.recoveryCodes.length, 10);
 
   // the code worked once: after a reset, it enrols nobody again
-  const reset = await withCode(users.admin, code => postJson(`${url}/auth/2fa/users/${made.json.id}/reset`, { code }, { headers: admin }));
+  const reset = await withCode(users.admin, code => postJson(`${url}/auth/2fa/users/${id}/reset`, { code }, { headers: admin }));
   assert.equal(reset.status, 200);
   const again = await setupToken(url, victim);
   assert.ok(refusedFor(await postJson(`${url}/auth/2fa/setup`, { token: again, enrolmentCode }), 'enrolment'), 'a used enrolment code worked again');
@@ -86,7 +91,7 @@ test('D1. the password alone does not set two-step verification up: it takes the
   // a user who was there before enrolment codes, and never set two-step verification up, needs one too; and it
   // cannot be guessed: ten wrong ones, from anywhere, and none is looked at for the rest of the hour
   const old = await setupToken(url, users.listener);
-  const listener = (await send(`${url}/api/user`, { headers: admin })).json.find(u => u.userName === users.listener.username);
+  const listener = (await listUsers(url, tokenOf(admin), off)).find(u => u.userName === users.listener.username);
   const right = (await withCode(users.admin, code => postJson(`${url}/auth/2fa/users/${listener.id}/enrolment-code`, { code }, { headers: admin }))).json.enrolmentCode;
   for (let n = 0; n < 10; n++) {
     const guess = await postJson(`${url}/auth/2fa/setup`, { token: old, enrolmentCode: `aaaa-bbbb-cc${String(n).padStart(2, '2')}` }, { localAddress: `127.0.0.${100 + n}` });
@@ -149,7 +154,7 @@ test('D2. a session alone does not allow an app: it takes a verification code, a
 test('D3. a session alone makes no app password and resets nobody; ten wrong codes and no code is looked at anywhere', { timeout: 300_000 }, async t => {
   const { url, manifest: { users } } = await withServer(t);
   const admin = await signedIn(url, users.admin);
-  const secure = (await send(`${url}/api/user`, { headers: admin })).json.find(u => u.userName === users.secure.username);
+  const secure = (await listUsers(url, tokenOf(admin), off)).find(u => u.userName === users.secure.username);
   const waiting = (await postJson(`${url}/auth/device/start`, { client: 'x', device: 'y' })).json.userCode;
   const keys = async () => (await send(`${url}/auth/app-passwords`, { headers: admin })).json.length;
   const before = await keys();
