@@ -403,9 +403,9 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   const renditionsCache = new Map(), renditionsLoading = new Set(), requestedTiers = new Map();
   let autoDowngradeSteps = 0, smoothTracksSinceDowngrade = 0, waitingSince = 0, waited = false; // waited: this song waited 4.5 s for data (rule S2)
   let behind = 0; // ms waited for data since the session was last told the position
-  // The position this device told last, until the session has it; and the session's `at` while its position is that one. Its
+  // The positions this device told and the session has not shown yet; and the session's position while it is one of them. Its
   // clock runs ahead of the sound then, by what the way to the server took and by every wait: nothing to seek for.
-  let saidMs = null, ownAt = null;
+  let saidMs = [], ownPlace = null;
   const STALL = 10_000; // ms of waiting for sound after which the server is asked whether it is there, and again each time
   let stallSeenAt = 0;
   let audioCtx = null, dryGainNode = null, wetGainNode = null, boostLimiter = null, audioWired = false;
@@ -1184,12 +1184,13 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   function followHere(s) {
     if (trouble && (!s.playing || s.play > trouble.play)) trouble.told = true; // (a higher number: the same song begins once more)
     else if (trouble?.gone && !trouble.told && s.rev !== trouble.rev) { trouble.rev = s.rev; say('paused'); } // it was said of a session that had changed meanwhile
-    if (saidMs !== null && s.positionMs === saidMs) { ownAt = s.at; saidMs = null; }
+    const answered = saidMs.indexOf(s.positionMs);
+    if (answered >= 0) { ownPlace = { at: s.at, positionMs: s.positionMs }; saidMs.splice(0, answered + 1); }
     const plan = follow(s, sess.state.deviceId, engineNow(), sess.state.positionAt(sess.state.serverNow()));
-    if (s.at === ownAt) delete plan.seek;
+    if (ownPlace?.at === s.at && ownPlace.positionMs === s.positionMs) delete plan.seek; // (both: a seek may come in the same millisecond)
     if (plan.stop) { silence(); Object.assign(player, { trackId: null, state: 'stopped', position: 0, error: null }); pushPlayer(); return; }
     if (plan.load) {
-      engKey = plan.load.key; loadedSaid = false;
+      engKey = plan.load.key; loadedSaid = false; saidMs = [];
       if (!serverCounts()) heard.begin(plan.load.trackId);
       load(plan.load.trackId, { autoplay: plan.load.play, at: plan.load.at / 1000 });
       if (!plan.load.play && player.state !== 'error') whenLoaded(() => say('paused'));
@@ -1237,7 +1238,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       if (sess.send(report(ev, key, at, sess.state.session.rev, { ...extra, heard: what ?? undefined })) && p) heard.told(p, what);
     };
     send(event);
-    if (['position', 'playing', 'paused'].includes(event)) saidMs = Math.max(0, Math.round(at));
+    if (['position', 'playing', 'paused'].includes(event)) saidMs = [...saidMs.slice(-4), Math.max(0, Math.round(at))];
     // (after how it plays, so that the session that answers knows that; a song that is over needs no more words)
     if (!loadedSaid && event !== 'failed' && event !== 'ended') {
       loadedSaid = true;

@@ -229,6 +229,17 @@ scene('the phone queues a song while this device waits for data: it goes on wher
   near(c.element.currentTime, 0);
 });
 
+scene('a place that is asked for in the very moment this device said where it is, is gone to', { songs: LIST }, async w => {
+  const c = await w.client(), phone = w.phone();
+  await c.play(LIST); await w.run(10_000);
+  await c.do('pause'); await c.do('resume'); await phone({ action: 'seek', positionMs: 50_000 }); await settle(40);
+  near(c.element.currentTime, 50);
+  // two reports on their way at once, on a slow connection: neither answer pulls it back
+  w.lag = 1500; await c.element.pause(); c.element.dispatchEvent(new Event('pause')); await w.run(250);
+  c.element.play(); c.element.dispatchEvent(new Event('play')); await w.run(12_000);
+  near(c.element.currentTime, 62);
+});
+
 scene('on a connection that is slow, what this device says itself does not pull it back', { songs: LIST }, async w => {
   const c = await w.client();
   await c.play(LIST); await w.run(10_000);
