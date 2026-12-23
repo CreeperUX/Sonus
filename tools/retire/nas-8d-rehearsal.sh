@@ -6,7 +6,8 @@
 #   1. A snapshot of the database, and copies of it, each with a copy of the pictures. The music is mounted read-only.
 #   2. The server as it is today (on) and without Navidrome (off), each on its own copy, on a network without a way out:
 #      the same few hundred questions to both (albums, artists, playlists, searches, covers, songs), and their answers
-#      against each other.
+#      against each other. They are asked as the admin and as the account that listens most: an admin's lists of plays and
+#      stars are often empty, and two empty lists prove nothing.
 #   3. Without Navidrome: no Navidrome process, no full scan, no cover looked for anew, the owner's data and the secrets as
 #      they were; then it is used (star, play, a playlist), killed and started again, and started with the music away.
 #   4. The way back: the same data with the new image and Navidrome again, with the image that runs today, and without
@@ -17,7 +18,7 @@
 #
 # The running server is not stopped, changed or signalled: its database is read once, by SQLite's online backup. The work
 # folder (0700: it holds copies of the database) is made beside the data folder and removed at the end, whatever happens;
-# so are the containers and the network, which carry the label sonus-8d. The copies' admin gets a random password of the
+# so are the containers and the network, which carry the label sonus-8d. The two accounts get a random password of the
 # rehearsal's own, on the copies only.
 #
 # Usage:  IMAGE=<sonus-server image with SONUS_NAVIDROME> bash nas-8d-rehearsal.sh
@@ -129,6 +130,12 @@ say "snapshot: $(sql -separator ' ' "$SNAP" "SELECT (SELECT count(*) FROM media_
 docker network create --internal --label "$LABEL" "$NAME" >/dev/null || stop "cannot make the network"
 ADMIN="$(sql "$SNAP" 'SELECT user_name FROM user WHERE is_admin = 1 ORDER BY created_at LIMIT 1')"
 [ -n "$ADMIN" ] || stop "no admin in the database"
+# the account with the most plays, stars and ratings (the admin, where nobody has any)
+LISTENER="$(sql "$SNAP" 'SELECT u.user_name FROM annotation a JOIN user u ON u.id = a.user_id GROUP BY u.id ORDER BY count(*) DESC, u.created_at LIMIT 1')"
+LISTENER="${LISTENER:-$ADMIN}"
+marks_of() { sql "$SNAP" "SELECT count(*) || ' (' || coalesce(sum(a.play_count > 0), 0) || ' played, ' || coalesce(sum(a.starred), 0) || ' starred, ' || coalesce(sum(a.rating > 0), 0) || ' rated)' FROM annotation a JOIN user u ON u.id = a.user_id WHERE u.user_name = '$(printf '%s' "$1" | sed "s/'/''/g")'"; }
+if [ "$LISTENER" = "$ADMIN" ]; then say "asked as the admin, whose marks are the most: $(marks_of "$ADMIN")"
+else say "asked as two accounts; marks of the one that listens most: $(marks_of "$LISTENER"), of the admin: $(marks_of "$ADMIN")"; fi
 PASS="$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-24)"
 
 start_server() { # <image> <on|off> <folder> <container> [<docker option>...]: its address in BASE
@@ -145,15 +152,18 @@ start_server() { # <image> <on|off> <folder> <container> [<docker option>...]: i
   done
   return 1
 }
-set_password() { # <folder>: the copy's admin gets the rehearsal's password, by the program's own command
+set_password() { # <folder> <user>: the user gets the rehearsal's password on that copy, by the program's own command
   printf '%s\n' "$PASS" | docker run --rm -i --label "$LABEL" --network none --env-file "$WORK/nd.env" -v "$WORK/$1:/data" -e ND_DATAFOLDER=/data -e ND_MUSICFOLDER=/music \
-    --entrypoint /app/sonus-server "$IMAGE" reset-password -- "$ADMIN" > "$WORK/reset-password.txt" 2>&1
+    --entrypoint /app/sonus-server "$IMAGE" reset-password -- "$2" > "$WORK/reset-password.txt" 2>&1
 }
 # a name as it stands inside double quotes, in curl's file and in JSON alike
 quoted() { printf '%s' "$1" | sed 's/[\\"]/\\&/g'; }
 # the credentials go in from a file curl reads (-K), so that they are in no process list
-printf 'user-agent = "sonus-rehearsal"\ndata-urlencode = "u=%s"\ndata-urlencode = "p=%s"\ndata = "v=1.16.1"\ndata = "c=sonus-rehearsal"\n' "$(quoted "$ADMIN")" "$PASS" > "$WORK/curl.conf"
-call() { curl -s -m 60 -G -K "$WORK/curl.conf" "$BASE/rest/$1" -d f=json "${@:2}"; }
+credentials() { printf 'user-agent = "sonus-rehearsal"\ndata-urlencode = "u=%s"\ndata-urlencode = "p=%s"\ndata = "v=1.16.1"\ndata = "c=sonus-rehearsal"\n' "$(quoted "$1")" "$PASS"; }
+credentials "$ADMIN" > "$WORK/curl-admin.conf"
+credentials "$LISTENER" > "$WORK/curl-listener.conf"
+WHO=admin # (who asks: admin or listener)
+call() { curl -s -m 60 -G -K "$WORK/curl-$WHO.conf" "$BASE/rest/$1" -d f=json "${@:2}"; }
 fine() { grep -c '"status":"ok"' >/dev/null; }
 log_of() { docker logs "$1" 2>&1; }
 # (grep -c reads to the end: with -q, docker could die of the closed pipe, and pipefail would call that no match)
@@ -212,7 +222,7 @@ healthy() { # <folder> <what>
 ORPHANS="$(sql "$SNAP" 'PRAGMA foreign_key_check' | grep -c .)" # (what the database had already)
 
 for copy in on off; do
-  if set_password "$copy"; then ok "the password command works on the copy '$copy'"; else stop "the password command failed: $(tail -1 "$WORK/reset-password.txt" | cut -c1-200)"; fi
+  if set_password "$copy" "$ADMIN" && { [ "$LISTENER" = "$ADMIN" ] || set_password "$copy" "$LISTENER"; }; then ok "the password command works on the copy '$copy'"; else stop "the password command failed: $(tail -1 "$WORK/reset-password.txt" | cut -c1-200)"; fi
   state "$WORK/$copy/navidrome.db" "$copy-start"
 done
 
@@ -237,21 +247,28 @@ pick() { sql "$SNAP" "$1"; }
   pick "SELECT 'getCoverArt id=mf-' || id FROM media_file WHERE missing = 0 ORDER BY id LIMIT 40"
   pick "SELECT 'stream format=raw id=' || id FROM media_file WHERE missing = 0 ORDER BY id LIMIT 5"
 } > "$WORK/pictures.txt"
-ask_all() { # <name>: every question's answer, hashed; what is meant to differ is taken out: the envelope's name and version, and the
-  # links to artists' pictures on Navidrome's share pages, which no Sonus client opens
+ask_as() { # <user>: every question's answer as this user (WHO's credentials), hashed; what is meant to differ is taken out: the
+  # envelope's name and version, and the links to artists' pictures on Navidrome's share pages, which no Sonus client opens
   local line method args a
   while read -r line; do
-    method="${line%% *}"; args=(); [ "$method" = getUser ] && args=(--data-urlencode "username=$ADMIN")
+    method="${line%% *}"; args=(); [ "$method" = getUser ] && args=(--data-urlencode "username=$1")
     for a in ${line#"$method"}; do args+=(--data-urlencode "$a"); done
     a="$(call "$method" "${args[@]}" | sed -E 's/"type":"(navidrome|sonus)",?//; s/"serverVersion":"[^"]*",?//; s/"lastAccessAt":"[^"]*",?//g; s/"artistImageUrl":"[^"]*",//g; s/,"artistImageUrl":"[^"]*"//g')"
-    printf '%s\t%s\t%s\n' "$line" "$(printf '%s' "$a" | fine && echo ok || echo no)" "$(printf '%s' "$a" | sha256sum | cut -c1-20)"
-  done < "$WORK/questions.txt" > "$WORK/report/answers-$1.tsv"
+    printf '%s (%s)\t%s\t%s\n' "$line" "$WHO" "$(printf '%s' "$a" | fine && echo ok || echo no)" "$(printf '%s' "$a" | sha256sum | cut -c1-20)"
+  done < "$WORK/questions.txt"
+}
+ask_all() { # <name>: the questions as each account, the pictures and songs once
+  local line method args a
+  WHO=listener; ask_as "$LISTENER" > "$WORK/report/answers-$1.tsv"
   while read -r line; do
     method="${line%% *}"; args=()
     for a in ${line#"$method"}; do args+=(--data-urlencode "$a"); done
     printf '%s\t%s\t%s\n' "$line" "$(call "$method" "${args[@]}" -o "$WORK/answer" -w '%{http_code}')" "$(sha256sum < "$WORK/answer" | cut -c1-20)"
   done < "$WORK/pictures.txt" >> "$WORK/report/answers-$1.tsv"
+  WHO=admin
+  [ "$LISTENER" = "$ADMIN" ] || ask_as "$ADMIN" >> "$WORK/report/answers-$1.tsv"
 }
+asked() { local n; n="$(grep -c . "$WORK/questions.txt")"; [ "$LISTENER" = "$ADMIN" ] || n=$((n * 2)); echo $((n + $(grep -c . "$WORK/pictures.txt"))); }
 session() { # a web sign-in with the copy's password; prints the session
   printf '{"username":"%s","password":"%s"}' "$(quoted "$ADMIN")" "$PASS" | curl -s -m 30 -X POST -H 'Content-Type: application/json' --data-binary @- "$BASE/auth/login" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p'
 }
@@ -293,7 +310,7 @@ ask_all off
 say "          memory without Navidrome: $(memory "$NAME-off")"
 n="$(grep -c . "$WORK/report/answers-on.tsv")"; no="$(awk -F'\t' '$2 != "ok" && $2 != "200"' "$WORK/report/answers-off.tsv" | grep -c .)"
 diff "$WORK/report/answers-on.tsv" "$WORK/report/answers-off.tsv" > "$WORK/report/answers.diff"; d="$(grep -c '^>' "$WORK/report/answers.diff")"
-if [ "$n" = "$(cat "$WORK/questions.txt" "$WORK/pictures.txt" | grep -c .)" ] && [ "$d" = 0 ] && [ "$no" = 0 ]; then ok "$n questions, every answer the same as with Navidrome"; else bad "of $n questions $d are answered differently ($no refused without Navidrome): $(grep '^>' "$WORK/report/answers.diff" | cut -f1 | cut -c3- | cut -d' ' -f1 | sort | uniq -c | tr -s ' \n' ' ;' | cut -c1-300)"; fi
+if [ "$n" = "$(asked)" ] && [ "$d" = 0 ] && [ "$no" = 0 ]; then ok "$n questions, every answer the same as with Navidrome"; else bad "of $n questions $d are answered differently ($no refused without Navidrome): $(grep '^>' "$WORK/report/answers.diff" | cut -f1 | cut -c3- | cut -d' ' -f1 | sort | uniq -c | tr -s ' \n' ' ;' | cut -c1-300)"; fi
 
 echo "== 3. without Navidrome: nothing changed by itself, and it can be used"
 sleep 20 # (the covers' worker has looked at its queue by now)

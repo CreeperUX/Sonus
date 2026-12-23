@@ -51,7 +51,8 @@ for _ in $(seq 1 90); do
 done
 test "$MADE" -eq 1
 TOKEN=$(printf '%ssalt99' "$PASS" | md5sum | cut -d' ' -f1)
-rest() { $C -sf -G "$URL/rest/$1" -d u=ciadmin -d "t=$TOKEN" -d s=salt99 -d v=1.16.1 -d c=ci -d f=json "${@:2}"; }
+AS=ciadmin
+rest() { $C -sf -G "$URL/rest/$1" -d "u=$AS" -d "t=$TOKEN" -d s=salt99 -d v=1.16.1 -d c=ci -d f=json "${@:2}"; }
 said_ok() { jq -e '.["subsonic-response"].status == "ok"' >/dev/null; }
 SONGS='{}'
 for _ in $(seq 1 90); do
@@ -66,6 +67,14 @@ rest star -d "albumId=$(field One albumId)" | said_ok
 rest setRating -d "id=$(field Four id)" -d rating=4 | said_ok
 rest scrobble -d "id=$(field Three id)" -d submission=true | said_ok
 rest createPlaylist -d name=CI -d "songId=$(field Four id)" -d "songId=$(field One id)" | said_ok
+# another account, which listens more than the admin: the rehearsal is to ask as this one, too
+SESSION=$($C -sf -X POST "$URL/auth/login" -H 'Content-Type: application/json' -d "{\"username\":\"ciadmin\",\"password\":\"$PASS\"}" | jq -r .token)
+$C -sf -X POST "$URL/sonus/v1/users" -H "X-ND-Authorization: Bearer $SESSION" -H 'Content-Type: application/json' \
+  -d "{\"userName\":\"cilistener\",\"name\":\"cilistener\",\"password\":\"$PASS\",\"isAdmin\":false}" >/dev/null
+for title in One Two Three Four Five; do
+  AS=cilistener rest scrobble -d "id=$(field "$title" id)" -d submission=true | said_ok
+  AS=cilistener rest star -d "id=$(field "$title" id)" | said_ok
+done
 db() { sudo sqlite3 -readonly -cmd '.timeout 15000' "$WORK/appdata/navidrome/navidrome.db" "$1"; }
 # Navidrome's worker has settled the covers: the rehearsal then says whether any is looked for anew
 for _ in $(seq 1 90); do [ "$(db "SELECT count(*) FROM item_artwork WHERE item_kind = 'al' AND hash <> ''")" -ge 2 ] && [ "$(db 'SELECT count(*) FROM artwork_queue WHERE attempts = 0')" = 0 ] && break; sleep 1; done
@@ -93,6 +102,11 @@ sudo chown -R "$(id -u)" "$WORK/out"
 if [ "$CODE" != 0 ]; then cat "$WORK/out/report/answers.diff" || true; for f in "$WORK"/out/report/*.log "$WORK"/out/report/*.txt; do echo "--- $(basename "$f")"; tail -40 "$f"; done; fi
 test "$CODE" = 0
 grep -q 'REHEARSAL PASSED' "$WORK/out/report/summary.txt"
+# it asked as both accounts, and the listener's lists were not the admin's
+grep -q 'marks of the one that listens most: [0-9]* ([1-9][0-9]* played, 5 starred' "$WORK/out/report/summary.txt"
+for question in 'getAlbumList2 type=recent size=100' 'getAlbumList2 type=frequent size=100' getStarred2; do
+  test "$(grep -F "$question (" "$WORK/out/report/answers-off.tsv" | cut -f3 | sort -u | grep -c .)" = 2
+done
 # the report has neither the key nor a password of the server's
 if grep -rqE "ci-key-ci-key|$PASS" "$WORK/out/report"; then echo "a secret is in the report"; exit 1; fi
 
