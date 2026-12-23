@@ -3,6 +3,11 @@
 //! and who the client is (trust.rs). Parts of the API move out of Navidrome by being answered or checked here instead:
 //! `routes.rs` lists them. So far: Subsonic sign-ins (`subsonic`), the `/auth` routes (`auth`) and Sonus Connect
 //! version 2 (`connect`). Request bodies to Navidrome's own API are bounded here as Navidrome bounds them.
+//!
+//! Without Navidrome (`SONUS_NAVIDROME=off`, `Settings::alone`) nothing passes through: `alone` has every request's answer,
+//! and the gateway has no client to ask anyone else with.
+
+mod alone;
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -84,7 +89,8 @@ pub struct Gateway {
 
 struct Inner {
     settings: Settings,
-    client: Client<HttpConnector, Body>,
+    /// What asks Navidrome; none where there is none (`Settings::alone`).
+    client: Option<Client<HttpConnector, Body>>,
     /// Whether Navidrome has answered yet: until then a refused connection is "starting" (503), afterwards "down" (502).
     ready: Arc<AtomicBool>,
     subsonic: OnceLock<Arc<Subsonic>>,
@@ -103,7 +109,9 @@ impl Gateway {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(Duration::from_secs(5)));
-        let client = Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).pool_timer(TokioTimer::new()).build(connector);
+        let client = (!settings.alone)
+            .then(|| Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).pool_timer(TokioTimer::new()).build(connector));
+        let leftovers = if settings.alone { Leftovers::none() } else { Leftovers::default() };
         Gateway {
             inner: Arc::new(Inner {
                 settings,
@@ -115,7 +123,7 @@ impl Gateway {
                 connect: OnceLock::new(),
                 library: OnceLock::new(),
                 web: OnceLock::new(),
-                leftovers: Leftovers::default(),
+                leftovers,
             }),
         }
     }
@@ -191,6 +199,9 @@ impl Gateway {
         if let Some(web) = self.inner.web.get() {
             if let Some(response) = web.answer(&method, &path, req.headers()).await {
                 debug!(%method, path, status = response.status().as_u16(), ms = started.elapsed().as_millis() as u64, "answered here (web)");
+                if settings.alone {
+                    drain(req.into_body()).await; // a retired path's, say: what an old page still sends
+                }
                 return response;
             }
         }
@@ -230,6 +241,21 @@ impl Gateway {
         headers.remove(&settings.upstream_user_header);
         // Navidrome's default name for it: never passed on from a client, whatever the settings name
         headers.remove("remote-user");
+
+        // No Navidrome: every request has its answer here (alone.rs), and a proxy signs nobody in
+        if settings.alone {
+            let asked = alone::Asked {
+                method: &parts.method,
+                uri: &parts.uri,
+                headers: &headers,
+                client,
+                upgrade: upgrade.as_ref(),
+                on_upgrade: client_upgrade.take(),
+            };
+            let response = self.answer_alone(asked, body).await;
+            debug!(%method, path, status = response.status().as_u16(), ms = started.elapsed().as_millis() as u64, %client, "answered here");
+            return response;
+        }
 
         // What is answered or checked here instead of by Navidrome (routes.rs). A user a trusted proxy names is
         // Navidrome's to look up, as before.
@@ -334,8 +360,8 @@ impl Gateway {
                         return library.scan_signed_in(who, client, subsonic_method, parts.method.as_str(), &params, &headers).await;
                     }
                     // a query or form Go's parser refuses (or a form over its limit): Go's error 0, never Navidrome
-                    subsonic::Outcome::Untouched(body) if settings.rust_scanner && library::scanning::METHODS.contains(&subsonic_method) => {
-                        return subsonic.unreadable(&parts.method, &headers, parts.uri.query(), body).await;
+                    subsonic::Outcome::Untouched(mut body) if settings.rust_scanner && library::scanning::METHODS.contains(&subsonic_method) => {
+                        return subsonic.unreadable(&parts.method, &headers, parts.uri.query(), &mut body).await;
                     }
                     subsonic::Outcome::Untouched(body) => {
                         why = "a query or form read by Go's rules";
@@ -385,8 +411,7 @@ impl Gateway {
             _ if limits_body(&parts.method, parts.uri.path(), &headers, &settings.base_path) => {
                 let declared = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
                 if declared.is_some_and(|length| length > MAX_API_BODY_BYTES) {
-                    // read what the client is sending, within reason, so it gets the answer and not a closed connection
-                    let _ = tokio::time::timeout(Duration::from_secs(10), discard(body, 8 * MAX_API_BODY_BYTES)).await;
+                    drain(body).await;
                     return too_large();
                 }
                 // a body that says no length is cut off at the limit: the request then fails (413, below)
@@ -422,7 +447,9 @@ impl Gateway {
         *upstream_req.version_mut() = Version::HTTP_11;
         *upstream_req.headers_mut() = headers;
 
-        let mut response = match self.inner.client.request(upstream_req).await {
+        // (where there is none, `alone` has answered)
+        let Some(navidrome) = &self.inner.client else { return text(StatusCode::NOT_FOUND, "Not found") };
+        let mut response = match navidrome.request(upstream_req).await {
             Ok(response) => response,
             Err(e) if is_length_limit(&e) => return too_large(),
             Err(e) => {
@@ -552,8 +579,14 @@ fn limits_body(method: &Method, path: &str, headers: &HeaderMap, base_path: &str
     !(media == "multipart/form-data" || media.starts_with("image/"))
 }
 
+/// Reads what the client is still sending, within reason, so it gets the answer and not a closed connection (and can send
+/// its next request on the same one).
+async fn drain(body: impl hyper::body::Body<Data = Bytes> + Unpin) {
+    let _ = tokio::time::timeout(Duration::from_secs(10), discard(body, 8 * MAX_API_BODY_BYTES)).await;
+}
+
 /// Reads a body and throws it away, up to `most` bytes.
-async fn discard(mut body: Incoming, most: u64) {
+async fn discard(mut body: impl hyper::body::Body<Data = Bytes> + Unpin, most: u64) {
     let mut seen = 0u64;
     while let Some(Ok(frame)) = body.frame().await {
         seen += frame.data_ref().map(|data| data.len() as u64).unwrap_or(0);

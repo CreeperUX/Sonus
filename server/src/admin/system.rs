@@ -42,6 +42,13 @@ impl Default for Facts {
     }
 }
 
+impl Facts {
+    /// There is no Navidrome (`SONUS_NAVIDROME=off`), as the settings seen say.
+    pub fn alone(&self) -> bool {
+        self.seen.iter().any(|s| s.name == "SONUS_NAVIDROME" && s.value.as_deref().is_some_and(|value| value.trim() == "off"))
+    }
+}
+
 pub fn two_factor_str(policy: TwoFactor) -> &'static str {
     match policy {
         TwoFactor::Required => "required",
@@ -166,6 +173,7 @@ fn shown(name: &str) -> Option<Shown> {
         "search.backend" => s("playback", "Search.Backend", Some("fts")),
         "subsonic.defaultreportrealpath" => s("playback", "Subsonic.DefaultReportRealPath", Some("false")),
         "SONUS_LOG" => s("sonus", "SONUS_LOG", Some("info")),
+        "SONUS_NAVIDROME" => s("sonus", "SONUS_NAVIDROME", Some("on")),
         "SONUS_SCANNER" => s("sonus", "SONUS_SCANNER", Some("go")),
         "SONUS_WEB_DIR" => s("sonus", "SONUS_WEB_DIR", Some("/app/web")),
         "SONUS_RETIRE_LEGACY_UI" => s("sonus", "SONUS_RETIRE_LEGACY_UI", Some("false")),
@@ -192,8 +200,10 @@ const GROUPS: [(&str, &str); 6] =
     [("server", "Server"), ("scan", "Scanning"), ("auth", "Sign-in and security"), ("playback", "Playback"), ("sonus", "Sonus"), ("mirror", "R2 mirror")];
 
 /// The settings page: each group's settings, each with its value (the default when unset; for a secret only whether
-/// it is set: `value` null, `sensitive` true, `configured`), and where it came from.
+/// it is set: `value` null, `sensitive` true, `configured`), and where it came from. Without Navidrome the two settings
+/// that follow from that are shown as they are in force.
 pub fn config(facts: &Facts) -> Value {
+    let alone = facts.alone();
     let groups: Vec<Value> = GROUPS
         .iter()
         .map(|(id, label)| {
@@ -203,7 +213,12 @@ pub fn config(facts: &Facts) -> Value {
                 .filter_map(|seen| shown(seen.name).filter(|s| s.group == *id).map(|s| (seen, s)))
                 .map(|(seen, shown)| {
                     let sensitive = SECRET_SETTINGS.contains(&seen.name);
-                    let value = if sensitive { Value::Null } else { json!(seen.value.as_deref().or(shown.default)) };
+                    let value = match seen.name {
+                        _ if sensitive => Value::Null,
+                        "SONUS_SCANNER" if alone => json!("rust"),
+                        "SONUS_RETIRE_LEGACY_UI" if alone => json!("true"),
+                        _ => json!(seen.value.as_deref().or(shown.default)),
+                    };
                     json!({
                         "key": shown.key,
                         "value": value,
@@ -234,6 +249,27 @@ mod tests {
         for secret in SECRET_SETTINGS {
             assert!(SHOWN_SETTINGS.contains(secret) || SHOWN_SONUS_SETTINGS.contains(secret), "{secret}");
         }
+    }
+
+    #[test]
+    fn without_navidrome_the_settings_that_follow_are_shown_as_they_are() {
+        let unset = |name| Seen { name, value: None, source: Source::Default };
+        let facts = |navidrome: Option<&str>| Facts {
+            seen: vec![
+                Seen { name: "SONUS_NAVIDROME", value: navidrome.map(str::to_string), source: Source::Environment },
+                unset("SONUS_SCANNER"),
+                unset("SONUS_RETIRE_LEGACY_UI"),
+            ],
+            ..Facts::default()
+        };
+        let shown = |facts: &Facts| -> Vec<String> {
+            let page = config(facts);
+            page["groups"][0]["items"].as_array().unwrap().iter().map(|item| item["value"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(shown(&facts(Some("off"))), ["off", "rust", "true"]);
+        assert_eq!(shown(&facts(Some("on"))), ["on", "go", "false"]);
+        assert_eq!(shown(&facts(None)), ["on", "go", "false"]);
+        assert!(facts(Some(" off ")).alone() && !facts(None).alone() && !Facts::default().alone());
     }
 
     #[test]

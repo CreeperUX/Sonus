@@ -1,5 +1,6 @@
 //! Sonus Connect version 2 (`docs/protocol/connect.md`): one playback session per user, answered here at
-//! `rest/connect?protocol=2`. Version 1 (without `protocol=2`) stays Navidrome's until the clients have moved.
+//! `rest/connect?protocol=2`. Version 1 (without `protocol=2`) stays Navidrome's until the clients have moved; where there
+//! is no Navidrome it is refused (gateway/alone.rs).
 //!
 //! - `session`, `queue`: the protocol's logic, pure (a port of the reference, pinned by the shared test vectors).
 //! - this file: what is around it. A **room** per user holds the session and the user's connections; every message
