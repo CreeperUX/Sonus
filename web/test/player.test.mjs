@@ -56,6 +56,9 @@ async function client(t, { connect = false, legacy = false } = {}) {
       return { ok: true, json: async () => ({ 'subsonic-response': { ...body, ...await net.answer[name]?.(url.searchParams) } }) };
     },
   };
+  const realNow = Date.now, began = Date.now();
+  Date.now = () => began + net.clock; // (time goes by only when a test says so)
+  t.after(() => { Date.now = realNow; });
   for (const [key, value] of Object.entries(globals)) {
     const old = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
@@ -245,7 +248,7 @@ test('Connect: the server is told what was heard, play by play, and this client 
   a.metadata(); await flush();
   socket.receive({ type: 'session', session: { ...session, rev: 1.5 }, serverTime: 100 }); // (the answer to `loaded`: the next song is loaded ahead)
   sound(30); assert.deepEqual(told(), []);
-  sound(21); assert.deepEqual(told(), [['heard', 4, 'one', 51000]]); // enough of it: said at once
+  sound(21); assert.deepEqual(told()[0], ['heard', 4, 'one', 51000]); // enough of it: said at once (the position that is due follows)
   a.currentTime = 99; a.ended = true; a.dispatchEvent(new Event('ended'));
   assert.equal(told().at(-1)[0], 'ended');
   a.ended = false;
