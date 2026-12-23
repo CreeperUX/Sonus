@@ -7,8 +7,8 @@ import SonusCore
     static let enabled = CommandLine.arguments.contains("--visual-check")
     static var port: UInt16 { UInt16(ProcessInfo.processInfo.environment["SONUS_DEMO_PORT"] ?? "") ?? 4533 }
     /// Asks the window for a page, by the name DesktopRoute(named:) knows.
-    static let visit = Notification.Name("SonusVisualCheckVisit")
-    static func argument(_ name: String) -> String? {
+    nonisolated static let visit = Notification.Name("SonusVisualCheckVisit")
+    nonisolated static func argument(_ name: String) -> String? {
         let args = CommandLine.arguments
         return args.firstIndex(of: name).flatMap { args.dropFirst($0 + 1).first }
     }
