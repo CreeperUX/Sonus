@@ -315,6 +315,28 @@ async fn it_works_by_itself_once_started() {
 }
 
 #[tokio::test]
+async fn an_artist_deezer_cannot_answer_about_holds_up_nobody() {
+    let w = world(LibraryOptions::default()).await;
+    for artist in ["Odd", "Moved", "Text"] {
+        w.queue("ar", artist, 0, &an_hour_ago());
+    }
+    for tries in 1..=7 {
+        w.worker.drain_all().await;
+        let rows: (i64, i64) = w.db.query_row("SELECT min(attempts), max(attempts) FROM artwork_queue", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(rows, (tries, tries), "each try counts");
+        w.db.execute("UPDATE artwork_queue SET retry_at = ?1", [an_hour_ago()]).unwrap();
+    }
+    w.asked();
+    w.queue("ar", "Zed", 0, &an_hour_ago());
+    w.worker.drain_all().await;
+    assert_eq!(w.source("ar", "Zed").as_deref(), Some("external:deezer"), "Deezer answers, so it is asked");
+    // and half a day after they were queued they are given up, as anybody
+    w.db.execute("UPDATE artwork_queue SET retry_at = ?1, enqueued_at = ?1", [LONG_AGO]).unwrap();
+    w.worker.drain_all().await;
+    assert_eq!((w.queued().len(), w.note("ar", "Odd").map(|note| note.1)), (0, Some(String::new())));
+}
+
+#[tokio::test]
 async fn an_outage_of_days_costs_no_artist_its_tries() {
     let w = world(LibraryOptions::default()).await;
     w.worker.queue_missing().unwrap();

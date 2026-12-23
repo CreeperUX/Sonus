@@ -33,7 +33,7 @@ use super::store::Store;
 use super::{Kind, Outcome, Trace, describe, grid, hash, max_image_bytes};
 use crate::config::LibraryOptions;
 use crate::db::Db;
-use crate::deezer::Deezer;
+use crate::deezer::{Deezer, Failure};
 use crate::library::query::Viewer;
 use crate::scanner::metadata::{UNKNOWN_ARTIST, various_artists_id};
 use crate::scanner::text;
@@ -140,7 +140,8 @@ impl Worker {
             if unwritten > 0 {
                 warn!(minutes = rest.as_secs() / 60, "what was found of covers cannot be noted: nothing more is looked for in the meantime");
                 tokio::time::sleep(rest).await;
-                rest = (rest * 2).min(LONGEST_REST);
+                // (longer only when nothing at all could be noted, not for a single item's sake)
+                rest = if done == 0 { (rest * 2).min(LONGEST_REST) } else { REST };
             } else if done == 0 {
                 tokio::time::sleep(POLL).await;
             } else {
@@ -323,7 +324,11 @@ impl Worker {
             return Err(Again::Away);
         }
         let asked = deezer.picture(&text::clear(&artist.name), max_image_bytes(&self.setup.options)).await;
-        breaker().record(asked.is_ok());
+        // (an answer about this artist is an answer, even if it is an error)
+        breaker().record(match &asked {
+            Err(Failure::Away(why)) => Err(why),
+            _ => Ok(()),
+        });
         match asked {
             Ok(Some((address, bytes))) => {
                 trace.add(DEEZER, Outcome::Hit, address);
@@ -333,9 +338,13 @@ impl Worker {
                 trace.add(DEEZER, Outcome::Miss, "");
                 Ok(None)
             }
-            Err(why) => {
+            Err(Failure::Refused(why)) => {
                 trace.add(DEEZER, Outcome::Error, why);
-                // (after several in a row it is Deezer that does not answer, whoever is asked about)
+                Err(Again::Failed)
+            }
+            Err(Failure::Away(why)) => {
+                trace.add(DEEZER, Outcome::Error, why);
+                // (after several in a row it is not this artist's failure)
                 Err(if breaker().open() { Again::Away } else { Again::Failed })
             }
         }
@@ -630,13 +639,14 @@ impl Breaker {
         true
     }
 
-    fn record(&mut self, answered: bool) {
-        if !answered {
+    /// Err: it did not answer, and why.
+    fn record(&mut self, answered: Result<(), &String>) {
+        if let Err(why) = answered {
             self.answers = 0;
             self.failures += 1;
             if self.failures == Self::FAILURES {
                 self.asked = Some(Instant::now());
-                warn!("Deezer cannot be reached: artists' pictures wait, and it is asked once a minute");
+                warn!(why, "Deezer cannot be reached: artists' pictures wait, and it is asked once a minute");
             }
         } else if !self.open() {
             self.failures = 0;
@@ -667,14 +677,15 @@ mod tests {
     #[test]
     fn five_failures_open_the_breaker_and_three_answers_close_it() {
         let mut breaker = Breaker::default();
+        let away = "no answer".to_string();
         for _ in 0..4 {
             assert!(breaker.allows());
-            breaker.record(false);
+            breaker.record(Err(&away));
         }
-        breaker.record(true);
+        breaker.record(Ok(()));
         for _ in 0..5 {
             assert!(!breaker.waits() && breaker.allows(), "an answer in between counts from the start");
-            breaker.record(false);
+            breaker.record(Err(&away));
         }
         assert!(breaker.waits() && !breaker.allows());
         // a minute later one is asked, and only one
@@ -684,7 +695,7 @@ mod tests {
             assert!(breaker.waits());
             breaker.asked = Some(minute_ago);
             assert!(!breaker.waits() && breaker.allows() && !breaker.allows());
-            breaker.record(answered);
+            breaker.record(if answered { Ok(()) } else { Err(&away) });
         }
         assert!(!breaker.waits() && breaker.allows() && breaker.allows(), "closed after three in a row");
     }

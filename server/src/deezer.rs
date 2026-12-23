@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::header::{ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use hyper::{Request, StatusCode};
 use hyper_util::client::legacy::Client;
@@ -136,11 +136,9 @@ impl Deezer {
     }
 
     /// The artist's picture, the largest there is, of at most `limit` bytes, and its address. None: Deezer has no artist of that
-    /// name, or no picture of them. Err: it did not say, so nothing is known, and why.
-    pub async fn picture(&self, name: &str, limit: u64) -> Result<Option<(String, Vec<u8>)>, String> {
-        // (an error of any kind is no "there is none": that would take a picture away that is there)
-        let artist = self.artist(name).await.map_err(|(Failure::Away(why) | Failure::Refused(why))| why)?;
-        let Some(artist) = artist else { return Ok(None) };
+    /// name, or no picture of them. Err: it did not say, so nothing is known: because it is away, or about this artist.
+    pub async fn picture(&self, name: &str, limit: u64) -> Result<Option<(String, Vec<u8>)>, Failure> {
+        let Some(artist) = self.artist(name).await? else { return Ok(None) };
         let sizes = ["picture_xl", "picture_big", "picture_medium", "picture_small"];
         let addresses = sizes.iter().filter_map(|size| artist.get(size)?.as_str());
         // (the silhouette Deezer shows for an artist without a picture has an address without a number)
@@ -148,13 +146,20 @@ impl Deezer {
         let Some(address) = addresses.iter().find(|at| self.hosts.has_picture(at)) else {
             return match addresses.first() {
                 None => Ok(None),
-                Some(at) => Err(format!("a picture at an address that is not one of Deezer's: {}", at.chars().take(80).collect::<String>())),
+                Some(at) => {
+                    let at: String = at.chars().take(80).collect();
+                    Err(Failure::Refused(format!("a picture at an address that is not one of Deezer's: {at}")))
+                }
             };
         };
         match self.fetch(Request::get(*address), Bytes::new(), usize::try_from(limit).unwrap_or(usize::MAX)).await? {
             (StatusCode::OK, bytes) => Ok(Some((address.to_string(), bytes.to_vec()))),
             (StatusCode::NOT_FOUND | StatusCode::GONE, _) => Ok(None),
-            (status, _) => Err(format!("a picture was answered with HTTP {status}")),
+            (status, _) => {
+                let why = format!("a picture was answered with HTTP {status}");
+                let away = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
+                Err(if away { Failure::Away(why) } else { Failure::Refused(why) })
+            }
         }
     }
 
@@ -206,26 +211,30 @@ impl Deezer {
         Ok(token.to_string())
     }
 
-    /// One request, in its turn: the status and the bytes it is answered with, at most `limit`.
-    async fn fetch(&self, request: hyper::http::request::Builder, body: Bytes, limit: usize) -> Result<(StatusCode, Bytes), String> {
+    /// One request, in its turn: the status and the bytes it is answered with. Refused: those are more than `limit`.
+    async fn fetch(&self, request: hyper::http::request::Builder, body: Bytes, limit: usize) -> Result<(StatusCode, Bytes), Failure> {
         {
             let mut next = self.next.lock().await;
             tokio::time::sleep_until(*next).await;
             *next = tokio::time::Instant::now() + self.pace;
         }
-        let request = request.header(USER_AGENT, "sonus-server").body(Full::new(body)).map_err(|e| format!("cannot make the request: {e}"))?;
+        let request = request.header(USER_AGENT, "sonus-server").body(Full::new(body)).map_err(|e| away(format!("cannot make the request: {e}")))?;
         let answer = async {
-            let response = self.client.request(request).await.map_err(|e| transport_reason(&e))?;
+            let response = self.client.request(request).await.map_err(|e| away(transport_reason(&e)))?;
             let status = response.status();
-            let bytes = Limited::new(response.into_body(), limit).collect().await.map_err(|e| format!("the answer broke off: {e}"))?.to_bytes();
-            Ok::<_, String>((status, bytes))
+            let bytes = Limited::new(response.into_body(), limit).collect().await.map_err(|e| match e.is::<LengthLimitError>() {
+                true => Failure::Refused(format!("the answer has more than {limit} bytes")),
+                false => away(format!("the answer broke off: {e}")),
+            })?;
+            Ok::<_, Failure>((status, bytes.to_bytes()))
         };
-        tokio::time::timeout(REQUEST_TIME, answer).await.map_err(|_| format!("no answer in {} s", REQUEST_TIME.as_secs()))?
+        tokio::time::timeout(REQUEST_TIME, answer).await.map_err(|_| away(format!("no answer in {} s", REQUEST_TIME.as_secs())))?
     }
 
     /// One request, in its turn: the JSON it is answered with.
     async fn ask(&self, request: hyper::http::request::Builder, body: Bytes) -> Result<Value, Failure> {
-        let (status, bytes) = self.fetch(request, body, MAX_ANSWER).await.map_err(away)?;
+        // (an answer without end is nothing about the artist)
+        let (status, bytes) = self.fetch(request, body, MAX_ANSWER).await.map_err(|(Failure::Away(why) | Failure::Refused(why))| away(why))?;
         let json: Option<Value> = serde_json::from_slice(&bytes).ok();
         // before the status: a request over the quota is answered 200, and would read as "nothing found"
         if let Some(code) = json.as_ref().and_then(|json| json.pointer("/error/code")).and_then(Value::as_i64) {
