@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hyper::Uri;
+use sonus_server::alone;
 use sonus_server::config::Config;
 use sonus_server::gateway::{self, Gateway, Settings};
 use sonus_server::startup;
@@ -152,7 +153,8 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    info!(version = %sonus_server::version(), listen = %config.listen, navidrome = %config.upstream, "Sonus server starting");
+    let navidrome_at = if config.alone { "none".to_string() } else { config.upstream.to_string() };
+    info!(version = %sonus_server::version(), listen = %config.listen, navidrome = %navidrome_at, "Sonus server starting");
     if let Some(file) = &config.config_file {
         info!(file = %file.display(), "read Navidrome's config file");
     }
@@ -202,7 +204,18 @@ async fn main() -> ExitCode {
     // (the owner's decision, 2026-12-02): its paths say so, everything else works. Retiring Navidrome's own interface
     // needs the web client served (it is where `/app/` sends): without it the server does not start. Before Navidrome
     // starts, as the port: a server that cannot start does not start Navidrome for nothing.
-    let web = match sonus_server::web::from_settings(config.web_dir.clone(), &config.base_path, &config.shared.frame_options, config.retire_legacy_ui) {
+    // Without Navidrome there is no such page, and the server runs without a web client too, for the apps.
+    let web = if config.alone {
+        Ok(sonus_server::web::without_navidrome(config.web_dir.clone(), &config.base_path, &config.shared.frame_options))
+    } else {
+        sonus_server::web::from_settings(config.web_dir.clone(), &config.base_path, &config.shared.frame_options, config.retire_legacy_ui)
+    };
+    let web = match web {
+        Ok((web, problem)) if config.alone && !web.as_ref().is_some_and(|web| web.available()) => {
+            let why = problem.unwrap_or_else(|| "there is no web client (SONUS_WEB_DIR, or the image's /app/web)".into());
+            error!("{why}: no web pages, so no settings and accounts in a browser; the apps go on");
+            web
+        }
         Ok((web, problem)) => {
             match (&web, problem) {
                 (_, Some(e)) => error!("{e}: the web client is not served (the APIs, Sonus Connect, the playback library and /app/ go on)"),
@@ -220,15 +233,15 @@ async fn main() -> ExitCode {
 
     let ready = Arc::new(AtomicBool::new(config.navidrome.is_none()));
     // Sign-ins are checked here only in front of the Navidrome this server runs itself: that one is told to believe
-    // the gateway's user header and nobody else's, and shares its settings and its database.
-    let checks_sign_ins = config.navidrome.is_some();
+    // the gateway's user header and nobody else's, and shares its settings and its database. And where there is none.
+    let checks_sign_ins = config.navidrome.is_some() || config.alone;
     if !checks_sign_ins {
         info!("in front of a Navidrome that runs on its own (SONUS_NAVIDROME_URL): everything passes through, sign-ins are Navidrome's to check");
     }
     let settings = Settings {
         upstream: config.upstream.clone(),
-        trusted: config.trusted,
-        user_header: config.user_header,
+        trusted: std::mem::take(&mut config.trusted),
+        user_header: config.user_header.take(),
         upstream_user_header: config.upstream_user_header.clone(),
         base_path: config.base_path.clone(),
         checks_sign_ins,
@@ -238,6 +251,22 @@ async fn main() -> ExitCode {
     let gateway = Gateway::new(settings, ready.clone());
     if let Some(web) = web {
         gateway.set_web(web);
+    }
+    if config.alone {
+        ready.store(false, Ordering::Relaxed);
+        // (heard from the start: a SIGUSR1 nobody hears ends the process)
+        let scan_signal: Arc<std::sync::OnceLock<sonus_server::scanner::control::RustScanController>> = Arc::default();
+        spawn_scan_signal(scan_signal.clone(), true, Arc::default());
+        let args = std::env::args_os().skip(1).collect();
+        let start = alone::serve::Start { config, args, scanner_config, listener, gateway, ready, web_serving, scan_signal };
+        return match alone::serve::run(start, shutdown_signal()).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                error!("{e}");
+                error!("the server does not start");
+                ExitCode::from(1)
+            }
+        };
     }
     // the gateway answers from now on: 503 ("starting") until Navidrome is up and the database checked
     let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -345,30 +374,7 @@ async fn main() -> ExitCode {
                         let _ = scan_signal.set(scanner.clone());
                         start_rust_scanner(scanner, &settings, startup_scanned);
                     }
-                    let data_folder = std::path::PathBuf::from(&shared.data_folder);
-                    // Share the running playback library (including its configured directory) with the mirror. If it
-                    // is disabled or cannot start, the mirror still backs up originals and leaves playback copies alone.
-                    let mut renditions = None;
-                    if let (Some(settings), Some(library)) = (renditions_cfg, gateway.library()) {
-                        match sonus_server::renditions::start(settings, local.db.clone(), data_folder.clone(), library.transcoder(), ignore_dot_folders) {
-                            Ok(active) => {
-                                library.set_renditions(active.clone());
-                                renditions = Some(active);
-                            }
-                            Err(e) => error!("playback library: {e}; the server runs without it"),
-                        }
-                    }
-                    // off without the owner's bucket and keys (SONUS_R2_*): then nothing of it runs
-                    if let Some(settings) = mirror {
-                        match sonus_server::mirror::start(settings, local.db, data_folder, renditions) {
-                            Ok(mirror) => {
-                                if let Some(library) = gateway.library() {
-                                    library.set_mirror(mirror);
-                                }
-                            }
-                            Err(e) => error!("R2 mirror: {e}; the server runs without it"),
-                        }
-                    }
+                    startup::start_renditions_and_mirror(&gateway, local.db, &shared.data_folder, renditions_cfg, mirror, ignore_dot_folders);
                 }
                 Err(e) => {
                     let _ = failed_tx.send(e).await;
@@ -382,7 +388,7 @@ async fn main() -> ExitCode {
             info!("stopping");
             navidrome_pid.store(0, Ordering::Relaxed);
             // Connect's sessions are written before anything else stops
-            stop_connect(&connect_owner).await;
+            startup::stop_connect(&connect_owner).await;
             if let Some(navidrome) = navidrome.as_mut() {
                 navidrome.stop(Duration::from_secs(30)).await;
             }
@@ -392,7 +398,7 @@ async fn main() -> ExitCode {
             error!("{reason}");
             error!("cannot run on this database: stopping");
             navidrome_pid.store(0, Ordering::Relaxed);
-            stop_connect(&connect_owner).await;
+            startup::stop_connect(&connect_owner).await;
             if let Some(navidrome) = navidrome.as_mut() {
                 navidrome.stop(Duration::from_secs(30)).await;
             }
@@ -400,7 +406,7 @@ async fn main() -> ExitCode {
         }
         status = wait(navidrome.as_mut()) => {
             navidrome_pid.store(0, Ordering::Relaxed);
-            stop_connect(&connect_owner).await;
+            startup::stop_connect(&connect_owner).await;
             match status {
                 Ok(status) => {
                     error!(%status, "Navidrome stopped: stopping too");
@@ -442,12 +448,7 @@ async fn prepare_rust_scanner(
             path.display()
         ));
     }
-    if !settings.schedule.trim().is_empty() && settings.schedule.trim() != "0" {
-        warn!(schedule = %settings.schedule, "Scanner.Schedule is set, but the Sonus scanner has no schedule (decision 2): new music comes in through the folder watcher and the start-up scan");
-    }
-    let data_folder = std::path::PathBuf::from(&shared.data_folder);
-    let renditions = sonus_server::renditions::folder(&|name| std::env::var(name).ok(), &data_folder);
-    let live = live::Live::new(path.clone(), data_folder, cfg.clone()).with_renditions(renditions);
+    let live = startup::live_scanner(shared, cfg, settings, path.clone());
     let prepared = live.clone();
     let scanned = tokio::task::spawn_blocking(move || -> Result<bool, String> {
         let conn = live::open_live(&path)
@@ -529,15 +530,6 @@ fn start_rust_scanner(scanner: sonus_server::scanner::control::RustScanControlle
                 Err(e) => error!("the start-up scan did not start: {e}"),
             }
         });
-    }
-}
-
-/// Closes Sonus Connect's connections and writes its sessions, when the gateway answers it.
-async fn stop_connect(gateway: &Gateway) {
-    if let Some(connect) = gateway.connect() {
-        if tokio::time::timeout(Duration::from_secs(10), connect.stop()).await.is_err() {
-            warn!("Sonus Connect's sessions were not written in 10 s");
-        }
     }
 }
 

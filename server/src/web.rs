@@ -61,13 +61,7 @@ pub struct Web {
 /// available, and the server runs on: the owner's decision, 2026-12-02). An error stops the server: the switch on
 /// without a web client served, where `/app/` would send browsers to Navidrome's `/`, which sends them back.
 pub fn from_settings(dir: Option<PathBuf>, base_path: &str, frame_options: &str, retire: bool) -> Result<(Option<Web>, Option<String>), String> {
-    let (web, problem) = match dir.or_else(Web::image_dir) {
-        Some(dir) => match Web::open(&dir, base_path, frame_options, retire) {
-            Ok(web) => (Some(web), None),
-            Err(e) => (Some(Web::unavailable(base_path, frame_options)), Some(e)),
-        },
-        None => (None, None),
-    };
+    let (web, problem) = find(dir, base_path, frame_options, retire);
     if retire && !web.as_ref().is_some_and(Web::available) {
         return Err(match problem {
             Some(e) => format!("{e}: SONUS_RETIRE_LEGACY_UI needs the web client served here"),
@@ -75,6 +69,23 @@ pub fn from_settings(dir: Option<PathBuf>, base_path: &str, frame_options: &str,
         });
     }
     Ok((web, problem))
+}
+
+/// `from_settings` without Navidrome (`SONUS_NAVIDROME=off`): its interface is gone, so nothing sends a browser round in
+/// circles, and the server runs without a web client too: the apps need none.
+pub fn without_navidrome(dir: Option<PathBuf>, base_path: &str, frame_options: &str) -> (Option<Web>, Option<String>) {
+    find(dir, base_path, frame_options, true)
+}
+
+/// The web client of the folder named, else the image's; and why the one named is not served.
+fn find(dir: Option<PathBuf>, base_path: &str, frame_options: &str, retired: bool) -> (Option<Web>, Option<String>) {
+    match dir.or_else(Web::image_dir) {
+        Some(dir) => match Web::open(&dir, base_path, frame_options, retired) {
+            Ok(web) => (Some(web), None),
+            Err(e) => (Some(Web::unavailable(base_path, frame_options)), Some(e)),
+        },
+        None => (None, None),
+    }
 }
 
 /// What a path is here.

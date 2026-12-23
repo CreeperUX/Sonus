@@ -1,6 +1,7 @@
 //! What must hold before the gateway answers anything itself: Navidrome is up (so its migrations are done), its
 //! database is the schema this server knows, Navidrome has said how it starts its Subsonic answers, and the secret
-//! both servers sign sessions with is read.
+//! both servers sign sessions with is read. Without Navidrome (`SONUS_NAVIDROME=off`) the database was made ready before
+//! (`alone::prepare`), and nothing is asked of anybody.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,13 +12,16 @@ use hyper::{Request, Uri};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use rusqlite::OptionalExtension;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::admin::{self, Admin};
+use crate::alone::{PUBLIC_SECRET, SESSION_SECRET};
 use crate::auth::{self, Auth};
 use crate::config::Shared;
 use crate::connect::{self, Connect};
 use crate::db::{self, Db};
+use crate::deezer::{self, Deezer};
+use crate::gateway::Gateway;
 use crate::jwt::Signer;
 use crate::library::{self, Library};
 use crate::scan::{GoScanController, ScanController};
@@ -38,10 +42,9 @@ pub struct Local {
     /// Scan control when it is the Rust scanner's (`SONUS_SCANNER=rust`): `main` starts its start-up scan and folder
     /// watcher.
     pub scanner: Option<crate::scanner::control::RustScanController>,
+    /// Whom the library asks about artists, when the settings allow it: the covers' worker asks the same one.
+    pub deezer: Option<Arc<Deezer>>,
 }
-
-/// Navidrome's `consts.JWTSecretKey`: where the `property` table keeps the session secret, sealed.
-const SESSION_SECRET: &str = "JWTSecret";
 
 /// The secret Navidrome signs session tokens with. Navidrome makes it at its first start, before it listens.
 fn session_secret(db: &Db, keys: &Keys) -> Result<Signer, String> {
@@ -52,9 +55,6 @@ fn session_secret(db: &Db, keys: &Keys) -> Result<Signer, String> {
     let secret = keys.open(&sealed).map_err(|_| "the session secret cannot be opened: was PasswordEncryptionKey changed?".to_string())?;
     Ok(Signer::new(&secret))
 }
-
-/// Navidrome's `consts.JWTPublicSecretKey`: the secret its public links (`artistImageUrl`) are signed with.
-const PUBLIC_SECRET: &str = "JWTPublicSecret";
 
 /// The secret Navidrome signs its public links with; none (not made yet, or not to be opened): those answers stay
 /// Navidrome's.
@@ -92,6 +92,10 @@ pub async fn local(shared: &Shared, upstream: &Uri, base_path: &str) -> Result<L
 
 /// `local`, with what the management API needs beyond the shared settings.
 pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras: Extras) -> Result<Local, String> {
+    let alone = shared.library.alone;
+    if alone && extras.rust_scanner.is_none() {
+        return Err("without Navidrome the Rust scanner scans: it was not given".into());
+    }
     let path = db::locate(&shared.data_folder, &shared.db_path)?;
     let keys = Keys::new(&shared.password_encryption_key);
     let opened = {
@@ -105,6 +109,9 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
             }
             let signer = session_secret(&db, &keys)?;
             let public_signer = public_secret(&db, &keys);
+            if public_signer.is_none() && alone {
+                return Err("the database has no public secret (JWTPublicSecret), or one that cannot be opened".into());
+            }
             if public_signer.is_none() {
                 warn!("Navidrome's public secret (JWTPublicSecret) cannot be read: artists with pictures are left to Navidrome");
             }
@@ -118,7 +125,7 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
     };
     let (opened, signer, public_signer, connect) = opened;
     info!(database = %opened.path().display(), schema = db::SCHEMA_VERSION, "Navidrome's database is the schema this server knows");
-    let envelope = envelope(upstream, base_path).await?;
+    let envelope = if alone { own_envelope() } else { envelope(upstream, base_path).await? };
     let subsonic = Subsonic::new(Setup {
         db: opened.clone(),
         keys: keys.clone(),
@@ -136,8 +143,9 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
         base_path: base_path.to_string(),
         public_signer,
     });
-    if shared.library.deezer && crate::deezer::AVAILABLE {
-        library.set_deezer(Arc::new(crate::deezer::Deezer::new(crate::deezer::Hosts::default(), shared.library.deezer_languages.clone())));
+    let deezer = (shared.library.deezer && deezer::AVAILABLE).then(|| Arc::new(Deezer::new(deezer::Hosts::default(), shared.library.deezer_languages.clone())));
+    if let Some(deezer) = &deezer {
+        library.set_deezer(deezer.clone());
     }
     if let Some(tags) = &extras.tag_mappings {
         library.set_tags(tags);
@@ -159,7 +167,9 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
     let rust = extras.rust_scanner.map(|live| {
         let rust = crate::scanner::control::RustScanController::new(live, opened.clone());
         // Navidrome answers by now; its start-up reads whether a scan is in progress as it starts
-        rust.hold(crate::scanner::control::START_HOLD);
+        if !alone {
+            rust.hold(crate::scanner::control::START_HOLD);
+        }
         rust
     });
     let scan: Option<Arc<dyn ScanController>> = match &rust {
@@ -202,7 +212,71 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
         },
         tag_mappings: extras.tag_mappings,
     });
-    Ok(Local { subsonic, auth, admin, connect, library, db: opened, scanner: rust })
+    Ok(Local { subsonic, auth, admin, connect, library, db: opened, scanner: rust, deezer })
+}
+
+/// How this server starts its Subsonic answers when it gives all of them itself.
+fn own_envelope() -> Envelope {
+    Envelope { version: "1.16.1".into(), kind: "sonus".into(), server_version: env!("CARGO_PKG_VERSION").into(), open_subsonic: true }
+}
+
+/// The playback library and the R2 mirror, when they are on. They run until the process ends.
+pub fn start_renditions_and_mirror(
+    gateway: &Gateway,
+    db: Arc<Db>,
+    data_folder: &str,
+    renditions: Option<crate::renditions::Settings>,
+    mirror: Option<crate::mirror::Settings>,
+    ignore_dot_folders: bool,
+) {
+    let data_folder = std::path::PathBuf::from(data_folder);
+    // Share the running playback library (including its configured directory) with the mirror. If it
+    // is disabled or cannot start, the mirror still backs up originals and leaves playback copies alone.
+    let mut running = None;
+    if let (Some(settings), Some(library)) = (renditions, gateway.library()) {
+        match crate::renditions::start(settings, db.clone(), data_folder.clone(), library.transcoder(), ignore_dot_folders) {
+            Ok(active) => {
+                library.set_renditions(active.clone());
+                running = Some(active);
+            }
+            Err(e) => error!("playback library: {e}; the server runs without it"),
+        }
+    }
+    // off without the owner's bucket and keys (SONUS_R2_*): then nothing of it runs
+    if let Some(settings) = mirror {
+        match crate::mirror::start(settings, db, data_folder, running) {
+            Ok(mirror) => {
+                if let Some(library) = gateway.library() {
+                    library.set_mirror(mirror);
+                }
+            }
+            Err(e) => error!("R2 mirror: {e}; the server runs without it"),
+        }
+    }
+}
+
+/// The Rust scanner on the live database.
+pub fn live_scanner(
+    shared: &Shared,
+    cfg: &crate::scanner::config::ScannerConfig,
+    settings: &crate::config::RustScanner,
+    database: std::path::PathBuf,
+) -> crate::scanner::live::Live {
+    if !settings.schedule.trim().is_empty() && settings.schedule.trim() != "0" {
+        warn!(schedule = %settings.schedule, "Scanner.Schedule is set, but the Sonus scanner has no schedule (decision 2): new music comes in through the folder watcher and the start-up scan");
+    }
+    let data_folder = std::path::PathBuf::from(&shared.data_folder);
+    let renditions = crate::renditions::folder(&|name| std::env::var(name).ok(), &data_folder);
+    crate::scanner::live::Live::new(database, data_folder, cfg.clone()).with_renditions(renditions)
+}
+
+/// Closes Sonus Connect's connections and writes its sessions, when the gateway answers it.
+pub async fn stop_connect(gateway: &Gateway) {
+    if let Some(connect) = gateway.connect() {
+        if tokio::time::timeout(Duration::from_secs(10), connect.stop()).await.is_err() {
+            warn!("Sonus Connect's sessions were not written in 10 s");
+        }
+    }
 }
 
 /// The user name of the sign-in the server tries at Navidrome when it starts: nobody's.

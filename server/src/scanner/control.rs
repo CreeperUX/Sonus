@@ -16,7 +16,7 @@
 //! another scan began is kept for the next try.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use rusqlite::OptionalExtension;
@@ -57,6 +57,8 @@ struct Inner {
     stop: AtomicBool,
     /// No scan starts before this (`hold`).
     not_before: Mutex<Option<Instant>>,
+    /// Go's `scanMaintenanceMux`: held by a scan while it runs, and by work on the database that must not meet one.
+    maintenance: Mutex<()>,
 }
 
 /// The scan running.
@@ -92,6 +94,7 @@ impl RustScanController {
                 warnings: AtomicU64::new(0),
                 stop: AtomicBool::new(false),
                 not_before: Mutex::new(None),
+                maintenance: Mutex::new(()),
             }),
         }
     }
@@ -142,6 +145,16 @@ impl RustScanController {
     /// Whether a scan runs now.
     pub fn scanning(&self) -> bool {
         self.inner.running.load(Ordering::Relaxed)
+    }
+
+    /// Go's `LockForMaintenance`: does `work` when no scan runs; one asked for meanwhile begins after it. None: a scan runs.
+    pub fn outside_scan<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
+        let _alone = match self.inner.maintenance.try_lock() {
+            Ok(alone) => alone,
+            Err(TryLockError::Poisoned(alone)) => alone.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        (!self.inner.running.load(Ordering::Acquire)).then(work)
     }
 }
 
@@ -227,6 +240,8 @@ impl Inner {
     /// and only then is scan control free again (Go releases its lock after its last status), whatever happens.
     fn run(self: Arc<Self>, full: bool, targets: Vec<String>, library_id: i64) {
         let release = Release(self.clone());
+        // (waits for maintenance that began just before this scan was asked for; dropped before `release`)
+        let alone = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
         // this scan's own ticker: it stops with this scan, not with whichever runs next
         let stop_ticker = Arc::new(AtomicBool::new(false));
         let ticker = {
@@ -288,6 +303,7 @@ impl Inner {
             }
             Err(e) => warn!("the status after a scan: {e}"),
         }
+        drop(alone);
         drop(release);
     }
 
