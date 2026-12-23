@@ -350,7 +350,7 @@ impl Library {
     }
 
     /// Lets the library ask Deezer about artists. Once: a second call changes nothing.
-    pub fn set_deezer(&self, deezer: crate::deezer::Deezer) {
+    pub fn set_deezer(&self, deezer: Arc<crate::deezer::Deezer>) {
         let _ = self.asking.set(artistinfo::Asking::new(self.db.clone(), deezer));
     }
 

@@ -137,7 +137,7 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
         public_signer,
     });
     if shared.library.deezer && crate::deezer::AVAILABLE {
-        library.set_deezer(crate::deezer::Deezer::new(crate::deezer::Hosts::default(), shared.library.deezer_languages.clone()));
+        library.set_deezer(Arc::new(crate::deezer::Deezer::new(crate::deezer::Hosts::default(), shared.library.deezer_languages.clone())));
     }
     if let Some(tags) = &extras.tag_mappings {
         library.set_tags(tags);

@@ -1,12 +1,13 @@
 //! Ported from Navidrome (GPL-3.0), © the Navidrome authors.
 //!
-//! The items whose picture is to be looked for (`artwork_queue`: `persistence/artwork_queue_repository.go`). Navidrome's
-//! worker reads the table every five seconds; what is written here is its work until this server has a worker of its own.
+//! The items whose picture is to be looked for (`artwork_queue`: `persistence/artwork_queue_repository.go`). While Navidrome
+//! runs its worker reads the table every five seconds; without it, this server's does (worker.rs).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
 use tracing::warn;
 
@@ -14,6 +15,10 @@ use super::Kind;
 use crate::db::Db;
 use crate::gotime;
 
+/// `ArtworkPriorityRecheck`: items nobody asked for.
+pub const RECHECK: i64 = 0;
+/// `ArtworkPriorityBackfill`: what the owner has looked for again.
+pub const BACKFILL: i64 = 10;
 /// `ArtworkPriorityScan`: what a scan or a change calls for, and what was found and cannot be read any more.
 pub const SCAN: i64 = 50;
 /// `ArtworkPriorityBump`: what somebody is looking at.
@@ -34,6 +39,71 @@ fn ask(conn: &Connection, kind: Kind, id: &str, priority: i64) -> rusqlite::Resu
                ON CONFLICT (item_kind, item_id, image_type) DO UPDATE SET priority = MAX(priority, excluded.priority)";
     conn.prepare_cached(sql)?.execute(params![kind.prefix(), id, priority, gotime::now_local()])?;
     Ok(())
+}
+
+/// An item in the queue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub kind: Kind,
+    pub id: String,
+    pub attempts: u32,
+    /// As it is stored: who changes the row meanwhile (a scan that queues the item anew) changes this, too.
+    retry_at: String,
+    pub enqueued_at: DateTime<Utc>,
+}
+
+/// `DequeueBatch`: the next items of these kinds whose time has come, at most `count`: the most urgent first, then the
+/// longest waiting. They stay in the queue until they are done.
+pub fn next(conn: &Connection, kinds: &[Kind], count: usize, now: DateTime<Utc>) -> rusqlite::Result<Vec<Item>> {
+    let marks = vec!["?"; kinds.len()].join(", ");
+    let sql = format!(
+        "SELECT item_kind, item_id, attempts, CAST(retry_at AS TEXT), CAST(enqueued_at AS TEXT) FROM artwork_queue \
+         WHERE item_kind IN ({marks}) AND image_type = 'primary' ORDER BY priority DESC, enqueued_at"
+    );
+    let mut statement = conn.prepare_cached(&sql)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(kinds.iter().map(|kind| kind.prefix())))?;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (kind, retry_at, enqueued_at): (String, String, String) = (row.get(0)?, row.get(3)?, row.get(4)?);
+        let Some(kind) = Kind::of(&kind) else { continue };
+        // (times are read, not compared as text: the hour of a time zone's change is an hour like any other)
+        if gotime::parse(&retry_at).is_some_and(|at| at > now) {
+            continue;
+        }
+        let enqueued_at = gotime::parse(&enqueued_at).unwrap_or(now);
+        items.push(Item { kind, id: row.get(1)?, attempts: row.get(2)?, retry_at, enqueued_at });
+        if items.len() == count {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+/// `DeleteIfUnchanged`: the item is done, unless it was queued anew meanwhile.
+pub fn done(conn: &Connection, item: &Item) -> rusqlite::Result<()> {
+    let sql = "DELETE FROM artwork_queue WHERE item_kind = ?1 AND item_id = ?2 AND image_type = 'primary' AND retry_at = ?3";
+    conn.prepare_cached(sql)?.execute(params![item.kind.prefix(), item.id, item.retry_at])?;
+    Ok(())
+}
+
+/// `MarkFailedIfUnchanged`: the item is tried again at `at`, unless it was queued anew meanwhile.
+pub fn later(conn: &Connection, item: &Item, at: DateTime<Utc>, trace: &str) -> rusqlite::Result<()> {
+    let sql = "UPDATE artwork_queue SET attempts = attempts + 1, retry_at = ?4, trace = ?5 \
+               WHERE item_kind = ?1 AND item_id = ?2 AND image_type = 'primary' AND retry_at = ?3";
+    let at = gotime::format(&at.with_timezone(&chrono::Local));
+    conn.prepare_cached(sql)?.execute(params![item.kind.prefix(), item.id, item.retry_at, at, trace])?;
+    Ok(())
+}
+
+/// `EnqueueAllMissing`: queues the items of a kind nothing is noted of, unless they are queued.
+pub fn missing(conn: &Connection, kind: Kind, priority: i64) -> rusqlite::Result<usize> {
+    let sql = format!(
+        "INSERT INTO artwork_queue (item_kind, item_id, image_type, priority, attempts, retry_at, enqueued_at) \
+         SELECT ?1, id, 'primary', ?2, 0, ?3, ?3 FROM {} \
+         WHERE id NOT IN (SELECT item_id FROM item_artwork WHERE item_kind = ?1) ON CONFLICT (item_kind, item_id, image_type) DO NOTHING",
+        kind.table()
+    );
+    conn.execute(&sql, params![kind.prefix(), priority, gotime::now_local()])
 }
 
 /// An item somebody looked at whose picture has to be looked for.

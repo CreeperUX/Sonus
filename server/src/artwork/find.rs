@@ -658,13 +658,76 @@ pub struct Local {
     pub outside: bool,
 }
 
-/// Looks for an item's picture in the files. None: no such item for this user, or a radio, whose picture is not looked for
-/// here.
+/// Looks for an item's picture in the files. None: no such item for this user.
 pub fn local(conn: &Connection, viewer: &Viewer, options: &LibraryOptions, kind: Kind, id: &str) -> Loaded<Local> {
-    fn go_on(mut next: impl FnMut(&mut Walk) -> Next) -> Local {
+    Ok(load(conn, viewer, options, kind, id)?.map(|found| found.map(|item| item.local(options))))
+}
+
+/// Where a radio's picture may be: it was uploaded, or there is none.
+#[derive(Debug)]
+pub struct Radio {
+    upload: Option<String>,
+}
+
+fn radio(conn: &Connection, options: &LibraryOptions, id: &str) -> Loaded<Radio> {
+    let sql = "SELECT coalesce(uploaded_image, '') FROM radio WHERE id = ?1";
+    let upload: Option<String> = conn.prepare_cached(sql)?.query_row([id], |r| r.get(0)).optional()?;
+    Ok(Ok(upload.map(|upload| Radio { upload: upload_path(options, "radio", &upload) })))
+}
+
+impl Radio {
+    fn next(&self, walk: &mut Walk, options: &LibraryOptions) -> Next {
+        match local_file(self.upload.clone(), "upload", max_image_bytes(options)) {
+            Tried::Found(picture) => Next::Found(picture),
+            Tried::Broken(_, stage, why) => Next::Broken(stage, why),
+            Tried::Miss => Next::Over,
+            Tried::Unreadable => {
+                walk.trace.add("upload", Outcome::Unreadable, "");
+                walk.unreadable = true;
+                Next::Over
+            }
+        }
+    }
+}
+
+/// An item and where its picture may be.
+#[derive(Debug)]
+pub enum Item {
+    Album(Album),
+    Artist(Artist),
+    Playlist(Playlist),
+    Radio(Radio),
+    Song(Song),
+}
+
+/// None: no such item for this user.
+pub fn load(conn: &Connection, viewer: &Viewer, options: &LibraryOptions, kind: Kind, id: &str) -> Loaded<Item> {
+    Ok(match kind {
+        Kind::Album => album(conn, viewer, id)?.map(|found| found.map(Item::Album)),
+        Kind::Artist => artist(conn, viewer, options, id)?.map(|found| found.map(Item::Artist)),
+        Kind::Playlist => playlist(conn, viewer, options, id)?.map(|found| found.map(Item::Playlist)),
+        Kind::Radio => radio(conn, options, id)?.map(|found| found.map(Item::Radio)),
+        Kind::Song => song(conn, viewer, id)?.map(|found| found.map(Item::Song)),
+    })
+}
+
+impl Item {
+    /// Goes on with the walk, from where it was.
+    pub fn next(&self, walk: &mut Walk, options: &LibraryOptions) -> Next {
+        match self {
+            Item::Album(album) => album.next(walk, options),
+            Item::Artist(artist) => artist.next(walk, options),
+            Item::Playlist(playlist) => playlist.next(walk, options),
+            Item::Radio(radio) => radio.next(walk, options),
+            Item::Song(song) => song.next(walk, options),
+        }
+    }
+
+    /// The whole walk, without asking anybody outside.
+    pub fn local(&self, options: &LibraryOptions) -> Local {
         let (mut walk, mut outside) = (Walk::default(), false);
         let (picture, broken) = loop {
-            match next(&mut walk) {
+            match self.next(&mut walk, options) {
                 Next::Found(picture) => break (Some(picture), None),
                 Next::Broken(stage, why) => break (None, Some((stage, why))),
                 Next::Over => break (None, None),
@@ -676,13 +739,6 @@ pub fn local(conn: &Connection, viewer: &Viewer, options: &LibraryOptions, kind:
         };
         Local { picture, trace: walk.trace, unreadable: walk.unreadable, broken, outside }
     }
-    Ok(match kind {
-        Kind::Album => album(conn, viewer, id)?.map(|found| found.map(|album| go_on(|walk| album.next(walk, options)))),
-        Kind::Artist => artist(conn, viewer, options, id)?.map(|found| found.map(|artist| go_on(|walk| artist.next(walk, options)))),
-        Kind::Playlist => playlist(conn, viewer, options, id)?.map(|found| found.map(|playlist| go_on(|walk| playlist.next(walk, options)))),
-        Kind::Song => song(conn, viewer, id)?.map(|found| found.map(|song| go_on(|walk| song.next(walk, options)))),
-        Kind::Radio => Ok(None),
-    })
 }
 
 #[cfg(test)]

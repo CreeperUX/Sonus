@@ -568,7 +568,8 @@ host or path with characters Go's `url.URL` would escape, leaves the answer to N
 
 ## Asking Deezer about artists
 
-`getArtistInfo2` may make this server ask Deezer for an artist's biography (`src/deezer.rs`), as Navidrome did.
+`getArtistInfo2` may make this server ask Deezer for an artist's biography (`src/deezer.rs`), as Navidrome did; and, once
+Navidrome does not run, looking for covers in the background may ask it for an artist's picture.
 
 - **What goes out**: the artist's name, as the library has it, to `api.deezer.com`, and Deezer's own number of the artist to
   `pipe.deezer.com`, with an anonymous token from `auth.deezer.com`. No user, no address, no song. The three hosts are in the
@@ -578,6 +579,10 @@ host or path with characters Go's `url.URL` would escape, leaves the answer to N
   time with at most two requests a second, and when Deezer cannot be reached all of them stop for ten minutes. A request waits for it 8 seconds at most, and only the first time.
 - **What comes back** is read up to 2 MB and 10 seconds, parsed as JSON, and stored as plain text: every tag is taken out.
   Clients show it as text.
+- **A picture** is fetched from the address Deezer's answer names, which must be `https` and in `.dzcdn.net`, Deezer's picture
+  servers (no port, no user in it), up to `MaxImageSize` and 10 seconds. It is kept only when its header says it is a JPEG,
+  PNG, GIF or WebP of at most 64 million pixels, under a name made from its bytes. Nobody's request makes the server ask: only
+  the queue does, one artist at a time; after five failures in a row it asks once a minute.
 - **Off**: `EnableExternalServices = false`, `Deezer.Enabled = false`, or `Agents` without `deezer`: then nothing is asked.
 - **Lyrics files** beside a song are read by the song's own path with another suffix, inside the library's folder, up to
   1 MiB; the request names a song, never a file.
@@ -595,7 +600,15 @@ host or path with characters Go's `url.URL` would escape, leaves the answer to N
 - **How much**: of an image file no more than `MaxImageSize` is read, whatever size it says it has (a disc's: 64 MiB). A picture in a song over 20 MiB is not read; a FLAC, Ogg or MP4 file's pictures are all in memory at
   once, however many there are, so a file made for it can take as much memory as it is large. Of an image only the header is
   decoded, and one that claims more than 64 million pixels is refused.
-- **Outside**: nobody is asked, and an address in a playlist's file is not opened.
+- **Outside**: a request asks nobody, and an address in a playlist's file is never opened. Deezer: above.
+- **Written** (`src/artwork/worker.rs`, once Navidrome does not run): `item_artwork`, `artwork`, `artwork_queue`, one row of
+  `property`, and files under `<DataFolder>/artwork/hashed` and nowhere else, whose names are 16 hexadecimal digits made from
+  their bytes, checked before they become a path.
+- **Deleted**, once a day: files in that folder last written over an hour ago whose picture no item has. Links in it are not
+  followed. When the database knows no picture at all, nothing is deleted: that is another database's folder.
+- **The commands** `artwork-refresh` (writes the queue; forgets the notes of the covers it is given) and `artwork-settle` (a copy
+  only; the server's own database is refused) are for whoever can run programs beside the server, who can write its database
+  anyway.
 
 ## Smart playlists
 

@@ -458,6 +458,34 @@ out: files changed or gone since, items Navidrome has not settled. Its settings 
 the server it is run as. `tools/contract/covers.mjs` runs it on a library of the hard cases, settled by the real Navidrome, and
 asks both servers for every cover, with the notes and without.
 
+**Without Navidrome** (`worker.rs`; not started yet: that is step 8c, with `SONUS_NAVIDROME=off`). Navidrome's work in the
+background, on the same tables and files, so that either can go on where the other stopped:
+
+- Every five seconds the queue is looked at. Files are looked for two at a time; artists one at a time, for whom Deezer is
+  asked (`src/deezer.rs`, off with `EnableExternalServices`, `Deezer.Enabled` or `Agents`), so that nothing else waits for it.
+- What is in no file of its own (taken out of a song, fetched, put together) is kept in `<DataFolder>/artwork/hashed`
+  (`store.rs`); what was found is noted in `item_artwork` and `artwork` (`notes.rs`).
+- What fails is tried again after 5 s, 20 s, 80 s, … and given up after half a day and at least six tries; what was shown
+  before stays. After five failures in a row Deezer is asked once a minute only, until it answers again.
+- It stands back while a scan runs, and while a library's folder is away.
+- Once an hour the items nobody queued are queued; once a day notes of items that are gone and pictures no item has are
+  cleared away, files last written within the hour excepted.
+- Not taken over: covers made ahead in the size of Navidrome's own page (`EnableArtworkPrecache`), pictures of playlists that
+  are only an address on the web (`EnableM3UExternalAlbumArt`), agents other than Deezer.
+
+**The owner's command**: covers are looked for again only when somebody asks for it (an artist Deezer did not know last year;
+other settings).
+
+```sh
+docker exec <container> /app/sonus-server artwork-refresh al-<id> ar-<id>   # these: what is known of them is forgotten first
+docker exec <container> /app/sonus-server artwork-refresh --none --kind ar  # every artist without a picture
+docker exec <container> /app/sonus-server artwork-refresh --all             # everything; what is shown stays until then
+```
+
+It queues them beside the running server, whose worker does the rest: Navidrome's while it runs. `--dry-run` only counts.
+`sonus-server artwork-settle --db <a copy> --store <folder>` has this server's worker settle a copy of a database, for
+`covers.mjs`, which holds its notes and pictures against Navidrome's.
+
 ### Smart playlists
 
 `src/library/smart.rs` (3.7 there). A smart playlist's songs are picked by rules (`playlist.rules`, the format of `.nsp`

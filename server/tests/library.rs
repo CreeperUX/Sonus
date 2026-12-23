@@ -219,7 +219,7 @@ async fn world_full(
         library.set_mirror(mirror);
     }
     if let Some(deezer) = deezer {
-        library.set_deezer(deezer);
+        library.set_deezer(Arc::new(deezer));
     }
     if let Some(ledger) = renditions {
         library.set_renditions(Arc::new(sonus_server::renditions::Renditions::new(ledger, dir.join("playback"))));
@@ -2639,7 +2639,7 @@ async fn fake_deezer() -> FakeDeezer {
     })
     .await;
     let at = format!("http://{server}");
-    FakeDeezer { asked, broken, at: Hosts { api: at.clone(), auth: at.clone(), pipe: at } }
+    FakeDeezer { asked, broken, at: Hosts { api: at.clone(), auth: at.clone(), pipe: at, pictures: None } }
 }
 
 #[tokio::test]

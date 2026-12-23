@@ -28,6 +28,11 @@ pub struct Viewer {
 }
 
 impl Viewer {
+    /// The server itself, which sees everything.
+    pub fn everything() -> Viewer {
+        Viewer { id: String::new(), name: String::new(), is_admin: true, libraries: Vec::new(), all_libraries: 0 }
+    }
+
     /// Navidrome's `FindByUsername`, by id: None when the user is gone.
     pub fn load(conn: &Connection, user_id: &str) -> rusqlite::Result<Option<Viewer>> {
         let mut found = conn.prepare_cached("SELECT user_name, is_admin FROM user WHERE id = ?1")?;

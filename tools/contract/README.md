@@ -289,7 +289,11 @@ to pick (every format with several pictures of several types, ID3v2.2 to 2.4, im
 artists' pictures at every place one is looked for, a second library, uploads, playlists with pictures of their own), lets the frozen
 Navidrome scan it and settle every cover under three sets of settings, and runs `sonus-server artwork-check` on each
 database: 0 different is expected. Then it asks both servers for every cover, by `diff.mjs`, with the notes and of a copy without
-any; it fails when the Rust server left one to Navidrome, or when few of the answers were pictures.
+any; it fails when the Rust server left one to Navidrome, or when few of the answers were pictures. In between, the Rust
+server's own worker settles a copy where nothing is noted (`sonus-server artwork-settle`): its notes with the way there, the
+pictures' rows and files, and what could not be settled must be Navidrome's, except playlists' covers made at random. Before
+all this the owner's `artwork-refresh` runs beside the real Navidrome, whose worker must take up what it queues. The three sets
+of settings run at the same time (about two minutes).
 
 ### Smart playlists: `smart-playlists.mjs`
 
