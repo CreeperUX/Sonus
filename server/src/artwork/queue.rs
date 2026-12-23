@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::{Connection, params};
 use tracing::warn;
 
@@ -41,6 +41,9 @@ fn ask(conn: &Connection, kind: Kind, id: &str, priority: i64) -> rusqlite::Resu
     Ok(())
 }
 
+/// More than an item is ever put off: half a day and two fifths of it.
+const LONGEST_WAIT: TimeDelta = TimeDelta::hours(17);
+
 /// An item in the queue.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
@@ -67,7 +70,8 @@ pub fn next(conn: &Connection, kinds: &[Kind], count: usize, now: DateTime<Utc>)
         let (kind, retry_at, enqueued_at): (String, String, String) = (row.get(0)?, row.get(3)?, row.get(4)?);
         let Some(kind) = Kind::of(&kind) else { continue };
         // (times are read, not compared as text: the hour of a time zone's change is an hour like any other)
-        if gotime::parse(&retry_at).is_some_and(|at| at > now) {
+        // (one further off than anything is ever put off was written by a clock that was wrong)
+        if gotime::parse(&retry_at).is_some_and(|at| at > now && at < now + LONGEST_WAIT) {
             continue;
         }
         let enqueued_at = gotime::parse(&enqueued_at).unwrap_or(now);
@@ -90,6 +94,14 @@ pub fn done(conn: &Connection, item: &Item) -> rusqlite::Result<()> {
 pub fn later(conn: &Connection, item: &Item, at: DateTime<Utc>, trace: &str) -> rusqlite::Result<()> {
     let sql = "UPDATE artwork_queue SET attempts = attempts + 1, retry_at = ?4, trace = ?5 \
                WHERE item_kind = ?1 AND item_id = ?2 AND image_type = 'primary' AND retry_at = ?3";
+    let at = gotime::format(&at.with_timezone(&chrono::Local));
+    conn.prepare_cached(sql)?.execute(params![item.kind.prefix(), item.id, item.retry_at, at, trace])?;
+    Ok(())
+}
+
+/// The item is asked for again at `at`, and this was no try of its own, unless it was queued anew meanwhile.
+pub fn wait(conn: &Connection, item: &Item, at: DateTime<Utc>, trace: &str) -> rusqlite::Result<()> {
+    let sql = "UPDATE artwork_queue SET retry_at = ?4, trace = ?5 WHERE item_kind = ?1 AND item_id = ?2 AND image_type = 'primary' AND retry_at = ?3";
     let at = gotime::format(&at.with_timezone(&chrono::Local));
     conn.prepare_cached(sql)?.execute(params![item.kind.prefix(), item.id, item.retry_at, at, trace])?;
     Ok(())
@@ -185,5 +197,25 @@ mod tests {
         assert_eq!(row("2"), (50, 0, false, "[]".into()));
         start_over(&conn, Kind::Album, "1", SCAN).unwrap();
         assert_eq!(row("1"), (100, 0, false, "[]".into()));
+        // the most urgent first; what was queued anew while it was looked for is neither done nor put off
+        let now = Utc::now() + TimeDelta::seconds(1);
+        let due = |now| next(&conn, &[Kind::Album], 9, now).unwrap();
+        let items = due(now);
+        assert_eq!(items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["1", "2"]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        start_over(&conn, Kind::Album, "1", SCAN).unwrap();
+        for item in &items {
+            later(&conn, item, now + TimeDelta::hours(1), "[2]").unwrap();
+        }
+        assert_eq!((row("1").1, row("2").1), (0, 1));
+        assert_eq!(due(now).len(), 1, "the other's time has not come");
+        done(&conn, &items[0]).unwrap();
+        assert_eq!(due(now).len(), 1);
+        let again = due(now + TimeDelta::hours(2)).pop().unwrap();
+        wait(&conn, &again, now + TimeDelta::days(9), "[3]").unwrap();
+        assert_eq!(row("2"), (50, 1, false, "[3]".into()), "no try of its own");
+        assert_eq!(due(now).len(), 2, "nothing is put off for days: that clock was wrong");
+        done(&conn, &due(now)[0]).unwrap();
+        assert_eq!(due(now).len(), 1);
     }
 }

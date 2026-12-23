@@ -5,7 +5,7 @@
 //! over Navidrome's file. The gateway's own settings start with `SONUS_` and come from the environment only.
 
 mod file;
-mod flags;
+pub(crate) mod flags;
 
 use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
@@ -629,13 +629,15 @@ impl Config {
                         // the values as Navidrome has them, whether this server heeds them or not
                         let on = |name: &str, or: bool| Ok::<_, String>(nd.get_bool(name)?.unwrap_or(or).to_string());
                         let priority = |name: &str, or: &str| Ok::<_, String>(nd.get(name)?.unwrap_or(or.into()));
+                        // (without outside services Navidrome clears these two)
+                        let outside = nd.get_bool("enableexternalservices")?.unwrap_or(true);
                         crate::artwork::settings_fingerprint([
                             &priority("coverartpriority", "cover.*, folder.*, front.*, embedded, external")?,
                             &priority("artistartpriority", "artist.*, album/artist.*, external")?,
                             &priority("artistimagefolder", "")?,
-                            &priority("agents", "deezer,lastfm,listenbrainz")?,
-                            &on("enableexternalservices", true)?,
-                            &on("enablem3uexternalalbumart", false)?,
+                            &if outside { priority("agents", "deezer,lastfm,listenbrainz")? } else { String::new() },
+                            &outside.to_string(),
+                            &if outside { on("enablem3uexternalalbumart", false)? } else { "false".into() },
                         ])
                     },
                 }

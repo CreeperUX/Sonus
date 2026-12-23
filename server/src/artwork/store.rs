@@ -79,6 +79,8 @@ impl Store {
                 use std::os::unix::fs::PermissionsExt;
                 out.set_permissions(fs::Permissions::from_mode(0o640))?;
             }
+            // (its bytes before its name: after a power cut there is no empty file under it)
+            out.sync_all()?;
             drop(out);
             fs::rename(&draft, &file)
         })();

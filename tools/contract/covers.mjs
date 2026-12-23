@@ -278,11 +278,14 @@ async function settle(name, settings, exe) {
     for (const { id } of songs) await fetch(`${nd.url}/rest/getCoverArt?id=mf-${id}&u=${admin.username}&p=${admin.password}&v=1.16.1&c=covers`).then(r => r.arrayBuffer());
     await sleep(1000); await drained();
     // the owner's command beside the running server: its worker looks for them again
+    // (which notes the settings the covers were found by: the same value as Navidrome's)
+    const settled = () => rows("SELECT value FROM property WHERE id = 'ArtConfFingerprint'")[0]?.value, before = settled();
     for (const which of ['--all', `al-${rows('SELECT id FROM album ORDER BY id LIMIT 1')[0].id}`]) {
       const { said, code } = await server(['artwork-refresh', which], { ...ours, ...env }, data);
       if (code || !/^[1-9]\d* covers are looked for again/m.test(said)) throw new Error(`artwork-refresh ${which}: ${said}`);
       await drained();
     }
+    if (!before || settled() !== before) throw new Error(`the settings about covers: ${before} by Navidrome, ${settled()} by this server`);
   } finally { await nd.stop(); }
   await checkpoint(file);
   const failed = rows("SELECT item_kind, item_id, trace FROM artwork_queue");

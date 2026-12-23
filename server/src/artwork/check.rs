@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
-use crate::config::{Config, LibraryOptions, RealFiles, Sources};
+use crate::config::{Config, LibraryOptions, RealFiles, Sources, flags};
 use crate::db;
 use crate::gotime;
 use crate::library::query::Viewer;
@@ -229,7 +229,7 @@ fn unsettled(conn: &Connection, kinds: &[Kind]) -> rusqlite::Result<Vec<(Kind, i
 /// Runs the command: what it says, and its exit code.
 pub fn run(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Result<(String, u8), String> {
     let (mut file, mut kinds, mut songs, mut list, mut as_json, mut rest) = (None, Kind::ALL.to_vec(), 0usize, 20usize, false, Vec::new());
-    let mut args = args.into_iter();
+    let mut args = flags::spread(args, &["db", "kind", "songs", "list"]).into_iter();
     while let Some(arg) = args.next() {
         let mut value = || args.next().and_then(|value| value.into_string().ok()).ok_or(USAGE);
         match arg.to_str() {
@@ -239,7 +239,7 @@ pub fn run(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Result<
             Some("--list") => list = value()?.parse().map_err(|_| USAGE)?,
             Some("--json") => as_json = true,
             Some("--help" | "-h") => return Ok((USAGE.into(), 0)),
-            _ => rest.push(arg),
+            _ => rest.extend(flags::own(&arg, &mut args).ok_or(USAGE)?),
         }
     }
     let shared = Config::load(Sources { var, args: rest, files: &RealFiles })?.shared;

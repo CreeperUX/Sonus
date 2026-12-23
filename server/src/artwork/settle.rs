@@ -1,6 +1,6 @@
 //! `sonus-server artwork-settle`: has this server's worker (worker.rs) look for every cover of a copy of a database, and ends
 //! when there is nothing left to do. For comparing it with Navidrome's (tools/contract/covers.mjs): nobody outside is asked,
-//! and the pictures go into a folder of their own. The server's own database is refused.
+//! and the pictures go into a folder of their own. A database a server has open is refused.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use super::store::Store;
 use super::worker::{Setup, Worker};
 use super::{Kind, queue};
-use crate::config::{Config, RealFiles, Sources};
+use crate::config::{Config, RealFiles, Sources, flags};
 use crate::db::{self, Db};
 
 pub const COMMAND: &str = "artwork-settle";
@@ -20,13 +20,13 @@ const USAGE: &str = "usage: sonus-server artwork-settle --db <a copy of navidrom
 /// Runs the subcommand with the arguments after its name: what to print.
 pub async fn run(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
     let (mut file, mut store, mut rest) = (None, None, Vec::new());
-    let mut args = args.into_iter();
+    let mut args = flags::spread(args, &["db", "store"]).into_iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--db") => file = args.next().map(PathBuf::from),
             Some("--store") => store = args.next().map(PathBuf::from),
             Some("--help" | "-h") => return Ok(USAGE.into()),
-            _ => rest.push(arg),
+            _ => rest.extend(flags::own(&arg, &mut args).ok_or(USAGE)?),
         }
     }
     let (Some(file), Some(store)) = (file, store) else { return Err(USAGE.into()) };
@@ -35,6 +35,11 @@ pub async fn run(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> R
     let place = |file: &PathBuf| std::fs::canonicalize(file).map_err(|e| format!("{}: {e}", file.display()));
     if own.exists() && place(&own)? == place(&file)? {
         return Err(format!("{} is the server's own database: this is for a copy", file.display()));
+    }
+    // (another server's, too: these are there as long as one has it open)
+    let beside = |suffix: &str| PathBuf::from(format!("{}{suffix}", file.display()));
+    if let Some(open) = ["-wal", "-shm"].map(beside).into_iter().find(|file| file.exists()) {
+        return Err(format!("{} is there: a server has this database open, and this is for a copy nobody uses", open.display()));
     }
     let db = Db::open(&file)?;
     db.read_blocking(|conn| Ok(db::check_sqlite(conn).and_then(|()| db::check_tables(conn)))).map_err(|e| e.to_string())??;

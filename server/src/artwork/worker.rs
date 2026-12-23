@@ -11,7 +11,9 @@
 //!
 //! - An item that is gone leaves the queue at once, not at the next day's clearing.
 //! - While a library's folder is away nothing is looked for: nothing could be said of its items.
-//! - While Deezer cannot be reached artists wait; and no item is given up for its age alone, before it was tried a few times.
+//! - While Deezer cannot be reached artists wait, however long: that is no failure of theirs. And no item is given up for its
+//!   age alone, before it was tried a few times.
+//! - A playlist whose albums' files cannot be read is tried again; it does not lose the cover it has.
 //! - A playlist's picture that is only named by an address on the web is not fetched (`EnableM3UExternalAlbumArt`).
 //! - No size is made ahead (`EnableArtworkPrecache`): the clients ask for others than Navidrome's own page did.
 
@@ -44,6 +46,13 @@ const FIRST_WAIT: f64 = 5.0;
 const GIVE_UP: TimeDelta = TimeDelta::hours(12);
 /// An item is not given up before it failed this often.
 const TRIES: u32 = 6;
+/// How long an artist waits who was asked about while Deezer was away.
+const AWAY_WAIT: TimeDelta = TimeDelta::minutes(5);
+/// How long nothing is done after what was found could not be noted (a full disk): doubled each time, up to the longest.
+const REST: Duration = Duration::from_secs(60);
+const LONGEST_REST: Duration = Duration::from_secs(3600);
+/// Looking for a cover that takes this long is worth a word in the log: a disk that hangs.
+const SLOW: Duration = Duration::from_secs(600);
 /// `pruneMinAge`: what was found within this time is not cleared away.
 const FRESH: Duration = Duration::from_secs(3600);
 /// How often what nobody queued is queued (`ArtworkEnqueueMissingSchedule`).
@@ -53,6 +62,7 @@ const RECHECK: Duration = Duration::from_secs(3600);
 const FILES: Pool = Pool { kinds: &[Kind::Album, Kind::Playlist, Kind::Radio, Kind::Song], at_once: 2 };
 const ARTISTS: Pool = Pool { kinds: &[Kind::Artist], at_once: 1 };
 
+#[derive(Clone, Copy)]
 struct Pool {
     kinds: &'static [Kind],
     at_once: usize,
@@ -79,14 +89,33 @@ pub struct Worker {
 
 /// What looking for an item's picture came to.
 enum Looked {
-    /// A picture. `again`: something that comes before it could not be asked, so it is only for now.
-    Found { picture: Picture, trace: Trace, again: bool },
+    /// A picture, what it is known by, and its kind and size. `again`: something that comes before it could not be asked, so it
+    /// is only for now.
+    Found { picture: Picture, hash: String, known: Known, trace: Trace, again: Option<Again> },
     /// Everything was looked at, and there is none.
     None(Trace),
     /// Something could not be read or asked: nothing is certain.
-    Failed(Trace),
+    Failed(Trace, Again),
     /// There is no such item any more.
     Gone,
+}
+
+/// Why an item is looked for again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Again {
+    /// It was tried, and that failed.
+    Failed,
+    /// Nobody could be asked.
+    Away,
+}
+
+/// What a pool did in one go.
+#[derive(Debug, Default, Clone, Copy)]
+struct Drained {
+    /// Items that were settled or put off.
+    done: usize,
+    /// Items of which nothing could be noted.
+    unwritten: usize,
 }
 
 impl Worker {
@@ -96,25 +125,35 @@ impl Worker {
 
     /// Works until the process ends.
     pub fn start(self: &Arc<Self>) {
-        for pool in [FILES, ARTISTS] {
+        for (name, pool) in [("files", FILES), ("artists", ARTISTS)] {
             let worker = self.clone();
-            tokio::spawn(async move {
-                loop {
-                    if worker.drain(&pool).await == 0 {
-                        tokio::time::sleep(POLL).await;
-                    }
-                }
-            });
+            for_ever(name, move || worker.clone().work_through(pool));
         }
         let worker = self.clone();
-        tokio::spawn(async move { worker.keep_house().await });
+        for_ever("housekeeping", move || worker.clone().keep_house());
+    }
+
+    async fn work_through(self: Arc<Self>, pool: Pool) {
+        let mut rest = REST;
+        loop {
+            let Drained { done, unwritten } = self.drain(&pool).await;
+            if unwritten > 0 {
+                warn!(minutes = rest.as_secs() / 60, "what was found of covers cannot be noted: nothing more is looked for in the meantime");
+                tokio::time::sleep(rest).await;
+                rest = (rest * 2).min(LONGEST_REST);
+            } else if done == 0 {
+                tokio::time::sleep(POLL).await;
+            } else {
+                rest = REST;
+            }
+        }
     }
 
     /// Works on what is due until nothing is; how many items that were. For a copy of a database (settle.rs).
     pub async fn drain_all(self: &Arc<Self>) -> usize {
         let mut done = 0;
         loop {
-            let now = self.drain(&FILES).await + self.drain(&ARTISTS).await;
+            let now = self.drain(&FILES).await.done + self.drain(&ARTISTS).await.done;
             if now == 0 {
                 return done;
             }
@@ -122,10 +161,10 @@ impl Worker {
         }
     }
 
-    /// `drain`: works on some of the items that are due; how many were settled or put off.
-    async fn drain(self: &Arc<Self>, pool: &Pool) -> usize {
+    /// `drain`: works on some of the items that are due.
+    async fn drain(self: &Arc<Self>, pool: &Pool) -> Drained {
         if self.stands_back(pool) {
-            return 0;
+            return Drained::default();
         }
         let (worker, kinds, count) = (self.clone(), pool.kinds, 16.max(4 * pool.at_once));
         let items = blocking(move || {
@@ -136,14 +175,21 @@ impl Worker {
             Ok(items) => items,
             Err(why) => {
                 warn!(why, "the covers to be looked for could not be read");
-                return 0;
+                return Drained::default();
             }
         };
         let work = futures_util::stream::iter(items).map(|item| {
             let worker = self.clone();
-            async move { usize::from(!worker.stands_back(pool) && worker.work(item).await) }
+            async move {
+                if worker.stands_back(pool) {
+                    return Drained::default();
+                }
+                let written = worker.work(item).await;
+                Drained { done: usize::from(written), unwritten: usize::from(!written) }
+            }
         });
-        work.buffer_unordered(pool.at_once).fold(0, |all, one| async move { all + one }).await
+        let all = |all: Drained, one: Drained| async move { Drained { done: all.done + one.done, unwritten: all.unwritten + one.unwritten } };
+        work.buffer_unordered(pool.at_once).fold(Drained::default(), all).await
     }
 
     fn stands_back(&self, pool: &Pool) -> bool {
@@ -166,9 +212,18 @@ impl Worker {
 
     /// One item, from the queue to its note. False: that could not be written; it stays in the queue as it is.
     async fn work(self: &Arc<Self>, item: Item) -> bool {
-        let looked = self.look(&item).await;
-        let worker = self.clone();
         let (kind, id) = (item.kind.prefix(), item.id.clone());
+        let looked = {
+            let mut looking = std::pin::pin!(self.look(&item));
+            match tokio::time::timeout(SLOW, &mut looking).await {
+                Ok(looked) => looked,
+                Err(_) => {
+                    warn!(kind, id, minutes = SLOW.as_secs() / 60, "a cover is still being looked for: does a disk not answer?");
+                    looking.await
+                }
+            }
+        };
+        let worker = self.clone();
         match blocking(move || worker.settle(&item, looked)).await {
             Ok(()) => true,
             Err(why) => {
@@ -184,7 +239,7 @@ impl Worker {
     async fn look(self: &Arc<Self>, item: &Item) -> Looked {
         let failed = |mut trace: Trace, stage: &str, why: String| {
             trace.add(stage, Outcome::Error, why);
-            Looked::Failed(trace)
+            Looked::Failed(trace, Again::Failed)
         };
         let (worker, kind, id) = (self.clone(), item.kind, item.id.clone());
         let loaded = blocking(move || {
@@ -198,7 +253,7 @@ impl Worker {
             Ok(Err(why)) => return failed(Trace::default(), "resolve", format!("{why:?}")),
             Err(why) => return failed(Trace::default(), "resolve", why),
         };
-        let (mut walk, mut again) = (Walk::default(), false);
+        let (mut walk, mut again) = (Walk::default(), None);
         loop {
             let options = self.setup.options.clone();
             let stepped = blocking(move || {
@@ -211,22 +266,35 @@ impl Worker {
                 Err(why) => return failed(Trace::default(), "resolve", why),
             };
             match next {
-                Next::Found(picture) => return Looked::Found { picture, trace: walk.trace, again },
+                Next::Found(picture) => return self.found(picture, walk.trace, again).await,
                 Next::Broken(stage, why) => return failed(walk.trace, stage, why),
                 Next::Outside => match self.outside(&item_, &mut walk.trace).await {
-                    Ok(Some(picture)) => return Looked::Found { picture, trace: walk.trace, again },
+                    Ok(Some(picture)) => return self.found(picture, walk.trace, again).await,
                     Ok(None) => {}
-                    Err(()) => again = true,
+                    Err(why) => again = Some(why),
                 },
-                Next::Over if walk.unreadable || again => return Looked::Failed(walk.trace),
+                Next::Over if walk.unreadable => return Looked::Failed(walk.trace, Again::Failed),
+                Next::Over if again.is_some() => return Looked::Failed(walk.trace, again.unwrap_or(Again::Failed)),
                 Next::Over if item.kind == Kind::Playlist => return self.put_together(&item.id, walk.trace).await,
                 Next::Over => return Looked::None(walk.trace),
             }
         }
     }
 
-    /// `fetchArtistImage`, `fetchAlbumImage`: asks outside, which is Deezer, about artists. Err: it cannot be asked now.
-    async fn outside(&self, item: &find::Item, trace: &mut Trace) -> Result<Option<Picture>, ()> {
+    /// A picture that was found, with what is to be noted of it.
+    async fn found(self: &Arc<Self>, picture: Picture, mut trace: Trace, again: Option<Again>) -> Looked {
+        let worker = self.clone();
+        match blocking(move || worker.known(&picture).map(|(hash, known)| (picture, hash, known))).await {
+            Ok((picture, hash, known)) => Looked::Found { picture, hash, known, trace, again },
+            Err(why) => {
+                trace.add("decode", Outcome::Error, why);
+                Looked::Failed(trace, Again::Failed)
+            }
+        }
+    }
+
+    /// `fetchArtistImage`, `fetchAlbumImage`: asks outside, which is Deezer, about artists. Err: it did not say.
+    async fn outside(&self, item: &find::Item, trace: &mut Trace) -> Result<Option<Picture>, Again> {
         const DEEZER: &str = "external:deezer";
         let artist = match item {
             find::Item::Artist(artist) => artist,
@@ -252,7 +320,7 @@ impl Worker {
         let breaker = || self.breaker.lock().unwrap_or_else(|e| e.into_inner());
         if !breaker().allows() {
             trace.add(DEEZER, Outcome::Error, "it is not asked now, after failures");
-            return Err(());
+            return Err(Again::Away);
         }
         let asked = deezer.picture(&text::clear(&artist.name), max_image_bytes(&self.setup.options)).await;
         breaker().record(asked.is_ok());
@@ -267,7 +335,8 @@ impl Worker {
             }
             Err(why) => {
                 trace.add(DEEZER, Outcome::Error, why);
-                Err(())
+                // (after several in a row it is Deezer that does not answer, whoever is asked about)
+                Err(if breaker().open() { Again::Away } else { Again::Failed })
             }
         }
     }
@@ -289,7 +358,9 @@ impl Worker {
                 match album {
                     Ok(Ok(Some(find::Local { picture: Some(picture), .. }))) => tiles.extend(grid::tile(&picture.bytes)),
                     Ok(Ok(Some(find::Local { broken: Some((find::AWAY, away)), .. }))) => why = Some(away),
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(Some(find::Local { unreadable: true, .. }))) => why = Some("an album's files cannot be read".into()),
+                    Ok(Ok(Some(_))) => {}
+                    Ok(Ok(None)) => why = Some("an album is gone".into()),
                     Ok(Err(odd)) => why = Some(odd.to_string()),
                     Err(e) => why = Some(format!("{e:?}")),
                 }
@@ -300,11 +371,11 @@ impl Worker {
             }
         });
         match made.await {
-            Ok(Some(bytes)) => Looked::Found { picture: Picture { bytes, source: "generated", path: String::new(), mtime: 0 }, trace, again: false },
+            Ok(Some(bytes)) => self.found(Picture { bytes, source: "generated", path: String::new(), mtime: 0 }, trace, None).await,
             Ok(None) => Looked::None(trace),
             Err(why) => {
                 trace.add("resolve", Outcome::Error, why);
-                Looked::Failed(trace)
+                Looked::Failed(trace, Again::Failed)
             }
         }
     }
@@ -314,26 +385,19 @@ impl Worker {
     /// The rest of `acquire` and `process`: puts the picture down, notes what came of the item, and takes it off the queue or
     /// puts it off.
     fn settle(&self, item: &Item, looked: Looked) -> Result<(), String> {
-        let (found, trace, end) = match looked {
+        let (mut found, mut trace, mut end) = match looked {
             Looked::Gone => (None, Trace::default(), End::Done),
             Looked::None(trace) => (None, trace, End::Absent),
-            Looked::Failed(trace) => (None, trace, End::Failed),
-            Looked::Found { picture, mut trace, again } => match self.known(&picture) {
-                Ok((hash, known)) => (Some((picture, hash, known)), trace, if again { End::OnlyForNow } else { End::Done }),
-                Err(why) => {
-                    trace.add("decode", Outcome::Error, why);
-                    (None, trace, End::Failed)
-                }
-            },
+            Looked::Failed(trace, again) => (None, trace, End::Again(again)),
+            Looked::Found { picture, hash, known, trace, again } => (Some((picture, hash, known)), trace, again.map_or(End::Done, End::Again)),
         };
         let _placing = self.placing.read().unwrap_or_else(|e| e.into_inner());
-        let (mut found, mut trace, mut end) = (found, trace, end);
         if let Some((picture, hash, known)) = &found {
             // (a picture that is a file of its own stays there)
             if !["folder", "upload"].contains(&picture.source) {
                 if let Err(e) = self.setup.store.write(hash, &known.mime, &picture.bytes) {
                     trace.add("store", Outcome::Error, format!("writing image store: {e}"));
-                    (found, end) = (None, End::Failed);
+                    (found, end) = (None, End::Again(Again::Failed));
                 }
             }
         }
@@ -350,7 +414,8 @@ impl Worker {
                     notes::put(tx, item.kind, &item.id, &Note { trace: &trace.encode(""), ..Note::default() })?;
                     queue::done(tx, item)
                 }
-                End::Failed | End::OnlyForNow => put_off(tx, item, &trace, end == End::Failed, now),
+                End::Again(Again::Failed) => put_off(tx, item, &trace, found.is_none(), now),
+                End::Again(Again::Away) => queue::wait(tx, item, now + AWAY_WAIT, &trace.encode("")),
             }
         });
         written.map_err(|e| e.to_string())?;
@@ -379,7 +444,7 @@ impl Worker {
 
     // ------------------------------------------------------------ keeping house
 
-    async fn keep_house(self: &Arc<Self>) {
+    async fn keep_house(self: Arc<Self>) {
         let today = || chrono::Local::now().date_naive();
         let mut cleared = today();
         let worker = self.clone();
@@ -467,9 +532,8 @@ enum End {
     Done,
     /// It has no picture.
     Absent,
-    /// It has one, and may have a better one that could not be asked for.
-    OnlyForNow,
-    Failed,
+    /// It is looked for again: nothing was found, or perhaps not the best.
+    Again(Again),
 }
 
 /// The rest of `process`: an item that failed is tried again later, or given up. What it showed before stays; one that never
@@ -517,6 +581,17 @@ pub(super) fn apply_settings(conn: &Connection, fingerprint: &str) -> rusqlite::
     Ok(())
 }
 
+/// Runs something that never ends; should it end all the same (a panic), it is said, and it begins anew after a while.
+fn for_ever<F: Future<Output = ()> + Send + 'static>(name: &'static str, begin: impl Fn() -> F + Send + 'static) {
+    tokio::spawn(async move {
+        loop {
+            let ended = tokio::spawn(begin()).await;
+            error!(name, error = ended.err().map(|e| e.to_string()), "the work on covers stopped: it begins again in a minute");
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+}
+
 /// Work on a thread that may wait: files and the database.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     tokio::task::spawn_blocking(work).await.map_err(|_| "the task did not finish".to_string())?
@@ -537,15 +612,19 @@ impl Breaker {
     const ANSWERS: u32 = 3;
     const PROBE: Duration = Duration::from_secs(60);
 
+    fn open(&self) -> bool {
+        self.failures >= Self::FAILURES
+    }
+
     fn waits(&self) -> bool {
-        self.failures >= Self::FAILURES && self.asked.is_some_and(|asked| asked.elapsed() < Self::PROBE)
+        self.open() && self.asked.is_some_and(|asked| asked.elapsed() < Self::PROBE)
     }
 
     fn allows(&mut self) -> bool {
         if self.waits() {
             return false;
         }
-        if self.failures >= Self::FAILURES {
+        if self.open() {
             self.asked = Some(Instant::now());
         }
         true
@@ -559,7 +638,7 @@ impl Breaker {
                 self.asked = Some(Instant::now());
                 warn!("Deezer cannot be reached: artists' pictures wait, and it is asked once a minute");
             }
-        } else if self.failures < Self::FAILURES {
+        } else if !self.open() {
             self.failures = 0;
         } else {
             self.answers += 1;

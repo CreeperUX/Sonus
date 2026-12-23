@@ -17,11 +17,11 @@ const SIDE: u32 = 2 * TILE - 1;
 
 /// `decodeTile`, `fillCenter`: the middle square of a picture. None: it cannot be decoded, or says it is too large.
 pub fn tile(bytes: &[u8]) -> Option<RgbaImage> {
-    let picture = crate::library::resize::decode(bytes)?.to_rgba8();
+    let picture = crate::library::resize::decode(bytes)?.into_rgba8();
     let side = picture.width().min(picture.height());
     let (x, y) = ((picture.width() - side) / 2, (picture.height() - side) / 2);
-    let middle = imageops::crop_imm(&picture, x, y, side, side).to_image();
-    Some(imageops::resize(&middle, TILE, TILE, FilterType::CatmullRom))
+    let middle = imageops::crop_imm(&picture, x, y, side, side);
+    Some(imageops::resize(&*middle, TILE, TILE, FilterType::CatmullRom))
 }
 
 /// `assembleTiles`: the cover, a PNG. Two or three tiles are repeated to four, a single one stays by itself. None: no tile.

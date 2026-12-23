@@ -114,7 +114,15 @@ impl Deezer {
     /// The artist's biography as plain text. None: Deezer has no artist of that name, or no biography of them, or answers
     /// about them with an error. Err: it could not be asked, so nothing is known, and why.
     pub async fn biography(&self, name: &str) -> Result<Option<String>, String> {
-        let Some(id) = self.artist(name).await?.as_ref().and_then(id_of) else { return Ok(None) };
+        let artist = match self.artist(name).await {
+            Ok(artist) => artist,
+            Err(Failure::Refused(why)) => {
+                info!(why, "Deezer refused to look for an artist");
+                return Ok(None);
+            }
+            Err(Failure::Away(why)) => return Err(why),
+        };
+        let Some(id) = artist.as_ref().and_then(id_of) else { return Ok(None) };
         for language in &self.languages {
             match self.biography_in(id, language).await {
                 Ok(Some(text)) => return Ok(Some(text)),
@@ -128,14 +136,22 @@ impl Deezer {
     }
 
     /// The artist's picture, the largest there is, of at most `limit` bytes, and its address. None: Deezer has no artist of that
-    /// name, or no picture of them. Err: it could not be asked, so nothing is known, and why.
+    /// name, or no picture of them. Err: it did not say, so nothing is known, and why.
     pub async fn picture(&self, name: &str, limit: u64) -> Result<Option<(String, Vec<u8>)>, String> {
-        let Some(artist) = self.artist(name).await? else { return Ok(None) };
+        // (an error of any kind is no "there is none": that would take a picture away that is there)
+        let artist = self.artist(name).await.map_err(|(Failure::Away(why) | Failure::Refused(why))| why)?;
+        let Some(artist) = artist else { return Ok(None) };
         let sizes = ["picture_xl", "picture_big", "picture_medium", "picture_small"];
         let addresses = sizes.iter().filter_map(|size| artist.get(size)?.as_str());
         // (the silhouette Deezer shows for an artist without a picture has an address without a number)
-        let Some(address) = addresses.filter(|at| !at.contains("/images/artist//")).find(|at| self.hosts.has_picture(at)) else { return Ok(None) };
-        match self.fetch(Request::get(address), Bytes::new(), usize::try_from(limit).unwrap_or(usize::MAX)).await? {
+        let addresses: Vec<&str> = addresses.filter(|at| !at.is_empty() && !at.contains("/images/artist//")).collect();
+        let Some(address) = addresses.iter().find(|at| self.hosts.has_picture(at)) else {
+            return match addresses.first() {
+                None => Ok(None),
+                Some(at) => Err(format!("a picture at an address that is not one of Deezer's: {}", at.chars().take(80).collect::<String>())),
+            };
+        };
+        match self.fetch(Request::get(*address), Bytes::new(), usize::try_from(limit).unwrap_or(usize::MAX)).await? {
             (StatusCode::OK, bytes) => Ok(Some((address.to_string(), bytes.to_vec()))),
             (StatusCode::NOT_FOUND | StatusCode::GONE, _) => Ok(None),
             (status, _) => Err(format!("a picture was answered with HTTP {status}")),
@@ -143,20 +159,13 @@ impl Deezer {
     }
 
     /// `searchArtist`: what Deezer has of the artist of this name.
-    async fn artist(&self, name: &str) -> Result<Option<Value>, String> {
+    async fn artist(&self, name: &str) -> Result<Option<Value>, Failure> {
         if name.trim().is_empty() {
             return Ok(None);
         }
         let query = format!("q={}&order=RANKING&limit={SEARCH_LIMIT}", encode(name));
-        let found = match self.ask(Request::get(format!("{}/search/artist?{query}", self.hosts.api)), Bytes::new()).await {
-            Ok(found) => found,
-            Err(Failure::Refused(why)) => {
-                info!(why, "Deezer refused to look for an artist");
-                return Ok(None);
-            }
-            Err(Failure::Away(why)) => return Err(why),
-        };
-        let found = found.get("data").and_then(Value::as_array).ok_or("an artist search without a list")?;
+        let found = self.ask(Request::get(format!("{}/search/artist?{query}", self.hosts.api)), Bytes::new()).await?;
+        let found = found.get("data").and_then(Value::as_array).ok_or_else(|| away("an artist search without a list"))?;
         Ok(best(found, name).cloned())
     }
 

@@ -607,7 +607,7 @@ Navidrome does not run, looking for covers in the background may ask it for an a
 - **Deleted**, once a day: files in that folder last written over an hour ago whose picture no item has. Links in it are not
   followed. When the database knows no picture at all, nothing is deleted: that is another database's folder.
 - **The commands** `artwork-refresh` (writes the queue; forgets the notes of the covers it is given) and `artwork-settle` (a copy
-  only; the server's own database is refused) are for whoever can run programs beside the server, who can write its database
+  only; a database some server has open is refused) are for whoever can run programs beside the server, who can write its database
   anyway.
 
 ## Smart playlists

@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use rusqlite::{Connection, params};
 
 use super::{Kind, notes, queue, store, worker};
-use crate::config::{Config, RealFiles, Sources};
+use crate::config::{Config, RealFiles, Sources, flags};
 use crate::db::{self, Db};
 use crate::gotime;
 
@@ -21,7 +21,8 @@ const USAGE: &str = "usage: sonus-server artwork-refresh <cover id>...\n\
                      \x20 Has covers looked for again, by the running server, in its own time.\n\
                      \x20 <cover id>  ar-, al-, pl- or mf- and the item's id, as covers are asked for: what is known of it is forgotten\n\
                      \x20 --none      every item noted as having no picture (an artist Deezer did not know)\n\
-                     \x20 --all       every item; what is shown stays until something else is found\n\
+                     \x20 --all       every item; what is shown stays until something else is found (playlists' covers made of\n\
+                     \x20             their albums' are drawn anew, so every client loads those again)\n\
                      \x20 --kind      only artists, albums or playlists\n\
                      \x20 --dry-run   only says how many";
 
@@ -44,7 +45,7 @@ fn item(text: &str) -> Option<(Kind, String)> {
 /// The arguments: which items, whether only to count them, and what is the server's own to read.
 fn read(args: Vec<OsString>) -> Result<Option<(Which, bool, Vec<OsString>)>, String> {
     let (mut items, mut without, mut all, mut kinds, mut dry, mut rest) = (Vec::new(), false, false, Vec::new(), false, Vec::new());
-    let mut args = args.into_iter();
+    let mut args = flags::spread(args, &["kind"]).into_iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--none") => without = true,
@@ -56,7 +57,8 @@ fn read(args: Vec<OsString>) -> Result<Option<(Which, bool, Vec<OsString>)>, Str
                 kinds.push(kind.ok_or("--kind takes ar, al or pl")?);
             }
             Some(text) if !text.starts_with('-') => items.push(item(text).ok_or_else(|| format!("not a cover's id: {text}\n{USAGE}"))?),
-            _ => rest.push(arg),
+            // (an option nobody knows must not pass for "do it all the same")
+            _ => rest.extend(flags::own(&arg, &mut args).ok_or_else(|| format!("no such option: {}\n{USAGE}", arg.to_string_lossy()))?),
         }
     }
     if kinds.is_empty() {
@@ -140,8 +142,24 @@ mod tests {
         assert_eq!(these("al-7sUNA4P7FqEWNSryFglgb4 pl-a_b"), Ok(Some((Which::These(vec![album, (Kind::Playlist, "a_b".into())]), false))));
         assert_eq!(these("--none --kind ar --dry-run"), Ok(Some((Which::Without(vec![Kind::Artist]), true))));
         assert_eq!(these("--all"), Ok(Some((Which::All(vec![Kind::Artist, Kind::Album, Kind::Playlist]), false))));
+        assert_eq!(these("--all --kind=ar"), Ok(Some((Which::All(vec![Kind::Artist]), false))));
+        assert_eq!(read(args("--datafolder /data al-1")).unwrap().unwrap().2, args("--datafolder /data"));
         assert_eq!(these("--help"), Ok(None));
-        for bad in ["", "--none --all", "--all al-1", "al-", "xx-1", "ra-1", "dc-1:1", "1", "--all --kind mf", "--all --kind"] {
+        for bad in [
+            "",
+            "--none --all",
+            "--all al-1",
+            "al-",
+            "xx-1",
+            "ra-1",
+            "dc-1:1",
+            "1",
+            "--all --kind mf",
+            "--all --kind",
+            "--all --dryrun",
+            "--all --dry-run=true",
+            "--all -dry-run",
+        ] {
             assert!(these(bad).is_err(), "{bad}");
         }
     }

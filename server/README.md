@@ -466,7 +466,8 @@ background, on the same tables and files, so that either can go on where the oth
 - What is in no file of its own (taken out of a song, fetched, put together) is kept in `<DataFolder>/artwork/hashed`
   (`store.rs`); what was found is noted in `item_artwork` and `artwork` (`notes.rs`).
 - What fails is tried again after 5 s, 20 s, 80 s, … and given up after half a day and at least six tries; what was shown
-  before stays. After five failures in a row Deezer is asked once a minute only, until it answers again.
+  before stays. After five failures in a row Deezer is asked once a minute only, until it answers again, and artists wait
+  without that being a failure of theirs. When nothing can be noted (a full disk) it rests a minute, then two, up to an hour.
 - It stands back while a scan runs, and while a library's folder is away.
 - Once an hour the items nobody queued are queued; once a day notes of items that are gone and pictures no item has are
   cleared away, files last written within the hour excepted.
@@ -479,7 +480,8 @@ other settings).
 ```sh
 docker exec <container> /app/sonus-server artwork-refresh al-<id> ar-<id>   # these: what is known of them is forgotten first
 docker exec <container> /app/sonus-server artwork-refresh --none --kind ar  # every artist without a picture
-docker exec <container> /app/sonus-server artwork-refresh --all             # everything; what is shown stays until then
+docker exec <container> /app/sonus-server artwork-refresh --all             # everything; what is shown stays until then,
+                                                                            # but playlists' covers of albums are drawn anew
 ```
 
 It queues them beside the running server, whose worker does the rest: Navidrome's while it runs. `--dry-run` only counts.
