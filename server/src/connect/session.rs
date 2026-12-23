@@ -660,7 +660,7 @@ impl ConnectSession {
         let mut out = result.out;
         // the queue as devices see it: the context, the pointer, the hand-queued songs
         let queue_changed =
-            self.queue.context != queue_before.context || self.queue.pointer != queue_before.pointer || self.queue.manual != queue_before.manual;
+            self.queue.context != queue_before.context || self.queue.pointer != queue_before.pointer || !self.queue.shows_the_same_manual(queue_before);
         if queue_changed {
             self.queue_rev += 1;
         }

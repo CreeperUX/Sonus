@@ -10173,6 +10173,463 @@
      }
     },
     {
+     "at": 13100,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "playContext",
+      "action": "playContext",
+      "context": {
+       "kind": "album",
+       "id": "al0",
+       "label": "Orbit"
+      },
+      "ids": [
+       "t4",
+       "t5",
+       "t6"
+      ],
+      "startId": "t4"
+     },
+     "expect": {
+      "session": {
+       "rev": 14,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t4",
+        "trackId": "t4",
+        "manual": false
+       },
+       "next": "t5",
+       "playing": true,
+       "positionMs": 0,
+       "at": 13100,
+       "durationMs": 184000,
+       "now": {
+        "title": "Song 4",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 13
+      },
+      "queue": {
+       "queueRev": 13,
+       "order": [
+        "t4",
+        "t5",
+        "t6"
+       ],
+       "pointer": 0,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "playContext",
+         "rev": 14
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 13200,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "shuffleAlbums"
+     },
+     "expect": {
+      "session": {
+       "rev": 15,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t4",
+        "trackId": "t4",
+        "manual": false
+       },
+       "next": "t5",
+       "playing": true,
+       "positionMs": 0,
+       "at": 13100,
+       "durationMs": 184000,
+       "now": {
+        "title": "Song 4",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "shuffleAlbums",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 13
+      },
+      "queue": {
+       "queueRev": 13,
+       "order": [
+        "t4",
+        "t5",
+        "t6"
+       ],
+       "pointer": 0,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 15
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 13300,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "move",
+      "action": "move",
+      "order": [
+       "c1:t5",
+       "c2:t6"
+      ],
+      "keys": [
+       "c1:t5"
+      ],
+      "manual": true
+     },
+     "expect": {
+      "session": {
+       "rev": 16,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t4",
+        "trackId": "t4",
+        "manual": false
+       },
+       "next": "t5",
+       "playing": true,
+       "positionMs": 0,
+       "at": 13100,
+       "durationMs": 184000,
+       "now": {
+        "title": "Song 4",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "shuffleAlbums",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 14
+      },
+      "queue": {
+       "queueRev": 14,
+       "order": [
+        "t4",
+        "t6"
+       ],
+       "pointer": 0,
+       "manual": [
+        {
+         "key": "q3",
+         "trackId": "t5"
+        }
+       ]
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "move",
+         "rev": 16
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 13400,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "default"
+     },
+     "expect": {
+      "session": {
+       "rev": 17,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t4",
+        "trackId": "t4",
+        "manual": false
+       },
+       "next": "t5",
+       "playing": true,
+       "positionMs": 0,
+       "at": 13100,
+       "durationMs": 184000,
+       "now": {
+        "title": "Song 4",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 14
+      },
+      "queue": {
+       "queueRev": 14,
+       "order": [
+        "t4",
+        "t6"
+       ],
+       "pointer": 0,
+       "manual": [
+        {
+         "key": "q3",
+         "trackId": "t5"
+        }
+       ]
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 17
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 13500,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "default"
+     },
+     "expect": {
+      "session": {
+       "rev": 17,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t4",
+        "trackId": "t4",
+        "manual": false
+       },
+       "next": "t5",
+       "playing": true,
+       "positionMs": 0,
+       "at": 13100,
+       "durationMs": 184000,
+       "now": {
+        "title": "Song 4",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 14
+      },
+      "queue": {
+       "queueRev": 14,
+       "order": [
+        "t4",
+        "t6"
+       ],
+       "pointer": 0,
+       "manual": [
+        {
+         "key": "q3",
+         "trackId": "t5"
+        }
+       ]
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 17
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 13600,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "playContext",
+      "action": "playContext",
+      "context": {
+       "kind": "album",
+       "id": "al0",
+       "label": "Orbit"
+      },
+      "ids": [
+       "t0",
+       "t1",
+       "t0",
+       "t2",
+       "t3"
+      ],
+      "startId": "t0",
+      "startIndex": 2
+     },
+     "expect": {
+      "session": {
+       "rev": 18,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c2:t0",
+        "trackId": "t0",
+        "manual": false
+       },
+       "next": "t5",
+       "playing": true,
+       "positionMs": 0,
+       "at": 13600,
+       "durationMs": 180000,
+       "now": {
+        "title": "Song 0",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 15
+      },
+      "queue": {
+       "queueRev": 15,
+       "order": [
+        "t0",
+        "t1",
+        "t0",
+        "t2",
+        "t3"
+       ],
+       "pointer": 2,
+       "manual": [
+        {
+         "key": "q3",
+         "trackId": "t5"
+        }
+       ]
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "playContext",
+         "rev": 18
+        }
+       }
+      ]
+     }
+    },
+    {
      "at": 14000,
      "from": "pc-study-01",
      "send": {
@@ -10190,7 +10647,7 @@
      },
      "expect": {
       "session": {
-       "rev": 14,
+       "rev": 19,
        "activeDevice": "pc-study-01",
        "lastDevice": {
         "id": "pc-study-01",
@@ -10201,10 +10658,10 @@
         "trackId": "t0",
         "manual": false
        },
-       "next": "t2",
+       "next": "t5",
        "playing": true,
        "positionMs": 0,
-       "at": 8000,
+       "at": 13600,
        "durationMs": 180000,
        "now": {
         "title": "Song 0",
@@ -10220,10 +10677,10 @@
         "id": "al0",
         "label": "Orbit"
        },
-       "queueRev": 13
+       "queueRev": 16
       },
       "queue": {
-       "queueRev": 13,
+       "queueRev": 16,
        "order": [
         "t3",
         "t0",
@@ -10232,7 +10689,12 @@
         "t0"
        ],
        "pointer": 1,
-       "manual": []
+       "manual": [
+        {
+         "key": "q3",
+         "trackId": "t5"
+        }
+       ]
       },
       "devices": [
        "pc-study-01"
@@ -10243,7 +10705,7 @@
         "msg": {
          "type": "ack",
          "ref": "mode",
-         "rev": 14
+         "rev": 19
         }
        }
       ]
@@ -10260,7 +10722,7 @@
      },
      "expect": {
       "session": {
-       "rev": 15,
+       "rev": 20,
        "activeDevice": "pc-study-01",
        "lastDevice": {
         "id": "pc-study-01",
@@ -10271,10 +10733,10 @@
         "trackId": "t0",
         "manual": false
        },
-       "next": "t2",
+       "next": "t5",
        "playing": true,
        "positionMs": 0,
-       "at": 8000,
+       "at": 13600,
        "durationMs": 180000,
        "now": {
         "title": "Song 0",
@@ -10290,10 +10752,10 @@
         "id": "al0",
         "label": "Orbit"
        },
-       "queueRev": 14
+       "queueRev": 17
       },
       "queue": {
-       "queueRev": 14,
+       "queueRev": 17,
        "order": [
         "t0",
         "t1",
@@ -10302,6 +10764,110 @@
         "t3"
        ],
        "pointer": 2,
+       "manual": [
+        {
+         "key": "q3",
+         "trackId": "t5"
+        }
+       ]
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 20
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "songs dragged into an empty context that is to be shuffled",
+   "server": true,
+   "random": [
+    1,
+    0,
+    2,
+    1
+   ],
+   "steps": [
+    {
+     "at": 0,
+     "from": "pc-study-01",
+     "send": {
+      "type": "hello",
+      "deviceId": "pc-study-01",
+      "name": "书房电脑",
+      "kind": "desktop",
+      "canPlay": true,
+      "client": "vectors"
+     },
+     "expect": {
+      "session": {
+       "rev": 0,
+       "activeDevice": null,
+       "lastDevice": null,
+       "current": null,
+       "next": null,
+       "playing": false,
+       "positionMs": 0,
+       "at": 0,
+       "durationMs": 0,
+       "now": null,
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": null,
+       "queueRev": 0
+      },
+      "queue": {
+       "queueRev": 0,
+       "order": [],
+       "pointer": -1,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": []
+     }
+    },
+    {
+     "at": 1000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "shuffleTracks"
+     },
+     "expect": {
+      "session": {
+       "rev": 1,
+       "activeDevice": null,
+       "lastDevice": null,
+       "current": null,
+       "next": null,
+       "playing": false,
+       "positionMs": 0,
+       "at": 0,
+       "durationMs": 0,
+       "now": null,
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": null,
+       "queueRev": 0
+      },
+      "queue": {
+       "queueRev": 0,
+       "order": [],
+       "pointer": -1,
        "manual": []
       },
       "devices": [
@@ -10313,7 +10879,336 @@
         "msg": {
          "type": "ack",
          "ref": "mode",
-         "rev": 15
+         "rev": 1
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 2000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "add",
+      "action": "add",
+      "ids": [
+       "t1",
+       "t2",
+       "t3"
+      ]
+     },
+     "expect": {
+      "session": {
+       "rev": 2,
+       "activeDevice": null,
+       "lastDevice": null,
+       "current": null,
+       "next": "t1",
+       "playing": false,
+       "positionMs": 0,
+       "at": 0,
+       "durationMs": 0,
+       "now": null,
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": null,
+       "queueRev": 1
+      },
+      "queue": {
+       "queueRev": 1,
+       "order": [],
+       "pointer": -1,
+       "manual": [
+        {
+         "key": "q1",
+         "trackId": "t1"
+        },
+        {
+         "key": "q2",
+         "trackId": "t2"
+        },
+        {
+         "key": "q3",
+         "trackId": "t3"
+        }
+       ]
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "add",
+         "rev": 2
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 3000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "move",
+      "action": "move",
+      "order": [
+       "q1",
+       "q2",
+       "q3"
+      ],
+      "keys": [
+       "q1",
+       "q2",
+       "q3"
+      ],
+      "manual": false
+     },
+     "expect": {
+      "session": {
+       "rev": 3,
+       "activeDevice": null,
+       "lastDevice": null,
+       "current": null,
+       "next": "t1",
+       "playing": false,
+       "positionMs": 0,
+       "at": 0,
+       "durationMs": 0,
+       "now": null,
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": null,
+       "queueRev": 2
+      },
+      "queue": {
+       "queueRev": 2,
+       "order": [
+        "t1",
+        "t2",
+        "t3"
+       ],
+       "pointer": -1,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "move",
+         "rev": 3
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 4000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "next",
+      "action": "next"
+     },
+     "expect": {
+      "session": {
+       "rev": 3,
+       "activeDevice": null,
+       "lastDevice": null,
+       "current": null,
+       "next": "t1",
+       "playing": false,
+       "positionMs": 0,
+       "at": 0,
+       "durationMs": 0,
+       "now": null,
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": null,
+       "queueRev": 2
+      },
+      "queue": {
+       "queueRev": 2,
+       "order": [
+        "t1",
+        "t2",
+        "t3"
+       ],
+       "pointer": -1,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "error",
+         "ref": "next",
+         "code": "nothing",
+         "message": "没有可以播放的歌曲。"
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 5000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "shuffleAlbums"
+     },
+     "expect": {
+      "session": {
+       "rev": 4,
+       "activeDevice": null,
+       "lastDevice": null,
+       "current": null,
+       "next": "t1",
+       "playing": false,
+       "positionMs": 0,
+       "at": 0,
+       "durationMs": 0,
+       "now": null,
+       "mode": "shuffleAlbums",
+       "stopAfterCurrent": false,
+       "context": null,
+       "queueRev": 2
+      },
+      "queue": {
+       "queueRev": 2,
+       "order": [
+        "t1",
+        "t2",
+        "t3"
+       ],
+       "pointer": -1,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 4
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 6000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "default"
+     },
+     "expect": {
+      "session": {
+       "rev": 5,
+       "activeDevice": null,
+       "lastDevice": null,
+       "current": null,
+       "next": "t1",
+       "playing": false,
+       "positionMs": 0,
+       "at": 0,
+       "durationMs": 0,
+       "now": null,
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": null,
+       "queueRev": 2
+      },
+      "queue": {
+       "queueRev": 2,
+       "order": [
+        "t1",
+        "t2",
+        "t3"
+       ],
+       "pointer": -1,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 5
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 7000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "next",
+      "action": "next"
+     },
+     "expect": {
+      "session": {
+       "rev": 5,
+       "activeDevice": null,
+       "lastDevice": null,
+       "current": null,
+       "next": "t1",
+       "playing": false,
+       "positionMs": 0,
+       "at": 0,
+       "durationMs": 0,
+       "now": null,
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": null,
+       "queueRev": 2
+      },
+      "queue": {
+       "queueRev": 2,
+       "order": [
+        "t1",
+        "t2",
+        "t3"
+       ],
+       "pointer": -1,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "error",
+         "ref": "next",
+         "code": "nothing",
+         "message": "没有可以播放的歌曲。"
         }
        }
       ]

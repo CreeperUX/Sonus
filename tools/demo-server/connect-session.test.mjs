@@ -155,6 +155,7 @@ test('session: a device is welcomed with the session; a bad hello is refused', (
   const r = w.hello(A);
   assert.equal(r.id, A);
   const welcome = r.out.find(o => o.msg?.type === 'welcome').msg;
+  assert.deepEqual(welcome.can, ['arrange', 'startIndex']);
   assert.equal(welcome.version, 2);
   assert.equal(welcome.session.current, null);
   assert.deepEqual(welcome.devices.map(d => d.id), [A]);

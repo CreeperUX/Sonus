@@ -817,7 +817,10 @@ async fn albums_and_folders_are_arranged_from_the_library() {
     {
         world.db().execute("UPDATE media_file SET album_id = ?2, path = ?3 WHERE id = ?1", (id, album, path)).unwrap();
     }
-    let (mut pc, _) = world.device(&alice(), PC, "书房电脑").await;
+    // a file name that is not UTF-8
+    world.db().execute("UPDATE media_file SET path = CAST(x'ff2e666c6163' AS TEXT) WHERE id = 's6'", []).unwrap();
+    let (mut pc, welcome) = world.device(&alice(), PC, "书房电脑").await;
+    assert_eq!(welcome["can"], json!(["arrange", "startIndex"]));
     let all = ["s1", "s2", "s3", "s4", "s5", "s6"];
     let groups = |of: &'static dyn Fn(&str) -> char| {
         move |order: &[Value]| {

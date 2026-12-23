@@ -214,9 +214,26 @@ const CASES = [
     [11_000, PC, s => { const k = s.queue.entries.map(x => x.key); return cmd('move', { order: [...k.slice(1), k[0]], keys: [k[0]], manual: false }); }],
     [12_000, PC, s => cmd('remove', { entries: [s.queue.entries.filter(x => x.trackId === 't1').at(-1).key] })],
     [13_000, PC, cmd('mode', { mode: 'default' })],
+    // a place forgotten is nothing to tell the devices
+    [13_100, PC, cmd('playContext', { context: album, ids: ['t4', 't5', 't6'], startId: 't4' })],
+    [13_200, PC, cmd('mode', { mode: 'shuffleAlbums' })],
+    [13_300, PC, s => { const k = s.queue.entries.map(x => x.key); return cmd('move', { order: k, keys: [k[0]], manual: true }); }],
+    [13_400, PC, cmd('mode', { mode: 'default' })],
+    [13_500, PC, cmd('mode', { mode: 'default' })],
+    [13_600, PC, cmd('playContext', { context: album, ids: ['t0', 't1', 't0', 't2', 't3'], startId: 't0', startIndex: 2 })],
     // arranged by the sender, copies and all
     [14_000, PC, cmd('mode', { mode: 'shuffleAlbums', order: ['t3', 't0', 't2', 't1', 't0'] })],
     [15_000, PC, cmd('mode', { mode: 'default' })],
+  ] },
+  { name: 'songs dragged into an empty context that is to be shuffled', server: true, random: [1, 0, 2, 1], steps: [
+    [0, PC, hello(PC, '书房电脑')],
+    [1000, PC, cmd('mode', { mode: 'shuffleTracks' })],
+    [2000, PC, cmd('add', { ids: ['t1', 't2', 't3'] })],
+    [3000, PC, s => { const k = s.queue.entries.map(e => e.key); return cmd('move', { order: k, keys: k, manual: false }); }],
+    [4000, PC, cmd('next')],
+    [5000, PC, cmd('mode', { mode: 'shuffleAlbums' })],
+    [6000, PC, cmd('mode', { mode: 'default' })],
+    [7000, PC, cmd('next')],
   ] },
   { name: 'a transfer moves playback; the device it leaves is a remote; play here', random: [], steps: [
     [0, PC, hello(PC, '书房电脑')],

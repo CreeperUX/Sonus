@@ -300,7 +300,12 @@ impl PlayQueue {
     pub fn set_order(&mut self, order: Mode, arranged: Option<&[Id]>, library: &dyn Library, random: Random) {
         let was = self.order;
         self.order = order;
-        if self.context.is_empty() || !(order.shuffled() || was.shuffled()) {
+        if self.context.is_empty() {
+            // (what is dragged into it while it is shuffled has no place)
+            self.places = order.shuffled().then(Vec::new);
+            return;
+        }
+        if !(order.shuffled() || was.shuffled()) {
             return;
         }
         // albums and folders arranged here have their songs as the list has them
@@ -526,6 +531,12 @@ impl PlayQueue {
         self.current.clone()
     }
 
+    /// Whether devices are shown the same hand-queued songs (they know nothing of places).
+    pub fn shows_the_same_manual(&self, other: &PlayQueue) -> bool {
+        let shown = |queue: &'_ PlayQueue| queue.manual.iter().map(|m| (m.key.clone(), m.track_id.clone())).collect::<Vec<_>>();
+        self.manual.len() == other.manual.len() && shown(self) == shown(other)
+    }
+
     /// The queue's lists, to see whether they changed.
     pub fn lists(&self) -> Lists {
         Lists { context: self.context.clone(), places: self.places.clone(), source: self.source.clone(), manual: self.manual.clone() }
@@ -577,8 +588,11 @@ impl PlayQueue {
         let order = Mode::parse(saved.get("order")?.as_str()?)?;
         let places = order.shuffled().then(|| {
             let stored = saved.get("places").and_then(Value::as_array).filter(|places| places.len() == context.len());
-            // (without: stored by a server from before places; found by id, once)
-            stored.map_or_else(|| places_by_id(&context, &source), |places| places.iter().map(place).collect())
+            let stored: Option<Vec<Place>> = stored.map(|places| places.iter().map(place).collect());
+            let mut seen = HashSet::new();
+            let sound = stored.filter(|places| places.iter().flatten().all(|place| seen.insert(*place)));
+            // (without: stored by a server from before places, or damaged; found by id, once)
+            sound.unwrap_or_else(|| places_by_id(&context, &source))
         });
         let queue = PlayQueue {
             pointer,

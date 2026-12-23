@@ -105,7 +105,7 @@ fn the_vectors_replay_exactly() {
         }
         cases += 1;
     }
-    assert_eq!((cases, steps), (19, 240), "the whole file");
+    assert_eq!((cases, steps), (20, 254), "the whole file");
 }
 
 /// What production showed (Windows 0.6.0, two PCs): after a gapless change the active device's engine reported
@@ -254,7 +254,9 @@ fn a_stored_shuffled_queue_comes_back_to_its_order() {
     }
     let mut before = saved.clone();
     before["queue"].as_object_mut().unwrap().remove("places");
-    for saved in [saved, before] {
+    let mut damaged = saved.clone();
+    damaged["queue"]["places"] = json!([1, 1, 1, 1, 1]);
+    for saved in [saved, before, damaged] {
         let mut again = ConnectSession::restore(&saved, 3_000, 10_000, MAX_DEVICES).unwrap();
         assert_eq!(again.queue_view(), session.queue_view());
         again.hello(&mut env, &hello);

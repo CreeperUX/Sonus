@@ -106,8 +106,9 @@ start with. (`source` and `places` in the stored session are the server's own.)
 
 **Albums and folders** (`shuffleAlbums`, `shuffleFolders`) are arranged by the server: the context in its own order, grouped by
 album or by the folder of the song's file; the group of the context's song first, what stands before that song in it counting as
-played; the other groups shuffled; within a group the own order. Without `startId` a random group begins, at its first song. A
-sender may arrange the context itself instead and send it as `order`, as it had to before servers said `arrange` in `welcome`'s
+played; the other groups shuffled; within a group the own order. Without a `startId` that is in the list a random group begins, at its first song. This
+begins the shuffling anew: the context comes back to its own order first, and what had been dragged in is part of that from then
+on. A sender may arrange the context itself instead and send it as `order`, as it had to before servers said `arrange` in `welcome`'s
 `can`: each id then takes the first song of that id left, the context's song before its copies.
 
 **The 10 000.** `playContext` takes a window of the `ids` it is sent, and of `order` when it is used: all of them up

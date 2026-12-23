@@ -129,7 +129,8 @@ export class PlayQueue {
   setOrder(order, arranged = null) {
     const was = this.order;
     this.order = order;
-    if (this.context.length === 0 || !(shuffled(order) || shuffled(was))) return;
+    if (this.context.length === 0) { this.places = shuffled(order) ? [] : null; return; } // (what is dragged into it while it is shuffled has no place)
+    if (!(shuffled(order) || shuffled(was))) return;
     // albums and folders arranged here have their songs as the list has them
     const again = grouped(order) && !arranged;
     if (shuffled(was) && (!shuffled(order) || again)) this.#unshuffle();
@@ -261,7 +262,8 @@ export class PlayQueue {
   restore(saved) {
     for (const k of ['context', 'places', 'source', 'pointer', 'manual', 'nextId', 'current', 'currentKey', 'order', 'stopAfterCurrent']) if (saved?.[k] !== undefined) this[k] = saved[k];
     if (!shuffled(this.order)) this.places = null;
-    else if (this.places?.length !== this.context.length) { // stored by a server from before places: found by id, once
+    else if (this.places?.length !== this.context.length || new Set(this.places.filter(p => p !== null)).size !== this.places.filter(p => p !== null).length) {
+      // stored by a server from before places, or damaged: found by id, once
       const left = new Map();
       this.source.forEach((id, i) => left.set(id, [...(left.get(id) ?? []), i]));
       this.places = this.context.map(id => left.get(id)?.shift() ?? null);

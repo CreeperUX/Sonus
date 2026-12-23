@@ -227,7 +227,9 @@ impl Library for UserLibrary<'_> {
                         if order == Mode::ShuffleAlbums {
                             return r.get(0);
                         }
-                        let (library, path): (i64, String) = (r.get(1)?, r.get(2)?);
+                        // (a path need not be UTF-8)
+                        let library: i64 = r.get(1)?;
+                        let path = String::from_utf8_lossy(r.get_ref(2)?.as_bytes_or_null()?.unwrap_or_default());
                         Ok(format!("{library}:{}", path.rsplit_once(['/', '\\']).map_or("", |(folder, _)| folder)))
                     });
                     Ok(key.optional()?.unwrap_or_default())
