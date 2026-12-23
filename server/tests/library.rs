@@ -2958,7 +2958,7 @@ impl Both {
             http_method: "GET",
             params: &Params::parse(query.as_bytes(), None).unwrap(),
             user: &SignedIn { user_id: format!("id-{user}"), user_name: user.into() },
-            user_header: &header::HeaderValue::from_str(user).unwrap(),
+            user_header: user.as_bytes(),
             headers: &map,
         };
         match library.handle(request).await {
@@ -3077,6 +3077,26 @@ async fn a_player_navidrome_would_answer_for_is_answered_without_it() {
     let (_, headers, body) = both.left_with("no player registered here: Navidrome's", "getSong", "c=test&f=json&id=s-1", &[]).await;
     assert!(headers.get("set-cookie").is_none());
     assert_eq!(String::from_utf8(body).unwrap(), plain);
+}
+
+#[tokio::test]
+async fn a_name_no_header_can_carry_names_the_players_cookie_too() {
+    let w = world().await;
+    let both = Both::of(&w, LibraryOptions::default());
+    let name = "al\nice";
+    database::add_user(&w.db(), &Keys::new(KEY), name, "sesame");
+    let query = format!("c=test&f=json&u={}", "al%0Aice");
+    let params = Params::parse(query.as_bytes(), None).unwrap();
+    let who = || SignedIn { user_id: format!("id-{name}"), user_name: name.into() };
+    let cookie = |headers: &HeaderMap| headers["set-cookie"].to_str().unwrap().split('=').next().unwrap().to_string();
+    let (_, headers, body) = Both::ask(&both.off, name, "ping", &query, &[]).await.unwrap();
+    assert_eq!((cookie(&headers), String::from_utf8(body).unwrap()), (format!("nd-player-{}", hex(name.as_bytes())), format!("{OK}}}}}")));
+    // the scan methods, too; beside Navidrome they keep their stand-in
+    for (library, named) in [(&both.off, hex(name.as_bytes())), (&both.on, hex(b"-"))] {
+        library.set_scan(Arc::new(StubScan::default()), None);
+        let answer = library.scan_signed_in(who(), "127.0.0.1".parse().unwrap(), "getScanStatus", "GET", &params, &HeaderMap::new()).await;
+        assert_eq!(cookie(answer.headers()), format!("nd-player-{named}"));
+    }
 }
 
 #[tokio::test]

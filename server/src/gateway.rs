@@ -360,7 +360,7 @@ impl Gateway {
                                 http_method: parts.method.as_str(),
                                 params: &params,
                                 user: &who,
-                                user_header: &signed_in,
+                                user_header: signed_in.as_bytes(),
                                 headers: &headers,
                             };
                             match library.handle(request).await {

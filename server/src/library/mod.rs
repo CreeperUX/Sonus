@@ -191,8 +191,9 @@ pub struct Request<'a> {
     /// The query's parameters, and the form's.
     pub params: &'a Params,
     pub user: &'a SignedIn,
-    /// The user as the gateway names them to Navidrome.
-    pub user_header: &'a HeaderValue,
+    /// The user's name as the gateway gives it to Navidrome, its bytes: the player's cookie is named after them. (Without
+    /// Navidrome it may be one no header can carry.)
+    pub user_header: &'a [u8],
     /// The request's headers as they would go on to Navidrome.
     pub headers: &'a HeaderMap,
 }
@@ -486,11 +487,12 @@ impl Library {
             let (content_type, body) = respond::render(&self.envelope, &format, &failure);
             return self.response(content_type, body, headers, None, Vec::new());
         };
-        // the player cookie is named after the user as the request names them (as Navidrome names it)
-        let user_header =
-            HeaderValue::from_bytes(request_name).unwrap_or_else(|_| HeaderValue::from_str(&user.user_name).unwrap_or_else(|_| HeaderValue::from_static("-")));
+        // the player cookie is named after the user as the request names them (as Navidrome names it); beside Navidrome a
+        // name no header can carry has a stand-in
+        let names = [request_name, user.user_name.as_bytes(), b"-"];
+        let user_header = if self.options.alone { request_name } else { names.into_iter().find(|name| HeaderValue::from_bytes(name).is_ok()).unwrap_or(b"-") };
         self.answered.fetch_add(1, Ordering::Relaxed);
-        let request = Request { client, method, http_method, params, user: &user, user_header: &user_header, headers };
+        let request = Request { client, method, http_method, params, user: &user, user_header, headers };
         self.scanning(scan, &request).await
     }
 
@@ -640,7 +642,7 @@ impl Library {
             None
         } else {
             // Navidrome registers the player before the method runs (getPlayer), and answers with its cookie
-            let registration = Registration { user_id: &user.user_id, user_name: user_header.as_bytes(), client: params.get("c"), headers };
+            let registration = Registration { user_id: &user.user_id, user_name: user_header, client: params.get("c"), headers };
             let player = self.players.register(registration).await;
             if player.is_none() {
                 self.leave("no player registered here: Navidrome's")?;
@@ -806,7 +808,7 @@ impl Library {
     async fn scanning(&self, scan: Arc<dyn crate::scan::ScanController>, request: &Request<'_>) -> Response<Body> {
         let Request { method, params, user, user_header, headers, .. } = *request;
         let format = Format::of(params.get("f"), params.get("callback"));
-        let registration = Registration { user_id: &user.user_id, user_name: user_header.as_bytes(), client: params.get("c"), headers };
+        let registration = Registration { user_id: &user.user_id, user_name: user_header, client: params.get("c"), headers };
         let player = self.players.register(registration).await;
         let result = if method == "startScan" {
             let user_id = user.user_id.clone();
