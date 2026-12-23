@@ -17,7 +17,7 @@ struct IconControl: View {
     }
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 15, weight: .medium)).frame(width: 28, height: 28)
+            Image(systemName: symbol).font(.system(size: 15, weight: .medium)).frame(width: Size.minTarget, height: Size.minTarget)
                 .foregroundStyle(selected ? Brand.accentText : hovered && enabled ? Brand.text : Brand.muted).contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hovered = $0 }.opacity(enabled ? 1 : 0.4)
             .accessibilityLabel(label).accessibilityValue(value ?? "").help(label)
@@ -38,13 +38,13 @@ struct TrackLabel: View {
     let store: MusicStore
     let song: Song
     var qualityBadge: String?
-    var side: CGFloat = 40
+    var side = Size.songCover
     var body: some View {
         HStack(spacing: 10) {
             CoverArt(store: store, song: song).frame(width: side, height: side)
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: song.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                Text(verbatim: song.artist).font(.system(size: 13)).foregroundStyle(Brand.muted).lineLimit(1)
+                Text(verbatim: song.title).font(.system(size: FontSize.songTitle, weight: .semibold)).lineLimit(1)
+                Text(verbatim: song.artist).font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted).lineLimit(1)
                 if let qualityBadge, !qualityBadge.isEmpty {
                     Text(verbatim: qualityBadge).font(.caption2.weight(.medium)).foregroundStyle(Brand.accentText).lineLimit(1)
                 }
@@ -73,7 +73,7 @@ struct CommitSlider: View {
             held = editing
             if editing { draft = value } else if let v = draft { draft = nil; commit(v) }
         }) { Text(verbatim: label) }
-        .labelsHidden().controlSize(.small).tint(hovered || draft != nil ? Brand.accent : Brand.text)
+        .labelsHidden().controlSize(.small).tint(hovered || draft != nil ? Brand.progressActive : Brand.progress)
         .onHover { hovered = $0 }
         .onKeyPress(keys: [.leftArrow, .rightArrow]) { press in
             commit(min(maximum, max(0, value + (press.key == .rightArrow ? step : -step)))); return .handled
@@ -99,7 +99,7 @@ struct VolumeControl: View {
             CommitSlider(label: label, value: value, maximum: 1, step: 0.05, format: percent, commit: { v in
                 store.setDeviceVolume(device.id, volume: v, muted: false)
             }, draft: $draft).help(label)
-            if showsValue { Text(verbatim: percent(draft ?? value)).font(.system(size: 12)).monospacedDigit().foregroundStyle(Brand.muted).frame(width: 38, alignment: .trailing) }
+            if showsValue { Text(verbatim: percent(draft ?? value)).font(.system(size: FontSize.figures)).monospacedDigit().foregroundStyle(Brand.muted).frame(width: 38, alignment: .trailing) }
         }.disabled(!device.canPlay || (device.id != store.deviceID && !store.connected))
     }
 }

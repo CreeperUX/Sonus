@@ -12,7 +12,7 @@ struct DesktopSettings: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                Text("设置").font(Brand.title(30)).accessibilityAddTraits(.isHeader)
+                Text("设置").font(Brand.title(FontSize.pageTitle)).accessibilityAddTraits(.isHeader)
                 section("播放") {
                     Picker("播放顺序", selection: Binding(get: { store.playbackOrder }, set: store.setPlaybackOrder)) {
                         ForEach(PlaybackOrder.allCases, id: \.self) { Text(verbatim: $0.name).tag($0) }
@@ -47,13 +47,13 @@ struct DesktopSettings: View {
                     Toggle("始终用原文件", isOn: Binding(get: { store.quality.alwaysOriginal }, set: { on in
                         var quality = store.quality; quality.alwaysOriginal = on; store.setQuality(quality)
                     })).toggleStyle(.switch)
-                    Text("不用服务器上做好的播放版。文件大，网络慢时可能会停顿。").font(.callout).foregroundStyle(Brand.muted)
+                    Text("不用服务器上做好的播放版。文件大，网络慢时可能会停顿。").font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted)
                 }
                 section("关于") {
                     LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版")
                     LabeledContent("许可", value: "标题字体 Chakra Petch：SIL Open Font License 1.1")
                 }
-            }.padding(24).frame(maxWidth: 680, alignment: .leading).frame(maxWidth: .infinity, alignment: .leading)
+            }.padding(Space.pageEdge).frame(maxWidth: 680, alignment: .leading).frame(maxWidth: .infinity, alignment: .leading)
         }
         .modifier(PageEntrance())
         .alert("退出登录？", isPresented: $confirmLogout) {
@@ -62,8 +62,8 @@ struct DesktopSettings: View {
     }
     private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(verbatim: title).font(Brand.title(22)).accessibilityAddTraits(.isHeader); content()
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(16).background(Brand.raised, in: RoundedRectangle(cornerRadius: 8))
+            Text(verbatim: title).font(Brand.title(FontSize.section)).accessibilityAddTraits(.isHeader); content()
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(16).background(Brand.raised, in: RoundedRectangle(cornerRadius: Corner.panel))
     }
 }
 #endif

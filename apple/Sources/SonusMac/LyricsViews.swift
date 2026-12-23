@@ -43,7 +43,7 @@ struct LyricLines: View {
         return ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    if !timed { Text("这些歌词没有时间，不会跟着歌走。").font(.callout).foregroundStyle(Brand.muted) }
+                    if !timed { Text("这些歌词没有时间，不会跟着歌走。").font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted) }
                     ForEach(lines.indices, id: \.self) { i in line(lines[i], active: active == i, timed: timed).id(i) }
                 }.frame(maxWidth: 760, alignment: .leading).frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 24)
@@ -52,7 +52,7 @@ struct LyricLines: View {
             // The line that is sung stands in the upper third; whoever scrolls is left alone for 5 s (rule L8).
             .onChange(of: active, initial: true) { _, i in
                 guard let i, follow.follows(at: Date()) else { return }
-                withAnimation(still ? nil : Motion.enter(0.32)) { reader.scrollTo(i, anchor: UnitPoint(x: 0, y: 0.33)) }
+                withAnimation(still ? nil : Motion.enter(Motion.Shared.sheet)) { reader.scrollTo(i, anchor: UnitPoint(x: 0, y: 0.33)) }
             }
         }
     }
@@ -65,7 +65,7 @@ struct LyricLines: View {
     }
     @ViewBuilder private func line(_ value: LibraryLyric, active: Bool, timed: Bool) -> some View {
         // Without times no line is the one that is sung: all of them can be read well.
-        let text = Text(verbatim: value.text.isEmpty ? "♪" : value.text).font(.system(size: full ? 28 : 15, weight: full ? .bold : .medium))
+        let text = Text(verbatim: value.text.isEmpty ? "♪" : value.text).font(.system(size: full ? FontSize.lyrics : 15, weight: full ? .bold : .medium))
             .foregroundStyle(active ? Brand.text : timed ? Brand.quiet : Brand.text).multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true)
         if let seconds = value.seconds {
@@ -106,17 +106,17 @@ struct LyricsPage: View {
         VStack(alignment: .leading, spacing: 0) {
             if let song = store.current {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("歌词").font(.system(size: 13, weight: .semibold)).foregroundStyle(Brand.muted)
-                    Text(verbatim: song.title).font(Brand.title(30)).lineLimit(2).accessibilityAddTraits(.isHeader)
+                    Text("歌词").font(.system(size: FontSize.secondary, weight: .semibold)).foregroundStyle(Brand.muted)
+                    Text(verbatim: song.title).font(Brand.title(FontSize.pageTitle)).lineLimit(2).accessibilityAddTraits(.isHeader)
                     Text(verbatim: song.artist).foregroundStyle(Brand.muted)
                 }
                 LyricLines(store: store, song: song, full: true).id(song.id).padding(.top, 12)
             } else {
-                Text("歌词").font(Brand.title(30)).accessibilityAddTraits(.isHeader)
+                Text("歌词").font(Brand.title(FontSize.pageTitle)).accessibilityAddTraits(.isHeader)
                 Text("还没有播放任何歌曲").foregroundStyle(Brand.muted).padding(.top, 12)
             }
             Spacer(minLength: 0)
-        }.padding(.horizontal, 32).padding(.top, 24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }.padding(.horizontal, Space.pageEdge).padding(.top, 24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .modifier(PageEntrance()).foregroundStyle(Brand.text).background(Brand.panel)
     }
 }

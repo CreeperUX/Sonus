@@ -156,14 +156,14 @@ struct DesktopShellLibrary: View {
                 Menu {
                     Button("新建歌单") { actions.createPlaylist() }
                     if let page = actions.rulesPage(nil) { Button("在网页中新建智能歌单") { openURL(page) } }
-                } label: { Image(systemName: "plus").frame(width: 28, height: 28) } primaryAction: { actions.createPlaylist() }
+                } label: { Image(systemName: "plus").frame(width: Size.minTarget, height: Size.minTarget) } primaryAction: { actions.createPlaylist() }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Brand.muted).accessibilityLabel("新建歌单").help("新建歌单")
                 Menu {
                     Button("全部歌曲") { actions.navigate(.songs) }
                     Button("全部专辑") { actions.navigate(.albums) }
                     Button("全部艺人") { actions.navigate(.artists) }
                     Button("全部歌单") { actions.navigate(.playlists) }
-                } label: { Image(systemName: "ellipsis.circle").font(.system(size: 17)) }
+                } label: { Image(systemName: "ellipsis.circle").font(.system(size: 17)).frame(width: Size.minTarget, height: Size.minTarget) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Brand.muted)
                 .accessibilityLabel("浏览音乐库").help("浏览音乐库")
             }
@@ -178,8 +178,8 @@ struct DesktopShellLibrary: View {
             HStack(spacing: 6) {
                 ForEach(ShellLibraryKind.allCases, id: \.self) { item in
                     Button { chosen = kind == item ? "" : item.rawValue } label: {
-                        Text(verbatim: item.rawValue).font(.system(size: 12, weight: .medium))
-                            .padding(.horizontal, 12).frame(height: 27)
+                        Text(verbatim: item.rawValue).font(.system(size: FontSize.figures, weight: .medium))
+                            .padding(.horizontal, 12).frame(height: Size.minTarget)
                             .foregroundStyle(kind == item ? Brand.onPlayButton : Brand.text)
                             .background(kind == item ? Brand.playButton : Brand.raised, in: Capsule())
                     }
@@ -191,7 +191,7 @@ struct DesktopShellLibrary: View {
                 Image(systemName: "magnifyingglass")
                 TextField("在音乐库中搜索", text: $query).textFieldStyle(.plain).accessibilityLabel("在音乐库中搜索")
                 if !query.isEmpty {
-                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("清除曲库筛选词")
+                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill").frame(width: Size.minTarget, height: Size.minTarget).contentShape(Rectangle()) }.accessibilityLabel("清除曲库筛选词")
                 }
                 Menu {
                     Picker("排序", selection: $sort) {
@@ -200,7 +200,7 @@ struct DesktopShellLibrary: View {
                 } label: { Label(sort.rawValue, systemImage: "arrow.up.arrow.down") }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Brand.muted).accessibilityLabel("排序，\(sort.rawValue)")
             }
-            .font(.system(size: 12)).foregroundStyle(Brand.muted).frame(height: 30)
+            .font(.system(size: FontSize.figures)).foregroundStyle(Brand.muted).frame(height: 30)
         }
         .buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 6)
     }
@@ -223,19 +223,19 @@ private struct ShellLibraryRow: View {
                 DesktopArtwork(store: store, item: item).frame(width: 48, height: 48)
                 if !rail {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(verbatim: item.title).font(.system(size: 14, weight: .medium)).foregroundStyle(sounds ? Brand.accentText : Brand.text)
+                        Text(verbatim: item.title).font(.system(size: FontSize.songTitle, weight: .medium)).foregroundStyle(sounds ? Brand.accentText : Brand.text)
                         HStack(spacing: 4) {
                             if entry.pinned { Image(systemName: "pin.fill").foregroundStyle(Brand.accentText) }
                             Text(verbatim: entry.subtitle)
                         }
-                        .font(.system(size: 13)).foregroundStyle(Brand.muted)
+                        .font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted)
                     }.lineLimit(1)
                     Spacer(minLength: 0)
                     if sounds { PlayingMark(playing: now.playing) }
                 }
             }
-            .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 64)
-            .background(current ? Brand.raised : hovered ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+            .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: Size.libraryRow)
+            .background(current ? Brand.raised : hovered ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: Corner.row))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).onHover { hovered = $0 }.accessibilityLabel(Text(verbatim: "\(item.title)，\(entry.subtitle)"))

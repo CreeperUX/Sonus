@@ -71,7 +71,7 @@ struct DesktopPlayer: View {
                     PlaybackInspector(store: store, page: $page, index: catalog.index)
                         .frame(width: 340, height: min(560, max(260, geometry.size.height - 96)))
                 }
-                HStack(spacing: 8) {
+                HStack(spacing: Space.panelGap) {
                     DesktopShellLibrary(store: store, catalog: catalog, route: history.route, rail: rail) {
                         if narrow { narrowLibraryOpen.toggle() } else { libraryCollapsed.toggle() }
                     }
@@ -88,7 +88,7 @@ struct DesktopPlayer: View {
                         PlaybackInspector(store: store, page: $page, index: catalog.index).frame(width: 340).shellPanel()
                     }
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, Space.panelGap)
                 .overlay(alignment: .bottom) { NoticesView(notices: store.notices) }
                 RemotePlaybackBanner(store: store) { show(.devices, docked: docked) }
                 TransportBar(store: store, lyricsShown: history.route == .lyrics, toggleLyrics: toggleLyrics) { show($0, docked: docked) }
@@ -187,7 +187,7 @@ struct DesktopPlayer: View {
 private extension View {
     func shellPanel() -> some View {
         frame(maxHeight: .infinity).background(Brand.panel)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: Corner.panel, style: .continuous))
     }
 }
 

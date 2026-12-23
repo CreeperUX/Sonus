@@ -2,6 +2,12 @@
 import SwiftUI
 import SonusCore
 
+// The shared sizes, those of a mouse; what is written as a number elsewhere is this app's own (rule V0).
+typealias Size = SonusValues.Size.Mouse
+typealias FontSize = SonusValues.FontSize.Mouse
+typealias Space = SonusValues.Space
+typealias Corner = SonusValues.Corner
+
 /// The colours every Sonus client shares (docs/experience/README.md, section 10), light or dark as the system says.
 enum Brand {
     private static func color(_ shade: SonusValues.Shade) -> NSColor {
@@ -16,7 +22,8 @@ enum Brand {
     static let text = shared(\.text), muted = shared(\.muted), quiet = shared(\.quiet)
     static let mutedOnWindow = shared(\.mutedOnWindow), quietOnWindow = shared(\.quietOnWindow)
     static let accent = shared(\.accent), accentHi = shared(\.accentHi), accentText = shared(\.accentText), accentMark = shared(\.accentMark)
-    static let playButton = shared(\.play), onPlayButton = shared(\.onPlay), toast = shared(\.toast)
+    static let playButton = shared(\.play), onPlayButton = shared(\.onPlay), pagePlay = shared(\.pagePlay), toast = shared(\.toast)
+    static let progress = shared(\.progress), progressActive = shared(\.progressActive)
     static let good = shared(\.good), warn = shared(\.warn), bad = shared(\.bad), info = shared(\.info)
     static let line = shared(\.line), hover = shared(\.hover), tile = shared(\.tile), tileHover = shared(\.tileHover)
     /// What a page is tinted with that has no cover, and the page of the liked songs.

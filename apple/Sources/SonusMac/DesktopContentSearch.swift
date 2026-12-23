@@ -60,7 +60,7 @@ extension DesktopPage {
                                 .rotationEffect(.degrees(19)).offset(x: 13, y: 13)
                             Text(verbatim: genre.name).font(.headline).lineLimit(2).multilineTextAlignment(.leading)
                                 .padding(.trailing, 33).padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        }.frame(height: 92).clipShape(RoundedRectangle(cornerRadius: 8))
+                        }.frame(height: 92).clipShape(RoundedRectangle(cornerRadius: Corner.panel))
                     }.buttonStyle(.plain).accessibilityLabel(Text("流派：\(genre.name)"))
                 }
             }
@@ -101,13 +101,13 @@ extension DesktopPage {
             Button { navigate(item.route) } label: {
                 VStack(alignment: .leading, spacing: 9) {
                     DesktopArtwork(store: store, item: item).frame(width: 86, height: 86).padding(.bottom, 3)
-                    Text(verbatim: item.title).font(Brand.title(22)).lineLimit(2)
-                    Text(verbatim: item.kind == "专辑" ? "专辑 · " + item.subtitle : item.subtitle).font(.callout).foregroundStyle(Brand.muted).lineLimit(1)
+                    Text(verbatim: item.title).font(Brand.title(FontSize.section)).lineLimit(2)
+                    Text(verbatim: item.kind == "专辑" ? "专辑 · " + item.subtitle : item.subtitle).font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted).lineLimit(1)
                 }.padding(16).padding(.trailing, 34).frame(maxWidth: .infinity, minHeight: 180, alignment: .leading)
                     .contentShape(Rectangle())
             }.buttonStyle(.plain)
             if item.count > 0 { DesktopPlayDisc(name: item.title, side: 48, context: item.context) { actions.toggle(item) }.padding(12) }
-        }.background(Brand.raised, in: RoundedRectangle(cornerRadius: 8)).contextMenu { DesktopItemMenu(item: item) }
+        }.background(Brand.raised, in: RoundedRectangle(cornerRadius: Corner.panel)).contextMenu { DesktopItemMenu(item: item) }
     }
 }
 #endif

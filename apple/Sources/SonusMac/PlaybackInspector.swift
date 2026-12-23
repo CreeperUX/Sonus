@@ -75,12 +75,12 @@ struct PlaybackInspector: View {
     /// The cover, the song, then four cards: 歌词, 音频信息, 关于艺人, 接下来播放.
     @ViewBuilder private var nowPlaying: some View {
         if let song = store.current {
-            if let label = store.contextLabel { Text(verbatim: label).font(.system(size: 13, weight: .semibold)).foregroundStyle(Brand.muted).lineLimit(1) }
+            if let label = store.contextLabel { Text(verbatim: label).font(.system(size: FontSize.secondary, weight: .semibold)).foregroundStyle(Brand.muted).lineLimit(1) }
             CoverArt(store: store, song: song).frame(maxWidth: .infinity).contextMenu { DesktopSongMenu(song: song) }
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Button { actions.navigate(.album(song.albumKey)) } label: { Text(verbatim: song.title).font(Brand.title(22)).multilineTextAlignment(.leading) }.help("查看专辑")
-                    Button { actions.navigate(.artist(song.artistKey)) } label: { Text(verbatim: song.artist).font(.system(size: 14, weight: .medium)).foregroundStyle(Brand.muted) }.help("查看艺人")
+                    Button { actions.navigate(.album(song.albumKey)) } label: { Text(verbatim: song.title).font(Brand.title(FontSize.section)).multilineTextAlignment(.leading) }.help("查看专辑")
+                    Button { actions.navigate(.artist(song.artistKey)) } label: { Text(verbatim: song.artist).font(.system(size: FontSize.songTitle, weight: .medium)).foregroundStyle(Brand.muted) }.help("查看艺人")
                 }.buttonStyle(.plain)
                 Spacer(minLength: 4)
                 LikeControl(song: song)
@@ -104,20 +104,20 @@ struct PlaybackInspector: View {
             }
         } else {
             VStack(alignment: .leading, spacing: 12) {
-                RoundedRectangle(cornerRadius: 8).fill(Brand.raised).aspectRatio(1, contentMode: .fit)
+                RoundedRectangle(cornerRadius: Corner.panel).fill(Brand.raised).aspectRatio(1, contentMode: .fit)
                     .overlay { Image(systemName: "music.note").font(.system(size: 32, weight: .light)).foregroundStyle(Brand.muted) }
                     .accessibilityHidden(true)
-                Text("还没有播放任何歌曲").font(.system(size: 14, weight: .medium)).foregroundStyle(Brand.muted)
+                Text("还没有播放任何歌曲").font(.system(size: FontSize.songTitle, weight: .medium)).foregroundStyle(Brand.muted)
             }
         }
     }
     private var noNext: String {
         store.stopAfterCurrent ? "播完当前歌曲后停止" : store.playbackOrder == .repeatOne ? "单曲循环" : store.playbackOrder == .random ? "每次随便抽一首" : "队列里没有歌曲"
     }
-    private func title(_ text: String) -> some View { Text(verbatim: text).font(.system(size: 14, weight: .semibold)).accessibilityAddTraits(.isHeader) }
+    private func title(_ text: String) -> some View { Text(verbatim: text).font(.system(size: FontSize.songTitle, weight: .semibold)).accessibilityAddTraits(.isHeader) }
     private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 12, content: content)
-            .padding(14).frame(maxWidth: .infinity, alignment: .leading).background(Brand.raised, in: RoundedRectangle(cornerRadius: 8))
+            .padding(14).frame(maxWidth: .infinity, alignment: .leading).background(Brand.raised, in: RoundedRectangle(cornerRadius: Corner.panel))
     }
 }
 
@@ -131,16 +131,16 @@ private struct AboutArtistCard: View {
     var body: some View {
         Button { actions.navigate(.artist(artist.id)) } label: {
             VStack(alignment: .leading, spacing: 10) {
-                Text("关于艺人").font(.system(size: 14, weight: .semibold))
+                Text("关于艺人").font(.system(size: FontSize.songTitle, weight: .semibold))
                 HStack(spacing: 12) {
                     CoverArt(store: store, coverID: artist.cover?.coverArt, symbol: "person.fill").clipShape(Circle()).frame(width: 56, height: 56)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: artist.name).font(.system(size: 14, weight: .semibold)).lineLimit(2)
-                        Text(verbatim: "\(artist.albums.count) 张专辑，\(Words.songs(artist.tracks.count))").font(.system(size: 13)).foregroundStyle(Brand.muted)
+                        Text(verbatim: artist.name).font(.system(size: FontSize.songTitle, weight: .semibold)).lineLimit(2)
+                        Text(verbatim: "\(artist.albums.count) 张专辑，\(Words.songs(artist.tracks.count))").font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted)
                     }
                 }
-                if let about { Text(verbatim: about.text).font(.callout).foregroundStyle(Brand.muted).lineLimit(4).multilineTextAlignment(.leading) }
-            }.padding(14).frame(maxWidth: .infinity, alignment: .leading).background(Brand.raised, in: RoundedRectangle(cornerRadius: 8)).contentShape(Rectangle())
+                if let about { Text(verbatim: about.text).font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted).lineLimit(4).multilineTextAlignment(.leading) }
+            }.padding(14).frame(maxWidth: .infinity, alignment: .leading).background(Brand.raised, in: RoundedRectangle(cornerRadius: Corner.panel)).contentShape(Rectangle())
         }.buttonStyle(.plain).help("查看艺人").task { about = try? await extras.biography(of: artist.id, store: store) }
     }
 }
@@ -156,7 +156,7 @@ private struct PlaybackQueue: View {
     var body: some View {
         if let current = store.current {
             VStack(alignment: .leading, spacing: 9) {
-                Text("正在播放").font(.system(size: 14, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Text("正在播放").font(.system(size: FontSize.songTitle, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 HStack {
                     TrackLabel(store: store, song: current); Spacer(minLength: 4)
                     PlayingMark(playing: store.playing)
@@ -177,7 +177,7 @@ private struct PlaybackQueue: View {
     @ViewBuilder private func section(_ title: String, _ entries: ArraySlice<PlaybackQueueEntry>, manual: Bool, snapshot: [PlaybackQueueEntry]) -> some View {
         LazyVStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(verbatim: title).font(.system(size: 14, weight: .semibold)).lineLimit(1).accessibilityAddTraits(.isHeader)
+                Text(verbatim: title).font(.system(size: FontSize.songTitle, weight: .semibold)).lineLimit(1).accessibilityAddTraits(.isHeader)
                 Spacer()
                 if !entries.isEmpty { Button("清除") { store.clearQueue(manual: manual) }.buttonStyle(.link).accessibilityLabel("清除“\(title)”") }
             }.padding(.bottom, 6)
@@ -217,10 +217,10 @@ private struct PlaybackQueue: View {
                 }
                 .accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton)
                 .accessibilityLabel(Text(verbatim: "\(song.title)，\(song.artist)")).accessibilityHint("双击或按回车播放").accessibilityAction(.default, play)
-            Menu { menu } label: { Image(systemName: "ellipsis").frame(width: 28, height: 28) }
+            Menu { menu } label: { Image(systemName: "ellipsis").frame(width: Size.minTarget, height: Size.minTarget) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Brand.muted).opacity(active ? 1 : 0.01)
                 .accessibilityLabel(Text("\(song.title) 的更多选项")).help("更多选项")
-        }.frame(height: 48).background(focused == entry.id ? Brand.raised : hovered == entry.id ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+        }.frame(height: Size.queueRow).background(focused == entry.id ? Brand.raised : hovered == entry.id ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: Corner.row))
             .onHover { inside in if inside { hovered = entry.id } else if hovered == entry.id { hovered = nil } }
             .simultaneousGesture(TapGesture().onEnded { focused = entry.id })
             .contextMenu { menu }
@@ -263,22 +263,22 @@ private struct PlaybackDevices: View {
                 HStack(spacing: 10) {
                     Image(systemName: Self.symbol(active)).font(.system(size: 20)).foregroundStyle(Brand.accentText)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: name(active)).font(.system(size: 14, weight: .semibold)).foregroundStyle(Brand.accentText)
-                        Text(verbatim: status).font(.system(size: 13)).foregroundStyle(Brand.muted).lineLimit(2)
+                        Text(verbatim: name(active)).font(.system(size: FontSize.songTitle, weight: .semibold)).foregroundStyle(Brand.accentText)
+                        Text(verbatim: status).font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted).lineLimit(2)
                     }
                 }.accessibilityElement(children: .combine)
                 VolumeControl(store: store, device: active, name: name(active), showsValue: true).id(active.id)
-            }.padding(14).frame(maxWidth: .infinity, alignment: .leading).background(Brand.raised, in: RoundedRectangle(cornerRadius: 8))
+            }.padding(14).frame(maxWidth: .infinity, alignment: .leading).background(Brand.raised, in: RoundedRectangle(cornerRadius: Corner.panel))
         } else if let last = store.lastDeviceName { Text("上次在「\(last)」播放").foregroundStyle(Brand.muted) }
         let others = ([store.localDevice] + store.devices.filter { $0.id != store.deviceID }).filter { $0.id != activeID }
         if !others.isEmpty {
-            Text("其他设备").font(.system(size: 14, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            Text("其他设备").font(.system(size: FontSize.songTitle, weight: .semibold)).accessibilityAddTraits(.isHeader)
             ForEach(others, id: \.id) { device in
                 VStack(alignment: .leading, spacing: 4) {
                     Button { store.transfer(to: device.id) } label: {
                         HStack {
                             Image(systemName: Self.symbol(device)).frame(width: 24)
-                            Text(verbatim: name(device)).font(.system(size: 14, weight: .medium)).lineLimit(1); Spacer()
+                            Text(verbatim: name(device)).font(.system(size: FontSize.songTitle, weight: .medium)).lineLimit(1); Spacer()
                             if !device.canPlay { Text("只能遥控").font(.caption).foregroundStyle(Brand.muted) }
                         }.frame(minHeight: 32).contentShape(Rectangle())
                     }.buttonStyle(.plain).disabled(!store.connected || !device.canPlay || store.current == nil).help("在这台设备上播放")
@@ -287,7 +287,7 @@ private struct PlaybackDevices: View {
             }
         }
         if store.supportsConnect {
-            Text("没看到你的设备？在那台设备上打开 Sonus，并登录同一个账号。").font(.callout).foregroundStyle(Brand.muted)
+            Text("没看到你的设备？在那台设备上打开 Sonus，并登录同一个账号。").font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }

@@ -168,7 +168,7 @@ struct SessionMessage: View {
         } icon: {
             Image(systemName: "exclamationmark.circle")
         }
-        .font(.callout)
+        .font(.system(size: FontSize.secondary))
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
         .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
@@ -216,7 +216,7 @@ private struct LoginView: View {
         GeometryReader { geo in
             ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 10) { SonusMark().frame(width: 40, height: 40); Text(verbatim: "Sonus").font(Brand.title(22)) }
+                HStack(spacing: 10) { SonusMark().frame(width: 40, height: 40); Text(verbatim: "Sonus").font(Brand.title(FontSize.section)) }
                 Text("连接你的音乐服务器").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
                 Text("登录你自己的 Sonus 服务器，或其他兼容 Subsonic 的服务器。歌单、喜欢和播放次数都保存在服务器上，所有设备共用。")
                     .foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
@@ -242,7 +242,7 @@ private struct LoginView: View {
                 .disabled(submitting || store.busy)
                 if server.lowercased().hasPrefix("http://") {
                     Text("HTTP 不会加密登录令牌。请只在可信的本机或局域网使用，外网请选择 HTTPS。")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(.system(size: FontSize.secondary)).foregroundStyle(.secondary)
                 }
                 if let message = store.message { SessionMessage(message: message) }
                 HStack {
@@ -257,10 +257,10 @@ private struct LoginView: View {
                         Text("在浏览器中核对此代码，再允许这台 Mac 登录。")
                         Text(verbatim: flow.userCode).font(.title.monospaced().bold()).textSelection(.enabled)
                         HStack { Button("重新打开浏览器") { openURL(flow.verificationURL) }; Button("取消") { authorizationTask?.cancel() } }
-                    }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Brand.raised, in: RoundedRectangle(cornerRadius: 8))
+                    }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Brand.raised, in: RoundedRectangle(cornerRadius: Corner.panel))
                 }
                 Label("密码不会保存。登录令牌或设备密钥仅保存在 macOS 钥匙串中。", systemImage: "lock")
-                    .font(.callout).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                    .font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
             }
             .padding(32).frame(width: 460).background(Brand.panel, in: RoundedRectangle(cornerRadius: 12))
             .padding(24).frame(maxWidth: .infinity).frame(minHeight: geo.size.height)

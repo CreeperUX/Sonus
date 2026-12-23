@@ -35,11 +35,11 @@ struct NoticesView: View {
     var body: some View {
         VStack(spacing: 8) {
             ForEach(notices.shown) { notice in
-                row(notice).transition(.asymmetric(insertion: (still ? AnyTransition.opacity : .opacity.combined(with: .offset(y: 12))).animation(Motion.enter(0.14)),
-                                                   removal: .opacity.animation(Motion.leave(0.09))))
+                row(notice).transition(.asymmetric(insertion: (still ? AnyTransition.opacity : .opacity.combined(with: .offset(y: Motion.Shared.rowRise))).animation(Motion.enter(Motion.Shared.enter)),
+                                                   removal: .opacity.animation(Motion.leave(Motion.Shared.exit))))
             }
         }.padding(.bottom, 14).padding(.horizontal, 20)
-            .animation(still ? nil : Motion.enter(0.2), value: notices.shown.map(\.id))
+            .animation(still ? nil : Motion.enter(Motion.Shared.control), value: notices.shown.map(\.id))
             .onChange(of: notices.shown.last?.id) { _, id in
                 guard let id, let notice = notices.shown.first(where: { $0.id == id }) else { return }
                 AccessibilityNotification.Announcement(notice.text).post()
@@ -48,16 +48,16 @@ struct NoticesView: View {
     private func row(_ notice: Notice) -> some View {
         HStack(spacing: 10) {
             Image(systemName: Self.symbol(notice.kind)).foregroundStyle(Self.color(notice.kind)).accessibilityHidden(true)
-            Text(verbatim: notice.text).font(.callout).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: notice.text).font(.system(size: FontSize.secondary)).lineLimit(3).fixedSize(horizontal: false, vertical: true)
             if let action = notice.action {
-                Button(action) { notices.act(notice.id) }.buttonStyle(.plain).font(.callout.weight(.semibold)).foregroundStyle(Brand.accentText)
+                Button(action) { notices.act(notice.id) }.buttonStyle(.plain).font(.system(size: FontSize.secondary, weight: .semibold)).foregroundStyle(Brand.accentText)
             }
-            Button { notices.dismiss(notice.id) } label: { Image(systemName: "xmark").font(.caption.weight(.bold)).frame(width: 28, height: 28).contentShape(Rectangle()) }
+            Button { notices.dismiss(notice.id) } label: { Image(systemName: "xmark").font(.caption.weight(.bold)).frame(width: Size.minTarget, height: Size.minTarget).contentShape(Rectangle()) }
                 .buttonStyle(.plain).foregroundStyle(Brand.muted).accessibilityLabel("关闭").help("关闭")
         }
         .padding(.leading, 14).padding(.trailing, 6).frame(minHeight: 40)
-        .background(Brand.toast, in: RoundedRectangle(cornerRadius: 8))
-        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(notice.kind == .failure ? Self.color(.failure).opacity(0.7) : Brand.line) }
+        .background(Brand.toast, in: RoundedRectangle(cornerRadius: Corner.panel))
+        .overlay { RoundedRectangle(cornerRadius: Corner.panel).strokeBorder(notice.kind == .failure ? Self.color(.failure).opacity(0.7) : Brand.line) }
         .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
         .frame(maxWidth: 560)
         .accessibilityElement(children: .contain)

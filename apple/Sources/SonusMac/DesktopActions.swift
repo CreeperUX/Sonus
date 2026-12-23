@@ -241,7 +241,7 @@ struct FactList: View {
                     Text(verbatim: fact.value).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 }.accessibilityElement(children: .combine)
             }
-        }.font(.callout)
+        }.font(.system(size: FontSize.secondary))
     }
 }
 

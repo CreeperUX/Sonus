@@ -21,8 +21,8 @@ final class CoverCache: ObservableObject {
         if let color = colors.object(forKey: key) { return color }
         guard let cg = images.object(forKey: key)?.cgImage(forProposedRect: nil, context: nil, hints: nil),
               let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        // The average of the cover at 12 by 12, no brighter than 120 of 255 (rule V2).
-        let side = 12
+        // The average of the cover made very small, and no brighter than it may be (rule V2).
+        let side = SonusValues.Tint.sample
         var pixels = [UInt8](repeating: 0, count: side * side * 4)
         let ok = pixels.withUnsafeMutableBytes { bytes in
             guard let context = CGContext(data: bytes.baseAddress, width: side, height: side, bitsPerComponent: 8,
@@ -41,9 +41,17 @@ extension CoverCache {
         for i in stride(from: 0, to: pixels.count - 3, by: 4) { for n in 0..<4 { sum[n] += Double(pixels[i + n]) } }
         guard sum[3] > 0 else { return nil }
         let average = sum.prefix(3).map { $0 / sum[3] * 255 } // (premultiplied by an alpha of up to 255)
-        let brightness = 0.2126 * average[0] + 0.7152 * average[1] + 0.0722 * average[2]
-        let shade = brightness > 120 ? 120 / brightness : 1
+        typealias Tint = SonusValues.Tint
+        let brightness = Tint.luminanceRed * average[0] + Tint.luminanceGreen * average[1] + Tint.luminanceBlue * average[2]
+        let shade = brightness > Tint.maxLuminance ? Tint.maxLuminance / brightness : 1
         return NSColor(srgbRed: average[0] * shade / 255, green: average[1] * shade / 255, blue: average[2] * shade / 255, alpha: 1)
+    }
+}
+
+/// A cover's corners: a small one, in a row, has smaller ones than a card's or a page's.
+struct CoverShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        RoundedRectangle(cornerRadius: rect.width < 100 ? Corner.smallCover : Corner.panel).path(in: rect)
     }
 }
 
@@ -72,7 +80,7 @@ struct CoverArt: View {
             }.frame(width: proxy.size.width, height: proxy.size.height).clipped()
         }
         .aspectRatio(1, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .clipShape(CoverShape())
         .accessibilityHidden(true)
         .task(id: coverID) { await load() }
     }

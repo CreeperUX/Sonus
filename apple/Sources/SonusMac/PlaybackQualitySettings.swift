@@ -17,7 +17,7 @@ struct PlaybackQualitySettings: View {
         tier("Wi-Fi 下的音质", \.wifi)
         tier("移动网络下的音质", \.metered)
         Text("自动：Wi-Fi 下从无损开始，移动网络（或按流量计费的网络）下从“高”开始；网络跟不上时，下一首自动降一档，顺畅后再升回来。改动从下一首起生效。")
-            .font(.callout).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            .font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
         Divider()
         Picker("音量均衡", selection: binding(\.loudnessLevel)) {
             Text("关").tag(LoudnessLevel.off); Text("安静（−18 LUFS）").tag(LoudnessLevel.quiet)
@@ -31,7 +31,7 @@ struct PlaybackQualitySettings: View {
             }
         }
         Text("让不同歌曲听起来一样响，不改动音量。按服务器测得的响度；没有测量时用文件里的回放增益。")
-            .font(.callout).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            .font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
     }
 }
 #endif

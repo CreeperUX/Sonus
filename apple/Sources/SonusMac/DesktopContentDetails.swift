@@ -28,7 +28,7 @@ extension DesktopPage {
                 }
             }
             trackList(album.tracks, from: item.context, albumOrder: true)
-            if let year = album.year { Text(verbatim: "发行于 \(year) 年").font(.callout).foregroundStyle(Brand.muted) }
+            if let year = album.year { Text(verbatim: "发行于 \(year) 年").font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted) }
         } else { missing("找不到这张专辑", route: .albums) }
     }
 
@@ -60,18 +60,18 @@ extension DesktopPage {
 
     func hero<Credit: View>(_ item: DesktopItem, kind: String, songs: [Song], @ViewBuilder credit: () -> Credit) -> some View {
         let small = width < 410
-        let side: CGFloat = small ? 117 : min(item.artist ? 200 : 220, max(124, width * 0.28))
+        let side: CGFloat = small ? 117 : min(item.artist ? Size.artistCover : Size.pageCover, max(124, width * 0.32))
         let layout = small ? AnyLayout(VStackLayout(alignment: .leading, spacing: 14)) : AnyLayout(HStackLayout(alignment: .bottom, spacing: 20))
         let seconds = songs.reduce(0.0) { $0 + ($1.duration.isFinite ? max(0, $1.duration) : 0) }
         return layout {
             DesktopArtwork(store: store, item: item).frame(width: side, height: side)
             VStack(alignment: .leading, spacing: 7) {
-                Text(verbatim: kind).font(.system(size: 13, weight: .semibold)).foregroundStyle(Brand.muted)
-                Text(verbatim: item.title).font(Brand.title(width >= 700 ? 48 : 34)).lineLimit(4)
+                Text(verbatim: kind).font(.system(size: FontSize.secondary, weight: .semibold)).foregroundStyle(Brand.muted)
+                Text(verbatim: item.title).font(Brand.title(width >= 700 ? FontSize.hero : 34)).lineLimit(4)
                     .accessibilityAddTraits(.isHeader)
-                credit().font(.system(size: 14, weight: .semibold))
+                credit().font(.system(size: FontSize.songTitle, weight: .semibold))
                 Text(verbatim: Words.songs(songs.count) + (seconds > 0 ? "，\(Words.length(seconds))" : ""))
-                    .font(.system(size: 13)).foregroundStyle(Brand.muted)
+                    .font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted)
             }.frame(maxWidth: .infinity, alignment: .leading)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
     }
@@ -186,7 +186,7 @@ struct DesktopPlaylistDetail: View {
             HStack(spacing: 8) {
                 Text("按规则自动选歌。").foregroundStyle(Brand.muted)
                 Button("在网页中修改规则") { openURL(rules) }.buttonStyle(.link)
-            }.font(.callout)
+            }.font(.system(size: FontSize.secondary))
         }
         if songs.isEmpty { page.empty("这个歌单还是空的", editable ? "在任意歌曲的“更多选项”中选择“加入歌单”。" : "", symbol: "music.note.list") }
         else { page.trackList(songs, from: item.context, edit: editable ? .playlist(remove: { remove($0, songs) }, move: { await move($0, $1, songs) }) : .none) }
@@ -248,13 +248,13 @@ private struct DesktopTracks: View {
             if !compact {
                 HStack(spacing: 10) {
                     if movable { Color.clear.frame(width: 12, height: 1) }
-                    Text(albumOrder ? "#" : "").frame(width: albumOrder ? 29 : 40)
+                    Text(albumOrder ? "#" : "").frame(width: albumOrder ? 29 : Size.songCover)
                     Text("标题").frame(maxWidth: .infinity, alignment: .leading)
                     if showAlbum { Text("专辑").frame(maxWidth: 200, alignment: .leading) }
-                    if showLike { Color.clear.frame(width: 28, height: 1) }
-                    Text("时长").frame(minWidth: 44, alignment: .trailing); Color.clear.frame(width: 28, height: 1)
+                    if showLike { Color.clear.frame(width: Size.minTarget, height: 1) }
+                    Text("时长").frame(minWidth: 44, alignment: .trailing); Color.clear.frame(width: Size.minTarget, height: 1)
                 }
-                    .font(.system(size: 12)).foregroundStyle(Brand.muted).padding(.horizontal, 8).padding(.bottom, 7)
+                    .font(.system(size: FontSize.figures)).foregroundStyle(Brand.muted).padding(.horizontal, 8).padding(.bottom, 7)
                 Divider()
             }
             // Position identifies a playlist entry; the same recording can occur more than once.
@@ -301,20 +301,20 @@ private struct DesktopTracks: View {
                             if current { PlayingMark(playing: playing) }
                             else { Text(verbatim: String(song.track ?? position + 1)).monospacedDigit().foregroundStyle(Brand.muted) }
                         }
-                    } else { CoverArt(store: store, song: song).frame(width: 40, height: 40) }
+                    } else { CoverArt(store: store, song: song).frame(width: Size.songCover, height: Size.songCover) }
                     if active {
                         Image(systemName: "play.fill").font(.caption.bold()).foregroundStyle(albumOrder ? Brand.text : Color.white)
-                            .frame(width: albumOrder ? 28 : 40, height: 40).background(albumOrder ? Color.clear : Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 4))
+                            .frame(width: albumOrder ? 28 : Size.songCover, height: Size.songCover).background(albumOrder ? Color.clear : Color.black.opacity(0.5), in: CoverShape())
                     } else if current && !albumOrder {
-                        PlayingMark(playing: playing).frame(width: 40, height: 40).background(Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 4))
+                        PlayingMark(playing: playing, onCover: true).frame(width: Size.songCover, height: Size.songCover).background(Color.black.opacity(0.5), in: CoverShape())
                     }
-                }.frame(width: albumOrder ? 29 : 40, height: 40).contentShape(Rectangle())
+                }.frame(width: albumOrder ? 29 : Size.songCover, height: Size.songCover).contentShape(Rectangle())
             }.buttonStyle(.plain).focusable(false).accessibilityHidden(true)
             // One click chooses the row, two or Return play it (rule P1). No button: one takes the focus from a click only when
             // the system's keyboard navigation is on.
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: song.title).font(.system(size: 14, weight: .medium)).lineLimit(1).foregroundStyle(current ? Brand.accentText : Brand.text)
-                if !song.artist.isEmpty { Text(verbatim: song.artist).font(.system(size: 13)).foregroundStyle(Brand.muted).lineLimit(1) }
+                Text(verbatim: song.title).font(.system(size: FontSize.songTitle, weight: .medium)).lineLimit(1).foregroundStyle(current ? Brand.accentText : Brand.text)
+                if !song.artist.isEmpty { Text(verbatim: song.artist).font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted).lineLimit(1) }
             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 .focusable(interactions: .edit).focused($focused, equals: position).focusEffectDisabled()
                 .simultaneousGesture(TapGesture(count: 2).onEnded { play(position) })
@@ -335,20 +335,20 @@ private struct DesktopTracks: View {
                 .accessibilityValue(Text(current ? (playing ? "正在播放" : "已暂停") : ""))
             if showAlbum {
                 Button(song.album.isEmpty ? "未知专辑" : song.album) { navigate(.album(song.albumKey)) }.lineLimit(1).buttonStyle(.plain)
-                    .font(.system(size: 13)).foregroundStyle(Brand.muted).frame(maxWidth: 200, alignment: .leading)
+                    .font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted).frame(maxWidth: 200, alignment: .leading)
             }
             if showLike {
                 let liked = extras.liked.contains(song.id)
                 Button { actions.toggleLike(song) } label: {
-                    Image(systemName: liked ? "heart.fill" : "heart").foregroundStyle(liked ? Brand.accentText : Brand.muted).frame(width: 28, height: 28).contentShape(Rectangle())
+                    Image(systemName: liked ? "heart.fill" : "heart").foregroundStyle(liked ? Brand.accentText : Brand.muted).frame(width: Size.minTarget, height: Size.minTarget).contentShape(Rectangle())
                 }.buttonStyle(.plain).opacity(liked || active ? 1 : 0).accessibilityLabel("喜欢").accessibilityValue(liked ? "开" : "关").help(liked ? "取消喜欢" : "喜欢")
             }
-            Text(verbatim: song.duration > 0 ? playbackTime(song.duration) : "–:––").font(.system(size: 12)).monospacedDigit().foregroundStyle(Brand.muted).frame(minWidth: 44, alignment: .trailing)
-            Menu { menu(song, position) } label: { Image(systemName: "ellipsis").frame(width: 28, height: 28) }
+            Text(verbatim: song.duration > 0 ? playbackTime(song.duration) : "–:––").font(.system(size: FontSize.figures)).monospacedDigit().foregroundStyle(Brand.muted).frame(minWidth: 44, alignment: .trailing)
+            Menu { menu(song, position) } label: { Image(systemName: "ellipsis").frame(width: Size.minTarget, height: Size.minTarget) }
                 .fixedSize().menuStyle(.borderlessButton).menuIndicator(.hidden).tint(Brand.muted).opacity(active ? 1 : 0.01)
                 .accessibilityLabel(Text("\(song.title) 的更多选项")).help("更多选项")
-        }.padding(.horizontal, 8).frame(height: compact ? 50 : 54)
-            .background(focused == position ? Brand.raised : hovered == position ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+        }.padding(.horizontal, 8).frame(height: Size.songRow)
+            .background(focused == position ? Brand.raised : hovered == position ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: Corner.row))
             .onHover { inside in if inside { hovered = position } else if hovered == position { hovered = nil } }
             .simultaneousGesture(TapGesture().onEnded { focused = position }) // (anywhere in the row)
             .contextMenu { menu(song, position) }
@@ -402,9 +402,11 @@ private struct TrackDrop: ViewModifier {
 /// Three bars that move while the song plays. They stand still when the system asks for less motion (rule V5).
 struct PlayingMark: View {
     let playing: Bool
+    /// On a darkened cover, which is dark in both themes.
+    var onCover = false
     @Environment(\.accessibilityReduceMotion) private var still
     var body: some View {
-        Image(systemName: playing ? "waveform" : "pause.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(Brand.gold)
+        Image(systemName: playing ? "waveform" : "pause.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(onCover ? Brand.accent : Brand.accentMark)
             .symbolEffect(.variableColor.iterative, options: .repeating, isActive: playing && !still)
             .accessibilityHidden(true)
     }

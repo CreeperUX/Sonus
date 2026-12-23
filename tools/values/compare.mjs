@@ -202,61 +202,10 @@ if (web) { // its styles and code take the generated values; what is left are ch
 
 // ---------------------------------------------------------------- the Mac
 const mac = client('mac', 'apple/Sources/SonusMac/');
-if (mac) {
-  const BRAND = 'DesktopTheme.swift', CONTENT = 'DesktopContent.swift', CARDS = 'DesktopContentCards.swift', DETAILS = 'DesktopContentDetails.swift', SHELL = 'DesktopShellLibrary.swift', FRAME = 'DesktopPlayer.swift', PLAYBACK = 'PlaybackViews.swift', LIBRARY = 'MusicLibrary.swift';
-  const brand = (n, t) => mac.find(BRAND, new RegExp(`\\b${n} = adaptive\\(0x(\\w{6}), 0x(\\w{6})\\)`), m => rgb(m[t === 'dark' ? 1 : 2]));
-  for (const t of themes) {
-    for (const [n, key] of Object.entries({ window: 'window', panel: 'panel', raised: 'raised', text: 'text', muted: 'muted', accent: 'accent', accentText: 'accentText', onPlay: 'onPlayButton' })) { const f = brand(key, t); if (f) mac.add(`${n} (${t})`, f.value, v.color[n][t], f.where); else lost.push(`mac: ${n} (${BRAND})`); }
-    mac.has(`play (${t})`, v.color.text[t], v.color.play[t], BRAND, /playButton = text\b/);
-    mac.is(`onAccent (${t})`, v.color.onAccent[t], BRAND, /ink = Color\(nsColor: color\(0x(\w{6})\)\)/, m => rgb(m[1]));
-    mac.is(`tile (${t})`, v.color.tile[t], CARDS, /Brand\.text\.opacity\([\d.]+\) : Brand\.text\.opacity\(([\d.]+)\)/, m => ({ color: v.color.text[t].color, opacity: +m[1] }));
-    mac.is(`tileHover (${t})`, v.color.tileHover[t], CARDS, /Brand\.text\.opacity\(([\d.]+)\) : Brand\.text\.opacity\([\d.]+\)/, m => ({ color: v.color.text[t].color, opacity: +m[1] }));
-    mac.has(`progress (${t})`, v.color.accentText[t], v.color.progress[t], FRAME, /\.tint\(Brand\.accentText\)/, 'the window\'s tint colours the slider');
-    mac.has(`progressActive (${t})`, v.color.accentText[t], v.color.progressActive[t], FRAME, /\.tint\(Brand\.accentText\)/, 'the same');
-    mac.has(`pagePlay (${t})`, v.color.text[t], v.color.pagePlay[t], CARDS, /struct DesktopPlayDisc[\s\S]*?\.background\(Brand\.playButton, in: Circle\(\)\)/);
-  }
-  const have = text('apple/Sources/SonusMac/DesktopTheme.swift');
-  for (const n of ['raisedHi', 'hover', 'line', 'quiet', 'accentHi', 'good', 'warn', 'bad', 'info', 'toast']) if (!new RegExp(`\\b${n} =`).test(have)) mac.add(`${n} (dark / light)`, null, `${say(v.color[n].dark)} / ${say(v.color[n].light)}`, '');
-  mac.is('songRow', SIZE.songRow.mouse, DETAILS, /CoverArt\(store: store, song: song\)\.frame\(width: (\d+)[\s\S]*?\.padding\(\.vertical, compact \? \d+ : (\d+)\)/, m => +m[1] + 2 * m[2]);
-  mac.is('songCover', SIZE.songCover.mouse, DETAILS, /CoverArt\(store: store, song: song\)\.frame\(width: (\d+)/);
-  mac.is('queueRow', SIZE.queueRow.mouse, PLAYBACK, /struct TrackLabel[\s\S]*?CoverArt\(store: store, song: song\)\.frame\(width: (\d+)/, undefined, 'the cover\'s height; the rows are 9 apart');
-  mac.is('libraryRow', SIZE.libraryRow.mouse, SHELL, /maxWidth: \.infinity, minHeight: (\d+)\)/);
-  mac.is('card, in a row', SIZE.card.mouse, CONTENT, /card\(\$0\)\.frame\(width: width < 480 \? \d+ : (\d+)\)/, undefined, '126 in a narrow page');
-  mac.is('card, in a grid', SIZE.card.mouse, CONTENT, /\.adaptive\(minimum: min\(width, (\d+)\), maximum: (\d+)\)/, m => `${m[1]} to ${m[2]}`);
-  mac.is('pageCover and artistCover', `${SIZE.pageCover.mouse} and ${SIZE.artistCover.mouse}`, DETAILS, /let side: CGFloat = small \? (\d+) : min\((\d+), max\((\d+)/, m => `${m[3]} to ${m[2]}`, '117 in a narrow page');
-  mac.is('topBar', SIZE.topBar.mouse, 'DesktopShellTopBar.swift', /\.padding\(\.horizontal, compact \? 12 : 20\)\.frame\(height: (\d+)\)/);
-  mac.is('playbackBar', SIZE.playbackBar.mouse, PLAYBACK, /\.frame\(height: (\d+)\)\.background\(Brand\.window\)/);
-  mac.is('minTarget, "more" in a song\'s row', SIZE.minTarget.mouse, DETAILS, /Menu \{ menu\(song, position\) \} label: \{ Image\(systemName: "ellipsis"\)\.frame\(width: (\d+)/);
-  mac.is('minTarget, "more" of a page', SIZE.minTarget.mouse, DETAILS, /Image\(systemName: "ellipsis"\)\.frame\(width: 24, height: (\d+)\)/);
-  mac.is('minTarget, a new playlist', SIZE.minTarget.mouse, SHELL, /Image\(systemName: "plus"\)\.frame\(width: (\d+)/);
-  mac.is('minTarget, the library\'s filters', SIZE.minTarget.mouse, SHELL, /\.padding\(\.horizontal, 12\)\.frame\(height: (\d+)\)/);
-  mac.is('panelGap', SPACE.panelGap.value, FRAME, /HStack\(spacing: (\d+)\) \{[\s\S]*?shellPanel\(\)/);
-  mac.is('pageEdge', SPACE.pageEdge.value, CONTENT, /let inset: CGFloat = proxy\.size\.width < \d+ \? \d+ : (\d+)/, undefined, '16 in a page narrower than 530');
-  mac.is('cardGap', SPACE.cardGap.value, CONTENT, /LazyHStack\(alignment: \.top, spacing: (\d+)\)/);
-  mac.is('corner panel', CORNER.panel.value, FRAME, /clipShape\(RoundedRectangle\(cornerRadius: (\d+), style/);
-  mac.is('corner panel, a card\'s cover', CORNER.panel.value, LIBRARY, /clipShape\(RoundedRectangle\(cornerRadius: (\d+)\)\)/, undefined, 'one for every cover');
-  mac.is('corner smallCover', CORNER.smallCover.value, LIBRARY, /clipShape\(RoundedRectangle\(cornerRadius: (\d+)\)\)/, undefined, 'one for every cover');
-  mac.is('corner row, a song\'s row', CORNER.row.value, DETAILS, /Brand\.raised : Color\.clear, in: RoundedRectangle\(cornerRadius: (\d+)\)/);
-  mac.is('corner row, a row of the library', CORNER.row.value, SHELL, /Brand\.raised : \.clear, in: RoundedRectangle\(cornerRadius: (\d+)\)/);
-  mac.is('corner row, a quick tile', CORNER.row.value, CARDS, /Brand\.text\.opacity\([\d.]+\), in: RoundedRectangle\(cornerRadius: (\d+)\)/);
-  mac.is('fontSize hero', FONT.hero.mouse, DETAILS, /\.system\(size: width >= 700 \? (\d+) : (\d+), weight: \.bold\)/, undefined, '34 in a page narrower than 700');
-  mac.is('fontSize pageTitle', FONT.pageTitle.mouse, CONTENT, /size: page \? \(width < 420 \? \d+ : (\d+)\)/, undefined, '29 in a page narrower than 420');
-  mac.is('fontSize section', FONT.section.mouse, CONTENT, /size: page \? \([^)]*\) : (\d+)/);
-  // the Mac's text styles have a size of their own: body 13, callout 12, caption 10, title3 15
-  mac.has('fontSize songTitle', 13, FONT.songTitle.mouse, DETAILS, /Text\(verbatim: song\.title\)\.font\(\.body/, 'the system\'s body');
-  mac.has('fontSize secondary, a song\'s artist', 10, FONT.secondary.mouse, DETAILS, /Text\(verbatim: song\.artist\)\.font\(\.caption\)/, 'the system\'s caption');
-  mac.has('fontSize figures', 12, FONT.figures.mouse, DETAILS, /playbackTime\(song\.duration\) : "[^"]*"\)\.font\(\.callout\)\.monospacedDigit/, 'the system\'s callout');
-  mac.has('fontSize lyrics', 15, FONT.lyrics.mouse, PLAYBACK, /full \? \.title3/, 'the system\'s title3');
-  mac.has('font display', 'the system\'s', v.font.display.family, CONTENT, /func heading[\s\S]*?\.font\(\.system\(size/);
-  if (!/withAnimation|\.animation\(|\.transition\(/.test(['DesktopContent', 'DesktopContentCards', 'DesktopContentDetails', 'DesktopPlayer', 'PlaybackViews', 'DesktopShellLibrary'].map(f => text(`apple/Sources/SonusMac/${f}.swift`)).join())) mac.add('every motion', null, 'times, curves, page and rows', '', 'nothing moves');
-  const DROP = /\(liked \? Brand\.amber : tint \?\? Brand\.graphite\)\.opacity\(scheme == \.dark \? ([\d.]+) : ([\d.]+)\)/;
-  mac.is('tint neutral', TINT.neutral.color, BRAND, /graphite = Color\(nsColor: color\(0x(\w{6})\)\)/, m => rgb(m[1]));
-  mac.is('tint sample', TINT.sample.value, LIBRARY, /CGContext\(data: bytes\.baseAddress, width: (\d+)/);
-  mac.has('tint maxLuminance', 'no limit', TINT.maxLuminance.value, LIBRARY, /let color = NSColor\(srgbRed: CGFloat\(pixel\[0\]\)\/alpha/);
-  mac.is('tint height', TINT.height.value, CONTENT, /DesktopBackdrop\([^)]*\)\s*\.frame\(height: (\d+)\)/);
-  mac.is('tint topMix (dark)', TINT.topMix.dark, CONTENT, DROP);
-  mac.is('tint topMix (light)', TINT.topMix.light, CONTENT, DROP, m => +m[2]);
-  mac.has('tint middle, middleShade, middleMix', null, `${TINT.middle.value}, ${TINT.middleShade.value}, ${TINT.middleMix.dark} / ${TINT.middleMix.light}`, CONTENT, /\.opacity\(scheme == \.dark \? [\d.]+ : [\d.]+\), \.clear\]/, 'straight to the panel');
+if (mac) { // its code takes the generated values; what is left are choices of its own
+  mac.is('pageCover, a narrow page', SIZE.pageCover.mouse, 'DesktopContentDetails.swift', /let side: CGFloat = small \? (\d+) :/, undefined, 'over the title, not beside it');
+  mac.is('fontSize hero, a narrow page', FONT.hero.mouse, 'DesktopContentDetails.swift', /width >= 700 \? FontSize\.hero : (\d+)\)/);
+  mac.has('press and release', null, `${MOTION.press.ms} and ${MOTION.release.ms}`, 'DesktopMotion.swift', /enum Motion/, 'buttons do not move when they are pressed');
 }
 
 // ---------------------------------------------------------------- colours in the code that values.json does not have

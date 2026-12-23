@@ -22,8 +22,8 @@ struct TransportBar: View {
                 song.frame(maxWidth: .infinity, alignment: .leading)
                 VStack(spacing: 2) { transport(compact); progress }.frame(width: min(520, width * (compact ? 0.38 : 0.40)))
                 more(compact).frame(maxWidth: .infinity, alignment: .trailing)
-            }.padding(.horizontal, compact ? 12 : 20).frame(height: 88)
-        }.frame(height: 88).background(Brand.window).foregroundStyle(Brand.text)
+            }.padding(.horizontal, compact ? 12 : 20).frame(height: Size.playbackBar)
+        }.frame(height: Size.playbackBar).background(Brand.window).foregroundStyle(Brand.text)
             .onChange(of: store.current?.id) { _, _ in draft = nil }
     }
 
@@ -31,7 +31,7 @@ struct TransportBar: View {
         HStack(spacing: 6) {
             Button { show(.now) } label: {
                 if let song = store.current { TrackLabel(store: store, song: song, qualityBadge: store.qualityBadge, side: 56) }
-                else { HStack(spacing: 10) { CoverArt(store: store, song: nil).frame(width: 56, height: 56); Text("还没有播放任何歌曲").font(.system(size: 13)).foregroundStyle(Brand.muted) } }
+                else { HStack(spacing: 10) { CoverArt(store: store, song: nil).frame(width: 56, height: 56); Text("还没有播放任何歌曲").font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted) } }
             }.buttonStyle(.plain).help("打开“正在播放”").contextMenu { if let song = store.current { DesktopSongMenu(song: song) } }
             if let song = store.current { LikeControl(song: song) }
         }
@@ -59,7 +59,7 @@ struct TransportBar: View {
             CommitSlider(label: "播放进度", value: position, maximum: max(1, length), step: 5, format: playbackTime,
                          commit: { store.seek(min(length, $0)) }, draft: $draft).disabled(length <= 0 || store.current == nil)
             Text(verbatim: playbackTime(length)).frame(minWidth: 40, alignment: .leading)
-        }.font(.system(size: 12)).monospacedDigit().foregroundStyle(Brand.mutedOnWindow)
+        }.font(.system(size: FontSize.figures)).monospacedDigit().foregroundStyle(Brand.mutedOnWindow)
     }
 
     private func more(_ compact: Bool) -> some View {
@@ -90,9 +90,9 @@ struct RemotePlaybackBanner: View {
                     Image(systemName: active ? "hifispeaker.fill" : "clock")
                     Text(verbatim: active ? "正在「\(name)」上播放" : "上次在「\(name)」播放").lineLimit(1)
                     Image(systemName: "chevron.right").imageScale(.small)
-                }.font(.system(size: 12, weight: .semibold)).padding(.horizontal, 12).frame(height: 28)
-                    .foregroundStyle(active ? Brand.ink : Brand.muted).background(active ? Brand.accent : Brand.raised, in: RoundedRectangle(cornerRadius: 6))
-            }.buttonStyle(.plain).help("连接到设备").padding(.horizontal, 8).padding(.top, 5)
+                }.font(.system(size: FontSize.figures, weight: .semibold)).padding(.horizontal, 12).frame(height: Size.minTarget)
+                    .foregroundStyle(active ? Brand.ink : Brand.muted).background(active ? Brand.accent : Brand.raised, in: RoundedRectangle(cornerRadius: Corner.row))
+            }.buttonStyle(.plain).help("连接到设备").padding(.horizontal, Space.panelGap).padding(.top, 5)
                 .onChange(of: store.activeDeviceName) { _, name in
                     if let name { AccessibilityNotification.Announcement("正在「\(name)」上播放").post() }
                 }

@@ -65,7 +65,7 @@ struct DesktopArtwork: View {
                     LinearGradient(colors: [Brand.amber, Brand.gold], startPoint: .bottomLeading, endPoint: .topTrailing)
                     Image(systemName: "heart.fill").font(.system(size: geo.size.width * 0.39)).foregroundStyle(Brand.ink)
                 }
-            }.aspectRatio(1, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 6)).accessibilityHidden(true)
+            }.aspectRatio(1, contentMode: .fit).clipShape(CoverShape()).accessibilityHidden(true)
         } else if item.artist {
             CoverArt(store: store, coverID: item.coverID, symbol: item.symbol).clipShape(Circle())
         } else { CoverArt(store: store, coverID: item.coverID, symbol: item.symbol) }
@@ -85,7 +85,7 @@ struct DesktopPlayDisc: View {
         let label = (playing ? "暂停 " : "播放 ") + name
         Button(action: play) {
             Image(systemName: playing ? "pause.fill" : "play.fill").font(.system(size: side * 0.39, weight: .semibold)).offset(x: playing ? 0 : 1)
-                .frame(width: side, height: side).foregroundStyle(Brand.ink).background(hovered ? Brand.accentHi : Brand.accent, in: Circle())
+                .frame(width: side, height: side).foregroundStyle(Brand.ink).background(hovered ? Brand.accentHi : Brand.pagePlay, in: Circle())
         }.buttonStyle(.plain).onHover { hovered = $0 }.help(label).accessibilityLabel(Text(verbatim: label))
     }
 }
@@ -111,8 +111,8 @@ struct DesktopSleeveCard: View {
                 }
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: item.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                Text(verbatim: item.subtitle).font(.system(size: 13)).foregroundStyle(Brand.muted).lineLimit(1)
+                Text(verbatim: item.title).font(.system(size: FontSize.songTitle, weight: .semibold)).lineLimit(1)
+                Text(verbatim: item.subtitle).font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted).lineLimit(1)
             }.onTapGesture(perform: open).accessibilityHidden(true)
         }
         .onHover { hovered = $0 }.help("\(item.title) · \(item.subtitle)")
@@ -134,7 +134,7 @@ private struct DesktopQuickTile: View {
             Button(action: open) {
                 HStack(spacing: 11) {
                     DesktopArtwork(store: store, item: item).frame(width: 56, height: 56)
-                    Text(verbatim: item.title).font(.system(size: 14, weight: .semibold)).lineLimit(2).multilineTextAlignment(.leading)
+                    Text(verbatim: item.title).font(.system(size: FontSize.songTitle, weight: .semibold)).lineLimit(2).multilineTextAlignment(.leading)
                     Spacer(minLength: 0)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).focused($focus, equals: .open).accessibilityLabel(Text("打开\(item.title)"))
@@ -142,7 +142,7 @@ private struct DesktopQuickTile: View {
                 DesktopPlayDisc(name: item.title, side: 32, context: item.context) { actions.toggle(item) }.focused($focus, equals: .play).padding(.horizontal, 8)
                     .opacity(hovered || focus != nil ? 1 : 0).allowsHitTesting(hovered || focus != nil)
             }
-        }.background(hovered || focus != nil ? Brand.tileHover : Brand.tile, in: RoundedRectangle(cornerRadius: 6))
+        }.background(hovered || focus != nil ? Brand.tileHover : Brand.tile, in: RoundedRectangle(cornerRadius: Corner.row))
             .onHover { hovered = $0 }
             .contextMenu { DesktopItemMenu(item: item) }
     }

@@ -11,7 +11,7 @@ struct DesktopContent: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let inset: CGFloat = proxy.size.width < 530 ? 16 : 24
+            let inset: CGFloat = proxy.size.width < 530 ? Space.pageEdgePhone : Space.pageEdge
             DesktopPage(store: store, index: index, route: route, navigate: navigate,
                         width: max(1, proxy.size.width - 2 * inset), inset: inset)
                 .id(route.searchTerm == nil ? route : .search("")) // (what was found stays while more is typed)
@@ -62,7 +62,7 @@ struct DesktopPage: View {
         .modifier(PageEntrance())
         .background(alignment: .top) {
             DesktopBackdrop(cover: backdropCover, liked: route == .liked)
-                .frame(height: 420).allowsHitTesting(false).accessibilityHidden(true)
+                .frame(height: SonusValues.Tint.height).allowsHitTesting(false).accessibilityHidden(true)
         }
     }
 
@@ -87,7 +87,7 @@ struct DesktopPage: View {
     }
 
     func heading(_ title: String, page: Bool = false) -> some View {
-        Text(verbatim: title).font(page ? Brand.title(width < 420 ? 28 : 30) : Brand.title(22))
+        Text(verbatim: title).font(page ? Brand.title(width < 420 ? SonusValues.FontSize.Touch.pageTitle : FontSize.pageTitle) : Brand.title(FontSize.section))
             .accessibilityAddTraits(.isHeader)
     }
     func empty(_ title: String, _ description: String, symbol: String) -> some View {
@@ -95,10 +95,10 @@ struct DesktopPage: View {
             Image(systemName: symbol).font(.title2).foregroundStyle(Brand.accentText).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 5) {
                 Text(verbatim: title).font(.headline)
-                if !description.isEmpty { Text(verbatim: description).font(.callout).foregroundStyle(Brand.muted) }
+                if !description.isEmpty { Text(verbatim: description).font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted) }
             }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
-            .background(Brand.panel, in: RoundedRectangle(cornerRadius: 8))
+            .background(Brand.panel, in: RoundedRectangle(cornerRadius: Corner.panel))
     }
     func failed(_ title: String, _ error: String, retry: @escaping () -> Void) -> some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -117,7 +117,7 @@ struct DesktopPage: View {
             HStack(spacing: 7) {
                 ForEach(options, id: \.self) { option in
                     Button { filter = filter == option ? nil : option } label: {
-                        Text(verbatim: option).font(.system(size: 13, weight: .medium)).fixedSize().padding(.horizontal, 12).frame(height: 30)
+                        Text(verbatim: option).font(.system(size: FontSize.secondary, weight: .medium)).fixedSize().padding(.horizontal, 12).frame(height: 30)
                             .foregroundStyle(filter == option ? Brand.onPlayButton : Brand.text)
                             .background(filter == option ? Brand.playButton : Brand.raised, in: Capsule())
                     }.buttonStyle(.plain).accessibilityAddTraits(filter == option ? .isSelected : [])
@@ -126,7 +126,7 @@ struct DesktopPage: View {
         }.scrollIndicators(.hidden).accessibilityLabel("筛选")
     }
     func grid(_ items: [DesktopItem]) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: min(width, 148), maximum: 224), spacing: 20)], alignment: .leading, spacing: 24) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: min(width, Size.card)), spacing: Space.cardGap)], alignment: .leading, spacing: Space.cardGap) {
             ForEach(items) { card($0) }
         }
     }
@@ -148,10 +148,10 @@ struct DesktopPage: View {
                 }
                 if expanded { grid(rows.map(item)) }
                 else {
-                    let items = rows.prefix(12).map(item)
+                    let items = rows.prefix(12).map(item), narrow = width < 480
                     ScrollView(.horizontal) {
-                        LazyHStack(alignment: .top, spacing: 20) {
-                            ForEach(items) { card($0).frame(width: width < 480 ? 140 : 168) }
+                        LazyHStack(alignment: .top, spacing: narrow ? Space.cardGapPhone : Space.cardGap) {
+                            ForEach(items) { card($0).frame(width: narrow ? SonusValues.Size.Phone.card : Size.card) }
                         }.padding(3)
                     }.accessibilityLabel(Text(verbatim: title))
                 }
