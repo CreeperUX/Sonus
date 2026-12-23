@@ -27,6 +27,7 @@ pub mod json;
 pub mod links;
 pub mod lists;
 pub mod lyrics;
+mod marks;
 pub mod media;
 pub mod natural;
 pub mod player;
@@ -101,6 +102,8 @@ pub const METHODS: &[&str] = &[
     // playback library (renditions/)
     "getSonusRenditions",
     "getSonusLibraryHealth",
+    // likes, ratings and plays from the user's other devices (marks.rs)
+    "getSonusMarks",
     // smart playlists' rules (smart/edit.rs)
     "getSonusSmartPlaylist",
     "previewSonusSmartPlaylist",
@@ -108,11 +111,14 @@ pub const METHODS: &[&str] = &[
 ];
 
 /// Methods defined by Sonus itself (never forwarded to Navidrome; always answered in JSON, no player cookie needed).
-const SONUS_ONLY: &[&str] = &["getSonusRenditions", "getSonusLibraryHealth"];
+const SONUS_ONLY: &[&str] = &["getSonusRenditions", "getSonusLibraryHealth", "getSonusMarks"];
 
 /// The methods whose answer is the media itself, whatever format the request names: an error is rendered in that
 /// format, so one asked for in another than JSON is Navidrome's.
 const MEDIA: &[&str] = &["getCoverArt", "stream"];
+
+/// The methods that write a like, a rating or a play.
+const MARKING: &[&str] = &["star", "unstar", "setRating", "scrobble", "reportPlayback"];
 
 /// Whether a method is one of the library's.
 pub fn answers(method: &str) -> bool {
@@ -122,6 +128,9 @@ pub fn answers(method: &str) -> bool {
 /// A response header that says this server answered, in debug builds only (the tests read it): a release build's
 /// answers carry Navidrome's headers and nothing else.
 pub const ANSWERED_HEADER: &str = "x-sonus-answered";
+
+/// What is told a user's id when a mark of theirs was written.
+type Marked = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct Setup {
     pub db: Arc<Db>,
@@ -161,6 +170,8 @@ pub struct Library {
     passed: AtomicU64,
     /// The R2 mirror, once it runs: clients that ask are sent to it (`stream`, `getCoverArt`).
     mirror: std::sync::OnceLock<Arc<crate::mirror::Mirror>>,
+    /// Told, with the user's id, when a like, a rating or a play was written.
+    marked: std::sync::OnceLock<Marked>,
     /// The playback library, once enabled (`SONUS_RENDITIONS_ENABLED`): serves pre-generated renditions and loudness.
     renditions: std::sync::OnceLock<Arc<crate::renditions::Renditions>>,
     /// Scan control, when it is the Rust scanner's (`SONUS_SCANNER=rust`): Subsonic's scan methods are answered here
@@ -380,6 +391,7 @@ impl Library {
             answered: AtomicU64::new(0),
             passed: AtomicU64::new(0),
             mirror: std::sync::OnceLock::new(),
+            marked: std::sync::OnceLock::new(),
             renditions: std::sync::OnceLock::new(),
             scan: std::sync::OnceLock::new(),
             session_signer: std::sync::OnceLock::new(),
@@ -402,6 +414,12 @@ impl Library {
     /// Lets the library ask Deezer about artists. Once: a second call changes nothing.
     pub fn set_deezer(&self, deezer: Arc<crate::deezer::Deezer>) {
         let _ = self.asking.set(artistinfo::Asking::new(self.db.clone(), deezer));
+    }
+
+    /// What is told, with the user's id, when a like, a rating or a play of theirs was written. Once: a second call changes
+    /// nothing.
+    pub fn set_marked(&self, marked: impl Fn(&str) + Send + Sync + 'static) {
+        let _ = self.marked.set(Arc::new(marked));
     }
 
     /// Gives the library the R2 mirror. Once: a second call changes nothing.
@@ -705,6 +723,7 @@ impl Library {
             // the mirror while its bucket answers; a request that asks for it, from where the owner allows, may be sent
             let mirror = self.mirror.get().filter(|mirror| mirror.health.ok()).cloned();
             let renditions = self.renditions.get().cloned();
+            let marked = self.marked.get().filter(|_| MARKING.contains(&method)).cloned();
             let redirect = params.get(MIRROR_PARAM) == b"1" && mirror.as_ref().is_some_and(|mirror| mirror.sends(address));
             let has_turn = turn.is_some();
             let reply = tokio::task::spawn_blocking(move || {
@@ -745,7 +764,19 @@ impl Library {
                 let reply = if writing {
                     // kept when the method did what it was asked; an error or a request left to Navidrome, which then does
                     // the whole write itself, leaves nothing behind
-                    let reply = db.write_blocking_if(|tx| run(tx), |reply| matches!(reply, Ok(Reply::Ok { .. })));
+                    let mut changed = false;
+                    let write = |tx: &rusqlite::Transaction| {
+                        let changes = || tx.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0));
+                        let before = changes()?;
+                        let reply = run(tx)?;
+                        changed = changes()? != before;
+                        Ok(reply)
+                    };
+                    let reply = db.write_blocking_if(write, |reply| matches!(reply, Ok(Reply::Ok { .. })));
+                    // here, where it is written: the client may be gone by now, and the other devices are to hear of it all the same
+                    if let (Ok(Ok(Reply::Ok { .. })), true, Some(marked)) = (&reply, changed, &marked) {
+                        marked(&user_id);
+                    }
                     if matches!(reply, Ok(Ok(Reply::Ok { .. }))) {
                         for file in covers_gone.take() {
                             crate::admin::playlists::remove_uploaded_image(std::path::Path::new(&options.data_folder), "playlist", &file);

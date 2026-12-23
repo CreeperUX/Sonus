@@ -790,6 +790,11 @@ likewise inspects only exact depth-2 non-symlink worker `.part` filenames. Origi
 - `getSonusLibraryHealth`: behind Subsonic authentication and restricted strictly to admins (`viewer.is_admin`);
   non-admins receive Subsonic error `50`. Issues are paginated (`limit` capped at 1000).
 
+## Marks (`getSonusMarks`)
+
+- `getSonusMarks`: behind Subsonic authentication; the signed-in user's own likes, ratings and plays only, of songs, albums and
+  artists in libraries granted to them. The Connect message `marks` carries nothing and goes to that user's devices alone.
+
 ## The scanner and read-only comparison tool (phase 7, step 1)
 
 `src/scanner/` (design: `docs/scanner.md`). Offline command-line subcommands only (`sonus-server scan-compare` and

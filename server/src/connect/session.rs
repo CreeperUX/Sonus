@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use super::queue::{Id, Library, Lists, MAX_MANUAL, MAX_ORDER, Mode, PlayQueue, Random, Song, window, window_from};
 
 /// What this server does beyond the first version 2 (connect.md, `welcome`).
-pub const CAN: [&str; 3] = ["arrange", "startIndex", "counts"];
+pub const CAN: [&str; 4] = ["arrange", "startIndex", "counts", "marks"];
 
 /// A song counts as played when half of it, or this much, was heard.
 const COUNTS_AT_MS: i64 = 240_000;
