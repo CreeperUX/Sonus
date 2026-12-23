@@ -186,26 +186,34 @@ of a session (`welcome`'s `can` has `counts`); what was heard only a device know
 A client has the library in memory. What the user likes, rates and plays on other devices it follows with two things a server has
 whose `can` says `marks`:
 
-- **`marks`** (server → client, `{ "type": "marks" }`): a like, a rating or a play of the user was written, by whichever way a request to
-  this server took, or by the server (Plays). It goes to the devices that say `"can": ["marks"]` in their `hello`, the one that made
+- **`marks`** (server → client, `{ "type": "marks" }`): this server wrote a like, a rating or a play of the user, asked by a request it
+  answered itself, or by its own count (Plays). It goes to the devices that say `"can": ["marks"]` in their `hello`, the one that made
   the change too, half a second after the first change (several are one message; a change after that is another message).
-- **`getSonusMarks`**, a Subsonic method (JSON only): with `since` (a time in ms) the songs, albums and artists whose like, rating or
-  plays may have changed since then, each **as it is now**; without it all that have or had one.
+- **`getSonusMarks`**, a Subsonic method (JSON only): with `since` the songs, albums and artists whose like, rating or plays may have
+  changed since then, each **as it is now**; without it all that have or had one.
 
   ```json
-  { "sonusMarks": { "now": 1798047917755,
+  { "sonusMarks": { "next": "1798047917755.2291",
       "song":   [ { "id": "…", "starred": "2026-12-23T18:45:17.75+01:00", "userRating": 4, "playCount": 7, "played": "…" } ],
       "album":  [ … ], "artist": [ … ] } }
   ```
 
-  Fields as in `getSong`, left out when there is none: an item without `starred` is not liked. `now` is the server's time, to be sent as
-  `since` the next time. An answer holds more than what changed (a day's margin, for plays are written with the time they began):
-  taking it twice does no harm. Only what the user may see.
+  Fields as in `getSong`, left out when there is none: an item without `starred` is not liked. `next` is what to send as `since` the
+  next time, exactly as it came; the first time a client has only a time: the server's, in ms (`welcome`'s `serverTime`), from before
+  it read the library. An answer holds more than what changed (a day's margin for the clocks): taking it twice does no harm. Only
+  what the user may see.
 
-A client asks when it is told, on every `welcome`, and when it comes to the front after a minute or more; the first time with the
-time from before it read the library. It leaves an item alone while its own change of it is under way, and asks again when it
-changed something itself after it had asked. A scan, or Navidrome beside this server, can change marks, too, without a message:
-asking finds likes and ratings; after a scan the library is read again anyway when its songs changed.
+**A client asks** when it is told, on every `welcome`, and when it comes to the front after a minute or more. So that nothing is
+lost and nothing flickers:
+
+- One question at a time, and not more than one in two seconds. Told while one is under way (or waiting), it asks once more after it.
+- `next` is taken from an answer that was used, never from one that was dropped.
+- It leaves alone, in an answer, every item it changed itself since it asked, and every item its own change of which is under way;
+  then it asks once more when those are done, also when one failed.
+
+**What asking does not find:** marks that a scan moved to another id with their old times (an album whose id changed). After a scan
+that changed the songs a client reads the library again anyway. Writes of another program on the same database (Navidrome beside this
+server answers what is not asked in JSON) come without a message and are found by asking.
 
 ## Connecting
 

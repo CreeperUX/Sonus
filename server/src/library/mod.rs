@@ -117,6 +117,9 @@ const SONUS_ONLY: &[&str] = &["getSonusRenditions", "getSonusLibraryHealth", "ge
 /// format, so one asked for in another than JSON is Navidrome's.
 const MEDIA: &[&str] = &["getCoverArt", "stream"];
 
+/// The methods that write a like, a rating or a play.
+const MARKING: &[&str] = &["star", "unstar", "setRating", "scrobble", "reportPlayback"];
+
 /// Whether a method is one of the library's.
 pub fn answers(method: &str) -> bool {
     METHODS.contains(&method)
@@ -127,7 +130,7 @@ pub fn answers(method: &str) -> bool {
 pub const ANSWERED_HEADER: &str = "x-sonus-answered";
 
 /// What is told a user's id when a mark of theirs was written.
-type Marked = Box<dyn Fn(&str) + Send + Sync>;
+type Marked = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct Setup {
     pub db: Arc<Db>,
@@ -416,7 +419,7 @@ impl Library {
     /// What is told, with the user's id, when a like, a rating or a play of theirs was written. Once: a second call changes
     /// nothing.
     pub fn set_marked(&self, marked: impl Fn(&str) + Send + Sync + 'static) {
-        let _ = self.marked.set(Box::new(marked));
+        let _ = self.marked.set(Arc::new(marked));
     }
 
     /// Gives the library the R2 mirror. Once: a second call changes nothing.
@@ -720,6 +723,7 @@ impl Library {
             // the mirror while its bucket answers; a request that asks for it, from where the owner allows, may be sent
             let mirror = self.mirror.get().filter(|mirror| mirror.health.ok()).cloned();
             let renditions = self.renditions.get().cloned();
+            let marked = self.marked.get().filter(|_| MARKING.contains(&method)).cloned();
             let redirect = params.get(MIRROR_PARAM) == b"1" && mirror.as_ref().is_some_and(|mirror| mirror.sends(address));
             let has_turn = turn.is_some();
             let reply = tokio::task::spawn_blocking(move || {
@@ -760,7 +764,19 @@ impl Library {
                 let reply = if writing {
                     // kept when the method did what it was asked; an error or a request left to Navidrome, which then does
                     // the whole write itself, leaves nothing behind
-                    let reply = db.write_blocking_if(|tx| run(tx), |reply| matches!(reply, Ok(Reply::Ok { .. })));
+                    let mut changed = false;
+                    let write = |tx: &rusqlite::Transaction| {
+                        let changes = || tx.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0));
+                        let before = changes()?;
+                        let reply = run(tx)?;
+                        changed = changes()? != before;
+                        Ok(reply)
+                    };
+                    let reply = db.write_blocking_if(write, |reply| matches!(reply, Ok(Reply::Ok { .. })));
+                    // here, where it is written: the client may be gone by now, and the other devices are to hear of it all the same
+                    if let (Ok(Ok(Reply::Ok { .. })), true, Some(marked)) = (&reply, changed, &marked) {
+                        marked(&user_id);
+                    }
                     if matches!(reply, Ok(Ok(Reply::Ok { .. }))) {
                         for file in covers_gone.take() {
                             crate::admin::playlists::remove_uploaded_image(std::path::Path::new(&options.data_folder), "playlist", &file);
@@ -802,11 +818,6 @@ impl Library {
                 _ => return Ok(self.cover_not_now("too many covers at once", headers, &format)),
             };
         };
-        // (a `scrobble` that only says what plays now marks nothing)
-        let marks = ["star", "unstar", "setRating", "reportPlayback"].contains(&method) || (method == "scrobble" && params.get("submission") != b"false");
-        if let (true, Reply::Ok { .. }, Some(marked)) = (marks, &reply, self.marked.get()) {
-            marked(&user.user_id);
-        }
         match reply {
             Reply::Navidrome(left) => Err(left),
             Reply::Turn => Err(Left::error("a cover that asks for a turn twice", respond::GENERIC, "the cover could not be read")),

@@ -1,91 +1,112 @@
-//! `getSonusMarks`: what the user liked, rated and played since a time (docs/protocol/connect.md, Marks). A client that has
-//! the library in memory follows with it what happened on the user's other devices, without reading the library again.
+//! `getSonusMarks`: what the user liked, rated and played since the last time a client asked (docs/protocol/connect.md,
+//! Marks). A client that has the library in memory follows with it what happened on the user's other devices, without
+//! reading the library again.
+
+use std::collections::HashSet;
 
 use chrono::Local;
-use rusqlite::Row;
+use rusqlite::{OptionalExtension, Row, params};
 
-use super::browse::int_or;
+use super::browse::parse_int;
 use super::json::Json;
-use super::query::{self, QueryResult};
+use super::query::{self, Annotations, QueryResult};
 use super::{Reply, Scope};
 use crate::gotime;
 
-/// A play is written with the time it began, some time after that; and clocks are not alike. What was asked for before does
-/// no harm: an answer says how things are, not what changed.
+/// Clocks are not alike, and without the history of plays only the time a play began tells of it. An answer that holds more
+/// than what changed does no harm: it says how things are.
 const MARGIN_MS: i64 = 24 * 3600 * 1000;
+
+/// What an answer gave to be asked with the next time: the time, and the last play that was written.
+struct Since {
+    time: i64,
+    play: Option<i64>,
+}
+
+impl Since {
+    fn parse(text: &str) -> Option<Since> {
+        let (time, play) = text.split_once('.').map_or((text, None), |(time, play)| (time, parse_int(play)));
+        parse_int(time).filter(|time| *time > 0).map(|time| Since { time, play })
+    }
+}
 
 struct Mark {
     id: String,
-    starred: bool,
-    starred_at: String,
-    rating: i64,
-    rated_at: String,
-    play_count: i64,
-    play_date: String,
+    now: Annotations,
+    /// The latest of its times; none: no time says when.
+    last: Option<i64>,
 }
 
 impl Mark {
     fn from(row: &Row) -> rusqlite::Result<Mark> {
-        Ok(Mark {
-            id: query::text(row, 0),
-            starred: query::truthy(row.get_ref(1)?),
-            starred_at: query::text(row, 2),
-            rating: query::integer(row.get_ref(3)?),
-            rated_at: query::text(row, 4),
-            play_count: query::integer(row.get_ref(5)?),
-            play_date: query::text(row, 6),
-        })
-    }
-
-    /// Whether something of it may be later than `from` (ms): also when no time says when.
-    fn since(&self, from: i64) -> bool {
-        let times = [&self.starred_at, &self.rated_at, &self.play_date];
-        times.iter().filter_map(|time| gotime::parse(time)).map(|time| time.timestamp_millis()).max().is_none_or(|last| last >= from)
+        let times = ["starred_at", "rated_at", "play_date"].map(|column| query::text(row, column));
+        let last = times.iter().filter_map(|time| gotime::parse(time)).map(|time| time.timestamp_millis()).max();
+        Ok(Mark { id: query::text(row, "item_id"), now: query::annotations(row), last })
     }
 
     fn write(&self, j: &mut Json) {
         j.begin_object();
         j.string("id", &self.id);
-        if self.starred {
-            j.time_some("starred", gotime::stored_to_json(&self.starred_at).as_deref());
+        if self.now.starred {
+            j.time_some("starred", self.now.starred_at.as_deref());
         }
-        j.int_ne("userRating", self.rating);
-        j.int_ne("playCount", self.play_count);
-        if self.play_count > 0 {
-            j.time_some("played", gotime::stored_to_json(&self.play_date).as_deref());
+        j.int_ne("userRating", self.now.rating);
+        j.int_ne("playCount", self.now.play_count);
+        if self.now.play_count > 0 {
+            j.time_some("played", self.now.play_date.as_deref());
         }
         j.end_object();
     }
 }
 
-/// The songs, albums and artists the user may see whose like, rating or plays changed since `since` (ms; none: all that ever
-/// had one), each as it is now, and the time to ask from the next time.
+/// The songs, albums and artists the user may see whose like, rating or plays changed since `since` (what the last answer
+/// gave as `next`, or a time in ms; without it all that ever had one), each as it is now.
 pub fn get_marks(scope: &Scope) -> QueryResult<Reply> {
-    let since = int_or(scope.params, "since", 0);
-    let now = Local::now().timestamp_millis();
-    let mut j = Json::new();
+    let since = std::str::from_utf8(scope.params.get("since")).ok().and_then(Since::parse);
+    let (user, conn) = (&scope.viewer.id, scope.conn);
+    // (all of it is read in one transaction: what is written meanwhile is for the next time)
+    let last_play = conn.query_row("SELECT id FROM scrobbles WHERE user_id = ?1 ORDER BY id DESC LIMIT 1", [user], |row| row.get::<_, i64>(0));
+    let next = format!("{}.{}", Local::now().timestamp_millis(), last_play.optional()?.unwrap_or(0));
     let mut lists = Vec::new();
-    for (name, table) in [("song", "media_file"), ("album", "album"), ("artist", "artist")] {
+    for (name, table, played) in [
+        ("song", "media_file", "SELECT s.media_file_id FROM scrobbles s WHERE s.user_id = ?1 AND s.id > ?2"),
+        ("album", "album", "SELECT m.album_id FROM scrobbles s JOIN media_file m ON m.id = s.media_file_id WHERE s.user_id = ?1 AND s.id > ?2"),
+        (
+            "artist",
+            "artist",
+            "SELECT a.artist_id FROM scrobbles s JOIN media_file_artists a ON a.media_file_id = s.media_file_id AND a.role = 'artist' WHERE s.user_id = ?1 AND s.id > ?2",
+        ),
+    ] {
         // (an annotation of a radio station is kept as a song's: it has no row in media_file)
         let visible = match (scope.viewer.library_filter(table), table) {
             (None, _) => String::new(),
             (Some(_), "artist") => " AND EXISTS (SELECT 1 FROM library_artist la JOIN user_library ul ON ul.library_id = la.library_id \
-                                     WHERE la.artist_id = t.id AND ul.user_id = ?1)"
+                                     WHERE la.artist_id = artist.id AND ul.user_id = ?1)"
                 .to_string(),
-            (Some(_), _) => " AND t.library_id IN (SELECT ul.library_id FROM user_library ul WHERE ul.user_id = ?1)".to_string(),
+            (Some(_), _) => format!(" AND {table}.library_id IN (SELECT ul.library_id FROM user_library ul WHERE ul.user_id = ?1)"),
         };
-        let mut statement = scope.conn.prepare_cached(&format!(
-            "SELECT a.item_id, a.starred, a.starred_at, a.rating, a.rated_at, a.play_count, a.play_date \
-             FROM annotation a JOIN {table} t ON t.id = a.item_id \
-             WHERE a.user_id = ?1 AND a.item_type = '{table}'{visible} ORDER BY a.item_id"
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT annotation.item_id AS item_id, {} FROM annotation JOIN {table} ON {table}.id = annotation.item_id \
+             WHERE annotation.user_id = ?1 AND annotation.item_type = '{table}'{visible} ORDER BY annotation.item_id",
+            query::annotation_columns(table, scope.options)
         ))?;
-        let marks = statement.query_map([&scope.viewer.id], Mark::from)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut marks = statement.query_map([user], Mark::from)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if let Some(since) = &since {
+            // a play is written with the time it began, which may be long before
+            let played: HashSet<String> = match since.play {
+                Some(play) => conn.prepare_cached(played)?.query_map(params![user, play], |row| Ok(query::text(row, 0)))?.collect::<rusqlite::Result<_>>()?,
+                None => HashSet::new(),
+            };
+            let from = since.time.saturating_sub(MARGIN_MS);
+            marks.retain(|mark| played.contains(&mark.id) || mark.last.is_none_or(|last| last >= from));
+        }
         lists.push((name, marks));
     }
+    let mut j = Json::new();
     j.object("sonusMarks", |j| {
-        j.int("now", now);
+        j.string("next", &next);
         for (name, marks) in &lists {
-            j.array(name, marks.iter().filter(|mark| since <= 0 || mark.since(since.saturating_sub(MARGIN_MS))), |j, mark| mark.write(j));
+            j.array(name, marks, |j, mark| mark.write(j));
         }
     });
     Ok(Reply::ok(j.finish()))

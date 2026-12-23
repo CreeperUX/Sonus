@@ -55,6 +55,8 @@ struct Seen {
 }
 
 struct World {
+    /// The users told of, each time a mark was written.
+    marked: Arc<Mutex<Vec<String>>>,
     /// The turns at reading covers' pictures.
     turns: Arc<tokio::sync::Semaphore>,
     gateway: SocketAddr,
@@ -226,6 +228,9 @@ async fn world_full(
         library.set_renditions(Arc::new(sonus_server::renditions::Renditions::new(ledger, dir.join("playback"))));
     }
     let turns = library.cover_turns();
+    let marked = Arc::new(Mutex::new(Vec::new()));
+    let told = marked.clone();
+    library.set_marked(move |user| told.lock().unwrap().push(user.to_string()));
     let rust_scanner = scan.is_some();
     if let Some(scan) = scan {
         library.set_scan(scan, Some(Signer::new(SESSION_SECRET.as_bytes())));
@@ -240,7 +245,7 @@ async fn world_full(
         ..GatewaySetup::default()
     };
     let (gateway, _) = gateway(navidrome, setup).await;
-    World { turns, gateway, seen, database: file, dir }
+    World { turns, gateway, seen, marked, database: file, dir }
 }
 
 async fn world() -> World {
@@ -1393,27 +1398,41 @@ async fn a_star_is_written_as_navidrome_writes_it() {
 #[tokio::test]
 async fn what_was_marked_since_is_told_as_it_is_now() {
     let w = world_with_lists().await;
+    w.db()
+        .execute_batch(
+            "CREATE TABLE media_file_artists (media_file_id varchar not null, artist_id varchar not null, role varchar default '' not null, sub_role varchar default '' not null);
+             INSERT INTO media_file_artists (media_file_id, artist_id, role) VALUES ('s-3', 'ar-Zed', 'artist');
+             INSERT INTO annotation (user_id, item_type, item_id, play_count, play_date) VALUES ('id-alice', 'artist', 'ar-Zed', 1, '2026-01-04 22:15:00+01:00');",
+        )
+        .unwrap();
     let ids = |marks: &Value, kind: &str| -> Vec<String> { marks[kind].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect() };
     let marks = async |who: &str, since: &str| w.here(&format!("/rest/getSonusMarks?{who}{since}")).await.1["sonusMarks"].clone();
     // everything the user ever marked: s-1 was, a month ago
     let all = marks(ALICE, "").await;
     assert!(ids(&all, "song").contains(&"s-1".to_string()), "{all}");
-    let now = all["now"].as_i64().unwrap();
+    let next = all["next"].as_str().unwrap().to_string();
+    let now: i64 = next.split('.').next().unwrap().parse().unwrap();
     assert!((now - chrono::Utc::now().timestamp_millis()).abs() < 60_000);
     // since now: nothing; then what changes, whichever kind, each as it is
-    let none = marks(ALICE, &format!("&since={now}")).await;
+    let none = marks(ALICE, &format!("&since={next}")).await;
     assert_eq!((ids(&none, "song").len(), ids(&none, "album").len(), ids(&none, "artist").len()), (0, 0, 0), "{none}");
     w.here(&format!("/rest/star?{ALICE}&id=s-2&albumId=al-c&artistId=ar-Abe")).await;
     w.here(&format!("/rest/setRating?{ALICE}&id=s-2&rating=3")).await;
     w.here(&format!("/rest/unstar?{ALICE}&id=s-1")).await;
-    w.here(&format!("/rest/scrobble?{ALICE}&id=s-3&time={}", now - 300_000)).await;
-    let some = marks(ALICE, &format!("&since={now}")).await;
-    assert_eq!(ids(&some, "song"), ["s-1", "s-2", "s-3"], "a play that began before that, too");
+    w.here(&format!("/rest/scrobble?{ALICE}&id=s-3&time={}", now - 5 * 86_400_000)).await;
+    // a song that plays now, or an id nobody knows, is no change
+    w.here(&format!("/rest/scrobble?{ALICE}&id=s-1&submission=False")).await;
+    w.here(&format!("/rest/star?{ALICE}&id=not-an-id")).await;
+    assert_eq!(w.marked.lock().unwrap().as_slice(), ["id-alice"; 4], "told of each change, once");
+    let some = marks(ALICE, &format!("&since={next}")).await;
+    assert_eq!(ids(&some, "song"), ["s-1", "s-2", "s-3"], "a play that began days ago, too");
     let song = |id: &str| some["song"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap().clone();
     assert!(song("s-1").get("starred").is_none(), "no longer liked: {}", song("s-1"));
     assert_eq!((&song("s-2")["userRating"], song("s-2")["starred"].is_string(), song("s-2").get("playCount")), (&json!(3), true, None));
     assert!(song("s-3")["playCount"].as_i64().unwrap() >= 1 && song("s-3")["played"].is_string(), "{}", song("s-3"));
-    assert_eq!((ids(&some, "album").contains(&"al-c".to_string()), ids(&some, "artist")), (true, vec!["ar-Abe".to_string()]), "{some}");
+    assert_eq!((ids(&some, "album").contains(&"al-c".to_string()), ids(&some, "artist")), (true, vec!["ar-Abe".to_string(), "ar-Zed".to_string()]), "{some}");
+    // asked with a time alone, a play is found by the time it began
+    assert_eq!(ids(&marks(ALICE, &format!("&since={now}")).await, "song"), ["s-1", "s-2"]);
     // in the words of the other methods
     for id in ["s-2", "s-3"] {
         let (_, known) = w.here(&format!("/rest/getSong?{ALICE}&id={id}")).await;
@@ -1422,7 +1441,7 @@ async fn what_was_marked_since_is_told_as_it_is_now() {
         }
     }
     // nobody else's, and nothing of a library that is not the user's
-    assert!(ids(&marks(ADMIN, &format!("&since={now}")).await, "song").is_empty());
+    assert!(ids(&marks(ADMIN, &format!("&since={next}")).await, "song").is_empty());
     w.db().execute("INSERT INTO annotation (user_id, item_type, item_id, starred, starred_at) SELECT id, 'media_file', 's-2', 1, '2026-12-23 10:00:00+01:00' FROM user WHERE user_name = 'bob'", []).unwrap();
     assert_eq!(marks(BOB, "").await["song"], json!([]));
 }
