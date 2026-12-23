@@ -14,15 +14,7 @@ namespace Sonus.Core.Tests;
 public class BehaviourVectorsTests
 {
     /// <summary>What this app is known to do otherwise: "section/case" → why. A case that starts to pass must be taken off.</summary>
-    private static readonly Dictionary<string, string> Known = new()
-    {
-        ["longLength/half a minute counts as one, after an even number too"] = "W8: Math.Round rounds 2.5 to the even 2",
-        ["longUnheard/less than thirty days ago"] = "N7: every album that was played, the longest ago first",
-        ["longUnheard/the song played last says when"] = "N7: every album that was played, the longest ago first",
-        ["lyrics/a positive offset: sooner"] = "an [offset:] in LRC text is dropped as a header",
-        ["lyrics/a negative offset: later"] = "an [offset:] in LRC text is dropped as a header",
-        ["lyrics/an offset moves nothing before the beginning"] = "an [offset:] in LRC text is dropped as a header",
-    };
+    private static readonly Dictionary<string, string> Known = [];
 
     /// <summary>Sections whose code these tests cannot get at: section → where it is.</summary>
     private static readonly Dictionary<string, string> NotReached = new()
