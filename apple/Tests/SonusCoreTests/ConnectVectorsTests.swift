@@ -84,7 +84,8 @@ struct ConnectVectorsTests {
                 case "position": clients[sender]?.player.position = position
                 case "ended":
                     clients[sender]?.player.phase = .ended; clients[sender]?.player.position = position
-                    clients[sender]?.player.play = clients[sender]?.model.state?.play
+                    let play = clients[sender]?.model.state?.play
+                    clients[sender]?.player.play = play
                 case "failed": clients[sender]?.player.phase = .failed
                 default: break
                 }

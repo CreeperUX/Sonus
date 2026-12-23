@@ -156,7 +156,8 @@ extension DemoPlaybackTests {
         let (server, api) = try await demo(connect: false); defer { server.terminate() }
         let a = try await player("liked_mac", api); defer { a.close() }
         let liked = a.likedSongs(); try #require(liked.count > 1)
-        #expect(liked.map { a.likes[$0.id] ?? "" } == liked.map { a.likes[$0.id] ?? "" }.sorted(by: >))
+        let since: [String] = liked.map { a.likes[$0.id] ?? "" }, latestFirst: [String] = since.sorted(by: >)
+        #expect(since == latestFirst)
         a.toggle(); try await until("我喜欢的音乐") { a.output.isAudible && a.current?.id == liked[0].id && a.isCurrent(.liked) }
         a.next(); #expect(a.current?.id == liked[1].id)
         a.setPlaybackOrder(.shuffleTracks); #expect(a.playbackOrder == .shuffleTracks && a.current?.id == liked[1].id)
