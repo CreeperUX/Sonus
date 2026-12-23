@@ -122,9 +122,7 @@ public sealed class AlbumPage : View
         body.Children.Add(Hero.Build(Formats.AlbumType(a.Type), a.Title, [artist, Hero.Fact(a.Year.ToString()), Hero.Fact($"{Formats.Songs(a.TrackIds.Count)}，{Formats.LongDuration(total)}")],
             new Artwork(220, false, Glyphs.Album, 8) { Url = music.CoverUrl(a.Id, 600) }));
         var first = music.Library.Track(a.TrackIds.FirstOrDefault());
-        var more = new MenuFlyout();
-        more.Items.Add(Ui.Item("加入播放队列", Glyphs.Queue, () => TrackMenu.Enqueue(music, shell, a.TrackIds)));
-        more.Items.Add(Ui.Item("查看艺人", Glyphs.Artist, () => shell.Navigate($"artist:{a.ArtistId}")));
+        var more = Ui.LazyMenu(menu => Menus.Page(menu, music, shell, "album", a.Id));
         body.Children.Add(Hero.Actions(music, "album", a.Id, a.Title, more, sync => On(() => music.PlayerChanged += sync, () => music.PlayerChanged -= sync)));
         if (first is not null) body.Children.Add(QualityBadges(first));
         TextBlock? label = null;
@@ -174,19 +172,13 @@ public sealed class PlaylistPage : View
         else TintFrom(tint, music.Library.Track(ids.FirstOrDefault())?.AlbumId);
         var art = new Artwork(220, false, Glyphs.Playlist, 8) { Url = Cards.PlaylistCover(music, p) };
         Cards.Decorate(art, p);
-        string kind = p.Kind switch { PlaylistKind.Library => "媒体库", PlaylistKind.ReadOnly => "歌单（只读）", _ => "歌单" };
+        string kind = p is { Kind: PlaylistKind.ReadOnly, IsSmart: false } ? "歌单（只读）" : Cards.KindOf(p);
         // "12 首歌曲，约 48 分钟"; an empty playlist has no length
         string Size(IReadOnlyList<string> songs) => songs.Count == 0 ? Formats.Songs(0) : $"{Formats.Songs(songs.Count)}，{Formats.LongDuration(songs.Sum(t => music.Library.Track(t)?.Duration ?? 0))}";
         var size = Hero.Fact(Size(ids));
         body.Children.Add(Hero.Build(kind, p.Name, [Hero.Fact(p.Owner, strong: true), size], art,
-            p.Comment ?? (p.Kind == PlaylistKind.ReadOnly ? $"{p.Owner} 的歌单，只能播放。" : null)));
-        MenuFlyout? more = null;
-        if (p.IsEditable)
-        {
-            more = new MenuFlyout();
-            more.Items.Add(Ui.Item("重命名", Glyphs.Edit, () => _ = Rename(p)));
-            more.Items.Add(Ui.Item("删除歌单", Glyphs.Delete, () => _ = Delete(p)));
-        }
+            p.Comment is { Length: > 0 } comment ? comment : p.IsSmart ? "歌曲按规则自动选出，不能手动增减。" : p.Kind != PlaylistKind.ReadOnly ? null : p.IsMine ? "这个歌单跟着服务器上的文件走，只能播放。" : $"{p.Owner} 的歌单，只能播放。"));
+        var more = Ui.LazyMenu(menu => Menus.Page(menu, music, shell, "playlist", p.Id));
         body.Children.Add(Hero.Actions(music, "playlist", p.Id, p.Name, more, sync => On(() => music.PlayerChanged += sync, () => music.PlayerChanged -= sync)));
         var empty = Ui.Column(6, Ui.Text("这个歌单还是空的", "SectionTitleStyle"), Ui.Text("在任意歌曲的“更多选项”里选择“加入歌单”。", "MutedTextStyle"));
         var list = new TrackList(music, shell, "playlist", p.Id, ids, covers: true, reorderable: p.IsEditable, label: $"{p.Name} 的歌曲") { PlaylistId = p.Kind is PlaylistKind.User or PlaylistKind.Liked ? p.Id : null };
@@ -202,17 +194,6 @@ public sealed class PlaylistPage : View
             empty.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
         On(() => music.PlaylistsChanged += Sync, () => music.PlaylistsChanged -= Sync);
-    }
-
-    private async Task Rename(Playlist p)
-    {
-        if (await Shell.AskText("重命名歌单", "名称", p.Name) is { Length: > 0 } name && name != p.Name) await Shell.Run(() => Music.RenamePlaylistAsync(p.Id, name));
-    }
-
-    private async Task Delete(Playlist p)
-    {
-        if (!await Shell.Confirm($"删除“{p.Name}”？", "只删除这个歌单，媒体库里的歌曲不受影响。", "删除")) return;
-        await Shell.Run(async () => { await Music.DeletePlaylistAsync(p.Id); Shell.ShowToast(new($"已删除“{p.Name}”")); Shell.Navigate("home"); });
     }
 }
 
@@ -233,8 +214,7 @@ public sealed class ArtistPage : View
         int plays = ids.Sum(t => music.Library.Track(t)?.PlayCount ?? 0);
         body.Children.Add(Hero.Build($"艺人 · {a.Genre}", a.Name, [Hero.Fact($"{albums.Count} 张专辑"), Hero.Fact(Formats.Songs(ids.Count)), Hero.Fact(Formats.Plays(plays))],
             new Artwork(200, true, Glyphs.Artist) { Url = music.CoverUrl(albums.FirstOrDefault()?.Id, 600) }));
-        var more = new MenuFlyout();
-        more.Items.Add(Ui.Item("加入播放队列", Glyphs.Queue, () => TrackMenu.Enqueue(music, shell, ids)));
+        var more = Ui.LazyMenu(menu => Menus.Page(menu, music, shell, "artist", a.Id));
         body.Children.Add(Hero.Actions(music, "artist", a.Id, a.Name, more, sync => On(() => music.PlayerChanged += sync, () => music.PlayerChanged -= sync)));
 
         var top = ids.OrderByDescending(t => music.Library.Track(t)?.PlayCount ?? 0).ToList();

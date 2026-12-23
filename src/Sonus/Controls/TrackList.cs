@@ -301,7 +301,8 @@ public sealed class TrackList : UserControl
 
     private void ShowMenu(TrackRow r, FrameworkElement anchor, Windows.Foundation.Point? at)
     {
-        var flyout = TrackMenu.Build(_music, _shell, [r.Track.Id], PlaylistId);
+        var flyout = new MenuFlyout();
+        Menus.Song(flyout.Items, _music, _shell, r.Track, PlaylistId);
         flyout.ShouldConstrainToRootBounds = Testing.E2EChannel.Enabled || flyout.ShouldConstrainToRootBounds;
         if (at is { } p) flyout.ShowAt(anchor, new Microsoft.UI.Xaml.Controls.Primitives.FlyoutShowOptions { Position = p });
         else flyout.ShowAt(anchor);
@@ -317,54 +318,5 @@ public sealed class TrackList : UserControl
         for (int k = 0; k < _rows.Count; k++) _rows[k].Index = k + 1;
         Reordered?.Invoke(moved, before);
         await Task.CompletedTask;
-    }
-}
-
-/// <summary>The song menu: queue, play next, add to playlist, radio, like, go to artist / album, properties, remove.</summary>
-public static class TrackMenu
-{
-    /// <summary>Queues songs by hand and says so once they are in the queue (rule M3: not before the server has them).</summary>
-    public static void Enqueue(MusicService music, IShell shell, IReadOnlyList<string> ids, bool next = false) => _ = shell.Run(async () =>
-    {
-        if (ids.Count == 0 || !await music.QueueAddAsync(ids, next)) return;
-        shell.ShowToast(new(next ? "将在下一首播放" : ids.Count > 1 ? $"已将 {ids.Count} 首加入播放队列" : "已加入播放队列"));
-    });
-
-    public static MenuFlyout Build(MusicService music, IShell shell, IReadOnlyList<string> ids, string? playlistId = null)
-    {
-        var menu = new MenuFlyout();
-        var one = ids.Count == 1 ? music.Library.Track(ids[0]) : null;
-        menu.Items.Add(Ui.Item("加入播放队列", Glyphs.Queue, () => Enqueue(music, shell, ids)));
-        menu.Items.Add(Ui.Item("下一首播放", Glyphs.Next, () => Enqueue(music, shell, ids, next: true)));
-        var add = new MenuFlyoutSubItem { Text = "加入歌单", Icon = KitIcon.Element(Glyphs.Add) };
-        add.Items.Add(Ui.Item("新建歌单", Glyphs.Add, () => _ = shell.Run(async () =>
-        {
-            var p = await music.CreatePlaylistAsync($"我的歌单 #{music.Playlists.Count(x => x.Kind == PlaylistKind.User) + 1}", ids);
-            shell.ShowToast(new($"已创建“{p.Name}”", ActionLabel: "查看", Action: () => shell.Navigate($"playlist:{p.Id}")));
-        })));
-        var own = music.Playlists.Where(p => p.Kind == PlaylistKind.User).ToList();
-        if (own.Count > 0) add.Items.Add(new MenuFlyoutSeparator());
-        foreach (var p in own)
-            add.Items.Add(Ui.Item(p.Name, Glyphs.Playlist, () => _ = shell.Run(async () => { await music.AddToPlaylistAsync(p.Id, ids); shell.ShowToast(new($"已将 {ids.Count} 首加入“{p.Name}”")); })));
-        menu.Items.Add(add);
-        if (playlistId is not null && music.Playlist(playlistId) is { Kind: PlaylistKind.User or PlaylistKind.Liked } pl)
-            menu.Items.Add(Ui.Item(pl.Kind == PlaylistKind.Liked ? "从我喜欢的音乐中移除" : "从歌单中移除", Glyphs.Delete, () => _ = shell.Run(async () =>
-            {
-                var before = pl.Entries.ToList();
-                await music.RemoveFromPlaylistAsync(pl.Id, ids);
-                shell.ShowToast(new($"已移除 {ids.Count} 首", ActionLabel: pl.Kind == PlaylistKind.User ? "撤销" : null,
-                    Action: pl.Kind == PlaylistKind.User ? () => _ = shell.Run(() => music.ReorderPlaylistAsync(pl.Id, before)) : null));
-            })));
-        if (one is not null)
-        {
-            menu.Items.Add(Ui.Item("开始电台", Glyphs.Radio, () => _ = shell.Run(async () => { if (!await music.StartRadioAsync(one.Id)) shell.ShowToast(new("没有找到相似的歌曲。")); })));
-            menu.Items.Add(Ui.Item(one.Liked ? "取消喜欢" : "喜欢", one.Liked ? Glyphs.HeartFill : Glyphs.Heart, () => _ = shell.Run(() => music.SetLikedAsync(one.Id, !one.Liked))));
-            menu.Items.Add(new MenuFlyoutSeparator());
-            menu.Items.Add(Ui.Item("查看艺人", Glyphs.Artist, () => shell.Navigate($"artist:{one.ArtistId}")));
-            menu.Items.Add(Ui.Item("查看专辑", Glyphs.Album, () => shell.Navigate($"album:{one.AlbumId}")));
-            menu.Items.Add(new MenuFlyoutSeparator());
-            menu.Items.Add(Ui.Item("属性", Glyphs.Info, () => shell.ShowProperties(one)));
-        }
-        return menu;
     }
 }

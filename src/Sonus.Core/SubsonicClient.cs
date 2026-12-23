@@ -395,10 +395,12 @@ public sealed class SubsonicClient
             {
                 var d = Obj(await CallAsync("getPlaylist", P(("id", Str(p, "id"))), cancel: cancel).ConfigureAwait(false), "playlist");
                 string owner = Str(p, "owner") ?? Login.User;
+                bool mine = owner.Equals(Login.User, StringComparison.OrdinalIgnoreCase);
                 result[i] = new Playlist
                 {
                     Id = Str(p, "id")!, Name = Str(p, "name") ?? "", Owner = owner, Comment = Str(p, "comment"),
-                    Kind = Bool(p, "readonly") || !owner.Equals(Login.User, StringComparison.OrdinalIgnoreCase) ? PlaylistKind.ReadOnly : PlaylistKind.User,
+                    Kind = Bool(p, "readonly") || !mine ? PlaylistKind.ReadOnly : PlaylistKind.User, IsMine = mine,
+                    IsSmart = Str(d, "validUntil") is not null || Str(p, "validUntil") is not null, // only a smart playlist's songs are good for a while
                     Changed = Date(p, "changed") ?? DateTimeOffset.Now,
                     Entries = Array(d, "entry").Select(remember).ToList(),
                 };

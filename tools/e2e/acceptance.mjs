@@ -239,7 +239,10 @@ try {
     });
     if (others) await check('别人的歌单只能播放：没有重命名和删除', async () => {
       await app.send(`nav playlist:${others.id}`); await sleep(600);
-      assert(!(await hasName(`${others.name} 的更多选项`)), '出现了“更多选项”');
+      await app.invoke(`${others.name} 的更多选项`);
+      await until(async () => await hasName('加入播放队列'), 'menu open');
+      assert(!(await hasName('重命名')) && !(await hasName('删除歌单')), '别人的歌单能改名或删除');
+      await app.send('closepopups');
       assert((await app.texts()).includes('歌单（只读）'), '没有标成只读');
     });
     else skip('别人的歌单只能播放：没有重命名和删除', '服务器上没有别的用户的公开歌单');

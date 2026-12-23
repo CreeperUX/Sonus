@@ -282,6 +282,15 @@ public static class Ui
         return i;
     }
 
+    /// <summary>A menu that is put together each time it opens: a list has hundreds of rows, and what a menu offers changes.</summary>
+    public static MenuFlyout LazyMenu(Action<IList<MenuFlyoutItemBase>> fill)
+    {
+        var menu = new MenuFlyout();
+        menu.Items.Add(new MenuFlyoutSeparator()); // (an empty one would not open)
+        menu.Opening += (_, _) => { menu.Items.Clear(); fill(menu.Items); };
+        return menu;
+    }
+
     /// <summary>Applies Sonus's cool dark palette to a ContentDialog (WinUI's default template resolves warm-grey brushes
     /// from its merged ThemeDictionaries unless overridden on the dialog itself).</summary>
     public static ContentDialog ThemeDialog(ContentDialog d)

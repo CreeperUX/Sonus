@@ -108,6 +108,24 @@ public class ServerTests(TestServer server, ITestOutputHelper output) : IClassFi
     }
 
     [Fact]
+    public async Task ASmartPlaylistIsToldFromOneThatCanOnlyBePlayed() // rule L9
+    {
+        if (!server.IsDemo) return;
+        var c = await SignedIn();
+        await Raw(c, "saveSonusSmartPlaylist", ("name", "Smart tests"), ("rules", """{"all":[{"gt":{"year":1900}}],"limit":5}"""));
+        var lists = await c.GetPlaylistsAsync(Id);
+        var smart = lists.Single(p => p.Name == "Smart tests");
+        try
+        {
+            Assert.Equal((PlaylistKind.ReadOnly, true, true, false, true), (smart.Kind, smart.IsSmart, smart.IsMine, smart.IsEditable, smart.CanBeRenamed));
+            Assert.Equal(5, smart.Entries.Count);
+            var other = lists.First(p => p.Owner == "friend");
+            Assert.Equal((false, false, false), (other.IsSmart, other.IsMine, other.CanBeRenamed));
+        }
+        finally { await c.DeletePlaylistAsync(smart.Id); }
+    }
+
+    [Fact]
     public async Task PlaylistsCanBeMadeReorderedTrimmedRenamedAndDeleted()
     {
         var c = await SignedIn();

@@ -59,6 +59,16 @@ public sealed class NowPlayingPane : UserControl
         var area = ElementCompositionPreview.GetElementVisual(bodyArea);
         area.Clip = area.Compositor.CreateInsetClip();
         Content = root;
+        _queueScroll = new ScrollViewer { Content = _queueRows, HorizontalScrollMode = ScrollMode.Disabled };
+        // a song dragged to the panel's edge scrolls it
+        _queueScroll.AllowDrop = true;
+        _queueScroll.AddHandler(DragOverEvent, new DragEventHandler((_, e) =>
+        {
+            double y = e.GetPosition(_queueScroll).Y, edge = 48;
+            double by = y < edge ? y - edge : y > _queueScroll.ViewportHeight - edge ? y - (_queueScroll.ViewportHeight - edge) : 0;
+            if (by != 0) _queueScroll.ChangeView(null, _queueScroll.VerticalOffset + by / 2, null, disableAnimation: true);
+        }), true);
+        AutomationProperties.SetName(_queueRows, "播放队列");
         music.PlayerChanged += () => { if (_mode == "now" && music.Queue.Current != _shownTrack) RenderNow(); else if (_mode == "queue") RenderQueue(); UpdateHeading(); };
         music.QueueChanged += () => { if (_mode == "queue") RenderQueue(); else RenderNext(); };
         music.TrackChanged += t => { if (_mode == "now" && t.Id == _shownTrack) RenderNow(force: true); };
@@ -287,33 +297,87 @@ public sealed class NowPlayingPane : UserControl
     public string? CurrentLyric { get; private set; }
 
     // ---------------------------------------------------------------- Queue
+    private readonly StackPanel _queueRows = new() { Spacing = 8, Padding = new Thickness(8, 0, 8, 24) };
+    private readonly ScrollViewer _queueScroll;
+    private string _shownQueue = "";
+    private QueueRow? _dragged;
+    private bool _moving;
+    private int? _focusAt; // the moved song's place among the entries: its row gets the focus back
+
+    /// <summary>The queue as it is now. Rows are only made anew when it changed, and the panel stays where it was scrolled to.</summary>
     private void RenderQueue(bool animate = false)
     {
-        var body = new StackPanel { Spacing = 8, Padding = new Thickness(8, 0, 8, 24) };
-        int rowIndex = 0;
-        void AddRow(Grid row) { if (animate && rowIndex < 8) Motion.Stagger(row, rowIndex, rise: 12); rowIndex++; body.Children.Add(row); }
         var current = _music.Current;
-        if (current is not null)
-        {
-            body.Children.Add(Section("正在播放", null));
-            AddRow(Row(current, null, playing: true));
-        }
         var entries = _music.Queue.Entries;
         var manual = entries.Where(e => e.Manual).ToList();
         var rest = entries.Where(e => !e.Manual).Take(100).ToList();
+        string shown = $"{current?.Id}|{_music.Queue.Context?.Label}|{string.Join('|', manual.Concat(rest).Select(e => e.Id + e.TrackId))}";
+        bool same = !animate && shown == _shownQueue && _body.Content as ScrollViewer == _queueScroll;
+        _shownQueue = shown;
+        if (same) return;
+        // the row that has the focus: the one in its place gets it
+        var rows = _queueRows.Children.OfType<QueueRow>().Where(r => r.Entry is not null).ToList();
+        var focused = rows.Find(r => r.FocusState != FocusState.Unfocused);
+        int? focus = _focusAt ?? (focused is null ? null : rows.IndexOf(focused));
+        var how = focused?.FocusState is FocusState.Keyboard or null ? FocusState.Keyboard : FocusState.Programmatic;
+        _focusAt = null;
+
+        _queueRows.Children.Clear();
+        int rowIndex = 0;
+        void AddRow(QueueRow row)
+        {
+            if (animate && rowIndex < 8) Motion.Stagger(row, rowIndex, rise: 12);
+            rowIndex++;
+            row.Dragged += r => _dragged = r;
+            row.Dropped += (over, after) => { if (_dragged?.Entry is { } moved) Move(QueueMoves.To(_music.Queue.Entries, moved.Id, over.Entry!.Id, after)); _dragged = null; };
+            row.Stepped += (r, direction) => Move(QueueMoves.Step(_music.Queue.Entries, r.Entry!.Id, direction), keepFocus: true);
+            _queueRows.Children.Add(row);
+        }
+        void AddSection(string title, Action? clear, bool? manualSection)
+        {
+            var head = Section(title, clear);
+            if (manualSection is { } section)
+            {
+                // dropped on a heading: to the start of its songs
+                head.AllowDrop = true;
+                head.DragOver += (_, e) => QueueRow.Accept(e);
+                head.Drop += (_, e) => { if (QueueRow.Accept(e) && _dragged?.Entry is { } moved) Move(QueueMoves.ToStart(_music.Queue.Entries, moved.Id, section)); _dragged = null; };
+            }
+            _queueRows.Children.Add(head);
+        }
+        if (current is not null)
+        {
+            AddSection("正在播放", null, null);
+            AddRow(new QueueRow(_music, _shell, current, null));
+        }
         if (manual.Count > 0)
         {
-            body.Children.Add(Section("接下来播放", () => _music.QueueClear(manual: true)));
-            foreach (var e in manual) if (_music.Library.Track(e.TrackId) is { } t) AddRow(Row(t, e));
+            AddSection("接下来播放", () => _music.QueueClear(manual: true), true);
+            foreach (var e in manual) if (_music.Library.Track(e.TrackId) is { } t) AddRow(new QueueRow(_music, _shell, t, e));
         }
         if (rest.Count > 0)
         {
-            body.Children.Add(Section($"接下来：{_music.Queue.Context?.Label}", () => _music.QueueClear(manual: false)));
-            foreach (var e in rest) if (_music.Library.Track(e.TrackId) is { } t) AddRow(Row(t, e));
+            AddSection($"接下来：{_music.Queue.Context?.Label}", () => _music.QueueClear(manual: false), false);
+            foreach (var e in rest) if (_music.Library.Track(e.TrackId) is { } t) AddRow(new QueueRow(_music, _shell, t, e));
         }
-        if (current is null && entries.Count == 0) body.Children.Add(Ui.Text("队列里没有歌曲", "MutedTextStyle"));
-        AutomationProperties.SetName(body, "播放队列");
-        _body.Content = new ScrollViewer { Content = body, HorizontalScrollMode = ScrollMode.Disabled };
+        if (current is null && entries.Count == 0) _queueRows.Children.Add(Ui.Text("队列里没有歌曲", "MutedTextStyle"));
+        if (_body.Content as ScrollViewer != _queueScroll) _body.Content = _queueScroll;
+        if (animate) _queueScroll.ChangeView(null, 0, null, disableAnimation: true);
+        if (focus is { } at && _queueRows.Children.OfType<QueueRow>().Where(r => r.Entry is not null).ToList() is { Count: > 0 } now)
+        {
+            var row = now[Math.Clamp(at, 0, now.Count - 1)];
+            UiThread.Post(DispatcherQueue, "the focus in the queue", () => { if (row.IsLoaded) row.Focus(how); }, Microsoft.UI.Dispatching.DispatcherQueuePriority.Low); // once it is laid out
+        }
+    }
+
+    /// <summary>One move at a time: the next one is worked out from the queue as the server has it then.</summary>
+    private async void Move(QueueMove? move, bool keepFocus = false)
+    {
+        if (move is null || _moving) return;
+        _moving = true;
+        _focusAt = keepFocus ? move.Order.ToList().IndexOf(move.Keys[0]) : null;
+        try { await _shell.Run(() => _music.QueueMoveAsync(move)); }
+        finally { _moving = false; _focusAt = null; }
     }
 
     private static Grid Section(string title, Action? clear)
@@ -326,35 +390,6 @@ public sealed class NowPlayingPane : UserControl
             AutomationProperties.SetName(b, $"清除{title}");
             b.HorizontalAlignment = HorizontalAlignment.Right;
             g.Children.Add(b);
-        }
-        return g;
-    }
-
-    private Grid Row(Track t, QueueEntry? entry, bool playing = false)
-    {
-        var g = new Grid { ColumnSpacing = 12, Padding = new Thickness(8, 4, 4, 4), CornerRadius = new CornerRadius(6), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
-        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        g.ColumnDefinitions.Add(new ColumnDefinition());
-        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        g.Children.Add(new Artwork(40, false) { Url = _music.CoverUrl(t.AlbumId, 96) });
-        var title = Ui.Text(t.Title, "CardTitleStyle");
-        if (playing) title.Foreground = Ui.Brush("AccentTextBrush");
-        var text = Ui.Column(1, title, Ui.Text(t.Artist, "MutedTextStyle"));
-        text.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(text, 1); g.Children.Add(text);
-        AutomationProperties.SetName(g, $"{t.Title} · {t.Artist}");
-        if (entry is not null)
-        {
-            var remove = Ui.IconButton(Glyphs.Close, $"从队列中移除 {t.Title}", (_, _) => _music.QueueRemove([entry.Id]), 30, 11);
-            Grid.SetColumn(remove, 2); g.Children.Add(remove);
-            g.DoubleTapped += (_, _) => _music.QueueJump(entry.Id);
-            Motion.BrushFade(g);
-            g.PointerEntered += (_, _) => g.Background = Ui.Brush("HoverBrush");
-            g.PointerExited += (_, _) => g.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-            var menu = new MenuFlyout();
-            menu.Items.Add(Ui.Item("立即播放", Glyphs.Play, () => _music.QueueJump(entry.Id)));
-            menu.Items.Add(Ui.Item("从队列中移除", Glyphs.Delete, () => _music.QueueRemove([entry.Id])));
-            g.ContextFlyout = menu;
         }
         return g;
     }

@@ -849,6 +849,14 @@ public sealed partial class MainWindow : Window, IShell
         }
     }
 
+    public void OpenWeb(string page)
+    {
+        if (_music is not { } m) return;
+        var url = new Uri($"{m.Client.Login.Server}/#/{page}");
+        Log.Write($"[web] {url}");
+        if (!AppPaths.IsTestInstance) _ = Launcher.LaunchUriAsync(url);
+    }
+
     public async Task<string?> AskText(string title, string label, string value)
     {
         var box = new TextBox { Header = label, Text = value, MaxLength = 80 };

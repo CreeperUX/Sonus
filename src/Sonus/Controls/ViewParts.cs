@@ -24,6 +24,10 @@ public interface IShell
     /// <summary>The interface zoom (1 = 100 %).</summary>
     double Zoom { get; }
     void SetZoom(double zoom);
+    /// <summary>The page shown, as for <see cref="Navigate"/>.</summary>
+    string Route { get; }
+    /// <summary>Opens a page of the server's web client in the browser ("smart/…").</summary>
+    void OpenWeb(string page);
     /// <summary>Newer versions on GitHub.</summary>
     Updates.UpdateService Updates { get; }
 }
@@ -116,9 +120,12 @@ public static class Cards
                 return (t?.Title ?? "", t?.Artist ?? "", music.CoverUrl(t?.AlbumId), false, Glyphs.Music);
             default:
                 var p = music.Playlist(r.Id);
-                return (p?.Name ?? "", p is null ? "" : $"歌单 · {p.Owner}", PlaylistCover(music, p), false, Glyphs.Playlist);
+                return (p?.Name ?? "", p is null ? "" : $"{KindOf(p)} · {p.Owner}", PlaylistCover(music, p), false, Glyphs.Playlist);
         }
     }
+
+    /// <summary>What a playlist is called: "歌单", "智能歌单" (its songs follow rules, rule L9), "音乐库".</summary>
+    public static string KindOf(Playlist p) => p.Kind == PlaylistKind.Library ? "音乐库" : p.IsSmart ? "智能歌单" : "歌单";
 
     public static string? PlaylistCover(MusicService music, Playlist? p) =>
         p is null || p.Kind is PlaylistKind.Liked or PlaylistKind.Library ? null : music.CoverUrl(p.TrackIds.Select(id => music.Library.Track(id)?.AlbumId).FirstOrDefault(a => a is not null));
@@ -156,7 +163,7 @@ public static class Cards
         open.Resources["ButtonBackgroundPressed"] = Ui.Brush("HoverBrush");
         AutomationProperties.SetName(open, title);
         open.Click += (_, _) => shell.Navigate(RouteOf(r));
-        var root = new Grid();
+        var root = new Grid { ContextFlyout = Ui.LazyMenu(menu => Menus.Card(menu, music, shell, r.Type, r.Id)) };
         root.Children.Add(open);
         // the Play button sits over the card's art, outside the card button (a button in a button is not reachable)
         var overlay = new Grid { Width = size, Height = size, Margin = new Thickness(10), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };

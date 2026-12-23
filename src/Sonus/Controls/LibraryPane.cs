@@ -52,7 +52,7 @@ public sealed class LibraryPane : UserControl
         titleButton.Click += (_, _) => SetRail(!_rail);
         var create = Ui.IconButton(Glyphs.Add, "新建歌单", async (_, _) => await shell.Run(async () =>
         {
-            var p = await music.CreatePlaylistAsync($"我的歌单 #{music.Playlists.Count(x => x.Kind == PlaylistKind.User) + 1}", []);
+            var p = await music.CreatePlaylistAsync(music.NewPlaylistName, []);
             shell.Navigate($"playlist:{p.Id}");
         }), 32, 14);
         create.HorizontalAlignment = HorizontalAlignment.Right; create.VerticalAlignment = VerticalAlignment.Center;
@@ -61,6 +61,8 @@ public sealed class LibraryPane : UserControl
         create.Resources["ButtonBackgroundPressed"] = Ui.Brush("RaisedHiBrush");
         create.Resources["ButtonForegroundPointerOver"] = Ui.Brush("TextPrimaryBrush");
         Motion.Press(create);
+        // smart playlists are made on the server's web page (rule L9)
+        if (music.HasSmartEditor) create.ContextFlyout = Ui.LazyMenu(menu => menu.Add(Ui.Item("新建智能歌单…", Glyphs.External, () => shell.OpenWeb("smart/new"))));
         head.Children.Add(titleButton); head.Children.Add(create);
         _titleButton = titleButton; _create = create;
 
@@ -157,7 +159,7 @@ public sealed class LibraryPane : UserControl
         foreach (var p in _music.Playlists)
         {
             var recent = p.TrackIds.Take(50).Select(id => lib.Track(id)?.LastPlayed ?? DateTimeOffset.MinValue).DefaultIfEmpty(DateTimeOffset.MinValue).Max();
-            string sub = p.Kind == PlaylistKind.Library ? $"媒体库 · {Formats.Songs(p.TrackIds.Count)}" : $"歌单 · {(p.Kind == PlaylistKind.ReadOnly ? p.Owner : Formats.Songs(p.TrackIds.Count))}";
+            string sub = $"{Cards.KindOf(p)} · {(p.IsMine || p.Kind != PlaylistKind.ReadOnly ? Formats.Songs(p.TrackIds.Count) : p.Owner)}";
             yield return new($"playlist:{p.Id}", "playlist", p.Id, p.Name, sub, Cards.PlaylistCover(_music, p), p, p.Kind is PlaylistKind.Liked or PlaylistKind.Library, recent > p.Changed ? recent : p.Changed, p.Changed, p.Owner);
         }
         foreach (var a in lib.Albums) yield return new($"album:{a.Id}", "album", a.Id, a.Title, $"专辑 · {a.Artist}", _music.CoverUrl(a.Id, 96), null, false, lastAlbum.GetValueOrDefault(a.Id), addedAlbum.GetValueOrDefault(a.Id), a.Artist);
@@ -216,16 +218,7 @@ public sealed class LibraryPane : UserControl
         AutomationProperties.SetName(b, $"{e.Name}，{e.Sub}");
         ToolTipService.SetToolTip(b, e.Name);
         b.Click += (_, _) => _shell.Navigate(e.Route);
-        var menu = new MenuFlyout();
-        menu.Items.Add(Ui.Item("播放", Glyphs.Play, () => _music.PlayContext(e.Type, e.Id)));
-        menu.Items.Add(Ui.Item("随机播放", Glyphs.Shuffle, () => _music.PlayContext(e.Type, e.Id, shuffle: true)));
-        if (e.Playlist is { IsEditable: true } p)
-        {
-            menu.Items.Add(new MenuFlyoutSeparator());
-            menu.Items.Add(Ui.Item("重命名", Glyphs.Edit, async () => { if (await _shell.AskText("重命名歌单", "名称", p.Name) is { Length: > 0 } n && n != p.Name) await _shell.Run(() => _music.RenamePlaylistAsync(p.Id, n)); }));
-            menu.Items.Add(Ui.Item("删除歌单", Glyphs.Delete, async () => { if (await _shell.Confirm($"删除“{p.Name}”？", "只删除这个歌单，媒体库里的歌曲不受影响。", "删除")) await _shell.Run(() => _music.DeletePlaylistAsync(p.Id)); }));
-        }
-        b.ContextFlyout = menu;
+        b.ContextFlyout = Ui.LazyMenu(menu => Menus.Card(menu, _music, _shell, e.Type, e.Id));
         return b;
     }
 

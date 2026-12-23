@@ -94,7 +94,14 @@ public sealed class Playlist
     public List<string> Entries { get; set; } = [];
     /// <summary>Each song once, in order (what lists show).</summary>
     public IReadOnlyList<string> TrackIds => Entries.Distinct().ToList();
+    /// <summary>The user's own, not somebody else's.</summary>
+    public bool IsMine { get; init; } = true;
+    /// <summary>Its songs are picked by rules (docs/protocol/smart-playlists.md): the server fills it.</summary>
+    public bool IsSmart { get; init; }
+    /// <summary>Its songs can be changed here.</summary>
     public bool IsEditable => Kind == PlaylistKind.User;
+    /// <summary>It can be renamed and deleted: the user's own, the smart ones too.</summary>
+    public bool CanBeRenamed => IsEditable || (Kind == PlaylistKind.ReadOnly && IsSmart && IsMine);
 }
 
 /// <summary>The whole library: songs, albums and artists, with lookups.</summary>

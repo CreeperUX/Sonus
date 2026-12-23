@@ -1361,8 +1361,19 @@ public sealed class MusicService : IDisposable
         finally { _likeSending.Remove(trackId); _likeWanted.Remove(trackId); }
     }
 
-    private Playlist Own(string id) =>
-        Playlist(id) is { } p ? p.IsEditable ? p : throw new InvalidOperationException("这是别人的歌单，只能播放，不能修改。") : throw new InvalidOperationException("找不到这个歌单。");
+    /// <summary>The name a new playlist gets (rule L5).</summary>
+    public string NewPlaylistName => $"我的歌单 #{Playlists.Count(x => x.Kind == PlaylistKind.User) + 1}";
+
+    /// <summary>The server has a web page to make smart playlists and change their rules (docs/protocol/smart-playlists.md).</summary>
+    public bool HasSmartEditor => Client.Extensions.Contains("sonusSmartPlaylists");
+
+    /// <summary>A playlist the user may change; <paramref name="songs"/>: its songs, which the rules of a smart one decide.</summary>
+    private Playlist Own(string id, bool songs = true)
+    {
+        if (Playlist(id) is not { } p) throw new InvalidOperationException("找不到这个歌单。");
+        if (songs ? p.IsEditable : p.CanBeRenamed) return p;
+        throw new InvalidOperationException(p.IsSmart && p.IsMine ? "智能歌单的歌由规则决定，不能手动增减。" : p.IsMine ? "这个歌单跟着服务器上的文件走，只能播放，不能修改。" : "这是别人的歌单，只能播放，不能修改。");
+    }
 
     public async Task<Playlist> CreatePlaylistAsync(string name, IReadOnlyList<string> trackIds)
     {
@@ -1376,7 +1387,7 @@ public sealed class MusicService : IDisposable
 
     public async Task RenamePlaylistAsync(string id, string name)
     {
-        var p = Own(id);
+        var p = Own(id, songs: false);
         await Client.UpdatePlaylistAsync(id, name: name);
         p.Name = name; p.Changed = DateTimeOffset.Now;
         PlaylistsChanged?.Invoke();
@@ -1384,7 +1395,7 @@ public sealed class MusicService : IDisposable
 
     public async Task DeletePlaylistAsync(string id)
     {
-        Own(id);
+        Own(id, songs: false);
         await Client.DeletePlaylistAsync(id);
         Playlists.RemoveAll(p => p.Id == id);
         PlaylistsChanged?.Invoke();
