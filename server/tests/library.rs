@@ -27,8 +27,9 @@ use sonus_server::library::{self, Library};
 use sonus_server::mirror::Mirror;
 use sonus_server::scan::{BoxFuture, ScanController, ScanError, ScanEvent, ScanKind, ScanRequest, ScanStatus, ScanTarget};
 use sonus_server::secrets::Keys;
+use sonus_server::subsonic::params::Params;
 use sonus_server::subsonic::respond::Envelope;
-use sonus_server::subsonic::{Setup, Subsonic};
+use sonus_server::subsonic::{Setup, SignedIn, Subsonic};
 
 const KEY: &str = "the test's encryption key";
 const SESSION_SECRET: &str = "the test's session secret";
@@ -2922,4 +2923,467 @@ async fn a_smart_playlist_is_made_tried_out_and_changed_by_its_owner() {
     // without a sign-in: nothing
     let refused = w.get(&format!("/rest/previewSonusSmartPlaylist?u=alice&p=wrong&v=1&c=t&f=json&rules={}", q(mp3))).await.1;
     assert_eq!(refused, failed(40, "Wrong username or password"));
+}
+
+// ---------------------------------------------------------------- without Navidrome (SONUS_NAVIDROME=off, step 8c)
+
+/// Two libraries on a world's database: one with a Navidrome behind it, one without.
+struct Both {
+    on: Library,
+    off: Library,
+}
+
+type Answered = (StatusCode, HeaderMap, Vec<u8>);
+
+impl Both {
+    fn of(w: &World, options: LibraryOptions) -> Both {
+        let library = |alone: bool| {
+            let options = LibraryOptions { alone, ..options.clone() };
+            let envelope = Envelope::from_json(ENVELOPE.as_bytes()).unwrap();
+            let db = Db::open(&w.database).unwrap();
+            Library::new(library::Setup { db, options, envelope, frame_options: "DENY".into(), base_path: String::new(), public_signer: None })
+        };
+        Both { on: library(false), off: library(true) }
+    }
+
+    /// What one of them makes of a request: its answer, or why it is Navidrome's.
+    async fn ask(library: &Library, user: &str, method: &'static str, query: &str, headers: &[(&str, &[u8])]) -> Result<Answered, &'static str> {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            map.insert(header::HeaderName::from_bytes(name.as_bytes()).unwrap(), header::HeaderValue::from_bytes(value).unwrap());
+        }
+        let request = library::Request {
+            client: "127.0.0.1".parse().unwrap(),
+            method,
+            http_method: "GET",
+            params: &Params::parse(query.as_bytes(), None).unwrap(),
+            user: &SignedIn { user_id: format!("id-{user}"), user_name: user.into() },
+            user_header: &header::HeaderValue::from_str(user).unwrap(),
+            headers: &map,
+        };
+        match library.handle(request).await {
+            library::Answer::Here(response) => {
+                let (status, headers) = (response.status(), response.headers().clone());
+                Ok((status, headers, body_bytes(response.into_body()).await.to_vec()))
+            }
+            library::Answer::Navidrome(why) => Err(why),
+        }
+    }
+
+    /// A request that is Navidrome's for this reason, while there is one: what is answered without.
+    async fn left_with(&self, why: &str, method: &'static str, query: &str, headers: &[(&str, &[u8])]) -> Answered {
+        match Both::ask(&self.on, "alice", method, query, headers).await {
+            Err(reason) => assert_eq!(reason, why, "{method}?{query}"),
+            Ok((_, _, body)) => panic!("{method}?{query} is Navidrome's, not {}", String::from_utf8_lossy(&body)),
+        }
+        Both::ask(&self.off, "alice", method, query, headers).await.expect("always answered")
+    }
+
+    async fn left(&self, why: &str, method: &'static str, query: &str) -> String {
+        let (status, _, body) = self.left_with(why, method, &format!("c=test&f=json&{query}"), &[]).await;
+        assert_eq!(status, StatusCode::OK, "{method}?{query}");
+        String::from_utf8(body).unwrap()
+    }
+
+    /// ...a successful answer: its `subsonic-response`.
+    async fn left_ok(&self, why: &str, method: &'static str, query: &str) -> Value {
+        let body = self.left(why, method, query).await;
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["subsonic-response"]["status"], "ok", "{method}?{query}: {body}");
+        json["subsonic-response"].clone()
+    }
+}
+
+fn xml_failed(code: i32, message: &str) -> String {
+    format!(
+        r#"<subsonic-response xmlns="http://subsonic.org/restapi" status="failed" version="1.16.1" type="navidrome" serverVersion="0.64.2-test" openSubsonic="true"><error code="{code}" message="{message}"></error></subsonic-response>"#
+    )
+}
+
+const NOT_TEXT: &str = "a parameter that is not text";
+const SYSTEM_TYPE: &str = "a song whose content type Go takes from the system";
+const ONLY_JSON: &str = "this server answers in JSON only (f=json)";
+
+#[tokio::test]
+async fn without_navidrome_a_player_with_a_transcoding_reads_the_library() {
+    let w = world_with(LibraryOptions { alone: true, ..LibraryOptions::default() }, true).await;
+    add_lists(&w.db());
+    let w = &w;
+    let plain = |target: &'static str| async move { w.get(&format!("/rest/{target}&{ALICE}")).await.1 };
+    let targets = [
+        "ping?",
+        "getSong?id=s-1",
+        "getAlbum?id=al-b",
+        "getAlbumList2?type=newest",
+        "getPlaylists?",
+        "getPlaylist?id=pl-own",
+        "search3?query=blue",
+        "getStarred2?",
+        "getPlayQueue?",
+        "getLyricsBySongId?id=s-1",
+        "getUser?username=alice",
+        "getArtistInfo2?id=al-b",
+    ];
+    let mut before = Vec::new();
+    for target in targets {
+        before.push(plain(target).await);
+    }
+    w.db().execute("INSERT INTO transcoding (id, name, target_format, default_bit_rate) VALUES ('t-mp3', 'mp3 audio', 'mp3', 192)", []).unwrap();
+    // one that is set, and one that is gone since
+    for transcoding in ["t-mp3", "gone"] {
+        w.db().execute("UPDATE player SET transcoding_id = ?1", [transcoding]).unwrap();
+        for (target, before) in targets.iter().zip(&before) {
+            assert_eq!(&plain(target).await, before, "{target}: the same, whatever is set for playing ({transcoding})");
+        }
+    }
+    assert!(before[2].contains(r#""id":"s-1""#) && before[5].contains(r#""id":"s-2""#) && before[6].contains(r#""id":"al-b""#));
+    // the setting itself is left as it is
+    assert_eq!(w.db().query_row("SELECT transcoding_id FROM player", [], |r| r.get::<_, String>(0)).unwrap(), "gone");
+    assert!(w.reached().is_empty(), "nothing goes on");
+}
+
+#[tokio::test]
+async fn a_player_navidrome_would_answer_for_is_answered_without_it() {
+    let w = world().await;
+    let both = Both::of(&w, LibraryOptions::default());
+    // names that are not text: made readable
+    let odd = both.left_with("a client name that is not text", "getSong", "c=a%ffb&f=json&id=s-1", &[]).await;
+    assert!(String::from_utf8(odd.2).unwrap().contains(r#""title":"One""#) && odd.1.contains_key("set-cookie"));
+    let agent: &[u8] = "Müsik\u{fffd}/1.0".as_bytes();
+    let odd = both.left_with("no player registered here: Navidrome's", "getSong", "c=test&f=json&id=s-1", &[("user-agent", agent)]).await;
+    assert!(String::from_utf8(odd.2).unwrap().contains(r#""title":"One""#) && odd.1.contains_key("set-cookie"));
+    let players = |w: &World| -> Vec<(String, String)> {
+        let db = w.db();
+        let mut rows = db.prepare("SELECT client, name FROM player ORDER BY client").unwrap();
+        rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(players(&w), [("a\u{fffd}b".to_string(), "a\u{fffd}b []".to_string()), ("test".into(), "test [Müsik\u{fffd}]".into())]);
+    // a transcoding: set, and gone
+    let plain = Both::ask(&both.off, "alice", "getSong", "c=test&f=json&id=s-1", &[]).await.unwrap().2;
+    let plain = String::from_utf8(plain).unwrap();
+    w.db().execute("INSERT INTO transcoding (id, name, target_format) VALUES ('t-mp3', 'mp3 audio', 'mp3')", []).unwrap();
+    w.db().execute("UPDATE player SET transcoding_id = 't-mp3'", []).unwrap();
+    assert_eq!(both.left("the player has a transcoding set", "getSong", "id=s-1").await, plain);
+    w.db().execute("UPDATE player SET transcoding_id = 'gone'", []).unwrap();
+    assert_eq!(both.left("no player registered here: Navidrome's", "getSong", "id=s-1").await, plain);
+    // real paths, where Go builds them by other rules
+    w.db().execute("UPDATE player SET transcoding_id = '', report_real_path = TRUE", []).unwrap();
+    if !library::entities::REAL_PATHS {
+        let song = both.left_ok("the player reports real paths, which Go builds by this system's rules", "getSong", "id=s-1").await;
+        assert_eq!(song["song"]["path"], "/music/a/One.flac");
+    }
+    // no players at all: answered without one
+    w.db().execute_batch("DROP TABLE player").unwrap();
+    let (_, headers, body) = both.left_with("no player registered here: Navidrome's", "getSong", "c=test&f=json&id=s-1", &[]).await;
+    assert!(headers.get("set-cookie").is_none());
+    assert_eq!(String::from_utf8(body).unwrap(), plain);
+}
+
+#[tokio::test]
+async fn reads_navidrome_would_answer_are_answered_without_it() {
+    let w = world_with_lists().await;
+    let both = Both::of(&w, LibraryOptions::default());
+    // songs of a kind Go knows no type of: without one
+    let song = both.left_ok(SYSTEM_TYPE, "getSong", "id=s-x").await;
+    assert_eq!((song["song"]["suffix"].as_str(), song["song"].get("contentType")), (Some("xyz"), None));
+    assert_eq!(ids(&both.left_ok(SYSTEM_TYPE, "getAlbum", "id=al-10").await["album"]["song"]), ["s-x"]);
+    // a list of one library, or of every one: all the user has
+    let folder = "musicFolderId, which Sonus clients do not send";
+    assert_eq!(both.left_ok(folder, "getAlbumList2", "type=newest&musicFolderId=1").await["albumList2"]["album"].as_array().unwrap().len(), 4);
+    assert_eq!(ids(&both.left_ok(folder, "search3", "query=blue&musicFolderId=1").await["searchResult3"]["album"]), ["al-b"]);
+    assert_eq!(ids(&both.left_ok(folder, "getStarred2", "musicFolderId=1").await["starred2"]["album"]), ["al-b"]);
+    // Go's words for a query that fails there
+    let offset = "an offset without a size, which Navidrome's query cannot have";
+    assert_eq!(both.left(offset, "getAlbumList2", "type=newest&size=0&offset=2").await, failed(0, "internal error"));
+    // what is not text names nothing
+    assert_eq!(both.left(NOT_TEXT, "getSong", "id=%ff").await, failed(0, "invalid parameter 'id': not text"));
+    assert_eq!(both.left(NOT_TEXT, "search3", "query=%ff").await, failed(0, "invalid parameter 'query': not text"));
+    // an artist with a picture (or one not looked for yet): no link to it (they led to Navidrome's own pages)
+    w.db().execute("DELETE FROM item_artwork WHERE item_kind = 'ar'", []).unwrap();
+    let artist = both.left_ok("an artist with a picture, whose link Navidrome signs", "search3", "query=abe").await;
+    assert!(artist["searchResult3"]["artist"][0]["name"] == "Abe" && artist["searchResult3"]["artist"][0].get("artistImageUrl").is_none());
+    // the older search is Navidrome's: this server's own instead
+    let older = Both::of(&w, LibraryOptions { legacy_search: true, ..LibraryOptions::default() });
+    let found = older.left_ok("Search.Backend is legacy or Search.FullString is on: Navidrome's older search", "search3", "query=blue").await;
+    assert_eq!(ids(&found["searchResult3"]["album"]), ["al-b"]);
+    // a smart playlist with rules nobody can read hides neither the others nor its songs, and nobody changes those
+    w.db().execute("UPDATE playlist SET rules = '{\"all\":[]}' WHERE id = 'pl-smart'", []).unwrap();
+    let rules = "a smart playlist whose rules cannot be read: Navidrome's error";
+    assert_eq!(ids(&both.left_ok(rules, "getPlaylists", "").await["playlists"]["playlist"]), ["pl-smart", "pl-own", "pl-shared"]);
+    let playlist = both.left_ok(rules, "getPlaylist", "id=pl-smart").await;
+    assert_eq!((ids(&playlist["playlist"]["entry"]), &playlist["playlist"]["readonly"]), (vec!["s-1"], &Value::Bool(true)));
+    // lyrics from what only Navidrome has: the plain ones, and those of the sources this server has
+    let lyrics = both.left_ok("enhanced lyrics, which Sonus clients do not ask for", "getLyricsBySongId", "id=s-1&enhanced=true").await;
+    assert_eq!(lyrics["lyricsList"], nothing());
+    w.db().execute(r#"UPDATE media_file SET lyrics = '[{"lang":"eng","line":[{"value":"la"}],"synced":false}]' WHERE id = 's-1'"#, []).unwrap();
+    let plugin = Both::of(&w, LibraryOptions { lyrics_priority: "lrclib,embedded".into(), ..LibraryOptions::default() });
+    for (method, query) in [("getLyricsBySongId", "id=s-1"), ("getLyrics", "artist=Abe&title=One")] {
+        let body = plugin.left("a lyrics source that is a plugin", method, query).await;
+        assert!(body.contains("la"), "{body}");
+    }
+    // the user was deleted a moment ago
+    let gone = |library| Both::ask(library, "nobody", "getSong", "c=test&f=json&id=s-1", &[]);
+    assert_eq!(gone(&both.on).await.unwrap_err(), "the user is gone");
+    assert_eq!(String::from_utf8(gone(&both.off).await.unwrap().2).unwrap(), failed(40, "Wrong username or password"));
+}
+
+#[tokio::test]
+async fn a_database_that_cannot_be_read_says_no_more_than_that() {
+    let w = world().await;
+    let both = Both::of(&w, LibraryOptions::default());
+    let said = failed(0, "the library could not be read");
+    w.db().execute("UPDATE media_file SET tags = '[1]' WHERE id = 's-1'", []).unwrap();
+    assert_eq!(both.left("a row this server does not read as Navidrome does", "getSong", "id=s-1").await, said);
+    w.db().execute_batch("DROP TABLE album").unwrap();
+    assert_eq!(both.left("the database could not be read", "getAlbumList2", "type=newest").await, said);
+    // in the format asked for, a picture's too
+    let (_, _, cover) = both.left_with("the database could not be read", "getCoverArt", "c=test&id=al-al-b", &[]).await;
+    assert_eq!(String::from_utf8(cover).unwrap(), xml_failed(0, "the library could not be read"));
+}
+
+#[tokio::test]
+async fn without_navidrome_only_json_has_answers_and_ping_answers_all() {
+    let w = world().await;
+    let both = Both::of(&w, LibraryOptions::default());
+    for (format, answer) in
+        [("", xml_failed(0, ONLY_JSON)), ("f=xml", xml_failed(0, ONLY_JSON)), ("f=jsonp&callback=cb", format!("cb({})", failed(0, ONLY_JSON)))]
+    {
+        for (method, query) in [("getSong", "id=s-1"), ("getAlbumList2", "type=newest"), ("getUser", "username=alice")] {
+            let (status, _, body) = both.left_with("not JSON", method, &format!("c=test&{format}&{query}"), &[]).await;
+            assert_eq!((status, String::from_utf8(body).unwrap()), (StatusCode::OK, answer.clone()), "{method} {format}");
+        }
+    }
+    // errors as they are, in the format asked for
+    let (_, headers, body) = both.left_with("not JSON", "getSong", "c=test&id=nope", &[]).await;
+    assert_eq!((headers["content-type"].to_str().unwrap(), String::from_utf8(body).unwrap()), ("application/xml", xml_failed(70, "Song not found")));
+    let (_, headers, body) = both.left_with("not JSON", "getAlbum", "c=test&f=jsonp&callback=cb&id=nope", &[]).await;
+    assert_eq!(
+        (headers["content-type"].to_str().unwrap(), String::from_utf8(body).unwrap()),
+        ("application/javascript", format!("cb({})", failed(70, "Album not found")))
+    );
+    let xml = "an error answer in a format other than JSON";
+    assert_eq!(String::from_utf8(both.left_with(xml, "stream", "c=test&id=nope", &[]).await.2).unwrap(), xml_failed(70, "data not found"));
+    assert_eq!(String::from_utf8(both.left_with(xml, "getCoverArt", "c=test&id=nope", &[]).await.2).unwrap(), xml_failed(70, "Artwork not found"));
+    // ping, so that an app can connect and then say what is wrong
+    let ok = r#"<subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1" type="navidrome" serverVersion="0.64.2-test" openSubsonic="true"></subsonic-response>"#;
+    assert_eq!(String::from_utf8(both.left_with("not JSON", "ping", "c=test", &[]).await.2).unwrap(), ok);
+    assert_eq!(String::from_utf8(both.left_with("not JSON", "ping", "c=test&f=jsonp&callback=cb", &[]).await.2).unwrap(), format!("cb({OK}}}}})"));
+    // Sonus's own methods are JSON whatever is asked for
+    let own = Both::ask(&both.off, "alice", "getSonusRenditions", "c=test&f=xml&id=s-1", &[]).await.unwrap();
+    assert!(String::from_utf8(own.2).unwrap().starts_with(OK));
+}
+
+#[tokio::test]
+async fn methods_this_server_does_not_have_say_so() {
+    let w = world().await;
+    let both = Both::of(&w, LibraryOptions::default());
+    let said = "getShares is not supported by this server";
+    assert_eq!(both.left("not a method answered here", "getShares", "").await, failed(0, said));
+    for (query, answer) in [("f=json", failed(0, said)), ("", xml_failed(0, said)), ("f=jsonp&callback=cb", format!("cb({})", failed(0, said)))] {
+        let response = both.off.unsupported("getShares", &Params::parse(query.as_bytes(), None).unwrap(), &HeaderMap::new());
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(String::from_utf8(body_bytes(response.into_body()).await.to_vec()).unwrap(), answer);
+    }
+}
+
+/// Everything the writes answered here can change, as text.
+fn written(conn: &Connection) -> String {
+    let mut out = String::new();
+    for table in ["annotation", "playlist", "playlist_tracks", "playqueue", "scrobbles", "artwork_queue", "player"] {
+        let mut rows = conn.prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2, 3")).unwrap();
+        let columns = rows.column_count();
+        let mut rows = rows.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            let values: Vec<String> = (0..columns).map(|i| format!("{:?}", row.get::<_, rusqlite::types::Value>(i).unwrap())).collect();
+            out.push_str(&format!("{table}: {}\n", values.join(", ")));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_write_that_is_refused_without_navidrome_writes_nothing() {
+    let w = world_with_lists().await;
+    let both = Both::of(&w, LibraryOptions { enable_scrobble_history: true, ..LibraryOptions::default() });
+    let writes = [
+        ("star", "id=s-2"),
+        ("unstar", "id=s-1"),
+        ("setRating", "id=s-2&rating=3"),
+        ("savePlayQueue", "id=s-1"),
+        ("createPlaylist", "name=New&songId=s-1"),
+        ("updatePlaylist", "playlistId=pl-own&name=New"),
+        ("deletePlaylist", "id=pl-own"),
+        ("scrobble", "id=s-1"),
+        ("reportPlayback", "mediaId=s-1&mediaType=song&positionMs=60000&state=stopped"),
+    ];
+    // in a format that has no answer: refused before anything is done, the player's registration too
+    let before = written(&w.db());
+    for (method, query) in writes {
+        for (format, answer) in [("f=xml", xml_failed(0, ONLY_JSON)), ("f=jsonp&callback=cb", format!("cb({})", failed(0, ONLY_JSON)))] {
+            let (_, _, body) = both.left_with("not JSON", method, &format!("c=test&{format}&{query}"), &[]).await;
+            assert_eq!(String::from_utf8(body).unwrap(), answer, "{method}");
+        }
+    }
+    assert_eq!(written(&w.db()), before);
+}
+
+#[tokio::test]
+async fn writes_navidrome_would_do_are_done_without_it() {
+    let (w, _music, data) = world_with_pictures().await;
+    add_lists(&w.db());
+    let both = Both::of(&w, LibraryOptions { data_folder: data.to_string_lossy().into_owned(), ..LibraryOptions::default() });
+    // (the player is there, and was just seen, before what is compared)
+    for library in [&both.on, &both.off] {
+        Both::ask(library, "alice", "ping", "c=test&f=json", &[]).await.unwrap();
+    }
+    let before = written(&w.db());
+    for (method, query, name) in [
+        ("star", "id=s-2&albumId=%ff", "albumId"),
+        ("savePlayQueue", "id=s-1&id=%ff", "id"),
+        ("savePlayQueue", "id=s-1&current=%ff", "current"),
+        ("createPlaylist", "name=New&songId=s-1&songId=%ff", "songId"),
+        ("createPlaylist", "name=%ff&songId=s-1", "name"),
+        ("updatePlaylist", "playlistId=pl-own&songIdToAdd=s-1&songIdToAdd=%ff", "songIdToAdd"),
+        ("updatePlaylist", "playlistId=pl-own&songIdToAdd=s-1&comment=%ff", "comment"),
+        ("scrobble", "id=s-1&id=%ff", "id"),
+    ] {
+        assert_eq!(both.left(NOT_TEXT, method, query).await, failed(0, &format!("invalid parameter '{name}': not text")), "{method}?{query}");
+    }
+    // written, and then the answer cannot be made
+    let tags: String = w.db().query_row("SELECT tags FROM media_file WHERE id = 's-1'", [], |r| r.get(0)).unwrap();
+    w.db().execute("UPDATE media_file SET tags = '[1]' WHERE id = 's-1'", []).unwrap();
+    for query in ["name=New&songId=s-1", "playlistId=pl-own&songId=s-1"] {
+        let body = both.left("a row this server does not read as Navidrome does", "createPlaylist", query).await;
+        assert_eq!(body, failed(0, "the library could not be read"));
+    }
+    w.db().execute("UPDATE media_file SET tags = ?1 WHERE id = 's-1'", [tags]).unwrap();
+    assert_eq!(written(&w.db()), before, "all or nothing");
+    // a playback rate only Go reads is none
+    both.left_ok("a playback rate written as Go alone reads it", "reportPlayback", "mediaId=s-1&mediaType=song&positionMs=0&state=playing&playbackRate=0x1p1")
+        .await;
+    let (_, _, playing) = Both::ask(&both.off, "alice", "getNowPlaying", "c=test&f=json", &[]).await.unwrap();
+    assert!(String::from_utf8(playing).unwrap().contains(r#""playbackRate":1}"#));
+    // a playlist whose rules nobody can read: its owner renames and deletes it; its songs and rules are left alone
+    let rules = "a smart playlist whose rules cannot be read: Navidrome's error";
+    w.db().execute("INSERT INTO playlist (id, name, owner_id, rules, created_at, updated_at) VALUES ('pl-odd', 'Odd', 'id-alice', '{}', '', '')", []).unwrap();
+    assert_eq!(both.left(rules, "updatePlaylist", "playlistId=pl-odd&songIdToAdd=s-1").await, failed(50, "User is not authorized for the given operation"));
+    both.left_ok(rules, "updatePlaylist", "playlistId=pl-odd&name=Renamed").await;
+    let odd: (String, String) = w.db().query_row("SELECT name, rules FROM playlist WHERE id = 'pl-odd'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(odd, ("Renamed".into(), "{}".into()));
+    both.left_ok(rules, "deletePlaylist", "id=pl-odd").await;
+    // a playlist with an uploaded cover: the file goes with it, and nothing beside it
+    let covers = data.join("artwork").join("playlist");
+    std::fs::create_dir_all(&covers).unwrap();
+    for name in ["pl-own.jpg", "pl-other.jpg"] {
+        std::fs::write(covers.join(name), JPEG).unwrap();
+    }
+    w.db().execute("UPDATE playlist SET uploaded_image = 'pl-own.jpg' WHERE id = 'pl-own'", []).unwrap();
+    both.left_ok("a playlist with an uploaded cover: Navidrome removes its file", "deletePlaylist", "id=pl-own").await;
+    assert_eq!((covers.join("pl-own.jpg").exists(), covers.join("pl-other.jpg").exists()), (false, true));
+    let left: i64 = w.db().query_row("SELECT count(*) FROM playlist WHERE id IN ('pl-own', 'pl-odd')", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn streams_navidrome_would_answer_are_answered_without_it() {
+    let (w, bytes) = world_with_files().await;
+    let both = Both::of(&w, LibraryOptions { ffmpeg_path: w.dir.join("no-ffmpeg").to_string_lossy().into_owned(), ..LibraryOptions::default() });
+    let get = |why: &'static str, query: &'static str, headers: &'static [(&'static str, &'static [u8])]| {
+        let both = &both;
+        async move {
+            let (status, headers, body) = both.left_with(why, "stream", &format!("c=test&f=json&{query}"), headers).await;
+            (status, headers, body)
+        }
+    };
+    let error = |answer: Answered| (answer.0, String::from_utf8(answer.2).unwrap());
+    // several ranges: the whole file
+    let (status, headers, body) =
+        get("several ranges: Navidrome's multipart answer, with a boundary of its own", "id=s-1", &[("range", b"bytes=0-1,5-6")]).await;
+    assert_eq!((status, body == bytes), (StatusCode::OK, true));
+    assert_eq!((headers["content-length"].to_str().unwrap(), headers.get("content-range")), ("1000", None));
+    // a time in a condition only Go reads: no condition
+    let unsure = "a time in a condition this server does not read as Go does";
+    let since: &[(&str, &[u8])] = &[("if-modified-since", b"Sunday, 06-Nov-94 08:49:37 CET")];
+    assert_eq!(get(unsure, "id=s-1", since).await.0, StatusCode::OK);
+    let range: &[(&str, &[u8])] = &[("range", b"bytes=0-1"), ("if-range", b"Sunday, 06-Nov-94 08:49:37 CET")];
+    assert_eq!(get(unsure, "id=s-1", range).await.2.len(), 1000, "the whole file");
+    // a file that is not there, not a file, or outside its library: not found, and nothing about where
+    let no_file = || (StatusCode::OK, failed(70, "data not found"));
+    assert_eq!(error(get("the song's file cannot be opened: Navidrome's error", "id=s-2", &[]).await), no_file());
+    w.db().execute("UPDATE media_file SET path = '../navidrome.db' WHERE id = 's-2'", []).unwrap();
+    assert_eq!(error(get("a song whose stored path leaves its library's folder", "id=s-2", &[]).await), no_file());
+    // no ffmpeg
+    assert_eq!(
+        error(get("no ffmpeg found: Navidrome's error", "id=s-1&format=mp3", &[]).await),
+        (StatusCode::OK, failed(0, "the song could not be transcoded: there is no ffmpeg"))
+    );
+    // a suffix nobody has a type for: the bytes all the same
+    w.db().execute("UPDATE media_file SET path = 'a/One.flac' WHERE id = 's-x'", []).unwrap();
+    let (status, headers, body) = get("a song whose content type Go would take from the operating system's tables", "id=s-x", &[]).await;
+    assert_eq!((status, headers["content-type"].to_str().unwrap(), body == bytes), (StatusCode::OK, "application/octet-stream", true));
+    w.db().execute("UPDATE media_file SET suffix = '' WHERE id = 's-x'", []).unwrap();
+    assert_eq!(get("a suffix Go would not find the content type by", "id=s-x", &[]).await.2.len(), 1000);
+    // without a player nothing is set for it
+    w.db().execute_batch("DROP TABLE player").unwrap();
+    assert_eq!(get("no player registered here: Navidrome's", "id=s-1", &[]).await.2.len(), 1000);
+}
+
+#[tokio::test]
+async fn transcodes_navidrome_would_run_are_run_or_refused_without_it() {
+    let (w, tools) = world_with_ffmpeg(1).await;
+    let options = LibraryOptions {
+        ffmpeg_path: tools.join(if cfg!(windows) { "ffmpeg.cmd" } else { "ffmpeg" }).to_string_lossy().into_owned(),
+        ..LibraryOptions::default()
+    };
+    let both = Both::of(&w, LibraryOptions { transcoding_cache_size: "0".into(), transcode_max_concurrent: 1, ..options });
+    let payload = std::fs::read(tools.join("payload.bin")).unwrap();
+    let get = |why: &'static str, query: &'static str| {
+        let both = &both;
+        async move { both.left_with(why, "stream", &format!("c=test&{query}"), &[]).await }
+    };
+    // a command of the owner's: the built-in one for its format; a format that has none is passed over for the default
+    let theirs = "a transcoding with a command of its own, which only Navidrome runs";
+    w.db().execute("INSERT INTO transcoding (id, name, target_format, default_bit_rate, command) VALUES ('t-1', 'mine', 'mp3', 160, 'lame %s -'), ('t-2', 'ogg', 'ogg', 160, 'oggenc %s -')", []).unwrap();
+    let (_, headers, body) = get(theirs, "f=json&id=s-1&format=mp3").await;
+    assert_eq!((headers["content-type"].to_str().unwrap(), body == payload), ("audio/mpeg", true));
+    let args = std::fs::read_to_string(tools.join("args.txt")).unwrap();
+    assert!(args.contains("-c:a libmp3lame -b:a 160k") && !args.contains("lame %s"), "{args}");
+    get(theirs, "f=json&id=s-1&format=ogg").await;
+    assert!(std::fs::read_to_string(tools.join("args.txt")).unwrap().contains("-c:a libopus"), "DefaultDownsamplingFormat");
+    // ffmpeg fails before its first byte
+    std::fs::write(tools.join("mode.txt"), "fail").unwrap();
+    let (status, _, body) = get("ffmpeg failed before its first byte: Navidrome's error", "f=json&id=s-1&format=opus").await;
+    assert_eq!((status, String::from_utf8(body).unwrap()), (StatusCode::OK, failed(0, "the song could not be transcoded")));
+    // the song's file is not there
+    let (_, _, body) = get("the song's file is not there: Navidrome's error", "f=json&id=s-2&format=opus").await;
+    assert_eq!(String::from_utf8(body).unwrap(), failed(70, "data not found"));
+    // over the cap: 429 in the format asked for
+    std::fs::write(tools.join("mode.txt"), "slow").unwrap();
+    let first = Both::ask(&both.off, "alice", "stream", "c=test&id=s-1&format=opus", &[]);
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        Both::ask(&both.off, "alice", "stream", "c=test&id=s-1&format=aac", &[]).await.unwrap()
+    };
+    let (first, (busy, headers, refusal)) = tokio::join!(first, second);
+    assert_eq!(first.unwrap().0, StatusCode::OK);
+    assert_eq!((busy, headers[header::RETRY_AFTER].to_str().unwrap()), (StatusCode::TOO_MANY_REQUESTS, "5"));
+    assert_eq!(String::from_utf8(refusal).unwrap(), xml_failed(0, "too many concurrent transcodes, please retry shortly"));
+    let _ = std::fs::remove_dir_all(&tools);
+}
+
+#[tokio::test]
+async fn covers_navidrome_would_make_are_made_without_it() {
+    let (w, music, data) = world_with_pictures().await;
+    real_cover(&music, &w);
+    let options = LibraryOptions { data_folder: data.to_string_lossy().into_owned(), enable_webp_encoding: true, ..LibraryOptions::default() };
+    let both = Both::of(&w, options);
+    // a new size: JPEG, under a tag that does not say WebP
+    let (status, headers, body) = both.left_with("WebP encoding is on: Navidrome's encoder", "getCoverArt", "id=al-al-b&size=64", &[]).await;
+    assert_eq!((status, headers["content-type"].to_str().unwrap()), (StatusCode::OK, "image/jpeg"));
+    assert_eq!(image::load_from_memory(&body).unwrap().to_rgb8().dimensions(), (64, 48));
+    assert!(headers["etag"].to_str().unwrap().ends_with(".64.false.q75\""), "{:?}", headers["etag"]);
+    // radios are gone: the placeholder
+    let (status, headers, body) = both.left_with("a radio's cover", "getCoverArt", "id=ra-1", &[]).await;
+    assert_eq!((status, headers["cache-control"].to_str().unwrap()), (StatusCode::OK, "no-store"));
+    assert_eq!(body, include_bytes!("../src/assets/album-placeholder.webp"));
 }
