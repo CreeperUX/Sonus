@@ -1,6 +1,7 @@
 // Small DOM and formatting helpers shared by the shell and the views.
 import { icon } from '../vendor/creeperux-gui/ui/index.js';
 import { readCover } from './api/mirror.js';
+import { TINT } from './values.js';
 
 /** h('div', { class: 'x', onClick: fn }, ...children): attributes, `on*` listeners, and text or nodes as children. */
 export function h(tag, attrs = {}, ...kids) {
@@ -56,17 +57,17 @@ export function fitCount(el, min, gap, cb) {
   return () => { cancelAnimationFrame(frame); ro.disconnect(); };
 }
 
-/** The average colour of a loaded image, for tinting a header after real artwork arrives, no brighter than 120 so that text
+/** The average colour of a loaded image, for tinting a header after real artwork arrives, no brighter than the limit so that text
  *  reads on it (rule V2); null if it cannot be read. */
 export function sampleColor(img) {
   try {
-    const c = document.createElement('canvas'); c.width = c.height = 12;
+    const c = document.createElement('canvas'); c.width = c.height = TINT.sample;
     const g = c.getContext('2d', { willReadFrequently: true });
-    g.drawImage(img, 0, 0, 12, 12);
-    const d = g.getImageData(0, 0, 12, 12).data; let r = 0, gr = 0, b = 0;
+    g.drawImage(img, 0, 0, TINT.sample, TINT.sample);
+    const d = g.getImageData(0, 0, TINT.sample, TINT.sample).data; let r = 0, gr = 0, b = 0;
     for (let i = 0; i < d.length; i += 4) { r += d[i]; gr += d[i + 1]; b += d[i + 2]; }
-    const rgb = [r, gr, b].map(v => v / (d.length / 4)), light = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-    return `#${rgb.map(v => Math.round(light > 120 ? v * 120 / light : v).toString(16).padStart(2, '0')).join('')}`;
+    const rgb = [r, gr, b].map(v => v / (d.length / 4)), light = TINT.luminance.reduce((sum, k, i) => sum + k * rgb[i], 0);
+    return `#${rgb.map(v => Math.round(light > TINT.maxLuminance ? v * TINT.maxLuminance / light : v).toString(16).padStart(2, '0')).join('')}`;
   } catch { return null; } // another origin's image taints the canvas
 }
 

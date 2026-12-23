@@ -3,6 +3,7 @@
 import { h, ic, playButton, audioSummary, isHiRes, isLossless, fitCount, shade } from '../dom.js';
 import { readCover } from '../api/mirror.js';
 import { rowKeys } from '../api/queue.js';
+import { LAYOUT, TINT } from '../values.js';
 
 /** Collects what a view must undo: kit handles, listeners, observers. */
 export function scope() {
@@ -37,7 +38,7 @@ export function mosaic(sources, key) {
 /** Tints a view with an album's colour once it is known (app.js albumColor: sampled from the cover, once per album). */
 export function tintFrom(holder, ctx, albumId) { if (albumId) ctx.albumColor(albumId).then(c => { if (c && holder.isConnected) tint(holder, c); }); }
 
-export function tint(holder, color) { holder.style.setProperty('--cm-tint', color || '#3a4148'); holder.style.setProperty('--cm-tint-deep', shade(color || '#3a4148', -0.55)); }
+export function tint(holder, color) { holder.style.setProperty('--cm-tint', color || TINT.neutral); holder.style.setProperty('--cm-tint-deep', shade(color || TINT.neutral, -TINT.middleShade)); }
 
 // ---------------------------------------------------------------- header
 export function hero(holder, ctx, bag, { kind, title, art, meta = [], description, placeholder, round = false, banner = false, tintAlbum }) {
@@ -251,7 +252,10 @@ export function mediaCard(container, ctx, ref, layout = 'tile') {
 }
 
 /** One row of cards, as many as fit; "Show all" opens the whole collection. */
-export function shelf(container, ctx, bag, { title, refs, more, min = 168 }) {
+/** The box a card needs and the gap between two, for grids that work out their columns in code: what styles.css has for the
+ *  others (a box reaches past its cover on both sides; the covers are the specification's gap apart). */
+export const cardBox = () => (window.innerWidth < LAYOUT.phoneBelow ? { min: 152, gap: 0 } : { min: 188, gap: 4 });
+export function shelf(container, ctx, bag, { title, refs, more }) {
   if (!refs.length) return null;
   const row = h('div', { class: 'cm-shelf-row', role: 'list' });
   const headId = `shelf-${Math.random().toString(36).slice(2, 8)}`;
@@ -264,7 +268,8 @@ export function shelf(container, ctx, bag, { title, refs, more, min = 168 }) {
     row.style.setProperty('--cm-cols', n); row.replaceChildren();
     cards = refs.slice(0, n).map(ref => { const cell = h('div', { role: 'listitem' }); row.append(cell); return mediaCard(cell, ctx, ref); }).filter(Boolean);
   };
-  bag.add(fitCount(row, min, 20, render));
+  const box = cardBox();
+  bag.add(fitCount(row, box.min, box.gap, render));
   bag.add(() => cards.forEach(c => c.destroy()));
   bag.add(ctx.on('player', () => { for (const c of cards) c.update({ playing: ctx.isContextPlaying(c.ref.type, c.ref.id) }); }));
   return el;

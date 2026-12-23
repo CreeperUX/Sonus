@@ -25,6 +25,8 @@
             <SolidColorBrush x:Key="SonusAccentHiBrush" Color="#FFFFC522" />
             <Color x:Key="SonusAccentTextColor">#FFF8B700</Color>                  <!-- the accent as text (on a light panel the accent itself is too pale) -->
             <SolidColorBrush x:Key="SonusAccentTextBrush" Color="#FFF8B700" />
+            <Color x:Key="SonusAccentMarkColor">#FFF8B700</Color>                  <!-- the accent as a small mark: the position being dragged, the song that plays (on a light panel the accent itself is too pale) -->
+            <SolidColorBrush x:Key="SonusAccentMarkBrush" Color="#FFF8B700" />
             <Color x:Key="SonusOnAccentColor">#FF111416</Color>                    <!-- text and icons on the accent -->
             <SolidColorBrush x:Key="SonusOnAccentBrush" Color="#FF111416" />
             <Color x:Key="SonusGoodColor">#FF80AB9E</Color>                        <!-- going well: connected, done -->
@@ -51,6 +53,10 @@
             <SolidColorBrush x:Key="SonusTileBrush" Color="#17F4F1EB" />
             <Color x:Key="SonusTileHoverColor">#2BF4F1EB</Color>                   <!-- tile under the pointer -->
             <SolidColorBrush x:Key="SonusTileHoverBrush" Color="#2BF4F1EB" />
+            <Color x:Key="SonusMutedOnWindowColor">#FFA9B0B3</Color>               <!-- secondary text on the top bar and the playback bar -->
+            <SolidColorBrush x:Key="SonusMutedOnWindowBrush" Color="#FFA9B0B3" />
+            <Color x:Key="SonusQuietOnWindowColor">#FF839196</Color>               <!-- text less important still, on the same bars -->
+            <SolidColorBrush x:Key="SonusQuietOnWindowBrush" Color="#FF839196" />
             <Color x:Key="SonusPlayColor">#FFF4F1EB</Color>                        <!-- the playback bar's play button (V1) -->
             <SolidColorBrush x:Key="SonusPlayBrush" Color="#FFF4F1EB" />
             <Color x:Key="SonusProgressColor">#FFF4F1EB</Color>                    <!-- the played part of the position (V1) -->
@@ -77,6 +83,8 @@
             <SolidColorBrush x:Key="SonusAccentHiBrush" Color="#FFFFC522" />
             <Color x:Key="SonusAccentTextColor">#FF6C4C00</Color>                  <!-- the accent as text (on a light panel the accent itself is too pale) -->
             <SolidColorBrush x:Key="SonusAccentTextBrush" Color="#FF6C4C00" />
+            <Color x:Key="SonusAccentMarkColor">#FF8A6200</Color>                  <!-- the accent as a small mark: the position being dragged, the song that plays (on a light panel the accent itself is too pale) -->
+            <SolidColorBrush x:Key="SonusAccentMarkBrush" Color="#FF8A6200" />
             <Color x:Key="SonusOnAccentColor">#FF111416</Color>                    <!-- text and icons on the accent -->
             <SolidColorBrush x:Key="SonusOnAccentBrush" Color="#FF111416" />
             <Color x:Key="SonusGoodColor">#FF326D5D</Color>                        <!-- going well: connected, done -->
@@ -99,16 +107,20 @@
             <SolidColorBrush x:Key="SonusHoverBrush" Color="#0F050607" />
             <Color x:Key="SonusOnPlayColor">#FFF8F6F1</Color>                      <!-- the icon on play -->
             <SolidColorBrush x:Key="SonusOnPlayBrush" Color="#FFF8F6F1" />
-            <Color x:Key="SonusTileColor">#14111416</Color>                        <!-- the quick tiles of the home page -->
-            <SolidColorBrush x:Key="SonusTileBrush" Color="#14111416" />
-            <Color x:Key="SonusTileHoverColor">#24111416</Color>                   <!-- tile under the pointer -->
-            <SolidColorBrush x:Key="SonusTileHoverBrush" Color="#24111416" />
+            <Color x:Key="SonusTileColor">#17111416</Color>                        <!-- the quick tiles of the home page -->
+            <SolidColorBrush x:Key="SonusTileBrush" Color="#17111416" />
+            <Color x:Key="SonusTileHoverColor">#2B111416</Color>                   <!-- tile under the pointer -->
+            <SolidColorBrush x:Key="SonusTileHoverBrush" Color="#2B111416" />
+            <Color x:Key="SonusMutedOnWindowColor">#FF43484B</Color>               <!-- secondary text on the top bar and the playback bar -->
+            <SolidColorBrush x:Key="SonusMutedOnWindowBrush" Color="#FF43484B" />
+            <Color x:Key="SonusQuietOnWindowColor">#FF4B5053</Color>               <!-- text less important still, on the same bars -->
+            <SolidColorBrush x:Key="SonusQuietOnWindowBrush" Color="#FF4B5053" />
             <Color x:Key="SonusPlayColor">#FF111416</Color>                        <!-- the playback bar's play button (V1) -->
             <SolidColorBrush x:Key="SonusPlayBrush" Color="#FF111416" />
             <Color x:Key="SonusProgressColor">#FF111416</Color>                    <!-- the played part of the position (V1) -->
             <SolidColorBrush x:Key="SonusProgressBrush" Color="#FF111416" />
-            <Color x:Key="SonusProgressActiveColor">#FFF8B700</Color>              <!-- progress under the pointer or while dragged (V1) -->
-            <SolidColorBrush x:Key="SonusProgressActiveBrush" Color="#FFF8B700" />
+            <Color x:Key="SonusProgressActiveColor">#FF8A6200</Color>              <!-- progress under the pointer or while dragged (V1) -->
+            <SolidColorBrush x:Key="SonusProgressActiveBrush" Color="#FF8A6200" />
             <Color x:Key="SonusPagePlayColor">#FFF8B700</Color>                    <!-- the big play button of a page, with onAccent on it (V1) -->
             <SolidColorBrush x:Key="SonusPagePlayBrush" Color="#FFF8B700" />
         </ResourceDictionary>
@@ -126,7 +138,7 @@
     <x:Double x:Key="SonusSizePlaybackBar">88</x:Double>         <!-- the playback bar's height; a phone has the mini player -->
     <x:Double x:Key="SonusSpacePanelGap">8</x:Double>            <!-- between the panels -->
     <x:Double x:Key="SonusSpacePageEdge">24</x:Double>           <!-- from a page's edge to what is on it -->
-    <x:Double x:Key="SonusSpaceCardGap">20</x:Double>            <!-- between cards -->
+    <x:Double x:Key="SonusSpaceCardGap">24</x:Double>            <!-- between the covers of two cards -->
     <CornerRadius x:Key="SonusCornerPanel">8</CornerRadius>      <!-- panels and cards -->
     <CornerRadius x:Key="SonusCornerRow">6</CornerRadius>        <!-- list rows and the quick tiles -->
     <CornerRadius x:Key="SonusCornerSmallCover">4</CornerRadius> <!-- small covers -->

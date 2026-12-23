@@ -11,6 +11,7 @@
       "accent": { "token": "color.accent", "dark": "#F8B700", "light": "#F8B700", "use": "the accent" },
       "accentHi": { "token": "color.accent-hi", "dark": "#FFC522", "light": "#FFC522", "use": "the accent under the pointer" },
       "accentText": { "token": "color.accent-text", "dark": "#F8B700", "light": "#6C4C00", "use": "the accent as text (on a light panel the accent itself is too pale)" },
+      "accentMark": { "token": "color.accent-mark", "dark": "#F8B700", "light": "#8A6200", "use": "the accent as a small mark: the position being dragged, the song that plays (on a light panel the accent itself is too pale)" },
       "onAccent": { "token": "color.on-accent", "dark": "#111416", "light": "#111416", "use": "text and icons on the accent" },
       "good": { "token": "color.good", "dark": "#80AB9E", "light": "#326D5D", "use": "going well: connected, done" },
       "warn": { "token": "color.warn", "dark": "#D9A441", "light": "#805B00", "use": "a warning" },
@@ -44,11 +45,13 @@
       "raisedHi": { "dark": "#2A3338", "light": "#E3DDD3", "use": "raised under the pointer" },
       "hover": { "dark": { "color": "#EFEBE5", "opacity": 0.07 }, "light": { "color": "#050607", "opacity": 0.06 }, "use": "list rows under the pointer", "why": "the kit's hover is solid and would cover the page's tint" },
       "onPlay": { "dark": "#111416", "light": "#F8F6F1", "use": "the icon on play", "why": "play is dark in the light theme, so onAccent would not show on it" },
-      "tile": { "dark": { "color": "#F4F1EB", "opacity": 0.09 }, "light": { "color": "#111416", "opacity": 0.08 }, "use": "the quick tiles of the home page" },
-      "tileHover": { "dark": { "color": "#F4F1EB", "opacity": 0.17 }, "light": { "color": "#111416", "opacity": 0.14 }, "use": "tile under the pointer" },
+      "tile": { "dark": { "color": "#F4F1EB", "opacity": 0.09 }, "light": { "color": "#111416", "opacity": 0.09 }, "use": "the quick tiles of the home page" },
+      "tileHover": { "dark": { "color": "#F4F1EB", "opacity": 0.17 }, "light": { "color": "#111416", "opacity": 0.17 }, "use": "tile under the pointer" },
+      "mutedOnWindow": { "dark": "#A9B0B3", "light": "#43484B", "use": "secondary text on the top bar and the playback bar", "why": "they lie on window, which is darker than a panel in the light theme" },
+      "quietOnWindow": { "dark": "#839196", "light": "#4B5053", "use": "text less important still, on the same bars" },
       "play": { "as": "text", "use": "the playback bar's play button (V1)" },
       "progress": { "as": "text", "use": "the played part of the position (V1)" },
-      "progressActive": { "as": "accent", "use": "progress under the pointer or while dragged (V1)" },
+      "progressActive": { "as": "accentMark", "use": "progress under the pointer or while dragged (V1)" },
       "pagePlay": { "as": "accent", "use": "the big play button of a page, with onAccent on it (V1)" }
     },
     "tint": {
@@ -79,7 +82,7 @@
     "space": {
       "panelGap": { "value": 8, "use": "between the panels" },
       "pageEdge": { "value": 24, "phone": 16, "use": "from a page's edge to what is on it" },
-      "cardGap": { "value": 20, "phone": 12, "use": "between cards" }
+      "cardGap": { "value": 24, "phone": 12, "use": "between the covers of two cards" }
     },
     "corner": {
       "$description": "Chips and the search box are pills (half their height), play buttons circles: they need no number.",

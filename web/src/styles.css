@@ -1,18 +1,18 @@
 /* Sonus: Spotify's layout in the CreeperUX language. Everything is built on the kit's tokens (--cx-*), so both
-   themes, both densities, forced colours and reduced motion keep working; the app adds a few of its own (--cm-*). */
+   themes, both densities, forced colours and reduced motion keep working. The specification's values (docs/experience/
+   README.md, section 10) come from values.css (--sonus-*, generated); what only this client has is --cm-*. */
 
 html, body { margin: 0; height: 100%; }
 body { background: #040607; }
 #app { height: 100dvh; }
 
-.cm { --cm-bg: #040607; --cm-radius: 8px; --cm-raise: #20272c; --cm-raise-hi: #2a3338; --cm-hover: rgba(239, 235, 229, .07); --cm-tint: #3a4148; --cm-tint-deep: #1a1d20; --cm-mix: 66%; --cm-hero-text: #fff; --cm-hero-muted: rgba(255, 255, 255, .78); }
-.cm[data-theme="light"] { --cm-bg: #dad4ca; --cm-raise: #ece7df; --cm-raise-hi: #e3ddd3; --cm-hover: rgba(5, 6, 7, .06); --cm-mix: 30%; --cm-hero-text: #111416; --cm-hero-muted: rgba(17, 20, 22, .84); }
-@media (prefers-color-scheme: light) { .cm:not([data-theme]) { --cm-bg: #dad4ca; --cm-raise: #ece7df; --cm-raise-hi: #e3ddd3; --cm-hover: rgba(5, 6, 7, .06); --cm-mix: 30%; --cm-hero-text: #111416; --cm-hero-muted: rgba(17, 20, 22, .84); } }
+.cm { --cm-bg: var(--sonus-window); --cm-radius: var(--sonus-corner-panel); --cm-raise: var(--sonus-raised); --cm-raise-hi: var(--sonus-raised-hi); --cm-hover: var(--sonus-hover); --cm-tint: var(--sonus-tint-neutral); --cm-tint-deep: #1d2124; --cm-mix: var(--sonus-tint-top-mix); --cm-hero-text: #fff; --cm-hero-muted: rgba(255, 255, 255, .78); }
+.cm[data-theme="light"] { --cm-hero-text: #111416; --cm-hero-muted: rgba(17, 20, 22, .84); }
+@media (prefers-color-scheme: light) { .cm:not([data-theme]) { --cm-hero-text: #111416; --cm-hero-muted: rgba(17, 20, 22, .84); } }
 body:has(.cm[data-theme="light"]) { background: #dad4ca; }
 @media (prefers-color-scheme: light) { body:has(.cm:not([data-theme])) { background: #dad4ca; } }
 /* the bars sit on the darker page colour, not on a panel: their secondary text needs more weight in the light theme */
-.cm[data-theme="light"] :is(.ui-ws-top, .ui-ws-bottom) { --cx-muted: #43484b; --cx-quiet: #4b5053; }
-@media (prefers-color-scheme: light) { .cm:not([data-theme]) :is(.ui-ws-top, .ui-ws-bottom) { --cx-muted: #43484b; --cx-quiet: #4b5053; } }
+.cm :is(.ui-ws-top, .ui-ws-bottom) { --cx-muted: var(--sonus-muted-on-window); --cx-quiet: var(--sonus-quiet-on-window); }
 
 /* ---------------------------------------------------------------- the workspace as floating panels */
 .cm .ui-ws { background: var(--cm-bg); }
@@ -86,7 +86,7 @@ body:has(.cm[data-theme="light"]) { background: #dad4ca; }
 .cm-lib-find .ui-input:focus-within { background: var(--cm-raise); }
 .cm-lib-tools .cm-sort { flex: none; color: var(--cx-muted); }
 .cm-lib-list { display: flex; flex-direction: column; padding: 0 8px 12px; }
-.cm-lib .ui-mcard[data-layout="row"] { padding: 8px; gap: 12px; border-radius: 6px; }
+.cm-lib .ui-mcard[data-layout="row"] { box-sizing: border-box; min-height: var(--sonus-size-library-row); padding: 6px 8px; gap: 12px; border-radius: var(--sonus-corner-row); }
 .cm-lib .ui-mcard[data-layout="row"] .ui-mcard-art { width: 3rem; }
 .cm-lib .ui-mcard-title { font-weight: 500; }
 .cm-lib-more { margin: 8px; color: var(--cx-muted); font-size: var(--cx-fs-sm); }
@@ -132,8 +132,8 @@ body:has(.cm[data-theme="light"]) { background: #dad4ca; }
 .cm-play:focus-visible { outline: 2px solid var(--cx-text); outline-offset: 3px; }
 @media (forced-colors: active) { .cm-play { border: 2px solid ButtonText; } }
 
-.cm-h2 { margin: 28px 0 12px; font: 700 var(--cx-text-2xl)/1.2 var(--cx-font-display); letter-spacing: -.005em; }
-.cm-pad { padding: 16px 24px 32px; }
+.cm-h2 { margin: 28px 0 12px; font: 700 var(--sonus-font-size-section)/1.2 var(--cx-font-display); letter-spacing: -.005em; }
+.cm-pad { padding: 16px var(--sonus-space-page-edge) 32px; }
 .cm-textbtn { all: unset; margin: 8px 0 0 16px; color: var(--cx-muted); font: 700 var(--cx-fs-sm)/1 var(--cx-font-sans); cursor: pointer; min-height: var(--cx-hit); display: inline-flex; align-items: center; }
 .cm-textbtn:hover { color: var(--cx-text); }
 .cm-textbtn:focus-visible { outline: 2px solid var(--cx-focus); outline-offset: 2px; border-radius: 3px; }
@@ -142,17 +142,17 @@ body:has(.cm[data-theme="light"]) { background: #dad4ca; }
 
 /* ---------------------------------------------------------------- views: the tinted page */
 .cm-view { position: relative; min-height: 100%; isolation: isolate; }
-.cm-tinted::before { content: ""; position: absolute; z-index: -1; inset: 0 0 auto; height: 420px; background: linear-gradient(color-mix(in srgb, var(--cm-tint) calc(var(--cm-mix) * .7), var(--cx-panel)), var(--cx-panel)); transition: background .6s; pointer-events: none; }
+.cm-tinted::before { content: ""; position: absolute; z-index: -1; inset: 0 0 auto; height: var(--sonus-tint-height); background: linear-gradient(color-mix(in srgb, var(--cm-tint) var(--cm-mix), var(--cx-panel)), color-mix(in srgb, var(--cm-tint-deep) var(--sonus-tint-middle-mix), var(--cx-panel)) var(--sonus-tint-middle), var(--cx-panel)); transition: background var(--sonus-motion-tint); pointer-events: none; }
 
 /* header */
-.cm-hero { display: flex; align-items: flex-end; gap: 24px; padding: 72px 24px 24px; background: linear-gradient(color-mix(in srgb, var(--cm-tint) var(--cm-mix), var(--cx-panel)), color-mix(in srgb, var(--cm-tint-deep) var(--cm-mix), var(--cx-panel))); color: var(--cm-hero-text); }
-.cm-hero-art { flex: none; width: clamp(128px, 18vw, 232px); box-shadow: 0 8px 40px rgba(0, 0, 0, .5); border-radius: 6px; }
+.cm-hero { display: flex; align-items: flex-end; gap: 24px; padding: 72px var(--sonus-space-page-edge) 24px; color: var(--cm-hero-text); }
+.cm-hero-art { flex: none; width: var(--sonus-size-page-cover); box-shadow: 0 8px 40px rgba(0, 0, 0, .5); border-radius: var(--sonus-corner-panel); }
 .cm-hero[data-round] .cm-hero-art { border-radius: 50%; }
 .cm-hero-text { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .cm-hero-kind { font: 600 var(--cx-fs-sm)/1.2 var(--cx-font-sans); }
-.cm-hero-title { margin: 0; font: 700 clamp(2.25rem, 1rem + 4.6vw, 5.5rem)/1.04 var(--cx-font-display); letter-spacing: -.02em; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; padding-block: .04em .08em; }
-.cm-hero-title[data-len="mid"] { font-size: clamp(2rem, .8rem + 3.6vw, 4.25rem); }
-.cm-hero-title[data-len="long"] { font-size: clamp(1.75rem, .8rem + 2.4vw, 3rem); }
+.cm-hero-title { margin: 0; font: 700 var(--sonus-font-size-hero)/1.04 var(--cx-font-display); letter-spacing: -.02em; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; padding-block: .04em .08em; }
+.cm-hero-title[data-len="mid"] { font-size: calc(var(--sonus-font-size-hero) * .85); } /* (long ones step down, to stay on three lines) */
+.cm-hero-title[data-len="long"] { font-size: calc(var(--sonus-font-size-hero) * .65); }
 .cm-hero-desc { margin: 0; color: var(--cm-hero-muted); font-size: var(--cx-text-md); }
 .cm-hero-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin: 0; color: var(--cm-hero-muted); font-size: var(--cx-text-md); }
 .cm-hero-meta .cm-dot { opacity: .8; }
@@ -169,7 +169,7 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 .cm-badge[data-accent] { border-color: var(--cx-accent); background: var(--cx-accent); color: var(--cx-on-accent); opacity: 1; }
 
 /* the body under the header: a darker continuation of the colour */
-.cm-body { position: relative; padding: 0 24px 40px; background: linear-gradient(color-mix(in srgb, var(--cm-tint-deep) calc(var(--cm-mix) * .7), var(--cx-panel)), var(--cx-panel) 232px); }
+.cm-body { position: relative; padding: 0 var(--sonus-space-page-edge) 40px; }
 .cm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; padding: 24px 0; }
 .cm-actions .ui-button.cm-action-icon { width: 3rem; height: 3rem; border-radius: 50%; color: var(--cx-muted); }
 .cm-actions .ui-button.cm-action-icon .ui-icon { width: 1.75rem; height: 1.75rem; }
@@ -189,7 +189,7 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 .cm-view .ui-tracklist .ui-table-wrap { border: 0; background: transparent; }
 .cm-view .ui-tracklist .ui-table { background: transparent; }
 .cm-view .ui-tracklist .ui-tr-head { position: sticky; top: 64px; z-index: 4; background: var(--cx-panel); } /* under the sticky title bar */
-.cm-view .ui-tracklist .ui-tr:not(.ui-tr-head, .ui-tr-group) { border-radius: 4px; }
+.cm-view .ui-tracklist .ui-tr:not(.ui-tr-head, .ui-tr-group) { border-radius: var(--sonus-corner-row); }
 .cm-headless .ui-tr-head { display: none !important; }
 /* selection checkboxes appear on hover and focus, and stay while anything is selected (the column keeps its place) */
 .cm-view:not([data-editing]) .ui-tracklist:not(:has(.ui-table-check:checked)) .ui-tr:not(:hover, :focus-within) .ui-td-select input { opacity: 0; } /* editing a playlist: every box shows */
@@ -198,10 +198,10 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 
 /* ---------------------------------------------------------------- home */
 .cm-home-top { position: sticky; top: 0; z-index: 4; padding: 16px 24px 8px; }
-.cm-greeting { margin: 8px 0 20px; font: 700 clamp(1.5rem, 1rem + 1.4vw, 2rem)/1.2 var(--cx-font-display); }
+.cm-greeting { margin: 8px 0 20px; font: 700 var(--sonus-font-size-page-title)/1.2 var(--cx-font-display); }
 .cm-quick { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap: 8px; margin-bottom: 12px; }
-.cm-quick-item { position: relative; display: flex; align-items: center; min-width: 0; border-radius: 6px; background: color-mix(in srgb, var(--cx-text) 9%, transparent); overflow: hidden; transition: background var(--cx-motion-control); }
-.cm-quick-item:hover, .cm-quick-item:focus-within { background: color-mix(in srgb, var(--cx-text) 17%, transparent); }
+.cm-quick-item { position: relative; display: flex; align-items: center; min-width: 0; border-radius: var(--sonus-corner-row); background: var(--sonus-tile); overflow: hidden; transition: background var(--cx-motion-control); }
+.cm-quick-item:hover, .cm-quick-item:focus-within { background: var(--sonus-tile-hover); }
 .cm-quick-link { flex: 1; display: flex; align-items: center; gap: 12px; min-width: 0; height: 64px; padding-inline-end: 60px; color: var(--cx-text); text-decoration: none; font: 700 var(--cx-fs)/1.25 var(--cx-font-sans); }
 .cm-quick-link::after { content: ""; position: absolute; inset: 0; }
 .cm-quick-link:focus-visible { outline: none; }
@@ -220,14 +220,17 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 .cm-shelf-head a:hover { text-decoration: underline; }
 .cm-shelf-head a:focus-visible { outline: 2px solid var(--cx-focus); outline-offset: 2px; border-radius: 3px; }
 .cm-showall { color: var(--cx-muted); font: 700 var(--cx-fs-sm)/1 var(--cx-font-sans); text-decoration: none; white-space: nowrap; }
-.cm-shelf-row { display: grid; grid-template-columns: repeat(var(--cm-cols, 5), minmax(0, 1fr)); gap: 0 20px; margin-inline: -10px; }
-.cm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 0 20px; margin-inline: -10px; }
-.cm-view .ui-mcard[data-layout="tile"] { padding: 10px; border-radius: 8px; }
+/* a card's box reaches past its cover by --cm-card-pad on each side; the covers are the specification's gap apart */
+.cm { --cm-card-pad: 10px; --cm-card-gap: calc(var(--sonus-space-card-gap) - 2 * var(--cm-card-pad)); }
+.cm-shelf-row { display: grid; grid-template-columns: repeat(var(--cm-cols, 5), minmax(0, 1fr)); gap: 0 var(--cm-card-gap); margin-inline: calc(-1 * var(--cm-card-pad)); }
+.cm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(calc(var(--sonus-size-card) + 2 * var(--cm-card-pad)), 1fr)); gap: 0 var(--cm-card-gap); margin-inline: calc(-1 * var(--cm-card-pad)); }
+.cm-view .ui-mcard[data-layout="tile"] { padding: var(--cm-card-pad); border-radius: var(--sonus-corner-panel); }
+.cm-view .ui-mcard[data-layout="tile"] .ui-mcard-art .ui-image:not([data-shape="circle"]) { border-radius: var(--sonus-corner-panel); }
 .cm-view .ui-mcard[data-layout="tile"] .ui-mcard-art .ui-image { box-shadow: 0 8px 24px rgba(0, 0, 0, .35); }
 .cm-view .ui-mcard[data-layout="tile"] .ui-mcard-play { background: var(--cx-accent); border-color: var(--cx-accent); color: var(--cx-on-accent); }
 .cm-view .ui-mcard[data-layout="tile"] .ui-mcard-play .ui-icon { fill: currentColor; }
 .cm-view .ui-mcard[data-layout="tile"][data-current] { box-shadow: none; }
-.cm-view .ui-vgrid-wrap { margin-inline: -10px; }
+.cm-view .ui-vgrid-wrap { margin-inline: calc(-1 * var(--cm-card-pad)); }
 
 /* ---------------------------------------------------------------- artist */
 .cm-banner { position: absolute; z-index: -1; inset: 0 0 auto; height: 380px; overflow: hidden; }
@@ -274,7 +277,7 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 .cm-lyrics-box { flex: 1; min-height: 0; padding: 0 28px 16px; }
 .cm-lyrics-page .ui-lyrics { height: 100%; }
 .cm-lyrics-page, .cm-card-tinted { --cx-text: var(--cm-hero-text); --cx-muted: var(--cm-hero-muted); --cx-quiet: var(--cm-hero-muted); --cx-hover: color-mix(in srgb, var(--cm-hero-text) 10%, transparent); }
-.cm-lyrics-page .ui-lyrics-line { font: 700 clamp(1.5rem, 1rem + 1.5vw, 2.25rem)/1.35 var(--cx-font-sans); padding-block: 6px; }
+.cm-lyrics-page .ui-lyrics-line { font: 700 var(--sonus-font-size-lyrics)/1.35 var(--cx-font-sans); padding-block: 6px; }
 .cm-lyrics-page .ui-lyrics[data-synced] .ui-lyrics-item:not([data-active]) .ui-lyrics-line { color: color-mix(in srgb, var(--cm-hero-text) 66%, transparent); } /* large text: 3:1 is enough, the sung line is full contrast */
 .cm-lyrics-page button.ui-lyrics-line:hover { color: var(--cm-hero-text) !important; }
 
@@ -316,14 +319,14 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 .cm-props-head > span { color: var(--cx-muted); }
 
 /* ---------------------------------------------------------------- playback bar */
-.cm-bar.ui-pb { min-height: 76px; padding: 8px 16px 10px; }
+.cm-bar.ui-pb { min-height: var(--sonus-size-playback-bar); padding: 8px 16px 10px; }
 .cm-bar .ui-pb-art { width: 3.5rem; }
-.cm-bar .ui-pb-art .ui-image { border-radius: 4px; }
-.cm-bar .ui-button.ui-pb-play { background: var(--cx-text); border-color: var(--cx-text); color: var(--cx-panel); }
+.cm-bar .ui-pb-art .ui-image { border-radius: var(--sonus-corner-small-cover); }
+.cm-bar .ui-button.ui-pb-play { background: var(--sonus-play); border-color: var(--sonus-play); color: var(--sonus-on-play); }
 .cm-bar .ui-button.ui-pb-play .ui-icon { fill: currentColor; }
 .cm-bar .ui-button.ui-pb-play:hover { scale: 1.06; }
-.cm-bar .ui-seek .ui-slider-fill { background: var(--cx-text); }
-.cm-bar .ui-seek .ui-slider:is(:hover, [data-dragging]) .ui-slider-fill { background: var(--cx-accent-mark); }
+.cm-bar .ui-seek .ui-slider-fill { background: var(--sonus-progress); }
+.cm-bar .ui-seek .ui-slider:is(:hover, [data-dragging]) .ui-slider-fill { background: var(--sonus-progress-active); }
 .cm-output { display: inline-flex; }
 .cm-quality-badge { display: inline-flex; align-items: center; align-self: flex-start; max-width: 100%; margin-top: 2px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--cx-line); background: var(--cm-hover); color: var(--cx-muted); font: 600 .6875rem/1.35 var(--cx-font-sans); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cm-quality-badge[data-lossless] { border-color: var(--cx-accent-text); color: var(--cx-accent-text); }
@@ -357,7 +360,7 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 /* ---------------------------------------------------------------- narrow */
 @container (max-width: 640px) {
   .cm-hero { flex-direction: column; align-items: flex-start; padding: 56px 16px 20px; }
-  .cm-hero-art { width: min(60%, 200px); align-self: center; }
+  .cm-hero-art { width: min(80%, var(--sonus-size-page-cover)); align-self: center; }
   .cm-body, .cm-pad { padding-inline: 16px; }
   .cm-home-top { padding-inline: 16px; }
   .cm-actions-end { width: 100%; margin: 0; }
@@ -527,7 +530,7 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 .cm-libpage-count { color: var(--cx-muted); font-size: var(--cx-fs-sm); }
 
 /* ---------------------------------------------------------------- Now playing as a page */
-.cm-now { height: 100%; background: linear-gradient(color-mix(in srgb, var(--cm-tint) var(--cm-mix), var(--cx-panel)), color-mix(in srgb, var(--cm-tint-deep) var(--cm-mix), var(--cx-panel))); color: var(--cm-hero-text); transition: background .6s;
+.cm-now { height: 100%; background: linear-gradient(color-mix(in srgb, var(--cm-tint) var(--cm-mix), var(--cx-panel)), color-mix(in srgb, var(--cm-tint-deep) var(--cm-mix), var(--cx-panel))); color: var(--cm-hero-text); transition: background var(--sonus-motion-tint);
   --cx-text: var(--cm-hero-text); --cx-muted: var(--cm-hero-muted); --cx-quiet: var(--cm-hero-muted); --cx-hover: color-mix(in srgb, var(--cm-hero-text) 10%, transparent); }
 .cm-now-empty { display: grid; place-items: center; height: 100%; }
 .cm-now-stage { box-sizing: border-box; display: grid; grid-template-columns: minmax(0, 26rem) minmax(0, 1fr); gap: 40px; height: 100%; max-width: 76rem; margin: 0 auto; padding: 32px 40px; }
@@ -691,3 +694,15 @@ button.cm-bar-where { width: 100%; box-sizing: border-box; }
 .cm .ui-ws-start:not([hidden], [data-floating]) + .ui-ws-sep[hidden] + .ui-ws-main { margin-inline-start: 8px; }
 .cm-dev-help { margin: 0; padding: 8px 10px 0; border-top: 1px solid var(--cx-line); color: var(--cx-muted); font-size: var(--cx-fs-sm); }
 .cm-start-out { display: flex; margin: 12px auto 0; }
+
+/* ---------------------------------------------------------------- rows of songs, in the specification's sizes */
+.cm .ui-tracklist .ui-tr:not(.ui-tr-group, .ui-tr-head) { min-height: var(--sonus-size-song-row); }
+.cm .ui-queue .ui-tracklist .ui-tr:not(.ui-tr-group, .ui-tr-head) { min-height: var(--sonus-size-queue-row); }
+.cm .ui-tracklist .ui-track-art { width: var(--sonus-size-song-cover); height: var(--sonus-size-song-cover); border-radius: var(--sonus-corner-small-cover); }
+.cm .ui-queue .ui-track-art { width: 2.25rem; height: 2.25rem; }
+.cm .ui-track-name { font-size: var(--sonus-font-size-song-title); }
+.cm .ui-track-sub, .cm .ui-tracklist .ui-td:is([data-col="album"], [data-col="added"]) { font-size: var(--sonus-font-size-secondary); }
+.cm .ui-tracklist .ui-td[data-col="duration"], .cm .ui-track-num { font-size: var(--sonus-font-size-figures); font-variant-numeric: tabular-nums; }
+/* what is under the pointer lets the page's colour through */
+.cm :is(.ui-tracklist, .cm-lib) { --cx-hover: var(--sonus-hover); }
+@media (max-width: 599px) { .cm { --cm-card-pad: 6px; } }
