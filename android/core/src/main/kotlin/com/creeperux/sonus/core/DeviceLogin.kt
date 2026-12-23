@@ -78,7 +78,7 @@ object DeviceLogin {
                     }
                     val body = J.obj(Json.parseToJsonElement(res.body.string()), "subsonic-response")
                     if (body == null) {
-                        last = ServerUnreachableException("$candidate 不像是 Navidrome。")
+                        last = ServerUnreachableException("$candidate 不像是音乐服务器。")
                         return@use
                     }
                     val server = Redirects.movedBase(request.url, res.request.url, "/rest/getOpenSubsonicExtensions.view") ?: candidate

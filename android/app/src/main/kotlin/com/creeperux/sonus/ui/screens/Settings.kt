@@ -103,7 +103,7 @@ fun SettingsScreen() {
                 }
             }
             Text(
-                "自动：Wi-Fi 下默认无损，移动网络下默认高（Opus 160）；两项均选“无损”即为强制无损。仅在“自动”且缓冲较慢时临时降一档，切网络后下一首生效。",
+                "自动：Wi-Fi 下从无损开始，移动网络下从“高”开始；缓冲太慢时下一首降一档（Wi-Fi 下最多三档，移动网络下一档），连续两首顺畅再升回来。改动从下一首起生效。",
                 style = Sonus.type.bodySmall,
                 color = c.textMuted,
             )
@@ -130,7 +130,7 @@ fun SettingsScreen() {
                 Wrap {
                     listOf(
                         ReplayGainMode.Album to "按专辑",
-                        ReplayGainMode.Track to "按音轨",
+                        ReplayGainMode.Track to "按歌曲",
                         ReplayGainMode.Off to "不使用",
                     ).forEach { (m, label) ->
                         Chip(label, replayGain == m, { replayGain = m; player.replayGain = m }, Modifier.testTag("replay-gain-${m.name}"))
@@ -138,14 +138,14 @@ fun SettingsScreen() {
                 }
             }
             Text(
-                "按曲库响度统一不同专辑的音量（安静 −18 / 正常 −14 / 大声 −11 LUFS），带防削波峰值保护；开启音量均衡后接管回放增益，关闭时恢复使用回放增益设置。",
+                "按响度统一不同专辑的音量（安静 −18 / 正常 −14 / 大声 −11 LUFS），带防削波峰值保护；开启音量均衡后接管回放增益，关闭时恢复使用回放增益设置。",
                 style = Sonus.type.bodySmall,
                 color = c.textMuted,
             )
         }
 
-        Group("显示") {
-            Label("外观")
+        Group("外观") {
+            Label("主题")
             Wrap {
                 listOf(ThemeMode.System to "跟随系统", ThemeMode.Dark to "深色", ThemeMode.Light to "浅色").forEach { (m, label) ->
                     Chip(label, theme == m, { graph.setTheme(m) })
@@ -165,9 +165,8 @@ fun SettingsScreen() {
             val login = session.client.login
             Fact("服务器", login.server)
             Fact("用户", login.user.ifEmpty { "—" })
+            Fact("这台设备", graph.deviceName)
             Fact("登录方式", if (login.isApiKey) "在浏览器中登录（本设备专用的密钥）" else "用户名和密码（只保存登录凭证）")
-            Fact("服务器版本", server.version)
-            Fact("这台设备", graph.clientName)
             val link = rememberLink()
             Fact("多设备同步", if (link == null) "服务器不支持（Sonus Connect v2）" else if (link.isConnected) "已开启：所有设备共享一个播放会话" else "已开启，正在连接…")
             SignOutButton(graph::signOut, Modifier.testTag("sign-out"), icon = "user")
@@ -193,6 +192,7 @@ fun SettingsScreen() {
 
         Group("关于") {
             Fact("版本", BuildConfigInfo.versionName(context))
+            Fact("服务器", server.version)
             Text("Sonus 是 CreeperUX 的音乐播放器，播放你自己服务器上的音乐。标题字体 Chakra Petch 依 SIL Open Font License 1.1 授权。", style = Sonus.type.bodySmall, color = c.textMuted)
         }
         Spacer(Modifier.height(24.dp))

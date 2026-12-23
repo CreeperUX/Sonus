@@ -39,6 +39,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -109,14 +111,14 @@ fun Hero(
             }
             Spacer(Modifier.height(20.dp))
             Text(kind, style = Sonus.type.caption.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold), color = c.text)
-            Text(title, style = Sonus.type.pageTitle, color = c.text, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("page-title"))
+            Text(title, style = Sonus.type.pageTitle, color = c.text, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() }.testTag("page-title"))
         } else {
             Row(verticalAlignment = Alignment.Bottom) {
                 Box(Modifier.shadow(24.dp, artShape)) { art(200.dp, artShape) }
                 Spacer(Modifier.width(24.dp))
                 Column(Modifier.weight(1f)) {
                     Text(kind, style = Sonus.type.bodySmall.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold), color = c.text)
-                    Text(title, style = Sonus.type.hero, color = c.text, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("page-title"))
+                    Text(title, style = Sonus.type.hero, color = c.text, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() }.testTag("page-title"))
                 }
             }
         }

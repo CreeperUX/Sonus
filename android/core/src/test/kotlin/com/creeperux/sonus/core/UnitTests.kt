@@ -151,7 +151,7 @@ class ClientTests {
         server.enqueue(MockResponse.Builder().code(200).body("<html>hello</html>").build())
         val e = runCatching { SubsonicClient.signIn(base(), "demo", "x", "Sonus", http) }.exceptionOrNull()
         assertThat(e).isInstanceOf(ServerUnreachableException::class.java)
-        assertThat(e!!.message).contains("不像是 Navidrome")
+        assertThat(e!!.message).contains("不像是音乐服务器")
     }
 
     @Test
@@ -825,6 +825,12 @@ class FormatTests {
         assertThat(Formats.duration(Double.NaN)).isEqualTo("0:00")
         assertThat(Formats.longDuration(4800.0)).isEqualTo("约 1 小时 20 分钟")
         assertThat(Formats.longDuration(10.0)).isEqualTo("约 1 分钟")
+    }
+
+    @Test
+    fun thePlaybackOrdersHaveTheirNamesInOrder() {
+        assertThat(PlaybackOrder.entries.map(Formats::order))
+            .containsExactly("按顺序", "列表循环", "单曲循环", "随机（按歌曲）", "随机（按专辑）", "随机（按文件夹）", "每次随便抽一首").inOrder()
     }
 
     @Test

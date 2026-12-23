@@ -116,7 +116,8 @@ class LibrarySnapshot(val tracks: List<Track>, val albums: List<Album>, val arti
     }
 }
 
-enum class PlaybackOrder { Default, RepeatPlaylist, RepeatTrack, Random, ShuffleTracks, ShuffleAlbums, ShuffleFolders }
+/** In the order the settings show them (rule T3). */
+enum class PlaybackOrder { Default, RepeatPlaylist, RepeatTrack, ShuffleTracks, ShuffleAlbums, ShuffleFolders, Random }
 
 enum class ReplayGainMode { Album, Track, Off }
 
@@ -129,6 +130,7 @@ data class LyricLine(val time: Double?, val text: String)
 /** The queue another device (or this one, last time) saved on the server. */
 data class RemoteQueue(val trackIds: List<String>, val current: String, val position: Double, val changed: Long, val changedBy: String)
 
+/** [name]: what the server is; [version]: as it says itself. */
 data class ServerInfo(val name: String, val version: String, val apiVersion: String, val openSubsonic: Boolean)
 
 data class ArtistInfo(val biography: String, val url: String?)

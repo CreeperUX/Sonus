@@ -148,7 +148,7 @@ class RedirectTest {
         assertThat(state).isEqualTo(DeviceLoginState.Approved)
         assertThat(login!!.server).isEqualTo(base)
         val c = SubsonicClient(login, "Sonus (Test)", http)
-        assertThat(c.connect().name).isEqualTo("Navidrome")
+        assertThat(c.connect().name).isEqualTo("Sonus")
         // given back through the redirecting address too (a POST): the key stops working
         assertThat(DeviceLogin.revoke(login.copy(server = redirecting), http)).isTrue()
         val e = runCatching { c.connect() }.exceptionOrNull()

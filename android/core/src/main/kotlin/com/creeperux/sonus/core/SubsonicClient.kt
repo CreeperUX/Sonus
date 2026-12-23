@@ -32,7 +32,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
- * A client for Navidrome or any server speaking the Subsonic API with the OpenSubsonic extensions
+ * A client for a Sonus server, Navidrome or any other speaking the Subsonic API with the OpenSubsonic extensions
  * (subsonic.org/pages/api.jsp, opensubsonic.netlify.app), as the Windows app's SubsonicClient: token or API key
  * authentication; JSON answers; writes are POSTed as forms when the server reads them. Answers are parsed off the main
  * thread (OkHttp's threads); every function is safe to call from any coroutine.
@@ -164,8 +164,10 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
             // plain Subsonic
         }
         val type = J.str(r, "type").orEmpty()
-        val name = if (type == "navidrome") "Navidrome" else if (type.isNotEmpty()) type.replaceFirstChar { it.uppercase() } else "Subsonic"
-        return ServerInfo(name, "$name ${J.str(r, "serverVersion").orEmpty()}".trim(), J.str(r, "version") ?: API_VERSION, J.bool(r, "openSubsonic"))
+        val kind = if (type == "navidrome") "Navidrome" else if (type.isNotEmpty()) type.replaceFirstChar { it.uppercase() } else "Subsonic"
+        // a Sonus server calls itself what older clients know; what only it has tells it apart
+        val name = if (extensions.any { it.startsWith("sonus") }) "Sonus" else kind
+        return ServerInfo(name, "$kind ${J.str(r, "serverVersion").orEmpty()}".trim(), J.str(r, "version") ?: API_VERSION, J.bool(r, "openSubsonic"))
     }
 
     /**
@@ -513,7 +515,7 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
             } catch (e: ServerUnreachableException) {
                 throw ServerUnreachableException("连不上 $baseUrl。检查地址和网络；服务器在外网时需要 HTTPS。", e.cause ?: e)
             } catch (_: NotSubsonicException) {
-                throw ServerUnreachableException("$baseUrl 不像是 Navidrome（没有 Subsonic API 的回应）。")
+                throw ServerUnreachableException("$baseUrl 不像是音乐服务器（没有 Subsonic API 的回应）。")
             }
             return client.login // at the address the server answered at, when it redirected
         }

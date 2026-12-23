@@ -39,6 +39,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -187,7 +190,7 @@ fun SignInScreen(graph: AppGraph, message: String?) {
             Field("密码", password, { password = it; error = null }, "password", KeyboardType.Password, secret = true, onDone = ::signIn)
             if (error != null) {
                 Spacer(Modifier.height(12.dp))
-                Text(error.orEmpty(), style = Sonus.type.bodySmall, color = c.bad, modifier = Modifier.testTag("signin-error"))
+                Text(error.orEmpty(), style = Sonus.type.bodySmall, color = c.bad, modifier = Modifier.testTag("signin-error").semantics { liveRegion = LiveRegionMode.Assertive })
             }
             Spacer(Modifier.height(24.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {

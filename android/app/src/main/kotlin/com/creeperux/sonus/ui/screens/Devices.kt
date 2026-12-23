@@ -118,7 +118,7 @@ fun DevicesButton(light: Boolean = false, size: androidx.compose.ui.unit.Dp = 44
     var open by remember { mutableStateOf(false) }
     val elsewhere = link.session.activeDevice?.let { it != link.id } == true
     RoundButton(
-        "computer", "选择播放设备", { open = true }, Modifier.testTag("devices"), size = size,
+        "computer", "连接到设备", { open = true }, Modifier.testTag("devices"), size = size,
         on = elsewhere, tint = if (elsewhere) Sonus.colors.accent else if (light) Color.White else null,
     )
     if (open) DevicesSheet(link) { open = false }

@@ -639,7 +639,7 @@ private fun MiniTrackRow(
                 WhereLine()
             } else {
                 Text(
-                    if (isCurrent && state.status == PlayerStatus.Error) state.error.orEmpty() else track?.artist ?: "随机播放",
+                    if (isCurrent && state.status == PlayerStatus.Error) state.error.orEmpty() else track?.artist ?: "随便抽一首",
                     style = Sonus.type.caption,
                     color = if (isCurrent && state.status == PlayerStatus.Error) c.bad else c.textMuted,
                     maxLines = 1,
