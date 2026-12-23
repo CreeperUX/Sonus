@@ -31,7 +31,7 @@ export function openSession(o) {
     ws = sock;
     sock.onopen = () => {
       const v = o.volume();
-      sock.send(JSON.stringify(hello({ deviceId: o.deviceId, name: o.name, kind: o.kind ?? 'web', canPlay: true, client: o.client, volume: v.volume, muted: v.muted, resume: o.resume(state) ?? undefined })));
+      sock.send(JSON.stringify(hello({ deviceId: o.deviceId, name: o.name, kind: o.kind ?? 'web', canPlay: true, client: o.client, volume: v.volume, muted: v.muted, can: ['marks'], resume: o.resume(state) ?? undefined })));
     };
     sock.onmessage = e => {
       let msg; try { msg = JSON.parse(e.data); } catch { return; }

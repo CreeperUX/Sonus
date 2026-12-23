@@ -97,6 +97,7 @@
  * @property {boolean} stopAfterCurrent
  * @property {'track' | 'album' | 'off'} replayGain
  * @property {{ kind: string, id: string, label: string } | null} context
+ * @property {number | null} [at]      Where in the context the song stands, when that is known (a list may hold it twice).
  * @property {string} output          The output device id.
  * @property {{ playing: boolean, id: string, name: string } | null} [where]   With Sonus Connect: another device plays the
  *   session now (playing: true), or none does and this one played it last (false); null while this browser plays it.
@@ -125,12 +126,13 @@
  *   | { type: 'position', position: number }
  *   | { type: 'queue', queue: QueueEntry[] }
  *   | { type: 'playlists', playlists: Playlist[] }
- *   | { type: 'track', track: Track }
+ *   | { type: 'tracks', tracks: Track[] }
  *   | { type: 'outputs', outputs: Output[] }
  *   | { type: 'connection', status: 'online' | 'offline' | 'connecting' }
  *   | { type: 'library', library: { tracks: Track[], albums: Album[], artists: Artist[] }, changed: boolean }
  *   | { type: 'error', message: string, retry?: () => void }} AdapterEvent
- * 'position' arrives about four times a second while playing and changes nothing else. 'library' replaces the whole
+ * 'position' arrives about four times a second while playing and changes nothing else. 'tracks': likes or plays of these
+ * songs changed, here or on another device. 'library' replaces the whole
  * library (a real one changes while the app runs); `changed` says the set of tracks changed, not only their details.
  */
 
@@ -144,7 +146,7 @@
  * @property {() => Output[]} outputs
  * @property {(listener: (event: AdapterEvent) => void) => () => void} subscribe
  *
- * @property {(o: { context: PlayContext, trackId?: string, shuffle?: boolean }) => Promise<void>} play
+ * @property {(o: { context: PlayContext, trackId?: string, index?: number, shuffle?: boolean }) => Promise<void>} play   `index`: where in the context's trackIds the song to start with stands.
  * @property {() => Promise<void>} pause
  * @property {() => Promise<void>} resume
  * @property {() => Promise<void>} next
@@ -167,8 +169,8 @@
  * @property {(id: string, name: string) => Promise<void>} playlistRename
  * @property {(id: string) => Promise<void>} playlistDelete
  * @property {(id: string, trackIds: string[]) => Promise<void>} playlistAdd
- * @property {(id: string, trackIds: string[], move?: { keys: string[], before: string | null }) => Promise<void>} playlistReorder   The full new order, and the move that made it (keys now sit before `before`; null: at the end). Without `move`, an adapter restores what it can (Undo).
- * @property {(id: string, trackIds: string[]) => Promise<void>} playlistRemove
+ * @property {(id: string, from: number[], before: number | null) => Promise<void>} playlistMove   The songs at these places now stand before the one at `before` (null: at the end).
+ * @property {(id: string, trackIds: string[], o?: { at?: number[] }) => Promise<(() => Promise<void>) | undefined>} playlistRemove   `at`: their places in the playlist (one of two copies). Resolves with what takes it back.
  *
  * @property {(albumId: string, signal?: AbortSignal) => Promise<string | null>} artwork   A URL, or null for none.
  * @property {(trackId: string, signal?: AbortSignal) => Promise<Array<{ time?: number, text: string }> | null>} lyrics
@@ -217,7 +219,7 @@
 
 const REQUIRED = ['connect', 'library', 'playlists', 'player', 'queue', 'outputs', 'subscribe', 'play', 'pause', 'resume', 'next', 'previous', 'seek', 'setVolume', 'setMuted', 'setOrder',
   'setStopAfterCurrent', 'setReplayGain', 'setOutput', 'queueAdd', 'queueMove', 'queueRemove', 'queueClear', 'setLiked', 'playlistCreate', 'playlistRename', 'playlistDelete', 'playlistAdd',
-  'playlistReorder', 'playlistRemove', 'artwork', 'lyrics', 'search'];
+  'playlistMove', 'playlistRemove', 'artwork', 'lyrics', 'search'];
 
 /** Throws when an adapter lacks part of the contract, naming what is missing. */
 export function assertAdapter(adapter) {

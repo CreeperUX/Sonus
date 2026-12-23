@@ -1,0 +1,364 @@
+{
+  "about": {
+    "what": "The rules of the standard experience (README.md beside this file) that can be worked out without a user interface, as data: every client runs all of it against its own code. How to use it and how to add to it: behaviour-vectors.md.",
+    "sections": "Each section names its rule and says what its fields are. A case's name is its own within the section: a client's test lists the cases it is known to get wrong by \"section/name\".",
+    "times": "Lengths and positions in ms where the field ends in Ms, else in seconds.",
+    "null": "null is \"not known\"."
+  },
+  "sections": {
+    "played": {
+      "rule": "T10",
+      "what": "Whether a play counts by now: the song is lengthMs long, heardMs of it really sounded (what was jumped over did not), and it is at positionMs. Without jumps the two are the same.",
+      "cases": [
+        { "name": "half of a song", "lengthMs": 200000, "heardMs": 100000, "positionMs": 100000, "counts": true },
+        { "name": "a moment short of half", "lengthMs": 200000, "heardMs": 99999, "positionMs": 99999, "counts": false },
+        { "name": "nothing yet", "lengthMs": 200000, "heardMs": 0, "positionMs": 0, "counts": false },
+        { "name": "four minutes of a long song", "lengthMs": 3600000, "heardMs": 240000, "positionMs": 240000, "counts": true },
+        { "name": "a moment short of four minutes", "lengthMs": 3600000, "heardMs": 239999, "positionMs": 239999, "counts": false },
+        { "name": "eight minutes: half of it is four", "lengthMs": 480000, "heardMs": 240000, "positionMs": 240000, "counts": true },
+        { "name": "a little over eight minutes: four are enough", "lengthMs": 481000, "heardMs": 240000, "positionMs": 240000, "counts": true },
+        { "name": "a little under eight minutes: half is enough", "lengthMs": 479000, "heardMs": 239500, "positionMs": 239500, "counts": true },
+        { "name": "no song is too short", "lengthMs": 8000, "heardMs": 4000, "positionMs": 4000, "counts": true },
+        { "name": "an odd length: less than half", "lengthMs": 5001, "heardMs": 2500, "positionMs": 2500, "counts": false },
+        { "name": "an odd length: more than half", "lengthMs": 5001, "heardMs": 2501, "positionMs": 2501, "counts": true },
+        { "name": "length not known: four minutes", "lengthMs": null, "heardMs": 240000, "positionMs": 240000, "counts": true },
+        { "name": "length not known: a moment short of four minutes", "lengthMs": null, "heardMs": 239999, "positionMs": 239999, "counts": false },
+        { "name": "jumped past half", "lengthMs": 200000, "heardMs": 10000, "positionMs": 150000, "counts": false },
+        { "name": "jumped past four minutes of a long song", "lengthMs": 3600000, "heardMs": 60000, "positionMs": 1800000, "counts": false },
+        { "name": "jumped ahead, and heard half all the same", "lengthMs": 200000, "heardMs": 110000, "positionMs": 180000, "counts": true },
+        { "name": "went back: what is heard again is heard", "lengthMs": 200000, "heardMs": 110000, "positionMs": 40000, "counts": true }
+      ]
+    },
+    "autoQuality": {
+      "rule": "S2",
+      "what": "Which quality the next song is asked for in. A case begins in the given network with the given settings (wifi, mobile: auto, normal, high, veryHigh, lossless; original: always the original file); start is the quality then. After each step: lowered, how many steps down the automatic quality is, and tier, what a song asked for from then on is asked for in (one already loaded ahead may still play as it was asked for). Steps: stall (the sound waits ms for data, then goes on), end (the song ends by itself and the next begins), skip (next by hand), network (to), setting (of a network, to), original (on).",
+      "most": { "wifi": 3, "mobile": 1 },
+      "cases": [
+        {
+          "name": "Wi-Fi: from lossless, three steps down at the most", "network": "wifi", "wifi": "auto", "mobile": "auto", "original": false, "start": "lossless",
+          "steps": [
+            { "do": "stall", "ms": 4500, "lowered": 1, "tier": "veryHigh" },
+            { "do": "end", "lowered": 1, "tier": "veryHigh" },
+            { "do": "stall", "ms": 6000, "lowered": 2, "tier": "high" },
+            { "do": "end", "lowered": 2, "tier": "high" },
+            { "do": "stall", "ms": 4500, "lowered": 3, "tier": "normal" },
+            { "do": "end", "lowered": 3, "tier": "normal" },
+            { "do": "stall", "ms": 4500, "lowered": 3, "tier": "normal" }
+          ]
+        },
+        {
+          "name": "mobile network: from high, one step down at the most", "network": "mobile", "wifi": "auto", "mobile": "auto", "original": false, "start": "high",
+          "steps": [
+            { "do": "stall", "ms": 4500, "lowered": 1, "tier": "normal" },
+            { "do": "end", "lowered": 1, "tier": "normal" },
+            { "do": "stall", "ms": 4500, "lowered": 1, "tier": "normal" }
+          ]
+        },
+        {
+          "name": "less than 4.5 s of waiting is nothing", "network": "wifi", "wifi": "auto", "mobile": "auto", "original": false, "start": "lossless",
+          "steps": [
+            { "do": "stall", "ms": 4499, "lowered": 0, "tier": "lossless" }
+          ]
+        },
+        {
+          "name": "short waits do not add up", "network": "wifi", "wifi": "auto", "mobile": "auto", "original": false, "start": "lossless",
+          "steps": [
+            { "do": "stall", "ms": 3000, "lowered": 0, "tier": "lossless" },
+            { "do": "stall", "ms": 3000, "lowered": 0, "tier": "lossless" }
+          ]
+        },
+        {
+          "name": "one step, however long the wait", "network": "wifi", "wifi": "auto", "mobile": "auto", "original": false, "start": "lossless",
+          "steps": [
+            { "do": "stall", "ms": 20000, "lowered": 1, "tier": "veryHigh" }
+          ]
+        },
+        {
+          "name": "one step for one song, however often it waits", "network": "wifi", "wifi": "auto", "mobile": "auto", "original": false, "start": "lossless",
+          "steps": [
+            { "do": "stall", "ms": 4500, "lowered": 1, "tier": "veryHigh" },
+            { "do": "stall", "ms": 4500, "lowered": 1, "tier": "veryHigh" }
+          ]
+        },
+        {
+          "name": "two smooth songs, a step up; the song that waited is none", "network": "wifi", "wifi": "auto", "mobile": "auto", "original": false, "start": "lossless",
+          "steps": [
+            { "do": "stall", "ms": 4500, "lowered": 1, "tier": "veryHigh" },
+            { "do": "end", "lowered": 1, "tier": "veryHigh" },
+            { "do": "end", "lowered": 1, "tier": "veryHigh" },
+            { "do": "end", "lowered": 0, "tier": "lossless" },
+            { "do": "end", "lowered": 0, "tier": "lossless" }
+          ]
+        },
+        {
+          "name": "the two must follow each other, and each step takes two", "network": "wifi", "wifi": "auto", "mobile": "auto", "original": false, "start": "lossless",
+          "steps": [
+            { "do": "stall", "ms": 4500, "lowered": 1, "tier": "veryHigh" },
+            { "do": "end", "lowered": 1, "tier": "veryHigh" },
+            { "do": "end", "lowered": 1, "tier": "veryHigh" },
+            { "do": "stall", "ms": 4500, "lowered": 2, "tier": "high" },
+            { "do": "end", "lowered": 2, "tier": "high" },
+            { "do": "end", "lowered": 2, "tier": "high" },
+            { "do": "end", "lowered": 1, "tier": "veryHigh" },
+            { "do": "end", "lowered": 1, "tier": "veryHigh" },
+            { "do": "end", "lowered": 0, "tier": "lossless" }
+          ]
+        },
+        {
+          "name": "a song that waits is not smooth at the lowest step either", "network": "mobile", "wifi": "auto", "mobile": "auto", "original": false, "start": "high",
+          "steps": [
+            { "do": "stall", "ms": 4500, "lowered": 1, "tier": "normal" },
+            { "do": "end", "lowered": 1, "tier": "normal" },
+            { "do": "stall", "ms": 5000, "lowered": 1, "tier": "normal" },
+            { "do": "end", "lowered": 1, "tier": "normal" },
+            { "do": "stall", "ms": 5000, "lowered": 1, "tier": "normal" },
+            { "do": "end", "lowered": 1, "tier": "normal" }
+          ]
+        },
+        {
+          "name": "a song skipped by hand is no smooth one", "network": "wifi", "wifi": "auto", "mobile": "auto", "original": false, "start": "lossless",
+          "steps": [
+            { "do": "stall", "ms": 4500, "lowered": 1, "tier": "veryHigh" },
+            { "do": "skip", "lowered": 1, "tier": "veryHigh" },
+            { "do": "skip", "lowered": 1, "tier": "veryHigh" },
+            { "do": "skip", "lowered": 1, "tier": "veryHigh" }
+          ]
+        },
+        {
+          "name": "another network begins anew", "network": "wifi", "wifi": "auto", "mobile": "auto", "original": false, "start": "lossless",
+          "steps": [
+            { "do": "stall", "ms": 4500, "lowered": 1, "tier": "veryHigh" },
+            { "do": "network", "to": "mobile", "lowered": 0, "tier": "high" },
+            { "do": "end", "lowered": 0, "tier": "high" },
+            { "do": "stall", "ms": 4500, "lowered": 1, "tier": "normal" },
+            { "do": "network", "to": "wifi", "lowered": 0, "tier": "lossless" }
+          ]
+        },
+        {
+          "name": "another setting begins anew", "network": "wifi", "wifi": "auto", "mobile": "auto", "original": false, "start": "lossless",
+          "steps": [
+            { "do": "stall", "ms": 4500, "lowered": 1, "tier": "veryHigh" },
+            { "do": "setting", "of": "wifi", "to": "high", "lowered": 0, "tier": "high" },
+            { "do": "setting", "of": "wifi", "to": "auto", "lowered": 0, "tier": "lossless" }
+          ]
+        },
+        {
+          "name": "a quality that was chosen stays", "network": "wifi", "wifi": "veryHigh", "mobile": "normal", "original": false, "start": "veryHigh",
+          "steps": [
+            { "do": "stall", "ms": 10000, "lowered": 0, "tier": "veryHigh" },
+            { "do": "network", "to": "mobile", "lowered": 0, "tier": "normal" },
+            { "do": "stall", "ms": 10000, "lowered": 0, "tier": "normal" },
+            { "do": "setting", "of": "mobile", "to": "lossless", "lowered": 0, "tier": "lossless" },
+            { "do": "stall", "ms": 10000, "lowered": 0, "tier": "lossless" }
+          ]
+        },
+        {
+          "name": "always the original file: never lowered", "network": "wifi", "wifi": "auto", "mobile": "auto", "original": true, "start": "original",
+          "steps": [
+            { "do": "stall", "ms": 10000, "lowered": 0, "tier": "original" },
+            { "do": "original", "on": false, "lowered": 0, "tier": "lossless" },
+            { "do": "stall", "ms": 4500, "lowered": 1, "tier": "veryHigh" },
+            { "do": "original", "on": true, "lowered": 0, "tier": "original" },
+            { "do": "original", "on": false, "lowered": 0, "tier": "lossless" }
+          ]
+        }
+      ]
+    },
+    "gain": {
+      "rule": "S3",
+      "what": "How much louder or quieter a song is played with the volume levelling on, as a factor (to within 0.001). level: quiet (-18 LUFS), normal (-14), loud (-11); by: album or track; measured: what the server measured (LUFS, and true peaks, 1 = full scale); tags: the file's ReplayGain (dB, made for -18 LUFS), used where nothing was measured.",
+      "cases": [
+        { "name": "normal: a loud album goes down", "level": "normal", "by": "album", "measured": { "albumLufs": -12, "albumPeak": 0.5, "trackLufs": -10, "trackPeak": 0.5 }, "tags": null, "gain": 0.7943 },
+        { "name": "quiet", "level": "quiet", "by": "album", "measured": { "albumLufs": -10, "albumPeak": 1, "trackLufs": -10, "trackPeak": 1 }, "tags": null, "gain": 0.3981 },
+        { "name": "loud", "level": "loud", "by": "album", "measured": { "albumLufs": -9.5, "albumPeak": 1, "trackLufs": -9.5, "trackPeak": 1 }, "tags": null, "gain": 0.8414 },
+        { "name": "as loud as wanted already", "level": "normal", "by": "album", "measured": { "albumLufs": -14, "albumPeak": 0.9, "trackLufs": -14, "trackPeak": 0.9 }, "tags": null, "gain": 1 },
+        { "name": "by song", "level": "normal", "by": "track", "measured": { "albumLufs": -12, "albumPeak": 0.5, "trackLufs": -16, "trackPeak": 0.5 }, "tags": null, "gain": 1.2589 },
+        { "name": "by album, only the song measured", "level": "normal", "by": "album", "measured": { "albumLufs": null, "albumPeak": null, "trackLufs": -10, "trackPeak": 0.5 }, "tags": null, "gain": 0.631 },
+        { "name": "by song, only the album measured", "level": "normal", "by": "track", "measured": { "albumLufs": -12, "albumPeak": 0.5, "trackLufs": null, "trackPeak": null }, "tags": null, "gain": 0.7943 },
+        { "name": "a quiet song goes up where the peak leaves room", "level": "normal", "by": "album", "measured": { "albumLufs": -20, "albumPeak": 0.4, "trackLufs": -20, "trackPeak": 0.4 }, "tags": null, "gain": 1.9953 },
+        { "name": "up to the peak and no further", "level": "normal", "by": "album", "measured": { "albumLufs": -20, "albumPeak": 0.8, "trackLufs": -20, "trackPeak": 0.8 }, "tags": null, "gain": 1.25 },
+        { "name": "four times at the most", "level": "normal", "by": "album", "measured": { "albumLufs": -40, "albumPeak": 0.1, "trackLufs": -40, "trackPeak": 0.1 }, "tags": null, "gain": 4 },
+        { "name": "peak not known: never up", "level": "normal", "by": "album", "measured": { "albumLufs": -20, "albumPeak": null, "trackLufs": -20, "trackPeak": null }, "tags": null, "gain": 1 },
+        { "name": "a peak of 0 is not known", "level": "normal", "by": "album", "measured": { "albumLufs": -20, "albumPeak": 0, "trackLufs": -20, "trackPeak": 0 }, "tags": null, "gain": 1 },
+        { "name": "peak not known: down all the same", "level": "normal", "by": "album", "measured": { "albumLufs": -8, "albumPeak": null, "trackLufs": -8, "trackPeak": null }, "tags": null, "gain": 0.5012 },
+        { "name": "a peak above full scale is brought down to it", "level": "normal", "by": "album", "measured": { "albumLufs": -12, "albumPeak": 1.4, "trackLufs": -12, "trackPeak": 1.4 }, "tags": null, "gain": 0.7143 },
+        { "name": "what was measured goes before the tags", "level": "normal", "by": "album", "measured": { "albumLufs": -12, "albumPeak": 0.5, "trackLufs": -12, "trackPeak": 0.5 }, "tags": { "albumGain": -9, "albumPeak": 0.5, "trackGain": -9, "trackPeak": 0.5 }, "gain": 0.7943 },
+        { "name": "only tags: counted from -18 LUFS", "level": "normal", "by": "album", "measured": null, "tags": { "albumGain": -6, "albumPeak": 0.5, "trackGain": -8, "trackPeak": 0.5 }, "gain": 0.7943 },
+        { "name": "only tags, by song", "level": "normal", "by": "track", "measured": null, "tags": { "albumGain": -6, "albumPeak": 0.5, "trackGain": -8, "trackPeak": 0.5 }, "gain": 0.631 },
+        { "name": "only tags: up to the peak", "level": "loud", "by": "album", "measured": null, "tags": { "albumGain": 0, "albumPeak": 0.5, "trackGain": 0, "trackPeak": 0.5 }, "gain": 2 },
+        { "name": "only tags, no peak: never up", "level": "loud", "by": "album", "measured": null, "tags": { "albumGain": 0, "albumPeak": null, "trackGain": 0, "trackPeak": null }, "gain": 1 },
+        { "name": "a tag that is far off does not silence a song", "level": "quiet", "by": "album", "measured": null, "tags": { "albumGain": -60, "albumPeak": 1, "trackGain": -60, "trackPeak": 1 }, "gain": 0.05 },
+        { "name": "nothing known", "level": "loud", "by": "album", "measured": null, "tags": null, "gain": 1 }
+      ]
+    },
+    "replayGain": {
+      "rule": "S3",
+      "what": "The same with the levelling off (what was measured is not used then): the file's ReplayGain as it is, which only ever lowers. by: album, track or off.",
+      "cases": [
+        { "name": "by album", "by": "album", "tags": { "albumGain": -6.5, "albumPeak": 0.9, "trackGain": -3, "trackPeak": 0.9 }, "gain": 0.4732 },
+        { "name": "by song", "by": "track", "tags": { "albumGain": -6.5, "albumPeak": 0.9, "trackGain": -3, "trackPeak": 0.9 }, "gain": 0.7079 },
+        { "name": "not used", "by": "off", "tags": { "albumGain": -6.5, "albumPeak": 0.9, "trackGain": -3, "trackPeak": 0.9 }, "gain": 1 },
+        { "name": "by album, only the song has one", "by": "album", "tags": { "albumGain": null, "albumPeak": null, "trackGain": -3, "trackPeak": 0.9 }, "gain": 0.7079 },
+        { "name": "by song, only the album has one", "by": "track", "tags": { "albumGain": -6.5, "albumPeak": 0.9, "trackGain": null, "trackPeak": null }, "gain": 0.4732 },
+        { "name": "never up, peak not known", "by": "album", "tags": { "albumGain": 4, "albumPeak": null, "trackGain": 4, "trackPeak": null }, "gain": 1 },
+        { "name": "never up, whatever room the peak leaves", "by": "album", "tags": { "albumGain": 4, "albumPeak": 0.3, "trackGain": 4, "trackPeak": 0.3 }, "gain": 1 },
+        { "name": "no tags", "by": "album", "tags": null, "gain": 1 }
+      ]
+    },
+    "badge": {
+      "rule": "S5",
+      "what": "The words of the quality badge for what the server sends (docs/protocol/renditions.md, Response Headers): quality, format, sampleRate (Hz), bitDepth, bitRate (kbps). lossless and hiRes (rule N7) are for its colour.",
+      "cases": [
+        { "name": "high resolution", "quality": "lossless", "format": "flac", "sampleRate": 96000, "bitDepth": 24, "bitRate": 2840, "text": "无损 · 96 kHz/24 位", "lossless": true, "hiRes": true },
+        { "name": "192 kHz", "quality": "lossless", "format": "flac", "sampleRate": 192000, "bitDepth": 24, "bitRate": 5600, "text": "无损 · 192 kHz/24 位", "lossless": true, "hiRes": true },
+        { "name": "a rate with a fraction", "quality": "lossless", "format": "flac", "sampleRate": 88200, "bitDepth": 24, "bitRate": 2700, "text": "无损 · 88.2 kHz/24 位", "lossless": true, "hiRes": true },
+        { "name": "a compact disc", "quality": "lossless", "format": "flac", "sampleRate": 44100, "bitDepth": 16, "bitRate": 900, "text": "无损 · 44.1 kHz/16 位", "lossless": true, "hiRes": false },
+        { "name": "24 bits at 44.1 kHz", "quality": "lossless", "format": "flac", "sampleRate": 44100, "bitDepth": 24, "bitRate": 1500, "text": "无损 · 44.1 kHz/24 位", "lossless": true, "hiRes": true },
+        { "name": "16 bits at 48 kHz", "quality": "lossless", "format": "flac", "sampleRate": 48000, "bitDepth": 16, "bitRate": 1000, "text": "无损 · 48 kHz/16 位", "lossless": true, "hiRes": false },
+        { "name": "lossless, and nothing else said", "quality": "lossless", "format": "flac", "sampleRate": null, "bitDepth": null, "bitRate": null, "text": "无损", "lossless": true, "hiRes": false },
+        { "name": "lossless, only the rate said", "quality": "lossless", "format": "flac", "sampleRate": 44100, "bitDepth": null, "bitRate": null, "text": "无损 · 44.1 kHz", "lossless": true, "hiRes": false },
+        { "name": "very high", "quality": "veryHigh", "format": "opus", "sampleRate": 48000, "bitDepth": null, "bitRate": 256, "text": "Opus 256", "lossless": false, "hiRes": false },
+        { "name": "high", "quality": "high", "format": "opus", "sampleRate": 48000, "bitDepth": null, "bitRate": 160, "text": "Opus 160", "lossless": false, "hiRes": false },
+        { "name": "normal", "quality": "normal", "format": "opus", "sampleRate": 48000, "bitDepth": null, "bitRate": 96, "text": "Opus 96", "lossless": false, "hiRes": false },
+        { "name": "high, the bit rate not said", "quality": "high", "format": "opus", "sampleRate": 48000, "bitDepth": null, "bitRate": null, "text": "Opus 160", "lossless": false, "hiRes": false },
+        { "name": "made while it plays", "quality": "transcode", "format": "opus", "sampleRate": 48000, "bitDepth": null, "bitRate": 160, "text": "Opus 160", "lossless": false, "hiRes": false },
+        { "name": "an MP3 file", "quality": "original", "format": "mp3", "sampleRate": 44100, "bitDepth": null, "bitRate": 320, "text": "MP3 320", "lossless": false, "hiRes": false },
+        { "name": "an AAC file, called by its extension", "quality": "original", "format": "m4a", "sampleRate": 44100, "bitDepth": null, "bitRate": 256, "text": "AAC 256", "lossless": false, "hiRes": false },
+        { "name": "a Vorbis file, called by its extension", "quality": "original", "format": "ogg", "sampleRate": 44100, "bitDepth": null, "bitRate": 192, "text": "Vorbis 192", "lossless": false, "hiRes": false },
+        { "name": "an ALAC file, called by its extension", "quality": "original", "format": "m4a", "sampleRate": 44100, "bitDepth": 16, "bitRate": 900, "text": "无损 · 44.1 kHz/16 位", "lossless": true, "hiRes": false },
+        { "name": "a WAV file", "quality": "original", "format": "wav", "sampleRate": 44100, "bitDepth": 16, "bitRate": 1411, "text": "无损 · 44.1 kHz/16 位", "lossless": true, "hiRes": false }
+      ]
+    },
+    "length": {
+      "rule": "W8",
+      "what": "The length of a song, or a place in it, of so many seconds.",
+      "cases": [
+        { "name": "the beginning", "seconds": 0, "text": "0:00" },
+        { "name": "a few seconds", "seconds": 5, "text": "0:05" },
+        { "name": "a second is not full before its end", "seconds": 59.9, "text": "0:59" },
+        { "name": "a minute", "seconds": 60, "text": "1:00" },
+        { "name": "3:05", "seconds": 185, "text": "3:05" },
+        { "name": "ten minutes", "seconds": 600, "text": "10:00" },
+        { "name": "just under an hour", "seconds": 3599.9, "text": "59:59" },
+        { "name": "an hour", "seconds": 3600, "text": "1:00:00" },
+        { "name": "1:02:03", "seconds": 3723, "text": "1:02:03" },
+        { "name": "more than a day", "seconds": 90061, "text": "25:01:01" }
+      ]
+    },
+    "longLength": {
+      "rule": "W8",
+      "what": "The length of an album or a playlist, in words, to the minute.",
+      "cases": [
+        { "name": "an hour and twenty minutes", "seconds": 4800, "text": "约 1 小时 20 分钟" },
+        { "name": "under an hour", "seconds": 2100, "text": "约 35 分钟" },
+        { "name": "an hour", "seconds": 3600, "text": "约 1 小时 0 分钟" },
+        { "name": "rounded to an hour", "seconds": 3576, "text": "约 1 小时 0 分钟" },
+        { "name": "many hours", "seconds": 36060, "text": "约 10 小时 1 分钟" },
+        { "name": "half a minute counts as one", "seconds": 90, "text": "约 2 分钟" },
+        { "name": "half a minute counts as one, after an even number too", "seconds": 150, "text": "约 3 分钟" },
+        { "name": "never 0 minutes", "seconds": 10, "text": "约 1 分钟" }
+      ]
+    },
+    "songs": {
+      "rule": "W8",
+      "what": "How many songs an album or a playlist has.",
+      "cases": [
+        { "name": "none", "count": 0, "text": "0 首歌曲" },
+        { "name": "one", "count": 1, "text": "1 首歌曲" },
+        { "name": "twelve", "count": 12, "text": "12 首歌曲" },
+        { "name": "thousands", "count": 1234, "text": "1234 首歌曲" }
+      ]
+    },
+    "greeting": {
+      "rule": "N6",
+      "what": "The home page's greeting at a time of day.",
+      "cases": [
+        { "name": "midnight", "hour": 0, "minute": 0, "text": "夜深了" },
+        { "name": "just before five", "hour": 4, "minute": 59, "text": "夜深了" },
+        { "name": "five", "hour": 5, "minute": 0, "text": "早上好" },
+        { "name": "just before noon", "hour": 11, "minute": 59, "text": "早上好" },
+        { "name": "noon", "hour": 12, "minute": 0, "text": "下午好" },
+        { "name": "just before six in the evening", "hour": 17, "minute": 59, "text": "下午好" },
+        { "name": "six in the evening", "hour": 18, "minute": 0, "text": "晚上好" },
+        { "name": "just before midnight", "hour": 23, "minute": 59, "text": "晚上好" }
+      ]
+    },
+    "hiRes": {
+      "rule": "N7",
+      "what": "Whether a song is high resolution. bitDepth: 0 for a lossy file, 1 for DSD; sampleRate in Hz.",
+      "cases": [
+        { "name": "16 bits, 44.1 kHz", "codec": "FLAC", "bitDepth": 16, "sampleRate": 44100, "hiRes": false },
+        { "name": "16 bits, 48 kHz", "codec": "FLAC", "bitDepth": 16, "sampleRate": 48000, "hiRes": false },
+        { "name": "16 bits, 88.2 kHz", "codec": "FLAC", "bitDepth": 16, "sampleRate": 88200, "hiRes": true },
+        { "name": "20 bits, 44.1 kHz", "codec": "FLAC", "bitDepth": 20, "sampleRate": 44100, "hiRes": true },
+        { "name": "24 bits, 44.1 kHz", "codec": "FLAC", "bitDepth": 24, "sampleRate": 44100, "hiRes": true },
+        { "name": "24 bits, 48 kHz", "codec": "FLAC", "bitDepth": 24, "sampleRate": 48000, "hiRes": true },
+        { "name": "24 bits, 96 kHz", "codec": "FLAC", "bitDepth": 24, "sampleRate": 96000, "hiRes": true },
+        { "name": "DSD", "codec": "DSD64", "bitDepth": 1, "sampleRate": 2822400, "hiRes": true },
+        { "name": "lossy, 48 kHz", "codec": "MP3", "bitDepth": 0, "sampleRate": 48000, "hiRes": false },
+        { "name": "lossy, 96 kHz", "codec": "AAC", "bitDepth": 0, "sampleRate": 96000, "hiRes": true }
+      ]
+    },
+    "longUnheard": {
+      "rule": "N7",
+      "what": "The home page's albums that were not heard for long, in order. songs: how many days ago each song of the album was last played (null: never).",
+      "cases": [
+        { "name": "more than thirty days ago", "albums": [{ "id": "a", "songs": [30.01] }], "shown": ["a"] },
+        { "name": "less than thirty days ago", "albums": [{ "id": "a", "songs": [29.99] }], "shown": [] },
+        { "name": "the song played last says when", "albums": [{ "id": "a", "songs": [400, 3, null] }, { "id": "b", "songs": [null, 45, 90] }], "shown": ["b"] },
+        { "name": "never played is not long ago", "albums": [{ "id": "a", "songs": [null, null] }, { "id": "b", "songs": [31] }], "shown": ["b"] },
+        { "name": "the longest ago first", "albums": [{ "id": "a", "songs": [40] }, { "id": "b", "songs": [300] }, { "id": "c", "songs": [100] }], "shown": ["b", "c", "a"] }
+      ]
+    },
+    "lyrics": {
+      "rule": "L8",
+      "what": "The text of a song's lyrics (LRC, or plain) as lines: time in seconds, null for all of them where the text has no times. No lines: there are no lyrics.",
+      "cases": [
+        { "name": "times and words", "text": "[00:12.50]Hello\n[01:02.123]End", "lines": [{ "time": 12.5, "text": "Hello" }, { "time": 62.123, "text": "End" }] },
+        { "name": "several times on a line, put in order", "text": "[00:12.50]Hello\n[00:05.00][00:20]Twice", "lines": [{ "time": 5, "text": "Twice" }, { "time": 12.5, "text": "Hello" }, { "time": 20, "text": "Twice" }] },
+        { "name": "one, two and three digits of a second, after a colon too, or none", "text": "[00:01.5]a\n[00:02.25]b\n[00:03.125]c\n[00:04:50]d\n[00:05]e", "lines": [{ "time": 1.5, "text": "a" }, { "time": 2.25, "text": "b" }, { "time": 3.125, "text": "c" }, { "time": 4.5, "text": "d" }, { "time": 5, "text": "e" }] },
+        { "name": "minutes of one and of three digits", "text": "[1:05]a\n[100:00]b", "lines": [{ "time": 65, "text": "a" }, { "time": 6000, "text": "b" }] },
+        { "name": "two lines at one time stay in their order (the words, their translation)", "text": "[00:10]Hello\n[00:10]你好\n[00:05]Intro", "lines": [{ "time": 5, "text": "Intro" }, { "time": 10, "text": "Hello" }, { "time": 10, "text": "你好" }] },
+        { "name": "a time without words is a pause", "text": "[00:05]a\n[00:10]\n[00:15]b", "lines": [{ "time": 5, "text": "a" }, { "time": 10, "text": "" }, { "time": 15, "text": "b" }] },
+        { "name": "headers are no lyrics", "text": "[ar:Someone]\n[TI:Something]\n[length: 03:20]\n[00:05]a", "lines": [{ "time": 5, "text": "a" }] },
+        { "name": "a line without a time among those with one is left out", "text": "[00:05]a\nmore\n[00:10]b", "lines": [{ "time": 5, "text": "a" }, { "time": 10, "text": "b" }] },
+        { "name": "a positive offset: sooner", "text": "[offset:+250]\n[00:05]a\n[00:10.5]b", "lines": [{ "time": 4.75, "text": "a" }, { "time": 10.25, "text": "b" }] },
+        { "name": "a negative offset: later", "text": "[offset:-500]\n[00:05]a", "lines": [{ "time": 5.5, "text": "a" }] },
+        { "name": "an offset moves nothing before the beginning", "text": "[offset:2000]\n[00:01]a\n[00:05]b", "lines": [{ "time": 0, "text": "a" }, { "time": 3, "text": "b" }] },
+        { "name": "no times", "text": "one\ntwo", "lines": [{ "time": null, "text": "one" }, { "time": null, "text": "two" }] },
+        { "name": "no times: empty lines stay between verses, not before and after", "text": "\n\none\n\ntwo\n\n", "lines": [{ "time": null, "text": "one" }, { "time": null, "text": "" }, { "time": null, "text": "two" }] },
+        { "name": "no times, a header", "text": "[ti:Something]\none", "lines": [{ "time": null, "text": "one" }] },
+        { "name": "other words in brackets are words", "text": "[Chorus]\n[00]La la", "lines": [{ "time": null, "text": "[Chorus]" }, { "time": null, "text": "[00]La la" }] },
+        { "name": "line ends of Windows", "text": "[00:05]a\r\n[00:10]b\r\n", "lines": [{ "time": 5, "text": "a" }, { "time": 10, "text": "b" }] },
+        { "name": "spaces around the words go", "text": "[00:05]  a b  ", "lines": [{ "time": 5, "text": "a b" }] },
+        { "name": "no text", "text": "", "lines": [] },
+        { "name": "only spaces and empty lines", "text": "  \n \n", "lines": [] },
+        { "name": "only headers", "text": "[ar:Someone]\n[ti:Something]", "lines": [] }
+      ]
+    },
+    "structuredLyrics": {
+      "rule": "L8",
+      "what": "The same from OpenSubsonic's getLyricsBySongId: entry is one of its structuredLyrics (start and offset in ms).",
+      "cases": [
+        { "name": "with times", "entry": { "lang": "und", "synced": true, "line": [{ "start": 0, "value": "a" }, { "start": 2500, "value": "b" }] }, "lines": [{ "time": 0, "text": "a" }, { "time": 2.5, "text": "b" }] },
+        { "name": "a positive offset: sooner", "entry": { "lang": "und", "synced": true, "offset": 250, "line": [{ "start": 5000, "value": "a" }, { "start": 10500, "value": "b" }] }, "lines": [{ "time": 4.75, "text": "a" }, { "time": 10.25, "text": "b" }] },
+        { "name": "a negative offset: later", "entry": { "lang": "und", "synced": true, "offset": -500, "line": [{ "start": 5000, "value": "a" }] }, "lines": [{ "time": 5.5, "text": "a" }] },
+        { "name": "an offset moves nothing before the beginning", "entry": { "lang": "und", "synced": true, "offset": 2000, "line": [{ "start": 1000, "value": "a" }, { "start": 5000, "value": "b" }] }, "lines": [{ "time": 0, "text": "a" }, { "time": 3, "text": "b" }] },
+        { "name": "without times", "entry": { "lang": "und", "synced": false, "line": [{ "value": "one" }, { "value": "" }, { "value": "two" }] }, "lines": [{ "time": null, "text": "one" }, { "time": null, "text": "" }, { "time": null, "text": "two" }] }
+      ]
+    },
+    "currentLine": {
+      "rule": "L8",
+      "what": "Which line is being sung (from 0; -1: none): times of the lines, and where the song is, in seconds.",
+      "cases": [
+        { "name": "before the first", "times": [5, 10, 15], "position": 2, "line": -1 },
+        { "name": "as a line begins", "times": [5, 10, 15], "position": 5, "line": 0 },
+        { "name": "until the next one begins", "times": [5, 10, 15], "position": 9.9, "line": 0 },
+        { "name": "the next one", "times": [5, 10, 15], "position": 10, "line": 1 },
+        { "name": "after the last", "times": [5, 10, 15], "position": 99, "line": 2 },
+        { "name": "of two at one time the later", "times": [5, 5, 10], "position": 7, "line": 1 },
+        { "name": "without times there is none", "times": [null, null], "position": 7, "line": -1 }
+      ]
+    }
+  }
+}

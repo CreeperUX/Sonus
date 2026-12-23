@@ -3,7 +3,7 @@ on:
   push:
     branches: ['release/*-candidate']
   pull_request:
-    paths: ['src/**', 'tests/Sonus.Core.Tests/**', 'installer/**', 'tools/package.ps1', 'tools/demo-server/**', 'docs/protocol/connect-vectors.json', '.github/workflows/windows.yml']
+    paths: ['src/**', 'tests/Sonus.Core.Tests/**', 'installer/**', 'tools/package.ps1', 'tools/demo-server/**', 'docs/protocol/connect-vectors.json', 'docs/experience/behaviour-vectors.json', '.github/workflows/windows.yml']
   workflow_dispatch:
 permissions:
   contents: read

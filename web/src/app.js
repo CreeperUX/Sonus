@@ -1,4 +1,4 @@
-// Sonus: a Spotify-style player for your own music server (Navidrome, or any Subsonic-compatible server),
+// Sonus: a Spotify-style player for your own music server (the Sonus server, or any Subsonic-compatible one),
 // built on CreeperUX UI Kit 2.5.0. The app holds no playback state of its own: it shows what the client (api/subsonic.js,
 // behind the contract in api/contract.js) reports and sends it what the person asks for. The shell is the kit's workspace: library on the start side, the view in the middle,
 // Now playing / Queue on the end side and the playback bar along the bottom. Views are plain modules mounted per
@@ -22,11 +22,13 @@ import { mountPanel } from './shell/panel.js';
 import { mountBar } from './shell/bar.js';
 import { VIEWS, parseRoute } from './views/index.js';
 import { showProperties, mosaic } from './views/common.js';
+import { pageMenu, cardMenu, onRefMenu } from './views/menus.js';
 import { createAppMotion } from './motion.js';
+import { TINT } from './values.js';
 
 // ---------------------------------------------------------------- preferences (layout widths are the person's, D78)
 const PREFS_KEY = 'sonus.prefs';
-const DEFAULTS = { theme: 'dark', density: '', locale: 'zh-CN', startWidth: 300, startOpen: true, endWidth: 340, endOpen: true, panel: 'now', libFilter: null, libSort: 'recent', libPage: 'playlists' };
+const DEFAULTS = { theme: 'system', density: '', locale: 'zh-CN', startWidth: 300, startOpen: true, endWidth: 340, endOpen: true, panel: 'now', libFilter: null, libSort: 'recent', libPage: 'playlists' };
 const prefs = (() => { try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(PREFS_KEY) || '{}') }; } catch { return { ...DEFAULTS }; } })();
 const query = new URLSearchParams(location.search);
 for (const k of ['theme', 'density', 'locale']) if (query.has(k)) prefs[k] = query.get(k);
@@ -121,7 +123,7 @@ ctx.playlistArt = p => {
   if (albums.length < 4) return ctx.art(albums[0]);
   return mosaic(albums.slice(0, 4).map(ctx.art), `${p.id}:${albums.slice(0, 4).join()}`);
 };
-ctx.playlistColor = p => (p?.kind === 'liked' ? '#6b4e0a' : p?.kind === 'library' ? '#34424b' : ctx.lib.albums.get(ctx.track(p?.trackIds[0])?.albumId)?.color || '#3a4148');
+ctx.playlistColor = p => (p?.kind === 'liked' ? '#6b4e0a' : p?.kind === 'library' ? '#34424b' : ctx.lib.albums.get(ctx.track(p?.trackIds[0])?.albumId)?.color || TINT.neutral);
 ctx.artistTracks = id => ctx.lib.artists.get(id)?.albumIds.map(a => ctx.lib.albums.get(a)).sort((a, b) => b.year - a.year).flatMap(a => a.trackIds) ?? [];
 
 // ---------------------------------------------------------------- playing things
@@ -135,13 +137,14 @@ function contextOf(kind, id, ids) {
 }
 ctx.isContext = (kind, id) => ctx.player.context?.kind === kind && ctx.player.context?.id === id;
 ctx.isContextPlaying = (kind, id) => ctx.isContext(kind, id) && ctx.isActive();
-ctx.playContext = (kind, id, { trackId, shuffle, ids } = {}) => ctx.run(adapter.play({ context: contextOf(kind, id, ids), trackId, shuffle }));
+ctx.playContext = (kind, id, { trackId, index, shuffle, ids } = {}) => ctx.run(adapter.play({ context: contextOf(kind, id, ids), trackId, index, shuffle }));
 ctx.togglePlayContext = (kind, id, o = {}) => {
   if (ctx.isContext(kind, id) && !o.trackId) return ctx.run(ctx.isActive() ? adapter.pause() : adapter.resume());
   return ctx.playContext(kind, id, o);
 };
 ctx.togglePlay = () => {
-  if (!ctx.player.trackId) { const liked = ctx.playlist('liked'); return ctx.playContext('playlist', liked?.trackIds.length ? 'liked' : 'library'); }
+  // nothing loaded: the songs queued by hand, else Liked Songs, else everything (rule P6)
+  if (!ctx.player.trackId && !ctx.queue.some(e => e.section === 'queue')) { const liked = ctx.playlist('liked'); return ctx.playContext('playlist', liked?.trackIds.length ? 'liked' : 'library'); }
   return ctx.run(ctx.isActive() ? adapter.pause() : adapter.resume());
 };
 ctx.setLiked = (id, liked) => ctx.run(adapter.setLiked(id, liked));
@@ -150,21 +153,22 @@ ctx.startRadio = trackId => ctx.run(adapter.similar(trackId).then(ids => {
   if (ids.length < 2) { UI.toast({ message: ctx.t.radioEmpty }, ctx.S); return; }
   return adapter.play({ context: { kind: 'radio', id: trackId, label: ctx.t.radioOf(ctx.track(trackId)?.title ?? ''), trackIds: ids }, trackId });
 }));
-/** Runs an adapter request; a failure becomes a toast (with Retry when it is worth trying again). */
-ctx.run = (promise, { retry } = {}) => Promise.resolve(promise).catch(err => {
-  if (err?.name === 'AbortError') return;
-  UI.toast({ kind: 'fail', message: err?.message || String(err), retry }, ctx.S);
+/** Runs an adapter request; a failure becomes a toast (with Retry when it is worth trying again). Resolves true when it
+ *  was done: what says so to the user waits for that (rule M3). */
+ctx.run = (promise, { retry } = {}) => Promise.resolve(promise).then(() => true, err => {
+  if (err?.name !== 'AbortError') UI.toast({ kind: 'fail', message: err?.message || String(err), retry }, ctx.S);
+  return false;
 });
 
 // ---------------------------------------------------------------- the track menu (rows, the bar, Now playing)
+ctx.playlistMenu = () => {
+  const t = ctx.t, own = ctx.playlists.filter(p => p.kind === 'user');
+  return { id: 'pl', label: t.addToPlaylist, icon: 'plus', items: [{ id: 'pl:@new', label: t.newPlaylist, icon: 'plus' }, ...(own.length ? [{ separator: true }] : []), ...own.map(p => ({ id: `pl:${p.id}`, label: p.name }))] };
+};
 ctx.trackMenu = (ids, { playlistId } = {}) => {
-  const t = ctx.t, one = ids.length === 1 ? ctx.track(ids[0]) : null;
-  const own = ctx.playlists.filter(p => p.kind === 'user');
-  const items = [
-    { id: 'queue', label: t.addQueue, icon: 'queue' }, { id: 'next', label: t.playNext, icon: 'skip-next' },
-    { id: 'pl', label: t.addToPlaylist, icon: 'plus', items: [{ id: 'pl:@new', label: t.newPlaylist, icon: 'plus' }, ...(own.length ? [{ separator: true }] : []), ...own.map(p => ({ id: `pl:${p.id}`, label: p.name }))] },
-  ];
-  if (playlistId && ctx.playlist(playlistId)?.kind === 'user') items.push({ id: 'remove', label: t.remove, icon: 'trash' });
+  const t = ctx.t, one = ids.length === 1 ? ctx.track(ids[0]) : null, from = playlistId && ctx.playlist(playlistId)?.kind;
+  const items = [{ id: 'queue', label: t.addQueue, icon: 'queue' }, { id: 'next', label: t.playNext, icon: 'skip-next' }, ctx.playlistMenu()];
+  if (from === 'user' || from === 'liked') items.push({ id: 'remove', label: from === 'liked' ? t.removeLiked : t.remove, icon: 'trash' });
   if (one) {
     items.push({ id: 'radio', label: t.startRadio, icon: 'sparkle' },
       { id: 'like', label: one.liked ? t.unlike : t.like, icon: one.liked ? 'heart-filled' : 'heart' }, { separator: true },
@@ -173,17 +177,28 @@ ctx.trackMenu = (ids, { playlistId } = {}) => {
   }
   return items;
 };
-ctx.onTrackMenu = async (item, ids, { playlistId } = {}) => {
+ctx.pageMenu = (ref, o) => pageMenu(ctx, ref, o);
+ctx.cardMenu = ref => cardMenu(ctx, ref);
+ctx.onRefMenu = (ref, item) => onRefMenu(ctx, ref, item);
+/** Adds to a playlist. Songs it holds already are not added again unasked: the toast says so and offers it (D4). */
+async function addToPlaylist(p, ids) {
+  const t = ctx.t, held = new Set(p.trackIds), again = [...new Set(ids)].filter(id => held.has(id)), fresh = [...new Set(ids)].filter(id => !held.has(id));
+  const added = n => UI.toast({ kind: 'ok', message: t.addedPlaylist(n, p.name) }, ctx.S);
+  if (fresh.length && !(await ctx.run(adapter.playlistAdd(p.id, fresh)))) return;
+  if (!again.length) { added(fresh.length); return; }
+  UI.toast({ message: fresh.length ? t.addedSome(fresh.length, p.name, again.length) : t.alreadyIn(p.name, again.length), duration: 12_000,
+    action: { label: t.addAnyway, onClick: async () => { if (await ctx.run(adapter.playlistAdd(p.id, again))) added(again.length); } } }, ctx.S);
+}
+ctx.onTrackMenu = async (item, ids, { playlistId, at } = {}) => {
   const t = ctx.t, id = item.id, one = ctx.track(ids[0]);
-  if (id === 'remove') { // Undo puts the order from before the removal back
-    const before = [...(ctx.playlist(playlistId)?.trackIds || [])];
-    await ctx.run(adapter.playlistRemove(playlistId, ids));
-    UI.toast({ message: t.removed(ids.length), undo: () => ctx.run(adapter.playlistReorder(playlistId, before)) }, ctx.S);
+  if (id === 'remove') { // Undo puts the playlist from before the removal back
+    let undo;
+    if (await ctx.run(adapter.playlistRemove(playlistId, ids, { at }).then(u => { undo = u; }))) UI.toast({ message: t.removed(ids.length), duration: 12_000, undo: undo && (() => ctx.run(undo())) }, ctx.S);
     return;
   }
-  if (id === 'queue' || id === 'next') { await ctx.run(adapter.queueAdd(ids, { next: id === 'next' })); UI.toast({ kind: 'ok', message: t.addedQueue(ids.length) }, ctx.S); }
-  else if (id === 'pl:@new') { const p = await adapter.playlistCreate(t.newPlaylistName(ctx.playlists.filter(x => x.kind === 'user').length + 1), ids).catch(e => ctx.run(Promise.reject(e))); if (p) { UI.toast({ kind: 'ok', message: t.created(p.name), action: { label: t.playlists, onClick: () => ctx.go(`/playlist/${p.id}`) } }, ctx.S); } }
-  else if (id.startsWith('pl:')) { const p = ctx.playlist(id.slice(3)); await ctx.run(adapter.playlistAdd(p.id, ids)); UI.toast({ kind: 'ok', message: t.addedPlaylist(ids.length, p.name) }, ctx.S); }
+  if (id === 'queue' || id === 'next') { if (await ctx.run(adapter.queueAdd(ids, { next: id === 'next' }))) UI.toast({ kind: 'ok', message: t.addedQueue(ids.length) }, ctx.S); }
+  else if (id === 'pl:@new') { const p = await adapter.playlistCreate(t.newPlaylistName(ctx.playlists.filter(x => x.kind === 'user').length + 1), ids).catch(e => ctx.run(Promise.reject(e))); if (p) { UI.toast({ kind: 'ok', duration: 12_000, message: t.created(p.name), action: { label: t.playlists, onClick: () => ctx.go(`/playlist/${p.id}`) } }, ctx.S); } }
+  else if (id.startsWith('pl:')) { const p = ctx.playlist(id.slice(3)); if (p) await addToPlaylist(p, ids); }
   else if (id === 'like') ctx.setLiked(one.id, !one.liked);
   else if (id === 'artist') ctx.go(`/artist/${one.artistId}`);
   else if (id === 'album') ctx.go(`/album/${one.albumId}`);
@@ -197,10 +212,10 @@ adapter.subscribe(e => {
   else if (e.type === 'position') { ctx.player = { ...ctx.player, position: e.position }; ctx.emit('position', e.position); }
   else if (e.type === 'queue') { ctx.queue = e.queue; ctx.emit('queue', e.queue); }
   else if (e.type === 'playlists') { ctx.playlists = e.playlists; ctx.emit('playlists', e.playlists); }
-  else if (e.type === 'track') { ctx.lib.tracks.set(e.track.id, e.track); ctx.lib.trackList = ctx.lib.trackList.map(t => (t.id === e.track.id ? e.track : t)); ctx.emit('track', e.track); }
+  else if (e.type === 'tracks') { for (const t of e.tracks) ctx.lib.tracks.set(t.id, t); ctx.lib.trackList = ctx.lib.trackList.map(t => ctx.lib.tracks.get(t.id)); ctx.emit('tracks', new Set(e.tracks.map(t => t.id))); }
   else if (e.type === 'outputs') { ctx.outputs = e.outputs; ctx.emit('outputs', e.outputs); }
   else if (e.type === 'devices') { ctx.devices = e.devices; ctx.emit('devices', e.devices); } // Sonus Connect: the user's devices
-  else if (e.type === 'notice') { if (ctx.S && ctx.ready) UI.toast({ kind: e.kind, message: e.message }, ctx.S); }
+  else if (e.type === 'notice') { if (ctx.S && ctx.ready) UI.toast({ kind: e.kind === 'error' ? 'fail' : e.kind, message: e.message, duration: e.kind === 'error' ? undefined : 5000 }, ctx.S); }
   else if (e.type === 'library') { loadLibrary(e.library); ctx.emit('library', e.library); if (e.changed && ctx.ready && !view?.staysOpen) ctx.refreshView(); } // a real library changes under us
   else if (e.type === 'connection') {
     ctx.connection = e.status; ctx.emit('connection', e.status);
@@ -225,7 +240,8 @@ function onRoute() {
   if (st?.cm == null) { histIdx = histMax = histIdx + 1; history.replaceState({ cm: histIdx }, ''); } else histIdx = st.cm;
   ctx.route = r;
   // floating sidebars (narrow windows) step aside once something is opened from them
-  if (ctx.ws.mode === 'narrow') { if (ctx.ws.layout.start.open) ctx.ws.close('start'); if (ctx.ws.layout.end.open) ctx.ws.close('end'); }
+  if (ctx.ws.mode === 'narrow' && ctx.ws.layout.start.open) ctx.ws.close('start');
+  if (ctx.ws.mode !== 'wide' && ctx.ws.layout.end.open) ctx.ws.close('end');
   mountView(r, scrolls.get(histIdx) ?? 0, { enter: true, quiet: was === 'search' && r.name === 'search' }); // typing a search: a quiet fade
   ctx.emit('route', { route: r, canBack: histIdx > 1, canForward: histIdx < histMax });
 }
@@ -299,19 +315,43 @@ async function start() {
   applyLook();
   registerAppIcons();
   ctx.S = UI.createServices({ root, locale: prefs.locale });
+  ctx.S.i18n.add(prefs.locale, T.kit); // the kit's own words where the specification has others (rules W1, W3)
+  // whether a press began while a menu was open: it closes the menu, and is nothing else (views/common.js)
+  window.addEventListener('pointerdown', () => { ctx.pressedOverMenu = ctx.S.overlays.stack.some(l => l.kind !== 'toast' && l.kind !== 'tooltip'); }, true);
   const t = ctx.t;
 
+  const askSignOut = ctx.askSignOut = () => UI.confirm({ title: t.set.signOutTitle, message: t.set.signOutMessage, confirmLabel: t.set.signOut }, ctx.S); // (rule W6)
+  const START = { label: t.library, min: 72, max: 480 }, END = { label: t.nowPlaying, min: 280, max: 480 };
+  let size = null; // which of the four widths the window has: 'phone', 'covers', 'middle', 'wide'
   const ws = ctx.ws = UI.createWorkspace(root, {
-    start: { label: t.library, width: prefs.startWidth, min: 72, max: 480, open: prefs.startOpen },
-    end: { label: t.nowPlaying, width: prefs.endWidth, min: 280, max: 480, open: prefs.endOpen },
-    mainLabel: t.mainLabel, bottomLabel: t.player, mainMin: 420,
+    start: { ...START, width: prefs.startWidth, open: prefs.startOpen },
+    end: { ...END, width: prefs.endWidth, open: prefs.endOpen },
+    mainLabel: t.mainLabel, bottomLabel: t.player, mainMin: 420, narrowBelow: 600,
     onLayoutChange: e => {
-      prefs.startWidth = e.start.width; prefs.endWidth = e.end.width;
-      if (e.reason === 'toggle' || e.reason === 'escape' || e.reason === 'outside') { if (e.region === 'start') prefs.startOpen = e.start.open; if (e.region === 'end') prefs.endOpen = e.end.open; }
-      savePrefs(); ctx.emit('layout', e);
+      // the person's choices are those made in a wide window; what a narrower one does is not kept (rule N4)
+      if (size === 'wide') {
+        prefs.startWidth = e.start.width; prefs.endWidth = e.end.width;
+        if (['toggle', 'escape', 'outside'].includes(e.reason)) { if (e.region === 'start') prefs.startOpen = e.start.open; if (e.region === 'end') prefs.endOpen = e.end.open; }
+        savePrefs();
+      }
+      ctx.emit('layout', e);
     },
   }, ctx.S);
   root.classList.add('cm');
+  // The widths of the specification (section 2): under 860 the library is a column of covers, and from 1100 the panel on the
+  // right stands beside the page; under that it opens over it, and the library cannot be closed (the kit floats the end side
+  // only while both sides are open and do not fit: `mainMin` says so for every width under 1100, with room to spare).
+  function fit() {
+    const w = window.innerWidth, was = size, wide = w >= 1100;
+    size = w < 600 ? 'phone' : w < 860 ? 'covers' : wide ? 'wide' : 'middle';
+    const mainMin = wide ? 420 : Math.max(420, w - 340);
+    if (size === was) { ws.update({ mainMin }); return; }
+    ws.update({ mainMin,
+      start: { ...START, width: size === 'covers' ? 72 : wide ? prefs.startWidth : Math.min(prefs.startWidth, 300), open: wide ? prefs.startOpen : true, resizable: wide },
+      end: { ...END, width: prefs.endWidth, open: wide ? prefs.endOpen : true } });
+    ctx.emit('layout', { ...ws.layout, reason: 'mode' });
+  }
+  fit(); window.addEventListener('resize', fit);
 
   // a loading state while the server answers
   ws.main.append(h('div', { class: 'cm-loading', role: 'status' }, h('span', { class: 'cm-spinner', 'aria-hidden': 'true' }), t.loading));
@@ -325,6 +365,7 @@ async function start() {
     // the server refused the saved sign-in (the password changed): sign in again
     if (err?.code === 40 || err?.code === 41 || err?.code === 44) { signOut(); root.replaceChildren(); root.classList.remove('cm'); showLogin(err.message); return; }
     UI.createEmptyState(ws.main, { title: t.offline, message: err?.message || t.offlineMsg, action: { label: t.retry, onClick: () => location.reload() } }, ctx.S);
+    UI.createButton(ws.main, { label: t.set.signOut, icon: 'logout', variant: 'ghost', onClick: async () => { if (await askSignOut()) { await signOut(); location.reload(); } } }, ctx.S).element.classList.add('cm-start-out'); // (rule W2)
     return;
   }
 
@@ -336,6 +377,12 @@ async function start() {
   ctx.motion = createAppMotion(ctx, root);
 
   // keys: Space plays or pauses, Ctrl + ← → change track, Ctrl + ↑ ↓ the volume, Ctrl + K searches, Alt + ← → navigate
+  // a button that was reached with the keyboard has Space to itself (rule I1); one that was only clicked does not
+  const BUTTON = 'button, [role="button"], summary, input';
+  let clicked = null;
+  document.addEventListener('pointerdown', e => { clicked = e.target.closest?.(BUTTON) ?? null; }, true);
+  document.addEventListener('keydown', e => { if (e.key === 'Tab') clicked = null; }, true);
+  document.body.addEventListener('keydown', e => { const b = e.key === ' ' && e.target.closest?.(BUTTON); if (b && b !== clicked) e.stopPropagation(); });
   const keys = ctx.keys = P.createShortcuts(ctx.S);
   const g = t.player;
   keys.register({ id: 'play', keys: 'space', label: `${t.play} / ${t.pause}`, group: g, handler: e => { e.preventDefault(); ctx.togglePlay(); } });
