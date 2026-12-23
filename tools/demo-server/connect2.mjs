@@ -23,7 +23,8 @@ export const isV2 = req => new URL(req.url, 'http://x').searchParams.get('protoc
 
 /**
  * Version 2's sessions. authenticate(query) → the user name or null; has(id): the library has that song;
- * lookup(id) → what a device shows of it; played({ trackId, at }): a play the server counted. Returns { upgrade(req, socket), dropAll(), test(url) }.
+ * lookup(id) → what a device shows of it; played({ trackId, at }): a play the server counted. Returns { upgrade(req, socket),
+ * marked(user): a like or a play of theirs was written, dropAll(), test(url) }.
  */
 export function attachConnect2({ authenticate, isOffline = () => false, has = () => true, lookup = () => null, played = () => {} }) {
   const users = new Map(); // user → { session, sockets: Map(deviceId → Socket), timer, held: Map(deviceId → until) }
@@ -53,7 +54,7 @@ export function attachConnect2({ authenticate, isOffline = () => false, has = ()
   function deliver(r, out, ws = null) {
     for (const o of out) {
       if (o.reply) ws?.send(o.reply);
-      else if (o.play) played(o.play);
+      else if (o.play) { played(o.play); marked(r); }
       else if (o.close) { const s = r.sockets.get(o.close); if (s) { r.sockets.delete(o.close); s.dropped = true; s.close(o.code, o.reason); } }
       else r.sockets.get(o.to)?.send(o.msg);
     }
@@ -61,6 +62,12 @@ export function attachConnect2({ authenticate, isOffline = () => false, has = ()
     const at = r.session.nextTimer();
     if (at != null) r.timer = setTimeout(() => deliver(r, r.session.tick()), Math.max(0, at - Date.now()) + 5);
     save();
+  }
+
+  /** Tells the devices that asked for it that a like, a rating or a play was written: once, half a second after the first. */
+  function marked(who) {
+    const r = typeof who === 'string' ? room(who) : who;
+    r.marking ??= setTimeout(() => { r.marking = null; for (const s of r.sockets.values()) if (s.marks) s.send({ type: 'marks' }); }, 500);
   }
 
   function upgrade(req, socket) {
@@ -83,6 +90,8 @@ export function attachConnect2({ authenticate, isOffline = () => false, has = ()
         const old = r.sockets.get(id);
         if (old) { old.dropped = true; old.close(4000, 'replaced by a newer connection'); }
         r.sockets.set(id, ws);
+        ws.marks = Array.isArray(msg.can) && msg.can.includes('marks');
+        for (const o of out) if (o.to === id && o.msg?.type === 'welcome') o.msg.can = [...o.msg.can, 'marks'];
         if (msg.explicitGoodbye === true) {
           for (const o of out) if (o.to === id && o.msg?.type === 'welcome') o.msg.explicitGoodbye = true;
         }
@@ -116,7 +125,7 @@ export function attachConnect2({ authenticate, isOffline = () => false, has = ()
     return { session: r.session.session(), queue: r.session.queueView(), devices: r.session.deviceList(), serverTime: Date.now() };
   }
 
-  return { upgrade, test, dropAll: () => { for (const s of all) s.destroy(); } };
+  return { upgrade, test, marked, dropAll: () => { for (const s of all) s.destroy(); } };
 }
 
 /** One WebSocket connection, server side (RFC 6455: text frames, ping / pong, close with a code). */

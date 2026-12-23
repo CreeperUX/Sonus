@@ -111,6 +111,8 @@ const nowPlaying = new Map();  // user → { id, at }
 const playQueues = new Map();  // user → { entries, current, position, changed, changedBy }
 const log = { streams: [], scrobbles: [], plays: [], queues: [], covers: [], open: 0 }; // plays: those Connect's server half counted; open: stream responses not finished yet
 let offline = false;
+/** A play was counted, by a client (scrobble) or by Connect's server half. */
+const played = (id, at = Date.now()) => { const t = songs.get(id); if (t) { t.playCount += 1; t.lastPlayed = at; t.marked = true; } };
 
 // ---------------------------------------------------------------- API keys and the browser sign-in
 // As the fork has them (server/sonus_device.go there): an app asks for a sign-in, the user allows it on the server's web
@@ -256,14 +258,21 @@ function api(method, q) {
       if (q.has('public')) p.public = q.get('public') === 'true';
       return ok({ sonusSmartPlaylist: smartOut(p, me) });
     }
-    case 'star': case 'unstar': { for (const id of many(q, 'id')) { const t = songs.get(id); if (t) t.starred = method === 'star' ? Date.now() : null; } return ok(); }
+    case 'star': case 'unstar': {
+      for (const id of many(q, 'id')) { const t = songs.get(id); if (t) { t.starred = method === 'star' ? Date.now() : null; t.marked = true; } }
+      connect2.marked(me);
+      return ok();
+    }
+    // likes, ratings and plays since a time (docs/protocol/connect.md, Marks): here every one there is, which an answer may hold
+    case 'getSonusMarks': return ok({ sonusMarks: { next: `${Date.now()}.0`, song: [...songs.values()].filter(t => t.marked || t.starred || t.playCount)
+      .map(t => ({ id: t.id, starred: t.starred ? iso(t.starred) : undefined, playCount: t.playCount, played: t.lastPlayed ? iso(t.lastPlayed) : undefined })), album: [], artist: [] } });
     case 'getStarred2': return ok({ starred2: { song: [...songs.values()].filter(t => t.starred).map(song), album: [], artist: [] } });
     case 'scrobble': {
       const submission = q.get('submission') !== 'false';
       for (const id of many(q, 'id')) {
         const t = songs.get(id); if (!t) return err(70, 'Song not found');
         log.scrobbles.push({ id, submission, time: q.get('time') });
-        if (submission) { t.playCount += 1; t.lastPlayed = Date.now(); } else nowPlaying.set(me, { id, at: Date.now() });
+        if (submission) { played(t.id); connect2.marked(me); } else nowPlaying.set(me, { id, at: Date.now() });
       }
       return ok();
     }
@@ -383,7 +392,7 @@ const server = createServer(async (req, res) => {
 const v1 = new EventEmitter();
 server.on('upgrade', (req, socket) => (isV2(req) ? connect2.upgrade(req, socket) : v1.emit('upgrade', req, socket)));
 const connect = attachConnect(v1, { authenticate: q => signIn(q).user ?? null, isOffline: () => offline });
-const connect2 = attachConnect2({ authenticate: q => signIn(q).user ?? null, isOffline: () => offline, has: id => songs.has(id), played: play => log.plays.push(play),
+const connect2 = attachConnect2({ authenticate: q => signIn(q).user ?? null, isOffline: () => offline, has: id => songs.has(id), played: play => { log.plays.push(play); played(play.trackId, play.at); },
   lookup: id => { const t = songs.get(id); return t ? { title: t.title, artist: t.artist, album: t.album, albumId: t.albumId, coverArt: albums.get(t.albumId)?._art ? t.albumId : null, durationMs: t.duration * 1000, folder: (t.path ?? '').replace(/[\\/][^\\/]*$/, '') } : null; } });
 server.listen(port, '127.0.0.1', () => console.log(`demo server: http://127.0.0.1:${port}/ (${songs.size} songs, ${albums.size} albums, ${playlists.length} playlists; sign in as demo / demo)`));
 export { server };

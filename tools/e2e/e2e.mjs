@@ -9,7 +9,7 @@
 import { spawn, execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
-import { connect } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -31,7 +31,7 @@ export function build(arch = 'x64') {
 
 /** The demo server on a free port. */
 export async function startDemoServer({ scale = 1 } = {}) {
-  const port = 4700 + Math.floor(Math.random() * 200);
+  const port = await new Promise((ok, fail) => { const s = createServer().on('error', fail).listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => ok(port)); }); }); // (several runs at once)
   const p = spawn(process.execPath, [join(root, 'tools/demo-server/demo-server.mjs'), String(port), `--scale=${scale}`], { stdio: ['ignore', 'pipe', 'inherit'] });
   await new Promise((ok, fail) => { p.stdout.on('data', d => { if (String(d).includes('demo server')) ok(); }); p.on('exit', fail); });
   const url = `http://127.0.0.1:${port}`;
