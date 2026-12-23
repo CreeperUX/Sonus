@@ -230,8 +230,8 @@ The password is typed, or read from standard input, and is never an argument.
 
 <!-- TODO(8c): the exact options of `sonus-server reset-password`, with an example for `docker exec` -->
 
-**Going back.** Set `SONUS_NAVIDROME=on` (or remove it) and leave `SONUS_SCANNER=rust` if it was set, then make the container anew; no backup is needed
-and nothing is scanned anew. Navidrome finds its secrets, its passwords and its covers as it left them, with what was changed meanwhile.
+**Going back.** Set `SONUS_NAVIDROME=on` (or remove it), keep `SONUS_SCANNER=rust` or set it again (without it Navidrome's
+scanner scans from then on), and make the container anew; no backup is needed and nothing is scanned anew. Navidrome finds its secrets, its passwords and its covers as it left them, with what was changed meanwhile.
 What was set only for `off` has to be looked at again: a `Backup.Schedule` that was unset, say. This holds as long as the
 image has Navidrome (until step 8e) and the structure is version 1 (until 8f); `sonus-server schema-check` says which it is.
 
