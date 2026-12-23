@@ -59,7 +59,7 @@ struct TransportBar: View {
             CommitSlider(label: "播放进度", value: position, maximum: max(1, length), step: 5, format: playbackTime,
                          commit: { store.seek(min(length, $0)) }, draft: $draft).disabled(length <= 0 || store.current == nil)
             Text(verbatim: playbackTime(length)).frame(minWidth: 40, alignment: .leading)
-        }.font(.system(size: 12)).monospacedDigit().foregroundStyle(Brand.muted)
+        }.font(.system(size: 12)).monospacedDigit().foregroundStyle(Brand.mutedOnWindow)
     }
 
     private func more(_ compact: Bool) -> some View {

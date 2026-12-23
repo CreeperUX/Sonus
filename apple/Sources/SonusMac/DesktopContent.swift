@@ -194,11 +194,12 @@ private struct DesktopBackdrop: View {
     @EnvironmentObject private var cache: CoverCache
     @Environment(\.colorScheme) private var scheme
     @ViewState private var tint: NSColor?
+    private typealias Tint = SonusValues.Tint
     var body: some View {
         let color = liked ? Brand.liked : tint ?? Brand.noCover, dark = scheme == .dark
-        let half = Color(nsColor: color.blended(withFraction: 0.5, of: .black) ?? color)
-        LinearGradient(stops: [.init(color: Color(nsColor: color).opacity(dark ? 0.66 : 0.30), location: 0),
-                               .init(color: half.opacity(dark ? 0.46 : 0.21), location: 0.55),
+        let half = Color(nsColor: color.blended(withFraction: Tint.middleShade, of: .black) ?? color)
+        LinearGradient(stops: [.init(color: Color(nsColor: color).opacity(dark ? Tint.topMixDark : Tint.topMixLight), location: 0),
+                               .init(color: half.opacity(dark ? Tint.middleMixDark : Tint.middleMixLight), location: Tint.middle),
                                .init(color: half.opacity(0), location: 1)], startPoint: .top, endPoint: .bottom)
         .background(Brand.panel).animation(Motion.tint, value: tint)
         .onChange(of: cover, initial: true) { _, id in tint = cache.tint(for: id) }

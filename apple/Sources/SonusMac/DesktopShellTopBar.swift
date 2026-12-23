@@ -103,7 +103,7 @@ private struct DesktopShellConnection: View {
                 if !compact { Text(verbatim: status).font(.system(size: 12)).lineLimit(1) }
             }.frame(minHeight: 28).contentShape(Rectangle())
         }.disabled(!lost)
-        .foregroundStyle(Brand.muted).padding(.trailing, 6)
+        .foregroundStyle(Brand.mutedOnWindow).padding(.trailing, 6)
         .accessibilityLabel(status).help(lost ? "未连接到服务器。点一下重新连接" : status)
     }
 }
