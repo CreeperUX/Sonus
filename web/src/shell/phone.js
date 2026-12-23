@@ -37,7 +37,7 @@ export function mountPhone(slot, ctx) {
   const progress = pos => { const d = ctx.player.duration; line.firstChild.style.width = d > 0 ? `${Math.min(100, Math.max(0, pos / d * 100))}%` : '0'; };
   render();
   ctx.on('player', render);
-  ctx.on('track', tr => { if (tr.id === ctx.player.trackId) render(); });
+  ctx.on('tracks', ids => { if (ids.has(ctx.player.trackId)) render(); });
   ctx.on('position', progress);
 
   // ------------------------------------------------ the tabs

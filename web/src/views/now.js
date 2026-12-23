@@ -97,7 +97,7 @@ export function nowView(holder, route, ctx) {
   }
   render();
   bag.add(ctx.on('player', render));
-  bag.add(ctx.on('track', tr => { if (tr.id === ctx.player.trackId) render(); }));
+  bag.add(ctx.on('tracks', ids => { if (ids.has(ctx.player.trackId)) render(); }));
   bag.add(ctx.on('position', pos => { if (!seek.dragging) seek.update({ position: pos }); lyrics.update({ position: pos }); }));
   bag.add(() => ctl?.abort());
   return { title: t.nowPlaying, destroy: () => bag.destroy() };

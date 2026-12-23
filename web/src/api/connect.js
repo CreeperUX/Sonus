@@ -10,11 +10,12 @@ export const modeOf = order => MODES[order] ?? 'default';
 export const orderOf = mode => ORDERS[mode] ?? 'default';
 
 /** The context limit (connect.md, Queue): a window of at most `limit` songs holding the start song (from 100 before it), as the server keeps. */
-export function windowOf(ids, startId, limit = 10_000) {
-  if (ids.length <= limit) return ids;
-  const at = startId == null ? -1 : ids.indexOf(startId);
-  const from = at < 0 ? 0 : Math.max(0, Math.min(at - 100, ids.length - limit));
-  return ids.slice(from, from + limit);
+export const windowOf = (ids, startId, limit) => startOf(ids, startId, null, limit).ids;
+/** The same with the place of the start song: { ids, startIndex }, the copy at `index` when that is the song (null: the first). */
+export function startOf(ids, startId, index = null, limit = 10_000) {
+  const at = startId == null ? -1 : ids[index] === startId ? index : ids.indexOf(startId);
+  const from = ids.length <= limit || at < 0 ? 0 : Math.max(0, Math.min(at - 100, ids.length - limit));
+  return { ids: ids.length <= limit ? ids : ids.slice(from, from + limit), startIndex: at < 0 ? undefined : at - from };
 }
 
 /** The queue panel's entries (connect.md, Entries): manual entries first (`q<n>`), then the context after the pointer (`c<index>:<trackId>`). */
@@ -40,16 +41,18 @@ export const QUIET_ERRORS = new Set(['stale', 'notActive', 'timeout']);
 
 /**
  * The session as this device knows it. `receive(message, localNow)` takes a server message and says what changed:
- * { session, queue, devices, welcome, volume: { volume?, muted?, from }, error: { code, message, ref, … }, ack: { ref, rev } }.
+ * { session, queue, devices, welcome, marks, volume: { volume?, muted?, from }, error: { code, message, ref, … }, ack: { ref, rev } }.
  */
 export function createSessionState({ deviceId, hereName = '这个浏览器' }) {
-  let session = EMPTY_SESSION, queue = EMPTY_QUEUE, devices = [], offset = 0, welcomed = false;
+  let session = EMPTY_SESSION, queue = EMPTY_QUEUE, devices = [], offset = 0, welcomed = false, can = new Set();
   const state = {
     deviceId,
     get session() { return session; },
     get queue() { return queue; },
     get devices() { return devices; },
     get welcomed() { return welcomed; },
+    /** What this server does beyond the first version 2 (`welcome`'s `can`): 'startIndex', 'counts', 'marks' … */
+    can: what => can.has(what),
     /** The session's queue arrived for the rev the session names (a `session` can come before its `queue`). */
     get queueReady() { return queue.queueRev >= session.queueRev; },
     /** This device plays the session. */
@@ -94,7 +97,7 @@ export function createSessionState({ deviceId, hereName = '这个浏览器' }) {
       if (typeof msg?.serverTime === 'number') offset = msg.serverTime - localNow;
       switch (msg?.type) {
         case 'welcome':
-          welcomed = true;
+          welcomed = true; can = new Set(Array.isArray(msg.can) ? msg.can : []);
           session = msg.session ?? EMPTY_SESSION; queue = msg.queue ?? EMPTY_QUEUE; devices = msg.devices ?? [];
           return { welcome: true, session: true, queue: true, devices: true };
         case 'session':
@@ -105,6 +108,7 @@ export function createSessionState({ deviceId, hereName = '这个浏览器' }) {
           if (msg.queue && msg.queue.queueRev >= queue.queueRev) { queue = msg.queue; return { queue: true }; }
           return {};
         case 'devices': devices = msg.devices ?? []; return { devices: true };
+        case 'marks': return { marks: true };
         case 'deviceCommand':
           return msg.action === 'volume' ? { volume: { volume: typeof msg.volume === 'number' ? msg.volume : undefined, muted: typeof msg.muted === 'boolean' ? msg.muted : undefined, from: msg.from ?? '' } } : {};
         case 'ack': return { ack: { ref: msg.ref, rev: msg.rev } };
@@ -119,9 +123,10 @@ export function createSessionState({ deviceId, hereName = '这个浏览器' }) {
 }
 
 // ---------------------------------------------------------------- messages
-export const hello = ({ deviceId, name, kind = 'web', canPlay = true, client, volume, muted, resume }) => {
+export const hello = ({ deviceId, name, kind = 'web', canPlay = true, client, volume, muted, can, resume }) => {
   const m = { type: 'hello', deviceId, name, kind, canPlay, client };
   if (typeof volume === 'number') { m.volume = Math.round(volume * 1000) / 1000; m.muted = !!muted; }
+  if (can) m.can = can;
   if (resume) m.resume = resume;
   return m;
 };
@@ -136,15 +141,19 @@ export const report = (event, key, positionMs, rev, { durationMs, now, heard } =
   const m = { type: 'report', event, key, positionMs: Math.max(0, Math.round(positionMs)), rev };
   if (durationMs > 0) m.durationMs = Math.round(durationMs);
   if (now) m.now = now;
-  if (heard) m.heard = heard; // { play: the session's `play`, ms: how long it sounded here since the last report that said so }
+  if (heard) m.heard = heard; // api/heard.js
   return m;
 };
+/** What was heard of a play, by itself: on leaving a song, or of one that is over (connect.md, Plays). */
+export const heardReport = heard => ({ type: 'report', event: 'heard', heard });
 
 // ---------------------------------------------------------------- what the active device does
 /**
  * What this device's player does to match the session (connect.md, "What each device does with a session").
  * `engine` is the player as it is: { key (the session entry it has loaded, or null), trackId, state: 'none' | 'loading'
- * | 'playing' | 'paused' | 'ended' | 'error', position (ms) }. `want` is the session's position now (ms).
+ * | 'playing' | 'paused' | 'ended' | 'error' | 'lost', position (ms) }. `want` is the session's position now (ms).
+ * 'error': the song cannot play here, which was reported. 'lost': nothing is wrong with the song (the server could not be
+ * reached), it was reported as paused, and somebody pressing play since means trying it again (rule T9).
  * Answers one of:
  *   { stop: true }                         not the active device (or nothing current): silence, release the audio
  *   { load: { key, trackId, at, play } }   a different entry: load it there, playing or not
@@ -156,6 +165,7 @@ export function follow(session, deviceId, engine, want) {
   if (session.activeDevice !== deviceId || !cur) return engine.key || engine.state !== 'none' ? { stop: true } : { idle: true };
   if (cur.key !== engine.key) return { load: { key: cur.key, trackId: cur.trackId, at: want, play: session.playing } };
   if (engine.state === 'error') return { idle: true }; // reported: the session moves on
+  if (engine.state === 'lost') return session.playing ? { load: { key: cur.key, trackId: cur.trackId, at: want, play: true } } : { idle: true };
   if (engine.state === 'ended') {
     // played again from the session's position when the session plays on (repeat one, play after the end); near its
     // end the session has not yet heard of it
