@@ -1,6 +1,7 @@
 package com.creeperux.sonus.core
 
 import com.creeperux.sonus.core.connect.Follow
+import com.creeperux.sonus.core.connect.OwnWords
 import com.creeperux.sonus.core.connect.Follow.Back
 import com.creeperux.sonus.core.connect.PlaybackSession
 import com.creeperux.sonus.core.connect.PlayerNow
@@ -102,6 +103,28 @@ class FollowTests {
         val waits = sounding.copy(suppressed = true) // the session has run on meanwhile
         assertThat(Follow.of(session("a"), waits, 90_000)).isEqualTo(Follow.Keep(null, null))
         assertThat(Follow.of(session("a"), waits, 90_000, jumped = true)).isEqualTo(Follow.Keep(90_000, null)) // somebody sought
+    }
+
+    @Test
+    fun itsOwnWordIsNoReasonToJump() {
+        assertThat(Follow.of(session("a"), sounding, 90_000, own = true)).isEqualTo(Follow.Keep(null, null))
+        assertThat(Follow.of(session("a"), sounding, 90_000, jumped = true, own = true)).isEqualTo(Follow.Keep(null, null))
+
+        val words = OwnWords()
+        fun at(positionMs: Long, at: Long) = session("a").copy(positionMs = positionMs, at = at)
+        assertThat(words.isIn(at(0, 1_000))).isFalse()
+        words.say(5_000)
+        words.say(9_000)
+        words.say(12_000)
+        assertThat(words.isIn(at(0, 1_000))).isFalse() // on their way
+        assertThat(words.isIn(at(9_000, 14_000))).isTrue() // (the first was out of date)
+        assertThat(words.isIn(at(9_000, 14_000).copy(rev = 12))).isTrue() // a song was queued: still the same word
+        assertThat(words.isIn(at(12_000, 18_000))).isTrue()
+        assertThat(words.isIn(at(12_000, 25_000))).isFalse() // somebody sought, to that very place
+        assertThat(words.isIn(at(5_000, 30_000))).isFalse()
+        words.say(1_000)
+        words.forget()
+        assertThat(words.isIn(at(1_000, 40_000))).isFalse()
     }
 
     @Test

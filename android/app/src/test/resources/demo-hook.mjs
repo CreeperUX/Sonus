@@ -9,7 +9,8 @@
 // (a network that was away for a moment). /__test/hang: no request to the API gets an answer any more. /__test/dead: what
 // the player's connection to the session carries goes nowhere from now on, either way, and nobody is told; /__test/mute: only
 // what the server says on it. /__test/bad?on=1|0: no song's file is there. /__test/slow?m=stream&ms=100: that method answers so
-// many (real) ms later. /__test/refuse?m=star&on=1|0: that method is refused. /__test/said: what the devices said to the session.
+// many (real) ms later. /__test/far?ms=100: what the player says to the session, and what it hears, takes so long each way.
+// /__test/refuse?m=star&on=1|0: that method is refused. /__test/said: what the devices said to the session.
 import { Server } from 'node:http';
 
 const real = Date.now, start = real(), speed = Number(process.env.SONUS_TEST_SPEED) || 1;
@@ -29,7 +30,7 @@ ConnectSession.prototype.message = function (id, msg) {
   return out;
 };
 
-let broken = false, hanging = false, bad = false;
+let broken = false, hanging = false, bad = false, far = 0;
 const slow = {}, refused = {}, lines = [];
 const emit = Server.prototype.emit;
 const answer = (res, body) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body)); return true; };
@@ -37,8 +38,15 @@ Server.prototype.emit = function (type, req, res) {
   if (type === 'upgrade' && decodeURIComponent(req.url).includes('(Test)')) {
     const line = { dead: false, mute: false }, { emit: hear, write } = res;
     lines.push(line);
-    res.emit = function (event, ...rest) { return line.dead && event === 'data' ? true : hear.call(this, event, ...rest); };
-    res.write = function (...rest) { return line.dead || line.mute ? true : write.apply(this, rest); };
+    res.emit = function (event, ...rest) {
+      if (event !== 'data') return hear.call(this, event, ...rest);
+      if (!line.dead) if (far) setTimeout(() => hear.call(this, event, ...rest), far); else return hear.call(this, event, ...rest);
+      return true;
+    };
+    res.write = function (...rest) {
+      if (!line.dead && !line.mute) if (far) setTimeout(() => write.apply(this, rest), far); else return write.apply(this, rest);
+      return true;
+    };
   }
   if (type !== 'request') return emit.apply(this, arguments);
   const { pathname, searchParams: q } = new URL(req.url, 'http://x'), on = q.get('on') === '1';
@@ -48,6 +56,7 @@ Server.prototype.emit = function (type, req, res) {
     case '/__test/dead': for (const l of lines) l.dead = true; return answer(res, {});
     case '/__test/mute': for (const l of lines) l.mute = true; return answer(res, {});
     case '/__test/bad': bad = on; return answer(res, {});
+    case '/__test/far': far = Number(q.get('ms')); return answer(res, {});
     case '/__test/slow': slow[q.get('m')] = Number(q.get('ms')); return answer(res, {});
     case '/__test/refuse': refused[q.get('m')] = on; return answer(res, {});
     case '/__test/said': return answer(res, { said });

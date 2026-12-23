@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Looper
 import android.os.SystemClock
 import androidx.media3.common.Format
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
@@ -190,6 +191,11 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         hook("slow?m=$method&ms=$ms")
     }
 
+    /** What this device says to the session takes so many seconds to get there, and as many back. */
+    fun farAway(seconds: Double) {
+        hook("far?ms=${(seconds * 1000 / SPEED).toInt()}")
+    }
+
     fun refuse(method: String) {
         hook("refuse?m=$method&on=1")
     }
@@ -247,6 +253,15 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         val c = URI(music.client.streamUrl(id)).toURL().openConnection() as HttpURLConnection
         c.requestMethod = "HEAD"
         return (c.responseCode >= 400).also { c.disconnect() }
+    }
+
+    /** Every place the player was made to go to from now on. */
+    fun jumps(): List<String> = mutableListOf<String>().also { jumps ->
+        playback.exo.addListener(object : Player.Listener {
+            override fun onPositionDiscontinuity(from: Player.PositionInfo, to: Player.PositionInfo, reason: Int) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) jumps += "${from.positionMs} to ${to.positionMs}"
+            }
+        })
     }
 
     fun playAlbum(a: Album = album, at: Int = 0) {

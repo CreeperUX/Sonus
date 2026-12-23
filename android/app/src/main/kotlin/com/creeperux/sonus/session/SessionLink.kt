@@ -312,13 +312,18 @@ class SessionLink(
 
     /** A report about the entry [key] (the active device only), with how long was [heard] of its play; [taken]: the server
      *  has that. Without a connection nothing is said: when it is back, the player says how it stands (LocalPlayback). It is
-     *  said of the session the player has followed: one that came since, and that it has not, makes it out of date. */
-    fun report(event: String, key: String, positionSeconds: Double, durationSeconds: Double? = null, now: SessionNow? = null, heard: SessionHeard? = null, taken: () -> Unit = {}) {
+     *  said of the session the player has followed: one that came since, and that it has not, makes it out of date. [late]: so
+     *  it was, and that one has been followed by now. */
+    fun report(event: String, key: String, positionSeconds: Double, durationSeconds: Double? = null, now: SessionNow? = null, heard: SessionHeard? = null, late: () -> Unit = {}, taken: () -> Unit = {}) {
         if (closed || !isActiveHere || !isConnected) return
         val ms = (maxOf(0.0, positionSeconds) * 1000).toLong()
         val durationMs = durationSeconds?.takeIf { it > 0 }?.let { (it * 1000).toLong() }
         val rev = appliedRev
-        scope.launch { if (client.report(event, key, ms, rev, durationMs, now, heard).arrived) taken() }
+        scope.launch {
+            val r = client.report(event, key, ms, rev, durationMs, now, heard)
+            if (r.arrived) taken()
+            if (r.code == "stale" && appliedRev > rev) late()
+        }
     }
 
     /** How long was heard of a play of the session, and nothing else (from any device: the one playback just left, too). */

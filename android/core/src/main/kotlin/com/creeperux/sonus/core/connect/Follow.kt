@@ -59,8 +59,9 @@ sealed interface Follow {
     data object Wait : Follow
 
     companion object {
-        /** [want]: the session's position now, in ms; [jumped]: it is not where the session before went on to (somebody sought). */
-        fun of(session: PlaybackSession, now: PlayerNow, want: Long, jumped: Boolean = false): Follow {
+        /** [want]: the session's position now, in ms; [jumped]: it is not where the session before went on to (somebody sought);
+         *  [own]: it is what the server made of this device's own word ([OwnWords]). */
+        fun of(session: PlaybackSession, now: PlayerNow, want: Long, jumped: Boolean = false, own: Boolean = false): Follow {
             val cur = session.current ?: return Stop
             fun load() = Load(cur.key, cur.trackId, want, session.playing)
             if (cur.key != now.key) return if (now.goneOnTo == cur.trackId) Arrived(cur.key) else load()
@@ -86,8 +87,8 @@ sealed interface Follow {
                 }
                 PlayerNow.State.Loading, PlayerNow.State.Ready -> Keep(
                     // (while the player loads, or waits for a call to end, the session's position runs ahead of it: that alone is
-                    // no reason to jump)
-                    seekMs = want.takeIf { ((now.state == PlayerNow.State.Ready && !now.suppressed) || jumped) && abs(now.positionMs - want) > FAR_MS },
+                    // no reason to jump. Nor is its own word, ahead by the way to the server and by what it waited for data)
+                    seekMs = want.takeIf { !own && ((now.state == PlayerNow.State.Ready && !now.suppressed) || jumped) && abs(now.positionMs - want) > FAR_MS },
                     play = session.playing.takeIf { it != now.playing },
                 )
             }
@@ -131,4 +132,39 @@ sealed interface Follow {
     data class Said(val key: String, val playing: Boolean?, val positionMs: Long)
 
     enum class Back { Ended, Failed, State, Follow }
+}
+
+/**
+ * The positions this device told the session, to know its own words again: as long as a session's position and time are what
+ * the server made of them, the player does not go there. On a slow connection each answer would pull it back otherwise, it
+ * would say where it is then, and so on.
+ */
+class OwnWords {
+    private val said = ArrayDeque<Long>() // not seen in a session yet
+    private var at: Long? = null
+
+    fun say(positionMs: Long) {
+        said += positionMs
+        if (said.size > MOST) said.removeFirst()
+    }
+
+    /** Asked of every session that comes, in their order: whether its position is this device's own. By its time: another device
+     *  can move it to the very same place. */
+    fun isIn(session: PlaybackSession): Boolean {
+        val i = said.indexOf(session.positionMs)
+        if (i >= 0) {
+            repeat(i + 1) { said.removeFirst() }
+            at = session.at
+        }
+        return session.at == at
+    }
+
+    fun forget() {
+        said.clear()
+        at = null
+    }
+
+    private companion object {
+        const val MOST = 8 // (a report that came too late is not in any session)
+    }
 }

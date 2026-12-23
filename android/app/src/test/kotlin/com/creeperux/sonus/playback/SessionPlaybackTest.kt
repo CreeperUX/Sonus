@@ -8,6 +8,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.creeperux.sonus.core.PlayContext
 import com.creeperux.sonus.core.PlaybackOrder
+import com.google.common.collect.Range
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import kotlinx.serialization.json.JsonPrimitive
@@ -302,7 +303,7 @@ class SessionPlaybackTest {
         for (at in listOf(20.0, 100.0, 40.0, 70.0)) d.playback.seek(at)
         d.untilPlaying(a)
         d.run(8)
-        assertThat(d.position).isIn(com.google.common.collect.Range.closed(70.0, 82.0))
+        assertThat(d.position).isIn(Range.closed(70.0, 82.0))
         assertThat(d.session.positionMs).isAtLeast(69_900)
     }
 
@@ -550,6 +551,14 @@ class SessionPlaybackTest {
         assertThat(d.session.positionMs).isLessThan(20_000)
     }
 
+    /** What it had loaded is used up, and more takes so many seconds. */
+    private fun waitForData(d: PlayerDesk, seconds: Int) {
+        d.slow("stream", seconds * 1_000 / PlayerDesk.SPEED.toInt())
+        d.playback.exo.stop()
+        d.playback.exo.prepare()
+        d.until("it waits") { !d.sounds }
+    }
+
     @Test
     fun aSongThatWaitedForDataGoesOnWhereItWas() = desk { d ->
         d.other()
@@ -557,26 +566,46 @@ class SessionPlaybackTest {
         d.untilPlaying(d.album.trackIds[0])
         d.run(10)
         val at = d.position
-        d.slow("stream", 9_000 / PlayerDesk.SPEED.toInt()) // 9 s
-        d.playback.exo.stop() // what it had loaded is used up
-        d.playback.exo.prepare()
+        waitForData(d, 9)
         d.until("it plays on") { d.sounds }
         assertThat(d.ask("add", queue(d.album.trackIds[2])).ok).isTrue() // any change of the session, whose clock ran on
         d.run(3)
         assertThat(d.position).isWithin(6.0).of(at)
         assertThat(d.session.positionMs / 1000.0).isWithin(6.0).of(at)
+        // and one that comes while it waits
+        val then = d.position
+        waitForData(d, 9)
+        assertThat(d.ask("add", queue(d.album.trackIds[2])).ok).isTrue()
+        d.until("it plays on") { d.sounds }
+        d.run(3)
+        assertThat(d.position).isWithin(6.0).of(then)
+    }
+
+    @Test
+    fun farFromTheServerItsOwnWordsDoNotPullItBack() = desk { d ->
+        d.other()
+        d.farAway(2.0) // (a command waits 5 s for its answer)
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(15)
+        val jumps = d.jumps()
+        waitForData(d, 5)
+        d.until("it plays on") { d.sounds }
+        d.run(70) // (it says where it is every 30 s as well)
+        d.playback.seek(120.0)
+        d.run(20)
+        assertThat(jumps.drop(1)).isEmpty() // but for that one
+        assertThat(d.position).isAtLeast(135.0)
+        assertThat(d.ask("seek", buildJsonObject { put("positionMs", 30_000) }).ok).isTrue() // somebody else's
+        d.run(10)
+        assertThat(d.position).isIn(Range.closed(30.0, 45.0))
     }
 
     // ---------------------------------------------------------------- slow songs, and songs that cannot play
 
     @Test
     fun aSongThatTakesLongToStartStartsAtItsBeginning() = desk { d ->
-        val jumps = mutableListOf<String>()
-        d.playback.exo.addListener(object : Player.Listener {
-            override fun onPositionDiscontinuity(from: Player.PositionInfo, to: Player.PositionInfo, reason: Int) {
-                if (reason == Player.DISCONTINUITY_REASON_SEEK) jumps += "${from.positionMs} to ${to.positionMs}"
-            }
-        })
+        val jumps = d.jumps()
         d.slow("stream", 4_000 / PlayerDesk.SPEED.toInt()) // 4 s
         d.playAlbum()
         d.untilPlaying(d.album.trackIds[0])

@@ -47,6 +47,7 @@ import com.creeperux.sonus.core.StreamHeaderInfo
 import com.creeperux.sonus.core.SubsonicException
 import com.creeperux.sonus.core.Track
 import com.creeperux.sonus.core.connect.Follow
+import com.creeperux.sonus.core.connect.OwnWords
 import com.creeperux.sonus.core.connect.PlaybackSession
 import com.creeperux.sonus.core.connect.PlayerNow
 import com.creeperux.sonus.core.connect.ServerCan
@@ -156,6 +157,7 @@ class LocalPlayback(
     private val asked = mutableSetOf<String>() // songs of the session this library lacks, asked for once
     private var toldRev = 0L // the session as it was when it was told of the error on show (`paused` for a lost server, `failed`)
     private var said: Follow.Said? = null // how this device said last that it plays
+    private val ownWords = OwnWords()
     private var changing = false // the player is being given another song: what it reports meanwhile is nothing it does by itself
     private var loadedSaid = false // `loaded` was reported for engineKey
     private var saidAt = 0L
@@ -331,6 +333,7 @@ class LocalPlayback(
         overPlay = null
         fetching = false
         said = null
+        ownWords.forget()
         asked.clear()
         lost = false
         renditionsCache.clear()
@@ -575,8 +578,9 @@ class LocalPlayback(
                 if (isLiveTranscodeUnseekable(songHere)) {
                     seekLiveTranscode(songHere!!, at, exo.playWhenReady)
                 } else {
-                    // the active device seeks at once: the session's answer then matches, and is not applied again
+                    // the active device seeks at once: the session's answer is its own word, and is not applied again
                     aheadUntil = now() + AHEAD_MS
+                    ownWords.say((at * 1000).toLong())
                     exo.seekTo((at * 1000).toLong())
                 }
             }
@@ -664,6 +668,7 @@ class LocalPlayback(
     fun applySession(s: PlaybackSession, q: SessionQueue, here: Boolean, welcome: Boolean = false) {
         listen()
         val before = remote
+        val own = ownWords.isIn(s)
         remote = s
         positionHeldUntil = 0
         val cur = s.current
@@ -675,7 +680,7 @@ class LocalPlayback(
         learn(listOfNotNull(cur?.trackId.takeIf { !here }, s.next))
         if (!here) showElsewhere(s)
         else when (if (welcome) Follow.back(s, playerNow(), before, said) else Follow.Back.Follow) {
-            Follow.Back.Follow -> followHere(s, before)
+            Follow.Back.Follow -> followHere(s, before, own)
             Follow.Back.Ended -> sayEnded()
             Follow.Back.Failed -> sayFailed()
             Follow.Back.State -> {
@@ -765,11 +770,11 @@ class LocalPlayback(
 
     /** The active device's player made to match the session ([Follow]): the current entry loaded, the position (when more
      *  than 1.5 s off), playing or paused, the next song preloaded. */
-    private fun followHere(s: PlaybackSession, before: PlaybackSession?) {
+    private fun followHere(s: PlaybackSession, before: PlaybackSession?, own: Boolean) {
         val want = sessionPosition(s)
         val player = playerNow()
         val jumped = Follow.jumped(before, s, linkFlow.value?.serverNow ?: s.at)
-        when (val step = Follow.of(s, player, want, jumped)) {
+        when (val step = Follow.of(s, player, want, jumped, own)) {
             Follow.Stop -> {
                 ticket++
                 if (engineKey != null) exo.stop()
@@ -885,7 +890,7 @@ class LocalPlayback(
         val failed = state.value.status == PlayerStatus.Error
         val p = if (failed) position.value else currentPositionSec()
         if (failed) toldRev = remote?.rev ?: 0
-        if (event != "failed") said = Follow.Said(key, if (event == "position") null else event == "playing", (maxOf(0.0, p) * 1000).toLong())
+        if (event != "failed") said = Follow.Said(key, if (event == "position") null else event == "playing", (maxOf(0.0, p) * 1000).toLong()).also { ownWords.say(it.positionMs) }
         report(l, event, key, p)
         // after how it plays: the answer to `loaded` would have the session where it would be, had the song started at once, and
         // the player would jump there
@@ -909,7 +914,10 @@ class LocalPlayback(
         val what = p?.let(heard::saying)
         // (after a wait for data, or a call, the session's clock has run on: this sets it right)
         if (event == "playing") aheadUntil = now() + AHEAD_MS
-        l.report(event, key, seconds, heard = what) {
+        // a command came first: what it asked for has been followed since, and how things are now is said again (an end or a
+        // failure is said by itself, once)
+        fun again() = engineKey == key && event in STATES && state.value.status != PlayerStatus.Error && exo.playbackState != Player.STATE_ENDED
+        l.report(event, key, seconds, heard = what, late = { if (again()) sayState() }) {
             if (event == "playing") aheadUntil = 0
             if (what != null) heard.told(p, what)
         }
@@ -1713,7 +1721,8 @@ class LocalPlayback(
     private companion object {
         const val TAG = "Sonus"
         const val RESUME_WAIT_MS = 1_000L // how long a reconnect's hello waits for the main thread to read the player
-        const val AHEAD_MS = 2_000L
+        val STATES = setOf("playing", "paused", "position")
+        const val AHEAD_MS = 5_000L // (a slow connection)
         const val STALL_MS = 10_000L // of waiting for data: the server is asked whether it is there, and again each time
         const val SLOW_ANSWER_MS = 2_000L // a server that takes this long to say it is there may have been away
         const val MAX_FAILURES = 5
