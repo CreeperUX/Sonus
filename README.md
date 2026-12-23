@@ -32,6 +32,7 @@ npm run demo             # 演示服务器 + Windows 程序（第一次会先编
 - 键盘上的播放、暂停、上一首、下一首键，以及音量浮窗里的媒体卡片（可以拖进度）都能控制它；在别的设备上播放时，控制的是那一台。
 - 歌曲的“更多选项”→ **开始电台**：从这首歌开始，接着是相似的歌。
 - 艺人页底部的**简介**；右栏的歌词卡片和“全屏查看歌词”。
+- **主题**：设置 → 外观：深色、浅色、跟随系统（默认）。随时可以换，已经打开的页面、菜单和面板当场跟着变；Windows 换了深浅色，程序也跟着换。
 - **界面缩放**：设置 → 外观（80%–125%），或 Ctrl + = / Ctrl + - / Ctrl + 0，像浏览器一样整窗重新排版。
 - **换设备接着听**：播一会儿再暂停，然后用 `npm run demo:browser` 在浏览器里（网页版客户端）登录同一个演示服务器，会停在同一首歌的同一位置，并提示“接着播放”。
 
@@ -136,7 +137,7 @@ powershell -File tools/package.ps1 -Arch x64 -Extract  # 一个架构，并把 M
 - 安装程序也不真的运行：`Sonus-Setup.exe --shots <目录>` 把每一页画成 PNG，`--extract-msi <文件>` 写出内嵌的 MSI，和 `dist` 里的核对哈希。
 - 发布：把版本说明写进 `docs/release-notes/v<版本>.md`，提交并推送后，`gh release create v<版本> dist/*-<版本>-*.exe dist/*-<版本>-*.msi --notes-file docs/release-notes/v<版本>.md`（只带这个版本的文件，`dist` 里可能还有旧版本的）。测试版加 `--prerelease`，标签写成 `v0.4.0-beta.1` 这样。
 
-界面的颜色、字体和动效时长取自 foobar2k 用的 CreeperUX 设计令牌（`vendor/creeperux-gui/tokens.json`，深色模式），写在 `App.xaml` 和 `Controls/Motion.cs` 里。图标也是 foobar2k 那一套（CreeperUX 套件的 24 px 网格、1.6 px 圆头线条，播放控件实心）：`node tools/kit-icons.mjs` 从 fb2k 的 `vendor/creeperux-gui` 读出图标，再由 `tools/kit-outline`（调用 Windows 自带的 Direct2D）把 1.6 px 的圆头线条加粗成填充轮廓，和实心部分合并成一条路径，写进 `Controls/KitIcons.g.cs`。程序用 XAML 自带的 `PathIcon` 显示它们，颜色像文字一样从按钮继承，悬停、按下、选中都由框架处理；菜单里用的也是同一套图标。标题字体 Chakra Petch（SIL OFL 1.1，许可在 `Assets/Fonts/`）是用 Windows 自带的 DirectWrite 从 foobar2k 的 WOFF2 解包成 TTF 的；数字字体 Share Tech Mono 保留了字体名，转换后的版本不能沿用原名，所以这里仍用 Cascadia Mono。
+界面的颜色（深色和浅色）、尺寸、圆角、字号和动效时长来自各端共用的数值（[`docs/experience/values.json`](docs/experience/values.json)），由工具生成 `Values.xaml` 和 `Controls/SonusValues.g.cs`，不手抄。XAML 里的样式用 `ThemeResource` 取颜色；用代码搭的界面用 `Controls/Brushes.cs` 里的画刷：每种颜色只有一支，换主题时改这一支的颜色，所以已经搭好的部分不用重建，也不会漏。图标也是 foobar2k 那一套（CreeperUX 套件的 24 px 网格、1.6 px 圆头线条，播放控件实心）：`node tools/kit-icons.mjs` 从 fb2k 的 `vendor/creeperux-gui` 读出图标，再由 `tools/kit-outline`（调用 Windows 自带的 Direct2D）把 1.6 px 的圆头线条加粗成填充轮廓，和实心部分合并成一条路径，写进 `Controls/KitIcons.g.cs`。程序用 XAML 自带的 `PathIcon` 显示它们，颜色像文字一样从按钮继承，悬停、按下、选中都由框架处理；菜单里用的也是同一套图标。标题字体 Chakra Petch（SIL OFL 1.1，许可在 `Assets/Fonts/`）是用 Windows 自带的 DirectWrite 从 foobar2k 的 WOFF2 解包成 TTF 的；数字字体 Share Tech Mono 保留了字体名，转换后的版本不能沿用原名，所以这里仍用 Cascadia Mono。
 
 ## 验收
 
@@ -173,7 +174,7 @@ npm run check:web                               # 网页版客户端
 - 智能歌单在服务器的网页里新建和修改规则（程序的菜单会打开它）；在程序里能看、能放。
 - 按专辑、按文件夹或按歌曲随机时，歌单里重复的同一首歌只有服务器知道放的是哪一个，列表里标的是第一个。
 - 还没有独占模式（WASAPI exclusive）和原生 DSD 输出。
-- 界面目前只有中文和深色主题（网页版有中英文和浅色主题）。
+- 界面目前只有中文（网页版有中英文）。
 - 安装程序还没有代码签名。
 - 自动测试不移动鼠标、不按键盘：媒体键和媒体卡片、拖动、键盘焦点、菜单的弹出动画需要在真机上试。
 - 动效（换页淡入、列表行和卡片依次上浮、页面颜色渐变、封面淡入和放大、卡片悬停抬起、播放按钮滑出和回弹、喜欢的弹跳、正在播放的跳动电平条、开关下的圆点、歌词当前行放大变亮）都在合成器上运行，截图只拍到结束状态，手感需要在真机上看。Windows 关闭“动画效果”时，这些都直接显示结果。

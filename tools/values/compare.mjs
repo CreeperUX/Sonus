@@ -56,76 +56,6 @@ const TINT = v.tint, SIZE = v.size, SPACE = v.space, CORNER = v.corner, FONT = v
 const bezier = m => m.slice(1, 5).map(Number).join(', ');
 const curve = n => v.curve[n].bezier.join(', ');
 
-// ---------------------------------------------------------------- Windows
-const win = client('windows', 'src/Sonus/');
-if (win) {
-  const brush = key => win.find('App.xaml', new RegExp(`<(?:SolidColorBrush x:Key="${key}" Color="|Color x:Key="${key}">)(?:#(\\w{8})|\\{StaticResource (\\w+)\\})`), m => (m[1] ? argb(m[1]) : brush(m[2]).value));
-  const names = { window: 'AppBackgroundBrush', panel: 'PanelBrush', raised: 'RaisedBrush', raisedHi: 'RaisedHiBrush', hover: 'HoverBrush', line: 'LineBrush', text: 'TextPrimaryBrush', muted: 'TextSecondaryBrush', quiet: 'TextTertiaryBrush',
-    accent: 'AccentBrush', accentHi: 'AccentHiBrush', accentText: 'AccentTextBrush', onAccent: 'OnAccentBrush', tile: 'SurfaceBrush', tileHover: 'SurfaceHoverBrush', good: 'GoodBrush', warn: 'WarnBrush', bad: 'BadBrush', info: 'InfoBrush', toast: 'ToastBrush', pagePlay: 'AccentButtonBackground' };
-  for (const [n, key] of Object.entries(names)) { const b = brush(key); if (b) win.add(`${n} (dark)`, b.value, v.color[n].dark, b.where); else lost.push(`windows: ${n} (App.xaml, ${key})`); }
-  win.has('hover (dark), a song\'s row', brush('ListViewItemBackgroundPointerOver')?.value ?? null, v.color.hover.dark, 'App.xaml', /ListViewItemBackgroundPointerOver/);
-  const BAR = 'Controls/PlaybackBar.cs', of = m => brush(m[1])?.value;
-  win.is('play (dark)', v.color.play.dark, BAR, /_play = new Button .*? Background = Ui\.Brush\("(\w+)"\)/, of);
-  win.is('onPlay (dark)', v.color.onPlay.dark, BAR, /_play = new Button .*? Foreground = Ui\.Brush\("(\w+)"\)/, of);
-  win.is('progress (dark)', v.color.progress.dark, BAR, /"SliderTrackValueFill"\] = Ui\.Brush\("(\w+)"\)/, of);
-  win.is('progressActive (dark)', v.color.progressActive.dark, BAR, /"SliderTrackValueFillPointerOver"\] = Ui\.Brush\("(\w+)"\)/, of);
-  win.has('every colour (light)', null, 'a light theme', 'App.xaml', /RequestedTheme="Dark"/, 'dark only (D3)');
-
-  const LIST = 'Controls/TrackList.cs', PARTS = 'Controls/ViewParts.cs', PANE = 'Controls/NowPlayingPane.cs', LIB = 'Controls/LibraryPane.cs', PAGES = 'Pages/LibraryPages.cs', WINDOW = 'MainWindow.xaml', UI = 'Controls/Ui.cs';
-  win.is('songRow', SIZE.songRow.mouse, LIST, /<Grid Height="(\d+)"/);
-  win.is('songCover', SIZE.songCover.mouse, LIST, /<Border Grid\.Column="1" Width="(\d+)"/);
-  win.is('queueRow', SIZE.queueRow.mouse, PANE, /Padding = new Thickness\(8, (\d+), 4, (\d+)\)[\s\S]*?new Artwork\((\d+)/, m => +m[1] + +m[2] + +m[3]);
-  win.is('libraryRow', SIZE.libraryRow.mouse, LIB, /new Artwork\((\d+), e\.Type[\s\S]*?Content = row, Padding = new Thickness\((\d+)\)/, m => +m[1] + 2 * m[2]);
-  win.is('card', SIZE.card.mouse, PARTS, /CardRef r, double size = (\d+)/);
-  win.is('pageCover, an album', SIZE.pageCover.mouse, PAGES, /new Artwork\((\d+), false, Glyphs\.Album, 8\)/);
-  win.is('pageCover, a playlist', SIZE.pageCover.mouse, PAGES, /new Artwork\((\d+), false, Glyphs\.Playlist, 8\)/);
-  win.is('artistCover', SIZE.artistCover.mouse, PAGES, /new Artwork\((\d+), true, Glyphs\.Artist\)/);
-  win.is('topBar', SIZE.topBar.mouse, WINDOW, /x:Name="TopBar" Height="(\d+)"/);
-  win.is('playbackBar', SIZE.playbackBar.mouse, BAR, /ColumnSpacing = 12, Height = (\d+) \}/);
-  win.is('minTarget, the strip "playing elsewhere"', SIZE.minTarget.mouse, BAR, /Button _elsewhere = .*?Height = (\d+)/);
-  win.is('minTarget, the position', SIZE.minTarget.mouse, BAR, /"SliderHorizontalHeight"\] = (\d+)/);
-  win.is('panelGap', SPACE.panelGap.value, WINDOW, /x:Name="MainHost"[\s\S]*?x:Name="PanelHost" Grid\.Column="2" Margin="(\d+)/);
-  win.is('pageEdge', SPACE.pageEdge.value, PARTS, /Scaffold\(double padding = (\d+)/);
-  win.is('cardGap, between the covers', SPACE.cardGap.value, PARTS, /Padding = new Thickness\((\d+)\), Background[\s\S]*?Orientation = Orientation\.Horizontal, Spacing = (\d+), Margin = new Thickness\(-10/, m => 2 * m[1] + +m[2], 'the cards\' own boxes are 4 apart');
-  win.is('corner panel', CORNER.panel.value, WINDOW, /x:Name="MainHost" Grid\.Column="1" CornerRadius="(\d+)"/);
-  win.is('corner panel, a card', CORNER.panel.value, PARTS, /CornerRadius = new CornerRadius\((\d+)\), HorizontalContentAlignment/);
-  win.has('corner row, a song\'s row', 4, CORNER.row.value, LIST, /_list = new ListView/, 'WinUI\'s ListViewItemCornerRadius, not set by the app');
-  win.is('corner row, a row of the library', CORNER.row.value, LIB, /BorderThickness = new Thickness\(0\), CornerRadius = new CornerRadius\((\d+)\),/);
-  win.is('corner row, a quick tile', CORNER.row.value, PAGES, /Ui\.Brush\("SurfaceBrush"\), CornerRadius = new CornerRadius\((\d+)\)/);
-  win.is('corner smallCover', CORNER.smallCover.value, LIST, /<Border Grid\.Column="1" Width="40" Height="40" CornerRadius="(\d+)"/);
-  win.is('corner smallCover, the queue', CORNER.smallCover.value, UI, /public Artwork\(.*?double radius = (\d+)\)/, undefined, 'Artwork\'s own, where none is given');
-  const style = (name, ours, key) => win.is(name, ours, 'App.xaml', new RegExp(`x:Key="${key}"[\\s\\S]*?Property="FontSize" Value="([\\d.]+)"`));
-  style('fontSize hero', FONT.hero.mouse, 'HeroTitleStyle');
-  style('fontSize pageTitle', FONT.pageTitle.mouse, 'PageTitleStyle');
-  style('fontSize section', FONT.section.mouse, 'SectionTitleStyle');
-  style('fontSize secondary', FONT.secondary.mouse, 'MutedTextStyle');
-  style('fontSize figures', FONT.figures.mouse, 'FigureTextStyle');
-  win.is('fontSize songTitle', FONT.songTitle.mouse, LIST, /Binding Title\}".*?FontSize="([\d.]+)"/);
-  win.is('fontSize secondary, a song\'s artist', FONT.secondary.mouse, LIST, /Binding Artist\}".*?FontSize="([\d.]+)"/);
-  win.is('fontSize figures, a song\'s length', FONT.figures.mouse, LIST, /Binding Duration\}".*?FontSize="([\d.]+)"/);
-  win.is('fontSize lyrics', FONT.lyrics.mouse, 'Pages/OtherPages.cs', /l\.Text : "♪", FontSize = (\d+)/);
-  const MOVES = 'Controls/Motion.cs';
-  for (const [n, key] of Object.entries({ press: 'PressTime', release: 'Release', enter: 'EnterTime', exit: 'ExitTime', control: 'Control', view: 'View', push: 'Push', sheet: 'Sheet', tint: 'Tint' })) win.is(`motion ${n}`, MOTION[n].ms, MOVES, new RegExp(`TimeSpan ${key} = TimeSpan\\.FromMilliseconds\\((\\d+)\\)`));
-  win.is('motion view, a page fading in', MOTION.view.ms, MOVES, /fade\.Duration = moving > Push \? .*? : TimeSpan\.FromMilliseconds\((\d+)\)/, undefined, 'and it rises for 220');
-  const vectors = /EaseOut\(Compositor c\).*?Vector2\(([\d.]+)f, ([\d.]+)f\), new Vector2\(([\d.]+)f, ([\d.]+)f\)/;
-  win.is('curve enter', curve('enter'), MOVES, vectors, bezier);
-  win.is('curve exit', curve('exit'), MOVES, new RegExp(vectors.source.replace('EaseOut', 'EaseIn')), bezier);
-  win.is('pageRise', v.move.pageRise.value, 'MainWindow.xaml.cs', /Motion\.Enter\(view, rise: (\d+)/);
-  win.is('rowRise, songs', v.move.rowRise.value, LIST, /Motion\.Stagger\(args\.ItemContainer, args\.ItemIndex, rise: (\d+)\)/);
-  win.is('rowRise, cards', v.move.rowRise.value, MOVES, /void Stagger\(.*?rise = (\d+)\)/);
-  win.is('rowCount', v.move.rowCount.value, MOVES, /Math\.Min\(index, (\d+)\) \* \d+/);
-  win.is('motion rowDelay', MOTION.rowDelay.ms, MOVES, /Math\.Min\(index, \d+\) \* (\d+)/);
-  win.is('tint neutral', TINT.neutral.color, UI, /NeutralTint = Rgb\(0x(\w\w), 0x(\w\w), 0x(\w\w)\)/, m => rgb(m[1] + m[2] + m[3]));
-  win.is('tint sample', TINT.sample.value, UI, /ScaledWidth = (\d+)/);
-  win.is('tint luminance', TINT.luminance.value.join(', '), UI, /double lum = ([\d.]+) \* c\.R \+ ([\d.]+) \* c\.G \+ ([\d.]+) \* c\.B/, m => m.slice(1, 4).join(', '));
-  win.is('tint maxLuminance', TINT.maxLuminance.value, UI, /return lum > (\d+)/);
-  win.is('tint height', TINT.height.value, PARTS, /Ui\.Tint\(Ui\.NeutralTint\), Height = (\d+)/);
-  win.is('tint topMix (dark)', TINT.topMix.dark, UI, /Mix\(c, panel, ([\d.]+)\), Offset = 0 /);
-  win.is('tint middleShade', TINT.middleShade.value, UI, /Mix\(Shade\(c, -([\d.]+)\), panel/);
-  win.is('tint middleMix (dark)', TINT.middleMix.dark, UI, /Mix\(Shade\(c, -[\d.]+\), panel, ([\d.]+)\)/);
-  win.is('tint middle', TINT.middle.value, UI, /Mix\(Shade\(c, -[\d.]+\), panel, [\d.]+\), Offset = ([\d.]+)/);
-}
-
 // ---------------------------------------------------------------- Android
 const droid = client('android', 'android/app/src/main/kotlin/com/creeperux/sonus/ui/');
 if (droid) {
@@ -261,7 +191,7 @@ if (mac) {
 
 // ---------------------------------------------------------------- colours in the code that values.json does not have
 const LITERALS = {
-  windows: ['src/Sonus', /\.(cs|xaml)$/, [[/"#(\w{8})"|>#(\w{8})</g, m => argb(m[1] ?? m[2])], [/Rgb\(0x(\w\w), 0x(\w\w), 0x(\w\w)\)/g, m => rgb(m[1] + m[2] + m[3])], [/Rgb\((\d+), (\d+), (\d+), (\d+)\)/g, m => ({ ...kitColor(`rgb(${m[1]}, ${m[2]}, ${m[3]})`), opacity: m[4] / 255 })]]],
+  windows: ['src/Sonus', /\.(cs|xaml)$/, [[/"#(\w{8})"|>#(\w{8})</g, m => argb(m[1] ?? m[2])], [/new\(0x(\w\w), 0x(\w\w), 0x(\w\w)\)/g, m => rgb(m[1] + m[2] + m[3])], [/FromArgb\(0x(\w\w), 0x(\w\w), 0x(\w\w), 0x(\w\w)\)/g, m => argb(m[1] + m[2] + m[3] + m[4])]]],
   android: ['android/app/src/main', /\.(kt|xml)$/, [[/Color\(0x(\w{8})\)/g, m => argb(m[1])], [/<color name="\w+">#(\w{6})</g, m => rgb(m[1])], [/Color\.White(?:\.copy\(alpha = ([\d.]+)f\))?/g, m => ({ color: '#FFFFFF', opacity: +(m[1] ?? 1) })]]],
   web: ['web/src', /\.(css|js)$/, [[/#([0-9a-f]{6})\b/gi, m => rgb(m[1])], [/#(fff)\b/g, () => rgb('FFFFFF')], [/rgba\([^)]*\)/g, m => kitColor(m[0])]]],
   mac: ['apple/Sources', /\.swift$/, [[/0x([0-9A-F]{6})\b/g, m => rgb(m[1])]]],
