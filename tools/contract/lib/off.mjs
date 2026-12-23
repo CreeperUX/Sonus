@@ -54,10 +54,10 @@ export const formatOf = r => { const f = r.params && 'f' in r.params ? r.params.
 const TYPE = { json: 'application/json', jsonp: 'application/javascript', xml: 'application/xml' };
 
 /** What is wrong with an answer that is to be a Subsonic error in the format asked for, with this code and words like these. */
-export function refusal(r, answer, { code, says }) {
+export function refusal(r, answer, { code, says, status = 200 }) {
   const wrong = [], format = formatOf(r), e = envelopeOf(answer);
   const type = answer.contentType ?? answer.headers?.['content-type'];
-  if (answer.status !== 200) wrong.push(`HTTP ${answer.status}, where Subsonic's errors are HTTP 200`);
+  if (answer.status !== status) wrong.push(`HTTP ${answer.status}, not ${status}${status === 200 ? ', as every Subsonic error' : ''}`);
   if (type !== TYPE[format]) wrong.push(`the content type is ${type}, not ${TYPE[format]}`);
   if (!e || e.format !== format) return [...wrong, `no Subsonic answer in ${format}`];
   if (e.status !== 'failed' || !e.error) return [...wrong, `answered ${e.status}, not an error`];
@@ -154,6 +154,10 @@ export const KNOWN_DIFFERENCES = {
   'method not supported': {
     why: 'only third-party apps ask for it (3.5, 4): a Subsonic error that says so, in the format asked for',
     check: (r, b) => refusal(r, b, { code: 0, says: /is not supported by this server/ }),
+  },
+  'Sonus Connect version 1': {
+    why: "every client speaks version 2 with a server that has it (4); refused before a WebSocket opens, and for good (410): an old client then tries again seldom",
+    check: (r, b) => refusal(r, b, { code: 0, says: /version 1 is not supported by this server/, status: 410 }),
   },
   'JSON only': {
     why: 'answers are JSON only (4); the error that says so comes in the format asked for, so that an app can show it',

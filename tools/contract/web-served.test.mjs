@@ -89,7 +89,7 @@ test('the web client served by the Rust server: its files and headers, a real br
     // the admin pages are told the web client is served here, the old interface kept
     const login = await (await fetch(`${base}/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: admin.username, password: admin.password }) })).json();
     const system = await (await fetch(`${base}/sonus/v1/system`, { headers: { 'X-ND-Authorization': `Bearer ${login.token}` } })).json();
-    assert.deepEqual([system.webServing, system.legacyRetired], [true, OFF]);
+    assert.deepEqual([system.webServing, system.legacyRetired, system.mode], [true, OFF, OFF ? 'standalone' : 'gateway']);
   });
 
   await t.test('a real browser on the server\'s own origin: sign-in, the library, a song playing, the admin area; no policy violation, no error', async () => {

@@ -20,7 +20,11 @@ node --test tools/contract/auth-routes.test.mjs   # /auth on servers of their ow
 node tools/contract/web-ui.check.mjs          # the old web UI, headless, through the Rust server (--go: Navidrome alone)
 node --test tools/contract/web-served.test.mjs   # the new web client served by the Rust server: headers, a real browser, the retire switch
 node --test tools/contract/security/findings.test.mjs tools/contract/security/hardening.test.mjs   # the security review's findings and decisions
+node --test tools/contract/without-navidrome.test.mjs   # the Rust server without Navidrome: from nothing, and the way back
 ```
+
+All but `web-ui.check.mjs` also run with the Rust server started without Navidrome ([below](#without-navidrome)):
+`SONUS_TEST_NAVIDROME_OFF=1`, or `--off` for `run.mjs` and `diff.mjs`.
 
 **Building the Rust server.** The tools start it with `cargo run` (`lib/cargo.mjs`). Its default `tls` feature (the
 R2 mirror's HTTPS client) builds `ring`, which needs clang on Windows on ARM; where there is none, the tools build
@@ -35,6 +39,7 @@ features (`cargo test --locked`).
 |---|---|
 | `node tools/contract/run.mjs` | the frozen Navidrome on a fresh copy of the golden database (started, then stopped and removed) |
 | `node tools/contract/run.mjs --through-gateway` | the Rust server (`cargo run` in `server/`) running the frozen Navidrome on a fresh copy of the golden database, as its image does: it checks the sign-ins |
+| `node tools/contract/run.mjs --off` | the Rust server without Navidrome (`SONUS_NAVIDROME=off`) on a fresh copy of the golden database, with `manifests/off.json` over its manifest ([below](#without-navidrome)) |
 | `node tools/contract/run.mjs --base <url> --manifest <file>` | a server that runs already (the Rust server, later) |
 | `node tools/contract/run.mjs --demo` | the demo server (`tools/demo-server`), with `manifests/demo.json` |
 
@@ -78,6 +83,48 @@ Navidrome does); `run.mjs` prints them and skips them.
   (below) checks it with servers of its own.
 - `getNowPlaying`, `reportPlayback`, `startScan`, `setRating` (the database build uses it; the writes corpus compares it).
 
+## Without Navidrome
+
+`SONUS_TEST_NAVIDROME_OFF=1` has every tool here that starts the Rust server start it with `SONUS_NAVIDROME=off` (phase 8,
+`docs/navidrome-retirement.md` 3.5, 3.6), on the same copy of the same data. No Navidrome runs behind it; the other side
+of a comparison is still the frozen Navidrome, alone on its own copy. `run.mjs --off` and `diff.mjs --off` set the variable
+and mean nothing else. Without it nothing changes: the tests run as they always did.
+
+```sh
+node tools/contract/run.mjs --off                                                                   # the suite
+node tools/contract/diff.mjs --go-vs-gateway --off                                                  # corpus/read-only.json
+node tools/contract/diff.mjs --go-vs-gateway --off --corpus tools/contract/corpus/left-to-navidrome.json
+node tools/contract/diff.mjs --go-vs-gateway --off --state --corpus tools/contract/corpus/writes.json
+SONUS_TEST_NAVIDROME_OFF=1 node --test tools/contract/gateway.test.mjs                              # any of the *.test.mjs files
+SONUS_TEST_NAVIDROME_OFF=1 node tools/contract/covers.mjs
+```
+
+**What is meant to differ is written down, one by one:**
+
+- **Answers**: `lib/off.mjs`. `EVERYWHERE` has what applies to every answer: the server names itself (`type`, `serverVersion`),
+  artists have no `artistImageUrl`, a transcode neither side manages has words of its own. `KNOWN_DIFFERENCES` has the
+  rest, each with its reason; it counts only for a request that names it in its corpus (`"off": "several ranges"`). An entry
+  asks Navidrome the question its answer is the right one to (several ranges: the same request without `Range`), changes
+  Navidrome's answer into the right one (the extensions), or, where the words are the server's own, says what they must
+  hold (an error in the format asked for, its code, its kind of words). All else about the answer is compared as ever.
+- **Tests of the suite**: `manifests/off.json`, `knownDifferences`. `run.mjs` skips them, then runs them by themselves.
+- **Tests about the Navidrome behind the server** (its log, what it reads of the other's writes) are skipped, each
+  saying what it needs Navidrome for (`besideNavidrome`): `admin-users`, `admin-step2`, three of `writes`, one each of
+  `gateway` and `auth-routes`.
+
+A difference that is written down and does not come up is reported and fails the run, in both lists: a list nobody checks
+would go on excusing what has long been put right. `off.test.mjs` tests all this between two stand-ins, without a server.
+
+`without-navidrome.test.mjs` has what there is nothing in Navidrome to compare with. It says itself how each server
+runs, so the variable changes nothing about it (about a minute):
+
+| Test | Shows |
+|---|---|
+| a new server from nothing | an empty data folder and three songs: the database made (its structure as `schema-check` finds it, Navidrome's secrets and notes), the first admin over HTTP and no second one, a user made by them, the start-up scan, songs byte for byte, covers at once and then under their hash; started again: the same passwords, session, stars, covers, and no scan. Then **with Navidrome** on that data: Navidrome itself opens the passwords, takes the session, shows the covers, logs no error; the sealed secrets, the note of the key, the last scan and every cover are what they were. Then without it once more, with what was changed meanwhile |
+| from a database Navidrome made | the same there and back from the golden database, with `SONUS_SCANNER=rust` on the way back; a password changed and a user made without Navidrome, used with it |
+| no new server where there was one | `artwork/`, `cache/`, the playback library or the mirror's ledger in the data folder, and no database: the start is refused, says why, and makes nothing |
+| what is not provided | writes asked for in XML, bookmarks, shares: an error, and nothing written; Sonus Connect version 1 and a web session on the Subsonic API refused; no credential in the log |
+
 ## What only the Rust server decides: `gateway.test.mjs`
 
 ```sh
@@ -92,7 +139,7 @@ the Rust server running its own Navidrome, with the same settings.
 | failed sign-ins are limited the same way | with `AuthRequestLimit=3` and a 5 s window: three failures (by GET, by form post, by HEAD), then the right password refused (40), the name in capitals too, another user and an API key not; three unknown keys, then the right key refused (44), mixed credentials still 43, a password user not limited by keys; a window later both sign in again. The sixteen answers are the same from both servers |
 | Navidrome never sees what the Rust server refused | with Navidrome's log at debug level (it logs every request with its query): six refused requests are not in the log of the Navidrome behind the Rust server, three accepted ones are (to `getLicense`, which Navidrome still answers), without any `p`, `t`, `s` or `apiKey` parameter, and it logged no "Invalid login"; Navidrome alone logs all nine and refuses the six itself |
 | the library's reads are answered by the Rust server | with Navidrome's log at debug level: nineteen requests to the eleven methods the Rust server has taken over (`ANSWERED_BY_RUST` in `diff.mjs`; errors and a random list among them) carry its mark (`X-Sonus-Answered: rust`, debug builds), Navidrome's bytes and the same player cookie name, and are not in the log of the Navidrome behind it, which shows one `ping` for the client (the player's registration) and the eight requests left to it (XML, `musicFolderId`, another method, a lyrics file beside the song, a disc's cover, the scan's status); the player's row is the same as the one Navidrome alone makes; the last access is written |
-| a player's settings count for the answers the Rust server gives | `ReportRealPath` turned on in the database while the servers run: the next `getSong` has the file's path on both, and the made-up path again when it is off (on Windows the Rust server leaves such a player's songs to Navidrome: checked that it does) |
+| a player's settings count for the answers the Rust server gives | with a transcoding set for the player its answers are Navidrome's (without Navidrome: as if none were set); `ReportRealPath` turned on in the database while the servers run: the next `getSong` has the file's path on both, and the made-up path again when it is off (on Windows the Rust server leaves such a player's songs to Navidrome: checked that it does) |
 | signed in by the gateway, a request is to Navidrome what it was with credentials | the player cookie's name (after the user name as typed) and attributes, the player in `getNowPlaying`, the user's last access written, no user created by an unknown name |
 | Sonus Connect version 2: the session is kept across a restart | the extensions answer in JSON, JSONP and XML is Navidrome's but for `sonusConnect`'s version 2 and `sonusAdmin` and `sonusSmartPlaylists` at the end; two users' sessions are in the Rust server's own table 1.5 s after their last change (the server is then killed, so nothing is written at its end); the Rust server and Navidrome start again on the same data folder, tables included, without errors; both sessions are back with no active device, paused at their position, and play on from there |
 | a client cannot name itself a user | `Remote-User`, `X-Sonus-User`, `X-Sonus-User-000…` sent by a client: 10 without credentials, 40 with a wrong password, and beside the listener's own sign-in the request is still the listener's; the web UI's page signs nobody in |
@@ -248,7 +295,7 @@ node tools/contract/diff.mjs --a <url> --b <url> --manifest <file> [--corpus <fi
 ```
 
 Each side gets its own copy of the golden database. Options: `--only <text>` (requests whose name contains it),
-`--json <file>` (the whole report). It exits with 1 when anything differs. `node --test tools/contract/diff.test.mjs`
+`--json <file>` (the whole report), `--off` (B without Navidrome, [above](#without-navidrome)). It exits with 1 when anything differs. `node --test tools/contract/diff.test.mjs`
 tests the runner itself.
 
 Results so far (Navidrome 0.64.2-sonus.10): `corpus/read-only.json`, 443 requests, and `corpus/writes.json`, 34, come
@@ -305,6 +352,7 @@ then lets both servers fill them and compares song by song. Its first lines say 
 | File | |
 |---|---|
 | `corpus/read-only.json` | every sign-in and every way it fails: in JSON, XML and JSONP (compared byte for byte, with `Accept-Encoding: identity`), in the query and as a form, by every HTTP method, mixed credentials, missing `v`/`c`, `tokenInfo`, a CORS preflight, queries Go refuses; extensions, scan status; album lists (every type but random: whole and paged, as three users, the paging boundaries, `byYear` both ways round, `byGenre` in another case and with wildcards, every error), `search3` (the empty query whole and paged to its boundaries, for songs, albums and artists; words in every script, in any case, as prefixes and phrases, with accents, the Turkish I, sort names, punctuated names, FTS5's own syntax typed as words, LIKE's wildcards; Chinese, Japanese and Korean; MusicBrainz ids); `getAlbum`, `getSong` for every fixture case (and without an id, with the wrong kind of id, as the admin, as a user with no state, for the legacy and minimal client names, as `.view` and as form posts); playlists, the play queue and stars as three users (nothing starred, no queue saved, someone else's private playlist); what stays Navidrome's (XML, JSONP, `musicFolderId`, a smart playlist); playlists, the play queue, stars; lyrics (from the tags, from a file beside the song, none; `enhanced`), similar songs, artist info; cover art (as is from a folder and from Navidrome's image store, by hash, with `If-None-Match`, resized the first time and again from the cache, square, a playlist's, a disc's, without a picture, unknown), `stream` (every format, ranges, errors); two device sign-in calls |
+| `corpus/left-to-navidrome.json` | what the Rust server leaves to Navidrome while it runs behind it: the methods only third-party apps ask for (and those Navidrome has none of either), XML and JSONP, CORS preflights, `/ping`, `/robots.txt`, `/api`, `/share` and unknown paths. With Navidrome the answers must be its own; without it each is the known difference it names, and the rest are still Navidrome's |
 | `corpus/writes.json` | stars, ratings, plays, the play queue, changing and deleting a playlist, each followed by the reads that show it; for the writes the Rust server answers, every parameter form the clients send and the edge cases (ids nobody sees, an empty id, starring twice, someone else's private playlist, several users rating one song, ratings out of range, every error, queues with duplicates, unknown ids, no current, emptied); run with `--state` |
 
 ### Any Navidrome database: `corpus-from-db.mjs` and `--db`
@@ -368,7 +416,8 @@ node tools/contract/diff.mjs --db <navidrome.db> --corpus tools/fixtures/.work/<
   (`ended`), not thrown.
 - **Transcodes** need an ffmpeg, the same on both sides: put its folder first on the `PATH` (Navidrome's starter keeps the
   `PATH` and drops other `ND_` variables; the Rust server looks for `ffmpeg` the same way). `server/README.md` names the
-  build used. Without one, both sides fail alike and the transcode requests compare nothing.
+  build used. Without one, both sides fail alike and the transcode requests compare nothing (without Navidrome: but for the
+  words of the error).
 - `--state`: what is left in the artwork tables of a playlist deleted during the run is compared as one leftover per
   side, not row by row: Navidrome's cover worker meets it before or after the deletion at its own moment.
 
@@ -390,6 +439,7 @@ To a corpus: a request (`diff.mjs`'s header has the format):
 { "name": "a form by PUT", "path": "/rest/ping", "httpMethod": "PUT", "form": "u=x&p=y&f=json" }
 { "name": "XML", "method": "ping", "params": { "f": null }, "headers": { "Accept-Encoding": "identity" } }
 { "name": "a music folder", "method": "getAlbumList2", "params": { "type": "newest", "musicFolderId": 1 }, "navidrome": "not something Sonus clients send" }
+{ "name": "two ranges", "method": "stream", "params": { "id": "{{track.flac}}" }, "headers": { "Range": "bytes=0-9,20-29" }, "navidrome": "its multipart answer", "off": "several ranges" }
 ```
 
 A parameter set to `null` is left out (`"v": null`: no `v`). Answers that are not JSON are compared by their bytes and

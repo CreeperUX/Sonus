@@ -40,6 +40,8 @@
     { "name": "not supported, with a wrong password (that comes first)", "method": "{{$}}", "auth": "none", "params": { "u": "{{user.listener}}", "p": "wrong" }, "for": ["getMusicFolders", "createBookmark", "getShares"] },
     { "name": "not supported, without v (that comes first)", "method": "getMusicFolders", "params": { "v": null } },
 
+    { "name": "Sonus Connect without protocol=2, by an app that opens no WebSocket (its words name a header the gateway leaves out)", "method": "connect", "volatile": ["@sha256", "@length", "@text", "@headers.content-length"], "off": "Sonus Connect version 1" },
+
     { "name": "XML: getPlaylists", "method": "getPlaylists", "params": { "f": "xml" }, "headers": { "Accept-Encoding": "identity" }, "off": "JSON only" },
     { "name": "XML: an unknown format", "method": "getAlbum", "params": { "id": "{{album.normal}}", "f": "yaml" }, "headers": { "Accept-Encoding": "identity" }, "off": "JSON only" },
     { "name": "XML: the method's own error (an error comes in every format)", "method": "getSong", "params": { "id": "no-such-song", "f": null }, "headers": { "Accept-Encoding": "identity" } },
@@ -53,7 +55,7 @@
 
     { "name": "/ping", "path": "/ping", "headers": { "Accept-Encoding": "identity" } },
     { "name": "/ping by HEAD", "path": "/ping", "httpMethod": "HEAD", "headers": { "Accept-Encoding": "identity" } },
-    { "name": "/robots.txt", "path": "/robots.txt", "headers": { "Accept-Encoding": "identity" }, "volatile": ["@headers.last-modified"] },
+    { "name": "/robots.txt", "path": "/robots.txt", "headers": { "Accept-Encoding": "identity" }, "volatile": ["@headers.last-modified", "@headers.accept-ranges"] },
     { "name": "a CORS preflight of", "path": "{{$}}", "httpMethod": "OPTIONS", "headers": { "Origin": "https://sonus.example", "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type,x-nd-authorization", "Accept-Encoding": "identity" }, "for": ["/rest/getAlbum", "/rest/stream.view", "/rest/getOpenSubsonicExtensions", "/auth/login", "/auth/device/poll"] },
     { "name": "a CORS preflight for a method Navidrome does not allow", "path": "/rest/ping", "httpMethod": "OPTIONS", "headers": { "Origin": "https://sonus.example", "Access-Control-Request-Method": "TRACE", "Accept-Encoding": "identity" } },
     { "name": "a ping from a page, in XML", "method": "ping", "params": { "f": null }, "headers": { "Origin": "https://sonus.example", "Accept-Encoding": "identity" } },
