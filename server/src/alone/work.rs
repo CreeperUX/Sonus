@@ -4,9 +4,8 @@
 //! folder watcher, the covers (`artwork::worker`), the database's statistics (`analyze`). Not here: the playback library and
 //! the R2 mirror, which never were Navidrome's.
 //!
-//! Beyond Navidrome: while the music is not there (a disk that is mounted later) neither scan nor watcher is started, and it
-//! is looked for again; and so it is while the folder is empty but the library is not. Navidrome would mark every song
-//! missing then.
+//! Beyond Navidrome: while the music is not there (a disk that is mounted later, `Live::refusal`) neither scan nor watcher is
+//! started, and it is looked for again. Navidrome would mark every song missing then.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -18,7 +17,6 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tracing::{debug, error, info, warn};
 
 use crate::analyze;
-use crate::artwork::find;
 use crate::artwork::store::Store;
 use crate::artwork::worker::{self, Worker};
 use crate::config::{LibraryOptions, RustScanner};
@@ -125,40 +123,43 @@ impl Work {
             warn!("automatic scanning is off (Scanner.Enabled): the server scans only when asked");
         }
         self.nap(BEFORE_THE_SCAN);
+        // (said by `refusal`, once; waiting would not change it)
+        if self.setup.scanner.refusal().is_ok_and(|refusal| refusal.is_some_and(|refusal| refusal.for_good)) {
+            return;
+        }
         let (mut watching, mut wait) = (false, FIRST_WAIT);
         while !self.stopping() {
             let (why, longest) = match self.due() {
                 Ok(None) if !self.setup.settings.enabled => return,
-                Ok(due) => match self.music_is_away() {
-                    Some(why) => (why, LONGEST_FOR_MUSIC),
-                    None => match self.scan_and_watch(due, &mut watching) {
+                Ok(due) => match self.can_scan() {
+                    Ok(true) => match self.scan_and_watch(due, &mut watching) {
                         Ok(()) => return,
-                        Err(why) => (format!("the start-up scan: {why}"), LONGEST_AFTER_FAILURE),
+                        Err(why) => (Some(format!("the start-up scan: {why}")), LONGEST_AFTER_FAILURE),
                     },
+                    Ok(false) => (None, LONGEST_FOR_MUSIC),
+                    Err(why) => (Some(why), LONGEST_FOR_MUSIC),
                 },
-                Err(why) => (why, LONGEST_FOR_MUSIC),
+                Err(why) => (Some(why), LONGEST_FOR_MUSIC),
             };
             if self.stopping() {
                 return;
             }
-            error!("{why}; trying again in {} s", wait.as_secs());
+            match why {
+                Some(why) => error!("{why}; trying again in {} s", wait.as_secs()),
+                None => debug!(seconds = wait.as_secs(), "the music is looked for again"),
+            }
             self.nap(wait);
             wait = (wait * 2).min(longest);
         }
     }
 
-    /// Why nothing can be scanned now. An empty folder is the place of a disk that is not mounted, unless the library is
-    /// empty too.
-    fn music_is_away(&self) -> Option<String> {
-        if let Err(why) = self.setup.live.open() {
-            return Some(why);
+    /// Whether a scan may begin, and the watcher watch. False: the music is not there, which was said already. Err: something
+    /// else is in the way (a library's folder that is not there before it has a song, too).
+    fn can_scan(&self) -> Result<bool, String> {
+        if self.setup.scanner.refusal().map_err(|e| e.to_string())?.is_some() {
+            return Ok(false);
         }
-        let songs = "SELECT path FROM library WHERE EXISTS (SELECT 1 FROM media_file WHERE library_id = library.id AND missing = 0)";
-        let folders = self.setup.db.read_blocking(|conn| conn.prepare(songs)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>());
-        match folders {
-            Ok(folders) => folders.iter().find_map(|folder| find::away(folder)).map(|why| format!("{why}, but the library is not: nothing is scanned")),
-            Err(e) => Some(format!("read the libraries: {e}")),
-        }
+        self.setup.live.open().map(|_| true)
     }
 
     fn due(&self) -> Result<Option<StartupScan>, String> {

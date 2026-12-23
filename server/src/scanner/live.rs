@@ -16,6 +16,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use super::config::ScannerConfig;
 use super::walk;
 use super::write::{self, AnalyzeMarks, Progress, ScanOptions, ScanReport};
+use crate::artwork::find;
 
 /// As long as a scan waits for another writer (Navidrome's artwork worker, a user's star) before it gives up.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -32,7 +33,20 @@ pub struct Live {
     threads: usize,
     /// The playback library's folder, which a scan must never walk.
     renditions: Option<PathBuf>,
+    /// There is no Navidrome whose scans these must be like: `refusal` keeps the library from a disk that is not there.
+    alone: bool,
 }
+
+/// Why no scan may begin now (`Live::refusal`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub why: String,
+    /// It stays so as long as this process runs.
+    pub for_good: bool,
+}
+
+/// How many of the library's songs are looked for before all of them are taken for gone.
+const SONGS_LOOKED_FOR: i64 = 200;
 
 /// The library a live scan reads.
 #[derive(Debug, Clone)]
@@ -72,7 +86,55 @@ impl StartupScan {
 impl Live {
     pub fn new(db_path: PathBuf, data_folder: PathBuf, cfg: ScannerConfig) -> Live {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        Live { db_path, data_folder, cfg, threads, renditions: None }
+        Live { db_path, data_folder, cfg, threads, renditions: None, alone: false }
+    }
+
+    /// For a server without Navidrome (`SONUS_NAVIDROME=off`).
+    pub fn alone(mut self) -> Live {
+        self.alone = true;
+        self
+    }
+
+    /// Why a scan must not begin now, without Navidrome. A scan marks every song missing that it does not find, and with
+    /// `Scanner.PurgeMissing` deletes it with its plays and stars; so not while the library's folder is away, or empty as
+    /// the place of a disk that is not mounted, though the library has songs; nor, where missing songs are deleted, while
+    /// none of them is found (a place that is not quite empty). With Navidrome: nothing, its scans have no such brake.
+    pub fn refusal(&self, conn: &Connection) -> Result<Option<Refusal>, String> {
+        if !self.alone {
+            return Ok(None);
+        }
+        if let Some(write::OtherTimezone { time, written, here }) = write::other_timezone(conn)? {
+            return Ok(Some(Refusal {
+                why: format!(
+                    "the server's time zone has changed: the times in the database were written at UTC{written} (the last scan's: {time}), and this \
+                     server would write that moment at UTC{here}, so the two could not be compared. Nothing is scanned; set TZ back to what it was, and \
+                     start the server again"
+                ),
+                for_good: true,
+            }));
+        }
+        let for_now = |why: String| Ok(Some(Refusal { why, for_good: false }));
+        let (id, music): (i64, String) =
+            conn.query_row("SELECT id, path FROM library", [], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| format!("read the library: {e}"))?;
+        let songs = some_songs(conn, id)?;
+        if songs.is_empty() {
+            return Ok(None);
+        }
+        if let Some(away) = find::away(&music) {
+            return for_now(format!(
+                "{away}, but the library has songs. Nothing is scanned until they are back, or a scan would take all of them for gone. If the folder \
+                 is meant to be empty, put any file or folder into it"
+            ));
+        }
+        if self.cfg.purge_missing != "never" && !any_is_in(&songs, &music) {
+            return for_now(format!(
+                "none of the library's songs was found in {music}, and a scan would delete them, with their plays and stars \
+                 (Scanner.PurgeMissing={}). Nothing is scanned until they are back. If it is the right folder, set Scanner.PurgeMissing to never until \
+                 the songs are found again",
+                self.cfg.purge_missing
+            ));
+        }
+        Ok(None)
     }
 
     /// Names the playback library's folder (`renditions::folder`): no scan runs while it is there and inside the music.
@@ -145,6 +207,18 @@ impl Live {
         let _ = conn.close();
         report
     }
+}
+
+/// Some of the songs a library has, by their paths in its folder: those not missing first. None: it has none at all.
+pub fn some_songs(conn: &Connection, library: i64) -> Result<Vec<String>, String> {
+    conn.prepare("SELECT path FROM media_file WHERE library_id = ?1 ORDER BY missing, random() LIMIT ?2")
+        .and_then(|mut songs| songs.query_map([library, SONGS_LOOKED_FOR], |r| r.get(0))?.collect())
+        .map_err(|e| format!("read the library's songs: {e}"))
+}
+
+/// Whether one of the songs is in the folder: enough to know it by.
+pub fn any_is_in(songs: &[String], folder: &str) -> bool {
+    songs.iter().any(|song| Path::new(folder).join(song).exists())
 }
 
 /// The live database, read and written as the server's own connections do (`db.rs`), schema checked.

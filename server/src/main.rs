@@ -257,8 +257,13 @@ async fn main() -> ExitCode {
         // (heard from the start: a SIGUSR1 nobody hears ends the process)
         let scan_signal: Arc<std::sync::OnceLock<sonus_server::scanner::control::RustScanController>> = Arc::default();
         spawn_scan_signal(scan_signal.clone(), true, Arc::default());
+        // (and so is the end: `docker stop` is heard while the database is prepared)
+        let stop = tokio::spawn(shutdown_signal());
         let start = alone::serve::Start { config, scanner_config, listener, gateway, ready, web_serving, scan_signal };
-        return match alone::serve::run(start, shutdown_signal()).await {
+        let stopped = async move {
+            let _ = stop.await;
+        };
+        return match alone::serve::run(start, stopped).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 error!("{e}");

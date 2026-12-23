@@ -160,6 +160,15 @@ fn no_new_database_where_a_server_was() {
     fs::remove_dir(w.data()).unwrap();
     let why = w.start("").unwrap_err();
     assert!(why.contains("is not there") && !w.data().exists(), "{why}");
+    // nor is one missed that the database is not in: a new one, or one that is there
+    fs::create_dir_all(w.0.join("db")).unwrap();
+    let elsewhere = Settings { db_path: w.text("db/library.db"), ..w.settings("") };
+    assert!(prepare(&elsewhere).unwrap_err().contains(&w.text("data")));
+    assert!(!w.0.join("db/library.db").exists());
+    schema::create(&w.0.join("db/library.db"), "/music").unwrap();
+    assert!(prepare(&elsewhere).unwrap_err().contains(&w.text("data")));
+    fs::create_dir(w.data()).unwrap();
+    prepare(&elsewhere).unwrap();
 }
 
 #[test]
@@ -241,6 +250,70 @@ fn navidromes_database_is_taken_over_as_it_is() {
     let why = w.start("").unwrap_err();
     assert!(why.contains("album") && why.contains("nothing was changed"), "{why}");
     assert_eq!(schema::version(&w.conn()).unwrap(), None);
+}
+
+/// This server's already, but changed since by something else: seen before anything is written.
+#[test]
+fn a_database_that_is_ours_is_checked_all_the_same() {
+    for (change, said) in [
+        ("INSERT INTO library (id, name, path) VALUES (2, 'Second', '/second')", "2 libraries"),
+        ("INSERT INTO goose_db_version (version_id, is_applied) VALUES (20990101000000, 1)", "20990101000000"),
+        ("DROP TABLE sonus_two_factor", "sonus_two_factor"),
+    ] {
+        let w = navidromes("ours", "");
+        w.start("").unwrap();
+        w.conn().execute_batch(change).unwrap();
+        let properties = w.properties();
+        let moved = Settings { music_folder: w.text("elsewhere"), ..w.settings(KEY) };
+        let why = prepare(&moved).unwrap_err();
+        assert!(why.contains(said), "{why}");
+        assert_eq!((w.properties(), w.library().0), (properties, w.text("music")), "{said}: nothing is written");
+    }
+}
+
+impl World {
+    /// An app password, two-step verification, and one being set up, of accounts there are.
+    fn second_steps(&self, name: &str, key: &str) {
+        let conn = self.conn();
+        let password = "INSERT INTO sonus_app_password (id, user_id, name, secret, secret_hash, created_at) VALUES (?1, ?1, 'App', ?2, 'hash', '2026-01-01 00:00:00+00:00')";
+        conn.execute(password, [name, &sealed(key, "app password")]).unwrap();
+        let step = "INSERT INTO sonus_two_factor (user_id, secret, pending_secret) VALUES (?1, ?2, ?3)";
+        conn.execute(step, [name, &sealed(key, "authenticator"), &sealed(key, "the next one")]).unwrap();
+    }
+    fn steps_of(&self, name: &str) -> [String; 3] {
+        let sql = "SELECT p.secret, t.secret, t.pending_secret FROM sonus_app_password p JOIN sonus_two_factor t USING (user_id) WHERE user_id = ?1";
+        self.conn().query_row(sql, [name], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?])).unwrap()
+    }
+}
+
+#[test]
+fn app_passwords_and_two_step_verification_are_sealed_anew_with_the_key() {
+    let w = navidromes("steps", "");
+    w.second_steps("ann", "");
+    w.account("bob", &sealed("", "sesame"));
+    w.conn().execute("INSERT INTO sonus_two_factor (user_id) VALUES ('bob')", []).unwrap();
+    w.start(KEY).unwrap();
+    let steps = w.steps_of("ann");
+    assert_eq!(steps.each_ref().map(|step| opens(KEY, step).unwrap()), ["app password", "authenticator", "the next one"]);
+    let nothing: String = w.conn().query_row("SELECT secret || pending_secret FROM sonus_two_factor WHERE user_id = 'bob'", [], |r| r.get(0)).unwrap();
+    assert_eq!(nothing, "", "what is not set stays so");
+    w.start(KEY).unwrap();
+    assert_eq!(w.steps_of("ann"), steps, "once");
+
+    // with the key noted already: what only the built-in one opens, an account's password too, which Navidrome would not open
+    let w = navidromes("late", KEY);
+    w.account("bob", &sealed("", "sesame"));
+    w.second_steps("bob", "");
+    w.start(KEY).unwrap();
+    assert_eq!(opens(KEY, &w.password("bob").0).as_deref(), Some("sesame"));
+    assert!(w.steps_of("bob").iter().all(|step| opens(KEY, step).is_some()));
+
+    // sealed with some other key: they stay as they are, and keep nobody from starting
+    let w = navidromes("other-steps", KEY);
+    w.second_steps("ann", "a third key");
+    let steps = w.steps_of("ann");
+    w.start(KEY).unwrap();
+    assert_eq!(w.steps_of("ann"), steps);
 }
 
 #[test]
@@ -341,9 +414,13 @@ fn the_music_folder_is_the_settings_one() {
     fs::create_dir_all(w.0.join("empty")).unwrap();
     for folder in ["none", "empty"] {
         let why = moved(folder, false).unwrap_err();
-        assert!(why.contains(&w.text(folder)) && why.contains("missing"), "{why}");
+        assert!(why.contains(&w.text(folder)) && why.contains("taken for gone"), "{why}");
         assert_eq!(w.library(), library);
     }
+    // songs that are missing already are the library's, too
+    w.conn().execute("UPDATE media_file SET missing = 1", []).unwrap();
+    assert!(moved("empty", false).unwrap_err().contains("put any file"));
+    w.conn().execute("UPDATE media_file SET missing = 0", []).unwrap();
     // another folder with something in it, but none of the songs
     w.put("photos/one.jpg");
     assert!(moved("photos", true).unwrap_err().contains("PurgeMissing"));

@@ -463,7 +463,8 @@ impl Worker {
     }
 
     /// The day's manifest (`manifest.rs`): every song and cover in the bucket, with where it belongs; the oldest go
-    /// past `manifest::KEEP`.
+    /// past `manifest::KEEP`. One without a single file is not put up: it is a new server's, or one's that lost its library,
+    /// and would take the place of the manifest the music is to be restored by.
     pub async fn put_manifest(&self) -> Result<(), String> {
         let day = (self.clock)().date_naive();
         let made = (self.clock)().to_rfc3339();
@@ -472,6 +473,10 @@ impl Worker {
         let body = tokio::task::spawn_blocking(move || super::manifest::make(&db, &ledger, &known, &made))
             .await
             .map_err(|_| "the manifest was not made".to_string())??;
+        let Some(body) = body else {
+            info!("R2 mirror: nothing of the library is in the bucket yet, so there is no manifest today; those there stay");
+            return Ok(());
+        };
         let headers = [("content-type".to_string(), "application/gzip".to_string()), ("cache-control".to_string(), "private, no-cache".to_string())];
         self.s3.put_bytes_with(&super::manifest::key(day), body.into(), &headers).await.map_err(|e| e.to_string())?;
         let mut kept: Vec<String> = self.s3.list_all(super::manifest::PREFIX).await.map_err(|e| e.to_string())?.into_iter().map(|o| o.key).collect();

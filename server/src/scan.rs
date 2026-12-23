@@ -122,6 +122,8 @@ pub enum ScanError {
     AlreadyRunning,
     /// The scanner cannot be reached now (phase 6: Navidrome is not up; HTTP 503).
     Unavailable(String),
+    /// A scan would do harm now, and why (HTTP 409): the music is not there (`scanner::live::Live::refusal`).
+    Refused(String),
     /// Something else went wrong (HTTP 500).
     Internal(String),
     /// A target that does not parse (HTTP 400; Subsonic error 0 "Invalid target parameter").
@@ -135,6 +137,7 @@ impl std::fmt::Display for ScanError {
         match self {
             ScanError::AlreadyRunning => write!(f, "a scan is already running"),
             ScanError::Unavailable(why) => write!(f, "the scanner is not available: {why}"),
+            ScanError::Refused(why) => write!(f, "{why}"),
             ScanError::Internal(why) => write!(f, "scan error: {why}"),
             ScanError::InvalidTarget(why) => write!(f, "Invalid target parameter: {why}"),
             ScanError::UnknownLibrary(id) => write!(f, "Library with ID {id} not found"),

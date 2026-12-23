@@ -30,33 +30,52 @@ pub struct Start {
     pub scan_signal: Arc<OnceLock<RustScanController>>,
 }
 
-/// Runs until `stop` is done. Err: why it does not start.
+/// Runs until `stop` is done, also when that is before it serves. Err: why it does not start.
 pub async fn run(start: Start, stop: impl Future<Output = ()>) -> Result<(), String> {
     let Start { config, scanner_config, listener, gateway, ready, web_serving, scan_signal } = start;
     let shared = config.shared;
     let scans = config.rust_scanner.ok_or("without Navidrome the Rust scanner scans: it is off")?;
+    let mut mirror = config.mirror;
 
-    let settings = super::Settings {
-        data_folder: shared.data_folder.clone(),
-        db_path: shared.db_path.clone(),
-        music_folder: shared.music_folder.clone(),
-        password_encryption_key: shared.password_encryption_key.clone(),
-        purges_missing: scanner_config.purge_missing != "never",
+    let mut stop = std::pin::pin!(stop);
+    let starting = async {
+        let settings = super::Settings {
+            data_folder: shared.data_folder.clone(),
+            db_path: shared.db_path.clone(),
+            music_folder: shared.music_folder.clone(),
+            password_encryption_key: shared.password_encryption_key.clone(),
+            purges_missing: scanner_config.purge_missing != "never",
+        };
+        let prepared = tokio::task::spawn_blocking(move || super::prepare(&settings)).await.map_err(|_| "the database's preparation did not finish")??;
+        // a new server has nothing to mirror yet, and what is in the bucket may be all that is left of the one before it
+        if prepared.made && mirror.take().is_some() {
+            warn!(
+                "R2 mirror: the database is new, so nothing is mirrored until the next start. If this server was to go on with an old one, stop it now \
+                 and put the old data folder back: the bucket was not touched"
+            );
+        }
+        let live = startup::live_scanner(&shared, &scanner_config, &scans, prepared.database);
+        let extras = startup::Extras {
+            rust_scanner: Some(live.clone()),
+            tag_mappings: Some(Arc::new(TagMappings::from_config(&scanner_config))),
+            upstream_user_header: None,
+            seen: config.seen,
+            mirror_enabled: mirror.is_some(),
+            renditions_enabled: config.renditions.is_some(),
+            legacy_retired: config.retire_legacy_ui,
+            web_serving,
+        };
+        let local = startup::local_with(&shared, &config.upstream, &config.base_path, extras).await?;
+        Ok::<_, String>((live, local))
     };
-    let prepared = tokio::task::spawn_blocking(move || super::prepare(&settings)).await.map_err(|_| "the database's preparation did not finish")??;
-
-    let live = startup::live_scanner(&shared, &scanner_config, &scans, prepared.database);
-    let extras = startup::Extras {
-        rust_scanner: Some(live.clone()),
-        tag_mappings: Some(Arc::new(TagMappings::from_config(&scanner_config))),
-        upstream_user_header: None,
-        seen: config.seen,
-        mirror_enabled: config.mirror.is_some(),
-        renditions_enabled: config.renditions.is_some(),
-        legacy_retired: config.retire_legacy_ui,
-        web_serving,
+    let (live, local) = tokio::select! {
+        started = starting => started?,
+        () = &mut stop => {
+            // (a change of the database that has begun is finished before the process ends)
+            info!("stopping, before anything was served");
+            return Ok(());
+        }
     };
-    let local = startup::local_with(&shared, &config.upstream, &config.base_path, extras).await?;
     let scanner = local.scanner.ok_or("there is no scan control")?;
     gateway.set_connect(local.connect);
     gateway.set_library(local.library);
@@ -69,6 +88,10 @@ pub async fn run(start: Start, stop: impl Future<Output = ()>) -> Result<(), Str
         warn!("no ffmpeg found (FFmpegPath): songs are played as they are, and none in a lower quality");
     }
 
+    // Before the first answer: a client asks once what the server can do, and would do without the playback library until its
+    // next sign-in.
+    startup::start_renditions_and_mirror(&gateway, local.db.clone(), &shared.data_folder, config.renditions, mirror, scanner_config.ignore_dot_folders);
+
     ready.store(true, Ordering::Relaxed);
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let server = tokio::spawn(gateway::serve(listener, gateway.clone(), async move {
@@ -76,7 +99,6 @@ pub async fn run(start: Start, stop: impl Future<Output = ()>) -> Result<(), Str
     }));
     info!("no Navidrome runs (SONUS_NAVIDROME=off): everything is answered here");
 
-    startup::start_renditions_and_mirror(&gateway, local.db.clone(), &shared.data_folder, config.renditions, config.mirror, scanner_config.ignore_dot_folders);
     let _ = scan_signal.set(scanner.clone());
     let work = Work::start(work::Setup {
         db: local.db.clone(),

@@ -16,7 +16,8 @@
 //!   must not become an empty server that lets anybody create its first admin.
 //! - A `PasswordEncryptionKey` that was changed or taken away stops the start. Navidrome says so in its log and goes on:
 //!   nobody can sign in, and it makes new secrets, so that everybody is signed out for good.
-//! - The secrets are sealed anew when a key is set for the first time. Navidrome makes new ones then.
+//! - The secrets are sealed anew when a key is set for the first time, app passwords and two-step verification with them.
+//!   Navidrome makes new session secrets then.
 //! - `MusicFolder` is not changed to a folder that is away or empty while the library has songs, nor to one with none of
 //!   them while missing songs are deleted: the next scan would take all of them for gone.
 
@@ -31,7 +32,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, Transactio
 use tracing::{info, warn};
 
 use crate::artwork::find;
-use crate::secrets::{self, Keys};
+use crate::scanner::live;
+use crate::secrets::{self, DEFAULT_ENCRYPTION_KEY, Keys};
 use crate::{db, gotime, id, schema};
 
 /// `consts.JWTSecretKey`: the secret web sessions are signed with, sealed.
@@ -44,9 +46,6 @@ const INITIAL_SETUP: &str = "InitialSetup";
 const PASSWORDS_ENCRYPTED: &str = "PasswordsEncryptedKey";
 /// `model.DefaultLibraryID`: the library `MusicFolder` is the folder of.
 const LIBRARY: i64 = 1;
-
-/// How many of the library's songs are looked for in another music folder, before it is taken for the library's.
-const SONGS_LOOKED_FOR: i64 = 200;
 
 /// The settings the start needs.
 #[derive(Debug, Clone)]
@@ -72,10 +71,15 @@ pub struct Prepared {
 /// Makes the database ready for this server to run on by itself, before anything is served. Err: why it does not start.
 /// Blocking.
 pub fn prepare(settings: &Settings) -> Result<Prepared, String> {
+    // (`DbPath` may be elsewhere; covers, caches, the playback library and the mirror's records are here all the same)
+    let data_folder = Path::new(if settings.data_folder.is_empty() { "." } else { &settings.data_folder });
+    if !data_folder.is_dir() {
+        return Err(no_folder(data_folder));
+    }
     let path = db::locate(&settings.data_folder, &settings.db_path)?;
     let made = !schema::check_own_file(&path)?;
     if made {
-        nobody_was_here(Path::new(&settings.data_folder), &path)?;
+        nobody_was_here(data_folder, &path)?;
         schema::create(&path, &settings.music_folder)?;
         info!(database = %path.display(), "a new database: the first account made is the admin's");
     }
@@ -84,6 +88,7 @@ pub fn prepare(settings: &Settings) -> Result<Prepared, String> {
     let mut conn = open(&path)?;
     let failed = |e: rusqlite::Error| format!("prepare the database {}: {e}", path.display());
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
+    db::check_before_changes(&tx)?;
     let taken_over = schema::take_over_in(&tx)?;
     store_music_folder(&tx, settings)?;
     settle_key(&tx, &settings.password_encryption_key)?;
@@ -126,6 +131,10 @@ fn open(path: &Path) -> Result<Connection, String> {
 
 // ------------------------------------------------------------ a data folder nobody used
 
+fn no_folder(folder: &Path) -> String {
+    format!("the folder {} is not there. Is the path right (ND_DATAFOLDER, ND_DBPATH)? For a new server, make it first", folder.display())
+}
+
 /// Refuses to make a new database where a server has run before, or in no folder at all.
 fn nobody_was_here(data_folder: &Path, database: &Path) -> Result<(), String> {
     let traces = traces(data_folder, database)?;
@@ -146,9 +155,7 @@ fn nobody_was_here(data_folder: &Path, database: &Path) -> Result<(), String> {
 fn traces(data_folder: &Path, database: &Path) -> Result<Vec<String>, String> {
     let read = |folder: &Path| -> Result<Vec<(String, PathBuf)>, String> {
         let entries = fs::read_dir(folder).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                format!("the folder {} is not there. Is the path right (ND_DATAFOLDER, ND_DBPATH)? For a new server, make it first", folder.display())
-            }
+            std::io::ErrorKind::NotFound => no_folder(folder),
             _ => format!("the folder {} cannot be read: {e}", folder.display()),
         })?;
         entries
@@ -192,17 +199,15 @@ fn store_music_folder(tx: &Transaction, settings: &Settings) -> Result<(), Strin
     let new = &settings.music_folder;
     let before: Option<String> = tx.query_row("SELECT path FROM library WHERE id = ?1", [LIBRARY], |r| r.get(0)).optional().map_err(failed)?;
     let Some(before) = before.filter(|before| before != new) else { return Ok(()) };
-    let songs: Vec<String> = tx
-        .prepare("SELECT path FROM media_file WHERE library_id = ?1 AND missing = 0 ORDER BY random() LIMIT ?2")
-        .and_then(|mut songs| songs.query_map([LIBRARY, SONGS_LOOKED_FOR], |r| r.get(0))?.collect())
-        .map_err(failed)?;
+    let songs = live::some_songs(tx, LIBRARY)?;
     if !songs.is_empty() {
         if let Some(why) = find::away(new) {
             return Err(format!(
-                "MusicFolder was {before}, and now {why}: the next scan would mark every song missing. Is the path right, and the disk there?"
+                "MusicFolder was {before}, and now {why}: the library's songs would all be taken for gone. Is the path right, and the disk \
+                 there? If the folder is meant to be empty, put any file or folder into it"
             ));
         }
-        if !songs.iter().any(|song| Path::new(new).join(song).exists()) {
+        if !live::any_is_in(&songs, new) {
             let none = format!("MusicFolder was {before}, and none of the library's songs is in {new}");
             if settings.purges_missing {
                 return Err(format!(
@@ -220,55 +225,84 @@ fn store_music_folder(tx: &Transaction, settings: &Settings) -> Result<(), Strin
 
 // ------------------------------------------------------------ the key and the secrets
 
+/// What is sealed with the key: the table, its key's column, the sealed column, and what it is called. The accounts'
+/// passwords are the first. (The other two tables are the fork's; the check before this makes sure of them.)
+const SEALED: [(&str, &str, &str, &str); 4] = [
+    ("user", "id", "password", "passwords of accounts"),
+    ("sonus_app_password", "id", "secret", "app passwords"),
+    ("sonus_two_factor", "user_id", "secret", "two-step verifications"),
+    ("sonus_two_factor", "user_id", "pending_secret", "two-step verifications being set up"),
+];
+
 /// `initPasswordEncryptionKey`: notes which key the passwords are sealed with. One that is set for the first time seals them
 /// anew; one that is not theirs is refused.
 ///
 /// What counts is whether the passwords open, not only the note: Navidrome goes on without the right key, and an account
 /// that was given a new password then opens without it.
+///
+/// Beyond Navidrome, app passwords and two-step verification's secrets are sealed anew too (it opens them with the key and
+/// without, so it opens these), and so is at every start whatever only the built-in key opens: Navidrome opens an account's
+/// password with the key that is set and no other.
 fn settle_key(tx: &Transaction, key: &str) -> Result<(), String> {
-    let failed = |e: rusqlite::Error| format!("read the accounts' passwords: {e}");
     let keys = Keys::new(key);
     let noted = property(tx, PASSWORDS_ENCRYPTED)?;
     let now = (!key.is_empty()).then(|| secrets::key_sum(key));
-    let sealed: Vec<(String, String)> = tx
-        .prepare("SELECT id, password FROM user WHERE password <> ''")
-        .and_then(|mut users| users.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
-        .map_err(failed)?;
-    let accounts = sealed.len();
-    let opened: Vec<(String, Vec<u8>)> = sealed.into_iter().filter_map(|(id, password)| Some((id, keys.open(&password).ok()?))).collect();
-    let closed = accounts - opened.len();
-    let many = format!("the passwords of {closed} of {accounts} accounts cannot be opened");
-    let way_out = "Set the key they were sealed with (nothing was changed)";
-
-    match (&noted, &now) {
-        // the right key, or none as always
-        _ if noted == now => {
-            if noted.is_none() && closed > 0 && opened.is_empty() {
-                return Err(format!("no PasswordEncryptionKey is set, and {many}. {way_out}"));
+    // (how many of each do not open, of how many; and what is to be sealed anew)
+    let (mut closed, mut anew) = (Vec::new(), Vec::new());
+    for (table, id, column, name) in SEALED {
+        let failed = |e: rusqlite::Error| format!("read the {name}: {e}");
+        let sealed: Vec<(String, String)> = tx
+            .prepare(&format!("SELECT {id}, {column} FROM {table} WHERE {column} <> ''"))
+            .and_then(|mut rows| rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+            .map_err(failed)?;
+        let all = sealed.len();
+        let mut open = 0;
+        for (row, sealed) in sealed {
+            let Ok(secret) = keys.open(&sealed) else { continue };
+            open += 1;
+            if only_built_in(key, &sealed) {
+                anew.push((format!("UPDATE {table} SET {column} = ?1 WHERE {id} = ?2"), row, secret));
             }
-            if closed > 0 {
-                warn!("{many}: these users cannot sign in until they are given new ones");
-            }
-            return Ok(());
         }
-        (Some(_), None) if closed > 0 => return Err(format!("PasswordEncryptionKey was taken away, and {many}. {way_out}")),
-        (Some(_), Some(_)) if closed > 0 => return Err(format!("PasswordEncryptionKey was changed, and {many}. {way_out}")),
-        (None, _) if closed > 0 => return Err(format!("PasswordEncryptionKey is set, but {many} with it, nor without one. {way_out}")),
-        _ => {}
+        closed.push((all - open, all, name));
     }
-    // all of them open: with the key that is set now, or without one
-    let Some(now) = now else {
-        // the note is of a key nothing here is sealed with any more; the next one is set for the first time
-        tx.execute("DELETE FROM property WHERE id = ?1", [PASSWORDS_ENCRYPTED]).map_err(failed)?;
-        return Ok(());
-    };
-    for (id, password) in &opened {
-        let password = keys.seal(password).map_err(|e| format!("seal the passwords anew: {e}"))?;
-        tx.execute("UPDATE user SET password = ?1 WHERE id = ?2", params![password, id]).map_err(|e| format!("seal the passwords anew: {e}"))?;
+    let (passwords, accounts, _) = closed[0];
+    let many = format!("the passwords of {passwords} of {accounts} accounts cannot be opened");
+    let way_out = "Set the key they were sealed with (nothing was changed)";
+    if passwords > 0 {
+        match (&noted, &now) {
+            (None, None) if passwords == accounts => return Err(format!("no PasswordEncryptionKey is set, and {many}. {way_out}")),
+            _ if noted == now => {}
+            (Some(_), None) => return Err(format!("PasswordEncryptionKey was taken away, and {many}. {way_out}")),
+            (Some(_), Some(_)) => return Err(format!("PasswordEncryptionKey was changed, and {many}. {way_out}")),
+            (None, _) => return Err(format!("PasswordEncryptionKey is set, but {many} with it, nor without one. {way_out}")),
+        }
     }
-    put(tx, PASSWORDS_ENCRYPTED, &now)?;
-    info!(accounts, "a new PasswordEncryptionKey is set: the accounts' passwords are sealed with it from now on");
-    Ok(())
+    let lost: Vec<String> = closed.iter().filter(|(closed, ..)| *closed > 0).map(|(closed, all, name)| format!("{closed} of {all} {name}")).collect();
+    if !lost.is_empty() {
+        warn!("sealed with another PasswordEncryptionKey, or damaged, so that they do not work: {}. Whoever they belong to needs new ones", lost.join(", "));
+    }
+
+    for (sql, row, secret) in &anew {
+        let sealed = keys.seal(secret).map_err(|e| format!("seal the passwords anew: {e}"))?;
+        tx.execute(sql, [&sealed, row]).map_err(|e| format!("seal the passwords anew: {e}"))?;
+    }
+    if !anew.is_empty() {
+        info!(count = anew.len(), "passwords and secrets are sealed with the PasswordEncryptionKey from now on");
+    }
+    match now {
+        Some(now) if noted.as_ref() != Some(&now) => put(tx, PASSWORDS_ENCRYPTED, &now),
+        // the note is of a key no password here is sealed with any more; the next one is set for the first time
+        None if noted.is_some() => {
+            tx.execute("DELETE FROM property WHERE id = ?1", [PASSWORDS_ENCRYPTED]).map(|_| ()).map_err(|e| format!("write {PASSWORDS_ENCRYPTED}: {e}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether a key is set, and this was sealed before with the built-in one.
+fn only_built_in(key: &str, sealed: &str) -> bool {
+    !key.is_empty() && key != DEFAULT_ENCRYPTION_KEY && Keys::new("").open(sealed).is_ok()
 }
 
 /// `loadOrCreateSecret`: the secret is there, and sealed so that Navidrome opens it too, which tries the key that is set and
@@ -279,7 +313,7 @@ fn settle_secret(tx: &Transaction, name: &str, key: &str) -> Result<(), String> 
         None => None,
         Some(sealed) => match keys.open(&sealed) {
             // sealed with the default key, before one was set
-            Ok(secret) if !key.is_empty() && Keys::new("").open(&sealed).is_ok() => Some(secret),
+            Ok(secret) if only_built_in(key, &sealed) => Some(secret),
             Ok(_) => return Ok(()),
             Err(e) => {
                 warn!(name, "{e} A new one is made, as Navidrome does: whoever is signed in on a web page has to sign in again");

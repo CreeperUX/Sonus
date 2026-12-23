@@ -542,6 +542,8 @@ fn scan_err(e: ScanError) -> Reply {
             warn!(why, "/sonus/v1 scan control unavailable");
             err(StatusCode::SERVICE_UNAVAILABLE, "upstream_unavailable", "The scanner is not available now; try again shortly")
         }
+        // (the page has no words of its own for this code, and shows the reason)
+        ScanError::Refused(why) => err(StatusCode::CONFLICT, "scan_refused", why),
         ScanError::Internal(why) => {
             error!(why, "/sonus/v1 scan control failed");
             err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Internal server error")
@@ -1826,6 +1828,16 @@ mod tests {
 
     fn found(method: &str, path: &str) -> Result<Route, Miss> {
         route(&Method::from_bytes(method.as_bytes()).unwrap(), path)
+    }
+
+    #[test]
+    fn a_refused_scan_says_why() {
+        let reply = scan_err(ScanError::Refused("the library's folder /music is empty".into()));
+        let body = reply.body.unwrap();
+        assert_eq!(
+            (reply.status, body["code"].as_str(), body["error"].as_str()),
+            (StatusCode::CONFLICT, Some("scan_refused"), Some("the library's folder /music is empty"))
+        );
     }
 
     #[test]

@@ -687,6 +687,22 @@ async fn a_manifest_goes_up_daily_and_the_music_comes_back_from_it() {
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
+/// A new server's, or one's that lost its library: the manifests that are there are all there is to restore by.
+#[tokio::test]
+async fn a_manifest_of_nothing_is_not_put_up() {
+    let w = World::new(None, 0).await;
+    for day in 10..=25 {
+        w.fake.put(&format!("manifest/2026-11-{day}.json.gz"), b"an old one");
+    }
+    w.fake.put("manifest/2026-11-26.json.gz", b"today's, of the server before");
+    sync::check_health(&w.worker.s3, &w.worker.health).await;
+    w.worker.reconcile().await.unwrap();
+    let before = w.fake.keys();
+    w.worker.put_manifest().await.unwrap();
+    assert_eq!(w.fake.keys(), before, "nor is an older one deleted");
+    assert_eq!(&w.fake.object("manifest/2026-11-26.json.gz").unwrap().body[..], b"today's, of the server before");
+}
+
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut all = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
