@@ -2,6 +2,7 @@ package com.creeperux.sonus.core
 
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -165,6 +166,46 @@ class ClientTests {
         val r = server.takeRequest()
         assertThat(r.method).isEqualTo("POST")
         assertThat(r.body!!.utf8()).contains("id=t1")
+    }
+
+    @Test
+    fun theServerIsThereWhenItGivesASubsonicAnswerARefusalToo(): Unit = runBlocking { // (real time: answers() waits by the clock)
+        val c = SubsonicClient(Login(base(), "demo", "s", "t"), "Sonus", http)
+        server.enqueue(ok(""))
+        assertThat(c.answers()).isTrue()
+        server.enqueue(MockResponse.Builder().code(200).body("{\"subsonic-response\":{\"status\":\"failed\",\"error\":{\"code\":40}}}").build())
+        assertThat(c.answers()).isTrue()
+        server.enqueue(MockResponse.Builder().code(502).body("<html>Bad Gateway</html>").build()) // a proxy whose server is gone
+        assertThat(c.answers()).isFalse()
+        server.enqueue(MockResponse.Builder().code(200).body("<html>sign in to the hotel's network</html>").build())
+        assertThat(c.answers()).isFalse()
+        server.close()
+        assertThat(c.answers()).isFalse()
+    }
+
+    @Test
+    fun marksAreReadAsTheyAreNow() = runTest {
+        val c = SubsonicClient(Login(base(), "demo", "s", "t"), "Sonus", http)
+        server.enqueue(ok(""","sonusMarks":{"next":"1798047917755.2291","song":[{"id":"a","starred":"2026-12-23T18:45:17.75+01:00","playCount":7,"played":"2026-12-23T17:00:00Z"},{"id":"b"}],"album":[{"id":"al"}]}"""))
+        val m = c.marks("1798000000000")
+        assertThat(server.takeRequest().url.queryParameter("since")).isEqualTo("1798000000000")
+        assertThat(m.next).isEqualTo("1798047917755.2291") // as it came: it is no number to work with
+        assertThat(m.songs[0]).isEqualTo(SongMarks("a", true, java.time.Instant.parse("2026-12-23T17:45:17.750Z").toEpochMilli(), 7, java.time.Instant.parse("2026-12-23T17:00:00Z").toEpochMilli()))
+        assertThat(m.songs[1]).isEqualTo(SongMarks("b", false, null, 0, null))
+        server.enqueue(ok(""","sonusMarks":{"next":"1"}"""))
+        c.marks(null)
+        assertThat(server.takeRequest().url.queryParameter("since")).isNull()
+    }
+
+    @Test
+    fun aSongTheServerDoesNotHaveIsNull() = runTest {
+        val c = SubsonicClient(Login(base(), "demo", "s", "t"), "Sonus", http)
+        server.enqueue(ok(""","song":{"id":"new","title":"T"}"""))
+        assertThat(J.str(c.song("new"), "title")).isEqualTo("T")
+        server.enqueue(MockResponse.Builder().code(200).body("{\"subsonic-response\":{\"status\":\"failed\",\"error\":{\"code\":70}}}").build())
+        assertThat(c.song("gone")).isNull()
+        server.enqueue(MockResponse.Builder().code(503).build())
+        assertThat(runCatching { c.song("new") }.exceptionOrNull()).isInstanceOf(SubsonicException::class.java)
     }
 
     @Test
@@ -546,6 +587,42 @@ class PlayQueueTests {
     }
 
     @Test
+    fun aSongThatIsThereTwiceIsTwoSongs() {
+        val q = queue(3)
+        val list = listOf("t0", "t1", "t0", "t2")
+        assertThat(q.start(ctx, list, "t0", startIndex = 2)).isEqualTo("t0")
+        assertThat(q.pointer).isEqualTo(2)
+        assertThat(q.currentKey).isEqualTo("c2:t0")
+        assertThat(q.peek()).isEqualTo("t2")
+        q.changeOrder(PlaybackOrder.ShuffleTracks)
+        assertThat(q.contextIds.sorted()).isEqualTo(list.sorted()) // both copies are still there
+        assertThat(q.currentKey).isEqualTo("c2:t0") // rearranging does not make it another entry
+        q.changeOrder(PlaybackOrder.Default)
+        assertThat(q.contextIds).isEqualTo(list)
+        assertThat(q.pointer).isEqualTo(2)
+        // the same song queued by hand: going back is to the list's copy, not past it
+        q.add(listOf("t0"))
+        assertThat(q.next()).isEqualTo("t0")
+        assertThat(q.currentKey).isEqualTo("q1")
+        assertThat(q.peekPrevious()).isEqualTo("t0")
+        assertThat(q.previous()).isEqualTo("t0")
+        assertThat(q.pointer).isEqualTo(2)
+        assertThat(q.previous()).isEqualTo("t1")
+    }
+
+    @Test
+    fun fromShuffledSongsToAlbumsTheSongsOfAnAlbumAreInItsOrder() {
+        val q = queue(9)
+        q.start(ctx, all, "t5")
+        q.changeOrder(PlaybackOrder.ShuffleTracks)
+        q.changeOrder(PlaybackOrder.ShuffleAlbums)
+        val runs = q.contextIds.groupBy { tracks.getValue(it).albumId }.values
+        assertThat(runs.all { it == it.sorted() }).isTrue()
+        assertThat(q.contextIds.take(4)).containsExactly("t4", "t5", "t6", "t7").inOrder()
+        assertThat(q.pointer).isEqualTo(1) // what stands before it in its album counts as played
+    }
+
+    @Test
     fun unknownSongsAreLeftOut() {
         val q = queue()
         assertThat(q.start(ctx, listOf("nope"), null)).isNull()
@@ -559,6 +636,45 @@ class PlayQueueTests {
         q.onChanged = { changes++ }
         q.start(ctx, all, "t0"); q.add(listOf("t3")); q.next(); q.changeOrder(PlaybackOrder.RepeatPlaylist)
         assertThat(changes).isEqualTo(4)
+    }
+}
+
+class QueueMoveTests {
+    private fun e(id: String, manual: Boolean) = QueueEntry(id, "t-$id", manual)
+    private val entries = listOf(e("q1", true), e("q2", true), e("c1", false), e("c2", false), e("c3", false))
+
+    @Test
+    fun aRowBeforeTheLineIsAmongTheSongsQueuedByHand() {
+        // without c2 the panel shows q1 q2 | c1 c3: rows 0 1 2 3 4
+        assertThat(QueueMove.of(entries, "c2", 0)).isEqualTo(QueueMove(listOf("c2", "q1", "q2", "c1", "c3"), listOf("c2"), true))
+        assertThat(QueueMove.of(entries, "c2", 2)).isEqualTo(QueueMove(listOf("q1", "q2", "c2", "c1", "c3"), listOf("c2"), true))
+        assertThat(QueueMove.of(entries, "c2", 3)).isEqualTo(QueueMove(listOf("q1", "q2", "c2", "c1", "c3"), listOf("c2"), false))
+        assertThat(QueueMove.of(entries, "c2", 4)).isNull() // where it is
+        assertThat(QueueMove.of(entries, "c2", 99)).isEqualTo(QueueMove(listOf("q1", "q2", "c1", "c3", "c2"), listOf("c2"), false))
+        // the last one queued by hand, just over the line: the same order, the other section
+        assertThat(QueueMove.of(entries, "q2", 2)).isEqualTo(QueueMove(listOf("q1", "q2", "c1", "c2", "c3"), listOf("q2"), false))
+        assertThat(QueueMove.of(entries, "gone", 0)).isNull()
+    }
+
+    @Test
+    fun upAndDownGoOverTheLine() {
+        assertThat(QueueMove.by(entries, "q1", -1)).isNull()
+        assertThat(QueueMove.by(entries, "q1", 1)!!.order).containsExactly("q2", "q1", "c1", "c2", "c3").inOrder()
+        assertThat(QueueMove.by(entries, "q2", 1)).isEqualTo(QueueMove(listOf("q1", "q2", "c1", "c2", "c3"), listOf("q2"), false))
+        assertThat(QueueMove.by(entries, "c1", -1)).isEqualTo(QueueMove(listOf("q1", "q2", "c1", "c2", "c3"), listOf("c1"), true))
+        assertThat(QueueMove.by(entries, "c2", -1)!!.order).containsExactly("q1", "q2", "c2", "c1", "c3").inOrder()
+        assertThat(QueueMove.by(entries, "c3", 1)).isNull()
+    }
+
+    @Test
+    fun theQueueDoesWhatTheMoveSays() {
+        val tracks = (0 until 6).associate { i -> "t$i" to Track(id = "t$i", title = "$i", artist = "A", artistId = "ar", album = "X", albumId = "al", albumArtist = "A") }
+        val q = PlayQueue({ tracks[it] })
+        q.start(PlayContext("album", "x", "X"), tracks.keys.toList(), "t0")
+        q.add(listOf("t5"))
+        QueueMove.by(q.entries, "c1:t1", -1)!!.let { q.move(it.order, it.keys, it.toManual) }
+        assertThat(q.entries.filter { it.manual }.map { it.trackId }).containsExactly("t5", "t1").inOrder()
+        assertThat(q.entries.filter { !it.manual }.map { it.trackId }).containsExactly("t2", "t3", "t4", "t5").inOrder()
     }
 }
 
@@ -618,14 +734,5 @@ class FormatTests {
         assertThat(Formats.relative(now - 5 * 60_000, now)).isEqualTo("5 分钟前")
         assertThat(Formats.relative(now - 3 * 86_400_000L, now)).isEqualTo("3 天前")
         assertThat(Formats.khz(44100)).isEqualTo("44.1")
-    }
-
-    @Test
-    fun scrobblingCountsPastHalfOrFourMinutes() {
-        assertThat(Scrobbling.countsAt(200.0)).isEqualTo(100.0)
-        assertThat(Scrobbling.countsAt(600.0)).isEqualTo(240.0)
-        assertThat(Scrobbling.counts(99.0, 200.0)).isFalse()
-        assertThat(Scrobbling.counts(100.0, 200.0)).isTrue()
-        assertThat(Scrobbling.counts(10.0, 0.0)).isFalse()
     }
 }

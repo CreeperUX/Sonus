@@ -44,7 +44,13 @@ data class Login(val server: String, val user: String, val salt: String, val tok
 }
 
 /** The server answered with a Subsonic error (wrong password, not found, not allowed …). */
-class SubsonicException(val code: Int, message: String, val httpStatus: Int = 0) : Exception(message) {
+open class SubsonicException(
+    val code: Int,
+    message: String,
+    val httpStatus: Int = 0,
+    /** The server itself said so, in a Subsonic answer (not a proxy with an HTTP error, nor a redirect that was not followed). */
+    val isAnswer: Boolean = httpStatus == 0,
+) : Exception(message) {
     /** The sign-in itself was refused: wrong password (40), token not allowed (41), an API key revoked (44). */
     val isAuthentication: Boolean get() = code == 40 || code == 41 || code == 44
 }

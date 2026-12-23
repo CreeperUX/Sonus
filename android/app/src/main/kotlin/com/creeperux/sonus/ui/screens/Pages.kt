@@ -173,14 +173,18 @@ fun JumpToPlaying(list: LazyListState, kind: String, id: String, rows: Int, rowO
     }
 }
 
-/** The songs of a page, numbered (an album) or with covers (a playlist, a search). */
+/** The songs of a page, numbered (an album) or with covers (a playlist, a search). A tap plays [ids] (the songs shown, unless
+ *  the page shows a part of them) from the song at that very place: a playlist can hold a song twice. */
 fun LazyListScope.trackItems(tracks: List<Track>, contextKind: String, contextId: String, covers: Boolean, ids: List<String>? = null, playlistId: String? = null) {
     itemsIndexed(tracks, key = { i, t -> "$i:${t.id}" }) { i, t ->
         val session = LocalSession.current
         val player = LocalPlayer.current
         TrackRow(
             t, if (covers || contextKind != "album" || t.number <= 0) i + 1 else t.number, covers,
-            onClick = { session.contextOf(contextKind, contextId, ids ?: tracks.map { it.id }).let { (ctx, list) -> player.play(ctx, list, t.id) } },
+            onClick = {
+                val (ctx, list) = session.contextOf(contextKind, contextId, ids ?: tracks.map { it.id })
+                player.play(ctx, list, t.id, startIndex = if (list.getOrNull(i) == t.id) i else list.indexOf(t.id))
+            },
             modifier = Modifier.entrance(i + 1).padding(horizontal = 8.dp).testTag("track-row"),
             playlistId = playlistId,
             showAlbum = contextKind != "album",
@@ -230,8 +234,8 @@ fun AlbumPage(id: String) {
                     art = { s, shape -> Cover(session.coverUrl(id, s.px()), s, shape = shape) },
                     extra = first?.let { Formats.quality(it) },
                     more = { dismiss ->
-                        DropdownMenuItem({ Text("加入播放队列") }, { player.queueAdd(a.trackIds); session.say(Toast("已加入播放队列")); dismiss() })
-                        DropdownMenuItem({ Text("下一首播放") }, { player.queueAdd(a.trackIds, next = true); session.say(Toast("将在下一首播放")); dismiss() })
+                        DropdownMenuItem({ Text("加入播放队列") }, { player.queueAdd(a.trackIds); dismiss() })
+                        DropdownMenuItem({ Text("下一首播放") }, { player.queueAdd(a.trackIds, next = true); dismiss() })
                         DropdownMenuItem({ Text("加入歌单") }, { addTo = true; dismiss() })
                         DropdownMenuItem({ Text("查看艺人") }, { nav.go(Route.Artist(a.artistId)); dismiss() })
                     },
@@ -378,7 +382,7 @@ fun PlaylistPage(id: String) {
                     art = { s, shape -> PlaylistCover(id, s, shape) },
                     extra = p.comment,
                     more = { dismiss ->
-                        DropdownMenuItem({ Text("加入播放队列") }, { player.queueAdd(p.trackIds); session.say(Toast("已加入播放队列")); dismiss() })
+                        DropdownMenuItem({ Text("加入播放队列") }, { player.queueAdd(p.trackIds); dismiss() })
                         if (p.isEditable) {
                             DropdownMenuItem({ Text("重命名") }, { renaming = true; dismiss() })
                             DropdownMenuItem({ Text("删除歌单", color = c.bad) }, { deleting = true; dismiss() })

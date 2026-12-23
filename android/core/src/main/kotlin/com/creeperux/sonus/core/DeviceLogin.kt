@@ -184,9 +184,3 @@ object AppName {
         return client
     }
 }
-
-/** When a play counts (the Windows app's MusicService.OnTick): past half the song or four minutes, whichever is sooner. */
-object Scrobbling {
-    fun countsAt(durationSeconds: Double): Double = minOf(240.0, durationSeconds / 2)
-    fun counts(positionSeconds: Double, durationSeconds: Double) = durationSeconds > 0 && positionSeconds >= countsAt(durationSeconds)
-}

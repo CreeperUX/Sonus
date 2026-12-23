@@ -6,6 +6,7 @@ import com.creeperux.sonus.core.ArtistInfo
 import com.creeperux.sonus.core.LibraryBuilder
 import com.creeperux.sonus.core.LibrarySnapshot
 import com.creeperux.sonus.core.LyricLine
+import com.creeperux.sonus.core.MarksWatch
 import com.creeperux.sonus.core.PlayContext
 import com.creeperux.sonus.core.Playlist
 import com.creeperux.sonus.core.PlaylistKind
@@ -13,9 +14,12 @@ import com.creeperux.sonus.core.RemoteQueue
 import com.creeperux.sonus.core.SearchResult
 import com.creeperux.sonus.core.ServerInfo
 import com.creeperux.sonus.core.ServerUnreachableException
+import com.creeperux.sonus.core.SonusMarks
 import com.creeperux.sonus.core.SubsonicClient
 import com.creeperux.sonus.core.SubsonicException
 import com.creeperux.sonus.core.Track
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -28,7 +32,14 @@ import kotlinx.serialization.json.JsonPrimitive
 import java.net.URI
 
 /** A message for the bottom of the screen, with an optional action. */
-data class Toast(val text: String, val isError: Boolean = false, val actionLabel: String? = null, val action: (() -> Unit)? = null)
+data class Toast(
+    val text: String,
+    val isError: Boolean = false,
+    val actionLabel: String? = null,
+    /** About a song that stopped on an error: it stays until something plays again. */
+    val untilPlaying: Boolean = false,
+    val action: (() -> Unit)? = null,
+)
 
 /**
  * Everything the app shows and does with the music on one server, for one sign-in (the library half of the Windows
@@ -36,13 +47,19 @@ data class Toast(val text: String, val isError: Boolean = false, val actionLabel
  * functions are called from the main thread's coroutines. What it shows is what the server reports, except a like:
  * that shows at once and goes back if the server refuses it.
  */
-class MusicSession(val client: SubsonicClient) {
+class MusicSession(val client: SubsonicClient, scope: CoroutineScope = MainScope()) {
     private val server = MutableStateFlow(ServerInfo("Navidrome", "Navidrome", SubsonicClient.API_VERSION, false))
     private val library = MutableStateFlow(LibrarySnapshot.Empty)
     private val playlists = MutableStateFlow<List<Playlist>>(emptyList())
     private val revision = MutableStateFlow(0)
     private val toasts = MutableSharedFlow<Toast>(extraBufferCapacity = 8)
     private var refreshedAt = 0L
+    private var readAt = 0L // when the library was last begun to be read
+    private var reads = 0
+    private var marksOffered = false
+
+    /** Likes and plays from the user's other devices, and the changes made here that go before them. */
+    val marks = MarksWatch(scope, ask = ::askForMarks, use = ::useMarks)
 
     val serverInfo: StateFlow<ServerInfo> = server.asStateFlow()
     val libraryState: StateFlow<LibrarySnapshot> = library.asStateFlow()
@@ -69,13 +86,20 @@ class MusicSession(val client: SubsonicClient) {
         val started = System.currentTimeMillis()
         server.value = client.connect()
         // the library first, then the playlists (their songs are matched against the library)
-        library.value = client.loadLibrary()
+        readLibrary()
         val loaded = System.currentTimeMillis()
         val fromServer = client.getPlaylists(::remember)
         mergeUnknown()
         playlists.value = listOf(likedPlaylist(), libraryPlaylist()) + fromServer
         refreshedAt = System.currentTimeMillis()
         Log.i(TAG, "library ${lib.tracks.size} songs in ${loaded - started} ms, playlists done at ${refreshedAt - started} ms")
+    }
+
+    private suspend fun readLibrary() {
+        val began = System.currentTimeMillis()
+        library.value = client.loadLibrary()
+        readAt = began
+        reads++
     }
 
     private val unknown = mutableListOf<JsonElement>()
@@ -99,6 +123,15 @@ class MusicSession(val client: SubsonicClient) {
         Log.i(TAG, "${added.size} songs from playlists or the queue were not in the library: added")
     }
 
+    /** A song the library does not have yet (an album added since it was read), read and added. False: the server has none. */
+    suspend fun fetch(trackId: String): Boolean {
+        if (lib.track(trackId) != null) return true
+        remember(client.song(trackId) ?: return false)
+        mergeUnknown()
+        bump()
+        return lib.track(trackId) != null
+    }
+
     private fun likedPlaylist() = Playlist(
         id = "liked", name = "我喜欢的音乐", kind = PlaylistKind.Liked, owner = client.login.user,
         entries = lib.tracks.filter { it.liked }.sortedByDescending { it.starredAt ?: Long.MIN_VALUE }.map { it.id },
@@ -120,7 +153,7 @@ class MusicSession(val client: SubsonicClient) {
         refreshedAt = System.currentTimeMillis()
         try {
             val n = client.songCount()
-            if (n != null && n != lib.tracks.size) library.value = client.loadLibrary()
+            if (n != null && n != lib.tracks.size) readLibrary()
             val fromServer = client.getPlaylists(::remember)
             mergeUnknown()
             playlists.value = listOf(likedPlaylist(), libraryPlaylist()) + fromServer
@@ -129,6 +162,44 @@ class MusicSession(val client: SubsonicClient) {
         } catch (e: SubsonicException) {
             Log.i(TAG, "refresh: ${e.message}")
         }
+        lookForMarks()
+    }
+
+    // ---------------------------------------------------------------- likes and plays from elsewhere (rule L1)
+
+    /** Connected to the session: whether its server says what changed ([offered]), and its clock − ours, in ms. */
+    fun followMarks(offered: Boolean, clockOffset: Long) {
+        marksOffered = offered
+        if (!offered) return
+        marks.from(readAt + clockOffset)
+        marks.want()
+    }
+
+    fun lookForMarks() {
+        if (marksOffered) marks.want()
+    }
+
+    private suspend fun askForMarks(since: String?): SonusMarks {
+        val was = reads
+        val answer = client.marks(since)
+        check(was == reads) { "the library was read again meanwhile" } // it is newer (and asked about after that)
+        return answer
+    }
+
+    private fun useMarks(answer: SonusMarks, skip: (String) -> Boolean) {
+        var changed = false
+        for (m in answer.songs) {
+            val t = lib.track(m.id) ?: continue
+            if (skip(m.id) || (t.liked == m.liked && t.starredAt == m.starredAt && t.playCount == m.playCount && t.lastPlayed == m.lastPlayed)) continue
+            t.liked = m.liked
+            t.starredAt = m.starredAt
+            t.playCount = m.playCount
+            t.lastPlayed = m.lastPlayed
+            changed = true
+        }
+        if (!changed) return
+        bump()
+        rebuildSpecialPlaylists()
     }
 
     /** The app came to the front: refresh at most once a minute. */
@@ -190,8 +261,9 @@ class MusicSession(val client: SubsonicClient) {
         if (t.liked == liked) return
         val before = t.starredAt
         fun show(on: Boolean, at: Long?) {
-            t.liked = on
-            t.starredAt = at
+            val song = lib.track(trackId) ?: t // (the library may have been read again since)
+            song.liked = on
+            song.starredAt = at
             bump()
             rebuildSpecialPlaylists()
         }
@@ -200,14 +272,16 @@ class MusicSession(val client: SubsonicClient) {
         if (!likeSending.add(trackId)) return // the request on its way sends this wish after it
         var server = !liked // what the server has
         try {
-            while (true) {
-                val want = likeWanted[trackId] ?: break
-                if (want == server) break
-                client.setStarred(trackId, want)
-                server = want
+            marks.own(trackId) {
+                while (true) {
+                    val want = likeWanted[trackId] ?: break
+                    if (want == server) break
+                    client.setStarred(trackId, want)
+                    server = want
+                }
             }
         } catch (e: Exception) {
-            if (t.liked != server) show(server, if (server) before ?: System.currentTimeMillis() else null)
+            if ((lib.track(trackId) ?: t).liked != server) show(server, if (server) before ?: System.currentTimeMillis() else null)
             if (e is ServerUnreachableException || e is SubsonicException) say(Toast(e.message.orEmpty(), isError = true)) else throw e
         } finally {
             likeSending.remove(trackId)

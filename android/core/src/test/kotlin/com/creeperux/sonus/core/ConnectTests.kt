@@ -2,6 +2,8 @@ package com.creeperux.sonus.core
 
 import com.creeperux.sonus.core.connect.PlaybackSession
 import com.creeperux.sonus.core.connect.SessionClient
+import com.creeperux.sonus.core.connect.ServerCan
+import com.creeperux.sonus.core.connect.SessionHeard
 import com.creeperux.sonus.core.connect.SessionModes
 import com.creeperux.sonus.core.connect.SessionResume
 import com.google.common.truth.Truth.assertThat
@@ -63,12 +65,13 @@ class ConnectVectorsTest {
         assumeTrue("docs/protocol/connect-vectors.json is in the repository", file.isFile)
         val root = Json.parseToJsonElement(file.readText()).jsonObject
         val library = root["library"]!!.jsonObject.mapValues { (id, v) ->
-            Track(id = id, title = s(v, "title")!!, artist = s(v, "artist")!!, artistId = "ar", album = s(v, "album")!!, albumId = s(v, "albumId")!!, albumArtist = "A", duration = J.num(v, "durationMs") / 1000)
+            Track(id = id, title = s(v, "title")!!, artist = s(v, "artist")!!, artistId = "ar", album = s(v, "album")!!, albumId = s(v, "albumId")!!, albumArtist = "A", duration = J.num(v, "durationMs") / 1000, path = "${s(v, "folder").orEmpty()}/$id.flac")
         }
         var cases = 0
         var checked = 0
-        // (a case marked `server` needs what only the server does: the file's `about`)
-        val all = root["cases"]!!.jsonArray.filter { !b(it, "server") }
+        // (the cases marked `server`, which clients may leave out, too: this queue tells the copies of a song apart, and
+        // arranges albums and folders)
+        val all = root["cases"]!!.jsonArray
         for (c in all) {
             val name = s(c, "name")!!
             cases++
@@ -85,6 +88,7 @@ class ConnectVectorsTest {
                 assertWithMessage("$where: manual").that(q.entries.filter { it.manual }.map { "${it.id}:${it.trackId}" })
                     .isEqualTo(J.array(queue, "manual").map { "${s(it, "key")}:${s(it, "trackId")}" })
                 assertWithMessage("$where: current").that(q.current).isEqualTo((session["current"] as? JsonObject)?.let { s(it, "trackId") })
+                assertWithMessage("$where: the entry it was").that(q.currentKey).isEqualTo((session["current"] as? JsonObject)?.let { s(it, "key") })
                 assertWithMessage("$where: mode").that(SessionModes.of(q.order)).isEqualTo(s(session, "mode"))
                 assertWithMessage("$where: stop after current").that(q.stopAfterCurrent).isEqualTo(b(session, "stopAfterCurrent"))
                 assertWithMessage("$where: next").that(q.peek()).isEqualTo(s(session, "next"))
@@ -112,10 +116,12 @@ class ConnectVectorsTest {
         when (action) {
             "playContext" -> {
                 val ctx = msg["context"] as? JsonObject
-                // shuffling by album or folder: the sender arranged the order, and the session takes it as it is
-                val arranged = ids(msg, "order")
-                q.start(PlayContext(s(ctx, "kind").orEmpty(), s(ctx, "id").orEmpty(), s(ctx, "label").orEmpty()), ids(msg, "ids"), s(msg, "startId") ?: arranged.firstOrNull(), b(msg, "shuffle"))
-                if (arranged.isNotEmpty()) q.arrangeAs(arranged)
+                // (an order for albums or folders that the sender arranged counts only when those are shuffled)
+                val arranged = ids(msg, "order").takeIf { "order" in msg && PlayQueue.grouped(q.order) }
+                q.start(
+                    PlayContext(s(ctx, "kind").orEmpty(), s(ctx, "id").orEmpty(), s(ctx, "label").orEmpty()), ids(msg, "ids"), s(msg, "startId"), b(msg, "shuffle"),
+                    startIndex = J.numOrNull(msg, "startIndex")?.toInt(), arranged = arranged,
+                )
             }
             "next" -> q.next()
             "play" -> if (before?.get("current") !is JsonObject) q.next() // songs queued by hand, nothing current yet
@@ -132,10 +138,7 @@ class ConnectVectorsTest {
             "move" -> q.move(ids(msg, "order"), ids(msg, "keys"), b(msg, "manual"))
             "remove" -> q.remove(ids(msg, "entries"))
             "clear" -> q.clear(b(msg, "manual"))
-            "mode" -> ids(msg, "order").let { arranged ->
-                if (arranged.isEmpty()) q.changeOrder(SessionModes.parse(s(msg, "mode")))
-                else { q.order = SessionModes.parse(s(msg, "mode")); q.arrangeAs(arranged) }
-            }
+            "mode" -> q.changeOrder(SessionModes.parse(s(msg, "mode")), ids(msg, "order").takeIf { "order" in msg })
             "stopAfterCurrent" -> q.stopAfterCurrent = b(msg, "on")
         }
     }
@@ -191,6 +194,11 @@ class ConnectDemoTest {
         val (client, pc) = device("test-pc-0001", "书房电脑")
         val (_, phone) = device("test-phone-01", "手机", "phone")
         try {
+            // what this server says it can do, and what an older one does not say
+            assertThat(pc.can(ServerCan.StartIndex)).isTrue()
+            assertThat(pc.can(ServerCan.Counts)).isTrue()
+            assertThat(pc.can(ServerCan.Arrange)).isTrue()
+
             // both see each other
             withTimeout(5_000) { phone.devices.first { d -> d.any { it.id == "test-pc-0001" } && d.any { it.id == "test-phone-01" } } }
 
@@ -204,6 +212,12 @@ class ConnectDemoTest {
                 },
             )
             assertWithMessage("playContext: ${reply.code} ${reply.message}").that(reply.ok).isTrue()
+            assertThat(pc.session.value.play).isGreaterThan(0)
+            // how long it was heard is taken in any report, and by itself
+            val play = pc.session.value.play
+            val what = SessionHeard(play, album.trackIds[0], 1_500, "run")
+            assertThat(pc.report("playing", pc.session.value.current!!.key, 1_500, pc.session.value.rev, heard = what).ok).isTrue()
+            assertThat(pc.report(what.copy(ms = 2_000)).ok).isTrue()
             val s1 = phone.until("the phone sees the PC play") { it.activeDevice == "test-pc-0001" && it.current?.trackId == album.trackIds[0] }
             assertThat(pc.isActive).isTrue()
             assertThat(phone.isActive).isFalse()
@@ -315,15 +329,34 @@ class ConnectDemoTest {
 /** The session as the protocol writes it, without a server. */
 class ConnectSessionTest {
     @Test
+    fun theWindowKnowsTheCopyThatWasPicked() {
+        val list = listOf("gone", "a", "b", "a", "c")
+        val known = { id: String -> id != "gone" }
+        // the place among the songs that are sent, those this library does not have left out
+        assertThat(SessionModes.window(list, "a", 3, known = known)).isEqualTo(SessionModes.Window(listOf("a", "b", "a", "c"), 2))
+        assertThat(SessionModes.window(list, "a", null, known = known).startIndex).isEqualTo(0)
+        assertThat(SessionModes.window(list, "a", 2, known = known).startIndex).isEqualTo(0) // another song stands there
+        assertThat(SessionModes.window(list, null, null, known = known).startIndex).isNull()
+        assertThat(SessionModes.window(list, "gone", 0, known = known).startIndex).isNull()
+        // a song that a long list holds twice: the window is around the copy, not around the first one
+        val long = (0 until 400).map { "t${it % 200}" }
+        val w = SessionModes.window(long, "t150", 350, limit = 120)
+        assertThat(w.ids).hasSize(120)
+        assertThat(w.startIndex).isEqualTo(350 - 250)
+        assertThat(w.ids[w.startIndex!!]).isEqualTo("t150")
+    }
+
+    @Test
     fun sessionMessagesAreReadAsTheSpecShowsThem() {
         val s = PlaybackSession.parse(
             Json.parseToJsonElement(
                 """{"rev":412,"activeDevice":"a1b2c3d4","lastDevice":{"id":"a1b2c3d4","name":"书房电脑"},"current":{"key":"c17:tr4","trackId":"tr4","manual":false},
                 "next":"tr9","playing":true,"positionMs":83500,"at":1764001234567,"durationMs":241000,"now":{"title":"T","artist":"A","album":"B","albumId":"al1","coverArt":"al1"},
-                "mode":"shuffleTracks","stopAfterCurrent":false,"context":{"kind":"album","id":"al1","label":"B"},"queueRev":57}""",
+                "mode":"shuffleTracks","stopAfterCurrent":false,"context":{"kind":"album","id":"al1","label":"B"},"queueRev":57,"play":31}""",
             ),
         )!!
         assertThat(s.rev).isEqualTo(412)
+        assertThat(s.play).isEqualTo(31)
         assertThat(s.current!!.key).isEqualTo("c17:tr4")
         assertThat(s.positionAt(1764001234567 + 2_000)).isEqualTo(85_500)
         assertThat(s.copy(playing = false).positionAt(1764001234567 + 2_000)).isEqualTo(83_500)
@@ -332,8 +365,10 @@ class ConnectSessionTest {
         assertThat(s.copy(positionMs = 242_500).positionAt(1764001234567 + 5_000)).isEqualTo(242_500)
         assertThat(s.copy(positionMs = 242_500, playing = false).positionAt(1764001234567 + 5_000)).isEqualTo(242_500)
         assertThat(SessionModes.parse(s.mode)).isEqualTo(PlaybackOrder.ShuffleTracks)
-        assertThat(SessionModes.window((1..20_000).map { "t$it" }, "t15000")).hasSize(10_000)
-        assertThat(SessionModes.window((1..20_000).map { "t$it" }, "t15000").first()).isEqualTo("t10001")
+        val window = SessionModes.window((1..20_000).map { "t$it" }, "t15000")
+        assertThat(window.ids).hasSize(10_000)
+        assertThat(window.ids.first()).isEqualTo("t10001")
+        assertThat(window.ids[window.startIndex!!]).isEqualTo("t15000")
         assertThat(SessionClient.isValidId(SessionClient.newDeviceId())).isTrue()
         assertThat(SessionClient.isValidId("short")).isFalse()
     }

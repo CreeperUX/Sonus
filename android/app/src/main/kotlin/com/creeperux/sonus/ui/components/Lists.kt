@@ -154,14 +154,8 @@ fun TrackMenu(t: Track, expanded: Boolean, onDismiss: () -> Unit, playlistId: St
                 action()
             },
         )
-        item("下一首播放", "skip-next") {
-            player.queueAdd(listOf(t.id), next = true)
-            session.say(Toast("将在下一首播放"))
-        }
-        item("加入播放队列", "queue") {
-            player.queueAdd(listOf(t.id))
-            session.say(Toast("已加入播放队列"))
-        }
+        item("加入播放队列", "queue") { player.queueAdd(listOf(t.id)) }
+        item("下一首播放", "skip-next") { player.queueAdd(listOf(t.id), next = true) }
         item("加入歌单", "playlist") { addTo = true }
         if (playlistId != null && (playlistId == "liked" || session.playlist(playlistId)?.isEditable == true)) {
             item("从歌单中移除", "minus") {

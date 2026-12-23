@@ -23,6 +23,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
@@ -49,6 +51,7 @@ import java.util.concurrent.atomic.AtomicLong
  * @param kind desktop, web, phone, tablet, speaker or other.
  * @param canPlay false: a remote that never plays.
  * @param clientLabel the app and its version ("Sonus 0.1.0 (Android)").
+ * @param clock ms that go on evenly, also while the device sleeps: the server's time is reckoned from it.
  */
 class SessionClient(
     private val client: SubsonicClient,
@@ -58,6 +61,7 @@ class SessionClient(
     private val canPlay: Boolean = true,
     private val clientLabel: String = client.clientName,
     http: OkHttpClient = SubsonicClient.Shared,
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
     init {
         require(isValidId(deviceId)) { "A device id is 8–64 letters, digits, _ or -." }
@@ -72,6 +76,7 @@ class SessionClient(
     private val connectedFlow = MutableStateFlow(false)
     private val errorFlow = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 16)
     private val volumeFlow = MutableSharedFlow<VolumeAsk>(extraBufferCapacity = 8)
+    private val marksFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     private val waiting = ConcurrentHashMap<String, CompletableDeferred<SessionReply>>()
     private val refs = AtomicInteger()
     private val offset = AtomicLong() // the server's clock − ours, ms
@@ -97,6 +102,15 @@ class SessionClient(
     /** Another device changed this one's volume. */
     val volumeAsked: SharedFlow<VolumeAsk> = volumeFlow.asSharedFlow()
 
+    /** A like, a rating or a play of the user changed on the server ([ServerCan.Marks]): ask which (SubsonicClient.marks). */
+    val marksChanged: SharedFlow<Unit> = marksFlow.asSharedFlow()
+
+    /** What the server says it can do, in its latest welcome (nothing before the first one, and from older servers). */
+    @Volatile
+    private var abilities: Set<String> = emptySet()
+
+    fun can(what: ServerCan): Boolean = what.word in abilities
+
     /** Asked on every (re)connect: what to say as `resume` (null: nothing). Called on a background thread (OkHttp's):
      *  what it reads must allow that. One that throws is left out of the hello, which goes out all the same. */
     @Volatile
@@ -116,7 +130,7 @@ class SessionClient(
     val isActive: Boolean get() = session.value.activeDevice == deviceId
 
     /** The server's clock now (ms since the Unix epoch), for [PlaybackSession.positionAt]. */
-    val serverNow: Long get() = System.currentTimeMillis() + offset.get()
+    val serverNow: Long get() = clock() + offset.get()
 
     fun start() {
         if (loop == null) loop = scope.launch { run() }
@@ -137,8 +151,8 @@ class SessionClient(
     suspend fun command(action: String, fields: JsonObject = JsonObject(emptyMap())): SessionReply =
         request("command", JsonObject(fields + ("action" to JsonPrimitive(action))))
 
-    /** A report (the active device only): what really happened to the entry [key]. */
-    suspend fun report(event: String, key: String, positionMs: Long, rev: Long, durationMs: Long? = null, now: SessionNow? = null): SessionReply =
+    /** A report (the active device only): what really happened to the entry [key], and how long was [heard] of its play. */
+    suspend fun report(event: String, key: String, positionMs: Long, rev: Long, durationMs: Long? = null, now: SessionNow? = null, heard: SessionHeard? = null): SessionReply =
         request(
             "report",
             buildJsonObject {
@@ -159,8 +173,14 @@ class SessionClient(
                         },
                     )
                 }
+                if (heard != null) put("heard", said(heard))
             },
         )
+
+    /** How long was heard of a play, and nothing else: on leaving a song or stopping, or of a song that is over (any device). */
+    suspend fun report(heard: SessionHeard): SessionReply = request("report", buildJsonObject { put("event", "heard"); put("heard", said(heard)) })
+
+    private fun said(h: SessionHeard) = buildJsonObject { put("play", h.play); put("trackId", h.trackId); put("ms", h.ms); put("run", h.run) }
 
     /** This device's own volume (0–1), on every change. */
     suspend fun device(volume: Double, muted: Boolean): SessionReply =
@@ -207,8 +227,17 @@ class SessionClient(
                             put("volume", Math.round(volume * 1000) / 1000.0)
                             put("muted", muted)
                         }
+                        put("can", buildJsonArray { add(ServerCan.Marks.word) })
                         resumed?.let { r ->
-                            put("resume", buildJsonObject { put("rev", r.rev); put("playing", r.playing); put("positionMs", r.positionMs) })
+                            put(
+                                "resume",
+                                buildJsonObject {
+                                    put("rev", r.rev)
+                                    put("playing", r.playing)
+                                    put("positionMs", r.positionMs)
+                                    r.key?.let { put("key", it) }
+                                },
+                            )
                         }
                     }
                     webSocket.send(hello.toString())
@@ -270,9 +299,10 @@ class SessionClient(
         } catch (_: SerializationException) {
             null
         } ?: return false
-        J.numOrNull(root, "serverTime")?.let { offset.set(it.toLong() - System.currentTimeMillis()) }
+        J.numOrNull(root, "serverTime")?.let { offset.set(it.toLong() - clock()) }
         when (J.str(root, "type")) {
             "welcome" -> {
+                abilities = J.array(root, "can").mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }.toSet()
                 queueFlow.value = SessionQueue.parse(root["queue"]) ?: SessionQueue.Empty
                 sessionFlow.value = PlaybackSession.parse(root["session"]) ?: PlaybackSession()
                 devicesFlow.value = J.array(root, "devices").mapNotNull(SessionDevice::parse)
@@ -286,6 +316,7 @@ class SessionClient(
                 val muted = (root["muted"] as? JsonPrimitive)?.takeIf { it !is JsonNull && !it.isString }?.content?.toBooleanStrictOrNull()
                 volumeFlow.tryEmit(VolumeAsk(J.numOrNull(root, "volume"), muted, J.str(root, "from").orEmpty()))
             }
+            "marks" -> marksFlow.tryEmit(Unit)
             "ack" -> J.str(root, "ref")?.let { waiting[it]?.complete(SessionReply(true, J.numOrNull(root, "rev")?.toLong() ?: session.value.rev)) }
             "error" -> {
                 val code = J.str(root, "code").orEmpty()

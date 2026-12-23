@@ -1,0 +1,312 @@
+package com.creeperux.sonus.playback
+
+import android.content.Context
+import android.os.Looper
+import android.os.SystemClock
+import androidx.media3.common.Format
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
+import androidx.test.core.app.ApplicationProvider
+import com.creeperux.sonus.core.Album
+import com.creeperux.sonus.core.LibrarySnapshot
+import com.creeperux.sonus.core.SubsonicClient
+import com.creeperux.sonus.core.connect.PlaybackSession
+import com.creeperux.sonus.core.connect.SessionClient
+import com.creeperux.sonus.core.connect.SessionReply
+import com.creeperux.sonus.data.Settings
+import com.creeperux.sonus.session.MusicSession
+import com.creeperux.sonus.session.SessionLink
+import com.creeperux.sonus.session.Toast
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assume.assumeTrue
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowSystemClock
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.ServerSocket
+import java.net.URI
+import java.nio.ByteBuffer
+import java.time.Duration
+import java.time.Instant
+import java.util.UUID
+
+/**
+ * The app's player with the demo server, on the computer: the real ExoPlayer in Robolectric, whose sound output is a sink
+ * that takes the music at the pace it would sound and throws it away. The clock runs [SPEED] times as fast, the server's
+ * (demo-hook.mjs) and this process's (Robolectric's, turned by [run]). Needs node, as core's DemoServerTest does.
+ *
+ * @param connect with the user's session (Sonus Connect), or as with a server that has none.
+ * @param old the server says nothing of what it can do beyond the first version 2.
+ * @param graceMs how long the session waits for a device that lost its connection, in real time.
+ */
+class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 60_000) : AutoCloseable {
+    private val context: Context = ApplicationProvider.getApplicationContext()
+    private val port = ServerSocket(0).use { it.localPort }
+    private val server: Process
+    val base = "http://127.0.0.1:$port"
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val settings = Settings(context.getSharedPreferences("desk-${UUID.randomUUID()}", Context.MODE_PRIVATE))
+    val playback = LocalPlayback(context, settings, SubsonicClient.Shared, scope, PacedOutput(context))
+    val toasts = mutableListOf<Toast>()
+    lateinit var music: MusicSession
+        private set
+    var link: SessionLink? = null
+        private set
+    private var other: SessionClient? = null
+    private var clock = Instant.now()
+
+    init {
+        val repo = File("../..").canonicalFile
+        val hook = File("src/test/resources/demo-hook.mjs").toURI().toString()
+        val started = runCatching {
+            ProcessBuilder("node", "--import", hook, File(repo, "tools/demo-server/demo-server.mjs").path, "$port").redirectErrorStream(true).also {
+                it.environment()["SONUS_TEST_SPEED"] = "$SPEED"
+                it.environment()["SONUS_DEMO_CONNECT_GRACE"] = "$graceMs"
+                if (old) it.environment()["SONUS_TEST_OLD"] = "1"
+            }.start()
+        }.getOrNull()
+        assumeTrue("node is on the PATH", started != null)
+        server = started!!
+        check(server.inputStream.bufferedReader().readLine().contains("demo server"))
+        music = wait { MusicSession(client("Sonus (Test)"), scope).also { it.start() } }
+        scope.launch { music.toast.collect { toasts += it } }
+        playback.attach(music)
+        if (connect) {
+            link = SessionLink(context, music, playback, "test-player-01", "手机", "phone", "Sonus test", scope).also {
+                playback.attachLink(it)
+                it.start()
+            }
+            until("connected") { link!!.isConnected }
+        }
+        run(1) // everybody listens
+    }
+
+    private suspend fun client(name: String) = SubsonicClient(SubsonicClient.signIn(base, "demo", "demo", name), name).also { it.connect() }
+
+    /** Time goes on, for the app and (as fast) for the server. */
+    private fun tick() {
+        Thread.sleep(2)
+        val now = Instant.now()
+        val passed = Duration.between(clock, now).toMillis()
+        if (passed < 1) return
+        clock = now
+        // (the test was busy itself: the player is not hurried past what it waits for, the network's answers)
+        var left = minOf(passed, 15) * SPEED
+        while (left > 0) { // in small steps, as the player looks at its clock
+            val step = minOf(left, 50)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(step))
+            shadowOf(Looper.getMainLooper()).idle()
+            left -= step
+        }
+    }
+
+    /** So many seconds pass. */
+    fun run(seconds: Int) {
+        val until = SystemClock.elapsedRealtime() + seconds * 1000L
+        while (SystemClock.elapsedRealtime() < until) tick()
+    }
+
+    fun until(what: String, within: Int = 400, condition: () -> Boolean) {
+        val until = SystemClock.elapsedRealtime() + within * 1000L
+        while (!condition()) {
+            if (SystemClock.elapsedRealtime() > until) throw AssertionError("waited $within s for: $what; ${describe()}")
+            tick()
+        }
+    }
+
+    fun describe() = "player ${playback.state.value.status} ${playback.state.value.trackId} at ${playback.position.value} " +
+        "(${playback.state.value.error}), connected ${link?.isConnected}, session ${link?.session?.let { "${it.current?.key} play ${it.play} rev ${it.rev} playing ${it.playing} at ${it.positionMs}" }}, said ${toasts.map { it.text }}"
+
+    fun <T> wait(block: suspend () -> T): T {
+        val answer = scope.async { block() }
+        while (!answer.isCompleted) tick()
+        return answer.getCompleted()
+    }
+
+    /** Another device of the same user. */
+    fun other(): SessionClient = other ?: wait {
+        SessionClient(client("Sonus (Desk)"), "test-desk-0001", "书房电脑", "desktop", clientLabel = "Sonus test").also { it.start() }
+    }.also { o ->
+        other = o
+        until("the other device is connected") { o.connected.value }
+    }
+
+    fun ask(action: String, fields: JsonObject = JsonObject(emptyMap())): SessionReply = wait { other().command(action, fields) }
+
+    private fun hook(path: String): JsonObject = Json.parseToJsonElement(URI("$base/__test/$path").toURL().readText()).jsonObject
+
+    /** The server's connections: gone, or back. */
+    fun offline(on: Boolean) {
+        hook("offline?on=${if (on) 1 else 0}")
+        val l = link ?: return
+        until("the connection is ${if (on) "gone" else "back"}") {
+            if (!on) l.client.reconnectNow()
+            l.isConnected != on
+        }
+    }
+
+    /** The songs' streams break off until somebody asks whether the server is there. */
+    fun breakStreams() {
+        hook("break")
+    }
+
+    /** This device's connection to the session breaks (nothing else does), and cannot come back before [connectAgain]. */
+    fun cutConnect() {
+        hook("connect2/drop?device=test-player-01&hold=${3_600_000L * SPEED}")
+        until("the connection is gone") { !link!!.isConnected }
+    }
+
+    fun connectAgain() {
+        hook("connect2/drop?device=test-player-01&hold=1")
+        until("connected again") {
+            link!!.client.reconnectNow() // (it would wait up to 30 s of real time)
+            link!!.isConnected
+        }
+    }
+
+    val session: PlaybackSession get() = PlaybackSession.parse(hook("connect2?u=demo")["session"])!!
+
+    /** The plays the session's server counted, and those that were scrobbled as counted. */
+    val counted: List<String> get() = hook("log")["plays"]!!.jsonArray.map { it.jsonObject["id"]?.jsonPrimitive?.content ?: it.jsonObject["trackId"]!!.jsonPrimitive.content }
+    val scrobbled: List<String>
+        get() = hook("log")["scrobbles"]!!.jsonArray.map { it.jsonObject }.filter { it["submission"]!!.jsonPrimitive.content == "true" }.map { it["id"]!!.jsonPrimitive.content }
+
+    private val library get() = music.lib
+    fun title(id: String) = library.track(id)!!.title
+    fun seconds(id: String) = library.track(id)!!.duration.toInt()
+
+    /** An album of three songs or more, the first ones short. */
+    val album: Album by lazy {
+        library.albums.filter { it.trackIds.size >= 3 && it.id != broken.first.id }.minBy { a -> a.trackIds.take(2).sumOf(::seconds) }
+    }
+
+    /** An album with a song whose file is gone, and its place there (not the first one). */
+    val broken: Pair<Album, Int> by lazy {
+        library.albums.firstNotNullOf { a -> a.trackIds.indexOfFirst(::isGone).takeIf { it in 1..a.trackIds.size - 2 }?.let { a to it } }
+    }
+
+    private fun isGone(id: String): Boolean {
+        val c = URI(music.client.streamUrl(id)).toURL().openConnection() as HttpURLConnection
+        return (c.responseCode >= 400).also { c.disconnect() }
+    }
+
+    fun playAlbum(a: Album = album, at: Int = 0) {
+        val (ctx, ids) = music.contextOf("album", a.id)
+        playback.play(ctx, ids, ids[at], startIndex = at)
+    }
+
+    val status: PlayerStatus get() = playback.state.value.status
+    val song: String? get() = playback.state.value.trackId
+    val position: Double get() = playback.position.value
+    val sounds: Boolean get() = playback.exo.isPlaying
+
+    fun untilPlaying(id: String) = until("$id plays") { status == PlayerStatus.Playing && song == id && sounds }
+
+    /** The app's library as it was before that song came to the server. */
+    fun forget(id: String) {
+        val field = MusicSession::class.java.getDeclaredField("library").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val flow = field.get(music) as MutableStateFlow<LibrarySnapshot>
+        flow.value = library.run { LibrarySnapshot(tracks.filter { it.id != id }, albums, artists) }
+    }
+
+    override fun close() {
+        runCatching { wait { other?.close(); link?.close() } }
+        playback.attach(null)
+        playback.exo.release()
+        scope.cancel()
+        server.destroy()
+        server.waitFor()
+    }
+
+    companion object {
+        const val SPEED = 40L
+    }
+}
+
+/** ExoPlayer's renderers with a sink that plays to nobody, at the pace of the clock. */
+private class PacedOutput(context: Context) : DefaultRenderersFactory(context) {
+    override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink =
+        PacedSink(DefaultAudioSink.Builder(context).build())
+}
+
+private class PacedSink(inner: AudioSink) : ForwardingAudioSink(inner) {
+    private var bytesPerSecond = 1L
+    private var start = AudioSink.CURRENT_POSITION_NOT_SET
+    private var written = 0L // µs
+    private var played = 0L
+    private var playing = false
+    private var ending = false
+    private var looked = 0L
+
+    private fun look() {
+        val now = SystemClock.elapsedRealtime() * 1000
+        if (playing) played = minOf(written, played + now - looked)
+        looked = now
+    }
+
+    override fun configure(config: AudioSink.AudioSinkConfig) {
+        val f: Format = config.format
+        bytesPerSecond = f.sampleRate.toLong() * f.channelCount * 2
+    }
+
+    override fun play() {
+        look()
+        playing = true
+    }
+
+    override fun pause() {
+        look()
+        playing = false
+    }
+
+    override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
+        look()
+        if (start == AudioSink.CURRENT_POSITION_NOT_SET) start = presentationTimeUs
+        if (written - played > 1_000_000) return false
+        written += buffer.remaining() * 1_000_000L / bytesPerSecond
+        buffer.position(buffer.limit())
+        ending = false
+        return true
+    }
+
+    override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
+        look()
+        return if (start == AudioSink.CURRENT_POSITION_NOT_SET) start else start + played
+    }
+
+    override fun handleDiscontinuity() = Unit
+
+    override fun playToEndOfStream() {
+        ending = true
+    }
+
+    override fun hasPendingData(): Boolean {
+        look()
+        return played < written
+    }
+
+    override fun isEnded(): Boolean = start == AudioSink.CURRENT_POSITION_NOT_SET || (ending && !hasPendingData())
+
+    override fun flush() {
+        start = AudioSink.CURRENT_POSITION_NOT_SET
+        written = 0
+        played = 0
+        ending = false
+    }
+
+    override fun reset() = flush()
+}

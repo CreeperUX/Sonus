@@ -3,6 +3,7 @@ package com.creeperux.sonus.core
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -116,7 +117,7 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
                 Redirects.movedBase(url.toHttpUrl(), res.request.url, "/rest/$method.view")?.let { moved -> login = login.copy(server = moved) }
             }
         } catch (e: RedirectRefusedException) {
-            throw SubsonicException(0, e.message.orEmpty())
+            throw SubsonicException(0, e.message.orEmpty(), isAnswer = false)
         } catch (e: IOException) {
             online.value = false
             throw ServerUnreachableException("无法连接到音乐服务器。检查网络，然后重新连接。", e)
@@ -135,6 +136,19 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
         }
         r
     }
+
+    /** The server is there: it gives a Subsonic answer, be it a refusal. No answer in time, a broken one or a proxy's error
+     *  is none. */
+    suspend fun answers(withinMs: Long = 5_000): Boolean = withTimeoutOrNull(withinMs) {
+        try {
+            call("ping")
+            true
+        } catch (e: SubsonicException) {
+            e.isAnswer
+        } catch (_: ServerUnreachableException) {
+            false
+        }
+    } ?: false
 
     // ---------------------------------------------------------------- the server and the library
 
@@ -257,6 +271,26 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
     /** "Now playing" (submission false), or one counted play (true) started at [startedAt] (epoch milliseconds). */
     suspend fun scrobble(songId: String, submission: Boolean, startedAt: Long? = null) {
         call("scrobble", listOf("id" to songId, "submission" to submission, "time" to startedAt), post = true)
+    }
+
+    /** What the user liked and played, as it is now, of the songs where that may have changed [since] the answer whose `next`
+     *  this is (or a time, in ms on the server's clock; null: all that have something). For servers whose Connect says
+     *  `marks`. */
+    suspend fun marks(since: String?): SonusMarks {
+        val r = J.obj(call("getSonusMarks", listOf("since" to since)), "sonusMarks")
+        return SonusMarks(
+            J.str(r, "next"),
+            J.array(r, "song").mapNotNull { m ->
+                J.str(m, "id")?.let { SongMarks(it, J.str(m, "starred") != null, J.date(m, "starred"), J.int(m, "playCount"), J.date(m, "played")) }
+            },
+        )
+    }
+
+    /** One song, as the lists have it; null when the server has none by that id (or not for this user). */
+    suspend fun song(id: String): JsonElement? = try {
+        J.obj(call("getSong", listOf("id" to id)), "song")
+    } catch (e: SubsonicException) {
+        if (e.isAnswer) null else throw e
     }
 
     suspend fun search(query: String): SearchResult {
@@ -393,7 +427,11 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
     }
 
     /** The server answered something that is not a Subsonic answer (a web page, a proxy's error). */
-    class NotSubsonicException(cause: Throwable?) : Exception("not a Subsonic answer", cause)
+    class NotSubsonicException(cause: Throwable?) : SubsonicException(0, "服务器的回答不像音乐服务器的。", isAnswer = false) {
+        init {
+            initCause(cause)
+        }
+    }
 
     companion object {
         const val API_VERSION = "1.16.1"
