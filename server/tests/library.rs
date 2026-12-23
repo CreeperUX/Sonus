@@ -54,6 +54,8 @@ struct Seen {
 }
 
 struct World {
+    /// The turns at reading covers' pictures.
+    turns: Arc<tokio::sync::Semaphore>,
     gateway: SocketAddr,
     seen: Arc<Mutex<Vec<Seen>>>,
     database: PathBuf,
@@ -222,6 +224,7 @@ async fn world_full(
     if let Some(ledger) = renditions {
         library.set_renditions(Arc::new(sonus_server::renditions::Renditions::new(ledger, dir.join("playback"))));
     }
+    let turns = library.cover_turns();
     let rust_scanner = scan.is_some();
     if let Some(scan) = scan {
         library.set_scan(scan, Some(Signer::new(SESSION_SECRET.as_bytes())));
@@ -236,7 +239,7 @@ async fn world_full(
         ..GatewaySetup::default()
     };
     let (gateway, _) = gateway(navidrome, setup).await;
-    World { gateway, seen, database: file, dir }
+    World { turns, gateway, seen, database: file, dir }
 }
 
 async fn world() -> World {
@@ -1166,6 +1169,37 @@ async fn a_cover_nothing_is_noted_of_is_looked_for_now_and_queued() {
     std::fs::create_dir(music.with_file_name("music-away")).unwrap();
     w.placeholder("id=al-al-2").await;
     assert_eq!(w.wanted("al", "al-2").await, 0);
+    assert!(w.reached().is_empty(), "Navidrome saw nothing");
+}
+
+#[tokio::test]
+async fn covers_take_turns_at_reading_pictures_only() {
+    let (w, music, _data) = world_with_pictures().await;
+    real_cover(&music, &w);
+    let (_, _, made) = w.cover("id=al-al-b&size=300", None).await;
+    // every turn is taken: what needs no picture read is answered all the same
+    let all = w.turns.available_permits() as u32;
+    let taken = w.turns.clone().acquire_many_owned(all).await.unwrap();
+    assert_eq!(w.cover("id=al-al-b&size=300", None).await.2, made, "made before");
+    w.placeholder("id=al-al-c").await;
+    assert_eq!(String::from_utf8(w.cover("id=al-nope", None).await.2).unwrap(), failed(70, "Artwork not found"));
+    // a picture that has to be read waits, a minute at most (the clock runs ahead while nothing else happens)
+    let request = Request::get(format!("/rest/getCoverArt?{ALICE}&id=al-al-b&size=301")).body(empty()).unwrap();
+    let mut client = connect(w.gateway).await;
+    tokio::time::pause();
+    let response = client.send_request(request).await.unwrap();
+    let (status, headers) = (response.status(), response.headers().clone());
+    assert_eq!((status, headers["cache-control"].to_str().unwrap()), (StatusCode::SERVICE_UNAVAILABLE, "no-store"), "not the placeholder");
+    assert!(headers.contains_key("retry-after"));
+    tokio::time::resume();
+    // and is answered as soon as one is free, which it then gives back
+    let waiting = w.cover("id=al-al-b&size=301", None);
+    let (answer, ()) = tokio::join!(waiting, async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(taken);
+    });
+    assert_eq!((answer.0, dimensions(&answer.2)), (StatusCode::OK, (301, 225)));
+    assert_eq!(w.turns.available_permits() as u32, all);
     assert!(w.reached().is_empty(), "Navidrome saw nothing");
 }
 

@@ -525,6 +525,8 @@ pub struct Playlist {
     file: String,
     /// The image its file names: a path or an address.
     image: String,
+    /// The libraries' folders, where its file and its songs are.
+    roots: Vec<String>,
 }
 
 pub fn playlist(conn: &Connection, viewer: &Viewer, options: &LibraryOptions, id: &str) -> Loaded<Playlist> {
@@ -534,7 +536,8 @@ pub fn playlist(conn: &Connection, viewer: &Viewer, options: &LibraryOptions, id
     let sql = format!("SELECT coalesce(uploaded_image, ''), path, coalesce(external_image_url, '') FROM playlist WHERE id = ? AND {}", seen.sql);
     let row: Option<(String, String, String)> =
         conn.prepare_cached(&sql)?.query_row(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
-    Ok(Ok(row.map(|(upload, file, image)| Playlist { upload: upload_path(options, "playlist", &upload), file, image })))
+    let roots = conn.prepare_cached("SELECT path FROM library")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(Ok(row.map(|(upload, file, image)| Playlist { upload: upload_path(options, "playlist", &upload), file, image, roots })))
 }
 
 /// `classifyPlaylistImage`: the path of an image named by a playlist; None: an address, which is not asked for.
@@ -598,7 +601,8 @@ impl Playlist {
                 }
             }
         }
-        Next::Over
+        // (nothing can be said of what is in a library that is away: its file's picture, its songs')
+        self.roots.iter().find_map(|root| Walk::enter(root)).unwrap_or(Next::Over)
     }
 }
 

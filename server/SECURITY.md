@@ -389,9 +389,9 @@ proxy's user are still Navidrome's, as for every Subsonic method.
 
 What is read is sent under the content type its first bytes name (JPEG, PNG, GIF, WebP, BMP, ICO), anything else as
 `application/octet-stream` (never as a page, whatever Go would call it), always with `nosniff`. A file is read
-whole into memory before it is sent, at most 64 MiB. Covers take turns, all users together: half as many at once as there
-are processor cores, at least four (looking for a picture, reading it, resizing it); one that waits a minute is answered
-`503`. A cover nothing is noted of is looked for in the files at the request: "Finding covers".
+whole into memory before it is sent, at most 64 MiB. Covers whose picture has to be read (looked for, sent whole, made
+smaller) take turns, all users together: half as many at once as there are processor cores, at least four; one that waits a
+minute is answered `503`. What needs no picture read does not wait (a size made before, a placeholder, a redirect). A cover nothing is noted of is looked for in the files at the request: "Finding covers".
 
 **What is typed into a search.** It never becomes SQL: it is bound as an argument, either inside LIKE patterns or as
 one FTS5 MATCH expression. The expression is built by a port of Navidrome's `buildFTS5Query`, which keeps only

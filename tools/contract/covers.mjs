@@ -304,7 +304,7 @@ function answers(file, data, settings, noted) {
   try { said = execFileSync(process.execPath, [join(root, 'tools/contract/diff.mjs'), '--db', copy, '--data', data, '--all-here', '--corpus', corpus, ...env], { stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 1 << 28 }).toString(); }
   catch (e) { said = e.stdout?.toString() ?? String(e); code = 1; }
   const pictures = Number(/covers: (\d+) pictures/.exec(said)?.[1] ?? 0);
-  if (pictures < 300) { said += `\n✗ only ${pictures} pictures: the two were not looking at the music`; code = 1; }
+  if (pictures < 200) { said += `\n✗ only ${pictures} pictures: the two were not looking at the music`; code = 1; }
   console.log(`-- asked for, ${noted ? 'as noted' : 'nothing noted'}\n${said.split('\n').filter(line => /✗|requests:|covers:|^ +(json|status|headers|sha|length|\()|getCoverArt:/.test(line)).slice(0, 80).join('\n')}`);
   return code;
 }

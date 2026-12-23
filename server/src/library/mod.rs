@@ -149,7 +149,7 @@ pub struct Library {
     /// Covers resized here, and how many are resized at once.
     images: Option<Arc<filecache::Cache>>,
     resizing: Arc<tokio::sync::Semaphore>,
-    /// Turns at a cover, from looking for it to its last byte in memory.
+    /// Turns at reading a cover's picture: looking for it, holding it, making it smaller.
     covers: Arc<tokio::sync::Semaphore>,
     public_signer: Option<crate::jwt::Signer>,
     link_settings: links::Settings,
@@ -230,6 +230,8 @@ pub enum Reply {
     Resize(Box<media::PendingResize>),
     /// `302 Found` to the R2 mirror: a presigned link, never logged.
     Redirect(String),
+    /// A cover whose picture has to be read: asked for again with a turn (`Scope::has_turn`).
+    Turn,
     Navidrome(&'static str),
 }
 
@@ -277,6 +279,8 @@ pub struct Scope<'a> {
     pub redirect: bool,
     /// The items whose picture is to be looked for once the answer is there.
     pub wanted: &'a std::cell::RefCell<Vec<queue::Wanted>>,
+    /// Whether the request may read pictures (else it is answered `Reply::Turn` where it would).
+    pub has_turn: bool,
 }
 
 impl Scope<'_> {
@@ -486,6 +490,12 @@ impl Library {
         self.renditions.get().is_some()
     }
 
+    /// The turns at reading covers' pictures (the tests take them all).
+    #[doc(hidden)]
+    pub fn cover_turns(&self) -> Arc<tokio::sync::Semaphore> {
+        self.covers.clone()
+    }
+
     /// What is playing now (the admin API's now-playing list and its event stream read it).
     pub fn now_playing(&self) -> Arc<playing::NowPlaying> {
         self.now_playing.clone()
@@ -577,90 +587,98 @@ impl Library {
             .or_else(|| player.as_ref().map(|player| player.id.clone()))
             .unwrap_or_default();
         let player_id = player.as_ref().map(|player| player.id.clone()).unwrap_or_default();
-        let (db, options, seeds, now_playing, transcoder, images) =
-            (self.db.clone(), self.options.clone(), self.seeds.clone(), self.now_playing.clone(), self.transcoder.clone(), self.images.clone());
-        let (user_id, client, params) = (user.user_id.clone(), client.to_string(), params.clone());
-        let (http_method_owned, request_headers, player_owned) = (http_method.to_string(), headers.clone(), player.clone());
-        let image_links = links::for_request(self.public_signer.as_ref(), &self.link_settings, headers);
-        // the mirror while its bucket answers; a request that asks for it, from where the owner allows, may be sent
-        let mirror = self.mirror.get().filter(|mirror| mirror.health.ok()).cloned();
-        let renditions = self.renditions.get().cloned();
-        let redirect = params.get(MIRROR_PARAM) == b"1" && mirror.as_ref().is_some_and(|mirror| mirror.sends(address));
-        // covers take turns: each may read songs' files and hold a whole picture. Held until the answer is made, by the task
-        // that reads, too, which goes on when the client has left
-        let turn = match cover.then(|| tokio::time::timeout(COVER_WAIT, self.covers.clone().acquire_owned())) {
-            None => None,
-            Some(turn) => match turn.await {
+        // a cover whose picture has to be read takes a turn for that, and is answered anew with it. The turn is held until the
+        // answer is made, by the task that reads, too, which goes on when the client has left
+        let cover_by = tokio::time::Instant::now() + COVER_WAIT;
+        let mut turn = None;
+        let (reply, _turn) = loop {
+            let (db, options, seeds, now_playing, transcoder, images) =
+                (self.db.clone(), self.options.clone(), self.seeds.clone(), self.now_playing.clone(), self.transcoder.clone(), self.images.clone());
+            let (user_id, client, params, if_none_match) = (user.user_id.clone(), client.to_string(), params.clone(), if_none_match.clone());
+            let (http_method_owned, request_headers, player_owned) = (http_method.to_string(), headers.clone(), player.clone());
+            let (client_id, player_id) = (client_id.clone(), player_id.clone());
+            let image_links = links::for_request(self.public_signer.as_ref(), &self.link_settings, headers);
+            // the mirror while its bucket answers; a request that asks for it, from where the owner allows, may be sent
+            let mirror = self.mirror.get().filter(|mirror| mirror.health.ok()).cloned();
+            let renditions = self.renditions.get().cloned();
+            let redirect = params.get(MIRROR_PARAM) == b"1" && mirror.as_ref().is_some_and(|mirror| mirror.sends(address));
+            let has_turn = turn.is_some();
+            let reply = tokio::task::spawn_blocking(move || {
+                let wanted = std::cell::RefCell::default();
+                let run = |conn: &rusqlite::Connection| {
+                    let Some(viewer) = Viewer::load(conn, &user_id)? else { return Ok(Ok(Reply::Navidrome("the user is gone"))) };
+                    let scope = Scope {
+                        conn,
+                        viewer: &viewer,
+                        options: &options,
+                        params: &params,
+                        context: entities::Context { options: &options, client: &client, report_real_path, image_links: image_links.as_ref() },
+                        seeds: &seeds,
+                        if_none_match: if_none_match.as_deref(),
+                        now_playing: &now_playing,
+                        client_id: &client_id,
+                        player_id: &player_id,
+                        player: player_owned.as_ref(),
+                        http_method: &http_method_owned,
+                        headers: &request_headers,
+                        transcoder: &transcoder,
+                        images: images.as_deref(),
+                        mirror: mirror.as_deref(),
+                        renditions: renditions.as_deref(),
+                        redirect,
+                        wanted: &wanted,
+                        has_turn,
+                    };
+                    Ok(browse::answer(method, &scope))
+                };
+                // a write: one BEGIN IMMEDIATE transaction, committed when the method answers (an error answer has
+                // written nothing), rolled back when it fails
+                let reply = if writing {
+                    // kept when the method answered (an error answer has written nothing either way); a failure or a
+                    // request left to Navidrome is rolled back, and Navidrome then does the whole write itself
+                    db.write_blocking_if(|tx| run(tx), |reply| matches!(reply, Ok(r) if !matches!(r, Reply::Navidrome(_))))
+                } else {
+                    db.read_blocking(run)
+                };
+                reply.map(|reply| reply.map(|reply| (reply, wanted.into_inner(), turn)))
+            })
+            .await;
+            let (reply, had) = match reply {
+                Ok(Ok(Ok((reply, wanted, turn)))) => {
+                    if !matches!(reply, Reply::Navidrome(_) | Reply::Turn) {
+                        self.wants.add(&self.db, wanted);
+                    }
+                    (reply, turn)
+                }
+                Ok(Ok(Err(QueryError::Unreadable(what)))) => {
+                    warn!(method, what, "the library cannot read a row as Navidrome does: Navidrome answers");
+                    return Err("a row this server does not read as Navidrome does");
+                }
+                Ok(Ok(Err(QueryError::Sqlite(e)))) => {
+                    warn!(method, error = %e, "the library could not read the database: Navidrome answers");
+                    return Err("the database could not be read");
+                }
+                Ok(Err(e)) => {
+                    warn!(method, error = %e, "the library could not read the database: Navidrome answers");
+                    return Err("the database could not be read");
+                }
+                Err(_) => return Err("the database task did not finish"),
+            };
+            if !matches!(reply, Reply::Turn) {
+                break (reply, had);
+            }
+            turn = match tokio::time::timeout_at(cover_by, self.covers.clone().acquire_owned()).await {
                 Ok(Ok(turn)) => Some(turn),
                 _ => return Ok(self.cover_not_now("too many covers at once", headers)),
-            },
-        };
-        let reply = tokio::task::spawn_blocking(move || {
-            let wanted = std::cell::RefCell::default();
-            let run = |conn: &rusqlite::Connection| {
-                let Some(viewer) = Viewer::load(conn, &user_id)? else { return Ok(Ok(Reply::Navidrome("the user is gone"))) };
-                let scope = Scope {
-                    conn,
-                    viewer: &viewer,
-                    options: &options,
-                    params: &params,
-                    context: entities::Context { options: &options, client: &client, report_real_path, image_links: image_links.as_ref() },
-                    seeds: &seeds,
-                    if_none_match: if_none_match.as_deref(),
-                    now_playing: &now_playing,
-                    client_id: &client_id,
-                    player_id: &player_id,
-                    player: player_owned.as_ref(),
-                    http_method: &http_method_owned,
-                    headers: &request_headers,
-                    transcoder: &transcoder,
-                    images: images.as_deref(),
-                    mirror: mirror.as_deref(),
-                    renditions: renditions.as_deref(),
-                    redirect,
-                    wanted: &wanted,
-                };
-                Ok(browse::answer(method, &scope))
             };
-            // a write: one BEGIN IMMEDIATE transaction, committed when the method answers (an error answer has
-            // written nothing), rolled back when it fails
-            let reply = if writing {
-                // kept when the method answered (an error answer has written nothing either way); a failure or a
-                // request left to Navidrome is rolled back, and Navidrome then does the whole write itself
-                db.write_blocking_if(|tx| run(tx), |reply| matches!(reply, Ok(r) if !matches!(r, Reply::Navidrome(_))))
-            } else {
-                db.read_blocking(run)
-            };
-            reply.map(|reply| reply.map(|reply| (reply, wanted.into_inner(), turn)))
-        })
-        .await;
-        let (reply, _turn) = match reply {
-            Ok(Ok(Ok((reply, wanted, turn)))) => {
-                if !matches!(reply, Reply::Navidrome(_)) {
-                    self.wants.add(&self.db, wanted);
-                }
-                (reply, turn)
-            }
-            Ok(Ok(Err(QueryError::Unreadable(what)))) => {
-                warn!(method, what, "the library cannot read a row as Navidrome does: Navidrome answers");
-                return Err("a row this server does not read as Navidrome does");
-            }
-            Ok(Ok(Err(QueryError::Sqlite(e)))) => {
-                warn!(method, error = %e, "the library could not read the database: Navidrome answers");
-                return Err("the database could not be read");
-            }
-            Ok(Err(e)) => {
-                warn!(method, error = %e, "the library could not read the database: Navidrome answers");
-                return Err("the database could not be read");
-            }
-            Err(_) => return Err("the database task did not finish"),
         };
         match reply {
             Reply::Navidrome(why) => Err(why),
+            Reply::Turn => Err("a cover that asks for a turn twice"),
             Reply::Error { .. } if !json => Err("an error answer in a format other than JSON"),
             Reply::Media(media) => Ok(self.media(media, headers, player.as_ref())),
             Reply::Transcode(pending) => self.transcode(*pending, headers, player.as_ref(), json).await,
-            Reply::Resize(pending) => Ok(self.resize(*pending, headers).await),
+            Reply::Resize(pending) => Ok(self.resize(*pending, headers, cover_by).await),
             Reply::Redirect(link) => self.redirect(&link, headers, player.as_ref()),
             Reply::Error { code, message } => {
                 let (content_type, body) = respond::render(&self.envelope, &Format::Json, &Payload::Error { code, message: &message });
@@ -815,7 +833,7 @@ fn transcoder_settings(options: &LibraryOptions) -> transcoder::Settings {
 /// How many covers are resized at once: each decode may take up to `resize::MAX_PIXELS` × 4 bytes.
 const RESIZES: usize = 2;
 
-/// How long a cover waits for its turn, and then for its resize, before the client is told to ask again (Navidrome's
+/// How long a cover waits for its turn and its resize together before the client is told to ask again (Navidrome's
 /// `DevArtworkThrottleBacklogTimeout`).
 const COVER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -871,8 +889,8 @@ impl Library {
 
     /// A cover resized here (`resizedItem.Reader`): the new bytes, or the original's where Navidrome keeps it as it
     /// is, kept in the cache under the representation's key either way, sent with the picture's headers.
-    async fn resize(&self, pending: media::PendingResize, request: &HeaderMap) -> Response<Body> {
-        let Ok(Ok(permit)) = tokio::time::timeout(COVER_WAIT, self.resizing.clone().acquire_owned()).await else {
+    async fn resize(&self, pending: media::PendingResize, request: &HeaderMap, by: tokio::time::Instant) -> Response<Body> {
+        let Ok(Ok(permit)) = tokio::time::timeout_at(by, self.resizing.clone().acquire_owned()).await else {
             return self.cover_not_now("every resize is busy for too long", request);
         };
         let media::PendingResize { original, size, square, quality, key, headers, cover } = pending;

@@ -152,12 +152,22 @@ where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    let mut sender = connect(addr).await;
+    within("the response", sender.send_request(req)).await.unwrap()
+}
+
+/// A new connection, for a request that may take longer than `PATIENCE`; it supports upgrades.
+pub async fn connect<B>(addr: SocketAddr) -> hyper::client::conn::http1::SendRequest<B>
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let stream = TcpStream::connect(addr).await.unwrap();
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.unwrap();
+    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.unwrap();
     tokio::spawn(async move {
         let _ = connection.with_upgrades().await;
     });
-    within("the response", sender.send_request(req)).await.unwrap()
+    sender
 }
 
 pub async fn body_bytes<B>(body: B) -> Bytes

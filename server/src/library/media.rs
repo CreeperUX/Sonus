@@ -385,6 +385,10 @@ fn serve_unsettled(scope: &Scope, kind: &str, item: &str, size: i64, square: boo
         }
     }
     let Some(of) = Kind::of(kind) else { return Ok(not_found()) };
+    if !scope.has_turn {
+        // (what is not there takes no turn)
+        return Ok(if item_exists(scope, &CoverId { kind, id: item, hash: "" })? { Reply::Turn } else { not_found() });
+    }
     let found = match find::local(scope.conn, scope.viewer, scope.options, of, item)? {
         Ok(None) => return Ok(not_found()),
         Ok(Some(found)) => found,
@@ -441,6 +445,9 @@ fn source(
         }
     }
     let bytes = if as_is {
+        if !scope.has_turn {
+            return Served::Reply(Reply::Turn);
+        }
         match open() {
             Some(bytes) => bytes,
             None => return Served::Missing,
@@ -458,6 +465,9 @@ fn source(
             None => {
                 if options.enable_webp_encoding {
                     return Served::Reply(Reply::Navidrome("WebP encoding is on: Navidrome's encoder"));
+                }
+                if !scope.has_turn {
+                    return Served::Reply(Reply::Turn);
                 }
                 let Some(original) = open() else { return Served::Missing };
                 if original.len() as u64 > max_image_bytes(options) {

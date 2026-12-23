@@ -50,7 +50,7 @@ export async function databaseCopy(file, { env = {}, data } = {}) {
   await rm(folder, { recursive: true, force: true });
   await mkdir(join(folder, 'music'), { recursive: true });
   await copyFile(file, join(folder, 'navidrome.db'));
-  if (data && existsSync(join(data, 'artwork'))) await cp(join(data, 'artwork'), join(folder, 'artwork'), { recursive: true });
+  if (data && existsSync(join(data, 'artwork'))) await cp(join(data, 'artwork'), join(folder, 'artwork'), { recursive: true, preserveTimestamps: true });
   if (existsSync(`${file}-wal`)) await copyFile(`${file}-wal`, join(folder, 'navidrome.db-wal'));
   const all = {
     ND_MUSICFOLDER: join(folder, 'music'), ...env,

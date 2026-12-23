@@ -696,8 +696,9 @@ still written, until Navidrome is gone (`docs/navidrome-retirement.md`, section 
 **Navidrome's still (covers):** a radio's, new sizes with `EnableWebPEncoding`, and, as for every method, an error asked for
 in another format than JSON and a database that cannot be read.
 
-**Not now:** covers take turns (half as many at once as processor cores, at least four), and so do resizes (two); one that
-has waited a minute is answered `503` with `Retry-After` (Navidrome: 429).
+**Not now:** covers whose picture has to be read take turns (half as many at once as processor cores, at least four), and so
+do resizes (two); one that has waited a minute is answered `503` with `Retry-After` (Navidrome: 429). A size made before, a
+placeholder or a redirect to R2 does not wait.
 
 **Navidrome's still:** a transcoding with a command of its own (the owner's template), several ranges in one request
 (its multipart answer has a random boundary), a song whose file cannot be opened or is not a regular file (Navidrome's error names the path), a
