@@ -30,8 +30,11 @@ pub struct Config {
     pub listen: SocketAddr,
     /// Navidrome's address, `http://127.0.0.1:4534` when the gateway runs it.
     pub upstream: Uri,
-    /// How to run Navidrome; none when `SONUS_NAVIDROME_URL` points at one that runs on its own.
+    /// How to run Navidrome; none when `SONUS_NAVIDROME_URL` points at one that runs on its own, and when there is none.
     pub navidrome: Option<NavidromeProcess>,
+    /// `SONUS_NAVIDROME=off` (phase 8, step 8c; default `on`): there is no Navidrome, everything is answered here. The Rust
+    /// scanner scans, and Navidrome's own interface is retired with it. `upstream` is nobody's then.
+    pub alone: bool,
     /// The proxies in front of the gateway whose forwarding headers are believed (see `trust`).
     pub trusted: TrustList,
     /// Navidrome's external-auth user header, believed from trusted proxies only. None unless the setting names one:
@@ -147,6 +150,7 @@ pub const SHOWN_SETTINGS: &[&str] = &[
 /// The server's own settings the admin settings page shows (environment only).
 pub const SHOWN_SONUS_SETTINGS: &[&str] = &[
     "SONUS_LOG",
+    "SONUS_NAVIDROME",
     "SONUS_SCANNER",
     "SONUS_WEB_DIR",
     "SONUS_RETIRE_LEGACY_UI",
@@ -283,6 +287,8 @@ pub struct LibraryOptions {
     /// (all so by default); and `Deezer.Language`, the languages to ask for in order (default `en`).
     pub deezer: bool,
     pub deezer_languages: Vec<String>,
+    /// There is no Navidrome a request could be left to (`Config::alone`).
+    pub alone: bool,
     /// What the settings about covers come to (`ConfigFingerprint`): others mean that covers were found by other rules.
     pub artwork_settings: String,
 }
@@ -343,6 +349,7 @@ impl Default for LibraryOptions {
             deezer_languages: vec!["en".into()],
             // (of the settings above; config.rs's tests hold it to them)
             artwork_settings: "84abfd76cc3c3d5d".into(),
+            alone: false,
         }
     }
 }
@@ -457,6 +464,11 @@ impl Config {
 
     pub fn load(sources: Sources) -> Result<Config, String> {
         let var = sources.var;
+        let alone = match get(var, "SONUS_NAVIDROME").as_deref().map(str::trim) {
+            None | Some("") | Some("on") => false,
+            Some("off") => true,
+            Some(other) => return Err(format!("SONUS_NAVIDROME={other}: on (Navidrome runs behind this server, the default) or off")),
+        };
         let flags = flags::scan(&sources.args)?;
         let file = match file::locate(flags.config_file.as_deref(), var("ND_CONFIGFILE"), sources.files) {
             Some(path) => Some(ConfigFile::read(&path, sources.files)?),
@@ -625,6 +637,7 @@ impl Config {
                         && nd.get_bool("deezer.enabled")?.unwrap_or(true)
                         && nd.get("agents")?.is_none_or(|agents| agents.split(',').any(|name| name == "deezer")),
                     deezer_languages: languages(&nd.get("deezer.language")?.unwrap_or_default()),
+                    alone,
                     artwork_settings: {
                         // the values as Navidrome has them, whether this server heeds them or not
                         let on = |name: &str, or: bool| Ok::<_, String>(nd.get_bool(name)?.unwrap_or(or).to_string());
@@ -645,15 +658,31 @@ impl Config {
         };
 
         let rust_scanner = match get(var, "SONUS_SCANNER").as_deref().map(str::trim) {
-            None | Some("") | Some("go") => None,
-            Some("rust") => Some(RustScanner {
+            Some("go") if alone => {
+                return Err("SONUS_NAVIDROME=off needs SONUS_SCANNER=rust: without Navidrome there is no scanner of Navidrome's".into());
+            }
+            None | Some("") | Some("go") if !alone => None,
+            None | Some("" | "rust") => Some(RustScanner {
                 enabled: nd.get_bool("scanner.enabled")?.unwrap_or(true),
                 scan_on_startup: nd.get_bool("scanner.scanonstartup")?.unwrap_or(true),
                 schedule: nd.get("scanner.schedule")?.unwrap_or_default(),
             }),
             Some(other) => return Err(format!("SONUS_SCANNER={other}: go (Navidrome's scanner, the default) or rust")),
         };
+        if alone {
+            if get(var, "SONUS_NAVIDROME_URL").is_some() {
+                return Err("SONUS_NAVIDROME=off and SONUS_NAVIDROME_URL are both set: is there a Navidrome or not?".into());
+            }
+            // nobody would check that user any more, and a client must not believe itself signed in
+            if user_header.is_some() {
+                return Err("SONUS_NAVIDROME=off: signing in by a proxy's header (ExtAuth.UserHeader) went with Navidrome; unset it \
+                            (ExtAuth.TrustedSources stays: it tells the clients' own addresses)"
+                    .into());
+            }
+        }
         let (upstream, navidrome, upstream_user_header) = match get(var, "SONUS_NAVIDROME_URL") {
+            // an address nobody listens at: nothing is asked of it
+            _ if alone => ("http://127.0.0.1:1".parse().expect("a valid URI"), None, unguessable_header()),
             Some(_) if rust_scanner.is_some() => {
                 return Err("SONUS_SCANNER=rust needs the Navidrome this server runs (not SONUS_NAVIDROME_URL): only then is its scanner kept off".into());
             }
@@ -704,6 +733,8 @@ impl Config {
             None => false,
             Some(text) => parse_bool(&text).ok_or_else(|| format!("SONUS_RETIRE_LEGACY_UI={text} is not true or false"))?,
         };
+        // (Navidrome's own interface goes with it)
+        let retire_legacy_ui = retire_legacy_ui || alone;
         let mut seen: Vec<Seen> = SHOWN_SETTINGS
             .iter()
             .map(|name| match *name {
@@ -725,6 +756,7 @@ impl Config {
             listen,
             upstream,
             navidrome,
+            alone,
             trusted,
             user_header,
             upstream_user_header,
@@ -1336,6 +1368,22 @@ EnableUserEditing = false
         assert_eq!(base_path("https://example.com/music?x=1"), "/music");
         assert_eq!(base_path("http://example.com"), "");
         assert_eq!(base_path(""), "");
+    }
+
+    #[test]
+    fn without_navidrome_there_is_the_rust_scanner_and_no_old_interface() {
+        let off = ("SONUS_NAVIDROME", "off");
+        let c = load(&[off], &[], None).unwrap();
+        assert!(c.alone && c.shared.library.alone && c.navidrome.is_none() && c.rust_scanner.is_some() && c.retire_legacy_ui);
+        assert!(load(&[off, ("SONUS_SCANNER", "rust"), ("ND_EXTAUTH_TRUSTEDSOURCES", "10.0.0.1/32")], &[], None).unwrap().alone);
+        for with in [("SONUS_SCANNER", "go"), ("SONUS_NAVIDROME_URL", "http://127.0.0.1:4533"), ("ND_EXTAUTH_USERHEADER", "Remote-User")] {
+            assert!(load(&[off, with], &[], None).unwrap_err().contains("SONUS_NAVIDROME=off"), "{with:?}");
+        }
+        for on in [&[][..], &[("SONUS_NAVIDROME", "on")], &[("SONUS_NAVIDROME", "")]] {
+            let c = load(on, &[], None).unwrap();
+            assert!(!c.alone && !c.shared.library.alone && c.navidrome.is_some() && c.rust_scanner.is_none() && !c.retire_legacy_ui);
+        }
+        assert!(load(&[("SONUS_NAVIDROME", "no")], &[], None).is_err());
     }
 
     #[test]

@@ -56,6 +56,8 @@ pub struct Settings {
     /// The gateway checks Subsonic sign-ins itself (`subsonic`), once `Gateway::set_subsonic` has given it the means;
     /// until then those requests wait (503). False: they are Navidrome's, as everything else.
     pub checks_sign_ins: bool,
+    /// There is no Navidrome (`SONUS_NAVIDROME=off`, step 8c): nothing goes on to `upstream`, everything has an answer here.
+    pub alone: bool,
     /// The Rust scanner scans (`SONUS_SCANNER=rust`, step 7e): what would start Navidrome's scanner is refused here
     /// (`/api`'s library and missing-file writes, `startScan` in a trusted proxy's name).
     pub rust_scanner: bool,

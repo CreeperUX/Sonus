@@ -76,6 +76,8 @@ pub struct GatewaySetup<'a> {
     pub checks_sign_ins: bool,
     /// The Rust scanner scans (`SONUS_SCANNER=rust`).
     pub rust_scanner: bool,
+    /// There is no Navidrome (`SONUS_NAVIDROME=off`).
+    pub alone: bool,
     pub subsonic: Option<Subsonic>,
     /// What the gateway answers `/auth` with.
     pub auth: Option<Arc<Auth>>,
@@ -97,6 +99,7 @@ impl Default for GatewaySetup<'_> {
             base_path: "",
             checks_sign_ins: false,
             rust_scanner: false,
+            alone: false,
             subsonic: None,
             auth: None,
             admin: None,
@@ -121,6 +124,7 @@ pub async fn gateway_with(upstream: SocketAddr, setup: GatewaySetup<'_>, more: i
         base_path: setup.base_path.to_string(),
         checks_sign_ins: setup.checks_sign_ins,
         rust_scanner: setup.rust_scanner,
+        alone: setup.alone,
     };
     let ready = Arc::new(AtomicBool::new(setup.ready));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

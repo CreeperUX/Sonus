@@ -215,6 +215,7 @@ async fn main() -> ExitCode {
         upstream_user_header: config.upstream_user_header.clone(),
         base_path: config.base_path.clone(),
         checks_sign_ins,
+        alone: config.alone,
         rust_scanner: config.rust_scanner.is_some(),
     };
     let gateway = Gateway::new(settings, ready.clone());
