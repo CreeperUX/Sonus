@@ -48,13 +48,20 @@ export function shade(hex, amount) {
   return `#${c.map(v => Math.round(v + (to - v) * a).toString(16).padStart(2, '0')).join('')}`;
 }
 
-/** Keeps `count` children of a row: as many tiles as fit one line of a shelf (re-rendered on resize). */
-export function fitCount(el, min, gap, cb) {
+/** Keeps `count` children of a row: as many tiles as fit one line of a shelf (re-rendered on resize). `box()` → { min, gap }. */
+export function fitCount(el, box, cb) {
   let last = -1, frame = 0;
   // rendering changes the row's height: do it in the next frame, never inside the observer's callback (a loop)
-  const ro = new ResizeObserver(() => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => { const n = Math.max(1, Math.floor((el.clientWidth + gap) / (min + gap))); if (n !== last) { last = n; cb(n); } }); });
+  const ro = new ResizeObserver(() => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => { const { min, gap } = box(), n = Math.max(1, Math.floor((el.clientWidth + gap) / (min + gap))); if (n !== last) { last = n; cb(n); } }); });
   ro.observe(el);
   return () => { cancelAnimationFrame(frame); ro.disconnect(); };
+}
+
+const luminance = rgb => TINT.luminance.reduce((sum, k, i) => sum + k * rgb[i], 0);
+/** A page's colour in the light theme (rule V2): a dark one is mixed with white, so that text reads on the page. */
+export function lightened(hex) {
+  const n = parseInt(hex.slice(1), 16), l = luminance([(n >> 16) & 255, (n >> 8) & 255, n & 255]);
+  return l < TINT.lightMinLuminance ? shade(hex, (TINT.lightMinLuminance - l) / (255 - l)) : hex;
 }
 
 /** The average colour of a loaded image, for tinting a header after real artwork arrives, no brighter than the limit so that text
@@ -66,7 +73,7 @@ export function sampleColor(img) {
     g.drawImage(img, 0, 0, TINT.sample, TINT.sample);
     const d = g.getImageData(0, 0, TINT.sample, TINT.sample).data; let r = 0, gr = 0, b = 0;
     for (let i = 0; i < d.length; i += 4) { r += d[i]; gr += d[i + 1]; b += d[i + 2]; }
-    const rgb = [r, gr, b].map(v => v / (d.length / 4)), light = TINT.luminance.reduce((sum, k, i) => sum + k * rgb[i], 0);
+    const rgb = [r, gr, b].map(v => v / (d.length / 4)), light = luminance(rgb);
     return `#${rgb.map(v => Math.round(light > TINT.maxLuminance ? v * TINT.maxLuminance / light : v).toString(16).padStart(2, '0')).join('')}`;
   } catch { return null; } // another origin's image taints the canvas
 }

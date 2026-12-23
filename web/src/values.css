@@ -25,8 +25,9 @@
   --sonus-hover: rgba(239, 235, 229, .07);           /* list rows under the pointer */
   --sonus-on-play: #111416;                          /* the icon on play */
   --sonus-tile: rgba(244, 241, 235, .09);            /* the quick tiles of the home page */
-  --sonus-tile-hover: rgba(244, 241, 235, .17);      /* tile under the pointer */
-  --sonus-muted-on-window: #a9b0b3;                  /* secondary text on the top bar and the playback bar */
+  --sonus-tile-hover: rgba(244, 241, 235, .15);      /* tile under the pointer */
+  --sonus-accent-text-on-window: #f8b700;            /* the accent as text on the top bar and the playback bar, and on a page that takes its cover's colour */
+  --sonus-muted-on-window: #a9b0b3;                  /* secondary text there */
   --sonus-quiet-on-window: #839196;                  /* text less important still, on the same bars */
   --sonus-play: var(--sonus-text);                   /* the playback bar's play button (V1) */
   --sonus-progress: var(--sonus-text);               /* the played part of the position (V1) */
@@ -83,11 +84,12 @@
   --sonus-hover: rgba(5, 6, 7, .06);
   --sonus-on-play: #f8f6f1;
   --sonus-tile: rgba(17, 20, 22, .09);
-  --sonus-tile-hover: rgba(17, 20, 22, .17);
+  --sonus-tile-hover: rgba(17, 20, 22, .15);
+  --sonus-accent-text-on-window: #5a3f00;
   --sonus-muted-on-window: #43484b;
   --sonus-quiet-on-window: #4b5053;
-  --sonus-tint-top-mix: 30%;
-  --sonus-tint-middle-mix: 21%;
+  --sonus-tint-top-mix: 27%;
+  --sonus-tint-middle-mix: 18%;
 }
 @media (prefers-color-scheme: light) {
   .cx-ui:not([data-theme]) {
@@ -97,11 +99,12 @@
     --sonus-hover: rgba(5, 6, 7, .06);
     --sonus-on-play: #f8f6f1;
     --sonus-tile: rgba(17, 20, 22, .09);
-    --sonus-tile-hover: rgba(17, 20, 22, .17);
+    --sonus-tile-hover: rgba(17, 20, 22, .15);
+    --sonus-accent-text-on-window: #5a3f00;
     --sonus-muted-on-window: #43484b;
     --sonus-quiet-on-window: #4b5053;
-    --sonus-tint-top-mix: 30%;
-    --sonus-tint-middle-mix: 21%;
+    --sonus-tint-top-mix: 27%;
+    --sonus-tint-middle-mix: 18%;
   }
 }
 

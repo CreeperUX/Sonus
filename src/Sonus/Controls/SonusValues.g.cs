@@ -52,7 +52,9 @@ public sealed class SonusPalette
     public required Color Tile { get; init; }
     /// <summary>Tile under the pointer.</summary>
     public required Color TileHover { get; init; }
-    /// <summary>Secondary text on the top bar and the playback bar.</summary>
+    /// <summary>The accent as text on the top bar and the playback bar, and on a page that takes its cover's colour.</summary>
+    public required Color AccentTextOnWindow { get; init; }
+    /// <summary>Secondary text there.</summary>
     public required Color MutedOnWindow { get; init; }
     /// <summary>Text less important still, on the same bars.</summary>
     public required Color QuietOnWindow { get; init; }
@@ -93,7 +95,8 @@ public static class SonusValues
         Hover = Color.FromArgb(0x12, 0xEF, 0xEB, 0xE5),
         OnPlay = Color.FromArgb(0xFF, 0x11, 0x14, 0x16),
         Tile = Color.FromArgb(0x17, 0xF4, 0xF1, 0xEB),
-        TileHover = Color.FromArgb(0x2B, 0xF4, 0xF1, 0xEB),
+        TileHover = Color.FromArgb(0x26, 0xF4, 0xF1, 0xEB),
+        AccentTextOnWindow = Color.FromArgb(0xFF, 0xF8, 0xB7, 0x00),
         MutedOnWindow = Color.FromArgb(0xFF, 0xA9, 0xB0, 0xB3),
         QuietOnWindow = Color.FromArgb(0xFF, 0x83, 0x91, 0x96),
         Play = Color.FromArgb(0xFF, 0xF4, 0xF1, 0xEB),
@@ -126,7 +129,8 @@ public static class SonusValues
         Hover = Color.FromArgb(0x0F, 0x05, 0x06, 0x07),
         OnPlay = Color.FromArgb(0xFF, 0xF8, 0xF6, 0xF1),
         Tile = Color.FromArgb(0x17, 0x11, 0x14, 0x16),
-        TileHover = Color.FromArgb(0x2B, 0x11, 0x14, 0x16),
+        TileHover = Color.FromArgb(0x26, 0x11, 0x14, 0x16),
+        AccentTextOnWindow = Color.FromArgb(0xFF, 0x5A, 0x3F, 0x00),
         MutedOnWindow = Color.FromArgb(0xFF, 0x43, 0x48, 0x4B),
         QuietOnWindow = Color.FromArgb(0xFF, 0x4B, 0x50, 0x53),
         Play = Color.FromArgb(0xFF, 0x11, 0x14, 0x16),
@@ -144,13 +148,14 @@ public static class SonusValues
         public const double LuminanceGreen = 0.7152;
         public const double LuminanceBlue = 0.0722;
         public const double MaxLuminance = 120;                                        // of 255: a brighter colour is darkened to it
+        public const double LightMinLuminance = 120;                                   // of 255, in the light theme: a darker colour is mixed with white up to it
         public const double Height = 420;                                              // the panel's own colour is reached here
         public const double TopMixDark = 0.66;                                         // how much of the colour is mixed into the panel at the top
-        public const double TopMixLight = 0.3;
+        public const double TopMixLight = 0.27;
         public const double Middle = 0.55;                                             // where the middle is, of the height
         public const double MiddleShade = 0.5;                                         // how much darker the colour is there
         public const double MiddleMixDark = 0.46;                                      // how much of that darker colour is mixed into the panel there
-        public const double MiddleMixLight = 0.21;
+        public const double MiddleMixLight = 0.18;
     }
 
     /// <summary>Heights and widths.</summary>
