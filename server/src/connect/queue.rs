@@ -266,6 +266,9 @@ impl PlayQueue {
             self.unshuffle();
             return;
         }
+        if !was.shuffled() {
+            self.source = self.context.clone(); // what to come back to: the order as it is now, drags included
+        }
         let at = usize::try_from(self.pointer).ok().and_then(|i| self.context.get(i)).cloned();
         self.context = self.arrange(&self.context, order, at.as_ref(), arranged, library, random);
         // (-1: before any, or an arranged order without it: nothing of it has played)
@@ -273,7 +276,7 @@ impl PlayQueue {
     }
 
     /// Back from shuffling: the context's own order, without the songs removed from the queue meanwhile. The songs that
-    /// were dragged into it are not in that order: those still to come follow where the context is, those that played
+    /// were dragged into it while it was shuffled are not in that order: those still to come follow where the context is, those that played
     /// stay behind the song they followed.
     fn unshuffle(&mut self) {
         let own: HashSet<&Id> = self.source.iter().collect();
@@ -304,24 +307,6 @@ impl PlayQueue {
             context.extend(after.get(&id).into_iter().flatten().map(|id| (*id).clone()));
         }
         (self.context, self.pointer) = (context, at);
-        self.keep_dragged();
-    }
-
-    /// The songs that were dragged into the context become part of its own order, each behind the song it follows, so
-    /// that shuffling and back finds them where they were put. Only while the context is in its own order.
-    fn keep_dragged(&mut self) {
-        let mut own: HashSet<Id> = self.source.iter().cloned().collect();
-        if self.context.iter().all(|id| own.contains(id)) {
-            return;
-        }
-        let mut before: Option<&Id> = None;
-        for id in &self.context {
-            if own.insert(id.clone()) {
-                let at = before.and_then(|before| self.source.iter().position(|other| other == before)).map_or(0, |i| i + 1);
-                self.source.insert(at, id.clone());
-            }
-            before = Some(id);
-        }
     }
 
     /// Queues by hand, at the end or first; at most `room` songs. Returns how many.
@@ -363,9 +348,6 @@ impl PlayQueue {
         self.manual = queued;
         self.context.truncate(self.upcoming());
         self.context.extend(placed.iter().filter(|e| !e.manual).map(|e| e.track_id.clone()));
-        if !self.order.shuffled() {
-            self.keep_dragged();
-        }
     }
 
     pub fn remove(&mut self, entry_keys: &[Id]) {

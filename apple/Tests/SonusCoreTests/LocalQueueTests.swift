@@ -79,6 +79,15 @@ import Testing
     #expect(q.previous() == "A")
 }
 
+@Test func anOrderMadeByHandIsTheOneShufflingComesBackTo() throws {
+    var q = LocalQueue(); q.start(["A", "B", "C", "D"], at: "A")
+    let drag = try #require(QueueMove(snapshot: q.entries, keys: ["c3:D"], before: "c1:B", manual: false))
+    let moved = q.move(drag)
+    #expect(moved); #expect(q.next() == "D")
+    q.setMode(.shuffleTracks); q.setMode(.default)
+    #expect(q.current == "D"); #expect(q.upcoming == ["B", "C"])
+}
+
 @Test func largeContextsIncludeSelectedTrack() {
     let ids = (0..<21_000).map(String.init)
     #expect(LocalQueue.window(ids, startingAt: "9000").first == "8900")

@@ -188,6 +188,7 @@ class PlayQueue(private val lookup: (String) -> Track?, private val random: Rand
         val was = this.order
         this.order = order
         if (context.isNotEmpty() && shuffled(order)) {
+            if (!shuffled(was)) source = context // what to come back to: the order as it is now, drags included
             val at = context.getOrNull(pointerAt)
             context = arrange(context, order, at)
             pointerAt = at?.let { context.indexOf(it) } ?: -1
@@ -196,7 +197,7 @@ class PlayQueue(private val lookup: (String) -> Track?, private val random: Rand
     }
 
     /** Back from shuffling: the context's own order, without the songs removed from the queue meanwhile. The songs that were
-     *  dragged into it are not in that order: those still to come follow where the context is, those that played stay behind
+     *  dragged into it while it was shuffled are not in that order: those still to come follow where the context is, those that played stay behind
      *  the song they followed. */
     private fun unshuffle() {
         val own = source.toHashSet()
@@ -217,21 +218,6 @@ class PlayQueue(private val lookup: (String) -> Track?, private val random: Rand
         }
         context = after[null].orEmpty() + source.filter { it in here }.distinct().flatMap { listOf(it) + after[it].orEmpty() }
         pointerAt = (last?.let { context.indexOf(it) } ?: -1) + played
-        keepDragged()
-    }
-
-    /** The songs that were dragged into the context become part of its own order, each behind the song it follows, so that
-     *  shuffling and back finds them where they were put. Only while the context is in its own order. */
-    private fun keepDragged() {
-        val own = source.toHashSet()
-        if (context.all { it in own }) return
-        val kept = source.toMutableList()
-        var before: String? = null
-        for (id in context) {
-            if (own.add(id)) kept.add(before?.let { kept.indexOf(it) + 1 } ?: 0, id)
-            before = id
-        }
-        source = kept
     }
 
     /** The context in an order its sender arranged (shuffling by album or folder over Sonus Connect v2, where the server
@@ -259,7 +245,6 @@ class PlayQueue(private val lookup: (String) -> Track?, private val random: Rand
         val placed = order.mapNotNull { byId[it] }.map { if (it.id in keys) it.copy(manual = toManual) else it }
         manual = placed.filter { it.manual }.map { if (it.id.startsWith('q')) it.id to it.trackId else "q${++nextId}" to it.trackId }
         context = context.take(pointerAt + 1) + placed.filter { !it.manual }.map { it.trackId }
-        if (!shuffled(order)) keepDragged()
         changed()
     }
 

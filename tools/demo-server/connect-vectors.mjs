@@ -144,6 +144,11 @@ const CASES = [
     [14_000, PC, cmd('next')],
     [15_000, PC, cmd('mode', { mode: 'default' })],
     [16_000, PC, cmd('next')],
+    // a song of the list dragged elsewhere in it is part of its own order there, too
+    [17_000, PC, s => { const k = s.queue.entries.map(e => e.key); return cmd('move', { order: [k.at(-1), ...k.slice(0, -1)], keys: [k.at(-1)], manual: false }); }],
+    [18_000, PC, cmd('next')],
+    [19_000, PC, cmd('mode', { mode: 'shuffleTracks' })],
+    [20_000, PC, cmd('mode', { mode: 'default' })],
   ] },
   { name: 'stop after current: the song plays to its end, the session stops at its start', random: [], steps: [
     [0, PC, hello(PC, '书房电脑')],

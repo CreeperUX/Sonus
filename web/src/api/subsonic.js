@@ -28,7 +28,7 @@
 // apiKeyAuthentication), kept as { server, user, apiKey } and given back to the server on signing out.
 import { orderToBar, barToOrder } from './contract.js';
 import { lower, parseLyrics } from './lyrics.js';
-import { inOwnOrder, unshuffled, withDragged } from './queue.js';
+import { inOwnOrder, unshuffled } from './queue.js';
 import { md5 } from './md5.js';
 import { buildStreamParams, computeLoudnessGain, isMeteredConnection, isPendingLiveTranscodeState } from './quality.js';
 import { createAuthApi } from './sonus.js';
@@ -1250,9 +1250,10 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       }
       const was = player.order; player.order = order;
       if (contextIds.length && ORDERS_SHUFFLE(order)) { // the context goes on from its own song, also while a hand-queued one plays
+        if (!ORDERS_SHUFFLE(was)) contextSource = contextIds; // what to come back to: the order as it is now, drags included
         const at = contextIds[pointer];
         contextIds = ordered(contextIds, order, at); pointer = contextIds.indexOf(at);
-      } else if (contextIds.length && ORDERS_SHUFFLE(was)) ({ context: contextIds, source: contextSource, pointer } = unshuffled(contextIds, contextSource, pointer));
+      } else if (contextIds.length && ORDERS_SHUFFLE(was)) ({ context: contextIds, pointer } = unshuffled(contextIds, contextSource, pointer));
       if (preloadId) { unload(audio[1 - cur]); preloadId = null; }
       pushQueue(); pushPlayer();
     },
@@ -1341,7 +1342,6 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       const placed = order.map(id => { const e = entries.get(id); return keys.includes(id) ? { ...e, section } : e; }).filter(Boolean);
       queue = placed.filter(e => e.section === 'queue').map(e => (e.id.startsWith('q') ? { id: e.id, trackId: e.trackId } : { id: `q${++qid}`, trackId: e.trackId }));
       contextIds = [...contextIds.slice(0, pointer + 1), ...placed.filter(e => e.section === 'context').map(e => e.trackId)];
-      if (!ORDERS_SHUFFLE(player.order)) contextSource = withDragged(contextIds, contextSource);
       if (preloadId) { unload(audio[1 - cur]); preloadId = null; }
       pushQueue();
     },

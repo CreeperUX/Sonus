@@ -141,6 +141,7 @@ public sealed class PlayQueue(Func<string, Track?> lookup, Random? random = null
         Order = order;
         if (_context.Count > 0 && Shuffled(order))
         {
+            if (!Shuffled(was)) _source = [.. _context]; // what to come back to: the order as it is now, drags included
             string? at = _pointer >= 0 && _pointer < _context.Count ? _context[_pointer] : null;
             _context = Arrange(_context, order, at);
             _pointer = at is null ? -1 : _context.IndexOf(at);
@@ -150,7 +151,7 @@ public sealed class PlayQueue(Func<string, Track?> lookup, Random? random = null
     }
 
     /// <summary>Back from shuffling: the context's own order, without the songs removed from the queue meanwhile. The songs
-    /// that were dragged into it are not in that order: those still to come follow where the context is, those that played
+    /// that were dragged into it while it was shuffled are not in that order: those still to come follow where the context is, those that played
     /// stay behind the song they followed.</summary>
     private void Unshuffle()
     {
@@ -176,23 +177,6 @@ public sealed class PlayQueue(Func<string, Track?> lookup, Random? random = null
         }
         _context = [.. first, .. _source.Where(here.Contains).Distinct().SelectMany(id => after.TryGetValue(id, out var behind) ? [id, .. behind] : new[] { id })];
         _pointer = (last is null ? -1 : _context.IndexOf(last)) + played;
-        KeepDragged();
-    }
-
-    /// <summary>The songs that were dragged into the context become part of its own order, each behind the song it follows, so
-    /// that shuffling and back finds them where they were put. Only while the context is in its own order.</summary>
-    private void KeepDragged()
-    {
-        var own = _source.ToHashSet();
-        if (_context.All(own.Contains)) return;
-        List<string> source = [.. _source];
-        string? before = null;
-        foreach (string id in _context)
-        {
-            if (own.Add(id)) source.Insert(before is null ? 0 : source.IndexOf(before) + 1, id);
-            before = id;
-        }
-        _source = source;
     }
 
     public void Add(IEnumerable<string> trackIds, bool next = false)
@@ -210,7 +194,6 @@ public sealed class PlayQueue(Func<string, Track?> lookup, Random? random = null
         var placed = order.Where(entries.ContainsKey).Select(id => keys.Contains(id) ? entries[id] with { Manual = manual } : entries[id]).ToList();
         _manual = placed.Where(e => e.Manual).Select(e => e.Id.StartsWith('q') ? (e.Id, e.TrackId) : ($"q{++_nextId}", e.TrackId)).ToList();
         _context = [.. _context.Take(_pointer + 1), .. placed.Where(e => !e.Manual).Select(e => e.TrackId)];
-        if (!Shuffled(Order)) KeepDragged();
         Changed?.Invoke(this, EventArgs.Empty);
     }
 

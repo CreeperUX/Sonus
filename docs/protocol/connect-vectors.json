@@ -6263,6 +6263,315 @@
        }
       ]
      }
+    },
+    {
+     "at": 17000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "move",
+      "action": "move",
+      "order": [
+       "c9:t5",
+       "c5:t9",
+       "c6:t3",
+       "c7:t4",
+       "c8:t7"
+      ],
+      "keys": [
+       "c9:t5"
+      ],
+      "manual": false
+     },
+     "expect": {
+      "session": {
+       "rev": 17,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c4:t8",
+        "trackId": "t8",
+        "manual": false
+       },
+       "next": "t5",
+       "playing": true,
+       "positionMs": 0,
+       "at": 16000,
+       "durationMs": 188000,
+       "now": {
+        "title": "Song 8",
+        "artist": "Cedar",
+        "album": "Cedar",
+        "albumId": "al2",
+        "coverArt": "al2"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 16
+      },
+      "queue": {
+       "queueRev": 16,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t6",
+        "t8",
+        "t5",
+        "t9",
+        "t3",
+        "t4",
+        "t7"
+       ],
+       "pointer": 4,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "move",
+         "rev": 17
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 18000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "next",
+      "action": "next"
+     },
+     "expect": {
+      "session": {
+       "rev": 18,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c5:t5",
+        "trackId": "t5",
+        "manual": false
+       },
+       "next": "t9",
+       "playing": true,
+       "positionMs": 0,
+       "at": 18000,
+       "durationMs": 185000,
+       "now": {
+        "title": "Song 5",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 17
+      },
+      "queue": {
+       "queueRev": 17,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t6",
+        "t8",
+        "t5",
+        "t9",
+        "t3",
+        "t4",
+        "t7"
+       ],
+       "pointer": 5,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "next",
+         "rev": 18
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 19000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "shuffleTracks"
+     },
+     "expect": {
+      "session": {
+       "rev": 19,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c5:t5",
+        "trackId": "t5",
+        "manual": false
+       },
+       "next": "t1",
+       "playing": true,
+       "positionMs": 0,
+       "at": 18000,
+       "durationMs": 185000,
+       "now": {
+        "title": "Song 5",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "shuffleTracks",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 18
+      },
+      "queue": {
+       "queueRev": 18,
+       "order": [
+        "t5",
+        "t1",
+        "t2",
+        "t6",
+        "t8",
+        "t9",
+        "t3",
+        "t4",
+        "t7",
+        "t0"
+       ],
+       "pointer": 0,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 19
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 20000,
+     "from": "pc-study-01",
+     "send": {
+      "type": "command",
+      "ref": "mode",
+      "action": "mode",
+      "mode": "default"
+     },
+     "expect": {
+      "session": {
+       "rev": 20,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c5:t5",
+        "trackId": "t5",
+        "manual": false
+       },
+       "next": "t9",
+       "playing": true,
+       "positionMs": 0,
+       "at": 18000,
+       "durationMs": 185000,
+       "now": {
+        "title": "Song 5",
+        "artist": "Nightline",
+        "album": "Night Train",
+        "albumId": "al1",
+        "coverArt": "al1"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 19
+      },
+      "queue": {
+       "queueRev": 19,
+       "order": [
+        "t0",
+        "t1",
+        "t2",
+        "t6",
+        "t8",
+        "t5",
+        "t9",
+        "t3",
+        "t4",
+        "t7"
+       ],
+       "pointer": 5,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "mode",
+         "rev": 20
+        }
+       }
+      ]
+     }
     }
    ]
   },

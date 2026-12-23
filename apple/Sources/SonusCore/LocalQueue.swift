@@ -38,7 +38,7 @@ struct LocalQueue {
         let trackID: String
     }
     private var context: [Occurrence] = []
-    /// The context in its own order, with the songs dragged into it where they were put; removed songs stay in here.
+    /// The context in its own order: as it started, or as it was when the shuffling began.
     private var own: [Occurrence] = []
     private var nextSourceIndex = 0
     private var index = -1
@@ -76,6 +76,7 @@ struct LocalQueue {
     mutating func setMode(_ newMode: PlaybackOrder, group: (String) -> String = { _ in "" }) {
         guard newMode != mode else { return }
         let reshuffle = mode.arranged || newMode.arranged
+        if !mode.arranged { own = context } // what to come back to: the order as it is now, drags included
         mode = newMode
         if reshuffle { arrange(around: context.indices.contains(index) ? context[index] : nil, group: group) }
     }
@@ -115,21 +116,6 @@ struct LocalQueue {
         }
         context = first + own.filter { here.contains($0) }.flatMap { [$0] + (after[$0] ?? []) }
         index = (last.flatMap { context.firstIndex(of: $0) } ?? -1) + played
-        keepDragged()
-    }
-
-    /// The songs dragged into the context become part of its own order, each behind the song it follows. Only while the
-    /// context is in its own order.
-    private mutating func keepDragged() {
-        var listed = Set(own)
-        var before: Occurrence?
-        for song in context {
-            if listed.insert(song).inserted {
-                let at = before.flatMap { own.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
-                own.insert(song, at: at)
-            }
-            before = song
-        }
     }
 
     mutating func add(_ id: String, next: Bool = false) {
@@ -159,7 +145,6 @@ struct LocalQueue {
             }
         }
         manual = newManual; context = newContext
-        if !mode.arranged { keepDragged() }
         return true
     }
 
