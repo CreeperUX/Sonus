@@ -786,14 +786,12 @@ impl Config {
                 _ => nd.seen(name),
             })
             .collect();
-        seen.extend(SHOWN_SONUS_SETTINGS.iter().filter(|name| !(alone && **name == "SONUS_RETIRE_LEGACY_UI")).map(|name| match get(var, name) {
+        seen.extend(SHOWN_SONUS_SETTINGS.iter().map(|name| match get(var, name) {
             Some(value) => Seen { name, value: (!SECRET_SETTINGS.contains(name)).then_some(value), source: Source::Environment },
             // the R2 secret may come from a file instead (`SONUS_R2_SECRET_ACCESS_KEY_FILE`): set all the same
             None if *name == "SONUS_R2_SECRET_ACCESS_KEY" && get(var, "SONUS_R2_SECRET_ACCESS_KEY_FILE").is_some() => {
                 Seen { name, value: None, source: Source::Environment }
             }
-            // (Navidrome's is the default only where there is one)
-            None if alone && *name == "SONUS_SCANNER" => Seen { name, value: Some("rust".into()), source: Source::Default },
             None => Seen { name, value: None, source: Source::Default },
         }));
         Ok(Config {
@@ -1541,15 +1539,14 @@ EnableUserEditing = false
 
     #[test]
     fn without_navidrome_the_settings_page_shows_what_is_in_force() {
-        let vars = [OFF, ("ND_LOGLEVEL", "debug"), ("ND_SCANNER_SCHEDULE", "1h"), ("SONUS_RETIRE_LEGACY_UI", "false"), ("ND_SEARCH_BACKEND", "legacy")];
+        let vars = [OFF, ("ND_LOGLEVEL", "debug"), ("ND_SCANNER_SCHEDULE", "1h"), ("ND_SEARCH_BACKEND", "legacy")];
         let c = load(&vars, &["--cachefolder", "/cache"], None).unwrap();
         let seen = |name: &str| c.seen.iter().find(|s| s.name == name).cloned();
-        for gone in ["loglevel", "scanner.schedule", "extauth.userheader", "search.backend", "SONUS_RETIRE_LEGACY_UI"] {
+        for gone in ["loglevel", "scanner.schedule", "extauth.userheader", "search.backend"] {
             assert_eq!(seen(gone), None, "{gone}");
         }
         assert_eq!(seen("cachefolder"), Some(Seen { name: "cachefolder", value: Some("/cache".into()), source: Source::CommandLine }));
-        assert_eq!(seen("SONUS_SCANNER"), Some(Seen { name: "SONUS_SCANNER", value: Some("rust".into()), source: Source::Default }));
-        assert_eq!(c.seen.len() + 5, SHOWN_SETTINGS.len() + SHOWN_SONUS_SETTINGS.len(), "the others are all there");
+        assert_eq!(c.seen.len() + 4, SHOWN_SETTINGS.len() + SHOWN_SONUS_SETTINGS.len(), "the others are all there");
         assert_eq!(load(&vars[1..], &[], None).unwrap().seen.len(), SHOWN_SETTINGS.len() + SHOWN_SONUS_SETTINGS.len());
     }
 
@@ -1589,7 +1586,7 @@ EnableUserEditing = false
                     assert!(scanner.tags["genre"].ignore);
                 }
                 Kind::Here => assert_ne!(comes_to(&vars), plain, "{name} is said to be read here"),
-                Kind::Old(new) if new == "ExtAuth.UserHeader" => assert!(load(&vars, &[], None).is_err(), "{name}"),
+                Kind::Old("ExtAuth.UserHeader") => assert!(load(&vars, &[], None).is_err(), "{name}"),
                 Kind::Old(new) => {
                     let by_new = env_name(new);
                     assert_eq!(comes_to(&vars), comes_to(&[OFF, (&by_new, other)]), "{name} stands for {new}");
