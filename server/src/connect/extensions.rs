@@ -26,6 +26,8 @@ pub const ALONE: &[(&str, &[u64])] = &[
     ("sonusAdmin", &[1]),
     ("sonusSmartPlaylists", &[1]),
 ];
+/// What is not in it while no web client is served: the browser sign-in has no page to approve it on.
+pub const NEEDS_THE_WEB: &str = "sonusDeviceLogin";
 /// What is added to it while the playback library is on.
 pub const RENDITIONS: (&str, &[u64]) = ("sonusRenditions", &[1]);
 

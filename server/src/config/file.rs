@@ -86,7 +86,11 @@ impl ConfigFile {
 
     pub fn parse(path: &Path, text: &str) -> Result<ConfigFile, String> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let table: toml::Table = text.parse().map_err(|e| format!("{}: {e}", path.display()))?;
+        // (where the mistake is, and not the line itself, which the parser's own words show: it may hold the encryption key)
+        let table: toml::Table = text.parse().map_err(|e: toml::de::Error| {
+            let line = e.span().map_or(0, |span| text[..span.start.min(text.len())].matches('\n').count() + 1);
+            format!("{}: line {line}: {}", path.display(), e.message())
+        })?;
         let mut flat = HashMap::new();
         flatten(&table, "", 0, &mut flat).map_err(|e| format!("{}: {e}", path.display()))?;
 

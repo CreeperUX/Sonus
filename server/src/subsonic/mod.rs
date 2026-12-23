@@ -457,7 +457,7 @@ impl Subsonic {
         }
         match self.by_password(params.get("u"), params, client).await {
             Ok(user) => Ok(user),
-            Err(()) => refuse(respond::WRONG_CREDENTIALS, respond::WRONG_CREDENTIALS_MESSAGE),
+            Err((code, message)) => refuse(code, message),
         }
     }
 
@@ -474,8 +474,11 @@ impl Subsonic {
         }
     }
 
-    /// Navidrome's `authenticate`, the `u` with `p` or `t`/`s` branch. Err: answer 40.
-    async fn by_password(&self, name: &[u8], params: &Params, client: IpAddr) -> Result<SignedIn, ()> {
+    /// Navidrome's `authenticate`, the `u` with `p` or `t`/`s` branch. Err: the error to answer: 40, but where Navidrome
+    /// says 40 of a check that failed on its own side (the database), a general one: clients take 40 for a password that is
+    /// no longer right, and sign out.
+    async fn by_password(&self, name: &[u8], params: &Params, client: IpAddr) -> Result<SignedIn, (i32, &'static str)> {
+        const WRONG: (i32, &str) = (respond::WRONG_CREDENTIALS, respond::WRONG_CREDENTIALS_MESSAGE);
         // a name that is not text is no user's (names are text in the database): a failed attempt like any other
         let text = std::str::from_utf8(name).ok();
         let username = text.unwrap_or("(not text)");
@@ -491,7 +494,7 @@ impl Subsonic {
                 Some(slot) => Some(slot),
                 None => {
                     warn!(username, %client, "Subsonic: too many failed sign-ins");
-                    return Err(());
+                    return Err(WRONG);
                 }
             },
             None => None,
@@ -509,23 +512,23 @@ impl Subsonic {
             None => Ok(None),
         })
         .await;
-        let result = match checked {
-            Ok(Ok(Some(user))) => Ok(user),
+        let (result, wrong) = match checked {
+            Ok(Ok(Some(user))) => (Ok(user), false),
             Ok(Ok(None)) => {
                 warn!(username, %client, "Subsonic: invalid sign-in");
-                Err(true)
+                (Err(WRONG), true)
             }
             Ok(Err(e)) => {
                 error!(username, %client, error = %e, "Subsonic: could not check a sign-in");
-                Err(false)
+                (Err((respond::GENERIC, "Internal error")), false)
             }
-            Err(_) => Err(false),
+            Err(_) => (Err((respond::GENERIC, "Internal error")), false),
         };
         if let Some(slot) = slot {
             // only wrong credentials count; a server that could not check them is not the client's failure
-            slot.release(result == Err(true));
+            slot.release(wrong);
         }
-        result.map_err(|_| ())
+        result
     }
 
     /// The fork's `authenticateAPIKey`. Err: the error to answer.

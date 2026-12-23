@@ -57,6 +57,9 @@ impl Gateway {
             Some(Local::Subsonic(method)) => self.subsonic_alone(subsonic, method, asked, body).await,
             Some(Local::Extensions) => {
                 let mut list = extensions::ALONE.to_vec();
+                if !self.inner.web.get().is_some_and(|web| web.available()) {
+                    list.retain(|(name, _)| *name != extensions::NEEDS_THE_WEB);
+                }
                 if self.inner.library.get().is_some_and(|library| library.has_renditions()) {
                     list.push(extensions::RENDITIONS);
                 }

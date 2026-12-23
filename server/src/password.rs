@@ -168,7 +168,12 @@ fn why(e: UserError) -> String {
 /// The new password: typed twice at a terminal, else what comes in.
 fn new_password() -> Result<String, String> {
     let stdin = std::io::stdin();
-    if stdin.is_terminal() { terminal::ask_twice() } else { piped(stdin.lock()) }
+    if stdin.is_terminal() {
+        return terminal::ask_twice();
+    }
+    // (somebody who types it into `docker exec -i` would otherwise wait for a word from here, and see the password)
+    eprintln!("reading the new password from standard input, one line to its end (to type it unseen: docker exec -it)");
+    piped(stdin.lock())
 }
 
 /// One line, without its end.

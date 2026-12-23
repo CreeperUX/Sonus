@@ -160,6 +160,7 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
         window: shared.auth_window,
         base_path: base_path.to_string(),
         web_client: extras.web_serving,
+        alone: shared.library.alone,
         frame_options: shared.frame_options.clone(),
         enable_gravatar: shared.enable_gravatar,
         auto_login: shared.dev_auto_login_username.clone(),
