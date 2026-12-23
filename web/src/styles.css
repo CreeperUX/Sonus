@@ -13,6 +13,7 @@ body:has(.cm[data-theme="light"]) { background: #dad4ca; }
 @media (prefers-color-scheme: light) { body:has(.cm:not([data-theme])) { background: #dad4ca; } }
 /* the bars sit on the darker page colour, not on a panel, and a page with its cover's colour is as dark: text needs more weight there in the light theme */
 :is(.cm :is(.ui-ws-top, .ui-ws-bottom), .cm-tinted) { --cx-accent-text: var(--sonus-accent-text-on-window); --cx-muted: var(--sonus-muted-on-window); --cx-quiet: var(--sonus-quiet-on-window); }
+@media print, (forced-colors: active) { :is(.cm :is(.ui-ws-top, .ui-ws-bottom), .cm-tinted) { --cx-accent-text: inherit; --cx-muted: inherit; --cx-quiet: inherit; } } /* (the kit has its own there) */
 
 /* ---------------------------------------------------------------- the workspace as floating panels */
 .cm .ui-ws { background: var(--cm-bg); }
@@ -147,9 +148,14 @@ body:has(.cm[data-theme="light"]) { background: #dad4ca; }
 @property --cm-tint-deep { syntax: "<color>"; inherits: true; initial-value: #1d2124; }
 :is(.cm-view, .cm-panel) { transition: --cm-tint var(--sonus-motion-tint), --cm-tint-deep var(--sonus-motion-tint); }
 /* (views/common.js, tint(): the light theme's is never darker than text can stand) */
-:is(.cm-view, .cm-panel, .cm-now) { --cm-tint: var(--cm-dark-tint); --cm-tint-deep: var(--cm-dark-tint-deep); }
-.cm[data-theme="light"] :is(.cm-view, .cm-panel, .cm-now:not([data-theme="dark"])) { --cm-tint: var(--cm-light-tint); --cm-tint-deep: var(--cm-light-tint-deep); }
-@media (prefers-color-scheme: light) { .cm:not([data-theme]) :is(.cm-view, .cm-panel, .cm-now:not([data-theme="dark"])) { --cm-tint: var(--cm-light-tint); --cm-tint-deep: var(--cm-light-tint-deep); } }
+/* Now playing on a phone is dark in both themes; an artist's page ends a banner with white text on it: the darker colour stays */
+:is(.cm-view, .cm-panel) { --cm-tint: var(--cm-dark-tint); --cm-tint-deep: var(--cm-dark-tint-deep); }
+.cm[data-theme="light"] :is(.cm-view, .cm-panel):not([data-theme="dark"]) { --cm-tint: var(--cm-light-tint); }
+.cm[data-theme="light"] :is(.cm-view, .cm-panel):not([data-theme="dark"], .cm-artist) { --cm-tint-deep: var(--cm-light-tint-deep); }
+@media (prefers-color-scheme: light) {
+  .cm:not([data-theme]) :is(.cm-view, .cm-panel):not([data-theme="dark"]) { --cm-tint: var(--cm-light-tint); }
+  .cm:not([data-theme]) :is(.cm-view, .cm-panel):not([data-theme="dark"], .cm-artist) { --cm-tint-deep: var(--cm-light-tint-deep); }
+}
 .cm-tinted::before { content: ""; position: absolute; z-index: -1; inset: 0 0 auto; height: var(--sonus-tint-height); background: linear-gradient(color-mix(in srgb, var(--cm-tint) var(--cm-mix), var(--cx-panel)), color-mix(in srgb, var(--cm-tint-deep) var(--sonus-tint-middle-mix), var(--cx-panel)) var(--sonus-tint-middle), var(--cx-panel)); pointer-events: none; }
 
 /* header */
@@ -245,10 +251,10 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 /* ---------------------------------------------------------------- artist */
 .cm-banner { position: absolute; z-index: -1; inset: 0 0 auto; height: 380px; overflow: hidden; }
 .cm-banner .ui-image { height: 100%; aspect-ratio: auto !important; border-radius: 0; filter: blur(28px) saturate(1.2); scale: 1.2; opacity: .85; }
-.cm-banner::after { content: ""; position: absolute; inset: 0; background: linear-gradient(transparent 30%, color-mix(in srgb, var(--cm-dark-tint-deep) 60%, var(--cx-panel)) 90%); }
+.cm-banner::after { content: ""; position: absolute; inset: 0; background: linear-gradient(transparent 30%, color-mix(in srgb, var(--cm-tint-deep) 60%, var(--cx-panel)) 90%); }
 .cm-artist .cm-hero { min-height: 220px; padding-top: 120px; background: none; }
 .cm-artist .cm-hero-title { font-size: clamp(2.5rem, 1rem + 6vw, 6.5rem); }
-.cm-artist .cm-body { background: linear-gradient(color-mix(in srgb, var(--cm-dark-tint-deep) 60%, var(--cx-panel)), var(--cx-panel) 200px); }
+.cm-artist .cm-body { background: linear-gradient(color-mix(in srgb, var(--cm-tint-deep) 60%, var(--cx-panel)), var(--cx-panel) 200px); }
 .cm-artist .cm-actions .ui-button.cm-action-icon { color: var(--cx-text); } /* (on the picture's end, darker than a panel in the light theme) */
 [data-theme="light"] .cm-artist .cm-hero { --cm-hero-text: #fff; --cm-hero-muted: rgba(255, 255, 255, .85); text-shadow: 0 1px 12px rgba(0, 0, 0, .4); }
 @media (prefers-color-scheme: light) { .cm:not([data-theme]) .cm-artist .cm-hero { --cm-hero-text: #fff; --cm-hero-muted: rgba(255, 255, 255, .85); text-shadow: 0 1px 12px rgba(0, 0, 0, .4); } }

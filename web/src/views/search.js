@@ -5,7 +5,7 @@ import { scope, tint, trackList, shelf, chips, mediaCard } from './common.js';
 
 export function searchView(holder, route, ctx) {
   const t = ctx.t, bag = scope(), q = route.id.trim();
-  holder.classList.add('cm-search');
+  holder.classList.add('cm-search', 'cm-tinted');
   tint(holder);
   const body = h('div', { class: 'cm-pad' });
   holder.append(body);
