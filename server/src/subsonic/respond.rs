@@ -88,7 +88,8 @@ pub fn render(envelope: &Envelope, format: &Format, payload: &Payload) -> (&'sta
 }
 
 /// A successful answer with one member, in the format asked for: `json` is the member as Go's `encoding/json` writes
-/// it (`"scanStatus":{…}`, `json_string` for its texts), `xml` its element (`xml_text` for its attributes).
+/// it (`"scanStatus":{…}`, `json_string` for its texts), `xml` its element (`xml_text` for its attributes). Both empty: no
+/// member (`ping`).
 pub fn render_member(envelope: &Envelope, format: &Format, json: &str, xml: &str) -> (&'static str, Vec<u8>) {
     let json_answer = || {
         let mut out = String::with_capacity(256 + json.len());
@@ -101,8 +102,10 @@ pub fn render_member(envelope: &Envelope, format: &Format, json: &str, xml: &str
         if envelope.open_subsonic {
             out.push_str(",\"openSubsonic\":true");
         }
-        out.push(',');
-        out.push_str(json);
+        if !json.is_empty() {
+            out.push(',');
+            out.push_str(json);
+        }
         out.push_str("}}");
         out
     };

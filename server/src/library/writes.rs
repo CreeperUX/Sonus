@@ -13,8 +13,9 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::browse::{int_or, parse_int, required, required_int, string};
+use super::browse::{int_or, not_text, parse_int, required, required_int, string};
 use super::catalog::{Rules, playlist_filter};
+use super::lists::UNREADABLE_RULES;
 use super::query::{QueryResult, Viewer, text, truthy};
 use super::{NOT_FOUND, Reply, Scope};
 use crate::artwork::{Kind, queue};
@@ -122,7 +123,7 @@ pub fn star(scope: &Scope, starred: bool) -> QueryResult<Reply> {
     let mut ids = Vec::new();
     for name in ["id", "albumId", "artistId"] {
         for value in scope.params.all(name) {
-            let Ok(text) = std::str::from_utf8(value) else { return Ok(Reply::Navidrome("a parameter that is not text")) };
+            let Ok(text) = std::str::from_utf8(value) else { return Ok(not_text(name)) };
             ids.push(text.to_string());
         }
     }
@@ -169,7 +170,7 @@ pub fn set_rating(scope: &Scope) -> QueryResult<Reply> {
 pub fn save_play_queue(scope: &Scope) -> QueryResult<Reply> {
     let mut ids = Vec::new();
     for value in scope.params.all("id") {
-        let Ok(text) = std::str::from_utf8(value) else { return Ok(Reply::Navidrome("a parameter that is not text")) };
+        let Ok(text) = std::str::from_utf8(value) else { return Ok(not_text("id")) };
         ids.push(text);
     }
     let current = match string(scope.params, "current") {
@@ -192,7 +193,8 @@ pub fn save_play_queue(scope: &Scope) -> QueryResult<Reply> {
         Some(id) => (id, gotime::ZERO.to_string()),
         None => match crate::id::new_random() {
             Ok(id) => (id, now.clone()),
-            Err(_) => return Ok(Reply::Navidrome("no random id could be made")),
+            // (the queue there was is kept: an error answer writes nothing)
+            Err(_) => return Ok(no_id()),
         },
     };
     // `items`: the ids joined by commas, as given (Navidrome does not check them)
@@ -201,6 +203,11 @@ pub fn save_play_queue(scope: &Scope) -> QueryResult<Reply> {
         params![id, user, index, position, scope.context.client, ids.join(","), created_at, now],
     )?;
     Ok(Reply::ok(String::new()))
+}
+
+/// The system gives no random numbers to make an id from.
+fn no_id() -> Reply {
+    Reply::left("no random id could be made", Reply::error(GENERIC, "Internal Server Error: no random id could be made"))
 }
 
 // ---------------------------------------------------------------- playlists
@@ -231,6 +238,8 @@ struct PlaylistRow {
     evaluated_at: Option<String>,
     /// A smart playlist: its songs are its rules' to pick, nobody's to change.
     smart: bool,
+    /// ...whose rules nobody can read: Navidrome cannot load it at all.
+    unreadable: bool,
 }
 
 impl PlaylistRow {
@@ -241,8 +250,7 @@ impl PlaylistRow {
 }
 
 /// `playlistRepository.Get`: a playlist the user sees (their own or a public one; every one for an admin).
-/// Err: one whose rules nobody can read, which Navidrome cannot load at all.
-fn visible_playlist(conn: &Connection, viewer: &Viewer, id: &str) -> QueryResult<Option<Result<PlaylistRow, Reply>>> {
+fn visible_playlist(conn: &Connection, viewer: &Viewer, id: &str) -> QueryResult<Option<PlaylistRow>> {
     let visible = playlist_filter(viewer);
     let mut args: Vec<rusqlite::types::Value> = vec![id.to_string().into()];
     args.extend(visible.args);
@@ -254,11 +262,8 @@ fn visible_playlist(conn: &Connection, viewer: &Viewer, id: &str) -> QueryResult
     let mut statement = conn.prepare_cached(&sql)?;
     let mut rows = statement.query(rusqlite::params_from_iter(args))?;
     let Some(row) = rows.next()? else { return Ok(None) };
-    let smart = match Rules::of(&text(row, 11)) {
-        Rules::Unreadable => return Ok(Some(Err(Reply::Navidrome("a smart playlist whose rules cannot be read: Navidrome's error")))),
-        rules => rules != Rules::Plain,
-    };
-    Ok(Some(Ok(PlaylistRow {
+    let rules = Rules::of(&text(row, 11));
+    Ok(Some(PlaylistRow {
         id: text(row, 0),
         name: text(row, 1),
         comment: text(row, 2),
@@ -270,17 +275,20 @@ fn visible_playlist(conn: &Connection, viewer: &Viewer, id: &str) -> QueryResult
         external_image_url: text(row, 8),
         imported_hash: text(row, 9),
         evaluated_at: row.get::<_, Option<String>>(10).ok().flatten(),
-        smart,
-    })))
+        smart: rules != Rules::Plain,
+        unreadable: rules == Rules::Unreadable,
+    }))
 }
 
 /// `checkWritable`: Err is the answer (70 not found, 50 not the user's), or a request that is Navidrome's.
 fn writable(scope: &Scope, id: &str) -> QueryResult<Result<PlaylistRow, Reply>> {
-    let playlist = match visible_playlist(scope.conn, scope.viewer, id)? {
-        None => return Ok(Err(Reply::error(NOT_FOUND, "data not found"))),
-        Some(Err(reply)) => return Ok(Err(reply)),
-        Some(Ok(playlist)) => playlist,
+    let Some(playlist) = visible_playlist(scope.conn, scope.viewer, id)? else {
+        return Ok(Err(Reply::error(NOT_FOUND, "data not found")));
     };
+    // (without Navidrome its owner may still rename and delete it; its rules stay as they are)
+    if let Some(left) = scope.leave_if(playlist.unreadable, UNREADABLE_RULES) {
+        return Ok(Err(left));
+    }
     if !scope.viewer.is_admin && playlist.owner_id != scope.viewer.id {
         return Ok(Err(not_authorized()));
     }
@@ -427,7 +435,7 @@ fn put_playlist(conn: &Connection, p: &PlaylistRow) -> QueryResult<()> {
 pub fn create_playlist(scope: &Scope) -> QueryResult<Reply> {
     let mut songs = Vec::new();
     for value in scope.params.all("songId") {
-        let Ok(text) = std::str::from_utf8(value) else { return Ok(Reply::Navidrome("a parameter that is not text")) };
+        let Ok(text) = std::str::from_utf8(value) else { return Ok(not_text("songId")) };
         songs.push(text.to_string());
     }
     let (playlist_id, name) = match (string(scope.params, "playlistId"), string(scope.params, "name")) {
@@ -449,7 +457,7 @@ pub fn create_playlist(scope: &Scope) -> QueryResult<Reply> {
             playlist.id
         }
         (None, Some(name)) => {
-            let Ok(id) = crate::id::new_random() else { return Ok(Reply::Navidrome("no random id could be made")) };
+            let Ok(id) = crate::id::new_random() else { return Ok(no_id()) };
             let now = gotime::now_local();
             scope.conn.execute(
                 "INSERT INTO playlist (id, name, comment, duration, size, song_count, owner_id, public, path, sync, uploaded_image, external_image_url, \
@@ -509,7 +517,7 @@ pub fn update_playlist(scope: &Scope) -> QueryResult<Reply> {
     };
     let mut add = Vec::new();
     for value in scope.params.all("songIdToAdd") {
-        let Ok(text) = std::str::from_utf8(value) else { return Ok(Reply::Navidrome("a parameter that is not text")) };
+        let Ok(text) = std::str::from_utf8(value) else { return Ok(not_text("songIdToAdd")) };
         add.push(text.to_string());
     }
     // req.Params.Ints: what is not a number is left out
@@ -522,7 +530,7 @@ pub fn update_playlist(scope: &Scope) -> QueryResult<Reply> {
     let comment = if scope.params.names("comment") {
         match std::str::from_utf8(scope.params.get("comment")) {
             Ok(comment) => Some(comment.to_string()),
-            Err(_) => return Ok(Reply::Navidrome("a parameter that is not text")),
+            Err(_) => return Ok(not_text("comment")),
         }
     } else {
         None
@@ -574,9 +582,12 @@ pub fn delete_playlist(scope: &Scope) -> QueryResult<Reply> {
         Ok(playlist) => playlist,
         Err(reply) => return Ok(reply),
     };
-    // Navidrome removes an uploaded cover's file too: a file this server does not touch
+    // Navidrome removes an uploaded cover's file too: a file this server does not touch while there is a Navidrome
     if !playlist.uploaded_image.is_empty() {
-        return Ok(Reply::Navidrome("a playlist with an uploaded cover: Navidrome removes its file"));
+        if let Some(left) = scope.leave_if(true, "a playlist with an uploaded cover: Navidrome removes its file") {
+            return Ok(left);
+        }
+        scope.covers_gone.borrow_mut().push(playlist.uploaded_image);
     }
     // (its tracks go with it: ON DELETE CASCADE)
     let visible = playlist_filter(scope.viewer);

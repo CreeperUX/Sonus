@@ -7,7 +7,8 @@
 //! it is settled (artwork/queue.rs); so is one whose noted picture cannot be shown any more. Nothing is noted here itself.
 //!
 //! Left to Navidrome: a radio's picture, and new sizes while it encodes them as WebP (`EnableWebPEncoding`); and what every
-//! method leaves to it (mod.rs: an error in another format than JSON, a database that cannot be read).
+//! method leaves to it (mod.rs: an error in another format than JSON, a database that cannot be read). Without Navidrome a
+//! radio has the placeholder (radios are gone), and new sizes are JPEG or PNG whatever that setting says.
 
 use std::path::{Path, PathBuf};
 
@@ -63,9 +64,14 @@ struct State {
     absent: bool,
 }
 
+/// Whether new sizes are encoded as WebP: only Navidrome does that.
+fn encodes_webp(options: &LibraryOptions) -> bool {
+    options.enable_webp_encoding && !options.alone
+}
+
 /// `formatQualityTag`.
 fn quality_tag(options: &LibraryOptions) -> String {
-    if options.enable_webp_encoding { format!("webp{}", options.cover_art_quality) } else { format!("q{}", options.cover_art_quality) }
+    if encodes_webp(options) { format!("webp{}", options.cover_art_quality) } else { format!("q{}", options.cover_art_quality) }
 }
 
 /// `representationTag`: what versions a resized picture, and the key it is cached under.
@@ -323,7 +329,7 @@ fn serve_item(scope: &Scope, item: &str, size: i64, square: bool) -> Result<Repl
 fn serve(scope: &Scope, kind: &str, item: &str, size: i64, square: bool, requested: &str) -> Result<Reply, QueryError> {
     let options = scope.options;
     if kind == "ra" {
-        return Ok(Reply::Navidrome("a radio's cover"));
+        return Ok(Reply::left("a radio's cover", placeholder(kind)));
     }
     if kind == "dc" {
         return serve_disc(scope, item, size, square, requested);
@@ -463,8 +469,8 @@ fn source(
                 bytes
             }
             None => {
-                if options.enable_webp_encoding {
-                    return Served::Reply(Reply::Navidrome("WebP encoding is on: Navidrome's encoder"));
+                if let Some(left) = scope.leave_if(encodes_webp(options), "WebP encoding is on: Navidrome's encoder") {
+                    return Served::Reply(left);
                 }
                 if !scope.has_turn {
                     return Served::Reply(Reply::Turn);
@@ -585,6 +591,9 @@ mod tests {
         assert_eq!(representation_tag("9046b47ac73f2574", 600, false, &options), "9046b47ac73f2574.600.false.q75");
         let webp = LibraryOptions { enable_webp_encoding: true, cover_art_quality: 80, ..options.clone() };
         assert_eq!(representation_tag("9046b47ac73f2574", 64, true, &webp), "9046b47ac73f2574.64.true.webp80");
+        // (without Navidrome nobody encodes WebP, and the tag does not say so)
+        let alone = LibraryOptions { alone: true, ..webp };
+        assert_eq!(representation_tag("9046b47ac73f2574", 64, true, &alone), "9046b47ac73f2574.64.true.q80");
         let entry = slashes(cache_path(&options, "h-9046b47ac73f2574.600.false.q75"));
         assert!(entry.starts_with("/data/cache/images/") && entry.len() == "/data/cache/images/aa/bb/".len() + 40, "{entry}");
         let elsewhere = LibraryOptions { cache_folder: "/var/cache/nd".into(), ..options.clone() };
