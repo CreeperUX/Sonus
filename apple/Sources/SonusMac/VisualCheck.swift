@@ -1,3 +1,6 @@
+#if os(macOS)
+import SwiftUI
+#endif
 #if DEBUG && os(macOS)
 import AppKit
 import SonusCore
@@ -54,6 +57,134 @@ import SonusCore
             // 留出一个窗口供 Web 端检查两个实际 HTMLAudioElement 均已暂停。
             try await Task.sleep(for: .seconds(2))
         }
+    }
+}
+
+// MARK: Clicks and keys
+
+/// What only a window shows (tools/check-window.sh): a click gives a row the focus and the keys then reach it, also without the
+/// system's keyboard navigation; a song is moved step after step; a closed window ends nothing and comes back. The events go
+/// into this process only, so no permission is needed.
+extension VisualCheck {
+    fileprivate final class Place { weak var view: NSView?; init(_ view: NSView) { self.view = view } }
+    fileprivate static var places: [String: Place] = [:]
+    private static var results: [String] = []
+    private static var window: NSWindow? { NSApp.windows.first { $0.title == "Sonus" && $0.isVisible } }
+    private static func file(_ ending: String = "") -> URL? {
+        ProcessInfo.processInfo.environment["SONUS_CHECK_RESULT"].map { URL(fileURLWithPath: $0 + ending) }
+    }
+
+    @discardableResult private static func expect(_ what: String, _ condition: () async -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while ContinuousClock.now < deadline {
+            if await condition() { results.append("ok      \(what)"); return true }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        results.append("FAILED  \(what)"); return false
+    }
+    private static func shown(_ name: String) -> NSView? { places[name]?.view.flatMap { $0.window === window && $0.window != nil ? $0 : nil } }
+    private static func click(_ name: String) async {
+        guard await expect("\(name) is there", { shown(name) != nil }), let view = shown(name), let window = view.window else { return }
+        try? await Task.sleep(for: .milliseconds(400)) // (the page has come in)
+        let at = view.convert(NSPoint(x: view.bounds.width * 0.3, y: view.bounds.midY), to: nil)
+        for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            if let event = NSEvent.mouseEvent(with: kind, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                              context: nil, eventNumber: 0, clickCount: 1, pressure: kind == .leftMouseDown ? 1 : 0) { NSApp.postEvent(event, atStart: false) }
+        }
+        try? await Task.sleep(for: .milliseconds(400))
+    }
+    private static func press(_ code: UInt16, _ characters: String, _ held: NSEvent.ModifierFlags = []) async {
+        for kind in [NSEvent.EventType.keyDown, .keyUp] {
+            if let event = NSEvent.keyEvent(with: kind, location: .zero, modifierFlags: held, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window?.windowNumber ?? 0,
+                                            context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code) { NSApp.postEvent(event, atStart: false) }
+        }
+        try? await Task.sleep(for: .milliseconds(300))
+    }
+    private static let alt: NSEvent.ModifierFlags = [.option, .numericPad, .function]
+    private static func down(_ held: NSEvent.ModifierFlags = [.numericPad, .function]) async { await press(125, "\u{F701}", held) }
+    private static func up(_ held: NSEvent.ModifierFlags = [.numericPad, .function]) async { await press(126, "\u{F700}", held) }
+    private static func enter() async { await press(36, "\r") }
+
+    static func behave(store: MusicStore) async {
+        await steps(store)
+        if let file = file() { try? Data((results.joined(separator: "\n") + "\n").utf8).write(to: file, options: .atomic) }
+    }
+    private static func steps(_ store: MusicStore) async {
+        await expect("a window", { self.window != nil })
+        guard let window = self.window else { return }
+        window.setContentSize(NSSize(width: 1440, height: 900)); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        await expect("the window has the keys", { window.isKeyWindow })
+        results.append("        keyboard navigation in the system's settings: \(NSApp.isFullKeyboardAccessEnabled ? "on" : "off")")
+
+        // From the search field to a row: Return plays it, and Space pauses instead of typing.
+        await press(40, "k", .command)
+        guard await expect("⌘K goes into the search field", { DesktopKeys.typing }) else { return }
+        (window.firstResponder as? NSTextView)?.insertText("月", replacementRange: NSRange(location: NSNotFound, length: 0))
+        await click("track-0")
+        await expect("a click on a row takes the focus from the search field", { !DesktopKeys.typing })
+        await enter(); await expect("Return plays the row", { store.playing })
+        await press(49, " "); await expect("Space pauses", { !store.playing })
+
+        // A playlist: ⌥ with the arrow keys, more than once.
+        let extras = LibraryExtras(); await extras.refresh(store: store)
+        guard let list = extras.playlists.first(where: { extras.canEdit($0) && $0.songCount > 4 }), let songs = try? await extras.playlistSongs(list.id, store: store) else {
+            results.append("FAILED  a playlist of one's own"); return
+        }
+        let ids = songs.map(\.id)
+        func order(_ places: [Int]) async -> Bool { (try? await extras.playlistSongs(list.id, store: store))?.prefix(places.count).map(\.id) == places.map { ids[$0] } }
+        NotificationCenter.default.post(name: visit, object: "playlist:\(list.id)")
+        try? await Task.sleep(for: .seconds(1))
+        await click("track-1"); await enter()
+        await expect("Return plays the playlist from there", { store.playing && store.current?.id == ids[1] && store.context?.id == list.id })
+        await down(alt); await expect("⌥↓ moves the song", { await order([0, 2, 1, 3]) })
+        try? await Task.sleep(for: .milliseconds(300))
+        await down(alt); await expect("⌥↓ again moves it on", { await order([0, 2, 3, 1]) })
+        try? await Task.sleep(for: .milliseconds(300))
+        await up(alt); await expect("⌥↑ moves it back", { await order([0, 2, 1, 3]) })
+        try? await Task.sleep(for: .milliseconds(300))
+        await down(); await enter()
+        await expect("↓ and Return play the next row", { store.playing && store.current?.id == ids[3] })
+
+        // The queue.
+        let all = Array(store.songs.prefix(6))
+        store.play(all, from: .library, at: 0)
+        func queue(_ places: [Int]) -> Bool { store.queueEntries.map(\.trackID) == places.map { all[$0].id } }
+        await expect("a queue", { queue([1, 2, 3, 4, 5]) })
+        try? await Task.sleep(for: .milliseconds(300))
+        await click("queue-0")
+        await down(alt); await expect("⌥↓ moves a song of the queue", { queue([2, 1, 3, 4, 5]) })
+        try? await Task.sleep(for: .milliseconds(300))
+        await down(alt); await expect("⌥↓ again moves it on", { queue([2, 3, 1, 4, 5]) })
+        try? await Task.sleep(for: .milliseconds(300))
+        await enter(); await expect("Return plays it", { store.current?.id == all[1].id && store.playing })
+
+        // The window: closed, and opened again from outside (the script opens the app once more).
+        window.performClose(nil)
+        await expect("the window closes", { self.window == nil })
+        let at = store.position
+        await expect("the music plays on", { store.playing && store.position > at + 1 })
+        if let file = file(".closed") { try? Data().write(to: file) }
+        await expect("opening the app again brings the window back", { self.window != nil })
+        await expect("with what it showed", { shown("queue-0") != nil && store.playing })
+    }
+}
+
+private struct ProbeView: NSViewRepresentable {
+    let name: String
+    func makeNSView(context: Context) -> NSView { NSView() }
+    func updateNSView(_ view: NSView, context: Context) { VisualCheck.places[name] = VisualCheck.Place(view) }
+}
+#endif
+
+#if os(macOS)
+extension View {
+    /// Where this is in the window, for VisualCheck. Nothing in the app people get.
+    @ViewBuilder func probe(_ name: @autoclosure () -> String) -> some View {
+        #if DEBUG
+        if VisualCheck.argument("--check") != nil { background(ProbeView(name: name())) } else { self }
+        #else
+        self
+        #endif
     }
 }
 #endif

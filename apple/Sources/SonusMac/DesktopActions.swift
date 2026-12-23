@@ -11,35 +11,37 @@ import SonusCore
     private(set) var navigate: (DesktopRoute) -> Void = { _ in }
     private weak var store: MusicStore?
     private weak var extras: LibraryExtras?
-    private var opening: Task<Void, Never>?
 
     func attach(_ store: MusicStore, _ extras: LibraryExtras, navigate: @escaping (DesktopRoute) -> Void) {
         self.store = store; self.extras = extras; self.navigate = navigate
     }
 
-    /// The songs of an album, an artist or a playlist, then something with them.
+    /// The songs of an album, an artist or a playlist, then something with them, whatever else is done meanwhile.
     private func with(_ item: DesktopItem, _ work: @escaping @MainActor (MusicStore, [Song]) -> Void) {
         guard let store, let extras else { return }
-        opening?.cancel()
         guard case .playlist(let id) = item.route else {
             work(store, item.route == .liked ? store.likedSongs() : item.tracks); return
         }
-        opening = Task {
+        Task {
             do {
                 let songs = try await extras.playlistSongs(id, store: store)
-                try Task.checkCancellation()
                 if songs.isEmpty { store.notices.say("这个歌单还是空的") } else { work(store, songs) }
-            } catch { if !Task.isCancelled { store.notices.say(error) } }
+            } catch { store.notices.say(error) }
         }
     }
 
     /// A card's or a page's play button: what plays already pauses and goes on (rule P4).
     func toggle(_ item: DesktopItem) {
         if let store, store.isCurrent(item.context) { store.toggle(); return }
-        with(item) { store, songs in store.play(songs, from: item.context) }
+        play(item)
     }
+    /// (What is to play next takes the place of what was still being fetched to be played, and of nothing else.)
     func play(_ item: DesktopItem, shuffle: Bool = false) {
-        with(item) { store, songs in store.play(songs, from: item.context, shuffle: shuffle) }
+        guard let store, let extras else { return }
+        guard case .playlist(let id) = item.route else {
+            store.play(item.route == .liked ? store.likedSongs() : item.tracks, from: item.context, shuffle: shuffle); return
+        }
+        store.play(from: item.context, shuffle: shuffle) { try await extras.playlistSongs(id, store: store) }
     }
     func enqueue(_ item: DesktopItem, next: Bool = false) {
         with(item) { store, songs in store.enqueue(songs, next: next) }

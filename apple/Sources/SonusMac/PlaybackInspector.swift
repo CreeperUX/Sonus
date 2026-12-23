@@ -150,6 +150,7 @@ private struct PlaybackQueue: View {
     @ObservedObject var store: MusicStore
     @ViewState private var drag: (ticket: UUID, snapshot: [PlaybackQueueEntry], key: String)?
     @ViewState private var hovered: String?
+    @ViewState private var moving = false
     @FocusState private var focused: String?
 
     var body: some View {
@@ -202,9 +203,9 @@ private struct PlaybackQueue: View {
                     drag = (ticket.id, snapshot, entry.id)
                     let provider = NSItemProvider(); provider.register(ticket); return provider
                 }.accessibilityHidden(true) // (the menu and Alt with the arrow keys do the same)
-            Button { focused = entry.id } label: {
-                TrackLabel(store: store, song: song, side: 36).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }.buttonStyle(.plain).focused($focused, equals: entry.id)
+            // (No button: see DesktopTracks.)
+            TrackLabel(store: store, song: song, side: 36).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                .focusable(interactions: .edit).focused($focused, equals: entry.id).focusEffectDisabled()
                 .simultaneousGesture(TapGesture(count: 2).onEnded { play() })
                 .onKeyPress(.return) { play(); return .handled }
                 .onKeyPress(.delete) { store.remove(entry); return .handled }
@@ -214,22 +215,31 @@ private struct PlaybackQueue: View {
                     guard let i = snapshot.firstIndex(of: entry), snapshot.indices.contains(i + (isDown ? 1 : -1)) else { return .ignored }
                     focused = snapshot[i + (isDown ? 1 : -1)].id; return .handled
                 }
+                .accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton)
                 .accessibilityLabel(Text(verbatim: "\(song.title)，\(song.artist)")).accessibilityHint("双击或按回车播放").accessibilityAction(.default, play)
             Menu { menu } label: { Image(systemName: "ellipsis").frame(width: 28, height: 28) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Brand.muted).opacity(active ? 1 : 0.01)
                 .accessibilityLabel(Text("\(song.title) 的更多选项")).help("更多选项")
         }.frame(height: 48).background(focused == entry.id ? Brand.raised : hovered == entry.id ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6))
             .onHover { inside in if inside { hovered = entry.id } else if hovered == entry.id { hovered = nil } }
+            .simultaneousGesture(TapGesture().onEnded { focused = entry.id })
             .contextMenu { menu }
+            .probe("queue-\(snapshot.firstIndex(of: entry) ?? -1)")
             .modifier(QueueDropTarget { accept($0, before: entry.id, manual: manual) })
     }
 
-    /// One place up or down in its own part.
+    /// One place up or down in its own part, and the focus goes with it: the song may have another key there, and so another
+    /// row. A key that is held down waits for the server.
     private func shift(_ entry: PlaybackQueueEntry, by step: Int) {
-        let snapshot = store.queueEntries, part = snapshot.filter { $0.manual == entry.manual }
-        guard let i = part.firstIndex(of: entry), part.indices.contains(i + step) else { return }
-        let before = step < 0 ? i - 1 : i + 2
-        place(snapshot, key: entry.id, before: part.indices.contains(before) ? part[before].id : nil, manual: entry.manual)
+        guard !moving else { return }
+        moving = true
+        Task {
+            if let key = await store.shift(entry.id, by: step) {
+                try? await Task.sleep(for: .milliseconds(30)) // (until the row is there)
+                if !DesktopKeys.typing { focused = key }
+            }
+            moving = false
+        }
     }
     private func accept(_ ticket: QueueDragTicket, before anchor: String?, manual: Bool) -> Bool {
         guard let drag, drag.ticket == ticket.id else { return false }

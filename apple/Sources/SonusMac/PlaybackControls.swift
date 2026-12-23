@@ -62,12 +62,15 @@ struct CommitSlider: View {
     let step: Double
     let format: (Double) -> String
     let commit: (Double) -> Void
+    /// Taken away while the thumb is held (the song changed), the rest of the drag does nothing.
     @Binding var draft: Double?
+    @ViewState private var held = false
     @ViewState private var hovered = false
     var body: some View {
         Slider(value: Binding(get: { min(maximum, max(0, draft ?? value)) }, set: { v in
-            if draft != nil { draft = v } else { commit(v) }
+            if draft != nil { draft = v } else if !held { commit(v) }
         }), in: 0...maximum, onEditingChanged: { editing in
+            held = editing
             if editing { draft = value } else if let v = draft { draft = nil; commit(v) }
         }) { Text(verbatim: label) }
         .labelsHidden().controlSize(.small).tint(hovered || draft != nil ? Brand.accent : Brand.text)

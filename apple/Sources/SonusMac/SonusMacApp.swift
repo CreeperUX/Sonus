@@ -12,18 +12,19 @@ struct SonusMacApp: App {
     @AppStorage("SonusTheme") private var theme = "system"
     @StateObject private var outputs = MacOutputDevices()
 
+    @NSApplicationDelegateAdaptor(SonusDelegate.self) private var delegate
+    @ViewState private var restoring = true
+
     init() {
         #if DEBUG
         if VisualCheck.enabled { _store = StateObject(wrappedValue: MusicStore.visualDemo()); return }
         #endif
         _store = StateObject(wrappedValue: MusicStore())
     }
-    @NSApplicationDelegateAdaptor(SonusDelegate.self) private var delegate
-    @ViewState private var restoring = true
 
     var body: some Scene {
-        Window("Sonus", id: "player") {
-            SessionView(store: store, restoring: $restoring)
+        Window("Sonus", id: SonusDelegate.window) {
+            SessionView(store: store, restoring: $restoring, opens: { delegate.open = $0 })
                 .frame(minWidth: 640, minHeight: 500)
                 .preferredColorScheme(theme == "system" ? nil : theme == "light" ? .light : .dark)
                 .environmentObject(outputs)
@@ -48,7 +49,10 @@ struct SonusMacApp: App {
 }
 
 @MainActor
-private final class SonusDelegate: NSObject, NSApplicationDelegate {
+final class SonusDelegate: NSObject, NSApplicationDelegate {
+    static let window = "player"
+    /// Opens the window again, or brings it to the front.
+    var open: () -> Void = {}
     private weak var store: MusicStore?
     private var media: SystemMediaControls?
     func attach(_ store: MusicStore) {
@@ -56,7 +60,24 @@ private final class SonusDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
         if VisualCheck.enabled { return }
         #endif
-        if media == nil { media = SystemMediaControls(store) }
+        guard media == nil else { return }
+        media = SystemMediaControls(store)
+        let computer = NSWorkspace.shared.notificationCenter
+        // (On the main queue, and at once: the computer waits for the first before it sleeps.)
+        computer.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak store] _ in
+            MainActor.assumeIsolated { store?.systemWillSleep() }
+        }
+        computer.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak store] _ in
+            MainActor.assumeIsolated { store?.systemDidWake() }
+        }
+    }
+
+    /// A closed window ends nothing here: the music plays on, and ⌘Q ends it (docs/experience/README.md, section 11).
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    /// The Dock's icon, or the app opened once more, brings the window back.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows { open() }
+        return hasVisibleWindows
     }
 
     private var waitingForQueue = false
@@ -78,7 +99,8 @@ private final class SonusDelegate: NSObject, NSApplicationDelegate {
 private struct SessionView: View {
     @ObservedObject var store: MusicStore
     @Binding var restoring: Bool
-    @Environment(\.colorScheme) private var scheme
+    let opens: (@escaping () -> Void) -> Void
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Group {
@@ -96,13 +118,17 @@ private struct SessionView: View {
         .foregroundStyle(Brand.text)
         .background(Brand.window)
         .tint(Brand.accentText)
+        .onAppear { [openWindow] in opens { openWindow(id: SonusDelegate.window) } }
         .task {
             guard restoring else { return }
             #if DEBUG
             if VisualCheck.enabled {
                 do {
                     try await store.loadVisualDemo(port: VisualCheck.port)
-                    restoring = false; try await VisualCheck.capture(store: store); NSApp.terminate(nil)
+                    restoring = false
+                    // (Not in this task, which ends with the window that is closed there.)
+                    if VisualCheck.argument("--check") != nil { Task { await VisualCheck.behave(store: store); NSApp.terminate(nil) }; return }
+                    try await VisualCheck.capture(store: store); NSApp.terminate(nil)
                 } catch { FileHandle.standardError.write(Data("界面验收失败：\(error)\n".utf8)); exit(1) }
                 return
             }

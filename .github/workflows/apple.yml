@@ -25,6 +25,10 @@ jobs:
         continue-on-error: true
         timeout-minutes: 8
         run: sh apple/build-app.sh debug && sh apple/tools/capture-pages.sh "$RUNNER_TEMP/pages"
+      - name: 在窗口里试点按、键盘和关窗
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        run: sh apple/tools/check-window.sh "$RUNNER_TEMP/pages"
       - name: 存下这些图
         if: ${{ !cancelled() }}
         continue-on-error: true

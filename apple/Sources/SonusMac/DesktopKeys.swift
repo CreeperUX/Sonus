@@ -34,6 +34,8 @@ enum DesktopKey: Equatable {
     private var monitor: Any?
     /// The focus was moved with Tab, not with a click.
     private var byKeyboard = false
+    /// The keys go into a text now.
+    static var typing: Bool { NSApp.keyWindow?.firstResponder is NSText }
 
     func start(_ store: MusicStore, _ actions: DesktopActions) {
         guard monitor == nil else { return }

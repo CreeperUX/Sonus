@@ -160,7 +160,6 @@ struct DesktopPlaylistDetail: View {
     private enum Phase { case loading, loaded([Song]), failed(String) }
     @ViewState private var phase = Phase.loading
     @ViewState private var attempt = 0
-    @ViewState private var changing = false
     private struct Key: Hashable { let id: String, changed: String?, count, attempt: Int }
 
     var body: some View {
@@ -190,33 +189,35 @@ struct DesktopPlaylistDetail: View {
             }.font(.callout)
         }
         if songs.isEmpty { page.empty("这个歌单还是空的", editable ? "在任意歌曲的“更多选项”中选择“加入歌单”。" : "", symbol: "music.note.list") }
-        else { page.trackList(songs, from: item.context, edit: editable ? .playlist(remove: { remove($0, songs) }, move: { move($0, $1, songs) }) : .none).disabled(changing) }
+        else { page.trackList(songs, from: item.context, edit: editable ? .playlist(remove: { remove($0, songs) }, move: { await move($0, $1, songs) }) : .none) }
     }
 
-    private func remove(_ index: Int, _ songs: [Song]) { change { await extras.remove(at: index, of: songs, from: playlist, store: page.store) } }
-    private func move(_ index: Int, _ target: Int, _ songs: [Song]) { change { await extras.move(from: index, to: target, of: songs, in: playlist, store: page.store) } }
+    private func remove(_ index: Int, _ songs: [Song]) {
+        Task { show(await extras.remove(at: index, of: songs, from: playlist, store: page.store)) }
+    }
+    private func move(_ index: Int, _ target: Int, _ songs: [Song]) async -> Bool {
+        show(await extras.move(from: index, to: target, of: songs, in: playlist, store: page.store))
+    }
     /// Shown when the server did it; when it did not, read again: never changed from a copy that is behind.
-    private func change(_ work: @escaping @MainActor () async -> [Song]?) {
-        guard !changing else { return }
-        changing = true
-        Task {
-            if let songs = await work() { phase = .loaded(songs) } else { attempt += 1 }
-            changing = false
-        }
+    @discardableResult private func show(_ songs: [Song]?) -> Bool {
+        if let songs { phase = .loaded(songs) } else { attempt += 1 }
+        return songs != nil
     }
 }
 
 /// What can be done to a list of songs besides playing it.
 enum DesktopTrackEdit {
     case none, liked
-    /// `move(from, before)`: places in the list, its count for the end.
-    case playlist(remove: (Int) -> Void, move: (Int, Int) -> Void)
+    /// `move(from, before)`: places in the list, its count for the end. True: it was done.
+    case playlist(remove: (Int) -> Void, move: @MainActor (Int, Int) async -> Bool)
 }
 
 /// A row on its way to another place of its own list.
 private struct TrackDragTicket: Codable, Transferable {
     let list: UUID
     let position: Int
+    /// The song that was there.
+    let song: String
     static var transferRepresentation: some TransferRepresentation {
         CodableRepresentation(contentType: UTType(exportedAs: "com.creeperux.sonus.track-row")).visibility(.ownProcess)
     }
@@ -239,6 +240,7 @@ private struct DesktopTracks: View {
     @ViewState private var target: Int?
     @ViewState private var list = UUID()
     @ViewState private var entered = false
+    @ViewState private var moving = false
     private var movable: Bool { if case .playlist = edit { return true } else { return false } }
 
     var body: some View {
@@ -264,7 +266,7 @@ private struct DesktopTracks: View {
                 row(song, position).modifier(RowEntrance(place: position, shown: entered))
             }
             if case .playlist(_, let move) = edit, count > 1 {
-                Color.clear.frame(height: 16).modifier(TrackDrop(list: list, target: count, over: $target, move: move))
+                Color.clear.frame(height: 16).modifier(TrackDrop(target: count, over: $target) { drop($0, before: count, move) })
             }
         }
         .onAppear { entered = true }
@@ -278,12 +280,12 @@ private struct DesktopTracks: View {
     }
     @ViewBuilder private func row(_ song: Song, _ position: Int) -> some View {
         if case .playlist(_, let move) = edit {
-            content(song, position).modifier(TrackDrop(list: list, target: position, over: $target, move: move))
+            content(song, position).modifier(TrackDrop(target: position, over: $target) { drop($0, before: position, move) })
         } else { content(song, position) }
     }
     private func content(_ song: Song, _ position: Int) -> some View {
         let current = song.id == now.songID, playing = now.playing, active = hovered == position || focused == position
-        let ticket = TrackDragTicket(list: list, position: position)
+        let ticket = TrackDragTicket(list: list, position: position, song: song.id)
         return HStack(spacing: 10) {
             if movable {
                 Image(systemName: "line.3.horizontal").font(.caption).foregroundStyle(Brand.muted).opacity(active ? 1 : 0)
@@ -308,24 +310,25 @@ private struct DesktopTracks: View {
                     }
                 }.frame(width: albumOrder ? 29 : 40, height: 40).contentShape(Rectangle())
             }.buttonStyle(.plain).focusable(false).accessibilityHidden(true)
-            // One click chooses the row, two or Return play it (rule P1).
-            Button { focused = position } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: song.title).font(.system(size: 14, weight: .medium)).lineLimit(1).foregroundStyle(current ? Brand.accentText : Brand.text)
-                    if !song.artist.isEmpty { Text(verbatim: song.artist).font(.system(size: 13)).foregroundStyle(Brand.muted).lineLimit(1) }
-                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }.buttonStyle(.plain).focused($focused, equals: position)
+            // One click chooses the row, two or Return play it (rule P1). No button: one takes the focus from a click only when
+            // the system's keyboard navigation is on.
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: song.title).font(.system(size: 14, weight: .medium)).lineLimit(1).foregroundStyle(current ? Brand.accentText : Brand.text)
+                if !song.artist.isEmpty { Text(verbatim: song.artist).font(.system(size: 13)).foregroundStyle(Brand.muted).lineLimit(1) }
+            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                .focusable(interactions: .edit).focused($focused, equals: position).focusEffectDisabled()
                 .simultaneousGesture(TapGesture(count: 2).onEnded { play(position) })
                 .onKeyPress(.return) { play(position); return .handled }
                 .onKeyPress(keys: [.upArrow, .downArrow]) { press in
                     let step = press.key == .downArrow ? 1 : -1
                     // Alt moves the song itself (rules Q2 and L5).
                     if press.modifiers.contains(.option) {
-                        guard case .playlist(_, let move) = edit, (0..<count).contains(position + step) else { return .ignored }
-                        move(position, step > 0 ? position + 2 : position - 1); focused = position + step
+                        guard case .playlist(_, let move) = edit else { return .ignored }
+                        shift(position, by: step, move)
                     } else { focused = min(count - 1, max(0, position + step)) }
                     return .handled
                 }
+                .accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton)
                 .accessibilityLabel(Text(verbatim: "\(song.title)，\(song.artist)"))
                 .accessibilityHint("双击或按回车播放")
                 .accessibilityAction { play(position) }
@@ -347,7 +350,25 @@ private struct DesktopTracks: View {
         }.padding(.horizontal, 8).frame(height: compact ? 50 : 54)
             .background(focused == position ? Brand.raised : hovered == position ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6))
             .onHover { inside in if inside { hovered = position } else if hovered == position { hovered = nil } }
+            .simultaneousGesture(TapGesture().onEnded { focused = position }) // (anywhere in the row)
             .contextMenu { menu(song, position) }
+            .probe("track-\(position)")
+    }
+    /// ⌥↑ and ⌥↓: one place on, and the focus goes with it. A key that is held down waits for the server.
+    private func shift(_ position: Int, by step: Int, _ move: @escaping @MainActor (Int, Int) async -> Bool) {
+        guard !moving, (0..<count).contains(position + step) else { return }
+        moving = true
+        Task {
+            if await move(position, step > 0 ? position + 2 : position - 1), !DesktopKeys.typing { focused = position + step }
+            moving = false
+        }
+    }
+    private func drop(_ ticket: TrackDragTicket, before target: Int, _ move: @escaping @MainActor (Int, Int) async -> Bool) -> Bool {
+        // The list may have changed under the drag: the place is good only while that song stands there.
+        guard ticket.list == list, songs.indices.contains(ticket.position), songs[ticket.position].id == ticket.song,
+              ticket.position != target, ticket.position + 1 != target else { return false }
+        Task { await move(ticket.position, target) }
+        return true
     }
     /// This list as it is on the screen, from this very copy of the song (rules P2 and P3).
     private func play(_ position: Int) { store.play(songs, from: context, at: position) }
@@ -364,17 +385,16 @@ private struct DesktopTracks: View {
 
 /// A line shows where the row would go.
 private struct TrackDrop: ViewModifier {
-    let list: UUID
     let target: Int
     @Binding var over: Int?
-    let move: (Int, Int) -> Void
+    let accept: (TrackDragTicket) -> Bool
     func body(content: Content) -> some View {
         content.contentShape(Rectangle())
             .overlay(alignment: .top) { if over == target { Rectangle().fill(Brand.accentText).frame(height: 2).allowsHitTesting(false) } }
             .dropDestination(for: TrackDragTicket.self) { tickets, _ in
                 over = nil
-                guard let ticket = tickets.first, tickets.count == 1, ticket.list == list, ticket.position != target, ticket.position + 1 != target else { return false }
-                move(ticket.position, target); return true
+                guard let ticket = tickets.first, tickets.count == 1 else { return false }
+                return accept(ticket)
             } isTargeted: { inside in if inside { over = target } else if over == target { over = nil } }
     }
 }
