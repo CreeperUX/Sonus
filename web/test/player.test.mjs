@@ -21,7 +21,7 @@ class Media extends EventTarget {
   play() { this.paused = false; return Promise.resolve(); }
   pause() { this.paused = true; }
   metadata() { this.readyState = 1; this.duration = 100; this.seekable = { length: 1, end: () => 100 }; this.dispatchEvent(new Event('loadedmetadata')); }
-  fail() { this.error = { code: 2, message: this.currentSrc }; this.dispatchEvent(new Event('error')); }
+  fail(code = 4) { this.error = { code, message: this.currentSrc }; this.dispatchEvent(new Event('error')); }
 }
 
 async function client(t, { connect = false, legacy = false } = {}) {
@@ -120,7 +120,7 @@ test('paused restore survives error before metadata; newer seek wins; old non-CO
   assert.deepEqual(a.sources.map(flag), ['1', '0']);
 });
 
-test('Connect: rejection + error race, no false failure or second loaded; failed preload only reported on promotion', async t => {
+test('Connect: rejection + error race, no false failure or second loaded; a failed preload is loaded anew at its turn', async t => {
   const { api, audio: [a, b], socket, messages } = await client(t, { connect: true });
   socket.onopen();
   const session = { rev: 1, queueRev: 0, current: { key: 'c0:one', trackId: 'one' }, next: 'two', playing: true,
@@ -138,9 +138,10 @@ test('Connect: rejection + error race, no false failure or second loaded; failed
   b.fail(); b.fail();
   assert.deepEqual(reports().map(r => r.event), ['loaded', 'playing']);
   socket.receive({ type: 'session', session: { ...session, current: { key: 'c1:two', trackId: 'two' }, positionMs: 0, rev: 3 }, serverTime: 100 });
-  await flush();
   assert.deepEqual(b.sources.map(flag), ['1', '0']);
-  assert.deepEqual(reports().map(r => [r.key, r.event]), [['c0:one', 'loaded'], ['c0:one', 'playing'], ['c1:two', 'failed']]);
+  assert.equal(api.mediaElement(), a); // not the one that failed
+  a.fail(); a.fail(); await flush();
+  assert.deepEqual(reports().filter(r => r.event === 'failed').map(r => r.key), ['c1:two']);
   assert.doesNotMatch(JSON.stringify([messages, api.player()]), /secret|bucket\.invalid|apiKey/);
 });
 
@@ -242,6 +243,7 @@ test('Connect: the server is told what was heard, play by play, and this client 
   const told = () => messages.filter(m => m.heard).map(m => [m.event, m.heard.play, m.heard.trackId, m.heard.ms]);
   socket.receive({ type: 'welcome', can: ['counts', 'startIndex'], session, serverTime: 100 });
   a.metadata(); await flush();
+  socket.receive({ type: 'session', session: { ...session, rev: 1.5 }, serverTime: 100 }); // (the answer to `loaded`: the next song is loaded ahead)
   sound(30); assert.deepEqual(told(), []);
   sound(21); assert.deepEqual(told(), [['heard', 4, 'one', 51000]]); // enough of it: said at once
   a.currentTime = 99; a.ended = true; a.dispatchEvent(new Event('ended'));

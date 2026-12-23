@@ -151,9 +151,9 @@ export const heardReport = heard => ({ type: 'report', event: 'heard', heard });
 /**
  * What this device's player does to match the session (connect.md, "What each device does with a session").
  * `engine` is the player as it is: { key (the session entry it has loaded, or null), trackId, state: 'none' | 'loading'
- * | 'playing' | 'paused' | 'ended' | 'error' | 'lost', position (ms) }. `want` is the session's position now (ms).
- * 'error': the song cannot play here, which was reported. 'lost': nothing is wrong with the song (the server could not be
- * reached), it was reported as paused, and somebody pressing play since means trying it again (rule T9).
+ * | 'playing' | 'paused' | 'ended' | 'error' | 'held', position (ms) }. `want` is the session's position now (ms).
+ * 'error': the song does not play here, which was reported. 'held': the same, and the session is paused on it, so somebody
+ * pressing play since means trying it again (rule T9).
  * Answers one of:
  *   { stop: true }                         not the active device (or nothing current): silence, release the audio
  *   { load: { key, trackId, at, play } }   a different entry: load it there, playing or not
@@ -165,7 +165,7 @@ export function follow(session, deviceId, engine, want) {
   if (session.activeDevice !== deviceId || !cur) return engine.key || engine.state !== 'none' ? { stop: true } : { idle: true };
   if (cur.key !== engine.key) return { load: { key: cur.key, trackId: cur.trackId, at: want, play: session.playing } };
   if (engine.state === 'error') return { idle: true }; // reported: the session moves on
-  if (engine.state === 'lost') return session.playing ? { load: { key: cur.key, trackId: cur.trackId, at: want, play: true } } : { idle: true };
+  if (engine.state === 'held') return session.playing ? { load: { key: cur.key, trackId: cur.trackId, at: want, play: true } } : { idle: true };
   if (engine.state === 'ended') {
     // played again from the session's position when the session plays on (repeat one, play after the end); near its
     // end the session has not yet heard of it

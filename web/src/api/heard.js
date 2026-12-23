@@ -25,11 +25,12 @@ export function createHeard({ clock = () => performance.now(), now = Date.now, r
     },
     /** Nothing sounds here any more. */
     leave() { current = null; },
-    /** Where the sound is: `source` names what plays (another one, or the same loaded anew, is not a jump), `position` in s. */
-    sample(source, position, rate = 1) {
+    /** Where the sound is: `source` names what plays (another one, or the same loaded anew, is not a jump), `position` in s.
+     *  Paused at both looks, only a jump can have moved it. */
+    sample(source, position, { rate = 1, paused = false } = {}) {
       const t = clock(), was = last;
-      last = { source, position, t };
-      if (!current || was?.source !== source) return;
+      last = { source, position, paused, t };
+      if (!current || was?.source !== source || (was.paused && paused)) return;
       const s = Math.min(position - was.position, ((t - was.t) / 1000 + SLACK) * rate); // no more than the time that went by
       if (!(s > 0)) return;
       current.at ??= Math.round(now() - s * 1000);
