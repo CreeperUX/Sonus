@@ -1,7 +1,8 @@
 // The web client served by the Rust server itself (phase 6 step 4, docs/sonus-admin.md 7 and 8), in front of the
 // frozen Go Navidrome on the golden fixtures: the page at / with its config.js, caching and security headers; in a
 // headless browser it signs in on its own origin (no address to type), lists the library and plays a song, opens the
-// admin area, and the browser reports no Content-Security-Policy violation and no error; the browser sign-in's link
+// admin area, and the browser reports no Content-Security-Policy violation and no error; what it played is counted by the
+// server when it was really heard, and what other devices like or play shows in it; the browser sign-in's link
 // goes to the web client's approval page; Navidrome's own interface is still at /app/. Then with
 // SONUS_RETIRE_LEGACY_UI=true: /api and /app no longer reach Navidrome, /app/ goes to /, /rest works, and the admin
 // pages are told.
@@ -139,6 +140,45 @@ test('the web client served by the Rust server: its files and headers, a real br
     await page.evaluate(() => { const s = document.createElement('script'); s.textContent = 'window.__ran = true'; document.body.append(s); });
     await until('the inline script refused', () => page.evaluate(() => window.__violations.some(v => v.startsWith('script-src'))));
     assert.equal(await page.evaluate(() => window.__ran), undefined, 'an inline script ran');
+    await browser.close();
+  });
+
+  await t.test('the server counts what was heard, once; a jump past half of it is not hearing it; likes and plays from elsewhere show here', async () => {
+    const ask = async (method, params) => (await (await fetch(`${base}/rest/${method}?${signedIn}&${new URLSearchParams(params)}`)).json())['subsonic-response'];
+    const { chromium } = loadPlaywright();
+    const browser = await chromium.launch({ channel: 'msedge', args: ['--autoplay-policy=no-user-gesture-required'] });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.goto(`${base}/`);
+    await page.getByLabel('用户名').fill(admin.username);
+    await page.getByLabel('密码', { exact: true }).fill(admin.password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await page.waitForFunction(() => window.__ready === true, null, { timeout: 60_000 });
+    await until('the session', () => page.evaluate(() => __app.adapter.connected()));
+    const [a, b] = await page.evaluate(() => __app.lib.trackList.filter(t => t.duration >= 4 && t.duration <= 20 && ['FLAC', 'MP3'].includes(t.codec)).slice(0, 2).map(t => t.id));
+    assert.ok(a && b, 'two short songs');
+    const plays = async id => (await ask('getSong', { id })).song.playCount ?? 0;
+    const play = (trackIds, index) => page.evaluate(([trackIds, index]) => __app.adapter.play({ context: { kind: 'search', id: 'x', label: 'x', trackIds }, trackId: trackIds[index], index }), [trackIds, index]);
+    const over = () => page.evaluate(() => __app.player.state === 'paused' && __app.player.position < 0.5);
+    const before = [await plays(a), await plays(b)];
+    // the second copy of a song the list holds twice: nothing is left after it; heard to the end
+    await play([a, b, a], 2);
+    await until('the last of the list, playing', () => page.evaluate(id => __app.player.trackId === id && __app.player.state === 'playing' && !__app.queue.length, a));
+    await until('its end', over);
+    await until('counted', async () => (await plays(a)) === before[0] + 1);
+    // a jump to near the end
+    await play([b], 0);
+    await until('the other song', () => page.evaluate(id => __app.player.trackId === id && __app.player.state === 'playing', b));
+    await page.evaluate(() => __app.adapter.seek(__app.player.duration - 0.8));
+    await until('its end', over);
+    await sleep(1500);
+    assert.deepEqual([await plays(a), await plays(b)], [before[0] + 1, before[1]]);
+    // the page follows: its own counted play, a like and a play from elsewhere
+    const shown = id => page.evaluate(id => { const t = __app.track(id); return [t.playCount, t.liked]; }, id);
+    const was = await shown(b);
+    await ask(was[1] ? 'unstar' : 'star', { id: b }); await ask('scrobble', { id: b, submission: true });
+    await until('shown here', async () => JSON.stringify([await shown(a), await shown(b)].flat()) === JSON.stringify([before[0] + 1, (await ask('getSong', { id: a })).song.starred !== undefined, before[1] + 1, !was[1]]));
+    await browser.close();
   });
 
   await t.test('under a BaseURL (/music): the page and config.js there, Navidrome\'s paths as before, and the browser sign-in\'s link not doubling it', async () => {

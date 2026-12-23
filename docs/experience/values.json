@@ -1,0 +1,116 @@
+{
+  "$description": "Every value of section 10 of README.md (rule V0), under the names of its tables. Change a value here, then run `node tools/values/generate.mjs`; values.md says how. A colour is #RRGGBB, with an opacity from 0 to 1 beside it when it is not solid. Sizes, spaces and corners are px (dp on Android, pt on Apple), font sizes px (sp, pt), times ms, curves the four numbers of a cubic Bezier.",
+  "kit": {
+    "$description": "Taken from the kit (CreeperUX UI Kit) as they are. `token` is the value's place in its tokens.json, and the generator fails when the two differ: when a new kit brings another value, take it over here, or move the entry to `sonus` and say why.",
+    "color": {
+      "panel": { "token": "color.panel", "dark": "#151B1F", "light": "#F8F6F1", "use": "the panels" },
+      "line": { "token": "color.line", "dark": { "color": "#EFEBE5", "opacity": 0.14 }, "light": { "color": "#050607", "opacity": 0.15 }, "use": "separators" },
+      "text": { "token": "color.text", "dark": "#F4F1EB", "light": "#111416", "use": "text and titles" },
+      "muted": { "token": "color.muted", "dark": "#A9B0B3", "light": "#5C6265", "use": "secondary text" },
+      "quiet": { "token": "color.quiet", "dark": "#839196", "light": "#5F6466", "use": "text less important still" },
+      "accent": { "token": "color.accent", "dark": "#F8B700", "light": "#F8B700", "use": "the accent" },
+      "accentHi": { "token": "color.accent-hi", "dark": "#FFC522", "light": "#FFC522", "use": "the accent under the pointer" },
+      "accentText": { "token": "color.accent-text", "dark": "#F8B700", "light": "#6C4C00", "use": "the accent as text (on a light panel the accent itself is too pale)" },
+      "accentMark": { "token": "color.accent-mark", "dark": "#F8B700", "light": "#8A6200", "use": "the accent as a small mark: the position being dragged, the song that plays (on a light panel the accent itself is too pale)" },
+      "onAccent": { "token": "color.on-accent", "dark": "#111416", "light": "#111416", "use": "text and icons on the accent" },
+      "good": { "token": "color.good", "dark": "#80AB9E", "light": "#326D5D", "use": "going well: connected, done" },
+      "warn": { "token": "color.warn", "dark": "#D9A441", "light": "#805B00", "use": "a warning" },
+      "bad": { "token": "color.bad", "dark": "#C1877C", "light": "#944E46", "use": "an error" },
+      "info": { "token": "color.info", "dark": "#6497A7", "light": "#406878", "use": "a remark" },
+      "toast": { "token": "color.raised", "dark": "#1B2227", "light": "#FFFFFF", "use": "toasts" }
+    },
+    "size": {
+      "minTarget": { "token": { "mouse": "dimension.compact-hit", "touch": "dimension.touch-hit" }, "mouse": 28, "touch": 44, "use": "the smallest thing to click or tap" }
+    },
+    "motion": {
+      "press": { "token": "motion.press", "ms": 60, "use": "pressed down" },
+      "release": { "token": "motion.release", "ms": 120, "use": "let go" },
+      "enter": { "token": "motion.enter", "ms": 140, "use": "something appears" },
+      "exit": { "token": "motion.exit", "ms": 90, "use": "something goes" },
+      "control": { "token": "motion.control", "ms": 200, "use": "a control changes" },
+      "view": { "token": "motion.view", "ms": 150, "use": "a page or a panel's content is replaced" },
+      "push": { "token": "motion.push", "ms": 220, "use": "a page is pushed in" },
+      "sheet": { "token": "motion.sheet", "ms": 320, "use": "a drawer or a sheet" }
+    },
+    "curve": {
+      "enter": { "token": "motion.enter", "bezier": [0.2, 0.8, 0.2, 1], "use": "coming in" },
+      "exit": { "token": "motion.exit", "bezier": [0.4, 0, 0.9, 0.55], "use": "going out" }
+    }
+  },
+  "sonus": {
+    "$description": "What Sonus adds to the kit or has otherwise than the kit. `why` says why where that is not plain. A colour may be another one under a second name (`as`).",
+    "color": {
+      "window": { "dark": "#040607", "light": "#DAD4CA", "use": "behind the panels", "why": "darker than the kit's bg, so that the panels stand out from it" },
+      "raised": { "dark": "#20272C", "light": "#ECE7DF", "use": "cards and chips", "why": "the kit's raised is what toasts have; a card of its white would hardly show on a light panel" },
+      "raisedHi": { "dark": "#2A3338", "light": "#E3DDD3", "use": "raised under the pointer" },
+      "hover": { "dark": { "color": "#EFEBE5", "opacity": 0.07 }, "light": { "color": "#050607", "opacity": 0.06 }, "use": "list rows under the pointer", "why": "the kit's hover is solid and would cover the page's tint" },
+      "onPlay": { "dark": "#111416", "light": "#F8F6F1", "use": "the icon on play", "why": "play is dark in the light theme, so onAccent would not show on it" },
+      "tile": { "dark": { "color": "#F4F1EB", "opacity": 0.09 }, "light": { "color": "#111416", "opacity": 0.09 }, "use": "the quick tiles of the home page" },
+      "tileHover": { "dark": { "color": "#F4F1EB", "opacity": 0.17 }, "light": { "color": "#111416", "opacity": 0.17 }, "use": "tile under the pointer" },
+      "mutedOnWindow": { "dark": "#A9B0B3", "light": "#43484B", "use": "secondary text on the top bar and the playback bar", "why": "they lie on window, which is darker than a panel in the light theme" },
+      "quietOnWindow": { "dark": "#839196", "light": "#4B5053", "use": "text less important still, on the same bars" },
+      "play": { "as": "text", "use": "the playback bar's play button (V1)" },
+      "progress": { "as": "text", "use": "the played part of the position (V1)" },
+      "progressActive": { "as": "accentMark", "use": "progress under the pointer or while dragged (V1)" },
+      "pagePlay": { "as": "accent", "use": "the big play button of a page, with onAccent on it (V1)" }
+    },
+    "tint": {
+      "neutral": { "color": "#3A4148", "use": "a page without a cover (V2)" },
+      "sample": { "value": 12, "use": "the cover is scaled to this many pixels each way, and their average taken" },
+      "luminance": { "value": [0.2126, 0.7152, 0.0722], "use": "how much red, green and blue count for the brightness", "why": "the specification does not say; these are the Windows app's (rule 2 of section 1)" },
+      "maxLuminance": { "value": 120, "use": "of 255: a brighter colour is darkened to it" },
+      "height": { "value": 420, "use": "the panel's own colour is reached here" },
+      "topMix": { "dark": 0.66, "light": 0.3, "use": "how much of the colour is mixed into the panel at the top" },
+      "middle": { "value": 0.55, "use": "where the middle is, of the height" },
+      "middleShade": { "value": 0.5, "use": "how much darker the colour is there" },
+      "middleMix": { "dark": 0.46, "light": 0.21, "use": "how much of that darker colour is mixed into the panel there", "why": "light: reduced as topMix is; the specification gives one number for both" }
+    },
+    "size": {
+      "songRow": { "mouse": 54, "touch": 56, "use": "the height of a song's row" },
+      "songCover": { "mouse": 40, "touch": 44, "use": "the cover in it" },
+      "queueRow": { "mouse": 48, "touch": 52, "use": "a row of the queue" },
+      "libraryRow": { "mouse": 64, "touch": 60, "use": "a row of the library" },
+      "card": { "mouse": 168, "phone": 140, "tablet": 168, "use": "the width of a card" },
+      "pageCover": { "mouse": 220, "phone": 220, "tablet": 200, "use": "the big cover of a page" },
+      "artistCover": { "mouse": 200, "phone": 220, "tablet": 200, "use": "an artist's page: a circle" },
+      "topBar": { "mouse": 64, "tablet": 64, "use": "the top bar's height; a phone has none (N8)" },
+      "playbackBar": { "mouse": 88, "tablet": 88, "use": "the playback bar's height; a phone has the mini player" }
+    },
+    "layout": {
+      "phoneBelow": { "value": 600, "use": "a narrower window is a phone's (section 2)", "why": "not of section 10; CSS chooses the phone's values by it" }
+    },
+    "space": {
+      "panelGap": { "value": 8, "use": "between the panels" },
+      "pageEdge": { "value": 24, "phone": 16, "use": "from a page's edge to what is on it" },
+      "cardGap": { "value": 24, "phone": 12, "use": "between the covers of two cards" }
+    },
+    "corner": {
+      "$description": "Chips and the search box are pills (half their height), play buttons circles: they need no number.",
+      "panel": { "value": 8, "use": "panels and cards" },
+      "row": { "value": 6, "use": "list rows and the quick tiles" },
+      "smallCover": { "value": 4, "use": "small covers" }
+    },
+    "font": {
+      "display": { "family": "Chakra Petch", "weight": 600, "use": "titles: Latin letters and figures; Chinese in the system's font, bold" }
+    },
+    "fontSize": {
+      "hero": { "mouse": 48, "touch": 40, "use": "the title in a page's header" },
+      "pageTitle": { "mouse": 30, "touch": 28, "use": "the title of a page without such a header" },
+      "section": { "mouse": 22, "touch": 20, "use": "a section's title" },
+      "songTitle": { "mouse": 14, "touch": 15, "use": "a song's title" },
+      "secondary": { "mouse": 13, "touch": 13, "use": "secondary text" },
+      "figures": { "mouse": 12, "touch": 12, "use": "times and counts, in figures of one width" },
+      "lyrics": { "mouse": 28, "touch": 26, "use": "the lyrics page" }
+    },
+    "motion": {
+      "tint": { "ms": 600, "use": "a page takes its cover's colour" },
+      "rowDelay": { "ms": 24, "use": "each row comes in this much after the one before (V4)" }
+    },
+    "move": {
+      "pageRise": { "value": 6, "use": "computer: a new page fades in and rises this far (V4)" },
+      "rowRise": { "value": 12, "use": "computer: its first rows rise this far, one after another (V4)" },
+      "rowCount": { "value": 8, "use": "how many rows do (V4)" },
+      "pushShare": { "value": 0.125, "use": "phone: a page comes in from this share of the screen's width (V4)" }
+    }
+  }
+}

@@ -1,6 +1,7 @@
 // Small DOM and formatting helpers shared by the shell and the views.
 import { icon } from '../vendor/creeperux-gui/ui/index.js';
 import { readCover } from './api/mirror.js';
+import { TINT } from './values.js';
 
 /** h('div', { class: 'x', onClick: fn }, ...children): attributes, `on*` listeners, and text or nodes as children. */
 export function h(tag, attrs = {}, ...kids) {
@@ -25,7 +26,7 @@ export function playButton({ label, playing = false, size = 'lg', onClick }) {
 }
 
 /** Seconds → "1 小时 12 分钟" / "1 hr 12 min". */
-export function longDuration(seconds, t) { const m = Math.round(seconds / 60); return t.hours(Math.floor(m / 60), m % 60); }
+export function longDuration(seconds, t) { const m = Math.max(1, Math.round(seconds / 60)); return t.hours(Math.floor(m / 60), m % 60); }
 
 // codec names: "FLAC", "Monkey's Audio", "DSD64", "DST64", "PCM", "MP3", "AAC" …
 const SHORT = { "Monkey's Audio": 'APE', WavPack: 'WV', 'True Audio': 'TTA' };
@@ -37,7 +38,7 @@ export function audioSummary(track) {
   if (track.bitDepth) return `${codec} ${track.bitDepth}/${+(track.sampleRate / 1000).toFixed(1)}`;
   return track.bitrate ? `${codec} ${track.bitrate}k` : codec;
 }
-export const isHiRes = t => !!t && (isDsd(t) || (t.bitDepth >= 24 && t.sampleRate >= 48000) || (t.bitDepth >= 16 && t.sampleRate > 48000));
+export const isHiRes = t => !!t && (t.bitDepth > 16 || t.sampleRate > 48000); // rule N7
 export const isLossless = t => !!t && (isDsd(t) || ['FLAC', 'ALAC', 'WavPack', 'PCM', 'APE', "Monkey's Audio", 'TAK', 'True Audio', 'TTA', 'WAV', 'AIFF', 'OptimFROG'].includes(t.codec));
 
 /** Mixes a colour with black (amount < 0) or white (amount > 0), for gradients from an artwork colour. */
@@ -47,25 +48,26 @@ export function shade(hex, amount) {
   return `#${c.map(v => Math.round(v + (to - v) * a).toString(16).padStart(2, '0')).join('')}`;
 }
 
-/** Keeps `count` children of a row: as many tiles as fit one line of a shelf (re-rendered on resize). */
-export function fitCount(el, min, gap, cb) {
+/** Keeps `count` children of a row: as many tiles as fit one line of a shelf (re-rendered on resize). `box()` → { min, gap }. */
+export function fitCount(el, box, cb) {
   let last = -1, frame = 0;
   // rendering changes the row's height: do it in the next frame, never inside the observer's callback (a loop)
-  const ro = new ResizeObserver(() => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => { const n = Math.max(1, Math.floor((el.clientWidth + gap) / (min + gap))); if (n !== last) { last = n; cb(n); } }); });
+  const ro = new ResizeObserver(() => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => { const { min, gap } = box(), n = Math.max(1, Math.floor((el.clientWidth + gap) / (min + gap))); if (n !== last) { last = n; cb(n); } }); });
   ro.observe(el);
   return () => { cancelAnimationFrame(frame); ro.disconnect(); };
 }
 
-/** The average colour of a loaded image, for tinting a header after real artwork arrives; null if it cannot be read. */
+/** The average colour of a loaded image, for tinting a header after real artwork arrives, no brighter than the limit so that text
+ *  reads on it (rule V2); null if it cannot be read. */
 export function sampleColor(img) {
   try {
-    const c = document.createElement('canvas'); c.width = c.height = 12;
+    const c = document.createElement('canvas'); c.width = c.height = TINT.sample;
     const g = c.getContext('2d', { willReadFrequently: true });
-    g.drawImage(img, 0, 0, 12, 12);
-    const d = g.getImageData(0, 0, 12, 12).data; let r = 0, gr = 0, b = 0, n = 0;
-    for (let i = 0; i < d.length; i += 4) { const w = 1 + (Math.max(d[i], d[i + 1], d[i + 2]) - Math.min(d[i], d[i + 1], d[i + 2])) / 32; r += d[i] * w; gr += d[i + 1] * w; b += d[i + 2] * w; n += w; } // saturated pixels count more
-    const hex = [r, gr, b].map(v => Math.round(v / n).toString(16).padStart(2, '0')).join('');
-    return shade(`#${hex}`, -0.25);
+    g.drawImage(img, 0, 0, TINT.sample, TINT.sample);
+    const d = g.getImageData(0, 0, TINT.sample, TINT.sample).data; let r = 0, gr = 0, b = 0;
+    for (let i = 0; i < d.length; i += 4) { r += d[i]; gr += d[i + 1]; b += d[i + 2]; }
+    const rgb = [r, gr, b].map(v => v / (d.length / 4)), light = TINT.luminance.reduce((sum, k, i) => sum + k * rgb[i], 0);
+    return `#${rgb.map(v => Math.round(light > TINT.maxLuminance ? v * TINT.maxLuminance / light : v).toString(16).padStart(2, '0')).join('')}`;
   } catch { return null; } // another origin's image taints the canvas
 }
 

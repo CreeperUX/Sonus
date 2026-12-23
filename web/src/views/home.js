@@ -15,9 +15,10 @@ export function homeCollections(ctx) {
     recent: [...albums].sort((a, b) => last.get(b.id) - last.get(a.id)).map(ref('album')),
     playlists: ctx.playlists.filter(p => p.kind !== 'library').map(ref('playlist')),
     artists: [...lib.artistList].sort((a, b) => plays.get(b.id) - plays.get(a.id)).map(ref('artist')),
-    hires: albums.filter(a => isHiRes(ctx.track(a.trackIds[0]))).map(ref('album')),
+    hires: albums.filter(a => a.trackIds.some(id => isHiRes(ctx.track(id)))).map(ref('album')),
     added: [...albums].sort((a, b) => added.get(b.id) - added.get(a.id)).map(ref('album')),
-    forgotten: [...albums].sort((a, b) => last.get(a.id) - last.get(b.id)).map(ref('album')),
+    // played once, and not for thirty days (rule N7)
+    forgotten: albums.filter(a => last.get(a.id) > 0 && last.get(a.id) < Date.now() - 30 * 86_400_000).sort((a, b) => last.get(a.id) - last.get(b.id)).map(ref('album')),
   };
 }
 
@@ -65,9 +66,9 @@ export function homeView(holder, route, ctx) {
     shelfBag.destroy(); shelfBag = scope(); shelves.replaceChildren();
     const want = type => !filter || filter === type;
     if (want('album')) shelf(shelves, ctx, shelfBag, { title: t.recent, refs: col.recent.slice(0, 12), more: '/shelf/recent' });
-    if (want('playlist')) shelf(shelves, ctx, shelfBag, { title: t.yourPlaylists, refs: col.playlists, more: '/shelf/playlists' });
+    if (want('playlist')) shelf(shelves, ctx, shelfBag, { title: t.yourPlaylists, refs: col.playlists.slice(0, 12), more: '/shelf/playlists' });
     if (want('artist')) shelf(shelves, ctx, shelfBag, { title: t.topArtists, refs: col.artists.slice(0, 12), more: '/shelf/artists' });
-    if (want('album')) shelf(shelves, ctx, shelfBag, { title: t.hires, refs: col.hires, more: '/shelf/hires' });
+    if (want('album')) shelf(shelves, ctx, shelfBag, { title: t.hires, refs: col.hires.slice(0, 12), more: '/shelf/hires' });
     if (want('album')) shelf(shelves, ctx, shelfBag, { title: t.recentlyAdded, refs: col.added.slice(0, 12), more: '/shelf/added' });
     if (want('album')) shelf(shelves, ctx, shelfBag, { title: t.rediscover, refs: col.forgotten.slice(0, 12), more: '/shelf/forgotten' });
   }

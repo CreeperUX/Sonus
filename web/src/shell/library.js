@@ -61,7 +61,7 @@ export function mountLibrary(slot, ctx) {
   nav.append(list);
   const keyOf = e => `${e.type}:${e.id}`;
   const cards = new Map(); // key → the card handle, for the rows rendered so far (the grid destroys them)
-  const grid = ctx.P.createVirtualGrid(list, { items: [], itemKey: keyOf, label: t.library, minItemWidth: 1e6, gap: 0, estimate: 64, height: null, scroller: slot,
+  const grid = ctx.P.createVirtualGrid(list, { items: [], itemKey: keyOf, label: t.library, minItemWidth: 1e6, gap: 0, estimate: parseFloat(getComputedStyle(ctx.root).getPropertyValue('--sonus-size-library-row')) || 64, height: null, scroller: slot,
     render: e => {
       const card = mediaCard(document.createElement('div'), ctx, e, 'row');
       if (!card) return h('div');

@@ -2,7 +2,7 @@
 // window, laid out for the main view. On a phone this is the "Library" tab; on a desktop it is the whole collection
 // as a grid. Albums and artists are virtual grids, the songs a virtual list, so a large library costs nothing extra.
 import { h } from '../dom.js';
-import { scope, mediaCard, trackList, chips } from './common.js';
+import { scope, mediaCard, trackList, chips, cardGrid } from './common.js';
 
 const KINDS = ['playlists', 'albums', 'artists', 'songs'];
 
@@ -20,8 +20,7 @@ export function libraryView(holder, route, ctx) {
   const head = h('div', { class: 'cm-libpage-head' }, h('h1', { class: 'cm-greeting' }, t.library));
   body.append(head);
   const by = (a, b) => a.localeCompare(b, ctx.prefs.locale);
-  const grid = refs => bag.add(ctx.P.createVirtualGrid(body, { items: refs, itemKey: r => `${r.type}:${r.id}`, label: names[kind], minItemWidth: 150, gap: 12, estimate: 230, height: null, scroller: ctx.ws.main,
-    render: ref => mediaCard(document.createElement('div'), ctx, ref) }, ctx.S));
+  const grid = refs => cardGrid(ctx, bag, body, { items: refs, itemKey: r => `${r.type}:${r.id}`, label: names[kind], estimate: 230, render: ref => mediaCard(document.createElement('div'), ctx, ref) });
   let list = null;
 
   if (kind === 'playlists') {
