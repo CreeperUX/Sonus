@@ -874,6 +874,12 @@ impl ConnectSession {
                     let stale = keys.iter().filter(|k| !entries.contains(&***k)).chain(listed.iter().copied().filter(unknown));
                     return stale_entries(stale.map(|k| Value::String(k.to_string())).collect());
                 }
+                // (a stored queue over these limits is not read again)
+                let joining = keys.iter().map(|k| &**k).collect::<HashSet<&str>>().into_iter().filter(|k| k.starts_with('q') != manual).count();
+                let (held, limit) = if manual { (self.queue.manual.len(), MAX_MANUAL) } else { (self.queue.context.len(), MAX_ORDER) };
+                if joining > 0 && held + joining > limit {
+                    return fail("invalid", "播放队列放不下了：列表最多 10000 首，手动加入的最多 1000 首。");
+                }
                 self.queue.move_entries(&order, &keys, manual);
             }
             Some("remove") => {

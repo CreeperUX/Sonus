@@ -33,11 +33,13 @@ public struct PlaybackQueueEntry: Identifiable, Equatable, Sendable {
 
 /// The context stores source offsets so two occurrences of a song can be removed or shuffled independently.
 struct LocalQueue {
-    private struct Occurrence: Equatable {
+    private struct Occurrence: Hashable {
         let sourceIndex: Int
         let trackID: String
     }
     private var context: [Occurrence] = []
+    /// The context in its own order: as it started, or as it was when the shuffling began.
+    private var own: [Occurrence] = []
     private var nextSourceIndex = 0
     private var index = -1
     private var manual: [PlaybackQueueEntry] = []
@@ -63,6 +65,7 @@ struct LocalQueue {
     mutating func start(_ ids: [String], at id: String, group: (String) -> String = { _ in "" }) {
         guard let selected = ids.firstIndex(of: id) else { return }
         context = ids.enumerated().map { Occurrence(sourceIndex: $0.offset, trackID: $0.element) }
+        own = context
         nextSourceIndex = ids.count
         index = selected
         current = id
@@ -73,18 +76,46 @@ struct LocalQueue {
     mutating func setMode(_ newMode: PlaybackOrder, group: (String) -> String = { _ in "" }) {
         guard newMode != mode else { return }
         let reshuffle = mode.arranged || newMode.arranged
+        if !mode.arranged { own = context } // what to come back to: the order as it is now, drags included
         mode = newMode
         if reshuffle { arrange(around: context.indices.contains(index) ? context[index] : nil, group: group) }
     }
 
+    /// The context goes on from its own song (`anchor`), also while a hand-queued song plays.
     private mutating func arrange(around anchor: Occurrence?, group: (String) -> String) {
         if mode.grouped {
-            context = mode.arrangedGroups(context.sorted { $0.sourceIndex < $1.sourceIndex }, start: anchor) { group($0.trackID) }
+            let listed = Set(own), here = Set(context)
+            let songs = own.filter { here.contains($0) } + context.filter { !listed.contains($0) }
+            context = mode.arrangedGroups(songs, start: anchor) { group($0.trackID) }
         } else if mode == .shuffleTracks {
             context.shuffle()
             if let anchor, let i = context.firstIndex(of: anchor) { context.swapAt(0, i) }
-        } else { context.sort { $0.sourceIndex < $1.sourceIndex } }
+        } else { unshuffle(); return }
         index = anchor.flatMap { context.firstIndex(of: $0) } ?? -1
+    }
+
+    /// Back from shuffling: the context's own order, without the songs removed meanwhile. The songs that were dragged into
+    /// it while shuffled are not in that order: those still to come follow where the context is, those that played stay
+    /// behind the song they followed. The same rule as docs/protocol/connect.md (Queue).
+    private mutating func unshuffle() {
+        let listed = Set(own), here = Set(context)
+        var first: [Occurrence] = []
+        var after: [Occurrence: [Occurrence]] = [:]
+        var last: Occurrence?
+        var played = 0
+        for (i, song) in context.enumerated() {
+            if listed.contains(song) {
+                if i <= index { last = song; played = 0 }
+            } else if let last {
+                after[last, default: []].append(song)
+                if i <= index { played = after[last]?.count ?? 0 }
+            } else {
+                first.append(song)
+                if i <= index { played = first.count }
+            }
+        }
+        context = first + own.filter { here.contains($0) }.flatMap { [$0] + (after[$0] ?? []) }
+        index = (last.flatMap { context.firstIndex(of: $0) } ?? -1) + played
     }
 
     mutating func add(_ id: String, next: Bool = false) {

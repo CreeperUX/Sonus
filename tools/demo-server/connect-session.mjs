@@ -106,15 +106,32 @@ export class PlayQueue {
     return this.#at(at);
   }
 
+  /** A new playback order. The song that plays goes on; the context goes on from where it is: `context[pointer]`, which
+   *  is not the song that plays while a hand-queued one does. */
   setOrder(order, arranged = null) {
     const was = this.order;
     this.order = order;
-    if (this.context.length > 0 && (shuffled(order) || shuffled(was))) {
-      // back from shuffling: the context's own order, without the songs removed from the queue meanwhile
-      const basis = shuffled(order) ? this.context : [...new Set(this.source.filter(id => this.context.includes(id)))];
-      this.context = this.#arrange(basis, order, this.current, arranged);
-      this.pointer = Math.max(0, this.current == null ? 0 : this.context.indexOf(this.current));
-    }
+    if (this.context.length === 0 || !(shuffled(order) || shuffled(was))) return;
+    if (!shuffled(order)) { this.#unshuffle(); return; }
+    if (!shuffled(was)) this.source = [...this.context]; // what to come back to: the order as it is now, drags included
+    const at = this.context[this.pointer] ?? null;
+    this.context = this.#arrange(this.context, order, at, arranged);
+    this.pointer = this.context.indexOf(at); // (-1: before any, or an arranged order without it: nothing of it has played)
+  }
+
+  /** Back from shuffling: the context's own order, without the songs removed from the queue meanwhile. The songs that were
+   *  dragged into it while it was shuffled are not in that order: those still to come follow where the context is, those that
+   *  played stay behind the song they followed. */
+  #unshuffle() {
+    const own = new Set(this.source), here = new Set(this.context);
+    const after = new Map([[null, []]]); // a song of the own order (null: the start) → the dragged songs behind it
+    let last = null, played = 0;
+    this.context.forEach((id, i) => {
+      if (!own.has(id)) { const n = after.get(last).push(id); if (i <= this.pointer) played = n; }
+      else if (i <= this.pointer) { last = id; played = 0; if (!after.has(id)) after.set(id, []); }
+    });
+    this.context = [...after.get(null), ...[...own].filter(id => here.has(id)).flatMap(id => [id, ...(after.get(id) ?? [])])];
+    this.pointer = (last === null ? -1 : this.context.indexOf(last)) + played;
   }
 
   add(trackIds, next = false, room = Infinity) {
@@ -204,6 +221,7 @@ export function window(ids, startId, limit = LIMITS.order) {
 class Fail extends Error { constructor(code, message, extra = {}) { super(message); this.code = code; this.extra = extra; } }
 const fail = (code, message, extra) => { throw new Fail(code, message, extra); };
 const MESSAGES = {
+  full: '播放队列放不下了：列表最多 10000 首，手动加入的最多 1000 首。',
   nothing: '没有可以播放的歌曲。', cannotPlay: '这台设备不能播放。', offline: '这台设备不在线。', notActive: '这台设备不是正在播放的设备。',
   stale: '队列已经变了，这个操作没有执行。', invalid: '无效的请求。',
 };
@@ -498,6 +516,8 @@ export class ConnectSession {
         // the whole queue as the sender saw it, or nothing: a move made on an older queue would drop what came since
         if (listed.size !== c.order.length || listed.size !== keys.size || [...listed].some(k => !keys.has(k)) || c.keys.some(k => !keys.has(k)))
           fail('stale', MESSAGES.stale, { entries: [...c.keys.filter(k => !keys.has(k)), ...[...listed].filter(k => !keys.has(k))] });
+        const joining = [...new Set(c.keys)].filter(k => k.startsWith('q') !== c.manual).length;
+        if (joining > 0 && joining + (c.manual ? this.queue.manual : this.queue.context).length > (c.manual ? LIMITS.manual : LIMITS.order)) fail('invalid', MESSAGES.full);
         this.queue.move(c.order, c.keys, c.manual);
         break;
       }

@@ -182,27 +182,53 @@ class PlayQueue(private val lookup: (String) -> Track?, private val random: Rand
     }
 
     /** Changes the playback order, arranging the context again when shuffling starts or stops (the Windows SetOrder;
-     *  assigning [order] alone does not rearrange). */
+     *  assigning [order] alone does not rearrange). The song that plays goes on; the context goes on from where it is: the
+     *  song at the pointer, which is not the song that plays while a hand-queued one does. */
     fun changeOrder(order: PlaybackOrder) {
         val was = this.order
         this.order = order
-        if (context.isNotEmpty() && (shuffled(order) || shuffled(was))) {
-            // back from shuffling: the context's own order, without the songs removed from the queue meanwhile
-            val basis = if (shuffled(order)) context else source.filter { it in context }.distinct()
-            context = arrange(basis, order, current)
-            pointerAt = maxOf(0, current?.let { context.indexOf(it) } ?: 0)
-        }
+        if (context.isNotEmpty() && shuffled(order)) {
+            if (!shuffled(was)) source = context // what to come back to: the order as it is now, drags included
+            val at = context.getOrNull(pointerAt)
+            context = arrange(context, order, at)
+            pointerAt = at?.let { context.indexOf(it) } ?: -1
+        } else if (context.isNotEmpty() && shuffled(was)) unshuffle()
         changed()
     }
 
+    /** Back from shuffling: the context's own order, without the songs removed from the queue meanwhile. The songs that were
+     *  dragged into it while it was shuffled are not in that order: those still to come follow where the context is, those that played stay behind
+     *  the song they followed. */
+    private fun unshuffle() {
+        val own = source.toHashSet()
+        val here = context.toHashSet()
+        // a song of the own order (null: the start) and the dragged songs behind it
+        val after = hashMapOf<String?, MutableList<String>>()
+        var last: String? = null
+        var played = 0
+        context.forEachIndexed { i, id ->
+            if (id !in own) {
+                val behind = after.getOrPut(last) { mutableListOf() }
+                behind += id
+                if (i <= pointerAt) played = behind.size
+            } else if (i <= pointerAt) {
+                last = id
+                played = 0
+            }
+        }
+        context = after[null].orEmpty() + source.filter { it in here }.distinct().flatMap { listOf(it) + after[it].orEmpty() }
+        pointerAt = (last?.let { context.indexOf(it) } ?: -1) + played
+    }
+
     /** The context in an order its sender arranged (shuffling by album or folder over Sonus Connect v2, where the server
-     *  takes the order it is given), with the current song where it now is. The context's own order is kept, to come
-     *  back to when the shuffling stops. */
+     *  takes the order it is given), going on from the context's song where it now is. The context's own order is kept,
+     *  to come back to when the shuffling stops. */
     fun arrangeAs(order: List<String>) {
         val known = order.filter { it in context || it in source }.distinct()
         if (known.isEmpty()) return
+        val at = context.getOrNull(pointerAt)
         context = known
-        pointerAt = maxOf(0, current?.let { known.indexOf(it) } ?: 0)
+        pointerAt = at?.let { known.indexOf(it) } ?: -1
         changed()
     }
 

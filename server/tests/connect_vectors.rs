@@ -98,7 +98,7 @@ fn the_vectors_replay_exactly() {
         }
         cases += 1;
     }
-    assert_eq!((cases, steps), (15, 172), "the whole file");
+    assert_eq!((cases, steps), (17, 214), "the whole file");
 }
 
 /// What production showed (Windows 0.6.0, two PCs): after a gapless change the active device's engine reported
@@ -181,4 +181,47 @@ fn previous_with_force_skips_past_the_three_second_restart() {
     session.message(&mut at!(40_000), "pc-study-01", &forced);
     assert_eq!(session.session()["current"]["trackId"], "t1");
     assert_eq!(session.session()["positionMs"], 0);
+}
+
+/// Every queue a user can make is read again: a stored one over the limits is not (the session would start empty).
+#[test]
+fn no_drag_makes_a_queue_that_is_not_read_again() {
+    let song = Song { title: Some("x".into()), artist: None, album: None, album_id: None, cover_art: None, duration_ms: Some(1_000) };
+    let ids: Vec<String> = (0..10_001).map(|i| format!("s{i}")).collect();
+    let library = Vectors(ids.iter().map(|id| (id.clone(), song.clone())).collect());
+    let mut random = |_: usize| 0;
+    let mut session = ConnectSession::new(10_000, MAX_DEVICES);
+    let mut env = Env { now: 1_000, random: &mut random, library: &library };
+    session.hello(&mut env, &json!({ "type": "hello", "deviceId": "pc-study-01", "name": "PC", "kind": "desktop", "canPlay": true, "client": "test" }));
+    let mut command = |session: &mut ConnectSession, fields: Value| {
+        let mut c = json!({ "type": "command", "ref": "r" });
+        c.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        let out = session.message(&mut env, "pc-study-01", &c);
+        let read_again = ConnectSession::restore(&session.save(2_000), 2_000, 10_000, MAX_DEVICES).is_some();
+        assert!(read_again, "{}", c["action"]);
+        replies(&out)[0]["msg"]["code"].as_str().map(str::to_string)
+    };
+    let keys = |session: &ConnectSession| -> Vec<String> {
+        let queue = session.queue_view();
+        let from = queue["pointer"].as_i64().unwrap() as usize + 1;
+        let manual = queue["manual"].as_array().unwrap().iter().map(|m| m["key"].as_str().unwrap().to_string());
+        let context = queue["order"].as_array().unwrap().iter().enumerate().skip(from).map(|(i, id)| format!("c{i}:{}", id.as_str().unwrap()));
+        manual.chain(context).collect()
+    };
+    assert_eq!(command(&mut session, json!({ "action": "playContext", "ids": &ids[..10_000], "startId": "s0" })), None);
+    assert_eq!(command(&mut session, json!({ "action": "add", "ids": ["s10000"] })), None);
+    // into a full context; and a whole context into the hand-queued songs
+    let k = keys(&session);
+    assert_eq!(command(&mut session, json!({ "action": "move", "order": &k, "keys": [&k[0]], "manual": false })), Some("invalid".into()));
+    assert_eq!(command(&mut session, json!({ "action": "move", "order": &k, "keys": &k[1..], "manual": true })), Some("invalid".into()));
+    assert_eq!(keys(&session), k);
+    // with room, and shuffled and back: the order to come back to is no longer than the context
+    assert_eq!(command(&mut session, json!({ "action": "remove", "entries": [k.last()] })), None);
+    let k = keys(&session);
+    assert_eq!(command(&mut session, json!({ "action": "move", "order": &k, "keys": [&k[0]], "manual": false })), None);
+    for mode in ["shuffleTracks", "default"] {
+        assert_eq!(command(&mut session, json!({ "action": "mode", "mode": mode })), None);
+    }
+    let order = session.queue_view()["order"].clone();
+    assert_eq!((order.as_array().unwrap().len(), &order[0], &order[1], &order[2]), (10_000, &json!("s0"), &json!("s10000"), &json!("s1")));
 }

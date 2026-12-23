@@ -133,18 +133,50 @@ public sealed class PlayQueue(Func<string, Track?> lookup, Random? random = null
         return Current;
     }
 
+    /// <summary>A new playback order. The song that plays goes on; the context goes on from where it is: the song at the
+    /// pointer, which is not the song that plays while a hand-queued one does.</summary>
     public void SetOrder(PlaybackOrder order)
     {
         var was = Order;
         Order = order;
-        if (_context.Count > 0 && (Shuffled(order) || Shuffled(was)))
+        if (_context.Count > 0 && Shuffled(order))
         {
-            // back from shuffling: the context's own order, without the songs removed from the queue meanwhile
-            var basis = Shuffled(order) ? _context : _source.Where(_context.Contains).Distinct().ToList();
-            _context = Arrange(basis, order, Current);
-            _pointer = Math.Max(0, Current is null ? 0 : _context.IndexOf(Current));
+            if (!Shuffled(was)) _source = [.. _context]; // what to come back to: the order as it is now, drags included
+            string? at = _pointer >= 0 && _pointer < _context.Count ? _context[_pointer] : null;
+            _context = Arrange(_context, order, at);
+            _pointer = at is null ? -1 : _context.IndexOf(at);
         }
+        else if (_context.Count > 0 && Shuffled(was)) Unshuffle();
         Changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Back from shuffling: the context's own order, without the songs removed from the queue meanwhile. The songs
+    /// that were dragged into it while it was shuffled are not in that order: those still to come follow where the context is, those that played
+    /// stay behind the song they followed.</summary>
+    private void Unshuffle()
+    {
+        var own = _source.ToHashSet();
+        var here = _context.ToHashSet();
+        List<string> first = [], group = first; // the dragged songs before any song of the own order, and behind the last one that played
+        var after = new Dictionary<string, List<string>>();
+        string? last = null;
+        int played = 0;
+        for (int i = 0; i < _context.Count; i++)
+        {
+            string id = _context[i];
+            if (!own.Contains(id))
+            {
+                group.Add(id);
+                if (i <= _pointer) played = group.Count;
+            }
+            else if (i <= _pointer)
+            {
+                (last, played) = (id, 0);
+                if (!after.TryGetValue(id, out group!)) after[id] = group = [];
+            }
+        }
+        _context = [.. first, .. _source.Where(here.Contains).Distinct().SelectMany(id => after.TryGetValue(id, out var behind) ? [id, .. behind] : new[] { id })];
+        _pointer = (last is null ? -1 : _context.IndexOf(last)) + played;
     }
 
     public void Add(IEnumerable<string> trackIds, bool next = false)
