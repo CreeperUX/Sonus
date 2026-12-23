@@ -1562,8 +1562,27 @@ async fn a_playlist_is_made_and_replaced_as_navidrome_does_it() {
 #[tokio::test]
 async fn a_playlist_is_changed_and_deleted_as_navidrome_does_it() {
     let w = world_with_lists().await;
-    // pl-own: s-2, s-gone, s-1. Remove the first (0-based), out of range ones and not numbers left alone, then add
-    w.here(&format!("/rest/updatePlaylist?{ALICE}&playlistId=pl-own&songIndexToRemove=0&songIndexToRemove=9&songIndexToRemove=x&songIdToAdd=s-3")).await;
+    // pl-own: s-2, s-gone, s-1. The file of s-2 is missing for a day (s-gone is no song at all): the first one shown is s-1
+    let missing = |now: bool| w.db().execute("UPDATE media_file SET missing = ?1 WHERE id = 's-2'", [now]).unwrap();
+    missing(true);
+    w.here(&format!("/rest/updatePlaylist?{ALICE}&playlistId=pl-own&songIndexToRemove=0")).await;
+    assert_eq!(tracks(&w.db(), "pl-own"), [(1, "s-2".into()), (2, "s-gone".into())], "a place counts what is shown (Navidrome: s-2 goes)");
+    // other songs, or a new order: what the client could not see stays where it was (Navidrome drops it)
+    let set = |songs: &str| format!("/rest/createPlaylist?{ALICE}&playlistId=pl-own&songId={}", songs.replace(',', "&songId="));
+    w.here(&set("s-1,s-3,s-1")).await;
+    assert_eq!(tracks(&w.db(), "pl-own"), [(1, "s-2".into()), (2, "s-1".into()), (3, "s-3".into()), (4, "s-1".into())]);
+    // named all the same: once, where the client has it
+    w.here(&set("s-1,s-2")).await;
+    assert_eq!(tracks(&w.db(), "pl-own"), [(1, "s-1".into()), (2, "s-2".into())]);
+    w.here(&set("s-3")).await;
+    assert_eq!(tracks(&w.db(), "pl-own"), [(1, "s-3".into()), (2, "s-2".into())]);
+    missing(false);
+    w.here(&set("s-2,s-gone,s-1")).await;
+    // Remove the first (0-based), out of range ones and not numbers left alone, then add
+    w.here(&format!(
+        "/rest/updatePlaylist?{ALICE}&playlistId=pl-own&songIndexToRemove=0&songIndexToRemove=9&songIndexToRemove=-1&songIndexToRemove=x&songIdToAdd=s-3"
+    ))
+    .await;
     assert_eq!(tracks(&w.db(), "pl-own"), [(1, "s-gone".into()), (2, "s-1".into()), (3, "s-3".into())], "renumbered, then appended");
     assert_eq!(counters(&w.db(), "pl-own").0, 2, "a song that is gone is not counted");
     assert!(queued(&w.db(), "pl-own"));

@@ -297,7 +297,7 @@ rev is answered `error stale` and does nothing.
 |---|---|---|
 | `loaded` | the current song is ready (after a `session` changed it) | takes `now`; takes `durationMs` only when the library has none for the song (a device's can be out of date: see Session) |
 | `playing` / `paused` | audio started or stopped, by itself or as asked | `playing`, `positionMs`, `at` = now |
-| `position` | a seek done, and at least every 30 s while playing | corrects `positionMs`/`at` |
+| `position` | a seek done, playing on after waiting for data (half a second or more since the last report), and at least every 30 s while playing | corrects `positionMs`/`at` |
 | `ended` | the current song reached its end | `PlayQueue.Next(ended: true)`: the next song, or the end of the session (`playing: false`, position 0 of the last song) |
 | `heard` | on leaving a song or stopping | only takes `heard` (see Plays); from any device, `key` and the rest are not needed |
 | `failed` | the song can't play here | skips it, as Spotify does: `PlayQueue.Next()` (not as at an end, so repeat one does not loop on it), and answers the active device `error unplayable` with a message naming the song, `trackId` and `stopped`. Five failures in a row (or none left) stop the session (`playing: false`); the next command gives a fresh try |

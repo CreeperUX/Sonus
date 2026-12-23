@@ -348,7 +348,48 @@ fn keep_accessible(conn: &Connection, viewer: &Viewer, ids: &[String]) -> QueryR
 /// `addTracks`: the songs the user can read appended from position `start` (1-based, the track's `id`), then the
 /// cover queued and the counters refreshed.
 fn add_tracks(conn: &Connection, viewer: &Viewer, id: &str, start: i64, ids: &[String]) -> QueryResult<()> {
-    let ids = keep_accessible(conn, viewer, ids)?;
+    insert_tracks(conn, id, start, &keep_accessible(conn, viewer, ids)?)
+}
+
+/// A playlist's row: its position (the track's `id`), its song, whether that is in the library at all, and whether
+/// `getPlaylist` shows it to this user (`catalog::playlist_songs`: not a song whose file is missing, or of a library the
+/// user does not see).
+struct Row {
+    position: i64,
+    song: String,
+    known: bool,
+    shown: bool,
+}
+
+fn rows_of(conn: &Connection, viewer: &Viewer, id: &str) -> QueryResult<Vec<Row>> {
+    let mut args = Vec::new();
+    let mut sql = String::from("SELECT t.id, t.media_file_id, f.id IS NOT NULL, coalesce(f.missing = 0");
+    if let Some(restricted) = viewer.library_filter("f") {
+        sql.push_str(" AND ");
+        sql.push_str(&restricted.sql);
+        args.extend(restricted.args);
+    }
+    sql.push_str(", 0) FROM playlist_tracks t LEFT JOIN media_file f ON f.id = t.media_file_id WHERE t.playlist_id = ? ORDER BY t.id");
+    args.push(rusqlite::types::Value::Text(id.to_string()));
+    let mut rows = conn.prepare_cached(&sql)?;
+    let rows =
+        rows.query_map(rusqlite::params_from_iter(args), |row| Ok(Row { position: row.get(0)?, song: row.get(1)?, known: row.get(2)?, shown: row.get(3)? }))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The new songs of a playlist with the rows that the client was not shown, and so could not name, each at the place it
+/// had. One that is named all the same is where the client put it; one that is no song any more goes, as in Navidrome.
+fn with_hidden(mut songs: Vec<String>, rows: &[Row]) -> Vec<String> {
+    let named: std::collections::HashSet<String> = songs.iter().cloned().collect();
+    for (place, row) in rows.iter().enumerate() {
+        if row.known && !row.shown && !named.contains(&row.song) {
+            songs.insert(place.min(songs.len()), row.song.clone());
+        }
+    }
+    songs
+}
+
+fn insert_tracks(conn: &Connection, id: &str, start: i64, ids: &[String]) -> QueryResult<()> {
     let mut insert = conn.prepare_cached("INSERT INTO playlist_tracks (playlist_id, media_file_id, id) VALUES (?1, ?2, ?3)")?;
     for (i, song) in ids.iter().enumerate() {
         insert.execute(params![id, song, start + i as i64])?;
@@ -504,12 +545,15 @@ fn put_playlist_with_tracks(scope: &Scope, playlist: &PlaylistRow, songs: &[Stri
         // no songs given: Navidrome's Put updates no tracks (the old ones stay), and counts them again
         return refresh_counters(conn, &playlist.id);
     }
+    // Navidrome drops the rows it does not show for good (a song whose disk is away for a day): here they stay
+    let songs = with_hidden(keep_accessible(conn, scope.viewer, songs)?, &rows_of(conn, scope.viewer, &playlist.id)?);
     conn.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", [&playlist.id])?;
-    add_tracks(conn, scope.viewer, &playlist.id, 1, songs)
+    insert_tracks(conn, &playlist.id, 1, &songs)
 }
 
-/// `updatePlaylist`: the tracks at `songIndexToRemove` (0-based) removed, `songIdToAdd` appended, then `name`,
-/// `comment` and `public` when given.
+/// `updatePlaylist`: the tracks at `songIndexToRemove` removed (0-based, among those that `getPlaylist` shows: Navidrome
+/// counts the ones it does not show as well, and so removes another song than the one that was meant), `songIdToAdd`
+/// appended, then `name`, `comment` and `public` when given.
 pub fn update_playlist(scope: &Scope) -> QueryResult<Reply> {
     let id = match required(scope.params, "playlistId") {
         Ok(id) => id,
@@ -558,7 +602,8 @@ pub fn update_playlist(scope: &Scope) -> QueryResult<Reply> {
         playlist.public = public;
     }
     if !remove.is_empty() {
-        let positions: Vec<i64> = remove.iter().map(|index| index + 1).collect();
+        let shown: Vec<i64> = rows_of(scope.conn, scope.viewer, id)?.iter().filter(|row| row.shown).map(|row| row.position).collect();
+        let positions: Vec<i64> = remove.iter().filter_map(|index| shown.get(usize::try_from(*index).ok()?).copied()).collect();
         remove_tracks(scope.conn, id, &positions)?;
         append_tracks(scope.conn, scope.viewer, id, &add)?;
         // updateMetadata, whatever was given
