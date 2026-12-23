@@ -1186,8 +1186,12 @@ async fn covers_take_turns_at_reading_pictures_only() {
     // a picture that has to be read waits, a minute at most (the clock runs ahead while nothing else happens)
     let request = Request::get(format!("/rest/getCoverArt?{ALICE}&id=al-al-b&size=301")).body(empty()).unwrap();
     let mut client = connect(w.gateway).await;
-    tokio::time::pause();
-    let response = client.send_request(request).await.unwrap();
+    let (response, ()) = tokio::join!(client.send_request(request), async {
+        // once the request has arrived
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::pause();
+    });
+    let response = response.unwrap();
     let (status, headers) = (response.status(), response.headers().clone());
     assert_eq!((status, headers["cache-control"].to_str().unwrap()), (StatusCode::SERVICE_UNAVAILABLE, "no-store"), "not the placeholder");
     assert!(headers.contains_key("retry-after"));
