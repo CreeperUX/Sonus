@@ -128,8 +128,6 @@ export const EVERYWHERE = {
 
 // ---------------------------------------------------------------- what differs in the answers to some requests
 
-/** What Navidrome fails at too, in words of its own (they quote its query). */
-const failsToo = says => (r, b, a) => [...(envelopeOf(a)?.error?.code === 0 ? [] : ['Navidrome answers it: no failure']), ...refusal(r, b, { code: 0, says })];
 const without = (...names) => r => ({ ...r, params: Object.fromEntries(Object.entries(r.params ?? {}).filter(([k]) => !names.includes(k))) });
 /** A path that has gone: 404, whatever Navidrome says there. */
 const gone = json => (r, b) => [
@@ -171,9 +169,12 @@ export const KNOWN_DIFFERENCES = {
     why: 'there is one library (roadmap, decision 4), so `musicFolderId` is not read; Navidrome refuses one that is not there',
     instead: without('musicFolderId'),
   },
-  'words for a failure': {
-    why: "Navidrome's query fails (an OFFSET without a LIMIT) and its error quotes it; here it is an error too, without a query to quote",
-    check: failsToo(/^internal error$/i),
+  'words for a bad escape': {
+    why: "Navidrome's error for a query with a broken % escape prints the escape wrongly (%!z(MISSING)z for %zz); here it is as it was sent",
+    apply(a) {
+      const error = a.json?.['subsonic-response']?.error;
+      if (error) error.message = error.message.replace(/%!(.)\(MISSING\)/g, '%$1');
+    },
   },
   'enhanced lyrics': {
     why: 'songLyrics 2 (word by word) is not spoken (3.5): asked for, the lines come as without it',
@@ -186,6 +187,14 @@ export const KNOWN_DIFFERENCES = {
   'the share pages': {
     why: 'sharing went with Navidrome (4)',
     check: gone({ error: 'Sharing retired', code: 'not_found' }),
+  },
+  'ping by HEAD': {
+    why: 'what watches whether a server is up often asks by HEAD; Navidrome answers only GET there (405)',
+    check: (r, b) => (b.status === 200 && b.headers['content-type'] === 'text/plain' && b.headers['content-length'] === '1' ? [] : [`HTTP ${b.status}, ${JSON.stringify(b.headers)}`]),
+  },
+  'line ends': {
+    why: "the Navidrome these tests run was built on Windows, and holds the file with that system's line ends; the image's does not",
+    apply(a) { withBody(a, a.body.toString('utf8').replaceAll('\r\n', '\n')); },
   },
   'no such path': {
     why: 'an unknown path is 404 (3.5); Navidrome sent every one to its interface',

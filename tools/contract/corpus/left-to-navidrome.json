@@ -54,8 +54,8 @@
     { "name": "startScan by somebody who is no admin", "method": "startScan" },
 
     { "name": "/ping", "path": "/ping", "headers": { "Accept-Encoding": "identity" } },
-    { "name": "/ping by HEAD", "path": "/ping", "httpMethod": "HEAD", "headers": { "Accept-Encoding": "identity" } },
-    { "name": "/robots.txt", "path": "/robots.txt", "headers": { "Accept-Encoding": "identity" }, "volatile": ["@headers.last-modified", "@headers.accept-ranges"] },
+    { "name": "/ping by HEAD", "path": "/ping", "httpMethod": "HEAD", "headers": { "Accept-Encoding": "identity" }, "off": "ping by HEAD" },
+    { "name": "/robots.txt", "path": "/robots.txt", "headers": { "Accept-Encoding": "identity" }, "volatile": ["@headers.last-modified", "@headers.accept-ranges"], "off": "line ends" },
     { "name": "a CORS preflight of", "path": "{{$}}", "httpMethod": "OPTIONS", "headers": { "Origin": "https://sonus.example", "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type,x-nd-authorization", "Accept-Encoding": "identity" }, "for": ["/rest/getAlbum", "/rest/stream.view", "/rest/getOpenSubsonicExtensions", "/auth/login", "/auth/device/poll"] },
     { "name": "a CORS preflight for a method Navidrome does not allow", "path": "/rest/ping", "httpMethod": "OPTIONS", "headers": { "Origin": "https://sonus.example", "Access-Control-Request-Method": "TRACE", "Accept-Encoding": "identity" } },
     { "name": "a ping from a page, in XML", "method": "ping", "params": { "f": null }, "headers": { "Origin": "https://sonus.example", "Accept-Encoding": "identity" } },

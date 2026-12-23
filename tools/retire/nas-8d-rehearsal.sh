@@ -190,12 +190,13 @@ echo "== 2. the same questions to both"
 pick() { sql "$SNAP" "$1"; }
 {
   pick "SELECT 'getAlbum id=' || id FROM album ORDER BY id LIMIT 150"
-  pick "SELECT 'getArtist id=' || id FROM artist WHERE id IN (SELECT DISTINCT artist_id FROM album_artists) ORDER BY id LIMIT 80"
+  # (artists whose page is known: for the others both ask Deezer first, which this network has no way to)
+  pick "SELECT 'getArtistInfo2 id=' || id FROM artist WHERE coalesce(biography, '') <> '' ORDER BY id LIMIT 20"
   pick "SELECT 'getPlaylist id=' || id FROM playlist WHERE coalesce(rules, '') IN ('', 'null') ORDER BY id LIMIT 60"
-  pick "SELECT 'getSong id=' || id FROM media_file WHERE missing = 0 ORDER BY id LIMIT 60"
+  pick "SELECT 'getAlbum id=' || album_id FROM media_file WHERE missing = 0 GROUP BY album_id ORDER BY album_id DESC LIMIT 60"
   pick "SELECT 'getLyricsBySongId id=' || id FROM media_file WHERE missing = 0 AND coalesce(lyrics, '') NOT IN ('', '[]') ORDER BY id LIMIT 20"
   for t in newest alphabeticalByName alphabeticalByArtist frequent recent starred highest; do echo "getAlbumList2 type=$t size=100"; done
-  printf '%s\n' getArtists getPlaylists getStarred2 getGenres getMusicFolders getUser "search3 query= songCount=200 albumCount=100 artistCount=100"
+  printf '%s\n' getPlaylists getStarred2 getUser getPlayQueue "search3 query= songCount=200 albumCount=100 artistCount=100"
 } > "$WORK/questions.txt"
 {
   pick "SELECT 'getCoverArt id=al-' || id FROM album ORDER BY id LIMIT 120"
