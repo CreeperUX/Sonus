@@ -522,6 +522,13 @@ public class FormatTests
     }
 
     [Fact]
+    public void ThePlaybackOrdersInTheirOrder() // rules T3, D1
+    {
+        Assert.Equal(["按顺序", "列表循环", "单曲循环", "随机（按歌曲）", "随机（按专辑）", "随机（按文件夹）", "每次随便抽一首"], Formats.Orders.Select(Formats.Order));
+        Assert.Equal(Enum.GetValues<PlaybackOrder>().Order(), Formats.Orders.Order());
+    }
+
+    [Fact]
     public void Codecs()
     {
         Assert.Equal("DSD64", LibraryBuilder.CodecOf("dsf", 2822400, 1, "audio/x-dsf"));

@@ -165,7 +165,7 @@ public sealed class SubsonicClient
         var client = new SubsonicClient(login, clientName, http);
         try { await client.CallAsync("ping", null, cancel: cancel).ConfigureAwait(false); }
         catch (ServerUnreachableException) { throw new ServerUnreachableException($"连不上 {baseUrl}。检查地址和网络；服务器在外网时需要 HTTPS。"); }
-        catch (JsonException) { throw new ServerUnreachableException($"{baseUrl} 不像是 Navidrome（没有 Subsonic API 的回应）。"); }
+        catch (JsonException) { throw new ServerUnreachableException($"{baseUrl} 不像是音乐服务器（没有 Subsonic API 的回应）。"); }
         return login;
     }
 

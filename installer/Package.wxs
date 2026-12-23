@@ -16,7 +16,7 @@
     Language="2052"
     Scope="perUser"
     UpgradeCode="1CE8ADE0-F27F-42B5-BA8E-15AC5372DB2C">
-    <SummaryInformation Description="Sonus：Navidrome 音乐播放器" />
+    <SummaryInformation Description="Sonus：连接自己的音乐服务器的播放器" />
     <!-- Same-version rebuilds replace each other (the setup's 重新安装) instead of installing side by side -->
     <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="已经安装了更新版本的 Sonus。" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />

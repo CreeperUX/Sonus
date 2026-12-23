@@ -108,7 +108,7 @@ public sealed class MusicService : IDisposable
     public SubsonicClient Client { get; }
     public AudioEngine Engine { get; }
     public PlayQueue Queue { get; }
-    public ServerInfo Server { get; private set; } = new("Navidrome", "Navidrome", SubsonicClient.ApiVersion, false);
+    public ServerInfo Server { get; private set; } = new("音乐服务器", "音乐服务器", SubsonicClient.ApiVersion, false);
     public LibrarySnapshot Library { get; private set; } = LibrarySnapshot.Empty;
     public List<Playlist> Playlists { get; private set; } = [];
     public bool IsOnline { get; private set; } = true;
@@ -210,8 +210,8 @@ public sealed class MusicService : IDisposable
     };
     private Playlist LibraryPlaylist() => new()
     {
-        Id = "library", Name = "媒体库 · 全部歌曲", Kind = PlaylistKind.Library, Owner = Server.Name,
-        Comment = $"{Server.Name} 媒体库（{new Uri(Client.Login.Server).Authority}）", Entries = Library.Tracks.Select(t => t.Id).ToList(),
+        Id = "library", Name = "音乐库 · 全部歌曲", Kind = PlaylistKind.Library, Owner = Server.Name,
+        Comment = $"{Server.Name} 音乐库（{new Uri(Client.Login.Server).Authority}）", Entries = Library.Tracks.Select(t => t.Id).ToList(),
     };
     private void RebuildSpecialPlaylists()
     {
@@ -299,7 +299,7 @@ public sealed class MusicService : IDisposable
             case "artist": return (new(kind, id, Library.Artist(id)?.Name ?? ""), ids ?? Library.ArtistTracks(id));
             case "genre": return (new(kind, id, id), ids ?? Library.Tracks.Where(t => t.Genre == id).Select(t => t.Id).ToList());
             case "search": return (new(kind, id, $"搜索“{id}”"), ids ?? []);
-            default: return (new("library", "all", "媒体库"), ids ?? Library.Tracks.Select(t => t.Id).ToList());
+            default: return (new("library", "all", "音乐库"), ids ?? Library.Tracks.Select(t => t.Id).ToList());
         }
     }
 

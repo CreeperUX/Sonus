@@ -98,7 +98,7 @@ public sealed class LoginView : UserControl
             new TextBlock { FontSize = 22, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontFamily = (Microsoft.UI.Xaml.Media.FontFamily)Application.Current.Resources["AppDisplayFont"], VerticalAlignment = VerticalAlignment.Center, Text = "Sonus" });
         var title = Ui.Text("连接你的音乐服务器", "PageTitleStyle");
         AutomationProperties.SetHeadingLevel(title, AutomationHeadingLevel.Level1);
-        var intro = Ui.Text("登录你自己的 Navidrome（或其他兼容 Subsonic 的服务器）。歌单、喜欢和播放次数都保存在服务器上，所有设备共用。", "MutedTextStyle");
+        var intro = Ui.Text("登录你自己的音乐服务器（兼容 Subsonic 的都可以）。歌单、喜欢和播放次数都保存在服务器上，所有设备共用。", "MutedTextStyle");
         intro.TextWrapping = TextWrapping.Wrap;
         var note = Ui.Note(Glyphs.Info, "密码不会保存：Windows 凭据管理器里只保存由它算出的登录令牌，或在浏览器中登录时服务器发给这台电脑的应用密钥。");
         var card = new StackPanel
@@ -159,7 +159,7 @@ public sealed class LoginView : UserControl
         try
         {
             var (server, supported) = await DeviceLogin.ProbeAsync(_server.Text, cancel: cancel.Token);
-            if (!supported) throw new ArgumentException("这个服务器不支持在浏览器中登录（需要 Sonus 的 Navidrome 改版）。请用用户名和密码登录。");
+            if (!supported) throw new ArgumentException("这个服务器不支持在浏览器中登录。请用用户名和密码登录。");
             var start = _started = await DeviceLogin.StartAsync(server, "Sonus", DeviceName, cancel: cancel.Token);
             _code.Text = start.UserCode;
             _waiting.Visibility = Visibility.Visible;

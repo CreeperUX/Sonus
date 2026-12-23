@@ -42,7 +42,7 @@ public sealed class SearchPage : View
         var heading = Ui.Text("浏览全部", "PageTitleStyle");
         AutomationProperties.SetHeadingLevel(heading, AutomationHeadingLevel.Level1);
         body.Children.Add(heading);
-        body.Children.Add(Ui.Row(8, Ui.Icon(Glyphs.Info, 14), Ui.Text("在媒体库中搜索标题、艺人和专辑。", "MutedTextStyle")));
+        body.Children.Add(Ui.Row(8, Ui.Icon(Glyphs.Info, 14), Ui.Text("在音乐库中搜索标题、艺人和专辑。", "MutedTextStyle")));
         var genres = Music.Library.Albums.GroupBy(a => a.Genre).OrderByDescending(g => g.Count()).ToList();
         var tiles = Ui.Repeater<IGrouping<string, Album>>(
             new UniformGridLayout { MinItemWidth = 188, MinItemHeight = 108, MinColumnSpacing = 12, MinRowSpacing = 12, ItemsStretch = UniformGridLayoutItemsStretch.Fill },
@@ -201,7 +201,7 @@ public sealed class CollectionPage : View
         (string title, IReadOnlyList<CardRef> refs) = id switch
         {
             "recent" => ("最近播放", col.Recent), "playlists" => ("你的歌单", col.Playlists), "artists" => ("你常听的艺人", col.TopArtists),
-            "hires" => ("高解析度收藏", col.HiRes), "added" => ("最近添加到媒体库", col.Added), _ => ("很久没听了", col.Forgotten),
+            "hires" => ("高解析度收藏", col.HiRes), "added" => ("最近添加", col.Added), _ => ("很久没听了", col.Forgotten),
         };
         _title = title;
         TintFrom(tint, refs.FirstOrDefault(r => r.Type == "album")?.Id);
@@ -353,9 +353,9 @@ public sealed class SettingsPage : View
         var orderButtons = new Dictionary<PlaybackOrder, RadioButton>();
         var orderGrid = new Grid { ColumnSpacing = 16, RowSpacing = 4 };
         for (int c = 0; c < 4; c++) orderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var orders = Enum.GetValues<PlaybackOrder>();
-        for (int r = 0; r < (orders.Length + 3) / 4; r++) orderGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        for (int i = 0; i < orders.Length; i++)
+        var orders = Formats.Orders;
+        for (int r = 0; r < (orders.Count + 3) / 4; r++) orderGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        for (int i = 0; i < orders.Count; i++)
         {
             var o = orders[i];
             var rb = new RadioButton { Content = Formats.Order(o), GroupName = "PlaybackOrder", MinWidth = 0, IsChecked = o == music.Queue.Order };
@@ -458,7 +458,7 @@ public sealed class SettingsPage : View
 
         var rgButtons = new Dictionary<ReplayGainMode, RadioButton>();
         var rgRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 20 };
-        foreach (var (mode, label) in new[] { (ReplayGainMode.Album, "按专辑"), (ReplayGainMode.Track, "按音轨"), (ReplayGainMode.Off, "不使用") })
+        foreach (var (mode, label) in new[] { (ReplayGainMode.Album, "按专辑"), (ReplayGainMode.Track, "按歌曲"), (ReplayGainMode.Off, "不使用") })
         {
             var rb = new RadioButton { Content = label, GroupName = "ReplayGain", MinWidth = 0, IsChecked = mode == music.ReplayGain };
             AutomationProperties.SetName(rb, $"回放增益：{label}");
@@ -490,7 +490,7 @@ public sealed class SettingsPage : View
         }
         On(() => music.PlayerChanged += SyncQuality, () => music.PlayerChanged -= SyncQuality);
 
-        var look = Section("显示", "整个窗口一起缩放，像浏览器的缩放一样；也可以按 Ctrl + = 和 Ctrl + -，Ctrl + 0 恢复 100%。");
+        var look = Section("外观", "整个窗口一起缩放，像浏览器的缩放一样；也可以按 Ctrl + = 和 Ctrl + -，Ctrl + 0 恢复 100%。");
         bool syncingZoom = false;
         var zoomRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 20 };
         foreach (var z in Zooms)
@@ -531,7 +531,7 @@ public sealed class SettingsPage : View
             acc.Children.Add(plain);
         }
         acc.Children.Add(Fact("用户", music.Client.Login.User));
-        acc.Children.Add(Fact("本机名称", music.Client.ClientName));
+        acc.Children.Add(Fact("这台设备的名字", music.Client.ClientName));
         acc.Children.Add(Fact("登录方式", music.Client.Login.IsApiKey ? "在浏览器中登录（应用密钥，可在服务器网页上撤销）" : "用户名和密码"));
         acc.Children.Add(Fact("登录信息保存在", music.Client.Login.IsApiKey ? "Windows 凭据管理器（只有这台电脑的应用密钥，没有密码）" : "Windows 凭据管理器（只有令牌，没有密码）"));
         var signOutButton = new Button { Content = Ui.Row(8, Ui.Icon(Glyphs.SignOut, 14), Ui.Text("退出登录")), Style = Ui.Style("PillButtonStyle") };
@@ -542,7 +542,7 @@ public sealed class SettingsPage : View
         AddUpdates(Section("更新", "有新版本时右上角会出现提示。安装时下载这台电脑架构的安装程序，按 GitHub 记录的 SHA-256 校验，然后关闭程序、打开安装程序；登录和设置保留。"), shell.Updates);
 
         var keys = Section("键盘快捷键");
-        foreach (var (k, what) in new[] { ("空格", "播放 / 暂停"), ("Ctrl + →  /  Ctrl + ←", "下一首 / 上一首"), ("Ctrl + ↑  /  Ctrl + ↓", "音量"), ("Ctrl + K  或  /", "搜索"), ("Alt + ←", "后退"), ("Alt + Shift + B", "喜欢正在播放的歌曲"), ("Ctrl + =  /  Ctrl + -  /  Ctrl + 0", "放大 / 缩小 / 恢复 100%"), ("媒体键", "播放、暂停、上一首、下一首") })
+        foreach (var (k, what) in new[] { ("空格", "播放 / 暂停"), ("Ctrl + →  /  Ctrl + ←", "下一首 / 上一首"), ("Ctrl + ↑  /  Ctrl + ↓", "音量"), ("Alt + ↑  /  Alt + ↓", "在播放队列里移动选中的歌曲"), ("Ctrl + K  或  /", "搜索"), ("Alt + ←", "后退"), ("Alt + Shift + B", "喜欢正在播放的歌曲"), ("Ctrl + =  /  Ctrl + -  /  Ctrl + 0", "放大 / 缩小 / 恢复 100%"), ("媒体键", "播放、暂停、上一首、下一首（在别的设备上播放时，控制那一台）") })
             keys.Children.Add(Fact(k, what));
 
         var advanced = Section("高级");
@@ -558,10 +558,8 @@ public sealed class SettingsPage : View
         }
         var coreBox = Ui.Column(6, Ui.Text("播放核心", size: 14, foreground: Ui.Brush("TextPrimaryBrush")), coreRow);
         AutomationProperties.SetName(coreBox, "播放核心");
-        advanced.Children.Add(coreBox);
         var coreNote = Ui.Text("新核心自带 FLAC、Opus、WAV 和 MP3 解码，支持按寻址表即时跳进度和精确无缝衔接；如遇问题可随时切回旧核心。", "MutedTextStyle");
         coreNote.TextWrapping = TextWrapping.Wrap;
-        advanced.Children.Add(coreNote);
         var alwaysOriginal = new ToggleSwitch { Header = "始终用原文件", IsOn = music.AlwaysOriginal };
         AutomationProperties.SetName(alwaysOriginal, "始终用原文件");
         alwaysOriginal.Toggled += (_, _) => { if (!syncingCore && alwaysOriginal.IsOn != music.AlwaysOriginal) music.SetAlwaysOriginal(alwaysOriginal.IsOn); };
@@ -569,6 +567,8 @@ public sealed class SettingsPage : View
         var originalNote = Ui.Text("开启后对本机可直接解码的格式始终请求服务器原始文件（音质设置不生效）；无法直解的格式（如 DSF/APE/WMA）仍请服务器转码以便正常播放。", "MutedTextStyle");
         originalNote.TextWrapping = TextWrapping.Wrap;
         advanced.Children.Add(originalNote);
+        advanced.Children.Add(coreBox);
+        advanced.Children.Add(coreNote);
         void SyncCore()
         {
             syncingCore = true;
@@ -587,7 +587,7 @@ public sealed class SettingsPage : View
         AutomationProperties.SetName(noticesBtn, "第三方开源许可");
         noticesBtn.Click += async (_, _) => await ShowThirdPartyNoticesAsync();
         about.Children.Add(noticesBtn);
-        var note = Ui.Text("媒体库文件夹、转码、用户和 Last.fm 在 Navidrome 自己的网页里设置。", "MutedTextStyle"); note.TextWrapping = TextWrapping.Wrap;
+        var note = Ui.Text("音乐文件夹、用户和 Last.fm 在服务器的网页里设置。", "MutedTextStyle"); note.TextWrapping = TextWrapping.Wrap;
         about.Children.Add(note);
     }
 

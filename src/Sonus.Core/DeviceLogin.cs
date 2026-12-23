@@ -40,7 +40,7 @@ public static class DeviceLogin
                 using var res = await Http(http).GetAsync($"{candidate}/rest/getOpenSubsonicExtensions.view?v={SubsonicClient.ApiVersion}&c=Sonus&f=json", cancel).ConfigureAwait(false);
                 if (!res.IsSuccessStatusCode) { last = new ServerUnreachableException($"{candidate} 返回了 {(int)res.StatusCode}。"); continue; }
                 using var doc = JsonDocument.Parse(await res.Content.ReadAsStreamAsync(cancel).ConfigureAwait(false));
-                if (!doc.RootElement.TryGetProperty("subsonic-response", out var body)) { last = new ServerUnreachableException($"{candidate} 不像是 Navidrome。"); continue; }
+                if (!doc.RootElement.TryGetProperty("subsonic-response", out var body)) { last = new ServerUnreachableException($"{candidate} 不像是音乐服务器。"); continue; }
                 bool supported = SubsonicClient.Array(body, "openSubsonicExtensions").Any(x => SubsonicClient.Str(x, "name") == Extension);
                 return (candidate, supported);
             }

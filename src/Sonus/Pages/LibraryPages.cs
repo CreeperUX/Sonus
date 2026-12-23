@@ -58,7 +58,7 @@ public sealed class HomePage : View
             if (Want("playlist")) shelves.Children.Add(Cards.Shelf(music, shell, "你的歌单", col.Playlists, "shelf:playlists"));
             if (Want("artist")) shelves.Children.Add(Cards.Shelf(music, shell, "你常听的艺人", col.TopArtists, "shelf:artists"));
             if (Want("album")) shelves.Children.Add(Cards.Shelf(music, shell, "高解析度收藏", col.HiRes, "shelf:hires"));
-            if (Want("album")) shelves.Children.Add(Cards.Shelf(music, shell, "最近添加到媒体库", col.Added, "shelf:added"));
+            if (Want("album")) shelves.Children.Add(Cards.Shelf(music, shell, "最近添加", col.Added, "shelf:added"));
             if (Want("album")) shelves.Children.Add(Cards.Shelf(music, shell, "很久没听了", col.Forgotten, "shelf:forgotten"));
             if (animate) Motion.Enter(shelves, rise: 14, move: TimeSpan.FromMilliseconds(240));
         }

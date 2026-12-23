@@ -193,7 +193,7 @@ try {
     await check('首页：问候、快捷入口、各个卡片架', async () => {
       await sleep(1500);
       const t = await app.texts();
-      for (const x of ['最近播放', '你的歌单', '你常听的艺人', '高解析度收藏', '最近添加到媒体库']) assert(t.includes(x), `缺少 ${x}`);
+      for (const x of ['最近播放', '你的歌单', '你常听的艺人', '高解析度收藏', '最近添加']) assert(t.includes(x), `缺少 ${x}`);
       assert(await hasName('快捷入口'), '没有快捷入口');
       await shot('home');
     });
@@ -212,7 +212,7 @@ try {
     const others = cat.othersPlaylist; // another user's public playlist (the demo's friend's)
     const pages = [
       [`album:${cat.browse.id}`, 'AlbumPage', cat.browse.title], [`playlist:${cat.ownPlaylist.id}`, 'PlaylistPage', cat.ownPlaylist.name], ['playlist:liked', 'PlaylistPage', '我喜欢的音乐'],
-      ['playlist:library', 'PlaylistPage', '媒体库 · 全部歌曲'], ...(others ? [[`playlist:${others.id}`, 'PlaylistPage', others.name]] : []), [`artist:${cat.artist.id}`, 'ArtistPage', cat.artist.name],
+      ['playlist:library', 'PlaylistPage', '音乐库 · 全部歌曲'], ...(others ? [[`playlist:${others.id}`, 'PlaylistPage', others.name]] : []), [`artist:${cat.artist.id}`, 'ArtistPage', cat.artist.name],
       ['search:', 'SearchPage', '浏览全部'], ...(cat.genre ? [[`genre:${cat.genre}`, 'CollectionPage', cat.genre]] : []), ['shelf:recent', 'CollectionPage', '最近播放'], ['settings', 'SettingsPage', '设置'],
     ];
     if (!others) skip('别人的歌单页', '服务器上没有别的用户的公开歌单，也没有第二个测试用户（users.other）');
@@ -480,14 +480,14 @@ try {
       await shot('play-error');
     });
     else skip('服务器给不出文件的歌：像 Spotify 一样跳到下一首，并说哪首无法播放', '清单里没有文件已丢失的歌（track.missingFile）');
-    await check('回放增益：按音轨降低音量', async () => {
+    await check('回放增益：按歌曲降低音量', async () => {
       await app.send(`do play album ${cat.playable.id} 0`);
       await until(async () => (await state()).engine === 'Playing', 'playing');
       await app.send('do volume 1'); await app.send('do replaygain Track');
       // the song's own gain (or its album's when it has none); with neither, the volume stays at full
       const t = JSON.parse(await app.send(`do track ${pt[0]}`)), v = (await state()).volume, gain = t.TrackGain ?? t.AlbumGain;
       assert(Math.abs(v - (gain == null ? 1 : Math.min(1, 10 ** (gain / 20)))) < 0.01, `gain ${t.TrackGain}, volume ${v}`);
-      if (!server.demo) log(`    音轨增益 ${t.TrackGain ?? '无'}，专辑增益 ${t.AlbumGain ?? '无'}，音量 ${v.toFixed(3)}`);
+      if (!server.demo) log(`    歌曲增益 ${t.TrackGain ?? '无'}，专辑增益 ${t.AlbumGain ?? '无'}，音量 ${v.toFixed(3)}`);
       await app.send('do replaygain Album'); await app.send('do volume 0.3');
     });
     if (server.demo || cat.lyrics) await check('全屏歌词：当前行随播放变亮', async () => {
@@ -945,7 +945,7 @@ try {
       assert(!n.some(x => x.startsWith('在音乐库中搜索 [TextBox')), '音乐库没有收起');
       assert(n.some(x => x.startsWith('搜索 [TextBox')), '窄窗口里没有搜索框');
       // the rail's items are covers only: no names or subtitles
-      assert(!(await app.texts()).some(t => /^媒体库 · \d+ 首歌曲$/.test(t)), '封面栏里还显示着文字');
+      assert(!(await app.texts()).some(t => /^音乐库 · \d+ 首歌曲$/.test(t)), '封面栏里还显示着文字');
       await shot('narrow');
     });
     await check('窗口变回宽：右侧面板和音乐库恢复成原来的样子（自动收起不改设置）', async () => {
@@ -953,7 +953,7 @@ try {
       const n = await names();
       assert(n.some(x => x.startsWith('关闭右侧面板 [')), '右侧面板没有回来');
       assert(n.some(x => x.startsWith('在音乐库中搜索 [TextBox')), '音乐库还是封面栏');
-      assert((await app.texts()).some(t => /^媒体库 · \d+ 首歌曲$/.test(t)), '音乐库的文字没有回来');
+      assert((await app.texts()).some(t => /^音乐库 · \d+ 首歌曲$/.test(t)), '音乐库的文字没有回来');
       const saved = JSON.parse(readFileSync(join(app.data, 'settings.json'), 'utf8'));
       assert(saved.LibraryOpen === true && saved.PanelOpen === true, JSON.stringify({ LibraryOpen: saved.LibraryOpen, PanelOpen: saved.PanelOpen }));
     });

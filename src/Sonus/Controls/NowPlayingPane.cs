@@ -204,7 +204,7 @@ public sealed class NowPlayingPane : UserControl
         if (t.SampleRate > 0) Fact("采样率", t.SampleRate >= 1_000_000 ? $"{t.SampleRate / 1_000_000.0:0.###} MHz" : $"{t.SampleRate / 1000.0:0.#} kHz", mono: true);
         if (t.BitDepth > 1) Fact("位深", $"{t.BitDepth} bit", mono: true);
         if (t.Bitrate > 0) Fact("比特率", $"{t.Bitrate} kbps", mono: true);
-        Fact("回放增益", t.TrackGain is null && t.AlbumGain is null ? "无" : $"音轨 {t.TrackGain:+0.00;-0.00} dB · 专辑 {t.AlbumGain:+0.00;-0.00} dB", mono: t.TrackGain is not null || t.AlbumGain is not null);
+        Fact("回放增益", t.TrackGain is null && t.AlbumGain is null ? "无" : $"歌曲 {t.TrackGain:+0.00;-0.00} dB · 专辑 {t.AlbumGain:+0.00;-0.00} dB", mono: t.TrackGain is not null || t.AlbumGain is not null);
         if (t.Size > 0) Fact("文件大小", Formats.Size(t.Size), mono: true);
         Fact("播放次数", $"{t.PlayCount} 次 · 上次 {Formats.Relative(t.LastPlayed)}");
         if (t.Path.Length > 0) Fact("位置", t.Path, mono: true, quiet: true);

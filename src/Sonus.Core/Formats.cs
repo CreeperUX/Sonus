@@ -50,9 +50,17 @@ public static class Formats
 
     public static string AlbumType(AlbumType? type) => type switch { Core.AlbumType.Ep => "EP", Core.AlbumType.Single => "单曲", Core.AlbumType.Compilation => "合辑", _ => "专辑" };
 
+    /// <summary>The playback orders as they are listed (rule T3).</summary>
+    public static readonly IReadOnlyList<PlaybackOrder> Orders =
+    [
+        PlaybackOrder.Default, PlaybackOrder.RepeatPlaylist, PlaybackOrder.RepeatTrack,
+        PlaybackOrder.ShuffleTracks, PlaybackOrder.ShuffleAlbums, PlaybackOrder.ShuffleFolders, PlaybackOrder.Random,
+    ];
+
+    /// <summary>Their names (D1).</summary>
     public static string Order(PlaybackOrder o) => o switch
     {
-        PlaybackOrder.RepeatPlaylist => "列表循环", PlaybackOrder.RepeatTrack => "单曲循环", PlaybackOrder.Random => "随机",
-        PlaybackOrder.ShuffleTracks => "乱序（曲目）", PlaybackOrder.ShuffleAlbums => "乱序（专辑）", PlaybackOrder.ShuffleFolders => "乱序（文件夹）", _ => "默认",
+        PlaybackOrder.RepeatPlaylist => "列表循环", PlaybackOrder.RepeatTrack => "单曲循环", PlaybackOrder.Random => "每次随便抽一首",
+        PlaybackOrder.ShuffleTracks => "随机（按歌曲）", PlaybackOrder.ShuffleAlbums => "随机（按专辑）", PlaybackOrder.ShuffleFolders => "随机（按文件夹）", _ => "按顺序",
     };
 }

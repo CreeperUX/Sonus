@@ -191,7 +191,7 @@ public sealed partial class MainWindow : Window, IShell
     {
         LoginHost.Visibility = Visibility.Collapsed;
         Panels.Visibility = Visibility.Visible;
-        MainHost.Child = Loading("正在载入媒体库…");
+        MainHost.Child = Loading("正在载入音乐库…");
         var music = new MusicService(new SubsonicClient(login, ClientName), _settings, DispatcherQueue);
         try { await music.StartAsync(); }
         catch (SubsonicException ex) when (ex.IsAuthentication)
@@ -904,10 +904,10 @@ public sealed partial class MainWindow : Window, IShell
             Grid.SetColumn(tb, 1); g.Children.Add(tb);
             facts.Children.Add(g);
         }
-        Fact("标题", t.Title); Fact("艺人", t.Artist); Fact("专辑", t.Album); Fact("音轨", $"{t.Disc}-{t.Number}"); Fact("年份", t.Year.ToString()); Fact("流派", t.Genre);
+        Fact("标题", t.Title); Fact("艺人", t.Artist); Fact("专辑", t.Album); Fact("碟片和序号", $"{t.Disc}-{t.Number}"); Fact("年份", t.Year.ToString()); Fact("流派", t.Genre);
         Fact("时长", Formats.Duration(t.Duration)); Fact("格式", Formats.Quality(t)); Fact("声道", t.Channels == 2 ? "立体声" : $"{t.Channels} 声道");
         Fact("文件大小", Formats.Size(t.Size)); Fact("位置", t.Path); Fact("播放次数", $"{t.PlayCount} 次"); Fact("上次播放", Formats.Relative(t.LastPlayed));
-        Fact("回放增益", t.TrackGain is null && t.AlbumGain is null ? "无" : $"音轨 {t.TrackGain:+0.00;-0.00} dB · 专辑 {t.AlbumGain:+0.00;-0.00} dB");
+        Fact("回放增益", t.TrackGain is null && t.AlbumGain is null ? "无" : $"歌曲 {t.TrackGain:+0.00;-0.00} dB · 专辑 {t.AlbumGain:+0.00;-0.00} dB");
         _ = Ui.ThemeDialog(new ContentDialog { Title = "属性", Content = new ScrollViewer { Content = facts, MaxHeight = 520 }, CloseButtonText = "关闭", XamlRoot = Content.XamlRoot }).ShowAsync();
     }
 }
