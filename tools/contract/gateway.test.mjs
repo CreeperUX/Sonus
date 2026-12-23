@@ -7,6 +7,9 @@
 //   node --test tools/contract/gateway.test.mjs
 // Navidrome alone ("Go") and the Rust server running its own Navidrome ("Rust") get the same requests; where both
 // answer, the answers must be the same.
+//
+// With SONUS_TEST_NAVIDROME_OFF=1 the Rust server runs without Navidrome (lib/off.mjs): what is about the Navidrome
+// behind it is then skipped, the rest holds as it is but for the server's name for itself.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,8 +18,12 @@ import { Subsonic, apiSecret } from './lib/subsonic.mjs';
 import { serveGolden } from '../fixtures/serve.mjs';
 import { ANSWERED_BY_RUST, ANSWERED_HEADER, startGatewayOnGolden } from './diff.mjs';
 import { device } from './lib/connect.mjs';
+import { EXTENSIONS, besideNavidrome, envelopeOf, withoutNavidrome } from './lib/off.mjs';
 
 const CLIENT = 'sonus-gateway-test';
+const OFF = withoutNavidrome();
+/** An answer's text without the server's version, and with Navidrome's name for the server that runs without it. */
+const nameless = text => text.replace(/"serverVersion":"[^"]*"/, '').replace(OFF ? '"type":"sonus"' : /$^/, '"type":"navidrome"');
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 
 /** The Subsonic error code of a ping with these parameters, 0 when it is answered ok. */
@@ -83,7 +90,7 @@ test('failed sign-ins are limited the same way by Navidrome and by the Rust serv
   ]);
 });
 
-test('Navidrome never sees what the Rust server refused, nor the credentials of what it let through', { timeout: 600_000 }, async t => {
+test('Navidrome never sees what the Rust server refused, nor the credentials of what it let through', { timeout: 600_000, skip: besideNavidrome('what reaches it is read in its log') }, async t => {
   // at debug level Navidrome logs every request it gets, with its whole query
   const { go, rust, users } = await both(t, { ND_LOGLEVEL: 'debug' });
   const { listener, secure } = users;
@@ -225,7 +232,7 @@ test('the library’s reads are answered by the Rust server: Navidrome sees noth
     ['getLyricsBySongId', { id: ids['track.syncedLyrics'], enhanced: true, mark: 'left-enhanced-lyrics' }],
     ['getCoverArt', { id: 'ra-no-such-radio', mark: 'left-radio-cover' }],
     ['getScanStatus', { mark: 'left-scan-status' }],
-  ];
+  ].filter(() => !OFF); // (without Navidrome nothing is left to anybody: corpus/left-to-navidrome.json has what these are answered)
   for (const [method] of taken) assert.ok(ANSWERED_BY_RUST.includes(method), method);
   const answers = {};
   for (const server of [go, rust]) {
@@ -250,8 +257,7 @@ test('the library’s reads are answered by the Rust server: Navidrome sees noth
     if (!fromRust.mark.includes('getCoverArt') && !fromRust.mark.includes('cover')) assert.match(fromGo.cookie, /^nd-player-[0-9a-f]+$/);
     if (fromRust.mark.includes('random')) continue; // another order every time, on both
     if (fromGo.text.includes('"roles":[')) continue; // an artist's roles: Go lists them in another order every time (the diff corpus compares them sorted)
-    const strip = text => text.replace(/"serverVersion":"[^"]*"/, '');
-    assert.equal(strip(fromRust.text), strip(fromGo.text), `${fromRust.mark}: the same bytes`);
+    assert.equal(nameless(fromRust.text), nameless(fromGo.text), `${fromRust.mark}: the same bytes`);
   }
 
   // The control: Navidrome alone saw every request.
@@ -313,11 +319,33 @@ test('a player’s settings count for the answers the Rust server gives', { time
   for (const server of [go, rust]) set(server, 'UPDATE player SET report_real_path = 1 WHERE client = ?');
   const [realByGo, realByRust] = [await song(go), await song(rust)];
   assert.notEqual(realByGo.path, madeUpByGo.path);
-  assert.equal(realByRust.path.replace(rust.data, ''), realByGo.path.replace(go.data, ''), 'the same real path');
-  assert.equal(realByRust.by, process.platform === 'win32' ? null : 'rust');
+  // (without Navidrome this server joins them itself on Windows, too, where it runs in tests only: with slashes)
+  const slashes = path => (OFF ? path.replaceAll('\\', '/') : path);
+  assert.equal(slashes(realByRust.path.replace(rust.data, '')), slashes(realByGo.path.replace(go.data, '')), 'the same real path');
+  assert.equal(realByRust.by, process.platform === 'win32' && !OFF ? null : 'rust');
   // and off again
   for (const server of [go, rust]) set(server, 'UPDATE player SET report_real_path = 0 WHERE client = ?');
   assert.deepEqual(await song(rust), madeUpByRust);
+
+  // a transcoding set for the player: Navidrome's songs then say what they would be turned into, and the Rust server
+  // leaves them to it. Without Navidrome the answers are as if none were set (docs/navidrome-retirement.md, 3.5): it is for
+  // playing only, and a device whose every read failed would show an empty library
+  const reads = async server => {
+    const api = new Subsonic(server.url, { u: listener.username, password: apiSecret(listener) }, { client });
+    const out = [];
+    for (const [method, params] of [['getSong', { id }], ['getAlbum', { id: go.manifest.ids['album.normal'] }], ['search3', { query: 'light' }], ['getPlayQueue', {}]]) {
+      const res = await api.fetch(method, params);
+      // (an artist's roles come in another order every time from Go)
+      out.push([method, nameless(await res.text()).replace(/"roles":\[[^\]]*\]/g, '')]);
+    }
+    return out;
+  };
+  const [plainByGo, plainByRust] = [await reads(go), await reads(rust)];
+  assert.deepEqual(plainByRust, plainByGo);
+  for (const server of [go, rust]) set(server, "UPDATE player SET transcoding_id = (SELECT id FROM transcoding ORDER BY name LIMIT 1) WHERE client = ?");
+  const transcodedByGo = await reads(go);
+  assert.ok(transcodedByGo.every(([, text], i) => text !== plainByGo[i][1] && text.includes('transcodedSuffix')), 'Navidrome names the format');
+  assert.deepEqual(await reads(rust), OFF ? plainByGo : transcodedByGo);
 });
 
 test('a client cannot name itself a user', { timeout: 600_000 }, async t => {
@@ -364,8 +392,18 @@ test('Sonus Connect version 2: the session is kept across a restart, in tables o
   const insert = (text, at, added) => text.slice(0, at) + added + text.slice(at);
   const lastJson = t => insert(t, t.lastIndexOf(']}}'), ',{"name":"sonusAdmin","versions":[1]},{"name":"sonusSmartPlaylists","versions":[1]}'); // the list ends the answer
   const END = '</openSubsonicExtensions>';
+  // without Navidrome the list is the server's own, the same in each format
+  if (OFF) for (const format of ['f=json', 'f=jsonp&callback=cb', 'f=xml']) {
+    const body = Buffer.from(await (await fetch(`${rust.url}/rest/getOpenSubsonicExtensions.view?${format}`)).arrayBuffer()), text = body.toString();
+    const envelope = envelopeOf(format === 'f=json' ? { json: JSON.parse(text) } : { body });
+    assert.deepEqual([envelope?.status, envelope?.type, `f=${envelope?.format}`], ['ok', 'sonus', format.split('&')[0]], text);
+    const listed = format === 'f=xml'
+      ? [...text.matchAll(/<openSubsonicExtensions name="(\w+)">(.*?)<\/openSubsonicExtensions>/g)].map(([, name, versions]) => [name, [...versions.matchAll(/<versions>(\d+)<\/versions>/g)].map(v => Number(v[1]))])
+      : JSON.parse(text.replace(/^cb\((.*)\)$/s, '$1'))['subsonic-response'].openSubsonicExtensions.map(e => [e.name, e.versions]);
+    assert.deepEqual(Object.fromEntries(listed), EXTENSIONS, format);
+  }
   const lastXml = t => insert(t, t.lastIndexOf(END) + END.length, ['sonusAdmin', 'sonusSmartPlaylists'].map(name => `<openSubsonicExtensions name="${name}"><versions>1</versions></openSubsonicExtensions>`).join(''));
-  for (const [format, version1, both, admin] of [
+  for (const [format, version1, both, admin] of OFF ? [] : [
     ['f=json', '{"name":"sonusConnect","versions":[1]}', '{"name":"sonusConnect","versions":[1,2]}', lastJson],
     ['f=jsonp&callback=cb', '{"name":"sonusConnect","versions":[1]}', '{"name":"sonusConnect","versions":[1,2]}', lastJson],
     ['f=xml', '<openSubsonicExtensions name="sonusConnect"><versions>1</versions></openSubsonicExtensions>', '<openSubsonicExtensions name="sonusConnect"><versions>1</versions><versions>2</versions></openSubsonicExtensions>', lastXml],

@@ -37,8 +37,8 @@ function otherUser() {
   return as(key, { password: u.appPassword ?? u.password, client: CLIENT });
 }
 
-test('Connect 2: sonusConnect lists versions 1 and 2', { skip: await skip() }, async () => {
-  assert.deepEqual(await extensionVersions('sonusConnect'), [1, 2]);
+test('Connect 2: sonusConnect lists the versions the server speaks (1 is Navidrome’s)', { skip: await skip() }, async () => {
+  assert.deepEqual(await extensionVersions('sonusConnect'), manifest.server?.extensionVersions?.sonusConnect ?? [1, 2]);
 });
 
 test('Connect 2: hello is answered with everything a device shows; playing a context fills in the song', { skip: await skip() }, async () => {

@@ -497,20 +497,32 @@ pub fn check_before_scan(conn: &Connection, cfg: &ScannerConfig) -> Result<(), S
 /// stored with `library.last_scan_at` must be the one this process's timezone gives for that moment (daylight saving
 /// time included).
 pub(crate) fn check_timezone(conn: &Connection) -> Result<(), String> {
+    match other_timezone(conn)? {
+        None => Ok(()),
+        Some(OtherTimezone { time, written, here }) => Err(format!(
+            "Go wrote its last scan time ({time}) at UTC{written}, but this process's timezone gives UTC{here} for that moment: times written \
+             here would not compare as Go compares them (as text). Run with the timezone Go runs with (TZ)"
+        )),
+    }
+}
+
+/// The last scan's time was not written in this process's time zone.
+pub(crate) struct OtherTimezone {
+    /// As it is stored.
+    pub time: String,
+    pub written: chrono::FixedOffset,
+    /// This process's, at that moment.
+    pub here: chrono::FixedOffset,
+}
+
+pub(crate) fn other_timezone(conn: &Connection) -> Result<Option<OtherTimezone>, String> {
     use chrono::{Offset, TimeZone};
     let stored: Option<String> = conn.query_row("SELECT last_scan_at FROM library", [], |r| r.get(0)).optional().map_err(sql("read the library"))?.flatten();
     let stored = StoredTime::new(stored.unwrap_or_default());
-    let Some(at) = stored.at.filter(|_| !stored.is_zero()) else { return Ok(()) };
+    let Some(at) = stored.at.filter(|_| !stored.is_zero()) else { return Ok(None) };
     let written = super::gorow::stored_offset(&stored.text);
     let here = Local.offset_from_utc_datetime(&at.naive_utc()).fix();
-    if written != here {
-        return Err(format!(
-            "Go wrote its last scan time ({}) at UTC{written}, but this process's timezone gives UTC{here} for that moment: times written \
-             here would not compare as Go compares them (as text). Run with the timezone Go runs with (TZ)",
-            stored.text
-        ));
-    }
-    Ok(())
+    Ok((written != here).then(|| OtherTimezone { time: stored.text.to_string(), written, here }))
 }
 
 // ------------------------------------------------------------------------------------------------- phase 1

@@ -1,7 +1,8 @@
 //! The Subsonic answers the gateway gives itself (sign-in errors, `tokenInfo`), written as Navidrome writes them: the
 //! same envelope (taken from Navidrome itself at start, so `serverVersion` is its own), in the format the request
 //! asks for (`f=json`, `f=jsonp` with `callback`, else XML), byte for byte as Go's encoders make them, with HTTP 200
-//! and the headers Navidrome's middlewares add to every answer.
+//! and the headers Navidrome's middlewares add to every answer. Where there is no Navidrome (`SONUS_NAVIDROME=off`) the
+//! envelope is this server's own, and so are the answers those middlewares gave by themselves (a CORS preflight, a 404).
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -10,7 +11,7 @@ use hyper::{Response, StatusCode};
 
 use crate::gateway::Body;
 
-/// What every Subsonic answer starts with: Navidrome's, read from its `getOpenSubsonicExtensions`.
+/// What every Subsonic answer starts with: Navidrome's, read from an answer of its own, or this server's (`own`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Envelope {
     pub version: String,
@@ -20,6 +21,12 @@ pub struct Envelope {
 }
 
 impl Envelope {
+    /// This server's own, where there is no Navidrome: the API version the frozen Navidrome names (`subsonic.Version`), and
+    /// this server's name and version, which clients show as "Sonus 0.1.0 (abc1234)".
+    pub fn own() -> Envelope {
+        Envelope { version: "1.16.1".into(), kind: "sonus".into(), server_version: crate::version(), open_subsonic: true }
+    }
+
     /// From a JSON Subsonic answer of Navidrome's.
     pub fn from_json(body: &[u8]) -> Option<Envelope> {
         let json: serde_json::Value = serde_json::from_slice(body).ok()?;
@@ -88,7 +95,8 @@ pub fn render(envelope: &Envelope, format: &Format, payload: &Payload) -> (&'sta
 }
 
 /// A successful answer with one member, in the format asked for: `json` is the member as Go's `encoding/json` writes
-/// it (`"scanStatus":{…}`, `json_string` for its texts), `xml` its element (`xml_text` for its attributes).
+/// it (`"scanStatus":{…}`, `json_string` for its texts), `xml` its element (`xml_text` for its attributes). Both empty: no
+/// member (`ping`).
 pub fn render_member(envelope: &Envelope, format: &Format, json: &str, xml: &str) -> (&'static str, Vec<u8>) {
     let json_answer = || {
         let mut out = String::with_capacity(256 + json.len());
@@ -101,8 +109,10 @@ pub fn render_member(envelope: &Envelope, format: &Format, json: &str, xml: &str
         if envelope.open_subsonic {
             out.push_str(",\"openSubsonic\":true");
         }
-        out.push(',');
-        out.push_str(json);
+        if !json.is_empty() {
+            out.push(',');
+            out.push_str(json);
+        }
         out.push_str("}}");
         out
     };
@@ -266,10 +276,72 @@ pub fn navidrome_headers(h: &mut HeaderMap, request: &HeaderMap, frame_options: 
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
         h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("X-Content-Duration, X-Total-Count, X-Nd-Authorization"));
     }
+    security_headers(h, frame_options);
+}
+
+/// Navidrome's security headers (`secureMiddleware`).
+fn security_headers(h: &mut HeaderMap, frame_options: &HeaderValue) {
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::X_FRAME_OPTIONS, frame_options.clone());
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
     h.insert("permissions-policy", HeaderValue::from_static("autoplay=(), camera=(), microphone=(), usb=()"));
+}
+
+/// An answer that is no Subsonic one (a 404, `/ping`), with the same headers.
+pub fn plain(status: StatusCode, content_type: &'static str, text: &'static str, request: &HeaderMap, frame_options: &HeaderValue) -> Response<Body> {
+    let mut r = response(content_type, text.into(), request, frame_options);
+    *r.status_mut() = status;
+    r
+}
+
+/// A CORS preflight's answer, as Navidrome's CORS middleware gives it (`corsHandler`, go-chi/cors): any origin, the method
+/// asked for when it is one the API takes, whatever headers are asked for, never credentials.
+pub fn preflight(request: &HeaderMap, frame_options: &HeaderValue) -> Response<Body> {
+    const METHODS: [&str; 7] = ["HEAD", "GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+    let mut r = Response::new(Full::new(Bytes::new()).map_err(|never| match never {}).boxed());
+    let h = r.headers_mut();
+    security_headers(h, frame_options);
+    for name in ["Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers"] {
+        h.append(header::VARY, HeaderValue::from_static(name));
+    }
+    let asked = |name: header::HeaderName| request.get(name).map(HeaderValue::as_bytes).unwrap_or_default();
+    let method = asked(header::ACCESS_CONTROL_REQUEST_METHOD);
+    // a method it does not take: no permission, and 200 all the same
+    let Some(method) = METHODS.into_iter().find(|m| m.as_bytes().eq_ignore_ascii_case(method)) else { return r };
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(method));
+    let names = header_names(asked(header::ACCESS_CONTROL_REQUEST_HEADERS));
+    if let Some(names) = Some(names.join(", ")).filter(|names| !names.is_empty()).and_then(|names| HeaderValue::from_str(&names).ok()) {
+        h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, names);
+    }
+    r
+}
+
+/// go-chi/cors's `parseHeaderList`: the names in a list, each as Go writes a header's name (`X-Nd-Authorization`), anything
+/// that is not part of a name left out.
+fn header_names(list: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut name = String::new();
+    let mut capital = true;
+    for b in list {
+        match b {
+            b if b.is_ascii_alphabetic() => name.push(if capital { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() } as char),
+            b'-' | b'_' | b'.' | b'0'..=b'9' => name.push(*b as char),
+            _ => {}
+        }
+        if matches!(b, b' ' | b',') {
+            if !name.is_empty() {
+                names.push(std::mem::take(&mut name));
+                capital = true;
+            }
+        } else {
+            capital = *b == b'-';
+        }
+    }
+    if !name.is_empty() {
+        names.push(name);
+    }
+    names
 }
 
 #[cfg(test)]
@@ -361,6 +433,40 @@ mod tests {
         assert_eq!(Envelope::from_json(body), Some(envelope()));
         assert_eq!(Envelope::from_json(b"<html>"), None);
         assert_eq!(Envelope::from_json(br#"{"subsonic-response":{"status":"ok"}}"#), None);
+    }
+
+    #[test]
+    fn this_servers_own_envelope_names_it() {
+        let own = Envelope::own();
+        assert_eq!((own.version.as_str(), own.kind.as_str(), own.open_subsonic), ("1.16.1", "sonus", true));
+        assert_eq!(own.server_version, crate::version());
+        let (_, body) = render(&own, &Format::Json, &Payload::TokenInfo { username: "listener" });
+        assert_eq!(Envelope::from_json(&body), Some(own));
+    }
+
+    #[test]
+    fn a_preflight_is_answered_as_go_chi_cors_answers_it() {
+        let deny = HeaderValue::from_static("DENY");
+        let answer = |method: &'static str, headers: &'static str| {
+            let mut request = HeaderMap::new();
+            request.insert(header::ORIGIN, HeaderValue::from_static("https://app.example"));
+            request.insert(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static(method));
+            if !headers.is_empty() {
+                request.insert(header::ACCESS_CONTROL_REQUEST_HEADERS, HeaderValue::from_static(headers));
+            }
+            let r = preflight(&request, &deny);
+            assert_eq!(r.status(), 200);
+            assert_eq!((&r.headers()["x-frame-options"], &r.headers()["x-content-type-options"]), (&deny, &HeaderValue::from_static("nosniff")));
+            let vary: Vec<_> = r.headers().get_all("vary").iter().collect();
+            assert_eq!(vary, ["Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers"]);
+            assert!(!r.headers().contains_key("access-control-expose-headers") && !r.headers().contains_key("access-control-allow-credentials"));
+            let get = |name: &str| r.headers().get(name).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+            (get("access-control-allow-origin"), get("access-control-allow-methods"), get("access-control-allow-headers"))
+        };
+        let s = String::from;
+        assert_eq!(answer("GET", ""), (s("*"), s("GET"), s("")));
+        assert_eq!(answer("delete", "x-nd-authorization, content-type,x_odd.1"), (s("*"), s("DELETE"), s("X-Nd-Authorization, Content-Type, X_odd.1")));
+        assert_eq!(answer("TRACE", "x-custom"), (s(""), s(""), s("")), "not a method the API takes");
     }
 
     #[test]

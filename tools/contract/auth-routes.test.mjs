@@ -4,6 +4,9 @@
 // same requests, and compares what comes back step by step.
 //
 //   node --test tools/contract/auth-routes.test.mjs      (tools/fixtures/build.mjs first)
+//
+// With SONUS_TEST_NAVIDROME_OFF=1 the Rust server runs without Navidrome (lib/off.mjs), on a database it made itself where
+// there was none; what these tests ask of Navidrome's own API is then asked of /sonus/v1.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { webJson } from './lib/web.mjs';
@@ -11,8 +14,24 @@ import { totp } from './lib/totp.mjs';
 import { Subsonic } from './lib/subsonic.mjs';
 import { serveGolden } from '../fixtures/serve.mjs';
 import { startGatewayOnGolden } from './diff.mjs';
+import { besideNavidrome, withoutNavidrome } from './lib/off.mjs';
 
 const sleep = ms => new Promise(done => setTimeout(done, ms));
+const OFF = withoutNavidrome();
+
+/** The signed-in user with the number of their libraries, and their password changed: by Navidrome's own API, or by /sonus/v1. */
+const native = {
+  me: (base, id, token) => webJson(base, `/api/user/${id}`, { token }),
+  // (Navidrome's API takes the whole user, as its interface sends it)
+  change: (base, me, token, from, to) => webJson(base, `/api/user/${me.id}`, { method: 'PUT', token, body: { ...me, currentPassword: from, password: to, changePassword: true } }),
+};
+const management = {
+  async me(base, id, token) {
+    const [me, library] = [await webJson(base, '/sonus/v1/me', { token }), await webJson(base, '/sonus/v1/library', { token })];
+    return { status: me.status, json: { ...me.json, libraries: library.json?.id ? [library.json] : [] } };
+  },
+  change: (base, me, token, from, to) => webJson(base, '/sonus/v1/me/password', { method: 'PUT', token, body: { currentPassword: from, newPassword: to } }),
+};
 
 /** Both servers with the same settings over the golden ones; stopped when the test ends. */
 async function both(t, env, { empty = false } = {}) {
@@ -39,7 +58,8 @@ const shape = r => [r.status, Object.keys(r.json ?? {}).sort().join(',')];
 test('a new server: the first admin is made once, and both servers read what the other wrote', { timeout: 600_000 }, async t => {
   const servers = await both(t, { ND_SONUS_TWOFACTOR: 'off' }, { empty: true });
   const admin = { username: 'first admin', password: 'correct horse battery staple 电池' };
-  const seen = await same(servers, async base => {
+  const seen = await same(servers, async (base, who) => {
+    const api = who === 'Rust' && OFF ? management : native;
     const log = [];
     log.push(['createAdmin with a body that is not JSON', (await fetch(`${base}/auth/createAdmin`, { method: 'POST', body: 'x' })).status]);
     const made = await post(base, '/createAdmin', admin);
@@ -52,17 +72,14 @@ test('a new server: the first admin is made once, and both servers read what the
     log.push(['in any case of the name', (await post(base, '/login', { ...admin, username: admin.username.toUpperCase() })).status]);
 
     // Navidrome's own API takes the session, and lists the one user with every library
-    const me = await webJson(base, `/api/user/${made.json.id}`, { token: session });
+    const me = await api.me(base, made.json.id, session);
     log.push(['the native API with the session', me.status, me.json.userName, me.json.isAdmin, me.json.libraries?.length]);
     const sub = new Subsonic(base, { u: admin.username, password: admin.password }, { client: 'sonus-auth-test' });
     log.push(['the Subsonic API with the password', (await sub.call('ping')).body.status]);
 
     // A password change through Navidrome's own API: Navidrome checks the current password (so it opened what was
     // sealed at createAdmin), seals the new one, and revokes the sessions made before.
-    const changed = await webJson(base, `/api/user/${made.json.id}`, {
-      method: 'PUT', token: session,
-      body: { ...me.json, currentPassword: admin.password, password: 'a new password', changePassword: true },
-    });
+    const changed = await api.change(base, me.json, session, admin.password, 'a new password');
     log.push(['changing the password through the native API', changed.status]);
     log.push(['the session from before', (await get(base, '/2fa', session)).status]);
     log.push(['the old password', (await post(base, '/login', admin)).status]);
@@ -218,7 +235,7 @@ test('the sign-in routes are rate-limited per address the same way', { timeout: 
 test('request bodies are bounded the same way: 8 KB under /auth, 4 MiB to the native API', { timeout: 600_000 }, async t => {
   const servers = await both(t, { ND_SONUS_TWOFACTOR: 'off' });
   const { listener } = servers.users;
-  const seen = await same(servers, async base => {
+  const seen = await same(servers, async (base, who) => {
     const session = (await post(base, '/login', creds(listener))).json.token;
     // A server that refuses a body answers before it has read it, and may close the connection while the client is
     // still sending its megabytes: the client then sees a reset instead of the answer, depending on timing alone (the
@@ -235,9 +252,17 @@ test('request bodies are bounded the same way: 8 KB under /auth, 4 MiB to the na
         }
       }
     };
-    return [
+    const signIns = [
       ['/auth: a sign-in within 8 KB', (await post(base, '/login', { ...creds(listener), padding: 'x'.repeat(7000) })).status],
       ['/auth: a sign-in over 8 KB', (await post(base, '/login', { ...creds(listener), padding: 'x'.repeat(8200) })).status],
+    ];
+    if (OFF) {
+      // Navidrome's API is gone: 404 whatever is sent there, and the client gets to read it
+      if (who === 'Rust') assert.equal((await send('/api/playlist', (4 << 20) + 1))[0], 404);
+      return signIns;
+    }
+    return [
+      ...signIns,
       ['/api: a body over 4 MiB', await send('/api/playlist', (4 << 20) + 1)],
       ['/api: a body of 4 MiB is read (and is no playlist)', (await send('/api/playlist', 4 << 20))[0] !== 413],
       ['/api: an upload is not bounded here', (await send('/api/playlist/none/image', (4 << 20) + 1, 'multipart/form-data; boundary=x'))[0] !== 413],
@@ -246,13 +271,14 @@ test('request bodies are bounded the same way: 8 KB under /auth, 4 MiB to the na
   assert.deepEqual(seen, [
     ['/auth: a sign-in within 8 KB', 200],
     ['/auth: a sign-in over 8 KB', 422],
+  ].concat(OFF ? [] : [
     ['/api: a body over 4 MiB', [413, 'Request body must not be larger than 4194304 bytes\n']],
     ['/api: a body of 4 MiB is read (and is no playlist)', true],
     ['/api: an upload is not bounded here', true],
-  ]);
+  ]));
 });
 
-test('sign-ins that wait for approval are the Rust server’s own: Navidrome never hears of them', { timeout: 600_000 }, async t => {
+test('sign-ins that wait for approval are the Rust server’s own: Navidrome never hears of them', { timeout: 600_000, skip: besideNavidrome('what reaches it is read in its log') }, async t => {
   // at debug level Navidrome logs every request it gets
   const rust = await startGatewayOnGolden({ env: { ND_LOGLEVEL: 'debug', ND_SONUS_TWOFACTOR: 'off' } });
   t.after(() => rust.stop());

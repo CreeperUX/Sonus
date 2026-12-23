@@ -6,8 +6,8 @@
 //! song's row, where the scanner put what the file's tags hold. A source that has none, or cannot be read, is passed over.
 //!
 //! Files are read as LRC (`.lrc`, `.elrc` and any suffix without a format of its own; without times it is plain text) or
-//! SubRip (`.srt`). `.ttml` and `.yaml` files stay Navidrome's while it runs, and will not be read after it
-//! (`docs/navidrome-retirement.md`, 3.4).
+//! SubRip (`.srt`). `.ttml` and `.yaml` files stay Navidrome's while it runs; without it they are passed over (`sources`,
+//! `docs/navidrome-retirement.md` 3.4).
 
 use std::io::Read;
 use std::path::Path;
@@ -16,6 +16,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use rusqlite::types::Value;
 
+use crate::config::LibraryOptions;
 use crate::scanner::lyrics as lrc;
 use crate::scanner::playlists::utf8_reader;
 use crate::scanner::text::unescape;
@@ -110,6 +111,19 @@ enum Found {
     Navidromes(&'static str),
 }
 
+/// The kinds of lyrics files only Navidrome reads.
+const THEIRS: [&str; 3] = [".ttml", ".yaml", ".yml"];
+
+/// Where lyrics are looked for, in order (`LyricsPriority`). Without Navidrome what only it has is left out, and `find`
+/// finds nothing of its.
+fn sources(options: &LibraryOptions) -> String {
+    let ours = |source: &&str| {
+        let source = source.trim();
+        source.eq_ignore_ascii_case("embedded") || (source.starts_with('.') && !THEIRS.iter().any(|theirs| source.eq_ignore_ascii_case(theirs)))
+    };
+    if options.alone { options.lyrics_priority.split(',').filter(ours).collect::<Vec<_>>().join(",") } else { options.lyrics_priority.clone() }
+}
+
 /// The most a lyrics file may be; a longer one is passed over (Navidrome reads any).
 const MAX_FILE: u64 = 1 << 20;
 
@@ -147,7 +161,7 @@ fn find(songs: &[Song], priority: &str, read: &dyn Fn(&Path) -> Option<Vec<u8>>)
                 continue;
             }
             let Some(bytes) = read(&Path::new(&song.library_path).join(&beside)) else { continue };
-            if [".ttml", ".yaml", ".yml"].iter().any(|theirs| pattern.eq_ignore_ascii_case(theirs)) {
+            if THEIRS.iter().any(|theirs| pattern.eq_ignore_ascii_case(theirs)) {
                 return Found::Navidromes("a lyrics file in a format only Navidrome reads (.ttml, .yaml)");
             }
             if let Some(lyrics) = parse_file(pattern, &bytes) {
@@ -223,19 +237,20 @@ pub fn get_lyrics_by_song_id(scope: &Scope) -> Result<Reply, QueryError> {
         Ok(None) => return Ok(Reply::error(MISSING_PARAMETER, "missing parameter: 'id'")),
         Err(reply) => return Ok(reply),
     };
-    // `enhanced` adds the other kinds of lyrics, word timings and who sings: not something Sonus clients ask for
+    // `enhanced` adds the other kinds of lyrics, word timings and who sings: not something Sonus clients ask for (without
+    // Navidrome: the plain answer)
     let enhanced = std::str::from_utf8(params.get("enhanced")).map(|v| ["true", "on", "1"].contains(&v.to_lowercase().as_str())).unwrap_or(true);
-    if enhanced {
-        return Ok(Reply::Navidrome("enhanced lyrics, which Sonus clients do not ask for"));
+    if let Some(left) = scope.leave_if(enhanced, "enhanced lyrics, which Sonus clients do not ask for") {
+        return Ok(left);
     }
     let list = ListOptions { filter: Some(Cond::eq("media_file.id", Value::Text(id.to_string()))), ..ListOptions::default() };
     let songs = query::songs(scope.conn, scope.viewer, scope.options, &list)?;
     // Navidrome's own words for a song that is not there, here: the repository's error as the handler passes it on
     let Some(song) = songs.first() else { return Ok(Reply::error(NOT_FOUND, "data not found")) };
-    let lyrics = match find(std::slice::from_ref(song), &scope.options.lyrics_priority, &read_file) {
+    let lyrics = match find(std::slice::from_ref(song), &sources(scope.options), &read_file) {
         Found::Lyrics(lyrics) => lyrics,
         Found::None => Vec::new(),
-        Found::Navidromes(why) => return Ok(Reply::Navidrome(why)),
+        Found::Navidromes(why) => return Ok(Reply::left(why, Reply::error(NOT_FOUND, "data not found"))),
     };
     let mut j = Json::new();
     j.key("lyricsList");
@@ -283,10 +298,10 @@ pub fn get_lyrics(scope: &Scope) -> Result<Reply, QueryError> {
     let order = query::build_sort_order(Table::MediaFile, "lyrics, updated_at", "desc", scope.options);
     let songs =
         query::songs(scope.conn, scope.viewer, scope.options, &ListOptions { filter: Some(filter), order_by: Some(order), max: CANDIDATES, offset: 0 })?;
-    let lyrics = match find(&songs, &scope.options.lyrics_priority, &read_file) {
+    let lyrics = match find(&songs, &sources(scope.options), &read_file) {
         Found::Lyrics(lyrics) => lyrics,
         Found::None => Vec::new(),
-        Found::Navidromes(why) => return Ok(Reply::Navidrome(why)),
+        Found::Navidromes(why) => return Ok(Reply::left(why, Reply::error(NOT_FOUND, "data not found"))),
     };
     let mut j = Json::new();
     j.key("lyrics");
@@ -375,6 +390,11 @@ mod tests {
         assert!(matches!(find(&s, PRIORITY, &|_| Some(b"<tt/>".to_vec())), Found::Navidromes(_)));
         assert!(matches!(find(&s, "lrclib,embedded", &nothing_there), Found::Navidromes(_)));
         assert_eq!(find(&[song("../b.mp3", "")], ".txt", &|_| panic!("not opened")), Found::None);
+        // without Navidrome those are passed over
+        let mut options = LibraryOptions { lyrics_priority: format!("lrclib,{PRIORITY}"), ..LibraryOptions::default() };
+        assert_eq!(sources(&options), options.lyrics_priority);
+        options.alone = true;
+        assert_eq!(sources(&options), ".elrc,.lrc,.srt,.txt,embedded");
         assert_eq!(extension("a.b/c"), "");
         assert_eq!(extension("a/b.tar.gz"), ".gz");
     }

@@ -13,7 +13,7 @@ use crate::subsonic::respond::{AUTHORIZATION_FAIL, GENERIC, MISSING_PARAMETER};
 
 use super::json::Json;
 use super::query::{self, Cond, ListOptions, QueryError, Table, not_missing};
-use super::{NOT_FOUND, Reply, Scope, artistinfo, entities, lists, lyrics, media, playing, seeded_order, similar, writes};
+use super::{NOT_FOUND, Reply, Scope, artistinfo, entities, lists, lyrics, media, playing, seeded_order, similar, unsupported, writes};
 
 /// The answer of one of `super::METHODS`.
 pub fn answer(method: &str, scope: &Scope) -> Result<Reply, QueryError> {
@@ -46,18 +46,24 @@ pub fn answer(method: &str, scope: &Scope) -> Result<Reply, QueryError> {
         "reportPlayback" => playing::report_playback(scope, scope.now_playing, scope.client_id),
         "getSonusRenditions" => crate::renditions::api::get_renditions(scope),
         "getSonusLibraryHealth" => crate::renditions::api::get_health(scope),
-        _ => Ok(Reply::Navidrome("not a method answered here")),
+        _ => Ok(Reply::left("not a method answered here", Reply::error(GENERIC, unsupported(method)))),
     }
 }
 
 /// A parameter Navidrome reads as a string (`req.Params.String`): its first value, None when empty or missing.
-/// Err: bytes that are not text, which Go passes on as they are; such a request is Navidrome's.
+/// Err: bytes that are not text (`not_text`).
 pub(super) fn string<'a>(params: &'a Params, name: &str) -> Result<Option<&'a str>, Reply> {
     let value = params.get(name);
     if value.is_empty() {
         return Ok(None);
     }
-    std::str::from_utf8(value).map(Some).map_err(|_| Reply::Navidrome("a parameter that is not text"))
+    std::str::from_utf8(value).map(Some).map_err(|_| not_text(name))
+}
+
+/// A parameter that is not text. Go passes its bytes on as they are; without Navidrome it is refused: no client sends one, and
+/// what is written would not be what was meant.
+pub(super) fn not_text(name: &str) -> Reply {
+    Reply::left("a parameter that is not text", Reply::error(GENERIC, format!("invalid parameter '{name}': not text")))
 }
 
 /// `req.Params.String` where the parameter is needed: error 10 in Navidrome's words without it.
@@ -131,8 +137,8 @@ fn get_song(scope: &Scope) -> Result<Reply, QueryError> {
     let list = ListOptions { filter: Some(Cond::eq("media_file.id", Value::Text(id.to_string()))), ..ListOptions::default() };
     let songs = query::songs(scope.conn, scope.viewer, scope.options, &list)?;
     let Some(song) = songs.first() else { return Ok(Reply::error(NOT_FOUND, "Song not found")) };
-    if !entities::songs_are_answerable(&songs[..1]) {
-        return Ok(Reply::Navidrome("a song whose content type Go takes from the system"));
+    if let Some(left) = scope.leave_if(!entities::songs_are_answerable(&songs[..1]), "a song whose content type Go takes from the system") {
+        return Ok(left);
     }
     let mut j = Json::new();
     j.key("song");
@@ -160,8 +166,8 @@ fn get_album(scope: &Scope) -> Result<Reply, QueryError> {
     let albums = query::albums(scope.conn, scope.viewer, scope.options, &list)?;
     let Some(album) = albums.first() else { return Ok(Reply::error(NOT_FOUND, "Album not found")) };
     let songs = songs_by_album(scope, id)?;
-    if !entities::songs_are_answerable(&songs) {
-        return Ok(Reply::Navidrome("a song whose content type Go takes from the system"));
+    if let Some(left) = scope.leave_if(!entities::songs_are_answerable(&songs), "a song whose content type Go takes from the system") {
+        return Ok(left);
     }
     let mut j = Json::new();
     j.key("album");
@@ -226,8 +232,8 @@ fn get_album_list2(scope: &Scope) -> Result<Reply, QueryError> {
         Ok(list) => list,
         Err(reply) => return Ok(reply),
     };
-    if params.names("musicFolderId") {
-        return Ok(Reply::Navidrome("musicFolderId, which Sonus clients do not send"));
+    if let Some(left) = scope.leave_if(params.names("musicFolderId"), "musicFolderId, which Sonus clients do not send") {
+        return Ok(left);
     }
     // filter.ApplyLibraryFilter with the user's libraries
     let filter = match scope.viewer.music_folders() {
@@ -237,7 +243,7 @@ fn get_album_list2(scope: &Scope) -> Result<Reply, QueryError> {
     let offset = int_or(params, "offset", 0);
     let max = int_or(params, "size", 10).min(500);
     if offset > 0 && max <= 0 {
-        return Ok(Reply::Navidrome("an offset without a size, which Navidrome's query cannot have"));
+        return Ok(Reply::left("an offset without a size, which Navidrome's query cannot have", Reply::error(GENERIC, "internal error")));
     }
     let albums = match list.sort {
         Some((sort, order)) => {

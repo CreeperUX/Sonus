@@ -1,7 +1,7 @@
 //! Navidrome's database, shared with Navidrome while it still runs. Until Navidrome is retired the schema is its
 //! own (`docs/server-roadmap.md`, principle 3): frozen at goose version 20260922230428 plus the fork's `sonus_*`
 //! tables. This server checks that at start and refuses to run on anything else; it never creates, alters or drops
-//! Navidrome's tables, and never runs VACUUM.
+//! Navidrome's tables (without Navidrome `alone` and `schema` do, before anything is served), and never runs VACUUM.
 //!
 //! Every connection is set up as Navidrome's are (WAL, a 15 s busy timeout, foreign keys on, synchronous NORMAL).
 //! Reads run in autocommit; every write is one short `BEGIN IMMEDIATE` transaction, so it waits for the write lock
@@ -28,7 +28,21 @@ const IDLE_CONNECTIONS: usize = 4;
 
 pub struct Db {
     path: PathBuf,
-    idle: Mutex<Vec<Connection>>,
+    idle: Mutex<Idle>,
+}
+
+/// The connections nobody uses now.
+#[derive(Default)]
+struct Idle {
+    connections: Vec<Connection>,
+    /// Raised by `renew`: a connection made under another one is not kept.
+    generation: u64,
+}
+
+/// A connection in use.
+struct Taken {
+    conn: Connection,
+    generation: u64,
 }
 
 #[derive(Debug)]
@@ -56,9 +70,9 @@ impl From<rusqlite::Error> for DbError {
 impl Db {
     /// Opens the database file, which must exist (Navidrome makes it). Blocking.
     pub fn open(path: &Path) -> Result<Arc<Db>, String> {
-        let db = Db { path: path.to_owned(), idle: Mutex::new(Vec::new()) };
-        let conn = db.connect().map_err(|e| format!("cannot open Navidrome's database {}: {e}", path.display()))?;
-        db.put_back(conn);
+        let db = Db { path: path.to_owned(), idle: Mutex::default() };
+        let taken = db.take().map_err(|e| format!("cannot open Navidrome's database {}: {e}", path.display()))?;
+        db.put_back(taken);
         Ok(Arc::new(db))
     }
 
@@ -78,56 +92,76 @@ impl Db {
         Ok(conn)
     }
 
-    fn take(&self) -> rusqlite::Result<Connection> {
-        match self.idle.lock().expect("the connection pool's lock").pop() {
-            Some(conn) => Ok(conn),
-            None => self.connect(),
+    fn take(&self) -> rusqlite::Result<Taken> {
+        let (idle, generation) = {
+            let mut idle = self.idle.lock().expect("the connection pool's lock");
+            (idle.connections.pop(), idle.generation)
+        };
+        Ok(Taken { conn: idle.map_or_else(|| self.connect(), Ok)?, generation })
+    }
+
+    fn put_back(&self, taken: Taken) {
+        let mut idle = self.idle.lock().expect("the connection pool's lock");
+        if idle.connections.len() < IDLE_CONNECTIONS && idle.generation == taken.generation {
+            idle.connections.push(taken.conn);
         }
     }
 
-    fn put_back(&self, conn: Connection) {
-        let mut idle = self.idle.lock().expect("the connection pool's lock");
-        if idle.len() < IDLE_CONNECTIONS {
-            idle.push(conn);
-        }
+    /// Closes every connection there is, those in use once whoever has them is done: a connection reads the statistics
+    /// `ANALYZE` made (analyze.rs) only when it is opened. And when the server stops: the last one closed folds the `-wal`
+    /// file back into the database.
+    pub fn renew(&self) {
+        let old = {
+            let mut idle = self.idle.lock().expect("the connection pool's lock");
+            idle.generation += 1;
+            std::mem::take(&mut idle.connections)
+        };
+        drop(old);
+    }
+
+    /// Runs `f` on a connection of its own, which is closed after it: for work in many steps that go on for longer than an
+    /// answer should wait. Blocking.
+    pub fn apart<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T, String>) -> Result<T, String> {
+        let mut conn = self.connect().map_err(|e| format!("open {}: {e}", self.path.display()))?;
+        f(&mut conn)
     }
 
     /// Runs reads on a connection in autocommit. Blocking: see `read`.
     pub fn read_blocking<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, DbError> {
-        let conn = self.take()?;
-        let result = f(&conn);
-        self.put_back(conn);
+        let taken = self.take()?;
+        let result = f(&taken.conn);
+        self.put_back(taken);
         Ok(result?)
     }
 
     /// Runs writes in one `BEGIN IMMEDIATE` transaction, committed when `f` succeeds and rolled back when it fails.
     /// Blocking: see `write`. Keep it short: Navidrome waits for the same lock.
     pub fn write_blocking<T>(&self, f: impl FnOnce(&Transaction) -> rusqlite::Result<T>) -> Result<T, DbError> {
-        let mut conn = self.take()?;
+        let mut taken = self.take()?;
         let result = (|| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = taken.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let value = f(&tx)?;
             tx.commit()?;
             Ok(value)
         })();
-        self.put_back(conn);
+        self.put_back(taken);
         result.map_err(DbError::Sqlite)
     }
 
     /// `write_blocking`, waiting for the write lock no longer than `wait` (Navidrome's 15 s otherwise): for a write that
     /// can as well be done another time.
     pub fn write_blocking_within<T>(&self, wait: Duration, f: impl FnOnce(&Transaction) -> rusqlite::Result<T>) -> Result<T, DbError> {
-        let mut conn = self.take()?;
+        let mut taken = self.take()?;
         let result = (|| {
-            conn.busy_timeout(wait)?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            taken.conn.busy_timeout(wait)?;
+            let tx = taken.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let value = f(&tx)?;
             tx.commit()?;
             Ok(value)
         })();
         // a connection that would go on waiting so little is not kept
-        if conn.busy_timeout(BUSY_TIMEOUT).is_ok() {
-            self.put_back(conn);
+        if taken.conn.busy_timeout(BUSY_TIMEOUT).is_ok() {
+            self.put_back(taken);
         }
         result.map_err(DbError::Sqlite)
     }
@@ -135,9 +169,9 @@ impl Db {
     /// `write_blocking`, committed only when `commit` says so of what `f` returned (else rolled back): for a write
     /// whose outcome is an answer that may say nothing is to be kept.
     pub fn write_blocking_if<T>(&self, f: impl FnOnce(&Transaction) -> rusqlite::Result<T>, commit: impl FnOnce(&T) -> bool) -> Result<T, DbError> {
-        let mut conn = self.take()?;
+        let mut taken = self.take()?;
         let result = (|| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = taken.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let value = f(&tx)?;
             if commit(&value) {
                 tx.commit()?;
@@ -146,7 +180,7 @@ impl Db {
             }
             Ok(value)
         })();
-        self.put_back(conn);
+        self.put_back(taken);
         result.map_err(DbError::Sqlite)
     }
 
@@ -203,6 +237,17 @@ pub fn schema_version(conn: &Connection) -> rusqlite::Result<Option<i64>> {
 /// decision 4). The message says what to do.
 pub fn check_schema(conn: &Connection) -> Result<(), String> {
     check_tables(conn)?;
+    one_library(conn)
+}
+
+/// `check_schema` of a database whose structure this server is about to bring up to date (`alone::prepare`): all of it but
+/// whether that was done.
+pub fn check_before_changes(conn: &Connection) -> Result<(), String> {
+    known_tables(conn)?;
+    one_library(conn)
+}
+
+fn one_library(conn: &Connection) -> Result<(), String> {
     let libraries: i64 = conn.query_row("SELECT count(*) FROM library", [], |r| r.get(0)).map_err(|e| format!("cannot read Navidrome's database: {e}"))?;
     if libraries != 1 {
         return Err(format!("Navidrome's database has {libraries} libraries: the Sonus server supports exactly one"));
@@ -212,6 +257,12 @@ pub fn check_schema(conn: &Connection) -> Result<(), String> {
 
 /// Whether this is the schema the server knows: Navidrome 0.64.2's, with the fork's tables.
 pub fn check_tables(conn: &Connection) -> Result<(), String> {
+    known_tables(conn)?;
+    // changed since by a server that no longer runs Navidrome: neither this server nor its Navidrome knows it
+    crate::schema::check_current(conn)
+}
+
+fn known_tables(conn: &Connection) -> Result<(), String> {
     let sql = |e: rusqlite::Error| format!("cannot read Navidrome's database: {e}");
     match schema_version(conn).map_err(sql)? {
         Some(SCHEMA_VERSION) => {}
@@ -236,8 +287,7 @@ pub fn check_tables(conn: &Connection) -> Result<(), String> {
                     Navidrome on it once"
             .into());
     }
-    // changed since by a server that no longer runs Navidrome: neither this server nor its Navidrome knows it
-    crate::schema::check_current(conn)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -364,6 +414,21 @@ mod tests {
         })
         .unwrap();
         drop(other);
+
+        // renewed: the idle connections are closed, and so is one in use then, once it is done
+        let idle = |db: &Db| db.idle.lock().unwrap().connections.len();
+        assert_eq!(idle(&db), 1);
+        db.read_blocking(|_| {
+            db.renew();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(idle(&db), 0);
+        db.read_blocking(|_| Ok(())).unwrap();
+        assert_eq!(idle(&db), 1);
+        assert!(dir.join("navidrome.db-wal").exists());
+        db.renew();
+        assert!(!dir.join("navidrome.db-wal").exists(), "folded back by the last connection");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -6,8 +6,8 @@
 //! What Navidrome's `server/auth.go` and the fork's `sonus_twofactor.go` and `sonus_device.go` answer, this answers
 //! the same: the same JSON, the same status codes, the same session tokens (`jwt.rs`), so the web UI signs in here and
 //! goes on to use Navidrome's `/api` with the token it got. Everything under `/auth` is answered here, unknown paths
-//! too (404, 405, as Navidrome's router): nothing under it reaches Navidrome but CORS preflights, so Navidrome's own
-//! sign-in is not a second door.
+//! too (404, 405, as Navidrome's router): nothing under it reaches Navidrome but CORS preflights (answered by the
+//! gateway where there is no Navidrome), so Navidrome's own sign-in is not a second door.
 //!
 //! Three things are stricter here than in Navidrome's fork, on purpose (the security review of 2026-11-24, "weaknesses
 //! by design"): with the policy `required`, an account's first set-up takes a one-time enrolment code besides the
@@ -109,6 +109,7 @@ pub struct Auth {
     wrong_codes: Mutex<HashMap<String, WrongCodes>>,
     base_path: String,
     web_client: bool,
+    alone: bool,
     frame_options: HeaderValue,
     enable_gravatar: bool,
     auto_login: String,
@@ -129,6 +130,8 @@ pub struct Setup {
     /// Whether the web client is served here (web.rs): the browser sign-in's link goes to its approval page, else to
     /// Navidrome's interface's.
     pub web_client: bool,
+    /// There is no Navidrome (`SONUS_NAVIDROME=off`), so no page of its interface's either.
+    pub alone: bool,
     pub frame_options: String,
     pub enable_gravatar: bool,
     /// `DevAutoLoginUsername`, empty when unset.
@@ -450,6 +453,7 @@ impl Auth {
             wrong_codes: Mutex::default(),
             base_path: setup.base_path.trim_end_matches('/').to_string(),
             web_client: setup.web_client,
+            alone: setup.alone,
             frame_options: HeaderValue::from_str(&setup.frame_options).unwrap_or(HeaderValue::from_static("DENY")),
             enable_gravatar: setup.enable_gravatar,
             auto_login: setup.auto_login,
@@ -1204,6 +1208,9 @@ impl Auth {
         // Origin; this server's own web client is this site
         if sent.elsewhere {
             return from_another_site_reply();
+        }
+        if self.alone && !self.web_client {
+            return fail(StatusCode::NOT_FOUND, "This server serves no web page to approve a sign-in on");
         }
         let Some([client, device]) = sent.fields(["client", "device"]) else { return fail(StatusCode::UNPROCESSABLE_ENTITY, BAD_PAYLOAD) };
         match self.devices.start(&client, &device, &sent.address, &sent.client) {

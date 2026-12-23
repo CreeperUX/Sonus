@@ -16,14 +16,14 @@
 //! another scan began is kept for the next try.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use rusqlite::OptionalExtension;
 use tokio::sync::broadcast;
 use tracing::{debug, error, info, warn};
 
-use super::live::{self, Live};
+use super::live::{self, Live, Refusal};
 use super::watcher::{self, Handler, Seen, WatchOptions};
 use super::write::{Progress, ScanReport};
 use crate::db::Db;
@@ -57,6 +57,10 @@ struct Inner {
     stop: AtomicBool,
     /// No scan starts before this (`hold`).
     not_before: Mutex<Option<Instant>>,
+    /// Go's `scanMaintenanceMux`: held by a scan while it runs, and by work on the database that must not meet one.
+    maintenance: Mutex<()>,
+    /// Why scans are refused, as the status says it now (`Live::refusal`).
+    refused: Mutex<Option<String>>,
 }
 
 /// The scan running.
@@ -92,6 +96,8 @@ impl RustScanController {
                 warnings: AtomicU64::new(0),
                 stop: AtomicBool::new(false),
                 not_before: Mutex::new(None),
+                maintenance: Mutex::new(()),
+                refused: Mutex::new(None),
             }),
         }
     }
@@ -139,9 +145,24 @@ impl RustScanController {
         self.inner.begin(request)
     }
 
+    /// Why no scan may begin now, if there is a reason (`Live::refusal`). Blocking.
+    pub fn refusal(&self) -> Result<Option<Refusal>, ScanError> {
+        self.inner.refusal()
+    }
+
     /// Whether a scan runs now.
     pub fn scanning(&self) -> bool {
         self.inner.running.load(Ordering::Relaxed)
+    }
+
+    /// Go's `LockForMaintenance`: does `work` when no scan runs; one asked for meanwhile begins after it. None: a scan runs.
+    pub fn outside_scan<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
+        let _alone = match self.inner.maintenance.try_lock() {
+            Ok(alone) => alone,
+            Err(TryLockError::Poisoned(alone)) => alone.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        (!self.inner.running.load(Ordering::Acquire)).then(work)
     }
 }
 
@@ -203,6 +224,12 @@ impl Inner {
             .read_blocking(|conn| conn.query_row("SELECT coalesce(max(full_scan_in_progress), 0) FROM library", [], |r| r.get::<_, i64>(0)))
             .map_err(|e| ScanError::Internal(e.to_string()))?
             != 0;
+        // (a scan that runs has its own answer, below)
+        if !self.running.load(Ordering::Relaxed) {
+            if let Some(refusal) = self.refusal()? {
+                return Err(ScanError::Refused(refusal.why));
+            }
+        }
         if self.running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return Err(ScanError::AlreadyRunning);
         }
@@ -227,6 +254,8 @@ impl Inner {
     /// and only then is scan control free again (Go releases its lock after its last status), whatever happens.
     fn run(self: Arc<Self>, full: bool, targets: Vec<String>, library_id: i64) {
         let release = Release(self.clone());
+        // (waits for maintenance that began just before this scan was asked for; dropped before `release`)
+        let alone = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
         // this scan's own ticker: it stops with this scan, not with whichever runs next
         let stop_ticker = Arc::new(AtomicBool::new(false));
         let ticker = {
@@ -288,7 +317,41 @@ impl Inner {
             }
             Err(e) => warn!("the status after a scan: {e}"),
         }
+        drop(alone);
         drop(release);
+    }
+
+    /// `Live::refusal`. Whoever asked, the status says it from then on, as the last scan's error, until the reason is gone:
+    /// a folder watcher's or a signal's scan has nobody else to tell. Said once, not at every try.
+    fn refusal(&self) -> Result<Option<Refusal>, ScanError> {
+        let refusal =
+            self.db.read_blocking(|conn| Ok(self.live.refusal(conn))).map_err(|e| ScanError::Internal(e.to_string()))?.map_err(ScanError::Internal)?;
+        let why = refusal.as_ref().map(|refusal| refusal.why.clone());
+        let before = {
+            let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+            if *refused == why {
+                return Ok(refusal);
+            }
+            std::mem::replace(&mut *refused, why.clone())
+        };
+        let noted = self.db.write_blocking(|tx| match &why {
+            Some(why) => {
+                tx.execute("INSERT INTO property (id, value) VALUES ('LastScanError', ?1) ON CONFLICT(id) DO UPDATE SET value = excluded.value", [why])
+            }
+            // (not another error, of a scan since)
+            None => tx.execute("UPDATE property SET value = '' WHERE id = 'LastScanError' AND value = ?1", [&before]),
+        });
+        match &why {
+            Some(why) => error!("{why}"),
+            None => info!("the music is there again: scans may begin"),
+        }
+        if let Err(e) = noted {
+            warn!("why nothing is scanned could not be stored for the status: {e}");
+        }
+        if let Ok(status) = self.status() {
+            let _ = self.events.send(ScanEvent::Status(status));
+        }
+        Ok(refusal)
     }
 
     fn finish(&self) {
@@ -452,14 +515,14 @@ impl Handler for Hook {
         let targets = folders.iter().map(|f| crate::scan::ScanTarget { library_id: self.library_id, folder_path: f.clone() }).collect();
         match self.inner.begin(ScanRequest { kind: ScanKind::Quick, targets, requested_by: None }) {
             Ok(_) => Ok(()),
-            Err(ScanError::AlreadyRunning | ScanError::Unavailable(_)) => Err(folders),
+            Err(ScanError::AlreadyRunning | ScanError::Unavailable(_) | ScanError::Refused(_)) => Err(folders),
             // a folder that cannot be a target as it is written (a name Go's LIKE would stretch, a backslash): the
             // whole library then, whose quick scan matches no folder by name
             Err(ScanError::InvalidTarget(why)) => {
                 warn!("the folder watcher scans the whole library: {why}");
                 match self.inner.begin(ScanRequest { kind: ScanKind::Quick, targets: Vec::new(), requested_by: None }) {
                     Ok(_) => Ok(()),
-                    Err(ScanError::AlreadyRunning) => Err(folders),
+                    Err(ScanError::AlreadyRunning | ScanError::Refused(_)) => Err(folders),
                     Err(e) => {
                         warn!("the folder watcher's scan did not start: {e}");
                         Ok(())

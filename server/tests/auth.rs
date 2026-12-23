@@ -110,6 +110,7 @@ async fn world(options: Options) -> World {
         window: options.window,
         base_path: options.base_path.into(),
         web_client: options.web_client,
+        alone: false,
         frame_options: "DENY".into(),
         enable_gravatar: false,
         auto_login: options.auto_login.into(),

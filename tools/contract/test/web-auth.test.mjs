@@ -1,25 +1,27 @@
 // The web sign-in and what hangs on it (/auth): the password, two-step verification from its setup at the first sign-in
 // to recovery codes and an admin's reset, app passwords, session tokens, and the routes' own errors. The cases of
 // Navidrome's server/auth_test.go and the fork's sonus_twofactor_test.go and core/twofactor/twofactor_test.go, as a
-// client sees them. Needs a Navidrome-kind server (the web UI's routes) with two-step verification required, as the
-// golden database is served.
+// client sees them. Needs a server with a web sign-in (Navidrome, or the Rust server with or without it) and two-step
+// verification required, as the golden database is served.
 //
 // The Rust server is stricter than the frozen Navidrome on purpose (the security review of 2026-11-24): a first set-up
 // takes an enrolment code an admin made, and making an app password, allowing an app and an admin's reset each take a
 // verification code. The first sign-in's answer says which server this is (`enrolmentCodeRequired`), and the tests
 // then expect that; against Navidrome alone they expect what the fork does.
 //
-// The tests make a user of their own (through the native API, as the admin) and remove it at the end, so the manifest's
+// The tests make a user of their own (as the admin, through Navidrome's API or, without Navidrome, /sonus/v1:
+// lib/users.mjs) and remove it at the end, so the manifest's
 // users stay as the other files expect them. They run in order: each builds on the one before.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { manifest, session, BASE, CLIENT } from '../lib/context.mjs';
+import { alone, manifest, session, BASE, CLIENT } from '../lib/context.mjs';
+import { listUsers, makeUser, removeUser, usersPath } from '../lib/users.mjs';
 import { webJson, withCode } from '../lib/web.mjs';
 import { step, totp } from '../lib/totp.mjs';
 import { Subsonic } from '../lib/subsonic.mjs';
 
-const web = manifest.server?.kind === 'navidrome' && manifest.server?.twoFactor === 'required';
+const web = (manifest.server?.kind === 'navidrome' || alone) && manifest.server?.twoFactor === 'required';
 const skip = web ? false : 'the server has no web sign-in with two-step verification required';
 
 const temp = { username: `contract-${randomBytes(4).toString('hex')}`, password: `pw-${randomBytes(9).toString('hex')}` };
@@ -34,23 +36,21 @@ const nextCode = () => totp(temp.secret, step() + 1);
 before(async () => {
   if (skip) return;
   admin = await session('admin');
-  const made = await webJson(BASE, '/api/user', { method: 'POST', token: admin, body: { userName: temp.username, name: 'Contract Test', password: temp.password, isAdmin: false } });
-  assert.equal(made.status, 200, `making the test user: ${JSON.stringify(made.json)}`);
-  temp.id = made.json.id;
+  temp.id = await makeUser(BASE, admin, { username: temp.username, name: 'Contract Test', password: temp.password }, alone);
 });
 
 after(async () => {
   if (skip || !temp.id) return;
-  const gone = await webJson(BASE, `/api/user/${temp.id}`, { method: 'DELETE', token: admin });
-  assert.equal(gone.status, 200, 'removing the test user');
+  await removeUser(BASE, admin, temp.id, manifest.users.admin, alone);
 });
 
 test('a session from /auth/login opens the native API, and the token the API hands back opens /auth', { skip }, async () => {
-  // the admin's session came from /auth/login (with a code); the native API is Navidrome's
-  const res = await fetch(`${BASE}/api/user?_start=0&_end=5`, { headers: { 'X-ND-Authorization': `Bearer ${admin}` } });
+  // the admin's session came from /auth/login (with a code); the native API is Navidrome's, or without it /sonus/v1
+  assert.ok((await listUsers(BASE, admin, alone)).some(u => u.userName === temp.username));
+  const res = await fetch(`${BASE}${usersPath(alone)}`, { headers: { 'X-ND-Authorization': `Bearer ${admin}` } });
   assert.equal(res.status, 200);
-  assert.ok((await res.json()).some(u => u.userName === temp.username));
-  // Navidrome renews the token at every use
+  await res.arrayBuffer();
+  // the token is renewed at every use
   const renewed = res.headers.get('x-nd-authorization');
   assert.ok(renewed, 'a renewed token comes back (the same one when it is renewed within the second it was made)');
   assert.equal((await get('/2fa', renewed)).status, 200, 'the renewed token is a session on /auth too');
@@ -94,7 +94,7 @@ test('the first sign-in gives a setup token that opens nothing else', { skip }, 
   assert.ok(Math.abs(claims.exp - claims.iat - 900) <= 2, 'good for fifteen minutes');
 
   assert.equal((await get('/2fa', temp.setupToken)).status, 401, '/auth');
-  assert.equal((await webJson(BASE, '/api/user', { token: temp.setupToken })).status, 401, 'the native API');
+  assert.equal((await webJson(BASE, usersPath(alone), { token: temp.setupToken })).status, 401, 'the native API');
   assert.equal((await subsonic({ u: temp.username, jwt: temp.setupToken })).body.error?.code, 40, 'the Subsonic API');
   // until it is set up, the account password still signs the Subsonic API on the fork; the Rust server takes no
   // account password there where two-step verification is required, set up or not
@@ -160,8 +160,10 @@ test('setting it up: the secret and its QR code, a code from it, then recovery c
   assert.match(status.json.enabledAt, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/);
   // now the account password alone opens nothing
   assert.equal((await subsonic({ u: temp.username, p: temp.password })).body.error?.code, 40);
-  // the web UI signs its Subsonic calls with its session instead
-  assert.equal((await subsonic({ u: temp.username, jwt: temp.session })).body.status, 'ok');
+  // the web UI signs its Subsonic calls with its session instead; without Navidrome there is no such UI, and a session
+  // opens no Subsonic call (docs/navidrome-retirement.md, 4): refused as a wrong password is
+  const byToken = (await subsonic({ u: temp.username, jwt: temp.session })).body;
+  assert.deepEqual([byToken.status, byToken.error?.code], alone ? ['failed', 40] : ['ok', undefined]);
 });
 
 test('then every sign-in takes a code, each code once, or a recovery code', { skip }, async () => {

@@ -16,6 +16,8 @@
 //       --release: the Rust server's release build (for the times; a release build does not mark its answers).
 //       The music is not there unless --env ND_MUSICFOLDER=<folder> says where; --data <folder>: with that data folder's
 //       pictures. --all-here: a request the Rust server left to Navidrome is a difference.
+//   … --off (or SONUS_TEST_NAVIDROME_OFF=1): the Rust server without Navidrome (SONUS_NAVIDROME=off), on the same copy
+//       (lib/off.mjs). What it is meant to answer otherwise is then applied where a request names it, and counted.
 //   Options: --json <file> writes the full report (with the answers that differ: keep it where nothing is committed);
 //   --only <text> runs the requests whose name contains it.
 //
@@ -34,6 +36,8 @@
 //       answers itself (ANSWERED_BY_RUST) that it must leave to Navidrome all the same, and why
 //   { …, save: 'mine' }                                                          keep the playlist id each side's
 //       answer made (createPlaylist) for later requests as {{saved.mine}}; answers show it as that placeholder
+//   { …, off: 'several ranges' }                                                   without Navidrome this request meets
+//       that known difference (KNOWN_DIFFERENCES in lib/off.mjs); it is reported when it does not come up
 //   { …, waitMs: 500 }                                                            wait before sending it (for what a
 //       server finishes in the background after its answer: a resized cover written to its cache)
 // The corpus's volatile paths are left out of every comparison (serverVersion, times of the request); its unordered
@@ -55,13 +59,15 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { apiSecret, appendParams, authParams, API_VERSION } from './lib/subsonic.mjs';
 import { cargoRunArgs } from './lib/cargo.mjs';
+import { EVERYWHERE, OFF_SETTINGS, SWITCH, checkIdentities, knownDifference, withoutNavidrome } from './lib/off.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '../..');
 const SALT = 'd1ff5a17';
 const CLIENT = 'sonus-diff';
 const COMPARED_HEADERS = ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag', 'last-modified', 'cache-control',
-  'content-encoding', 'transfer-encoding', 'vary', 'x-content-type-options', 'x-content-duration', 'content-disposition'];
+  'content-encoding', 'transfer-encoding', 'vary', 'x-content-type-options', 'x-content-duration', 'content-disposition', 'location',
+  'access-control-allow-origin', 'access-control-allow-methods', 'access-control-allow-headers', 'access-control-allow-credentials'];
 // compared for JSON answers too, when either side sends them
 const COMPARED_JSON_HEADERS = ['x-total-count'];
 /** The header a debug build of the Rust server marks its own answers with (server/src/library/mod.rs). */
@@ -122,7 +128,7 @@ function signIn(auth, manifest) {
 function toFetch(base, r, manifest, saved) {
   const req = fill(r, manifest, saved);
   if (req.path) {
-    const init = { method: req.httpMethod ?? 'GET', headers: { ...(req.headers ?? {}) } };
+    const init = { method: req.httpMethod ?? 'GET', headers: { ...(req.headers ?? {}) }, redirect: 'manual' };
     if (req.json !== undefined) { init.body = JSON.stringify(req.json); init.headers['Content-Type'] = 'application/json'; }
     if (req.form !== undefined) { init.body = req.form; init.headers['Content-Type'] ??= 'application/x-www-form-urlencoded'; }
     return [`${base}${req.path}`, init];
@@ -164,6 +170,8 @@ async function answer(base, r, manifest, saved) {
     const picture = pictureSize(buf);
     if (picture) out.picture = picture;
     if (/^text\//.test(type)) out.text = buf.toString('utf8').slice(0, 500);
+    // the bytes themselves, beside the comparison (they are in it by their hash)
+    Object.defineProperty(out, 'body', { value: buf, enumerable: false, configurable: true });
   }
   return out;
 }
@@ -283,19 +291,33 @@ export function mustBeAnsweredByRust(r, answerOfNavidrome) {
   return true;
 }
 
-export async function runDiff({ a, b, manifest, corpus, only, expected = [], whoAnswered = false, quiet = false, sequential = false, log = console.log }) {
+/** How a server names itself: { type, serverVersion }. */
+async function identity(base) {
+  const r = (await (await fetch(`${base}/rest/getOpenSubsonicExtensions?f=json`)).json())['subsonic-response'];
+  return { type: r.type, serverVersion: r.serverVersion };
+}
+
+export async function runDiff({ a, b, manifest, corpus, only, expected = [], off = false, whoAnswered = false, quiet = false, sequential = false, log = console.log }) {
   const requests = expand(corpus).filter(r => !only || r.name.includes(only));
   const results = [];
   const savedA = {}, savedB = {};
   let byRust = 0;
   const covers = [];
   for (const e of expected) log(`  expected to differ, and compared with that applied to A: ${e.what}`);
+  // without Navidrome (lib/off.mjs): how often each known difference came up
+  const names = off ? { a: await identity(a), b: await identity(b) } : null, cameUp = new Map();
+  if (off) checkIdentities(names);
+  const count = name => cameUp.set(name, (cameUp.get(name) ?? 0) + 1);
+  const everywhere = (ofA, r, ofB) => Object.entries(EVERYWHERE).filter(([, e]) => e.apply(ofA, names, r, ofB)).map(([name]) => name);
   for (const r of requests) {
     if (r.waitMs) await new Promise(done => setTimeout(done, r.waitMs));
+    const known = off ? knownDifference(r) : null;
+    // (a known difference may be that the server answers as Navidrome answers another request)
+    const asked = known?.instead ? known.instead(r) : r;
     // sequential: one server at a time, so that neither one's time includes the other's work
     const [ra, rb] = sequential
-      ? [await answer(a, r, manifest, savedA), await answer(b, r, manifest, savedB)]
-      : await Promise.all([answer(a, r, manifest, savedA), answer(b, r, manifest, savedB)]);
+      ? [await answer(a, asked, manifest, savedA), await answer(b, r, manifest, savedB)]
+      : await Promise.all([answer(a, asked, manifest, savedA), answer(b, r, manifest, savedB)]);
     // save: the id each side's server made (`subsonic-response.playlist.id`), for later requests as {{saved.NAME}};
     // each side's ids are then written as that placeholder in its answers, so the two compare
     if (r.save) {
@@ -306,11 +328,26 @@ export async function runDiff({ a, b, manifest, corpus, only, expected = [], who
       if (answerOf.json && Object.keys(saved).length) answerOf.json = placeholders(answerOf.json, saved);
     }
     for (const e of expected) e.apply(ra);
+    if (off) everywhere(ra, r, rb).forEach(count);
     // '@…' is a path of the whole answer (@sha256, @headers.content-type), anything else one in its JSON
     const inJson = v => (v.startsWith('@') ? v.slice(1) : v.startsWith('json.') ? v : `json.${v}`);
-    const volatile = [...(corpus.volatile ?? []), ...(r.volatile ?? [])].map(inJson);
-    const unordered = [...(corpus.unordered ?? []), ...(r.unordered ?? [])].map(inJson);
-    const diffs = compare(ra, rb, volatile, [], [], unordered);
+    // (without Navidrome the version is the server's own in every answer; and what is volatile in the answer to this request
+    // is not in the one to another)
+    const volatile = [...(corpus.volatile ?? []).filter(v => !off || v !== 'subsonic-response.serverVersion'), ...(known?.instead ? [] : r.volatile ?? [])].map(inJson);
+    const unordered = [...(corpus.unordered ?? []), ...(r.unordered ?? []), ...(known?.unordered ?? [])].map(inJson);
+    let diffs;
+    if (!known) diffs = compare(ra, rb, volatile, [], [], unordered);
+    else {
+      // Navidrome's own answer to this very request, which must not be the one given: the difference is there
+      const own = known.instead ? await answer(a, r, manifest, savedA) : ra;
+      if (known.instead) everywhere(own, r, rb);
+      const same = !compare(own, rb, volatile, [], [], unordered).length;
+      known.apply?.(ra);
+      diffs = same ? [{ path: '(known difference)', a: `“${known.name}” is to come up: ${known.why}`, b: 'it does not: the answer is Navidrome\'s' }]
+        : known.check ? known.check(r, rb, ra).map(wrong => ({ path: `(${known.name})`, a: known.why, b: wrong }))
+        : compare(ra, rb, volatile, [], [], unordered);
+      if (!diffs.length) count(known.name);
+    }
     if (whoAnswered === 'all') {
       if (rb.answeredBy === 'rust') byRust++; else diffs.push({ path: '(who answered)', a: 'the Rust server is to answer this itself', b: 'left to Navidrome' });
     } else if (whoAnswered === 'count') {
@@ -339,8 +376,13 @@ export async function runDiff({ a, b, manifest, corpus, only, expected = [], who
   log(`\n${results.length} requests: ${results.length - different} the same, ${different} different`);
   const pictures = covers.filter(Boolean).length;
   if (covers.length) log(`${covers.length} covers: ${pictures} pictures, ${covers.length - pictures} placeholders and errors`);
-  if (whoAnswered) log(`${byRust} answered by the Rust server itself (${ANSWERED_BY_RUST.join(', ')}), ${results.length - byRust} by Navidrome behind it or by the sign-in check`);
-  return { requests: results.length, different, byRust, pictures, results, timings: timings(results) };
+  if (whoAnswered && !off) log(`${byRust} answered by the Rust server itself (${ANSWERED_BY_RUST.join(', ')}), ${results.length - byRust} by Navidrome behind it or by the sign-in check`);
+  if (off) {
+    log(`\nWithout Navidrome: ${names.b.type} ${names.b.serverVersion}. The known differences (lib/off.mjs), and in how many answers each came up as described:`);
+    for (const [name, e] of Object.entries(EVERYWHERE)) log(`  ${String(cameUp.get(name) ?? 'none').padStart(6)}  ${name}: ${e.why}`);
+    for (const name of [...new Set(requests.map(r => r.off).filter(Boolean))]) log(`  ${String(cameUp.get(name) ?? 'none').padStart(6)}  ${name}: ${knownDifference({ off: name }).why}`);
+  }
+  return { requests: results.length, different, byRust, pictures, cameUp: Object.fromEntries(cameUp), results, timings: timings(results) };
 }
 
 /** A JSON value with every string equal to a saved id written as its placeholder ({{saved.NAME}}). */
@@ -385,6 +427,12 @@ export async function startPairOnDatabase(file, { env = {}, data, navidrome, rel
     ND_ENABLEARTWORKPRECACHE: 'false', ...env,
   };
   const copies = [await databaseCopy(file, { env: settings, data }), await databaseCopy(file, { env: settings, data })];
+  // Without Navidrome a library that has songs is not given another, empty folder (the next scan would take them all for
+  // gone): unless the settings say where the music is, both sides are told the folder the database has.
+  if (withoutNavidrome() && !env.ND_MUSICFOLDER) for (const c of copies) {
+    const db = new DatabaseSync(c.db);
+    try { c.env.ND_MUSICFOLDER = db.prepare('SELECT path FROM library WHERE id = 1').get().path; } finally { db.close(); }
+  }
   const stops = [];
   const stop = async () => { for (const s of stops.reverse()) await s(); for (const c of copies) await c.remove(); };
   try {
@@ -411,11 +459,16 @@ export async function startPairOnDatabase(file, { env = {}, data, navidrome, rel
  * The two sides' databases after a corpus, table by table (db-state.mjs): prints the counts and every row one side has
  * and the other has not (quiet: the tables and how many rows, not the rows), and returns those rows.
  */
-export async function stateReport(files, { since, before, quiet = false, log = console.log }) {
-  const { dumpState, compareState, counts, settle } = await import('./db-state.mjs');
+export async function stateReport(files, { since, before, off = false, quiet = false, log = console.log }) {
+  const { DELETED_PLAYLISTS, dumpState, compareState, counts, settle } = await import('./db-state.mjs');
   const left = await settle(files);
   if (left.some(n => n)) log(`  (items still in Navidrome's artwork queues after two minutes: ${left.join(' / ')})`);
   const [sa, sb] = files.map(f => dumpState(f, { since, before }));
+  if (off) {
+    // the Rust server's own worker takes an item that is not there from the queue at once, where Navidrome's goes on trying
+    log(`  expected to differ, and left out without Navidrome: ${DELETED_PLAYLISTS} (Navidrome ${sa[DELETED_PLAYLISTS].length ? 'some' : 'none'}, the Rust server ${sb[DELETED_PLAYLISTS].length ? 'some' : 'none'})`);
+    delete sa[DELETED_PLAYLISTS]; delete sb[DELETED_PLAYLISTS];
+  }
   const diffs = compareState(sa, sb);
   log(`
 The databases after the corpus (rows per table, A / B):`);
@@ -482,19 +535,25 @@ export async function startGateway(upstream) {
  * { url, stop, log, data, manifest }. `env`: settings over the golden ones (both servers read them); `empty`: a new
  * server without users instead of the golden database; `navidrome`: another build of the fork than the fixtures'. The
  * log is the gateway's and Navidrome's together.
+ *
+ * `off`: the same without Navidrome (SONUS_NAVIDROME=off, lib/off.mjs), whether the switch says so or not; the
+ * `navidrome` answered is then null.
  */
-export async function startGatewayOnGolden({ env = {}, empty = false, copy: started = null, navidrome = null, release = false } = {}) {
+export async function startGatewayOnGolden({ env = {}, empty = false, copy: started = null, navidrome = null, release = false, off = withoutNavidrome() } = {}) {
   const { freePort } = await import('../fixtures/lib/navidrome.mjs');
   const { goldenCopy } = await import('../fixtures/serve.mjs');
   // `copy`: the `copy` of a server stopped with stop({ keep: true }): the same data folder again (a restart)
   const copy = started ?? await goldenCopy({ empty });
-  const settings = { ...copy.env, ...env, SONUS_NAVIDROME_BIN: navidrome ?? copy.manifest.server.navidrome, SONUS_NAVIDROME_PORT: String(await freePort()) };
-  // up when Navidrome answers behind it and the gateway has checked the database (503 until then)
-  const ready = async url => (await fetch(`${url}/rest/ping?f=json`)).status === 200;
+  const settings = off ? { ...copy.env, ...OFF_SETTINGS, ...env }
+    : { ...copy.env, ...env, SONUS_NAVIDROME_BIN: navidrome ?? copy.manifest.server.navidrome, SONUS_NAVIDROME_PORT: String(await freePort()) };
+  // up when Navidrome answers behind it (if there is one) and the gateway has checked the database (503 until then)
+  // (under BaseURL's path; Navidrome answers outside it as well, by sending the client on)
+  const under = off ? new URL(settings.ND_BASEURL ?? '', 'http://server/').pathname.replace(/\/$/, '') : '';
+  const ready = async url => (await fetch(`${url}${under}/rest/ping?f=json`)).status === 200;
   let gw;
   try { gw = await runGateway({ env: settings, cwd: copy.folder, port: await freePort(), ready, release }); } catch (e) { await copy.remove(); throw e; }
   // navidrome: the Navidrome it runs, for a test that asks it directly (its own web UI, a write made by Go)
-  return { ...gw, data: copy.folder, manifest: copy.manifest, copy, navidrome: `http://127.0.0.1:${settings.SONUS_NAVIDROME_PORT}`, stop: async ({ keep = false } = {}) => { await gw.stop(); if (!keep) await copy.remove(); } };
+  return { ...gw, data: copy.folder, manifest: copy.manifest, copy, navidrome: off ? null : `http://127.0.0.1:${settings.SONUS_NAVIDROME_PORT}`, stop: async ({ keep = false } = {}) => { await gw.stop(); if (!keep) await copy.remove(); } };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -503,8 +562,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     'go-vs-gateway': { type: 'boolean' }, 'go-vs-go': { type: 'boolean' }, json: { type: 'string' }, only: { type: 'string' },
     state: { type: 'boolean' },
     db: { type: 'string' }, env: { type: 'string', multiple: true }, release: { type: 'boolean' },
-    data: { type: 'string' }, 'all-here': { type: 'boolean' },
+    data: { type: 'string' }, 'all-here': { type: 'boolean' }, off: { type: 'boolean' },
   } });
+  if (values.off) process.env[SWITCH] = '1';
+  const off = withoutNavidrome();
+  if (off && !values.db && !values['go-vs-gateway']) throw new Error(`--off (${SWITCH}) is about the Rust server this starts: it goes with --go-vs-gateway or --db`);
   if (values.db) {
     if (!values.corpus) throw new Error('--db needs --corpus (node tools/contract/corpus-from-db.mjs makes one)');
     const corpus = JSON.parse(await readFile(resolve(values.corpus), 'utf8'));
@@ -518,14 +580,14 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       console.log(`Before: ${show(pair.holds())}`);
       // quiet: request names and paths only (the database may be private); one server at a time, for the timings
       const before = values.state ? (await import('./db-state.mjs')).knownIds(pair.files[0]) : null, since = Date.now();
-      const report = await runDiff({ a: pair.a, b: pair.b, manifest: pair.manifest, corpus, only: values.only, whoAnswered: values.release ? false : values['all-here'] ? 'all' : 'count', quiet: true, sequential: true, expected: [EXPECTED.artistInfoWithoutPictures] });
-      if (values.state) report.state = await stateReport(pair.files, { since, before, quiet: true });
+      const report = await runDiff({ a: pair.a, b: pair.b, manifest: pair.manifest, corpus, only: values.only, off, whoAnswered: values.release ? false : values['all-here'] ? 'all' : 'count', quiet: true, sequential: true, expected: [EXPECTED.artistInfoWithoutPictures] });
+      if (values.state) report.state = await stateReport(pair.files, { since, before, off, quiet: true });
       report.passedToNavidrome = passThroughReasons(pair.gatewayLog());
       if (values.release) {
         const left = Object.values(report.passedToNavidrome).reduce((x, y) => x + y, 0);
         console.log(`${left} left to Navidrome by the Rust server's log; the rest answered by the Rust server or refused at the sign-in`);
       }
-      console.log('\nLeft to Navidrome, by method and reason:');
+      if (!off) console.log('\nLeft to Navidrome, by method and reason:');
       for (const [why, n] of Object.entries(report.passedToNavidrome).sort((x, y) => y[1] - x[1])) console.log(`  ${String(n).padStart(6)}  ${why}`);
       console.log('\nTimes (ms), median / worst, A: Navidrome alone, B: the Rust server:');
       for (const [method, t] of Object.entries(report.timings)) console.log(`  ${method.padEnd(18)} ${String(t.n).padStart(5)}   A ${t.a?.median} / ${t.a?.worst}   B ${t.b?.median} / ${t.b?.worst}`);
@@ -555,9 +617,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         const gw = await startGatewayOnGolden(); stops.push(gw.stop);
         files.push(join(gw.data, 'navidrome.db'));
         b = gw.url;
-        expected = [EXPECTED.connectVersion2, EXPECTED.adminApi, EXPECTED.artistInfoWithoutPictures];
-        whoAnswered = true;
-        console.log(`A: Navidrome ${manifest.server.serverVersion} at ${a}\nB: the Rust server at ${b}, running its own Navidrome on another copy of the golden database\n`);
+        // (without Navidrome the list of extensions is the server's own, and there is nobody else to answer)
+        expected = off ? [EXPECTED.artistInfoWithoutPictures] : [EXPECTED.connectVersion2, EXPECTED.adminApi, EXPECTED.artistInfoWithoutPictures];
+        whoAnswered = !off;
+        console.log(`A: Navidrome ${manifest.server.serverVersion} at ${a}\nB: the Rust server at ${b}, ${off ? 'without Navidrome, on' : 'running its own Navidrome on'} another copy of the golden database\n`);
       } else {
         const goB = await serveGolden(); stops.push(goB.stop);
         files.push(join(goB.data, 'navidrome.db'));
@@ -570,10 +633,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       console.log(`A: ${a}\nB: ${b}\n`);
     }
     const before = values.state && files.length === 2 ? (await import('./db-state.mjs')).knownIds(files[0]) : null, since = Date.now();
-    const report = await runDiff({ a, b, manifest, corpus, only: values.only, expected, whoAnswered });
+    const report = await runDiff({ a, b, manifest, corpus, only: values.only, expected, off, whoAnswered });
     if (values.state) {
       if (files.length !== 2) throw new Error('--state needs --go-vs-gateway, --go-vs-go or --db: the databases of both sides');
-      report.state = await stateReport(files, { since, before });
+      report.state = await stateReport(files, { since, before, off });
       if (report.state.length) process.exitCode = 1;
     }
     if (values.json) await writeFile(resolve(values.json), JSON.stringify(report, null, 2));

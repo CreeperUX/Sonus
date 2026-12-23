@@ -46,8 +46,8 @@ pub fn get_similar_songs2(scope: &Scope) -> Result<Reply, QueryError> {
     let Some(seeds) = seeds(scope, id)? else { return Ok(Reply::error(NOT_FOUND, "data not found")) };
     let picked = if count == 0 { Vec::new() } else { similar(scope, &seeds, count, &mut Random::new())? };
     let songs = load(scope, &picked)?;
-    if !entities::songs_are_answerable(&songs) {
-        return Ok(Reply::Navidrome("a song whose content type Go takes from the system"));
+    if let Some(left) = scope.leave_if(!entities::songs_are_answerable(&songs), "a song whose content type Go takes from the system") {
+        return Ok(left);
     }
     let mut j = Json::new();
     j.key("similarSongs2");

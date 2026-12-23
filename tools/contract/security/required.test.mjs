@@ -11,10 +11,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { startGatewayOnGolden } from '../diff.mjs';
+import { withoutNavidrome } from '../lib/off.mjs';
+import { makeUser, usersPath } from '../lib/users.mjs';
 import { withCode } from '../lib/web.mjs';
 import { send, postJson, subsonic, totp, COMMON } from './lib.mjs';
 
 const bearer = token => ({ 'X-ND-Authorization': `Bearer ${token}` });
+/** The session such headers carry. */
+const tokenOf = headers => headers['X-ND-Authorization'].slice('Bearer '.length);
+const off = withoutNavidrome();
 const query = params => new URLSearchParams(params).toString();
 /** The three forms a password takes on the Subsonic API. */
 const forms = password => ({
@@ -51,8 +56,7 @@ test('required: the account password of a user who has not set two-step verifica
   const admin = await adminSession(url, users.admin);
   // a user as an admin makes one: a name and a password, no two-step verification yet
   const user = { username: 'newcomer', password: 'only-the-password' };
-  const made = await postJson(`${url}/api/user`, { userName: user.username, name: 'New', password: user.password, isAdmin: false }, { headers: admin });
-  assert.equal(made.status, 200);
+  const id = await makeUser(url, tokenOf(admin), { ...user, name: 'New' }, off);
 
   const wrong = await rest(url, 'ping', { u: user.username, p: 'not the password' });
   assert.equal(wrong.error?.code, 40);
@@ -78,9 +82,9 @@ test('required: the account password of a user who has not set two-step verifica
   // what the password still gets: the set-up token, and with the enrolment code the set-up, then app passwords
   const login = await postJson(`${url}/auth/login`, user);
   assert.deepEqual([login.status, login.json.twoFactor, login.json.enrolmentCodeRequired], [401, 'setup', true]);
-  assert.equal((await send(`${url}/api/song?_end=1`, { headers: bearer(login.json.setupToken) })).status, 401, 'the set-up token opens the native API');
+  assert.equal((await send(`${url}${usersPath(off)}`, { headers: bearer(login.json.setupToken) })).status, 401, 'the set-up token opens the native API');
   assert.notEqual((await rest(url, 'ping', { u: user.username, jwt: login.json.setupToken })).status, 'ok', 'the set-up token signs the Subsonic API');
-  const issued = await withCode(users.admin, code => postJson(`${url}/auth/2fa/users/${made.json.id}/enrolment-code`, { code }, { headers: admin }));
+  const issued = await withCode(users.admin, code => postJson(`${url}/auth/2fa/users/${id}/enrolment-code`, { code }, { headers: admin }));
   assert.equal(issued.status, 200);
   const enrolmentCode = issued.json.enrolmentCode;
   const begun = await postJson(`${url}/auth/2fa/setup`, { token: login.json.setupToken, enrolmentCode });

@@ -15,6 +15,9 @@
 // Then this server's own worker (artwork/worker.rs) settles every cover of a copy where nothing is noted, and its notes, the
 // pictures' rows and files, and what it could not settle are held against Navidrome's.
 //
+// With SONUS_TEST_NAVIDROME_OFF=1 (lib/off.mjs) the server that is asked for the covers runs without Navidrome, its own worker
+// beside the answers.
+//
 // The sets of settings run at the same time. Not here, because the two differ on purpose: a picture that is broken after its header (Navidrome decodes it whole and
 // gives up on it), one only ffmpeg finds, and one in a WMA file.
 import { execFile, execFileSync } from 'node:child_process';
@@ -30,6 +33,7 @@ import { flac, m4a, mp3, oggVorbis, opus, wav } from '../fixtures/lib/formats.mj
 import { u16be, u16le, u32be, u32le } from '../fixtures/lib/bits.mjs';
 import { id3v2 } from '../fixtures/lib/tags.mjs';
 import { cargoRunArgs } from './lib/cargo.mjs';
+import { withoutNavidrome } from './lib/off.mjs';
 
 const { values } = parseArgs({ options: { keep: { type: 'boolean' }, only: { type: 'string' } } });
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..'), work = join(WORK, 'covers'), music = join(work, 'music'), second = join(work, 'second library');
@@ -339,6 +343,8 @@ async function answers(file, data, settings, noted, print) {
   // (the Sonus server takes a database with one library only)
   for (const { name } of db.prepare("SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c ON c.name = 'library_id' WHERE m.type = 'table'").all()) db.exec(`DELETE FROM "${name}" WHERE library_id <> 1`);
   db.exec('DELETE FROM library WHERE id <> 1; DELETE FROM artwork_queue');
+  // (without Navidrome the server takes over only a database whose structure is Navidrome's: this one is its own already)
+  if (!noted && withoutNavidrome()) db.exec("CREATE TABLE IF NOT EXISTS sonus_server_schema (part TEXT PRIMARY KEY, version INTEGER NOT NULL); INSERT INTO sonus_server_schema VALUES ('library', 1)");
   if (!noted) db.exec(`DELETE FROM item_artwork; DELETE FROM artwork;
     CREATE TRIGGER nothing_is_noted BEFORE INSERT ON item_artwork BEGIN SELECT RAISE(IGNORE); END;`);
   const ids = sql => db.prepare(sql).all().map(r => r.id);

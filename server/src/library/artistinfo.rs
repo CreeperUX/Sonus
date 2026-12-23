@@ -197,8 +197,9 @@ pub fn get_artist_info2(scope: &Scope) -> Result<Reply, QueryError> {
     let mut found = if similar.is_empty() { Vec::new() } else { artists(similar.clone())? };
     found.sort_by_key(|artist| similar.iter().position(|id| *id == artist.id));
     found.truncate(count);
-    if !found.iter().all(|artist| entities::artist_is_answerable(artist, &scope.context)) {
-        return Ok(Reply::Navidrome("an artist with a picture, whose link Navidrome signs"));
+    let answerable = found.iter().all(|artist| entities::artist_is_answerable(artist, &scope.context));
+    if let Some(left) = scope.leave_if(!answerable, "an artist with a picture, whose link Navidrome signs") {
+        return Ok(left);
     }
     let mut j = Json::new();
     j.key("artistInfo2");

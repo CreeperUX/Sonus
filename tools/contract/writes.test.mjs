@@ -5,12 +5,15 @@
 //
 // Each test starts the Rust server on a fresh copy of the golden database (tools/fixtures/build.mjs first):
 //   node --test tools/contract/writes.test.mjs
+// With SONUS_TEST_NAVIDROME_OFF=1 (lib/off.mjs) the server runs without Navidrome, and the tests where the two read each
+// other's writes are skipped: what Navidrome reads of a server that ran without it is without-navidrome.test.mjs's.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { Subsonic } from './lib/subsonic.mjs';
 import { ANSWERED_HEADER, startGatewayOnGolden } from './diff.mjs';
+import { besideNavidrome } from './lib/off.mjs';
 
 const CLIENT = 'sonus-writes-test';
 const sleep = ms => new Promise(done => setTimeout(done, ms));
@@ -49,7 +52,7 @@ async function navidromeUi(base, user) {
   return { api, subsonic };
 }
 
-test('a write made by the Rust server is seen at once by Navidrome, and one made by Navidrome by the Rust server', { timeout: 600_000 }, async t => {
+test('a write made by the Rust server is seen at once by Navidrome, and one made by Navidrome by the Rust server', { timeout: 600_000, skip: besideNavidrome('each reads what the other wrote') }, async t => {
   const { rust, users, ids, as } = await server(t);
   const me = as('listener');
   const go = await navidromeUi(rust.navidrome, users.listener);
@@ -134,7 +137,7 @@ test('a write waits out a long write lock and a scan, and fails nothing', { time
   const [releasedAt, answeredAt] = await Promise.all([released, answer]);
   assert.ok(answeredAt >= releasedAt, `the star was answered after the lock was let go (${answeredAt - started} ms, released at ${releasedAt - started} ms)`);
 
-  // a full scan by Navidrome, with writes all through it
+  // a full scan (Navidrome's, or without it the Rust server's), with writes all through it
   // (a scan is an admin's to start)
   const scan = await as('admin').ok('startScan', { fullScan: true });
   assert.equal(scan.scanStatus.scanning, true);
@@ -162,7 +165,7 @@ test('a write waits out a long write lock and a scan, and fails nothing', { time
   } finally { d.close(); }
 });
 
-test('playlists: made by either server and seen by the other at once; appends at the same time all kept, in order', { timeout: 600_000 }, async t => {
+test('playlists: made by either server and seen by the other at once; appends at the same time all kept, in order', { timeout: 600_000, skip: besideNavidrome('each reads what the other wrote') }, async t => {
   const { rust, users, ids, as, db } = await server(t);
   const me = as('listener');
   const go = await navidromeUi(rust.navidrome, users.listener);
@@ -201,7 +204,7 @@ test('playlists: made by either server and seen by the other at once; appends at
   } finally { d.close(); }
 });
 
-test('plays: counted by the Rust server, seen by Navidrome at once, never shown to Navidrome (so never sent on)', { timeout: 600_000 }, async t => {
+test('plays: counted by the Rust server, seen by Navidrome at once, never shown to Navidrome (so never sent on)', { timeout: 600_000, skip: besideNavidrome('what it sees of a play is read in its log') }, async t => {
   // Navidrome logs at debug level: every request it gets and every play it counts or hears of shows in its log
   const { rust, users, ids, as, db } = await server(t, { ND_LOGLEVEL: 'debug' });
   const me = as('listener');

@@ -27,6 +27,9 @@ SONUS_NAVIDROME_URL=http://127.0.0.1:4801 cargo run    # in front of a server th
 In the image, nothing changes for the container: same volumes, same environment, same port. Only the image name
 changes, `ghcr.io/creeperux/navidrome` → `ghcr.io/creeperux/sonus-server`; going back is changing it back.
 
+With `SONUS_NAVIDROME=off` the server runs without Navidrome, in the same image and on the same data
+([below](#without-navidrome-sonus_navidromeoff)).
+
 In front of a server that runs on its own (`SONUS_NAVIDROME_URL`) the gateway only passes requests through: it checks
 no sign-ins and opens no database, since it neither knows that server's settings nor is believed by it.
 
@@ -63,13 +66,14 @@ The gateway reads Navidrome's settings as Navidrome reads them, so a container k
 | `AuthRequestLimit`, `AuthWindowLength` | `5`, `20s` | failed Subsonic sign-ins allowed per address and user in a window, and requests to the sign-in routes under `/auth` per address; `0` turns both limits off |
 | `SessionTimeout` (`ND_SESSIONTIMEOUT`) | `48h` | how long a web session's token is good; Navidrome renews it at every use of its API |
 | `Sonus.TwoFactor` (`ND_SONUS_TWOFACTOR`) | `required` | which account passwords sign the Subsonic API: `required`, none (app passwords and API keys only); `optional`, those of users who have not set two-step verification up; `off`, all |
+| `SONUS_NAVIDROME` | `on` | `off`: no Navidrome runs, this server answers everything itself ([below](#without-navidrome-sonus_navidromeoff)). Refused with `SONUS_SCANNER=go` and with `SONUS_NAVIDROME_URL` |
 | `SONUS_NAVIDROME_BIN` | `/app/navidrome`, else `navidrome` | the Navidrome to run |
 | `SONUS_NAVIDROME_PORT` | `4534` | its port, on 127.0.0.1 |
 | `SONUS_NAVIDROME_URL` | none | an `http://` Navidrome (or demo server) to proxy instead of running one; nothing is checked here then |
-| `SONUS_SCANNER` | `go` | who scans: `go`, Navidrome's own scanner; `rust`, this server's (`docs/scanner.md` §4.12), Navidrome started with its scanner off. `rust` is refused with `SONUS_NAVIDROME_URL` |
+| `SONUS_SCANNER` | `go` | who scans: `go`, Navidrome's own scanner; `rust`, this server's (`docs/scanner.md` §4.12), Navidrome started with its scanner off. `rust` is refused with `SONUS_NAVIDROME_URL`; with `SONUS_NAVIDROME=off` it is the default, and `go` is refused |
 | `SONUS_LOG` | `info` | log filter (`debug`: one line per request, the path only: queries carry credentials) |
 | `SONUS_WEB_DIR` | `/app/web` when it holds `index.html` | the web client served at `/` ([below](#the-web-client-)). A folder that is not there or has no `index.html` is logged and the server runs on without it (its paths answer 404 "Web client not available"). None and no `/app/web`: the APIs only |
-| `SONUS_RETIRE_LEGACY_UI` | `false` | `true`: Navidrome's own interface (`/app`) and its `/api` are no longer reached ([below](#the-web-client-)); needs the web client served. Back with `false` and a restart: it changes no data |
+| `SONUS_RETIRE_LEGACY_UI` | `false` | `true`: Navidrome's own interface (`/app`) and its `/api` are no longer reached ([below](#the-web-client-)); needs the web client served. Back with `false` and a restart: it changes no data. `SONUS_NAVIDROME=off` implies it |
 
 The gateway's own settings (`SONUS_*`) come from the environment only. Only TOML config files are read (the roadmap
 keeps TOML and the environment); a `navidrome.json`, `.yaml` or `.ini` stops the gateway with a message.
@@ -152,6 +156,98 @@ Navidrome starts its Subsonic answers, and it makes Navidrome open its user stor
 password encryption: on a new database, or after `PasswordEncryptionKey` was set, Navidrome re-encrypts the passwords
 it finds, assuming the default key, at its first use of the user store. Were the first admin made here before that,
 Navidrome would take that password for an old one and never read it again.
+
+## Without Navidrome (`SONUS_NAVIDROME=off`)
+
+Phase 8, step 8c (`docs/navidrome-retirement.md` 3.5, 3.6; its section 5 says how far it is). One process: no Navidrome is
+started or asked, and what it still did behind the gateway is done here or not at all. The data folder, the database, the
+settings' names and the port are the same, and nothing in the database is changed that Navidrome could not go on with, so
+the way back stays open. What this section says holds for `off` only; the rest of this file describes `on`, and where it
+says that a request goes to Navidrome, `off` has an answer of its own.
+
+**What a start does**, in this order (`src/alone`). The port is taken first and nothing is answered before all of it is
+done: a request made meanwhile waits.
+
+1. A database whose structure a newer server changed is refused, as with Navidrome, and so is one that cannot be read.
+2. Where there is no database, one is made, exactly as the frozen Navidrome's first start makes it (`schema::create`), but
+   only in a data folder where no server has run (below).
+3. A database Navidrome made is taken over when its structure is the frozen Navidrome's to the letter: one row
+   in `sonus_server_schema` says so, nothing else is written.
+4. What Navidrome settles at its start: `MusicFolder` in the library's row; which `PasswordEncryptionKey` the passwords are
+   sealed with (a key set for the first time seals them anew); the two sealed secrets and the note of the first start,
+   when they are missing.
+5. Then the server answers, and beside the answers run the start-up scan and the folder watcher, the search for covers
+   (`src/artwork/worker.rs`), and the database's statistics (`src/analyze.rs`: a full `ANALYZE`, index by index, when a scan
+   asked for it or the last is a day old, never during a scan; `EnableScheduledDBAnalyze`).
+
+While the music is not there (a disk mounted later), or its folder is empty and the library is not, nothing is scanned, also when
+somebody asks for a scan, and nothing watched, and it is looked for again (5 s, doubling to 5 minutes). Navidrome marked every
+song missing then. Where `Scanner.PurgeMissing` lets a scan delete songs, a folder with none of the library's is taken for the wrong one, too.
+Whoever did empty the folder leaves any file in it.
+
+Two servers must not run on one data folder; nothing prevents it (nor did Navidrome). Leave `TZ` as it is: the times in the database are
+written with it, and with another the server scans nothing until it is set back (this ends with step 8f).
+
+**What is not provided**
+
+| | Answer |
+|---|---|
+| Subsonic methods only third-party apps ask for: `getArtists`, `getIndexes`, `getMusicFolders`, `getLicense`, `search2`, version 1 of the lists, bookmarks, shares, internet radio, `download`, podcasts, the jukebox, user management | a Subsonic error (code 0, "… is not supported by this server"), HTTP 200, in the format asked for, after the sign-in. Bookmarks and shares stay in the database |
+| XML and JSONP | errors come in the format asked for, and so do `ping`, `tokenInfo`, the scan's status and the extensions; any other success is an error that says JSON only, and a write asked for in them is not done |
+| `jwt=` on `/rest` | 40: only Navidrome's interface signed its calls with a web session |
+| Sonus Connect version 1 (no `protocol=2`) | HTTP 410 before a WebSocket opens |
+| Navidrome's interface, its API, the share pages | as with `SONUS_RETIRE_LEGACY_UI=true`, which is implied: `/app/` goes to `/`, `/api` and `/share` are 404. Answers have no `artistImageUrl` |
+| any other path | 404. `/ping`, `/robots.txt` and CORS preflights are answered here, as Navidrome answers them |
+| signing in by a proxy's header (`ExtAuth.UserHeader`), backups (`Backup.Schedule`) | the server does not start with them (below) |
+| Last.fm and ListenBrainz, the Jellyfin API, plugins, the metrics page, usage statistics, Navidrome's own commands | gone; settings for them are named in the log once per start |
+
+Different, and meant to be: `type` is `sonus` and `serverVersion` this server's; the extensions are a list of this server's
+own (`songLyrics` 1, `sonusConnect` 2, no `transcoding`, `indexBasedQueue` or `topSongsByArtistId`); several ranges in one
+request get the whole file; a player with a transcoding set reads the library as if it had none (playing still
+heeds it); a transcoding with a command of the owner's runs with the built-in one. `tools/contract/lib/off.mjs` has the list the
+comparison with Navidrome goes by.
+
+**Settings.** The environment, the config file and the command line stay as they are. Each of Navidrome's settings is in force as before,
+or it does nothing any more, which is said once per start with the names of those that are set; or the server does not
+start with it.
+
+**What stops a start** (besides [what does with Navidrome](#what-stops-it)), with the reason in the log:
+
+- a data folder that is not there, or that has what a server leaves (something in `artwork/` or `cache/`, anything named `sonus-…`,
+  what is left or was copied of a database, backups) and no database: the
+  path is wrong, or the disk is not there. A new, empty server would otherwise open there, with its page for the first
+  admin, and nobody would know. To begin anew on purpose, move those files away;
+- a database whose structure is not the frozen Navidrome's, or that is locked by another program;
+- a `PasswordEncryptionKey` that was changed or taken away, so that passwords no longer open. Navidrome went on, and nobody could
+  sign in;
+- a `MusicFolder` changed to a folder that is away or empty while the library has songs, or to one with none of them while
+  `Scanner.PurgeMissing` lets a scan delete what it does not find;
+- `SONUS_SCANNER=go`; `SONUS_NAVIDROME_URL`; `ExtAuth.UserHeader` with a header's name (`ExtAuth.TrustedSources` stays: it says
+  whose `X-Forwarded-For` is believed);
+- a setting that would leave the owner believing in something that is not there: `Backup.Schedule` where Navidrome made backups
+  (this server makes none), `DevAutoCreateAdminPassword`, `EnforceNonRootUser` when the server runs as root;
+- a command-line flag or a word nobody knows, which Navidrome refused by itself.
+
+Without a web client to serve (the image has it, elsewhere `SONUS_WEB_DIR` names it) the server starts and says so in the log: the apps
+go on with the sign-ins they have, and no app is offered the browser sign-in, which needs its page.
+
+**A forgotten password.** Navidrome's `user edit --set-password` went with it. `sonus-server reset-password` sets a new one on
+the server's own command line, for an admin nobody else can let in; it works with and without Navidrome, beside the running server.
+The password is typed, or read from standard input, and is never an argument.
+
+    docker exec -it <container> /app/sonus-server reset-password <user name>
+    printf '%s\n' "$NEW" | docker exec -i <container> /app/sonus-server reset-password <user name>
+
+The first asks for it twice and does not show it; the second takes one line. The user's web sessions end; app passwords, the apps that are
+signed in, and two-step verification stay. `--reset-two-factor` removes two-step verification too (a lost phone and no recovery codes), and
+where it is required prints the code to set it up again. The command reads the server's settings (`ND_*`, the config file); flags the
+container starts the server with have to be repeated (`--datafolder`, `--configfile`), and `--` goes before a name that starts with a dash.
+After a new `PasswordEncryptionKey` start the server once first. Exit code: 0, or 1 when nothing was changed or something is left to do.
+
+**Going back.** Set `SONUS_NAVIDROME=on` (or remove it), keep `SONUS_SCANNER=rust` or set it again (without it Navidrome's
+scanner scans from then on), and make the container anew; no backup is needed and nothing is scanned anew. Navidrome finds its secrets, its passwords and its covers as it left them, with what was changed meanwhile.
+What was set only for `off` has to be looked at again: a `Backup.Schedule` that was unset, say. This holds as long as the
+image has Navidrome (until step 8e) and the structure is version 1 (until 8f); `sonus-server schema-check` says which it is.
 
 ## Sign-ins
 
@@ -1155,7 +1251,8 @@ CI (`.github/workflows/server.yml`): `cargo fmt --check`, `cargo clippy --all-ta
 `cargo test` on pushes to `main` and pull requests touching `server/`, `web/` or `assets/`; on pull requests the image is also built for
 both architectures and thrown away, so a broken cross build shows before merging; off pull requests it builds and
 pushes linux/amd64 and linux/arm64, tagged `latest`, the Cargo version and `sha-<short>`. It also runs every Monday at
-02:30 UTC, an hour after the Navidrome image's weekly rebuild, and by hand.
+02:30 UTC, an hour after the Navidrome image's weekly rebuild, and by hand. Before it is published the image is started for
+real (`ci/smoke.sh`): once with Navidrome and once without, each on an empty data folder.
 
 ## Tests
 
@@ -1249,7 +1346,11 @@ pushes linux/amd64 and linux/arm64, tagged `latest`, the Cargo version and `sha-
 - `tests/supervisor.rs`: the real binary running a fake Navidrome (the test binary itself, started again, which makes
   its database first): the settings it gets (from a `navidrome.toml`), the random user header, exit codes passed on, a
   refused setting stopping it, a sign-in checked and passed on under that header, a database of another schema
-  stopping the server.
+  stopping the server;
+- without Navidrome (`SONUS_NAVIDROME=off`): `src/alone/tests.rs`, what a start does to a data folder and a database, case
+  by case; `tests/alone.rs`, the answer to everything Navidrome used to get, and a server from an empty folder to its end
+  and its next start; `src/config/settings.rs`, every one of Navidrome's settings against what is really read;
+  `tests/password.rs`, the command that sets a password.
 
 Against the real Navidrome (`tools/contract`, not part of `cargo test`: it needs the fork's binary):
 
@@ -1261,7 +1362,11 @@ node tools/contract/diff.mjs --go-vs-gateway --corpus tools/contract/corpus/writ
 node --test tools/contract/gateway.test.mjs           # the limiter, what Navidrome never sees, who answers the library, Connect across a restart
 node --test tools/contract/auth-routes.test.mjs       # /auth on a new server, optional and off, rate limit, body limits
 node tools/contract/web-ui.check.mjs                  # the old web UI, headless (Playwright), through this server
+node --test tools/contract/without-navidrome.test.mjs # SONUS_NAVIDROME=off: a new server from nothing, and the way back
 ```
+
+With `SONUS_TEST_NAVIDROME_OFF=1` (or `--off` for the first two scripts) this server runs without Navidrome in all of them but the old web UI's
+(`tools/contract/README.md`, "Without Navidrome").
 
 These start this server as its image runs it: `cargo run`, which starts Navidrome itself on a copy of the golden
 database.

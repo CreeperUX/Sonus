@@ -71,6 +71,7 @@ const CODE_MESSAGES = {
   invalid_code: '验证码不正确，或已经用过。',
   too_many_codes: '错误的验证码太多了：这个账号在最多一小时内不再接受验证码。',
   scan_in_progress: '正在扫描，请等扫描结束后再试。',
+  scan_refused: '服务器现在不扫描，免得把所有歌都当成丢失：音乐文件夹不在、是空的，或者里面找不到曲库的歌；也可能是服务器的时区改过。具体原因见服务器日志。',
   upstream_unavailable: '扫描控制暂时不可用（音乐服务器可能正在启动），请稍后再试。',
   unreadable_rules: '这个智能歌单的规则读不出来，不能修改。',
   too_many_streams: '打开的管理页面太多了，关掉几个再试。',

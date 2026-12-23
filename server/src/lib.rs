@@ -4,6 +4,8 @@
 #![deny(unsafe_code)]
 
 pub mod admin;
+pub mod alone;
+pub mod analyze;
 pub mod artwork;
 pub mod auth;
 pub mod config;
@@ -18,6 +20,7 @@ pub mod jwt;
 pub mod leftovers;
 pub mod library;
 pub mod mirror;
+pub mod password;
 pub mod renditions;
 pub mod routes;
 pub mod scan;

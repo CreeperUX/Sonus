@@ -10,6 +10,9 @@ Code: `src/gateway.rs`, `src/trust.rs`, `src/routes.rs`, `src/subsonic/`, `src/a
 `src/secrets.rs`, `src/db.rs`, `src/startup.rs`, `src/config.rs`. What the behaviour is checked with: `README.md`, "Tests" and "Checked against the
 real Navidrome".
 
+All of it is about a server with Navidrome behind it, which is how it runs unless told otherwise. What is different with
+`SONUS_NAVIDROME=off` is in one section: [Without Navidrome](#without-navidrome).
+
 ## The pieces
 
 ```
@@ -1110,6 +1113,58 @@ app password or reset a user, and no account password on the API where two-step 
 accepted, except the second key, which only opens what was sealed with the public default key, and the app password
 a sign-in may ask for, which that sign-in's own password and code would have got in a second request.
 
+## Without Navidrome
+
+With `SONUS_NAVIDROME=off` (phase 8, `docs/navidrome-retirement.md`; `README.md`, "Without Navidrome") there is one process and
+one opinion about every request. The gateway holds no client to ask anybody else with (`gateway/alone.rs`).
+
+**What goes, and takes its risks with it**
+
+- **The user header** ("The one new power", above): nobody is told who the user is, so there is no header to forge and no second
+  port on 127.0.0.1 for another process in the container to knock at. A user no header can carry signs in as any other.
+- **The second door**: no Navidrome compares a password, a token or a key any more, with a limiter of its own, on any path.
+  What it alone decided is refused: a web session's token on `/rest` (`jwt=`: 40, and not counted as a failed sign-in, since
+  nothing was guessed), a query or form Go's parser refuses (error 0), a user a proxy names (the server does not start with
+  `ExtAuth.UserHeader`; the header is removed from requests as before).
+- **Navidrome's interface and API** (`/app`, `/api`, `/share`): as with `SONUS_RETIRE_LEGACY_UI=true`, which cannot be turned
+  off here. The web client has its origin to itself. `/jellyfin` is an unknown path: 404.
+- **Two servers reading one request differently**: the parameters are still read by Go's rules, but only once.
+
+**What is this server's alone now**
+
+- **The session secret and the secret of public links** (`JWTSecret`, `JWTPublicSecret`): made by this server when they are missing, from the
+  system's random numbers, and sealed as Navidrome seals them. The key is settled first (next point), so one that still cannot
+  be opened is damaged: then another is made, as Navidrome does, which signs everybody out.
+- **Which key the passwords are sealed with** (`PasswordsEncryptedKey`, a hash of the key's hash): noted or compared at every
+  start, and what counts is whether the passwords open. With a key that was changed or taken away, so that they do not, the server does
+  not start and changes nothing (Navidrome went on and made new secrets). A key set for the first time has the passwords and the
+  secrets sealed anew with it, all in one transaction. Without the note, a later start with Navidrome would take the passwords for ones
+  sealed with the built-in key and spoil them.
+- **Making a database.** Whoever comes first to a server without users becomes its admin, as with Navidrome. So an empty one is
+  made only in a data folder that is there and shows no trace of a server before it: a wrong path in a template, or a disk that is not
+  mounted, would otherwise put a new server, open to its first visitor, in the place of the owner's. (A folder that is
+  there and empty cannot be told from a new server's: the disk's mount point is one. Nothing but the empty library shows it then.)
+- **Every authorization check**: what a user may see and change was Navidrome's to decide for what it answered. What
+  is left of that is answered here, by the checks in the sections above, or not at all (a Subsonic error, before anything
+  is read or written). A write asked for in XML or JSONP is refused before it is done.
+- **The database's structure.** It is taken over (one row of this server's own) only when it is the frozen Navidrome's to the letter, and
+  only a program that has the file to itself changes it (`src/schema`); in this step nothing changes it.
+- **Files deleted**: pictures nobody uses, in `<DataFolder>/artwork/hashed` ("Finding covers"), and a deleted playlist's or
+  artist's uploaded picture.
+- **Requests to the outside**: Deezer's three hosts and its picture servers, as described above, now also for covers in the background. Nothing
+  else: no usage statistics, no Last.fm or ListenBrainz, no plugins.
+
+**Settings that promised safety.** The server does not start with one that it cannot keep (`README.md`, "What stops a start"): a proxy's
+sign-in, backups nobody would make, TLS, a first admin nobody would create, not running as root. The others that do nothing any more are
+named in the log by name only: a value can be a key or a password.
+
+**The new command.** `sonus-server reset-password` sets a user's password from the server's command line, as Navidrome's `user edit`
+did. Whoever can run it can read and write the database file and the key anyway, so it asks for no credentials. The password is not
+an argument (process lists and the shell's history show those); it is sealed as the web's reset seals it, and ends the
+user's web sessions.
+
+**On the way back** (`SONUS_NAVIDROME=on` again) everything above this section holds again as it stands; the secrets are the same, so sessions go on.
+
 ## Running in front of a Navidrome it did not start
 
 With `SONUS_NAVIDROME_URL` the gateway checks nothing, answers nothing under `/auth` and writes no user header of its
@@ -1125,7 +1180,8 @@ gateway alone. Everything passes through, as in phase 0; only the 4 MiB limit on
   only); a scan writing while lists are read; a database of production's size; `ReportRealPath` answered here against
   the real Navidrome (Linux only: the checks ran on Windows, where such requests go to Navidrome).
 
-- The image and Linux builds are built by CI, not run by these tests; the checks ran on Windows.
+- The image and Linux builds are built by CI, not run by these tests; the checks ran on Windows. (The image is started
+  once with Navidrome and once without: `ci/smoke.sh`.)
 - `BaseURL` with a path in front of the real Navidrome (tested with the fake one).
 - Concurrency under load: the limiters' and the database's behaviour with hundreds of simultaneous sign-ins.
 - `EnableGravatar` and `DevAutoLoginUsername` against the real Navidrome; the QR code read by a real authenticator

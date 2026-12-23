@@ -26,6 +26,7 @@ import { totp } from './lib/totp.mjs';
 import { WORK } from '../fixtures/lib/navidrome.mjs';
 import { serveGolden } from '../fixtures/serve.mjs';
 import { startGatewayOnGolden } from './diff.mjs';
+import { SWITCH, withoutNavidrome } from './lib/off.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 // Playwright from this checkout, else from the main checkout a worktree belongs to
@@ -38,6 +39,7 @@ function loadPlaywright() {
 }
 
 const alone = process.argv.includes('--go');
+if (!alone && withoutNavidrome()) throw new Error(`${SWITCH}: the old web UI is Navidrome's, and gone without it`);
 const exe = (i => (i > 0 && process.argv[i + 1] ? resolve(process.argv[i + 1]) : undefined))(process.argv.indexOf('--navidrome'));
 const env = { ND_DEFAULTLANGUAGE: 'zh-Hans' };
 const server = alone ? await serveGolden({ env, empty: true, navidrome: exe }) : await startGatewayOnGolden({ env, empty: true, navidrome: exe });
