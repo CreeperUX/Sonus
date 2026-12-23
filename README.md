@@ -102,7 +102,7 @@ npm run demo             # 演示服务器 + Windows 程序（第一次会先编
 | `tools/demo-server/` | 演示服务器：`demo-server.mjs`（API）、`catalogue.mjs`（虚构曲库）、`synth.mjs`（合成音乐）、`connect.mjs`（跨设备控制第 1 版）、`connect2.mjs` 和 `connect-session.mjs`（第 2 版：WebSocket 和会话逻辑）、`connect-vectors.mjs`（生成测试向量）、`covers/`（封面 JPEG） |
 | `src/Sonus.Setup` | 安装程序窗口（WPF，和 Lumen 的一样）：里面带着 MSI，关掉 Windows Installer 自己的界面来运行它 |
 | `installer/` | MSI（WiX v5，`Package.wxs`）：按用户安装、开始菜单快捷方式 |
-| `docs/experience/` | 标准体验（母版，初稿）：所有客户端照它做的规范，和各端现在的对照表 |
+| `docs/experience/` | 标准体验（母版）：所有客户端照它做的规范，和各端现在的对照表 |
 | `docs/release-notes/` | 每个版本的说明，发布时作为 GitHub Release 的正文（程序的更新对话框也显示它） |
 | `tools/e2e/` | 静默的端到端测试：`acceptance.mjs`（多轮验收）、`e2e.mjs`（测试实例、管道、截图）、`fake-github.mjs`（检查更新用的假 GitHub） |
 | `tools/demo.mjs` | 一键演示 |
