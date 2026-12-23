@@ -54,7 +54,7 @@ extension SoundTests {
         struct Block { let time, length: Double; let samples: [Float] }
         private var kept: [Block] = []
         private let lock = NSLock()
-        init() { kept.reserveCapacity(4_096) }
+        init(_ blocks: [Block] = []) { kept = blocks; kept.reserveCapacity(4_096) }
         func receive(_ format: AudioStreamBasicDescription, _ list: UnsafeMutablePointer<AudioBufferList>,
                      _ count: Int, _ range: CMTimeRange) {
             let now = ProcessInfo.processInfo.systemUptime
@@ -114,6 +114,32 @@ extension SoundTests {
                 return "\(place ?? "\(sample)")+\(block.samples.count)@\(ms)"
             }.joined(separator: " ")
         }
+    }
+
+    /// What the check of the sound lets pass and what not.
+    @Test func onlyACycleTheSystemLeftOutMayBeMissing() throws {
+        let ramp = Ramp(frames: 40_000, base: 0.125), size = 4_096, length = Double(size) / rate
+        // 300 frames of silence first, ten blocks, the last one silent at its end; the gain changes with the sixth.
+        func blocks(_ numbers: [Int], late: [Int: Double] = [:], gain: (Int) -> Float = { $0 < 5 ? 1 : 2 }) -> Capture {
+            var time = 100.0
+            return Capture(numbers.map { n in
+                time += length * (1 + (late[n] ?? 0))
+                return .init(time: time, length: length, samples: (0..<size).map { i in
+                    let frame = n * size + i - 300
+                    return (0..<ramp.frames).contains(frame) ? ramp.value(frame) * gain(n) : 0
+                })
+            })
+        }
+        #expect(try blocks(Array(0..<10)).gains(of: ramp, among: [1, 2]) == [1, 2])
+        #expect(try blocks([0, 1, 3, 4, 5, 6, 7, 8, 9], late: [3: 0.8]).gains(of: ramp, among: [1, 2]) == [1, 2])
+        for (wrong, late) in [([0, 1, 3, 4, 5, 6, 7, 8, 9], [:]), // no gap in the clock
+                              ([0, 1, 4, 5, 6, 7, 8, 9], [4: 1]), // more is missing than the clock says
+                              ([0, 1, 2, 3, 4, 6, 7, 8, 9], [6: 1]), // where the gain changes
+                              ([1, 2, 3, 4, 5, 6, 7, 8, 9], [1: 1]), ([0, 1, 2, 3, 4, 5, 6, 7, 8], [:]), // at an edge
+                              ([0, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9], [:]), ([0, 2, 1, 3, 4, 5, 6, 7, 8, 9], [2: 1])] as [([Int], [Int: Double])] {
+            #expect(throws: Failure.self) { try blocks(wrong, late: late).gains(of: ramp, among: [1, 2]) }
+        }
+        #expect(throws: Failure.self) { try blocks(Array(0..<10), gain: { _ in 1.1 }).gains(of: ramp, among: [1, 2]) }
     }
 
     @Test func nativeQueueHandsOffWAVToFLACWithDistinctDecodedGainAndSessionKeys() async throws {
