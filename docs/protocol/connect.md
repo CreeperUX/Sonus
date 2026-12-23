@@ -50,7 +50,8 @@ reports what really happens (it started, paused, reached the end, failed). The q
   "mode": "default",             // default | repeatAll | repeatOne | shuffleTracks | shuffleAlbums | shuffleFolders | random
   "stopAfterCurrent": false,
   "context": { "kind": "album", "id": "…", "label": "…" },  // what the songs came from; null for none
-  "queueRev": 57                 // the queue's own revision: fetch or wait for `queue` when it changes
+  "queueRev": 57,                // the queue's own revision: fetch or wait for `queue` when it changes
+  "play": 31                     // the number of this play: +1 whenever a song begins, the same one again included (see Plays)
 }
 ```
 
@@ -146,6 +147,29 @@ not muted. The active device stays listed through its grace period (below), even
 A device's **id is its own**: a random id the client makes once per installation (per browser profile for the web
 client) and keeps, `[A-Za-z0-9_-]{8,64}`. The same id reconnecting is the same device. Ids are per user.
 
+## Plays
+
+A song counts as played once **half of it, or 4 minutes if that is less, was really heard**. The server counts and writes the plays
+of a session (`welcome`'s `can` has `counts`); what was heard only a device knows, so it says so.
+
+- **A play** is one time the current song is played, from its beginning until the queue moves on or the song begins again.
+  `session.play` is its number. It goes up whenever the queue moves to a song, whatever the entry's key (a list of one song that
+  repeats, a new list that starts with the same entry), and at the end of the queue, where the last song waits to be played again.
+  Seeking, pausing, a transfer, a lost connection, the next day, and going back to the song's start with `previous` leave it: a
+  song that counted and is heard again after that is still one play.
+- **`heard: { play, ms }`**, in any report: how long the sending device made sound in that play since it last said so. Not the
+  position: what is jumped over, waiting for data and pauses are no sound. A device says it with every report it makes, and on
+  leaving a song or stopping, with the report `heard`, which says nothing else. The server takes it from any of the user's devices
+  (the one playback was just taken from has something left to say), for the current play and the four before it, also when it refuses
+  the rest of the report. What a device played while its connection was down it says when it is back.
+- The length is the library's, or the device's where the library has none; where nobody knows it, the position at `ended`.
+- The server writes the play (the song, its album, its artists, the history, as `scrobble` does) with the time at which the play was
+  first heard, together with the session, so that neither is without the other.
+- **A device whose server has `counts`** does not send `scrobble` with `submission=true` for what it plays in the session. It still says
+  "now playing" (`submission=false`). Without it, or without a session, it counts for itself, by what was heard. A client from
+  before sends no `heard` and scrobbles as it always did. (A song handed from such a client to a newer one, or back, may count twice
+  or not at all.)
+
 ## Connecting
 
 A WebSocket at `rest/connect?protocol=2` (or `rest/connect.view?protocol=2`), signed in with Subsonic credentials in
@@ -190,9 +214,9 @@ the one exception is `remove`, below.
 
 | type | fields | |
 |---|---|---|
-| `hello` | `deviceId`, `name`, `kind`, `canPlay`, `client`, `volume?`, `muted?`, `resume?` | first message. `volume`/`muted`: this device's volume, as in `device`. `resume: {rev, playing, positionMs}`: this device was active, lost the connection and is still playing (see Grace) |
+| `hello` | `deviceId`, `name`, `kind`, `canPlay`, `client`, `volume?`, `muted?`, `resume?` | first message. `volume`/`muted`: this device's volume, as in `device`. `resume: {rev, playing, positionMs, key?}`: this device was active, lost the connection and is still playing (see Grace); `key`: the entry it means |
 | `command` | `action`, …, `rev?` | changes the session (below) |
-| `report` | `event`, `key`, `positionMs`, `durationMs?`, `now?`, `rev` | the active device only: what really happened (below) |
+| `report` | `event`, `key`, `positionMs`, `durationMs?`, `now?`, `rev`, `heard?` | the active device only: what really happened (below); `heard`: see Plays |
 | `device` | `volume`, `muted` | this device's own volume, on every change |
 
 #### Commands (any device)
@@ -230,6 +254,7 @@ rev is answered `error stale` and does nothing.
 | `playing` / `paused` | audio started or stopped, by itself or as asked | `playing`, `positionMs`, `at` = now |
 | `position` | a seek done, and at least every 30 s while playing | corrects `positionMs`/`at` |
 | `ended` | the current song reached its end | `PlayQueue.Next(ended: true)`: the next song, or the end of the session (`playing: false`, position 0 of the last song) |
+| `heard` | on leaving a song or stopping | only takes `heard` (see Plays); from any device, `key` and the rest are not needed |
 | `failed` | the song can't play here | skips it, as Spotify does: `PlayQueue.Next()` (not as at an end, so repeat one does not loop on it), and answers the active device `error unplayable` with a message naming the song, `trackId` and `stopped`. Five failures in a row (or none left) stop the session (`playing: false`); the next command gives a fresh try |
 
 `key` is the entry the report is about; a report for a song that is no longer current is ignored (`error stale`). `rev`
@@ -244,7 +269,7 @@ song unless the queue changed meanwhile, in which case the device follows the `s
 
 | type | fields | when |
 |---|---|---|
-| `welcome` | `version: 2`, `deviceId`, `serverTime`, `can`, `session`, `queue`, `devices` | answer to `hello`. `can`: what this server does beyond the first version 2: `arrange` (albums and folders without `order`), `startIndex`; missing: none of it |
+| `welcome` | `version: 2`, `deviceId`, `serverTime`, `can`, `session`, `queue`, `devices` | answer to `hello`. `can`: what this server does beyond the first version 2: `arrange` (albums and folders without `order`), `startIndex`, `counts` (plays); missing: none of it |
 | `session` | `serverTime`, `session` | after every change (to every device of the user, the sender too) |
 | `queue` | `queue` | after every change of the queue (`queueRev`) |
 | `devices` | `serverTime`, `devices` | a device joined, left, or changed its volume |
@@ -278,7 +303,9 @@ its next reports correct the state. Otherwise the session stops: `activeDevice: 
 where it was when the connection dropped, or where a command put it since (rule 7). That stop is itself a change (rev
 + 1), so a `resume` is taken when the session has not changed since the stop and `resume.rev` is the rev from before
 it: the device is made active again, `playing` and `positionMs` as it says (it never stopped playing: a short network
-loss). In every other case it stops and shows the session as it now is.
+loss). A device that went on to `next`
+by itself meanwhile gives the `key` of the entry the session still has, with the position at its end, and then reports `ended` as
+it would have. In every other case it stops and shows the session as it now is.
 
 **A goodbye is not a network loss.** A device that closes its connection with close code 1000 or 1001 left on purpose:
 there is no grace period. (A close with no code is a network loss: see Goodbye, under Connecting.) If it was the active device the session stops at once where it is (`activeDevice: null`,
@@ -289,7 +316,7 @@ dropped; it reconnects with backoff (1 s doubling to 30 s) and `resume`s.
 
 ## Unchanged
 
-- Scrobbling: the active device calls `scrobble` (now playing, then the counted play) as today.
+- Scrobbling: the active device calls `scrobble` for "now playing"; the counted play is the server's where it can (see Plays).
 - Song metadata, covers and streams come from the Subsonic API as today; the session carries ids, plus `now` for
   display.
 - Clients without a server that offers version 2 play locally, as now.

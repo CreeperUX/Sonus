@@ -100,6 +100,7 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
     let keys = Keys::new(&shared.password_encryption_key);
     let opened = {
         let keys = keys.clone();
+        let history = shared.library.enable_scrobble_history;
         tokio::task::spawn_blocking(move || -> Result<(Arc<Db>, Signer, Option<Signer>, Connect), String> {
             let db = Db::open(&path)?;
             db.read_blocking(|conn| Ok(db::check_sqlite(conn).and_then(|()| db::check_schema(conn)))).map_err(|e| e.to_string())??;
@@ -117,7 +118,7 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
             }
             auth::store::prepare(&db)?;
             // the server's own tables (additive: Navidrome's are never altered), made at the first start
-            let connect = Connect::new(connect::Setup::new(db.clone()))?;
+            let connect = Connect::new(connect::Setup { history, ..connect::Setup::new(db.clone()) })?;
             Ok((db, signer, public_signer, connect))
         })
         .await

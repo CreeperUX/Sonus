@@ -15,7 +15,12 @@ const grouped = m => m === 'shuffleAlbums' || m === 'shuffleFolders';
 const shuffled = m => m === 'shuffleTracks' || grouped(m);
 
 /** What this server does beyond the first version 2, as `welcome` says it. */
-export const CAN = ['arrange', 'startIndex'];
+export const CAN = ['arrange', 'startIndex', 'counts'];
+
+/** A song counts as played when half of it, or this much, was heard. */
+const COUNTS_AT = 240_000;
+/** The plays before the current one that a device may still say something about. */
+const EARLIER_PLAYS = 4;
 
 /** A random source from Math.random: n → an integer in [0, n). */
 export const mathRandom = n => Math.floor(Math.random() * n);
@@ -317,6 +322,8 @@ export class ConnectSession {
     this.grace = null;    // { device, until, droppedAt }: the active device's connection dropped
     this.graceStop = null; // { device, revBefore, revAfter }: the grace ran out and stopped the session
     this.failures = 0;    // songs in a row that failed
+    this.play = { n: 0, trackId: null, lengthMs: 0, heardMs: 0, startedAt: null, counted: false }; // this time the current song is played
+    this.earlier = [];    // the plays before it, the last first
     if (saved) this.#restore(saved);
   }
 
@@ -337,7 +344,7 @@ export class ConnectSession {
     return {
       rev: this.rev, activeDevice: this.activeDevice, lastDevice: this.lastDevice, current: this.current, next: this.queue.peek(),
       playing: this.playing, positionMs: this.positionMs, at: this.at, durationMs: this.durationMs, now: this.now,
-      mode: this.queue.order, stopAfterCurrent: this.queue.stopAfterCurrent, context: this.context, queueRev: this.queueRev,
+      mode: this.queue.order, stopAfterCurrent: this.queue.stopAfterCurrent, context: this.context, queueRev: this.queueRev, play: this.play.n,
     };
   }
 
@@ -383,7 +390,8 @@ export class ConnectSession {
       if (this.lastDevice?.id === id) this.lastDevice = { id, name: d.name };
       if (this.grace?.device === id) this.grace = null; // back in time: still the active device
       else if (msg.resume && typeof msg.resume === 'object' && this.activeDevice === null && d.canPlay && this.graceStop?.device === id
-        && this.rev === this.graceStop.revAfter && msg.resume.rev === this.graceStop.revBefore && this.current) {
+        && this.rev === this.graceStop.revAfter && msg.resume.rev === this.graceStop.revBefore && this.current
+        && (msg.resume.key == null || msg.resume.key === this.current.key)) {
         // it kept playing through a short network loss, and nothing changed since: it is the active device again
         this.#activate(id);
         this.playing = Boolean(msg.resume.playing);
@@ -457,7 +465,11 @@ export class ConnectSession {
     if (!msg || typeof msg !== 'object') return [];
     switch (msg.type) {
       case 'command': return this.#change(id, msg, () => this.#command(id, msg)).out;
-      case 'report': return this.#change(id, msg, () => this.#report(id, msg)).out;
+      case 'report': {
+        // what was heard was heard, whatever becomes of the report (late, of a device no longer active, of a song left)
+        const counted = this.#heard(msg.heard);
+        return [...counted, ...this.#change(id, msg, () => (msg.event === 'heard' ? {} : this.#report(id, msg))).out];
+      }
       case 'device': return this.#change(id, msg, () => {
         if (isNum(msg.volume)) d.volume = Math.min(1, Math.max(0, msg.volume));
         if (typeof msg.muted === 'boolean') d.muted = msg.muted;
@@ -521,8 +533,9 @@ export class ConnectSession {
     };
     const setPlaying = on => { this.positionMs = this.positionAt(t); this.at = t; this.playing = on && this.activeDevice !== null; };
     const moved = song => { // the queue moved to another song (or the same one again): from its start
-      if (song == null) { this.positionMs = 0; this.at = t; this.playing = false; return; }
+      if (song == null) { this.positionMs = 0; this.at = t; this.playing = false; this.#begins(); return; }
       if (this.queue.currentKey !== keyBefore) this.#loaded();
+      this.#begins();
       this.positionMs = 0; this.at = t; this.playing = this.activeDevice !== null;
     };
     switch (c.action) {
@@ -537,7 +550,7 @@ export class ConnectSession {
       case 'next': {
         if (!this.current && this.queue.manual.length === 0) need();
         const song = this.queue.next();
-        if (song != null) moved(song); else { this.positionMs = 0; this.at = t; this.playing = false; }
+        if (song != null) moved(song); else { this.positionMs = 0; this.at = t; this.playing = false; this.#begins(); }
         break;
       }
       case 'previous': {
@@ -645,7 +658,7 @@ export class ConnectSession {
       case 'loaded':
         // the library's duration stands: a device's can be out of date (an engine that has not yet read the new song's
         // after a gapless change). Taken only when the library has none.
-        if (isNum(r.durationMs) && r.durationMs >= 0 && this.durationMs === 0) this.durationMs = Math.round(r.durationMs);
+        if (isNum(r.durationMs) && r.durationMs >= 0 && this.durationMs === 0) this.durationMs = this.play.lengthMs = Math.round(r.durationMs);
         if (r.now && typeof r.now === 'object') this.now = pickNow(r.now);
         break;
       case 'playing': case 'paused':
@@ -658,10 +671,13 @@ export class ConnectSession {
         this.positionMs = position(); this.at = t;
         break;
       case 'ended': {
+        // (a song whose length nobody knew is as long as it was)
+        const out = this.play.lengthMs > 0 || !isNum(r.positionMs) ? [] : this.#counts(this.play, played(r.positionMs));
         const song = this.queue.next(true);
         this.positionMs = 0; this.at = t;
         if (song == null) this.playing = false; else { if (this.queue.currentKey !== keyBefore) this.#loaded(); this.playing = true; }
-        break;
+        this.#begins(); // (at the end, too: played again it is another play)
+        return { out };
       }
       case 'failed': {
         // skipped, as Spotify does: the next song (not as at an end, so repeat one does not loop on it); five in a row
@@ -675,6 +691,7 @@ export class ConnectSession {
         const stopped = song == null || this.failures >= 5;
         if (stopped) this.playing = false;
         if (song != null && this.queue.currentKey !== keyBefore) this.#loaded();
+        this.#begins();
         const message = song == null ? `无法播放${name}，后面没有歌曲了。` : this.failures >= 5 ? `无法播放${name}；连续 ${this.failures} 首都无法播放，已停止播放。` : `无法播放${name}，已跳到下一首。`;
         return { out: this.#reply(id, r, 'unplayable', message, { trackId: failed, stopped }), noAck: true };
       }
@@ -683,10 +700,35 @@ export class ConnectSession {
     return {};
   }
 
+  // ---------------------------------------------------------------- plays
+  /** The current song begins, for the first time or again: another play. */
+  #begins() {
+    this.earlier = [this.play, ...this.earlier].slice(0, EARLIER_PLAYS);
+    this.play = { n: this.play.n + 1, trackId: this.queue.current, lengthMs: this.durationMs, heardMs: 0, startedAt: null, counted: false };
+  }
+
+  /** A device says how long it made sound in a play since it last said so: { play, ms }. */
+  #heard(heard) {
+    if (!heard || typeof heard !== 'object' || !isNum(heard.ms) || heard.ms <= 0) return [];
+    const play = [this.play, ...this.earlier].find(p => p.n === heard.play && p.trackId != null);
+    if (!play) return [];
+    const ms = Math.round(Math.min(heard.ms, 3_600_000));
+    play.heardMs += ms;
+    play.startedAt ??= this.clock() - ms;
+    return this.#counts(play, play.lengthMs);
+  }
+
+  /** What to write when a play has been heard long enough (once): [{ play: { trackId, at } }]. */
+  #counts(play, lengthMs) {
+    if (play.counted || play.startedAt === null || play.heardMs < (lengthMs > 0 ? Math.min(COUNTS_AT, lengthMs / 2) : COUNTS_AT)) return [];
+    play.counted = true;
+    return [{ play: { trackId: play.trackId, at: play.startedAt } }];
+  }
+
   // ---------------------------------------------------------------- helpers
   #state() {
-    const { activeDevice, lastDevice, playing, positionMs, at, durationMs, now, context, grace, failures } = this;
-    return { queue: JSON.stringify(this.queue.toJSON()), activeDevice, lastDevice, playing, positionMs, at, durationMs, now, context, grace, failures };
+    const { activeDevice, lastDevice, playing, positionMs, at, durationMs, now, context, grace, failures, play, earlier } = this;
+    return { queue: JSON.stringify(this.queue.toJSON()), activeDevice, lastDevice, playing, positionMs, at, durationMs, now, context, grace, failures, play: { ...play }, earlier: earlier.map(p => ({ ...p })) };
   }
 
   #reset({ queue, ...rest }) { this.queue.restore(JSON.parse(queue)); Object.assign(this, rest); }
@@ -713,7 +755,7 @@ export class ConnectSession {
   save() {
     return {
       version: 2, rev: this.rev, queueRev: this.queueRev, lastDevice: this.lastDevice, positionMs: this.positionAt(), durationMs: this.durationMs,
-      now: this.now, context: this.context, queue: this.queue.toJSON(),
+      now: this.now, context: this.context, play: this.play, queue: this.queue.toJSON(),
     };
   }
 
@@ -721,6 +763,7 @@ export class ConnectSession {
     this.rev = s.rev ?? 0; this.queueRev = s.queueRev ?? 0; this.lastDevice = s.lastDevice ?? null;
     this.positionMs = s.positionMs ?? 0; this.at = this.clock(); this.durationMs = s.durationMs ?? 0; this.now = s.now ?? null; this.context = s.context ?? null;
     this.queue.restore(s.queue);
+    this.play = s.play ? { ...s.play } : { ...this.play, n: 1, trackId: this.queue.current, lengthMs: this.durationMs };
   }
 }
 

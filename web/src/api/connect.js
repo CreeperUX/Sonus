@@ -132,10 +132,11 @@ export const command = (action, fields = {}) => {
   return m;
 };
 /** A report (the active device): connect.md, Reports. */
-export const report = (event, key, positionMs, rev, { durationMs, now } = {}) => {
+export const report = (event, key, positionMs, rev, { durationMs, now, heard } = {}) => {
   const m = { type: 'report', event, key, positionMs: Math.max(0, Math.round(positionMs)), rev };
   if (durationMs > 0) m.durationMs = Math.round(durationMs);
   if (now) m.now = now;
+  if (heard) m.heard = heard; // { play: the session's `play`, ms: how long it sounded here since the last report that said so }
   return m;
 };
 

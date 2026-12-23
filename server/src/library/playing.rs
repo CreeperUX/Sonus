@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Local, TimeZone};
 use rusqlite::types::Value;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::browse::{int_or, not_text, string};
 use super::json::Json;
@@ -129,23 +129,45 @@ fn inc_play_count(conn: &Connection, user: &str, kind: &str, id: &str, at: &str)
 /// `incPlay`: the song, its album and every artist of the song (its `artist` role, in order, as many times as
 /// listed) played once more; with `EnableScrobbleHistory`, a row in `scrobbles` (the time in seconds).
 fn inc_play(scope: &Scope, song: &Song, time: &DateTime<Local>) -> QueryResult<()> {
-    let conn = scope.conn;
+    let artists = song.participants.role("artist").iter().map(|artist| artist.id.as_str());
+    write_play(scope.conn, &scope.viewer.id, (&song.id, &song.album_id, artists), time, scope.options.enable_scrobble_history)
+}
+
+fn write_play<'a>(
+    conn: &Connection,
+    user: &str,
+    (song, album, artists): (&str, &str, impl Iterator<Item = &'a str>),
+    time: &DateTime<Local>,
+    history: bool,
+) -> QueryResult<()> {
     let at = gotime::format(time);
-    let user = &scope.viewer.id;
-    inc_play_count(conn, user, "media_file", &song.id, &at)?;
-    inc_play_count(conn, user, "album", &song.album_id, &at)?;
-    for artist in song.participants.role("artist") {
-        inc_play_count(conn, user, "artist", &artist.id, &at)?;
+    inc_play_count(conn, user, "media_file", song, &at)?;
+    inc_play_count(conn, user, "album", album, &at)?;
+    for artist in artists {
+        inc_play_count(conn, user, "artist", artist, &at)?;
     }
-    if scope.options.enable_scrobble_history {
+    if history {
         // time.Time.Unix: whole seconds, rounded down
         conn.prepare_cached("INSERT INTO scrobbles (media_file_id, user_id, submission_time) VALUES (?1, ?2, ?3)")?.execute(params![
-            song.id,
+            song,
             user,
             time.timestamp()
         ])?;
     }
     Ok(())
+}
+
+/// A play that Sonus Connect counted (docs/protocol/connect.md, Plays), written as a `scrobble` of that song at that time
+/// (ms) is. False: the song is gone.
+pub fn count_play(conn: &Connection, user: &str, song: &str, at_ms: i64, history: bool) -> QueryResult<bool> {
+    let found: Option<(String, Option<String>)> =
+        conn.query_row("SELECT album_id, participants FROM media_file WHERE id = ?1", [song], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+    let Some((album, participants)) = found else { return Ok(false) };
+    let participants: serde_json::Value = participants.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    let artists = participants["artist"].as_array().into_iter().flatten().filter_map(|artist| artist["id"].as_str());
+    let time = Local.timestamp_millis_opt(at_ms).single().unwrap_or_else(Local::now);
+    write_play(conn, user, (song, &album, artists), &time, history)?;
+    Ok(true)
 }
 
 /// `scrobble`: with `submission` (the default) a play of each `id`, at its `time` (ms; now when not given or not a

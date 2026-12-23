@@ -66,7 +66,7 @@ for (const c of V.cases) {
           }
         }
         if (m.type === 'report' && EVENTS.has(m.event)) {
-          assert.deepEqual(report(m.event, m.key, m.positionMs, m.rev, { durationMs: m.durationMs, now: m.now }), strip(m), `${where}: report ${m.event}`);
+          assert.deepEqual(report(m.event, m.key, m.positionMs, m.rev, { durationMs: m.durationMs, now: m.now, heard: m.heard }), strip(m), `${where}: report ${m.event}`);
           if (!quietRefusal && !refusedAs('invalid')) {
             // accepted: it is the active device, about the entry its player has, at the rev it followed
             assert.ok(me.state.isActive, `${where}: only the active device reports`);
