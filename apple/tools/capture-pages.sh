@@ -14,11 +14,12 @@ sleep 2
 # 名字 页面 主题 宽 其他参数
 while read -r name page theme width more; do
     [ -n "$name" ] || continue
-    # 用 open 启动，窗口才会像平常那样打开。每张最多等 30 秒。
+    # 用 open 启动，和平常一样。没有 NSTreatUnknownArgumentsAsOpen，AppKit 会把页面的名字当成要打开的文件，就不开窗口了。
+    # 每张最多等 30 秒。
     # shellcheck disable=SC2086
     open -n "$app" --env "SONUS_DEMO_PORT=$port" --env "SONUS_CAPTURE_WIDTH=$width" --env SONUS_CAPTURE_HEIGHT=900 \
         --env "SONUS_CAPTURE_PNG=$out/$name.png" --stderr "$out/$name.txt" \
-        --args --visual-check --sonus-page "$page" -SonusTheme "$theme" $more < /dev/null || true
+        --args -NSTreatUnknownArgumentsAsOpen NO --visual-check --sonus-page "$page" -SonusTheme "$theme" $more < /dev/null || true
     left=60
     while [ "$left" -gt 0 ] && [ ! -s "$out/$name.png" ]; do sleep 0.5; left=$((left - 1)); done
     if [ -s "$out/$name.png" ]; then rm -f "$out/$name.txt"

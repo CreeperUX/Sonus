@@ -87,7 +87,7 @@ import Foundation
     var isRejoining = false
     /// What ended here while the connection was down, to be said when it is back.
     var unsaid: [(trackID: String, position: Double, play: Int?)] = []
-    /// The number of the play that was said to have ended then: the session that answers has another one.
+    /// The number of the play that was last said to have ended then.
     var toldEnd: Int?
     /// The key of the song this device went on to by itself while the connection was down.
     var aloneKey: String?

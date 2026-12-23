@@ -42,15 +42,12 @@ extension MusicStore {
         state = s; updateDeviceLabel()
         guard s.activeDevice == deviceID, let key = s.key, let id = s.trackID else {
             // Another device plays, or none: the one that is left stops at once (rule 4 of the protocol).
-            unsaid = []; toldEnd = nil
+            unsaid = []
             if streams.key != nil { releaseAudio() }
             show(s); position = s.position
             settleHeard(); return
         }
-        // Told that this play ended, and not there yet: another device was quicker with something else.
-        if let told = toldEnd, let play = s.play, told == play { return }
-        toldEnd = nil
-        if sayWhatEnded(s) { return }
+        if sayWhatEnded(s, again: back) { return }
         show(s)
         if aloneKey != nil, streams.key == aloneKey, streams.song?.id == id, ended == nil {
             // The session is where this device went on to by itself: the same sound, under the session's name for it.
@@ -67,20 +64,19 @@ extension MusicStore {
         if serverCounts { heard.begin(id, number: s.play) }
         // Nobody played, paused or sought in the session while the connection was down: what this device does is what is true,
         // and is said.
-        if back, streams.key == key, ended == nil, let before, s.playsAs(before) {
-            playing = streams.wantsPlayback
-            if let trouble, !trouble.gone { if !trouble.told { report("failed") } }
-            else { report(streams.wantsPlayback ? "playing" : "paused") }
+        let same = back && streams.key == key && ended == nil && before.map(s.playsAs) == true
+        if let trouble, streams.key == key {
+            // Paused there, too: play means trying again from now on. (With a higher number the same song begins once more, one
+            // song on repeat.)
+            if !s.playing || (s.play ?? 0) > (trouble.play ?? s.play ?? 0) { self.trouble?.told = true }
+            else if trouble.gone, !trouble.told, s.revision != trouble.revision || same { // (not of the session as it was then)
+                self.trouble?.revision = s.revision; report("paused")
+            } else if !trouble.told, same { report("failed") }
+        } else if same { report(streams.wantsPlayback ? "playing" : "paused") }
+        if same {
+            playing = trouble == nil && streams.wantsPlayback
             settleHeard(); updatePreload()
             return
-        }
-        if var trouble, streams.key == key {
-            // (With a higher number the same song begins once more: one song on repeat.)
-            if !s.playing || (s.play ?? 0) > (trouble.play ?? s.play ?? 0) { trouble.told = true }
-            else if trouble.gone, !trouble.told, s.revision != trouble.revision {
-                trouble.revision = s.revision; report("paused") // it was said of a session that had changed meanwhile
-            }
-            self.trouble = trouble
         }
         let jumped = before.map { $0.key == key && abs($0.position - s.position) > 1.5 } ?? false
         switch SessionFollow.step(s, deviceID: deviceID, player: player, want: s.position, jumped: jumped) {
@@ -106,15 +102,19 @@ extension MusicStore {
     }
 
     /// What ended here while the connection was down is said first, one song after the other: the session moves on with each,
-    /// until it is at the song that plays. True: one was said, and the session that answers is waited for.
-    private func sayWhatEnded(_ s: ConnectState) -> Bool {
-        // The session was told, and only its answer was lost.
-        while let was = unsaid.first?.play, let now = s.play, now > was { unsaid.removeFirst() }
+    /// until it is at the song that plays. True: one was said, and the session that answers is waited for. `again`: over a new
+    /// connection, so what was said over the last one may not have been heard.
+    private func sayWhatEnded(_ s: ConnectState, again: Bool) -> Bool {
+        while let was = unsaid.first?.play, let now = s.play, now > was { unsaid.removeFirst() } // the session has gone on from it
         guard let first = unsaid.first else { return false }
         guard first.trackID == s.trackID, let key = s.key else { unsaid = []; return false }
-        if serverCounts, let play = s.play { heard.number(first.trackID, play); tellHeard() }
-        guard link?.report("ended", key: key, position: first.position) == true else { return true }
-        unsaid.removeFirst(); toldEnd = s.play
+        guard let play = s.play else { // a server from before the numbers: said once
+            if link?.report("ended", key: key, position: first.position) == true { unsaid.removeFirst() }
+            return true
+        }
+        if !again && toldEnd == play { return true } // the answer is on its way
+        if serverCounts { heard.number(first.trackID, play); tellHeard() }
+        if link?.report("ended", key: key, position: first.position) == true { unsaid[0].play = play; toldEnd = play }
         return true
     }
 
