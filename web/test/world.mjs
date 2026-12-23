@@ -17,7 +17,7 @@ class Media extends EventTarget {
   set src(url) { this.sources.push(url); this.url = url; this.load(); queueMicrotask(() => { if (this.url === url) this.arrive(); }); }
   get song() { return this.url ? new URL(this.url).searchParams.get('id') : null; }
   load() { this.#answer(new DOMException('a new load', 'AbortError')); Object.assign(this, { currentTime: 0, readyState: 0, paused: true, error: null, ended: false }); }
-  arrive() { const code = this.world.broken(this.song); if (code) this.fail(code); else this.ready(); }
+  arrive() { if (this.world.hold) return; const code = this.world.broken(this.song); if (code) this.fail(code); else this.ready(); }
   ready() { Object.assign(this, { readyState: 4, duration: SECONDS, seekable: { length: 1, end: () => SECONDS } }); this.dispatchEvent(new Event('loadedmetadata')); this.#answer(); }
   fail(code = 4) { this.error = { code }; this.#answer(new DOMException('cannot', 'NotSupportedError')); this.dispatchEvent(new Event('error')); }
   canPlayType() { return 'probably'; }
@@ -33,7 +33,8 @@ class Media extends EventTarget {
 
 /**
  * `songs`: the library; `later`: songs added after the clients read it; `can`: what the server says it can (default: all).
- * → { server, net: { down, sockets }, broken(id) → an error code or 0, sent, plays, calls, client(), run(ms), drop(), phone() }
+ * → { server, net: { down, sockets, dead }, broken(id) → an error code or 0, hold: no song's data comes, wait: what getSong waits
+ *   for, sent, plays, calls, client(), run(ms), drop(), phone() }
  */
 export function world({ songs, later = [], connect = true, can } = {}) {
   let now = 1_800_000_000_000;
@@ -63,6 +64,7 @@ export function world({ songs, later = [], connect = true, can } = {}) {
       gone(code) { this.readyState = 3; this.onclose?.({ code }); }
       send(text) {
         const m = JSON.parse(text); w.sent.push(m);
+        if (w.net.dead) return; // nobody has noticed yet that the connection is gone
         setImmediate(() => {
           if (this.readyState !== 1) return;
           if (m.type !== 'hello') { deliver(server.message(this.id, m)); return; }
@@ -79,6 +81,7 @@ export function world({ songs, later = [], connect = true, can } = {}) {
       if (w.net.down) throw new TypeError('Failed to fetch');
       const url = new URL(input), method = url.pathname.split('/').pop().split('.')[0], id = url.searchParams.get('id');
       w.calls.push({ method, params: url.searchParams });
+      if (method === 'getSong') await w.wait;
       const song = id => ({ id, title: id, albumId: `al-${id}`, suffix: 'mp3', duration: SECONDS });
       const body = { status: 'ok' };
       if (method === 'getOpenSubsonicExtensions') body.openSubsonicExtensions = connect ? [{ name: 'sonusConnect', versions: [2] }] : [];

@@ -92,7 +92,7 @@ scene('a song that cannot play is tried again through the session: one play, one
   w.broken = () => 0;
   const before = w.sent.length;
   await c.do('resume'); await settle(80);
-  assert.deepEqual(said(w).slice(before), ['play', 'loaded', 'playing']);
+  assert.deepEqual(said(w).slice(before), ['play', 'playing', 'loaded']);
   assert.deepEqual([c.api.player().state, w.server.playing], ['playing', true]);
 });
 
@@ -172,4 +172,60 @@ scene('paused while it waited for data: the server is not asked again and again'
   const asked = () => w.calls.filter(x => x.method === 'ping').length, before = asked();
   await w.run(60_000, { stuck: true });
   assert.equal(asked(), before);
+});
+
+scene('play pressed while the connection is away, before the song was loaded: it plays when it is back, and nothing chases', { songs: LIST }, async w => {
+  const c = await w.client(), phone = w.phone();
+  await phone({ action: 'playContext', context: { kind: 'album', id: 'x', label: 'x' }, ids: LIST }); await phone({ action: 'pause' });
+  w.hold = true; // no data yet
+  await phone({ action: 'transfer', to: c.api.devices().find(d => d.self).id });
+  w.drop(); w.hold = false; for (const a of c.audio) if (a.src && !a.readyState) a.ready();
+  await c.do('resume'); w.net.sockets = true; await w.run(5000);
+  const before = w.sent.length; await settle(200);
+  assert.equal(w.sent.length, before);
+  assert.deepEqual([c.api.player().state, w.server.playing], ['playing', true]);
+});
+
+scene('a song that ended on a connection that was dead already: the next one plays when it is back', { songs: LIST }, async w => {
+  const c = await w.client();
+  await c.play(LIST); await w.run(95_000);
+  w.net.dead = true; await w.run(6000); // what is said now is lost
+  assert.ok(c.element.ended);
+  w.drop(); w.net.dead = false; w.net.sockets = true; await w.run(5000);
+  assert.deepEqual([c.api.player().trackId, c.api.player().state, w.server.playing], ['two', 'playing', true]);
+});
+
+scene('paused here during a loss while the phone queues a song: it stays paused', { songs: LIST }, async w => {
+  const c = await w.client(), phone = w.phone();
+  await c.play(LIST); await w.run(10_000);
+  w.drop(); w.phone(); await c.do('pause'); await phone({ action: 'add', ids: ['three'] });
+  w.net.sockets = true; await w.run(4000);
+  assert.deepEqual([c.api.player().state, w.server.playing, w.server.queue.manual.length], ['paused', false, 1]);
+});
+
+scene('a network that goes away again and again is still no song that cannot play', { songs: LIST }, async w => {
+  const c = await w.client(), blip = async () => { c.element.fail(2); c.element.fail(2); await settle(40); };
+  await c.play(LIST); await w.run(10_000);
+  await blip(); await w.run(5000); await blip(); await w.run(60_000); await blip(); await c.do('seek', 10); await w.run(20_000); await blip();
+  assert.deepEqual([c.api.player().trackId, c.api.player().state, c.notices], ['one', 'playing', []]);
+  // but one that fails there every time is
+  w.broken = id => (id === 'one' ? 2 : 0); c.element.fail(2); await settle(80);
+  assert.equal(c.api.player().trackId, 'two');
+});
+
+scene('a new song paused before it was asked for: it begins where it was', { songs: ['one'], later: ['new'] }, async w => {
+  const c = await w.client(), phone = w.phone();
+  await phone({ action: 'playContext', context: { kind: 'album', id: 'y', label: 'y' }, ids: ['new'], positionMs: 60_000 });
+  let go; w.wait = new Promise(r => { go = r; });
+  await phone({ action: 'transfer', to: c.api.devices().find(d => d.self).id });
+  await phone({ action: 'pause' }); go(); await settle(40);
+  await c.do('resume'); await w.run(1000);
+  assert.equal(c.api.player().state, 'playing'); near(c.element.currentTime, 61);
+});
+
+scene('one song that cannot play, on repeat: it stops, and nobody is told that it plays', { songs: ['one'] }, async w => {
+  const c = await w.client();
+  await c.do('setOrder', 'repeat-playlist'); w.broken = () => 4;
+  await c.play(['one']); await settle(200);
+  assert.deepEqual([c.api.player().state, w.server.playing, said(w).filter(e => e === 'failed').length], ['error', false, 5]);
 });

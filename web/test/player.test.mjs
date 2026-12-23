@@ -136,10 +136,10 @@ test('Connect: rejection + error race, no false failure or second loaded; a fail
   a.metadata(); await flush();
   assert.equal(api.player().state, 'playing');
   assert.ok(Math.abs(a.currentTime - 26) < 1);
-  assert.deepEqual(reports().map(r => r.event), ['loaded', 'playing']);
+  assert.deepEqual(reports().map(r => r.event), ['playing', 'loaded']);
   socket.receive({ type: 'session', session: { ...session, rev: 2 }, serverTime: 100 });
   b.fail(); b.fail();
-  assert.deepEqual(reports().map(r => r.event), ['loaded', 'playing']);
+  assert.deepEqual(reports().map(r => r.event), ['playing', 'loaded']);
   socket.receive({ type: 'session', session: { ...session, current: { key: 'c1:two', trackId: 'two' }, positionMs: 0, rev: 3 }, serverTime: 100 });
   assert.deepEqual(b.sources.map(flag), ['1', '0']);
   assert.equal(api.mediaElement(), a); // not the one that failed
@@ -166,7 +166,7 @@ test('a Connect transfer during fallback cancels both the pending seek and late 
   assert.ok(a.paused);
   assert.equal(a.currentTime, 0);
   assert.equal(api.player().remote.id, 'elsewhere');
-  assert.deepEqual(messages.filter(m => m.type === 'report').map(m => m.event), ['loaded', 'playing']);
+  assert.deepEqual(messages.filter(m => m.type === 'report').map(m => m.event), ['playing', 'loaded']);
 });
 
 test('rejected play retries once without exposing the exception URL; autoplay policy is not a media failure', async t => {
@@ -287,7 +287,7 @@ test('Connect: without the server the song is paused, not failed; play pressed e
   a.fail(); a.fail(); await flush();
   net.down = false;
   const events = () => messages.filter(m => m.type === 'report').map(m => m.event);
-  assert.deepEqual(events(), ['loaded', 'playing', 'paused']);
+  assert.deepEqual(events(), ['playing', 'loaded', 'paused']);
   assert.equal(api.player().state, 'error');
   const sources = a.sources.length;
   // a session that crossed with it is not somebody pressing play: it is said again, of that session
