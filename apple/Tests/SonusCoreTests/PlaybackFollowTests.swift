@@ -90,6 +90,22 @@ extension SoundTests.DemoPlaybackTests {
         #expect(a.unsaid.isEmpty && a.heard.current?.number == a.state?.play)
     }
 
+    /// As soon as a song sounds it can be moved.
+    @Test func aSeekRightAfterTheBeginning() async throws {
+        let (server, api) = try await demo(connect: true); defer { server.terminate() }
+        let a = try await player("early_seek_mac", api); defer { a.close() }
+        try await until("连上") { a.connected }
+        let songs = Array(a.songs.filter { $0.duration > 100 }.prefix(5))
+        for round in 0..<40 {
+            let song = songs[round % songs.count], source = a.output.source, to = round % 2 == 0 ? 60 : song.duration - 4
+            a.play([song], from: .library, at: 0)
+            try await until("第 \(round) 次出声", of: a) { a.output.isAudible && a.output.source != source && a.streams.song?.id == song.id }
+            try await Task.sleep(for: .milliseconds(round * 13 % 50))
+            a.seek(to)
+            try await until("第 \(round) 次跳转", of: a) { a.output.isAudible && a.output.position >= to }
+        }
+    }
+
     /// The line breaks before the server has the seek: that is said, and the song goes on from where it is.
     @Test func aSeekThatDidNotArriveIsSaid() async throws {
         let (server, api) = try await demo(connect: true); defer { server.terminate() }
