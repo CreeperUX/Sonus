@@ -23,7 +23,6 @@
 pub mod serve;
 pub mod work;
 
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -32,7 +31,6 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, Transactio
 use tracing::{info, warn};
 
 use crate::artwork::find;
-use crate::config::{Seen, Source};
 use crate::secrets::{self, Keys};
 use crate::{db, gotime, id, schema};
 
@@ -71,19 +69,6 @@ pub struct Prepared {
     pub taken_over: bool,
 }
 
-/// `MusicFolder` as the settings have it (default `music`, as Navidrome's). The command line's is refused: it is not among
-/// the settings read (config.rs).
-pub fn music_folder(seen: &[Seen], args: &[OsString]) -> Result<String, String> {
-    if args.iter().filter_map(|arg| arg.to_str()).any(|arg| arg == "--musicfolder" || arg.starts_with("--musicfolder=")) {
-        return Err("SONUS_NAVIDROME=off: --musicfolder is not read; set ND_MUSICFOLDER (or MusicFolder in navidrome.toml) instead".into());
-    }
-    match seen.iter().find(|seen| seen.name == "musicfolder") {
-        Some(Seen { value: Some(folder), .. }) => Ok(folder.clone()),
-        Some(Seen { source, .. }) if *source != Source::Default => Err("MusicFolder in the config file is not text".into()),
-        _ => Ok("music".into()),
-    }
-}
-
 /// Makes the database ready for this server to run on by itself, before anything is served. Err: why it does not start.
 /// Blocking.
 pub fn prepare(settings: &Settings) -> Result<Prepared, String> {
@@ -113,10 +98,21 @@ pub fn prepare(settings: &Settings) -> Result<Prepared, String> {
     if taken_over {
         info!(database = %path.display(), "the database is this server's from now on; a server with Navidrome can still open it");
     }
+    say_what_nobody_sends(&conn);
     // (nobody may have it open while its structure changes)
     drop(conn);
     schema::migrate_file(&path, schema::MIGRATIONS)?;
     Ok(Prepared { database: path, made, taken_over })
+}
+
+/// Users linked Last.fm and ListenBrainz in Navidrome's own interface, so no setting tells that their plays went there.
+fn say_what_nobody_sends(conn: &Connection) {
+    for (key, service) in [("LastFMSessionKey", "Last.fm"), ("ListenBrainzSessionKey", "ListenBrainz")] {
+        let users = conn.query_row("SELECT count(DISTINCT user_id) FROM user_props WHERE key = ?1 AND value <> ''", [key], |r| r.get::<_, i64>(0));
+        if let Ok(users @ 1..) = users {
+            warn!(users, "plays are not sent to {service} any more: users of this server had linked it, and only Navidrome did that");
+        }
+    }
 }
 
 fn open(path: &Path) -> Result<Connection, String> {

@@ -356,18 +356,6 @@ fn the_music_folder_is_the_settings_one() {
     assert_eq!(w.library().0, w.text("disk"));
 }
 
-#[test]
-fn where_the_music_folder_is_read() {
-    let seen = |value: Option<&str>, source| vec![Seen { name: "musicfolder", value: value.map(str::to_string), source }];
-    assert_eq!(music_folder(&seen(Some("/music"), Source::Environment), &["--nobanner".into()]).as_deref(), Ok("/music"));
-    assert_eq!(music_folder(&seen(None, Source::Default), &[]).as_deref(), Ok("music"));
-    assert!(music_folder(&seen(None, Source::File), &[]).is_err());
-    for flag in [&["--musicfolder", "/other"][..], &["--musicfolder=/other"]] {
-        let args: Vec<OsString> = flag.iter().map(OsString::from).collect();
-        assert!(music_folder(&seen(Some("/music"), Source::Environment), &args).unwrap_err().contains("ND_MUSICFOLDER"));
-    }
-}
-
 /// The program's commands on a database that is this server's.
 #[test]
 fn the_commands_work_on_it() {

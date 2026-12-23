@@ -1,7 +1,6 @@
 //! A server without Navidrome (`SONUS_NAVIDROME=off`), from its database to its end: main.rs has read the settings and taken
 //! the port. Nothing is served before the database is ready (mod.rs), and everything is answered from the first request on.
 
-use std::ffi::OsString;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -21,8 +20,6 @@ use crate::startup;
 
 pub struct Start {
     pub config: Config,
-    /// The command line, without the program's name.
-    pub args: Vec<OsString>,
     pub scanner_config: ScannerConfig,
     pub listener: TcpListener,
     pub gateway: Gateway,
@@ -35,14 +32,14 @@ pub struct Start {
 
 /// Runs until `stop` is done. Err: why it does not start.
 pub async fn run(start: Start, stop: impl Future<Output = ()>) -> Result<(), String> {
-    let Start { config, args, scanner_config, listener, gateway, ready, web_serving, scan_signal } = start;
+    let Start { config, scanner_config, listener, gateway, ready, web_serving, scan_signal } = start;
     let shared = config.shared;
     let scans = config.rust_scanner.ok_or("without Navidrome the Rust scanner scans: it is off")?;
 
     let settings = super::Settings {
         data_folder: shared.data_folder.clone(),
         db_path: shared.db_path.clone(),
-        music_folder: super::music_folder(&config.seen, &args)?,
+        music_folder: shared.music_folder.clone(),
         password_encryption_key: shared.password_encryption_key.clone(),
         purges_missing: scanner_config.purge_missing != "never",
     };
@@ -88,8 +85,7 @@ pub async fn run(start: Start, stop: impl Future<Output = ()>) -> Result<(), Str
         settings: scans,
         options: shared.library,
         deezer: local.deezer,
-        // (`EnableScheduledDBAnalyze`, on by default: config.rs does not read it yet)
-        analyzes: true,
+        analyzes: shared.scheduled_analyze,
     });
 
     stop.await;

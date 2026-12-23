@@ -109,7 +109,6 @@ impl World {
         let scanner = Arc::default();
         let start = Start {
             config,
-            args: Vec::new(),
             scanner_config: ScannerConfig::load(None, &var).unwrap(),
             listener,
             gateway,

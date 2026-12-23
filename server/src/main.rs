@@ -257,8 +257,7 @@ async fn main() -> ExitCode {
         // (heard from the start: a SIGUSR1 nobody hears ends the process)
         let scan_signal: Arc<std::sync::OnceLock<sonus_server::scanner::control::RustScanController>> = Arc::default();
         spawn_scan_signal(scan_signal.clone(), true, Arc::default());
-        let args = std::env::args_os().skip(1).collect();
-        let start = alone::serve::Start { config, args, scanner_config, listener, gateway, ready, web_serving, scan_signal };
+        let start = alone::serve::Start { config, scanner_config, listener, gateway, ready, web_serving, scan_signal };
         return match alone::serve::run(start, shutdown_signal()).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {

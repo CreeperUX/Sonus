@@ -21,7 +21,7 @@ use crate::auth::store::{self, Issued};
 use crate::config::{Config, RealFiles, Sources, TwoFactor, flags};
 use crate::db::{self, Db};
 use crate::gotime;
-use crate::secrets::{Keys, hex, sha256};
+use crate::secrets::{Keys, key_sum};
 
 /// The subcommand's name, the first argument.
 pub const COMMAND: &str = "reset-password";
@@ -120,11 +120,6 @@ pub fn run_with(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>, ask: 
 /// built-in one.
 const SEALED_WITH: &str = "PasswordsEncryptedKey";
 
-/// What `SEALED_WITH` holds for a key (`initPasswordEncryptionKey`): the hash of the key's hash.
-fn key_note(password_encryption_key: &str) -> String {
-    hex(&sha256(&sha256(password_encryption_key.as_bytes())))
-}
-
 /// Whether `PasswordEncryptionKey` is what the other passwords are sealed with. A password sealed with another one would
 /// open for nobody, and one sealed with a key the database does not know yet would keep the next start from sealing the
 /// others with it.
@@ -139,7 +134,7 @@ fn check_key(db: &Db, password_encryption_key: &str) -> Result<(), String> {
         (None, _) => {
             return Err("the server has not run with this PasswordEncryptionKey yet: start it once, then reset the password. Nothing was changed".into());
         }
-        (Some(note), key) if !key.is_empty() && note == key_note(key) => {}
+        (Some(note), key) if !key.is_empty() && note == key_sum(key) => {}
         (Some(_), _) => return Err(OTHER.into()),
     }
     // as the server's start does (startup.rs)
@@ -321,7 +316,7 @@ mod tests {
             assert!(store::create_first_admin(&folder.db(), &Keys::new(key), "root", "toor").unwrap());
             folder.sql("INSERT INTO property (id, value) VALUES ('JWTSecret', ?1)", &Keys::new(key).seal(b"secret").unwrap());
             if !key.is_empty() {
-                folder.sql("INSERT INTO property (id, value) VALUES ('PasswordsEncryptedKey', ?1)", &key_note(key));
+                folder.sql("INSERT INTO property (id, value) VALUES ('PasswordsEncryptedKey', ?1)", &key_sum(key));
             }
             folder
         }
@@ -436,7 +431,7 @@ mod tests {
         let unsealed = Folder::new("");
         assert!(unsealed.run("root", &[("ND_PASSWORDENCRYPTIONKEY", "a new key")], "new").unwrap_err().contains("start it once"));
         // the key was taken away and the server started: its session secret is new, the passwords are not
-        unsealed.sql("INSERT INTO property (id, value) VALUES ('PasswordsEncryptedKey', ?1)", &key_note("an old key"));
+        unsealed.sql("INSERT INTO property (id, value) VALUES ('PasswordsEncryptedKey', ?1)", &key_sum("an old key"));
         assert!(unsealed.run("root", &[], "new").unwrap_err().contains("is not the one"));
         unsealed.sql("DELETE FROM property WHERE id IN ('PasswordsEncryptedKey', ?1)", "JWTSecret");
         assert!(unsealed.run("root", &[], "new").unwrap_err().contains("not finished starting"));
@@ -446,7 +441,7 @@ mod tests {
     #[test]
     fn navidromes_note_of_the_key() {
         // sha256(sha256("abc")), as `printf abc | openssl dgst -sha256 -binary | openssl dgst -sha256` says it
-        assert_eq!(key_note("abc"), "4f8b42c22dd3729b519ba6f68d2da7cc5b2d606d05daed5ad5128cc03e6c6358");
+        assert_eq!(key_sum("abc"), "4f8b42c22dd3729b519ba6f68d2da7cc5b2d606d05daed5ad5128cc03e6c6358");
     }
 
     #[test]

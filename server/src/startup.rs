@@ -125,7 +125,7 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
     };
     let (opened, signer, public_signer, connect) = opened;
     info!(database = %opened.path().display(), schema = db::SCHEMA_VERSION, "Navidrome's database is the schema this server knows");
-    let envelope = if alone { own_envelope() } else { envelope(upstream, base_path).await? };
+    let envelope = if alone { Envelope::own() } else { envelope(upstream, base_path).await? };
     let subsonic = Subsonic::new(Setup {
         db: opened.clone(),
         keys: keys.clone(),
@@ -213,11 +213,6 @@ pub async fn local_with(shared: &Shared, upstream: &Uri, base_path: &str, extras
         tag_mappings: extras.tag_mappings,
     });
     Ok(Local { subsonic, auth, admin, connect, library, db: opened, scanner: rust, deezer })
-}
-
-/// How this server starts its Subsonic answers when it gives all of them itself.
-fn own_envelope() -> Envelope {
-    Envelope { version: "1.16.1".into(), kind: "sonus".into(), server_version: env!("CARGO_PKG_VERSION").into(), open_subsonic: true }
 }
 
 /// The playback library and the R2 mirror, when they are on. They run until the process ends.
