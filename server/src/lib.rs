@@ -18,6 +18,7 @@ pub mod jwt;
 pub mod leftovers;
 pub mod library;
 pub mod mirror;
+pub mod password;
 pub mod renditions;
 pub mod routes;
 pub mod scan;

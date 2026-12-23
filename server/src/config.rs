@@ -6,7 +6,9 @@
 
 mod file;
 pub(crate) mod flags;
+pub mod settings;
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -64,6 +66,11 @@ pub struct Config {
     pub web_dir: Option<PathBuf>,
     /// `SONUS_RETIRE_LEGACY_UI` (default off): Navidrome's own interface and its `/api` are no longer reached.
     pub retire_legacy_ui: bool,
+    /// `EnforceNonRootUser`, when there is no Navidrome to heed it: the server does not run as root (`from_env`).
+    pub never_root: bool,
+    /// What the owner is to be told at the start, a line each: the settings that do nothing without Navidrome. Nothing
+    /// while there is one.
+    pub notes: Vec<String>,
 }
 
 /// What the Rust scanner does on its own (`SONUS_SCANNER=rust`): Navidrome's scanner settings as the owner set them,
@@ -74,7 +81,8 @@ pub struct RustScanner {
     pub enabled: bool,
     /// `Scanner.ScanOnStartup`: a quick scan once the server is up.
     pub scan_on_startup: bool,
-    /// `Scanner.Schedule` as written: the Rust scanner has no schedule (decision 2), so one set is only warned of.
+    /// `Scanner.Schedule` as written: the Rust scanner has no schedule (decision 2), so one set is only warned of. Empty
+    /// without Navidrome: `Config::notes` tells of it then.
     pub schedule: String,
 }
 
@@ -112,8 +120,9 @@ pub struct Seen {
     pub source: Source,
 }
 
-/// Navidrome's settings the admin settings page shows (lowercase dotted names, as `Navidrome::get` takes them). No
-/// secret is among them but `passwordencryptionkey`, whose value is never kept (`SECRET_SETTINGS`).
+/// Navidrome's settings the admin settings page shows (lowercase dotted names, as `Navidrome::get` takes them), without
+/// Navidrome those still in force (`settings::in_force`). No secret is among them but `passwordencryptionkey`, whose
+/// value is never kept (`SECRET_SETTINGS`).
 pub const SHOWN_SETTINGS: &[&str] = &[
     "baseurl",
     "address",
@@ -182,6 +191,10 @@ pub struct Shared {
     pub data_folder: String,
     /// `DbPath`, empty when unset: `navidrome.db` in the data folder (see `db::locate`).
     pub db_path: String,
+    /// `MusicFolder` (default `music` in the working directory), which every start writes into the library's row, and
+    /// `EnableScheduledDBAnalyze` (default on): read, and heeded, only without Navidrome, which does both.
+    pub music_folder: String,
+    pub scheduled_analyze: bool,
     /// `PasswordEncryptionKey`, empty when unset (see `secrets`). Never logged.
     pub password_encryption_key: String,
     /// `AuthRequestLimit` (default 5): failed sign-ins allowed per window; 0 or less turns the limit off.
@@ -366,6 +379,8 @@ impl std::fmt::Debug for Shared {
         f.debug_struct("Shared")
             .field("data_folder", &self.data_folder)
             .field("db_path", &self.db_path)
+            .field("music_folder", &self.music_folder)
+            .field("scheduled_analyze", &self.scheduled_analyze)
             .field("password_encryption_key", &if self.password_encryption_key.is_empty() { "(unset)" } else { "(set)" })
             .field("auth_request_limit", &self.auth_request_limit)
             .field("auth_window", &self.auth_window)
@@ -385,6 +400,8 @@ impl Default for Shared {
         Shared {
             data_folder: ".".into(),
             db_path: String::new(),
+            music_folder: "music".into(),
+            scheduled_analyze: true,
             password_encryption_key: String::new(),
             auth_request_limit: 5,
             auth_window: DEFAULT_AUTH_WINDOW,
@@ -459,7 +476,12 @@ pub struct Sources<'a> {
 
 impl Config {
     pub fn from_env() -> Result<Config, String> {
-        Self::load(Sources { var: &|name| std::env::var(name).ok(), args: std::env::args_os().skip(1).collect(), files: &RealFiles })
+        let config = Self::load(Sources { var: &|name| std::env::var(name).ok(), args: std::env::args_os().skip(1).collect(), files: &RealFiles })?;
+        // (the server only: `docker exec` runs its commands as root, whoever the server is)
+        if config.never_root && as_root() {
+            return Err("EnforceNonRootUser is on, but this server runs as root".into());
+        }
+        Ok(config)
     }
 
     pub fn load(sources: Sources) -> Result<Config, String> {
@@ -469,27 +491,25 @@ impl Config {
             Some("off") => true,
             Some(other) => return Err(format!("SONUS_NAVIDROME={other}: on (Navidrome runs behind this server, the default) or off")),
         };
-        let flags = flags::scan(&sources.args)?;
+        let flags = flags::scan(&sources.args, alone)?;
         let file = match file::locate(flags.config_file.as_deref(), var("ND_CONFIGFILE"), sources.files) {
             Some(path) => Some(ConfigFile::read(&path, sources.files)?),
             None => None,
         };
-        let nd = Navidrome {
-            var,
-            base_url_flag: flags.base_url,
-            data_folder_flag: flags.data_folder,
-            session_timeout_flag: flags.session_timeout,
-            file: file.as_ref(),
-        };
+        let nd = Navidrome { var, flags: flags.settings, alone, file: file.as_ref() };
         if let Some(file) = &file {
             // these would outrank the environment the gateway gives Navidrome (see Navidrome::get); with the Rust scanner,
-            // so would the scanner settings that keep Navidrome's scanner off
-            let rust_scanner = get(var, "SONUS_SCANNER").as_deref().map(str::trim) == Some("rust");
+            // so would the scanner settings that keep Navidrome's scanner off. Without Navidrome too: what this server
+            // took one way in front of Navidrome it must not take another way now (other PIDs are other ids).
+            let rust_scanner = alone || get(var, "SONUS_SCANNER").as_deref().map(str::trim) == Some("rust");
             let scanner_keys: &[&str] =
                 if rust_scanner { &["scanner.enabled", "scanner.schedule", "scanner.scanonstartup", "pid.track", "pid.album"] } else { &[] };
             for name in ["address", "port", "extauth.trustedsources", "extauth.userheader"].iter().chain(scanner_keys) {
                 if file.get_env_named(name).is_some() {
                     let env = env_name(name);
+                    if alone {
+                        return Err(format!("{}: {env} is a variable's name, not a setting's: write it as {name} in the file", file.path.display()));
+                    }
                     return Err(format!(
                         "{}: {env} is set in the file, where Navidrome takes it over its environment; the Sonus server sets \
                          it for Navidrome, so write it as {name} instead",
@@ -534,6 +554,8 @@ impl Config {
         let shared = Shared {
             data_folder: nd.get("datafolder")?.unwrap_or(defaults.data_folder),
             db_path: nd.get("dbpath")?.unwrap_or_default(),
+            music_folder: nd.get_alone("musicfolder")?.unwrap_or(defaults.music_folder),
+            scheduled_analyze: !alone || nd.get_bool("enablescheduleddbanalyze")?.unwrap_or(true),
             password_encryption_key: nd.get("passwordencryptionkey")?.unwrap_or_default(),
             auth_request_limit: match nd.get("authrequestlimit")? {
                 Some(v) => v.trim().parse().map_err(|_| format!("AuthRequestLimit={v} is not a number"))?,
@@ -548,7 +570,12 @@ impl Config {
                 None => defaults.auth_window,
             },
             two_factor: nd.get("sonus.twofactor")?.map(|v| TwoFactor::parse(&v)).unwrap_or(defaults.two_factor),
-            frame_options: nd.get("httpheaders.frameoptions")?.filter(|v| !v.is_empty()).unwrap_or(defaults.frame_options),
+            frame_options: match nd.get("httpheaders.frameoptions")? {
+                None => nd.get_alone(OLD_FRAME_OPTIONS)?,
+                set => set,
+            }
+            .filter(|v| !v.is_empty())
+            .unwrap_or(defaults.frame_options),
             session_timeout: match nd.get("sessiontimeout")? {
                 // Navidrome: a negative timeout falls back to the default
                 Some(v) => parse_go_duration(&v).ok_or_else(|| format!("SessionTimeout={v} is not a duration (48h, 30m)"))?.unwrap_or(DEFAULT_SESSION_TIMEOUT),
@@ -562,7 +589,7 @@ impl Config {
             dev_auto_login_username: nd.get("devautologinusername")?.unwrap_or_default(),
             library: {
                 let d = defaults.library;
-                LibraryOptions {
+                let options = LibraryOptions {
                     append_subtitle: nd.get_bool("subsonic.appendsubtitle")?.unwrap_or(d.append_subtitle),
                     append_album_version: nd.get_bool("subsonic.appendalbumversion")?.unwrap_or(d.append_album_version),
                     enable_average_rating: nd.get_bool("subsonic.enableaveragerating")?.unwrap_or(d.enable_average_rating),
@@ -653,6 +680,19 @@ impl Config {
                             &if outside { on("enablem3uexternalalbumart", false)? } else { "false".into() },
                         ])
                     },
+                };
+                // what only Navidrome did is not to be waited for, nor told to clients as if it were there
+                if alone {
+                    LibraryOptions {
+                        legacy_search: false,
+                        search_full_string: false,
+                        enable_webp_encoding: false,
+                        share_url: String::new(),
+                        jukebox: Jukebox::Off,
+                        ..options
+                    }
+                } else {
+                    options
                 }
             },
         };
@@ -665,7 +705,7 @@ impl Config {
             None | Some("" | "rust") => Some(RustScanner {
                 enabled: nd.get_bool("scanner.enabled")?.unwrap_or(true),
                 scan_on_startup: nd.get_bool("scanner.scanonstartup")?.unwrap_or(true),
-                schedule: nd.get("scanner.schedule")?.unwrap_or_default(),
+                schedule: if alone { String::new() } else { nd.get("scanner.schedule")?.unwrap_or_default() },
             }),
             Some(other) => return Err(format!("SONUS_SCANNER={other}: go (Navidrome's scanner, the default) or rust")),
         };
@@ -673,13 +713,12 @@ impl Config {
             if get(var, "SONUS_NAVIDROME_URL").is_some() {
                 return Err("SONUS_NAVIDROME=off and SONUS_NAVIDROME_URL are both set: is there a Navidrome or not?".into());
             }
-            // nobody would check that user any more, and a client must not believe itself signed in
             if user_header.is_some() {
-                return Err("SONUS_NAVIDROME=off: signing in by a proxy's header (ExtAuth.UserHeader) went with Navidrome; unset it \
-                            (ExtAuth.TrustedSources stays: it tells the clients' own addresses)"
-                    .into());
+                return Err(format!("SONUS_NAVIDROME=off: {}", settings::refusal("ExtAuth.UserHeader")));
             }
         }
+        let notes = if alone { settings::without_navidrome(&nd)? } else { Vec::new() };
+        let never_root = alone && nd.get_bool("enforcenonrootuser")?.unwrap_or(false);
         let (upstream, navidrome, upstream_user_header) = match get(var, "SONUS_NAVIDROME_URL") {
             // an address nobody listens at: nothing is asked of it
             _ if alone => ("http://127.0.0.1:1".parse().expect("a valid URI"), None, unguessable_header()),
@@ -735,12 +774,15 @@ impl Config {
         };
         // (Navidrome's own interface goes with it)
         let retire_legacy_ui = retire_legacy_ui || alone;
+        // (the settings page shows what the server goes by)
         let mut seen: Vec<Seen> = SHOWN_SETTINGS
             .iter()
+            .filter(|name| !alone || settings::in_force(name))
             .map(|name| match *name {
                 // shown under the current name, read as `get_renamed` reads it (the old name when only it is set)
                 "extauth.trustedsources" => nd.seen_renamed(name, "reverseproxywhitelist"),
                 "extauth.userheader" => nd.seen_renamed(name, "reverseproxyuserheader"),
+                "httpheaders.frameoptions" if alone => nd.seen_renamed(name, OLD_FRAME_OPTIONS),
                 _ => nd.seen(name),
             })
             .collect();
@@ -769,33 +811,37 @@ impl Config {
             seen,
             web_dir,
             retire_legacy_ui,
+            never_root,
+            notes,
         })
     }
 }
 
+/// The old name of `HTTPHeaders.FrameOptions`, which only Navidrome reads while there is one.
+const OLD_FRAME_OPTIONS: &str = "httpsecurityheaders.customframeoptionsvalue";
+
 /// Navidrome's settings, looked up as Navidrome (viper) looks them up.
 struct Navidrome<'a> {
     var: &'a dyn Fn(&str) -> Option<String>,
-    base_url_flag: Option<String>,
-    data_folder_flag: Option<String>,
-    session_timeout_flag: Option<String>,
+    flags: BTreeMap<&'static str, String>,
+    /// There is no Navidrome (`Config::alone`): every flag is this server's to read.
+    alone: bool,
     file: Option<&'a ConfigFile>,
 }
 
 impl Navidrome<'_> {
+    /// A setting's flag, if it counts here: beside Navidrome only these three do.
+    fn flag(&self, name: &str) -> Option<&String> {
+        self.flags.get(name).filter(|_| self.alone || ["baseurl", "datafolder", "sessiontimeout"].contains(&name))
+    }
+
     /// A setting by its lowercase dotted name: from the file's `ND_`-named key, else the command line, else the `ND_`
     /// variable (an empty one counts as unset), else (the port only) `PORT`, else the file. None: the default.
     fn get(&self, name: &str) -> Result<Option<String>, String> {
         if let Some(value) = self.file.and_then(|f| f.get_env_named(name)) {
             return self.text(name, value).map(Some);
         }
-        let flag = match name {
-            "baseurl" => &self.base_url_flag,
-            "datafolder" => &self.data_folder_flag,
-            "sessiontimeout" => &self.session_timeout_flag,
-            _ => &None,
-        };
-        if let Some(flag) = flag {
+        if let Some(flag) = self.flag(name) {
             return Ok(Some(flag.clone()));
         }
         if let Some(value) = (self.var)(&env_name(name)).filter(|v| !v.is_empty()) {
@@ -813,33 +859,35 @@ impl Navidrome<'_> {
         }
     }
 
-    /// Where `get` finds a setting, and its text as written there (None for a secret, and for a value that is not
-    /// text, which `get` refuses anyway): for the admin settings page.
-    fn seen(&self, name: &'static str) -> Seen {
+    /// `get`, for what is Navidrome's to read while there is one: None then.
+    fn get_alone(&self, name: &str) -> Result<Option<String>, String> {
+        if self.alone { self.get(name) } else { Ok(None) }
+    }
+
+    /// Where `get` finds a setting, and its text as written there (None for a value that is not text, which `get` refuses
+    /// anyway).
+    fn find(&self, name: &str) -> Option<(Option<String>, Source)> {
         let shown = |value: &Value| match value {
             Value::Text(text) => Some(text.clone()),
             Value::Bool(b) => Some(b.to_string()),
             Value::Other(_) => None,
         };
-        let flag = match name {
-            "baseurl" => &self.base_url_flag,
-            "datafolder" => &self.data_folder_flag,
-            "sessiontimeout" => &self.session_timeout_flag,
-            _ => &None,
-        };
-        let (value, source) = if let Some(value) = self.file.and_then(|f| f.get_env_named(name)) {
-            (shown(value), Source::File)
-        } else if let Some(flag) = flag {
-            (Some(flag.clone()), Source::CommandLine)
+        if let Some(value) = self.file.and_then(|f| f.get_env_named(name)) {
+            Some((shown(value), Source::File))
+        } else if let Some(flag) = self.flag(name) {
+            Some((Some(flag.clone()), Source::CommandLine))
         } else if let Some(value) = (self.var)(&env_name(name)).filter(|v| !v.is_empty()) {
-            (Some(value), Source::Environment)
+            Some((Some(value), Source::Environment))
         } else if let Some(value) = (name == "port").then(|| (self.var)("PORT").filter(|v| !v.is_empty())).flatten() {
-            (Some(value), Source::Environment)
-        } else if let Some(value) = self.file.and_then(|f| f.get(name)) {
-            (shown(value), Source::File)
+            Some((Some(value), Source::Environment))
         } else {
-            (None, Source::Default)
-        };
+            self.file.and_then(|f| f.get(name)).map(|value| (shown(value), Source::File))
+        }
+    }
+
+    /// What `find` finds, for the admin settings page: a secret's text is left out.
+    fn seen(&self, name: &'static str) -> Seen {
+        let (value, source) = self.find(name).unwrap_or((None, Source::Default));
         let value = if SECRET_SETTINGS.contains(&name) { None } else { value };
         Seen { name, value, source }
     }
@@ -864,6 +912,9 @@ impl Navidrome<'_> {
         };
         if let Some(value) = self.file.and_then(|f| f.get_env_named(name)) {
             return from_file(value).map(Some);
+        }
+        if let Some(text) = self.flag(name) {
+            return parse_bool(text).map(Some).ok_or_else(|| format!("--{name}={text} is not true or false"));
         }
         if let Some(text) = (self.var)(&env_name(name)).filter(|v| !v.is_empty()) {
             return parse_bool(&text).map(Some).ok_or_else(|| format!("{}={text} is not true or false", env_name(name)));
@@ -964,6 +1015,20 @@ fn base_path(url: &str) -> String {
 fn default_navidrome_bin() -> PathBuf {
     let image = PathBuf::from("/app/navidrome");
     if image.exists() { image } else { PathBuf::from("navidrome") }
+}
+
+/// Whether this process is root's.
+fn as_root() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid(2) takes nothing and cannot fail.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::geteuid() == 0
+        }
+    }
+    #[cfg(not(unix))]
+    false
 }
 
 /// `x-sonus-user-<32 hex digits>`, new at every start.
@@ -1384,6 +1449,166 @@ EnableUserEditing = false
             assert!(!c.alone && !c.shared.library.alone && c.navidrome.is_some() && c.rust_scanner.is_none() && !c.retire_legacy_ui);
         }
         assert!(load(&[("SONUS_NAVIDROME", "no")], &[], None).is_err());
+    }
+
+    const OFF: (&str, &str) = ("SONUS_NAVIDROME", "off");
+
+    #[test]
+    fn without_navidrome_the_owner_is_told_what_does_nothing_any_more() {
+        // names only, as they were written, and only what asks for something
+        let file = "LogLevel = 'debug'\nEnableFavourites = true\nUIWelcomeMessage = ''\nMaxSidebarPlaylists = 7\nMyOwn.Thing = 1\nND_ICON = 'x'\n\
+                    [Jukebox]\nEnabled = false\nDevices = [['a', 'b']]\n[DevLogLevels]\n'core/x' = 'trace'\n[Tags.mood]\nAliases = ['mood']\n";
+        let vars = [OFF, ("ND_LASTFM_APIKEY", "the-key-itself"), ("ND_PLUGINS_ENABLED", "false"), ("ND_SCANNER_SCHEDULE", "@every 1h"), ("ND_NOTHING", "1")];
+        let c = load(&vars, &["--uiloginbackgroundurl", "/backgrounds", "--scaninterval=1h"], Some(file)).unwrap();
+        let [gone, unknown] = &c.notes[..] else { panic!("{:?}", c.notes) };
+        for told in [
+            "LogLevel (SONUS_LOG",
+            "MaxSidebarPlaylists",
+            "Jukebox.Devices",
+            "DevLogLevels",
+            "ND_LASTFM_APIKEY (",
+            "ND_SCANNER_SCHEDULE (",
+            "--uiloginbackgroundurl",
+        ] {
+            assert!(gone.contains(told), "{told}: {gone}");
+        }
+        for not in
+            ["EnableFavourites", "UIWelcomeMessage", "Jukebox.Enabled", "PLUGINS", "NOTHING", "scaninterval", "Tags", "the-key-itself", "debug", "@every"]
+        {
+            assert!(!gone.contains(not), "{not}: {gone}");
+        }
+        assert!(unknown.contains("navidrome.toml") && unknown.ends_with(": icon, myown.thing"), "{unknown}");
+        assert_eq!(c.rust_scanner.unwrap().schedule, "", "told of once");
+        assert_eq!(load(&[OFF], &[], None).unwrap().notes, Vec::<String>::new());
+        // beside Navidrome nobody is told anything: it does it itself
+        assert_eq!(load(&vars[1..], &[], Some(file)).unwrap().notes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn without_navidrome_a_false_sense_of_safety_stops_the_server() {
+        let backups = [OFF, ("ND_BACKUP_PATH", "/backup"), ("ND_BACKUP_SCHEDULE", "0 0 * * *"), ("ND_BACKUP_COUNT", "7")];
+        assert!(load(&backups, &[], None).unwrap_err().contains("Backup.Schedule"));
+        assert!(load(&backups[1..], &[], None).is_ok(), "Navidrome makes them");
+        // Navidrome made none with these either
+        for none in [&backups[..3], &[OFF, backups[2], backups[3]], &[OFF, backups[1], backups[2], ("ND_BACKUP_COUNT", "0")]] {
+            let c = load(none, &[], None).unwrap();
+            assert!(c.notes[0].contains("ND_BACKUP_SCHEDULE (this server makes no backups)"), "{none:?} {:?}", c.notes);
+        }
+        let admin = load(&[OFF], &[], Some("DevAutoCreateAdminPassword = 'the-password-itself'")).unwrap_err();
+        assert!(admin.contains("DevAutoCreateAdminPassword") && !admin.contains("the-password-itself"), "{admin}");
+        for (vars, file) in [
+            (vec![OFF, ("ND_REVERSEPROXYUSERHEADER", "Remote-User")], None),
+            (vec![OFF], Some("ExtAuth.UserHeader = 'Remote-User'")),
+            (vec![OFF, ("ND_TLSCERT", "/c.pem")], None),
+            (vec![OFF, ("ND_ADDRESS", "unix:/run/nd.sock")], None),
+        ] {
+            assert!(load(&vars, &[], file).is_err(), "{vars:?} {file:?}");
+        }
+        for no_header in ["none", ""] {
+            assert_eq!(load(&[OFF, ("ND_EXTAUTH_USERHEADER", no_header)], &[], None).unwrap().notes, Vec::<String>::new());
+        }
+        assert!(load(&[OFF, ("ND_ENFORCENONROOTUSER", "true")], &[], None).unwrap().never_root);
+        assert!(!load(&[("ND_ENFORCENONROOTUSER", "true")], &[], None).unwrap().never_root, "Navidrome sees to it");
+    }
+
+    #[test]
+    fn without_navidrome_every_flag_is_this_servers() {
+        let args = ["--musicfolder", "/music", "--cachefolder=/cache", "-p4600", "--address", "127.0.0.1", "--enabletranscodingcancellation", "-n"];
+        let c = load(&[OFF, ("ND_MUSICFOLDER", "/env")], &args, None).unwrap();
+        assert_eq!((c.shared.music_folder.as_str(), c.shared.library.cache_folder.as_str()), ("/music", "/cache"));
+        assert_eq!(c.listen, "127.0.0.1:4600".parse().unwrap());
+        assert!(c.shared.library.transcode_enable_cancellation);
+        assert_eq!(c.notes, Vec::<String>::new());
+        assert!(!load(&[OFF], &["--enabletranscodingcancellation=false"], None).unwrap().shared.library.transcode_enable_cancellation);
+        assert!(load(&[OFF], &["--enabletranscodingcancellation=maybe"], None).is_err());
+        for (bad, why) in [
+            (&["--datafoldr", "/data"][..], "no such flag"),
+            (&["--version"], "no such flag"),
+            (&["-nh"], "no such flag"),
+            (&["-x"], "no such flag"),
+            (&["scan"], "no such command"),
+            (&["--tlskey=/k.pem"], "TLS"),
+        ] {
+            assert!(load(&[OFF], bad, None).unwrap_err().contains(why), "{bad:?}");
+        }
+        // beside Navidrome they are its own, as they were
+        let c = load(&[], &["--musicfolder", "/music", "--cachefolder=/cache", "--enabletranscodingcancellation", "--unknown"], None).unwrap();
+        assert_eq!((c.shared.music_folder.as_str(), c.shared.library.cache_folder.as_str()), ("music", ""));
+        assert!(!c.shared.library.transcode_enable_cancellation);
+    }
+
+    #[test]
+    fn without_navidrome_the_settings_page_shows_what_is_in_force() {
+        let vars = [OFF, ("ND_LOGLEVEL", "debug"), ("ND_SCANNER_SCHEDULE", "1h"), ("ND_SEARCH_BACKEND", "legacy")];
+        let c = load(&vars, &["--cachefolder", "/cache"], None).unwrap();
+        let seen = |name: &str| c.seen.iter().find(|s| s.name == name).cloned();
+        for gone in ["loglevel", "scanner.schedule", "extauth.userheader", "search.backend"] {
+            assert_eq!(seen(gone), None, "{gone}");
+        }
+        assert_eq!(seen("cachefolder"), Some(Seen { name: "cachefolder", value: Some("/cache".into()), source: Source::CommandLine }));
+        assert_eq!(c.seen.len() + 4, SHOWN_SETTINGS.len() + SHOWN_SONUS_SETTINGS.len(), "the others are all there");
+        assert_eq!(load(&vars[1..], &[], None).unwrap().seen.len(), SHOWN_SETTINGS.len() + SHOWN_SONUS_SETTINGS.len());
+    }
+
+    /// What the settings come to, without the random header's name.
+    fn comes_to(vars: &[(&str, &str)]) -> String {
+        let c = load(vars, &[], None).unwrap_or_else(|e| panic!("{vars:?}: {e}"));
+        let scanner = crate::scanner::config::ScannerConfig::load(None, &|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()));
+        format!("{:?} {:?} {:?} {:?} {:?} {} {scanner:?}", c.listen, c.trusted, c.base_path, c.shared, c.rust_scanner, c.never_root)
+    }
+
+    #[test]
+    fn the_table_says_what_is_really_read() {
+        use settings::{Kind, SETTINGS, Usual};
+        let plain = comes_to(&[OFF]);
+        for (name, default) in settings::tests::NAVIDROMES {
+            let kind = SETTINGS.iter().find(|(known, _)| known == name).unwrap_or_else(|| panic!("{name} is not in the table")).1;
+            // another value than the default, of the setting's own kind
+            let other = match (*name, *default) {
+                ("Address", _) => "127.0.0.9",
+                ("Agents", _) => "lastfm",
+                ("AlbumPlayCountMode", _) => "normalized",
+                ("ExtAuth.TrustedSources" | "ReverseProxyWhitelist", _) => "10.0.0.0/8",
+                ("Sonus.TwoFactor", _) => "optional",
+                (_, "true") => "false",
+                (_, "false") => "true",
+                (_, number) if number.parse::<f64>().is_ok() => "7",
+                (_, time) if parse_go_duration(time).is_some() => "7m",
+                _ => "x9",
+            };
+            let variable = env_name(name);
+            let vars = [OFF, (variable.as_str(), other)];
+            match kind {
+                // (a table of the config file's)
+                Kind::Here if *name == "Tags" => {
+                    let mut scanner = crate::scanner::config::ScannerConfig::default();
+                    scanner.apply_toml("[Tags.genre]\nIgnore = true", Path::new("navidrome.toml")).unwrap();
+                    assert!(scanner.tags["genre"].ignore);
+                }
+                Kind::Here => assert_ne!(comes_to(&vars), plain, "{name} is said to be read here"),
+                Kind::Old("ExtAuth.UserHeader") => assert!(load(&vars, &[], None).is_err(), "{name}"),
+                Kind::Old(new) => {
+                    let by_new = env_name(new);
+                    assert_eq!(comes_to(&vars), comes_to(&[OFF, (&by_new, other)]), "{name} stands for {new}");
+                    assert_ne!(comes_to(&vars), plain, "{name}");
+                }
+                Kind::Gone(usual, _) => {
+                    // read all the same: a web address stays in the library as Navidrome would have kept it, but no picture is fetched
+                    if *name != "EnableM3UExternalAlbumArt" {
+                        assert_eq!(comes_to(&vars), plain, "{name} is said to do nothing");
+                    }
+                    let told = |value: &str| load(&[OFF, (&variable, value)], &[], None).unwrap().notes.iter().any(|note| note.contains(&variable));
+                    assert_eq!(told(other), !matches!(usual, Usual::Either), "{name}={other}");
+                    assert!(matches!(usual, Usual::Unfixed) || !told(default), "{name} is as it always is");
+                }
+                Kind::Refused(why) => {
+                    assert!(!why.is_empty());
+                    if *name != "Backup.Schedule" {
+                        assert!(load(&vars, &[], None).is_err(), "{name}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

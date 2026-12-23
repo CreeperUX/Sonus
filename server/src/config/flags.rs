@@ -1,20 +1,18 @@
 //! Navidrome's command line, as its root command reads it (cobra/pflag: `--name value`, `--name=value`, `-c value`,
 //! `-cvalue`, `-nc value`). The container's arguments go to Navidrome unchanged; the gateway only looks for what
 //! concerns it: the config file, `BaseURL` and `DataFolder`, which it reads too, and the address, port and TLS flags,
-//! which would outrank the gateway's own settings for Navidrome and so stop it.
+//! which would outrank the gateway's own settings for Navidrome and so stop it. Without Navidrome (`SONUS_NAVIDROME=off`)
+//! nobody else reads them: every flag counts, and one that nobody knows stops the server, as it stopped Navidrome.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Flags {
     /// `--configfile` / `-c`.
     pub config_file: Option<OsString>,
-    /// `--baseurl`.
-    pub base_url: Option<String>,
-    /// `--datafolder`.
-    pub data_folder: Option<String>,
-    /// `--sessiontimeout`.
-    pub session_timeout: Option<String>,
+    /// The other flags that are settings, by the setting's lowercase dotted name (which is the flag's).
+    pub settings: BTreeMap<&'static str, String>,
 }
 
 /// The root command's flags that take a value: long name, shorthand, and whether the gateway cannot run with it
@@ -41,6 +39,9 @@ const VALUE_FLAGS: &[(&str, Option<char>, Refused)] = &[
     ("prometheus.metricspath", None, Refused::No),
 ];
 
+/// Flags that Navidrome takes and does nothing with: not among the settings it reads (`viper.BindPFlag`).
+const UNREAD: [&str; 4] = ["nobanner", "scaninterval", "albumplaycountmode", "autoimportplaylists"];
+
 /// The root command's flags that take no value (`--nobanner`, or `--nobanner=false`).
 const BOOL_FLAGS: &[(&str, Option<char>)] = &[
     ("nobanner", Some('n')),
@@ -51,6 +52,9 @@ const BOOL_FLAGS: &[(&str, Option<char>)] = &[
     ("help", Some('h')),
     ("version", Some('v')),
 ];
+
+/// Questions to Navidrome, no settings: without it nobody answers them.
+const ASKS: [&str; 2] = ["help", "version"];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Refused {
@@ -87,35 +91,30 @@ pub fn own(arg: &OsStr, rest: &mut impl Iterator<Item = OsString>) -> Option<Vec
 }
 
 /// Reads the flags the gateway cares about. Errors for what would make Navidrome escape the gateway: its own address,
-/// port or TLS on the command line, or a subcommand (`navidrome scan`), which does not run the server at all.
-pub fn scan(args: &[OsString]) -> Result<Flags, String> {
+/// port or TLS on the command line, or a subcommand (`navidrome scan`), which does not run the server at all. `alone`:
+/// there is no Navidrome, so its address and port are this server's, and what Navidrome would refuse is refused here.
+pub fn scan(args: &[OsString], alone: bool) -> Result<Flags, String> {
     let mut flags = Flags::default();
-    let mut found = |name: &str, value: &OsStr| -> Result<(), String> {
-        let refused = VALUE_FLAGS.iter().find(|f| f.0 == name).map(|f| f.2).unwrap_or(Refused::No);
-        match (name, refused) {
-            (_, Refused::Listen) => Err(format!(
+    let mut found = |name: &'static str, refused: Refused, value: &OsStr| -> Result<(), String> {
+        match refused {
+            Refused::Listen if !alone => Err(format!(
                 "--{name} is on the command line: the Sonus server listens in Navidrome's place and gives Navidrome its own \
                  address; set ND_ADDRESS / ND_PORT (or Address / Port in navidrome.toml) instead"
             )),
-            (_, Refused::Tls) => Err(format!("--{name} is on the command line, but the Sonus server serves plain HTTP: put TLS in a proxy in front of it")),
-            ("configfile", _) => {
-                flags.config_file = Some(value.to_owned());
+            Refused::Tls => Err(format!("--{name} is on the command line, but the Sonus server serves plain HTTP: put TLS in a proxy in front of it")),
+            _ => {
+                if name == "configfile" {
+                    flags.config_file = Some(value.to_owned());
+                } else if !UNREAD.contains(&name) {
+                    flags.settings.insert(name, value.to_string_lossy().into_owned());
+                }
                 Ok(())
             }
-            ("baseurl", _) => {
-                flags.base_url = Some(value.to_string_lossy().into_owned());
-                Ok(())
-            }
-            ("datafolder", _) => {
-                flags.data_folder = Some(value.to_string_lossy().into_owned());
-                Ok(())
-            }
-            ("sessiontimeout", _) => {
-                flags.session_timeout = Some(value.to_string_lossy().into_owned());
-                Ok(())
-            }
-            _ => Ok(()),
         }
+    };
+    let unknown = |flag: &str| if alone { Err(format!("{flag} is on the command line: the Sonus server has no such flag")) } else { Ok(()) };
+    let positional = |arg: &str| {
+        if alone { format!("\"{arg}\" is on the command line: the Sonus server has no such command") } else { positional(arg) }
     };
 
     let mut i = 0;
@@ -136,30 +135,35 @@ pub fn scan(args: &[OsString]) -> Result<Flags, String> {
                 Some((name, value)) => (name, Some(value)),
                 None => (long, None),
             };
-            if VALUE_FLAGS.iter().any(|f| f.0 == name) {
+            if let Some(&(name, _, refused)) = VALUE_FLAGS.iter().find(|f| f.0 == name) {
                 let value = match inline {
                     Some(value) => OsString::from(value),
                     None => take_value(args, &mut i, name)?,
                 };
-                found(name, &value)?;
+                found(name, refused, &value)?;
+            } else if let Some(&(name, _)) = BOOL_FLAGS.iter().find(|f| f.0 == name && !ASKS.contains(&f.0)) {
+                found(name, Refused::No, OsStr::new(inline.unwrap_or("true")))?;
+            } else {
+                // Navidrome answers it, or does not know it and refuses it by itself
+                unknown(&format!("--{name}"))?;
             }
-            // a bool flag, or one Navidrome does not know (and refuses by itself): nothing to read
             continue;
         }
         if let Some(cluster) = text.strip_prefix('-').filter(|c| !c.is_empty()) {
             for (at, short) in cluster.char_indices() {
-                if BOOL_FLAGS.iter().any(|f| f.1 == Some(short)) {
+                if BOOL_FLAGS.iter().any(|f| f.1 == Some(short) && !(alone && ASKS.contains(&f.0))) {
                     continue;
                 }
-                let Some((name, _, _)) = VALUE_FLAGS.iter().find(|f| f.1 == Some(short)) else {
-                    break; // unknown: Navidrome refuses it by itself
+                let Some(&(name, _, refused)) = VALUE_FLAGS.iter().find(|f| f.1 == Some(short)) else {
+                    unknown(&format!("-{short}"))?;
+                    break; // Navidrome refuses it by itself
                 };
                 let rest = &cluster[at + short.len_utf8()..];
                 let value = match rest.strip_prefix('=').unwrap_or(rest) {
                     "" if !rest.starts_with('=') => take_value(args, &mut i, name)?,
                     value => OsString::from(value),
                 };
-                found(name, &value)?;
+                found(name, refused, &value)?;
                 break;
             }
             continue;
@@ -204,7 +208,11 @@ mod tests {
     }
 
     fn scan_str(args: &[&str]) -> Result<Flags, String> {
-        scan(&args.iter().map(OsString::from).collect::<Vec<_>>())
+        scan(&args.iter().map(OsString::from).collect::<Vec<_>>(), false)
+    }
+
+    fn settings(args: &[&str]) -> Vec<(&'static str, String)> {
+        scan_str(args).unwrap().settings.into_iter().collect()
     }
 
     #[test]
@@ -220,11 +228,15 @@ mod tests {
         ] {
             assert_eq!(scan_str(args).unwrap().config_file, Some(OsString::from("/data/a.toml")), "{args:?}");
         }
-        assert_eq!(scan_str(&["--baseurl", "/music"]).unwrap().base_url.as_deref(), Some("/music"));
-        assert_eq!(scan_str(&["--datafolder=/data", "--musicfolder", "/music"]).unwrap().data_folder.as_deref(), Some("/data"));
-        assert_eq!(scan_str(&["--loglevel", "--baseurl"]).unwrap(), Flags::default(), "a value that looks like a flag is a value");
+        assert_eq!(settings(&["--baseurl", "/music"]), [("baseurl", "/music".into())]);
+        assert_eq!(settings(&["--datafolder=/data", "--musicfolder", "/music"]), [("datafolder", "/data".into()), ("musicfolder", "/music".into())]);
+        assert_eq!(settings(&["--loglevel", "--baseurl"]), [("loglevel", "--baseurl".into())], "a value that looks like a flag is a value");
+        assert_eq!(
+            settings(&["--prometheus.enabled", "--enabletranscodingconfig=false"]),
+            [("enabletranscodingconfig", "false".into()), ("prometheus.enabled", "true".into())]
+        );
         assert_eq!(scan_str(&[]).unwrap(), Flags::default());
-        assert_eq!(scan_str(&["--unknown", "--enabletranscodingconfig=false", "--"]).unwrap(), Flags::default());
+        assert_eq!(scan_str(&["--unknown", "--nobanner", "--scaninterval=1h", "--help", "--"]).unwrap(), Flags::default());
     }
 
     #[test]

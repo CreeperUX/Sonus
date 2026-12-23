@@ -122,6 +122,20 @@ async fn main() -> ExitCode {
             }
         };
     }
+    // `sonus-server reset-password <user>`: a new password for someone who is locked out (password.rs)
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|first| first == sonus_server::password::COMMAND) {
+        return match sonus_server::password::run(args.collect(), &|name| std::env::var(name).ok()) {
+            Ok(said) => {
+                println!("{said}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                ExitCode::from(1)
+            }
+        };
+    }
     // SONUS_LOG=debug: one line per request; the HTTP library's own debug lines (its connection pool) only when named
     let filter = std::env::var("SONUS_LOG").ok().filter(|f| !f.trim().is_empty()).unwrap_or_else(|| "info".into());
     let filter = if filter.contains("hyper") { filter } else { format!("{filter},hyper=info,hyper_util=info") };
@@ -141,6 +155,9 @@ async fn main() -> ExitCode {
     info!(version = %sonus_server::version(), listen = %config.listen, navidrome = %config.upstream, "Sonus server starting");
     if let Some(file) = &config.config_file {
         info!(file = %file.display(), "read Navidrome's config file");
+    }
+    for note in &config.notes {
+        warn!("{note}");
     }
     if !config.trusted.is_empty() {
         let user_header = config.user_header.as_ref().map(|h| h.as_str()).unwrap_or("none");

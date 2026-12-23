@@ -115,6 +115,11 @@ impl ConfigFile {
     pub fn get_env_named(&self, name: &str) -> Option<&Value> {
         self.env_named.get(name)
     }
+
+    /// Every setting in the file, by its lowercase dotted name, however it is written.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.values.keys().chain(self.env_named.keys()).map(String::as_str)
+    }
 }
 
 /// Lowercase dotted names. A key written with its dots (`"ExtAuth.TrustedSources" = …`) wins over the same setting
