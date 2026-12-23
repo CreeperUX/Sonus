@@ -166,6 +166,7 @@ fn shown(name: &str) -> Option<Shown> {
         "search.backend" => s("playback", "Search.Backend", Some("fts")),
         "subsonic.defaultreportrealpath" => s("playback", "Subsonic.DefaultReportRealPath", Some("false")),
         "SONUS_LOG" => s("sonus", "SONUS_LOG", Some("info")),
+        "SONUS_NAVIDROME" => s("sonus", "SONUS_NAVIDROME", Some("on")),
         "SONUS_SCANNER" => s("sonus", "SONUS_SCANNER", Some("go")),
         "SONUS_WEB_DIR" => s("sonus", "SONUS_WEB_DIR", Some("/app/web")),
         "SONUS_RETIRE_LEGACY_UI" => s("sonus", "SONUS_RETIRE_LEGACY_UI", Some("false")),
