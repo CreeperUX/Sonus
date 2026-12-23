@@ -24,6 +24,7 @@ import { VIEWS, parseRoute } from './views/index.js';
 import { showProperties, mosaic } from './views/common.js';
 import { pageMenu, cardMenu, onRefMenu } from './views/menus.js';
 import { createAppMotion } from './motion.js';
+import { TINT } from './values.js';
 
 // ---------------------------------------------------------------- preferences (layout widths are the person's, D78)
 const PREFS_KEY = 'sonus.prefs';
@@ -122,7 +123,7 @@ ctx.playlistArt = p => {
   if (albums.length < 4) return ctx.art(albums[0]);
   return mosaic(albums.slice(0, 4).map(ctx.art), `${p.id}:${albums.slice(0, 4).join()}`);
 };
-ctx.playlistColor = p => (p?.kind === 'liked' ? '#6b4e0a' : p?.kind === 'library' ? '#34424b' : ctx.lib.albums.get(ctx.track(p?.trackIds[0])?.albumId)?.color || '#3a4148');
+ctx.playlistColor = p => (p?.kind === 'liked' ? '#6b4e0a' : p?.kind === 'library' ? '#34424b' : ctx.lib.albums.get(ctx.track(p?.trackIds[0])?.albumId)?.color || TINT.neutral);
 ctx.artistTracks = id => ctx.lib.artists.get(id)?.albumIds.map(a => ctx.lib.albums.get(a)).sort((a, b) => b.year - a.year).flatMap(a => a.trackIds) ?? [];
 
 // ---------------------------------------------------------------- playing things

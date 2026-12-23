@@ -195,97 +195,9 @@ if (droid) {
 
 // ---------------------------------------------------------------- the web
 const web = client('web', 'web/');
-if (web) {
-  const CSS = 'src/styles.css', KIT = 'vendor/creeperux-gui/', FOUNDATION = `${KIT}foundation.css`, MEDIA = `${KIT}media.bundle.css`;
-  // a property of the kit: the base rule's (dark, a mouse), or that of the light theme or of touch
-  const kit = (p, t) => web.find(FOUNDATION, new RegExp(`:where\\(\\.cx-ui${t === 'light' ? '\\[data-theme="light"\\]' : t === 'touch' ? '\\[data-density="touch"\\]' : ''}\\)\\{[^}]*?${p}:([^;}]+)`), m => m[1]);
-  const px = s => parseFloat(s) * (s.endsWith('rem') ? 16 : 1), round = n => Math.round(n * 10) / 10;
-  const kitPx = (p, t) => round(px(kit(p, t).value));
-  for (const t of themes) {
-    for (const [n, c] of Object.entries(v.color)) if (c.kit) { const f = kit(`--cx-${c.kit.replace('color.', '')}`, t); web.add(`${n} (${t})`, kitColor(f.value), c[t], f.where); }
-    const block = t === 'dark' ? '\\.cm \\{' : '\\.cm\\[data-theme="light"\\] \\{';
-    for (const [n, p] of Object.entries({ window: 'bg', raised: 'raise', raisedHi: 'raise-hi', hover: 'hover' })) web.is(`${n} (${t})`, v.color[n][t], CSS, new RegExp(`${block}[^}]*?--cm-${p}: ([^;]+);`), m => kitColor(m[1]));
-    const tile = m => ({ color: v.color.text[t].color, opacity: m[1] / 100 });
-    web.is(`tile (${t})`, v.color.tile[t], CSS, /\.cm-quick-item \{[^}]*?var\(--cx-text\) (\d+)%/, tile);
-    web.is(`tileHover (${t})`, v.color.tileHover[t], CSS, /\.cm-quick-item:hover[^{]*\{[^}]*?var\(--cx-text\) (\d+)%/, tile);
-    const cx = m => kitColor(kit(`--cx-${m[1]}`, t).value);
-    web.is(`hover (${t}), a song's row and a row of the library`, v.color.hover[t], `${KIT}ui.bundle.css`, /\.ui-tbody>\.ui-tr:not\(\.ui-tr-empty\):hover\{background:var\(--cx-([\w-]+)\)/, cx, 'the kit\'s own, not --cm-hover');
-    web.is(`play (${t})`, v.color.play[t], CSS, /\.ui-pb-play \{ background: var\(--cx-([\w-]+)\)/, cx);
-    web.is(`onPlay (${t})`, v.color.onPlay[t], CSS, /\.ui-pb-play \{ background: [^;]+; border-color: [^;]+; color: var\(--cx-([\w-]+)\)/, cx);
-    web.is(`progress (${t})`, v.color.progress[t], CSS, /\.cm-bar \.ui-seek \.ui-slider-fill \{ background: var\(--cx-([\w-]+)\)/, cx);
-    web.is(`progressActive (${t})`, v.color.progressActive[t], CSS, /\.ui-seek \.ui-slider:is\(:hover, \[data-dragging\]\) \.ui-slider-fill \{ background: var\(--cx-([\w-]+)\)/, cx);
-    web.is(`pagePlay (${t})`, v.color.pagePlay[t], CSS, /\.cm-play \{[^}]*?background: var\(--cx-([\w-]+)\)/, cx);
-  }
-  web.is('muted (light), on the bars', v.color.muted.light, CSS, /:is\(\.ui-ws-top, \.ui-ws-bottom\) \{ --cx-muted: (#\w{6})/, m => kitColor(m[1]), 'darker: the bars lie on window, not on a panel');
-  web.is('quiet (light), on the bars', v.color.quiet.light, CSS, /:is\(\.ui-ws-top, \.ui-ws-bottom\) \{ --cx-muted: #\w{6}; --cx-quiet: (#\w{6})/, m => kitColor(m[1]), 'the same');
-  // the light values are written twice, for the theme chosen and for the system's
-  const chosen = web.find(CSS, /\.cm\[data-theme="light"\] (\{ --cm-bg[^}]*\})/, m => m[1]), system = web.find(CSS, /\.cm:not\(\[data-theme\]\) (\{ --cm-bg[^}]*\})/, m => m[1]);
-  if (chosen && system) web.add('the system\'s light theme', system.value === chosen.value ? 'as the chosen one' : system.value, 'as the chosen one', system.where); else lost.push('web: the light blocks (styles.css)');
-
-  const songRow = /\.ui-tracklist \.ui-tr:not\(\.ui-tr-group,\.ui-tr-head\)\{min-height:max\(([\d.]+)rem,var\(--cx-hit\)\)/, queueRow = /\.ui-queue \.ui-tracklist \.ui-tr:not\([^)]*\)\{min-height:max\(([\d.]+)rem,var\(--cx-hit\)\)/;
-  const row = t => m => Math.max(m[1] * 16, kitPx('--cx-hit', t));
-  web.is('songRow, mouse', SIZE.songRow.mouse, MEDIA, songRow, row());
-  web.is('songRow, touch', SIZE.songRow.tablet, MEDIA, songRow, row('touch'));
-  const art = /\.ui-track-art\{[^}]*?width:([\d.]+)rem/;
-  web.is('songCover, mouse', SIZE.songCover.mouse, MEDIA, art, m => m[1] * 16);
-  web.is('songCover, touch', SIZE.songCover.tablet, MEDIA, art, m => m[1] * 16);
-  web.is('queueRow, mouse', SIZE.queueRow.mouse, MEDIA, queueRow, row());
-  web.is('queueRow, touch', SIZE.queueRow.tablet, MEDIA, queueRow, row('touch'));
-  const libraryRow = /\.cm-lib \.ui-mcard\[data-layout="row"\] \{ padding: (\d+)px[^}]*\}\s*\.cm-lib [^{]*\.ui-mcard-art \{ width: ([\d.]+)rem/;
-  web.is('libraryRow, mouse', SIZE.libraryRow.mouse, CSS, libraryRow, m => 2 * m[1] + m[2] * 16);
-  web.is('libraryRow, touch', SIZE.libraryRow.tablet, CSS, libraryRow, m => 2 * m[1] + m[2] * 16);
-  const grid = /\.cm-grid \{[^}]*minmax\((\d+)px, 1fr\)\); gap: 0 (\d+)px/;
-  web.is('card, the cover at least', SIZE.card.mouse, CSS, new RegExp(`${grid.source}[\\s\\S]*?\\.ui-mcard\\[data-layout="tile"\\] \\{ padding: (\\d+)px`), m => m[1] - 2 * m[3], 'its box is at least 168 and stretches');
-  web.is('card, phone, the same', SIZE.card.phone, CSS, new RegExp(`${grid.source}[\\s\\S]*?\\.ui-mcard\\[data-layout="tile"\\] \\{ padding: (\\d+)px`), m => m[1] - 2 * m[3], 'its box is at least 168 and stretches');
-  web.is('pageCover', SIZE.pageCover.mouse, CSS, /\.cm-hero-art \{ flex: none; width: ([^;]+);/, m => m[1]);
-  web.is('pageCover, phone', SIZE.pageCover.phone, CSS, /\.cm-hero-art \{ width: ([^;]+);/, m => m[1]);
+if (web) { // its styles and code take the generated values; what is left are choices of its own
   web.has('artistCover', null, SIZE.artistCover.mouse, 'src/views/artist.js', /banner: true/, 'a blurred banner instead of a round picture');
-  web.is('topBar', SIZE.topBar.mouse, CSS, /\.cm-top \{[^}]*min-height: (\d+)px/);
-  web.is('topBar, phone', '– (N8)', CSS, /\.cm-top \{ min-height: (\d+)px; \}/);
-  web.is('playbackBar', SIZE.playbackBar.mouse, CSS, /\.cm-bar\.ui-pb \{ min-height: (\d+)px/);
-  web.add('minTarget, mouse', kitPx('--cx-hit'), SIZE.minTarget.mouse, kit('--cx-hit').where);
-  web.add('minTarget, touch', kitPx('--cx-hit', 'touch'), SIZE.minTarget.tablet, kit('--cx-hit', 'touch').where);
-  web.is('panelGap', SPACE.panelGap.value, CSS, /\.cm \.ui-ws-sep \{ width: (\d+)px/);
-  web.is('pageEdge', SPACE.pageEdge.value, CSS, /\.cm-pad \{ padding: \d+px (\d+)px/);
-  web.is('pageEdge, phone', SPACE.pageEdge.phone, CSS, /\.cm-body, \.cm-pad \{ padding-inline: (\d+)px/);
-  web.is('cardGap, between the covers', SPACE.cardGap.value, CSS, new RegExp(`${grid.source}[\\s\\S]*?\\.ui-mcard\\[data-layout="tile"\\] \\{ padding: (\\d+)px`), m => +m[2] + 2 * m[3], 'the cards\' own boxes are 20 apart');
-  web.is('cardGap, phone, between the covers', SPACE.cardGap.phone, CSS, new RegExp(`${grid.source}[\\s\\S]*?\\.ui-mcard\\[data-layout="tile"\\] \\{ padding: (\\d+)px`), m => +m[2] + 2 * m[3], 'the same');
-  web.is('corner panel', CORNER.panel.value, CSS, /--cm-radius: (\d+)px/);
-  web.is('corner panel, a card', CORNER.panel.value, CSS, /\.cm-view \.ui-mcard\[data-layout="tile"\] \{ padding: 10px; border-radius: (\d+)px/);
-  web.is('corner panel, a card\'s cover', CORNER.panel.value, `${KIT}plus.bundle.css`, /\.ui-image\{[^}]*?border-radius:var\((--cx-[\w-]+)\)/, m => kitPx(m[1]), 'the kit\'s image');
-  web.is('corner row, a song\'s row', CORNER.row.value, CSS, /\.ui-tr:not\(\.ui-tr-head, \.ui-tr-group\) \{ border-radius: (\d+)px/);
-  web.is('corner row, a row of the library', CORNER.row.value, CSS, /\.cm-lib \.ui-mcard\[data-layout="row"\] \{[^}]*border-radius: (\d+)px/);
-  web.is('corner row, a quick tile', CORNER.row.value, CSS, /\.cm-quick-item \{[^}]*border-radius: (\d+)px/);
-  web.is('corner smallCover, in lists', CORNER.smallCover.value, MEDIA, /\.ui-track-art\{[^}]*?border-radius:var\((--cx-[\w-]+)\)/, m => kitPx(m[1]));
-  web.is('corner smallCover, in the bar', CORNER.smallCover.value, CSS, /\.ui-pb-art \.ui-image \{ border-radius: (\d+)px/);
-  web.is('fontSize hero', FONT.hero.mouse, CSS, /\.cm-hero-title \{[^}]*?font: 700 (clamp\([^)]*\))/, m => m[1], '36 to 88 px');
-  web.is('fontSize pageTitle', FONT.pageTitle.mouse, CSS, /\.cm-greeting \{[^}]*?font: 700 (clamp\([^)]*\))/, m => m[1], '24 to 32 px');
-  web.is('fontSize section, mouse', FONT.section.mouse, CSS, /\.cm-h2 \{[^}]*?font: 700 var\((--cx-[\w-]+)\)/, m => kitPx(m[1]));
-  web.is('fontSize section, touch', FONT.section.touch, CSS, /\.cm-h2 \{[^}]*?font: 700 var\((--cx-[\w-]+)\)/, m => kitPx(m[1]));
-  for (const [t, key] of [['mouse', undefined], ['touch', 'touch']]) {
-    web.add(`fontSize songTitle, ${t}`, kitPx('--cx-fs', key), FONT.songTitle[t], kit('--cx-fs', key).where);
-    web.add(`fontSize secondary, ${t}`, kitPx('--cx-fs-sm', key), FONT.secondary[t], kit('--cx-fs-sm', key).where);
-    web.add(`fontSize figures, ${t}`, kitPx('--cx-fs', key), FONT.figures[t], kit('--cx-fs', key).where, 'a song\'s length has the text\'s size');
-  }
-  web.is('fontSize lyrics', FONT.lyrics.mouse, CSS, /\.cm-lyrics-page \.ui-lyrics-line \{ font: 700 (clamp\([^)]*\))/, m => m[1], '24 to 36 px');
-  for (const [n, m] of Object.entries(v.motion)) if (m.kit) { const f = kit(`--cx-${m.kit.replace('.', '-')}`); web.add(`motion ${n}`, parseFloat(f.value), m.ms, f.where); }
-  const MOVES = 'src/motion.js';
-  web.is('motion view, a page opening', MOTION.view.ms, MOVES, /'cm-view': \{ t: 'tween', d: ([\d.]+)/, m => m[1] * 1000, 'and 400 for each of its parts');
-  web.is('curve enter, the parts of a page', curve('enter'), MOVES, /'cm-rise': \{ t: 'tween', d: [\d.]+, e: \[([\d.]+), ([\d.]+), ([\d.]+), ([\d.]+)\]/, bezier);
-  for (const n of ['enter', 'exit']) { const f = kit(n === 'enter' ? '--cx-ease-out' : '--cx-ease-exit'); web.add(`curve ${n}`, f.value.match(/[\d.]+/g).map(Number).join(', '), curve(n), f.where); }
-  web.is('pageRise', v.move.pageRise.value, MOVES, /role: 'cm-view', from: \{ o: 0, y: (\d+)/);
-  web.is('rowRise', v.move.rowRise.value, MOVES, /\{ o: 0, y: (\d+) \}, delay: 0\.02/);
-  web.is('rowCount', v.move.rowCount.value, MOVES, /MAX_PARTS = (\d+)/);
-  web.is('motion rowDelay', MOTION.rowDelay.ms, MOVES, /STAGGER = ([\d.]+)/, m => m[1] * 1000);
-  web.is('motion tint', MOTION.tint.ms, CSS, /\.cm-tinted::before \{[^}]*transition: background ([\d.]+)s/, m => m[1] * 1000);
-  web.is('tint neutral', TINT.neutral.color, CSS, /--cm-tint: (#\w{6})/, m => kitColor(m[1]));
-  web.is('tint sample', TINT.sample.value, 'src/dom.js', /getImageData\(0, 0, (\d+)/);
-  web.is('tint maxLuminance', TINT.maxLuminance.value, 'src/dom.js', /return shade\(`#\$\{hex\}`, -([\d.]+)\)/, m => `always ${m[1] * 100}% darker`, 'no limit; and saturated pixels count for more in the average');
-  web.is('tint height', TINT.height.value, CSS, /\.cm-tinted::before \{[^}]*height: (\d+)px/);
-  web.is('tint topMix (dark)', TINT.topMix.dark, CSS, /\.cm \{[^}]*--cm-mix: (\d+)%/, m => m[1] / 100);
-  web.is('tint topMix (light)', TINT.topMix.light, CSS, /\.cm\[data-theme="light"\] \{[^}]*--cm-mix: (\d+)%/, m => m[1] / 100);
-  web.is('tint middleShade', TINT.middleShade.value, 'src/views/common.js', /shade\(color \|\| '#3a4148', -([\d.]+)\)/);
-  web.has('tint middle and middleMix', 'three layers', `${TINT.middle.value}, ${TINT.middleMix.dark} / ${TINT.middleMix.light}`, CSS, /\.cm-body \{[^}]*var\(--cx-panel\) 232px/, 'the header to its own end, the 232 px under it, and a layer behind both');
+  web.is('topBar, phone', '– (N8)', 'src/styles.css', /\.cm-top \{ min-height: (\d+)px; \}/);
 }
 
 // ---------------------------------------------------------------- the Mac

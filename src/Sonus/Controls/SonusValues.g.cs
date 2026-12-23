@@ -24,6 +24,8 @@ public sealed class SonusPalette
     public required Color AccentHi { get; init; }
     /// <summary>The accent as text (on a light panel the accent itself is too pale).</summary>
     public required Color AccentText { get; init; }
+    /// <summary>The accent as a small mark: the position being dragged, the song that plays (on a light panel the accent itself is too pale).</summary>
+    public required Color AccentMark { get; init; }
     /// <summary>Text and icons on the accent.</summary>
     public required Color OnAccent { get; init; }
     /// <summary>Going well: connected, done.</summary>
@@ -50,6 +52,10 @@ public sealed class SonusPalette
     public required Color Tile { get; init; }
     /// <summary>Tile under the pointer.</summary>
     public required Color TileHover { get; init; }
+    /// <summary>Secondary text on the top bar and the playback bar.</summary>
+    public required Color MutedOnWindow { get; init; }
+    /// <summary>Text less important still, on the same bars.</summary>
+    public required Color QuietOnWindow { get; init; }
     /// <summary>The playback bar's play button (V1).</summary>
     public required Color Play { get; init; }
     /// <summary>The played part of the position (V1).</summary>
@@ -74,6 +80,7 @@ public static class SonusValues
         Accent = Color.FromArgb(0xFF, 0xF8, 0xB7, 0x00),
         AccentHi = Color.FromArgb(0xFF, 0xFF, 0xC5, 0x22),
         AccentText = Color.FromArgb(0xFF, 0xF8, 0xB7, 0x00),
+        AccentMark = Color.FromArgb(0xFF, 0xF8, 0xB7, 0x00),
         OnAccent = Color.FromArgb(0xFF, 0x11, 0x14, 0x16),
         Good = Color.FromArgb(0xFF, 0x80, 0xAB, 0x9E),
         Warn = Color.FromArgb(0xFF, 0xD9, 0xA4, 0x41),
@@ -87,6 +94,8 @@ public static class SonusValues
         OnPlay = Color.FromArgb(0xFF, 0x11, 0x14, 0x16),
         Tile = Color.FromArgb(0x17, 0xF4, 0xF1, 0xEB),
         TileHover = Color.FromArgb(0x2B, 0xF4, 0xF1, 0xEB),
+        MutedOnWindow = Color.FromArgb(0xFF, 0xA9, 0xB0, 0xB3),
+        QuietOnWindow = Color.FromArgb(0xFF, 0x83, 0x91, 0x96),
         Play = Color.FromArgb(0xFF, 0xF4, 0xF1, 0xEB),
         Progress = Color.FromArgb(0xFF, 0xF4, 0xF1, 0xEB),
         ProgressActive = Color.FromArgb(0xFF, 0xF8, 0xB7, 0x00),
@@ -104,6 +113,7 @@ public static class SonusValues
         Accent = Color.FromArgb(0xFF, 0xF8, 0xB7, 0x00),
         AccentHi = Color.FromArgb(0xFF, 0xFF, 0xC5, 0x22),
         AccentText = Color.FromArgb(0xFF, 0x6C, 0x4C, 0x00),
+        AccentMark = Color.FromArgb(0xFF, 0x8A, 0x62, 0x00),
         OnAccent = Color.FromArgb(0xFF, 0x11, 0x14, 0x16),
         Good = Color.FromArgb(0xFF, 0x32, 0x6D, 0x5D),
         Warn = Color.FromArgb(0xFF, 0x80, 0x5B, 0x00),
@@ -115,11 +125,13 @@ public static class SonusValues
         RaisedHi = Color.FromArgb(0xFF, 0xE3, 0xDD, 0xD3),
         Hover = Color.FromArgb(0x0F, 0x05, 0x06, 0x07),
         OnPlay = Color.FromArgb(0xFF, 0xF8, 0xF6, 0xF1),
-        Tile = Color.FromArgb(0x14, 0x11, 0x14, 0x16),
-        TileHover = Color.FromArgb(0x24, 0x11, 0x14, 0x16),
+        Tile = Color.FromArgb(0x17, 0x11, 0x14, 0x16),
+        TileHover = Color.FromArgb(0x2B, 0x11, 0x14, 0x16),
+        MutedOnWindow = Color.FromArgb(0xFF, 0x43, 0x48, 0x4B),
+        QuietOnWindow = Color.FromArgb(0xFF, 0x4B, 0x50, 0x53),
         Play = Color.FromArgb(0xFF, 0x11, 0x14, 0x16),
         Progress = Color.FromArgb(0xFF, 0x11, 0x14, 0x16),
-        ProgressActive = Color.FromArgb(0xFF, 0xF8, 0xB7, 0x00),
+        ProgressActive = Color.FromArgb(0xFF, 0x8A, 0x62, 0x00),
         PagePlay = Color.FromArgb(0xFF, 0xF8, 0xB7, 0x00),
     };
 
@@ -161,7 +173,7 @@ public static class SonusValues
     {
         public const double PanelGap = 8;  // between the panels
         public const double PageEdge = 24; // from a page's edge to what is on it
-        public const double CardGap = 20;  // between cards
+        public const double CardGap = 24;  // between the covers of two cards
     }
 
     /// <summary>Corner radii.</summary>

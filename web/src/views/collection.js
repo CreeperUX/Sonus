@@ -1,11 +1,10 @@
 // "Show all" for a home shelf, and a genre page: a virtual grid of cards that scrolls with the main region.
 import { h } from '../dom.js';
-import { scope, tint, tintFrom, mediaCard, trackList, actionRow } from './common.js';
+import { scope, tint, tintFrom, mediaCard, trackList, actionRow, cardGrid } from './common.js';
 import { homeCollections } from './home.js';
 
 function grid(body, ctx, bag, refs, label) {
-  const g = bag.add(ctx.P.createVirtualGrid(body, { items: refs, itemKey: r => `${r.type}:${r.id}`, label, minItemWidth: 168, gap: 20, estimate: 250, height: null, scroller: ctx.ws.main,
-    render: ref => mediaCard(document.createElement('div'), ctx, ref) }, ctx.S));
+  const g = cardGrid(ctx, bag, body, { items: refs, itemKey: r => `${r.type}:${r.id}`, label, estimate: 250, render: ref => mediaCard(document.createElement('div'), ctx, ref) });
   return g;
 }
 

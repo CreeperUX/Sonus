@@ -3,6 +3,7 @@
 import { h, ic, playButton, audioSummary, isHiRes, isLossless, fitCount, shade } from '../dom.js';
 import { readCover } from '../api/mirror.js';
 import { rowKeys } from '../api/queue.js';
+import { TINT } from '../values.js';
 
 /** Collects what a view must undo: kit handles, listeners, observers. */
 export function scope() {
@@ -37,7 +38,7 @@ export function mosaic(sources, key) {
 /** Tints a view with an album's colour once it is known (app.js albumColor: sampled from the cover, once per album). */
 export function tintFrom(holder, ctx, albumId) { if (albumId) ctx.albumColor(albumId).then(c => { if (c && holder.isConnected) tint(holder, c); }); }
 
-export function tint(holder, color) { holder.style.setProperty('--cm-tint', color || '#3a4148'); holder.style.setProperty('--cm-tint-deep', shade(color || '#3a4148', -0.55)); }
+export function tint(holder, color) { holder.style.setProperty('--cm-tint', color || TINT.neutral); holder.style.setProperty('--cm-tint-deep', shade(color || TINT.neutral, -TINT.middleShade)); }
 
 // ---------------------------------------------------------------- header
 export function hero(holder, ctx, bag, { kind, title, art, meta = [], description, placeholder, round = false, banner = false, tintAlbum }) {
@@ -250,8 +251,22 @@ export function mediaCard(container, ctx, ref, layout = 'tile') {
   return card;
 }
 
+/** The least width of a card's box and the gap between two, for grids that work out their columns in code: what styles.css has
+ *  for the others (`--cm-card-min`, `--cm-card-gap`). They change with the window's width and with touch: ask when measuring. */
+export function cardBox(ctx) {
+  const css = getComputedStyle(ctx.root), px = name => parseFloat(css.getPropertyValue(name)) || 0, pad = 2 * px('--cm-card-pad');
+  return { min: px('--sonus-size-card') - 20 + pad, gap: px('--sonus-space-card-gap') - pad };
+}
+/** A virtual grid of cards that follows them. */
+export function cardGrid(ctx, bag, body, props) {
+  const box = () => { const b = cardBox(ctx); return { minItemWidth: b.min, gap: b.gap }; };
+  const grid = bag.add(ctx.P.createVirtualGrid(body, { height: null, scroller: ctx.ws.main, ...box(), ...props }, ctx.S));
+  bag.add(ctx.on('layout', e => { if (e.reason === 'mode') grid.update(box()); }));
+  return grid;
+}
+
 /** One row of cards, as many as fit; "Show all" opens the whole collection. */
-export function shelf(container, ctx, bag, { title, refs, more, min = 168 }) {
+export function shelf(container, ctx, bag, { title, refs, more }) {
   if (!refs.length) return null;
   const row = h('div', { class: 'cm-shelf-row', role: 'list' });
   const headId = `shelf-${Math.random().toString(36).slice(2, 8)}`;
@@ -264,7 +279,7 @@ export function shelf(container, ctx, bag, { title, refs, more, min = 168 }) {
     row.style.setProperty('--cm-cols', n); row.replaceChildren();
     cards = refs.slice(0, n).map(ref => { const cell = h('div', { role: 'listitem' }); row.append(cell); return mediaCard(cell, ctx, ref); }).filter(Boolean);
   };
-  bag.add(fitCount(row, min, 20, render));
+  bag.add(fitCount(row, () => cardBox(ctx), render));
   bag.add(() => cards.forEach(c => c.destroy()));
   bag.add(ctx.on('player', () => { for (const c of cards) c.update({ playing: ctx.isContextPlaying(c.ref.type, c.ref.id) }); }));
   return el;
