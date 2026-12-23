@@ -63,7 +63,7 @@ sh apple/build-app.sh debug && sh apple/tools/capture-pages.sh 新输出目录
 sh apple/test.sh
 ```
 
-脚本自动寻找 `node`；也可以将 `SONUS_TEST_NODE` 指向 Node 的绝对路径。没有 Node 时会跳过演示服务集成测试；协议和队列单测仍运行。集成测试只启动临时的回环服务器，使用独立设备编号、静音的 AVPlayer，不读写个人钥匙串。覆盖分页曲库、两台设备真实播放/交接/暂停/加队列、断线后接着放、服务器没了和放不出来的歌，以及不支持 v2 时的队列恢复和上一首。协议的测试数据 [`connect-vectors.json`](../docs/protocol/connect-vectors.json) 跑两遍：一遍走这个客户端对会话的理解，一遍走本机队列。
+脚本自动寻找 `node`；也可以将 `SONUS_TEST_NODE` 指向 Node 的绝对路径。没有 Node 时会跳过演示服务集成测试；协议和队列单测仍运行。集成测试只启动临时的回环服务器，使用独立设备编号、静音的 AVPlayer，不读写个人钥匙串。覆盖分页曲库、两台设备真实播放/交接/暂停/加队列、断线后接着放、服务器没了和放不出来的歌，以及不支持 v2 时的队列恢复和上一首。协议的测试数据 [`connect-vectors.json`](../docs/protocol/connect-vectors.json) 跑两遍：一遍走这个客户端对会话的理解，一遍走本机队列。真的会放歌的测试都在 `SoundTests` 里，一次只跑一个：同一个进程里几个播放器一起放会互相抢，机器一忙就少一段声音、误了时间。新加的这类测试也放进去（`extension SoundTests { … }`，或写成 `SoundTests.DemoPlaybackTests` 的扩展）。
 
 ### 复现界面对照与 Web → Mac 交接
 
