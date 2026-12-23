@@ -27,6 +27,7 @@ import androidx.media3.exoplayer.RenderersFactory
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
 import com.creeperux.sonus.core.AudioQuality
+import com.creeperux.sonus.core.AutoQuality
 import com.creeperux.sonus.core.Heard
 import com.creeperux.sonus.core.LoudnessLevel
 import com.creeperux.sonus.core.LoudnessMode
@@ -139,10 +140,8 @@ class LocalPlayback(
     private var pendingMidStartAtSec: Double = 0.0
     private var libraryWatcherJob: Job? = null
     @Volatile private var meteredNetwork = false
-    private var autoDowngradeSteps = 0
-    private var smoothTracksSinceDowngrade = 0
+    private val auto = AutoQuality()
     private var bufferingSinceMs = 0L
-    private var downgradedThisStall = false
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var enhancerSessionId: Int = C.AUDIO_SESSION_ID_UNSET
     private var networkCallbackRegistered = false
@@ -184,8 +183,7 @@ class LocalPlayback(
             if (field == v) return
             field = v
             settings.wifiQuality = v
-            autoDowngradeSteps = 0
-            smoothTracksSinceDowngrade = 0
+            auto.reset()
             refreshPreload()
         }
 
@@ -194,8 +192,7 @@ class LocalPlayback(
             if (field == v) return
             field = v
             settings.cellularQuality = v
-            autoDowngradeSteps = 0
-            smoothTracksSinceDowngrade = 0
+            auto.reset()
             refreshPreload()
         }
 
@@ -220,8 +217,7 @@ class LocalPlayback(
             if (field == v) return
             field = v
             settings.alwaysOriginal = v
-            autoDowngradeSteps = 0
-            smoothTracksSinceDowngrade = 0
+            auto.reset()
             refreshPreload()
         }
 
@@ -291,8 +287,7 @@ class LocalPlayback(
                     if (metered != meteredNetwork) {
                         meteredNetwork = metered
                         mainHandler.post {
-                            autoDowngradeSteps = 0
-                            smoothTracksSinceDowngrade = 0
+                            auto.reset()
                             Log.i(TAG, "network changed -> ${if (metered) "metered/cellular" else "wifi/unmetered"} (next track)")
                             refreshPreload()
                         }
@@ -343,8 +338,7 @@ class LocalPlayback(
         transcodeOffsetSec = 0.0
         pendingMidStartTrackId = null
         pendingMidStartAtSec = 0.0
-        autoDowngradeSteps = 0
-        smoothTracksSinceDowngrade = 0
+        auto.reset()
         queue = newQueue()
         stateFlow.value = PlayerState(order = queue.order)
         sessionPlayer.refresh()
@@ -998,7 +992,7 @@ class LocalPlayback(
             setting = activeNetworkQuality,
             metered = meteredNetwork,
             alwaysOriginal = alwaysOriginal,
-            autoDowngradeSteps = autoDowngradeSteps,
+            autoDowngradeSteps = auto.lowered,
             serverHasRenditions = s.client.supportsRenditions,
         )
         val tier = req.sonusQuality
@@ -1009,6 +1003,15 @@ class LocalPlayback(
             .setUri(streamUrl)
             .setMediaMetadata(metadataFor(t))
             .build()
+    }
+
+    /** How many steps down the automatic quality may go now: none when it is not in use. */
+    private fun mostSteps(): Int =
+        if (session?.client?.supportsRenditions != true || alwaysOriginal || activeNetworkQuality != AudioQuality.Auto) 0
+        else QualityPolicy.maxAutoDowngradeSteps(meteredNetwork)
+
+    private fun songEnded() {
+        if (auto.ended()) Log.i(TAG, "two smooth songs, automatic quality ${auto.lowered} step(s) down")
     }
 
     private fun isRenditionsFresh(entry: CachedRenditions?): Boolean {
@@ -1109,13 +1112,13 @@ class LocalPlayback(
             return
         }
         if (!samePlay) {
+            auto.left()
             triedAgain = null
             nowPlayingSent = false
             if (!serverCounts) heard.begin(trackId) // (else the session says whose play it is: applySession)
         }
         stallAskedAt = 0L
         bufferingSinceMs = 0L
-        downgradedThisStall = false
         val timeOffset = if (useTimeOffset && at >= 1.0) at.toInt() else 0
         transcodeOffsetSec = timeOffset.toDouble()
         if (!useTimeOffset && at >= 1.0 && session?.client?.supportsRenditions == true) {
@@ -1197,16 +1200,11 @@ class LocalPlayback(
             }
             val i = exo.currentMediaItemIndex
             if (i > 0) exo.removeMediaItems(0, i)
-            if (autoDowngradeSteps > 0 && !downgradedThisStall && ++smoothTracksSinceDowngrade >= 2) {
-                autoDowngradeSteps--
-                smoothTracksSinceDowngrade = 0
-                Log.i(TAG, "recovered one quality step -> downgrade=$autoDowngradeSteps")
-            }
+            songEnded()
             refreshPreload()
             nowPlayingSent = false
             triedAgain = null
             bufferingSinceMs = 0L
-            downgradedThisStall = false
             transcodeOffsetSec = 0.0
             pendingMidStartTrackId = null
             pendingMidStartAtSec = 0.0
@@ -1262,6 +1260,7 @@ class LocalPlayback(
             when (playbackState) {
                 Player.STATE_ENDED -> {
                     soundStopped(end = true)
+                    songEnded()
                     val l = linkFlow.value
                     if (l != null) {
                         // the session says what follows. The song the player went on to by itself is over, too, before the
@@ -1512,25 +1511,17 @@ class LocalPlayback(
                             stallAskedAt = now
                             askWhileWaiting()
                         }
-                        if (!downgradedThisStall && now - bufferingSinceMs >= 4_500 &&
-                            session?.client?.supportsRenditions == true && !alwaysOriginal &&
-                            activeNetworkQuality == AudioQuality.Auto && autoDowngradeSteps < QualityPolicy.maxAutoDowngradeSteps(meteredNetwork)
-                        ) {
-                            downgradedThisStall = true
-                            autoDowngradeSteps++
-                            smoothTracksSinceDowngrade = 0
-                            Log.i(TAG, "slow buffering (>4.5s), auto-downgrade step -> $autoDowngradeSteps (next track)")
+                        if (now - bufferingSinceMs >= AutoQuality.LONG_WAIT_MS && auto.waited(mostSteps())) {
+                            Log.i(TAG, "waited for data, automatic quality ${auto.lowered} step(s) down (next track)")
                             refreshPreload()
                         }
                     } else {
                         bufferingSinceMs = 0L
-                        downgradedThisStall = false
                     }
                     if (state.value.status != PlayerStatus.Loading) break
                     continue
                 }
                 bufferingSinceMs = 0L
-                downgradedThisStall = false
                 positionFlow.value = currentPositionSec()
                 listen()
                 if (l != null) {

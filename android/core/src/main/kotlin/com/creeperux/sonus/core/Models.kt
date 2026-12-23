@@ -138,6 +138,11 @@ data class ArtistInfo(val biography: String, val url: String?)
 data class SearchResult(val tracks: List<String>, val albums: List<String>, val artists: List<String>) {
     val count: Int get() = tracks.size + albums.size + artists.size
 
+    /** 最佳结果 (rule L3): the first artist, else album, else playlist (those are found by this app), else song. */
+    fun best(playlists: List<String>): CardRef? =
+        artists.firstOrNull()?.let { CardRef("artist", it) } ?: albums.firstOrNull()?.let { CardRef("album", it) }
+            ?: playlists.firstOrNull()?.let { CardRef("playlist", it) } ?: tracks.firstOrNull()?.let { CardRef("song", it) }
+
     companion object {
         val None = SearchResult(emptyList(), emptyList(), emptyList())
     }

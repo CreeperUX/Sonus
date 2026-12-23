@@ -44,6 +44,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.creeperux.sonus.core.CardRef
+import com.creeperux.sonus.core.Formats
 import com.creeperux.sonus.core.SearchResult
 import com.creeperux.sonus.ui.Layout
 import com.creeperux.sonus.ui.LocalLayout
@@ -60,6 +62,7 @@ import com.creeperux.sonus.ui.components.PlayButton
 import com.creeperux.sonus.ui.components.SectionHeader
 import com.creeperux.sonus.ui.components.TrackRow
 import com.creeperux.sonus.ui.components.pageTint
+import com.creeperux.sonus.ui.components.playlistKind
 import com.creeperux.sonus.ui.components.pressable
 import com.creeperux.sonus.ui.components.px
 import com.creeperux.sonus.ui.components.rememberCoverColor
@@ -174,7 +177,7 @@ fun SearchScreen() {
             val songs = r.tracks.mapNotNull(lib::track)
             if (chip == "" || chip == "song") {
                 if (chip == "") {
-                    item { BestResult(r) }
+                    item { BestResult(r, r.best(playlists.map { it.id })) }
                     item { SectionHeader("歌曲", Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
                 }
                 val shown = if (chip == "") songs.take(4) else songs
@@ -203,29 +206,34 @@ fun SearchScreen() {
     }
 }
 
-/** 最佳结果: the first artist, album or song found, large. */
+/** 最佳结果, large. */
 @Composable
-private fun BestResult(r: SearchResult) {
+private fun BestResult(r: SearchResult, best: CardRef?) {
     val c = Sonus.colors
     val session = LocalSession.current
     val nav = LocalNav.current
     val player = LocalPlayer.current
     val lib = session.lib
-    val artist = r.artists.firstOrNull()?.let(lib::artist)
-    val album = r.albums.firstOrNull()?.let(lib::album)
-    val track = r.tracks.firstOrNull()?.let(lib::track)
-    val (title, sub, cover, round, open, play) = when {
-        artist != null -> Best(artist.name, "艺人", session.coverUrl(artist.albumIds.firstOrNull(), 96.dp.px()), true, { nav.go(Route.Artist(artist.id)) }) {
-            session.contextOf("artist", artist.id).let { (ctx, ids) -> player.play(ctx, ids) }
+    val px = 96.dp.px()
+    fun play(kind: String, id: String) = session.contextOf(kind, id).let { (ctx, ids) -> player.play(ctx, ids) }
+    val (title, sub, cover, round, open, play) = when (best?.type) {
+        "artist" -> lib.artist(best.id)?.let { a ->
+            Best(a.name, "艺人", session.coverUrl(a.albumIds.firstOrNull(), px), true, { nav.go(Route.Artist(a.id)) }) { play("artist", a.id) }
         }
-        album != null -> Best(album.title, "专辑 · ${album.artist}", session.coverUrl(album.id, 96.dp.px()), false, { nav.go(Route.Album(album.id)) }) {
-            session.contextOf("album", album.id).let { (ctx, ids) -> player.play(ctx, ids) }
+        "album" -> lib.album(best.id)?.let { a ->
+            Best(a.title, "专辑 · ${a.artist}", session.coverUrl(a.id, px), false, { nav.go(Route.Album(a.id)) }) { play("album", a.id) }
         }
-        track != null -> Best(track.title, "歌曲 · ${track.artist}", session.trackCoverUrl(track, 96.dp.px()), false, { nav.go(Route.Album(track.albumId)) }) {
-            session.contextOf("search", nav.query.value.trim(), r.tracks).let { (ctx, ids) -> player.play(ctx, ids, track.id) }
+        "playlist" -> session.playlist(best.id)?.let { p ->
+            val first = p.entries.firstNotNullOfOrNull { lib.track(it)?.albumId }
+            Best(p.name, "${playlistKind(p)} · ${Formats.songs(p.entries.size)}", session.coverUrl(first, px), false, { nav.go(Route.Playlist(p.id)) }) { play("playlist", p.id) }
         }
-        else -> return
-    }
+        "song" -> lib.track(best.id)?.let { t ->
+            Best(t.title, "歌曲 · ${t.artist}", session.trackCoverUrl(t, px), false, { nav.go(Route.Album(t.albumId)) }) {
+                session.contextOf("search", nav.query.value.trim(), r.tracks).let { (ctx, ids) -> player.play(ctx, ids, t.id) }
+            }
+        }
+        else -> null
+    } ?: return
     Column(Modifier.padding(horizontal = 16.dp)) {
         SectionHeader("最佳结果")
         Spacer(Modifier.height(8.dp))

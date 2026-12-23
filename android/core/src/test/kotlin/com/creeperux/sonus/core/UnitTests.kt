@@ -339,6 +339,14 @@ class LyricsTests {
     }
 
     @Test
+    fun anOffsetInTheTextShowsThemSooner() {
+        assertThat(LyricsParser.parse("[offset:+250]\n[00:05]a\n[00:10.5]b")!!.map { it.time }).containsExactly(4.75, 10.25).inOrder()
+        assertThat(LyricsParser.parse("[offset:-500]\n[00:05]a")!!.single().time).isEqualTo(5.5)
+        assertThat(LyricsParser.parse("[offset:2000]\n[00:01]a\n[00:05]b")!!.map { it.time }).containsExactly(0.0, 3.0).inOrder()
+        assertThat(LyricsParser.parse("[offset:2000]\none\n\n")!!.map { it.text }).containsExactly("one")
+    }
+
+    @Test
     fun plainTextIsUntimedAndTrimmed() {
         val lines = LyricsParser.parse("one\ntwo\n\n")!!
         assertThat(lines.map { it.text }).containsExactly("one", "two").inOrder()
@@ -667,6 +675,50 @@ class PlayQueueTests {
     }
 }
 
+class AutoQualityTests {
+    @Test
+    fun aSongLowersItByOneStepHoweverOftenItWaits() {
+        val q = AutoQuality()
+        assertThat(q.waited(most = 3)).isTrue()
+        assertThat(q.waited(most = 3)).isFalse()
+        assertThat(q.lowered).isEqualTo(1)
+        q.ended()
+        repeat(4) { q.waited(most = 3); q.ended() }
+        assertThat(q.lowered).isEqualTo(3) // and no further
+        q.reset()
+        assertThat(q.waited(most = 0)).isFalse() // a quality that was chosen stays
+        assertThat(q.lowered).isEqualTo(0)
+    }
+
+    @Test
+    fun twoSongsInARowWithoutAWaitRaiseIt() {
+        val q = AutoQuality()
+        q.waited(most = 1)
+        assertThat(q.ended()).isFalse() // the one that waited is none
+        assertThat(q.ended()).isFalse()
+        assertThat(q.waited(most = 1)).isFalse() // at the lowest step already: not smooth all the same
+        assertThat(q.ended()).isFalse()
+        assertThat(q.ended()).isFalse()
+        assertThat(q.ended()).isTrue()
+        assertThat(q.lowered).isEqualTo(0)
+        q.waited(most = 1)
+        repeat(3) { q.left() } // skipped by hand
+        assertThat(q.lowered).isEqualTo(1)
+    }
+}
+
+class SearchTests {
+    @Test
+    fun theBestResultIsAnArtistElseAnAlbumElseAPlaylistElseASong() {
+        val all = SearchResult(listOf("t"), listOf("al"), listOf("ar"))
+        assertThat(all.best(listOf("p"))).isEqualTo(CardRef("artist", "ar"))
+        assertThat(all.copy(artists = emptyList()).best(listOf("p"))).isEqualTo(CardRef("album", "al"))
+        assertThat(all.copy(artists = emptyList(), albums = emptyList()).best(listOf("p"))).isEqualTo(CardRef("playlist", "p"))
+        assertThat(all.copy(artists = emptyList(), albums = emptyList()).best(emptyList())).isEqualTo(CardRef("song", "t"))
+        assertThat(SearchResult.None.best(emptyList())).isNull()
+    }
+}
+
 class PlaylistEditTests {
     private val held = listOf("a", "b", "a", "c")
 
@@ -825,6 +877,10 @@ class FormatTests {
         assertThat(Formats.duration(Double.NaN)).isEqualTo("0:00")
         assertThat(Formats.longDuration(4800.0)).isEqualTo("约 1 小时 20 分钟")
         assertThat(Formats.longDuration(10.0)).isEqualTo("约 1 分钟")
+        assertThat(Formats.longDuration(0.0)).isEqualTo("约 1 分钟")
+        assertThat(Formats.longDuration(149.0)).isEqualTo("约 2 分钟")
+        assertThat(Formats.longDuration(150.0)).isEqualTo("约 3 分钟") // half a minute is one more
+        assertThat(Formats.longDuration(3570.0)).isEqualTo("约 1 小时 0 分钟")
     }
 
     @Test
