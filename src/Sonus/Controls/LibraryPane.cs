@@ -192,9 +192,11 @@ public sealed class LibraryPane : UserControl
 
     private List<(string Route, string Name, string Sub, string? Cover, bool Rail)> _shownItems = [];
 
+    private const double Edge = 8; // round an item's cover
+
     private Button Item(Entry e)
     {
-        var art = new Artwork(48, e.Type == "artist", e.Type == "artist" ? Glyphs.Artist : e.Type == "album" ? Glyphs.Album : Glyphs.Playlist, 4) { Url = e.Cover };
+        var art = new Artwork(SonusValues.Size.LibraryRow - 2 * Edge, e.Type == "artist", e.Type == "artist" ? Glyphs.Artist : e.Type == "album" ? Glyphs.Album : Glyphs.Playlist) { Url = e.Cover };
         Cards.Decorate(art, e.Playlist);
         var name = Ui.Text(e.Name, "CardTitleStyle");
         name.FontWeight = Microsoft.UI.Text.FontWeights.Normal;
@@ -211,8 +213,8 @@ public sealed class LibraryPane : UserControl
         if (_rail) { text.Visibility = Visibility.Collapsed; }
         var b = new Button
         {
-            Content = row, Padding = new Thickness(8), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(6),
+            Content = row, Padding = new Thickness(Edge), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(SonusValues.Corner.Row),
         };
         b.Tag = (e, name, playing, Ui.OwnBrush(b, "HoverBrush", "ButtonBackgroundPointerOver")); // Mark recolours the hover
         AutomationProperties.SetName(b, $"{e.Name}，{e.Sub}");
@@ -231,7 +233,7 @@ public sealed class LibraryPane : UserControl
     }
 
     /// <summary>Marks the playing context (amber name and level bars) and the currently viewed route (quiet plate).</summary>
-    private void Mark() { foreach (var b in _shown) Mark(b); }
+    public void Mark() { foreach (var b in _shown) Mark(b); }
 
     private void Mark(Button b)
     {

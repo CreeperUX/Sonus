@@ -24,7 +24,7 @@ public sealed class NowPlayingPane : UserControl
     private readonly StackPanel _titles;
     private readonly ContentControl _body = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch, IsTabStop = false };
     // the devices' sheet: opaque, the panel's colour and bottom corners, over the body
-    private readonly Border _sheet = new() { Background = Ui.Brush("PanelBrush"), CornerRadius = new CornerRadius(0, 0, 8, 8), Visibility = Visibility.Collapsed };
+    private readonly Border _sheet = new() { Background = Ui.Brush("PanelBrush"), CornerRadius = new CornerRadius(0, 0, SonusValues.Corner.Panel, SonusValues.Corner.Panel), Visibility = Visibility.Collapsed };
     private const float SheetRise = 48; // px the devices' sheet rises as it comes and sinks as it goes
     private bool _sheetLeaving;
     private int _sheetMoves;
@@ -168,15 +168,15 @@ public sealed class NowPlayingPane : UserControl
             return;
         }
         var body = new StackPanel { Spacing = 16, Padding = new Thickness(16, 0, 16, 24) };
-        var artBox = new Viewbox { Child = new Grid { Width = 300, Height = 300, Children = { new Artwork(300, false, Glyphs.Album, 8) { Url = _music.CoverUrl(t.AlbumId, 600) } } }, Stretch = Stretch.Uniform };
+        var artBox = new Viewbox { Child = new Grid { Width = 300, Height = 300, Children = { new Artwork(300, false, Glyphs.Album, SonusValues.Corner.Panel) { Url = _music.CoverUrl(t.AlbumId, 600) } } }, Stretch = Stretch.Uniform };
         body.Children.Add(artBox);
         if (another) Motion.ScaleIn(artBox, 0.9f);
 
         var title = Ui.Link(t.Title, () => _shell.Navigate($"album:{t.AlbumId}"), 22, Ui.Brush("TextPrimaryBrush"), bold: true);
-        var artist = Ui.Link(t.Artist, () => _shell.Navigate($"artist:{t.ArtistId}"), 14);
+        var artist = Ui.Link(t.Artist, () => _shell.Navigate($"artist:{t.ArtistId}"), 14, reach: Ui.Reach.Down);
         Button? like = null;
         like = Ui.IconButton(t.Liked ? Glyphs.HeartFill : Glyphs.Heart, t.Liked ? "取消喜欢" : "喜欢", async (_, _) => { Motion.Pop(like!); await _shell.Run(() => _music.SetLikedAsync(t.Id, !t.Liked)); });
-        like.Foreground = t.Liked ? Ui.Brush("AccentBrush") : Ui.Brush("TextSecondaryBrush");
+        like.Foreground = t.Liked ? Ui.Brush("AccentTextBrush") : Ui.Brush("TextSecondaryBrush");
         var titleRow = new Grid();
         titleRow.ColumnDefinitions.Add(new ColumnDefinition());
         titleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -239,7 +239,7 @@ public sealed class NowPlayingPane : UserControl
         var head = new Grid { Margin = new Thickness(0, 0, 0, 10) };
         head.Children.Add(Ui.Text(title, size: 15, foreground: Ui.Brush("TextPrimaryBrush"), bold: true));
         if (action is FrameworkElement a) { a.HorizontalAlignment = HorizontalAlignment.Right; a.VerticalAlignment = VerticalAlignment.Center; head.Children.Add(a); }
-        var card = new Border { Background = Ui.Brush("RaisedBrush"), CornerRadius = new CornerRadius(8), Padding = new Thickness(16), Child = Ui.Column(0, head, content) };
+        var card = new Border { Background = Ui.Brush("RaisedBrush"), CornerRadius = new CornerRadius(SonusValues.Corner.Panel), Padding = new Thickness(16), Child = Ui.Column(0, head, content) };
         AutomationProperties.SetName(card, title);
         return card;
     }
@@ -291,7 +291,7 @@ public sealed class NowPlayingPane : UserControl
         }
     }
 
-    private const double Dim = 0.45; // lines that are not being sung
+    private const double Dim = 0.62; // lines that are not being sung: 4.5 : 1 or more on the card in both themes
 
     /// <summary>The lyrics card's lit line (tests read it), or null.</summary>
     public string? CurrentLyric { get; private set; }
@@ -326,7 +326,7 @@ public sealed class NowPlayingPane : UserControl
         int rowIndex = 0;
         void AddRow(QueueRow row)
         {
-            if (animate && rowIndex < 8) Motion.Stagger(row, rowIndex, rise: 12);
+            if (animate && rowIndex < SonusValues.Motion.RowCount) Motion.Stagger(row, rowIndex);
             rowIndex++;
             row.Dragged += r => _dragged = r;
             row.Dropped += (over, after) => { if (_dragged?.Entry is { } moved) Move(QueueMoves.To(_music.Queue.Entries, moved.Id, over.Entry!.Id, after)); _dragged = null; };

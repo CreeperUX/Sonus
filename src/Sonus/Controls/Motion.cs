@@ -18,16 +18,16 @@ namespace Sonus.Controls;
 /// </summary>
 public static class Motion
 {
-    // the CreeperUX motion tokens (fb2k's vendor/creeperux-gui/tokens.json)
-    public static readonly TimeSpan PressTime = TimeSpan.FromMilliseconds(60);    // --cx-motion-press
-    public static readonly TimeSpan Release = TimeSpan.FromMilliseconds(120);     // --cx-motion-release
-    public static readonly TimeSpan EnterTime = TimeSpan.FromMilliseconds(140);   // --cx-motion-enter
-    public static readonly TimeSpan ExitTime = TimeSpan.FromMilliseconds(90);     // --cx-motion-exit
-    public static readonly TimeSpan Control = TimeSpan.FromMilliseconds(200);     // --cx-motion-control
-    public static readonly TimeSpan View = TimeSpan.FromMilliseconds(150);        // --cx-motion-view: content swapped in place
-    public static readonly TimeSpan Push = TimeSpan.FromMilliseconds(220);        // --cx-motion-push
-    public static readonly TimeSpan Sheet = TimeSpan.FromMilliseconds(320);       // --cx-motion-sheet: bigger moves
-    public static readonly TimeSpan Tint = TimeSpan.FromMilliseconds(600);        // foobar2k's page colour change
+    // the shared values' (docs/experience/README.md, section 10)
+    public static readonly TimeSpan PressTime = SonusValues.Motion.Press;
+    public static readonly TimeSpan Release = SonusValues.Motion.Release;
+    public static readonly TimeSpan EnterTime = SonusValues.Motion.Enter;
+    public static readonly TimeSpan ExitTime = SonusValues.Motion.Exit;
+    public static readonly TimeSpan Control = SonusValues.Motion.Control;
+    public static readonly TimeSpan View = SonusValues.Motion.View;   // content swapped in place, a page
+    public static readonly TimeSpan Push = SonusValues.Motion.Push;
+    public static readonly TimeSpan Sheet = SonusValues.Motion.Sheet; // bigger moves
+    public static readonly TimeSpan Tint = SonusValues.Motion.Tint;   // a page's colour
 
     /// <summary>Windows' "Animation effects" (Settings › Accessibility › Visual effects).</summary>
     public static bool Enabled { get; } = new Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
@@ -61,11 +61,11 @@ public static class Motion
         foreach (var start in now) start(compositor);
     }
 
-    /// <summary>foobar2k's ease-out (--cx-ease-out: cubic-bezier(.2, .8, .2, 1)): quick, then settling.</summary>
-    private static CompositionEasingFunction EaseOut(Compositor c) => c.CreateCubicBezierEasingFunction(new Vector2(0.2f, 0.8f), new Vector2(0.2f, 1f));
+    /// <summary>The curve of what comes in: quick, then settling.</summary>
+    private static CompositionEasingFunction EaseOut(Compositor c) => c.CreateCubicBezierEasingFunction(SonusValues.Motion.EnterCurve1, SonusValues.Motion.EnterCurve2);
 
-    /// <summary>foobar2k's exit curve (--cx-motion-exit: cubic-bezier(.4, 0, .9, .55)): slow to start, then away.</summary>
-    private static CompositionEasingFunction EaseIn(Compositor c) => c.CreateCubicBezierEasingFunction(new Vector2(0.4f, 0f), new Vector2(0.9f, 0.55f));
+    /// <summary>The curve of what goes out: slow to start, then away.</summary>
+    private static CompositionEasingFunction EaseIn(Compositor c) => c.CreateCubicBezierEasingFunction(SonusValues.Motion.ExitCurve1, SonusValues.Motion.ExitCurve2);
 
     /// <summary>
     /// Fades <paramref name="e"/> in while it moves <paramref name="rise"/> px up (or <paramref name="slide"/> px left) into
@@ -89,7 +89,7 @@ public static class Motion
             var fade = c.CreateScalarKeyFrameAnimation();
             fade.InsertKeyFrame(0, 0);
             fade.InsertKeyFrame(1, 1, c.CreateLinearEasingFunction());
-            fade.Duration = moving > Push ? TimeSpan.FromMilliseconds(200) : TimeSpan.FromMilliseconds(180);
+            fade.Duration = moving <= View ? View : moving > Push ? TimeSpan.FromMilliseconds(200) : TimeSpan.FromMilliseconds(180);
             var slideIn = c.CreateVector3KeyFrameAnimation();
             slideIn.InsertKeyFrame(0, from);
             slideIn.InsertKeyFrame(1, Vector3.Zero, EaseOut(c));
@@ -177,9 +177,9 @@ public static class Motion
     }
 
     /// <summary>The <paramref name="index"/>th of a list's first rows or cards coming in, each a little after the one before
-    /// (the first eight; the rest come with the eighth).</summary>
-    public static void Stagger(UIElement e, int index, float rise = 16) =>
-        Enter(e, rise, delay: TimeSpan.FromMilliseconds(Math.Min(index, 8) * 24));
+    /// (the first eight; the rest come with the eighth; rule V4).</summary>
+    public static void Stagger(UIElement e, int index) =>
+        Enter(e, SonusValues.Motion.RowRise, delay: Math.Min(index, SonusValues.Motion.RowCount) * SonusValues.Motion.RowDelay);
 
     /// <summary>Grows <paramref name="e"/> from <paramref name="from"/> to its size (a page's cover, a new song's cover).
     /// It keeps its own Translation and shadow, so this is a transition, started on the frame that draws it.</summary>
@@ -260,9 +260,9 @@ public static class Motion
     public static void Press(UIElement e, float hover = 1.04f, float pressed = 0.97f)
     {
         if (!Enabled) return;
-        e.ScaleTransition = new Vector3Transition { Duration = Release };
+        var transition = e.ScaleTransition = new Vector3Transition { Duration = Release };
         bool over = false;
-        void To(float s) { Center(e); e.Scale = new Vector3(s, s, 1); }
+        void To(float s) { Center(e); transition.Duration = s < 1 ? PressTime : Release; e.Scale = new Vector3(s, s, 1); }
         e.PointerEntered += (_, _) => { over = true; To(hover); };
         e.PointerExited += (_, _) => { over = false; To(1); };
         e.PointerCanceled += (_, _) => { over = false; To(1); };

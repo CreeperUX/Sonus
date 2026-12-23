@@ -19,18 +19,14 @@ public sealed class SearchPage : View
     public SearchPage(MusicService music, IShell shell, string query) : base(music, shell)
     {
         _query = query.Trim();
-        var searchTint = Ui.Tint(Ui.Rgb(0x2b, 0x34, 0x39));
         if (_query.Length == 0)
         {
-            var (_, body, tint) = Scaffold();
-            tint.Background = searchTint;
-            Browse(body);
+            Browse(Scaffold().Body);
             return;
         }
         // the results are the head of a list of songs, which fills when "歌曲" is chosen (up to 200: only those in view are built)
         var (head, listTint) = ListScaffold();
-        listTint.Background = searchTint;
-        var status = Ui.Text("正在搜索…", "MutedTextStyle");
+        var status = Ui.Text("正在搜索…", "MutedOnPageStyle");
         head.Children.Add(status);
         var songs = new TrackList(music, shell, "search", _query, [], covers: true, label: "歌曲");
         ShowList(songs, head, listTint);
@@ -42,7 +38,7 @@ public sealed class SearchPage : View
         var heading = Ui.Text("浏览全部", "PageTitleStyle");
         AutomationProperties.SetHeadingLevel(heading, AutomationHeadingLevel.Level1);
         body.Children.Add(heading);
-        body.Children.Add(Ui.Row(8, Ui.Icon(Glyphs.Info, 14), Ui.Text("在音乐库中搜索标题、艺人和专辑。", "MutedTextStyle")));
+        body.Children.Add(Ui.Row(8, Ui.Icon(Glyphs.Info, 14, Ui.Brush("MutedOnWindowBrush")), Ui.Text("在音乐库中搜索标题、艺人和专辑。", "MutedOnPageStyle")));
         var genres = Music.Library.Albums.GroupBy(a => a.Genre).OrderByDescending(g => g.Count()).ToList();
         var tiles = Ui.Repeater<IGrouping<string, Album>>(
             new UniformGridLayout { MinItemWidth = 188, MinItemHeight = 108, MinColumnSpacing = 12, MinRowSpacing = 12, ItemsStretch = UniformGridLayoutItemsStretch.Fill },
@@ -52,13 +48,14 @@ public sealed class SearchPage : View
                 {
                     HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch,
                     HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch,
-                    CornerRadius = new CornerRadius(8), Padding = new Thickness(14), BorderThickness = new Thickness(0),
-                    Background = new SolidColorBrush(Ui.Shade(ColorFor(g.Key), -0.2)),
+                    CornerRadius = new CornerRadius(SonusValues.Corner.Panel), Padding = new Thickness(14), BorderThickness = new Thickness(0),
+                    Background = new SolidColorBrush(Ui.ToColor(ColourFor(g.Key).Darker(0.2))),
                 };
                 var grid = new Grid();
-                var name = Ui.Text(g.Key, size: 18, foreground: new SolidColorBrush(Microsoft.UI.Colors.White), bold: true);
+                // white in both themes: the tile has its cover's colour; large, which 3 : 1 is enough for
+                var name = Ui.Text(g.Key, size: SonusValues.FontSize.Section, foreground: new SolidColorBrush(Microsoft.UI.Colors.White), bold: true);
                 name.HorizontalAlignment = HorizontalAlignment.Left; name.VerticalAlignment = VerticalAlignment.Top;
-                var art = new Artwork(64, false, Glyphs.Album, 4) { Url = Music.CoverUrl(g.First().Id, 128), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, -22, -24) };
+                var art = new Artwork(64, false, Glyphs.Album) { Url = Music.CoverUrl(g.First().Id, 128), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, -22, -24) };
                 art.CenterPoint = new System.Numerics.Vector3(32, 32, 0);
                 art.Rotation = 25;
                 if (Motion.Enabled)
@@ -80,15 +77,15 @@ public sealed class SearchPage : View
         body.Children.Add(tiles);
     }
 
-    private static Windows.UI.Color ColorFor(string key)
+    private static Rgb ColourFor(string key)
     {
         uint h = 2166136261; foreach (char c in key) { h ^= c; h *= 16777619; }
-        return Ui.Rgb((byte)(60 + h % 120), (byte)(50 + (h >> 8) % 110), (byte)(60 + (h >> 16) % 120));
+        return new((byte)(60 + h % 120), (byte)(50 + (h >> 8) % 110), (byte)(60 + (h >> 16) % 120));
     }
 
     private async Task Recolor(Button tile, string albumId)
     {
-        if (await ArtworkColor.GetAsync(Music.CoverUrl(albumId, 64)) is { } c) tile.Background = new SolidColorBrush(Ui.Shade(c, -0.15));
+        if (await ArtworkColor.GetAsync(Music.CoverUrl(albumId, 64)) is { } c) tile.Background = new SolidColorBrush(Ui.ToColor(c.Darker(0.15)));
     }
 
     private async Task Results(StackPanel body, TextBlock status, TrackList songList)
@@ -101,7 +98,7 @@ public sealed class SearchPage : View
         if (r.Count + playlists.Count == 0)
         {
             status.Text = "";
-            body.Children.Add(Ui.Column(6, Ui.Text($"没有找到“{_query}”", "SectionTitleStyle"), Ui.Text("换个关键词，或检查拼写。", "MutedTextStyle")));
+            body.Children.Add(Ui.Column(6, Ui.Text($"没有找到“{_query}”", "SectionTitleStyle"), Ui.Text("换个关键词，或检查拼写。", "MutedOnPageStyle")));
             return;
         }
         status.Text = $"找到 {r.Count + playlists.Count} 项";
@@ -148,15 +145,15 @@ public sealed class SearchPage : View
     {
         var song = best.Type == "track" ? Music.Library.Track(best.Id) : null;
         var (title, subtitle, cover, circle, glyph) = Cards.Describe(Music, best);
-        var card = new Grid { Background = Ui.Brush("HoverBrush"), CornerRadius = new CornerRadius(8), Padding = new Thickness(20), MinHeight = 220 };
+        var card = new Grid { Background = Ui.Brush("HoverBrush"), CornerRadius = new CornerRadius(SonusValues.Corner.Panel), Padding = new Thickness(20), MinHeight = 220 };
         Motion.BrushFade(card);
         card.PointerEntered += (_, _) => card.Background = Ui.Brush("SurfaceHoverBrush");
         card.PointerExited += (_, _) => card.Background = Ui.Brush("HoverBrush");
-        var art = new Artwork(96, circle, glyph, 6) { Url = cover, HorizontalAlignment = HorizontalAlignment.Left, Shadow = new ThemeShadow(), Translation = new System.Numerics.Vector3(0, 0, 16) };
+        var art = new Artwork(96, circle, glyph, SonusValues.Corner.Panel) { Url = cover, HorizontalAlignment = HorizontalAlignment.Left, Shadow = new ThemeShadow(), Translation = new System.Numerics.Vector3(0, 0, 16) };
         if (best.Type == "playlist") Cards.Decorate(art, Music.Playlist(best.Id));
         var name = Ui.Link(title, () => Shell.Navigate(song is null ? Cards.RouteOf(best) : $"album:{song.AlbumId}"), 28, Ui.Brush("TextPrimaryBrush"), bold: true);
         var kind = best.Type switch { "artist" => "艺人", "album" => $"专辑 · {Music.Library.Album(best.Id)?.Artist}", "track" => $"歌曲 · {song?.Artist}", _ => "歌单" };
-        card.Children.Add(Ui.Column(12, art, name, Ui.Text(kind, "MutedTextStyle")));
+        card.Children.Add(Ui.Column(12, art, name, Ui.Text(kind, "MutedOnPageStyle")));
         // a song plays among the results, as in the list beside it
         bool Current() => song is null ? Music.IsContext(best.Type, best.Id) : Music.IsContext("search", _query) && Music.Queue.Current == song.Id;
         var play = Ui.PlayButton($"播放 {title}", (_, _) =>
@@ -250,7 +247,7 @@ public sealed class LyricsPage : View
         // song title and artist at the top (foobar2k's .f2k-lyrics-head), so the page still names what plays when the right panel is closed
         var songTitle = Ui.Link(t.Title, () => Shell.Navigate($"album:{t.AlbumId}"), 22, Ui.Brush("TextPrimaryBrush"), bold: true);
         if (songTitle.Content is TextBlock tb) tb.FontFamily = (FontFamily)Application.Current.Resources["AppDisplayFont"];
-        var artist = Ui.Link(t.Artist, () => Shell.Navigate($"artist:{t.ArtistId}"), 14, Ui.Brush("TextSecondaryBrush"));
+        var artist = Ui.Link(t.Artist, () => Shell.Navigate($"artist:{t.ArtistId}"), 14, Ui.Brush("TextPrimaryBrush")); // (the tint is strongest here: secondary text would be too pale on it)
         _head.Children.Add(songTitle);
         _head.Children.Add(artist);
         _head.Visibility = Visibility.Visible;
@@ -260,7 +257,7 @@ public sealed class LyricsPage : View
         if (load != _loads) return;
         if (failed) // not "no lyrics" (rule L4)
         {
-            var retry = new Button { Content = "重试", Style = Ui.Style("PillButtonStyle") };
+            var retry = Ui.PillButton("重试");
             retry.Click += (_, _) => { _for = null; Reload(); };
             _lines.Children.Add(Ui.Text("歌词未能载入", "PageTitleStyle"));
             _lines.Children.Add(retry);
@@ -271,7 +268,7 @@ public sealed class LyricsPage : View
         if (!_lyrics.IsTimed)
         {
             foreach (var l in lyrics)
-                _lines.Children.Add(new TextBlock { Text = l.Text.Length > 0 ? l.Text : " ", FontSize = 28, FontWeight = Microsoft.UI.Text.FontWeights.Bold, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, FontFamily = (FontFamily)Application.Current.Resources["AppDisplayFont"], Foreground = Ui.Brush("TextPrimaryBrush") });
+                _lines.Children.Add(new TextBlock { Text = l.Text.Length > 0 ? l.Text : " ", FontSize = SonusValues.FontSize.Lyrics, FontWeight = Microsoft.UI.Text.FontWeights.Bold, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, FontFamily = (FontFamily)Application.Current.Resources["AppDisplayFont"], Foreground = Ui.Brush("TextPrimaryBrush") });
             Motion.Enter(_lines, rise: 12, move: Motion.Push);
             return;
         }
@@ -279,9 +276,9 @@ public sealed class LyricsPage : View
         {
             var line = new Button
             {
-                Content = new TextBlock { Text = l.Text.Length > 0 ? l.Text : "♪", FontSize = 28, FontWeight = Microsoft.UI.Text.FontWeights.Bold, TextWrapping = TextWrapping.Wrap, FontFamily = (FontFamily)Application.Current.Resources["AppDisplayFont"] },
+                Content = new TextBlock { Text = l.Text.Length > 0 ? l.Text : "♪", FontSize = SonusValues.FontSize.Lyrics, FontWeight = Microsoft.UI.Text.FontWeights.Bold, TextWrapping = TextWrapping.Wrap, FontFamily = (FontFamily)Application.Current.Resources["AppDisplayFont"] },
                 Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0), Padding = new Thickness(0), Foreground = Ui.Brush("TextPrimaryBrush"),
-                Opacity = Ahead,
+                Opacity = Unlit,
             };
             // a line is lit by its opacity (the change fades); under the pointer it brightens instead of getting a box
             foreach (var key in new[] { "ButtonBackgroundPointerOver", "ButtonBackgroundPressed" }) line.Resources[key] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
@@ -301,10 +298,10 @@ public sealed class LyricsPage : View
         Follow(Music.Position);
     }
 
-    private const double Sung = 0.6, Ahead = 0.38; // the lit line is 1
-    private const float Behind = 0.94f;              // the other lines' size: the sung one comes forward
+    private const double Unlit = 0.7;   // the lines that are not sung: large text, 3 : 1 or more on every cover's colour in both themes
+    private const float Behind = 0.94f; // their size: the sung one comes forward
 
-    private double OpacityOf(int line) => _lyrics is not { } lyrics ? Ahead : line == lyrics.Line ? 1 : line < lyrics.Line ? Sung : Ahead;
+    private double OpacityOf(int line) => line == _lyrics?.Line ? 1 : Unlit;
 
     private void Follow(double position)
     {
@@ -338,7 +335,7 @@ public sealed class SettingsPage : View
 
         StackPanel Section(string title, string? intro = null)
         {
-            var s = new StackPanel { Spacing = 12, Padding = new Thickness(20), CornerRadius = new CornerRadius(8), Background = Ui.Brush("HoverBrush") };
+            var s = new StackPanel { Spacing = 12, Padding = new Thickness(20), CornerRadius = new CornerRadius(SonusValues.Corner.Panel), Background = Ui.Brush("RaisedBrush") };
             var h = Ui.Text(title, "SectionTitleStyle"); h.FontSize = 18;
             AutomationProperties.SetHeadingLevel(h, AutomationHeadingLevel.Level2);
             s.Children.Add(h);
@@ -490,7 +487,18 @@ public sealed class SettingsPage : View
         }
         On(() => music.PlayerChanged += SyncQuality, () => music.PlayerChanged -= SyncQuality);
 
-        var look = Section("外观", "整个窗口一起缩放，像浏览器的缩放一样；也可以按 Ctrl + = 和 Ctrl + -，Ctrl + 0 恢复 100%。");
+        var look = Section("外观");
+        var themeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 20 };
+        foreach (var (theme, label) in new[] { (ThemeChoice.Dark, "深色"), (ThemeChoice.Light, "浅色"), (ThemeChoice.System, "跟随系统") })
+        {
+            var rb = new RadioButton { Content = label, GroupName = "Theme", MinWidth = 0, IsChecked = theme == shell.Theme };
+            AutomationProperties.SetName(rb, $"主题：{label}");
+            rb.Checked += (_, _) => { if (theme != shell.Theme) shell.SetTheme(theme); };
+            themeRow.Children.Add(rb);
+        }
+        var themeBox = Ui.Column(6, Ui.Text("主题", size: 14, foreground: Ui.Brush("TextPrimaryBrush")), themeRow);
+        AutomationProperties.SetName(themeBox, "主题");
+        look.Children.Add(themeBox);
         bool syncingZoom = false;
         var zoomRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 20 };
         foreach (var z in Zooms)
@@ -502,6 +510,9 @@ public sealed class SettingsPage : View
         var zoomBox = Ui.Column(6, Ui.Text("界面缩放", size: 14, foreground: Ui.Brush("TextPrimaryBrush")), zoomRow);
         AutomationProperties.SetName(zoomBox, "界面缩放");
         look.Children.Add(zoomBox);
+        var zoomNote = Ui.Text("整个窗口一起缩放，像浏览器的缩放一样；也可以按 Ctrl + = 和 Ctrl + -，Ctrl + 0 恢复 100%。", "MutedTextStyle");
+        zoomNote.TextWrapping = TextWrapping.Wrap;
+        look.Children.Add(zoomNote);
 
         var output = Section("输出设备", "这台电脑上的音频输出设备。选“系统默认设备”时跟随 Windows 的设置。");
         var devices = new ComboBox { Header = "输出设备", MinWidth = 360 };
@@ -534,8 +545,7 @@ public sealed class SettingsPage : View
         acc.Children.Add(Fact("这台设备的名字", music.Client.ClientName));
         acc.Children.Add(Fact("登录方式", music.Client.Login.IsApiKey ? "在浏览器中登录（应用密钥，可在服务器网页上撤销）" : "用户名和密码"));
         acc.Children.Add(Fact("登录信息保存在", music.Client.Login.IsApiKey ? "Windows 凭据管理器（只有这台电脑的应用密钥，没有密码）" : "Windows 凭据管理器（只有令牌，没有密码）"));
-        var signOutButton = new Button { Content = Ui.Row(8, Ui.Icon(Glyphs.SignOut, 14), Ui.Text("退出登录")), Style = Ui.Style("PillButtonStyle") };
-        AutomationProperties.SetName(signOutButton, "退出登录");
+        var signOutButton = Ui.PillButton(Ui.Row(8, Ui.Icon(Glyphs.SignOut, 14), Ui.Text("退出登录")), "退出登录", onCard: true);
         signOutButton.Click += async (_, _) => await signOut();
         acc.Children.Add(signOutButton);
 
@@ -583,8 +593,7 @@ public sealed class SettingsPage : View
         about.Children.Add(Fact("服务器", music.Server.Version));
         about.Children.Add(Fact("协议", $"Subsonic API {music.Server.ApiVersion}{(music.Server.OpenSubsonic ? " + OpenSubsonic" : "")}"));
         about.Children.Add(Fact("数据目录", AppPaths.DataDirectory));
-        var noticesBtn = new Button { Content = "第三方开源许可", Style = Ui.Style("PillButtonStyle") };
-        AutomationProperties.SetName(noticesBtn, "第三方开源许可");
+        var noticesBtn = Ui.PillButton("第三方开源许可", "第三方开源许可", onCard: true);
         noticesBtn.Click += async (_, _) => await ShowThirdPartyNoticesAsync();
         about.Children.Add(noticesBtn);
         var note = Ui.Text("音乐文件夹、用户和 Last.fm 在服务器的网页里设置。", "MutedTextStyle"); note.TextWrapping = TextWrapping.Wrap;
@@ -613,7 +622,7 @@ public sealed class SettingsPage : View
             FontFamily = new FontFamily("Consolas"),
             FontSize = 12,
         };
-        var dialog = new ContentDialog
+        var dialog = Ui.ThemeDialog(new ContentDialog
         {
             XamlRoot = XamlRoot,
             Title = "第三方开源许可",
@@ -624,7 +633,7 @@ public sealed class SettingsPage : View
                 MinWidth = 540,
                 Content = body,
             },
-        };
+        });
         await dialog.ShowAsync();
     }
 
@@ -640,8 +649,7 @@ public sealed class SettingsPage : View
         AutomationProperties.SetName(status, "更新状态");
         AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
         var ring = new ProgressRing { Width = 18, Height = 18, IsActive = false, VerticalAlignment = VerticalAlignment.Center };
-        var check = new Button { Content = Ui.Row(8, Ui.Icon(Glyphs.Refresh, 14), Ui.Text("检查更新")), Style = Ui.Style("PillButtonStyle") };
-        AutomationProperties.SetName(check, "检查更新");
+        var check = Ui.PillButton(Ui.Row(8, Ui.Icon(Glyphs.Refresh, 14), Ui.Text("检查更新")), "检查更新", onCard: true);
         var install = new Button { Content = "安装更新", Style = Ui.Style("AccentButtonStyle"), Padding = new Thickness(20, 8, 20, 8), CornerRadius = new CornerRadius(18) };
         AutomationProperties.SetName(install, "安装更新");
         var auto = new ToggleSwitch { Header = "启动时自动检查（每天一次）", IsOn = settings.AutoCheckUpdates };
@@ -649,7 +657,7 @@ public sealed class SettingsPage : View
 
         string repository = Core.Updates.GitHubUpdates.Repository;
         var sourceNote = Ui.Note(Glyphs.Info, $"更新来自 GitHub 上 Sonus 的公开仓库（{repository}）的发布版，不用登录。");
-        var link = new HyperlinkButton { Content = "在 GitHub 上查看所有版本", NavigateUri = new Uri($"https://github.com/{repository}/releases"), Padding = new Thickness(0), Margin = new Thickness(22, -6, 0, 0) };
+        var link = new HyperlinkButton { Content = "在 GitHub 上查看所有版本", NavigateUri = new Uri($"https://github.com/{repository}/releases"), Padding = new Thickness(0), MinHeight = SonusValues.Size.MinTarget, Margin = new Thickness(22, -10, 0, 0) };
 
         string current = Updates.UpdateService.CurrentText;
         void Sync(string? message = null)

@@ -43,15 +43,12 @@ public sealed partial class MainWindow : Window, IShell
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TopBar);
         AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
-        // the window buttons on the app's colours: no plate of their own, the raised colour under the pointer
-        var buttons = AppWindow.TitleBar;
-        buttons.ButtonBackgroundColor = buttons.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
-        buttons.ButtonForegroundColor = Ui.ColorOf("TextColor");
-        buttons.ButtonInactiveForegroundColor = Ui.ColorOf("QuietColor");
-        buttons.ButtonHoverBackgroundColor = Ui.ColorOf("RaisedColor");
-        buttons.ButtonHoverForegroundColor = Ui.ColorOf("TextColor");
-        buttons.ButtonPressedBackgroundColor = Ui.ColorOf("RaisedHiColor");
-        buttons.ButtonPressedForegroundColor = Ui.ColorOf("TextColor");
+        _contrast = Microsoft.UI.System.ThemeSettings.CreateForWindowId(AppWindow.Id);
+        _contrast.Changed += (_, _) => UiThread.Post(DispatcherQueue, "the high contrast setting", ShowTheme);
+        RootGrid.ActualThemeChanged += (_, _) => ShowTheme(); // Windows' theme changed, and the app follows it
+        Brushes.Changed += OnThemeShown;
+        ApplyTheme();
+        OnThemeShown(); // (also when it is the one the brushes began with)
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
         if (AppPaths.IsObserveInstance)
         {
@@ -229,9 +226,9 @@ public sealed partial class MainWindow : Window, IShell
 
     private static FrameworkElement Offline(string message, Action retry, Action signOut)
     {
-        var b = new Button { Content = "重试", Style = Ui.Style("PillButtonStyle") };
+        var b = Ui.PillButton("重试");
         b.Click += (_, _) => retry();
-        var leave = new Button { Content = "退出登录", Style = Ui.Style("PillButtonStyle") };
+        var leave = Ui.PillButton("退出登录");
         leave.Click += (_, _) => signOut();
         var p = Ui.Column(12, Ui.Text("无法连接到音乐服务器", "SectionTitleStyle"), Ui.Text(message, "MutedTextStyle"), Ui.Row(8, b, leave));
         p.HorizontalAlignment = HorizontalAlignment.Center; p.VerticalAlignment = VerticalAlignment.Center;
@@ -316,7 +313,7 @@ public sealed partial class MainWindow : Window, IShell
         browse.Resources["ButtonForegroundPointerOver"] = Ui.Brush("TextPrimaryBrush");
         browse.VerticalAlignment = VerticalAlignment.Center;
         Motion.Press(browse);
-        var glass = Ui.Icon(Glyphs.Search, 18);
+        var glass = Ui.Icon(Glyphs.Search, 18, Ui.Brush("MutedOnWindowBrush"));
         glass.VerticalAlignment = VerticalAlignment.Center; glass.Margin = new Thickness(12, 0, 0, 0); glass.IsHitTestVisible = false;
         var separator = new Microsoft.UI.Xaml.Shapes.Rectangle { Width = 1, Height = 24, Fill = Ui.Brush("LineBrush"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 2, 0) };
         var pillRow = new Grid { ColumnSpacing = 0 };
@@ -350,7 +347,7 @@ public sealed partial class MainWindow : Window, IShell
 
         var dot = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 8, Height = 8, Fill = Ui.Brush("GoodBrush"), VerticalAlignment = VerticalAlignment.Center };
         // the connection: a quiet pill (muted text, the hover colour under the pointer), as foobar2k's
-        var label = Ui.Text(music.Server.Name, size: 12, foreground: Ui.Brush("TextSecondaryBrush"));
+        var label = Ui.Text(music.Server.Name, size: 12, foreground: Ui.Brush("MutedOnWindowBrush"));
         _connection = new Button { Content = Ui.Row(8, dot, label), Style = Ui.Style("PillButtonStyle"), Tag = (dot, label), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), Height = 36, CornerRadius = new CornerRadius(18), Padding = new Thickness(14, 0, 14, 0), VerticalAlignment = VerticalAlignment.Center };
         _connectionHover = Ui.OwnBrush(_connection, "HoverBrush", "ButtonBackgroundPointerOver", "ButtonBackgroundPressed");
         _connection.PointerEntered += (_, _) => { _connectionOver = true; SyncConnection(); };
@@ -444,7 +441,7 @@ public sealed partial class MainWindow : Window, IShell
         dot.Fill = online ? Ui.Brush("GoodBrush") : Ui.Brush("BadBrush");
         label.Text = online ? m.Server.Name : "未连接到服务器";
         // offline stands out with a soft red tint and primary text (foobar2k's .f2k-conn[data-state="offline"])
-        label.Foreground = !online || _connectionOver ? Ui.Brush("TextPrimaryBrush") : Ui.Brush("TextSecondaryBrush");
+        label.Foreground = !online || _connectionOver ? Ui.Brush("TextPrimaryBrush") : Ui.Brush("MutedOnWindowBrush");
         _connection.Background = online ? new SolidColorBrush(Microsoft.UI.Colors.Transparent) : Ui.Brush("OfflineBrush");
         if (_connectionHover is not null) Ui.Recolor(_connectionHover, online ? "HoverBrush" : "OfflineHoverBrush");
         string name = online ? $"已连接 · {m.Server.Version}" : "未连接到服务器，点击重新连接";
@@ -518,7 +515,7 @@ public sealed partial class MainWindow : Window, IShell
             box.Resources[key] = clear;
         box.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
         foreach (var key in new[] { "TextControlPlaceholderForeground", "TextControlPlaceholderForegroundPointerOver", "TextControlPlaceholderForegroundFocused" })
-            box.Resources[key] = Ui.Brush("TextSecondaryBrush");
+            box.Resources[key] = Ui.Brush("MutedOnWindowBrush");
     }
 
     /// <summary>
@@ -582,6 +579,48 @@ public sealed partial class MainWindow : Window, IShell
                $"end {Rect((int)Math.Floor(r.X * scale), (int)Math.Floor(r.Y * scale), (int)Math.Ceiling(r.Right * scale) - (int)Math.Floor(r.X * scale), (int)Math.Ceiling(r.Height * scale))}";
     }
 
+    // ---------------------------------------------------------------- the theme
+    private readonly Microsoft.UI.System.ThemeSettings _contrast; // whether Windows has a high contrast theme on
+
+    public ThemeChoice Theme => _settings.Theme;
+
+    /// <summary>设置 › 外观 › 主题: shown at once, everywhere, and saved.</summary>
+    public void SetTheme(ThemeChoice theme)
+    {
+        _settings.Theme = theme;
+        _settings.Save();
+        ApplyTheme();
+    }
+
+    /// <summary>Gives the window's content the chosen theme (which everything written in XAML and WinUI's own controls take),
+    /// or Windows', and the brushes the colours that go with it.</summary>
+    private void ApplyTheme()
+    {
+        RootGrid.RequestedTheme = _settings.Theme switch { ThemeChoice.Dark => ElementTheme.Dark, ThemeChoice.Light => ElementTheme.Light, _ => ElementTheme.Default };
+        ShowTheme();
+    }
+
+    private void ShowTheme() => Brushes.Show(Themes.IsLight(_settings.Theme, systemIsLight: RootGrid.ActualTheme == ElementTheme.Light, _contrast.HighContrast));
+
+    /// <summary>What does not follow the theme by itself: the window buttons (not XAML's: no plate of their own, the raised
+    /// colour under the pointer) and the colours that follow a state.</summary>
+    private void OnThemeShown()
+    {
+        if (_closing) return;
+        var p = Brushes.Palette;
+        var bar = AppWindow.TitleBar;
+        bar.PreferredTheme = Brushes.IsLight ? TitleBarTheme.Light : TitleBarTheme.Dark; // the window's edge and its menu
+        bar.ButtonBackgroundColor = bar.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
+        bar.ButtonForegroundColor = bar.ButtonHoverForegroundColor = bar.ButtonPressedForegroundColor = p.Text;
+        bar.ButtonInactiveForegroundColor = p.QuietOnWindow;
+        bar.ButtonHoverBackgroundColor = p.Raised;
+        bar.ButtonPressedBackgroundColor = p.RaisedHi;
+        SyncConnection();
+        SyncActiveNav();
+        _library?.Mark();
+    }
+
+    // ---------------------------------------------------------------- the zoom
     public double Zoom => Math.Clamp(_settings.Zoom, 0.5, 2);
 
     /// <summary>Zooms the whole window (1 = 100 %), as a browser does: the layout is made for the window's size divided by
@@ -692,10 +731,10 @@ public sealed partial class MainWindow : Window, IShell
         MainHost.Child = view;
         // live search updates replace the view in place: fade quietly instead of jumping vertically on every keystroke
         if (replace && kind == "search") Motion.Swap(view);
-        else Motion.Enter(view, rise: 6, move: Motion.Push); // the page fades in; its rows and cards rise in after it (6 px: the owner's pick over 16)
+        else Motion.Enter(view, rise: SonusValues.Motion.PageRise, move: Motion.View); // the page fades in; its rows and cards rise in after it (rule V4)
         Title = (view.Title.Length > 0 ? $"{view.Title} · Sonus" : "Sonus") + (AppPaths.IsObserveInstance ? " [测试版]" : "");
         if (_search is not null && kind != "search" && _search.FocusState == FocusState.Unfocused) _search.Text = "";
-        SyncActiveNav(kind);
+        SyncActiveNav();
         SyncBarPanel(lyrics: kind == "lyrics");
         Navigated?.Invoke(route);
         if (clock.ElapsedMilliseconds >= 150) Log.Write($"[page] {route} built in {clock.ElapsedMilliseconds} ms");
@@ -703,18 +742,19 @@ public sealed partial class MainWindow : Window, IShell
 
     /// <summary>Marks where the user is: Home brightens on home, Settings turns amber on settings, and the library highlights
     /// the viewed playlist / album / artist separately from what is playing.</summary>
-    private void SyncActiveNav(string kind)
+    private void SyncActiveNav()
     {
+        string kind = _route.Split(':')[0];
         if (_home is not null)
         {
             bool onHome = kind is not ("album" or "playlist" or "artist" or "search" or "genre" or "shelf" or "lyrics" or "settings");
-            _home.Foreground = onHome ? Ui.Brush("TextPrimaryBrush") : Ui.Brush("TextSecondaryBrush");
+            _home.Foreground = onHome ? Ui.Brush("TextPrimaryBrush") : Ui.Brush("MutedOnWindowBrush");
         }
         if (_settingsButton is not null)
         {
             bool onSettings = kind == "settings";
-            _settingsButton.Foreground = onSettings ? Ui.Brush("AccentTextBrush") : Ui.Brush("TextSecondaryBrush");
-            if (_settingsHover is not null) Ui.Recolor(_settingsHover, onSettings ? "AccentHiBrush" : "TextPrimaryBrush");
+            _settingsButton.Foreground = onSettings ? Ui.Brush("AccentTextBrush") : Ui.Brush("MutedOnWindowBrush");
+            if (_settingsHover is not null) Ui.Recolor(_settingsHover, onSettings ? "AccentTextBrush" : "TextPrimaryBrush");
         }
         _library?.SetCurrentRoute(_route);
     }
@@ -827,10 +867,10 @@ public sealed partial class MainWindow : Window, IShell
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.Children.Add(icon);
         Grid.SetColumn(text, 1); row.Children.Add(text);
-        var edge = new Border { Width = 3, Background = Ui.Brush("BadBrush"), CornerRadius = new CornerRadius(6, 0, 0, 6), HorizontalAlignment = HorizontalAlignment.Left, Visibility = message.IsError ? Visibility.Visible : Visibility.Collapsed };
+        var edge = new Border { Width = 3, Background = Ui.Brush("BadBrush"), CornerRadius = new CornerRadius(SonusValues.Corner.Panel - 1, 0, 0, SonusValues.Corner.Panel - 1), HorizontalAlignment = HorizontalAlignment.Left, Visibility = message.IsError ? Visibility.Visible : Visibility.Collapsed };
         var toast = new Border
         {
-            Background = Ui.Brush("ToastBrush"), BorderBrush = Ui.Brush("LineBrush"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(7), Width = 360,
+            Background = Ui.Brush("ToastBrush"), BorderBrush = Ui.Brush("LineBrush"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(SonusValues.Corner.Panel), Width = 360,
             Child = new Grid { Children = { edge, new Border { Padding = new Thickness(12, 6, 4, 6), Child = row } } },
             Translation = new System.Numerics.Vector3(0, 0, 32), Shadow = new ThemeShadow(),
         };
@@ -840,16 +880,16 @@ public sealed partial class MainWindow : Window, IShell
         void Dismiss() { if (gone) return; gone = true; Motion.Exit(toast, () => ToastHost.Children.Remove(toast)); }
         if (message.ActionLabel is { } label && message.Action is { } action)
         {
-            var b = new Button { Content = label, Padding = new Thickness(10, 4, 10, 4), MinHeight = 28, CornerRadius = new CornerRadius(5), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), Foreground = Ui.Brush("AccentTextBrush"), BorderThickness = new Thickness(0), FontWeight = Microsoft.UI.Text.FontWeights.Bold, FontSize = 13, VerticalAlignment = VerticalAlignment.Top };
+            var b = new Button { Content = label, Padding = new Thickness(10, 4, 10, 4), MinHeight = SonusValues.Size.MinTarget, CornerRadius = new CornerRadius(5), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), Foreground = Ui.Brush("AccentTextBrush"), BorderThickness = new Thickness(0), FontWeight = Microsoft.UI.Text.FontWeights.Bold, FontSize = 13, VerticalAlignment = VerticalAlignment.Top };
             b.Resources["ButtonBackgroundPointerOver"] = Ui.Brush("HoverBrush");
-            b.Resources["ButtonForegroundPointerOver"] = Ui.Brush("AccentHiBrush");
+            b.Resources["ButtonForegroundPointerOver"] = Ui.Brush("AccentTextBrush");
             b.Resources["ButtonBackgroundPressed"] = Ui.Brush("HoverBrush");
             b.Resources["ButtonForegroundPressed"] = Ui.Brush("AccentTextBrush");
             AutomationProperties.SetName(b, label);
             b.Click += (_, _) => { Dismiss(); action(); };
             Grid.SetColumn(b, 2); row.Children.Add(b);
         }
-        var close = Ui.IconButton(Glyphs.Close, "关闭提示", (_, _) => Dismiss(), 28, 10);
+        var close = Ui.IconButton(Glyphs.Close, "关闭提示", (_, _) => Dismiss(), SonusValues.Size.MinTarget, 10);
         close.VerticalAlignment = VerticalAlignment.Top;
         Grid.SetColumn(close, 3); row.Children.Add(close);
         while (ToastHost.Children.Count >= 3) ToastHost.Children.RemoveAt(0);

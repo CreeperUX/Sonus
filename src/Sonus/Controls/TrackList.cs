@@ -35,9 +35,9 @@ public sealed class TrackRow(Track track, int index) : INotifyPropertyChanged
     public UIElement HeartIcon => new KitIcon(Track.Liked ? Glyphs.HeartFill : Glyphs.Heart, 15);
     public UIElement MoreIcon => new KitIcon(Glyphs.More, 16);
     public Brush TitleBrush => IsCurrent ? Ui.Brush("AccentTextBrush") : Ui.Brush("TextPrimaryBrush");
-    public Brush IndexBrush => IsCurrent ? Ui.Brush("AccentTextBrush") : Ui.Brush("TextSecondaryBrush");
+    public Brush IndexBrush => IsCurrent ? Ui.Brush("AccentTextBrush") : Ui.Brush("MutedOnWindowBrush");
     public string HeartGlyph => Track.Liked ? Glyphs.HeartFill : Glyphs.Heart;
-    public Brush HeartBrush => Track.Liked ? Ui.Brush("AccentBrush") : Ui.Brush("TextTertiaryBrush");
+    public Brush HeartBrush => Track.Liked ? Ui.Brush("AccentTextBrush") : Ui.Brush("QuietOnWindowBrush");
     public string HeartName => (Track.Liked ? "取消喜欢 " : "喜欢 ") + Track.Title;
     public string MoreName => $"{Track.Title} 的更多选项";
 
@@ -86,25 +86,25 @@ public sealed class TrackList : UserControl
 
     private const string RowTemplate = """
         <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-          <Grid Height="54" ColumnSpacing="12" Background="Transparent">
+          <Grid Height="{StaticResource SonusSizeSongRow}" ColumnSpacing="12" Background="Transparent">
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="32"/><ColumnDefinition Width="{{CoverWidth}}"/><ColumnDefinition Width="3*"/><ColumnDefinition Width="{{AlbumWidth}}"/>
               <ColumnDefinition Width="32"/><ColumnDefinition Width="48"/><ColumnDefinition Width="32"/>
             </Grid.ColumnDefinitions>
             <Grid>
-              <TextBlock Text="{Binding IndexText}" Visibility="{Binding NumberVisibility}" FontFamily="{StaticResource AppFigureFont}" Foreground="{Binding IndexBrush}" FontSize="13" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+              <TextBlock Text="{Binding IndexText}" Visibility="{Binding NumberVisibility}" FontFamily="{StaticResource AppFigureFont}" Foreground="{Binding IndexBrush}" FontSize="{StaticResource SonusFontSizeFigures}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
               <ContentPresenter Content="{Binding Indicator}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,1,0"/>
             </Grid>
-            <Border Grid.Column="1" Width="40" Height="40" CornerRadius="4" Background="{StaticResource RaisedBrush}" Visibility="{{CoverVisibility}}">
+            <Border Grid.Column="1" Width="{StaticResource SonusSizeSongCover}" Height="{StaticResource SonusSizeSongCover}" CornerRadius="{StaticResource SonusCornerSmallCover}" Background="{ThemeResource SonusRaisedBrush}" Visibility="{{CoverVisibility}}">
               <Image x:Name="Cover" Stretch="UniformToFill"/>
             </Border>
             <StackPanel Grid.Column="2" VerticalAlignment="Center" Spacing="1">
-              <TextBlock Text="{Binding Title}" Foreground="{Binding TitleBrush}" FontSize="14" TextTrimming="CharacterEllipsis"/>
-              <TextBlock Text="{Binding Artist}" Foreground="{StaticResource TextSecondaryBrush}" FontSize="12.5" TextTrimming="CharacterEllipsis"/>
+              <TextBlock Text="{Binding Title}" Foreground="{Binding TitleBrush}" FontSize="{StaticResource SonusFontSizeSongTitle}" TextTrimming="CharacterEllipsis"/>
+              <TextBlock Text="{Binding Artist}" Style="{StaticResource MutedOnPageStyle}"/>
             </StackPanel>
-            <TextBlock Grid.Column="3" Text="{Binding Album}" Foreground="{StaticResource TextSecondaryBrush}" FontSize="13" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            <TextBlock Grid.Column="3" Text="{Binding Album}" Style="{StaticResource MutedOnPageStyle}" VerticalAlignment="Center"/>
             <Button x:Name="LikeButton" Grid.Column="4" Style="{StaticResource IconButtonStyle}" Width="32" Height="32" FontSize="14" Content="{Binding HeartIcon}" Foreground="{Binding HeartBrush}" AutomationProperties.Name="{Binding HeartName}"/>
-            <TextBlock Grid.Column="5" Text="{Binding Duration}" Style="{StaticResource FigureTextStyle}" FontSize="13" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="5" Text="{Binding Duration}" Style="{StaticResource FigureTextStyle}" Foreground="{ThemeResource SonusMutedOnWindowBrush}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
             <Button x:Name="MoreButton" Grid.Column="6" Style="{StaticResource IconButtonStyle}" Width="32" Height="32" Content="{Binding MoreIcon}" AutomationProperties.Name="{Binding MoreName}"/>
           </Grid>
         </DataTemplate>
@@ -114,7 +114,7 @@ public sealed class TrackList : UserControl
         bool reorderable = false, Func<IReadOnlyList<string>>? contextIds = null, string label = "歌曲", bool header = true)
     {
         _music = music; _shell = shell; ContextKind = contextKind; ContextId = contextId; _showAlbum = showAlbum; _covers = covers; _contextIds = contextIds;
-        string xaml = RowTemplate.Replace("{{CoverWidth}}", covers ? "40" : "0").Replace("{{CoverVisibility}}", covers ? "Visible" : "Collapsed").Replace("{{AlbumWidth}}", showAlbum ? "2*" : "0");
+        string xaml = RowTemplate.Replace("{{CoverWidth}}", covers ? $"{SonusValues.Size.SongCover:0}" : "0").Replace("{{CoverVisibility}}", covers ? "Visible" : "Collapsed").Replace("{{AlbumWidth}}", showAlbum ? "2*" : "0");
         _list = new ListView
         {
             ItemsSource = _rows, ItemTemplate = (DataTemplate)XamlReader.Load(xaml), SelectionMode = ListViewSelectionMode.Single,
@@ -150,13 +150,13 @@ public sealed class TrackList : UserControl
     {
         // lined up with the rows: a ListViewItem's content starts 16 px in and ends 12 px before its edge
         var g = new Grid { ColumnSpacing = 12, Padding = new Thickness(16, 0, 12, 8), BorderBrush = Ui.Brush("LineBrush"), BorderThickness = new Thickness(0, 0, 0, 1), Margin = new Thickness(0, 0, 0, 8) };
-        foreach (var w in new[] { new GridLength(32), new GridLength(_covers ? 40 : 0), new GridLength(3, GridUnitType.Star), _showAlbum ? new GridLength(2, GridUnitType.Star) : new GridLength(0), new GridLength(32), new GridLength(48), new GridLength(32) })
+        foreach (var w in new[] { new GridLength(32), new GridLength(_covers ? SonusValues.Size.SongCover : 0), new GridLength(3, GridUnitType.Star), _showAlbum ? new GridLength(2, GridUnitType.Star) : new GridLength(0), new GridLength(32), new GridLength(48), new GridLength(32) })
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = w });
         void Add(FrameworkElement e, int col) { Grid.SetColumn(e, col); g.Children.Add(e); }
-        var hash = Ui.Text("#", "MutedTextStyle"); hash.HorizontalAlignment = HorizontalAlignment.Right; Add(hash, 0);
-        Add(Ui.Text("标题", "MutedTextStyle"), 2);
-        if (_showAlbum) Add(Ui.Text("专辑", "MutedTextStyle"), 3);
-        var clock = Ui.Icon(Glyphs.Clock, 13); clock.HorizontalAlignment = HorizontalAlignment.Right; Ui.Name(clock, "时长"); Add(clock, 5);
+        var hash = Ui.Text("#", "MutedOnPageStyle"); hash.HorizontalAlignment = HorizontalAlignment.Right; Add(hash, 0);
+        Add(Ui.Text("标题", "MutedOnPageStyle"), 2);
+        if (_showAlbum) Add(Ui.Text("专辑", "MutedOnPageStyle"), 3);
+        var clock = Ui.Icon(Glyphs.Clock, 13, Ui.Brush("MutedOnWindowBrush")); clock.HorizontalAlignment = HorizontalAlignment.Right; Ui.Name(clock, "时长"); Add(clock, 5);
         return g;
     }
 
@@ -283,10 +283,10 @@ public sealed class TrackList : UserControl
     private void Wire(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
         if (args.ItemContainer.ContentTemplateRoot is not Grid root) return;
-        if (!args.InRecycleQueue && args.ItemIndex < 14 && DateTime.UtcNow - _shownAt < TimeSpan.FromMilliseconds(600)) Motion.Stagger(args.ItemContainer, args.ItemIndex, rise: 12);
+        if (!args.InRecycleQueue && args.ItemIndex < 14 && DateTime.UtcNow - _shownAt < TimeSpan.FromMilliseconds(600)) Motion.Stagger(args.ItemContainer, args.ItemIndex);
         // covers: downloaded by the app (Covers), set as a row comes into view, cleared when it is recycled
         if (_covers && root.FindName("Cover") is Image cover)
-            Covers.Show(cover, args.InRecycleQueue ? null : (args.Item as TrackRow)?.Cover, 40);
+            Covers.Show(cover, args.InRecycleQueue ? null : (args.Item as TrackRow)?.Cover, (int)SonusValues.Size.SongCover);
         if (args.InRecycleQueue || root.Tag is "wired") return;
         root.Tag = "wired";
         if (root.FindName("LikeButton") is Button like)

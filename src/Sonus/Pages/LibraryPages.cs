@@ -75,8 +75,7 @@ public sealed class HomePage : View
         name.VerticalAlignment = VerticalAlignment.Center;
         var play = Ui.PlayButton($"播放 {title}", (_, _) => Music.TogglePlayContext(r.Type, r.Id), 36);
         play.Margin = new Thickness(0, 0, 12, 0);
-        // foobar2k's quick tiles: the text colour at 9 %, 17 % under the pointer
-        var g = new Grid { Background = Ui.Brush("SurfaceBrush"), CornerRadius = new CornerRadius(6), ColumnSpacing = 12 };
+        var g = new Grid { Background = Ui.Brush("SurfaceBrush"), CornerRadius = new CornerRadius(SonusValues.Corner.Row), ColumnSpacing = 12 };
         Motion.BrushFade(g);
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         g.ColumnDefinitions.Add(new ColumnDefinition());
@@ -93,7 +92,8 @@ public sealed class HomePage : View
             bool current = Music.IsContext(r.Type, r.Id);
             Ui.SetPlaying(play, Music.IsContextPlaying(r.Type, r.Id), title);
             name.Foreground = current ? Ui.Brush("AccentTextBrush") : Ui.Brush("TextPrimaryBrush");
-            g.Background = hover || play.FocusState != FocusState.Unfocused ? Ui.Brush("SurfaceHoverBrush") : Ui.Brush("SurfaceBrush");
+            bool lit = hover || play.FocusState != FocusState.Unfocused;
+            g.Background = Ui.Brush(current ? lit ? "CurrentSurfaceHoverBrush" : "CurrentSurfaceBrush" : lit ? "SurfaceHoverBrush" : "SurfaceBrush");
             Motion.Reveal(play, hover || current || play.FocusState != FocusState.Unfocused);
         }
         g.PointerEntered += (_, _) => { hover = true; Sync(); };
@@ -118,9 +118,9 @@ public sealed class AlbumPage : View
         _title = a.Title;
         TintFrom(tint, a.Id);
         double total = a.TrackIds.Sum(t => music.Library.Track(t)?.Duration ?? 0);
-        var artist = Ui.Link(a.Artist, () => shell.Navigate($"artist:{a.ArtistId}"), 13, Ui.Brush("TextPrimaryBrush"), bold: true);
+        var artist = Ui.Link(a.Artist, () => shell.Navigate($"artist:{a.ArtistId}"), SonusValues.FontSize.Secondary, Ui.Brush("TextPrimaryBrush"), bold: true);
         body.Children.Add(Hero.Build(Formats.AlbumType(a.Type), a.Title, [artist, Hero.Fact(a.Year.ToString()), Hero.Fact($"{Formats.Songs(a.TrackIds.Count)}，{Formats.LongDuration(total)}")],
-            new Artwork(220, false, Glyphs.Album, 8) { Url = music.CoverUrl(a.Id, 600) }));
+            new Artwork(SonusValues.Size.PageCover, false, Glyphs.Album, SonusValues.Corner.Panel) { Url = music.CoverUrl(a.Id, 600) }));
         var first = music.Library.Track(a.TrackIds.FirstOrDefault());
         var more = Ui.LazyMenu(menu => Menus.Page(menu, music, shell, "album", a.Id));
         body.Children.Add(Hero.Actions(music, "album", a.Id, a.Title, more, sync => On(() => music.PlayerChanged += sync, () => music.PlayerChanged -= sync)));
@@ -128,7 +128,7 @@ public sealed class AlbumPage : View
         TextBlock? label = null;
         if (a.Label.Length > 0 || a.Year > 0)
         {
-            label = Ui.Text($"{(a.Year > 0 ? $"发行于 {a.Year} 年" : "")}{(a.Label.Length > 0 ? $"  ©  {a.Label}" : "")}", "MutedTextStyle");
+            label = Ui.Text($"{(a.Year > 0 ? $"发行于 {a.Year} 年" : "")}{(a.Label.Length > 0 ? $"  ©  {a.Label}" : "")}", "MutedOnPageStyle");
             label.Margin = new Thickness(0, 18, 0, 0);
         }
         ShowList(new TrackList(music, shell, "album", a.Id, a.TrackIds, showAlbum: false, label: $"{a.Title} 的歌曲"), body, tint, label);
@@ -141,7 +141,7 @@ public sealed class AlbumPage : View
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         static Border Pill(string text, bool accent = false) => new()
         {
-            CornerRadius = new CornerRadius(4),
+            CornerRadius = new CornerRadius(SonusValues.Corner.SmallCover),
             Padding = new Thickness(7, 2, 7, 2),
             BorderThickness = new Thickness(1),
             BorderBrush = accent ? Ui.Brush("AccentBrush") : Ui.Brush("LineBrush"),
@@ -167,10 +167,10 @@ public sealed class PlaylistPage : View
         var (body, tint) = ListScaffold();
         _title = p.Name;
         var ids = p.Entries;
-        if (p.Kind == PlaylistKind.Liked) tint.Background = Ui.Tint(Ui.Rgb(0x8a, 0x62, 0x00)); // the special covers' colours
-        else if (p.Kind == PlaylistKind.Library) tint.Background = Ui.Tint(Ui.Rgb(0x3c, 0x4f, 0x59));
+        if (p.Kind == PlaylistKind.Liked) tint.Background = Tint(Cards.LikedTint);
+        else if (p.Kind == PlaylistKind.Library) tint.Background = Tint(Cards.LibraryTint);
         else TintFrom(tint, music.Library.Track(ids.FirstOrDefault())?.AlbumId);
-        var art = new Artwork(220, false, Glyphs.Playlist, 8) { Url = Cards.PlaylistCover(music, p) };
+        var art = new Artwork(SonusValues.Size.PageCover, false, Glyphs.Playlist, SonusValues.Corner.Panel) { Url = Cards.PlaylistCover(music, p) };
         Cards.Decorate(art, p);
         string kind = p is { Kind: PlaylistKind.ReadOnly, IsSmart: false } ? "歌单（只读）" : Cards.KindOf(p);
         // "12 首歌曲，约 48 分钟"; an empty playlist has no length
@@ -180,7 +180,7 @@ public sealed class PlaylistPage : View
             p.Comment is { Length: > 0 } comment ? comment : p.IsSmart ? "歌曲按规则自动选出，不能手动增减。" : p.Kind != PlaylistKind.ReadOnly ? null : p.IsMine ? "这个歌单跟着服务器上的文件走，只能播放。" : $"{p.Owner} 的歌单，只能播放。"));
         var more = Ui.LazyMenu(menu => Menus.Page(menu, music, shell, "playlist", p.Id));
         body.Children.Add(Hero.Actions(music, "playlist", p.Id, p.Name, more, sync => On(() => music.PlayerChanged += sync, () => music.PlayerChanged -= sync)));
-        var empty = Ui.Column(6, Ui.Text("这个歌单还是空的", "SectionTitleStyle"), Ui.Text("在任意歌曲的“更多选项”里选择“加入歌单”。", "MutedTextStyle"));
+        var empty = Ui.Column(6, Ui.Text("这个歌单还是空的", "SectionTitleStyle"), Ui.Text("在任意歌曲的“更多选项”里选择“加入歌单”。", "MutedOnPageStyle"));
         var list = new TrackList(music, shell, "playlist", p.Id, ids, covers: true, reorderable: p.IsEditable, label: $"{p.Name} 的歌曲") { PlaylistId = p.Kind is PlaylistKind.User or PlaylistKind.Liked ? p.Id : null };
         list.Reordered += (from, before) => _ = shell.Run(async () =>
         {
@@ -217,7 +217,7 @@ public sealed class ArtistPage : View
         var ids = albums.SelectMany(x => x.TrackIds).ToList();
         int plays = ids.Sum(t => music.Library.Track(t)?.PlayCount ?? 0);
         body.Children.Add(Hero.Build($"艺人 · {a.Genre}", a.Name, [Hero.Fact($"{albums.Count} 张专辑"), Hero.Fact(Formats.Songs(ids.Count)), Hero.Fact(Formats.Plays(plays))],
-            new Artwork(200, true, Glyphs.Artist) { Url = music.CoverUrl(albums.FirstOrDefault()?.Id, 600) }));
+            new Artwork(SonusValues.Size.ArtistCover, true, Glyphs.Artist) { Url = music.CoverUrl(albums.FirstOrDefault()?.Id, 600) }));
         var more = Ui.LazyMenu(menu => Menus.Page(menu, music, shell, "artist", a.Id));
         body.Children.Add(Hero.Actions(music, "artist", a.Id, a.Name, more, sync => On(() => music.PlayerChanged += sync, () => music.PlayerChanged -= sync)));
 
@@ -228,7 +228,7 @@ public sealed class ArtistPage : View
         if (top.Count > 5)
         {
             bool expanded = false;
-            var toggle = Ui.Link("显示更多", () => { }, 13, Ui.Brush("TextSecondaryBrush"), bold: true);
+            var toggle = Ui.Link("显示更多", () => { }, SonusValues.FontSize.Secondary, Ui.Brush("MutedOnWindowBrush"), bold: true);
             toggle.Click += (_, _) => { expanded = !expanded; popular.SetIds(top.Take(expanded ? 10 : 5).ToList()); ((TextBlock)toggle.Content).Text = expanded ? "收起" : "显示更多"; };
             body.Children.Add(toggle);
         }
@@ -264,12 +264,12 @@ public sealed class ArtistPage : View
         {
             if (await Music.ArtistInfoAsync(id) is not { Biography.Length: > 0 } info) return;
             box.Children.Add(Ui.Text("简介", "SectionTitleStyle"));
-            var text = Ui.Text(info.Biography, "MutedTextStyle");
+            var text = Ui.Text(info.Biography, "MutedOnPageStyle");
             text.TextWrapping = TextWrapping.Wrap; text.MaxLines = 6; text.LineHeight = 22;
             box.Children.Add(text);
             if (info.Url is { } url)
             {
-                var link = new HyperlinkButton { Content = "在 Last.fm 上阅读全文", NavigateUri = new Uri(url), Padding = new Thickness(0) };
+                var link = new HyperlinkButton { Content = "在 Last.fm 上阅读全文", NavigateUri = new Uri(url), Padding = new Thickness(0), MinHeight = SonusValues.Size.MinTarget };
                 box.Children.Add(link);
             }
             box.Visibility = Visibility.Visible;

@@ -110,7 +110,7 @@ public sealed class EqBars : UserControl
         IsTabStop = false; IsHitTestVisible = false;
         HorizontalAlignment = HorizontalAlignment.Center; VerticalAlignment = VerticalAlignment.Center;
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, Height = height, VerticalAlignment = VerticalAlignment.Center };
-        _bars = [.. Enumerable.Range(0, 3).Select(_ => new Rectangle { Width = 3, Height = height, RadiusX = 1, RadiusY = 1, Fill = Ui.Brush("AccentBrush"), VerticalAlignment = VerticalAlignment.Bottom })];
+        _bars = [.. Enumerable.Range(0, 3).Select(_ => new Rectangle { Width = 3, Height = height, RadiusX = 1, RadiusY = 1, Fill = Ui.Brush("AccentMarkBrush"), VerticalAlignment = VerticalAlignment.Bottom })];
         foreach (var b in _bars) row.Children.Add(b);
         Content = row;
         Loaded += (_, _) => Start(height);

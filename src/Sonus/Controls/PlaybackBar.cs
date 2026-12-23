@@ -24,30 +24,31 @@ public sealed class PlaybackBar : UserControl
     private readonly ConnectService _connect;
     private readonly SessionService? _session;
     private readonly IShell _shell;
-    private readonly Artwork _art = new(56, false, Glyphs.Music, 4);
+    private readonly Artwork _art = new(56);
     private readonly StackPanel _songText;
     private readonly HyperlinkButton _title, _artist;
     private readonly Button _like, _play, _prev, _next;
     private readonly ToggleButton _shuffle, _repeat, _lyrics, _queue, _devices;
     private readonly Slider _progress = new() { Minimum = 0, Maximum = 1, StepFrequency = 0.1, IsThumbToolTipEnabled = false, VerticalAlignment = VerticalAlignment.Center };
-    private readonly TextBlock _at = Ui.Text("0:00", "FigureTextStyle"), _length = Ui.Text("0:00", "FigureTextStyle");
+    private readonly TextBlock _at = Ui.Text("0:00", "FigureTextStyle", foreground: Ui.Brush("MutedOnWindowBrush")), _length = Ui.Text("0:00", "FigureTextStyle", foreground: Ui.Brush("MutedOnWindowBrush"));
     private readonly Slider _volume = new() { Minimum = 0, Maximum = 100, Width = 110, StepFrequency = 1, IsThumbToolTipEnabled = false, VerticalAlignment = VerticalAlignment.Center };
     private readonly Button _mute;
-    private readonly TextBlock _error = Ui.Text("", size: 12, foreground: Ui.Brush("BadBrush"));
+    private readonly TextBlock _error = Ui.Text("", size: 12, foreground: Ui.Brush("TextPrimaryBrush"));
+    private readonly Grid _errorLine = new() { ColumnSpacing = 6, Visibility = Visibility.Collapsed }; // what went wrong, after a mark in the colour of errors
     private readonly TextBlock _where = Ui.Text("", size: 12, foreground: Ui.Brush("AccentTextBrush"));
-    private readonly TextBlock _qualityText = Ui.Text("", size: 10.5, foreground: Ui.Brush("TextSecondaryBrush"), bold: true);
+    private readonly TextBlock _qualityText = Ui.Text("", size: 10.5, foreground: Ui.Brush("MutedOnWindowBrush"), bold: true);
     private readonly Border _qualityBadge = new()
     {
         HorizontalAlignment = HorizontalAlignment.Left,
         Padding = new Thickness(6, 1, 6, 1),
         Margin = new Thickness(0, 3, 0, 0),
-        CornerRadius = new CornerRadius(4),
+        CornerRadius = new CornerRadius(SonusValues.Corner.SmallCover),
         BorderThickness = new Thickness(1),
         Visibility = Visibility.Collapsed,
     };
     // Spotify's strip under the bar while another device plays
     private readonly TextBlock _elsewhereText = Ui.Text("", size: 12.5, foreground: Ui.Brush("OnAccentBrush"), bold: true);
-    private readonly Button _elsewhere = new() { HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Right, Height = 26, Margin = new Thickness(8, 0, 8, 6), Padding = new Thickness(12, 0, 12, 0), CornerRadius = new CornerRadius(4), BorderThickness = new Thickness(0), Visibility = Visibility.Collapsed };
+    private readonly Button _elsewhere = new() { HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Right, Height = SonusValues.Size.MinTarget, Margin = new Thickness(8, 0, 8, 6), Padding = new Thickness(12, 0, 12, 0), CornerRadius = new CornerRadius(SonusValues.Corner.SmallCover), BorderThickness = new Thickness(0), Visibility = Visibility.Collapsed };
     private readonly DispatcherTimer _volumeSend = new() { Interval = TimeSpan.FromMilliseconds(120) };
     private bool _seeking, _syncing;
     private string? _shownTrackKey;
@@ -111,8 +112,8 @@ public sealed class PlaybackBar : UserControl
     {
         _music = music; _connect = connect; _session = session; _shell = shell;
         // left: the song
-        _title = Ui.Link("", () => { if (Shown is { } t) shell.Navigate($"album:{t.AlbumId}"); }, 14, Ui.Brush("TextPrimaryBrush"), bold: true);
-        _artist = Ui.Link("", () => { if (Shown is { } t) shell.Navigate($"artist:{t.ArtistId}"); }, 12.5);
+        _title = Ui.Link("", () => { if (Shown is { } t) shell.Navigate($"album:{t.AlbumId}"); }, SonusValues.FontSize.SongTitle, Ui.Brush("TextPrimaryBrush"), bold: true, reach: Ui.Reach.Up);
+        _artist = Ui.Link("", () => { if (Shown is { } t) shell.Navigate($"artist:{t.ArtistId}"); }, SonusValues.FontSize.Secondary, Ui.Brush("MutedOnWindowBrush"), reach: Ui.Reach.Down);
         // the heart swells inside the button: Press scales the button itself, so Pop on the button would throw (see Motion.Pop)
         _like = Ui.IconButton(Glyphs.Heart, "喜欢", async (_, _) => { if (Shown is { } t) { Motion.PopIcon(_like!, 1.28f); await shell.Run(() => music.SetLikedAsync(t.Id, !t.Liked)); } }, 32, 15);
         Motion.Press(_like);
@@ -121,7 +122,12 @@ public sealed class PlaybackBar : UserControl
         _qualityBadge.Background = Ui.Brush("HoverBrush");
         _qualityBadge.BorderBrush = Ui.Brush("SurfaceHoverBrush");
         _qualityBadge.Child = _qualityText;
-        var songText = _songText = Ui.Column(0, _title, _artist, _qualityBadge, _error, _where);
+        var alert = Ui.Icon(Glyphs.Error, 12, Ui.Brush("BadBrush"));
+        _errorLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        _errorLine.ColumnDefinitions.Add(new ColumnDefinition());
+        Grid.SetColumn(_error, 1);
+        _errorLine.Children.Add(alert); _errorLine.Children.Add(_error);
+        var songText = _songText = Ui.Column(0, _title, _artist, _qualityBadge, _errorLine, _where);
         songText.VerticalAlignment = VerticalAlignment.Center;
         songText.MaxWidth = 240;
         // the heart sits right after the title, as in foobar2k (not at the far end of the column)
@@ -140,11 +146,11 @@ public sealed class PlaybackBar : UserControl
         _shuffle.Click += (_, _) => { Motion.PopIcon(_shuffle); music.SetOrder(_shuffle.IsChecked == true ? PlaybackOrder.ShuffleTracks : PlaybackOrder.Default); };
         _prev = Ui.IconButton(Glyphs.Previous, "上一首", (_, _) => { if (Remote is not null) Send(ConnectCommand.Previous); else music.Previous(); }, 32, 15);
         Motion.Press(_prev);
-        _play = new Button { Width = 40, Height = 40, CornerRadius = new CornerRadius(20), Padding = new Thickness(0), Background = Ui.Brush("TextPrimaryBrush"), Foreground = Ui.Brush("OnAccentBrush"), BorderThickness = new Thickness(0), FontSize = 16, Content = new KitIcon(Glyphs.Play, 16) };
-        _play.Resources["ButtonBackgroundPointerOver"] = Ui.Brush("TextPrimaryBrush");
-        _play.Resources["ButtonBackgroundPressed"] = Ui.Brush("TextPrimaryBrush");
-        _play.Resources["ButtonForegroundPointerOver"] = Ui.Brush("OnAccentBrush");
-        _play.Resources["ButtonForegroundPressed"] = Ui.Brush("OnAccentBrush");
+        _play = new Button { Width = 40, Height = 40, CornerRadius = new CornerRadius(20), Padding = new Thickness(0), Background = Ui.Brush("PlayBrush"), Foreground = Ui.Brush("OnPlayBrush"), BorderThickness = new Thickness(0), FontSize = 16, Content = new KitIcon(Glyphs.Play, 16) };
+        _play.Resources["ButtonBackgroundPointerOver"] = Ui.Brush("PlayBrush");
+        _play.Resources["ButtonBackgroundPressed"] = Ui.Brush("PlayBrush");
+        _play.Resources["ButtonForegroundPointerOver"] = Ui.Brush("OnPlayBrush");
+        _play.Resources["ButtonForegroundPressed"] = Ui.Brush("OnPlayBrush");
         Motion.Press(_play);
         AutomationProperties.SetName(_play, "播放");
         _play.Click += (_, _) =>
@@ -162,7 +168,7 @@ public sealed class PlaybackBar : UserControl
         transport.HorizontalAlignment = HorizontalAlignment.Center;
         AutomationProperties.SetName(_progress, "播放进度");
         _progress.SmallChange = 5; // ← → while it has the focus (rule T6)
-        StyleSlimSlider(_progress, whiteAtRest: true);
+        StyleSlimSlider(_progress, position: true);
         _progress.ValueChanged += (_, e) => { if (!_syncing) { _seeking = true; _at.Text = Formats.Duration(e.NewValue); } };
         _progress.PointerCaptureLost += (_, _) => Commit();
         _progress.KeyUp += (_, _) => Commit();
@@ -196,7 +202,7 @@ public sealed class PlaybackBar : UserControl
         _mute = Ui.IconButton(Glyphs.Volume, "静音", (_, _) => { Motion.PopIcon(_mute!); if (VolumeTarget is { } d) _session!.SetVolume(d.Id, null, !d.Muted); else music.SetMuted(!music.Muted); }, 32, 15);
         Motion.Press(_mute);
         AutomationProperties.SetName(_volume, "音量");
-        StyleSlimSlider(_volume, whiteAtRest: false);
+        StyleSlimSlider(_volume, position: false);
         _volume.ValueChanged += (_, e) =>
         {
             if (_syncing) return;
@@ -219,7 +225,7 @@ public sealed class PlaybackBar : UserControl
         // the sides are equal (foobar2k's 1 : 2 : 1), so the transport sits on the window's middle line
         var leftCol = new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 240 };
         var rightCol = new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 240 };
-        var root = new Grid { Padding = new Thickness(16, 8, 16, 8), ColumnSpacing = 12, Height = 88 }; // the transport (40) and the progress row (32) between 8 px paddings
+        var root = new Grid { Padding = new Thickness(16, 8, 16, 8), ColumnSpacing = 12, Height = SonusValues.Size.PlaybackBar }; // the transport (40) and the progress row (32) between 8 px paddings
         root.ColumnDefinitions.Add(leftCol);
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
         root.ColumnDefinitions.Add(rightCol);
@@ -227,8 +233,7 @@ public sealed class PlaybackBar : UserControl
         Grid.SetColumn(middle, 1); root.Children.Add(middle);
         Grid.SetColumn(right, 2); root.Children.Add(right);
         AutomationProperties.SetName(root, "播放器");
-        var accent = Ui.Brush("AccentBrush");
-        _elsewhere.Background = accent;
+        _elsewhere.Background = Ui.Brush("AccentBrush");
         _elsewhere.Resources["ButtonBackgroundPointerOver"] = Ui.Brush("AccentHiBrush");
         _elsewhere.Resources["ButtonBackgroundPressed"] = Ui.Brush("AccentHiBrush");
         _elsewhere.Content = Ui.Row(6, Ui.Icon(Glyphs.Devices, 14, Ui.Brush("OnAccentBrush")), _elsewhereText);
@@ -267,24 +272,24 @@ public sealed class PlaybackBar : UserControl
         Sync();
     }
 
-    /// <summary>Matches DevicesView's slim 3 px track / 12 px thumb geometry; the seek bar sits in white at rest and
-    /// lights up in amber on hover or drag (foobar2k's .ui-seek).</summary>
-    private static void StyleSlimSlider(Slider s, bool whiteAtRest)
+    /// <summary>A slim slider: a 3 px track and a 12 px thumb, in the least height a target has; also DevicesView's volumes.
+    /// <paramref name="position"/>: the song's, which is in the colour of text at rest and lights up in the accent under the
+    /// pointer or while it is dragged (rule V1).</summary>
+    internal static void StyleSlimSlider(Slider s, bool position)
     {
-        s.Resources["SliderHorizontalHeight"] = 24.0;
+        s.Resources["SliderHorizontalHeight"] = SonusValues.Size.MinTarget;
         s.Resources["SliderTrackThemeHeight"] = 3.0;
         s.Resources["SliderHorizontalThumbWidth"] = 12.0;
         s.Resources["SliderHorizontalThumbHeight"] = 12.0;
         s.Resources["SliderInnerThumbWidth"] = 6.0;
         s.Resources["SliderInnerThumbHeight"] = 6.0;
         s.Resources["SliderThumbCornerRadius"] = new CornerRadius(6);
-        if (!whiteAtRest) return;
-        s.Resources["SliderTrackValueFill"] = Ui.Brush("TextPrimaryBrush");
-        s.Resources["SliderTrackValueFillPointerOver"] = Ui.Brush("AccentBrush");
-        s.Resources["SliderTrackValueFillPressed"] = Ui.Brush("AccentBrush");
-        s.Resources["SliderThumbBackground"] = Ui.Brush("TextPrimaryBrush");
-        s.Resources["SliderThumbBackgroundPointerOver"] = Ui.Brush("AccentHiBrush");
-        s.Resources["SliderThumbBackgroundPressed"] = Ui.Brush("AccentBrush");
+        if (!position) return;
+        foreach (var part in new[] { "SliderTrackValueFill", "SliderThumbBackground" })
+        {
+            s.Resources[part] = Ui.Brush("ProgressBrush");
+            s.Resources[part + "PointerOver"] = s.Resources[part + "Pressed"] = Ui.Brush("ProgressActiveBrush");
+        }
     }
 
     public event Action<bool>? QueueToggled;
@@ -333,7 +338,7 @@ public sealed class PlaybackBar : UserControl
         bool active = m.IsActive;
         ShowPlay(m.State == PlayerState.Error ? Glyphs.Refresh : active ? Glyphs.Pause : Glyphs.Play, m.State == PlayerState.Error ? "重试" : active ? "暂停" : "播放");
         _error.Text = m.State == PlayerState.Error ? m.Error ?? "" : "";
-        _error.Visibility = m.State == PlayerState.Error ? Visibility.Visible : Visibility.Collapsed;
+        _errorLine.Visibility = m.State == PlayerState.Error ? Visibility.Visible : Visibility.Collapsed;
         _artist.Visibility = m.State == PlayerState.Error || t is null ? Visibility.Collapsed : Visibility.Visible;
         if (_session is not null && t is null && _session.Session.Now is { } shown) ShowSong(null, shown.CoverArt is { } art ? m.Client.CoverUrl(art, 128) : null, shown.Title, shown.Artist); // a song this library lacks
         // version 2: where it played last, when none plays (where it plays now: the strip)
@@ -344,8 +349,8 @@ public sealed class PlaybackBar : UserControl
         var badge = m.QualityBadge;
         bool showBadge = m.State != PlayerState.Error && last is null && !string.IsNullOrEmpty(badge.Text);
         _qualityText.Text = badge.Text;
-        _qualityText.Foreground = badge.IsLossless ? Ui.Brush("AccentTextBrush") : Ui.Brush("TextSecondaryBrush");
-        _qualityBadge.BorderBrush = badge.IsLossless ? Ui.Brush("AccentBrush") : Ui.Brush("SurfaceHoverBrush");
+        _qualityText.Foreground = badge.IsLossless ? Ui.Brush("AccentTextBrush") : Ui.Brush("MutedOnWindowBrush");
+        _qualityBadge.BorderBrush = badge.IsLossless ? Ui.Brush("AccentTextBrush") : Ui.Brush("SurfaceHoverBrush");
         _qualityBadge.Visibility = showBadge ? Visibility.Visible : Visibility.Collapsed;
         AutomationProperties.SetName(_qualityText, showBadge ? $"当前音质：{badge.Text}" : "");
         ToolTipService.SetToolTip(_qualityBadge, showBadge ? badge.Text : null);
@@ -356,7 +361,7 @@ public sealed class PlaybackBar : UserControl
         string repeatName = order == PlaybackOrder.RepeatTrack ? "单曲循环" : order == PlaybackOrder.RepeatPlaylist ? "列表循环" : "循环播放";
         AutomationProperties.SetName(_repeat, repeatName);
         ToolTipService.SetToolTip(_repeat, repeatName);
-        foreach (var c in new Control[] { _shuffle, _repeat }) { c.IsEnabled = true; c.Foreground = ((ToggleButton)c).IsChecked == true ? Ui.Brush("AccentTextBrush") : Ui.Brush("TextSecondaryBrush"); }
+        foreach (var c in new Control[] { _shuffle, _repeat }) { c.IsEnabled = true; c.Foreground = ((ToggleButton)c).IsChecked == true ? Ui.Brush("AccentTextBrush") : Ui.Brush("MutedOnWindowBrush"); }
         _mute.IsEnabled = true;
         double d = m.Duration;
         _progress.Maximum = d > 0 ? d : 1;
@@ -383,11 +388,11 @@ public sealed class PlaybackBar : UserControl
         ShowSong(t, cover, t?.Title ?? s?.Title, t?.Artist ?? s?.Artist);
         bool playing = s?.Playing == true;
         ShowPlay(playing ? Glyphs.Pause : Glyphs.Play, playing ? "暂停" : "播放");
-        _error.Visibility = Visibility.Collapsed;
+        _errorLine.Visibility = Visibility.Collapsed;
         _artist.Visibility = s?.TrackId is null ? Visibility.Collapsed : Visibility.Visible;
         _qualityBadge.Visibility = Visibility.Collapsed;
         _where.Visibility = Visibility.Collapsed; // the strip says it
-        foreach (var c in new Control[] { _shuffle, _repeat }) { c.IsEnabled = false; c.Foreground = Ui.Brush("TextTertiaryBrush"); }
+        foreach (var c in new Control[] { _shuffle, _repeat }) { c.IsEnabled = false; c.Foreground = Ui.Brush("QuietOnWindowBrush"); }
         _mute.IsEnabled = false;
         double d = s is { DurationMs: > 0 } ? s.DurationMs / 1000.0 : t?.Duration ?? 0;
         _progress.Maximum = d > 0 ? d : 1;
@@ -415,7 +420,7 @@ public sealed class PlaybackBar : UserControl
         _like.Visibility = t is null ? Visibility.Collapsed : Visibility.Visible;
         _title.Visibility = title is null ? Visibility.Collapsed : Visibility.Visible; // no song: no empty links
         Ui.SetIcon(_like, t?.Liked == true ? Glyphs.HeartFill : Glyphs.Heart);
-        _like.Foreground = t?.Liked == true ? Ui.Brush("AccentBrush") : Ui.Brush("TextSecondaryBrush");
+        _like.Foreground = t?.Liked == true ? Ui.Brush("AccentTextBrush") : Ui.Brush("MutedOnWindowBrush");
         AutomationProperties.SetName(_like, t?.Liked == true ? "取消喜欢" : "喜欢");
         if (changed)
         {

@@ -17,9 +17,10 @@ namespace Sonus.Controls;
 /// </summary>
 public sealed class QueueRow : UserControl
 {
+    private const double Edge = 4; // above and below its cover
     private readonly MusicService _music;
     private readonly Grid _row;
-    private readonly Border _line = new() { Height = 2, CornerRadius = new CornerRadius(1), Background = Ui.Brush("AccentBrush"), Visibility = Visibility.Collapsed, IsHitTestVisible = false };
+    private readonly Border _line = new() { Height = 2, CornerRadius = new CornerRadius(1), Background = Ui.Brush("AccentMarkBrush"), Visibility = Visibility.Collapsed, IsHitTestVisible = false };
 
     /// <summary>Its entry in the queue; null: the song that plays.</summary>
     public QueueEntry? Entry { get; }
@@ -35,11 +36,11 @@ public sealed class QueueRow : UserControl
     {
         _music = music;
         Entry = entry;
-        _row = new Grid { ColumnSpacing = 12, Padding = new Thickness(8, 4, 4, 4), CornerRadius = new CornerRadius(6), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
+        _row = new Grid { ColumnSpacing = 12, Padding = new Thickness(8, Edge, 4, Edge), CornerRadius = new CornerRadius(SonusValues.Corner.Row), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
         _row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         _row.ColumnDefinitions.Add(new ColumnDefinition());
         _row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        _row.Children.Add(new Artwork(40, false) { Url = music.CoverUrl(t.AlbumId, 96) });
+        _row.Children.Add(new Artwork(SonusValues.Size.QueueRow - 2 * Edge, false) { Url = music.CoverUrl(t.AlbumId, 96) });
         var title = Ui.Text(t.Title, "CardTitleStyle");
         if (entry is null) title.Foreground = Ui.Brush("AccentTextBrush");
         var text = Ui.Column(1, title, Ui.Text(t.Artist, "MutedTextStyle"));
@@ -53,7 +54,7 @@ public sealed class QueueRow : UserControl
         Grid.SetColumn(remove, 2); _row.Children.Add(remove);
         IsTabStop = true;
         UseSystemFocusVisuals = true;
-        CornerRadius = new CornerRadius(6);
+        CornerRadius = new CornerRadius(SonusValues.Corner.Row);
         DoubleTapped += (_, _) => music.QueueJump(entry.Id);
         KeyDown += OnKey;
         Motion.BrushFade(_row);
