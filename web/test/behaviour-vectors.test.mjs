@@ -18,13 +18,8 @@ const { sections } = JSON.parse(readFileSync(new URL('../../docs/experience/beha
 const zh = STRINGS['zh-CN'];
 
 /** What this client is known to do otherwise: "section/case" → why. A case that starts to pass must be taken off. */
-const BY_POSITION = 'T10: the position counts, not what was heard';
 const RESET_BY_SOUND = 'S2: "this song waited" is forgotten as soon as it sounds again, so it can go down twice and counts as smooth when it ends';
 const KNOWN = {
-  'played/length not known: four minutes': 'T10: a song without a length is never counted',
-  'played/jumped past half': BY_POSITION,
-  'played/jumped past four minutes of a long song': BY_POSITION,
-  'played/went back: what is heard again is heard': BY_POSITION,
   'autoQuality/one step for one song, however often it waits': RESET_BY_SOUND,
   'autoQuality/two smooth songs, a step up; the song that waited is none': RESET_BY_SOUND,
   'autoQuality/the two must follow each other, and each step takes two': RESET_BY_SOUND,
