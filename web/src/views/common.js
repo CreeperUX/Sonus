@@ -3,7 +3,7 @@
 import { h, ic, playButton, audioSummary, isHiRes, isLossless, fitCount, shade } from '../dom.js';
 import { readCover } from '../api/mirror.js';
 import { rowKeys } from '../api/queue.js';
-import { LAYOUT, TINT } from '../values.js';
+import { TINT } from '../values.js';
 
 /** Collects what a view must undo: kit handles, listeners, observers. */
 export function scope() {
@@ -251,10 +251,21 @@ export function mediaCard(container, ctx, ref, layout = 'tile') {
   return card;
 }
 
+/** The least width of a card's box and the gap between two, for grids that work out their columns in code: what styles.css has
+ *  for the others (`--cm-card-min`, `--cm-card-gap`). They change with the window's width and with touch: ask when measuring. */
+export function cardBox(ctx) {
+  const css = getComputedStyle(ctx.root), px = name => parseFloat(css.getPropertyValue(name)) || 0, pad = 2 * px('--cm-card-pad');
+  return { min: px('--sonus-size-card') - 20 + pad, gap: px('--sonus-space-card-gap') - pad };
+}
+/** A virtual grid of cards that follows them. */
+export function cardGrid(ctx, bag, body, props) {
+  const box = () => { const b = cardBox(ctx); return { minItemWidth: b.min, gap: b.gap }; };
+  const grid = bag.add(ctx.P.createVirtualGrid(body, { height: null, scroller: ctx.ws.main, ...box(), ...props }, ctx.S));
+  bag.add(ctx.on('layout', e => { if (e.reason === 'mode') grid.update(box()); }));
+  return grid;
+}
+
 /** One row of cards, as many as fit; "Show all" opens the whole collection. */
-/** The box a card needs and the gap between two, for grids that work out their columns in code: what styles.css has for the
- *  others (a box reaches past its cover on both sides; the covers are the specification's gap apart). */
-export const cardBox = () => (window.innerWidth < LAYOUT.phoneBelow ? { min: 152, gap: 0 } : { min: 188, gap: 4 });
 export function shelf(container, ctx, bag, { title, refs, more }) {
   if (!refs.length) return null;
   const row = h('div', { class: 'cm-shelf-row', role: 'list' });
@@ -268,8 +279,7 @@ export function shelf(container, ctx, bag, { title, refs, more }) {
     row.style.setProperty('--cm-cols', n); row.replaceChildren();
     cards = refs.slice(0, n).map(ref => { const cell = h('div', { role: 'listitem' }); row.append(cell); return mediaCard(cell, ctx, ref); }).filter(Boolean);
   };
-  const box = cardBox();
-  bag.add(fitCount(row, box.min, box.gap, render));
+  bag.add(fitCount(row, () => cardBox(ctx), render));
   bag.add(() => cards.forEach(c => c.destroy()));
   bag.add(ctx.on('player', () => { for (const c of cards) c.update({ playing: ctx.isContextPlaying(c.ref.type, c.ref.id) }); }));
   return el;

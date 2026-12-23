@@ -48,11 +48,11 @@ export function shade(hex, amount) {
   return `#${c.map(v => Math.round(v + (to - v) * a).toString(16).padStart(2, '0')).join('')}`;
 }
 
-/** Keeps `count` children of a row: as many tiles as fit one line of a shelf (re-rendered on resize). */
-export function fitCount(el, min, gap, cb) {
+/** Keeps `count` children of a row: as many tiles as fit one line of a shelf (re-rendered on resize). `box()` → { min, gap }. */
+export function fitCount(el, box, cb) {
   let last = -1, frame = 0;
   // rendering changes the row's height: do it in the next frame, never inside the observer's callback (a loop)
-  const ro = new ResizeObserver(() => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => { const n = Math.max(1, Math.floor((el.clientWidth + gap) / (min + gap))); if (n !== last) { last = n; cb(n); } }); });
+  const ro = new ResizeObserver(() => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => { const { min, gap } = box(), n = Math.max(1, Math.floor((el.clientWidth + gap) / (min + gap))); if (n !== last) { last = n; cb(n); } }); });
   ro.observe(el);
   return () => { cancelAnimationFrame(frame); ro.disconnect(); };
 }

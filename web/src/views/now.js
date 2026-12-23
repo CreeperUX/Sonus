@@ -4,12 +4,16 @@
 import { h, ic } from '../dom.js';
 import { scope, tint, showLyrics } from './common.js';
 import { orderToBar, barToOrder } from '../api/contract.js';
+import { LAYOUT } from '../values.js';
 import { formatQualityBadge } from '../api/quality.js';
 import { mountDevicePicker, whereLine } from '../shell/devices.js';
 
 export function nowView(holder, route, ctx) {
   const { t, UI, M, P, S, adapter } = ctx, bag = scope();
-  holder.classList.add('cm-now');
+  holder.classList.add('cm-now', 'cx-ui');
+  // on a phone it is dark in both themes (rule V2)
+  const night = () => { if (window.innerWidth < LAYOUT.phoneBelow) holder.dataset.theme = 'dark'; else delete holder.dataset.theme; };
+  night(); bag.add(ctx.on('layout', e => { if (e.reason === 'mode') night(); }));
   const empty = h('div', { class: 'cm-now-empty' });
   const stage = h('div', { class: 'cm-now-stage' });
   holder.append(empty, stage);
