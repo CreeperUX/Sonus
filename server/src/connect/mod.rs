@@ -121,6 +121,8 @@ struct Inner {
     rooms: Mutex<HashMap<String, Arc<Room>>>,
     /// Users whose room has something to write, or may be let go.
     dirty: Mutex<HashSet<String>>,
+    /// Held while sessions are written: a play that two writers took would be written twice.
+    writing: Mutex<()>,
     save_soon: Arc<Notify>,
     next_connection: AtomicU64,
     stopping: AtomicBool,
@@ -251,6 +253,7 @@ impl Connect {
             setup,
             rooms: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
+            writing: Mutex::new(()),
             save_soon: save_soon.clone(),
             next_connection: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
@@ -544,6 +547,7 @@ impl Inner {
 
     /// Writes every changed session, and lets go of the rooms nobody needs in memory.
     fn flush(&self) {
+        let _one = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         let users: Vec<String> = self.dirty.lock().expect("the dirty lock").drain().collect();
         if users.is_empty() {
             return;

@@ -158,16 +158,22 @@ fn write_play<'a>(
 }
 
 /// A play that Sonus Connect counted (docs/protocol/connect.md, Plays), written as a `scrobble` of that song at that time
-/// (ms) is. False: the song is gone.
-pub fn count_play(conn: &Connection, user: &str, song: &str, at_ms: i64, history: bool) -> QueryResult<bool> {
-    let found: Option<(String, Option<String>)> =
-        conn.query_row("SELECT album_id, participants FROM media_file WHERE id = ?1", [song], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-    let Some((album, participants)) = found else { return Ok(false) };
-    let participants: serde_json::Value = participants.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-    let artists = participants["artist"].as_array().into_iter().flatten().filter_map(|artist| artist["id"].as_str());
-    let time = Local.timestamp_millis_opt(at_ms).single().unwrap_or_else(Local::now);
-    write_play(conn, user, (song, &album, artists), &time, history)?;
-    Ok(true)
+/// (ms) is; all of it or nothing. False: the song is gone.
+pub fn count_play(tx: &Connection, user: &str, song: &str, at_ms: i64, history: bool) -> QueryResult<bool> {
+    let write = || -> QueryResult<bool> {
+        let read = |row: &rusqlite::Row| Ok((query::text(row, 0), query::text(row, 1)));
+        let found: Option<(String, String)> = tx.query_row("SELECT album_id, participants FROM media_file WHERE id = ?1", [song], read).optional()?;
+        let Some((album, participants)) = found else { return Ok(false) };
+        let participants: serde_json::Value = serde_json::from_str(&participants).unwrap_or_default();
+        let artists = participants["artist"].as_array().into_iter().flatten().filter_map(|artist| artist["id"].as_str());
+        let time = Local.timestamp_millis_opt(at_ms).single().unwrap_or_else(Local::now);
+        write_play(tx, user, (song, &album, artists), &time, history)?;
+        Ok(true)
+    };
+    tx.execute_batch("SAVEPOINT play")?;
+    let written = write();
+    tx.execute_batch(if written.is_ok() { "RELEASE play" } else { "ROLLBACK TO play; RELEASE play" })?;
+    written
 }
 
 /// `scrobble`: with `submission` (the default) a play of each `id`, at its `time` (ms; now when not given or not a

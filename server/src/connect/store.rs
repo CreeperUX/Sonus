@@ -14,7 +14,7 @@
 //! the session's user may see it, as Navidrome's `applyLibraryFilter` decides it (an admin sees every library, anyone
 //! else the ones granted in `user_library`).
 
-use rusqlite::{Connection, OptionalExtension, Transaction};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction};
 use serde_json::{Value, json};
 use tracing::warn;
 
@@ -151,7 +151,13 @@ pub fn save(db: &Db, saves: &[Save], now: i64, history: bool) -> Result<Vec<bool
                 match playing::count_play(tx, &save.user_id, &play.track_id, play.at, history) {
                     Ok(true) => {}
                     Ok(false) => warn!(song = &*play.track_id, "Connect: a song that was played is gone"),
-                    Err(QueryError::Sqlite(e)) => return Err(e),
+                    // the disk or the database: all of it another time
+                    Err(QueryError::Sqlite(e))
+                        if !e.sqlite_error_code().is_some_and(|code| code == ErrorCode::ConstraintViolation || code == ErrorCode::Unknown) =>
+                    {
+                        return Err(e);
+                    }
+                    // this play alone: everybody's sessions are written all the same
                     Err(e) => warn!(error = %e, song = &*play.track_id, "Connect: a play could not be written"),
                 }
             }

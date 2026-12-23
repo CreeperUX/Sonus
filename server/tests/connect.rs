@@ -830,26 +830,26 @@ async fn a_song_that_was_heard_is_written_as_played_once() {
     };
     let (mut pc, _) = world.device(&alice(), PC, "书房电脑").await;
     let session = pc.command("playContext", play(&["s1", "s2"], "s2")).await;
-    let heard = |session: &Value, ms: i64| json!({ "type": "report", "ref": "heard", "event": "heard", "heard": { "play": session["play"], "ms": ms } });
+    let heard = |session: &Value, ms: i64| json!({ "type": "report", "ref": "heard", "event": "heard", "heard": { "play": session["play"], "trackId": "s2", "ms": ms, "run": "a" } });
     // s2 lasts 182.4 s: half is 91.2 s
     pc.send(heard(&session, 91_000)).await;
     pc.next("ack").await;
-    let stored = |ms: i64| world.stored("id-alice").is_some_and(|(stored, _)| stored["play"]["heardMs"] == ms);
+    let stored = |ms: i64| world.stored("id-alice").is_some_and(|(stored, _)| stored["play"]["heard"] == json!({ format!("{PC}/a"): ms }));
     until("what was heard is stored, though the session is as it was", || stored(91_000)).await;
     assert_eq!((plays("media_file", "s2"), plays("album", "al1")), (0, 0));
-    pc.send(heard(&session, 1_000)).await;
+    pc.send(heard(&session, 92_000)).await;
     until("the play is written", || plays("media_file", "s2") == 1).await;
     assert_eq!((plays("album", "al1"), plays("artist", "ar1"), plays("media_file", "s1")), (1, 1, 0));
     let (at, now): (i64, i64) =
         world.db().query_row("SELECT submission_time, unixepoch() FROM scrobbles WHERE media_file_id = 's2'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert!((now - at - 91).abs() <= 3, "the time it began: {at}, now {now}");
     // more of the same play is no other play, also after a restart
-    pc.send(heard(&session, 90_000)).await;
+    pc.send(heard(&session, 182_000)).await;
     until("stored", || stored(182_000)).await;
     within("the server stopping", world.connect.stop()).await;
     let world = world_on(&dir, &file, Options::default()).await;
     let (mut pc, welcome) = world.device(&alice(), PC, "书房电脑").await;
-    pc.send(heard(&welcome["session"], 100_000)).await;
+    pc.send(heard(&welcome["session"], 282_000)).await;
     pc.next("ack").await;
     // played again it is
     let session = pc.command("playContext", play(&["s2"], "s2")).await;

@@ -106,7 +106,7 @@ fn the_vectors_replay_exactly() {
         }
         cases += 1;
     }
-    assert_eq!((cases, steps), (21, 285), "the whole file");
+    assert_eq!((cases, steps), (21, 288), "the whole file");
 }
 
 /// What production showed (Windows 0.6.0, two PCs): after a gapless change the active device's engine reported

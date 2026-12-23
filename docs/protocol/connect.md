@@ -157,18 +157,29 @@ of a session (`welcome`'s `can` has `counts`); what was heard only a device know
   repeats, a new list that starts with the same entry), and at the end of the queue, where the last song waits to be played again.
   Seeking, pausing, a transfer, a lost connection, the next day, and going back to the song's start with `previous` leave it: a
   song that counted and is heard again after that is still one play.
-- **`heard: { play, ms }`**, in any report: how long the sending device made sound in that play since it last said so. Not the
-  position: what is jumped over, waiting for data and pauses are no sound. A device says it with every report it makes, and on
-  leaving a song or stopping, with the report `heard`, which says nothing else. The server takes it from any of the user's devices
-  (the one playback was just taken from has something left to say), for the current play and the four before it, also when it refuses
-  the rest of the report. What a device played while its connection was down it says when it is back.
+- **`heard: { play, trackId, ms, run }`**, in any report: how long the sending device has made sound in that play, **all in all**, so
+  that saying it again changes nothing. `play` is the number the session had when it was that song's turn; `run` a random text the
+  client makes each time it starts (after a restart its time begins at 0 again, and both are added). It is time, not position: what is
+  jumped over, waiting for data and pauses are no sound; playing muted or at volume 0 is.
+- A device says it with every report it makes, and on leaving a song or stopping with the report `heard`, which says nothing else. The
+  server takes it from any of the user's devices (the one playback was just taken from has something left to say), for the current
+  play and the four before it, and also when it refuses the rest of the report.
 - The length is the library's, or the device's where the library has none; where nobody knows it, the position at `ended`.
 - The server writes the play (the song, its album, its artists, the history, as `scrobble` does) with the time at which the play was
   first heard, together with the session, so that neither is without the other.
-- **A device whose server has `counts`** does not send `scrobble` with `submission=true` for what it plays in the session. It still says
-  "now playing" (`submission=false`). Without it, or without a session, it counts for itself, by what was heard. A client from
-  before sends no `heard` and scrobbles as it always did. (A song handed from such a client to a newer one, or back, may count twice
-  or not at all.)
+
+**Who counts what.** Every song a device plays is counted by one side only:
+
+- With `counts` in the latest `welcome`: a song the device has a number for is the server's. It sends no `scrobble` with
+  `submission=true` for it, only "now playing" (`submission=false`).
+- A device that goes on to `next` by itself sounds that song before it knows its number. It keeps the time until a `session` has the
+  song as `current` with a higher number, and says it then. It never sends a number that no `session` gave it.
+- A song that never got one (it was played while the connection was down, and the session had moved on when it was back) the
+  device counts for itself, by the same rule, with `scrobble` and the time it began.
+- Without `counts` (a server from before, or no session) the device counts everything for itself, by what was heard, and sends
+  neither `heard` nor the report of that name.
+- A client from before sends no `heard` and scrobbles as it always did. A song handed from such a client to a newer one or back, or
+  under way while the server is changed for another version, may count twice or not at all.
 
 ## Connecting
 
@@ -304,8 +315,12 @@ where it was when the connection dropped, or where a command put it since (rule 
 + 1), so a `resume` is taken when the session has not changed since the stop and `resume.rev` is the rev from before
 it: the device is made active again, `playing` and `positionMs` as it says (it never stopped playing: a short network
 loss). A device that went on to `next`
-by itself meanwhile gives the `key` of the entry the session still has, with the position at its end, and then reports `ended` as
-it would have. In every other case it stops and shows the session as it now is.
+by itself meanwhile gives the `key` of the entry the session still has, with the position at its end. In every other case it stops
+and shows the session as it now is.
+
+**Gone on while the connection was down.** A device that is still active when it is back (in time, or by `resume`), and has finished
+the song the session is at, does not load that one again: it reports `ended` for it, waits for the `session` that answers, and if
+that is the next song it finished too, does the same again, until the session is at the song it plays.
 
 **A goodbye is not a network loss.** A device that closes its connection with close code 1000 or 1001 left on purpose:
 there is no grace period. (A close with no code is a network loss: see Goodbye, under Connecting.) If it was the active device the session stops at once where it is (`activeDevice: null`,

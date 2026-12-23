@@ -12417,7 +12417,9 @@
       "rev": 2,
       "heard": {
        "play": 1,
-       "ms": 30000
+       "trackId": "t0",
+       "ms": 30000,
+       "run": "a"
       }
      },
      "expect": {
@@ -12482,6 +12484,84 @@
      }
     },
     {
+     "at": 31250,
+     "from": "pc-study-01",
+     "send": {
+      "type": "report",
+      "ref": "position",
+      "event": "position",
+      "key": "c0:t0",
+      "positionMs": 30050,
+      "rev": 3,
+      "heard": {
+       "play": 1,
+       "trackId": "t0",
+       "ms": 30000,
+       "run": "a"
+      }
+     },
+     "expect": {
+      "session": {
+       "rev": 4,
+       "activeDevice": "pc-study-01",
+       "lastDevice": {
+        "id": "pc-study-01",
+        "name": "书房电脑"
+       },
+       "current": {
+        "key": "c0:t0",
+        "trackId": "t0",
+        "manual": false
+       },
+       "next": "t1",
+       "playing": true,
+       "positionMs": 30050,
+       "at": 31250,
+       "durationMs": 180000,
+       "now": {
+        "title": "Song 0",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 1,
+       "play": 1
+      },
+      "queue": {
+       "queueRev": 1,
+       "order": [
+        "t0",
+        "t1",
+        "u0"
+       ],
+       "pointer": 0,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01",
+       "phone-0001"
+      ],
+      "replies": [
+       {
+        "to": "pc-study-01",
+        "msg": {
+         "type": "ack",
+         "ref": "position",
+         "rev": 4
+        }
+       }
+      ]
+     }
+    },
+    {
      "at": 31300,
      "from": "phone-0001",
      "send": {
@@ -12492,7 +12572,7 @@
      },
      "expect": {
       "session": {
-       "rev": 4,
+       "rev": 5,
        "activeDevice": "pc-study-01",
        "lastDevice": {
         "id": "pc-study-01",
@@ -12545,7 +12625,7 @@
         "msg": {
          "type": "ack",
          "ref": "seek",
-         "rev": 4
+         "rev": 5
         }
        }
       ]
@@ -12563,12 +12643,14 @@
       "rev": 0,
       "heard": {
        "play": 1,
-       "ms": 200
+       "trackId": "t0",
+       "ms": 30200,
+       "run": "a"
       }
      },
      "expect": {
       "session": {
-       "rev": 4,
+       "rev": 5,
        "activeDevice": "pc-study-01",
        "lastDevice": {
         "id": "pc-study-01",
@@ -12637,11 +12719,11 @@
       "event": "position",
       "key": "c0:t0",
       "positionMs": 150500,
-      "rev": 4
+      "rev": 5
      },
      "expect": {
       "session": {
-       "rev": 5,
+       "rev": 6,
        "activeDevice": "pc-study-01",
        "lastDevice": {
         "id": "pc-study-01",
@@ -12694,7 +12776,7 @@
         "msg": {
          "type": "ack",
          "ref": "position",
-         "rev": 5
+         "rev": 6
         }
        }
       ]
@@ -12711,7 +12793,7 @@
      },
      "expect": {
       "session": {
-       "rev": 6,
+       "rev": 7,
        "activeDevice": "pc-study-01",
        "lastDevice": {
         "id": "pc-study-01",
@@ -12764,7 +12846,7 @@
         "msg": {
          "type": "ack",
          "ref": "seek",
-         "rev": 6
+         "rev": 7
         }
        }
       ]
@@ -12781,7 +12863,7 @@
      },
      "expect": {
       "session": {
-       "rev": 7,
+       "rev": 8,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -12834,7 +12916,7 @@
         "msg": {
          "type": "ack",
          "ref": "transfer",
-         "rev": 7
+         "rev": 8
         }
        }
       ]
@@ -12849,12 +12931,14 @@
       "event": "heard",
       "heard": {
        "play": 1,
-       "ms": 38000
+       "trackId": "t0",
+       "ms": 68200,
+       "run": "a"
       }
      },
      "expect": {
       "session": {
-       "rev": 7,
+       "rev": 8,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -12907,7 +12991,7 @@
         "msg": {
          "type": "ack",
          "ref": "heard",
-         "rev": 7
+         "rev": 8
         }
        }
       ]
@@ -12922,15 +13006,17 @@
       "event": "position",
       "key": "c0:t0",
       "positionMs": 50000,
-      "rev": 7,
+      "rev": 8,
       "heard": {
        "play": 1,
-       "ms": 20000
+       "trackId": "t0",
+       "ms": 20000,
+       "run": "a"
       }
      },
      "expect": {
       "session": {
-       "rev": 8,
+       "rev": 9,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -12983,7 +13069,7 @@
         "msg": {
          "type": "ack",
          "ref": "position",
-         "rev": 8
+         "rev": 9
         }
        }
       ]
@@ -12998,15 +13084,17 @@
       "event": "position",
       "key": "c0:t0",
       "positionMs": 51800,
-      "rev": 8,
+      "rev": 9,
       "heard": {
        "play": 1,
-       "ms": 1800
+       "trackId": "t0",
+       "ms": 21800,
+       "run": "a"
       }
      },
      "expect": {
       "session": {
-       "rev": 9,
+       "rev": 10,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -13065,7 +13153,7 @@
         "msg": {
          "type": "ack",
          "ref": "position",
-         "rev": 9
+         "rev": 10
         }
        }
       ]
@@ -13080,15 +13168,17 @@
       "event": "position",
       "key": "c0:t0",
       "positionMs": 140000,
-      "rev": 9,
+      "rev": 10,
       "heard": {
        "play": 1,
-       "ms": 88000
+       "trackId": "t0",
+       "ms": 110000,
+       "run": "a"
       }
      },
      "expect": {
       "session": {
-       "rev": 10,
+       "rev": 11,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -13141,7 +13231,7 @@
         "msg": {
          "type": "ack",
          "ref": "position",
-         "rev": 10
+         "rev": 11
         }
        }
       ]
@@ -13157,7 +13247,7 @@
      },
      "expect": {
       "session": {
-       "rev": 11,
+       "rev": 12,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -13210,7 +13300,7 @@
         "msg": {
          "type": "ack",
          "ref": "next",
-         "rev": 11
+         "rev": 12
         }
        }
       ]
@@ -13225,15 +13315,17 @@
       "event": "position",
       "key": "c1:t1",
       "positionMs": 80000,
-      "rev": 11,
+      "rev": 12,
       "heard": {
        "play": 2,
-       "ms": 80000
+       "trackId": "t1",
+       "ms": 80000,
+       "run": "a"
       }
      },
      "expect": {
       "session": {
-       "rev": 12,
+       "rev": 13,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -13286,7 +13378,7 @@
         "msg": {
          "type": "ack",
          "ref": "position",
-         "rev": 12
+         "rev": 13
         }
        }
       ]
@@ -13302,7 +13394,7 @@
      },
      "expect": {
       "session": {
-       "rev": 13,
+       "rev": 14,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -13355,7 +13447,7 @@
         "msg": {
          "type": "ack",
          "ref": "next",
-         "rev": 13
+         "rev": 14
         }
        }
       ]
@@ -13370,12 +13462,14 @@
       "event": "heard",
       "heard": {
        "play": 2,
-       "ms": 11000
+       "trackId": "t1",
+       "ms": 91000,
+       "run": "a"
       }
      },
      "expect": {
       "session": {
-       "rev": 13,
+       "rev": 14,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -13434,7 +13528,7 @@
         "msg": {
          "type": "ack",
          "ref": "heard",
-         "rev": 13
+         "rev": 14
         }
        }
       ]
@@ -13449,11 +13543,11 @@
       "event": "playing",
       "key": "c2:u0",
       "positionMs": 0,
-      "rev": 13
+      "rev": 14
      },
      "expect": {
       "session": {
-       "rev": 14,
+       "rev": 15,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -13506,7 +13600,85 @@
         "msg": {
          "type": "ack",
          "ref": "playing",
-         "rev": 14
+         "rev": 15
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 312000,
+     "from": "phone-0001",
+     "send": {
+      "type": "report",
+      "ref": "position",
+      "event": "position",
+      "key": "c2:u0",
+      "positionMs": 20000,
+      "rev": 15,
+      "heard": {
+       "play": 3,
+       "trackId": "u0",
+       "ms": 20000,
+       "run": "a"
+      }
+     },
+     "expect": {
+      "session": {
+       "rev": 16,
+       "activeDevice": "phone-0001",
+       "lastDevice": {
+        "id": "phone-0001",
+        "name": "手机"
+       },
+       "current": {
+        "key": "c2:u0",
+        "trackId": "u0",
+        "manual": false
+       },
+       "next": null,
+       "playing": true,
+       "positionMs": 20000,
+       "at": 312000,
+       "durationMs": 0,
+       "now": {
+        "title": "Untimed",
+        "artist": "Cedar",
+        "album": "Cedar",
+        "albumId": "al2",
+        "coverArt": "al2"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 3,
+       "play": 3
+      },
+      "queue": {
+       "queueRev": 3,
+       "order": [
+        "t0",
+        "t1",
+        "u0"
+       ],
+       "pointer": 2,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01",
+       "phone-0001"
+      ],
+      "replies": [
+       {
+        "to": "phone-0001",
+        "msg": {
+         "type": "ack",
+         "ref": "position",
+         "rev": 16
         }
        }
       ]
@@ -13521,15 +13693,17 @@
       "event": "position",
       "key": "c2:u0",
       "positionMs": 40000,
-      "rev": 14,
+      "rev": 16,
       "heard": {
        "play": 3,
-       "ms": 40000
+       "trackId": "u0",
+       "ms": 15000,
+       "run": "b"
       }
      },
      "expect": {
       "session": {
-       "rev": 15,
+       "rev": 17,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -13582,7 +13756,7 @@
         "msg": {
          "type": "ack",
          "ref": "position",
-         "rev": 15
+         "rev": 17
         }
        }
       ]
@@ -13597,15 +13771,17 @@
       "event": "ended",
       "key": "c2:u0",
       "positionMs": 60000,
-      "rev": 15,
+      "rev": 17,
       "heard": {
        "play": 3,
-       "ms": 20000
+       "trackId": "u0",
+       "ms": 20000,
+       "run": "a"
       }
      },
      "expect": {
       "session": {
-       "rev": 16,
+       "rev": 18,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -13664,7 +13840,7 @@
         "msg": {
          "type": "ack",
          "ref": "ended",
-         "rev": 16
+         "rev": 18
         }
        }
       ]
@@ -13680,7 +13856,7 @@
      },
      "expect": {
       "session": {
-       "rev": 17,
+       "rev": 19,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -13733,7 +13909,7 @@
         "msg": {
          "type": "ack",
          "ref": "play",
-         "rev": 17
+         "rev": 19
         }
        }
       ]
@@ -13748,15 +13924,17 @@
       "event": "position",
       "key": "c2:u0",
       "positionMs": 40000,
-      "rev": 17,
+      "rev": 19,
       "heard": {
        "play": 4,
-       "ms": 40000
+       "trackId": "u0",
+       "ms": 40000,
+       "run": "a"
       }
      },
      "expect": {
       "session": {
-       "rev": 18,
+       "rev": 20,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -13809,7 +13987,86 @@
         "msg": {
          "type": "ack",
          "ref": "position",
-         "rev": 18
+         "rev": 20
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 401000,
+     "from": "phone-0001",
+     "send": {
+      "type": "report",
+      "ref": "loaded",
+      "event": "loaded",
+      "key": "c2:u0",
+      "positionMs": 0,
+      "rev": 20,
+      "durationMs": 60000
+     },
+     "expect": {
+      "session": {
+       "rev": 21,
+       "activeDevice": "phone-0001",
+       "lastDevice": {
+        "id": "phone-0001",
+        "name": "手机"
+       },
+       "current": {
+        "key": "c2:u0",
+        "trackId": "u0",
+        "manual": false
+       },
+       "next": null,
+       "playing": true,
+       "positionMs": 40000,
+       "at": 400000,
+       "durationMs": 60000,
+       "now": {
+        "title": "Untimed",
+        "artist": "Cedar",
+        "album": "Cedar",
+        "albumId": "al2",
+        "coverArt": "al2"
+       },
+       "mode": "default",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 3,
+       "play": 4
+      },
+      "queue": {
+       "queueRev": 3,
+       "order": [
+        "t0",
+        "t1",
+        "u0"
+       ],
+       "pointer": 2,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01",
+       "phone-0001"
+      ],
+      "replies": [
+       {
+        "play": {
+         "trackId": "u0",
+         "at": 360000
+        }
+       },
+       {
+        "to": "phone-0001",
+        "msg": {
+         "type": "ack",
+         "ref": "loaded",
+         "rev": 21
         }
        }
       ]
@@ -13824,15 +14081,17 @@
       "event": "ended",
       "key": "c2:u0",
       "positionMs": 60000,
-      "rev": 18,
+      "rev": 21,
       "heard": {
        "play": 4,
-       "ms": 20000
+       "trackId": "u0",
+       "ms": 60000,
+       "run": "a"
       }
      },
      "expect": {
       "session": {
-       "rev": 19,
+       "rev": 22,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -13847,7 +14106,7 @@
        "playing": false,
        "positionMs": 0,
        "at": 420000,
-       "durationMs": 0,
+       "durationMs": 60000,
        "now": {
         "title": "Untimed",
         "artist": "Cedar",
@@ -13881,17 +14140,11 @@
       ],
       "replies": [
        {
-        "play": {
-         "trackId": "u0",
-         "at": 360000
-        }
-       },
-       {
         "to": "phone-0001",
         "msg": {
          "type": "ack",
          "ref": "ended",
-         "rev": 19
+         "rev": 22
         }
        }
       ]
@@ -13908,7 +14161,7 @@
      },
      "expect": {
       "session": {
-       "rev": 20,
+       "rev": 23,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -13923,7 +14176,7 @@
        "playing": false,
        "positionMs": 0,
        "at": 420000,
-       "durationMs": 0,
+       "durationMs": 60000,
        "now": {
         "title": "Untimed",
         "artist": "Cedar",
@@ -13961,81 +14214,7 @@
         "msg": {
          "type": "ack",
          "ref": "mode",
-         "rev": 20
-        }
-       }
-      ]
-     }
-    },
-    {
-     "at": 431000,
-     "from": "phone-0001",
-     "send": {
-      "type": "command",
-      "ref": "jump",
-      "action": "jump",
-      "entry": "none"
-     },
-     "expect": {
-      "session": {
-       "rev": 20,
-       "activeDevice": "phone-0001",
-       "lastDevice": {
-        "id": "phone-0001",
-        "name": "手机"
-       },
-       "current": {
-        "key": "c2:u0",
-        "trackId": "u0",
-        "manual": false
-       },
-       "next": null,
-       "playing": false,
-       "positionMs": 0,
-       "at": 420000,
-       "durationMs": 0,
-       "now": {
-        "title": "Untimed",
-        "artist": "Cedar",
-        "album": "Cedar",
-        "albumId": "al2",
-        "coverArt": "al2"
-       },
-       "mode": "repeatOne",
-       "stopAfterCurrent": false,
-       "context": {
-        "kind": "album",
-        "id": "al0",
-        "label": "Orbit"
-       },
-       "queueRev": 3,
-       "play": 5
-      },
-      "queue": {
-       "queueRev": 3,
-       "order": [
-        "t0",
-        "t1",
-        "u0"
-       ],
-       "pointer": 2,
-       "manual": []
-      },
-      "devices": [
-       "pc-study-01",
-       "phone-0001"
-      ],
-      "replies": [
-       {
-        "to": "phone-0001",
-        "msg": {
-         "type": "error",
-         "ref": "jump",
-         "code": "stale",
-         "message": "队列已经变了，这个操作没有执行。",
-         "entries": [
-          "none"
-         ]
+         "rev": 23
         }
        }
       ]
@@ -14059,7 +14238,7 @@
      },
      "expect": {
       "session": {
-       "rev": 21,
+       "rev": 24,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -14110,7 +14289,7 @@
         "msg": {
          "type": "ack",
          "ref": "playContext",
-         "rev": 21
+         "rev": 24
         }
        }
       ]
@@ -14125,15 +14304,17 @@
       "event": "ended",
       "key": "c0:t0",
       "positionMs": 180000,
-      "rev": 21,
+      "rev": 24,
       "heard": {
        "play": 6,
-       "ms": 95000
+       "trackId": "t0",
+       "ms": 95000,
+       "run": "a"
       }
      },
      "expect": {
       "session": {
-       "rev": 22,
+       "rev": 25,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -14190,7 +14371,7 @@
         "msg": {
          "type": "ack",
          "ref": "ended",
-         "rev": 22
+         "rev": 25
         }
        }
       ]
@@ -14205,15 +14386,17 @@
       "event": "position",
       "key": "c0:t0",
       "positionMs": 95000,
-      "rev": 22,
+      "rev": 25,
       "heard": {
        "play": 7,
-       "ms": 95000
+       "trackId": "t0",
+       "ms": 95000,
+       "run": "a"
       }
      },
      "expect": {
       "session": {
-       "rev": 23,
+       "rev": 26,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -14270,7 +14453,7 @@
         "msg": {
          "type": "ack",
          "ref": "position",
-         "rev": 23
+         "rev": 26
         }
        }
       ]
@@ -14285,12 +14468,13 @@
       "event": "heard",
       "heard": {
        "play": 1,
+       "trackId": "t0",
        "ms": 200000
       }
      },
      "expect": {
       "session": {
-       "rev": 23,
+       "rev": 26,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -14341,7 +14525,79 @@
         "msg": {
          "type": "ack",
          "ref": "heard",
-         "rev": 23
+         "rev": 26
+        }
+       }
+      ]
+     }
+    },
+    {
+     "at": 641500,
+     "from": "phone-0001",
+     "send": {
+      "type": "report",
+      "ref": "heard",
+      "event": "heard",
+      "heard": {
+       "play": 7,
+       "trackId": "t1",
+       "ms": 200000
+      }
+     },
+     "expect": {
+      "session": {
+       "rev": 26,
+       "activeDevice": "phone-0001",
+       "lastDevice": {
+        "id": "phone-0001",
+        "name": "手机"
+       },
+       "current": {
+        "key": "c0:t0",
+        "trackId": "t0",
+        "manual": false
+       },
+       "next": null,
+       "playing": true,
+       "positionMs": 95000,
+       "at": 640000,
+       "durationMs": 180000,
+       "now": {
+        "title": "Song 0",
+        "artist": "Orbit",
+        "album": "Orbit",
+        "albumId": "al0",
+        "coverArt": "al0"
+       },
+       "mode": "repeatOne",
+       "stopAfterCurrent": false,
+       "context": {
+        "kind": "album",
+        "id": "al0",
+        "label": "Orbit"
+       },
+       "queueRev": 4,
+       "play": 7
+      },
+      "queue": {
+       "queueRev": 4,
+       "order": [
+        "t0"
+       ],
+       "pointer": 0,
+       "manual": []
+      },
+      "devices": [
+       "pc-study-01",
+       "phone-0001"
+      ],
+      "replies": [
+       {
+        "to": "phone-0001",
+        "msg": {
+         "type": "ack",
+         "ref": "heard",
+         "rev": 26
         }
        }
       ]
@@ -14361,7 +14617,7 @@
      },
      "expect": {
       "session": {
-       "rev": 23,
+       "rev": 26,
        "activeDevice": "phone-0001",
        "lastDevice": {
         "id": "phone-0001",
@@ -14412,7 +14668,7 @@
         "msg": {
          "type": "ack",
          "ref": "heard",
-         "rev": 23
+         "rev": 26
         }
        }
       ]

@@ -23,9 +23,9 @@ export const isV2 = req => new URL(req.url, 'http://x').searchParams.get('protoc
 
 /**
  * Version 2's sessions. authenticate(query) → the user name or null; has(id): the library has that song;
- * lookup(id) → what a device shows of it. Returns { upgrade(req, socket), dropAll(), test(url) }.
+ * lookup(id) → what a device shows of it; played({ trackId, at }): a play the server counted. Returns { upgrade(req, socket), dropAll(), test(url) }.
  */
-export function attachConnect2({ authenticate, isOffline = () => false, has = () => true, lookup = () => null }) {
+export function attachConnect2({ authenticate, isOffline = () => false, has = () => true, lookup = () => null, played = () => {} }) {
   const users = new Map(); // user → { session, sockets: Map(deviceId → Socket), timer, held: Map(deviceId → until) }
   const all = new Set();
   let saving = null;
@@ -53,6 +53,7 @@ export function attachConnect2({ authenticate, isOffline = () => false, has = ()
   function deliver(r, out, ws = null) {
     for (const o of out) {
       if (o.reply) ws?.send(o.reply);
+      else if (o.play) played(o.play);
       else if (o.close) { const s = r.sockets.get(o.close); if (s) { r.sockets.delete(o.close); s.dropped = true; s.close(o.code, o.reason); } }
       else r.sockets.get(o.to)?.send(o.msg);
     }

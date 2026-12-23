@@ -43,8 +43,8 @@ const hello = (deviceId, name, extra = {}) => ({ type: 'hello', deviceId, name, 
 const cmd = (action, fields = {}, ref = action) => ({ type: 'command', ref, action, ...fields });
 // a report about the current song, with the rev the device has seen (the current one)
 const report = (event, fields = {}) => s => ({ type: 'report', ref: event, event, key: s.current?.key ?? null, positionMs: 0, rev: s.rev, ...fields });
-// a report that says, too, how long the device made sound in the current play since the last one
-const heard = (event, ms, fields = {}) => s => ({ ...report(event, fields)(s), heard: { play: s.play.n, ms } });
+// a report that says, too, how long the device has made sound in the current play, all in all
+const heard = (event, ms, fields = {}) => s => ({ ...report(event, fields)(s), heard: { play: s.play.n, trackId: s.play.trackId, ms, run: 'a' } });
 const all = Object.keys(LIBRARY).filter(id => id.startsWith('t'));
 const album = { kind: 'album', id: 'al0', label: 'Orbit' };
 
@@ -257,37 +257,41 @@ const CASES = [
     [1000, PC, cmd('playContext', { context: album, ids: ['t0', 't1', 'u0'], startId: 't0' })],
     [1200, PC, report('playing', { positionMs: 0 })],
     [31_200, PC, heard('position', 30_000, { positionMs: 30_000 })],
+    [31_250, PC, heard('position', 30_000, { positionMs: 30_050 })], // said again: heard once
     // jumped over: not heard
     [31_300, PHONE, cmd('seek', { positionMs: 150_000 })],
-    [31_400, PC, heard('position', 200, { positionMs: 30_200, rev: 0 })], // late: refused, but heard
+    [31_400, PC, heard('position', 30_200, { positionMs: 30_200, rev: 0 })], // late: refused, but heard
     [32_000, PC, report('position', { positionMs: 150_500 })],
     [40_000, PHONE, cmd('seek', { positionMs: 0 })],
     // handed on: each device says what it heard, the one it left, too
     [70_000, PHONE, cmd('transfer', { to: PHONE })],
-    [70_100, PC, s => ({ type: 'report', ref: 'heard', event: 'heard', heard: { play: s.play.n, ms: 38_000 } })],
+    [70_100, PC, s => ({ type: 'report', ref: 'heard', event: 'heard', heard: { play: s.play.n, trackId: 't0', ms: 68_200, run: 'a' } })],
     [90_000, PHONE, heard('position', 20_000, { positionMs: 50_000 })],
-    [92_000, PHONE, heard('position', 1_800, { positionMs: 51_800 })], // 90 s: half of t0
-    [180_000, PHONE, heard('position', 88_000, { positionMs: 140_000 })],
-    // left before half, by a remote; the rest is said about a play that is over
+    [92_000, PHONE, heard('position', 21_800, { positionMs: 51_800 })], // 90 s: half of t0
+    [180_000, PHONE, heard('position', 110_000, { positionMs: 140_000 })],
+    // left before half was said, by a remote; the rest is said about a play that is over
     [200_000, PHONE, cmd('next')],
     [280_000, PHONE, heard('position', 80_000, { positionMs: 80_000 })],
     [291_000, PC, cmd('next')],
-    [291_100, PHONE, s => ({ type: 'report', ref: 'heard', event: 'heard', heard: { play: s.play.n - 1, ms: 11_000 } })],
-    // nobody knows how long it is, until it ends
+    [291_100, PHONE, s => ({ type: 'report', ref: 'heard', event: 'heard', heard: { play: s.play.n - 1, trackId: 't1', ms: 91_000, run: 'a' } })],
+    // nobody knows how long it is, until it ends; the client started anew meanwhile: its time counts from there
     [292_000, PHONE, report('playing', { positionMs: 0 })],
-    [332_000, PHONE, heard('position', 40_000, { positionMs: 40_000 })],
+    [312_000, PHONE, heard('position', 20_000, { positionMs: 20_000 })],
+    [332_000, PHONE, s => ({ ...heard('position', 15_000, { positionMs: 40_000 })(s), heard: { play: s.play.n, trackId: 'u0', ms: 15_000, run: 'b' } })],
     [352_000, PHONE, heard('ended', 20_000, { positionMs: 60_000 })],
-    // the end of the list; played again it is another play
+    // the end of the list; played again it is another play; its length comes after enough of it
     [360_000, PHONE, cmd('play')],
     [400_000, PHONE, heard('position', 40_000, { positionMs: 40_000 })],
-    [420_000, PHONE, heard('ended', 20_000, { positionMs: 60_000 })],
+    [401_000, PHONE, report('loaded', { durationMs: 60_000 })],
+    [420_000, PHONE, heard('ended', 60_000, { positionMs: 60_000 })],
     [430_000, PHONE, cmd('mode', { mode: 'repeatOne' })],
-    [431_000, PHONE, cmd('jump', { entry: 'none' })],
-    // the same entry again is another play; a play nobody remembers is not one
+    // the same entry again is another play
     [432_000, PC, cmd('playContext', { context: album, ids: ['t0'] })],
     [540_000, PHONE, heard('ended', 95_000, { positionMs: 180_000 })],
     [640_000, PHONE, heard('position', 95_000, { positionMs: 95_000 })],
-    [641_000, PHONE, { type: 'report', ref: 'heard', event: 'heard', heard: { play: 1, ms: 200_000 } }],
+    // a play nobody remembers, one of another song, and nonsense
+    [641_000, PHONE, { type: 'report', ref: 'heard', event: 'heard', heard: { play: 1, trackId: 't0', ms: 200_000 } }],
+    [641_500, PHONE, s => ({ type: 'report', ref: 'heard', event: 'heard', heard: { play: s.play.n, trackId: 't1', ms: 200_000 } })],
     [642_000, PHONE, { type: 'report', ref: 'heard', event: 'heard', heard: { play: 'x', ms: -5 } }],
   ] },
   { name: 'reports: only the active device, only about the current song, not from before a command; failed songs are skipped', random: [], steps: [
