@@ -89,6 +89,19 @@ extension SoundTests.DemoPlaybackTests {
         #expect(a.unsaid.isEmpty && a.heard.current?.number == a.state?.play)
     }
 
+    /// The line breaks before the server has the seek: that is said, and the song goes on from where it is.
+    @Test func aSeekThatDidNotArriveIsSaid() async throws {
+        let (server, api) = try await demo(connect: true); defer { server.terminate() }
+        let a = try await player("lost_seek_mac", api); defer { a.close() }
+        try await until("连上") { a.connected }
+        let song = a.songs[0]; a.play([song], from: .library, at: 0); try await until("出声") { a.output.isAudible }
+        try await hook(api, "connect2/slow?device=lost_seek_mac&ms=3000")
+        a.seek(song.duration - 5); try await Task.sleep(for: .milliseconds(300))
+        try await hook(api, "connect2/drop?device=lost_seek_mac&hold=5500")
+        try await until("说没有做到") { !a.connected && a.notices.shown.contains { $0.text == ConnectFailure.offline.message } }
+        #expect(a.output.isAudible && a.playing && a.output.position < 10)
+    }
+
     @Test(arguments: [true, false]) func aServerThatIsGoneIsNoSongThatCannotPlay(connect: Bool) async throws {
         let (server, api) = try await demo(connect: connect); defer { server.terminate() }
         let a = try await player("gone_mac", api); defer { a.close() }
