@@ -87,6 +87,28 @@ async fn main() -> ExitCode {
             }
         };
     }
+    // `sonus-server artwork-refresh`: have covers looked for again (artwork/refresh.rs); `artwork-settle`: a copy's covers
+    // looked for by this server alone, for the comparisons (artwork/settle.rs)
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next().unwrap_or_default();
+    if first == sonus_server::artwork::refresh::COMMAND || first == sonus_server::artwork::settle::COMMAND {
+        let var = |name: &str| std::env::var(name).ok();
+        let said = if first == sonus_server::artwork::refresh::COMMAND {
+            sonus_server::artwork::refresh::run(args.collect(), &var)
+        } else {
+            sonus_server::artwork::settle::run(args.collect(), &var).await
+        };
+        return match said {
+            Ok(said) => {
+                println!("{said}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let mut args = std::env::args_os().skip(1);
     if args.next().is_some_and(|first| first == sonus_server::enrol::COMMAND) {
         return match sonus_server::enrol::run(args.collect(), &|name| std::env::var(name).ok()) {

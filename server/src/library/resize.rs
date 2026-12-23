@@ -64,6 +64,22 @@ pub fn square_fits(size: u32) -> bool {
     u64::from(size) * u64::from(size) <= MAX_PIXELS
 }
 
+/// `decodeCapped`: a picture of the kinds Navidrome reads, unless it says it is larger than `MAX_PIXELS`.
+pub fn decode(data: &[u8]) -> Option<image::DynamicImage> {
+    let format = format_of(data)?;
+    let (width, height) = ImageReader::with_format(Cursor::new(data), format).into_dimensions().ok()?;
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    limits.max_alloc = Some(MAX_PIXELS * 4 + (64 << 20));
+    let mut reader = ImageReader::with_format(Cursor::new(data), format);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
 /// `resizeImageData` without WebP encoding (Navidrome's when `EnableWebPEncoding` is on).
 pub fn resize(data: &[u8], size: u32, square: bool, quality: u8) -> Resized {
     // (an animated GIF is its first picture, as in Navidrome without ffmpeg, which makes an animated WebP of it)
@@ -94,13 +110,7 @@ pub fn resize(data: &[u8], size: u32, square: bool, quality: u8) -> Resized {
     if fit_w == 0 || fit_h == 0 {
         return Resized::Original;
     }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(width);
-    limits.max_image_height = Some(height);
-    limits.max_alloc = Some(MAX_PIXELS * 4 + (64 << 20));
-    let mut reader = ImageReader::with_format(Cursor::new(data), format);
-    reader.limits(limits);
-    let Ok(decoded) = reader.decode() else { return Resized::Original };
+    let Some(decoded) = decode(data) else { return Resized::Original };
     let scaled = image::imageops::resize(&decoded.to_rgba8(), fit_w, fit_h, FilterType::CatmullRom);
     let canvas = if square {
         let mut canvas = RgbaImage::new(size, size);

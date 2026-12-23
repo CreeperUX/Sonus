@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
-use crate::config::{Config, LibraryOptions, RealFiles, Sources};
+use crate::config::{Config, LibraryOptions, RealFiles, Sources, flags};
 use crate::db;
 use crate::gotime;
 use crate::library::query::Viewer;
@@ -59,8 +59,6 @@ enum Verdict {
     ChangedSince,
     /// The item is gone, or has no library any more.
     Gone,
-    /// A radio's picture, which this server does not look for yet.
-    NotLookedFor,
     Different,
 }
 
@@ -71,7 +69,6 @@ impl Verdict {
             Verdict::AsFarAsSeen => "the same as far as can be seen (from outside, or put together)",
             Verdict::ChangedSince => "the file was changed or is gone since",
             Verdict::Gone => "the item is gone",
-            Verdict::NotLookedFor => "not looked for here",
             Verdict::Different => "different",
         }
     }
@@ -232,7 +229,7 @@ fn unsettled(conn: &Connection, kinds: &[Kind]) -> rusqlite::Result<Vec<(Kind, i
 /// Runs the command: what it says, and its exit code.
 pub fn run(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Result<(String, u8), String> {
     let (mut file, mut kinds, mut songs, mut list, mut as_json, mut rest) = (None, Kind::ALL.to_vec(), 0usize, 20usize, false, Vec::new());
-    let mut args = args.into_iter();
+    let mut args = flags::spread(args, &["db", "kind", "songs", "list"]).into_iter();
     while let Some(arg) = args.next() {
         let mut value = || args.next().and_then(|value| value.into_string().ok()).ok_or(USAGE);
         match arg.to_str() {
@@ -242,7 +239,7 @@ pub fn run(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Result<
             Some("--list") => list = value()?.parse().map_err(|_| USAGE)?,
             Some("--json") => as_json = true,
             Some("--help" | "-h") => return Ok((USAGE.into(), 0)),
-            _ => rest.push(arg),
+            _ => rest.extend(flags::own(&arg, &mut args).ok_or(USAGE)?),
         }
     }
     let shared = Config::load(Sources { var, args: rest, files: &RealFiles })?.shared;
@@ -257,7 +254,7 @@ pub fn run(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Result<
     let input = ReadOnlyInputDb::open(&file, &[])?;
     let conn = &input.conn;
     // the worker sees everything
-    let viewer = Viewer { id: String::new(), name: String::new(), is_admin: true, libraries: Vec::new(), all_libraries: 0 };
+    let viewer = Viewer::everything();
 
     let failed = |e: rusqlite::Error| format!("read {}: {e}", file.display());
     if let Some(away) = library_away(conn).map_err(failed)? {
@@ -268,7 +265,6 @@ pub fn run(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Result<
     for noted in noted(conn, &kinds).map_err(failed)? {
         let (verdict, why) = match look(conn, &viewer, &options, noted.kind, &noted.id) {
             Ok(None) if is_gone(conn, noted.kind, &noted.id).map_err(failed)? => (Verdict::Gone, Vec::new()),
-            Ok(None) if noted.kind == Kind::Radio => (Verdict::NotLookedFor, Vec::new()),
             Ok(None) => (Verdict::Different, vec!["the item is in the database, and this server does not see it".into()]),
             Ok(Some(now)) => compare(&noted, &now),
             Err(why) => (Verdict::Different, vec![why]),
@@ -301,7 +297,7 @@ pub fn run(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Result<
     if compared == 0 {
         return Err(format!("nothing was compared: {} notes no cover that is still there", file.display()));
     }
-    let (changed, not_seen) = (count(&[Verdict::ChangedSince]), count(&[Verdict::Gone, Verdict::NotLookedFor]));
+    let (changed, not_seen) = (count(&[Verdict::ChangedSince]), count(&[Verdict::Gone]));
     let unsettled = unsettled(conn, &kinds).map_err(failed)?;
     let different = shown.iter().filter(|(_, _, verdict, _)| *verdict == Verdict::Different).count() + taken.1.len();
     let code = u8::from(different > 0);
@@ -336,7 +332,7 @@ pub fn run(args: Vec<OsString>, var: &dyn Fn(&str) -> Option<String>) -> Result<
     for song in taken.1.iter().take(list) {
         said.push_str(&format!("\nmf {song}\n"));
     }
-    said.push_str(&format!("\n{compared} compared, {changed} changed or gone since, {not_seen} gone or not looked for\n{different} different"));
+    said.push_str(&format!("\n{compared} compared, {changed} changed or gone since, {not_seen} gone\n{different} different"));
     Ok((said, code))
 }
 

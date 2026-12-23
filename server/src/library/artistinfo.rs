@@ -40,7 +40,7 @@ const WAITING: usize = 50;
 /// Asks Deezer about artists and writes down what it says.
 pub struct Asking {
     db: Arc<Db>,
-    deezer: Deezer,
+    deezer: Arc<Deezer>,
     /// The artists being asked about or waiting for it; each channel closes when that is over.
     busy: Mutex<HashMap<String, watch::Receiver<()>>>,
     /// One artist at a time.
@@ -71,7 +71,7 @@ struct Asked {
 }
 
 impl Asking {
-    pub fn new(db: Arc<Db>, deezer: Deezer) -> Arc<Asking> {
+    pub fn new(db: Arc<Db>, deezer: Arc<Deezer>) -> Arc<Asking> {
         Arc::new(Asking { db, deezer, busy: Mutex::new(HashMap::new()), turn: tokio::sync::Mutex::new(()), rests: Mutex::new(None) })
     }
 

@@ -12,15 +12,18 @@
 // noted, so that each looks for the picture while the client waits (server/src/library/media.rs). That copy takes no notes,
 // so that it stays that way. Every answer must be the Rust server's own, and enough of them pictures.
 //
-// Not here, because the two differ on purpose: a picture that is broken after its header (Navidrome decodes it whole and
+// Then this server's own worker (artwork/worker.rs) settles every cover of a copy where nothing is noted, and its notes, the
+// pictures' rows and files, and what it could not settle are held against Navidrome's.
+//
+// The sets of settings run at the same time. Not here, because the two differ on purpose: a picture that is broken after its header (Navidrome decodes it whole and
 // gives up on it), one only ffmpeg finds, and one in a WMA file.
-import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { execFile, execFileSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 import { deflateSync, crc32 } from 'node:zlib';
 import { WORK, checkpoint, freePort, navidromeEnv, navidromeExe, startNavidrome } from '../fixtures/lib/navidrome.mjs';
 import { flac, m4a, mp3, oggVorbis, opus, wav } from '../fixtures/lib/formats.mjs';
@@ -173,6 +176,7 @@ function library() {
   files('Other images and nothing else', { 'scan.jpg': jpg() });
   files('WebP', { 'cover.webp': webp() });
   files('A picture nobody decodes', { 'cover.bmp': bmp() });
+  files('Too large', { 'cover.jpg': Buffer.concat([jpg(), Buffer.alloc(20_000_000)]) });
   files('JFIF', { 'cover.jfif': jpg() });
   files('An icon', { 'cover.ico': Buffer.concat([Buffer.from([0, 0, 1, 0, 1, 0]), latin1("an icon"), Buffer.alloc(40)]) });
   files('A name with letters · 封面', { 'Cover.jpg': jpg() });
@@ -230,8 +234,16 @@ const SETTINGS = {
   'image folder': { ND_COVERARTPRIORITY: 'front.*,,external,folder.*,cover.*', ND_ARTISTARTPRIORITY: 'image-folder, external, artist.*, Scan.*', ND_ARTISTIMAGEFOLDER: join(work, 'artists'), ND_MAXIMAGESIZE: '20MB' },
 };
 
+/** Runs a program to its end, others at the same time: what it said, and its exit code. */
+const ran = async (program, args, options = {}) => {
+  try { return { said: (await promisify(execFile)(program, args, { maxBuffer: 1 << 28, windowsHide: true, ...options })).stdout, code: 0 }; }
+  catch (e) { return { said: `${e.stdout ?? ''}${e.stderr ?? e}`, code: typeof e.code === 'number' ? e.code : 2 }; }
+};
+const server = (args, env, cwd) => ran('cargo', cargoRunArgs(join(root, 'server/Cargo.toml'), { extra: ['--', ...args] }), { env, cwd });
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 async function settle(name, settings, exe) {
+  const lines = [], print = line => lines.push(line);
+  const ours = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('ND_')));
   const data = join(work, `data-${name.replaceAll(' ', '-')}`), file = join(data, 'navidrome.db');
   mkdirSync(join(data, 'resources'), { recursive: true });
   cpSync(join(root, 'server/navidrome-overlay/resources/mime_types.yaml'), join(data, 'resources/mime_types.yaml')); // DSDIFF, too
@@ -265,22 +277,62 @@ async function settle(name, settings, exe) {
     // a song's own picture is looked for when somebody looks at it
     for (const { id } of songs) await fetch(`${nd.url}/rest/getCoverArt?id=mf-${id}&u=${admin.username}&p=${admin.password}&v=1.16.1&c=covers`).then(r => r.arrayBuffer());
     await sleep(1000); await drained();
+    // the owner's command beside the running server: its worker looks for them again
+    // (which notes the settings the covers were found by: the same value as Navidrome's)
+    const settled = () => rows("SELECT value FROM property WHERE id = 'ArtConfFingerprint'")[0]?.value, before = settled();
+    for (const which of ['--all', `al-${rows('SELECT id FROM album ORDER BY id LIMIT 1')[0].id}`]) {
+      const { said, code } = await server(['artwork-refresh', which], { ...ours, ...env }, data);
+      if (code || !/^[1-9]\d* covers are looked for again/m.test(said)) throw new Error(`artwork-refresh ${which}: ${said}`);
+      await drained();
+    }
+    if (!before || settled() !== before) throw new Error(`the settings about covers: ${before} by Navidrome, ${settled()} by this server`);
   } finally { await nd.stop(); }
   await checkpoint(file);
   const failed = rows("SELECT item_kind, item_id, trace FROM artwork_queue");
-  const ours = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('ND_')));
-  let said, code = 0;
-  try { said = execFileSync('cargo', cargoRunArgs(join(root, 'server/Cargo.toml'), { extra: ['--', 'artwork-check', '--db', file, '--songs', '1000', '--list', '60'] }), { env: { ...ours, ...env }, cwd: data, stdio: ['ignore', 'pipe', 'inherit'] }).toString(); }
-  catch (e) { said = e.stdout?.toString() ?? String(e); code = e.status ?? 2; }
-  console.log(`\n== ${name}: ${songs_(rows)}\n${said.trim()}`);
+  let { said, code } = await server(['artwork-check', '--db', file, '--songs', '1000', '--list', '60'], { ...ours, ...env }, data);
+  print(`\n== ${name}: ${songs_(rows)}\n${said.trim()}`);
   // nothing was touched since, so nothing may be excused
-  if (!/\d+ compared, 0 changed or gone since, 0 gone or not looked for/.test(said)) { console.log('something was left out'); code ||= 1; }
-  for (const noted of [true, false]) code = Math.max(code, answers(file, data, settings, noted));
-  if (failed.length) console.log(`Navidrome could not settle ${failed.length}: ${failed.map(f => `${f.item_kind} ${f.item_id} ${f.trace}`).join('\n  ')}`);
-  return code;
+  if (!/\d+ compared, 0 changed or gone since, 0 gone/.test(said)) { print('something was left out'); code ||= 1; }
+  code = Math.max(code, await worked(file, data, { ...ours, ...env }, print));
+  for (const noted of [true, false]) code = Math.max(code, await answers(file, data, settings, noted, print));
+  if (failed.length) print(`Navidrome could not settle ${failed.length}: ${failed.map(f => `${f.item_kind} ${f.item_id} ${f.trace}`).join('\n  ')}`);
+  return { code, said: lines.join('\n') };
+}
+/** This server's worker on a copy where nothing is noted, held against what Navidrome noted: 0, the same. */
+async function worked(file, data, env, print) {
+  const copy = `${file}.worked.db`, store = join(data, 'worked');
+  cpSync(file, copy); rmSync(store, { recursive: true, force: true });
+  const query = (path, ...sqls) => { const db = new DatabaseSync(path); try { return sqls.map(sql => (/^SELECT/.test(sql) ? db.prepare(sql, { readBigInts: true }).all().map(r => JSON.stringify(Object.values(r).map(String))) : db.exec(sql))); } finally { db.close(); } };
+  query(copy, 'DELETE FROM item_artwork', 'DELETE FROM artwork', 'DELETE FROM artwork_queue');
+  const { said, code } = await server(['artwork-settle', '--db', copy, '--store', store], env, data);
+  print(`-- settled by this server's worker: ${said.trim().split('\n').pop()}`);
+  if (code) return code;
+  // a playlist's cover made of its albums' is another every time, and Navidrome notes the way to those covers with it
+  const made = "SELECT hash FROM item_artwork WHERE source = 'generated'";
+  const sqls = [
+    `SELECT item_kind, item_id, source, iif(hash IN (${made}), 'made', hash), source_path, ref_mtime, iif(item_kind = 'pl', '', CAST(trace AS TEXT)), CAST(last_failure AS TEXT) FROM item_artwork`,
+    // (Navidrome keeps a picture an upload has replaced until its daily clearing)
+    `SELECT hash, mime, width, height, size_bytes FROM artwork WHERE hash IN (SELECT hash FROM item_artwork) AND hash NOT IN (${made})`,
+    'SELECT item_kind, item_id, attempts > 0, CAST(trace AS TEXT) FROM artwork_queue',
+    "SELECT hash FROM item_artwork WHERE source NOT IN ('generated', '')",
+  ];
+  const [theirs, ours] = [file, copy].map(path => query(path, ...sqls).map(rows => new Set(rows)));
+  // the files of the pictures somebody has, by their bytes
+  const files = (folder, noted) => new Set(readdirSync(folder, { recursive: true, withFileTypes: true }).filter(f => f.isFile() && noted.has(JSON.stringify([f.name.split('.')[0]])))
+    .map(f => `${f.name} ${createHash('sha256').update(readFileSync(join(f.parentPath, f.name))).digest('hex').slice(0, 12)}`));
+  theirs[4] = files(join(data, 'artwork/hashed'), theirs[3]); ours[4] = files(store, ours[3]);
+  let different = 0;
+  for (const [n, what] of [[0, 'notes'], [1, 'pictures'], [2, 'not settled'], [4, 'files']]) {
+    const only = [[...theirs[n]].filter(row => !ours[n].has(row)), [...ours[n]].filter(row => !theirs[n].has(row))];
+    different += only[0].length + only[1].length;
+    print(`${what}: ${ours[n].size} (Navidrome ${theirs[n].size})`);
+    only.forEach((rows, side) => rows.slice(0, 12).forEach(row => print(`  ✗ only ${['Navidrome', 'this server'][side]}: ${row}`)));
+  }
+  if (!theirs[0].size || !theirs[4].size) { print('✗ Navidrome noted nothing: nothing was compared'); return 1; }
+  return code || (different ? 1 : 0);
 }
 /** Every cover asked of both servers: 0, the same. */
-function answers(file, data, settings, noted) {
+async function answers(file, data, settings, noted, print) {
   const copy = `${file}.${noted ? 'noted' : 'nothing-noted'}.db`, corpus = `${file}.covers.json`;
   cpSync(file, copy);
   const db = new DatabaseSync(copy);
@@ -300,19 +352,21 @@ function answers(file, data, settings, noted) {
     volatile: ['@sha256', '@length', '@headers.content-length', '@headers.transfer-encoding'] })));
   writeFileSync(corpus, JSON.stringify({ volatile: [], requests }));
   const env = Object.entries({ ND_MUSICFOLDER: music, ...settings }).flatMap(([k, v]) => ['--env', `${k}=${v}`]);
-  let said, code = 0;
-  try { said = execFileSync(process.execPath, [join(root, 'tools/contract/diff.mjs'), '--db', copy, '--data', data, '--all-here', '--corpus', corpus, ...env], { stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 1 << 28 }).toString(); }
-  catch (e) { said = e.stdout?.toString() ?? String(e); code = 1; }
+  let { said, code } = await ran(process.execPath, [join(root, 'tools/contract/diff.mjs'), '--db', copy, '--data', data, '--all-here', '--corpus', corpus, ...env]);
   const pictures = Number(/covers: (\d+) pictures/.exec(said)?.[1] ?? 0);
   if (pictures < 200) { said += `\n✗ only ${pictures} pictures: the two were not looking at the music`; code = 1; }
-  console.log(`-- asked for, ${noted ? 'as noted' : 'nothing noted'}\n${said.split('\n').filter(line => /✗|requests:|covers:|^ +(json|status|headers|sha|length|\()|getCoverArt:/.test(line)).slice(0, 80).join('\n')}`);
+  print(`-- asked for, ${noted ? 'as noted' : 'nothing noted'}\n${said.split('\n').filter(line => /✗|requests:|covers:|^ +(json|status|headers|sha|length|\()|getCoverArt:/.test(line)).slice(0, 80).join('\n')}`);
   return code;
 }
 const songs_ = rows => `${rows('SELECT count(*) n FROM media_file')[0].n} songs, ${rows('SELECT count(*) n FROM album')[0].n} albums, ${rows('SELECT count(*) n FROM artist')[0].n} artists, ${rows('SELECT count(*) n FROM playlist')[0].n} playlists`;
 
 library();
 const exe = navidromeExe();
-let worst = 0;
-for (const [name, settings] of Object.entries(SETTINGS)) if (!values.only || name === values.only) worst = Math.max(worst, await settle(name, settings, exe));
+// built once, before three ask for it at the same time
+execFileSync('cargo', cargoRunArgs(join(root, 'server/Cargo.toml'), { extra: ['--', 'artwork-settle', '--help'] }), { stdio: ['ignore', 'ignore', 'inherit'] });
+const wanted = Object.entries(SETTINGS).filter(([name]) => !values.only || name === values.only);
+const done = await Promise.all(wanted.map(([name, settings]) => settle(name, settings, exe)));
+for (const { said } of done) console.log(said);
+const worst = Math.max(...done.map(({ code }) => code));
 if (!values.keep && existsSync(work)) rmSync(work, { recursive: true, force: true });
 process.exit(worst);

@@ -5,7 +5,7 @@
 //! over Navidrome's file. The gateway's own settings start with `SONUS_` and come from the environment only.
 
 mod file;
-mod flags;
+pub(crate) mod flags;
 
 use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
@@ -283,6 +283,8 @@ pub struct LibraryOptions {
     /// (all so by default); and `Deezer.Language`, the languages to ask for in order (default `en`).
     pub deezer: bool,
     pub deezer_languages: Vec<String>,
+    /// What the settings about covers come to (`ConfigFingerprint`): others mean that covers were found by other rules.
+    pub artwork_settings: String,
 }
 
 /// Who may use Navidrome's jukebox.
@@ -339,6 +341,8 @@ impl Default for LibraryOptions {
             jukebox: Jukebox::Off,
             deezer: true,
             deezer_languages: vec!["en".into()],
+            // (of the settings above; config.rs's tests hold it to them)
+            artwork_settings: "84abfd76cc3c3d5d".into(),
         }
     }
 }
@@ -621,6 +625,21 @@ impl Config {
                         && nd.get_bool("deezer.enabled")?.unwrap_or(true)
                         && nd.get("agents")?.is_none_or(|agents| agents.split(',').any(|name| name == "deezer")),
                     deezer_languages: languages(&nd.get("deezer.language")?.unwrap_or_default()),
+                    artwork_settings: {
+                        // the values as Navidrome has them, whether this server heeds them or not
+                        let on = |name: &str, or: bool| Ok::<_, String>(nd.get_bool(name)?.unwrap_or(or).to_string());
+                        let priority = |name: &str, or: &str| Ok::<_, String>(nd.get(name)?.unwrap_or(or.into()));
+                        // (without outside services Navidrome clears these two)
+                        let outside = nd.get_bool("enableexternalservices")?.unwrap_or(true);
+                        crate::artwork::settings_fingerprint([
+                            &priority("coverartpriority", "cover.*, folder.*, front.*, embedded, external")?,
+                            &priority("artistartpriority", "artist.*, album/artist.*, external")?,
+                            &priority("artistimagefolder", "")?,
+                            &if outside { priority("agents", "deezer,lastfm,listenbrainz")? } else { String::new() },
+                            &outside.to_string(),
+                            &if outside { on("enablem3uexternalalbumart", false)? } else { "false".into() },
+                        ])
+                    },
                 }
             },
         };
@@ -1120,6 +1139,9 @@ EnableUserEditing = false
         // who may ask outside, and in which languages
         let outside = |env: &[(&str, &str)], file: Option<&'static str>| load(env, &[], file).unwrap().shared.library;
         assert!(outside(&[], None).deezer);
+        // (what a Navidrome with these settings has written into its database)
+        assert_eq!(outside(&[], None).artwork_settings, "84abfd76cc3c3d5d");
+        assert_ne!(outside(&[("ND_AGENTS", "deezer")], None).artwork_settings, "84abfd76cc3c3d5d");
         assert_eq!(outside(&[], None).deezer_languages, ["en"]);
         assert!(!outside(&[("ND_ENABLEEXTERNALSERVICES", "false")], None).deezer);
         assert!(!outside(&[("ND_DEEZER_ENABLED", "false")], None).deezer);

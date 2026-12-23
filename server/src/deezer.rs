@@ -1,9 +1,9 @@
 //! Ported from Navidrome (GPL-3.0), © the Navidrome authors.
 //!
-//! What Deezer says about an artist (`adapters/deezer`): so far their biography. No key or account is needed, and nothing
-//! but the artist's name leaves the server. Only Deezer's three addresses below are ever asked, over HTTPS, at most two
-//! requests a second (`library/artistinfo.rs` asks about one artist at a time); answers are bounded in size and time, and
-//! redirects are not followed.
+//! What Deezer says about an artist (`adapters/deezer`): their biography and their picture. No key or account is needed, and
+//! nothing but the artist's name leaves the server. Only Deezer's three addresses below and its picture servers are ever
+//! asked, over HTTPS, at most two requests a second (`library/artistinfo.rs` and `artwork/worker.rs` each ask about one
+//! artist at a time); answers are bounded in size and time, and redirects are not followed.
 //!
 //! The biography comes from the interface of Deezer's own web player, which Deezer documents nowhere: when it changes,
 //! biographies stop coming and nothing else does.
@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::header::{ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use hyper::{Request, StatusCode};
 use hyper_util::client::legacy::Client;
@@ -55,11 +55,29 @@ pub struct Hosts {
     pub api: String,
     pub auth: String,
     pub pipe: String,
+    /// What the address of a picture begins with. None: any of Deezer's picture servers.
+    pub pictures: Option<String>,
+}
+
+/// The domain Deezer's picture servers are in (`cdn-images.dzcdn.net`, `e-cdns-images.dzcdn.net`).
+const PICTURE_DOMAIN: &str = ".dzcdn.net";
+
+impl Hosts {
+    /// Whether a picture's address, which an answer names, is one to ask.
+    fn has_picture(&self, address: &str) -> bool {
+        match &self.pictures {
+            Some(begin) => address.starts_with(begin.as_str()),
+            None => address.parse::<hyper::Uri>().is_ok_and(|uri| {
+                let host = uri.authority().map(|authority| authority.as_str().to_ascii_lowercase()).unwrap_or_default();
+                uri.scheme_str() == Some("https") && host.ends_with(PICTURE_DOMAIN) && !host.contains(['@', ':'])
+            }),
+        }
+    }
 }
 
 impl Default for Hosts {
     fn default() -> Self {
-        Hosts { api: "https://api.deezer.com".into(), auth: "https://auth.deezer.com".into(), pipe: "https://pipe.deezer.com".into() }
+        Hosts { api: "https://api.deezer.com".into(), auth: "https://auth.deezer.com".into(), pipe: "https://pipe.deezer.com".into(), pictures: None }
     }
 }
 
@@ -96,17 +114,15 @@ impl Deezer {
     /// The artist's biography as plain text. None: Deezer has no artist of that name, or no biography of them, or answers
     /// about them with an error. Err: it could not be asked, so nothing is known, and why.
     pub async fn biography(&self, name: &str) -> Result<Option<String>, String> {
-        let query = format!("q={}&order=RANKING&limit={SEARCH_LIMIT}", encode(name));
-        let found = match self.ask(Request::get(format!("{}/search/artist?{query}", self.hosts.api)), Bytes::new()).await {
-            Ok(found) => found,
+        let artist = match self.artist(name).await {
+            Ok(artist) => artist,
             Err(Failure::Refused(why)) => {
                 info!(why, "Deezer refused to look for an artist");
                 return Ok(None);
             }
             Err(Failure::Away(why)) => return Err(why),
         };
-        let found = found.get("data").and_then(Value::as_array).ok_or("an artist search without a list")?;
-        let Some(id) = best(found, name) else { return Ok(None) };
+        let Some(id) = artist.as_ref().and_then(id_of) else { return Ok(None) };
         for language in &self.languages {
             match self.biography_in(id, language).await {
                 Ok(Some(text)) => return Ok(Some(text)),
@@ -117,6 +133,45 @@ impl Deezer {
             }
         }
         Ok(None)
+    }
+
+    /// The artist's picture, the largest there is, of at most `limit` bytes, and its address. None: Deezer has no artist of that
+    /// name, or no picture of them. Err: it did not say, so nothing is known: because it is away, or about this artist.
+    pub async fn picture(&self, name: &str, limit: u64) -> Result<Option<(String, Vec<u8>)>, Failure> {
+        let Some(artist) = self.artist(name).await? else { return Ok(None) };
+        let sizes = ["picture_xl", "picture_big", "picture_medium", "picture_small"];
+        let addresses = sizes.iter().filter_map(|size| artist.get(size)?.as_str());
+        // (the silhouette Deezer shows for an artist without a picture has an address without a number)
+        let addresses: Vec<&str> = addresses.filter(|at| !at.is_empty() && !at.contains("/images/artist//")).collect();
+        let Some(address) = addresses.iter().find(|at| self.hosts.has_picture(at)) else {
+            return match addresses.first() {
+                None => Ok(None),
+                Some(at) => {
+                    let at: String = at.chars().take(80).collect();
+                    Err(Failure::Refused(format!("a picture at an address that is not one of Deezer's: {at}")))
+                }
+            };
+        };
+        match self.fetch(Request::get(*address), Bytes::new(), usize::try_from(limit).unwrap_or(usize::MAX)).await? {
+            (StatusCode::OK, bytes) => Ok(Some((address.to_string(), bytes.to_vec()))),
+            (StatusCode::NOT_FOUND | StatusCode::GONE, _) => Ok(None),
+            (status, _) => {
+                let why = format!("a picture was answered with HTTP {status}");
+                let away = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
+                Err(if away { Failure::Away(why) } else { Failure::Refused(why) })
+            }
+        }
+    }
+
+    /// `searchArtist`: what Deezer has of the artist of this name.
+    async fn artist(&self, name: &str) -> Result<Option<Value>, Failure> {
+        if name.trim().is_empty() {
+            return Ok(None);
+        }
+        let query = format!("q={}&order=RANKING&limit={SEARCH_LIMIT}", encode(name));
+        let found = self.ask(Request::get(format!("{}/search/artist?{query}", self.hosts.api)), Bytes::new()).await?;
+        let found = found.get("data").and_then(Value::as_array).ok_or_else(|| away("an artist search without a list"))?;
+        Ok(best(found, name).cloned())
     }
 
     async fn biography_in(&self, artist: i64, language: &str) -> Result<Option<String>, Failure> {
@@ -156,8 +211,8 @@ impl Deezer {
         Ok(token.to_string())
     }
 
-    /// One request, in its turn: the JSON it is answered with.
-    async fn ask(&self, request: hyper::http::request::Builder, body: Bytes) -> Result<Value, Failure> {
+    /// One request, in its turn: the status and the bytes it is answered with. Refused: those are more than `limit`.
+    async fn fetch(&self, request: hyper::http::request::Builder, body: Bytes, limit: usize) -> Result<(StatusCode, Bytes), Failure> {
         {
             let mut next = self.next.lock().await;
             tokio::time::sleep_until(*next).await;
@@ -167,10 +222,19 @@ impl Deezer {
         let answer = async {
             let response = self.client.request(request).await.map_err(|e| away(transport_reason(&e)))?;
             let status = response.status();
-            let bytes = Limited::new(response.into_body(), MAX_ANSWER).collect().await.map_err(|e| away(format!("the answer broke off: {e}")))?.to_bytes();
-            Ok::<_, Failure>((status, bytes))
+            let bytes = Limited::new(response.into_body(), limit).collect().await.map_err(|e| match e.is::<LengthLimitError>() {
+                true => Failure::Refused(format!("the answer has more than {limit} bytes")),
+                false => away(format!("the answer broke off: {e}")),
+            })?;
+            Ok::<_, Failure>((status, bytes.to_bytes()))
         };
-        let (status, bytes) = tokio::time::timeout(REQUEST_TIME, answer).await.map_err(|_| away(format!("no answer in {} s", REQUEST_TIME.as_secs())))??;
+        tokio::time::timeout(REQUEST_TIME, answer).await.map_err(|_| away(format!("no answer in {} s", REQUEST_TIME.as_secs())))?
+    }
+
+    /// One request, in its turn: the JSON it is answered with.
+    async fn ask(&self, request: hyper::http::request::Builder, body: Bytes) -> Result<Value, Failure> {
+        // (an answer without end is nothing about the artist)
+        let (status, bytes) = self.fetch(request, body, MAX_ANSWER).await.map_err(|(Failure::Away(why) | Failure::Refused(why))| away(why))?;
         let json: Option<Value> = serde_json::from_slice(&bytes).ok();
         // before the status: a request over the quota is answered 200, and would read as "nothing found"
         if let Some(code) = json.as_ref().and_then(|json| json.pointer("/error/code")).and_then(Value::as_i64) {
@@ -187,20 +251,24 @@ impl Deezer {
     }
 }
 
+fn id_of(artist: &Value) -> Option<i64> {
+    artist.get("id")?.as_i64()
+}
+
 /// `searchArtist`: among those of the very name the one with the most fans (an exact match before one in other case);
 /// Deezer's own order is not reliable for artists of one name. None: nobody has the name.
-fn best(found: &[Value], name: &str) -> Option<i64> {
+fn best<'a>(found: &'a [Value], name: &str) -> Option<&'a Value> {
     let lower = name.to_lowercase();
     found
         .iter()
         .filter_map(|artist| {
             let theirs = artist.get("name")?.as_str()?;
-            let id = artist.get("id")?.as_i64()?;
+            let id = id_of(artist)?;
             let fans = artist.get("nb_fan").and_then(Value::as_i64).unwrap_or(0);
-            (theirs.to_lowercase() == lower).then_some((theirs == name, fans, std::cmp::Reverse(id)))
+            (theirs.to_lowercase() == lower).then_some(((theirs == name, fans, std::cmp::Reverse(id)), artist))
         })
-        .max()
-        .map(|(_, _, std::cmp::Reverse(id))| id)
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, artist)| artist)
 }
 
 /// A token's `exp`, read without checking its signature (it is Deezer's to check).
@@ -263,10 +331,32 @@ mod tests {
             { "id": "x", "name": "The Band", "nb_fan": 9000 }
         ]);
         let found = found.as_array().unwrap();
+        let best = |found: &[Value], name: &str| best(found, name).and_then(id_of);
         assert_eq!(best(found, "The Band"), Some(4), "the very name before another case, then the fans, then the lower id");
         assert_eq!(best(found, "the band"), Some(2));
         assert_eq!(best(found, "Band"), None);
         assert_eq!(best(&[], "The Band"), None);
+    }
+
+    #[test]
+    fn only_deezers_own_servers_are_asked_for_pictures() {
+        let hosts = Hosts::default();
+        for good in ["https://cdn-images.dzcdn.net/images/artist/ab12/1000x1000-000000-80-0-0.jpg", "https://E-CDNS-images.dzcdn.net/images/artist/1/2.jpg"] {
+            assert!(hosts.has_picture(good), "{good}");
+        }
+        for bad in [
+            "http://cdn-images.dzcdn.net/x.jpg",
+            "https://dzcdn.net.example.org/x.jpg",
+            "https://evildzcdn.net/x.jpg",
+            "https://user@cdn-images.dzcdn.net/x.jpg",
+            "https://cdn-images.dzcdn.net:8443/x.jpg",
+            "https://127.0.0.1/x.dzcdn.net",
+            "file:///etc/passwd",
+            "/images/artist/1.jpg",
+            "",
+        ] {
+            assert!(!hosts.has_picture(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -299,6 +389,10 @@ mod tests {
         println!("{} characters: {}…", known.chars().count(), known.chars().take(80).collect::<String>());
         assert!(known.chars().count() > 100 && !known.contains('<'), "{known}");
         assert_eq!(deezer.biography("no artist has this name 7f3a9c").await, Ok(None));
+        let (address, bytes) = deezer.picture("Daft Punk", 20_000_000).await.expect("Deezer answers").expect("a picture");
+        println!("{address}: {} bytes, {:?}", bytes.len(), crate::artwork::describe(&bytes));
+        assert_eq!(crate::artwork::describe(&bytes).unwrap().unwrap().width, 1000);
+        assert_eq!(deezer.picture("no artist has this name 7f3a9c", 20_000_000).await, Ok(None));
     }
 
     #[test]

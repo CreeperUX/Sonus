@@ -59,6 +59,33 @@ enum Refused {
     Tls,
 }
 
+/// A subcommand's own options written `--name=value` as `--name value`.
+pub fn spread(args: Vec<OsString>, names: &[&str]) -> Vec<OsString> {
+    let apart = |arg: &OsString| {
+        let (name, value) = arg.to_str()?.strip_prefix("--")?.split_once('=')?;
+        names.contains(&name).then(|| [format!("--{name}").into(), value.into()])
+    };
+    args.into_iter().flat_map(|arg| apart(&arg).map_or_else(|| vec![arg], Vec::from)).collect()
+}
+
+/// One of the server's own flags among a subcommand's arguments, with its value, taken from `rest` when it stands by itself:
+/// what `Config::load` is to be given. None: the server has no such flag, so the subcommand was asked for something it does
+/// not know.
+pub fn own(arg: &OsStr, rest: &mut impl Iterator<Item = OsString>) -> Option<Vec<OsString>> {
+    let text = arg.to_str()?;
+    let name = text.strip_prefix("--").map(|long| long.split('=').next().unwrap_or_default());
+    if BOOL_FLAGS.iter().any(|flag| Some(flag.0) == name) {
+        return Some(vec![arg.to_owned()]);
+    }
+    let takes = |flag: &&(&str, Option<char>, Refused)| Some(flag.0) == name || flag.1.is_some_and(|short| text == format!("-{short}"));
+    VALUE_FLAGS.iter().find(takes)?;
+    let mut own = vec![arg.to_owned()];
+    if !text.contains('=') {
+        own.push(rest.next()?);
+    }
+    Some(own)
+}
+
 /// Reads the flags the gateway cares about. Errors for what would make Navidrome escape the gateway: its own address,
 /// port or TLS on the command line, or a subcommand (`navidrome scan`), which does not run the server at all.
 pub fn scan(args: &[OsString]) -> Result<Flags, String> {
@@ -158,6 +185,23 @@ fn positional(arg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_subcommand_knows_its_options_from_the_servers() {
+        let args = |text: &str| text.split_whitespace().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(spread(args("--kind=ar --all --other=1 al-1=2"), &["kind"]), args("--kind ar --all --other=1 al-1=2"));
+        let known = |text: &str| {
+            let mut args = args(text).into_iter();
+            own(&args.next().unwrap(), &mut args).map(|own| (own.len(), args.count()))
+        };
+        assert_eq!(known("--datafolder /data x"), Some((2, 1)));
+        assert_eq!(known("--configfile=/a.toml x"), Some((1, 1)));
+        assert_eq!(known("-c /a.toml"), Some((2, 0)));
+        assert_eq!(known("--nobanner x"), Some((1, 1)));
+        for bad in ["--dryrun", "--dry-run=true", "-dry-run", "--datafolder", "x", "-"] {
+            assert_eq!(known(bad), None, "{bad}");
+        }
+    }
 
     fn scan_str(args: &[&str]) -> Result<Flags, String> {
         scan(&args.iter().map(OsString::from).collect::<Vec<_>>())

@@ -5,8 +5,11 @@
 //! same picture under the same hash. Design: docs/navidrome-retirement.md, 3.1.
 //!
 //! `getCoverArt` (library/media.rs) shows what was found and noted before, and what is found here where nothing is noted yet;
-//! `queue.rs` then asks for it to be looked for in earnest, which is still Navidrome's work. Nothing here asks anybody
-//! outside. `check.rs` compares what is found here with what Navidrome noted in a copy of the database.
+//! `queue.rs` then asks for it to be looked for in earnest. That is still the work of Navidrome's worker, while Navidrome
+//! runs; without it, it is that of `worker.rs`, which works through the queue, asks Deezer for the artists' pictures, keeps
+//! what it finds (`store.rs`, `notes.rs`), puts playlists' covers together (`grid.rs`) and clears up. `refresh.rs` is the
+//! owner's command to have covers looked for again. `check.rs` and `settle.rs` compare all this with what Navidrome does, on
+//! copies of a database.
 
 use std::fs::File;
 use std::io::{Cursor, Read};
@@ -20,7 +23,13 @@ use crate::scanner::gojson;
 pub mod check;
 pub mod find;
 pub mod folders;
+pub mod grid;
+pub mod notes;
 pub mod queue;
+pub mod refresh;
+pub mod settle;
+pub mod store;
+pub mod worker;
 
 /// What a cover is of (`model.Kind`), for the kinds whose picture is noted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -43,6 +52,17 @@ impl Kind {
             Kind::Playlist => "pl",
             Kind::Radio => "ra",
             Kind::Song => "mf",
+        }
+    }
+
+    /// The table its items are in.
+    pub fn table(self) -> &'static str {
+        match self {
+            Kind::Album => "album",
+            Kind::Artist => "artist",
+            Kind::Playlist => "playlist",
+            Kind::Radio => "radio",
+            Kind::Song => "media_file",
         }
     }
 
@@ -116,6 +136,11 @@ pub fn max_image_bytes(options: &LibraryOptions) -> u64 {
         0 => 20_000_000,
         size => size,
     }
+}
+
+/// `ConfigFingerprint`: the settings covers are found by, in Navidrome's order, as one value (`artworkEpoch` is 1).
+pub fn settings_fingerprint(values: [&str; 6]) -> String {
+    hash(format!("{}|1", values.join("|")).as_bytes())
 }
 
 /// `hashImage`: what a picture is known by.
