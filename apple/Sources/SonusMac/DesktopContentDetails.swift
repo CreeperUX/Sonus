@@ -1,21 +1,24 @@
 #if os(macOS)
 import Combine
 import SwiftUI
+import UniformTypeIdentifiers
 import SonusCore
 
 extension DesktopPage {
     @ViewBuilder func albumPage(_ id: AlbumGroup.ID) -> some View {
-        if let album = index.albums.first(where: { $0.id == id }) {
+        if let album = index.album(id) {
             let item = DesktopItem(album)
             hero(item, kind: "专辑", songs: album.tracks) {
-                if let song = album.tracks.first, album.tracks.allSatisfy({ $0.desktopArtistID == song.desktopArtistID }) {
-                    Button(album.artist) { navigate(.artist(song.desktopArtistID)) }.buttonStyle(.link)
-                } else { Text(verbatim: album.artist) }
+                HStack(spacing: 6) {
+                    if let artist = item.artistID { Button(album.artist) { navigate(.artist(artist)) }.buttonStyle(.link) }
+                    else { Text(verbatim: album.artist) }
+                    if let year = album.year { Text(verbatim: "· \(year)").foregroundStyle(Brand.muted) }
+                }
             }
-            actions(album.tracks, from: item.context)
+            actionRow(item, songs: album.tracks)
             // Describe the recording actually displayed, not every track on a mixed-resolution album.
             if let first = album.tracks.first {
-                let quality = [first.suffix?.uppercased(), first.bitDepth.flatMap { $0 > 0 ? "\($0) bit" : nil },
+                let quality = [first.suffix?.uppercased(), first.bitDepth.flatMap { $0 > 0 ? "\($0) 位" : nil },
                                first.samplingRate.flatMap { $0 > 0 ? String(format: "%g kHz", Double($0) / 1000) : nil }].compactMap { $0 }.filter { !$0.isEmpty }
                 if !quality.isEmpty {
                     HStack(spacing: 6) {
@@ -25,73 +28,126 @@ extension DesktopPage {
                 }
             }
             trackList(album.tracks, from: item.context, albumOrder: true)
+            if let year = album.year { Text(verbatim: "发行于 \(year) 年").font(.callout).foregroundStyle(Brand.muted) }
         } else { missing("找不到这张专辑", route: .albums) }
     }
 
     @ViewBuilder func artistPage(_ id: String) -> some View {
-        if let artist = index.artists.first(where: { $0.id == id }) ?? index.artists.first(where: { $0.name == id }) {
+        if let artist = index.artist(id) {
             let item = DesktopItem(artist)
             hero(item, kind: "艺人", songs: artist.tracks) {
                 Text("\(artist.albums.count) 张专辑" + (artist.plays > 0 ? " · 播放 \(artist.plays) 次" : ""))
             }
-            actions(artist.tracks, from: item.context)
-            let popular = artist.tracks.filter { ($0.playCount ?? 0) > 0 }.sorted { ($0.playCount ?? 0) > ($1.playCount ?? 0) }
-            if !popular.isEmpty { heading("热门歌曲"); trackList(popular, from: item.context, limit: 5, compact: true) }
+            actionRow(item, songs: artist.tracks)
+            DesktopPopularSongs(page: self, artist: artist, context: item.context)
             if !artist.albums.isEmpty { heading("唱片"); grid(artist.albums.map(DesktopItem.init)) }
-            heading("全部歌曲"); trackList(artist.tracks, from: item.context)
+            DesktopBiography(page: self, artist: artist)
+            shelf("同流派艺人", index.related(to: artist), item: DesktopItem.init)
         } else { missing("找不到这位艺人", route: .artists) }
     }
 
-    @ViewBuilder func detail(_ item: DesktopItem, kind: String, songs: [Song], empty message: String,
-                             list: LibraryPlaylist? = nil, remove: ((Int) -> Void)? = nil) -> some View {
-        hero(item, kind: kind, songs: songs) {
-            if let list, !list.owner.isEmpty { Text(verbatim: list.owner) }
+    @ViewBuilder func genrePage(_ name: String) -> some View {
+        let songs = index.tracks(ofGenre: name), context = PlaybackContext(kind: "genre", id: name, label: name)
+        heading(name, page: true)
+        if songs.isEmpty { empty("没有找到“\(name)”", "", symbol: "music.note") }
+        else {
+            playRow(name, songs: songs, from: context) {}
+            let albums = Set(songs.map(\.albumKey))
+            shelf("专辑", index.albums.filter { albums.contains($0.id) }, item: DesktopItem.init)
+            heading("歌曲"); trackList(songs, from: context)
         }
-        actions(songs, from: item.context, list: list)
-        if songs.isEmpty { empty("还没有歌曲", message, symbol: item.route == .liked ? "heart" : "music.note.list") }
-        else { trackList(songs, from: item.context, remove: remove) }
     }
 
     func hero<Credit: View>(_ item: DesktopItem, kind: String, songs: [Song], @ViewBuilder credit: () -> Credit) -> some View {
         let small = width < 410
-        let side: CGFloat = small ? 117 : min(200, max(124, width * 0.26))
+        let side: CGFloat = small ? 117 : min(item.artist ? 200 : 220, max(124, width * 0.28))
         let layout = small ? AnyLayout(VStackLayout(alignment: .leading, spacing: 14)) : AnyLayout(HStackLayout(alignment: .bottom, spacing: 20))
         let seconds = songs.reduce(0.0) { $0 + ($1.duration.isFinite ? max(0, $1.duration) : 0) }
         return layout {
             DesktopArtwork(store: store, item: item).frame(width: side, height: side)
             VStack(alignment: .leading, spacing: 7) {
-                Text(verbatim: kind).font(.callout.weight(.semibold)).foregroundStyle(Brand.muted)
-                Text(verbatim: item.title).font(.system(size: width >= 700 ? 48 : 34, weight: .bold)).lineLimit(4)
+                Text(verbatim: kind).font(.system(size: 13, weight: .semibold)).foregroundStyle(Brand.muted)
+                Text(verbatim: item.title).font(Brand.title(width >= 700 ? 48 : 34)).lineLimit(4)
                     .accessibilityAddTraits(.isHeader)
-                credit().font(.headline)
-                Text("\(songs.count) 首歌曲" + (seconds > 0 ? "，总时长 \(playbackTime(seconds))" : ""))
-                    .font(.callout).foregroundStyle(Brand.muted)
+                credit().font(.system(size: 14, weight: .semibold))
+                Text(verbatim: Words.songs(songs.count) + (seconds > 0 ? "，\(Words.length(seconds))" : ""))
+                    .font(.system(size: 13)).foregroundStyle(Brand.muted)
             }.frame(maxWidth: .infinity, alignment: .leading)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
     }
 
-    func actions(_ songs: [Song], from context: PlaybackContext, list: LibraryPlaylist? = nil) -> some View {
-        HStack(spacing: 12) {
-            DesktopPlayDisc(name: context.label, side: 46, context: context) { store.toggle(songs, from: context) }.disabled(songs.isEmpty)
-            Button { store.play(songs, from: context, shuffle: true) } label: { Label("随机播放", systemImage: "shuffle") }
-                .disabled(songs.isEmpty)
-            Menu {
-                Button("加入播放队列") { store.enqueue(songs) }.disabled(songs.isEmpty)
-                if let list, owns(list) {
-                    Divider()
-                    Button("重命名歌单") { naming = .rename(list) }
-                    Button("删除歌单", role: .destructive) { deleting = list }
-                }
-            } label: { Image(systemName: "ellipsis").frame(width: 24, height: 20) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("更多选项").help("更多选项")
+    /// 播放 · 随机播放 · 更多
+    func actionRow(_ item: DesktopItem, songs: [Song]) -> some View {
+        playRow(item.title, songs: songs, from: item.context) {
+            Menu { DesktopItemMenu(item: item, onPage: true) } label: { Image(systemName: "ellipsis").font(.system(size: 16)).frame(width: 32, height: 32) }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel(Text("\(item.title) 的更多选项")).help("更多选项")
         }
+    }
+    func playRow<More: View>(_ name: String, songs: [Song], from context: PlaybackContext, @ViewBuilder more: () -> More) -> some View {
+        HStack(spacing: 14) {
+            DesktopPlayDisc(name: name, side: 48, context: context) { store.toggle(songs, from: context) }
+            Button { store.play(songs, from: context, shuffle: true) } label: { Image(systemName: "shuffle").font(.system(size: 18, weight: .medium)).frame(width: 32, height: 32).contentShape(Rectangle()) }
+                .buttonStyle(.plain).help("随机播放 \(name)").accessibilityLabel(Text("随机播放 \(name)"))
+            more()
+        }.disabled(songs.isEmpty)
     }
 
     func trackList(_ songs: [Song], from context: PlaybackContext, limit: Int? = nil, compact: Bool = false, albumOrder: Bool = false,
-                   remove: ((Int) -> Void)? = nil) -> some View {
+                   edit: DesktopTrackEdit = .none) -> some View {
         DesktopTracks(store: store, songs: songs, context: context, count: min(limit ?? songs.count, songs.count), compact: compact,
                       albumOrder: albumOrder, showAlbum: !compact && !albumOrder && width >= 610,
-                      showLike: !compact && width >= 475, navigate: navigate, create: { naming = .create($0) }, remove: remove)
+                      showLike: !compact && width >= 475, navigate: navigate, edit: edit)
+    }
+}
+
+/// 热门: the five songs heard most, or ten.
+private struct DesktopPopularSongs: View {
+    let page: DesktopPage
+    let artist: ArtistGroup
+    let context: PlaybackContext
+    @ViewState private var more = false
+    var body: some View {
+        let songs = artist.tracks.enumerated().sorted { a, b in
+            let x = a.element.playCount ?? 0, y = b.element.playCount ?? 0
+            return x != y ? x > y : a.offset < b.offset
+        }.map { $0.element }
+        VStack(alignment: .leading, spacing: 12) {
+            page.heading("热门")
+            page.trackList(songs, from: context, limit: more ? 10 : 5, compact: true)
+            if songs.count > 5 { Button(more ? "收起" : "显示更多") { more.toggle() }.buttonStyle(.link) }
+        }
+    }
+}
+
+/// 简介, when the server has one. That it cannot be read is no news on a page that has the music.
+private struct DesktopBiography: View {
+    let page: DesktopPage
+    let artist: ArtistGroup
+    @EnvironmentObject private var extras: LibraryExtras
+    @ViewState private var about: ArtistBiography?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let about {
+                page.heading("简介")
+                Text(verbatim: about.text).lineSpacing(4).textSelection(.enabled).frame(maxWidth: 720, alignment: .leading)
+                if let link = about.link { Link("在 Last.fm 上阅读全文", destination: link) }
+            }
+        }.task(id: artist.id) { about = try? await extras.biography(of: artist.id, store: page.store) }
+    }
+}
+
+/// 我喜欢的音乐: the latest first; one that is no longer liked goes.
+struct DesktopLikedPage: View {
+    let page: DesktopPage
+    @EnvironmentObject private var extras: LibraryExtras
+    var body: some View {
+        let songs = page.store.likedSongs(), item = page.liked
+        VStack(alignment: .leading, spacing: 22) {
+            page.hero(item, kind: "歌单", songs: songs) { Text(verbatim: page.store.libraryAPI?.login.user ?? "") }
+            page.actionRow(item, songs: songs)
+            if songs.isEmpty { page.empty("还没有喜欢的歌曲", "在任意歌曲的“更多选项”中选择“喜欢”。", symbol: "heart") }
+            else { page.trackList(songs, from: item.context, edit: .liked) }
+        }
     }
 }
 
@@ -99,40 +155,70 @@ struct DesktopPlaylistDetail: View {
     let page: DesktopPage
     let playlist: LibraryPlaylist
     @EnvironmentObject private var extras: LibraryExtras
+    @EnvironmentObject private var actions: DesktopActions
+    @Environment(\.openURL) private var openURL
     private enum Phase { case loading, loaded([Song]), failed(String) }
     @ViewState private var phase = Phase.loading
-    @ViewState private var revision = 0
-    @ViewState private var removing = false
-    private struct Key: Hashable { let id: String; let count, revision: Int }
+    @ViewState private var attempt = 0
+    @ViewState private var changing = false
+    private struct Key: Hashable { let id: String, changed: String?, count, attempt: Int }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
             switch phase {
             case .loading: ProgressView("正在读取歌单…").padding()
-            case .failed(let reason):
-                page.empty("无法读取歌单", reason, symbol: "exclamationmark.circle"); Button("重试") { revision += 1 }
-            case .loaded(let songs):
-                let editable = page.owns(playlist)
-                page.detail(DesktopItem(playlist), kind: editable ? "歌单" : "只读歌单", songs: songs,
-                            empty: editable ? "在任意歌曲的更多选项里选择“加入歌单”。" : "这个歌单没有收录歌曲。",
-                            list: playlist, remove: editable ? remove : nil)
-                    .disabled(removing)
+            case .failed(let reason): page.failed("无法读取歌单", reason) { phase = .loading; attempt += 1 }
+            case .loaded(let songs): loaded(songs)
             }
-        }.task(id: Key(id: playlist.id, count: playlist.songCount, revision: revision)) {
-            phase = .loading
+        }.task(id: Key(id: playlist.id, changed: playlist.changed, count: playlist.songCount, attempt: attempt)) {
+            // The songs there are stay on the screen until the new ones are here.
             do {
                 let songs = try await extras.playlistSongs(playlist.id, store: page.store)
                 try Task.checkCancellation(); phase = .loaded(songs)
-            } catch { if !Task.isCancelled { phase = .failed(error.localizedDescription) } }
+            } catch { if !Task.isCancelled { phase = .failed(Notices.words(error)) } }
         }
     }
-    private func remove(_ index: Int) {
-        guard !removing else { return }; removing = true
-        Task {
-            await extras.removeFromPlaylist(playlist.id, at: index, store: page.store)
-            // Always reload, including on conflict; never delete from a stale local copy by ID.
-            phase = .loading; revision += 1; removing = false
+
+    @ViewBuilder private func loaded(_ songs: [Song]) -> some View {
+        let item = DesktopItem(playlist), editable = extras.canEdit(playlist)
+        page.hero(item, kind: playlist.isSmart ? "智能歌单" : playlist.readonly ? "歌单（只读）" : "歌单", songs: songs) { Text(verbatim: playlist.owner) }
+        page.actionRow(item, songs: songs)
+        if playlist.isSmart, extras.owns(playlist), let rules = actions.rulesPage(playlist) {
+            HStack(spacing: 8) {
+                Text("按规则自动选歌。").foregroundStyle(Brand.muted)
+                Button("在网页中修改规则") { openURL(rules) }.buttonStyle(.link)
+            }.font(.callout)
         }
+        if songs.isEmpty { page.empty("这个歌单还是空的", editable ? "在任意歌曲的“更多选项”中选择“加入歌单”。" : "", symbol: "music.note.list") }
+        else { page.trackList(songs, from: item.context, edit: editable ? .playlist(remove: { remove($0, songs) }, move: { move($0, $1, songs) }) : .none).disabled(changing) }
+    }
+
+    private func remove(_ index: Int, _ songs: [Song]) { change { await extras.remove(at: index, of: songs, from: playlist, store: page.store) } }
+    private func move(_ index: Int, _ target: Int, _ songs: [Song]) { change { await extras.move(from: index, to: target, of: songs, in: playlist, store: page.store) } }
+    /// Shown when the server did it; when it did not, read again: never changed from a copy that is behind.
+    private func change(_ work: @escaping @MainActor () async -> [Song]?) {
+        guard !changing else { return }
+        changing = true
+        Task {
+            if let songs = await work() { phase = .loaded(songs) } else { attempt += 1 }
+            changing = false
+        }
+    }
+}
+
+/// What can be done to a list of songs besides playing it.
+enum DesktopTrackEdit {
+    case none, liked
+    /// `move(from, before)`: places in the list, its count for the end.
+    case playlist(remove: (Int) -> Void, move: (Int, Int) -> Void)
+}
+
+/// A row on its way to another place of its own list.
+private struct TrackDragTicket: Codable, Transferable {
+    let list: UUID
+    let position: Int
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: UTType(exportedAs: "com.creeperux.sonus.track-row")).visibility(.ownProcess)
     }
 }
 
@@ -143,106 +229,161 @@ private struct DesktopTracks: View {
     let count: Int
     let compact, albumOrder, showAlbum, showLike: Bool
     let navigate: (DesktopRoute) -> Void
-    let create: (Song) -> Void
-    let remove: ((Int) -> Void)?
+    let edit: DesktopTrackEdit
     @EnvironmentObject private var extras: LibraryExtras
     @EnvironmentObject private var now: DesktopNowPlaying
+    @EnvironmentObject private var actions: DesktopActions
+    @Environment(\.revealRow) private var reveal
     @FocusState private var focused: Int?
     @ViewState private var hovered: Int?
+    @ViewState private var target: Int?
+    @ViewState private var list = UUID()
+    private var movable: Bool { if case .playlist = edit { return true } else { return false } }
 
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 0) {
             if !compact {
-                HStack(spacing: 7) {
-                    Text(albumOrder ? "#" : "").frame(width: albumOrder ? 29 : 36)
+                HStack(spacing: 10) {
+                    if movable { Color.clear.frame(width: 12, height: 1) }
+                    Text(albumOrder ? "#" : "").frame(width: albumOrder ? 29 : 40)
                     Text("标题").frame(maxWidth: .infinity, alignment: .leading)
-                    if showAlbum { Text("专辑").frame(maxWidth: 140, alignment: .leading) }
-                    if showLike { Color.clear.frame(width: 19, height: 1) }
-                    Text("时长").frame(minWidth: 37, alignment: .trailing); Color.clear.frame(width: 22, height: 1)
+                    if showAlbum { Text("专辑").frame(maxWidth: 200, alignment: .leading) }
+                    if showLike { Color.clear.frame(width: 28, height: 1) }
+                    Text("时长").frame(minWidth: 44, alignment: .trailing); Color.clear.frame(width: 28, height: 1)
                 }
-                    .font(.caption).foregroundStyle(Brand.muted).padding(.horizontal, 5).padding(.bottom, 7)
+                    .font(.system(size: 12)).foregroundStyle(Brand.muted).padding(.horizontal, 8).padding(.bottom, 7)
                 Divider()
             }
             // Position identifies a playlist entry; the same recording can occur more than once.
-            ForEach(0..<count, id: \.self) { position in
+            ForEach(0..<count, id: \.rowID) { position in
                 let song = songs[position]
                 if albumOrder, position == 0 ? (songs.last?.discNumber ?? 1) != (song.discNumber ?? 1) : (songs[position-1].discNumber ?? 1) != (song.discNumber ?? 1) {
-                    Label("碟 \(song.discNumber ?? 1)", systemImage: "opticaldisc").font(.headline).padding(.vertical, 10)
+                    Label("碟片 \(song.discNumber ?? 1)", systemImage: "opticaldisc").font(.headline).padding(.vertical, 10)
                 }
                 row(song, position)
             }
+            if case .playlist(_, let move) = edit, count > 1 {
+                Color.clear.frame(height: 16).modifier(TrackDrop(list: list, target: count, over: $target, move: move))
+            }
+        }
+        .task {
+            // Opened from what plays: that song in the middle, once (rule N5).
+            guard !compact, context.isSame(as: now.context), let id = now.songID, let position = songs.prefix(count).firstIndex(where: { $0.id == id }) else { return }
+            try? await Task.sleep(for: .milliseconds(50)) // (after the first layout)
+            reveal(position.rowID)
         }
         .accessibilityLabel("歌曲列表")
     }
-    private func row(_ song: Song, _ position: Int) -> some View {
-        let current = song.id == now.songID, playing = now.playing
-        return HStack(spacing: 7) {
+    @ViewBuilder private func row(_ song: Song, _ position: Int) -> some View {
+        if case .playlist(_, let move) = edit {
+            content(song, position).modifier(TrackDrop(list: list, target: position, over: $target, move: move))
+        } else { content(song, position) }
+    }
+    private func content(_ song: Song, _ position: Int) -> some View {
+        let current = song.id == now.songID, playing = now.playing, active = hovered == position || focused == position
+        return HStack(spacing: 10) {
+            if movable {
+                Image(systemName: "line.3.horizontal").font(.caption).foregroundStyle(Brand.muted).opacity(active ? 1 : 0)
+                    .frame(width: 12, height: 40).contentShape(Rectangle()).help("拖动以调整次序")
+                    .onDrag {
+                        let provider = NSItemProvider(); provider.register(TrackDragTicket(list: list, position: position)); return provider
+                    }.accessibilityHidden(true) // (Alt with the arrow keys does the same)
+            }
             Button { play(position) } label: {
                 ZStack {
                     if albumOrder {
-                        if current { Image(systemName: playing ? "speaker.wave.2.fill" : "pause.fill").foregroundStyle(Brand.accentText) }
-                        else { Text(verbatim: String(song.track ?? position + 1)).monospacedDigit().foregroundStyle(Brand.muted) }
-                    } else { CoverArt(store: store, song: song).frame(width: 36, height: 36) }
-                    if hovered == position || focused == position {
-                        Image(systemName: "play.fill").font(.caption.bold()).foregroundStyle(Brand.onPlayButton)
-                            .frame(width: 24, height: 24).background(Brand.playButton, in: Circle())
+                        if !active {
+                            if current { PlayingMark(playing: playing) }
+                            else { Text(verbatim: String(song.track ?? position + 1)).monospacedDigit().foregroundStyle(Brand.muted) }
+                        }
+                    } else { CoverArt(store: store, song: song).frame(width: 40, height: 40) }
+                    if active {
+                        Image(systemName: "play.fill").font(.caption.bold()).foregroundStyle(albumOrder ? Brand.text : Color.white)
+                            .frame(width: albumOrder ? 28 : 40, height: 40).background(albumOrder ? Color.clear : Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 4))
+                    } else if current && !albumOrder {
+                        PlayingMark(playing: playing).frame(width: 40, height: 40).background(Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 4))
                     }
-                }.frame(width: albumOrder ? 29 : 36, height: 36).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel(Text("播放 \(song.title)"))
+                }.frame(width: albumOrder ? 29 : 40, height: 40).contentShape(Rectangle())
+            }.buttonStyle(.plain).focusable(false).accessibilityHidden(true)
+            // One click chooses the row, two or Return play it (rule P1).
             Button { focused = position } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: song.title).font(.body.weight(.medium)).lineLimit(1).foregroundStyle(current ? Brand.accentText : Brand.text)
-                        if !song.artist.isEmpty { Text(verbatim: song.artist).font(.caption).foregroundStyle(Brand.muted).lineLimit(1) }
-                    }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: song.title).font(.system(size: 14, weight: .medium)).lineLimit(1).foregroundStyle(current ? Brand.accentText : Brand.text)
+                    if !song.artist.isEmpty { Text(verbatim: song.artist).font(.system(size: 13)).foregroundStyle(Brand.muted).lineLimit(1) }
+                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain).focused($focused, equals: position)
                 .simultaneousGesture(TapGesture(count: 2).onEnded { play(position) })
-                .onKeyPress(.space) {
-                    guard store.current != nil else { return .ignored }; store.toggle(); return .handled
-                }
                 .onKeyPress(.return) { play(position); return .handled }
-                .onKeyPress(.downArrow) { focused = min(count - 1, position + 1); return .handled }
-                .onKeyPress(.upArrow) { focused = max(0, position - 1); return .handled }
-                .accessibilityLabel(Text("\(song.title)，\(song.artist)"))
+                .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+                    let step = press.key == .downArrow ? 1 : -1
+                    // Alt moves the song itself (rules Q2 and L5).
+                    if press.modifiers.contains(.option) {
+                        guard case .playlist(_, let move) = edit, (0..<count).contains(position + step) else { return .ignored }
+                        move(position, step > 0 ? position + 2 : position - 1); focused = position + step
+                    } else { focused = min(count - 1, max(0, position + step)) }
+                    return .handled
+                }
+                .accessibilityLabel(Text(verbatim: "\(song.title)，\(song.artist)"))
                 .accessibilityHint("双击或按回车播放")
                 .accessibilityAction { play(position) }
                 .accessibilityValue(Text(current ? (playing ? "正在播放" : "已暂停") : ""))
             if showAlbum {
-                Button(song.album.isEmpty ? "未知专辑" : song.album) { navigate(.album(song.desktopAlbumID)) }.lineLimit(1).buttonStyle(.plain)
-                    .foregroundStyle(Brand.muted).frame(maxWidth: 140, alignment: .leading)
+                Button(song.album.isEmpty ? "未知专辑" : song.album) { navigate(.album(song.albumKey)) }.lineLimit(1).buttonStyle(.plain)
+                    .font(.system(size: 13)).foregroundStyle(Brand.muted).frame(maxWidth: 200, alignment: .leading)
             }
             if showLike {
-                Button { Task { await extras.toggleLike(song, store: store) } } label: {
-                    Image(systemName: extras.liked.contains(song.id) ? "heart.fill" : "heart")
-                        .foregroundStyle(extras.liked.contains(song.id) ? Brand.accentText : Brand.muted)
-                }.buttonStyle(.plain).accessibilityLabel(Text(likeLabel(song))).help(likeLabel(song))
+                let liked = extras.liked.contains(song.id)
+                Button { actions.toggleLike(song) } label: {
+                    Image(systemName: liked ? "heart.fill" : "heart").foregroundStyle(liked ? Brand.accentText : Brand.muted).frame(width: 28, height: 28).contentShape(Rectangle())
+                }.buttonStyle(.plain).opacity(liked || active ? 1 : 0).accessibilityLabel("喜欢").accessibilityValue(liked ? "开" : "关").help(liked ? "取消喜欢" : "喜欢")
             }
-            Text(verbatim: song.duration > 0 ? playbackTime(song.duration) : "–:––").font(.callout).monospacedDigit().foregroundStyle(Brand.muted)
-            Menu { menu(song, position) } label: { Image(systemName: "ellipsis").frame(width: 22, height: 23) }
-                .fixedSize().menuStyle(.borderlessButton).menuIndicator(.hidden)
-                .accessibilityLabel(Text("\(song.title)的更多选项")).help("更多选项")
-        }.padding(.horizontal, 5).padding(.vertical, compact ? 4 : 6)
-            .background((current || focused == position) ? Brand.raised : Color.clear, in: RoundedRectangle(cornerRadius: 5))
+            Text(verbatim: song.duration > 0 ? playbackTime(song.duration) : "–:––").font(.system(size: 12)).monospacedDigit().foregroundStyle(Brand.muted).frame(minWidth: 44, alignment: .trailing)
+            Menu { menu(song, position) } label: { Image(systemName: "ellipsis").frame(width: 28, height: 28) }
+                .fixedSize().menuStyle(.borderlessButton).menuIndicator(.hidden).opacity(active ? 1 : 0.01)
+                .accessibilityLabel(Text("\(song.title) 的更多选项")).help("更多选项")
+        }.padding(.horizontal, 8).frame(height: compact ? 50 : 54)
+            .background(focused == position ? Brand.raised : hovered == position ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6))
             .onHover { inside in if inside { hovered = position } else if hovered == position { hovered = nil } }
             .contextMenu { menu(song, position) }
     }
-    private func likeLabel(_ song: Song) -> String { extras.liked.contains(song.id) ? "取消喜欢" : "喜欢" }
     /// This list as it is on the screen, from this very copy of the song (rules P2 and P3).
     private func play(_ position: Int) { store.play(songs, from: context, at: position) }
-    @ViewBuilder private func menu(_ song: Song, _ position: Int) -> some View {
-        Button("播放") { play(position) }
-        Button("下一首播放") { store.enqueue([song], next: true) }
-        Button("加入播放队列") { store.enqueue(song) }
-        Button(likeLabel(song)) { Task { await extras.toggleLike(song, store: store) } }
-        Menu("加入歌单") {
-            let lists = extras.playlists.filter { !$0.readonly && !$0.owner.isEmpty && $0.owner == store.libraryAPI?.login.user }
-            ForEach(lists) { list in Button(list.name) { Task { await extras.addToPlaylist(list.id, song: song, store: store) } } }
-            if !lists.isEmpty { Divider() }
-            Button("新建歌单…") { create(song) }
+    private func menu(_ song: Song, _ position: Int) -> some View {
+        let place: DesktopSongMenu.Place
+        switch edit {
+        case .none: place = .list
+        case .liked: place = .liked
+        case .playlist(let remove, _): place = .playlist(remove: { remove(position) })
         }
-        Divider()
-        Button("查看艺人") { navigate(.artist(song.desktopArtistID)) }
-        Button("查看专辑") { navigate(.album(song.desktopAlbumID)) }
-        if let remove { Divider(); Button("从歌单移除", role: .destructive) { remove(position) } }
+        return DesktopSongMenu(song: song, place: place)
+    }
+}
+
+/// A line shows where the row would go.
+private struct TrackDrop: ViewModifier {
+    let list: UUID
+    let target: Int
+    @Binding var over: Int?
+    let move: (Int, Int) -> Void
+    func body(content: Content) -> some View {
+        content.contentShape(Rectangle())
+            .overlay(alignment: .top) { if over == target { Rectangle().fill(Brand.accentText).frame(height: 2).allowsHitTesting(false) } }
+            .dropDestination(for: TrackDragTicket.self) { tickets, _ in
+                over = nil
+                guard let ticket = tickets.first, tickets.count == 1, ticket.list == list, ticket.position != target, ticket.position + 1 != target else { return false }
+                move(ticket.position, target); return true
+            } isTargeted: { inside in if inside { over = target } else if over == target { over = nil } }
+    }
+}
+
+/// Three bars that move while the song plays. They stand still when the system asks for less motion (rule V5).
+struct PlayingMark: View {
+    let playing: Bool
+    @Environment(\.accessibilityReduceMotion) private var still
+    var body: some View {
+        Image(systemName: playing ? "waveform" : "pause.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(Brand.gold)
+            .symbolEffect(.variableColor.iterative, options: .repeating, isActive: playing && !still)
+            .accessibilityHidden(true)
     }
 }
 #endif

@@ -66,6 +66,23 @@ extension MusicStore {
              at: songs.firstIndex { $0.id == song.id })
     }
 
+    /// A radio from a song (rule L7): the song, then up to 50 like it; from a server that knows none, others of its artist
+    /// and its genre at random.
+    public func startRadio(from song: Song) {
+        guard let api else { return }
+        Task {
+            do {
+                var others = try await api.similar(to: song.id).filter { $0.id != song.id }
+                if others.isEmpty {
+                    let genre = song.genre ?? ""
+                    others = songs.filter { $0.id != song.id && ($0.artistKey == song.artistKey || (!genre.isEmpty && $0.genre == genre)) }.shuffled()
+                }
+                guard !others.isEmpty else { notices.say("没有找到相似的歌曲。"); return }
+                play([song] + others.prefix(50), from: PlaybackContext(kind: "radio", id: song.id, label: "\(song.title) 电台"), at: 0)
+            } catch { notices.say(error) }
+        }
+    }
+
     /// What keeps songs together when shuffling by album or by folder.
     private func group(for mode: PlaybackOrder) -> LocalQueue.Group {
         { [byID] id in

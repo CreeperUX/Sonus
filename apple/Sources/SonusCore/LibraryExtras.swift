@@ -6,13 +6,18 @@ public struct LibraryPlaylist: Decodable, Hashable, Identifiable, Sendable {
     public let songCount: Int
     public let readonly: Bool
     public let coverArt: String?
+    /// When it last changed, as the server says it.
+    public let changed: String?
+    /// Filled by rules (rule L9): its songs are good for a while.
+    public let isSmart: Bool
 
-    public init(id: String, name: String, owner: String, songCount: Int, coverArt: String? = nil, readonly: Bool = false) {
-        self.readonly = readonly
+    public init(id: String, name: String, owner: String, songCount: Int, coverArt: String? = nil, readonly: Bool = false,
+                changed: String? = nil, isSmart: Bool = false) {
+        self.readonly = readonly; self.changed = changed; self.isSmart = isSmart
         self.id = id; self.name = name; self.owner = owner; self.songCount = songCount; self.coverArt = coverArt
     }
 
-    private enum CodingKeys: String, CodingKey { case id, name, owner, songCount, coverArt, readonly }
+    private enum CodingKeys: String, CodingKey { case id, name, owner, songCount, coverArt, readonly, changed, validUntil }
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         id = try fields.decode(String.self, forKey: .id)
@@ -21,6 +26,33 @@ public struct LibraryPlaylist: Decodable, Hashable, Identifiable, Sendable {
         readonly = try fields.decodeIfPresent(Bool.self, forKey: .readonly) ?? false
         songCount = try fields.decodeIfPresent(Int.self, forKey: .songCount) ?? 0
         coverArt = try fields.decodeIfPresent(String.self, forKey: .coverArt)
+        changed = try? fields.decodeIfPresent(String.self, forKey: .changed)
+        isSmart = ((try? fields.decodeIfPresent(String.self, forKey: .validUntil)) ?? nil)?.isEmpty == false
+    }
+}
+
+/// What the server found, in its order.
+public struct LibrarySearch: Equatable, Sendable {
+    public let songs: [Song]
+    /// Ids.
+    public let albums, artists: [String]
+}
+
+public struct ArtistBiography: Equatable, Sendable {
+    public let text: String
+    /// Where the rest of it is.
+    public let link: URL?
+
+    /// Nil when there is nothing to read.
+    init?(markup: String, link: String?) {
+        var text = markup
+        for (pattern, by) in [(#"(?s)<a\b[^>]*>.*?</a>\.?"#, ""), (#"<[^>]+>"#, ""), ("&quot;", "\""), ("&#39;", "'"), ("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")] {
+            text = text.replacingOccurrences(of: pattern, with: by, options: [.regularExpression, .caseInsensitive])
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        self.text = text
+        self.link = link.flatMap { URL(string: $0) }.flatMap { ["http", "https"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil }
     }
 }
 
@@ -74,16 +106,19 @@ struct StructuredLyrics: Decodable {
     @Published public private(set) var playlists: [LibraryPlaylist] = []
     /// The liked songs, as the store has them (Likes.swift).
     @Published public private(set) var liked: Set<String> = []
+    @Published private var smartPlaylists = false
 
     private weak var store: MusicStore?
     private var loginChanges: AnyCancellable?, likeChanges: AnyCancellable?
     private var sessionID: UUID?
-    private var tail: Task<Bool, Never>?, jobs: [UUID: Task<Bool, Never>] = [:]
+    private var tail: Task<Void, Never>?
+    /// What is under way or waits → how to call it off.
+    private var jobs: [UUID: () -> Void] = [:]
 
     public init() {}
 
     private func reset() {
-        for job in jobs.values { job.cancel() }; jobs.removeAll(); tail = nil
+        for cancel in jobs.values { cancel() }; jobs.removeAll(); tail = nil
         sessionID = nil; playlists = []
     }
 
@@ -115,30 +150,34 @@ struct StructuredLyrics: Decodable {
     }
 
     // Serialize writes and refreshes in initiation order: a slow pre-write refresh must not overwrite a newer successful edit.
-    /// True: it was done. What went wrong is said here, unless nobody asked for it.
-    @discardableResult private func perform(_ store: MusicStore, quietly: Bool = false,
-                                            _ action: @escaping @MainActor (SubsonicAPI) async throws -> Void) async -> Bool {
-        guard !Task.isCancelled, let api = bind(store) else { return false }
+    /// Nil: it was not done. What went wrong is said here, unless nobody asked for it.
+    @discardableResult private func perform<T: Sendable>(_ store: MusicStore, quietly: Bool = false,
+                                                         _ action: @escaping @MainActor (SubsonicAPI) async throws -> T) async -> T? {
+        guard !Task.isCancelled, let api = bind(store) else { return nil }
         let prior = tail, id = UUID()
-        let task = Task { () -> Bool in
-            _ = await prior?.value
+        let task = Task { () -> T? in
+            await prior?.value
             defer {
                 jobs[id] = nil
                 if jobs.isEmpty { tail = nil }
             }
             do {
-                try check(api); try await action(api); return true
+                try check(api)
+                return try await action(api)
             } catch {
                 if !quietly, (try? check(api)) != nil { store.notices.say(error) }
-                return false
+                return nil
             }
         }
-        tail = task; jobs[id] = task
+        tail = Task { _ = await task.value }; jobs[id] = { task.cancel() }
         return await task.value
     }
 
     private func loadPlaylists(_ api: SubsonicAPI) async throws {
-        let lists = try await api.playlists(); try check(api); playlists = lists
+        let lists = try await api.playlists(); try check(api)
+        if playlists != lists { playlists = lists }
+        let smart = try await api.hasSmartPlaylists(); try check(api)
+        if smartPlaylists != smart { smartPlaylists = smart }
     }
 
     /// The playlists, and what the user liked and played on other devices.
@@ -169,32 +208,131 @@ struct StructuredLyrics: Decodable {
         try await read(store) { try await $0.lyrics(for: song) }
     }
 
-    private func editPlaylist(_ method: SubsonicAPI.LibraryWrite, _ params: [(String, String)], store: MusicStore) async {
+    public func search(_ query: String, store: MusicStore) async throws -> LibrarySearch {
+        let found = try await read(store) { try await $0.search(query) }
+        store.learn(found.songs)
+        return found
+    }
+    public func biography(of artistID: String, store: MusicStore) async throws -> ArtistBiography? {
+        try await read(store) { try await $0.biography(of: artistID) }
+    }
+
+    // MARK: Playlists
+
+    /// Whether the user may change it here. A smart playlist's songs are its rules', but its name is the user's.
+    public func owns(_ list: LibraryPlaylist) -> Bool { !list.owner.isEmpty && list.owner == store?.libraryAPI?.login.user }
+    public func canEdit(_ list: LibraryPlaylist) -> Bool { owns(list) && !list.readonly && !list.isSmart }
+    /// Those a song can be added to.
+    public var editable: [LibraryPlaylist] { playlists.filter(canEdit) }
+    public static let longestName = 80
+
+    /// The server's web page, where smart playlists are made and changed (rule L9); nil: this server has no such page.
+    public func smartPlaylistPage(_ list: LibraryPlaylist? = nil, store: MusicStore) -> URL? {
+        guard smartPlaylists, let base = store.libraryAPI?.login.baseURL else { return nil }
+        let id = (list?.id ?? "new").addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "new"
+        return URL(string: base.absoluteString + "/#/smart/" + id)
+    }
+
+    /// A new playlist, named by its number and to be renamed (rule L5), with these songs in it. Nil: it was not made.
+    public func createPlaylist(with songs: [Song] = [], store: MusicStore) async -> LibraryPlaylist? {
+        await createPlaylist(name: "我的歌单 #\(playlists.filter(owns).count + 1)", with: songs, store: store)
+    }
+    @discardableResult public func createPlaylist(name: String, with songs: [Song] = [], store: MusicStore) async -> LibraryPlaylist? {
+        let name = Self.cut(name)
+        guard !name.isEmpty else { return nil }
+        let made = await perform(store) { api -> LibraryPlaylist? in
+            let before = Set(self.playlists.map(\.id))
+            let id = try await api.write(.createPlaylist, [("name", name)] + songs.map { ("songId", $0.id) }); try self.check(api)
+            try await self.loadPlaylists(api)
+            // (An older server answers without the playlist.)
+            return self.playlists.first { id == nil ? $0.name == name && !before.contains($0.id) : $0.id == id }
+        }
+        return made ?? nil
+    }
+    private static func cut(_ name: String) -> String { String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(longestName)) }
+
+    /// Adds songs. Those the playlist holds already are not added again unasked: that is said, and offered (rule D4).
+    public func add(_ songs: [Song], to list: LibraryPlaylist, store: MusicStore) async {
         await perform(store) { api in
-            try await api.write(method, params); try self.check(api); try await self.loadPlaylists(api)
+            let held = Set(try await api.playlistSongs(list.id).map(\.id)); try self.check(api)
+            var seen = Set<String>()
+            let ids = songs.map(\.id).filter { seen.insert($0).inserted }
+            let fresh = ids.filter { !held.contains($0) }, again = ids.filter(held.contains)
+            if !fresh.isEmpty { try await self.append(fresh, to: list, api) }
+            if again.isEmpty { store.notices.say("已将 \(fresh.count) 首加入“\(list.name)”", .done); return }
+            let there = again.count > 1 ? "这 \(again.count) 首已经在“\(list.name)”里了" : "已经在“\(list.name)”里了"
+            let text = fresh.isEmpty ? there : "已将 \(fresh.count) 首加入“\(list.name)”，另外 \(again.count) 首已经在里面"
+            store.notices.say(text, action: "仍要添加") { [weak self, weak store] in
+                guard let self, let store else { return }
+                Task {
+                    await self.perform(store) { api in
+                        try await self.append(again, to: list, api)
+                        store.notices.say("已将 \(again.count) 首加入“\(list.name)”", .done)
+                    }
+                }
+            }
         }
     }
-    public func createPlaylist(name: String, song: Song? = nil, store: MusicStore) async {
-        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
-        var fields = [("name", name)]
-        if let song { fields.append(("songId", song.id)) }
-        await editPlaylist(.createPlaylist, fields, store: store)
+    private func append(_ ids: [String], to list: LibraryPlaylist, _ api: SubsonicAPI) async throws {
+        try await api.write(.updatePlaylist, [("playlistId", list.id)] + ids.map { ("songIdToAdd", $0) }); try check(api)
+        try await loadPlaylists(api)
     }
-    public func addToPlaylist(_ id: String, song: Song, store: MusicStore) async {
-        await editPlaylist(.updatePlaylist, [("playlistId", id), ("songIdToAdd", song.id)], store: store)
-    }
+
     public func renamePlaylist(_ id: String, name: String, store: MusicStore) async {
-        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = Self.cut(name)
         guard !name.isEmpty else { return }
-        await editPlaylist(.updatePlaylist, [("playlistId", id), ("name", name)], store: store)
+        await perform(store) { api in
+            try await api.write(.updatePlaylist, [("playlistId", id), ("name", name)]); try self.check(api)
+            try await self.loadPlaylists(api)
+        }
     }
-    /// Original zero-based entry index, not song ID: a playlist may contain the same recording twice.
-    public func removeFromPlaylist(_ id: String, at index: Int, store: MusicStore) async {
-        guard index >= 0 else { return }
-        await editPlaylist(.updatePlaylist, [("playlistId", id), ("songIndexToRemove", String(index))], store: store)
+
+    /// Takes out the song at a place of the list as it is on the screen: that very copy of it (rule D4), and it can be put
+    /// back. Answers the songs there are now; nil: nothing was done, and the page is behind.
+    @discardableResult public func remove(at index: Int, of shown: [Song], from list: LibraryPlaylist, store: MusicStore) async -> [Song]? {
+        guard shown.indices.contains(index) else { return nil }
+        var rest = shown; rest.remove(at: index)
+        let done = await rewrite(list, from: shown, store: store) { api in
+            try await api.write(.updatePlaylist, [("playlistId", list.id), ("songIndexToRemove", String(index))])
+        }
+        guard done else { return nil }
+        store.notices.say("已移除 1 首", action: "撤销") { [weak self, weak store] in
+            guard let self, let store else { return }
+            Task { await self.rewrite(list, from: rest, to: shown, store: store) }
+        }
+        return rest
     }
-    public func deletePlaylist(_ id: String, store: MusicStore) async {
-        await editPlaylist(.deletePlaylist, [("id", id)], store: store)
+    /// Moves the song at `index` before the one at `target` (the count: to the end), as the list is on the screen.
+    public func move(from index: Int, to target: Int, of shown: [Song], in list: LibraryPlaylist, store: MusicStore) async -> [Song]? {
+        guard shown.indices.contains(index), (0...shown.count).contains(target), target != index, target != index + 1 else { return nil }
+        var moved = shown
+        let song = moved.remove(at: index)
+        moved.insert(song, at: target > index ? target - 1 : target)
+        return await rewrite(list, from: shown, to: moved, store: store) ? moved : nil
+    }
+    @discardableResult private func rewrite(_ list: LibraryPlaylist, from shown: [Song], to songs: [Song], store: MusicStore) async -> Bool {
+        await rewrite(list, from: shown, store: store) { api in
+            try await api.write(.createPlaylist, [("playlistId", list.id)] + songs.map { ("songId", $0.id) })
+        }
+    }
+    /// Places are those of the list as it was shown: when it is another one by now, nothing is changed.
+    private func rewrite(_ list: LibraryPlaylist, from shown: [Song], store: MusicStore, by change: @escaping @MainActor (SubsonicAPI) async throws -> Void) async -> Bool {
+        let done: Void? = await perform(store) { api in
+            let now = try await api.playlistSongs(list.id); try self.check(api)
+            guard now.map(\.id) == shown.map(\.id) else {
+                try await self.loadPlaylists(api)
+                throw ConnectFailure(code: "changed", message: "“\(list.name)”刚在别处改过，请再试一次。")
+            }
+            try await change(api); try self.check(api)
+            try await self.loadPlaylists(api)
+        }
+        return done != nil
+    }
+
+    @discardableResult public func deletePlaylist(_ id: String, store: MusicStore) async -> Bool {
+        let done: Void? = await perform(store) { api in
+            try await api.write(.deletePlaylist, [("id", id)]); try self.check(api); try await self.loadPlaylists(api)
+        }
+        return done != nil
     }
 }

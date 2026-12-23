@@ -322,6 +322,29 @@ public struct SubsonicAPI: Sendable {
         _ = try await call("scrobble", [("id", id), ("submission", String(submission))] + time, form: form)
     }
 
+    /// The server's search (rule L3), in its order: songs whole, albums and artists by id.
+    public func search(_ query: String) async throws -> LibrarySearch {
+        let found = try await call("search3", [("query", query), ("songCount", "200"), ("albumCount", "60"), ("artistCount", "30")]).searchResult3
+        return LibrarySearch(songs: found?.song ?? [], albums: found?.album?.map(\.id) ?? [], artists: found?.artist?.map(\.id) ?? [])
+    }
+
+    /// Songs like this one, as the server knows them; none when it does not.
+    func similar(to id: String) async throws -> [Song] {
+        do { return try await call("getSimilarSongs2", [("id", id), ("count", "50")]).similarSongs2?.song ?? [] }
+        catch APIError.subsonic, APIError.http(404), APIError.http(501) { return [] }
+    }
+
+    /// What is written about an artist, without the markup; nil when nothing is.
+    func biography(of artistID: String) async throws -> ArtistBiography? {
+        do {
+            let info = try await call("getArtistInfo2", [("id", artistID)]).artistInfo2
+            return ArtistBiography(markup: info?.biography ?? "", link: info?.lastFmUrl)
+        } catch APIError.subsonic, APIError.http(404), APIError.http(501) { return nil }
+    }
+
+    /// Whether smart playlists can be made and changed on the server's web page.
+    func hasSmartPlaylists() async throws -> Bool { try await extensions().contains { $0.name == "sonusSmartPlaylists" } }
+
     func playlists() async throws -> [LibraryPlaylist] { try await call("getPlaylists").playlists?.playlist ?? [] }
     /// The liked songs, and since when.
     func likes() async throws -> [String: String] {
@@ -334,10 +357,11 @@ public struct SubsonicAPI: Sendable {
     }
 
     enum LibraryWrite: String { case star, unstar, createPlaylist, updatePlaylist, deletePlaylist }
-    func write(_ method: LibraryWrite, _ params: [(String, String)]) async throws {
+    /// Answers the id of a new playlist, where the server says it.
+    @discardableResult func write(_ method: LibraryWrite, _ params: [(String, String)]) async throws -> String? {
         let form = try await extensions().contains { $0.name == "formPost" }
         try Task.checkCancellation()
-        _ = try await call(method.rawValue, params, form: form)
+        return try await call(method.rawValue, params, form: form).playlist?.id
     }
 
     func lyrics(for song: Song) async throws -> [LibraryLyric] {

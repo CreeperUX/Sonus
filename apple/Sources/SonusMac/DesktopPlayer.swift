@@ -4,7 +4,7 @@ import SonusCore
 
 enum DesktopRoute: Hashable {
     case home, search(String), songs, albums, artists, playlists, liked
-    case album(AlbumGroup.ID), artist(String), playlist(String), settings
+    case album(AlbumGroup.ID), artist(String), playlist(String), genre(String), lyrics, settings
 
     var searchTerm: String? {
         if case let .search(term) = self { return term }
@@ -17,6 +17,7 @@ struct DesktopPlayer: View {
     @StateObject private var covers = CoverCache()
     @StateObject private var extras = LibraryExtras()
     @StateObject private var now = DesktopNowPlaying()
+    @StateObject private var actions = DesktopActions()
     // Subscribe only to shell inputs. Playback position changes twice a second and
     // must not invalidate the content tree, especially while showing search results.
     @ViewState private var songs: [Song] = []
@@ -44,41 +45,43 @@ struct DesktopPlayer: View {
                                    navigate: navigate, focusSearch: focusSearch) {
                     if docked { inspectorOpen.toggle() } else { inspectorPopover.toggle() }
                 } panel: {
-                    PlaybackInspector(store: store, page: $page)
+                    PlaybackInspector(store: store, page: $page, index: catalog.index)
                         .frame(width: 340, height: min(560, max(260, geometry.size.height - 96)))
                 }
                 HStack(spacing: 8) {
-                    DesktopShellLibrary(store: store, catalog: catalog, route: history.route, rail: rail,
-                                        navigate: navigate) {
+                    DesktopShellLibrary(store: store, catalog: catalog, route: history.route, rail: rail) {
                         if narrow { narrowLibraryOpen.toggle() } else { libraryCollapsed.toggle() }
                     }
                     .frame(width: rail ? 80 : 300).shellPanel()
-                    VStack(spacing: 0) {
-                        if history.route == .settings {
-                            DesktopSettings(store: store)
-                        } else {
-                            DesktopContent(store: store, index: catalog.index, route: history.route, navigate: navigate)
+                    Group {
+                        switch history.route {
+                        case .settings: DesktopSettings(store: store)
+                        case .lyrics: LyricsPage(store: store)
+                        default: DesktopContent(store: store, index: catalog.index, route: history.route, navigate: navigate)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).shellPanel()
                     if docked && inspectorOpen {
-                        PlaybackInspector(store: store, page: $page).frame(width: 340).shellPanel()
+                        PlaybackInspector(store: store, page: $page, index: catalog.index).frame(width: 340).shellPanel()
                     }
                 }
                 .padding(.horizontal, 8)
                 .overlay(alignment: .bottom) { NoticesView(notices: store.notices) }
                 RemotePlaybackBanner(store: store) { show(.devices, docked: docked) }
-                TransportBar(store: store, showDevices: { show(.devices, docked: docked) },
-                             showQueue: { show(.queue, docked: docked) }, showNow: { show(.now, docked: docked) })
+                TransportBar(store: store, lyricsShown: history.route == .lyrics, toggleLyrics: toggleLyrics) { show($0, docked: docked) }
             }
             .onChange(of: docked) { _, _ in inspectorPopover = false }
             .onChange(of: narrow) { _, _ in narrowLibraryOpen = false }
         }
         .frame(minWidth: 640)
         .background(Brand.window).foregroundStyle(Brand.text).tint(Brand.accentText)
-        .environmentObject(covers).environmentObject(extras).environmentObject(now)
+        .modifier(DesktopDialogs(actions: actions, route: history.route))
+        .environmentObject(covers).environmentObject(extras).environmentObject(now).environmentObject(actions)
         .background { shortcuts }
-        .onAppear { query = history.route.searchTerm ?? ""; now.watch(store) }
+        .onAppear {
+            query = history.route.searchTerm ?? ""; now.watch(store)
+            actions.attach(store, extras) { navigate($0) }
+        }
         .onChange(of: scenePhase) { old, new in
             if old == .active { lastActive = Date() }
             // Back in front after a minute (rule L1): what changed elsewhere, without reading the whole library for it.
@@ -94,7 +97,7 @@ struct DesktopPlayer: View {
         .task(id: query) { [query] in
             let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard history.route.searchTerm != nil, history.route.searchTerm != term else { return }
-            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             guard history.route.searchTerm != nil else { return }
             history.visit(.search(term))
         }
@@ -113,8 +116,14 @@ struct DesktopPlayer: View {
     }
 
     private func navigate(_ destination: DesktopRoute) {
+        inspectorPopover = false
         history.visit(destination)
         syncNavigation()
+    }
+
+    /// The bar's button opens the page and goes back from it.
+    private func toggleLyrics() {
+        if history.route == .lyrics && history.canGoBack { history.back(); syncNavigation() } else { navigate(.lyrics) }
     }
 
     private func syncNavigation() {
@@ -128,6 +137,7 @@ struct DesktopPlayer: View {
         if docked { inspectorOpen = true } else { inspectorPopover = true }
     }
 
+    /// ⌘R: the whole library is read again.
     private func refresh() {
         Task { await store.refreshLibrary(); await extras.refresh(store: store) }
     }
@@ -164,6 +174,9 @@ struct DesktopShellHistory {
         if let flag = args.firstIndex(of: "--sonus-page"), let page = args.dropFirst(flag + 1).first {
             if page == "albums" { visit(.albums) }
             if page == "settings" { visit(.settings) }
+            if page == "lyrics" { visit(.lyrics) }
+            if page.hasPrefix("artist:"), page.count > 7 { visit(.artist(String(page.dropFirst(7)))) }
+            if page.hasPrefix("playlist:"), page.count > 9 { visit(.playlist(String(page.dropFirst(9)))) }
             if page.hasPrefix("search:") { visit(.search(String(page.dropFirst(7)))) }
             if page.hasPrefix("album:"), page.count > 6 { visit(.album(.server(String(page.dropFirst(6))))) }
         }

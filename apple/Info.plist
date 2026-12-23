@@ -10,6 +10,9 @@
     <key>UTExportedTypeDeclarations</key><array><dict>
         <key>UTTypeIdentifier</key><string>com.creeperux.sonus.queue-row</string>
         <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+    </dict><dict>
+        <key>UTTypeIdentifier</key><string>com.creeperux.sonus.track-row</string>
+        <key>UTTypeConformsTo</key><array><string>public.data</string></array>
     </dict></array>
     <key>CFBundleShortVersionString</key><string>0.2.1</string>
     <key>CFBundleVersion</key><string>4</string>

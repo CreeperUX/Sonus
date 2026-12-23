@@ -22,7 +22,7 @@ struct DesktopShellTopBar<Panel: View>: View {
             Button { navigate(.home) } label: {
                 HStack(spacing: 9) {
                     SonusMark().frame(width: 28, height: 28)
-                    Text(verbatim: "Sonus").font(.system(size: 23, weight: .bold, design: .rounded))
+                    Text(verbatim: "Sonus").font(Brand.title(22))
                 }
             }
             .accessibilityLabel("Sonus 首页").frame(width: wing, alignment: .leading)
@@ -36,15 +36,18 @@ struct DesktopShellTopBar<Panel: View>: View {
                 .help("首页").accessibilityLabel("首页").keyboardShortcut("1", modifiers: .command)
                 HStack(spacing: 9) {
                     Button(action: focusSearch) { Image(systemName: "magnifyingglass").font(.system(size: 17)) }
-                        .accessibilityLabel("全局搜索").help("搜索（⌘F）").keyboardShortcut("f", modifiers: .command)
-                    TextField("搜索歌曲、艺人或专辑", text: $query)
+                        .accessibilityLabel("搜索").help("搜索（⌘K）").keyboardShortcut("f", modifiers: .command)
+                    TextField("想听什么？", text: $query)
                         .textFieldStyle(.plain).focused(searching).font(.system(size: 14))
-                        .accessibilityLabel("搜索歌曲、艺人或专辑")
+                        .accessibilityLabel("搜索")
                         .simultaneousGesture(TapGesture().onEnded { focusSearch() })
                     if !query.isEmpty {
                         Button { query = ""; focusSearch() } label: { Image(systemName: "xmark.circle.fill") }
                             .accessibilityLabel("清除搜索").help("清除搜索")
                     }
+                    Divider().frame(height: 22)
+                    Button { navigate(.search("")) } label: { Image(systemName: "square.grid.2x2").font(.system(size: 15)).frame(width: 28, height: 28) }
+                        .accessibilityLabel("浏览全部").help("浏览全部")
                 }
                 .padding(.horizontal, 14).frame(height: 44).background(Brand.raised, in: Capsule())
                 .overlay { Capsule().strokeBorder(searching.wrappedValue ? Brand.accentText : .clear, lineWidth: 2).allowsHitTesting(false) }
@@ -57,8 +60,8 @@ struct DesktopShellTopBar<Panel: View>: View {
                     icon("gearshape", selected: route == .settings)
                 }.help("设置").accessibilityLabel("设置").keyboardShortcut(",", modifiers: .command)
                 Button(action: togglePanel) { icon("sidebar.right", selected: panelOpen) }
-                    .accessibilityLabel(panelOpen ? "关闭播放面板" : "打开播放面板")
-                    .help(panelOpen ? "关闭播放面板" : "打开播放面板")
+                    .accessibilityLabel("显示或隐藏正在播放").accessibilityValue(panelOpen ? "开" : "关")
+                    .help("显示或隐藏正在播放")
                     .popover(isPresented: $presentingPanel, arrowEdge: .bottom, content: panel)
             }
             .frame(width: wing, alignment: .trailing)
@@ -87,19 +90,21 @@ private struct UpdateIndicator: View {
     }
 }
 
+/// Whether the server is there. Lost, the words are a button that tries again now (rule W2).
 private struct DesktopShellConnection: View {
     @ObservedObject var store: MusicStore
     let compact: Bool
 
     var body: some View {
-        let online = store.supportsConnect ? store.connected : store.signedIn
-        let status = store.supportsConnect ? (online ? "Connect 已连接" : "Connect 未连接") : (online ? "已登录" : "未登录")
-        HStack(spacing: 6) {
-            Circle().fill(online ? Brand.accentText : Brand.muted).frame(width: 8, height: 8)
-            if !compact { Text(verbatim: status).font(.caption).lineLimit(1) }
-        }
+        let lost = store.supportsConnect && !store.connected, status = lost ? "未连接到服务器" : "已连接"
+        Button { store.reconnect() } label: {
+            HStack(spacing: 6) {
+                Circle().fill(lost ? Brand.bad : Brand.good).frame(width: 8, height: 8)
+                if !compact { Text(verbatim: status).font(.system(size: 12)).lineLimit(1) }
+            }.frame(minHeight: 28).contentShape(Rectangle())
+        }.disabled(!lost)
         .foregroundStyle(Brand.muted).padding(.trailing, 6)
-        .accessibilityElement(children: .ignore).accessibilityLabel(status).help(status)
+        .accessibilityLabel(status).help(lost ? "未连接到服务器。点一下重新连接" : status)
     }
 }
 #endif

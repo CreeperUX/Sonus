@@ -53,7 +53,8 @@ struct ConnectVectorsTests {
                     if let resume, let state = client.model.state { going = (state, resume["playing"] as? Bool ?? false, (resume["positionMs"] as? Double ?? 0) / 1000) }
                     let ours = ConnectMessage.hello(deviceID: id, name: name, kind: text(message["kind"]) ?? "other", client: text(message["client"]) ?? "",
                                                     volume: message["volume"] as? Double ?? 1, muted: message["muted"] as? Bool ?? false, resume: going)
-                    #expect(same(ours.filter { message[$0.key] != nil && $0.key != "resume" }, message.filter { $0.key != "resume" }), place)
+                    // (This client can always play; the vectors have a device that only controls the others.)
+                    #expect(same(ours.filter { message[$0.key] != nil && !["resume", "canPlay"].contains($0.key) }, message.filter { !["resume", "canPlay"].contains($0.key) }), place)
                     if let resume, let sent = ours["resume"] as? Fields {
                         #expect(same(sent.filter { $0.key != "key" }, resume.filter { $0.key != "key" }), place)
                         #expect(text(sent["key"]) == client.model.state?.key, place)
@@ -78,7 +79,7 @@ struct ConnectVectorsTests {
                 if codes.isEmpty || codes == ["unplayable"], ["loaded", "playing", "paused", "position", "ended", "failed"].contains(event) {
                     #expect(clients[sender]?.model.isActive == true && clients[sender]?.player.key == key, place)
                 }
-                switch event {
+                switch clients[sender]?.player.key == key ? event : "" {
                 case "playing": clients[sender]?.player.phase = .playing; clients[sender]?.player.position = position
                 case "paused": clients[sender]?.player.phase = .paused; clients[sender]?.player.position = position
                 case "position": clients[sender]?.player.position = position
