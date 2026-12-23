@@ -348,3 +348,96 @@ async fn the_folder_watcher_scans_what_changes() {
     let scan_type: String = f.read("SELECT value FROM property WHERE id = 'LastScanType'");
     assert_eq!(scan_type, "quick-selective", "the watcher scans the folders that changed");
 }
+
+/// Without Navidrome (`Live::alone`) no scan takes the library for gone because its disk is.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_navidrome_no_scan_begins_while_the_music_is_away() {
+    let f = fixture("brake");
+    let away = f.dir.join("disk");
+    let alone = |cfg: ScannerConfig| RustScanController::new(Live::new(f.db.clone(), f.data.clone(), cfg).alone(), Db::open(&f.db).unwrap());
+    let c = alone(ScannerConfig::default());
+    let mut events = c.subscribe();
+    c.start(quick()).await.unwrap();
+    idle(&c).await;
+    let error = || f.read::<String>("SELECT value FROM property WHERE id = 'LastScanError'");
+    let missing = || f.read::<i64>("SELECT count(*) FROM media_file WHERE missing");
+    assert_eq!((error().as_str(), missing()), ("", 0));
+
+    let refused = |result: Result<_, ScanError>| match result {
+        Err(ScanError::Refused(why)) => why,
+        other => panic!("{other:?}"),
+    };
+    // unmounted: its place is there and empty; and gone altogether
+    fs::rename(&f.music, &away).unwrap();
+    for there in [true, false] {
+        if there {
+            fs::create_dir(&f.music).unwrap();
+        } else {
+            fs::remove_dir(&f.music).unwrap();
+        }
+        let target = ScanRequest { targets: vec![ScanTarget { library_id: 1, folder_path: "Ann".into() }], ..quick() };
+        for request in [quick(), ScanRequest { kind: ScanKind::Full, ..quick() }, target] {
+            let why = refused(c.start(request).await);
+            assert!(why.contains("the library has songs") && why.contains("put any file or folder into it"), "{why}");
+            // what the admin page shows
+            assert_eq!(c.status().await.unwrap().error.as_deref(), Some(why.as_str()));
+        }
+        assert_eq!(missing(), 0);
+    }
+    let mut said = 0;
+    while let Ok(event) = events.try_recv() {
+        said += u32::from(matches!(event, sonus_server::scan::ScanEvent::Status(status) if status.error.is_some()));
+    }
+    assert_eq!(said, 2, "each reason once");
+    // songs marked missing before (a server with Navidrome does so) are the library's all the same
+    f.exec("UPDATE media_file SET missing = 1");
+    refused(c.start(quick()).await);
+    f.exec("UPDATE media_file SET missing = 0");
+
+    // it is back: the reason is gone, before any scan
+    fs::rename(&away, &f.music).unwrap();
+    assert_eq!(c.refusal(), Ok(None));
+    assert_eq!((error().as_str(), c.status().await.unwrap().error), ("", None));
+    c.start(quick()).await.unwrap();
+    idle(&c).await;
+    assert_eq!(missing(), 0);
+
+    // where missing songs are deleted, a stray file does not make it the music's folder
+    fs::rename(&f.music, &away).unwrap();
+    put(&f.music, "lost+found/x", b"x");
+    for purge in ["always", "full"] {
+        let c = alone(ScannerConfig { purge_missing: purge.into(), ..ScannerConfig::default() });
+        let why = refused(c.start(quick()).await);
+        assert!(why.contains(&format!("Scanner.PurgeMissing={purge}")) && why.contains("to never"), "{why}");
+    }
+    assert_eq!(f.read::<i64>("SELECT count(*) FROM media_file"), 3);
+    // one song is enough to know it by
+    put(&f.music, "Ann/First/01 - One.mp3", &mp3("One", "Ann", "First", "1"));
+    assert_eq!(alone(ScannerConfig { purge_missing: "full".into(), ..ScannerConfig::default() }).refusal(), Ok(None));
+    fs::remove_dir_all(f.music.join("Ann")).unwrap();
+    // and where they are kept, any file is the owner's word that the folder is meant to be so
+    c.start(quick()).await.unwrap();
+    idle(&c).await;
+    assert_eq!(missing(), 3);
+
+    // with Navidrome beside it nothing changes
+    fs::remove_dir_all(&f.music).unwrap();
+    fs::create_dir(&f.music).unwrap();
+    assert_eq!(f.controller(ScannerConfig::default()).refusal(), Ok(None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_navidrome_another_time_zone_is_said_in_words_of_its_own() {
+    let f = fixture("zone");
+    // an hour away from this computer's
+    let here = chrono::Local::now().fixed_offset();
+    let there = chrono::FixedOffset::east_opt(if here.offset().local_minus_utc() > 0 { -3600 } else { 3600 } + here.offset().local_minus_utc()).unwrap();
+    let last = here.with_timezone(&there).format("%Y-%m-%d %H:%M:%S%:z");
+    f.exec(&format!("UPDATE library SET last_scan_at = '{last}'"));
+    let live = Live::new(f.db.clone(), f.data.clone(), ScannerConfig::default());
+    assert!(live.open().unwrap_err().contains("Go wrote"), "with Navidrome as ever");
+    let c = RustScanController::new(live.alone(), Db::open(&f.db).unwrap());
+    let refusal = c.refusal().unwrap().unwrap();
+    assert!(refusal.for_good && refusal.why.contains("set TZ back") && !refusal.why.contains("Go "), "{}", refusal.why);
+    assert_eq!(c.start(quick()).await.unwrap_err(), ScanError::Refused(refusal.why));
+}

@@ -56,6 +56,7 @@ pub async fn start(
         Err(ScanError::AlreadyRunning) => get_status(scan).await,
         Err(ScanError::InvalidTarget(why)) => Err((respond::GENERIC, format!("Invalid target parameter: {why}"))),
         Err(ScanError::UnknownLibrary(id)) => Err((DATA_NOT_FOUND, format!("Library with ID {id} not found"))),
+        Err(ScanError::Refused(why)) => Err((respond::GENERIC, why)),
         // the start-up hold, Navidrome not answering: no failure of the scanner's, as Go words any other
         Err(ScanError::Unavailable(why)) => {
             tracing::warn!("startScan: {why}");

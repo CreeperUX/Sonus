@@ -237,6 +237,17 @@ pub fn schema_version(conn: &Connection) -> rusqlite::Result<Option<i64>> {
 /// decision 4). The message says what to do.
 pub fn check_schema(conn: &Connection) -> Result<(), String> {
     check_tables(conn)?;
+    one_library(conn)
+}
+
+/// `check_schema` of a database whose structure this server is about to bring up to date (`alone::prepare`): all of it but
+/// whether that was done.
+pub fn check_before_changes(conn: &Connection) -> Result<(), String> {
+    known_tables(conn)?;
+    one_library(conn)
+}
+
+fn one_library(conn: &Connection) -> Result<(), String> {
     let libraries: i64 = conn.query_row("SELECT count(*) FROM library", [], |r| r.get(0)).map_err(|e| format!("cannot read Navidrome's database: {e}"))?;
     if libraries != 1 {
         return Err(format!("Navidrome's database has {libraries} libraries: the Sonus server supports exactly one"));
@@ -246,6 +257,12 @@ pub fn check_schema(conn: &Connection) -> Result<(), String> {
 
 /// Whether this is the schema the server knows: Navidrome 0.64.2's, with the fork's tables.
 pub fn check_tables(conn: &Connection) -> Result<(), String> {
+    known_tables(conn)?;
+    // changed since by a server that no longer runs Navidrome: neither this server nor its Navidrome knows it
+    crate::schema::check_current(conn)
+}
+
+fn known_tables(conn: &Connection) -> Result<(), String> {
     let sql = |e: rusqlite::Error| format!("cannot read Navidrome's database: {e}");
     match schema_version(conn).map_err(sql)? {
         Some(SCHEMA_VERSION) => {}
@@ -270,8 +287,7 @@ pub fn check_tables(conn: &Connection) -> Result<(), String> {
                     Navidrome on it once"
             .into());
     }
-    // changed since by a server that no longer runs Navidrome: neither this server nor its Navidrome knows it
-    crate::schema::check_current(conn)
+    Ok(())
 }
 
 #[cfg(test)]

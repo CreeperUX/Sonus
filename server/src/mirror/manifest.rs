@@ -37,8 +37,8 @@ pub fn day_of(key: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(key.strip_prefix(PREFIX)?.strip_suffix(".json.gz")?, "%Y-%m-%d").ok()
 }
 
-/// The manifest of what the bucket has now, gzipped. Blocking.
-pub fn make(db: &Db, ledger: &Ledger, known: &HashMap<String, Wanted>, made: &str) -> Result<Vec<u8>, String> {
+/// The manifest of what the bucket has now, gzipped. None: it would name no file. Blocking.
+pub fn make(db: &Db, ledger: &Ledger, known: &HashMap<String, Wanted>, made: &str) -> Result<Option<Vec<u8>>, String> {
     let libraries: Vec<(i64, String)> = db
         .read_blocking(|conn| conn.prepare("SELECT id, path FROM library ORDER BY id")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
         .map_err(|e| format!("cannot read the libraries: {e}"))?;
@@ -58,6 +58,9 @@ pub fn make(db: &Db, ledger: &Ledger, known: &HashMap<String, Wanted>, made: &st
             files.push(json!({"key": key, "library": library, "path": path, "size": want.stamp.size}));
         }
     }
+    if files.is_empty() {
+        return Ok(None);
+    }
     let manifest = json!({
         "format": FORMAT,
         "made": made,
@@ -66,7 +69,7 @@ pub fn make(db: &Db, ledger: &Ledger, known: &HashMap<String, Wanted>, made: &st
     });
     let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     packed.write_all(manifest.to_string().as_bytes()).map_err(|e| e.to_string())?;
-    packed.finish().map_err(|e| e.to_string())
+    packed.finish().map(Some).map_err(|e| e.to_string())
 }
 
 /// One file of a manifest.

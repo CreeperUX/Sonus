@@ -262,7 +262,8 @@ pub fn live_scanner(
     }
     let data_folder = std::path::PathBuf::from(&shared.data_folder);
     let renditions = crate::renditions::folder(&|name| std::env::var(name).ok(), &data_folder);
-    crate::scanner::live::Live::new(database, data_folder, cfg.clone()).with_renditions(renditions)
+    let live = crate::scanner::live::Live::new(database, data_folder, cfg.clone()).with_renditions(renditions);
+    if shared.library.alone { live.alone() } else { live }
 }
 
 /// Closes Sonus Connect's connections and writes its sessions, when the gateway answers it.

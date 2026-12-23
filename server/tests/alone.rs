@@ -16,7 +16,7 @@ use rusqlite::types::FromSql;
 use sonus_server::alone::serve::{self, Start};
 use sonus_server::config::{Config, RealFiles, Sources};
 use sonus_server::gateway::{Gateway, Settings};
-use sonus_server::scan::{ScanController, ScanKind, ScanRequest};
+use sonus_server::scan::{ScanController, ScanError, ScanKind, ScanRequest};
 use sonus_server::scanner::config::ScannerConfig;
 use sonus_server::scanner::control::RustScanController;
 use tokio::net::TcpListener;
@@ -76,10 +76,14 @@ impl World {
         self.put("music/Bob/Second/01.mp3", &mp3("Two", "Bob", "Second"));
     }
 
-    /// As main.rs starts it. Nobody outside is asked anything.
     async fn start(&self) -> Running {
+        self.start_with(&[]).await
+    }
+
+    /// As main.rs starts it, with some more settings. Nobody outside is asked anything.
+    async fn start_with(&self, more: &[(&'static str, String)]) -> Running {
         let folder = |name: &str| self.0.join(name).to_string_lossy().into_owned();
-        let vars = [
+        let mut vars = vec![
             ("SONUS_NAVIDROME", "off".to_string()),
             ("ND_DATAFOLDER", folder("data")),
             ("ND_MUSICFOLDER", folder("music")),
@@ -87,6 +91,7 @@ impl World {
             ("ND_SONUS_TWOFACTOR", "off".to_string()),
             ("ND_ENABLEEXTERNALSERVICES", "false".to_string()),
         ];
+        vars.extend_from_slice(more);
         let var = |name: &str| vars.iter().find(|(known, _)| *known == name).map(|(_, value)| value.clone());
         let mut config = Config::load(Sources { var: &var, args: Vec::new(), files: &RealFiles }).unwrap();
         let ready = Arc::new(AtomicBool::new(false));
@@ -226,8 +231,70 @@ async fn music_that_is_not_there_is_waited_for() {
     std::fs::create_dir(w.0.join("music")).unwrap();
     let server = w.start().await;
     tokio::time::sleep(Duration::from_secs(5)).await;
+    let request = ScanRequest { kind: ScanKind::Full, targets: Vec::new(), requested_by: None };
+    assert!(matches!(server.scanner.get().unwrap().start(request).await, Err(ScanError::Refused(_))), "nor does one that is asked for begin");
     assert_eq!(w.read::<i64>("SELECT count(*) FROM media_file WHERE missing"), Some(0));
+    // the wait goes on until it is there
+    let last = w.read::<String>("SELECT last_scan_at FROM library").unwrap();
+    std::fs::remove_dir(w.0.join("music")).unwrap();
+    std::fs::rename(w.0.join("disk"), w.0.join("music")).unwrap();
+    w.until("scanned when the disk is back", &format!("SELECT last_scan_at <> '{last}' FROM library")).await;
+    assert_eq!(w.read::<i64>("SELECT count(*) FROM media_file WHERE missing"), Some(0));
+    assert_eq!(w.read::<String>("SELECT value FROM property WHERE id = 'LastScanError'").as_deref(), Some(""));
     server.stop().await;
+}
+
+/// The bucket may hold all that is left of the server before this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_database_is_not_mirrored_before_the_next_start() {
+    let w = World::new("mirror");
+    w.music();
+    // (nobody listens there)
+    let mirror = [
+        ("SONUS_R2_ENDPOINT", "http://127.0.0.1:1".to_string()),
+        ("SONUS_R2_BUCKET", "music".to_string()),
+        ("SONUS_R2_ACCESS_KEY_ID", "test-key".to_string()),
+        ("SONUS_R2_SECRET_ACCESS_KEY", "test-secret-value".to_string()),
+    ];
+    for (start, runs) in [("first", false), ("next", true)] {
+        let server = w.start_with(&mirror).await;
+        w.until("it is up", SCANNED).await;
+        assert_eq!(w.0.join("data/sonus-mirror.db").exists(), runs, "the {start} start");
+        server.stop().await;
+    }
+}
+
+/// A client asks once what the server can do.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_answer_names_the_playback_library() {
+    let w = World::new("extensions");
+    w.put("music/readme.txt", b"no songs, so ffmpeg is never run");
+    w.put("ffmpeg", b"not a program");
+    let ffmpeg = w.0.join("ffmpeg").to_string_lossy().into_owned();
+    let server = w.start_with(&[("SONUS_RENDITIONS_ENABLED", "true".into()), ("ND_FFMPEGPATH", ffmpeg)]).await;
+    let request = Request::get("/rest/getOpenSubsonicExtensions?f=json").header("host", "sonus.test").body(empty()).unwrap();
+    let said = String::from_utf8(body_bytes(send(server.addr, request).await.into_body()).await.to_vec()).unwrap();
+    assert!(said.contains("sonusRenditions"), "{said}");
+    server.stop().await;
+}
+
+/// `docker stop` while the database is prepared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_the_start_ends_it() {
+    let w = World::new("stopped");
+    // somebody holds the database, so that the start waits
+    sonus_server::schema::create(&w.0.join("data/navidrome.db"), &w.0.join("music").to_string_lossy()).unwrap();
+    let holder = Connection::open(w.0.join("data/navidrome.db")).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let server = w.start().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!server.ended.is_finished());
+    let since = Instant::now();
+    let addr = server.addr;
+    server.stop().await;
+    assert!(since.elapsed() < Duration::from_secs(5), "it did not wait for the database");
+    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    holder.execute_batch("COMMIT").unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
