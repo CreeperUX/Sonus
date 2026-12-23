@@ -6,23 +6,20 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 mkdir -p "$1"
 out=$(CDPATH= cd -- "$1" && pwd)
 port=${SONUS_DEMO_PORT:-4561}
-app="$root/.build/debug-app/Sonus.app"
-server=
-trap '[ -z "$server" ] || kill "$server" 2>/dev/null || true' EXIT
+. "$root/tools/demo.sh"
+trap stop_demo EXIT
 # 名字 页面 主题 宽 其他参数
 while read -r name page theme width more; do
     [ -n "$name" ] || continue
     # 每张图一个新的服务：上一张放的歌和加的队列不会留下来。
     port=$((port + 1))
-    SONUS_DEMO_CONNECT=2 node "$root/../tools/demo-server/demo-server.mjs" "$port" > /dev/null < /dev/null &
-    server=$!
-    sleep 1
+    start_demo "$port" || { stop_demo; continue; }
     # 用 open 启动，和平常一样。没有 NSTreatUnknownArgumentsAsOpen，AppKit 会把页面的名字当成要打开的文件，就不开窗口了。
     # 每张最多等 30 秒。
     # shellcheck disable=SC2086
     open -n "$app" --env "SONUS_DEMO_PORT=$port" --env "SONUS_CAPTURE_WIDTH=$width" --env SONUS_CAPTURE_HEIGHT=900 \
         --env "SONUS_CAPTURE_PNG=$out/$name.png" --stderr "$out/$name.txt" \
-        --args -NSTreatUnknownArgumentsAsOpen NO --visual-check --sonus-page "$page" -SonusTheme "$theme" $more < /dev/null || true
+        --args -NSTreatUnknownArgumentsAsOpen NO $settings --visual-check --sonus-page "$page" -SonusTheme "$theme" $more < /dev/null || true
     left=60
     while [ "$left" -gt 0 ] && [ ! -s "$out/$name.png" ]; do sleep 0.5; left=$((left - 1)); done
     if [ -s "$out/$name.png" ]; then rm -f "$out/$name.txt"
@@ -32,8 +29,7 @@ while read -r name page theme width more; do
         [ -z "${CI:-}" ] || screencapture -x "$out/$name-screen.png" || true
     fi
     pkill -f -- "--visual-check --sonus-page" 2>/dev/null || true
-    kill "$server" 2>/dev/null || true
-    server=
+    stop_demo
 done <<'PAGES'
 home-dark home dark 1440 --play al0
 home-light home light 1440 --play al0
