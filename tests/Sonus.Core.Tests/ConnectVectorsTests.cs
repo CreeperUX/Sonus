@@ -43,6 +43,7 @@ public class ConnectVectorsTests
         foreach (var c in file.GetProperty("cases").EnumerateArray())
         {
             string name = S(c, "name")!;
+            if (B(c, "server")) continue; // what only the server does (connect-vectors.json, about)
             if (c.GetRawText().Contains("shuffleAlbums") || c.GetRawText().Contains("shuffleFolders")) continue; // the sender arranges those
             cases++;
             var q = new PlayQueue(id => library.GetValueOrDefault(id), new SequenceRandom(c.GetProperty("random").EnumerateArray().Select(x => x.GetInt32()).ToArray()));

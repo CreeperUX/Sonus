@@ -4,13 +4,18 @@
 // therefore always give the same result, which is what the test vectors (docs/protocol/connect-vectors.json) pin down
 // for every server that implements the protocol (this demo server, the Rust server).
 //
-// The queue is the Windows app's src/Sonus.Core/PlayQueue.cs, line by line, plus the key of the song that plays.
+// The queue began as the Windows app's src/Sonus.Core/PlayQueue.cs; what it has beyond that: the key of the song that plays,
+// the places of songs, and arranging albums and folders itself.
 
 export const MODES = ['default', 'repeatAll', 'repeatOne', 'random', 'shuffleTracks', 'shuffleAlbums', 'shuffleFolders'];
 export const KINDS = ['desktop', 'web', 'phone', 'tablet', 'speaker', 'other'];
 export const LIMITS = { order: 10_000, manual: 1_000, devices: 32, graceMs: 10_000, name: 80, client: 120 };
 const DEVICE_ID = /^[A-Za-z0-9_-]{8,64}$/;
-const shuffled = m => m === 'shuffleTracks' || m === 'shuffleAlbums' || m === 'shuffleFolders';
+const grouped = m => m === 'shuffleAlbums' || m === 'shuffleFolders';
+const shuffled = m => m === 'shuffleTracks' || grouped(m);
+
+/** What this server does beyond the first version 2, as `welcome` says it. */
+export const CAN = ['arrange', 'startIndex'];
 
 /** A random source from Math.random: n → an integer in [0, n). */
 export const mathRandom = n => Math.floor(Math.random() * n);
@@ -27,14 +32,19 @@ export function sequenceRandom(values) {
 /**
  * What plays and what comes next: the context in playback order with a pointer, and the songs queued by hand, which
  * play first. `has(id)`: the song is in the library (unknown ids are left out, as PlayQueue's lookup does).
+ * `group(id, order)`: what keeps songs together when shuffling by album or folder.
+ *
+ * While the context is shuffled, each of its songs has its **place**: its index in the context's own order (null: dragged
+ * in since the shuffling began). So a song that a list holds twice is two songs.
  */
 export class PlayQueue {
-  constructor({ has = () => true, random = mathRandom } = {}) {
-    this.has = has; this.random = random;
+  constructor({ has = () => true, random = mathRandom, group = () => '' } = {}) {
+    this.has = has; this.random = random; this.group = group;
     this.context = [];   // the context in playback order
-    this.source = [];    // the context in its own order, to come back to from shuffling
+    this.places = null;  // while shuffled: the place of each song of the context
+    this.source = [];    // the context in its own order when the shuffling began (what a server from before places reads)
     this.pointer = -1;
-    this.manual = [];    // [{ key: 'q<n>', trackId }]
+    this.manual = [];    // [{ key: 'q<n>', trackId, place? }]: place, when it was dragged out of the shuffled context
     this.nextId = 0;
     this.current = null;
     this.currentKey = null; // the entry the current song was when it became current (kept while the queue is rearranged)
@@ -52,18 +62,27 @@ export class PlayQueue {
 
   #at(pointer) { this.pointer = pointer; this.current = this.context[pointer]; this.currentKey = `c${pointer}:${this.current}`; return this.current; }
 
-  /** Plays from a context: from startId, or its first song (a random one when shuffling). `arranged`: the context in the
-   *  order the sender arranged it (shuffling by album or folder, which needs what only the sender knows). Null: no song. */
-  start(ids, startId, shuffle = false, arranged = null) {
+  /** Plays from a context: from startId (the copy at startIndex, when that is it), or its first song (a random one when
+   *  shuffling; by album or folder the first of a random one). `arranged`: the context in the order the sender arranged it
+   *  (shuffling by album or folder); without it the server arranges. Null: no song. */
+  start(ids, startId, shuffle = false, arranged = null, startIndex = null) {
     if (shuffle && !shuffled(this.order)) this.order = 'shuffleTracks';
     const known = ids.filter(id => this.has(id));
     if (known.length === 0) return null;
+    let at = -1;
+    if (startId != null && Number.isInteger(startIndex) && ids[startIndex] === startId && this.has(startId)) at = ids.slice(0, startIndex).filter(id => this.has(id)).length;
+    if (at < 0 && startId != null) at = known.indexOf(startId);
     // (an arranged context starts with its first song: the sender put the one to start with there)
-    const start = startId != null && known.includes(startId) ? startId
-      : arranged?.find(id => known.includes(id)) ?? (shuffled(this.order) || this.order === 'random' ? known[this.random(known.length)] : known[0]);
-    this.source = known;
-    this.context = this.#arrange(known, this.order, start, arranged);
-    return this.#at(Math.max(0, this.context.indexOf(start)));
+    if (at < 0 && arranged) at = known.indexOf(arranged.find(id => known.includes(id)));
+    if (at < 0 && grouped(this.order)) {
+      const keys = known.map(id => this.group(id, this.order)), all = [...new Set(keys)];
+      at = keys.indexOf(all[this.random(all.length)]);
+    }
+    if (at < 0) at = shuffled(this.order) || this.order === 'random' ? this.random(known.length) : 0;
+    this.#begin(known);
+    this.pointer = at;
+    if (shuffled(this.order)) this.#arrange(this.order, arranged); else this.places = null;
+    return this.context.length > 0 ? this.#at(Math.max(0, this.pointer)) : null;
   }
 
   /** The song that follows when the current one ends (what next(true) returns), without moving; null when that is not a
@@ -90,8 +109,7 @@ export class PlayQueue {
 
   /** The previous song in the context; while a hand-queued song plays, the context song that played before it. */
   previous() {
-    if (this.current != null && this.pointer >= 0 && this.pointer < this.context.length && this.context[this.pointer] !== this.current)
-      return this.#at(this.pointer);
+    if (this.currentKey?.startsWith('q') && this.pointer >= 0 && this.pointer < this.context.length) return this.#at(this.pointer);
     return this.#step(-1);
   }
 
@@ -112,26 +130,68 @@ export class PlayQueue {
     const was = this.order;
     this.order = order;
     if (this.context.length === 0 || !(shuffled(order) || shuffled(was))) return;
-    if (!shuffled(order)) { this.#unshuffle(); return; }
-    if (!shuffled(was)) this.source = [...this.context]; // what to come back to: the order as it is now, drags included
-    const at = this.context[this.pointer] ?? null;
-    this.context = this.#arrange(this.context, order, at, arranged);
-    this.pointer = this.context.indexOf(at); // (-1: before any, or an arranged order without it: nothing of it has played)
+    // albums and folders arranged here have their songs as the list has them
+    const again = grouped(order) && !arranged;
+    if (shuffled(was) && (!shuffled(order) || again)) this.#unshuffle();
+    if (!shuffled(order)) return;
+    if (!shuffled(was) || again) this.#begin(this.context); // what to come back to: the order as it is now, drags included
+    this.#arrange(order, arranged);
   }
+
+  /** The context in its own order, its places given. */
+  #begin(ids) {
+    this.context = [...ids];
+    this.source = [...ids];
+    this.places = ids.map((_, i) => i);
+    this.#forget();
+  }
+
+  /** The places of songs dragged out are of the shuffling that is over. */
+  #forget() { this.manual = this.manual.map(({ key, trackId }) => ({ key, trackId })); }
 
   /** Back from shuffling: the context's own order, without the songs removed from the queue meanwhile. The songs that were
    *  dragged into it while it was shuffled are not in that order: those still to come follow where the context is, those that
    *  played stay behind the song they followed. */
   #unshuffle() {
-    const own = new Set(this.source), here = new Set(this.context);
-    const after = new Map([[null, []]]); // a song of the own order (null: the start) → the dragged songs behind it
-    let last = null, played = 0;
-    this.context.forEach((id, i) => {
-      if (!own.has(id)) { const n = after.get(last).push(id); if (i <= this.pointer) played = n; }
-      else if (i <= this.pointer) { last = id; played = 0; if (!after.has(id)) after.set(id, []); }
+    const after = new Map([[-1, []]]); // a place (-1: before the first) → the dragged songs behind it
+    let last = -1, played = 0;
+    this.places.forEach((place, i) => {
+      if (place === null) { const n = after.get(last).push(this.context[i]); if (i <= this.pointer) played = n; }
+      else if (i <= this.pointer) { last = place; played = 0; after.set(place, []); }
     });
-    this.context = [...after.get(null), ...[...own].filter(id => here.has(id)).flatMap(id => [id, ...(after.get(id) ?? [])])];
-    this.pointer = (last === null ? -1 : this.context.indexOf(last)) + played;
+    const own = this.places.map((place, i) => ({ place, id: this.context[i] })).filter(e => e.place !== null).sort((a, b) => a.place - b.place);
+    this.context = after.get(-1);
+    this.pointer = played - 1;
+    for (const e of own) {
+      if (e.place === last) this.pointer = this.context.length + played;
+      this.context.push(e.id, ...(after.get(e.place) ?? []));
+    }
+    this.places = null;
+    this.#forget();
+  }
+
+  /** Shuffles the context: its songs with their places, going on from the one at the pointer. */
+  #arrange(order, arranged) {
+    const songs = this.context.map((id, i) => ({ id, place: this.places[i] })), at = songs[this.pointer] ?? null;
+    let to;
+    if (order === 'shuffleTracks') {
+      to = this.#shuffle(songs.filter(s => s !== at));
+      if (at) to.unshift(at);
+    } else if (arranged) {
+      // albums and folders as the sender arranged them: each id takes the first song of that id left, the one at the pointer first
+      const left = new Map();
+      for (const s of at ? [at, ...songs.filter(x => x !== at)] : songs) left.set(s.id, [...(left.get(s.id) ?? []), s]);
+      to = arranged.filter(id => this.has(id)).map(id => left.get(id)?.shift() ?? { id, place: null });
+    } else {
+      const groups = new Map();
+      for (const s of songs) { const key = this.group(s.id, order); groups.set(key, [...(groups.get(key) ?? []), s]); }
+      const first = at ? this.group(at.id, order) : null;
+      const keys = this.#shuffle([...groups.keys()].filter(k => k !== first));
+      to = (at ? [first, ...keys] : keys).flatMap(k => groups.get(k));
+    }
+    this.context = to.map(s => s.id);
+    this.places = to.map(s => s.place);
+    this.pointer = at ? to.indexOf(at) : -1; // (-1: before any, or an arranged order without it: nothing of it has played)
   }
 
   add(trackIds, next = false, room = Infinity) {
@@ -142,10 +202,17 @@ export class PlayQueue {
 
   /** A drag in the queue panel: order is every entry key in the new order, keys the moved ones, now in manual's section. */
   move(order, keys, manual) {
+    const from = this.pointer + 1;
+    const placeOf = new Map([...this.manual.map(m => [m.key, m.place ?? null]), ...this.context.slice(from).map((t, i) => [`c${from + i}:${t}`, this.places?.[from + i] ?? null])]);
     const entries = new Map(this.entries.map(e => [e.key, e]));
     const placed = order.filter(k => entries.has(k)).map(k => (keys.includes(k) ? { ...entries.get(k), manual } : entries.get(k)));
-    this.manual = placed.filter(e => e.manual).map(e => (e.key.startsWith('q') ? { key: e.key, trackId: e.trackId } : { key: `q${++this.nextId}`, trackId: e.trackId }));
-    this.context = [...this.context.slice(0, this.pointer + 1), ...placed.filter(e => !e.manual).map(e => e.trackId)];
+    this.manual = placed.filter(e => e.manual).map(e => {
+      const place = placeOf.get(e.key);
+      return { key: e.key.startsWith('q') ? e.key : `q${++this.nextId}`, trackId: e.trackId, ...(place === null ? {} : { place }) };
+    });
+    const rest = placed.filter(e => !e.manual);
+    this.context = [...this.context.slice(0, from), ...rest.map(e => e.trackId)];
+    if (this.places) this.places = [...this.places.slice(0, from), ...rest.map(e => placeOf.get(e.key))];
   }
 
   remove(entryKeys) {
@@ -154,10 +221,13 @@ export class PlayQueue {
     const indexes = new Set([...keys].filter(k => k.startsWith('c')).map(k => this.#contextIndex(k)).filter(i => i >= 0));
     this.manual = this.manual.filter(m => !keys.has(m.key));
     this.context = this.context.filter((_, i) => !indexes.has(i));
+    this.places = this.places?.filter((_, i) => !indexes.has(i)) ?? null;
   }
 
   clear(manual) {
-    if (manual) this.manual = []; else this.context = this.context.slice(0, this.pointer + 1);
+    if (manual) { this.manual = []; return; }
+    this.context = this.context.slice(0, this.pointer + 1);
+    this.places = this.places?.slice(0, this.pointer + 1) ?? null;
   }
 
   #contextIndex(key) {
@@ -177,18 +247,6 @@ export class PlayQueue {
     return this.current;
   }
 
-  #arrange(ids, order, start, arranged) {
-    if (order === 'shuffleTracks') {
-      const rest = this.#shuffle(ids.filter(id => id !== start));
-      return start != null && ids.includes(start) ? [start, ...rest] : rest;
-    }
-    if (order === 'shuffleAlbums' || order === 'shuffleFolders') {
-      // albums and folders are what the sender knows: it sends the arranged context (checked by the caller)
-      return (arranged ?? ids).filter(id => this.has(id));
-    }
-    return [...ids];
-  }
-
   #shuffle(items) {
     const list = [...items];
     for (let i = list.length - 1; i > 0; i--) { const j = this.random(i + 1); [list[i], list[j]] = [list[j], list[i]]; }
@@ -196,12 +254,18 @@ export class PlayQueue {
   }
 
   toJSON() {
-    const { context, source, pointer, manual, nextId, current, currentKey, order, stopAfterCurrent } = this;
-    return { context, source, pointer, manual, nextId, current, currentKey, order, stopAfterCurrent };
+    const { context, places, source, pointer, manual, nextId, current, currentKey, order, stopAfterCurrent } = this;
+    return { context, places, source, pointer, manual, nextId, current, currentKey, order, stopAfterCurrent };
   }
 
   restore(saved) {
-    for (const k of ['context', 'source', 'pointer', 'manual', 'nextId', 'current', 'currentKey', 'order', 'stopAfterCurrent']) if (saved?.[k] !== undefined) this[k] = saved[k];
+    for (const k of ['context', 'places', 'source', 'pointer', 'manual', 'nextId', 'current', 'currentKey', 'order', 'stopAfterCurrent']) if (saved?.[k] !== undefined) this[k] = saved[k];
+    if (!shuffled(this.order)) this.places = null;
+    else if (this.places?.length !== this.context.length) { // stored by a server from before places: found by id, once
+      const left = new Map();
+      this.source.forEach((id, i) => left.set(id, [...(left.get(id) ?? []), i]));
+      this.places = this.context.map(id => left.get(id)?.shift() ?? null);
+    }
     return this;
   }
 }
@@ -211,11 +275,11 @@ export class PlayQueue {
  * it), or the first ones. Sending clients do the same, so a library-sized context stays within the protocol's limits.
  */
 export function window(ids, startId, limit = LIMITS.order) {
-  if (ids.length <= limit) return ids;
-  const at = startId != null ? ids.indexOf(startId) : -1;
-  const from = at < 0 ? 0 : Math.max(0, Math.min(at - 100, ids.length - limit));
-  return ids.slice(from, from + limit);
+  const from = windowFrom(ids.length, startId != null ? ids.indexOf(startId) : -1, limit);
+  return ids.length <= limit ? ids : ids.slice(from, from + limit);
 }
+/** Where the window of a list of `length` songs begins that holds the one at `at` (-1: none). */
+const windowFrom = (length, at, limit = LIMITS.order) => (length <= limit || at < 0 ? 0 : Math.max(0, Math.min(at - 100, length - limit)));
 
 // ---------------------------------------------------------------- the session
 class Fail extends Error { constructor(code, message, extra = {}) { super(message); this.code = code; this.extra = extra; } }
@@ -239,9 +303,9 @@ const strings = v => Array.isArray(v) && v.every(isStr);
  * Calls return what to send: [{ to: deviceId, msg }] and [{ close: deviceId, code, reason }].
  */
 export class ConnectSession {
-  constructor({ now = Date.now, random = mathRandom, has = () => true, lookup = () => null, graceMs = LIMITS.graceMs, maxDevices = LIMITS.devices, saved = null } = {}) {
+  constructor({ now = Date.now, random = mathRandom, has = () => true, lookup = () => null, group = (id, order) => (order === 'shuffleAlbums' ? lookup(id)?.albumId : lookup(id)?.folder) ?? '', graceMs = LIMITS.graceMs, maxDevices = LIMITS.devices, saved = null } = {}) {
     this.clock = now; this.has = has; this.lookup = lookup; this.graceMs = graceMs; this.maxDevices = maxDevices;
-    this.queue = new PlayQueue({ has, random });
+    this.queue = new PlayQueue({ has, random, group });
     this.devices = new Map(); // id → { id, name, kind, client, canPlay, connectedAt, volume, muted, online, lastSeen }
     this.rev = 0; this.queueRev = 0;
     this.activeDevice = null; this.lastDevice = null;
@@ -426,7 +490,7 @@ export class ConnectSession {
     }
     const t = this.clock();
     const others = this.online().filter(x => !(result.welcome && x === id));
-    if (result.welcome) out.push({ to: id, msg: { type: 'welcome', version: 2, deviceId: id, serverTime: t, session: this.session(), queue: this.queueView(), devices: this.deviceList() } });
+    if (result.welcome) out.push({ to: id, msg: { type: 'welcome', version: 2, deviceId: id, serverTime: t, can: CAN, session: this.session(), queue: this.queueView(), devices: this.deviceList() } });
     if (queueChanged) for (const to of others) out.push({ to, msg: { type: 'queue', queue: this.queueView() } });
     if (changed) for (const to of others) out.push({ to, msg: { type: 'session', serverTime: t, session: this.session() } });
     if (result.welcome || result.devices) out.push(...this.#broadcastDevices(result.welcome ? id : null));
@@ -486,11 +550,11 @@ export class ConnectSession {
         if (c.startId != null && !isStr(c.startId)) fail('invalid', 'startId 必须是字符串。');
         if (c.order != null && !strings(c.order)) fail('invalid', 'order 必须是歌曲 id 的列表。');
         const mode = c.shuffle === true && !shuffled(this.queue.order) ? 'shuffleTracks' : this.queue.order;
-        if ((mode === 'shuffleAlbums' || mode === 'shuffleFolders') && !c.order) fail('invalid', '按专辑或文件夹随机时，发送方要给出排好的 order。');
         claim();
-        const ids = window(c.ids, c.startId);
-        const arranged = mode === 'shuffleAlbums' || mode === 'shuffleFolders' ? window(c.order, c.startId) : null;
-        const song = this.queue.start(ids, c.startId ?? null, c.shuffle === true, arranged);
+        const at = Number.isInteger(c.startIndex) && isStr(c.startId) && c.ids[c.startIndex] === c.startId ? c.startIndex : c.ids.indexOf(c.startId);
+        const from = windowFrom(c.ids.length, at);
+        const arranged = grouped(mode) && c.order ? window(c.order, c.startId) : null; // (without: arranged here)
+        const song = this.queue.start(c.ids.slice(from, from + LIMITS.order), c.startId ?? null, c.shuffle === true, arranged, at < 0 ? null : at - from);
         if (song == null) fail('invalid', '这些歌曲都不在媒体库里。');
         const ctx = c.context && typeof c.context === 'object' ? c.context : {};
         this.context = { kind: isStr(ctx.kind) ? ctx.kind : null, id: isStr(ctx.id) ? ctx.id : null, label: isStr(ctx.label) ? ctx.label : null };
@@ -535,8 +599,6 @@ export class ConnectSession {
         break;
       case 'mode': {
         if (!MODES.includes(c.mode)) fail('invalid', `未知的播放顺序：${c.mode}`);
-        if ((c.mode === 'shuffleAlbums' || c.mode === 'shuffleFolders') && this.queue.context.length > 0 && !strings(c.order))
-          fail('invalid', '按专辑或文件夹随机时，发送方要给出排好的 order。');
         this.queue.setOrder(c.mode, strings(c.order) ? c.order : null);
         break;
       }

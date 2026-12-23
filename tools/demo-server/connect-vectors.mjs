@@ -26,16 +26,17 @@ const ABOUT = {
     replies: 'every message sent that is not a broadcast of `welcome`, `session`, `queue` or `devices`, in order: { to, msg } (ack, error, deviceCommand), { close, code } (a connection closed by the server), { reply } (the answer to a refused hello)',
   },
   random: 'Where the server draws a random number (shuffling, the random order, a random first song) it takes the next number of the case\'s `random` list modulo n (0 once the list is used up). Shuffling is Fisher–Yates from the end: for i from n−1 down to 1, j = draw(i + 1), swap i and j.',
-  library: 'The songs the server knows (has), with what it shows of them before the active device reports `loaded`. Ids not listed are not in the library.',
+  library: 'The songs the server knows (has), with what it shows of them before the active device reports `loaded`, and the folder of their files. Ids not listed are not in the library.',
+  server: 'A case with `server: true` needs what only the server does (telling the copies of a song apart, arranging albums and folders): the clients\' own queues, for servers without Connect, leave it out.',
   graceMs: 10000,
 };
 
 const LIBRARY = Object.fromEntries(Array.from({ length: 10 }, (_, i) => {
   const album = i < 4 ? 0 : i < 8 ? 1 : 2;
-  return [`t${i}`, { title: `Song ${i}`, artist: ['Orbit', 'Nightline', 'Cedar'][album], album: ['Orbit', 'Night Train', 'Cedar'][album], albumId: `al${album}`, coverArt: `al${album}`, durationMs: 180_000 + i * 1_000 }];
+  return [`t${i}`, { title: `Song ${i}`, artist: ['Orbit', 'Nightline', 'Cedar'][album], album: ['Orbit', 'Night Train', 'Cedar'][album], albumId: `al${album}`, coverArt: `al${album}`, durationMs: 180_000 + i * 1_000, folder: i % 2 ? 'Odd' : 'Even' }];
 }));
 // a song whose duration the library does not know (0): the active device's `loaded` gives it
-LIBRARY.u0 = { title: 'Untimed', artist: 'Cedar', album: 'Cedar', albumId: 'al2', coverArt: 'al2', durationMs: 0 };
+LIBRARY.u0 = { title: 'Untimed', artist: 'Cedar', album: 'Cedar', albumId: 'al2', coverArt: 'al2', durationMs: 0, folder: 'Even' };
 
 const PC = 'pc-study-01', PHONE = 'phone-0001', REMOTE = 'remote-only-1';
 const hello = (deviceId, name, extra = {}) => ({ type: 'hello', deviceId, name, kind: deviceId.startsWith('phone') ? 'phone' : 'desktop', canPlay: deviceId !== REMOTE, client: 'vectors', ...extra });
@@ -163,10 +164,8 @@ const CASES = [
   { name: 'shuffling by album or folder: the sender arranges the context', random: [], steps: [
     [0, PC, hello(PC, '书房电脑')],
     [1000, PC, cmd('mode', { mode: 'shuffleAlbums' })],
-    [2000, PC, cmd('playContext', { context: album, ids: all })],
     [3000, PC, cmd('playContext', { context: album, ids: all, startId: 't5', order: ['t4', 't5', 't6', 't7', 't8', 't9', 't0', 't1', 't2', 't3'] })],
     [4000, PC, cmd('mode', { mode: 'default' })],
-    [5000, PC, cmd('mode', { mode: 'shuffleFolders' })],
     [6000, PC, cmd('mode', { mode: 'shuffleFolders', order: ['t8', 't9', 't5', 't6', 't7', 't4', 't0', 't1', 't2', 't3'] })],
     [7000, PC, cmd('next')],
     [8000, PC, cmd('playContext', { context: album, ids: all, shuffle: true, order: ['t0', 't1', 't2', 't3', 't8', 't9', 't4', 't5', 't6', 't7'] })],
@@ -179,6 +178,45 @@ const CASES = [
     // an order without the context's song: nothing of it has played
     [14_000, PC, cmd('mode', { mode: 'shuffleFolders', order: ['t8', 't9', 't4'] })],
     [15_000, PC, cmd('next')],
+  ] },
+  { name: 'the server arranges albums and folders, their songs as the list has them', server: true, random: [1, 0, 1, 3, 2, 5, 1, 4, 2, 6, 3, 1, 1, 0, 1, 1, 0, 1, 1], steps: [
+    [0, PC, hello(PC, '书房电脑')],
+    [1000, PC, cmd('mode', { mode: 'shuffleAlbums' })],
+    [2000, PC, cmd('playContext', { context: album, ids: all, startId: 't5' })],
+    // no song to start with: a random album, from its first song
+    [3000, PC, cmd('playContext', { context: album, ids: all })],
+    [4000, PC, cmd('mode', { mode: 'shuffleTracks' })],
+    [5000, PC, cmd('next')],
+    // from songs shuffled to albums shuffled: within each album the list's order
+    [6000, PC, cmd('mode', { mode: 'shuffleAlbums' })],
+    [7000, PC, cmd('mode', { mode: 'shuffleFolders' })],
+    // a song dragged in becomes part of the list, and of its album
+    [8000, PC, cmd('add', { ids: ['u0'] })],
+    [9000, PC, s => { const k = s.queue.entries.map(e => e.key); return cmd('move', { order: k, keys: [k[0]], manual: false }); }],
+    [10_000, PC, cmd('mode', { mode: 'shuffleAlbums' })],
+    [11_000, PC, cmd('mode', { mode: 'default' })],
+  ] },
+  { name: 'a song that the list holds twice is two songs', server: true, random: [2, 1, 3, 0, 1, 2, 0, 1, 1, 2, 0, 3, 1, 2], steps: [
+    [0, PC, hello(PC, '书房电脑')],
+    // the second t0; an index that is not the song's says nothing
+    [1000, PC, cmd('playContext', { context: album, ids: ['t0', 't1', 't0', 't2', 't1', 't3'], startId: 't0', startIndex: 2 })],
+    [2000, PC, cmd('playContext', { context: album, ids: ['t0', 't1', 't0', 't2', 't1', 't3'], startId: 't1', startIndex: 3 })],
+    [3000, PC, cmd('playContext', { context: album, ids: ['not-in-library', 't0', 't1', 't0', 't2', 't1', 't3'], startId: 't0', startIndex: 3 })],
+    [4000, PC, cmd('mode', { mode: 'shuffleTracks' })],
+    [5000, PC, cmd('mode', { mode: 'default' })],
+    // the context's t0, and another by hand: back is the context's
+    [6000, PC, cmd('add', { ids: ['t0'] })],
+    [7000, PC, cmd('next')],
+    [8000, PC, cmd('previous')],
+    [9000, PC, cmd('mode', { mode: 'shuffleTracks' })],
+    // one copy dragged to the hand-queued songs and back again goes home
+    [10_000, PC, s => { const e = s.queue.entries, k = e.map(x => x.key), one = e.find(x => x.trackId === 't1').key; return cmd('move', { order: [one, ...k.filter(x => x !== one)], keys: [one], manual: true }); }],
+    [11_000, PC, s => { const k = s.queue.entries.map(x => x.key); return cmd('move', { order: [...k.slice(1), k[0]], keys: [k[0]], manual: false }); }],
+    [12_000, PC, s => cmd('remove', { entries: [s.queue.entries.filter(x => x.trackId === 't1').at(-1).key] })],
+    [13_000, PC, cmd('mode', { mode: 'default' })],
+    // arranged by the sender, copies and all
+    [14_000, PC, cmd('mode', { mode: 'shuffleAlbums', order: ['t3', 't0', 't2', 't1', 't0'] })],
+    [15_000, PC, cmd('mode', { mode: 'default' })],
   ] },
   { name: 'a transfer moves playback; the device it leaves is a remote; play here', random: [], steps: [
     [0, PC, hello(PC, '书房电脑')],
@@ -340,7 +378,7 @@ function make() {
       steps.push(step);
       return step;
     });
-    return { name: c.name, random: c.random, steps: steps.map((s, i) => ({ ...s, expect: results[i] })) };
+    return { name: c.name, ...(c.server ? { server: true } : {}), random: c.random, steps: steps.map((s, i) => ({ ...s, expect: results[i] })) };
   });
 }
 

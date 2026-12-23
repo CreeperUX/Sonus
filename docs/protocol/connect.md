@@ -98,8 +98,17 @@ the pointer at -1: nothing of it has played.
 **Back from shuffling** the context is in the order it had when the shuffling began (as `playContext` sent it, when it was
 shuffled from the start), songs dragged about or dragged into it included, without the songs removed from the queue
 meanwhile. Songs dragged into it (`move`, from those queued by hand) while it was shuffled stay in it: those still to come
-follow the context's song, those that played (or play) stay behind the song they followed. (Songs are told apart by their
-id here: of a song that the context holds twice, one copy is left after shuffling.)
+follow the context's song, those that played (or play) stay behind the song they followed.
+
+**A song twice.** A list may hold a song more than once, and each copy is a song of its own: the server knows every song of a
+shuffled context by its place in the context's own order, not by its id. `playContext` says with `startIndex` which copy to
+start with. (`source` and `places` in the stored session are the server's own.)
+
+**Albums and folders** (`shuffleAlbums`, `shuffleFolders`) are arranged by the server: the context in its own order, grouped by
+album or by the folder of the song's file; the group of the context's song first, what stands before that song in it counting as
+played; the other groups shuffled; within a group the own order. Without `startId` a random group begins, at its first song. A
+sender may arrange the context itself instead and send it as `order`, as it had to before servers said `arrange` in `welcome`'s
+`can`: each id then takes the first song of that id left, the context's song before its copies.
 
 **The 10 000.** `playContext` takes a window of the `ids` it is sent, and of `order` when it is used: all of them up
 to 10 000; of a longer list, 10 000 in their own order that hold `startId`, from 100 before it (or the first 10 000
@@ -195,13 +204,13 @@ the one exception is `remove`, below.
 | `seek` | `positionMs` | move within the current song |
 | `next` | — | `PlayQueue.Next()` (manual songs first) |
 | `previous` | `force?` | more than 3 s into the song (unless `force: true`): back to its start; otherwise `PlayQueue.Previous()` |
-| `playContext` | `context`, `ids`, `startId?`, `shuffle?`, `order?`, `positionMs?` | `PlayQueue.Start`: a new context (an album, a playlist, search results…), the manual songs kept. `order`: the context already arranged by the sender, required for `shuffleAlbums`/`shuffleFolders` (the server may not know albums and folders); otherwise the server arranges. With an arranged `order` and no `startId` the first song of `order` plays (the sender puts the one to start with there). Starts playing; with no active device the sender becomes it (`error cannotPlay` if it can't play, and nothing changes) |
+| `playContext` | `context`, `ids`, `startId?`, `startIndex?`, `shuffle?`, `order?`, `positionMs?` | `PlayQueue.Start`: a new context (an album, a playlist, search results…), the manual songs kept. `startIndex`: the index in `ids` of the copy of `startId` to start with (ignored when another song stands there). `order`: the context already arranged by the sender, for `shuffleAlbums`/`shuffleFolders` only; without it the server arranges (see Albums and folders). With an arranged `order` and no `startId` the first song of `order` plays (the sender puts the one to start with there). Starts playing; with no active device the sender becomes it (`error cannotPlay` if it can't play, and nothing changes) |
 | `jump` | `entry` | play that queue entry (`PlayQueue.Jump`) |
 | `add` | `ids`, `next` | queue by hand, at the end or first (`PlayQueue.Add`) |
 | `move` | `order`, `keys`, `manual` | a drag in the queue panel (`PlayQueue.Move`). All or nothing: `order` must list exactly the current entries and `keys` must be among them, else `error stale` (`PlayQueue.Move` drops entries missing from `order`, so a move made on an older queue would delete what was queued since). A move that would make the context longer than 10 000 songs, or the hand-queued ones more than 1 000, is answered `error invalid` |
 | `remove` | `entries` | `PlayQueue.Remove`. Keys that no longer match are answered `error stale` with `entries` (those keys); the others are removed all the same. Keys are compared as text, so a client sends them exactly as it got them (see Entries) |
 | `clear` | `manual` | the hand-queued songs, or the rest of the context (`PlayQueue.Clear`) |
-| `mode` | `mode`, `order?` | the playback order (`PlayQueue.SetOrder`; see A new order, above); `order` as for `playContext` when shuffling by album or folder (required then, unless the context is empty), bounded as in The 10 000 |
+| `mode` | `mode`, `order?` | the playback order (see A new order, above); `order` as for `playContext`, for shuffling by album or folder, bounded as in The 10 000 |
 | `stopAfterCurrent` | `on` | |
 | `transfer` | `to`, `play?` | the only way to change the active device (rule 4): `to` becomes active at the current position, playing as before or as `play` says; the device it leaves stops. `to` may be the sender ("play here") |
 | `volume` | `device`, `volume?`, `muted?` | that device's volume (rule 8): the server passes it to that device as `deviceCommand` |
@@ -234,7 +243,7 @@ song unless the queue changed meanwhile, in which case the device follows the `s
 
 | type | fields | when |
 |---|---|---|
-| `welcome` | `version: 2`, `deviceId`, `serverTime`, `session`, `queue`, `devices` | answer to `hello` |
+| `welcome` | `version: 2`, `deviceId`, `serverTime`, `can`, `session`, `queue`, `devices` | answer to `hello`. `can`: what this server does beyond the first version 2: `arrange` (albums and folders without `order`), `startIndex`; missing: none of it |
 | `session` | `serverTime`, `session` | after every change (to every device of the user, the sender too) |
 | `queue` | `queue` | after every change of the queue (`queueRev`) |
 | `devices` | `serverTime`, `devices` | a device joined, left, or changed its volume |

@@ -13,7 +13,10 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
-use super::queue::{Id, Library, MAX_MANUAL, MAX_ORDER, Mode, PlayQueue, Random, Song, window};
+use super::queue::{Id, Library, Lists, MAX_MANUAL, MAX_ORDER, Mode, PlayQueue, Random, Song, window, window_from};
+
+/// What this server does beyond the first version 2 (connect.md, `welcome`).
+pub const CAN: [&str; 2] = ["arrange", "startIndex"];
 
 /// At most this many devices per user: one more closes the connection of the one silent longest (4001).
 pub const MAX_DEVICES: usize = 32;
@@ -422,10 +425,9 @@ impl ConnectSession {
         self.device(id).is_some_and(|d| d.online)
     }
 
-    /// The queue's lists (the context, the context in its own order, the hand-queued songs): the large part of what
-    /// is stored.
-    pub fn lists(&self) -> (Vec<Id>, Vec<Id>, Vec<super::queue::Manual>) {
-        (self.queue.context.clone(), self.queue.source.clone(), self.queue.manual.clone())
+    /// The queue's lists: the large part of what is stored.
+    pub fn lists(&self) -> Lists {
+        self.queue.lists()
     }
 
     /// When `tick` has something to do (the grace period's end), or None.
@@ -673,7 +675,7 @@ impl ConnectSession {
         let others: Vec<String> = self.online().into_iter().filter(|x| Some(x.as_str()) != welcomed).collect();
         if let Some(id) = welcomed {
             let mut welcome = json!({
-                "type": "welcome", "version": 2, "deviceId": id, "serverTime": t,
+                "type": "welcome", "version": 2, "deviceId": id, "serverTime": t, "can": CAN,
                 "session": self.session(), "queue": self.queue_view(), "devices": self.device_list(),
             });
             if msg.get("explicitGoodbye").and_then(Value::as_bool) == Some(true) {
@@ -834,13 +836,16 @@ impl ConnectSession {
                 };
                 let shuffle = boolean(c.get("shuffle")) == Some(true);
                 let mode = if shuffle && !self.queue.order.shuffled() { Mode::ShuffleTracks } else { self.queue.order };
-                if mode.arranged_by_sender() && order.is_none() {
-                    return fail("invalid", "按专辑或文件夹随机时，发送方要给出排好的 order。");
-                }
                 self.claim(id)?;
-                let ids = window(&ids, start_id, MAX_ORDER);
-                let arranged = if mode.arranged_by_sender() { order.as_deref().map(|o| window(o, start_id, MAX_ORDER)) } else { None };
-                let song = self.queue.start(ids, start_id, shuffle, arranged, env.library, env.random);
+                // which copy of the song to start with; an index that is not the song's says nothing
+                let index = num(c.get("startIndex")).filter(|i| i.fract() == 0.0 && *i >= 0.0).map(|i| i as usize);
+                let index = index.filter(|i| start_id.is_some() && ids.get(*i).map(|id| &**id) == start_id);
+                let at = index.or_else(|| start_id.and_then(|s| ids.iter().position(|id| &**id == s)));
+                let from = window_from(ids.len(), at, MAX_ORDER);
+                let ids = &ids[from..ids.len().min(from + MAX_ORDER)];
+                // (without an order: arranged here)
+                let arranged = if mode.grouped() { order.as_deref().map(|o| window(o, start_id, MAX_ORDER)) } else { None };
+                let song = self.queue.start(ids, start_id, at.map(|at| at - from), shuffle, arranged, env.library, env.random);
                 if song.is_none() {
                     return fail("invalid", "这些歌曲都不在媒体库里。");
                 }
@@ -903,9 +908,6 @@ impl ConnectSession {
                     return fail("invalid", format!("未知的播放顺序：{}", shown(c.get("mode"))));
                 };
                 let order = strings(c.get("order"));
-                if mode.arranged_by_sender() && !self.queue.context.is_empty() && order.is_none() {
-                    return fail("invalid", "按专辑或文件夹随机时，发送方要给出排好的 order。");
-                }
                 self.queue.set_order(mode, order.as_deref(), env.library, env.random);
             }
             Some("stopAfterCurrent") => {

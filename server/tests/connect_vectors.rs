@@ -5,10 +5,11 @@
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
-use sonus_server::connect::queue::{Library, Song};
+use sonus_server::connect::queue::{Id, Library, Mode, Song};
 use sonus_server::connect::session::{ConnectSession, Env, MAX_DEVICES, Out};
 
-struct Vectors(HashMap<String, Song>);
+/// The songs, and the folder of each one's file.
+struct Vectors(HashMap<String, Song>, HashMap<String, String>);
 
 impl Library for Vectors {
     fn has(&self, id: &str) -> bool {
@@ -17,6 +18,11 @@ impl Library for Vectors {
 
     fn lookup(&self, id: &str) -> Option<Song> {
         self.0.get(id).cloned()
+    }
+
+    fn groups(&self, ids: &[Id], order: Mode) -> Vec<String> {
+        let album = |id: &str| self.0.get(id).and_then(|song| song.album_id.clone());
+        ids.iter().map(|id| if order == Mode::ShuffleAlbums { album(id) } else { self.1.get(&**id).cloned() }.unwrap_or_default()).collect()
     }
 }
 
@@ -39,6 +45,7 @@ fn library(file: &Value) -> Vectors {
                 (id.clone(), song)
             })
             .collect(),
+        file["library"].as_object().unwrap().iter().filter_map(|(id, song)| Some((id.clone(), text(song, "folder")?))).collect(),
     )
 }
 
@@ -98,7 +105,7 @@ fn the_vectors_replay_exactly() {
         }
         cases += 1;
     }
-    assert_eq!((cases, steps), (17, 214), "the whole file");
+    assert_eq!((cases, steps), (19, 240), "the whole file");
 }
 
 /// What production showed (Windows 0.6.0, two PCs): after a gapless change the active device's engine reported
@@ -106,7 +113,7 @@ fn the_vectors_replay_exactly() {
 #[test]
 fn a_loaded_with_the_previous_songs_duration_neither_changes_the_duration_nor_holds_the_position() {
     let song = |ms: i64| Song { title: Some("x".into()), artist: None, album: None, album_id: None, cover_art: None, duration_ms: Some(ms) };
-    let library = Vectors(HashMap::from([("short".to_string(), song(230_000)), ("long".to_string(), song(285_000))]));
+    let library = Vectors(HashMap::from([("short".to_string(), song(230_000)), ("long".to_string(), song(285_000))]), HashMap::new());
     let mut random = |_: usize| 0;
     let mut session = ConnectSession::new(10_000, MAX_DEVICES);
     macro_rules! at {
@@ -153,7 +160,7 @@ fn a_loaded_with_the_previous_songs_duration_neither_changes_the_duration_nor_ho
 #[test]
 fn previous_with_force_skips_past_the_three_second_restart() {
     let song = |title: &str| Song { title: Some(title.into()), artist: None, album: None, album_id: None, cover_art: None, duration_ms: Some(180_000) };
-    let library = Vectors(HashMap::from([("t1".into(), song("One")), ("t2".into(), song("Two")), ("t3".into(), song("Three"))]));
+    let library = Vectors(HashMap::from([("t1".into(), song("One")), ("t2".into(), song("Two")), ("t3".into(), song("Three"))]), HashMap::new());
     let mut random = |_: usize| 0;
     let mut session = ConnectSession::new(10_000, MAX_DEVICES);
     macro_rules! at {
@@ -188,7 +195,7 @@ fn previous_with_force_skips_past_the_three_second_restart() {
 fn no_drag_makes_a_queue_that_is_not_read_again() {
     let song = Song { title: Some("x".into()), artist: None, album: None, album_id: None, cover_art: None, duration_ms: Some(1_000) };
     let ids: Vec<String> = (0..10_001).map(|i| format!("s{i}")).collect();
-    let library = Vectors(ids.iter().map(|id| (id.clone(), song.clone())).collect());
+    let library = Vectors(ids.iter().map(|id| (id.clone(), song.clone())).collect(), HashMap::new());
     let mut random = |_: usize| 0;
     let mut session = ConnectSession::new(10_000, MAX_DEVICES);
     let mut env = Env { now: 1_000, random: &mut random, library: &library };
@@ -224,4 +231,35 @@ fn no_drag_makes_a_queue_that_is_not_read_again() {
     }
     let order = session.queue_view()["order"].clone();
     assert_eq!((order.as_array().unwrap().len(), &order[0], &order[1], &order[2]), (10_000, &json!("s0"), &json!("s10000"), &json!("s1")));
+}
+
+/// A stored shuffled queue goes on as it was; one stored by a server from before places finds them by id; and what is
+/// stored still has everything that server reads.
+#[test]
+fn a_stored_shuffled_queue_comes_back_to_its_order() {
+    let song = Song { title: Some("x".into()), artist: None, album: None, album_id: None, cover_art: None, duration_ms: Some(1_000) };
+    let library = Vectors(["a", "b", "c", "d"].iter().map(|id| (id.to_string(), song.clone())).collect(), HashMap::new());
+    let mut random = |n: usize| n / 2;
+    let mut env = Env { now: 1_000, random: &mut random, library: &library };
+    let mut session = ConnectSession::new(10_000, MAX_DEVICES);
+    let hello = json!({ "type": "hello", "deviceId": "pc-study-01", "name": "PC", "kind": "desktop", "canPlay": true, "client": "test" });
+    session.hello(&mut env, &hello);
+    let list = json!(["a", "b", "a", "c", "b"]);
+    let play = json!({ "type": "command", "action": "playContext", "ids": list, "startId": "a", "startIndex": 2, "shuffle": true });
+    session.message(&mut env, "pc-study-01", &play);
+    assert_ne!(session.queue_view()["order"], list);
+    let saved = session.save(2_000);
+    for name in ["context", "source", "pointer", "manual", "nextId", "current", "currentKey", "order", "stopAfterCurrent"] {
+        assert!(saved["queue"].get(name).is_some(), "{name}");
+    }
+    let mut before = saved.clone();
+    before["queue"].as_object_mut().unwrap().remove("places");
+    for saved in [saved, before] {
+        let mut again = ConnectSession::restore(&saved, 3_000, 10_000, MAX_DEVICES).unwrap();
+        assert_eq!(again.queue_view(), session.queue_view());
+        again.hello(&mut env, &hello);
+        again.message(&mut env, "pc-study-01", &json!({ "type": "command", "action": "mode", "mode": "default" }));
+        assert_eq!(again.queue_view()["order"], list);
+        assert_eq!(list[again.queue_view()["pointer"].as_u64().unwrap() as usize], "a");
+    }
 }

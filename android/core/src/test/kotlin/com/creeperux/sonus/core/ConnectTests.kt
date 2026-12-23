@@ -67,7 +67,9 @@ class ConnectVectorsTest {
         }
         var cases = 0
         var checked = 0
-        for (c in root["cases"]!!.jsonArray) {
+        // (a case marked `server` needs what only the server does: the file's `about`)
+        val all = root["cases"]!!.jsonArray.filter { !b(it, "server") }
+        for (c in all) {
             val name = s(c, "name")!!
             cases++
             val q = PlayQueue({ library[it] }, SequenceRandom(c.jsonObject["random"]!!.jsonArray.map { it.jsonPrimitive.int }.toIntArray()))
@@ -92,7 +94,7 @@ class ConnectVectorsTest {
         }
         println("Connect vectors: $cases cases, $checked steps replayed")
         assertWithMessage("every case and step replayed").that("$cases cases, $checked steps")
-            .isEqualTo("${root["cases"]!!.jsonArray.size} cases, ${root["cases"]!!.jsonArray.sumOf { it.jsonObject["steps"]!!.jsonArray.size }} steps")
+            .isEqualTo("${all.size} cases, ${all.sumOf { it.jsonObject["steps"]!!.jsonArray.size }} steps")
     }
 
     /** What a step does to the queue, as the session logic decides it. */
