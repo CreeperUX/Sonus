@@ -75,6 +75,7 @@ for title in One Two Three Four Five; do
   AS=cilistener rest scrobble -d "id=$(field "$title" id)" -d submission=true | said_ok
   AS=cilistener rest star -d "id=$(field "$title" id)" | said_ok
 done
+AS=cilistener rest createPlaylist -d name=Mine -d "songId=$(field Two id)" | said_ok
 db() { sudo sqlite3 -readonly -cmd '.timeout 15000' "$WORK/appdata/navidrome/navidrome.db" "$1"; }
 # Navidrome's worker has settled the covers: the rehearsal then says whether any is looked for anew
 for _ in $(seq 1 90); do [ "$(db "SELECT count(*) FROM item_artwork WHERE item_kind = 'al' AND hash <> ''")" -ge 2 ] && [ "$(db 'SELECT count(*) FROM artwork_queue WHERE attempts = 0')" = 0 ] && break; sleep 1; done
@@ -107,6 +108,9 @@ grep -q 'marks of the one that listens most: [0-9]* ([1-9][0-9]* played, 5 starr
 for question in 'getAlbumList2 type=recent size=100' 'getAlbumList2 type=frequent size=100' getStarred2; do
   test "$(grep -F "$question (" "$WORK/out/report/answers-off.tsv" | cut -f3 | sort -u | grep -c .)" = 2
 done
+# each about the playlists it may see: the admin both, the listener its own (the other is private)
+test "$(grep -c '^getPlaylist .*(listener)' "$WORK/out/report/answers-off.tsv")" = 1
+test "$(grep -c '^getPlaylist .*(admin)' "$WORK/out/report/answers-off.tsv")" = 2
 # the report has neither the key nor a password of the server's
 if grep -rqE "ci-key-ci-key|$PASS" "$WORK/out/report"; then echo "a secret is in the report"; exit 1; fi
 

@@ -136,6 +136,7 @@ LISTENER="${LISTENER:-$ADMIN}"
 marks_of() { sql "$SNAP" "SELECT count(*) || ' (' || coalesce(sum(a.play_count > 0), 0) || ' played, ' || coalesce(sum(a.starred), 0) || ' starred, ' || coalesce(sum(a.rating > 0), 0) || ' rated)' FROM annotation a JOIN user u ON u.id = a.user_id WHERE u.user_name = '$(printf '%s' "$1" | sed "s/'/''/g")'"; }
 if [ "$LISTENER" = "$ADMIN" ]; then say "asked as the admin, whose marks are the most: $(marks_of "$ADMIN")"
 else say "asked as two accounts; marks of the one that listens most: $(marks_of "$LISTENER"), of the admin: $(marks_of "$ADMIN")"; fi
+case "$(marks_of "$LISTENER")" in *'(0 played'*) say "  look    nobody has played anything: the lists of plays are compared empty" ;; esac
 PASS="$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-24)"
 
 start_server() { # <image> <on|off> <folder> <container> [<docker option>...]: its address in BASE
@@ -230,16 +231,19 @@ if docker run --rm --label "$LABEL" --network none --env-file "$WORK/nd.env" -v 
 
 echo "== 2. the same questions to both"
 pick() { sql "$SNAP" "$1"; }
-{
+questions_of() { # <user>: what this account is to be asked. Of the playlists only those it may see: the others are refused, rightly
+  local me; me="$(printf '%s' "$1" | sed "s/'/''/g")"
   pick "SELECT 'getAlbum id=' || id FROM album ORDER BY id LIMIT 150"
   # (artists whose page is known: for the others both ask Deezer first, which this network has no way to)
   pick "SELECT 'getArtistInfo2 id=' || id FROM artist WHERE coalesce(biography, '') <> '' ORDER BY id LIMIT 20"
-  pick "SELECT 'getPlaylist id=' || id FROM playlist WHERE coalesce(rules, '') IN ('', 'null') ORDER BY id LIMIT 60"
+  pick "SELECT 'getPlaylist id=' || p.id FROM playlist p, user u WHERE u.user_name = '$me' AND (u.is_admin = 1 OR p.public = 1 OR p.owner_id = u.id) AND coalesce(p.rules, '') IN ('', 'null') ORDER BY p.id LIMIT 60"
   pick "SELECT 'getAlbum id=' || album_id FROM media_file WHERE missing = 0 GROUP BY album_id ORDER BY album_id DESC LIMIT 60"
   pick "SELECT 'getLyricsBySongId id=' || id FROM media_file WHERE missing = 0 AND coalesce(lyrics, '') NOT IN ('', '[]') ORDER BY id LIMIT 20"
   for t in newest alphabeticalByName alphabeticalByArtist frequent recent starred highest; do echo "getAlbumList2 type=$t size=100"; done
   printf '%s\n' getPlaylists getStarred2 getUser getPlayQueue "search3 query= songCount=200 albumCount=100 artistCount=100"
-} > "$WORK/questions.txt"
+}
+questions_of "$LISTENER" > "$WORK/questions-listener.txt"
+if [ "$LISTENER" = "$ADMIN" ]; then : > "$WORK/questions-admin.txt"; else questions_of "$ADMIN" > "$WORK/questions-admin.txt"; fi
 {
   pick "SELECT 'getCoverArt id=al-' || id FROM album ORDER BY id LIMIT 120"
   pick "SELECT 'getCoverArt size=300 id=al-' || id FROM album ORDER BY id LIMIT 40"
@@ -255,7 +259,7 @@ ask_as() { # <user>: every question's answer as this user (WHO's credentials), h
     for a in ${line#"$method"}; do args+=(--data-urlencode "$a"); done
     a="$(call "$method" "${args[@]}" | sed -E 's/"type":"(navidrome|sonus)",?//; s/"serverVersion":"[^"]*",?//; s/"lastAccessAt":"[^"]*",?//g; s/"artistImageUrl":"[^"]*",//g; s/,"artistImageUrl":"[^"]*"//g')"
     printf '%s (%s)\t%s\t%s\n' "$line" "$WHO" "$(printf '%s' "$a" | fine && echo ok || echo no)" "$(printf '%s' "$a" | sha256sum | cut -c1-20)"
-  done < "$WORK/questions.txt"
+  done < "$WORK/questions-$WHO.txt"
 }
 ask_all() { # <name>: the questions as each account, the pictures and songs once
   local line method args a
@@ -266,9 +270,8 @@ ask_all() { # <name>: the questions as each account, the pictures and songs once
     printf '%s\t%s\t%s\n' "$line" "$(call "$method" "${args[@]}" -o "$WORK/answer" -w '%{http_code}')" "$(sha256sum < "$WORK/answer" | cut -c1-20)"
   done < "$WORK/pictures.txt" >> "$WORK/report/answers-$1.tsv"
   WHO=admin
-  [ "$LISTENER" = "$ADMIN" ] || ask_as "$ADMIN" >> "$WORK/report/answers-$1.tsv"
+  ask_as "$ADMIN" >> "$WORK/report/answers-$1.tsv" # (nothing, where the admin is the one that listens)
 }
-asked() { local n; n="$(grep -c . "$WORK/questions.txt")"; [ "$LISTENER" = "$ADMIN" ] || n=$((n * 2)); echo $((n + $(grep -c . "$WORK/pictures.txt"))); }
 session() { # a web sign-in with the copy's password; prints the session
   printf '{"username":"%s","password":"%s"}' "$(quoted "$ADMIN")" "$PASS" | curl -s -m 30 -X POST -H 'Content-Type: application/json' --data-binary @- "$BASE/auth/login" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p'
 }
@@ -310,7 +313,7 @@ ask_all off
 say "          memory without Navidrome: $(memory "$NAME-off")"
 n="$(grep -c . "$WORK/report/answers-on.tsv")"; no="$(awk -F'\t' '$2 != "ok" && $2 != "200"' "$WORK/report/answers-off.tsv" | grep -c .)"
 diff "$WORK/report/answers-on.tsv" "$WORK/report/answers-off.tsv" > "$WORK/report/answers.diff"; d="$(grep -c '^>' "$WORK/report/answers.diff")"
-if [ "$n" = "$(asked)" ] && [ "$d" = 0 ] && [ "$no" = 0 ]; then ok "$n questions, every answer the same as with Navidrome"; else bad "of $n questions $d are answered differently ($no refused without Navidrome): $(grep '^>' "$WORK/report/answers.diff" | cut -f1 | cut -c3- | cut -d' ' -f1 | sort | uniq -c | tr -s ' \n' ' ;' | cut -c1-300)"; fi
+if [ "$n" = "$(cat "$WORK"/questions-*.txt "$WORK/pictures.txt" | grep -c .)" ] && [ "$d" = 0 ] && [ "$no" = 0 ]; then ok "$n questions, every answer the same as with Navidrome"; else bad "of $n questions $d are answered differently ($no refused without Navidrome): $(grep '^>' "$WORK/report/answers.diff" | cut -f1 | cut -c3- | cut -d' ' -f1 | sort | uniq -c | tr -s ' \n' ' ;' | cut -c1-300)"; fi
 
 echo "== 3. without Navidrome: nothing changed by itself, and it can be used"
 sleep 20 # (the covers' worker has looked at its queue by now)
