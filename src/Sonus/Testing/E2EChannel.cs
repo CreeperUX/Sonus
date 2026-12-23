@@ -252,7 +252,7 @@ internal static class E2EChannel
     }
 
     /// <summary>
-    /// "contrast": the texts and icons with too little contrast to what is behind them, measured on what the window draws: 4.5
+    /// "contrast": the texts, icons and level bars with too little contrast to what is behind them, measured on what the window draws: 4.5
     /// is asked of text, 3 of large text (24 px, or 18.66 px bold) and icons (WCAG 2). Of a disabled control nothing is asked.
     /// With a menu or a dialog open, only what is in it is measured. The first line of the answer is how many were measured.
     /// </summary>
@@ -279,6 +279,7 @@ internal static class E2EChannel
                 least = glyph || t.FontSize >= 24 || t.FontSize >= 18.66 && t.FontWeight.Weight >= 700 ? 3 : 4.5;
             }
             else if (part is PathIcon icon) (e, brush, what, least) = (icon, Controls.Ui.Descendant<Microsoft.UI.Xaml.Shapes.Shape>(icon)?.Fill, "icon", 3);
+            else if (part is Controls.EqBars bars) (e, brush, what, least) = (bars, Controls.Ui.Descendant<Microsoft.UI.Xaml.Shapes.Shape>(bars)?.Fill, "level bars", 3);
             else continue;
             if (brush is not SolidColorBrush { Color: var c } solid) continue;
 
@@ -358,6 +359,7 @@ internal static class E2EChannel
             "set" => SetText(arg),
             "choose" => Choose(arg),
             "scroll" => Scroll(arg),
+            "row" => Row(arg),
             "audit" => string.Join(Separator, Audit()),
             "popups" => W?.Content is UIElement root ? VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot).Count.ToString(System.Globalization.CultureInfo.InvariantCulture) : "0",
             "closepopups" => W?.Content is UIElement r2 ? Done(() => { foreach (var p in VisualTreeHelper.GetOpenPopupsForXamlRoot(r2.XamlRoot)) p.IsOpen = false; }) : "error: no window",
@@ -587,6 +589,16 @@ internal static class E2EChannel
         double fraction = double.TryParse(percent, System.Globalization.CultureInfo.InvariantCulture, out var p) ? p / 100 : 1;
         viewer.ChangeView(null, viewer.ScrollableHeight * Math.Clamp(fraction, 0, 1), null, disableAnimation: true);
         return "scrolled";
+    }
+
+    /// <summary>"row <n> <state>": the nth song on screen as it looks in that state of a list's items (Normal, PointerOver,
+    /// Selected, PointerOverSelected), without a pointer.</summary>
+    private static string Row(string arg)
+    {
+        if (arg.Split(' ') is not [var number, var state] || !int.TryParse(number, out int n)) return "error: row <n> <state>";
+        if (Live().OfType<ListViewItem>().Where(i => i.ActualWidth > 0).Skip(n).FirstOrDefault() is not { } row) return "error: no such row";
+        row.IsSelected = state.EndsWith("Selected", StringComparison.Ordinal);
+        return VisualStateManager.GoToState(row, state, useTransitions: false) ? "ok" : "error: no state " + state;
     }
 
     /// <summary>"tabs <name> <n>": the keyboard's Tab order from that element, n steps, as the focus manager computes it

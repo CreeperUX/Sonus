@@ -153,8 +153,8 @@ const iconIs = async (icon, value) => {
   const is = (await app.send(`iconcolor ${icon}`)).toUpperCase(), want = `#FF${values[value][(await state()).light ? 'light' : 'dark'].color.slice(1)}`;
   assert(is === want, `“${icon}”的图标是 ${is}，不是 ${value} ${want}`);
 };
-/** The texts and icons with too little contrast (4.5; large text and icons 3), measured on what the window drew. */
-const pale = async () => { const [n, ...found] = (await app.send('contrast', 30000)).split('\u001e'); assert(Number(n) > 20, `只量到 ${n} 处`); return found; };
+/** The texts, icons and level bars with too little contrast (4.5; large text and icons 3), measured on what the window drew. */
+const pale = async (least = 20) => { const [n, ...found] = (await app.send('contrast', 30000)).split('\u001e'); assert(Number(n) >= least, `只量到 ${n} 处`); return found; };
 
 try {
   // ---------------------------------------------------------------- 1. first start and sign-in
@@ -286,7 +286,7 @@ try {
         const now = await state();
         assert(now.theme === theme && now.light === light, `选“${label}”后是 ${now.theme}，${now.light ? '浅色' : '深色'}`);
         assert(JSON.parse(readFileSync(join(app.data, 'settings.json'), 'utf8')).Theme === kept, '设置文件里没有记下');
-        await iconIs('播放', 'onPlay'); await iconIs('下一首', 'mutedOnWindow'); await iconIs('设置', 'accentText');
+        await iconIs('播放', 'onPlay'); await iconIs('下一首', 'mutedOnWindow'); await iconIs('设置', 'accentTextOnWindow');
         const found = await pale();
         assert(found.length === 0, found.slice(0, 3).join(' | '));
         if (theme !== 'System') await shot(`theme-${theme.toLowerCase()}`);
@@ -304,6 +304,20 @@ try {
           const changed = Number(await app.send('drawing compare'));
           assert(changed < 400, `${route}（${from} → ${to}）：有 ${changed} 个像素和重新打开的不同`);
         }
+      }
+      await app.send('do theme System');
+    });
+    await check('对话框开着时换主题，它也跟着变', async () => {
+      await app.send(`nav playlist:${cat.ownPlaylist.id}`); await sleep(900);
+      for (const [from, to] of [['Dark', 'Light'], ['Light', 'Dark']]) {
+        await app.send(`do theme ${from}`);
+        await app.invoke(`${cat.ownPlaylist.name} 的更多选项`); await sleep(400); await app.invoke('重命名');
+        await until(async () => (await app.texts()).includes('重命名歌单'), 'the dialog'); await sleep(500);
+        await app.send(`do theme ${to}`); await sleep(500);
+        const found = await pale(4);
+        await shot(`dialog-${to.toLowerCase()}`);
+        await app.invoke('取消'); await sleep(500);
+        assert(found.length === 0, `${from} → ${to}：${found.slice(0, 3).join(' | ')}`);
       }
       await app.send('do theme System');
     });
@@ -444,7 +458,7 @@ try {
       const turns = async (icon, value) => { let wrong; await until(async () => { try { await iconIs(icon, value); return true; } catch (e) { wrong = e; return false; } }, '', 5000).catch(() => { throw wrong; }); };
       await app.invoke('随机播放');
       await until(async () => (await state()).order === 'ShuffleTracks', 'shuffle');
-      await turns('随机播放', 'accentText'); // on: the accent
+      await turns('随机播放', 'accentTextOnWindow'); // on: the accent
       await app.invoke('随机播放');
       await until(async () => (await state()).order === 'Default', 'shuffle off');
       await turns('随机播放', 'mutedOnWindow');

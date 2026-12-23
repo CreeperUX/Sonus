@@ -64,6 +64,11 @@ for (const theme of themes) {
     await page('artist:ar5', 'artist', 1600);
     await page('search:', 'genres', 1600);
     await page('search:夜', 'search', 2200);
+    // the song that plays, on a tinted page, in every state of its row
+    await app.send('do playsearch 夜'); await app.until(async () => (await app.state()).context?.Kind === 'search', 'the results playing', 10000); await sleep(1200);
+    for (const state of ['Normal', 'PointerOver', 'Selected', 'PointerOverSelected']) { await app.send(`row 0 ${state}`); await sleep(400); await take(`search-row-${state}`); }
+    await app.send('row 0 Normal');
+    await app.send('do play album al5 2'); await app.until(async () => (await app.state()).context?.Id === 'al5', 'the album again', 10000); await app.send('do seek 41');
     await page('genre:Jazz', 'genre');
     await page('shelf:added', 'shelf', 1600);
     await page('lyrics', 'lyrics', 1600);
