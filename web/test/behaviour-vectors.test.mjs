@@ -18,24 +18,7 @@ const { sections } = JSON.parse(readFileSync(new URL('../../docs/experience/beha
 const zh = STRINGS['zh-CN'];
 
 /** What this client is known to do otherwise: "section/case" → why. A case that starts to pass must be taken off. */
-const RESET_BY_SOUND = 'S2: "this song waited" is forgotten as soon as it sounds again, so it can go down twice and counts as smooth when it ends';
-const KNOWN = {
-  'autoQuality/one step for one song, however often it waits': RESET_BY_SOUND,
-  'autoQuality/two smooth songs, a step up; the song that waited is none': RESET_BY_SOUND,
-  'autoQuality/the two must follow each other, and each step takes two': RESET_BY_SOUND,
-  'autoQuality/a song that waits is not smooth at the lowest step either': 'S2: a wait that cannot lower the quality any more is not noted, so the song counts as smooth',
-  'longLength/never 0 minutes': 'W8: says "约 0 分钟"',
-  'hiRes/20 bits, 44.1 kHz': 'N7: asks for 24 bits and 48 kHz, or more than 48 kHz',
-  'hiRes/24 bits, 44.1 kHz': 'N7: asks for 24 bits and 48 kHz, or more than 48 kHz',
-  'hiRes/lossy, 96 kHz': 'N7: a lossy file never is',
-  'longUnheard/less than thirty days ago': 'N7: every album, the longest ago first',
-  'longUnheard/the song played last says when': 'N7: every album, the longest ago first',
-  'longUnheard/never played is not long ago': 'N7: every album, those never played first',
-  'lyrics/a positive offset: sooner': 'an [offset:] in LRC text is dropped as a header',
-  'lyrics/a negative offset: later': 'an [offset:] in LRC text is dropped as a header',
-  'lyrics/an offset moves nothing before the beginning': 'an [offset:] in LRC text is dropped as a header',
-  'lyrics/no times: empty lines stay between verses, not before and after': 'empty lines at the end stay',
-};
+const KNOWN = {};
 
 /** Sections whose code a test cannot get at: section → where it is. */
 const NOT_REACHED = {
