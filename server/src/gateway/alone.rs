@@ -157,10 +157,10 @@ fn unsupported(subsonic: &Subsonic, method: &str, params: &Params, headers: &Hea
 }
 
 /// The user's name as the request gives it (the account's own for an API key), which the player's cookie is named after. A
-/// name with a control character is no header's value: its bytes in hexadecimal stand for it.
+/// name with a control character is no header's value: its bytes in hexadecimal, which always are one, stand for it.
 fn name_in_a_header(who: &SignedIn, params: &Params) -> HeaderValue {
     let name = if params.has("apiKey") { who.user_name.as_bytes() } else { params.get("u") };
-    HeaderValue::from_bytes(name).or_else(|_| HeaderValue::from_str(&secrets::hex(name))).unwrap_or_else(|_| HeaderValue::from_static("-")) // hexadecimal always is one
+    HeaderValue::from_bytes(name).or_else(|_| HeaderValue::from_str(&secrets::hex(name))).unwrap_or(HeaderValue::from_static("-"))
 }
 
 #[cfg(test)]

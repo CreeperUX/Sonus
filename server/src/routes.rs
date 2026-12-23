@@ -2,8 +2,9 @@
 //! part, each in its own module. Everything else passes through (gateway.rs).
 //!
 //! To add a part: a variant of `Local`, its paths in `find`, and its arm where the gateway dispatches
-//! (`Gateway::handle`, and `Gateway::answer_alone` where there is no Navidrome). Paths are matched as Navidrome's router (chi) matches them: literally and case-sensitively,
-//! under `BaseURL`'s path; a path spelled any other way is not ours, so Navidrome answers it as it always did.
+//! (`Gateway::handle`, and `Gateway::answer_alone` where there is no Navidrome). Paths are matched as Navidrome's
+//! router (chi) matches them: literally and case-sensitively, under `BaseURL`'s path; a path spelled any other way is
+//! not ours, so Navidrome answers it as it always did.
 
 use hyper::header::HeaderMap;
 use hyper::{Method, header};

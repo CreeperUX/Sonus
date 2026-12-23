@@ -365,6 +365,19 @@ async fn a_method_this_server_does_not_have_says_so_in_the_format_asked_for() {
     assert_eq!(w.get("/rest/getIndexes?u=alice&p=wrong&v=1.16.1&c=test&f=json").await.2, error(40, WRONG));
 }
 
+/// The library's normal answers are JSON only: in the other formats it leaves a request, or refuses it itself; the
+/// client gets a Subsonic error either way.
+#[tokio::test]
+async fn what_the_library_does_not_answer_is_an_error_in_the_format_asked_for() {
+    let w = world(Options::default()).await;
+    let (status, headers, body) = w.get(&format!("/rest/getAlbumList2?{ALICE}&type=newest")).await;
+    assert_eq!((status, headers["content-type"].to_str().unwrap()), (StatusCode::OK, "application/xml"));
+    assert!(body.contains(r#"status="failed""#) && body.contains(r#"type="sonus""#) && body.contains(r#"<error code="0""#), "{body}");
+    assert_navidromes_headers(&headers, "getAlbumList2");
+    let (_, _, body) = w.get(&format!("/rest/getAlbumList2?{ALICE}&type=newest&f=jsonp&callback=cb")).await;
+    assert!(body.starts_with(&format!("cb({}", envelope("failed"))) && body.contains(r#""error":{"code":0,"#), "{body}");
+}
+
 #[tokio::test]
 async fn sonus_connect_version_1_is_gone_and_version_2_opens() {
     let w = world(Options::default()).await;
