@@ -31,13 +31,14 @@ extension SoundTests.DemoPlaybackTests {
             try await Task.sleep(for: .milliseconds(50))
         }
     }
-    /// With what there is to know when it does not.
-    private func goesOnAlone(_ a: MusicStore, with song: Song) async throws {
-        do { try await until("自己接着放下一首") { !a.connected && a.current?.id == song.id && a.output.isAudible } } catch {
-            Issue.record("""
-                connected \(a.connected), at \(a.output.position) of \(a.duration), audible \(a.output.isAudible), playing \(a.playing), \
-                key \(a.output.key ?? "none"), alone \(a.aloneKey ?? "no"), ended \(a.ended.map { "\($0)" } ?? "no"), next \(a.streams.following?.id ?? "none"), trouble \(a.trouble?.message ?? "no")
-                """)
+    /// With what there is to know of the player when it does not come.
+    private func until(_ step: String, of a: MusicStore, _ condition: () -> Bool) async throws {
+        do { try await until(step, condition) } catch {
+            let player = "connected \(a.connected), at \(a.output.position) of \(a.duration), audible \(a.output.isAudible), playing \(a.playing), key \(a.output.key ?? "none")"
+            let ends = "alone \(a.aloneKey ?? "no"), ended \(a.ended?.key ?? "no"), unsaid \(a.unsaid.count), next \(a.streams.following?.id ?? "none"), trouble \(a.trouble?.message ?? "no")"
+            let waits = "waiting \(a.waitingSince != nil), seeking \(a.isSeeking), said \(a.said ?? -1), own at \(a.ownAt ?? -1), notices \(a.notices.shown.map(\.text))"
+            let session = a.state.map { "session \($0.revision) at \($0.position), playing \($0.playing), key \($0.key ?? "none"), its at \($0.at)" } ?? "no session"
+            Issue.record("\(player); \(ends); \(waits); \(session)")
             throw error
         }
     }
@@ -77,9 +78,9 @@ extension SoundTests.DemoPlaybackTests {
         try await until("出声") { a.output.isAudible }
         a.seek(songs[0].duration - 5)
         // (The seek is the server's to answer: with the line cut before that, this device would stay at the song's beginning.)
-        try await until("跳到结尾前，下一首已备好") { a.output.isAudible && a.output.position > songs[0].duration - 5.5 && a.streams.following?.id == songs[1].id }
+        try await until("跳到结尾前，下一首已备好", of: a) { a.output.isAudible && a.output.position > songs[0].duration - 5.5 && a.streams.following?.id == songs[1].id }
         try await hook(api, "connect2/drop?device=alone_mac&hold=\(milliseconds)")
-        try await goesOnAlone(a, with: songs[1])
+        try await until("自己接着放下一首", of: a) { !a.connected && a.current?.id == songs[1].id && a.output.isAudible }
         let source = a.output.source
         try await patiently("会话跟上来了") { a.connected && a.state?.trackID == songs[1].id && a.streams.key == a.state?.key }
         #expect(a.output.source == source && a.output.isAudible && a.playing) // the same sound, not begun again
@@ -260,9 +261,9 @@ extension SoundTests.DemoPlaybackTests {
         try await until("出声") { a.output.isAudible }
         a.seek(songs[0].duration - 5)
         // (The seek is the server's to answer: with the line cut before that, this device would stay at the song's beginning.)
-        try await until("跳到结尾前，下一首已备好") { a.output.isAudible && a.output.position > songs[0].duration - 5.5 && a.streams.following?.id == songs[1].id }
+        try await until("跳到结尾前，下一首已备好", of: a) { a.output.isAudible && a.output.position > songs[0].duration - 5.5 && a.streams.following?.id == songs[1].id }
         try await hook(api, "connect2/drop?device=went_on_mac&hold=5500")
-        try await goesOnAlone(a, with: songs[1])
+        try await until("自己接着放下一首", of: a) { !a.connected && a.current?.id == songs[1].id && a.output.isAudible }
         phone.pause(); try await until("手机上暂停") { phone.state?.playing == false }
         try await patiently("回来后停下") { a.connected && a.unsaid.isEmpty && a.state?.trackID == songs[1].id && a.state?.playing == false }
         try await until("不出声") { !a.playing && !a.output.wantsPlayback && !a.output.isAudible }
@@ -271,12 +272,12 @@ extension SoundTests.DemoPlaybackTests {
     }
 
     /// Nothing was loaded ahead when the last song ended: play cannot do anything before the connection is back, and says so.
-    @Test func nothingToGoOnWithWhileTheConnectionIsDown() async throws {
+    @Test(arguments: 1...8) func nothingToGoOnWithWhileTheConnectionIsDown(round: Int) async throws {
         let (server, api) = try await demo(connect: true); defer { server.terminate() }
         let a = try await player("over_mac", api); defer { a.close() }
         try await until("连上") { a.connected }
         let song = a.songs[0]; a.play([song], from: .library, at: 0); try await until("出声") { a.output.isAudible }
-        a.seek(song.duration - 4); try await until("快到结尾") { a.output.isAudible && a.output.position > song.duration - 4.5 }
+        a.seek(song.duration - 4); try await until("快到结尾", of: a) { a.output.isAudible && a.output.position > song.duration - 4.5 }
         try await hook(api, "connect2/drop?device=over_mac&hold=14000")
         try await until("放完了") { !a.connected && a.ended != nil && !a.playing }
         a.toggle(); try await until("说连不上") { a.notices.shown.contains { $0.text == ConnectFailure.offline.message } }
