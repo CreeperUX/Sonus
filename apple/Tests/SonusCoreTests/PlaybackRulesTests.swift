@@ -26,6 +26,20 @@ import Testing
     #expect(AudioFailure.reason(of: NSError(domain: AVFoundationErrorDomain, code: -11821)) == .song && AudioFailure.reason(of: nil) == .song)
 }
 
+@Test func aPositionOfItsOwnIsNoReasonToSeek() throws {
+    var model = ConnectModel(deviceID: "a")
+    func session(_ rev: Int, at: Int) -> String {
+        #"{"rev":\#(rev),"activeDevice":"a","current":{"key":"q1","trackId":"s"},"playing":true,"positionMs":60250,"at":\#(at),"durationMs":200000}"#
+    }
+    let welcome = #"{"type":"welcome","version":2,"deviceId":"a","serverTime":10000,"session":\#(session(1, at: 6000)),"queue":{"queueRev":1,"pointer":0,"order":["s"],"manual":[]},"devices":[]}"#
+    _ = model.receive(Data(welcome.utf8))
+    let state = try #require(model.state) // (the server's clock says 64.25 by now)
+    #expect(state.isAt(60_250) && !state.isAt(60_251) && state.at == 6000)
+    let player = SessionFollow.Player(key: "q1", phase: .playing, position: 60.5)
+    #expect(SessionFollow.step(state, deviceID: "a", player: player, want: 64.25, own: true) == .adjust(seek: nil, play: true))
+    #expect(SessionFollow.step(state, deviceID: "a", player: player, want: 64.25) == .adjust(seek: 64.25, play: true))
+}
+
 @Test func otherDevicesSeeANameNotAHost() {
     #expect(DeviceName.clean("书房的 Mac mini", else: "Mac") == "书房的 Mac mini")
     #expect(DeviceName.clean("Living-Room.local", else: "Mac") == "Living Room")

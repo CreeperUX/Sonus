@@ -6,7 +6,7 @@ import Testing
 
 /// The player and the demo server together: what goes wrong between them only shows when both run, a connection that breaks,
 /// a server that is gone, songs that cannot play. Silent, like the others of its kind.
-extension DemoPlaybackTests {
+extension SoundTests.DemoPlaybackTests {
     private struct Log: Decodable {
         struct Scrobble: Decodable { let id: String; let submission: Bool }
         let scrobbles: [Scrobble]
@@ -29,6 +29,16 @@ extension DemoPlaybackTests {
         while !condition() {
             guard ContinuousClock.now < deadline else { throw Failure.timeout(step) }
             try await Task.sleep(for: .milliseconds(50))
+        }
+    }
+    /// With what there is to know when it does not.
+    private func goesOnAlone(_ a: MusicStore, with song: Song) async throws {
+        do { try await until("自己接着放下一首") { !a.connected && a.current?.id == song.id && a.output.isAudible } } catch {
+            Issue.record("""
+                connected \(a.connected), at \(a.output.position) of \(a.duration), audible \(a.output.isAudible), playing \(a.playing), \
+                key \(a.output.key ?? "none"), alone \(a.aloneKey ?? "no"), ended \(a.ended.map { "\($0)" } ?? "no"), next \(a.streams.following?.id ?? "none"), trouble \(a.trouble?.message ?? "no")
+                """)
+            throw error
         }
     }
     private func player(_ id: String, _ api: SubsonicAPI, sound: AVQueuePlayer? = nil) async throws -> MusicStore {
@@ -66,9 +76,10 @@ extension DemoPlaybackTests {
         a.play(songs, from: .library, at: 0)
         try await until("出声") { a.output.isAudible }
         a.seek(songs[0].duration - 5)
-        try await until("下一首已备好") { a.output.isAudible && a.streams.following?.id == songs[1].id }
+        // (The seek is the server's to answer: with the line cut before that, this device would stay at the song's beginning.)
+        try await until("跳到结尾前，下一首已备好") { a.output.isAudible && a.output.position > songs[0].duration - 5.5 && a.streams.following?.id == songs[1].id }
         try await hook(api, "connect2/drop?device=alone_mac&hold=\(milliseconds)")
-        try await until("自己接着放下一首") { !a.connected && a.current?.id == songs[1].id && a.output.isAudible }
+        try await goesOnAlone(a, with: songs[1])
         let source = a.output.source
         try await patiently("会话跟上来了") { a.connected && a.state?.trackID == songs[1].id && a.streams.key == a.state?.key }
         #expect(a.output.source == source && a.output.isAudible && a.playing) // the same sound, not begun again
@@ -175,6 +186,32 @@ extension DemoPlaybackTests {
         #expect(a.output.isAudible && a.output.position < at + 3)
     }
 
+    /// The way to the server takes longer than what counts as a jump: the answer to one's own report is behind by that, and what
+    /// somebody queues meanwhile brings the same position once more. Neither moves the player.
+    @Test func itsOwnReportIsNoReasonToSeek() async throws {
+        let (server, api) = try await demo(connect: true); defer { server.terminate() }
+        let sound = AVQueuePlayer(), a = try await player("slow_mac", api, sound: sound), phone = try await player("queueing_phone", api)
+        defer { a.close(); phone.close() }
+        try await until("两端上线") { a.connected && phone.connected && phone.devices.count == 2 }
+        let song = try #require(a.songs.first { $0.duration > 100 })
+        a.play([song], from: .library, at: 0); try await until("出声") { a.output.isAudible }
+        a.seek(60); try await until("跳到 60 秒") { a.output.isAudible && a.output.position > 60 && a.lastAudible == true && a.waitingSince == nil }
+        try await Task.sleep(for: .seconds(1))
+        try await hook(api, "connect2/slow?device=slow_mac&ms=2500")
+        sound.pause(); try await until("在等") { a.waitingSince != nil }
+        try await Task.sleep(for: .seconds(3))
+        let at = a.output.position
+        phone.enqueue(phone.songs[5]); try await until("手机加了一首") { a.queueEntries.count == 1 }
+        #expect(abs(a.output.position - at) < 1)
+        sound.play(); try await until("接着出声") { a.output.isAudible }
+        let from = a.output.position, began = ContinuousClock.now
+        try await Task.sleep(for: .seconds(7)) // (time for more than two answers)
+        let passed = began.duration(to: .now).components, seconds = Double(passed.seconds) + Double(passed.attoseconds) / 1e18
+        #expect(a.output.isAudible && abs(a.output.position - from - seconds) < 1)
+        // Somebody else's seek is followed all the same.
+        phone.seek(20); try await until("手机上拖动") { a.output.isAudible && (20..<30).contains(a.output.position) }
+    }
+
     /// The system stopped the player (its output went), the computer goes to sleep, the chosen output is gone.
     @Test func whatTheComputerStopsIsNotSaidToPlay() async throws {
         let (server, api) = try await demo(connect: true); defer { server.terminate() }
@@ -209,9 +246,10 @@ extension DemoPlaybackTests {
         let songs = Array(a.songs.prefix(3)); a.play(songs, from: .library, at: 0)
         try await until("出声") { a.output.isAudible }
         a.seek(songs[0].duration - 5)
-        try await until("下一首已备好") { a.output.isAudible && a.streams.following?.id == songs[1].id }
+        // (The seek is the server's to answer: with the line cut before that, this device would stay at the song's beginning.)
+        try await until("跳到结尾前，下一首已备好") { a.output.isAudible && a.output.position > songs[0].duration - 5.5 && a.streams.following?.id == songs[1].id }
         try await hook(api, "connect2/drop?device=went_on_mac&hold=5500")
-        try await until("自己接着放下一首") { !a.connected && a.current?.id == songs[1].id && a.output.isAudible }
+        try await goesOnAlone(a, with: songs[1])
         phone.pause(); try await until("手机上暂停") { phone.state?.playing == false }
         try await patiently("回来后停下") { a.connected && a.unsaid.isEmpty && a.state?.trackID == songs[1].id && a.state?.playing == false }
         try await until("不出声") { !a.playing && !a.output.wantsPlayback && !a.output.isAudible }

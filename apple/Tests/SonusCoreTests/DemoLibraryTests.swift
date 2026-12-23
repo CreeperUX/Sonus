@@ -2,7 +2,7 @@
 import Testing
 @testable import SonusCore
 
-extension DemoPlaybackTests {
+extension SoundTests.DemoPlaybackTests {
     @Test func libraryChangesVisibleToSecondClient() async throws {
         let (server, api) = try await demo(connect: true); defer { server.terminate() }
         let store = MusicStore.visualDemoForTests(), other = SubsonicAPI(login: api.login)

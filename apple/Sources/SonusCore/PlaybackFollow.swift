@@ -49,9 +49,11 @@ extension MusicStore {
         isRejoining = false
         listen()
         state = s; updateDeviceLabel()
+        // (Its `at` tells it from the same position said by somebody else.)
+        if let said, s.isAt(said) { ownAt = s.at; self.said = nil }
         guard s.activeDevice == deviceID, let key = s.key, let id = s.trackID else {
             // Another device plays, or none: the one that is left stops at once (rule 4 of the protocol).
-            unsaid = []; pausedMeanwhile = false
+            unsaid = []; pausedMeanwhile = false; said = nil; ownAt = nil
             if streams.key != nil { releaseAudio() }
             show(s); position = s.position
             settleHeard(); return
@@ -93,7 +95,7 @@ extension MusicStore {
             return
         }
         let jumped = before.map { $0.key == key && abs($0.position - s.position) > 1.5 } ?? false
-        switch SessionFollow.step(s, deviceID: deviceID, player: player, want: s.position, jumped: jumped) {
+        switch SessionFollow.step(s, deviceID: deviceID, player: player, want: s.position, jumped: jumped, own: s.at == ownAt) {
         case .stop: releaseAudio()
         case .idle:
             if trouble != nil, !s.playing { streams.seek(s.position) } // somebody may have moved it: tried again from there
@@ -350,8 +352,9 @@ extension MusicStore {
         listen()
         let play: HeardPlays.Play? = event == "loaded" || !serverCounts ? nil : heard.current
         let saying = play.flatMap(heard.saying)
-        let length = event == "loaded" ? output.duration : nil
-        if link?.report(event, key: key, position: streams.position, duration: length, heard: saying) == true {
+        let length = event == "loaded" ? output.duration : nil, at = streams.position
+        if link?.report(event, key: key, position: at, duration: length, heard: saying) == true {
+            if ["position", "playing", "paused"].contains(event) { said = ConnectMessage.milliseconds(at) }
             if let play, saying != nil { heard.told(play) }
             if event == "playing" || event == "position" { lastReport = Date() }
         }

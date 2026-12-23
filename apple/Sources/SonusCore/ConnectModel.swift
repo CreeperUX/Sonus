@@ -50,7 +50,9 @@ public struct ConnectState: Sendable {
     public let nextID: String?
     public let now: Song?
     private let reportedPosition: Double
-    private let at, serverTime: Double // ms, on the server's clock
+    /// When the position was that one (ms, on the server's clock).
+    let at: Double
+    private let serverTime: Double
     private let received = ContinuousClock.now
 
     /// The server's clock now (ms).
@@ -66,6 +68,9 @@ public struct ConnectState: Sendable {
         // A device can report beyond the library's duration (e.g. a VBR file).
         return duration > 0 ? min(projected, max(duration, reportedPosition)) : projected
     }
+
+    /// The position the server has is the one that was said to it.
+    func isAt(_ milliseconds: Int) -> Bool { ConnectMessage.milliseconds(reportedPosition) == milliseconds }
 
     /// Nobody played, paused or sought since `other`, and the same song is on. (The queue may be another one.)
     func playsAs(_ other: ConnectState) -> Bool {

@@ -6,6 +6,7 @@ import Foundation
 import Testing
 @testable import SonusCore
 
+extension SoundTests {
 @Suite(.serialized) @MainActor struct AudioOutputTests {
     enum Failure: Error { case timeout(String) }
     let rate = 48_000.0
@@ -200,4 +201,5 @@ import Testing
         out.preload(nil, id: nil); #expect(player.items().isEmpty); #expect(!out.wantsPlayback)
         out.clear(); #expect(!out.adoptPreloaded(id: "next", key: "lost", play: true)); #expect(out.key == nil)
     }
+}
 }

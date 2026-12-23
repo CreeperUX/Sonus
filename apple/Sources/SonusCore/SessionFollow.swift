@@ -32,7 +32,9 @@ enum SessionFollow {
     }
 
     /// `want`: where the session is now. `jumped`: somebody moved it since the last one, so a song that still loads is moved too.
-    static func step(_ session: ConnectState, deviceID: String, player: Player, want: Double, jumped: Bool = false) -> Step {
+    /// `own`: the position is still the one this device reported. The session's clock is then off only by the way to the server
+    /// and by the waits for data: nothing to seek for, or on a slow connection each answer would pull the player back.
+    static func step(_ session: ConnectState, deviceID: String, player: Player, want: Double, jumped: Bool = false, own: Bool = false) -> Step {
         guard session.activeDevice == deviceID, let key = session.key, let trackID = session.trackID else {
             return player.key == nil && player.phase == .none ? .idle : .stop
         }
@@ -51,7 +53,7 @@ enum SessionFollow {
             return session.playing && again ? load : .idle
         case .loading, .playing, .paused:
             // The server's clock goes on while a song loads: only a jump may interrupt that.
-            let off = abs(player.position - want) > 1.5 && (player.phase != .loading || jumped)
+            let off = !own && abs(player.position - want) > 1.5 && (player.phase != .loading || jumped)
             return .adjust(seek: off ? want : nil, play: session.playing)
         }
     }

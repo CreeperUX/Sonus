@@ -11,7 +11,7 @@ import Testing
 }
 
 #if os(macOS)
-extension DemoPlaybackTests {
+extension SoundTests.DemoPlaybackTests {
     @Test func browserApprovalAndRevocation() async throws {
         let (server, api) = try await demo(connect: true); defer { server.terminate() }
         let start = try await BrowserAuthorization.start(server: api.login.server)
