@@ -189,7 +189,7 @@ import Foundation
         lastLogin = (api.login.server, api.login.user)
         do { try await load { api }; unreachable = nil }
         catch let error as APIError where error.refusesLogin { unreachable = nil; message = APIError.subsonic(44).localizedDescription }
-        catch { if !(error is CancellationError) { unreachable = Notices.words(error) } }
+        catch { if !error.isCancellation { unreachable = Notices.words(error) } }
     }
     public func signIn(server: String, user: String, password: String) async {
         guard !busy, !signedIn else { return }
@@ -199,7 +199,7 @@ import Foundation
                 do { try CredentialStore.save(api.login) }
                 catch { notices.say("已登录，但未能将登录信息存入钥匙串。", .warning) }
             }
-        } catch { message = Self.signInFailure(error, server: server) }
+        } catch { if !error.isCancellation { message = Self.signInFailure(error, server: server) } }
     }
     public static func signInFailure(_ error: Error, server: String) -> String {
         guard error is URLError else { return error.localizedDescription }

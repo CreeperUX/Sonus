@@ -1,6 +1,11 @@
 import Combine
 import Foundation
 
+public extension Error {
+    /// No failure: what it was for is gone, a window that was closed, say. (URLSession has a word of its own for it.)
+    var isCancellation: Bool { self is CancellationError || (self as? URLError)?.code == .cancelled }
+}
+
 /// A line shown for a moment at the bottom of the window (rule W5).
 public struct Notice: Identifiable {
     public enum Kind: Equatable, Sendable { case plain, done, warning, failure }
@@ -41,7 +46,7 @@ public struct Notice: Identifiable {
 
     /// A failure, in its own words. Not one the user asked for by going elsewhere, nor that the session moved on.
     public func say(_ error: Error, action: String? = nil, perform: (() -> Void)? = nil) {
-        if error is CancellationError || (error as? URLError)?.code == .cancelled || (error as? ConnectFailure)?.isQuiet == true { return }
+        if error.isCancellation || (error as? ConnectFailure)?.isQuiet == true { return }
         say(Self.words(error), .failure, action: action, perform: perform)
     }
 

@@ -34,7 +34,7 @@ struct LyricLines: View {
             do {
                 let lines = try await extras.lyrics(for: song, store: store)
                 if !Task.isCancelled { phase = .loaded(lines) }
-            } catch { if !Task.isCancelled { phase = .failed(Notices.words(error)) } }
+            } catch { if !Task.isCancelled, !error.isCancellation { phase = .failed(Notices.words(error)) } }
         }
     }
 

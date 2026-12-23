@@ -41,7 +41,7 @@ private struct DesktopSearchPane: View {
             do {
                 let found = try await extras.search(query, store: page.store)
                 if !Task.isCancelled { phase = .found(found, query) }
-            } catch { if !Task.isCancelled { phase = .failed(Notices.words(error)) } }
+            } catch { if !Task.isCancelled, !error.isCancellation { phase = .failed(Notices.words(error)) } }
         }
     }
 }

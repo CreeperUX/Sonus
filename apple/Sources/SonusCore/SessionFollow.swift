@@ -10,6 +10,8 @@ struct OwnPosition {
     private static let patience: TimeInterval = 10
 
     mutating func say(_ ms: Int, now: TimeInterval) { said.append((ms: ms, time: now)) }
+    /// What is not answered by now never will be: the connection was another one, or the song.
+    mutating func forget() { said = [] }
     mutating func holds(for session: ConnectState, now: TimeInterval) -> Bool {
         said.removeAll { now - $0.time > Self.patience }
         if let i = said.firstIndex(where: { session.isAt($0.ms) }) { taken = (ms: said[i].ms, at: session.at); said.removeSubrange(...i) }

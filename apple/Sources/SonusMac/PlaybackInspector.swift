@@ -214,6 +214,7 @@ private struct PlaybackQueue: View {
                 .focusable(interactions: .edit).focused($focused, equals: entry.id).focusEffectDisabled()
                 .simultaneousGesture(TapGesture(count: 2).onEnded { play() })
                 .onKeyPress(.return) { play(); return .handled }
+                .onKeyPress(.space, phases: [.down, .repeat]) { press in if press.phase == .down { store.toggle() }; return .handled }
                 .onKeyPress(.delete) { store.remove(entry); return .handled }
                 .onKeyPress(keys: [.upArrow, .downArrow]) { press in
                     let isDown = press.key == .downArrow

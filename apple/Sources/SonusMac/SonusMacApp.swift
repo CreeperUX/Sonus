@@ -24,7 +24,7 @@ struct SonusMacApp: App {
 
     var body: some Scene {
         Window("Sonus", id: SonusDelegate.window) {
-            SessionView(store: store, restoring: $restoring, opens: { delegate.open = $0 })
+            SessionView(store: store, restoring: $restoring, delegate: delegate)
                 .frame(minWidth: 640, minHeight: 500)
                 .preferredColorScheme(theme == "system" ? nil : theme == "light" ? .light : .dark)
                 .environmentObject(outputs)
@@ -53,6 +53,11 @@ final class SonusDelegate: NSObject, NSApplicationDelegate {
     static let window = "player"
     /// Opens the window again, or brings it to the front.
     var open: () -> Void = {}
+    private var started: Task<Void, Never>?
+    /// What the app does once when it starts. It goes on when the window is closed meanwhile.
+    func start(_ work: @escaping @MainActor () async -> Void) {
+        if started == nil { started = Task { await work() } }
+    }
     private weak var store: MusicStore?
     private var media: SystemMediaControls?
     func attach(_ store: MusicStore) {
@@ -76,6 +81,7 @@ final class SonusDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     /// The Dock's icon, or the app opened once more, brings the window back.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if let window = sender.windows.first(where: { $0.isMiniaturized }) { window.deminiaturize(nil); return false }
         if !hasVisibleWindows { open() }
         return hasVisibleWindows
     }
@@ -99,7 +105,7 @@ final class SonusDelegate: NSObject, NSApplicationDelegate {
 private struct SessionView: View {
     @ObservedObject var store: MusicStore
     @Binding var restoring: Bool
-    let opens: (@escaping () -> Void) -> Void
+    let delegate: SonusDelegate
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -118,24 +124,25 @@ private struct SessionView: View {
         .foregroundStyle(Brand.text)
         .background(Brand.window)
         .tint(Brand.accentText)
-        .onAppear { [openWindow] in opens { openWindow(id: SonusDelegate.window) } }
-        .task {
-            guard restoring else { return }
-            #if DEBUG
-            if VisualCheck.enabled {
-                do {
-                    try await store.loadVisualDemo(port: VisualCheck.port)
-                    restoring = false
-                    // (Not in this task, which ends with the window that is closed there.)
-                    if VisualCheck.argument("--check") != nil { Task { await VisualCheck.behave(store: store); NSApp.terminate(nil) }; return }
-                    try await VisualCheck.capture(store: store); NSApp.terminate(nil)
-                } catch { FileHandle.standardError.write(Data("界面验收失败：\(error)\n".utf8)); exit(1) }
-                return
-            }
-            #endif
-            await store.restore()
-            restoring = false
+        .onAppear { [openWindow] in
+            delegate.open = { openWindow(id: SonusDelegate.window) }
+            delegate.start { await launch() }
         }
+    }
+    private func launch() async {
+        #if DEBUG
+        if VisualCheck.enabled {
+            do {
+                try await store.loadVisualDemo(port: VisualCheck.port)
+                restoring = false
+                if VisualCheck.argument("--check") != nil { await VisualCheck.behave(store: store) } else { try await VisualCheck.capture(store: store) }
+                NSApp.terminate(nil)
+            } catch { FileHandle.standardError.write(Data("界面验收失败：\(error)\n".utf8)); exit(1) }
+            return
+        }
+        #endif
+        await store.restore()
+        restoring = false
     }
 }
 
@@ -283,7 +290,7 @@ private struct LoginView: View {
                 let request = try await BrowserAuthorization.start(server: server)
                 try Task.checkCancellation(); flow = request; openURL(request.verificationURL)
                 let login = try await request.wait(); try await store.finishAuthorization(login)
-            } catch { if !Task.isCancelled { store.message = MusicStore.signInFailure(error, server: server) } }
+            } catch { if !Task.isCancelled, !error.isCancellation { store.message = MusicStore.signInFailure(error, server: server) } }
         }
     }
 

@@ -180,7 +180,7 @@ struct DesktopPlaylistDetail: View {
                     try Task.checkCancellation()
                 } while seen != changes
                 phase = .loaded(songs)
-            } catch { if !Task.isCancelled { phase = .failed(Notices.words(error)) } }
+            } catch { if !Task.isCancelled, !error.isCancellation { phase = .failed(Notices.words(error)) } }
         }
     }
 
@@ -327,6 +327,10 @@ private struct DesktopTracks: View {
                 .focusable(interactions: .edit).focused($focused, equals: position).focusEffectDisabled()
                 .simultaneousGesture(TapGesture(count: 2).onEnded { play(position) })
                 .onKeyPress(.return) { play(position); return .handled }
+                .onKeyPress(.space, phases: [.down, .repeat]) { press in // (what DesktopKeys leaves to the view with the focus)
+                    if press.phase == .down { store.toggle() }
+                    return .handled
+                }
                 .onKeyPress(keys: [.upArrow, .downArrow]) { press in
                     let step = press.key == .downArrow ? 1 : -1
                     // Alt moves the song itself (rules Q2 and L5).

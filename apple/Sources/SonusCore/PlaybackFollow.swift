@@ -49,6 +49,7 @@ extension MusicStore {
         isRejoining = false
         listen()
         state = s; updateDeviceLabel()
+        if back { ownPosition.forget() }
         let own = ownPosition.holds(for: s, now: uptime)
         guard s.activeDevice == deviceID, let key = s.key, let id = s.trackID else {
             // Another device plays, or none: the one that is left stops at once (rule 4 of the protocol).
@@ -190,7 +191,7 @@ extension MusicStore {
             if beganAhead != id { heard.begin(id) }
             countOwn()
         }
-        loads += 1; beganAhead = nil; ended = nil; trouble = nil; retriedAfter = nil
+        loads += 1; beganAhead = nil; ended = nil; trouble = nil; retriedAfter = nil; ownPosition.forget()
         waitingSince = nil; isSeeking = false; stillLooks = 0; lastAudible = nil; announced = false
         auto.begin(); configureStreams()
         lastReport = Date()
