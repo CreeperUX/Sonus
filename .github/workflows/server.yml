@@ -18,6 +18,7 @@ on:
       - ".dockerignore"
       - ".github/workflows/server.yml"
       - "tools/scanner/nas-7g-rehearsal.sh"
+      - "tools/retire/nas-8d-rehearsal.sh"
   pull_request:
     paths:
       - "server/**"
@@ -26,6 +27,7 @@ on:
       - ".dockerignore"
       - ".github/workflows/server.yml"
       - "tools/scanner/nas-7g-rehearsal.sh"
+      - "tools/retire/nas-8d-rehearsal.sh"
   schedule:
     - cron: "30 2 * * 1" # Mondays 02:30 UTC
   workflow_dispatch:
@@ -94,6 +96,9 @@ jobs:
 
       - name: Rehearsal of the switch to the Rust scanner (docs/scanner.md 4.13), beside a small server
         run: bash server/ci/rehearsal.sh sonus-server:ci-smoke
+
+      - name: Rehearsal of the way without Navidrome (docs/navidrome-retirement.md, 8d), beside a small server
+        run: bash server/ci/retire.sh sonus-server:ci-smoke
 
   image:
     name: Image

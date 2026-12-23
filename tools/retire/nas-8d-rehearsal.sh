@@ -133,7 +133,7 @@ start_server() { # <image> <on|off> <folder> <container>: its address in BASE
 }
 set_password() { # <folder>: the copy's admin gets the rehearsal's password, by the program's own command
   printf '%s\n' "$PASS" | docker run --rm -i --label "$LABEL" --network none --env-file "$WORK/nd.env" -v "$WORK/$1:/data" -e ND_DATAFOLDER=/data -e ND_MUSICFOLDER=/music \
-    --entrypoint /app/sonus-server "$IMAGE" reset-password --stdin "$ADMIN" > "$WORK/report/reset-password-$1.txt" 2>&1
+    --entrypoint /app/sonus-server "$IMAGE" reset-password -- "$ADMIN" > "$WORK/report/reset-password-$1.txt" 2>&1
 }
 # the credentials go in from a file curl reads (-K), so that they are in no process list
 printf 'user-agent = "sonus-rehearsal"\ndata-urlencode = "u=%s"\ndata-urlencode = "p=%s"\ndata = "v=1.16.1"\ndata = "c=sonus-rehearsal"\n' "$ADMIN" "$PASS" > "$WORK/curl.conf"
@@ -245,7 +245,7 @@ ask_all off
 say "          memory without Navidrome: $(memory "$NAME-off")"
 n="$(grep -c . "$WORK/report/answers-on.tsv")"; no="$(awk -F'\t' '$2 != "ok" && $2 != "200"' "$WORK/report/answers-off.tsv" | grep -c .)"
 diff "$WORK/report/answers-on.tsv" "$WORK/report/answers-off.tsv" > "$WORK/report/answers.diff"; d="$(grep -c '^>' "$WORK/report/answers.diff")"
-if [ "$n" -gt 200 ] && [ "$d" = 0 ] && [ "$no" = 0 ]; then ok "$n questions, every answer the same as with Navidrome"; else bad "of $n questions $d are answered differently ($no refused without Navidrome): $(grep '^>' "$WORK/report/answers.diff" | cut -f1 | cut -c3- | cut -d' ' -f1 | sort | uniq -c | tr -s ' \n' ' ;' | cut -c1-300)"; fi
+if [ "$n" = "$(cat "$WORK/questions.txt" "$WORK/pictures.txt" | grep -c .)" ] && [ "$d" = 0 ] && [ "$no" = 0 ]; then ok "$n questions, every answer the same as with Navidrome"; else bad "of $n questions $d are answered differently ($no refused without Navidrome): $(grep '^>' "$WORK/report/answers.diff" | cut -f1 | cut -c3- | cut -d' ' -f1 | sort | uniq -c | tr -s ' \n' ' ;' | cut -c1-300)"; fi
 
 echo "== 3. without Navidrome: nothing changed by itself, and it can be used"
 sleep 20 # (the covers' worker has looked at its queue by now)
