@@ -12,6 +12,7 @@ test('ping answers ok with the server identification clients show', async () => 
   assert.equal(typeof body.type, 'string');
   assert.equal(typeof body.serverVersion, 'string');
   assert.equal(body.openSubsonic, true);
+  if (manifest.server?.type) assert.equal(body.type, manifest.server.type);
   if (manifest.server?.serverVersion) assert.equal(body.serverVersion, manifest.server.serverVersion);
 });
 
@@ -37,6 +38,8 @@ test('getOpenSubsonicExtensions needs no sign-in and lists what Sonus looks for'
   if (rust) assert.deepEqual(list.find(e => e.name === 'sonusSmartPlaylists')?.versions, [1], 'and sonusSmartPlaylists [1]');
   const navidromes = [...names].filter(n => !(rust && ['sonusAdmin', 'sonusSmartPlaylists'].includes(n))).sort();
   if (manifest.server?.openSubsonicExtensions) assert.deepEqual(navidromes, manifest.server.openSubsonicExtensions);
+  // without Navidrome the whole list is the server's own, and written down: a client that misses one does without it, silently
+  if (manifest.server?.extensionVersions) assert.deepEqual(Object.fromEntries(list.map(e => [e.name, e.versions])), manifest.server.extensionVersions);
 });
 
 const origin = 'https://sonus.example';

@@ -8,6 +8,8 @@
 //
 // Run after `node tools/fixtures/build.mjs` (SONUS_CARGO_NO_TLS=1 on a machine without clang):
 //   node --test tools/contract/web-served.test.mjs
+// With SONUS_TEST_NAVIDROME_OFF=1 (lib/off.mjs) the server runs without Navidrome: its interface is then retired from the
+// start, whatever SONUS_RETIRE_LEGACY_UI says.
 // Needs Playwright (the repository's node_modules) and Microsoft Edge (the Chromium Playwright drives); throwaway
 // copies of the golden database, never printed credentials.
 import { test } from 'node:test';
@@ -17,10 +19,19 @@ import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startGatewayOnGolden } from './diff.mjs';
+import { withoutNavidrome } from './lib/off.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '../..');
 const WEB = join(repo, 'web');
+const OFF = withoutNavidrome();
+/** Navidrome's interface at `path`: its page while Navidrome runs, sent on to the web client's page without it. */
+async function oldInterface(base, path, to) {
+  const res = await fetch(`${base}${path}`, { redirect: 'manual' });
+  if (OFF) return assert.deepEqual([res.status, res.headers.get('location')], [302, to], path);
+  assert.equal(res.status, 200, path);
+  assert.match(await res.text(), /Navidrome/i);
+}
 
 function loadPlaywright() {
   const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: here }).toString().trim();
@@ -70,9 +81,7 @@ test('the web client served by the Rust server: its files and headers, a real br
       assert.equal((await fetch(base + path)).status, 404, path);
     }
     // the old interface, still Navidrome's, and the APIs as before
-    const old = await fetch(`${base}/app/`);
-    assert.equal(old.status, 200);
-    assert.match(await old.text(), /Navidrome/i);
+    await oldInterface(base, '/app/', '/');
     assert.equal((await (await fetch(`${base}/rest/ping?${signedIn}`)).json())['subsonic-response'].status, 'ok');
     // the browser sign-in sends apps to the web client's approval page
     const start = await (await fetch(`${base}/auth/device/start`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ client: 'Sonus', device: 'web-served' }) })).json();
@@ -80,7 +89,7 @@ test('the web client served by the Rust server: its files and headers, a real br
     // the admin pages are told the web client is served here, the old interface kept
     const login = await (await fetch(`${base}/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: admin.username, password: admin.password }) })).json();
     const system = await (await fetch(`${base}/sonus/v1/system`, { headers: { 'X-ND-Authorization': `Bearer ${login.token}` } })).json();
-    assert.deepEqual([system.webServing, system.legacyRetired], [true, false]);
+    assert.deepEqual([system.webServing, system.legacyRetired], [true, OFF]);
   });
 
   await t.test('a real browser on the server\'s own origin: sign-in, the library, a song playing, the admin area; no policy violation, no error', async () => {
@@ -119,7 +128,9 @@ test('the web client served by the Rust server: its files and headers, a real br
     await page.getByLabel('密码', { exact: true }).fill(admin.password);
     await page.getByRole('button', { name: '继续', exact: true }).click();
     await until('the overview', async () => (await page.locator('.cm-admin-card').count()) === 6);
-    assert.equal(await page.getByRole('link', { name: '打开旧界面' }).getAttribute('href'), `${base}/app/`);
+    const oldLink = page.getByRole('link', { name: '打开旧界面' });
+    if (OFF) assert.equal(await oldLink.count(), 0, 'no link to an interface that is gone');
+    else assert.equal(await oldLink.getAttribute('href'), `${base}/app/`);
     await sleep(1500);
     const violations = await page.evaluate(() => window.__violations);
     assert.deepEqual(violations, [], `the Content-Security-Policy blocked: ${violations.join(' | ')}`);
@@ -144,9 +155,7 @@ test('the web client served by the Rust server: its files and headers, a real br
     assert.equal((await fetch(`${m}/music/`)).status, 200);
     assert.equal(await (await fetch(`${m}/music/config.js`)).text(), "window.SONUS_CONFIG = { server: 'same-origin', base: \"/music\" };\n");
     assert.equal((await fetch(`${m}/music/assets/icon-32.png`)).status, 200);
-    const old = await fetch(`${m}/music/app/`);
-    assert.equal(old.status, 200, 'Navidrome\'s interface under the base path');
-    assert.match(await old.text(), /Navidrome/i);
+    await oldInterface(m, '/music/app/', '/music/');
     assert.equal((await (await fetch(`${m}/music/rest/ping?${signedIn}`)).json())['subsonic-response'].status, 'ok');
     // the sign-in page on its own origin and base path: the browser sign-in's link is the approval page, once
     const { chromium } = loadPlaywright();
@@ -162,7 +171,7 @@ test('the web client served by the Rust server: its files and headers, a real br
   });
 
   await t.test('retired: /api, /app and /share never reach Navidrome, /app/ goes to the new page, /rest works, the pages are told', async () => {
-    const retired = await startGatewayOnGolden({ env: { ND_SONUS_TWOFACTOR: 'off', SONUS_WEB_DIR: WEB, SONUS_RETIRE_LEGACY_UI: 'true' } });
+    const retired = await startGatewayOnGolden({ env: { ND_SONUS_TWOFACTOR: 'off', SONUS_WEB_DIR: WEB, ...(OFF ? {} : { SONUS_RETIRE_LEGACY_UI: 'true' }) } });
     t.after(() => retired.stop());
     const r = retired.url;
     for (const path of ['/api/user', '/api/song?_start=0&_end=1', '/api/missing']) {

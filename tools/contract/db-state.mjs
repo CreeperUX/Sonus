@@ -40,6 +40,9 @@ const TABLES = {
   player: { sql: 'SELECT * FROM player', times: ['last_seen'] },
 };
 
+/** The name `dumpState` gives what is left in the artwork tables of playlists deleted during the run. */
+export const DELETED_PLAYLISTS = 'deleted playlists, cover state left';
+
 /** Go's time text as a time (ms since 1970), or NaN. */
 function parseTime(text) {
   const m = TIME.exec(text);
@@ -117,7 +120,7 @@ export function dumpState(file, { since = 0, before = { playqueue: new Set(), pl
   for (const table of ['artwork_queue', 'playlist_artwork']) {
     out[table] = out[table].filter(row => (JSON.parse(row).item_id === deleted ? (leftover.push(table), false) : true));
   }
-  out['deleted playlists, cover state left'] = leftover.length ? [JSON.stringify({ item_id: deleted, rows: '<one or more>' })] : [];
+  out[DELETED_PLAYLISTS] = leftover.length ? [JSON.stringify({ item_id: deleted, rows: '<one or more>' })] : [];
   return out;
 }
 

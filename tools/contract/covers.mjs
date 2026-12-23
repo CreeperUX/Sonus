@@ -15,6 +15,9 @@
 // Then this server's own worker (artwork/worker.rs) settles every cover of a copy where nothing is noted, and its notes, the
 // pictures' rows and files, and what it could not settle are held against Navidrome's.
 //
+// With SONUS_TEST_NAVIDROME_OFF=1 (lib/off.mjs) the server that is asked for the covers runs without Navidrome, its own worker
+// beside the answers.
+//
 // The sets of settings run at the same time. Not here, because the two differ on purpose: a picture that is broken after its header (Navidrome decodes it whole and
 // gives up on it), one only ffmpeg finds, and one in a WMA file.
 import { execFile, execFileSync } from 'node:child_process';

@@ -7,6 +7,7 @@
 //
 // Run after `node tools/fixtures/build.mjs`:
 //   node --test tools/contract/admin-missing-diff.test.mjs
+// With SONUS_TEST_NAVIDROME_OFF=1 (lib/off.mjs) the Rust server runs without Navidrome, and nothing else changes.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
