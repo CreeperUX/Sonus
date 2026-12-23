@@ -14,12 +14,15 @@
 //! the session's user may see it, as Navidrome's `applyLibraryFilter` decides it (an admin sees every library, anyone
 //! else the ones granted in `user_library`).
 
-use rusqlite::{Connection, OptionalExtension, Transaction};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction};
 use serde_json::{Value, json};
 use tracing::warn;
 
 use super::queue::{Id, Library, Mode, Song};
+use super::session::Played;
 use crate::db::{Db, DbError};
+use crate::library::playing;
+use crate::library::query::QueryError;
 
 /// The version of Connect's part of the schema this server writes.
 pub const SCHEMA_VERSION: i64 = 1;
@@ -116,11 +119,13 @@ pub struct Save {
     pub user_id: String,
     pub session: String,
     pub lists: Option<String>,
+    /// Plays that were counted since the last write.
+    pub plays: Vec<Played>,
 }
 
 /// Writes them in one short transaction. A row whose lists are not given must exist already: when it does not (the
 /// user was deleted meanwhile, or the row was), nothing is written for it. Returns the users written.
-pub fn save(db: &Db, saves: &[Save], now: i64) -> Result<Vec<bool>, DbError> {
+pub fn save(db: &Db, saves: &[Save], now: i64, history: bool) -> Result<Vec<bool>, DbError> {
     db.write_blocking(|tx| {
         let mut written = Vec::with_capacity(saves.len());
         for save in saves {
@@ -141,6 +146,21 @@ pub fn save(db: &Db, saves: &[Save], now: i64) -> Result<Vec<bool>, DbError> {
                 ))?,
             };
             written.push(rows > 0);
+            // with the session that says they are counted, or not at all
+            for play in save.plays.iter().filter(|_| rows > 0) {
+                match playing::count_play(tx, &save.user_id, &play.track_id, play.at, history) {
+                    Ok(true) => {}
+                    Ok(false) => warn!(song = &*play.track_id, "Connect: a song that was played is gone"),
+                    // the disk or the database: all of it another time
+                    Err(QueryError::Sqlite(e))
+                        if !e.sqlite_error_code().is_some_and(|code| code == ErrorCode::ConstraintViolation || code == ErrorCode::Unknown) =>
+                    {
+                        return Err(e);
+                    }
+                    // this play alone: everybody's sessions are written all the same
+                    Err(e) => warn!(error = %e, song = &*play.track_id, "Connect: a play could not be written"),
+                }
+            }
         }
         Ok(written)
     })

@@ -8,6 +8,7 @@
 //! Messages are JSON as it came (`serde_json::Value`), judged as the reference judges them, so a wrong type is
 //! refused or ignored exactly as there.
 
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -16,7 +17,14 @@ use serde_json::{Map, Value, json};
 use super::queue::{Id, Library, Lists, MAX_MANUAL, MAX_ORDER, Mode, PlayQueue, Random, Song, window, window_from};
 
 /// What this server does beyond the first version 2 (connect.md, `welcome`).
-pub const CAN: [&str; 2] = ["arrange", "startIndex"];
+pub const CAN: [&str; 3] = ["arrange", "startIndex", "counts"];
+
+/// A song counts as played when half of it, or this much, was heard.
+const COUNTS_AT_MS: i64 = 240_000;
+/// The plays before the current one that a device may still say something about.
+const EARLIER_PLAYS: usize = 4;
+/// Players (a device, each time its client started) that a play keeps the time of.
+const PLAYERS: usize = 32;
 
 /// At most this many devices per user: one more closes the connection of the one silent longest (4001).
 pub const MAX_DEVICES: usize = 32;
@@ -48,6 +56,29 @@ pub enum Out {
     Close { id: String, code: u16, reason: &'static str },
     /// The answer to a refused `hello`, to the connection that sent it (it has no device).
     Reply(Value),
+    /// A song was played: to be written, with the time it began.
+    Play(Played),
+}
+
+/// A play to write.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Played {
+    pub track_id: Id,
+    pub at: i64,
+}
+
+/// One time the current song is played, from its beginning until the queue moves on (or it begins again).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Play {
+    /// Counts up; devices name a play by it.
+    n: u64,
+    track_id: Option<Id>,
+    /// 0: not known.
+    length_ms: i64,
+    /// How long it was heard, by player.
+    heard: BTreeMap<String, i64>,
+    started_at: Option<i64>,
+    counted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -185,6 +216,8 @@ struct Before {
     context: Option<Context>,
     grace: Option<Grace>,
     failures: u32,
+    play: Play,
+    earlier: Vec<Play>,
 }
 
 pub struct ConnectSession {
@@ -207,6 +240,11 @@ pub struct ConnectSession {
     grace_stop: Option<GraceStop>,
     /// Songs in a row that failed.
     failures: u32,
+    play: Play,
+    /// The plays before it, the last first.
+    earlier: Vec<Play>,
+    /// Goes up when something was heard: a reason to store the session, but nothing devices are told.
+    heard_rev: u64,
     grace_ms: i64,
     max_devices: usize,
 }
@@ -316,6 +354,34 @@ impl Default for ConnectSession {
     }
 }
 
+impl Play {
+    /// To be written, when this has been heard long enough (once).
+    fn counts(&mut self, length_ms: i64) -> Option<Played> {
+        let enough = if length_ms > 0 { (length_ms as f64 / 2.0).min(COUNTS_AT_MS as f64) } else { COUNTS_AT_MS as f64 };
+        if self.counted || (self.heard.values().sum::<i64>() as f64) < enough {
+            return None;
+        }
+        let played = Played { at: self.started_at?, track_id: self.track_id.clone()? };
+        self.counted = true;
+        Some(played)
+    }
+
+    fn to_json(&self) -> Value {
+        json!({ "n": self.n, "trackId": self.track_id.as_deref(), "lengthMs": self.length_ms, "heard": self.heard, "startedAt": self.started_at, "counted": self.counted })
+    }
+
+    fn from_json(stored: &Value) -> Option<Play> {
+        Some(Play {
+            n: stored.get("n")?.as_u64()?,
+            track_id: stored.get("trackId")?.as_str().map(Id::from),
+            length_ms: stored.get("lengthMs")?.as_i64()?,
+            heard: stored.get("heard")?.as_object()?.iter().map(|(player, ms)| Some((player.clone(), ms.as_i64()?))).collect::<Option<_>>()?,
+            started_at: stored.get("startedAt")?.as_i64(),
+            counted: stored.get("counted")?.as_bool()?,
+        })
+    }
+}
+
 impl ConnectSession {
     pub fn new(grace_ms: i64, max_devices: usize) -> ConnectSession {
         ConnectSession {
@@ -335,12 +401,20 @@ impl ConnectSession {
             grace: None,
             grace_stop: None,
             failures: 0,
+            play: Play::default(),
+            earlier: Vec::new(),
+            heard_rev: 0,
             grace_ms,
             max_devices,
         }
     }
 
     // ---------------------------------------------------------------- what devices see
+
+    /// Goes up when something was heard (nothing devices are told, but a reason to store the session).
+    pub fn heard_rev(&self) -> u64 {
+        self.heard_rev
+    }
 
     pub fn rev(&self) -> u64 {
         self.rev
@@ -386,6 +460,7 @@ impl ConnectSession {
             "stopAfterCurrent": self.queue.stop_after_current,
             "context": self.context.as_ref().map(Context::to_json),
             "queueRev": self.queue_rev,
+            "play": self.play.n,
         })
     }
 
@@ -507,7 +582,9 @@ impl ConnectSession {
             } else if let Some(resume) = msg.get("resume").and_then(Value::as_object) {
                 let stopped = s.grace_stop.as_ref().filter(|g| g.device == id && s.rev == g.rev_after).map(|g| g.rev_before);
                 let same_rev = stopped.is_some_and(|before| num(resume.get("rev")) == Some(before as f64));
-                if s.active_device.is_none() && can_play && same_rev && s.has_current() {
+                // (it says which entry, too: it may have gone on by itself)
+                let same_key = resume.get("key").is_none_or(|key| key.is_null() || key.as_str() == s.queue.current_key.as_deref());
+                if s.active_device.is_none() && can_play && same_rev && same_key && s.has_current() {
                     // it kept playing through a short network loss, and nothing changed since: the active device again
                     s.activate(&id);
                     s.playing = truthy(resume.get("playing"));
@@ -600,7 +677,13 @@ impl ConnectSession {
         }
         match text(msg.get("type")) {
             Some("command") => self.change(env, Some(id), msg, |s, env| s.command(env, id, msg)),
-            Some("report") => self.change(env, Some(id), msg, |s, env| s.report(env, id, msg)),
+            Some("report") => {
+                // what was heard was heard, whatever becomes of the report (late, of a device no longer active, of a song left)
+                let mut out: Vec<Out> = self.heard(env.now, id, msg.get("heard")).into_iter().map(Out::Play).collect();
+                let only_heard = text(msg.get("event")) == Some("heard");
+                out.extend(self.change(env, Some(id), msg, |s, env| if only_heard { Ok(Applied::default()) } else { s.report(env, id, msg) }));
+                out
+            }
             Some("device") => self.change(env, Some(id), msg, |s, _| {
                 if let Some(device) = s.devices.iter_mut().find(|d| d.id == id) {
                     if let Some(volume) = num(msg.get("volume")) {
@@ -746,12 +829,44 @@ impl ConnectSession {
         self.at = env.now;
         if song.is_none() {
             self.playing = false;
+            self.begins();
             return;
         }
         if self.queue.current_key != *key_before {
             self.loaded(env.library);
         }
+        self.begins();
         self.playing = self.active_device.is_some();
+    }
+
+    // ---------------------------------------------------------------- plays
+
+    /// The current song begins, for the first time or again: another play.
+    fn begins(&mut self) {
+        let next = Play { n: self.play.n + 1, track_id: self.queue.current.clone(), length_ms: self.duration_ms, ..Play::default() };
+        self.earlier.insert(0, std::mem::replace(&mut self.play, next));
+        self.earlier.truncate(EARLIER_PLAYS);
+    }
+
+    /// A device says how long it has made sound in a play, all in all: `{ play, trackId, ms, run }`. Said again it changes
+    /// nothing. The play, when that makes it count.
+    fn heard(&mut self, now: i64, device: &str, heard: Option<&Value>) -> Option<Played> {
+        let heard = heard?;
+        let ms = round(num(heard.get("ms")).filter(|ms| *ms > 0.0)?.min(86_400_000.0));
+        let (n, track) = (num(heard.get("play"))?, text(heard.get("trackId"))?);
+        let mut plays = std::iter::once(&mut self.play).chain(&mut self.earlier);
+        let play = plays.find(|play| play.n as f64 == n && play.track_id.as_deref() == Some(track))?;
+        let player = format!("{device}/{}", js_slice(text(heard.get("run")).unwrap_or_default(), 64));
+        let full = play.heard.len() >= PLAYERS;
+        match play.heard.get(&player) {
+            Some(said) if ms <= *said => return None,
+            None if full || ms <= 0 => return None,
+            _ => play.heard.insert(player, ms),
+        };
+        play.started_at.get_or_insert(now - ms);
+        self.heard_rev += 1;
+        let length = play.length_ms;
+        play.counts(length)
     }
 
     fn command(&mut self, env: &mut Env, id: &str, c: &Value) -> Result<Applied, Fail> {
@@ -977,10 +1092,14 @@ impl ConnectSession {
                 // new song's after a gapless change). Taken only when the library has none.
                 if let Some(duration) = num(r.get("durationMs")).filter(|d| *d >= 0.0 && self.duration_ms == 0) {
                     self.duration_ms = round(duration);
+                    self.play.length_ms = self.duration_ms;
                 }
                 if let Some(now) = r.get("now").filter(|n| n.is_object() || n.is_array()) {
                     self.now = Some(Now::pick(now));
                 }
+                // (the length may be news)
+                let counted = self.play.counts(self.play.length_ms);
+                return Ok(Applied { out: counted.into_iter().map(Out::Play).collect(), ..Applied::default() });
             }
             Some(event @ ("playing" | "paused")) => {
                 if late {
@@ -1001,6 +1120,9 @@ impl ConnectSession {
                 self.at = t;
             }
             Some("ended") => {
+                // (a song whose length nobody knew is as long as it was)
+                let length = num(r.get("positionMs")).filter(|_| self.play.length_ms == 0).map(played);
+                let counted = length.and_then(|length| self.play.counts(length));
                 let song = self.queue.next(true, env.random);
                 self.position_ms = 0;
                 self.at = t;
@@ -1012,6 +1134,8 @@ impl ConnectSession {
                     }
                     self.playing = true;
                 }
+                self.begins(); // (at the end, too: played again it is another play)
+                return Ok(Applied { out: counted.into_iter().map(Out::Play).collect(), ..Applied::default() });
             }
             Some("failed") => {
                 // skipped, as Spotify does: the next song (not as at an end, so repeat one does not loop on it); five
@@ -1037,6 +1161,7 @@ impl ConnectSession {
                 if song.is_some() && self.queue.current_key != key_before {
                     self.loaded(env.library);
                 }
+                self.begins();
                 let message = if song.is_none() {
                     format!("无法播放{name}，后面没有歌曲了。")
                 } else if self.failures >= 5 {
@@ -1070,6 +1195,8 @@ impl ConnectSession {
             context: self.context.clone(),
             grace: self.grace.clone(),
             failures: self.failures,
+            play: self.play.clone(),
+            earlier: self.earlier.clone(),
         }
     }
 
@@ -1085,6 +1212,8 @@ impl ConnectSession {
         self.context = before.context;
         self.grace = before.grace;
         self.failures = before.failures;
+        self.play = before.play;
+        self.earlier = before.earlier;
     }
 
     fn activate(&mut self, id: &str) {
@@ -1120,6 +1249,8 @@ impl ConnectSession {
             "durationMs": self.duration_ms,
             "now": self.now.as_ref().map(Now::to_json),
             "context": self.context.as_ref().map(Context::to_json),
+            "play": self.play.to_json(),
+            "earlier": self.earlier.iter().map(Play::to_json).collect::<Vec<_>>(),
             "queue": self.queue.to_json(),
         })
     }
@@ -1149,6 +1280,11 @@ impl ConnectSession {
             context => Some(Context::pick(Some(context))),
         };
         s.queue = PlayQueue::from_json(saved.get("queue")?)?;
+        // (none: stored by a server from before plays were counted; the number is one no play had)
+        let first = || Play { n: s.rev, track_id: s.queue.current.clone(), length_ms: s.duration_ms, ..Play::default() };
+        s.play = saved.get("play").and_then(Play::from_json).unwrap_or_else(first);
+        let earlier = saved.get("earlier").and_then(Value::as_array).into_iter().flatten();
+        s.earlier = earlier.filter_map(Play::from_json).take(EARLIER_PLAYS).collect();
         Some(s)
     }
 }

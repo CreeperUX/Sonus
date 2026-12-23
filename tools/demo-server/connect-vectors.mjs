@@ -23,7 +23,7 @@ const ABOUT = {
     session: 'the session object (connect.md, Session), exactly',
     queue: 'the queue object (connect.md, Queue), exactly',
     devices: 'the ids of the devices listed in `devices` messages, in order (the connected ones, and the active one during its grace period)',
-    replies: 'every message sent that is not a broadcast of `welcome`, `session`, `queue` or `devices`, in order: { to, msg } (ack, error, deviceCommand), { close, code } (a connection closed by the server), { reply } (the answer to a refused hello)',
+    replies: 'every message sent that is not a broadcast of `welcome`, `session`, `queue` or `devices`, in order: { to, msg } (ack, error, deviceCommand), { close, code } (a connection closed by the server), { play } (a play to write: the song, and when it began), { reply } (the answer to a refused hello)',
   },
   random: 'Where the server draws a random number (shuffling, the random order, a random first song) it takes the next number of the case\'s `random` list modulo n (0 once the list is used up). Shuffling is Fisher–Yates from the end: for i from n−1 down to 1, j = draw(i + 1), swap i and j.',
   library: 'The songs the server knows (has), with what it shows of them before the active device reports `loaded`, and the folder of their files. Ids not listed are not in the library.',
@@ -43,6 +43,8 @@ const hello = (deviceId, name, extra = {}) => ({ type: 'hello', deviceId, name, 
 const cmd = (action, fields = {}, ref = action) => ({ type: 'command', ref, action, ...fields });
 // a report about the current song, with the rev the device has seen (the current one)
 const report = (event, fields = {}) => s => ({ type: 'report', ref: event, event, key: s.current?.key ?? null, positionMs: 0, rev: s.rev, ...fields });
+// a report that says, too, how long the device has made sound in the current play, all in all
+const heard = (event, ms, fields = {}) => s => ({ ...report(event, fields)(s), heard: { play: s.play.n, trackId: s.play.trackId, ms, run: 'a' } });
 const all = Object.keys(LIBRARY).filter(id => id.startsWith('t'));
 const album = { kind: 'album', id: 'al0', label: 'Orbit' };
 
@@ -249,6 +251,49 @@ const CASES = [
     [9000, PHONE, cmd('transfer', { to: PC, play: false })],
     [9500, REMOTE, cmd('play')],
   ] },
+  { name: 'plays: a song counts once when half of it was really heard, by whichever device', random: [], steps: [
+    [0, PC, hello(PC, '书房电脑')],
+    [10, PHONE, hello(PHONE, '手机')],
+    [1000, PC, cmd('playContext', { context: album, ids: ['t0', 't1', 'u0'], startId: 't0' })],
+    [1200, PC, report('playing', { positionMs: 0 })],
+    [31_200, PC, heard('position', 30_000, { positionMs: 30_000 })],
+    [31_250, PC, heard('position', 30_000, { positionMs: 30_050 })], // said again: heard once
+    // jumped over: not heard
+    [31_300, PHONE, cmd('seek', { positionMs: 150_000 })],
+    [31_400, PC, heard('position', 30_200, { positionMs: 30_200, rev: 0 })], // late: refused, but heard
+    [32_000, PC, report('position', { positionMs: 150_500 })],
+    [40_000, PHONE, cmd('seek', { positionMs: 0 })],
+    // handed on: each device says what it heard, the one it left, too
+    [70_000, PHONE, cmd('transfer', { to: PHONE })],
+    [70_100, PC, s => ({ type: 'report', ref: 'heard', event: 'heard', heard: { play: s.play.n, trackId: 't0', ms: 68_200, run: 'a' } })],
+    [90_000, PHONE, heard('position', 20_000, { positionMs: 50_000 })],
+    [92_000, PHONE, heard('position', 21_800, { positionMs: 51_800 })], // 90 s: half of t0
+    [180_000, PHONE, heard('position', 110_000, { positionMs: 140_000 })],
+    // left before half was said, by a remote; the rest is said about a play that is over
+    [200_000, PHONE, cmd('next')],
+    [280_000, PHONE, heard('position', 80_000, { positionMs: 80_000 })],
+    [291_000, PC, cmd('next')],
+    [291_100, PHONE, s => ({ type: 'report', ref: 'heard', event: 'heard', heard: { play: s.play.n - 1, trackId: 't1', ms: 91_000, run: 'a' } })],
+    // nobody knows how long it is, until it ends; the client started anew meanwhile: its time counts from there
+    [292_000, PHONE, report('playing', { positionMs: 0 })],
+    [312_000, PHONE, heard('position', 20_000, { positionMs: 20_000 })],
+    [332_000, PHONE, s => ({ ...heard('position', 15_000, { positionMs: 40_000 })(s), heard: { play: s.play.n, trackId: 'u0', ms: 15_000, run: 'b' } })],
+    [352_000, PHONE, heard('ended', 20_000, { positionMs: 60_000 })],
+    // the end of the list; played again it is another play; its length comes after enough of it
+    [360_000, PHONE, cmd('play')],
+    [400_000, PHONE, heard('position', 40_000, { positionMs: 40_000 })],
+    [401_000, PHONE, report('loaded', { durationMs: 60_000 })],
+    [420_000, PHONE, heard('ended', 60_000, { positionMs: 60_000 })],
+    [430_000, PHONE, cmd('mode', { mode: 'repeatOne' })],
+    // the same entry again is another play
+    [432_000, PC, cmd('playContext', { context: album, ids: ['t0'] })],
+    [540_000, PHONE, heard('ended', 95_000, { positionMs: 180_000 })],
+    [640_000, PHONE, heard('position', 95_000, { positionMs: 95_000 })],
+    // a play nobody remembers, one of another song, and nonsense
+    [641_000, PHONE, { type: 'report', ref: 'heard', event: 'heard', heard: { play: 1, trackId: 't0', ms: 200_000 } }],
+    [641_500, PHONE, s => ({ type: 'report', ref: 'heard', event: 'heard', heard: { play: s.play.n, trackId: 't1', ms: 200_000 } })],
+    [642_000, PHONE, { type: 'report', ref: 'heard', event: 'heard', heard: { play: 'x', ms: -5 } }],
+  ] },
   { name: 'reports: only the active device, only about the current song, not from before a command; failed songs are skipped', random: [], steps: [
     [0, PC, hello(PC, '书房电脑')],
     [10, PHONE, hello(PHONE, '手机')],
@@ -379,8 +424,8 @@ export function replay(c, library = LIBRARY, resolveStep = null) {
     else if (step.tick) out = s.tick();
     else if (step.send?.type === 'hello') out = s.hello(step.send).out;
     else out = s.message(step.from, step.send);
-    const replies = out.filter(o => o.close || o.reply || !['welcome', 'session', 'queue', 'devices'].includes(o.msg?.type))
-      .map(o => (o.close ? { close: o.close, code: o.code } : o.reply ? { reply: o.reply } : { to: o.to, msg: o.msg }));
+    const replies = out.filter(o => o.close || o.reply || o.play || !['welcome', 'session', 'queue', 'devices'].includes(o.msg?.type))
+      .map(o => (o.close ? { close: o.close, code: o.code } : o.play ? { play: o.play } : o.reply ? { reply: o.reply } : { to: o.to, msg: o.msg }));
     return { session: s.session(), queue: s.queueView(), devices: s.deviceList().map(d => d.id), replies };
   });
 }

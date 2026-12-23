@@ -46,7 +46,7 @@ use crate::db::Db;
 use crate::gateway::Body;
 use crate::subsonic::{SignIn, SignedIn, Subsonic};
 use queue::Lists;
-use session::{ConnectSession, Env, GRACE_MS, MAX_DEVICES, Out};
+use session::{ConnectSession, Env, GRACE_MS, MAX_DEVICES, Out, Played};
 use store::UserLibrary;
 
 /// A message (a JSON text frame) is at most this long.
@@ -87,6 +87,8 @@ pub struct Setup {
     /// How often a connection's user is checked to still exist.
     pub user_check_every: Duration,
     pub max_devices: usize,
+    /// A row in Navidrome's scrobble history for every play counted (`EnableScrobbleHistory`).
+    pub history: bool,
 }
 
 impl Setup {
@@ -101,6 +103,7 @@ impl Setup {
             save_after: Duration::from_millis(700),
             user_check_every: Duration::from_secs(60),
             max_devices: MAX_DEVICES,
+            history: true,
         }
     }
 }
@@ -118,6 +121,8 @@ struct Inner {
     rooms: Mutex<HashMap<String, Arc<Room>>>,
     /// Users whose room has something to write, or may be let go.
     dirty: Mutex<HashSet<String>>,
+    /// Held while sessions are written: a play that two writers took would be written twice.
+    writing: Mutex<()>,
     save_soon: Arc<Notify>,
     next_connection: AtomicU64,
     stopping: AtomicBool,
@@ -140,8 +145,18 @@ struct State {
     saved_rev: u64,
     /// The lists as they are in the database; None: the user has no row yet.
     saved_lists: Option<Lists>,
+    /// The session's `heard_rev` when it was last written, and the plays counted since.
+    saved_heard: u64,
+    plays: Vec<Played>,
     /// When the timer set for the grace period's end fires.
     timer_at: Option<i64>,
+}
+
+impl State {
+    /// Whether the session, what was heard of it or a play is not in the database yet.
+    fn to_write(&self) -> bool {
+        self.saved_rev != self.session.rev() || self.saved_heard != self.session.heard_rev() || !self.plays.is_empty()
+    }
 }
 
 /// What goes into a connection's outbox.
@@ -238,6 +253,7 @@ impl Connect {
             setup,
             rooms: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashSet::new()),
+            writing: Mutex::new(()),
             save_soon: save_soon.clone(),
             next_connection: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
@@ -381,7 +397,17 @@ impl Inner {
                 // no row, or one that could not be used: the first write is the whole session
                 let saved_lists = restored.as_ref().map(ConnectSession::lists);
                 let session = restored.unwrap_or_else(|| ConnectSession::new(grace_ms, max_devices));
-                let state = State { saved_rev: session.rev(), saved_lists, session, links: HashMap::new(), attached: 0, waiting: 0, timer_at: None };
+                let state = State {
+                    saved_rev: session.rev(),
+                    saved_heard: session.heard_rev(),
+                    plays: Vec::new(),
+                    saved_lists,
+                    session,
+                    links: HashMap::new(),
+                    attached: 0,
+                    waiting: 0,
+                    timer_at: None,
+                };
                 let room = Arc::new(Room { user_id: user.user_id.clone(), state: Mutex::new(state) });
                 rooms.insert(user.user_id.clone(), room.clone());
                 room
@@ -474,6 +500,7 @@ impl Inner {
                         let _ = link.tx.try_send(Frame::Text(value.to_string().into()));
                     }
                 }
+                Out::Play(played) => state.plays.push(played),
                 Out::Close { id, code, reason } => {
                     if let Some(link) = state.links.remove(&id) {
                         link.close(code, reason);
@@ -512,7 +539,7 @@ impl Inner {
             Some(_) => {}
             None => state.timer_at = None,
         }
-        if state.saved_rev != state.session.rev() {
+        if state.to_write() {
             self.dirty.lock().expect("the dirty lock").insert(room.user_id.clone());
             self.save_soon.notify_one();
         }
@@ -520,6 +547,7 @@ impl Inner {
 
     /// Writes every changed session, and lets go of the rooms nobody needs in memory.
     fn flush(&self) {
+        let _one = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         let users: Vec<String> = self.dirty.lock().expect("the dirty lock").drain().collect();
         if users.is_empty() {
             return;
@@ -533,31 +561,38 @@ impl Inner {
         let mut marks = Vec::new();
         for room in &rooms {
             let state = room.lock();
-            if state.saved_rev == state.session.rev() {
+            if !state.to_write() {
                 continue;
             }
             let lists = state.session.lists();
             let whole = state.saved_lists.as_ref() != Some(&lists);
             let (session, stored_lists) = store::split(state.session.save(now));
-            saves.push(store::Save { user_id: room.user_id.clone(), session: session.to_string(), lists: whole.then(|| stored_lists.to_string()) });
-            marks.push((room.clone(), state.session.rev(), lists, whole));
+            saves.push(store::Save {
+                user_id: room.user_id.clone(),
+                session: session.to_string(),
+                lists: whole.then(|| stored_lists.to_string()),
+                plays: state.plays.clone(),
+            });
+            marks.push((room.clone(), (state.session.rev(), state.session.heard_rev(), state.plays.len()), lists, whole));
         }
         if !saves.is_empty() {
-            match store::save(&self.setup.db, &saves, now) {
+            match store::save(&self.setup.db, &saves, now, self.setup.history) {
                 Ok(written) => {
-                    for ((room, rev, lists, whole), written) in marks.into_iter().zip(written) {
+                    for ((room, (rev, heard, plays), lists, whole), written) in marks.into_iter().zip(written) {
                         let mut state = room.lock();
                         if written {
-                            state.saved_rev = rev;
+                            (state.saved_rev, state.saved_heard) = (rev, heard);
+                            state.plays.drain(..plays);
                             state.saved_lists = Some(lists);
                         } else if whole {
                             // the user is gone from the database: nothing to keep
-                            state.saved_rev = rev;
+                            (state.saved_rev, state.saved_heard) = (rev, heard);
+                            state.plays.clear();
                         } else {
                             // the row is gone: written whole the next time
                             state.saved_lists = None;
                         }
-                        if state.saved_rev != state.session.rev() {
+                        if state.to_write() {
                             self.dirty.lock().expect("the dirty lock").insert(room.user_id.clone());
                             self.save_soon.notify_one();
                         }
@@ -575,7 +610,7 @@ impl Inner {
         let mut all = self.rooms.lock().expect("the rooms' lock");
         for room in rooms {
             let state = room.lock();
-            if state.attached == 0 && state.links.is_empty() && state.session.next_timer().is_none() && state.saved_rev == state.session.rev() {
+            if state.attached == 0 && state.links.is_empty() && state.session.next_timer().is_none() && !state.to_write() {
                 all.remove(&room.user_id);
             }
         }
