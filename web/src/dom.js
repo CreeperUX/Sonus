@@ -37,7 +37,7 @@ export function audioSummary(track) {
   if (track.bitDepth) return `${codec} ${track.bitDepth}/${+(track.sampleRate / 1000).toFixed(1)}`;
   return track.bitrate ? `${codec} ${track.bitrate}k` : codec;
 }
-export const isHiRes = t => !!t && (isDsd(t) || (t.bitDepth >= 24 && t.sampleRate >= 48000) || (t.bitDepth >= 16 && t.sampleRate > 48000));
+export const isHiRes = t => !!t && (t.bitDepth > 16 || t.sampleRate > 48000); // rule N7
 export const isLossless = t => !!t && (isDsd(t) || ['FLAC', 'ALAC', 'WavPack', 'PCM', 'APE', "Monkey's Audio", 'TAK', 'True Audio', 'TTA', 'WAV', 'AIFF', 'OptimFROG'].includes(t.codec));
 
 /** Mixes a colour with black (amount < 0) or white (amount > 0), for gradients from an artwork colour. */
@@ -56,16 +56,17 @@ export function fitCount(el, min, gap, cb) {
   return () => { cancelAnimationFrame(frame); ro.disconnect(); };
 }
 
-/** The average colour of a loaded image, for tinting a header after real artwork arrives; null if it cannot be read. */
+/** The average colour of a loaded image, for tinting a header after real artwork arrives, no brighter than 120 so that text
+ *  reads on it (rule V2); null if it cannot be read. */
 export function sampleColor(img) {
   try {
     const c = document.createElement('canvas'); c.width = c.height = 12;
     const g = c.getContext('2d', { willReadFrequently: true });
     g.drawImage(img, 0, 0, 12, 12);
-    const d = g.getImageData(0, 0, 12, 12).data; let r = 0, gr = 0, b = 0, n = 0;
-    for (let i = 0; i < d.length; i += 4) { const w = 1 + (Math.max(d[i], d[i + 1], d[i + 2]) - Math.min(d[i], d[i + 1], d[i + 2])) / 32; r += d[i] * w; gr += d[i + 1] * w; b += d[i + 2] * w; n += w; } // saturated pixels count more
-    const hex = [r, gr, b].map(v => Math.round(v / n).toString(16).padStart(2, '0')).join('');
-    return shade(`#${hex}`, -0.25);
+    const d = g.getImageData(0, 0, 12, 12).data; let r = 0, gr = 0, b = 0;
+    for (let i = 0; i < d.length; i += 4) { r += d[i]; gr += d[i + 1]; b += d[i + 2]; }
+    const rgb = [r, gr, b].map(v => v / (d.length / 4)), light = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    return `#${rgb.map(v => Math.round(light > 120 ? v * 120 / light : v).toString(16).padStart(2, '0')).join('')}`;
   } catch { return null; } // another origin's image taints the canvas
 }
 

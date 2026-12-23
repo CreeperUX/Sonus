@@ -357,7 +357,7 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
   .cm-home-top { padding-inline: 16px; }
   .cm-actions-end { width: 100%; margin: 0; }
 }
-@media (max-width: 760px) {
+@media (max-width: 859px) {
   .cm-top { grid-template-columns: auto minmax(0, 1fr) auto; padding-inline: 8px; }
   .cm-brand-name, .cm-conn-text, .cm-top-start .cm-round:not(.cm-lib-toggle) { display: none; }
   .cm-home-btn { width: 40px; height: 40px; }
@@ -385,7 +385,7 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
   .cm-conn[data-state="connecting"] .cm-conn-dot { animation: none; }
 }
 
-/* ---------------------------------------------------------------- sign-in (Navidrome) */
+/* ---------------------------------------------------------------- sign-in */
 .cm-login-root { min-height: 100%; display: grid; place-items: center; padding: 32px 16px; background: var(--cm-bg); }
 .cm-login { width: min(440px, 100%); display: grid; gap: 14px; padding: 32px; border-radius: var(--cm-radius); background: var(--cx-panel); }
 .cm-login-brand { display: flex; align-items: center; gap: 10px; font: 600 1.25rem/1 var(--cx-font-display); }
@@ -667,3 +667,17 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
   .cm-smart-rule[data-kind="group"] > .cm-smart-remove, .cm-smart-rule[data-kind="raw"] > .cm-smart-remove { grid-column: 2; }
   .cm-smart-group { padding-inline: 8px; }
 }
+/* ---------------------------------------------------------------- connect to a device (shell/devices.js) */
+.cm-dev { display: flex; flex-direction: column; gap: 8px; width: min(20rem, calc(100vw - 48px)); }
+.cm-dev [hidden] { display: none; }
+.cm-dev-now { padding: 4px 0 8px; border-radius: var(--cx-radius-control); background: var(--cx-accent-soft); }
+.cm-dev-on { cursor: default; }
+.cm-dev-on :is(.ui-device-name, .ui-icon) { color: var(--cx-accent-text); }
+.cm-dev-list { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.cm-dev-row > .ui-device { width: 100%; }
+.cm-dev-row > .ui-device:disabled { color: var(--cx-quiet); cursor: default; }
+.cm-dev-icon { flex: none; color: var(--cx-muted); }
+.cm-dev-volume { padding: 0 10px 4px 34px; }
+.cm-dev-volume .ui-volume-slider { max-width: none; }
+.cm-dev-help { margin: 0; padding: 8px 10px 0; border-top: 1px solid var(--cx-line); color: var(--cx-muted); font-size: var(--cx-fs-sm); }
+.cm-start-out { display: flex; margin: 12px auto 0; }

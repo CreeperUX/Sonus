@@ -1,9 +1,9 @@
-// The music server client: Navidrome, or any server speaking the Subsonic API with the OpenSubsonic extensions
+// The music server client: the Sonus server, or any server speaking the Subsonic API with the OpenSubsonic extensions
 // (spec: subsonic.org/pages/api.jsp and opensubsonic.netlify.app), behind the interface's contract (contract.js).
 //
 // What the server gives and how it maps:
 // - The library: every song (search3 with an empty query, paged) and every album (getAlbumList2, paged). Albums and
-//   artists keep the server's ids, so they group the way Navidrome groups them (album artist, compilations).
+//   artists keep the server's ids, so they group the way the server groups them (album artist, compilations).
 // - Playlists, likes (star / unstar; "Liked Songs" is the starred songs), play counts (scrobble), artwork
 //   (getCoverArt), lyrics (getLyricsBySongId, then getLyrics), search (search3), song radio (getSimilarSongs2),
 //   artist biographies (getArtistInfo2) live on the server, so every device sees the same.
@@ -16,7 +16,7 @@
 //   it, and this browser's <audio> plays only while this browser is that device (it follows the session and reports
 //   what really happens). Elsewhere the queue and order are this client's own, and the queue is saved on the server
 //   for another device to continue (savePlayQueue / getPlayQueue); with a session that is the session's job (rule 6).
-// - Formats a browser cannot decode (DSD, APE, WavPack …) are asked for transcoded (Opus); Navidrome does that with
+// - Formats a browser cannot decode (DSD, APE, WavPack …) are asked for transcoded (Opus); the server does that with
 //   ffmpeg when a transcoding for Opus is configured (it is by default).
 // - A play counts once half the song, or four minutes, was really heard (api/heard.js). With Sonus Connect the server
 //   counts, by what the devices report; otherwise this client does (scrobble).
@@ -89,7 +89,7 @@ export async function signOut() {
   login = null;
   if (host) { try { await host('deleteLogin'); } catch { /* already gone */ } } else storage.del(LOGIN_KEY);
 }
-/** The client name the server sees (Navidrome lists it under Players and as who saved the play queue). */
+/** The client name the server sees (listed under Players, and as who saved the play queue). */
 export const clientName = () => {
   let id = storage.get('sonus.device');
   if (!id) { id = Math.random().toString(36).slice(2, 8); storage.set('sonus.device', id); }
@@ -164,7 +164,7 @@ async function ping(next) {
   catch { throw new Error(`连不上 ${base}。检查地址和网络；服务器在外网时需要 HTTPS。`); }
   let body = null;
   try { body = (await res.json())['subsonic-response']; } catch { /* not a Subsonic server */ }
-  if (!body) throw new Error(`${base} 不像是 Navidrome（没有 Subsonic API 的回应）。`);
+  if (!body) throw new Error(`${base} 不像是音乐服务器（没有 Subsonic API 的回应）。`);
   if (body.status !== 'ok') throw failure(body.error);
 }
 /**
@@ -205,7 +205,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   const base = login.server, rest = `${base}/rest/`;
   const listeners = new Set();
   const emit = e => { for (const fn of listeners) { try { fn(e); } catch (err) { console.error(err); } } };
-  let connection = 'connecting', server = { name: 'Navidrome', version: '' }, extensions = new Set(), versions = new Map();
+  let connection = 'connecting', server = { name: '音乐服务器', version: '' }, extensions = new Set(), versions = new Map();
   const setConnection = s => { if (s !== connection) { connection = s; emit({ type: 'connection', status: s }); } };
 
   async function call(method, extra, { post = false, signal } = {}) {
@@ -216,11 +216,11 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     } catch (err) {
       if (err?.name === 'AbortError') throw err;
       setConnection('offline');
-      throw new Error('无法连接到 Navidrome。检查网络，然后重新连接。');
+      throw new Error('无法连接到音乐服务器。检查网络，然后重新连接。');
     }
-    if (!res.ok) throw new Error(`Navidrome 返回了 ${res.status} ${res.statusText}。`);
+    if (!res.ok) throw new Error(`音乐服务器返回了 ${res.status} ${res.statusText}。`);
     const body = (await res.json())['subsonic-response'];
-    if (!body) throw new Error('Navidrome 的回应无法识别。');
+    if (!body) throw new Error('音乐服务器的回应无法识别。');
     setConnection('online');
     if (body.status !== 'ok') throw failure(body.error);
     return body;
@@ -323,13 +323,12 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     }
     pls = next;
   }
-  const dedupe = ids => [...new Set(ids)];
   function appPlaylists() {
     const liked = library.tracks.filter(t => t.liked).sort((a, b) => b.starredAt - a.starredAt).map(t => t.id);
     return [
       { id: 'liked', name: '我喜欢的音乐', kind: 'liked', pinned: true, owner: login.user, trackIds: liked, updated: Date.now() },
-      { id: 'library', name: '媒体库 · 全部歌曲', kind: 'library', pinned: true, owner: server.name, trackIds: library.tracks.map(t => t.id), updated: Date.now(), description: `Navidrome 媒体库（${base.replace(/^https?:\/\//, '')}）` },
-      ...pls.map(p => ({ id: p.id, name: p.name, kind: p.readonly ? 'auto' : 'user', smart: !!p.smart, mine: !p.owner || p.owner === login.user, owner: p.owner || login.user, trackIds: dedupe(p.entries), updated: p.changed,
+      { id: 'library', name: '全部歌曲', kind: 'library', pinned: true, owner: server.name, trackIds: library.tracks.map(t => t.id), updated: Date.now(), description: `${base.replace(/^https?:\/\//, '')} 上的整个音乐库` },
+      ...pls.map(p => ({ id: p.id, name: p.name, kind: p.readonly ? 'auto' : 'user', smart: !!p.smart, mine: !p.owner || p.owner === login.user, owner: p.owner || login.user, trackIds: [...p.entries], updated: p.changed,
         description: p.comment || (p.owner && p.owner !== login.user ? `${p.owner} 的歌单，只能播放` : undefined) })),
     ];
   }
@@ -514,6 +513,8 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       context: player.context && { ...player.context },
       where: null,
       remote: null,
+      // which song of the list plays, where a list holds it twice (not while it is shuffled, or a song queued by hand plays)
+      at: contextIds[pointer] === player.trackId && !ORDERS_SHUFFLE(player.order) ? pointer : null,
       qualitySource: !away && player.trackId && player.state !== 'stopped'
         ? { renditions: getCachedRenditions(player.trackId), requestedTier: requestedTiers.get(player.trackId) ?? null }
         : null,
@@ -1298,7 +1299,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       if (canUseWebAudio()) {
         for (const a of audio) if (!a.getAttribute('src')) a.crossOrigin = 'anonymous';
       }
-      const name = r.type === 'navidrome' ? 'Navidrome' : r.type ? r.type[0].toUpperCase() + r.type.slice(1) : 'Subsonic';
+      const name = [...extensions].some(x => x.startsWith('sonus')) ? 'Sonus' : r.type ? r.type[0].toUpperCase() + r.type.slice(1) : 'Subsonic';
       server = { name, version: `${name} ${r.serverVersion ?? ''}`.trim(), api: r.version };
       return { ...server };
     },
@@ -1308,7 +1309,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     queue: queueEntries,
     outputs: () => outputs.map(o => ({ ...o })),
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    about: () => ({ player: server.version || 'Navidrome', plugin: `Subsonic API ${server.api ?? API_VERSION}${extensions.size ? ' + OpenSubsonic' : ''}` }),
+    about: () => ({ player: server.version || server.name, plugin: `Subsonic API ${server.api ?? API_VERSION}${extensions.size ? ' + OpenSubsonic' : ''}` }),
     account: () => ({ server: base, user: login.user, client: clientName(), kind: login.apiKey ? 'key' : 'token' }),
     /** The server's OpenSubsonic extensions by name (known after connect). */
     extensions: () => new Set(extensions),
@@ -1444,6 +1445,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     },
     /** Any device's volume (rule 8): this one's here, another's through the server. */
     async setDeviceVolume(deviceId, volume, muted) {
+      if (sess && deviceId !== sess.state.deviceId && volume !== undefined && muted === undefined) { remoteVolume(sess.state.devices.find(x => x.id === deviceId) ?? { id: deviceId }, volume); return; } // a slider
       if (!sess || deviceId === sess.state.deviceId) { if (muted !== undefined) setMutedHere(muted); if (volume !== undefined) setVolumeHere(volume, { fromGesture: true }); return; }
       await cmd('volume', { device: deviceId, volume, muted });
     },
@@ -1562,22 +1564,23 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       await call('updatePlaylist', { playlistId: id, songIdToAdd: trackIds }, { post: true });
       p.entries = [...p.entries, ...trackIds]; p.changed = Date.now(); emitPlaylists();
     },
-    /** Resolves with what takes it back: the playlist as it was, songs it holds twice included. */
-    async playlistRemove(id, trackIds) {
+    /** `at`: the places of these songs in the playlist (one of two copies); without them every copy goes. Resolves with
+     *  what takes it back: the playlist as it was, songs it holds twice included. */
+    async playlistRemove(id, trackIds, { at } = {}) {
       if (id === 'liked') { for (const t of trackIds) await api.setLiked(t, false); return async () => { for (const t of trackIds) await api.setLiked(t, true); }; }
-      const p = own(id), drop = new Set(trackIds), before = p.entries;
-      const indices = p.entries.flatMap((t, i) => (drop.has(t) ? [i] : []));
+      const p = own(id), before = p.entries;
+      if (at && !trackIds.every((t, i) => before[at[i]] === t)) throw new Error('歌单刚刚变了，这个操作没有执行。');
+      const drop = new Set(at ?? before.flatMap((t, i) => (trackIds.includes(t) ? [i] : []))), indices = [...drop].sort((a, b) => a - b);
       if (!indices.length) return undefined;
       await call('updatePlaylist', { playlistId: id, songIndexToRemove: indices }, { post: true });
-      p.entries = p.entries.filter(t => !drop.has(t)); p.changed = Date.now(); emitPlaylists();
+      p.entries = before.filter((_, i) => !drop.has(i)); p.changed = Date.now(); emitPlaylists();
       return () => rewrite(own(id), before);
     },
-    async playlistReorder(id, order, { keys, before } = {}) {
-      const p = own(id);
-      if (!keys?.length) { await rewrite(p, [...order]); return; } // Undo: the order given is the order wanted
-      const moving = new Set(keys), kept = p.entries.filter(t => !moving.has(t)), moved = p.entries.filter(t => moving.has(t));
-      const at = before == null ? kept.length : Math.max(0, kept.indexOf(before));
-      await rewrite(p, [...kept.slice(0, at), ...moved, ...kept.slice(at)]); // duplicates in the playlist stay
+    /** The songs at the places `from` now stand before the one at `before` (null: at the end). */
+    async playlistMove(id, from, before = null) {
+      const p = own(id), moving = new Set(from), at = before ?? p.entries.length;
+      const moved = p.entries.filter((_, i) => moving.has(i)), kept = i => !moving.has(i);
+      await rewrite(p, [...p.entries.filter((_, i) => i < at && kept(i)), ...moved, ...p.entries.filter((_, i) => i >= at && kept(i))]);
     },
 
     // artwork: the server scales it; the URL is the same every time (a fixed salt), so the browser's cache keeps it
@@ -1593,7 +1596,8 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
           if (pick) return pick.synced ? pick.line.map(l => ({ time: Math.max(0, (l.start ?? 0) / 1000 - (pick.offset ?? 0) / 1000), text: l.value ?? '' })) : pick.line.map(l => ({ text: l.value ?? '' }));
         } catch (err) { if (err?.name === 'AbortError') throw err; }
       }
-      const r = await call('getLyrics', { artist: t.artist, title: t.title }, { signal }).catch(err => { if (err?.name === 'AbortError') throw err; return null; });
+      // (a server that could not be asked is not a song without lyrics, rule L4)
+      const r = await call('getLyrics', { artist: t.artist, title: t.title }, { signal }).catch(err => { if (err?.code === undefined || err.name === 'AbortError') throw err; return null; });
       return parseLyrics(r?.lyrics?.value ?? '');
     },
     async search(query) {

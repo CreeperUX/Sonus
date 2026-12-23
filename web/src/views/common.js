@@ -102,37 +102,66 @@ export function stickyBar(holder, ctx, bag, titleEl, { title, kind, id, ids }) {
 // ---------------------------------------------------------------- track lists
 /**
  * A kit track list bound to the app: plays within the given context, marks the loaded track wherever it appears,
- * follows likes, and opens the shared track menu (for every selected row when the menu's row is selected).
+ * follows likes, and opens the shared track menu (for every selected row when the menu's row is selected), also with a right
+ * click or a long press.
+ *
+ * A list may hold a song twice (D4). The kit knows rows by their id, so the second copy's row has a key of its own: `key(i)` of
+ * the row at i. `o.places()` says where the rows stand in the playlist (a filtered list shows some of it); without it, as listed.
  */
 export function trackList(container, ctx, bag, o) {
-  let ids = o.ids, sorted = false, touch = false;
-  /** Plays the list as it is on the screen, from this row (rule P2): sorted by a column, in that order. */
-  function play(id) {
-    const all = sorted ? list.table.rows.map(r => r.id) : o.contextIds ? o.contextIds() : ids;
-    ctx.playContext(o.kind, o.id, { trackId: id, ids: all, index: all.indexOf(id) });
+  let ids = o.ids, keys = [], at = new Map(), sorted = false, touch = false, menuShown = false; // at: a row's key → its index in `ids`
+  function index() {
+    const seen = new Map();
+    keys = ids.map(id => { const n = (seen.get(id) ?? 0) + 1; seen.set(id, n); return n === 1 ? id : `${id}#${n}`; });
+    at = new Map(keys.map((k, i) => [k, i]));
   }
-  const tracks = () => ids.map(id => ctx.kitTrack(ctx.track(id), { numbered: !!o.numbered })).filter(Boolean);
-  const targets = id => { const sel = list.selected; return sel.length > 1 && sel.includes(id) ? sel : [id]; };
+  index();
+  /** Plays the list as it is on the screen, from this row (rule P2): sorted by a column, in that order. */
+  function play(key) {
+    const rows = sorted ? list.table.rows.map(r => at.get(r.id)) : null, id = ids[at.get(key)];
+    const all = rows ? rows.map(i => ids[i]) : o.contextIds ? o.contextIds() : ids;
+    ctx.playContext(o.kind, o.id, { trackId: id, ids: all, index: rows ? rows.indexOf(at.get(key)) : o.contextIds ? all.indexOf(id) : at.get(key) });
+  }
+  const tracks = () => ids.map((id, i) => { const t = ctx.kitTrack(ctx.track(id), { numbered: !!o.numbered }); return t && { ...t, id: keys[i] }; }).filter(Boolean);
+  /** The row of the song that is loaded: the copy that plays, where that is known. */
+  const currentKey = () => {
+    const { trackId, at: place } = ctx.player;
+    if (place != null && ids[place] === trackId && !o.contextIds && ctx.isContext(o.kind, o.id)) return keys[place];
+    return trackId;
+  };
+  // what a menu acts on: the row, or every selected one when it is one of them
+  const targets = key => { const sel = list.selected; return (sel.length > 1 && sel.includes(key) ? [...sel] : [key]).map(k => at.get(k)); };
+  const menuOf = key => ctx.trackMenu(targets(key).map(i => ids[i]), { playlistId: o.playlistId });
+  function onMenu(item, key) {
+    const rows = targets(key), places = o.places?.();
+    ctx.onTrackMenu(item, rows.map(i => ids[i]), { playlistId: o.playlistId, at: rows.map(i => places?.[i] ?? i) });
+  }
   const list = bag.add(ctx.M.createTrackList(container, {
     tracks: tracks(), label: o.label, columns: o.columns || ['index', 'title', 'album', 'like', 'duration'], virtual: o.virtual ?? false, height: o.height,
     selectable: o.selectable ?? false, // rows are selected only while a playlist is being edited (playlist.js)
-    current: ctx.player.trackId, playing: ctx.isActive(), groupBy: o.groupBy, groupLabel: o.groupLabel, reorderable: !!o.onReorder, sortable: o.sortable ?? true,
+    current: currentKey(), playing: ctx.isActive(), groupBy: o.groupBy, groupLabel: o.groupLabel, reorderable: !!o.onReorder, sortable: o.sortable ?? true,
     onPlay: e => { if (!(touch && e.via === 'double-click')) play(e.id); }, // (the first tap of two played it)
     onPause: () => ctx.run(ctx.adapter.pause()),
-    onLike: e => ctx.setLiked(e.id, e.liked),
-    menu: t => ctx.trackMenu(targets(t.id), { playlistId: o.playlistId }),
-    onMenu: e => ctx.onTrackMenu(e.item, targets(e.track.id), { playlistId: o.playlistId }),
-    onReorder: o.onReorder, onSortChange: e => { sorted = !!e; o.onSortChange?.(e); }, empty: o.empty, stacked: 'auto', animateRows: !!o.onReorder,
+    onLike: e => ctx.setLiked(ids[at.get(e.id)], e.liked),
+    menu: t => menuOf(t.id), onMenu: e => onMenu(e.item, e.track.id),
+    onReorder: o.onReorder && (e => o.onReorder({ from: e.keys.map(k => at.get(k)), before: e.before == null ? null : at.get(e.before) })), onSortChange: e => { sorted = !!e; o.onSortChange?.(e); }, empty: o.empty, stacked: 'auto', animateRows: !!o.onReorder,
   }, ctx.S));
   // a finger plays a song with one tap (rule P1): there is no pointer to rest on a row, and nothing to select by
-  list.root.addEventListener('pointerdown', e => { touch = e.pointerType === 'touch'; }, true);
+  list.root.addEventListener('pointerdown', e => { touch = e.pointerType === 'touch'; menuShown = false; }, true);
   list.table.update({ onRowClick: e => {
-    if (touch && !list.root.closest('[data-editing]') && !(e.key === ctx.player.trackId && ctx.isActive())) play(e.key);
+    if (touch && !menuShown && !list.root.closest('[data-editing]') && !(e.key === currentKey() && ctx.isActive())) play(e.key);
   } });
+  // the row's menu at the pointer: a right click, or a long press (after which the finger that lets go plays nothing); the
+  // table opens it itself for the keyboard
+  let menuKey = null;
+  bag.add(ctx.UI.createContextMenu(list.root, {
+    items: e => { if (e.type === 'keydown') return []; menuKey = e.target.closest?.('.ui-tr')?._key ?? null; if (!at.has(menuKey)) return []; menuShown = true; return menuOf(menuKey); },
+    onSelect: e => onMenu(e.item, menuKey),
+  }, ctx.S));
   // The kit table re-renders all its rows on every update; with a row focused (after a double-click) Chromium then
   // resets the main area's scroll position to the top. Keep it where it was (restored before the next paint).
   const update = n => { const main = ctx.ws.main, top = main.scrollTop; list.update(n); if (Math.abs(main.scrollTop - top) > 1) main.scrollTop = top; };
-  bag.add(ctx.on('player', ({ player, prev }) => { if (player.trackId !== prev?.trackId || player.state !== prev?.state) update({ current: player.trackId, playing: ctx.isActive() }); }));
+  bag.add(ctx.on('player', ({ player, prev }) => { if (player.trackId !== prev?.trackId || player.state !== prev?.state || player.at !== prev?.at) update({ current: currentKey(), playing: ctx.isActive() }); }));
   bag.add(ctx.on('tracks', changed => { if (ids.some(id => changed.has(id))) update({ tracks: tracks() }); }));
   // Opening a list that holds the song that is playing: bring its row to the middle of the main area. Rows of a long
   // list are laid out with estimated heights until they come near the screen, so it is corrected over two more frames.
@@ -151,32 +180,31 @@ export function trackList(container, ctx, bag, o) {
     requestAnimationFrame(() => { centre(); requestAnimationFrame(centre); });
     return true;
   }
-  return { list, revealCurrent, update, setIds(next) { ids = next; update({ tracks: tracks() }); }, get ids() { return ids; } };
+  return { list, revealCurrent, update, setIds(next) { ids = next; index(); update({ tracks: tracks(), current: currentKey() }); }, get ids() { return ids; } };
 }
 
 // ---------------------------------------------------------------- cards and shelves
 export function cardProps(ctx, ref, layout = 'tile') {
-  const t = ctx.t;
+  const t = ctx.t, menu = { menu: () => ctx.cardMenu(ref), onMenu: e => ctx.onRefMenu(ref, e.item) };
   if (ref.type === 'album') {
     const a = ctx.lib.albums.get(ref.id); if (!a) return null;
     const kind = { album: t.kindAlbum, ep: t.kindEp, single: t.kindSingle, compilation: t.kindCompilation }[a.type];
     return { title: a.title, subtitle: layout === 'row' ? `${kind} · ${a.artist}` : (a.year ? `${a.year} · ${a.artist}` : a.artist), artwork: { src: ctx.art(a.id), alt: '' }, playing: ctx.isContextPlaying('album', a.id),
       onOpen: () => ctx.go(`/album/${a.id}`), onPlay: () => ctx.togglePlayContext('album', a.id), playLabel: t.playX(a.title),
-      menu: () => [{ id: 'queue', label: t.addQueue, icon: 'queue' }, { id: 'next', label: t.playNext, icon: 'skip-next' }, { separator: true }, { id: 'artist', label: t.goArtist, icon: 'artist' }],
-      onMenu: e => (e.item.id === 'artist' ? ctx.go(`/artist/${a.artistId}`) : ctx.onTrackMenu(e.item, a.trackIds)) };
+      ...menu };
   }
   if (ref.type === 'artist') {
     const a = ctx.lib.artists.get(ref.id); if (!a) return null;
     const cover = ctx.lib.albums.get(a.albumIds[0]);
     return { title: a.name, subtitle: t.kindArtist, artwork: { src: ctx.art(cover?.id), shape: 'circle', alt: '', placeholder: 'artist' }, playing: ctx.isContextPlaying('artist', a.id),
-      onOpen: () => ctx.go(`/artist/${a.id}`), onPlay: () => ctx.togglePlayContext('artist', a.id), playLabel: t.playX(a.name) };
+      onOpen: () => ctx.go(`/artist/${a.id}`), onPlay: () => ctx.togglePlayContext('artist', a.id), playLabel: t.playX(a.name), ...menu };
   }
   if (ref.type === 'playlist') {
     const p = ctx.playlist(ref.id); if (!p) return null;
     const kind = p.smart ? t.kindSmart : p.kind === 'auto' ? t.kindAuto : p.kind === 'library' ? t.kindLibrary : t.kindPlaylist;
     return { title: p.name, subtitle: `${kind} · ${t.nSongs(p.trackIds.length)}`, artwork: { src: ctx.playlistArt(p), alt: '', placeholder: p.kind === 'liked' ? 'heart-filled' : p.kind === 'library' ? 'library' : 'playlist' },
       playing: ctx.isContextPlaying('playlist', p.id), onOpen: () => ctx.go(`/playlist/${p.id}`), onPlay: () => ctx.togglePlayContext('playlist', p.id), playLabel: t.playX(p.name),
-      menu: () => [{ id: 'queue', label: t.addQueue, icon: 'queue' }, { id: 'next', label: t.playNext, icon: 'skip-next' }], onMenu: e => ctx.onTrackMenu(e.item, p.trackIds), _special: p.kind };
+      ...menu, _special: p.kind };
   }
   return null;
 }

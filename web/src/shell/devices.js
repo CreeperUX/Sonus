@@ -22,33 +22,79 @@ export function whereLine(ctx, cls = '') {
   return { el, off: ctx.on('player', render) };
 }
 
+/** The button that says where the music plays, and what opens from it. */
 export function mountDevicePicker(slot, ctx, { placement = 'top-end' } = {}) {
+  return ctx.adapter.connected?.() ? sessionPicker(slot, ctx, placement) : outputPicker(slot, ctx, placement);
+}
+
+/**
+ * "Connect to a device" (rule C1): the device that plays on top, with its volume; the others under it, each with its own;
+ * choosing one moves playback there.
+ */
+function sessionPicker(slot, ctx, placement) {
+  const { UI, M, S, t, adapter } = ctx, d = t.dev;
+  let moving = null;       // the device playback is being moved to, until the session says it plays there
+  let rows = new Map();    // device id → { el, update(device) }: kept while the devices are the same, so a slider in use stays
+  let shape = '';
+  const nowBox = h('div', { class: 'cm-dev-now' }), list = h('ul', { class: 'cm-dev-list', 'aria-label': d.others });
+  const content = h('div', { class: 'cm-dev' }, nowBox, list, h('p', { class: 'cm-dev-help' }, d.missing));
+  const button = UI.createIconButton(slot, { label: d.label, icon: 'speaker', variant: 'ghost' }, S);
+  button.element.classList.add('ui-media-button', 'ui-device-button');
+  const pop = UI.createPopover(button.element, { content, title: d.label, placement }, S);
+
+  function row(id, on) {
+    const icon = h('span', { class: 'cm-dev-icon' }), name = h('span', { class: 'ui-device-name' }), state = h('span', { class: 'ui-device-state' });
+    const text = h('span', { class: 'ui-device-text' }, name, state);
+    const head = on ? h('div', { class: 'ui-device cm-dev-on' }, icon, text) : h('button', { type: 'button', class: 'ui-device', onClick: () => move(id) }, icon, text);
+    const volBox = h('div', { class: 'cm-dev-volume' }), el = h(on ? 'div' : 'li', { class: 'cm-dev-row' }, head, volBox);
+    let volume = null;
+    return {
+      el, destroy: () => volume?.destroy(),
+      update(x) {
+        const busy = moving === x.id && !x.active, shown = x.self ? d.here : x.name;
+        icon.replaceChildren(ic(ICON[x.kind] ?? 'speaker')); name.textContent = shown;
+        state.textContent = busy ? d.moving : x.status;
+        if (!on) { head.disabled = !x.canPlay || busy; head.toggleAttribute('data-busy', busy); }
+        volBox.hidden = !x.canPlay;
+        if (!x.canPlay) return;
+        const p = { volume: x.volume ?? 1, muted: !!x.muted, label: d.volumeOf(shown) };
+        if (volume) { volume.update(p); return; }
+        volume = M.createVolumeControl(volBox, { ...p, onVolume: e => ctx.run(adapter.setDeviceVolume(x.id, e.volume)), onMuteChange: e => ctx.run(adapter.setDeviceVolume(x.id, undefined, e.muted)) }, S);
+      },
+    };
+  }
+  function move(id) {
+    moving = id; render();
+    ctx.run(adapter.transfer(id)).finally(() => { moving = null; render(); });
+  }
+  function render() {
+    const all = ctx.devices, now = all.find(x => x.active), next = all.map(x => `${x.id}${x.active ? '*' : ''}`).join();
+    if (next !== shape) {
+      const had = content.contains(document.activeElement);
+      shape = next;
+      for (const r of rows.values()) r.destroy();
+      rows = new Map(all.map(x => [x.id, row(x.id, x.active)]));
+      nowBox.replaceChildren(...(now ? [rows.get(now.id).el] : []));
+      list.replaceChildren(...all.filter(x => !x.active).map(x => rows.get(x.id).el));
+      if (had && pop.isOpen) (list.querySelector('button:not([disabled])') ?? pop.root).focus({ preventScroll: true }); // what had the focus is gone
+    }
+    nowBox.hidden = !now; list.hidden = all.length <= (now ? 1 : 0);
+    for (const x of all) rows.get(x.id).update(x);
+    const w = ctx.player.where, label = w?.playing ? d.elsewhere(w.name) : d.label;
+    slot.toggleAttribute('data-elsewhere', !!w?.playing); // in the accent colour, as the Windows app's devices button
+    button.update({ label, icon: ICON[now?.kind] ?? 'speaker' });
+  }
+  render();
+  const offs = [ctx.on('devices', render), ctx.on('player', ({ player, prev }) => { if (player.where?.name !== prev?.where?.name || player.where?.playing !== prev?.where?.playing || player.state !== prev?.state) render(); })];
+  return { destroy() { for (const off of offs) off(); for (const r of rows.values()) r.destroy(); pop.destroy(); button.destroy(); } };
+}
+
+/** Without Sonus Connect: this browser's audio outputs. */
+function outputPicker(slot, ctx, placement) {
   const { M, t, adapter } = ctx;
-  const connect = () => !!adapter.connected?.();
-  let moving = null; // the device playback is being moved to, until the session says it plays there
-  const percent = d => (d.muted ? t.dev.muted : t.dev.volume(Math.round((d.volume ?? 1) * 100)));
-  const sessionRows = () => ctx.devices.map(d => ({
-    id: d.id, name: d.self ? t.dev.here : d.name, kind: ICON[d.kind] ?? 'speaker',
-    state: !d.connected ? (d.self ? 'connecting' : 'unavailable') : moving === d.id && !d.active ? 'connecting' : !d.canPlay ? 'unavailable' : d.active ? 'connected' : 'available',
-    detail: [d.status, d.canPlay ? percent(d) : ''].filter(Boolean).join(' · '),
-  }));
-  const current = () => (connect() ? ctx.devices.find(d => d.active)?.id ?? null : ctx.player.output);
-  const rows = () => (connect() ? sessionRows() : ctx.outputs.map(o => ({ ...o })));
-  const label = () => {
-    if (!connect()) return t.output;
-    const w = ctx.player.where;
-    return w?.playing ? t.dev.elsewhere(w.name) : t.dev.label;
-  };
-  const picker = M.createDevicePicker(slot, { devices: rows(), current: current(), label: label(), placement,
-    onSelect: e => {
-      if (!connect()) { ctx.run(adapter.setOutput(e.id)); return; }
-      moving = e.id; picker.update({ devices: rows() });
-      ctx.run(adapter.transfer(e.id)).finally(() => { moving = null; picker.update({ devices: rows(), current: current() }); });
-    } }, ctx.S);
-  // in the accent colour while another device plays (as the Windows app's devices button)
-  const mark = () => { slot.toggleAttribute('data-elsewhere', !!ctx.player.where?.playing); picker.button.title = label(); };
-  const sync = () => { picker.update({ devices: rows(), current: current(), label: label() }); mark(); };
-  mark();
-  const offs = [ctx.on('devices', sync), ctx.on('outputs', () => { if (!connect()) sync(); }), ctx.on('player', ({ player, prev }) => { if (!prev || player.where?.name !== prev.where?.name || player.where?.playing !== prev.where?.playing || player.output !== prev.output || player.state !== prev.state) sync(); })];
-  return { picker, destroy: () => { for (const off of offs) off?.(); picker.destroy(); } };
+  const rows = () => ({ devices: ctx.outputs.map(o => ({ ...o })), current: ctx.player.output });
+  const picker = M.createDevicePicker(slot, { ...rows(), label: t.output, placement, onSelect: e => ctx.run(adapter.setOutput(e.id)) }, ctx.S);
+  picker.button.title = t.output;
+  const offs = [ctx.on('outputs', () => picker.update(rows())), ctx.on('player', ({ player, prev }) => { if (player.output !== prev?.output) picker.update(rows()); })];
+  return { picker, destroy() { for (const off of offs) off(); picker.destroy(); } };
 }

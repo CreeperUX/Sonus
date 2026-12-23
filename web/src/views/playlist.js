@@ -24,26 +24,16 @@ export function playlistView(holder, route, ctx) {
   const body = h('div', { class: 'cm-body' });
   holder.append(body);
   let filter = '', sorted = false;
-  const visible = () => (filter ? p.trackIds.filter(id => { const x = ctx.track(id); return [x.title, x.artist, x.album].some(s => s.toLowerCase().includes(filter)); }) : p.trackIds);
+  // the places of the rows in the playlist: all of them, or those the filter leaves
+  let places = [];
+  function visible() {
+    places = p.trackIds.map((_, i) => i);
+    if (filter) places = places.filter(i => { const x = ctx.track(p.trackIds[i]); return [x.title, x.artist, x.album].some(s => s.toLowerCase().includes(filter)); });
+    return places.map(i => p.trackIds[i]);
+  }
 
-  const menu = () => [
-    { id: 'queue', label: t.addQueue, icon: 'queue' }, { id: 'next', label: t.playNext, icon: 'skip-next' },
-    ...(own || smart?.editable ? [{ separator: true }, ...(smart ? [{ id: 'rules', label: t.smart.edit, icon: 'filter' }] : []), { id: 'rename', label: t.rename, icon: 'edit' }, { id: 'delete', label: t.delete, icon: 'trash', danger: true }] : []),
-  ];
-  const onMenu = async item => {
-    if (item.id === 'rules') ctx.go(`/smart/${encodeURIComponent(p.id)}`);
-    else if (item.id === 'rename') {
-      let field;
-      const dlg = ctx.UI.createDialog({ title: t.renameTitle, size: 'sm',
-        content: b => { field = ctx.UI.createTextField(b, { label: t.name, value: p.name, maxLength: 80 }, ctx.S); },
-        initialFocus: () => field?.input,
-        actions: [{ label: t.closePanel, value: null }, { label: t.rename, variant: 'primary', value: 'ok', onClick: () => { const v = field.value.trim(); if (!v) return false; ctx.run(ctx.adapter.playlistRename(p.id, v)); } }],
-        onClose: () => setTimeout(() => dlg.destroy(), 400) }, ctx.S);
-      dlg.open();
-    } else if (item.id === 'delete') {
-      if (await ctx.UI.confirm({ title: t.deleteConfirm(p.name), message: t.deleteMessage, confirmLabel: t.delete, danger: true }, ctx.S)) { await ctx.run(ctx.adapter.playlistDelete(p.id)); ctx.go('/'); }
-    } else ctx.onTrackMenu(item, p.trackIds);
-  };
+  const ref = { type: 'playlist', id: p.id };
+  const menu = () => ctx.pageMenu(ref, { editable: smart ? smart.editable : true }), onMenu = item => ctx.onRefMenu(ref, item);
   const row = actionRow(ctx, bag, { kind: 'playlist', id: p.id, label: p.name, ids: () => p.trackIds, menu, onMenu });
   // find in playlist (Spotify's search-in-playlist), at the row's end
   // Edit playlist (yours only): rows can be selected, and the row menu then acts on every selected song
@@ -78,12 +68,12 @@ export function playlistView(holder, route, ctx) {
   body.append(row.root);
 
   const list = trackList(body, ctx, bag, {
-    kind: 'playlist', id: p.id, playlistId: p.id, ids: visible(), numbered: true, label: p.name, contextIds: () => visible(),
+    kind: 'playlist', id: p.id, playlistId: p.id, ids: visible(), places: () => places, numbered: true, label: p.name,
     virtual: p.trackIds.length > 600 ? { height: 'calc(100dvh - 15rem)' } : false, // a whole media library: only the rows in view
     columns: ['index', 'title', 'album', 'added', 'like', 'duration'],
     empty: { title: t.emptyPlaylist, message: t.emptyPlaylistMsg },
     onSortChange: e => { sorted = !!e; list.list.update({ reorderable: own && !filter && !sorted }); },
-    onReorder: own ? e => ctx.run(ctx.adapter.playlistReorder(p.id, e.order, { keys: e.keys, before: e.before })) : undefined, // shown only once the server confirms
+    onReorder: own ? e => ctx.run(ctx.adapter.playlistMove(p.id, e.from, e.before)) : undefined, // shown only once the server confirms
   });
   if (!own) list.list.update({ reorderable: false });
   bag.add(ctx.on('playlists', () => {

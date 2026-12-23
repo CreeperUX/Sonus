@@ -9,12 +9,12 @@ import { MOTION_ROLES } from '../vendor/creeperux-gui/tokens.js';
 
 const ROLES = {
   ...MOTION_ROLES,
-  'cm-view': { t: 'tween', d: 0.28, e: [0.2, 0.8, 0.2, 1] },  // the view itself
-  'cm-rise': { t: 'tween', d: 0.4, e: [0.16, 1, 0.3, 1] },    // the parts of a view, staggered
+  'cm-view': { t: 'tween', d: 0.15, e: [0.2, 0.8, 0.2, 1] },  // the view itself (rule V4, as the Windows app)
+  'cm-rise': { t: 'tween', d: 0.22, e: [0.2, 0.8, 0.2, 1] },  // the parts of a view, staggered
   'cm-cover': { t: 'spring', r: 0.5, z: 0.86 },              // artwork settling in
   'cm-pop': { t: 'spring', r: 0.3, z: 0.5 },                  // a toggle answering a press
 };
-const STAGGER = 0.024, MAX_PARTS = 16;
+const STAGGER = 0.024, MAX_PARTS = 8;
 // what rises in when a view opens, in reading order; only what is on screen moves
 const PARTS = '.cm-hero-art, .cm-hero-text, .cm-greeting, .cm-actions, .cm-quick-item, .cm-shelf-head, .cm-shelf-row > [role="listitem"], .cm-grid > [role="listitem"], .cm-genres > [role="listitem"]';
 
@@ -26,12 +26,12 @@ export function createAppMotion(ctx, root) {
    *  other while typing): only a short fade, so the page does not jump on every key. */
   function enterView(holder, { quiet = false } = {}) {
     if (quiet) { m.animate(holder, { o: 1 }, { role: 'cm-view', from: { o: 0.4 } }); return; }
-    m.animate(holder, { o: 1, y: 0 }, { role: 'cm-view', from: { o: 0, y: 12 } });
+    m.animate(holder, { o: 1, y: 0 }, { role: 'cm-view', from: { o: 0, y: 6 } });
     const box = ctx.ws.main.getBoundingClientRect();
     const parts = [...holder.querySelectorAll(PARTS)].filter(el => onScreen(el, box)).slice(0, MAX_PARTS);
     parts.forEach((el, i) => {
       const art = el.classList.contains('cm-hero-art');
-      m.animate(el, art ? { o: 1, sx: 1, sy: 1 } : { o: 1, y: 0 }, { role: art ? 'cm-cover' : 'cm-rise', from: art ? { o: 0, sx: 0.94, sy: 0.94 } : { o: 0, y: 14 }, delay: 0.02 + i * STAGGER });
+      m.animate(el, art ? { o: 1, sx: 1, sy: 1 } : { o: 1, y: 0 }, { role: art ? 'cm-cover' : 'cm-rise', from: art ? { o: 0, sx: 0.94, sy: 0.94 } : { o: 0, y: 12 }, delay: i * STAGGER });
     });
   }
 

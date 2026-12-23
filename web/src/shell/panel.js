@@ -91,13 +91,22 @@ export function mountPanel(slot, ctx) {
 
   // ------------------------------------------------ queue
   const toKit = e => ({ ...ctx.kitTrack(ctx.track(e.trackId)), id: e.id, section: e.section, _trackId: e.trackId });
-  const ql = M.createQueueList(queueBox, { tracks: [], label: t.queue, sections: {},
+  const ql = M.createQueueList(queueBox, { tracks: [], label: t.queue, sections: {}, clearable: ['queue', 'context'],
     onPlay: e => playEntry(ctx.queue.find(q => q.id === e.id)),
     onReorder: e => ctx.run(ctx.adapter.queueMove({ order: e.order, keys: e.keys, section: e.section })), // shown once the client confirms
     onRemove: e => ctx.run(ctx.adapter.queueRemove(e.ids)),
-    onClear: e => ctx.run(ctx.adapter.queueClear(e.section)),
-    menu: tr => ctx.trackMenu([tr._trackId]).filter(i => i.id !== 'queue'),
-    onMenu: e => ctx.onTrackMenu(e.item, [e.track._trackId]) }, ctx.S);
+    onClear: e => clear(e.section) }, ctx.S);
+  // a queued song's menu (rule M1): play it now, take it out, then what any song's menu has
+  ql.list.update({
+    menu: tr => [{ id: 'now', label: t.playNow, icon: 'play' }, { id: 'unqueue', label: t.removeQueue, icon: 'close' }, { separator: true }, ...ctx.trackMenu([tr._trackId]).filter(i => i.id !== 'queue')],
+    onMenu: e => (e.item.id === 'now' ? playEntry(ctx.queue.find(q => q.id === e.track.id)) : e.item.id === 'unqueue' ? ctx.run(ctx.adapter.queueRemove([e.track.id])) : ctx.onTrackMenu(e.item, [e.track._trackId])),
+  });
+  /** Clearing asks nothing; what was queued by hand can be taken back (rule W6). */
+  async function clear(section) {
+    const ids = ctx.queue.filter(q => q.section === section).map(q => q.trackId);
+    if (!(await ctx.run(ctx.adapter.queueClear(section))) || section !== 'queue' || !ids.length) return;
+    UI.toast({ message: t.clearedQueue(ids.length), duration: 12_000, undo: () => ctx.run(ctx.adapter.queueAdd(ids, { next: true })) }, ctx.S);
+  }
   function renderQueue() {
     const c = ctx.currentTrack();
     ql.update({ tracks: ctx.queue.map(toKit), current: c ? { ...ctx.kitTrack(c), id: `now:${c.id}` } : null, playing: ctx.isActive(),

@@ -9,7 +9,7 @@ export function lyricsView(holder, route, ctx) {
   const head = h('div', { class: 'cm-lyrics-head' });
   const box = h('div', { class: 'cm-lyrics-box' });
   holder.append(head, box);
-  const view = bag.add(ctx.M.createLyricsView(box, { label: t.lyrics, height: '100%', resumeAfter: 6000, state: 'loading', onSeek: e => ctx.run(ctx.adapter.seek(e.time)) }, ctx.S));
+  const view = bag.add(ctx.M.createLyricsView(box, { label: t.lyrics, height: '100%', resumeAfter: 5000, state: 'loading', onSeek: e => ctx.run(ctx.adapter.seek(e.time)) }, ctx.S));
   let shownId = null, ctl = null;
   const load = () => {
     const tr = ctx.currentTrack();
