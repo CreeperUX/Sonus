@@ -28,6 +28,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -54,6 +55,7 @@ import com.creeperux.sonus.ui.components.CardFor
 import com.creeperux.sonus.ui.components.Chip
 import com.creeperux.sonus.ui.components.Cover
 import com.creeperux.sonus.ui.components.EmptyState
+import com.creeperux.sonus.ui.components.PillButton
 import com.creeperux.sonus.ui.components.PlayButton
 import com.creeperux.sonus.ui.components.SectionHeader
 import com.creeperux.sonus.ui.components.TrackRow
@@ -68,6 +70,7 @@ import com.creeperux.sonus.ui.pageTop
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
 import com.creeperux.sonus.ui.theme.Tints
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
 /** The search field: the phone's search page carries it; the tablet's top bar does. */
@@ -111,15 +114,21 @@ fun SearchScreen() {
     val phone = LocalLayout.current == Layout.Phone
     val query = nav.query.value.trim()
     var result by remember { mutableStateOf<SearchResult?>(null) }
-    var searching by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf<String?>(null) } // why the server could not be asked: that is no "nothing found" (rule L4)
+    var again by remember { mutableIntStateOf(0) }
     var chip by remember { mutableStateOf("") }
-    LaunchedEffect(query) {
+    LaunchedEffect(query, again) {
         result = null
+        failed = null
         if (query.isEmpty()) return@LaunchedEffect
-        searching = true
         delay(250)
-        result = runCatching { session.search(query) }.getOrElse { SearchResult.None }
-        searching = false
+        try {
+            result = session.search(query)
+        } catch (e: CancellationException) {
+            throw e // more was typed
+        } catch (e: Exception) {
+            failed = e.message.orEmpty()
+        }
     }
     val lib = session.lib
     val list = rememberLazyListState()
@@ -136,7 +145,7 @@ fun SearchScreen() {
                     if (query.isNotEmpty()) {
                         val r = result
                         Text(
-                            if (r == null) "正在搜索…" else "找到 ${r.count + session.searchPlaylists(query).size} 项",
+                            if (failed != null) "搜索失败" else if (r == null) "正在搜索…" else "找到 ${r.count + session.searchPlaylists(query).size} 项",
                             style = Sonus.type.muted, color = c.textMuted,
                         )
                         Spacer(Modifier.height(8.dp))
@@ -150,6 +159,10 @@ fun SearchScreen() {
             }
             if (query.isEmpty()) {
                 item { Browse() }
+                return@LazyColumn
+            }
+            failed?.let { why ->
+                item { EmptyState("搜索失败", why, icon = "offline") { PillButton("重试", { again++ }, Modifier.testTag("search-again"), icon = "refresh") } }
                 return@LazyColumn
             }
             val r = result ?: return@LazyColumn
@@ -167,7 +180,7 @@ fun SearchScreen() {
                 val shown = if (chip == "") songs.take(4) else songs
                 items(shown.size, key = { "s${shown[it].id}" }) { i ->
                     val player = LocalPlayer.current
-                    TrackRow(shown[i], i + 1, true, { session.contextOf("search", query, r.tracks).let { (ctx, ids) -> player.play(ctx, ids, shown[i].id) } }, Modifier.padding(horizontal = 8.dp))
+                    TrackRow(shown[i], i + 1, true, { session.contextOf("search", query, r.tracks).let { (ctx, ids) -> player.play(ctx, ids, shown[i].id, startIndex = i) } }, Modifier.padding(horizontal = 8.dp))
                 }
             }
             fun shelf(key: String, title: String, ids: List<String>, type: String) {
@@ -267,6 +280,6 @@ private fun Browse() {
                 }
             }
         }
-        if (genres.isEmpty()) Text("媒体库里还没有流派信息。", style = Sonus.type.muted, color = c.textMuted)
+        if (genres.isEmpty()) Text("音乐库里还没有流派信息。", style = Sonus.type.muted, color = c.textMuted)
     }
 }

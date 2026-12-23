@@ -57,6 +57,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -177,7 +180,9 @@ fun PlayButton(playing: Boolean, size: Dp, onClick: () -> Unit, modifier: Modifi
     }
 }
 
-/** A round icon button: on the raised colour, or bare. [on] marks a mode that is on (amber with a dot under it). */
+/** A round icon button: on the raised colour, or bare. [on] marks a mode that is on (amber with a dot under it). [checked]:
+ *  a button that is on or off (喜欢, 随机 …), [label] being what it is; it reads as a switch (rule A1), as [state] when on
+ *  and off do not say it all. */
 @Composable
 fun RoundButton(
     icon: String,
@@ -190,11 +195,21 @@ fun RoundButton(
     on: Boolean = false,
     tint: Color? = null,
     enabled: Boolean = true,
+    checked: Boolean? = null,
+    state: String? = null,
     badge: Boolean = false, // a dot at the top right: something new there (设置: an update)
 ) {
     val c = Sonus.colors
     Box(
-        modifier.size(size).clip(CircleShape).then(if (raised) Modifier.background(c.raised) else Modifier).pressable(onClick, label, enabled),
+        modifier.size(size).clip(CircleShape).then(if (raised) Modifier.background(c.raised) else Modifier)
+            .then(
+                if (checked == null) Modifier
+                else Modifier.semantics {
+                    toggleableState = ToggleableState(checked)
+                    stateDescription = state ?: if (checked) "开" else "关"
+                },
+            )
+            .pressable(onClick, label, enabled),
         contentAlignment = Alignment.Center,
     ) {
         KitIcon(icon, size = iconSize, tint = tint ?: if (on) c.accentText else if (enabled) c.text else c.textQuiet)

@@ -13,7 +13,9 @@ class HomeShelves(
     val forgotten: List<CardRef>,
 ) {
     companion object {
-        fun from(lib: LibrarySnapshot, playlists: List<Playlist>): HomeShelves {
+        private const val FORGOTTEN_MS = 30L * 24 * 60 * 60 * 1000 // 很久没听了: more than thirty days (rule N7)
+
+        fun from(lib: LibrarySnapshot, playlists: List<Playlist>, now: Long = System.currentTimeMillis()): HomeShelves {
             val last = HashMap<String, Long>()
             val plays = HashMap<String, Int>()
             val added = HashMap<String, Long>()
@@ -28,9 +30,9 @@ class HomeShelves(
                 recent = albums.filter { it.id in last }.sortedByDescending(::lastOf).map { CardRef("album", it.id) },
                 playlists = playlists.filter { it.kind != PlaylistKind.Library }.map { CardRef("playlist", it.id) },
                 topArtists = lib.artists.filter { it.albumIds.isNotEmpty() }.sortedByDescending { plays[it.id] ?: 0 }.map { CardRef("artist", it.id) },
-                hiRes = albums.filter { lib.track(it.trackIds.firstOrNull())?.isHiRes == true }.map { CardRef("album", it.id) },
+                hiRes = albums.filter { a -> a.trackIds.any { lib.track(it)?.isHiRes == true } }.map { CardRef("album", it.id) },
                 added = albums.sortedByDescending { added[it.id] ?: Long.MIN_VALUE }.map { CardRef("album", it.id) },
-                forgotten = albums.filter { it.id in last }.sortedBy(::lastOf).map { CardRef("album", it.id) },
+                forgotten = albums.filter { a -> last[a.id]?.let { now - it > FORGOTTEN_MS } == true }.sortedBy(::lastOf).map { CardRef("album", it.id) },
             )
         }
     }

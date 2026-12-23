@@ -234,9 +234,11 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
                 gate.withPermit {
                     val d = J.obj(call("getPlaylist", listOf("id" to J.str(p, "id"))), "playlist")
                     val owner = J.str(p, "owner") ?: login.user
+                    val mine = owner.equals(login.user, ignoreCase = true)
                     Playlist(
                         id = J.str(p, "id")!!, name = J.str(p, "name").orEmpty(), owner = owner, comment = J.str(p, "comment"),
-                        kind = if (J.bool(p, "readonly") || !owner.equals(login.user, ignoreCase = true)) PlaylistKind.ReadOnly else PlaylistKind.User,
+                        kind = if (J.bool(p, "readonly") || !mine) PlaylistKind.ReadOnly else PlaylistKind.User,
+                        mine = mine, smart = J.str(d, "validUntil") != null || J.str(p, "validUntil") != null, // only a smart playlist's songs are good for a while
                         changed = J.date(p, "changed") ?: System.currentTimeMillis(),
                         entries = J.array(d, "entry").map(remember),
                     )
@@ -301,7 +303,8 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
 
     // ---------------------------------------------------------------- lyrics, radio, artist information
 
-    /** The song's lyrics: OpenSubsonic structured lyrics (synced first), else getLyrics; null when there are none. */
+    /** The song's lyrics: OpenSubsonic structured lyrics (synced first), else getLyrics; null when there are none. Throws
+     *  when the server could not be asked: that is not "no lyrics" (rule L4). */
     suspend fun lyrics(t: Track): List<LyricLine>? {
         if ("songLyrics" in extensions) {
             try {
@@ -309,15 +312,16 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
                 val pick = list.firstOrNull { J.bool(it, "synced") && J.array(it, "line").isNotEmpty() }
                     ?: list.firstOrNull { J.array(it, "line").isNotEmpty() }
                 if (pick != null) return LyricsParser.fromStructured(pick)
-            } catch (_: SubsonicException) {
+            } catch (e: SubsonicException) {
+                if (!e.isAnswer) throw e
                 // fall back to getLyrics
             }
         }
         return try {
             val r = J.obj(call("getLyrics", listOf("artist" to t.artist, "title" to t.title)), "lyrics")
             LyricsParser.parse(J.str(r, "value"))
-        } catch (_: SubsonicException) {
-            null
+        } catch (e: SubsonicException) {
+            if (e.isAnswer) null else throw e // a server that has none, or does not know the question; not one that is not there
         }
     }
 

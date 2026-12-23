@@ -2,11 +2,16 @@ package com.creeperux.sonus.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -38,11 +43,6 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.Snackbar
-import androidx.compose.material3.SnackbarDuration
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -50,11 +50,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
@@ -65,8 +69,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.creeperux.sonus.AppGraph
 import com.creeperux.sonus.AppState
+import com.creeperux.sonus.playback.PlayerStatus
 import com.creeperux.sonus.session.MusicSession
 import com.creeperux.sonus.session.Toast
+import com.creeperux.sonus.ui.components.ConfirmDialog
 import com.creeperux.sonus.ui.components.PillButton
 import com.creeperux.sonus.ui.icons.KitIcon
 import com.creeperux.sonus.ui.screens.AlbumPage
@@ -101,7 +107,7 @@ fun SonusRoot(graph: AppGraph) {
             when (s) {
                 AppState.Starting -> Box(Modifier.fillMaxSize())
                 is AppState.SignedOut -> SignInScreen(graph, s.message)
-                is AppState.Connecting -> Waiting("正在载入媒体库…")
+                is AppState.Connecting -> Waiting("正在载入音乐库…")
                 is AppState.Failed -> Failed(s.message, { graph.connect(s.login) }, graph::signOut)
                 is AppState.Ready -> Main(graph, s.session)
             }
@@ -149,28 +155,42 @@ private fun Failed(message: String, retry: () -> Unit, signOut: () -> Unit) {
         Spacer(Modifier.height(24.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             PillButton("重试", retry, primary = true, icon = "refresh")
-            PillButton("退出登录", signOut)
+            SignOutButton(signOut)
         }
     }
+}
+
+/** 退出登录, which asks first (rule W6). */
+@Composable
+fun SignOutButton(signOut: () -> Unit, modifier: Modifier = Modifier, icon: String? = null) {
+    var asking by remember { mutableStateOf(false) }
+    PillButton("退出登录", { asking = true }, modifier, icon = icon)
+    if (asking) ConfirmDialog("退出登录？", "音乐会停下。喜欢、歌单和播放记录都在服务器上，再登录就能看到。", "退出登录", { asking = false }, signOut)
 }
 
 /** Signed in: the phone's tabs, or the tablet's panels, as wide as the window allows. */
 @Composable
 private fun Main(graph: AppGraph, session: MusicSession) {
     val nav = remember(session) { Navigator() }
-    val snackbar = remember { SnackbarHostState() }
+    val toasts = remember { Toasts() }
     val scope = rememberCoroutineScope()
+    val reading = LocalAccessibilityManager.current
+    fun lasts(t: Toast): (Long) -> Long = { reading?.calculateRecommendedTimeoutMillis(it, containsIcons = t.isError, containsText = true, containsControls = t.actionLabel != null) ?: it }
     LaunchedEffect(session) {
-        session.toast.collect { t -> scope.launch { show(snackbar, t) } }
+        session.toast.collect { t ->
+            if (!t.untilPlaying || graph.playback.state.value.status == PlayerStatus.Error) scope.launch { if (toasts.show(t, lasts(t))) t.action?.invoke() }
+        }
     }
+    LaunchedEffect(session) { graph.playback.state.collect { if (it.status != PlayerStatus.Error) toasts.playing() } }
     // the daily check found a newer version: said once (the dot on 设置 stays while it waits), by this shell itself and
     // taken as said once it has been on screen: a shell that goes away while saying it (the one fading out as the app
     // connects, as both are composed for a moment) leaves it to the one that stays
     LaunchedEffect(session) {
         graph.updater.announce.filterNotNull().collect { r ->
-            val result = snackbar.showSnackbar("Sonus ${r.displayVersion.substringBefore('-')} 可以更新了", "查看", duration = SnackbarDuration.Long)
+            val t = Toast("Sonus ${r.displayVersion.substringBefore('-')} 可以更新了", actionLabel = "查看")
+            val look = toasts.show(t, lasts(t))
             graph.updater.announced(r)
-            if (result == SnackbarResult.ActionPerformed) nav.go(Route.Settings)
+            if (look) nav.go(Route.Settings)
         }
     }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { scope.launch { session.onActivated() } }
@@ -188,28 +208,20 @@ private fun Main(graph: AppGraph, session: MusicSession) {
                 // above the mini player and the tabs; over the cover while the phone's full player is open, so a message
                 // never covers the player's song, position or buttons
                 val overPlayer = layout == Layout.Phone && nav.playerOpen.value
-                SnackbarHost(
-                    snackbar,
+                ToastHost(
+                    toasts,
                     if (overPlayer) {
-                        Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 72.dp).widthIn(max = 420.dp)
+                        Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 72.dp, start = 16.dp, end = 16.dp).widthIn(max = 420.dp)
                     } else {
                         Modifier.align(if (layout == Layout.Phone) Alignment.BottomCenter else Alignment.BottomEnd)
                             .navigationBarsPadding()
-                            .padding(bottom = if (layout == Layout.Phone) 140.dp else 104.dp, end = if (layout == Layout.Phone) 0.dp else 16.dp)
+                            .padding(bottom = if (layout == Layout.Phone) 140.dp else 104.dp, start = 16.dp, end = 16.dp)
                             .widthIn(max = 420.dp)
                     },
-                ) { data ->
-                    val c = Sonus.colors
-                    Snackbar(data, shape = RoundedCornerShape(7.dp), containerColor = c.toast, contentColor = Sonus.colors.text.takeIf { c.isDark } ?: androidx.compose.ui.graphics.Color(0xFFF4F1EB), actionColor = c.accent)
-                }
+                )
             }
         }
     }
-}
-
-private suspend fun show(host: SnackbarHostState, t: Toast) {
-    val result = host.showSnackbar(t.text, t.actionLabel, withDismissAction = false, duration = if (t.actionLabel != null) SnackbarDuration.Long else SnackbarDuration.Short)
-    if (result == SnackbarResult.ActionPerformed) t.action?.invoke()
 }
 
 /** A page by its route. */
@@ -253,26 +265,51 @@ internal fun PhoneTabs(nav: Navigator) {
 /**
  * The tablet, as the Windows window (MainWindow.xaml): a top bar; the library, the page and the right panel side by
  * side, 8 dp apart on the window colour; the playback bar along the bottom. Below 860 dp the library is a rail of
- * covers, below 1100 dp the right panel closes.
+ * covers; below 1100 dp the right panel has no room beside the page and comes over it when it is asked for (rule N1).
  */
 @Composable
 private fun TabletShell(nav: Navigator, layout: Layout) {
     val c = Sonus.colors
+    val panelShape = RoundedCornerShape(Shapes.panel)
+    LaunchedEffect(layout) { if (layout == Layout.TabletWide) nav.panelOver.value = false }
     Column(Modifier.fillMaxSize().background(c.window).systemBarsPadding()) {
         TabletTopBar()
-        Row(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val panelShape = RoundedCornerShape(Shapes.panel)
-            Box(Modifier.width(if (layout == Layout.TabletNarrow) 80.dp else 300.dp).fillMaxHeight().clip(panelShape).background(c.panel)) {
-                if (layout == Layout.TabletNarrow) LibraryRail() else LibraryList(pane = true)
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            Row(Modifier.fillMaxSize().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.width(if (layout == Layout.TabletNarrow) 80.dp else 300.dp).fillMaxHeight().clip(panelShape).background(c.panel)) {
+                    if (layout == Layout.TabletNarrow) LibraryRail() else LibraryList(pane = true)
+                }
+                Box(Modifier.weight(1f).fillMaxHeight().clip(panelShape).background(c.panel)) {
+                    PageHost(nav, Modifier.fillMaxSize())
+                }
+                if (layout == Layout.TabletWide && nav.panelOpen.value) {
+                    Box(Modifier.width(340.dp).fillMaxHeight().clip(panelShape).background(c.panel)) { RightPanel() }
+                }
             }
-            Box(Modifier.weight(1f).fillMaxHeight().clip(panelShape).background(c.panel)) {
-                PageHost(nav, Modifier.fillMaxSize())
-            }
-            if (layout == Layout.TabletWide && nav.panelOpen.value) {
-                Box(Modifier.width(340.dp).fillMaxHeight().clip(panelShape).background(c.panel)) { RightPanel() }
-            }
+            if (layout != Layout.TabletWide) PanelOver(nav)
         }
         PlaybackBar()
+    }
+}
+
+/** The right panel over the page, from the right; a tap beside it, or Back, closes it. */
+@Composable
+private fun BoxScope.PanelOver(nav: Navigator) {
+    val c = Sonus.colors
+    val open = nav.panelOver.value
+    val motion = LocalMotion.current
+    val ms = if (motion) Motion.SHEET else 0
+    AnimatedVisibility(open, enter = fadeIn(tween(Motion.ENTER)), exit = fadeOut(tween(Motion.EXIT))) {
+        Box(Modifier.fillMaxSize().background(c.window.copy(alpha = 0.6f)).clickable(remember { MutableInteractionSource() }, null, onClickLabel = "关闭右侧面板") { nav.panelOver.value = false })
+    }
+    AnimatedVisibility(
+        open, Modifier.align(Alignment.CenterEnd),
+        enter = slideInHorizontally(tween(ms, easing = Motion.EaseOut)) { it }, exit = slideOutHorizontally(tween(if (motion) Motion.CLOSE else 0, easing = Motion.EaseOut)) { it },
+    ) {
+        Box(
+            Modifier.padding(end = 8.dp).width(340.dp).fillMaxHeight().shadow(16.dp, RoundedCornerShape(Shapes.panel)).clip(RoundedCornerShape(Shapes.panel))
+                .background(c.panel).testTag("panel-over"),
+        ) { RightPanel() }
     }
 }
 

@@ -34,7 +34,9 @@ import com.creeperux.sonus.data.SecretBox
 import com.creeperux.sonus.session.MusicSession
 import com.creeperux.sonus.ui.Haptics
 import com.creeperux.sonus.ui.HorizontalDragHandler
+import com.creeperux.sonus.ui.Layout
 import com.creeperux.sonus.ui.Navigator
+import com.creeperux.sonus.ui.PanelView
 import com.creeperux.sonus.ui.Route
 import com.creeperux.sonus.ui.SonusRootTransition
 import com.creeperux.sonus.ui.Tab
@@ -151,6 +153,37 @@ class NavigatorTest {
         assertThat(nav.playerOpen.value).isTrue()
         assertThat(nav.back()).isTrue()
         assertThat(nav.playerOpen.value).isFalse()
+    }
+
+    @Test
+    fun whereTheRightPanelHasNoRoomItComesOverThePageAndIsNotRemembered() {
+        val nav = Navigator()
+        for (narrow in listOf(Layout.TabletNarrow, Layout.Tablet)) {
+            assertThat(nav.panelShown(narrow)).isFalse() // (beside the page it is open)
+            nav.togglePanel(narrow)
+            assertThat(nav.panelShown(narrow)).isTrue()
+            nav.toggleQueue(narrow)
+            assertThat(nav.panel.value).isEqualTo(PanelView.Queue)
+            assertThat(nav.panelShown(narrow)).isTrue()
+            nav.toggleQueue(narrow)
+            assertThat(nav.panelShown(narrow)).isFalse()
+        }
+        nav.go(Route.Album("a1"))
+        nav.toggleQueue(Layout.Tablet)
+        assertThat(nav.backIsPage).isFalse()
+        assertThat(nav.back()).isTrue() // closes the panel first
+        assertThat(nav.panelShown(Layout.Tablet)).isFalse()
+        assertThat(nav.current).isEqualTo(Route.Album("a1"))
+        nav.toggleQueue(Layout.Tablet)
+        nav.go(Route.Artist("ar1")) // the page that was asked for is seen
+        assertThat(nav.panelShown(Layout.Tablet)).isFalse()
+        assertThat(nav.panelShown(Layout.TabletWide)).isTrue() // as it was
+        nav.panel.value = PanelView.NowPlaying
+        nav.toggleQueue(Layout.TabletWide)
+        assertThat(nav.panel.value).isEqualTo(PanelView.Queue)
+        nav.toggleQueue(Layout.TabletWide)
+        assertThat(nav.panel.value).isEqualTo(PanelView.NowPlaying)
+        assertThat(nav.panelShown(Layout.TabletWide)).isTrue()
     }
 
     @Test

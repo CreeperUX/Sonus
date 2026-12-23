@@ -167,6 +167,7 @@ class LocalPlayback(
     override val previousTrackId: String? get() = queue.peekPrevious()
     override val canSkipNext: Boolean get() = queue.hasNext() || (linkFlow.value != null && remote?.next != null)
     override val canSkipPrevious: Boolean get() = queue.hasPrevious()
+    override fun placeIn(ids: List<String>): Int? = queue.placeIn(ids)
 
     /** Sonus Connect version 2, when the server offers it. */
     val link: StateFlow<SessionLink?> = linkFlow.asStateFlow()
@@ -602,7 +603,14 @@ class LocalPlayback(
     }
 
     override fun queueClear(manual: Boolean) {
-        if (!command("clear", buildJsonObject { put("manual", manual) })) queue.clear(manual)
+        val songs = if (manual) queue.entries.filter { it.manual }.map { it.trackId } else emptyList()
+        // not asked before, but the songs queued by hand can be had back (rule W6; the rest of a list cannot, as yet)
+        fun cleared() {
+            if (songs.isNotEmpty()) session?.say(Toast("已清除手动加入的歌曲", actionLabel = "撤销") { queueAdd(songs) })
+        }
+        if (command("clear", buildJsonObject { put("manual", manual) }, done = ::cleared)) return
+        queue.clear(manual)
+        cleared()
     }
 
     override fun queueJump(entryId: String) {

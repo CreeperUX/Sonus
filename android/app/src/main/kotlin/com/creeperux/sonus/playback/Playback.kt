@@ -55,6 +55,9 @@ interface Playback {
     /** Whether skipping backward can move to a song (true in Random order while context is non-empty). */
     val canSkipPrevious: Boolean
 
+    /** The place in [ids] of the song that plays, when that is known: they are what plays, in their own order. */
+    fun placeIn(ids: List<String>): Int?
+
     /** Plays a context (an album, a playlist, a list of songs) from [startId], or its first song; [startIndex]: the place in
      *  [ids] of the copy that was picked, when the list has the song more than once. */
     fun play(context: PlayContext, ids: List<String>, startId: String? = null, shuffle: Boolean = false, startIndex: Int? = null)

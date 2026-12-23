@@ -47,6 +47,7 @@ import com.creeperux.sonus.ui.OnlineDot
 import com.creeperux.sonus.ui.Route
 import com.creeperux.sonus.ui.components.CardFor
 import com.creeperux.sonus.ui.components.Chip
+import com.creeperux.sonus.ui.components.CollectionMenu
 import com.creeperux.sonus.ui.components.Cover
 import com.creeperux.sonus.ui.components.LevelBars
 import com.creeperux.sonus.ui.components.PlaylistCover
@@ -67,7 +68,7 @@ import java.time.LocalTime
 /** The shelves of the home page (HomeShelves.cs) and where "显示全部" leads (shelf:x). */
 val ShelfTitles = linkedMapOf(
     "recent" to "最近播放", "playlists" to "你的歌单", "artists" to "你常听的艺人",
-    "hires" to "高解析度收藏", "added" to "最近添加到媒体库", "forgotten" to "很久没听了",
+    "hires" to "高解析度收藏", "added" to "最近添加", "forgotten" to "很久没听了",
 )
 
 fun HomeShelves.byKey(key: String): List<CardRef> = when (key) {
@@ -193,12 +194,14 @@ private fun QuickTile(ref: CardRef, modifier: Modifier) {
         else -> session.lib.artist(ref.id)?.name
     } ?: return
     val playing = state.context?.let { it.kind == ref.type && it.id == ref.id } == true
+    var menu by remember { mutableStateOf(false) }
     Row(
         modifier.height(56.dp).clip(RoundedCornerShape(Shapes.row)).background(c.tile).pressable({
             nav.go(if (ref.type == "album") Route.Album(ref.id) else if (ref.type == "playlist") Route.Playlist(ref.id) else Route.Artist(ref.id))
-        }),
+        }, onLongClick = { menu = true }),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        CollectionMenu(ref.type, ref.id, menu, { menu = false }, card = true)
         if (ref.type == "playlist") PlaylistCover(ref.id, 56.dp, RoundedCornerShape(topStart = Shapes.row, bottomStart = Shapes.row))
         else Cover(session.coverUrl(ref.id, 56.dp.px()), 56.dp, shape = RoundedCornerShape(topStart = Shapes.row, bottomStart = Shapes.row))
         Spacer(Modifier.width(10.dp))
@@ -213,7 +216,8 @@ fun ShelfPage(key: String) {
     val session = LocalSession.current
     val lib by session.libraryState.collectAsState()
     val playlists by session.playlistsState.collectAsState()
-    val cards = remember(lib, playlists) { HomeShelves.from(lib, playlists).byKey(key) }
+    val revision by session.revisionState.collectAsState() // plays and likes change in place
+    val cards = remember(lib, playlists, revision) { HomeShelves.from(lib, playlists).byKey(key) }
     CardGrid(ShelfTitles[key].orEmpty(), cards)
 }
 

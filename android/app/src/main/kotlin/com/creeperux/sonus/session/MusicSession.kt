@@ -9,6 +9,7 @@ import com.creeperux.sonus.core.LyricLine
 import com.creeperux.sonus.core.MarksWatch
 import com.creeperux.sonus.core.PlayContext
 import com.creeperux.sonus.core.Playlist
+import com.creeperux.sonus.core.PlaylistEdits
 import com.creeperux.sonus.core.PlaylistKind
 import com.creeperux.sonus.core.RemoteQueue
 import com.creeperux.sonus.core.SearchResult
@@ -26,6 +27,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -48,7 +51,7 @@ data class Toast(
  * that shows at once and goes back if the server refuses it.
  */
 class MusicSession(val client: SubsonicClient, scope: CoroutineScope = MainScope()) {
-    private val server = MutableStateFlow(ServerInfo("Navidrome", "Navidrome", SubsonicClient.API_VERSION, false))
+    private val server = MutableStateFlow(ServerInfo("音乐服务器", "", SubsonicClient.API_VERSION, false))
     private val library = MutableStateFlow(LibrarySnapshot.Empty)
     private val playlists = MutableStateFlow<List<Playlist>>(emptyList())
     private val revision = MutableStateFlow(0)
@@ -138,8 +141,8 @@ class MusicSession(val client: SubsonicClient, scope: CoroutineScope = MainScope
     )
 
     private fun libraryPlaylist() = Playlist(
-        id = "library", name = "媒体库 · 全部歌曲", kind = PlaylistKind.Library, owner = server.value.name,
-        comment = "${server.value.name} 媒体库（${URI(client.login.server).authority}）", entries = lib.tracks.map { it.id },
+        id = "library", name = "全部歌曲", kind = PlaylistKind.Library, comment = "${URI(client.login.server).authority} 上的整个音乐库",
+        entries = lib.tracks.map { it.id },
     )
 
     private fun rebuildSpecialPlaylists() {
@@ -222,11 +225,11 @@ class MusicSession(val client: SubsonicClient, scope: CoroutineScope = MainScope
     /** The songs of a context: an album, a playlist, an artist, a genre, search results, the library. */
     fun contextOf(kind: String, id: String, ids: List<String>? = null): Pair<PlayContext, List<String>> = when (kind) {
         "album" -> lib.album(id).let { PlayContext(kind, id, it?.title.orEmpty()) to (ids ?: it?.trackIds ?: emptyList()) }
-        "playlist" -> playlist(id).let { PlayContext(kind, id, it?.name.orEmpty()) to (ids ?: it?.trackIds ?: emptyList()) }
+        "playlist" -> playlist(id).let { PlayContext(kind, id, it?.name.orEmpty()) to (ids ?: it?.entries ?: emptyList()) }
         "artist" -> PlayContext(kind, id, lib.artist(id)?.name.orEmpty()) to (ids ?: lib.artistTracks(id))
         "genre" -> PlayContext(kind, id, id) to (ids ?: lib.tracks.filter { it.genre == id }.map { it.id })
         "search" -> PlayContext(kind, id, "搜索“$id”") to (ids ?: emptyList())
-        else -> PlayContext("library", "all", "媒体库") to (ids ?: lib.tracks.map { it.id })
+        else -> PlayContext("library", "all", "音乐库") to (ids ?: lib.tracks.map { it.id })
     }
 
     /** A radio from a song: the song, then similar ones from the server (without Last.fm there: songs of the same artist
@@ -295,8 +298,9 @@ class MusicSession(val client: SubsonicClient, scope: CoroutineScope = MainScope
         return p
     }
 
-    private fun changedPlaylists() {
-        playlists.value = playlists.value.toList()
+    /** A playlist as it is now, in the place of the one before. */
+    private fun show(p: Playlist) {
+        playlists.value = playlists.value.map { if (it.id == p.id) p else it }
     }
 
     suspend fun createPlaylist(name: String, trackIds: List<String>): Playlist {
@@ -308,46 +312,73 @@ class MusicSession(val client: SubsonicClient, scope: CoroutineScope = MainScope
             ?: throw IllegalStateException("歌单已创建，但没能读回来。")
     }
 
+    /** The name a new playlist gets by itself (rule L5): "我的歌单 #3". */
+    fun newPlaylistName() = "我的歌单 #${playlists.value.count { it.kind == PlaylistKind.User } + 1}"
+
     suspend fun renamePlaylist(id: String, name: String) {
-        val p = own(id)
+        val p = playlist(id)?.takeIf { it.canRename } ?: own(id)
         client.updatePlaylist(id, name = name)
-        p.name = name
-        p.changed = System.currentTimeMillis()
-        changedPlaylists()
+        show((playlist(id) ?: p).copy(name = name, changed = System.currentTimeMillis()))
     }
 
     suspend fun deletePlaylist(id: String) {
-        own(id)
+        if (playlist(id)?.canRename != true) own(id)
         client.deletePlaylist(id)
         playlists.value = playlists.value.filter { it.id != id }
     }
 
-    suspend fun addToPlaylist(id: String, trackIds: List<String>) {
+    /** Adds songs at the end. Those the playlist holds already are left out and answered, unless [again]: added all the
+     *  same (rule D4). */
+    suspend fun addToPlaylist(id: String, trackIds: List<String>, again: Boolean = false): PlaylistEdits.Adding {
         if (id == "liked") {
-            trackIds.forEach { setLiked(it, true) }
-            return
+            val (held, new) = trackIds.distinct().partition { lib.track(it)?.liked == true }
+            new.forEach { setLiked(it, true) }
+            return PlaylistEdits.Adding(new, held)
         }
-        val p = own(id)
-        client.updatePlaylist(id, add = trackIds)
-        p.entries = p.entries + trackIds
-        p.changed = System.currentTimeMillis()
-        changedPlaylists()
+        val entries = own(id).entries
+        val adding = if (again) PlaylistEdits.Adding(trackIds, emptyList()) else PlaylistEdits.adding(entries, trackIds)
+        if (adding.new.isEmpty()) return adding
+        client.updatePlaylist(id, add = adding.new)
+        own(id).let { show(it.copy(entries = it.entries + adding.new, changed = System.currentTimeMillis())) }
+        return adding
     }
 
-    suspend fun removeFromPlaylist(id: String, trackIds: List<String>) {
+    /** Removes the song at [index], that copy alone. Answers how to undo it (null: it was not there any more). */
+    suspend fun removeFromPlaylist(id: String, index: Int, trackId: String): (suspend () -> Unit)? {
         if (id == "liked") {
-            trackIds.forEach { setLiked(it, false) }
-            return
+            setLiked(trackId, false)
+            return { setLiked(trackId, true) }
         }
-        val p = own(id)
-        val drop = trackIds.toSet()
-        val indexes = p.entries.withIndex().filter { it.value in drop }.map { it.index }
-        if (indexes.isEmpty()) return
-        client.updatePlaylist(id, removeIndexes = indexes)
-        p.entries = p.entries.filter { it !in drop }
-        p.changed = System.currentTimeMillis()
-        changedPlaylists()
+        val at = PlaylistEdits.placeOf(own(id).entries, trackId, index)
+        if (at < 0) return null
+        client.updatePlaylist(id, removeIndexes = listOf(at))
+        own(id).let { show(it.copy(entries = PlaylistEdits.without(it.entries, at), changed = System.currentTimeMillis())) }
+        return { overwrite(id) { PlaylistEdits.with(it, at, trackId) } }
     }
+
+    /** The song at [from] to the place [to]: shown at once, and back where it was when the server refuses. */
+    suspend fun movePlaylistSong(id: String, from: Int, to: Int) = overwrite(id) { if (from in it.indices) PlaylistEdits.moved(it, from, to) else it }
+
+    /** The API can only replace the songs of a playlist to put them in another order. One such change at a time. */
+    private suspend fun overwrite(id: String, change: (List<String>) -> List<String>) = overwriting.withLock {
+        val before = own(id)
+        val entries = change(before.entries)
+        if (entries == before.entries) return@withLock
+        show(before.copy(entries = entries, changed = System.currentTimeMillis()))
+        try {
+            client.overwritePlaylist(id, entries)
+        } catch (e: Exception) {
+            playlist(id)?.takeIf { it.entries == entries }?.let { show(it.copy(entries = before.entries)) }
+            throw e
+        }
+    }
+
+    private val overwriting = Mutex()
+
+    /** The page of this server's web client where the rules of a smart playlist are changed (rule L9), or null when the
+     *  server has none. */
+    fun rulesPage(playlistId: String): String? =
+        if ("sonusSmartPlaylists" in client.extensions) "${client.login.server.trimEnd('/')}/#/smart/${SubsonicClient.escape(playlistId)}" else null
 
     // ---------------------------------------------------------------- searching and reading
 

@@ -177,6 +177,9 @@ class PlayQueue(private val lookup: (String) -> Track?, private val random: Rand
     /** Whether [previous] can move to a song (including [PlaybackOrder.Random] while context is non-empty). */
     fun hasPrevious(): Boolean = peekPrevious() != null || (order == PlaybackOrder.Random && context.isNotEmpty())
 
+    /** Which one of [ids] plays, when they are the context, in its own order: a list can hold the song twice. Null: not known. */
+    fun placeIn(ids: List<String>): Int? = if (shuffled(order) || playsManual || pointerAt < 0 || context != ids) null else pointerAt
+
     /** Moves to the next song (hand-queued first). Null: the end, playback stops. */
     fun next(ended: Boolean = false): String? {
         if (ended && stopAfterCurrent) {

@@ -41,9 +41,32 @@ class Navigator {
     val playerOpen = mutableStateOf(false)
     val playerView = mutableStateOf(PlayerView.Cover)
 
-    /** The tablet's right panel: what plays, or the queue; closed below 1100 dp. */
+    /** The tablet's right panel: what plays, or the queue. From 1100 dp it stands beside the page ([panelOpen]); narrower,
+     *  where there is no room for it, it comes over the page when it is asked for ([panelOver]), which is not remembered:
+     *  a window made narrow and wide again is as it was (rules N1 and N4). */
     val panel = mutableStateOf(PanelView.NowPlaying)
     val panelOpen = mutableStateOf(true)
+    val panelOver = mutableStateOf(false)
+
+    fun panelShown(layout: Layout): Boolean = if (layout == Layout.TabletWide) panelOpen.value else panelOver.value
+
+    /** 右侧面板. */
+    fun togglePanel(layout: Layout) = showPanel(layout, !panelShown(layout))
+
+    /** 播放队列: the panel with the queue; again, back to what plays (beside the page), or closed (over it). */
+    fun toggleQueue(layout: Layout) {
+        if (panelShown(layout) && panel.value == PanelView.Queue) {
+            panel.value = PanelView.NowPlaying
+            if (layout != Layout.TabletWide) panelOver.value = false
+            return
+        }
+        panel.value = PanelView.Queue
+        showPanel(layout, true)
+    }
+
+    private fun showPanel(layout: Layout, on: Boolean) {
+        (if (layout == Layout.TabletWide) panelOpen else panelOver).value = on
+    }
 
     /** What is typed in the search field. */
     val query = mutableStateOf("")
@@ -56,6 +79,7 @@ class Navigator {
 
     fun go(route: Route) {
         playerOpen.value = false
+        panelOver.value = false
         val s = stacks.getValue(tab.value)
         if (route == Route.Search || route == Route.Library || route == Route.Home) {
             selectTab(Tab.entries.first { it.root == route })
@@ -68,6 +92,7 @@ class Navigator {
     }
 
     fun selectTab(t: Tab) {
+        panelOver.value = false
         move.value = if (tab.value == t) Move.Back else Move.Tab
         if (tab.value == t) {
             val s = stacks.getValue(t)
@@ -80,6 +105,10 @@ class Navigator {
     fun back(): Boolean {
         if (playerOpen.value) {
             if (playerView.value != PlayerView.Cover) playerView.value = PlayerView.Cover else playerOpen.value = false
+            return true
+        }
+        if (panelOver.value) {
+            panelOver.value = false
             return true
         }
         val s = stacks.getValue(tab.value)
@@ -97,9 +126,9 @@ class Navigator {
     }
 
     /** Where a back would go: to a page (true), or (closing the player, leaving the app …) somewhere else. */
-    val backIsPage: Boolean get() = !playerOpen.value && stack.size > 1
+    val backIsPage: Boolean get() = !playerOpen.value && !panelOver.value && stack.size > 1
 
-    val canGoBack: Boolean get() = playerOpen.value || stack.size > 1 || tab.value != Tab.Home
+    val canGoBack: Boolean get() = playerOpen.value || panelOver.value || stack.size > 1 || tab.value != Tab.Home
 }
 
 enum class PlayerView { Cover, Lyrics, Queue }

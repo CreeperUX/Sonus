@@ -22,12 +22,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -35,7 +30,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,33 +47,34 @@ import com.creeperux.sonus.core.ArtistInfo
 import com.creeperux.sonus.core.Formats
 import com.creeperux.sonus.core.PlaylistKind
 import com.creeperux.sonus.core.Track
-import com.creeperux.sonus.session.Toast
 import com.creeperux.sonus.ui.Layout
+import com.creeperux.sonus.ui.LocalGraph
 import com.creeperux.sonus.ui.LocalLayout
-import com.creeperux.sonus.ui.LocalNav
 import com.creeperux.sonus.ui.LocalPlayer
 import com.creeperux.sonus.ui.LocalSession
-import com.creeperux.sonus.ui.Route
-import com.creeperux.sonus.ui.components.AddToPlaylistDialog
 import com.creeperux.sonus.ui.components.CardFor
 import com.creeperux.sonus.ui.components.Chip
+import com.creeperux.sonus.ui.components.CollectionMenu
 import com.creeperux.sonus.ui.components.Cover
 import com.creeperux.sonus.ui.components.EmptyState
+import com.creeperux.sonus.ui.components.Grip
 import com.creeperux.sonus.ui.components.PlayButton
 import com.creeperux.sonus.ui.components.PlaylistCover
 import com.creeperux.sonus.ui.components.RoundButton
 import com.creeperux.sonus.ui.components.SectionHeader
 import com.creeperux.sonus.ui.components.TrackRow
+import com.creeperux.sonus.ui.components.attempt
 import com.creeperux.sonus.ui.components.pageTint
+import com.creeperux.sonus.ui.components.playlistKind
 import com.creeperux.sonus.ui.components.px
 import com.creeperux.sonus.ui.components.rememberCoverColor
+import com.creeperux.sonus.ui.components.rememberReorder
 import com.creeperux.sonus.ui.StatusBarScrim
 import com.creeperux.sonus.ui.entrance
 import com.creeperux.sonus.ui.pageTop
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
 import com.creeperux.sonus.ui.theme.Tints
-import kotlinx.coroutines.launch
 
 /**
  * A page's header (ViewParts.cs:207-260): the art with a shadow, what it is, the title, a line of facts, then play,
@@ -97,7 +92,7 @@ fun Hero(
     artShape: Shape = RoundedCornerShape(Shapes.panel),
     extra: String? = null,
     ids: List<String>? = null,
-    more: (@Composable (dismiss: () -> Unit) -> Unit)? = null,
+    buttons: (@Composable () -> Unit)? = null,
 ) {
     val c = Sonus.colors
     val session = LocalSession.current
@@ -134,12 +129,13 @@ fun Hero(
                 if (here) player.togglePlay() else session.contextOf(contextKind, contextId, ids).let { (ctx, list) -> player.play(ctx, list) }
             }, Modifier.testTag("play-page"))
             RoundButton("shuffle", "随机播放", { session.contextOf(contextKind, contextId, ids).let { (ctx, list) -> player.play(ctx, list, shuffle = true) } }, raised = true, size = 48.dp)
-            if (more != null) {
+            if (contextKind != "genre") {
                 Box {
-                    RoundButton("more", "更多", { menu = true }, raised = true, size = 48.dp)
-                    DropdownMenu(menu, { menu = false }, containerColor = c.raised) { more { menu = false } }
+                    RoundButton("more", "更多", { menu = true }, Modifier.testTag("page-menu"), raised = true, size = 48.dp)
+                    CollectionMenu(contextKind, contextId, menu, { menu = false }, card = false)
                 }
             }
+            buttons?.invoke()
         }
     }
 }
@@ -175,7 +171,7 @@ fun JumpToPlaying(list: LazyListState, kind: String, id: String, rows: Int, rowO
 
 /** The songs of a page, numbered (an album) or with covers (a playlist, a search). A tap plays [ids] (the songs shown, unless
  *  the page shows a part of them) from the song at that very place: a playlist can hold a song twice. */
-fun LazyListScope.trackItems(tracks: List<Track>, contextKind: String, contextId: String, covers: Boolean, ids: List<String>? = null, playlistId: String? = null) {
+fun LazyListScope.trackItems(tracks: List<Track>, contextKind: String, contextId: String, covers: Boolean, ids: List<String>? = null) {
     itemsIndexed(tracks, key = { i, t -> "$i:${t.id}" }) { i, t ->
         val session = LocalSession.current
         val player = LocalPlayer.current
@@ -186,7 +182,6 @@ fun LazyListScope.trackItems(tracks: List<Track>, contextKind: String, contextId
                 player.play(ctx, list, t.id, startIndex = if (list.getOrNull(i) == t.id) i else list.indexOf(t.id))
             },
             modifier = Modifier.entrance(i + 1).padding(horizontal = 8.dp).testTag("track-row"),
-            playlistId = playlistId,
             showAlbum = contextKind != "album",
         )
     }
@@ -197,8 +192,6 @@ fun LazyListScope.trackItems(tracks: List<Track>, contextKind: String, contextId
 fun AlbumPage(id: String) {
     val c = Sonus.colors
     val session = LocalSession.current
-    val nav = LocalNav.current
-    val player = LocalPlayer.current
     val lib by session.libraryState.collectAsState()
     val a = lib.album(id)
     if (a == null) {
@@ -208,7 +201,6 @@ fun AlbumPage(id: String) {
     val tracks = a.trackIds.mapNotNull(lib::track)
     val tint = rememberCoverColor(session.coverUrl(id, 64))
     val first = tracks.firstOrNull()
-    var addTo by remember { mutableStateOf(false) }
     val discs = tracks.map { it.disc }.distinct()
     val list = rememberLazyListState()
     JumpToPlaying(list, "album", id, tracks.size) { song ->
@@ -233,12 +225,6 @@ fun AlbumPage(id: String) {
                     "album", id, tint,
                     art = { s, shape -> Cover(session.coverUrl(id, s.px()), s, shape = shape) },
                     extra = first?.let { Formats.quality(it) },
-                    more = { dismiss ->
-                        DropdownMenuItem({ Text("加入播放队列") }, { player.queueAdd(a.trackIds); dismiss() })
-                        DropdownMenuItem({ Text("下一首播放") }, { player.queueAdd(a.trackIds, next = true); dismiss() })
-                        DropdownMenuItem({ Text("加入歌单") }, { addTo = true; dismiss() })
-                        DropdownMenuItem({ Text("查看艺人") }, { nav.go(Route.Artist(a.artistId)); dismiss() })
-                    },
                 )
             }
             if (discs.size > 1) {
@@ -258,7 +244,6 @@ fun AlbumPage(id: String) {
         }
         StatusBarScrim(list)
     }
-    if (addTo) AddToPlaylistDialog(a.trackIds) { addTo = false }
 }
 
 /** An artist (LibraryPages.cs:199-268): popular songs, the records, the biography, artists of the same genre. */
@@ -339,96 +324,79 @@ fun ArtistPage(id: String) {
     }
 }
 
-/** A playlist (LibraryPages.cs:140-195): 我喜欢的音乐, the whole library, or one of the server's playlists. */
+/** A song of a playlist and its place there (it may be there twice). */
+private data class PlaylistRow(val index: Int, val track: Track) {
+    val key: String get() = "$index:${track.id}"
+}
+
+/** A playlist (LibraryPages.cs:140-195): 我喜欢的音乐, the whole library, or one of the server's playlists. The songs of one's
+ *  own can be put in another order (rule L5): 调整顺序 shows a grip on each row. */
 @Composable
 fun PlaylistPage(id: String) {
-    val c = Sonus.colors
     val session = LocalSession.current
-    val nav = LocalNav.current
     val player = LocalPlayer.current
-    val scope = rememberCoroutineScope()
+    val scope = LocalGraph.current.scope
     val playlists by session.playlistsState.collectAsState()
     val lib by session.libraryState.collectAsState()
+    val state by player.state.collectAsState()
     session.revisionState.collectAsState().value
     val p = playlists.firstOrNull { it.id == id }
     if (p == null) {
         EmptyState("找不到这个歌单。", icon = "playlist", modifier = Modifier.pageTop())
         return
     }
-    val tracks = p.trackIds.mapNotNull(lib::track)
-    val firstAlbum = tracks.firstOrNull()?.albumId
-    val coverColor = rememberCoverColor(if (p.kind == PlaylistKind.User || p.kind == PlaylistKind.ReadOnly) session.coverUrl(firstAlbum, 64) else null)
+    val rows = remember(p.entries, lib) { p.entries.mapIndexedNotNull { i, song -> lib.track(song)?.let { PlaylistRow(i, it) } } }
+    val coverColor = rememberCoverColor(if (p.kind == PlaylistKind.User || p.kind == PlaylistKind.ReadOnly) session.coverUrl(rows.firstOrNull()?.track?.albumId, 64) else null)
     val tint = when (p.kind) {
         PlaylistKind.Liked -> Tints.Liked
         PlaylistKind.Library -> Tints.Library
         else -> coverColor ?: Tints.Neutral
     }
-    var renaming by remember { mutableStateOf(false) }
-    var deleting by remember { mutableStateOf(false) }
-    val kind = when (p.kind) {
-        PlaylistKind.Library -> "媒体库"
-        PlaylistKind.ReadOnly -> "歌单（只读）"
-        else -> "歌单"
-    }
+    var arranging by rememberSaveable(id) { mutableStateOf(false) }
     val list = rememberLazyListState()
-    JumpToPlaying(list, "playlist", id, tracks.size) { song -> tracks.indexOfFirst { it.id == song }.takeIf { it >= 0 }?.let { it + 1 } } // after the hero
+    val reorder = rememberReorder(list, rows, PlaylistRow::key)
+    // which copy plays, when the playlist holds the song more than once and this is the list that plays
+    val here = state.context?.let { it.kind == "playlist" && it.id == id } == true
+    val playingAt = remember(here, state.queueVersion, state.trackId, p.entries) { if (here) player.placeIn(p.entries) else null }
+    JumpToPlaying(list, "playlist", id, rows.size) { song ->
+        val row = player.placeIn(p.entries)?.let { at -> rows.indexOfFirst { it.index == at } } ?: rows.indexOfFirst { it.track.id == song }
+        row.takeIf { it >= 0 }?.let { it + 1 } // after the hero
+    }
     Box(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize().testTag("playlist-page"), state = list, contentPadding = PaddingValues(bottom = 32.dp)) {
             item {
                 Hero(
-                    kind, p.name,
-                    listOfNotNull(p.owner.takeIf { it.isNotEmpty() }, "${Formats.songs(tracks.size)}，${Formats.longDuration(tracks.sumOf { it.duration })}").joinToString(" · "),
+                    playlistKind(p), p.name,
+                    listOfNotNull(p.owner.takeIf { it.isNotEmpty() }, "${Formats.songs(rows.size)}，${Formats.longDuration(rows.sumOf { it.track.duration })}").joinToString(" · "),
                     "playlist", id, tint,
                     art = { s, shape -> PlaylistCover(id, s, shape) },
                     extra = p.comment,
-                    more = { dismiss ->
-                        DropdownMenuItem({ Text("加入播放队列") }, { player.queueAdd(p.trackIds); dismiss() })
-                        if (p.isEditable) {
-                            DropdownMenuItem({ Text("重命名") }, { renaming = true; dismiss() })
-                            DropdownMenuItem({ Text("删除歌单", color = c.bad) }, { deleting = true; dismiss() })
-                        }
-                    },
+                    buttons = if (p.isEditable && rows.size > 1) ({
+                        RoundButton("sort", "调整顺序", { arranging = !arranging }, Modifier.testTag("arrange"), raised = true, size = 48.dp, on = arranging, checked = arranging)
+                    }) else null,
                 )
             }
-            if (tracks.isEmpty()) {
-                item { EmptyState("这个歌单还是空的", "在歌曲的菜单里选择“加入歌单”，把歌加进来。", icon = "playlist") }
+            if (rows.isEmpty()) {
+                item { EmptyState("这个歌单还是空的", if (p.isEditable) "在歌曲的菜单里选择“加入歌单”，把歌加进来。" else null, icon = "playlist") }
             }
-            trackItems(tracks, "playlist", id, covers = true, playlistId = id)
+            itemsIndexed(reorder.shown, key = { _, r -> r.key }) { i, r ->
+                val t = r.track
+                fun move(to: Int): Unit = run { scope.attempt(session) { session.movePlaylistSong(id, r.index, rows[to].index) } }
+                TrackRow(
+                    t, i + 1, true,
+                    onClick = { session.contextOf("playlist", id).let { (ctx, songs) -> player.play(ctx, songs, t.id, startIndex = r.index) } },
+                    modifier = reorder.row(r, this).entrance(i + 1).padding(horizontal = 8.dp).testTag("track-row"),
+                    playlistId = id, index = r.index, playing = if (state.trackId != t.id) false else playingAt == null || playingAt == r.index,
+                    grip = if (arranging && p.isEditable) ({
+                        Grip(
+                            reorder, r, t.title, Sonus.colors.textMuted,
+                            up = if (i > 0) ({ move(i - 1) }) else null, down = if (i < rows.size - 1) ({ move(i + 1) }) else null,
+                        ) { row, to -> scope.attempt(session) { session.movePlaylistSong(id, row.index, rows[to].index) } }
+                    }) else null,
+                )
+            }
         }
         StatusBarScrim(list)
-    }
-    if (renaming) {
-        var name by remember { mutableStateOf(p.name) }
-        AlertDialog(
-            onDismissRequest = { renaming = false }, containerColor = c.raised,
-            title = { Text("重命名歌单", color = c.text) },
-            text = { OutlinedTextField(name, { name = it }, singleLine = true) },
-            confirmButton = {
-                TextButton({
-                    renaming = false
-                    scope.launch { runCatching { session.renamePlaylist(id, name.trim()) }.onFailure { session.say(Toast(it.message.orEmpty(), isError = true)) } }
-                }) { Text("保存", color = c.accentText) }
-            },
-            dismissButton = { TextButton({ renaming = false }) { Text("取消", color = c.textMuted) } },
-        )
-    }
-    if (deleting) {
-        AlertDialog(
-            onDismissRequest = { deleting = false }, containerColor = c.raised,
-            title = { Text("删除“${p.name}”？", color = c.text) },
-            text = { Text("歌单会从服务器上删除，媒体库里的歌曲不受影响。", color = c.textMuted) },
-            confirmButton = {
-                TextButton({
-                    deleting = false
-                    scope.launch {
-                        runCatching { session.deletePlaylist(id) }
-                            .onSuccess { session.say(Toast("已删除“${p.name}”")); nav.back() }
-                            .onFailure { session.say(Toast(it.message.orEmpty(), isError = true)) }
-                    }
-                }) { Text("删除", color = c.bad) }
-            },
-            dismissButton = { TextButton({ deleting = false }) { Text("取消", color = c.textMuted) } },
-        )
     }
 }
 

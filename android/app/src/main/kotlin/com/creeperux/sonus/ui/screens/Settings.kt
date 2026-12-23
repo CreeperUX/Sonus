@@ -42,6 +42,7 @@ import com.creeperux.sonus.data.ThemeMode
 import com.creeperux.sonus.ui.LocalGraph
 import com.creeperux.sonus.ui.LocalPlayer
 import com.creeperux.sonus.ui.LocalSession
+import com.creeperux.sonus.ui.SignOutButton
 import com.creeperux.sonus.ui.components.Chip
 import com.creeperux.sonus.ui.components.LocalOnRaised
 import com.creeperux.sonus.ui.components.PillButton
@@ -169,7 +170,7 @@ fun SettingsScreen() {
             Fact("这台设备", graph.clientName)
             val link = rememberLink()
             Fact("多设备同步", if (link == null) "服务器不支持（Sonus Connect v2）" else if (link.isConnected) "已开启：所有设备共享一个播放会话" else "已开启，正在连接…")
-            PillButton("退出登录", graph::signOut, Modifier.testTag("sign-out"), icon = "user")
+            SignOutButton(graph::signOut, Modifier.testTag("sign-out"), icon = "user")
         }
 
         Group("更新") { UpdatesSection() }

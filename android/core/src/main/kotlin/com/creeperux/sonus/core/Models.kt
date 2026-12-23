@@ -76,19 +76,25 @@ class Artist(val id: String, val name: String, val genre: String = "—") {
 
 enum class PlaylistKind { Liked, Library, User, ReadOnly }
 
-class Playlist(
+data class Playlist(
     val id: String,
-    var name: String,
+    val name: String,
     val kind: PlaylistKind,
     val owner: String = "",
     val comment: String? = null,
-    var changed: Long = System.currentTimeMillis(),
-    /** The playlist as stored: a song may appear more than once. */
-    var entries: List<String> = emptyList(),
+    val changed: Long = System.currentTimeMillis(),
+    /** The playlist as stored, and as it is shown: a song may be there more than once (rule D4). */
+    val entries: List<String> = emptyList(),
+    /** Its songs are picked by rules (docs/protocol/smart-playlists.md): they cannot be changed by hand. */
+    val smart: Boolean = false,
+    /** The user's own (whether its songs can be changed is another matter: [isEditable]). */
+    val mine: Boolean = kind != PlaylistKind.ReadOnly,
 ) {
-    /** Each song once, in order (what lists show). */
-    val trackIds: List<String> get() = entries.distinct()
+    /** Songs can be added, removed and moved. */
     val isEditable: Boolean get() = kind == PlaylistKind.User
+
+    /** It can be given another name, and deleted. */
+    val canRename: Boolean get() = isEditable || (smart && mine)
 }
 
 /** The whole library: songs, albums and artists, with lookups. */
