@@ -240,6 +240,17 @@ scene('a place that is asked for in the very moment this device said where it is
   near(c.element.currentTime, 62);
 });
 
+scene('what this device said on a connection that was dead is forgotten: the place the phone asked for is gone to', { songs: LIST }, async w => {
+  const c = await w.client(); let phone = w.phone();
+  await c.play(LIST); await w.run(3000);
+  w.net.dead = true; await c.element.pause(); c.element.dispatchEvent(new Event('pause')); // (says where it is, and nobody hears it)
+  const at = Math.round(c.element.currentTime * 1000); await w.run(250);
+  c.element.play(); c.element.dispatchEvent(new Event('play')); await w.run(6000);
+  w.drop(); phone = w.phone(); await phone({ action: 'seek', positionMs: at }); w.net.dead = false; w.net.sockets = true;
+  await w.run(4000);
+  near(c.element.currentTime, w.server.positionAt() / 1000);
+});
+
 scene('on a connection that is slow, what this device says itself does not pull it back', { songs: LIST }, async w => {
   const c = await w.client();
   await c.play(LIST); await w.run(10_000);

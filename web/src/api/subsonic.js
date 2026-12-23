@@ -1114,7 +1114,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
         }
         // errors that answer a command come back to the caller; the others (a song this device could not play) are said here
         if (what.error && what.error.ref == null && !QUIET_ERRORS.has(what.error.code)) emit({ type: 'notice', kind: what.error.code === 'unplayable' ? 'warn' : 'error', message: what.error.message || '服务器拒绝了这个操作。' });
-        if (what.welcome) rejoin(); else if (what.session || what.queue) applySession();
+        if (what.welcome) { saidMs = []; rejoin(); } else if (what.session || what.queue) applySession();
         if (what.welcome && st.can('marks')) marks.from(st.serverNow(readAt));
         if (what.marks || what.welcome) lookForMarks();
         if (what.devices || what.session) { emit({ type: 'devices', devices: devices() }); if (!here()) pushPlayer(); }
