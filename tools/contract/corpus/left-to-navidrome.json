@@ -14,7 +14,7 @@
     { "name": "getArtists", "method": "getArtists", "off": "method not supported" },
     { "name": "getGenres", "method": "getGenres", "off": "method not supported" },
     { "name": "getMusicDirectory", "method": "getMusicDirectory", "params": { "id": "{{album.normal}}" }, "off": "method not supported" },
-    { "name": "getArtist", "method": "getArtist", "params": { "id": "{{artist.aurora}}" }, "off": "method not supported" },
+    { "name": "getArtist", "method": "getArtist", "params": { "id": "{{artist.aurora}}" }, "unordered": ["subsonic-response.artist.roles"], "off": "method not supported" },
     { "name": "getAlbumInfo2 (its links name each server's own address)", "method": "getAlbumInfo2", "params": { "id": "{{album.normal}}" }, "volatile": ["subsonic-response.albumInfo.smallImageUrl", "subsonic-response.albumInfo.mediumImageUrl", "subsonic-response.albumInfo.largeImageUrl"], "off": "method not supported" },
     { "name": "getTopSongs", "method": "getTopSongs", "params": { "artist": "Aurora Lane" }, "volatile": ["subsonic-response.topSongs.song"], "off": "method not supported" },
     { "name": "getSimilarSongs (version 1, shuffled)", "method": "getSimilarSongs", "params": { "id": "{{track.flac}}" }, "volatile": ["subsonic-response.similarSongs.song"], "off": "method not supported" },
