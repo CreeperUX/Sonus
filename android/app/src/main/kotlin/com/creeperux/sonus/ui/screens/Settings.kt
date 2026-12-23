@@ -67,7 +67,7 @@ fun SettingsScreen() {
     var replayGain by remember { mutableStateOf(player.replayGain) }
     var alwaysOriginal by remember { mutableStateOf(player.alwaysOriginal) }
     val context = LocalContext.current
-    Column(Modifier.fillMaxSize().pageTop().verticalScroll(rememberScrollState()).padding(16.dp).testTag("settings"), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+    Column(Modifier.fillMaxSize().pageTop().verticalScroll(rememberScrollState()).padding(horizontal = pageEdge(), vertical = 16.dp).testTag("settings"), verticalArrangement = Arrangement.spacedBy(20.dp)) {
         BackRow()
         Text("设置", style = Sonus.type.pageTitle, color = c.text)
 

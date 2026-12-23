@@ -93,7 +93,7 @@ fun SearchField(modifier: Modifier = Modifier, autoFocus: Boolean = false) {
             if (nav.query.value.isEmpty()) Text("想听什么？", style = Sonus.type.body, color = c.textQuiet)
             BasicTextField(
                 nav.query.value, { nav.query.value = it; if (nav.current != Route.Search) nav.go(Route.Search) },
-                singleLine = true, textStyle = Sonus.type.body.copy(color = c.text), cursorBrush = SolidColor(c.accent),
+                singleLine = true, textStyle = Sonus.type.body.copy(color = c.text), cursorBrush = SolidColor(c.accentMark),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { manager.clearFocus() }),
                 modifier = Modifier.fillMaxWidth().focusRequester(focus).testTag("search-field"),
             )
@@ -138,7 +138,7 @@ fun SearchScreen() {
     Box(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize().testTag("search"), state = list, contentPadding = PaddingValues(bottom = 32.dp)) {
             item {
-                Column(Modifier.fillMaxWidth().pageTint(Tints.Search, 240.dp).pageTop().padding(16.dp)) {
+                Column(Modifier.fillMaxWidth().pageTint(Tints.Search).pageTop().padding(horizontal = pageEdge(), vertical = 16.dp)) {
                     if (phone) {
                         Text("搜索", style = Sonus.type.pageTitle, color = c.text)
                         Spacer(Modifier.height(12.dp))
@@ -178,21 +178,21 @@ fun SearchScreen() {
             if (chip == "" || chip == "song") {
                 if (chip == "") {
                     item { BestResult(r, r.best(playlists.map { it.id })) }
-                    item { SectionHeader("歌曲", Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
+                    item { SectionHeader("歌曲", Modifier.padding(horizontal = pageEdge(), vertical = 8.dp)) }
                 }
                 val shown = if (chip == "") songs.take(4) else songs
                 items(shown.size, key = { "s${shown[it].id}" }) { i ->
                     val player = LocalPlayer.current
-                    TrackRow(shown[i], i + 1, true, { session.contextOf("search", query, r.tracks).let { (ctx, ids) -> player.play(ctx, ids, shown[i].id, startIndex = i) } }, Modifier.padding(horizontal = 8.dp))
+                    TrackRow(shown[i], i + 1, true, { session.contextOf("search", query, r.tracks).let { (ctx, ids) -> player.play(ctx, ids, shown[i].id, startIndex = i) } }, Modifier.padding(horizontal = pageEdge() - 8.dp))
                 }
             }
             fun shelf(key: String, title: String, ids: List<String>, type: String) {
                 if (ids.isEmpty() || (chip != "" && chip != key)) return
                 item(key) {
                     Column(Modifier.padding(top = 16.dp)) {
-                        SectionHeader(title, Modifier.padding(horizontal = 16.dp))
+                        SectionHeader(title, Modifier.padding(horizontal = pageEdge()))
                         Spacer(Modifier.height(8.dp))
-                        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LazyRow(contentPadding = PaddingValues(horizontal = pageEdge()), horizontalArrangement = Arrangement.spacedBy(cardGap())) {
                             items(ids, key = { it }) { CardFor(type, it, cardWidth()) }
                         }
                     }
@@ -234,7 +234,7 @@ private fun BestResult(r: SearchResult, best: CardRef?) {
         }
         else -> null
     } ?: return
-    Column(Modifier.padding(horizontal = 16.dp)) {
+    Column(Modifier.padding(horizontal = pageEdge())) {
         SectionHeader("最佳结果")
         Spacer(Modifier.height(8.dp))
         Row(
@@ -264,7 +264,7 @@ private fun Browse() {
     val genres = remember(lib) {
         lib.tracks.filter { it.genre != "—" }.groupBy { it.genre }.entries.sortedByDescending { e -> e.value.size }.map { e -> e.key to e.value.first().albumId }
     }
-    Column(Modifier.padding(horizontal = 16.dp)) {
+    Column(Modifier.padding(horizontal = pageEdge())) {
         SectionHeader("浏览全部")
         Spacer(Modifier.height(12.dp))
         BoxWithConstraints {

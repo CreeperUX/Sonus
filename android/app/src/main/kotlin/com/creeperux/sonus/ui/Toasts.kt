@@ -25,7 +25,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -35,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import com.creeperux.sonus.session.Toast
 import com.creeperux.sonus.ui.components.RoundButton
 import com.creeperux.sonus.ui.icons.KitIcon
+import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
@@ -100,15 +100,13 @@ fun ToastHost(toasts: Toasts, modifier: Modifier = Modifier) {
 private fun ToastCard(s: Toasts.Shown) {
     val c = Sonus.colors
     val t = s.toast
-    val fg = if (c.isDark) c.text else Color(0xFFF4F1EB)
-    val bad = if (c.isDark) c.bad else Color(0xFFC1877C) // on the toast's own dark, in either theme
-    val shape = RoundedCornerShape(7.dp)
+    val shape = RoundedCornerShape(Shapes.panel)
     val visible = remember { MutableTransitionState(false).apply { targetState = true } }
     AnimatedVisibility(visible, enter = fadeIn(tween(Motion.ENTER)) + expandVertically(tween(Motion.CONTROL, easing = Motion.EaseOut))) {
         Row(
             Modifier
                 .shadow(8.dp, shape).clip(shape).background(c.toast)
-                .then(if (t.isError) Modifier.border(1.dp, bad, shape) else Modifier)
+                .then(if (t.isError) Modifier.border(1.dp, c.bad, shape) else Modifier)
                 .heightIn(min = 48.dp)
                 .padding(start = 14.dp, end = 6.dp)
                 .semantics { liveRegion = if (t.isError) LiveRegionMode.Assertive else LiveRegionMode.Polite }
@@ -116,15 +114,15 @@ private fun ToastCard(s: Toasts.Shown) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (t.isError) {
-                KitIcon("error", size = 16.dp, tint = bad)
+                KitIcon("error", size = 16.dp, tint = c.bad)
                 Spacer(Modifier.width(10.dp))
             }
-            Text(t.text, style = Sonus.type.bodySmall, color = fg, modifier = Modifier.weight(1f, fill = false).padding(vertical = 12.dp))
+            Text(t.text, style = Sonus.type.bodySmall, color = c.text, modifier = Modifier.weight(1f, fill = false).padding(vertical = 12.dp))
             Spacer(Modifier.width(8.dp))
             t.actionLabel?.let { label ->
-                TextButton(s::act) { Text(label, style = Sonus.type.bodySmall.copy(fontWeight = FontWeight.Bold), color = c.accent) }
+                TextButton(s::act) { Text(label, style = Sonus.type.bodySmall.copy(fontWeight = FontWeight.Bold), color = c.accentText) }
             }
-            if (t.untilPlaying) RoundButton("close", "关闭", s::close, size = 44.dp, iconSize = 12.dp, tint = fg.copy(alpha = 0.7f))
+            if (t.untilPlaying) RoundButton("close", "关闭", s::close, iconSize = 12.dp, tint = c.textMuted)
         }
     }
 }

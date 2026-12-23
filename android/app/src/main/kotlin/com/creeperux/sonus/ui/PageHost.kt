@@ -28,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import com.creeperux.sonus.ui.theme.SonusValues
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -85,10 +86,11 @@ private fun AnimatedContentTransitionScope<Route>.pageTransition(move: Move, mot
     if (!motion) return EnterTransition.None togetherWith ExitTransition.None
     val slide = tween<IntOffset>(Motion.PUSH, easing = Motion.EaseOut)
     val fade = fadeIn(tween(Motion.ENTER, delayMillis = 30))
+    fun far(width: Int) = (width * SonusValues.Motion.PUSH_SHARE).toInt()
     return when (move) {
-        Move.Forward -> (slideInHorizontally(slide) { it / 8 } + fade) togetherWith (slideOutHorizontally(slide) { -it / 16 } + fadeOut(tween(Motion.EXIT)))
-        Move.Back -> ((slideInHorizontally(slide) { -it / 16 } + fade) togetherWith (slideOutHorizontally(slide) { it / 8 } + fadeOut(tween(Motion.EXIT))))
+        Move.Forward -> (slideInHorizontally(slide) { far(it) } + fade) togetherWith (slideOutHorizontally(slide) { -far(it) / 2 } + fadeOut(tween(Motion.EXIT)))
+        Move.Back -> ((slideInHorizontally(slide) { -far(it) / 2 } + fade) togetherWith (slideOutHorizontally(slide) { far(it) } + fadeOut(tween(Motion.EXIT))))
             .apply { targetContentZIndex = -1f } // the page going away stays on top as it leaves
-        Move.Tab -> fadeIn(tween(Motion.ENTER, delayMillis = 40)) togetherWith fadeOut(tween(Motion.EXIT))
+        Move.Tab -> fadeIn(tween(Motion.VIEW, delayMillis = 40)) togetherWith fadeOut(tween(Motion.EXIT))
     }
 }

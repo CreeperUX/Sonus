@@ -93,6 +93,7 @@ import com.creeperux.sonus.ui.screens.SignInScreen
 import com.creeperux.sonus.ui.screens.TabletTopBar
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
+import com.creeperux.sonus.ui.theme.SonusValues
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 
@@ -134,7 +135,7 @@ internal fun SonusRootTransition(state: AppState, content: @Composable (AppState
 private fun Waiting(text: String) {
     val c = Sonus.colors
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-        CircularProgressIndicator(color = c.accent, strokeWidth = 3.dp, modifier = Modifier.size(36.dp))
+        CircularProgressIndicator(color = c.accentMark, strokeWidth = 3.dp, modifier = Modifier.size(36.dp))
         Spacer(Modifier.height(16.dp))
         Text(text, style = Sonus.type.body, color = c.textMuted, modifier = Modifier.testTag("waiting"))
     }
@@ -198,7 +199,7 @@ private fun Main(graph: AppGraph, session: MusicSession) {
         BackHandler(nav.canGoBack) { nav.back() }
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val layout = when {
-                maxWidth < 600.dp -> Layout.Phone
+                maxWidth < SonusValues.Size.phoneBelow -> Layout.Phone
                 maxWidth < 860.dp -> Layout.TabletNarrow
                 maxWidth < 1100.dp -> Layout.Tablet
                 else -> Layout.TabletWide
@@ -257,7 +258,7 @@ internal fun PhoneTabs(nav: Navigator) {
                 modifier = Modifier.testTag("tab-${t.name}"),
                 colors = NavigationBarItemDefaults.colors(
                     selectedIconColor = c.text, selectedTextColor = c.text, indicatorColor = c.raised,
-                    unselectedIconColor = c.textQuiet, unselectedTextColor = c.textQuiet,
+                    unselectedIconColor = c.quietOnWindow, unselectedTextColor = c.quietOnWindow,
                 ),
             )
         }
@@ -266,7 +267,7 @@ internal fun PhoneTabs(nav: Navigator) {
 
 /**
  * The tablet, as the Windows window (MainWindow.xaml): a top bar; the library, the page and the right panel side by
- * side, 8 dp apart on the window colour; the playback bar along the bottom. Below 860 dp the library is a rail of
+ * side, a little apart on the window colour; the playback bar along the bottom. Below 860 dp the library is a rail of
  * covers; below 1100 dp the right panel has no room beside the page and comes over it when it is asked for (rule N1).
  */
 @Composable
@@ -276,7 +277,7 @@ private fun TabletShell(nav: Navigator, layout: Layout) {
     Column(Modifier.fillMaxSize().background(c.window).systemBarsPadding()) {
         TabletTopBar()
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            Row(Modifier.fillMaxSize().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxSize().padding(horizontal = SonusValues.Space.panelGap), horizontalArrangement = Arrangement.spacedBy(SonusValues.Space.panelGap)) {
                 Box(Modifier.width(if (layout == Layout.TabletNarrow) 80.dp else 300.dp).fillMaxHeight().clip(panelShape).background(c.panel)) {
                     if (layout == Layout.TabletNarrow) LibraryRail() else LibraryList(pane = true)
                 }
@@ -305,10 +306,10 @@ private fun BoxScope.PanelOver(nav: Navigator) {
     }
     AnimatedVisibility(
         open, Modifier.align(Alignment.CenterEnd),
-        enter = slideInHorizontally(tween(ms, easing = Motion.EaseOut)) { it }, exit = slideOutHorizontally(tween(if (motion) Motion.CLOSE else 0, easing = Motion.EaseOut)) { it },
+        enter = slideInHorizontally(tween(ms, easing = Motion.EaseOut)) { it }, exit = slideOutHorizontally(tween(if (motion) Motion.CLOSE else 0, easing = Motion.EaseIn)) { it },
     ) {
         Box(
-            Modifier.padding(end = 8.dp).width(340.dp).fillMaxHeight().shadow(16.dp, RoundedCornerShape(Shapes.panel)).clip(RoundedCornerShape(Shapes.panel))
+            Modifier.padding(end = SonusValues.Space.panelGap).width(340.dp).fillMaxHeight().shadow(16.dp, RoundedCornerShape(Shapes.panel)).clip(RoundedCornerShape(Shapes.panel))
                 .background(c.panel).testTag("panel-over"),
         ) { RightPanel() }
     }

@@ -77,6 +77,7 @@ import com.creeperux.sonus.ui.entrance
 import com.creeperux.sonus.ui.pageTop
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
+import com.creeperux.sonus.ui.theme.SonusValues
 import com.creeperux.sonus.ui.theme.Tints
 
 /**
@@ -102,20 +103,21 @@ fun Hero(
     val player = LocalPlayer.current
     val state by player.state.collectAsState()
     val phone = LocalLayout.current == Layout.Phone
+    val round = artShape == CircleShape // an artist
     val here = state.context?.let { it.kind == contextKind && it.id == contextId } == true
     var menu by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().pageTint(tint).pageTop().padding(horizontal = 16.dp).padding(top = 8.dp, bottom = 8.dp)) {
+    Column(Modifier.fillMaxWidth().pageTint(tint).pageTop().padding(horizontal = pageEdge()).padding(top = 8.dp, bottom = 8.dp)) {
         BackRow()
         if (phone) {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Box(Modifier.shadow(24.dp, artShape)) { art(220.dp, artShape) }
+                Box(Modifier.shadow(24.dp, artShape)) { art(if (round) SonusValues.Size.artistCoverPhone else SonusValues.Size.pageCoverPhone, artShape) }
             }
             Spacer(Modifier.height(20.dp))
             Text(kind, style = Sonus.type.caption.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold), color = c.text)
             Text(title, style = Sonus.type.pageTitle, color = c.text, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() }.testTag("page-title"))
         } else {
             Row(verticalAlignment = Alignment.Bottom) {
-                Box(Modifier.shadow(24.dp, artShape)) { art(200.dp, artShape) }
+                Box(Modifier.shadow(24.dp, artShape)) { art(if (round) SonusValues.Size.artistCoverTablet else SonusValues.Size.pageCoverTablet, artShape) }
                 Spacer(Modifier.width(24.dp))
                 Column(Modifier.weight(1f)) {
                     Text(kind, style = Sonus.type.bodySmall.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold), color = c.text)
@@ -184,7 +186,7 @@ fun LazyListScope.trackItems(tracks: List<Track>, contextKind: String, contextId
                 val (ctx, list) = session.contextOf(contextKind, contextId, ids ?: tracks.map { it.id })
                 player.play(ctx, list, t.id, startIndex = if (list.getOrNull(i) == t.id) i else list.indexOf(t.id))
             },
-            modifier = Modifier.entrance(i + 1).padding(horizontal = 8.dp).testTag("track-row"),
+            modifier = Modifier.entrance(i + 1).padding(horizontal = pageEdge() - 8.dp).testTag("track-row"),
             showAlbum = contextKind != "album",
         )
     }
@@ -279,7 +281,7 @@ fun ArtistPage(id: String) {
                     artShape = CircleShape,
                 )
             }
-            item { SectionHeader("热门", Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp)) }
+            item { SectionHeader("热门", Modifier.padding(horizontal = pageEdge()).padding(top = 16.dp, bottom = 4.dp)) }
             trackItems(popular.take(if (showMore) 10 else 5), "artist", id, covers = true, ids = popular.map { it.id })
             if (popular.size > 5) {
                 item {
@@ -288,21 +290,21 @@ fun ArtistPage(id: String) {
             }
             item {
                 Column(Modifier.padding(top = 20.dp)) {
-                    SectionHeader("唱片", Modifier.padding(horizontal = 16.dp))
-                    Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionHeader("唱片", Modifier.padding(horizontal = pageEdge()))
+                    Row(Modifier.padding(horizontal = pageEdge(), vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Chip("专辑", records == "album", { records = "album" })
                         Chip("单曲和 EP", records == "single", { records = "single" })
                     }
                     val shown = albums.filter { (it.type == AlbumType.Single || it.type == AlbumType.Ep) == (records == "single") }
-                    LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    LazyRow(contentPadding = PaddingValues(horizontal = pageEdge()), horizontalArrangement = Arrangement.spacedBy(cardGap())) {
                         items(shown, key = { it.id }) { CardFor("album", it.id, cardWidth()) }
                     }
-                    if (shown.isEmpty()) Text("没有${if (records == "album") "专辑" else "单曲和 EP"}。", style = Sonus.type.muted, color = c.textMuted, modifier = Modifier.padding(horizontal = 16.dp))
+                    if (shown.isEmpty()) Text("没有${if (records == "album") "专辑" else "单曲和 EP"}。", style = Sonus.type.muted, color = c.textMuted, modifier = Modifier.padding(horizontal = pageEdge()))
                 }
             }
             info?.takeIf { it.biography.isNotEmpty() || it.url != null }?.let { bio ->
                 item {
-                    Column(Modifier.padding(16.dp).padding(top = 12.dp)) {
+                    Column(Modifier.padding(horizontal = pageEdge(), vertical = 16.dp).padding(top = 12.dp)) {
                         SectionHeader("简介")
                         Spacer(Modifier.height(8.dp))
                         if (bio.biography.isNotEmpty()) Text(bio.biography, style = Sonus.type.body, color = c.textMuted, maxLines = 6, overflow = TextOverflow.Ellipsis)
@@ -314,9 +316,9 @@ fun ArtistPage(id: String) {
             if (similar.isNotEmpty()) {
                 item {
                     Column(Modifier.padding(top = 12.dp)) {
-                        SectionHeader("同流派艺人", Modifier.padding(horizontal = 16.dp))
+                        SectionHeader("同流派艺人", Modifier.padding(horizontal = pageEdge()))
                         Spacer(Modifier.height(8.dp))
-                        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LazyRow(contentPadding = PaddingValues(horizontal = pageEdge()), horizontalArrangement = Arrangement.spacedBy(cardGap())) {
                             items(similar, key = { it.id }) { CardFor("artist", it.id, cardWidth()) }
                         }
                     }
@@ -399,7 +401,7 @@ fun PlaylistPage(id: String) {
                 TrackRow(
                     t, i + 1, true,
                     onClick = { session.contextOf("playlist", id).let { (ctx, songs) -> player.play(ctx, songs, t.id, startIndex = r.index) } },
-                    modifier = reorder.row(r, this).entrance(i + 1).padding(horizontal = 8.dp).testTag("track-row"),
+                    modifier = reorder.row(r, this).entrance(i + 1).padding(horizontal = pageEdge() - 8.dp).testTag("track-row"),
                     playlistId = id, index = r.index, playing = if (state.trackId != t.id) false else playingAt == null || playingAt == r.index,
                     grip = if (arranging && p.isEditable) ({
                         Grip(
@@ -431,14 +433,14 @@ fun GenrePage(name: String) {
             }
             item {
                 Column(Modifier.padding(top = 12.dp)) {
-                    SectionHeader("专辑", Modifier.padding(horizontal = 16.dp))
+                    SectionHeader("专辑", Modifier.padding(horizontal = pageEdge()))
                     Spacer(Modifier.height(8.dp))
-                    LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    LazyRow(contentPadding = PaddingValues(horizontal = pageEdge()), horizontalArrangement = Arrangement.spacedBy(cardGap())) {
                         items(albums, key = { it }) { CardFor("album", it, cardWidth()) }
                     }
                 }
             }
-            item { SectionHeader("歌曲", Modifier.padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 4.dp)) }
+            item { SectionHeader("歌曲", Modifier.padding(horizontal = pageEdge()).padding(top = 20.dp, bottom = 4.dp)) }
             trackItems(songs, "genre", name, covers = true, ids = songs.map { it.id })
         }
         StatusBarScrim(list)

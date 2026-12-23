@@ -10,7 +10,6 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.SharedTransitionScope
-import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.SeekableTransitionState
@@ -187,7 +186,7 @@ internal fun PhoneShell(nav: Navigator) {
 /** How long the sheet takes when nothing says otherwise (a tap, Back, the chevron): opening, it settles into place;
  *  closing, it goes away quicker, speeding up, as things that leave do. */
 private fun sheetSpec(open: Boolean): FiniteAnimationSpec<Float> =
-    if (open) tween(Motion.SHEET, easing = Motion.EaseOut) else tween(Motion.CLOSE, easing = FastOutLinearInEasing)
+    if (open) tween(Motion.SHEET, easing = Motion.EaseOut) else tween(Motion.CLOSE, easing = Motion.EaseIn)
 
 /** After a drag or a back swipe: the [remaining] way (px) at the finger's [speed] (px/s), within reason. A flick goes
  *  on at its pace; a slow let-go closes quickly, speeding up, or settles into place opening. */
@@ -196,7 +195,7 @@ private fun releaseSpec(target: Boolean, remaining: Float, speed: Float, flick: 
     return if (target) {
         tween(atPace.coerceIn(140, Motion.SHEET), easing = Motion.EaseOut)
     } else {
-        tween(atPace.coerceIn(100, Motion.CLOSE), easing = if (speed >= flick) LinearEasing else FastOutLinearInEasing)
+        tween(atPace.coerceIn(100, Motion.CLOSE), easing = if (speed >= flick) LinearEasing else Motion.EaseIn)
     }
 }
 

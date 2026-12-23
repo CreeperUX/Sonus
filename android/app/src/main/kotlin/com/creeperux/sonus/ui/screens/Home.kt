@@ -61,6 +61,7 @@ import com.creeperux.sonus.ui.entrance
 import com.creeperux.sonus.ui.pageTop
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
+import com.creeperux.sonus.ui.theme.SonusValues
 import com.creeperux.sonus.ui.theme.Tints
 import kotlinx.coroutines.launch
 import java.time.LocalTime
@@ -80,9 +81,17 @@ fun HomeShelves.byKey(key: String): List<CardRef> = when (key) {
     else -> forgotten
 }
 
-/** The card width of shelves and grids: 168 dp as the Windows app on a tablet, smaller on a phone. */
+/** The card width of shelves and grids. */
 @Composable
-fun cardWidth(): Dp = if (LocalLayout.current == Layout.Phone) 140.dp else 168.dp
+fun cardWidth(): Dp = if (LocalLayout.current == Layout.Phone) SonusValues.Size.cardPhone else SonusValues.Size.cardTablet
+
+/** Between two cards' covers. */
+@Composable
+fun cardGap(): Dp = if (LocalLayout.current == Layout.Phone) SonusValues.Space.cardGapPhone else SonusValues.Space.cardGapTablet
+
+/** From a page's edge to what is on it. */
+@Composable
+fun pageEdge(): Dp = if (LocalLayout.current == Layout.Phone) SonusValues.Space.pageEdgePhone else SonusValues.Space.pageEdgeTablet
 
 /**
  * Home (LibraryPages.cs:12-105): the greeting, the chips that filter the shelves, up to eight quick tiles (liked songs,
@@ -122,7 +131,7 @@ fun HomeScreen() {
     Box(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize().testTag("home"), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
             item {
-                Column(Modifier.fillMaxWidth().pageTint(Tints.Neutral, 360.dp).pageTop().padding(horizontal = 16.dp).padding(top = 16.dp)) {
+                Column(Modifier.fillMaxWidth().pageTint(Tints.Neutral).pageTop().padding(horizontal = pageEdge()).padding(top = 16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(Formats.greeting(LocalTime.now().hour), style = Sonus.type.pageTitle, color = c.text, modifier = Modifier.weight(1f))
                         if (phone) {
@@ -152,9 +161,9 @@ fun HomeScreen() {
                 if (cards.isEmpty()) continue
                 item(key) {
                     Column(Modifier.entrance(6 + shelf).padding(top = 24.dp)) {
-                        SectionHeader(ShelfTitles.getValue(key), Modifier.padding(horizontal = 16.dp), "显示全部") { nav.go(Route.Shelf(key)) }
+                        SectionHeader(ShelfTitles.getValue(key), Modifier.padding(horizontal = pageEdge()), "显示全部") { nav.go(Route.Shelf(key)) }
                         Spacer(Modifier.height(8.dp))
-                        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LazyRow(contentPadding = PaddingValues(horizontal = pageEdge()), horizontalArrangement = Arrangement.spacedBy(cardGap())) {
                             items(cards.take(12), key = { "${it.type}:${it.id}" }) { CardFor(it.type, it.id, cardWidth()) }
                         }
                     }
@@ -227,17 +236,19 @@ fun CardGrid(title: String, cards: List<CardRef>) {
     val c = Sonus.colors
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val w = cardWidth()
-        val columns = maxOf(2, ((maxWidth - 32.dp + 12.dp) / (w + 12.dp)).toInt())
-        val cell = (maxWidth - 32.dp - 12.dp * (columns - 1)) / columns
+        val gap = cardGap()
+        val room = maxWidth - pageEdge() * 2
+        val columns = maxOf(2, ((room + gap) / (w + gap)).toInt())
+        val cell = (room - gap * (columns - 1)) / columns
         LazyColumn(Modifier.fillMaxSize().pageTop(), contentPadding = PaddingValues(bottom = 24.dp)) {
             item {
-                Column(Modifier.padding(16.dp)) {
+                Column(Modifier.padding(horizontal = pageEdge(), vertical = 16.dp)) {
                     BackRow()
                     Text(title, style = Sonus.type.pageTitle, color = c.text)
                 }
             }
             items(cards.chunked(columns)) { row ->
-                Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(Modifier.padding(horizontal = pageEdge(), vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(gap)) {
                     row.forEach { CardFor(it.type, it.id, cell) }
                 }
             }
@@ -250,6 +261,6 @@ fun CardGrid(title: String, cards: List<CardRef>) {
 fun BackRow() {
     val nav = LocalNav.current
     if (nav.stack.size > 1) {
-        RoundButton("arrow-left", "返回", { nav.back() }, Modifier.padding(bottom = 4.dp).testTag("back"), size = 40.dp)
+        RoundButton("arrow-left", "返回", { nav.back() }, Modifier.padding(bottom = 4.dp).testTag("back"))
     }
 }

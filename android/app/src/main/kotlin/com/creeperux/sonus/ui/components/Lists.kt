@@ -54,6 +54,7 @@ import com.creeperux.sonus.ui.icons.KitIcon
 import com.creeperux.sonus.ui.rememberHaptics
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
+import com.creeperux.sonus.ui.theme.SonusValues
 import kotlinx.coroutines.launch
 
 /**
@@ -85,7 +86,7 @@ fun TrackRow(
     Row(
         modifier
             .fillMaxWidth()
-            .heightIn(min = 56.dp)
+            .heightIn(min = SonusValues.Size.songRow)
             .clip(RoundedCornerShape(Shapes.row))
             .then(if (isCurrent) Modifier.semantics { stateDescription = "正在播放" } else Modifier)
             .combinedClickable(onClick = onClick, onLongClick = { haptics.longPress(); menu = true }, onLongClickLabel = "更多")
@@ -94,8 +95,8 @@ fun TrackRow(
     ) {
         if (showCover) {
             Box(contentAlignment = Alignment.Center) {
-                Cover(session.trackCoverUrl(t, 44.dp.px()), 44.dp)
-                if (isCurrent) Box(Modifier.size(44.dp).clip(RoundedCornerShape(Shapes.smallCover)).background(c.window.copy(alpha = 0.55f)), contentAlignment = Alignment.Center) {
+                Cover(session.trackCoverUrl(t, SonusValues.Size.songCover.px()), SonusValues.Size.songCover)
+                if (isCurrent) Box(Modifier.size(SonusValues.Size.songCover).clip(RoundedCornerShape(Shapes.smallCover)).background(c.window.copy(alpha = 0.55f)), contentAlignment = Alignment.Center) {
                     LevelBars(state.status == PlayerStatus.Playing)
                 }
             }
@@ -110,7 +111,7 @@ fun TrackRow(
             Text(t.title, style = Sonus.type.body, color = if (isCurrent) c.accentText else c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (t.liked && !wide) {
-                    KitIcon("heart-filled", size = 10.dp, tint = c.accentText)
+                    KitIcon("heart-filled", size = 10.dp, tint = c.accentMark)
                     Spacer(Modifier.width(4.dp))
                 }
                 Text(t.artist, style = Sonus.type.caption, color = c.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -124,14 +125,14 @@ fun TrackRow(
             val scope = rememberCoroutineScope()
             RoundButton(
                 if (t.liked) "heart-filled" else "heart", "喜欢",
-                { scope.launch { session.setLiked(t.id, !t.liked) } }, size = 36.dp, iconSize = 15.dp, checked = t.liked,
-                tint = if (t.liked) c.accentText else c.textMuted,
+                { scope.launch { session.setLiked(t.id, !t.liked) } }, iconSize = 15.dp, checked = t.liked,
+                tint = if (t.liked) c.accentMark else c.textMuted,
             )
             Text(Formats.duration(t.duration), style = Sonus.type.numbers, color = c.textMuted, modifier = Modifier.width(48.dp).padding(start = 8.dp))
         }
         if (grip != null) grip()
         else Box {
-            RoundButton("more-vertical", "更多", { menu = true }, size = 36.dp, iconSize = 16.dp, tint = c.textMuted)
+            RoundButton("more-vertical", "更多", { menu = true }, iconSize = 16.dp, tint = c.textMuted)
             TrackMenu(t, menu, { menu = false }, playlistId, index)
         }
     }
@@ -260,7 +261,7 @@ fun MediaCard(
             menu?.invoke(open) { open = false }
             cover(width, round)
             if (playing != null && onPlay != null) {
-                PlayButton(playing, 40.dp, onPlay, Modifier.align(Alignment.BottomEnd).padding(8.dp))
+                PlayButton(playing, SonusValues.Size.minTarget, onPlay, Modifier.align(Alignment.BottomEnd).padding(8.dp))
             }
         }
         Spacer(Modifier.size(8.dp))

@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -76,7 +77,6 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.creeperux.sonus.core.Formats
@@ -121,8 +121,10 @@ import com.creeperux.sonus.ui.icons.KitIcon
 import com.creeperux.sonus.ui.pressScale
 import com.creeperux.sonus.ui.rememberHaptics
 import com.creeperux.sonus.ui.theme.Display
+import com.creeperux.sonus.ui.theme.OnTint
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
+import com.creeperux.sonus.ui.theme.SonusValues
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -161,6 +163,7 @@ fun SeekBar(modifier: Modifier = Modifier, light: Boolean = false) {
     }
     val shown = if (slider.isDragging) slider.value.toDouble() else position.coerceIn(0.0, if (duration > 0) duration else 0.0)
     val text = if (light) Color.White else c.text
+    val times = if (light) text.copy(alpha = 0.7f) else c.mutedOnWindow
     // held, it grows under the finger (the thumb and the track), as Spotify's; a light tick when it is taken and let go
     val haptics = rememberHaptics()
     val held = slider.isDragging
@@ -168,7 +171,7 @@ fun SeekBar(modifier: Modifier = Modifier, light: Boolean = false) {
     val thumb by animateDpAsState(if (held) 18.dp else 12.dp, tween(Motion.CONTROL, easing = Motion.EaseOut), label = "thumb")
     val track by animateDpAsState(if (held) 6.dp else 4.dp, tween(Motion.CONTROL, easing = Motion.EaseOut), label = "track")
     val colors = SliderDefaults.colors(
-        thumbColor = text, activeTrackColor = if (slider.isDragging) c.accent else text, inactiveTrackColor = text.copy(alpha = 0.22f),
+        thumbColor = text, activeTrackColor = if (!light) (if (slider.isDragging) c.progressActive else c.progress) else if (slider.isDragging) OnTint.progressActive else text, inactiveTrackColor = text.copy(alpha = 0.22f),
         disabledThumbColor = text.copy(alpha = 0.3f), disabledActiveTrackColor = text.copy(alpha = 0.3f), disabledInactiveTrackColor = text.copy(alpha = 0.12f),
     )
     Column(modifier) {
@@ -189,9 +192,9 @@ fun SeekBar(modifier: Modifier = Modifier, light: Boolean = false) {
             track = { s: SliderState -> SliderDefaults.Track(s, Modifier.height(track), colors = colors, drawStopIndicator = null, thumbTrackGapSize = 0.dp) },
         )
         Row {
-            Text(Formats.duration(shown), style = Sonus.type.numbers, color = text.copy(alpha = 0.7f), modifier = Modifier.testTag("position"))
+            Text(Formats.duration(shown), style = Sonus.type.numbers, color = times, modifier = Modifier.testTag("position"))
             Spacer(Modifier.weight(1f))
-            Text(Formats.duration(duration), style = Sonus.type.numbers, color = text.copy(alpha = 0.7f))
+            Text(Formats.duration(duration), style = Sonus.type.numbers, color = times)
         }
     }
 }
@@ -205,20 +208,22 @@ fun Controls(big: Boolean, modifier: Modifier = Modifier, light: Boolean = false
     val shuffled = PlayQueue.shuffled(state.order)
     val repeat = state.order == PlaybackOrder.RepeatPlaylist || state.order == PlaybackOrder.RepeatTrack
     val fg = if (light) Color.White else c.text
-    val playSize = if (big) 68.dp else 40.dp
+    val lit = if (light) OnTint.accentText else c.accentText // a mode that is on
+    val small = SonusValues.Size.minTarget
+    val playSize = if (big) 68.dp else small
     val haptics = rememberHaptics()
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = if (big) Arrangement.SpaceBetween else Arrangement.spacedBy(12.dp)) {
-        RoundButton("shuffle", "随机", { player.setOrder(if (shuffled) PlaybackOrder.Default else PlaybackOrder.ShuffleTracks) }, on = shuffled, checked = shuffled, state = if (shuffled) Formats.order(state.order) else null, tint = if (shuffled) c.accent else fg, size = if (big) 48.dp else 36.dp)
-        RoundButton("skip-previous", "上一首", player::previous, tint = fg, size = if (big) 56.dp else 36.dp, iconSize = if (big) 26.dp else 18.dp)
+        RoundButton("shuffle", "随机", { player.setOrder(if (shuffled) PlaybackOrder.Default else PlaybackOrder.ShuffleTracks) }, on = shuffled, checked = shuffled, state = if (shuffled) Formats.order(state.order) else null, tint = if (shuffled) lit else fg, size = if (big) 48.dp else small)
+        RoundButton("skip-previous", "上一首", player::previous, tint = fg, size = if (big) 56.dp else small, iconSize = if (big) 26.dp else 18.dp)
         Box(
             Modifier.size(playSize).clip(CircleShape).background(if (light) Color.White else c.playButton)
                 .pressable({ haptics.tap(); player.togglePlay() }, playLabel(state)).testTag("play-pause"),
             contentAlignment = Alignment.Center,
         ) {
-            val ink = if (light) Color(0xFF111416) else c.onPlayButton
+            val ink = if (light) OnTint.onPlay else c.onPlayButton
             if (state.status == PlayerStatus.Error) KitIcon("refresh", size = playSize * 0.38f, tint = ink) else PlayPauseIcon(state.isActive, playSize * 0.38f, ink)
         }
-        RoundButton("skip-next", "下一首", player::next, tint = fg, size = if (big) 56.dp else 36.dp, iconSize = if (big) 26.dp else 18.dp)
+        RoundButton("skip-next", "下一首", player::next, tint = fg, size = if (big) 56.dp else small, iconSize = if (big) 26.dp else 18.dp)
         RoundButton(
             if (state.order == PlaybackOrder.RepeatTrack) "repeat-one" else "repeat",
             "循环",
@@ -231,7 +236,7 @@ fun Controls(big: Boolean, modifier: Modifier = Modifier, light: Boolean = false
                     },
                 )
             },
-            on = repeat, checked = repeat, state = if (repeat) Formats.order(state.order) else null, tint = if (repeat) c.accent else fg, size = if (big) 48.dp else 36.dp,
+            on = repeat, checked = repeat, state = if (repeat) Formats.order(state.order) else null, tint = if (repeat) lit else fg, size = if (big) 48.dp else small,
         )
     }
 }
@@ -240,7 +245,7 @@ fun Controls(big: Boolean, modifier: Modifier = Modifier, light: Boolean = false
 private fun playLabel(state: PlayerState) = if (state.status == PlayerStatus.Error) "重试" else if (state.isActive) "暂停" else "播放"
 
 @Composable
-private fun Heart(t: Track, light: Boolean = false, size: Dp = 40.dp) {
+private fun Heart(t: Track, light: Boolean = false, muted: Color = Sonus.colors.textMuted) {
     val c = Sonus.colors
     val session = LocalSession.current
     val scope = rememberCoroutineScope()
@@ -259,8 +264,8 @@ private fun Heart(t: Track, light: Boolean = false, size: Dp = 40.dp) {
             }
             scope.launch { session.setLiked(t.id, liking) }
         },
-        Modifier.graphicsLayer { scaleX = scale.value; scaleY = scale.value }.testTag("like"), size = size, checked = t.liked,
-        tint = if (t.liked) c.accent else if (light) Color.White.copy(alpha = 0.8f) else c.textMuted,
+        Modifier.graphicsLayer { scaleX = scale.value; scaleY = scale.value }.testTag("like"), checked = t.liked,
+        tint = if (t.liked) (if (light) OnTint.accentMark else c.accentMark) else if (light) Color.White.copy(alpha = 0.8f) else muted,
     )
 }
 
@@ -299,7 +304,7 @@ fun MiniPlayer(
         ) {
             Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 SwipeableMiniTrack(t, swipe, coverModifier, Modifier.weight(1f))
-                Heart(t, size = 40.dp)
+                Heart(t)
                 Box(
                     Modifier.size(44.dp).clip(CircleShape).pressable({ haptics.tap(); player.togglePlay() }, playLabel(state)).testTag("mini-play"),
                     contentAlignment = Alignment.Center,
@@ -332,14 +337,14 @@ fun FullPlayer(
     val state by player.state.collectAsState()
     val t = currentTrack()
     val tint = rememberCoverColor(t?.let { session.trackCoverUrl(it, 64) })
-    val top by animateColorAsState(tint?.let { lerp(Color(0xFF151B1F), it, 0.85f) } ?: Color(0xFF20272C), tween(Motion.TINT), label = "top")
+    val top by animateColorAsState(tint?.let { lerp(OnTint.panel, it, 0.85f) } ?: OnTint.raised, tween(Motion.TINT), label = "top")
     val view = nav.playerView.value
     var menu by remember { mutableStateOf(false) }
     val pad = Modifier.padding(horizontal = 24.dp)
     Column(
         Modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(0f to top, 0.6f to top.shade(0.55f), 1f to Color(0xFF040607)))
+            .background(Brush.verticalGradient(0f to top, 0.6f to top.shade(0.55f), 1f to OnTint.window))
             .clickable(enabled = false) {}
             .statusBarsPadding()
             .navigationBarsPadding()
@@ -393,9 +398,9 @@ fun FullPlayer(
         Spacer(Modifier.height(8.dp))
         Controls(big = true, Modifier.fillMaxWidth().then(pad), light = true)
         Row(Modifier.fillMaxWidth().then(pad).padding(vertical = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-            RoundButton("lyrics", "歌词", { nav.playerView.value = if (view == PlayerView.Lyrics) PlayerView.Cover else PlayerView.Lyrics }, Modifier.testTag("show-lyrics"), checked = view == PlayerView.Lyrics, on = view == PlayerView.Lyrics, tint = if (view == PlayerView.Lyrics) c.accent else Color.White)
+            RoundButton("lyrics", "歌词", { nav.playerView.value = if (view == PlayerView.Lyrics) PlayerView.Cover else PlayerView.Lyrics }, Modifier.testTag("show-lyrics"), checked = view == PlayerView.Lyrics, on = view == PlayerView.Lyrics, tint = if (view == PlayerView.Lyrics) OnTint.accentText else Color.White)
             DevicesButton(light = true)
-            RoundButton("queue", "播放队列", { nav.playerView.value = if (view == PlayerView.Queue) PlayerView.Cover else PlayerView.Queue }, Modifier.testTag("show-queue"), checked = view == PlayerView.Queue, on = view == PlayerView.Queue, tint = if (view == PlayerView.Queue) c.accent else Color.White)
+            RoundButton("queue", "播放队列", { nav.playerView.value = if (view == PlayerView.Queue) PlayerView.Cover else PlayerView.Queue }, Modifier.testTag("show-queue"), checked = view == PlayerView.Queue, on = view == PlayerView.Queue, tint = if (view == PlayerView.Queue) OnTint.accentText else Color.White)
         }
     }
 }
@@ -580,7 +585,7 @@ fun QueueView(modifier: Modifier = Modifier, light: Boolean = false) {
         item("playing") {
             Heading("正在播放", fg)
             if (current == null) Text("队列里没有歌曲", style = Sonus.type.body, color = muted, modifier = Modifier.padding(vertical = 8.dp))
-            else QueueRow(current, null, fg, muted)
+            else QueueRow(current, null, if (light) OnTint.accentText else c.accentText, muted)
         }
         val shown = reorder.shown
         if (shown.firstOrNull() !is QueueItem.Line) {
@@ -620,13 +625,12 @@ private fun Heading(text: String, fg: Color, action: String? = null, onAction: (
 /** [entry]: it waits in the queue; null: the song that plays. */
 @Composable
 private fun QueueRow(t: Track, entry: QueueEntry?, fg: Color, muted: Color, modifier: Modifier = Modifier, grip: (@Composable () -> Unit)? = null) {
-    val c = Sonus.colors
     val session = LocalSession.current
     val player = LocalPlayer.current
     val haptics = rememberHaptics()
     var menu by remember { mutableStateOf(false) }
     Row(
-        modifier.fillMaxWidth().clip(RoundedCornerShape(Shapes.row))
+        modifier.fillMaxWidth().heightIn(min = SonusValues.Size.queueRow).clip(RoundedCornerShape(Shapes.row))
             .combinedClickable(onClick = { entry?.let { player.queueJump(it.id) } }, onLongClick = { haptics.longPress(); menu = true }, onLongClickLabel = "更多")
             .padding(vertical = 4.dp).testTag("queue-row"),
         verticalAlignment = Alignment.CenterVertically,
@@ -635,10 +639,10 @@ private fun QueueRow(t: Track, entry: QueueEntry?, fg: Color, muted: Color, modi
         Cover(session.trackCoverUrl(t, 40.dp.px()), 40.dp)
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f).padding(vertical = 2.dp)) {
-            Text(t.title, style = Sonus.type.body, color = if (entry == null) c.accent else fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(t.title, style = Sonus.type.body, color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(t.artist, style = Sonus.type.caption, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (entry != null) RoundButton("close", "从队列中移除", { player.queueRemove(listOf(entry.id)) }, size = 44.dp, iconSize = 13.dp, tint = muted)
+        if (entry != null) RoundButton("close", "从队列中移除", { player.queueRemove(listOf(entry.id)) }, iconSize = 13.dp, tint = muted)
         grip?.invoke()
     }
 }
@@ -654,9 +658,9 @@ fun TabletTopBar() {
     val scope = rememberCoroutineScope()
     val online by session.online.collectAsState()
     val server by session.serverInfo.collectAsState()
-    Row(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().height(SonusValues.Size.topBar).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-            KitIcon("waveform", size = 18.dp, tint = c.accent)
+            KitIcon("waveform", size = 18.dp, tint = c.accentMark)
             Spacer(Modifier.width(8.dp))
             Text("Sonus", style = TextStyle(fontFamily = Display, fontWeight = FontWeight.Bold, fontSize = 18.sp), color = c.text)
         }
@@ -686,7 +690,7 @@ fun TabletTopBar() {
 private fun QualityBadge(text: String, lossless: Boolean, light: Boolean = false, modifier: Modifier = Modifier) {
     val c = Sonus.colors
     val fg = when {
-        lossless && light -> c.accent
+        lossless && light -> OnTint.accentText
         lossless -> c.accentText
         light -> Color.White.copy(alpha = 0.85f)
         else -> c.textMuted
@@ -725,14 +729,14 @@ fun PlaybackBar() {
     val link = rememberLink()
     val hasWhere = link != null && link.where != null && link.session.activeDevice?.takeIf { it != link.id && link.session.current != null } == null
     Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().height(88.dp).padding(horizontal = 16.dp).testTag("playback-bar"), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().height(SonusValues.Size.playbackBar).padding(horizontal = 16.dp).testTag("playback-bar"), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 if (t != null) {
                     Cover(session.trackCoverUrl(t, 56.dp.px()), 56.dp, follows = true)
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f, fill = false)) {
                         Text(t.title, style = Sonus.type.cardTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.clickable { nav.go(Route.Album(t.albumId)) })
-                        Text(t.artist, style = Sonus.type.caption, color = c.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.clickable { nav.go(Route.Artist(t.artistId)) })
+                        Text(t.artist, style = Sonus.type.caption, color = c.mutedOnWindow, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.clickable { nav.go(Route.Artist(t.artistId)) })
                         if (hasWhere) {
                             WhereLine(besideStrip = true)
                         } else {
@@ -742,7 +746,7 @@ fun PlaybackBar() {
                             }
                         }
                     }
-                    Heart(t)
+                    Heart(t, muted = c.mutedOnWindow)
                 }
             }
             Column(Modifier.weight(2f).widthIn(max = 720.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -772,7 +776,7 @@ fun RightPanel() {
             Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("播放队列", style = Sonus.type.panelHeading, color = Sonus.colors.text, modifier = Modifier.weight(1f))
                 val layout = LocalLayout.current
-                RoundButton("close", "关闭", { nav.toggleQueue(layout) }, size = 36.dp, iconSize = 14.dp)
+                RoundButton("close", "关闭", { nav.toggleQueue(layout) }, iconSize = 14.dp)
             }
             QueueView()
         }

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -61,6 +62,7 @@ import com.creeperux.sonus.ui.pageTop
 import com.creeperux.sonus.ui.rememberHaptics
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
+import com.creeperux.sonus.ui.theme.SonusValues
 
 /** A row of the library: an album, an artist or a playlist, with what the sorts need. */
 private data class Entry(
@@ -136,14 +138,14 @@ fun LibraryList(pane: Boolean) {
 
     LazyColumn(Modifier.fillMaxSize().then(if (pane) Modifier else Modifier.pageTop()).testTag("library"), contentPadding = PaddingValues(bottom = 16.dp)) {
         item {
-            Column(Modifier.padding(horizontal = if (pane) 12.dp else 16.dp).padding(top = if (pane) 12.dp else 16.dp)) {
+            Column(Modifier.padding(horizontal = if (pane) 12.dp else pageEdge()).padding(top = if (pane) 12.dp else 16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     KitIcon("library", size = 18.dp, tint = c.textMuted)
                     Spacer(Modifier.width(10.dp))
                     Text("音乐库", style = if (pane) Sonus.type.panelHeading else Sonus.type.pageTitle, color = c.text, modifier = Modifier.weight(1f))
                     RoundButton("plus", "新建歌单", {
                         scope.attempt(session) { nav.go(Route.Playlist(session.createPlaylist(session.newPlaylistName(), emptyList()).id)) }
-                    }, raised = true, size = 36.dp, iconSize = 16.dp)
+                    }, raised = true, iconSize = 16.dp)
                 }
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -157,14 +159,14 @@ fun LibraryList(pane: Boolean) {
                 Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Row(
-                        Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(18.dp)).background(c.raised).padding(horizontal = 12.dp),
+                        Modifier.weight(1f).height(SonusValues.Size.minTarget).clip(CircleShape).background(c.raised).padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         KitIcon("search", size = 14.dp, tint = c.textMuted)
                         Spacer(Modifier.width(8.dp))
                         Box(Modifier.weight(1f)) {
                             if (find.isEmpty()) Text("在音乐库中搜索", style = Sonus.type.bodySmall, color = c.textQuiet)
-                            BasicTextField(find, { find = it }, singleLine = true, textStyle = Sonus.type.bodySmall.copy(color = c.text), cursorBrush = SolidColor(c.accent), modifier = Modifier.fillMaxWidth())
+                            BasicTextField(find, { find = it }, singleLine = true, textStyle = Sonus.type.bodySmall.copy(color = c.text), cursorBrush = SolidColor(c.accentMark), modifier = Modifier.fillMaxWidth())
                         }
                     }
                     Spacer(Modifier.width(8.dp))
@@ -210,6 +212,7 @@ fun LibraryList(pane: Boolean) {
                         },
                         onLongClick = { haptics.longPress(); menu = true }, onLongClickLabel = "更多",
                     )
+                    .heightIn(min = SonusValues.Size.libraryRow)
                     .padding(horizontal = 8.dp, vertical = 6.dp)
                     .testTag("library-row"),
                 verticalAlignment = Alignment.CenterVertically,
