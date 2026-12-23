@@ -47,10 +47,8 @@ public sealed class MusicService : IDisposable
     private readonly Dictionary<string, string?> _requestedTier = [];
     private bool _suppressNextNowPlaying;
     private bool _fallbackOutputToasted;
-    private int _autoDowngradeSteps;
-    private int _smoothTracksSinceDowngrade;
+    private readonly AutoQuality _auto = new();
     private long _bufferingSinceTick;
-    private bool _downgradedThisStall;
 
     public MusicService(SubsonicClient client, AppSettings settings, DispatcherQueue ui)
     {
@@ -128,7 +126,7 @@ public sealed class MusicService : IDisposable
     public LoudnessMode LoudnessMode { get; private set; }
     public bool AlwaysOriginal { get; private set; }
     public bool IsMeteredNetwork { get; private set; }
-    public int AutoDowngradeSteps => _autoDowngradeSteps;
+    public int AutoDowngradeSteps => _auto.Lowered;
     public AudioQuality ActiveNetworkQuality => IsMeteredNetwork ? CellularQuality : WifiQuality;
     public QualityBadgeInfo QualityBadge => Current is { } t && State != PlayerState.Stopped
         ? QualityPolicy.FormatBadge(
@@ -374,7 +372,7 @@ public sealed class MusicService : IDisposable
     {
         if (!Client.SupportsRenditions) return false;
         string? reqTier = QualityPolicy.ResolveStreamRequest(
-            t.Suffix, ActiveNetworkQuality, IsMeteredNetwork, AlwaysOriginal, _autoDowngradeSteps, Client.SupportsRenditions).SonusQuality;
+            t.Suffix, ActiveNetworkQuality, IsMeteredNetwork, AlwaysOriginal, _auto.Lowered, Client.SupportsRenditions).SonusQuality;
         if (string.IsNullOrEmpty(reqTier) || reqTier == "original") return false;
         bool top = reqTier is "lossless" or "veryHigh";
         if (!_renditions.TryGetValue(t.Id, out var cached))
@@ -395,7 +393,7 @@ public sealed class MusicService : IDisposable
     private EngineItem ItemFor(Track t, double startAt = 0, int timeOffset = 0)
     {
         var req = QualityPolicy.ResolveStreamRequest(
-            t.Suffix, ActiveNetworkQuality, IsMeteredNetwork, AlwaysOriginal, _autoDowngradeSteps, Client.SupportsRenditions);
+            t.Suffix, ActiveNetworkQuality, IsMeteredNetwork, AlwaysOriginal, _auto.Lowered, Client.SupportsRenditions);
         _requestedTier[t.Id] = req.SonusQuality;
         string url = Client.StreamUrl(t.Id, transcodeTo: req.TranscodeTo, sonusQuality: req.SonusQuality, timeOffset: timeOffset);
         string? cover = (Library.Album(t.AlbumId)?.CoverArt ?? t.CoverArt) is { } art ? Client.CoverUrl(art, 512) : null;
@@ -454,7 +452,7 @@ public sealed class MusicService : IDisposable
         if (!preservePlaybackStats && !ServerCounts) _heard.Begin(trackId);
         _suppressNextNowPlaying = preservePlaybackStats;
         _bufferingSinceTick = 0;
-        _downgradedThisStall = false;
+        if (!preservePlaybackStats) _auto.Begin();
         int timeOffset = useTimeOffset && at >= 1 ? (int)Math.Floor(at) : 0;
         Position = timeOffset > 0 ? timeOffset : at;
         Error = null;
@@ -502,6 +500,7 @@ public sealed class MusicService : IDisposable
     {
         // (a song whose length nobody knew is as long as it was)
         CountHeard(id => LengthOf(id) is > 0 and var known ? known : Engine.CurrentId == id ? Position : 0);
+        NoteSongEnded();
         if (Session is { } s)
         {
             if (!s.IsActiveHere || _follow.Key is null) return;
@@ -524,7 +523,7 @@ public sealed class MusicService : IDisposable
             if (ServerCounts) _heard.WentOn(id); else _heard.Begin(id);
             if (!s.IsConnected && Queue.Peek() == id) Queue.Next(ended: true); // shown at once while the server can't be told
             Position = EnginePosition;
-            NoteSmoothTrackAdvance();
+            NoteSongEnded();
             EnsureRenditions(id, _session?.Next);
             ApplyVolume(Library.Track(id));
             SetState(PlayerState.Playing);
@@ -537,7 +536,7 @@ public sealed class MusicService : IDisposable
         CountHeard(LengthOf);
         _heard.Begin(id);
         Position = EnginePosition;
-        NoteSmoothTrackAdvance();
+        NoteSongEnded();
         EnsureRenditions(id, Queue.Peek());
         ApplyVolume(Current);
         SetState(PlayerState.Playing);
@@ -749,21 +748,14 @@ public sealed class MusicService : IDisposable
             long now = Environment.TickCount64;
             if (_bufferingSinceTick == 0) _bufferingSinceTick = now;
             else if (now - Math.Max(_bufferingSinceTick, _askedAt) >= 10_000) { _askedAt = now; _ = AskAsync(); }
-            else if (!_downgradedThisStall && now - _bufferingSinceTick >= 4500 && Client.SupportsRenditions && !AlwaysOriginal && ActiveNetworkQuality == AudioQuality.Auto && _autoDowngradeSteps < QualityPolicy.MaxAutoDowngradeSteps(IsMeteredNetwork))
+            else if (now - _bufferingSinceTick >= AutoQuality.WaitMs && Client.SupportsRenditions && !AlwaysOriginal && ActiveNetworkQuality == AudioQuality.Auto && _auto.Waited(IsMeteredNetwork))
             {
-                _downgradedThisStall = true;
-                _autoDowngradeSteps++;
-                _smoothTracksSinceDowngrade = 0;
-                Log.Write($"[quality] slow buffering (>4.5s), auto-downgrade step -> {_autoDowngradeSteps} (next track)");
+                Log.Write($"[quality] slow buffering (>4.5s), auto-downgrade step -> {_auto.Lowered} (next track)");
                 RefreshPreload();
                 PlayerChanged?.Invoke();
             }
         }
-        else
-        {
-            _bufferingSinceTick = 0;
-            _downgradedThisStall = false;
-        }
+        else _bufferingSinceTick = 0;
         if (State != PlayerState.Playing) return;
         Position = EnginePosition;
         PositionChanged?.Invoke(Position);
@@ -871,7 +863,7 @@ public sealed class MusicService : IDisposable
     {
         if (WifiQuality == quality) return;
         WifiQuality = quality; _settings.WifiQuality = quality; _settings.Save();
-        _autoDowngradeSteps = 0; _smoothTracksSinceDowngrade = 0;
+        _auto.Reset();
         RefreshPreload();
         PlayerChanged?.Invoke();
     }
@@ -880,7 +872,7 @@ public sealed class MusicService : IDisposable
     {
         if (CellularQuality == quality) return;
         CellularQuality = quality; _settings.CellularQuality = quality; _settings.Save();
-        _autoDowngradeSteps = 0; _smoothTracksSinceDowngrade = 0;
+        _auto.Reset();
         RefreshPreload();
         PlayerChanged?.Invoke();
     }
@@ -906,20 +898,17 @@ public sealed class MusicService : IDisposable
     {
         if (AlwaysOriginal == on) return;
         AlwaysOriginal = on; _settings.AlwaysOriginal = on; _settings.Save();
-        _autoDowngradeSteps = 0; _smoothTracksSinceDowngrade = 0;
+        _auto.Reset();
         RefreshPreload();
         PlayerChanged?.Invoke();
     }
 
-    private void NoteSmoothTrackAdvance()
+    /// <summary>A song ended by itself: after two that did not wait for data the automatic quality goes up again.</summary>
+    private void NoteSongEnded()
     {
-        if (_autoDowngradeSteps > 0 && !_downgradedThisStall && ++_smoothTracksSinceDowngrade >= 2)
-        {
-            _autoDowngradeSteps--;
-            _smoothTracksSinceDowngrade = 0;
-            Log.Write($"[quality] recovered one quality step -> downgrade={_autoDowngradeSteps}");
-            RefreshPreload();
-        }
+        if (!_auto.Ended()) return;
+        Log.Write($"[quality] recovered one quality step -> downgrade={_auto.Lowered}");
+        RefreshPreload();
     }
 
     private static bool DetectMeteredNetwork()
@@ -942,8 +931,7 @@ public sealed class MusicService : IDisposable
         bool metered = DetectMeteredNetwork();
         if (metered == IsMeteredNetwork) return;
         IsMeteredNetwork = metered;
-        _autoDowngradeSteps = 0;
-        _smoothTracksSinceDowngrade = 0;
+        _auto.Reset();
         Log.Write($"[quality] network changed -> {(metered ? "metered" : "unmetered")} (next track)");
         RefreshPreload();
         PlayerChanged?.Invoke();
@@ -972,13 +960,8 @@ public sealed class MusicService : IDisposable
         PlayerChanged?.Invoke();
     }
 
-    /// <summary>The volume after replay gain: MediaPlayer cannot go above full volume, so gains only lower it.</summary>
-    public double EffectiveVolume(Track? t)
-    {
-        double? gain = t is null || ReplayGain == ReplayGainMode.Off ? null
-            : ReplayGain == ReplayGainMode.Album ? t.AlbumGain ?? t.TrackGain : t.TrackGain ?? t.AlbumGain;
-        return Volume * (gain is { } g ? Math.Min(1, Math.Pow(10, g / 20)) : 1);
-    }
+    /// <summary>The volume after replay gain, which only lowers it.</summary>
+    public double EffectiveVolume(Track? t) => Volume * QualityPolicy.ReplayGain(ReplayGain, t);
 
     private void ApplyVolume(Track? t = null)
     {

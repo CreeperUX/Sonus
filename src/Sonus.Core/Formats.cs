@@ -13,10 +13,10 @@ public static class Formats
         return t.TotalHours >= 1 ? $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}" : $"{t.Minutes}:{t.Seconds:00}";
     }
 
-    /// <summary>"约 1 小时 20 分钟", "约 35 分钟".</summary>
+    /// <summary>"约 1 小时 20 分钟", "约 35 分钟": to the nearest minute, half a minute up, and at least one.</summary>
     public static string LongDuration(double seconds)
     {
-        int minutes = (int)Math.Round(seconds / 60);
+        int minutes = (int)Math.Round(seconds / 60, MidpointRounding.AwayFromZero);
         return minutes >= 60 ? $"约 {minutes / 60} 小时 {minutes % 60} 分钟" : $"约 {Math.Max(1, minutes)} 分钟";
     }
 

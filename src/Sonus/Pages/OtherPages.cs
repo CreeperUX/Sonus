@@ -122,8 +122,8 @@ public sealed class SearchPage : View
                 var top = new Grid { ColumnSpacing = 24 };
                 top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star), MaxWidth = 460 });
                 top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star) });
-                CardRef? best = r.Artists.Count > 0 ? new("artist", r.Artists[0]) : r.Albums.Count > 0 ? new("album", r.Albums[0]) : playlists.Count > 0 ? new("playlist", playlists[0]) : null;
-                if (best is not null) top.Children.Add(TopResult(best));
+                var best = r.Best(playlists);
+                if (best is not null) top.Children.Add(TopResult(best, r.Tracks));
                 if (r.Tracks.Count > 0)
                 {
                     var songs = Ui.Column(8, Ui.Text("歌曲", "SectionTitleStyle"), new TrackList(Music, Shell, "search", _query, r.Tracks.Take(4).ToList(), showAlbum: false, covers: true, contextIds: () => r.Tracks, label: "歌曲", header: false));
@@ -143,8 +143,9 @@ public sealed class SearchPage : View
         Render(null, animate: false);
     }
 
-    private FrameworkElement TopResult(CardRef best)
+    private FrameworkElement TopResult(CardRef best, IReadOnlyList<string> songs)
     {
+        var song = best.Type == "track" ? Music.Library.Track(best.Id) : null;
         var (title, subtitle, cover, circle, glyph) = Cards.Describe(Music, best);
         var card = new Grid { Background = Ui.Brush("HoverBrush"), CornerRadius = new CornerRadius(8), Padding = new Thickness(20), MinHeight = 220 };
         Motion.BrushFade(card);
@@ -152,13 +153,20 @@ public sealed class SearchPage : View
         card.PointerExited += (_, _) => card.Background = Ui.Brush("HoverBrush");
         var art = new Artwork(96, circle, glyph, 6) { Url = cover, HorizontalAlignment = HorizontalAlignment.Left, Shadow = new ThemeShadow(), Translation = new System.Numerics.Vector3(0, 0, 16) };
         if (best.Type == "playlist") Cards.Decorate(art, Music.Playlist(best.Id));
-        var name = Ui.Link(title, () => Shell.Navigate(Cards.RouteOf(best)), 28, Ui.Brush("TextPrimaryBrush"), bold: true);
-        var kind = best.Type == "artist" ? "艺人" : best.Type == "album" ? $"专辑 · {Music.Library.Album(best.Id)?.Artist}" : "歌单";
+        var name = Ui.Link(title, () => Shell.Navigate(song is null ? Cards.RouteOf(best) : $"album:{song.AlbumId}"), 28, Ui.Brush("TextPrimaryBrush"), bold: true);
+        var kind = best.Type switch { "artist" => "艺人", "album" => $"专辑 · {Music.Library.Album(best.Id)?.Artist}", "track" => $"歌曲 · {song?.Artist}", _ => "歌单" };
         card.Children.Add(Ui.Column(12, art, name, Ui.Text(kind, "MutedTextStyle")));
-        var play = Ui.PlayButton($"播放 {title}", (_, _) => Music.TogglePlayContext(best.Type, best.Id), 48);
+        // a song plays among the results, as in the list beside it
+        bool Current() => song is null ? Music.IsContext(best.Type, best.Id) : Music.IsContext("search", _query) && Music.Queue.Current == song.Id;
+        var play = Ui.PlayButton($"播放 {title}", (_, _) =>
+        {
+            if (song is null) Music.TogglePlayContext(best.Type, best.Id);
+            else if (Current()) Music.TogglePlay();
+            else Music.PlayContext("search", _query, song.Id, ids: songs, index: 0);
+        }, 48);
         play.HorizontalAlignment = HorizontalAlignment.Right; play.VerticalAlignment = VerticalAlignment.Bottom;
         card.Children.Add(play);
-        void Sync() => Ui.SetPlaying(play, Music.IsContextPlaying(best.Type, best.Id), title);
+        void Sync() => Ui.SetPlaying(play, Music.IsActive && Current(), title);
         Sync();
         On(() => Music.PlayerChanged += Sync, () => Music.PlayerChanged -= Sync);
         return Ui.Column(8, Ui.Text("最佳结果", "SectionTitleStyle"), card);

@@ -111,6 +111,9 @@ public static class Cards
             case "artist":
                 var ar = music.Library.Artist(r.Id);
                 return (ar?.Name ?? "", "艺人", music.CoverUrl(ar?.AlbumIds.FirstOrDefault()), true, Glyphs.Artist);
+            case "track":
+                var t = music.Library.Track(r.Id);
+                return (t?.Title ?? "", t?.Artist ?? "", music.CoverUrl(t?.AlbumId), false, Glyphs.Music);
             default:
                 var p = music.Playlist(r.Id);
                 return (p?.Name ?? "", p is null ? "" : $"歌单 · {p.Owner}", PlaylistCover(music, p), false, Glyphs.Playlist);

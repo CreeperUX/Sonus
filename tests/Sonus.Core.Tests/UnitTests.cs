@@ -182,6 +182,14 @@ public class LyricsTests
     }
 
     [Fact]
+    public void AnOffsetMovesTheLines()
+    {
+        Assert.Equal([4.75, 10.25], LyricsParser.Parse("[ar:x]\r\n[offset:+250]\r\n[00:05]a\r\n[00:10.5]b")!.Select(l => l.Time!.Value));
+        Assert.Equal([5.5], LyricsParser.Parse("[offset: -500]\n[00:05]a")!.Select(l => l.Time!.Value));
+        Assert.Equal([0.0, 3], LyricsParser.Parse("[offset:2000]\n[00:01]a\n[00:05]b")!.Select(l => l.Time!.Value));
+    }
+
+    [Fact]
     public void FindsTheCurrentLine()
     {
         var lines = LyricsParser.Parse("[00:05]a\n[00:10]b\n[00:15]c")!;
@@ -437,6 +445,33 @@ public class LibraryTests
     }
 }
 
+public class HomeShelvesTests
+{
+    [Fact]
+    public void NotHeardForLongMeansThirtyDaysAndHighResolutionAnySong() // rule N7
+    {
+        var now = new DateTimeOffset(2026, 12, 23, 12, 0, 0, TimeSpan.Zero);
+        Track T(string album, int n, double? days, int bits = 16) => new()
+        {
+            Id = $"{album}{n}", Title = "", Artist = "", ArtistId = "ar", Album = album, AlbumId = album, AlbumArtist = "A", Number = n, BitDepth = bits, SampleRate = 44100, LastPlayed = days is { } d ? now.AddDays(-d) : null,
+        };
+        var lib = LibraryBuilder.Group([T("a", 1, 400), T("a", 2, 3), T("b", 1, null), T("b", 2, 45, bits: 24), T("c", 1, null), T("d", 1, 300), T("e", 1, 29.9)], []);
+        var shelves = HomeShelves.From(lib, [], now);
+        Assert.Equal(["d", "b"], shelves.Forgotten.Select(r => r.Id));
+        Assert.Equal(["b"], shelves.HiRes.Select(r => r.Id));
+    }
+
+    [Fact]
+    public void TheBestResult() // rule L3
+    {
+        Assert.Equal(new CardRef("artist", "ar"), new SearchResult(["t"], ["al"], ["ar"]).Best(["p"]));
+        Assert.Equal(new CardRef("album", "al"), new SearchResult(["t"], ["al"], []).Best(["p"]));
+        Assert.Equal(new CardRef("playlist", "p"), new SearchResult(["t"], [], []).Best(["p"]));
+        Assert.Equal(new CardRef("track", "t"), new SearchResult(["t"], [], []).Best([]));
+        Assert.Null(SearchResult.None.Best([]));
+    }
+}
+
 public class FormatTests
 {
     [Fact]
@@ -447,6 +482,7 @@ public class FormatTests
         Assert.Equal("0:00", Formats.Duration(double.NaN));
         Assert.Equal("约 1 小时 20 分钟", Formats.LongDuration(4800));
         Assert.Equal("约 1 分钟", Formats.LongDuration(10));
+        Assert.Equal("约 3 分钟", Formats.LongDuration(150)); // half a minute up, after an even number too
     }
 
     [Fact]

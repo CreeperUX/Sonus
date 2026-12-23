@@ -146,4 +146,8 @@ public sealed record SearchResult(IReadOnlyList<string> Tracks, IReadOnlyList<st
 {
     public static readonly SearchResult None = new([], [], []);
     public int Count => Tracks.Count + Albums.Count + Artists.Count;
+
+    /// <summary>The best result (rule L3): the first artist, else album, else playlist, else song.</summary>
+    public CardRef? Best(IReadOnlyList<string> playlists) =>
+        Artists.Count > 0 ? new("artist", Artists[0]) : Albums.Count > 0 ? new("album", Albums[0]) : playlists.Count > 0 ? new("playlist", playlists[0]) : Tracks.Count > 0 ? new("track", Tracks[0]) : null;
 }
