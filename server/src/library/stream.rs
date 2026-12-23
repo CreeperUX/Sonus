@@ -10,6 +10,9 @@
 //!
 //! The file's path is never the client's: the client names a song by its id, the song's row (as the user may read it)
 //! gives its path inside its library's folder, and a path that would leave that folder is not opened here.
+//!
+//! Without Navidrome a file that cannot be opened is "data not found" (Go's own error would name its path), several ranges
+//! get the whole file, and transcodings run with the built-in commands only.
 
 use std::io::{Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -74,24 +77,21 @@ pub fn stream(scope: &Scope) -> Result<Reply, QueryError> {
     let list = ListOptions { filter: Some(Cond::eq("media_file.id", Value::Text(id.to_string()))), ..ListOptions::default() };
     let songs = query::songs(scope.conn, scope.viewer, scope.options, &list)?;
     let Some(song) = songs.first() else { return Ok(Reply::error(NOT_FOUND, "data not found")) };
-    let Some(player) = scope.player else { return Ok(Reply::Navidrome("no player: Navidrome's")) };
-
-    if let Some(quality) = quality {
-        return stream_with_quality(song, quality, format, max_bit_rate, offset, player, scope);
+    if let Some(left) = scope.leave_if(scope.player.is_none(), "no player: Navidrome's") {
+        return Ok(left);
     }
 
-    // the player's transcoding, as Navidrome's middleware loads it
-    let forced = if player.transcoding_id.is_empty() {
-        None
-    } else {
-        match transcoding(scope.conn, "id", &player.transcoding_id)? {
-            Some(row) => Some(row),
-            None => return Ok(Reply::Navidrome("a player whose transcoding is not there")),
-        }
+    if let Some(quality) = quality {
+        return stream_with_quality(song, quality, format, max_bit_rate, offset, scope);
+    }
+
+    let forced = match players_transcoding(scope)? {
+        Ok(forced) => forced,
+        Err(left) => return Ok(left),
     };
-    let find = |format: &str| transcoding(scope.conn, "target_format", format).ok().flatten();
+    let find = |format: &str| stored_transcoding(scope, format);
     let cx = transcode::Context {
-        player_max_bit_rate: player.max_bit_rate,
+        player_max_bit_rate: scope.player.map_or(0, |player| player.max_bit_rate),
         player_transcoding: forced.as_ref(),
         default_downsampling_format: &scope.options.default_downsampling_format,
         find: &find,
@@ -103,7 +103,7 @@ pub fn stream(scope: &Scope) -> Result<Reply, QueryError> {
         if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
             return Ok(Reply::Redirect(link));
         }
-        return Ok(serve_raw(song, scope.http_method, scope.headers, Vec::new(), None, false));
+        return Ok(serve_raw(song, scope, Vec::new(), None, false));
     }
     Ok(transcoded(song, &request, offset, scope, &find, Vec::new(), None, false, None))
 }
@@ -265,15 +265,7 @@ fn offset_transcode_request(
 }
 
 /// Serves a `stream` request that carries `sonusQuality=...` (`docs/protocol/renditions.md`).
-fn stream_with_quality(
-    song: &Song,
-    quality: Quality,
-    format: &str,
-    max_bit_rate: i64,
-    offset: i64,
-    player: &super::player::Player,
-    scope: &Scope,
-) -> Result<Reply, QueryError> {
+fn stream_with_quality(song: &Song, quality: Quality, format: &str, max_bit_rate: i64, offset: i64, scope: &Scope) -> Result<Reply, QueryError> {
     let has_origin = scope.headers.get(header::ORIGIN).is_some_and(|v| !v.is_empty());
     let source_headers = || {
         let fmt = song.suffix.to_ascii_lowercase();
@@ -292,7 +284,7 @@ fn stream_with_quality(
         Quality::Original => {
             if explicit_format {
                 // Client explicitly requested a fallback transcode format alongside sonusQuality=original.
-                let find = |f: &str| transcoding(scope.conn, "target_format", f).ok().flatten();
+                let find = |f: &str| stored_transcoding(scope, f);
                 let cx = transcode::Context {
                     player_max_bit_rate: 0,
                     player_transcoding: None,
@@ -320,7 +312,7 @@ fn stream_with_quality(
                 if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
                     return Ok(Reply::Redirect(link));
                 }
-                return Ok(serve_raw(song, scope.http_method, scope.headers, source_headers(), Some(&orig_etag), true));
+                return Ok(serve_raw(song, scope, source_headers(), Some(&orig_etag), true));
             }
         }
         Quality::Tier(tier) => {
@@ -333,7 +325,7 @@ fn stream_with_quality(
                     if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
                         return Ok(Reply::Redirect(link));
                     }
-                    return Ok(serve_raw(song, scope.http_method, scope.headers, source_headers(), Some(&orig_etag), true));
+                    return Ok(serve_raw(song, scope, source_headers(), Some(&orig_etag), true));
                 }
                 // Client explicitly requested transcoding to another format or timeOffset > 0; fall through.
                 None
@@ -371,17 +363,7 @@ fn stream_with_quality(
                                             has_origin,
                                         );
                                         let etag = rendition_etag(&ver, row.tier, &path, row.file_size);
-                                        return Ok(serve_file(
-                                            file,
-                                            target_tier.content_type(),
-                                            duration,
-                                            stored,
-                                            scope.http_method,
-                                            scope.headers,
-                                            extra,
-                                            Some(&etag),
-                                            true,
-                                        ));
+                                        return Ok(serve_file(file, target_tier.content_type(), duration, stored, scope, extra, Some(&etag), true));
                                     }
                                 } else if target_tier == Tier::Lossless {
                                     // Seeking a ready lossless rendition with timeOffset > 0: transcode from the
@@ -406,17 +388,13 @@ fn stream_with_quality(
     // Requested rendition is not ready (or playback library disabled, or timeOffset > 0): honour client
     // format=/maxBitRate=, and for pending lossy tiers, unplayable sources, or non-zero timeOffset transcode
     // on-the-fly instead of sending raw/unplayable files or resetting playback to 0:00.
-    let forced = if player.transcoding_id.is_empty() {
-        None
-    } else {
-        match transcoding(scope.conn, "id", &player.transcoding_id)? {
-            Some(row) => Some(row),
-            None => return Ok(Reply::Navidrome("a player whose transcoding is not there")),
-        }
+    let forced = match players_transcoding(scope)? {
+        Ok(forced) => forced,
+        Err(left) => return Ok(left),
     };
-    let find = |format: &str| transcoding(scope.conn, "target_format", format).ok().flatten();
+    let find = |format: &str| stored_transcoding(scope, format);
     let cx = transcode::Context {
-        player_max_bit_rate: player.max_bit_rate,
+        player_max_bit_rate: scope.player.map_or(0, |player| player.max_bit_rate),
         player_transcoding: forced.as_ref(),
         default_downsampling_format: &scope.options.default_downsampling_format,
         find: &find,
@@ -468,7 +446,7 @@ fn stream_with_quality(
                 return Ok(Reply::Redirect(link));
             }
         }
-        return Ok(serve_raw(song, scope.http_method, scope.headers, source_headers(), Some(&orig_etag), true));
+        return Ok(serve_raw(song, scope, source_headers(), Some(&orig_etag), true));
     }
     let extra = quality_headers(
         "transcode",
@@ -530,6 +508,30 @@ fn transcoding(conn: &rusqlite::Connection, column: &str, value: &str) -> Result
         .optional()?)
 }
 
+/// The transcoding the request's player is set to, as Navidrome's middleware loads it. Err: Navidrome's to answer.
+fn players_transcoding(scope: &Scope) -> Result<Result<Option<transcode::Transcoding>, Reply>, QueryError> {
+    let id = scope.player.map_or("", |player| player.transcoding_id.as_str());
+    if id.is_empty() {
+        return Ok(Ok(None));
+    }
+    let found = transcoding(scope.conn, "id", id)?;
+    // (without Navidrome one that is not there is none)
+    Ok(match scope.leave_if(found.is_none(), "a player whose transcoding is not there") {
+        Some(left) => Err(left),
+        None => Ok(found),
+    })
+}
+
+/// `FindByFormat`. Without Navidrome nobody runs a command of the owner's: the format has the built-in one, or none, and is
+/// then passed over as Navidrome passes over a format it does not know (the default format, else the file as it is).
+fn stored_transcoding(scope: &Scope, format: &str) -> Option<transcode::Transcoding> {
+    let mut found = transcoding(scope.conn, "target_format", format).ok().flatten()?;
+    if scope.options.alone {
+        found.command.clear();
+    }
+    Some(found)
+}
+
 /// Whether a song's stored path stays inside its library's folder: relative, without `..`.
 pub fn inside_library(path: &str) -> bool {
     !path.is_empty() && Path::new(path).components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
@@ -558,24 +560,40 @@ fn song_time(song: &Song) -> Result<Option<DateTime<Utc>>, ()> {
     }
 }
 
+/// What is said, without Navidrome, of a song whose file is not there or cannot be read (never where it should be).
+fn no_file() -> Reply {
+    Reply::error(NOT_FOUND, "data not found")
+}
+
+/// What is said, without Navidrome, when ffmpeg gives nothing.
+pub(super) const NOT_TRANSCODED: &str = "the song could not be transcoded";
+
+/// A content type for what is none this server knows.
+const BYTES: &str = "application/octet-stream";
+
 /// The song's file as `http.ServeContent` serves it, or Navidrome's to answer.
-fn serve_raw(song: &Song, method: &str, request: &HeaderMap, extra: Vec<(HeaderName, HeaderValue)>, etag: Option<&str>, self_contained: bool) -> Reply {
+fn serve_raw(song: &Song, scope: &Scope, extra: Vec<(HeaderName, HeaderValue)>, etag: Option<&str>, self_contained: bool) -> Reply {
     if !inside_library(&song.path) {
-        return Reply::Navidrome("a song whose stored path leaves its library's folder");
+        return Reply::left("a song whose stored path leaves its library's folder", no_file());
     }
     // Stream.Name() is the title and the suffix: its type comes from the suffix
-    if song.suffix.is_empty() || !song.suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Reply::Navidrome("a suffix Go would not find the content type by");
+    let no_suffix = song.suffix.is_empty() || !song.suffix.bytes().all(|b| b.is_ascii_alphanumeric());
+    if let Some(left) = scope.leave_if(no_suffix, "a suffix Go would not find the content type by") {
+        return left;
     }
-    let Some(content_type) = entities::content_type(&song.suffix) else {
-        return Reply::Navidrome("a song whose content type Go would take from the operating system's tables");
-    };
-    let Ok(stored) = song_time(song) else { return Reply::Navidrome("a song's time this server does not read as Go does") };
+    let content_type = entities::content_type(&song.suffix);
+    if let Some(left) = scope.leave_if(content_type.is_none(), "a song whose content type Go would take from the operating system's tables") {
+        return left;
+    }
+    let stored = song_time(song);
+    if let Some(left) = scope.leave_if(stored.is_err(), "a song's time this server does not read as Go does") {
+        return left;
+    }
     let file = match std::fs::File::open(file_of(song)) {
         Ok(file) => file,
-        Err(_) => return Reply::Navidrome("the song's file cannot be opened: Navidrome's error"),
+        Err(_) => return Reply::left("the song's file cannot be opened: Navidrome's error", no_file()),
     };
-    serve_file(file, content_type, song.duration, stored, method, request, extra, etag, self_contained)
+    serve_file(file, content_type.unwrap_or(BYTES), song.duration, stored.ok().flatten(), scope, extra, etag, self_contained)
 }
 
 /// A transcoded stream (`NewStream` past `ResolveRequest`): the finished cache entry as a file, or a transcode to run.
@@ -592,25 +610,34 @@ fn transcoded(
     source_override: Option<&Path>,
 ) -> Reply {
     if !transcode::is_default_command(&request.format, &transcode::command_for(&request.format, find)) {
-        return Reply::Navidrome("a transcoding with a command of its own, which only Navidrome runs");
+        // (without Navidrome there is none: `stored_transcoding`)
+        return Reply::left("a transcoding with a command of its own, which only Navidrome runs", Reply::error(GENERIC, NOT_TRANSCODED));
     }
     if !scope.transcoder.available() {
-        return Reply::Navidrome("no ffmpeg found: Navidrome's error");
+        return Reply::left("no ffmpeg found: Navidrome's error", Reply::error(GENERIC, format!("{NOT_TRANSCODED}: there is no ffmpeg")));
     }
     let path = match source_override {
         Some(p) => p.to_path_buf(),
         None => {
             if !inside_library(&song.path) {
-                return Reply::Navidrome("a song whose stored path leaves its library's folder");
+                return Reply::left("a song whose stored path leaves its library's folder", no_file());
             }
             file_of(song)
         }
     };
     if !path.is_file() {
-        return Reply::Navidrome("the song's file is not there: Navidrome's error");
+        return Reply::left("the song's file is not there: Navidrome's error", no_file());
     }
-    let Some(content_type) = entities::content_type(&request.format) else { return Reply::Navidrome("a format without a content type") };
-    let Ok(stored) = song_time(song) else { return Reply::Navidrome("a song's time this server does not read as Go does") };
+    let content_type = entities::content_type(&request.format);
+    if let Some(left) = scope.leave_if(content_type.is_none(), "a format without a content type") {
+        return left;
+    }
+    let content_type = content_type.unwrap_or(BYTES);
+    let stored = song_time(song);
+    if let Some(left) = scope.leave_if(stored.is_err(), "a song's time this server does not read as Go does") {
+        return left;
+    }
+    let stored = stored.ok().flatten();
     // streamJob.Key(): a new entry once the song's row changes
     let mut key = format!(
         "{}.{}.{}.{}.{}.{}.{}.{}",
@@ -641,11 +668,15 @@ fn transcoded(
     if let Some(cached) = scope.transcoder.cached(&key).filter(|_| cacheable) {
         // a finished transcode is a file: ranges and conditions as for the song's own
         if let Ok(file) = std::fs::File::open(&cached) {
-            return serve_file(file, content_type, song.duration, stored, scope.http_method, scope.headers, extra, etag, self_contained);
+            return serve_file(file, content_type, song.duration, stored, scope, extra, etag, self_contained);
         }
     }
-    let Some(input) = transcoder::ffmpeg_input(&path) else { return Reply::Navidrome("a path ffmpeg cannot be given") };
-    let Some(mut ffmpeg_args) = transcode::ffmpeg_args(request, &input, offset) else { return Reply::Navidrome("a format only Navidrome transcodes") };
+    let Some(input) = transcoder::ffmpeg_input(&path) else {
+        return Reply::left("a path ffmpeg cannot be given", Reply::error(GENERIC, NOT_TRANSCODED));
+    };
+    let Some(mut ffmpeg_args) = transcode::ffmpeg_args(request, &input, offset) else {
+        return Reply::left("a format only Navidrome transcodes", Reply::error(GENERIC, NOT_TRANSCODED));
+    };
     if self_contained {
         // The same bytes on every run, as the strong ETag promises: otherwise the Ogg muxer draws a random stream
         // serial per run, and a client's Range retry of a live Opus transcode would splice two different streams
@@ -730,18 +761,18 @@ fn serve_file(
     content_type: &'static str,
     duration: f64,
     stored: Option<DateTime<Utc>>,
-    method: &str,
-    request: &HeaderMap,
+    scope: &Scope,
     extra: Vec<(HeaderName, HeaderValue)>,
     etag: Option<&str>,
     self_contained: bool,
 ) -> Reply {
+    let (method, request, alone) = (scope.http_method, scope.headers, scope.options.alone);
     // the conditions and Last-Modified leave out the epoch as well as Go's zero time
     let modtime = stored.filter(|time| !is_zero_time(time));
     let size = match file.metadata() {
         Ok(meta) if meta.is_file() => meta.len(),
         _ if self_contained => return Reply::Media(Media { status: StatusCode::INTERNAL_SERVER_ERROR, headers: Vec::new(), body: MediaBody::Empty }),
-        _ => return Reply::Navidrome("the song's path is not a file"),
+        _ => return Reply::left("the song's path is not a file", no_file()),
     };
     let mut headers = vec![(HeaderName::from_static("x-content-duration"), HeaderValue::from_str(&go_float32(duration as f32)).expect("digits"))];
     headers.extend(extra);
@@ -753,11 +784,11 @@ fn serve_file(
     if let Some(time) = &modtime {
         headers.push((header::LAST_MODIFIED, HeaderValue::from_str(&http_date(time)).expect("a date")));
     }
-    let (status, range) = match preconditions(method, request, modtime.as_ref(), stored.as_ref(), etag, self_contained) {
+    let (status, range) = match preconditions(method, request, modtime.as_ref(), stored.as_ref(), etag, self_contained, alone) {
         Ok(Precondition::Go(range)) => (None, range),
         Ok(Precondition::NotModified) => (Some(StatusCode::NOT_MODIFIED), String::new()),
         Ok(Precondition::Failed) => (Some(StatusCode::PRECONDITION_FAILED), String::new()),
-        Err(why) => return Reply::Navidrome(why),
+        Err(why) => return Reply::left(why, Reply::error(GENERIC, "a condition of the request cannot be read")),
     };
     if let Some(status) = status {
         return Reply::Media(Media { status, headers, body: MediaBody::Empty });
@@ -789,8 +820,12 @@ fn serve_file(
             (StatusCode::PARTIAL_CONTENT, range.start, range.length)
         }
         // RFC 9110 §14.2: a server may ignore multi-range and return 200 with the complete representation.
-        _ if self_contained => (StatusCode::OK, 0, size),
-        _ => return Reply::Navidrome("several ranges: Navidrome's multipart answer, with a boundary of its own"),
+        _ => {
+            if let Some(left) = scope.leave_if(!self_contained, "several ranges: Navidrome's multipart answer, with a boundary of its own") {
+                return left;
+            }
+            (StatusCode::OK, 0, size)
+        }
     };
     headers.push((header::ACCEPT_RANGES, HeaderValue::from_static("bytes")));
     headers.push((header::CONTENT_LENGTH, HeaderValue::from(length)));
@@ -801,7 +836,7 @@ fn serve_file(
         if self_contained {
             return Reply::Media(Media { status: StatusCode::INTERNAL_SERVER_ERROR, headers: Vec::new(), body: MediaBody::Empty });
         }
-        return Reply::Navidrome("the song's file cannot be read: Navidrome's error");
+        return Reply::left("the song's file cannot be read: Navidrome's error", no_file());
     }
     // the bytes are read as they go out
     Reply::Media(Media { status, headers, body: MediaBody::File { file, start, length } })
@@ -842,7 +877,7 @@ enum Check {
 
 /// `checkPreconditions`, with optional strong `etag`: `modtime` is the time without Go's zero and the epoch,
 /// `stored` without Go's zero only (`checkIfRange` takes the epoch). Err: a condition this server cannot read as Go
-/// does (only returned when `!self_contained`).
+/// does (only returned when `!self_contained` and not `alone`, without Navidrome: such a time is none then).
 fn preconditions(
     method: &str,
     request: &HeaderMap,
@@ -850,13 +885,15 @@ fn preconditions(
     stored: Option<&DateTime<Utc>>,
     etag: Option<&str>,
     self_contained: bool,
+    alone: bool,
 ) -> Result<Precondition, &'static str> {
+    let lenient = self_contained || alone;
     // the first value, as Go's Header.Get
     let text = |name: &HeaderName| request.get(name).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).unwrap_or_default();
     let get_or_head = method == "GET" || method == "HEAD";
     let mut cond = check_if_match(&text(&header::IF_MATCH), etag);
     if cond == Check::None {
-        cond = check_since(&text(&header::IF_UNMODIFIED_SINCE), modtime, true, self_contained)?;
+        cond = check_since(&text(&header::IF_UNMODIFIED_SINCE), modtime, true, lenient)?;
     }
     if cond == Check::False {
         return Ok(Precondition::Failed);
@@ -864,13 +901,13 @@ fn preconditions(
     match check_if_none_match(&text(&header::IF_NONE_MATCH), etag) {
         Check::False if get_or_head => return Ok(Precondition::NotModified),
         Check::False => return Ok(Precondition::Failed),
-        Check::None if get_or_head && check_since(&text(&header::IF_MODIFIED_SINCE), modtime, false, self_contained)? == Check::False => {
+        Check::None if get_or_head && check_since(&text(&header::IF_MODIFIED_SINCE), modtime, false, lenient)? == Check::False => {
             return Ok(Precondition::NotModified);
         }
         _ => {}
     }
     let range = text(&header::RANGE);
-    if !range.is_empty() && get_or_head && check_if_range(&text(&header::IF_RANGE), stored, etag, self_contained)? == Check::False {
+    if !range.is_empty() && get_or_head && check_if_range(&text(&header::IF_RANGE), stored, etag, self_contained, lenient)? == Check::False {
         return Ok(Precondition::Go(String::new()));
     }
     Ok(Precondition::Go(range))
@@ -972,13 +1009,13 @@ fn check_if_none_match(value: &str, etag: Option<&str>) -> Check {
 }
 
 /// `checkIfUnmodifiedSince` (`unmodified`) and `checkIfModifiedSince`: the file's time to the second against the
-/// header's.
-fn check_since(value: &str, modtime: Option<&DateTime<Utc>>, unmodified: bool, self_contained: bool) -> Result<Check, &'static str> {
+/// header's. `lenient`: a time this server is not sure of is none.
+fn check_since(value: &str, modtime: Option<&DateTime<Utc>>, unmodified: bool, lenient: bool) -> Result<Check, &'static str> {
     let Some(modtime) = modtime.filter(|_| !value.is_empty()) else { return Ok(Check::None) };
     let since = match parse_http_time(value) {
         HttpTime::At(time) => time,
         HttpTime::Invalid => return Ok(Check::None),
-        HttpTime::Unsure if self_contained => return Ok(Check::None),
+        HttpTime::Unsure if lenient => return Ok(Check::None),
         HttpTime::Unsure => return Err("a time in a condition this server does not read as Go does"),
     };
     let not_after = modtime.timestamp() <= since;
@@ -991,7 +1028,7 @@ fn check_since(value: &str, modtime: Option<&DateTime<Utc>>, unmodified: bool, s
 /// `checkIfRange`: strong-matches `etag` when given an entity tag; else matches the file's time to the second.
 /// On `self_contained` (`sonusQuality`) URLs, date-based `If-Range` is treated as a mismatch because original,
 /// rendition, and transcoded representations share the song's `updated_at` timestamp.
-fn check_if_range(value: &str, modtime: Option<&DateTime<Utc>>, etag: Option<&str>, self_contained: bool) -> Result<Check, &'static str> {
+fn check_if_range(value: &str, modtime: Option<&DateTime<Utc>>, etag: Option<&str>, self_contained: bool, lenient: bool) -> Result<Check, &'static str> {
     if value.is_empty() {
         return Ok(Check::None);
     }
@@ -1004,7 +1041,7 @@ fn check_if_range(value: &str, modtime: Option<&DateTime<Utc>>, etag: Option<&st
     let Some(modtime) = modtime else { return Ok(Check::False) };
     Ok(match parse_http_time(value) {
         HttpTime::At(time) if time == modtime.timestamp() => Check::True,
-        HttpTime::Unsure if self_contained => Check::False,
+        HttpTime::Unsure if lenient => Check::False,
         HttpTime::Unsure => return Err("a time in a condition this server does not read as Go does"),
         _ => Check::False,
     })
@@ -1344,7 +1381,7 @@ mod tests {
             for (name, value) in pairs {
                 headers.insert(name.clone(), HeaderValue::from_str(value).unwrap());
             }
-            preconditions(method, &headers, Some(&modtime), Some(&modtime), None, false).unwrap()
+            preconditions(method, &headers, Some(&modtime), Some(&modtime), None, false, false).unwrap()
         };
         let same = "Wed, 25 Nov 2026 10:00:00 GMT";
         let earlier = "Wed, 25 Nov 2026 09:59:59 GMT";
@@ -1378,7 +1415,7 @@ mod tests {
             for (name, value) in pairs {
                 headers.insert(name.clone(), HeaderValue::from_str(value).unwrap());
             }
-            preconditions(method, &headers, Some(&modtime), Some(&modtime), Some(tag), true).unwrap()
+            preconditions(method, &headers, Some(&modtime), Some(&modtime), Some(tag), true, false).unwrap()
         };
         let tag = "\"0123456789abcdef-lossless\"";
         let old = "\"0123456789abcdef-original\"";

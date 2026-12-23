@@ -11,6 +11,9 @@
 //! - a song whose content type Go would take from the operating system's tables;
 //! - rows this server does not read as Go's decoders do, or any error reading the database.
 //!
+//! Without Navidrome (`SONUS_NAVIDROME=off`, `docs/navidrome-retirement.md` 3.5) nothing goes on: each of these has an
+//! answer of its own, given where it is left to Navidrome (`Left`). Successful answers are JSON then, `ping`'s aside.
+//!
 //! `browse.rs` has the methods; `query.rs` the queries; `entities.rs` the albums and songs as JSON; `json.rs` Go's
 //! JSON; `player.rs` the player a request comes from; `stream.rs` a song's file (phase 5).
 
@@ -188,40 +191,50 @@ pub struct Request<'a> {
     /// The query's parameters, and the form's.
     pub params: &'a Params,
     pub user: &'a SignedIn,
-    /// The user as the gateway names them to Navidrome.
-    pub user_header: &'a HeaderValue,
+    /// The user's name as the gateway gives it to Navidrome, its bytes: the player's cookie is named after them. (Without
+    /// Navidrome it may be one no header can carry.)
+    pub user_header: &'a [u8],
     /// The request's headers as they would go on to Navidrome.
     pub headers: &'a HeaderMap,
 }
 
 pub enum Answer {
     Here(Response<Body>),
-    /// Navidrome's to answer, and why.
+    /// Navidrome's to answer, and why. Never without Navidrome (`LibraryOptions::alone`).
     Navidrome(&'static str),
+}
+
+/// What is left to Navidrome: why, in the words the daily summary counts, and the answer when there is no Navidrome. One
+/// cannot be made without that answer: `Reply::left` and `Left::error` take it, and `leave_if` goes on to make it where
+/// this server's own will do. (With Navidrome gone for good, step 8e, the answers stay and the reasons go.)
+pub struct Left {
+    why: &'static str,
+    alone: Box<Reply>,
+}
+
+impl Left {
+    /// Without Navidrome: this Subsonic error.
+    fn error(why: &'static str, code: i32, message: impl Into<String>) -> Left {
+        Left { why, alone: Box::new(Reply::error(code, message)) }
+    }
+
+    /// Left to Navidrome while there is one and `when` holds. None: the answer is made here.
+    fn when(options: &LibraryOptions, when: bool, why: &'static str) -> Option<Left> {
+        // (it is only made where there is a Navidrome, so nobody gets this error)
+        (when && !options.alone).then(|| Left::error(why, respond::GENERIC, "not answered here"))
+    }
 }
 
 /// What a method's handler found (browse.rs).
 pub enum Reply {
     /// The answer's members after the envelope's own (`"song":{…}`), and headers beside Navidrome's usual ones.
-    Ok {
-        members: String,
-        headers: Vec<(HeaderName, HeaderValue)>,
-    },
+    Ok { members: String, headers: Vec<(HeaderName, HeaderValue)> },
     /// A Subsonic error, in Navidrome's words.
-    Error {
-        code: i32,
-        message: String,
-    },
+    Error { code: i32, message: String },
     /// Something that is not JSON (a picture), with its content type and the headers Navidrome gives it.
-    Bytes {
-        content_type: &'static str,
-        body: Vec<u8>,
-        headers: Vec<(HeaderName, HeaderValue)>,
-    },
+    Bytes { content_type: &'static str, body: Vec<u8>, headers: Vec<(HeaderName, HeaderValue)> },
     /// The client has it already (`If-None-Match`): 304, with the headers that say what it has.
-    NotModified {
-        headers: Vec<(HeaderName, HeaderValue)>,
-    },
+    NotModified { headers: Vec<(HeaderName, HeaderValue)> },
     /// A song's file, or part of it, with the status and headers Go's `ServeContent` gives it (stream.rs).
     Media(stream::Media),
     /// A transcode to run (stream.rs, transcoder.rs).
@@ -232,7 +245,8 @@ pub enum Reply {
     Redirect(String),
     /// A cover whose picture has to be read: asked for again with a turn (`Scope::has_turn`).
     Turn,
-    Navidrome(&'static str),
+    /// Navidrome's to answer, or what `Left` has instead (`Reply::left`).
+    Navidrome(Left),
 }
 
 impl Reply {
@@ -243,10 +257,32 @@ impl Reply {
     pub fn error(code: i32, message: impl Into<String>) -> Reply {
         Reply::Error { code, message: message.into() }
     }
+
+    /// Left to Navidrome, and why; without Navidrome the answer is `alone`.
+    pub fn left(why: &'static str, alone: Reply) -> Reply {
+        Reply::Navidrome(Left { why, alone: Box::new(alone) })
+    }
+
+    /// The answer when there is no Navidrome.
+    fn alone(self) -> Reply {
+        let mut reply = self;
+        while let Reply::Navidrome(left) = reply {
+            reply = *left.alone;
+        }
+        reply
+    }
 }
 
 // Subsonic's error codes used here (the others are in subsonic/respond.rs)
 pub const NOT_FOUND: i32 = 70;
+
+/// What a client is told of a database that cannot be read, without Navidrome: the log has the rest.
+const UNREADABLE: &str = "the library could not be read";
+
+/// A method this server does not have, in words.
+fn unsupported(method: &str) -> String {
+    format!("{method} is not supported by this server")
+}
 
 /// What a handler works with: the connection, who asks, and how answers look for them.
 pub struct Scope<'a> {
@@ -281,9 +317,17 @@ pub struct Scope<'a> {
     pub wanted: &'a std::cell::RefCell<Vec<queue::Wanted>>,
     /// Whether the request may read pictures (else it is answered `Reply::Turn` where it would).
     pub has_turn: bool,
+    /// The uploaded covers of playlists deleted here: their files go once the write is kept.
+    pub covers_gone: &'a std::cell::RefCell<Vec<String>>,
 }
 
 impl Scope<'_> {
+    /// For what this server answers too when there is no Navidrome to do it better: the request left to Navidrome when
+    /// `when` holds, or None, and the answer is made here.
+    pub fn leave_if(&self, when: bool, why: &'static str) -> Option<Reply> {
+        Left::when(self.options, when, why).map(Reply::Navidrome)
+    }
+
     /// The seed of a table's random order for this user: a new one when the list starts over (`resetSeededRandom`).
     pub fn random_seed(&self, table: &str, start_over: bool) -> u64 {
         let key = format!("{table}|{}", self.viewer.id);
@@ -314,7 +358,7 @@ impl Library {
         let images = images_cache(&setup.options);
         let link_settings = links::Settings { share_url: setup.options.share_url.clone(), base_url: setup.options.base_url.clone() };
         Library {
-            players: Players::new(setup.db.clone(), &setup.base_path, setup.options.default_report_real_path),
+            players: Players::new(setup.db.clone(), &setup.base_path, setup.options.default_report_real_path, setup.options.alone),
             db: setup.db,
             options: Arc::new(setup.options),
             envelope: setup.envelope,
@@ -443,11 +487,12 @@ impl Library {
             let (content_type, body) = respond::render(&self.envelope, &format, &failure);
             return self.response(content_type, body, headers, None, Vec::new());
         };
-        // the player cookie is named after the user as the request names them (as Navidrome names it)
-        let user_header =
-            HeaderValue::from_bytes(request_name).unwrap_or_else(|_| HeaderValue::from_str(&user.user_name).unwrap_or_else(|_| HeaderValue::from_static("-")));
+        // the player cookie is named after the user as the request names them (as Navidrome names it); beside Navidrome a
+        // name no header can carry has a stand-in
+        let names = [request_name, user.user_name.as_bytes(), b"-"];
+        let user_header = if self.options.alone { request_name } else { names.into_iter().find(|name| HeaderValue::from_bytes(name).is_ok()).unwrap_or(b"-") };
         self.answered.fetch_add(1, Ordering::Relaxed);
-        let request = Request { client, method, http_method, params, user: &user, user_header: &user_header, headers };
+        let request = Request { client, method, http_method, params, user: &user, user_header, headers };
         self.scanning(scan, &request).await
     }
 
@@ -511,7 +556,8 @@ impl Library {
         (self.answered.load(Ordering::Relaxed), self.passed.load(Ordering::Relaxed))
     }
 
-    /// Answers a signed-in request to one of `METHODS`, or says why it is Navidrome's.
+    /// Answers a signed-in request to one of `METHODS`, or says why it is Navidrome's. Without Navidrome: always answers,
+    /// a method this server does not have with `unsupported`.
     pub async fn handle(&self, request: Request<'_>) -> Answer {
         let method = request.method;
         if let Some(scan) = self.scan.get().filter(|_| scanning::METHODS.contains(&method)) {
@@ -527,7 +573,21 @@ impl Library {
                 self.answered.fetch_add(1, Ordering::Relaxed);
                 Answer::Here(response)
             }
-            Err(why) => {
+            Err(left) if self.options.alone => {
+                self.answered.fetch_add(1, Ordering::Relaxed);
+                debug!(method, why = left.why, "answered as there is no Navidrome to leave it to");
+                let (code, message) = match left.alone.alone() {
+                    Reply::Error { code, message } => (code, message),
+                    // (nothing but errors is left from where these come)
+                    _ => (respond::GENERIC, "Internal Server Error".to_string()),
+                };
+                let format = match SONUS_ONLY.contains(&method) {
+                    true => Format::Json,
+                    false => Format::of(request.params.get("f"), request.params.get("callback")),
+                };
+                Answer::Here(self.error(&format, code, &message, request.headers, None))
+            }
+            Err(Left { why, .. }) => {
                 self.passed.fetch_add(1, Ordering::Relaxed);
                 debug!(method, why, "the library leaves a request to Navidrome");
                 Answer::Navidrome(why)
@@ -535,43 +595,76 @@ impl Library {
         }
     }
 
-    async fn answer(&self, request: &Request<'_>) -> Result<Response<Body>, &'static str> {
+    /// One of Subsonic's methods this server does not have, while there is no Navidrome: an error in the format asked for,
+    /// so that an app can show why. Its code is the general one, which no client takes for a sign-in that is over, with the
+    /// status 200 of every Subsonic error (Navidrome answers those it has not with 501 or 410 and plain text).
+    pub fn unsupported(&self, method: &str, params: &Params, headers: &HeaderMap) -> Response<Body> {
+        self.error(&Format::of(params.get("f"), params.get("callback")), respond::GENERIC, &unsupported(method), headers, None)
+    }
+
+    /// A Subsonic error in this format.
+    fn error(&self, format: &Format, code: i32, message: &str, request: &HeaderMap, player: Option<&Player>) -> Response<Body> {
+        let (content_type, body) = respond::render(&self.envelope, format, &Payload::Error { code, message });
+        self.response(content_type, body, request, player, Vec::new())
+    }
+
+    /// `Scope::leave_if`, for what is found before a method runs or after: Err is Navidrome's.
+    fn leave(&self, why: &'static str) -> Result<(), Left> {
+        Left::when(&self.options, true, why).map_or(Ok(()), Err)
+    }
+
+    async fn answer(&self, request: &Request<'_>) -> Result<Response<Body>, Left> {
         let Request { client: address, method, http_method, params, user, user_header, headers } = *request;
         if !answers(method) {
-            return Err("not a method answered here");
+            return Err(Left::error("not a method answered here", respond::GENERIC, unsupported(method)));
         }
         // a cover is a picture whatever format the request names, and Navidrome registers no player for it
         let cover = method == "getCoverArt";
         let sonus_only = SONUS_ONLY.contains(&method);
         let writing = writes::METHODS.contains(&method);
-        let json = Format::of(params.get("f"), params.get("callback")) == Format::Json || sonus_only;
+        let asked = Format::of(params.get("f"), params.get("callback"));
+        let json = asked == Format::Json || sonus_only;
+        // what errors are written in: another format than JSON is Navidrome's, while there is one
+        let format = if json || !self.options.alone { Format::Json } else { asked };
+        let only_json = |player: Option<&Player>| self.error(&format, respond::GENERIC, "this server answers in JSON only (f=json)", headers, player);
         if !MEDIA.contains(&method) && !json {
-            return Err("not JSON");
+            self.leave("not JSON")?;
+            // refused before anything is done: told of an error, a client would write once more
+            if writing {
+                return Ok(only_json(None));
+            }
         }
-        let Ok(client) = std::str::from_utf8(params.get("c")) else { return Err("a client name that is not text") };
+        let client = String::from_utf8_lossy(params.get("c"));
+        if matches!(client, std::borrow::Cow::Owned(_)) {
+            self.leave("a client name that is not text")?;
+        }
         let player = if cover || sonus_only {
             None
         } else {
             // Navidrome registers the player before the method runs (getPlayer), and answers with its cookie
-            let registration = Registration { user_id: &user.user_id, user_name: user_header.as_bytes(), client: params.get("c"), headers };
-            let Some(player) = self.players.register(registration).await else { return Err("no player registered here: Navidrome's") };
+            let registration = Registration { user_id: &user.user_id, user_name: user_header, client: params.get("c"), headers };
+            let player = self.players.register(registration).await;
+            if player.is_none() {
+                self.leave("no player registered here: Navidrome's")?;
+            }
             // (a write's answer holds no song: the player's transcoding and real paths do not matter to it; a stream
             // looks at the player's settings itself)
-            let media = MEDIA.contains(&method);
-            if player.transcodes && !writing && !media {
-                return Err("the player has a transcoding set");
+            let reading = !writing && !MEDIA.contains(&method);
+            // (without Navidrome a transcoding matters to playback alone: an error here would close the library to the device)
+            if reading && player.as_ref().is_some_and(|player| player.transcodes) {
+                self.leave("the player has a transcoding set")?;
             }
-            if player.report_real_path && !entities::REAL_PATHS && !writing && !media {
-                return Err("the player reports real paths, which Go builds by this system's rules");
+            if reading && !entities::REAL_PATHS && player.as_ref().is_some_and(|player| player.report_real_path) {
+                self.leave("the player reports real paths, which Go builds by this system's rules")?;
             }
-            Some(player)
+            player
         };
         // what an artist's page shows is asked for first, when it is not known yet
-        if let (true, Some(asking), Ok(id)) = (method == "getArtistInfo2", self.asking.get(), std::str::from_utf8(params.get("id"))) {
+        if let (true, Some(asking), Ok(id)) = (json && method == "getArtistInfo2", self.asking.get(), std::str::from_utf8(params.get("id"))) {
             asking.before_answer(id).await;
         }
         // a smart playlist is filled anew first, when that is due
-        if let (true, Ok(id)) = (method == "getPlaylist", std::str::from_utf8(params.get("id"))) {
+        if let (true, Ok(id)) = (json && method == "getPlaylist", std::str::from_utf8(params.get("id"))) {
             self.fills.when_due(&self.db, &self.options, &self.fields(), &user.user_id, id).await;
         }
         let report_real_path = player.as_ref().is_some_and(|player| player.report_real_path);
@@ -597,16 +690,20 @@ impl Library {
             let (user_id, client, params, if_none_match) = (user.user_id.clone(), client.to_string(), params.clone(), if_none_match.clone());
             let (http_method_owned, request_headers, player_owned) = (http_method.to_string(), headers.clone(), player.clone());
             let (client_id, player_id) = (client_id.clone(), player_id.clone());
-            let image_links = links::for_request(self.public_signer.as_ref(), &self.link_settings, headers);
+            // (they lead to Navidrome's own pages, and go with them)
+            let image_links = if options.alone { None } else { links::for_request(self.public_signer.as_ref(), &self.link_settings, headers) };
             // the mirror while its bucket answers; a request that asks for it, from where the owner allows, may be sent
             let mirror = self.mirror.get().filter(|mirror| mirror.health.ok()).cloned();
             let renditions = self.renditions.get().cloned();
             let redirect = params.get(MIRROR_PARAM) == b"1" && mirror.as_ref().is_some_and(|mirror| mirror.sends(address));
             let has_turn = turn.is_some();
             let reply = tokio::task::spawn_blocking(move || {
-                let wanted = std::cell::RefCell::default();
-                let run = |conn: &rusqlite::Connection| {
-                    let Some(viewer) = Viewer::load(conn, &user_id)? else { return Ok(Ok(Reply::Navidrome("the user is gone"))) };
+                let (wanted, covers_gone) = <(std::cell::RefCell<_>, std::cell::RefCell<Vec<String>>)>::default();
+                let find = |conn: &rusqlite::Connection| {
+                    let Some(viewer) = Viewer::load(conn, &user_id)? else {
+                        let refused = Reply::error(respond::WRONG_CREDENTIALS, respond::WRONG_CREDENTIALS_MESSAGE);
+                        return Ok(Ok(Reply::left("the user is gone", refused)));
+                    };
                     let scope = Scope {
                         conn,
                         viewer: &viewer,
@@ -628,15 +725,23 @@ impl Library {
                         redirect,
                         wanted: &wanted,
                         has_turn,
+                        covers_gone: &covers_gone,
                     };
                     Ok(browse::answer(method, &scope))
                 };
-                // a write: one BEGIN IMMEDIATE transaction, committed when the method answers (an error answer has
-                // written nothing), rolled back when it fails
+                // without Navidrome nothing is left to it from here on: the answer it is, a write's too, kept or not
+                let run = |conn: &rusqlite::Connection| find(conn).map(|reply| if options.alone { reply.map(Reply::alone) } else { reply });
+                // a write: one BEGIN IMMEDIATE transaction, committed when the method answers, rolled back when it fails
                 let reply = if writing {
-                    // kept when the method answered (an error answer has written nothing either way); a failure or a
-                    // request left to Navidrome is rolled back, and Navidrome then does the whole write itself
-                    db.write_blocking_if(|tx| run(tx), |reply| matches!(reply, Ok(r) if !matches!(r, Reply::Navidrome(_))))
+                    // kept when the method did what it was asked; an error or a request left to Navidrome, which then does
+                    // the whole write itself, leaves nothing behind
+                    let reply = db.write_blocking_if(|tx| run(tx), |reply| matches!(reply, Ok(Reply::Ok { .. })));
+                    if matches!(reply, Ok(Ok(Reply::Ok { .. }))) {
+                        for file in covers_gone.take() {
+                            crate::admin::playlists::remove_uploaded_image(std::path::Path::new(&options.data_folder), "playlist", &file);
+                        }
+                    }
+                    reply
                 } else {
                     db.read_blocking(run)
                 };
@@ -651,39 +756,47 @@ impl Library {
                     (reply, turn)
                 }
                 Ok(Ok(Err(QueryError::Unreadable(what)))) => {
-                    warn!(method, what, "the library cannot read a row as Navidrome does: Navidrome answers");
-                    return Err("a row this server does not read as Navidrome does");
+                    warn!(method, what, "the library cannot read a row as Navidrome does");
+                    return Err(Left::error("a row this server does not read as Navidrome does", respond::GENERIC, UNREADABLE));
                 }
                 Ok(Ok(Err(QueryError::Sqlite(e)))) => {
-                    warn!(method, error = %e, "the library could not read the database: Navidrome answers");
-                    return Err("the database could not be read");
+                    warn!(method, error = %e, "the library could not read the database");
+                    return Err(Left::error("the database could not be read", respond::GENERIC, UNREADABLE));
                 }
                 Ok(Err(e)) => {
-                    warn!(method, error = %e, "the library could not read the database: Navidrome answers");
-                    return Err("the database could not be read");
+                    warn!(method, error = %e, "the library could not read the database");
+                    return Err(Left::error("the database could not be read", respond::GENERIC, UNREADABLE));
                 }
-                Err(_) => return Err("the database task did not finish"),
+                Err(_) => return Err(Left::error("the database task did not finish", respond::GENERIC, UNREADABLE)),
             };
             if !matches!(reply, Reply::Turn) {
                 break (reply, had);
             }
             turn = match tokio::time::timeout_at(cover_by, self.covers.clone().acquire_owned()).await {
                 Ok(Ok(turn)) => Some(turn),
-                _ => return Ok(self.cover_not_now("too many covers at once", headers)),
+                _ => return Ok(self.cover_not_now("too many covers at once", headers, &format)),
             };
         };
         match reply {
-            Reply::Navidrome(why) => Err(why),
-            Reply::Turn => Err("a cover that asks for a turn twice"),
-            Reply::Error { .. } if !json => Err("an error answer in a format other than JSON"),
+            Reply::Navidrome(left) => Err(left),
+            Reply::Turn => Err(Left::error("a cover that asks for a turn twice", respond::GENERIC, "the cover could not be read")),
             Reply::Media(media) => Ok(self.media(media, headers, player.as_ref())),
-            Reply::Transcode(pending) => self.transcode(*pending, headers, player.as_ref(), json).await,
-            Reply::Resize(pending) => Ok(self.resize(*pending, headers, cover_by).await),
+            Reply::Transcode(pending) => self.transcode(*pending, headers, player.as_ref(), json, &format).await,
+            Reply::Resize(pending) => Ok(self.resize(*pending, headers, cover_by, &format).await),
             Reply::Redirect(link) => self.redirect(&link, headers, player.as_ref()),
             Reply::Error { code, message } => {
-                let (content_type, body) = respond::render(&self.envelope, &Format::Json, &Payload::Error { code, message: &message });
+                if !json {
+                    self.leave("an error answer in a format other than JSON")?;
+                }
+                Ok(self.error(&format, code, &message, headers, player.as_ref()))
+            }
+            // (without Navidrome: the one answer in every format, so that an app that does not speak JSON can connect and say
+            // what is wrong)
+            Reply::Ok { .. } if !json && method == "ping" => {
+                let (content_type, body) = respond::render_member(&self.envelope, &format, "", "");
                 Ok(self.response(content_type, body, headers, player.as_ref(), Vec::new()))
             }
+            Reply::Ok { .. } if !json => Ok(only_json(player.as_ref())),
             Reply::Ok { members, headers: extra } => Ok(self.response("application/json", self.envelop(&members), headers, player.as_ref(), extra)),
             Reply::Bytes { content_type, body, headers: extra } => Ok(self.picture(StatusCode::OK, Some(content_type), body, headers, extra)),
             Reply::NotModified { headers: extra } => Ok(self.picture(StatusCode::NOT_MODIFIED, None, Vec::new(), headers, extra)),
@@ -695,7 +808,7 @@ impl Library {
     async fn scanning(&self, scan: Arc<dyn crate::scan::ScanController>, request: &Request<'_>) -> Response<Body> {
         let Request { method, params, user, user_header, headers, .. } = *request;
         let format = Format::of(params.get("f"), params.get("callback"));
-        let registration = Registration { user_id: &user.user_id, user_name: user_header.as_bytes(), client: params.get("c"), headers };
+        let registration = Registration { user_id: &user.user_id, user_name: user_header, client: params.get("c"), headers };
         let player = self.players.register(registration).await;
         let result = if method == "startScan" {
             let user_id = user.user_id.clone();
@@ -877,10 +990,10 @@ fn file_body(file: std::fs::File, length: u64) -> Body {
 
 impl Library {
     /// No cover now: 503, to be asked for again. Not the placeholder: some clients keep whatever comes with a 200.
-    fn cover_not_now(&self, why: &'static str, request: &HeaderMap) -> Response<Body> {
+    fn cover_not_now(&self, why: &'static str, request: &HeaderMap, format: &Format) -> Response<Body> {
         warn!(why, "a cover could not be made in time: the client is to ask again");
         let (content_type, body) =
-            respond::render(&self.envelope, &Format::Json, &Payload::Error { code: respond::GENERIC, message: "too busy, please retry shortly" });
+            respond::render(&self.envelope, format, &Payload::Error { code: respond::GENERIC, message: "too busy, please retry shortly" });
         let extra = vec![(header::RETRY_AFTER, HeaderValue::from_static("5")), (header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];
         let mut response = self.response(content_type, body, request, None, extra);
         *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
@@ -889,9 +1002,9 @@ impl Library {
 
     /// A cover resized here (`resizedItem.Reader`): the new bytes, or the original's where Navidrome keeps it as it
     /// is, kept in the cache under the representation's key either way, sent with the picture's headers.
-    async fn resize(&self, pending: media::PendingResize, request: &HeaderMap, by: tokio::time::Instant) -> Response<Body> {
+    async fn resize(&self, pending: media::PendingResize, request: &HeaderMap, by: tokio::time::Instant, format: &Format) -> Response<Body> {
         let Ok(Ok(permit)) = tokio::time::timeout_at(by, self.resizing.clone().acquire_owned()).await else {
-            return self.cover_not_now("every resize is busy for too long", request);
+            return self.cover_not_now("every resize is busy for too long", request, format);
         };
         let media::PendingResize { original, size, square, quality, key, headers, cover } = pending;
         let made = tokio::task::spawn_blocking(move || {
@@ -902,7 +1015,7 @@ impl Library {
             }
         })
         .await;
-        let Ok(made) = made else { return self.cover_not_now("the resize did not finish", request) };
+        let Ok(made) = made else { return self.cover_not_now("the resize did not finish", request, format) };
         let content_type = media::content_type(&made);
         if let Some(cache) = &self.images {
             if let Some(mut entry) = cache.clone().begin(&key) {
@@ -920,9 +1033,10 @@ impl Library {
 
     /// `302 Found` to the mirror: the presigned link as `Location`, never stored by anyone between (it opens the
     /// object), with Navidrome's usual headers and the player's cookie.
-    fn redirect(&self, link: &str, request: &HeaderMap, player: Option<&Player>) -> Result<Response<Body>, &'static str> {
+    fn redirect(&self, link: &str, request: &HeaderMap, player: Option<&Player>) -> Result<Response<Body>, Left> {
         // a link is ASCII by its making; were it not, the request is Navidrome's
-        let location = HeaderValue::from_str(link).map_err(|_| "a mirror link that is no header value")?;
+        let location = HeaderValue::from_str(link)
+            .map_err(|_| Left::error("a mirror link that is no header value", respond::GENERIC, "the backup copy has no address"))?;
         let mut response = Response::new(Full::new(Bytes::new()).map_err(|never| match never {}).boxed());
         *response.status_mut() = StatusCode::FOUND;
         let h = response.headers_mut();
@@ -941,19 +1055,30 @@ impl Library {
 
     /// A transcode as Navidrome sends one it has not cached (`Stream.Serve`, not seekable): as it comes, without
     /// ranges; over a cap, Navidrome's 429; ffmpeg failing before its first byte, Navidrome's to answer.
-    async fn transcode(&self, pending: stream::Pending, request: &HeaderMap, player: Option<&Player>, json: bool) -> Result<Response<Body>, &'static str> {
+    async fn transcode(
+        &self,
+        pending: stream::Pending,
+        request: &HeaderMap,
+        player: Option<&Player>,
+        json: bool,
+        format: &Format,
+    ) -> Result<Response<Body>, Left> {
         let output = match self.transcoder.start(pending.job).await {
             Ok(output) => output,
-            Err(transcoder::Refused::Busy) if json => {
+            Err(transcoder::Refused::Busy) => {
+                if !json {
+                    self.leave("too many transcodes, answered in a format other than JSON")?;
+                }
                 let message = "too many concurrent transcodes, please retry shortly";
-                let (content_type, body) = respond::render(&self.envelope, &Format::Json, &Payload::Error { code: 0, message });
+                let (content_type, body) = respond::render(&self.envelope, format, &Payload::Error { code: 0, message });
                 let retry = vec![(header::RETRY_AFTER, HeaderValue::from_static("5"))];
                 let mut response = self.response(content_type, body, request, player, retry);
                 *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
                 return Ok(response);
             }
-            Err(transcoder::Refused::Busy) => return Err("too many transcodes, answered in a format other than JSON"),
-            Err(transcoder::Refused::Failed) => return Err("ffmpeg failed before its first byte: Navidrome's error"),
+            Err(transcoder::Refused::Failed) => {
+                return Err(Left::error("ffmpeg failed before its first byte: Navidrome's error", respond::GENERIC, stream::NOT_TRANSCODED));
+            }
         };
         let mut headers = vec![
             (HeaderName::from_static("x-content-duration"), HeaderValue::from_str(&pending.duration).expect("digits")),
@@ -977,7 +1102,9 @@ impl Library {
             while held.len() <= GO_UNCHUNKED {
                 match output.recv().await {
                     Some(Ok(bytes)) => held.extend_from_slice(&bytes),
-                    Some(Err(_)) => return Err("ffmpeg failed within the first bytes: Navidrome's error"),
+                    Some(Err(_)) => {
+                        return Err(Left::error("ffmpeg failed within the first bytes: Navidrome's error", respond::GENERIC, stream::NOT_TRANSCODED));
+                    }
                     None => {
                         ended = true;
                         break;

@@ -20,7 +20,7 @@ use chrono::{DateTime, Local, TimeZone};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params};
 
-use super::browse::{int_or, string};
+use super::browse::{int_or, not_text, string};
 use super::json::Json;
 use super::query::{self, Cond, ListOptions, QueryResult, Song};
 use super::{Reply, Scope, entities};
@@ -154,7 +154,7 @@ fn inc_play(scope: &Scope, song: &Song, time: &DateTime<Local>) -> QueryResult<(
 pub fn scrobble(scope: &Scope, now_playing: &NowPlaying, client_id: &str) -> QueryResult<Reply> {
     let mut ids = Vec::new();
     for value in scope.params.all("id") {
-        let Ok(text) = std::str::from_utf8(value) else { return Ok(Reply::Navidrome("a parameter that is not text")) };
+        let Ok(text) = std::str::from_utf8(value) else { return Ok(not_text("id")) };
         ids.push(text.to_string());
     }
     if ids.is_empty() {
@@ -329,7 +329,11 @@ pub fn report_playback(scope: &Scope, now_playing: &NowPlaying, client_id: &str)
         Ok(None) => 1.0,
         Ok(Some(text)) => match parse_float(text) {
             Ok(value) => value.unwrap_or(1.0),
-            Err(()) => return Ok(Reply::Navidrome("a playback rate written as Go alone reads it")),
+            // (without Navidrome: as what is not a number)
+            Err(()) => match scope.leave_if(true, "a playback rate written as Go alone reads it") {
+                Some(left) => return Ok(left),
+                None => 1.0,
+            },
         },
         Err(reply) => return Ok(reply),
     };

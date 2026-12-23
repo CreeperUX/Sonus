@@ -54,6 +54,8 @@ pub struct Players {
     cookie_path: String,
     /// `Subsonic.DefaultReportRealPath`: a new player's setting.
     default_report_real_path: bool,
+    /// There is no Navidrome: what it would not register is registered all the same, as well as it can be.
+    alone: bool,
     /// When each player was last written here (`utils.Limiter`).
     written: Mutex<HashMap<String, Instant>>,
 }
@@ -121,9 +123,9 @@ fn cookie_name(user_name: &[u8]) -> String {
 }
 
 impl Players {
-    pub fn new(db: Arc<Db>, base_path: &str, default_report_real_path: bool) -> Players {
+    pub fn new(db: Arc<Db>, base_path: &str, default_report_real_path: bool, alone: bool) -> Players {
         let cookie_path = if base_path.is_empty() { "/".to_string() } else { base_path.to_string() };
-        Players { db, cookie_path, default_report_real_path, written: Mutex::new(HashMap::new()) }
+        Players { db, cookie_path, default_report_real_path, alone, written: Mutex::new(HashMap::new()) }
     }
 
     /// Whether this player is due to be written (`limiter.Do`): at most once a minute, the first time at once.
@@ -141,12 +143,19 @@ impl Players {
 
     /// `players.Register`: the request's player, written when due. None: Navidrome would register none (a client or
     /// user agent that is not text, a transcoding that is not there, or the database failed); the request is then
-    /// Navidrome's to answer.
+    /// Navidrome's to answer. Without Navidrome: what is not text is made readable, a transcoding that is not there is none,
+    /// and only without the database there is no player.
     pub async fn register(&self, registration: Registration<'_>) -> Option<Player> {
-        let client = std::str::from_utf8(registration.client).ok()?.to_string();
-        let user_agent = match registration.headers.get(header::USER_AGENT) {
+        let client = match std::str::from_utf8(registration.client) {
+            Ok(client) => client.to_string(),
+            Err(_) if self.alone => String::from_utf8_lossy(registration.client).into_owned(),
+            Err(_) => return None,
+        };
+        let user_agent = match registration.headers.get(header::USER_AGENT).map(|value| (value.to_str(), value)) {
             None => String::new(),
-            Some(value) => useragent::canonical(value.to_str().ok()?),
+            Some((Ok(text), _)) => useragent::canonical(text),
+            Some((Err(_), value)) if self.alone => useragent::canonical(&String::from_utf8_lossy(value.as_bytes())),
+            Some((Err(_), _)) => return None,
         };
         // the client's address, as the gateway passes it to Navidrome (its realip middleware reads the same)
         let ip = registration.headers.get("x-real-ip").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
@@ -160,7 +169,7 @@ impl Players {
         let found = match found {
             Ok(found) => found,
             Err(e) => {
-                warn!(error = %e, "a player could not be read: Navidrome registers it");
+                warn!(error = %e, "a player could not be read");
                 return None;
             }
         };
@@ -192,13 +201,16 @@ impl Players {
             }
         }
         // a transcoding set must be there, or Navidrome registers no player at all
-        let transcoding = player.transcoding_id.clone().unwrap_or_default();
+        let mut transcoding = player.transcoding_id.clone().unwrap_or_default();
         if !transcoding.is_empty() {
             let id = transcoding.clone();
             let there = self.db.read(move |conn| conn.query_row("SELECT 1 FROM transcoding WHERE id = ?1", [&id], |_| Ok(())).optional()).await;
             if !matches!(there, Ok(Some(()))) {
-                debug!("a player's transcoding is not there: Navidrome's");
-                return None;
+                debug!("a player's transcoding is not there");
+                if !self.alone {
+                    return None;
+                }
+                transcoding.clear();
             }
         }
         let cookie = format!("{name}={}; Path={}; Max-Age={COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict", player.id, self.cookie_path);

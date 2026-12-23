@@ -15,16 +15,18 @@ use super::{NOT_FOUND, Reply, Scope, entities, search};
 
 const SIGNED_LINK: &str = "an artist with a picture, whose link Navidrome signs";
 const SYSTEM_TYPE: &str = "a song whose content type Go takes from the system";
+pub(super) const UNREADABLE_RULES: &str = "a smart playlist whose rules cannot be read: Navidrome's error";
 
 /// `search3`: nothing typed pages the whole library in the tables' own order (how Sonus clients read it); words go
 /// through FTS5, or LIKE for Chinese, Japanese and Korean text; a MusicBrainz id is looked up as one.
 pub fn search3(scope: &Scope) -> Result<Reply, QueryError> {
     let params = scope.params;
-    if params.names("musicFolderId") {
-        return Ok(Reply::Navidrome("musicFolderId, which Sonus clients do not send"));
+    if let Some(left) = scope.leave_if(params.names("musicFolderId"), "musicFolderId, which Sonus clients do not send") {
+        return Ok(left);
     }
-    if scope.options.legacy_search || scope.options.search_full_string {
-        return Ok(Reply::Navidrome("Search.Backend is legacy or Search.FullString is on: Navidrome's older search"));
+    let older = scope.options.legacy_search || scope.options.search_full_string;
+    if let Some(left) = scope.leave_if(older, "Search.Backend is legacy or Search.FullString is on: Navidrome's older search") {
+        return Ok(left);
     }
     // getSearchParams: no query is the query "" (two quotes), which lists everything
     let query = match string(params, "query") {
@@ -38,11 +40,11 @@ pub fn search3(scope: &Scope) -> Result<Reply, QueryError> {
     let artists = if artists.max == 0 { Vec::new() } else { catalog::search_artists(scope.conn, scope.viewer, scope.options, &plan, artists)? };
     let albums = if albums.max == 0 { Vec::new() } else { catalog::search_albums(scope.conn, scope.viewer, scope.options, &plan, albums)? };
     let songs = if songs.max == 0 { Vec::new() } else { catalog::search_songs(scope.conn, scope.viewer, scope.options, &plan, songs)? };
-    if !artists.iter().all(|a| entities::artist_is_answerable(a, &scope.context)) {
-        return Ok(Reply::Navidrome(SIGNED_LINK));
+    if let Some(left) = scope.leave_if(!artists.iter().all(|a| entities::artist_is_answerable(a, &scope.context)), SIGNED_LINK) {
+        return Ok(left);
     }
-    if !entities::songs_are_answerable(&songs) {
-        return Ok(Reply::Navidrome(SYSTEM_TYPE));
+    if let Some(left) = scope.leave_if(!entities::songs_are_answerable(&songs), SYSTEM_TYPE) {
+        return Ok(left);
     }
     let mut j = Json::new();
     j.key("searchResult3");
@@ -56,8 +58,8 @@ pub fn search3(scope: &Scope) -> Result<Reply, QueryError> {
 
 /// `getStarred2`: what the user starred, the latest first.
 pub fn get_starred2(scope: &Scope) -> Result<Reply, QueryError> {
-    if scope.params.names("musicFolderId") {
-        return Ok(Reply::Navidrome("musicFolderId, which Sonus clients do not send"));
+    if let Some(left) = scope.leave_if(scope.params.names("musicFolderId"), "musicFolderId, which Sonus clients do not send") {
+        return Ok(left);
     }
     let starred = || Cond::eq("starred", Value::Integer(1));
     let libraries = scope.viewer.music_folders();
@@ -85,11 +87,11 @@ pub fn get_starred2(scope: &Scope) -> Result<Reply, QueryError> {
         scope.options,
         &ListOptions { filter: Some(of_items), order_by: Some(order(Table::MediaFile)), max: 0, offset: 0 },
     )?;
-    if !artists.iter().all(|a| entities::artist_is_answerable(a, &scope.context)) {
-        return Ok(Reply::Navidrome(SIGNED_LINK));
+    if let Some(left) = scope.leave_if(!artists.iter().all(|a| entities::artist_is_answerable(a, &scope.context)), SIGNED_LINK) {
+        return Ok(left);
     }
-    if !entities::songs_are_answerable(&songs) {
-        return Ok(Reply::Navidrome(SYSTEM_TYPE));
+    if let Some(left) = scope.leave_if(!entities::songs_are_answerable(&songs), SYSTEM_TYPE) {
+        return Ok(left);
     }
     let mut j = Json::new();
     j.key("starred2");
@@ -106,8 +108,9 @@ pub fn get_starred2(scope: &Scope) -> Result<Reply, QueryError> {
 pub fn get_playlists(scope: &Scope) -> Result<Reply, QueryError> {
     let order = query::build_sort_order(Table::Playlist, "name", "", scope.options);
     let playlists = catalog::playlists(scope.conn, scope.viewer, scope.options, None, Some(&order))?;
-    if playlists.iter().any(|playlist| playlist.rules() == Rules::Unreadable) {
-        return Ok(Reply::Navidrome("a smart playlist whose rules cannot be read: Navidrome's error"));
+    // (without Navidrome one such playlist does not hide the others: it is shown with the songs it has)
+    if let Some(left) = scope.leave_if(playlists.iter().any(|playlist| playlist.rules() == Rules::Unreadable), UNREADABLE_RULES) {
+        return Ok(left);
     }
     let mut j = Json::new();
     j.key("playlists");
@@ -135,12 +138,12 @@ pub fn get_playlist(scope: &Scope) -> Result<Reply, QueryError> {
 pub fn playlist_answer(scope: &Scope, id: &str) -> Result<Reply, QueryError> {
     let found = catalog::playlists(scope.conn, scope.viewer, scope.options, Some(id), None)?;
     let Some(playlist) = found.first() else { return Ok(Reply::error(NOT_FOUND, "playlist not found")) };
-    if playlist.rules() == Rules::Unreadable {
-        return Ok(Reply::Navidrome("a smart playlist whose rules cannot be read: Navidrome's error"));
+    if let Some(left) = scope.leave_if(playlist.rules() == Rules::Unreadable, UNREADABLE_RULES) {
+        return Ok(left);
     }
     let songs = catalog::playlist_songs(scope.conn, scope.viewer, scope.options, id)?;
-    if !entities::songs_are_answerable(&songs) {
-        return Ok(Reply::Navidrome(SYSTEM_TYPE));
+    if let Some(left) = scope.leave_if(!entities::songs_are_answerable(&songs), SYSTEM_TYPE) {
+        return Ok(left);
     }
     let mut j = Json::new();
     j.key("playlist");
@@ -155,8 +158,8 @@ pub fn playlist_answer(scope: &Scope, id: &str) -> Result<Reply, QueryError> {
 /// `getPlayQueue`: the queue the user saved, with the song that was playing and where in it.
 pub fn get_play_queue(scope: &Scope) -> Result<Reply, QueryError> {
     let queue = catalog::play_queue(scope.conn, scope.viewer, scope.options)?.unwrap_or_default();
-    if !entities::songs_are_answerable(&queue.songs) {
-        return Ok(Reply::Navidrome(SYSTEM_TYPE));
+    if let Some(left) = scope.leave_if(!entities::songs_are_answerable(&queue.songs), SYSTEM_TYPE) {
+        return Ok(left);
     }
     let mut j = Json::new();
     j.key("playQueue");
