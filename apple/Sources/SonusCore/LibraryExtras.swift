@@ -291,16 +291,39 @@ struct StructuredLyrics: Decodable {
     /// back. Answers the songs there are now; nil: nothing was done, and the page is behind.
     @discardableResult public func remove(at index: Int, of shown: [Song], from list: LibraryPlaylist, store: MusicStore) async -> [Song]? {
         guard shown.indices.contains(index) else { return nil }
-        var rest = shown; rest.remove(at: index)
-        let done = await rewrite(list, from: shown, store: store) { api in
-            try await api.write(.updatePlaylist, [("playlistId", list.id), ("songIndexToRemove", String(index))])
+        let song = shown[index]
+        let rest = await perform(store) { api -> [Song] in
+            var songs = try await api.playlistSongs(list.id); try self.check(api)
+            // (What else changed since does not matter.)
+            guard songs.indices.contains(index), songs[index].id == song.id else { throw try await self.behind(list, api) }
+            try await api.write(.updatePlaylist, [("playlistId", list.id), ("songIndexToRemove", String(index))]); try self.check(api)
+            songs.remove(at: index)
+            try? await self.loadPlaylists(api)
+            return songs
         }
-        guard done else { return nil }
-        store.notices.say("已移除 1 首", action: "撤销") { [weak self, weak store] in
+        guard let rest else { return nil }
+        store.notices.say("已移除“\(song.title)”", action: "撤销") { [weak self, weak store] in
             guard let self, let store else { return }
-            Task { await self.rewrite(list, from: rest, to: shown, store: store) }
+            Task { await self.putBack(song, at: index, in: list, store: store) }
         }
         return rest
+    }
+    /// Undo: the song comes back to its place in the list as it is by now, whatever has changed since.
+    private func putBack(_ song: Song, at index: Int, in list: LibraryPlaylist, store: MusicStore) async {
+        await perform(store) { api in
+            var songs = try await api.playlistSongs(list.id); try self.check(api)
+            songs.insert(song, at: min(index, songs.count))
+            try await self.write(songs, to: list, api)
+        }
+    }
+    private func write(_ songs: [Song], to list: LibraryPlaylist, _ api: SubsonicAPI) async throws {
+        try await api.write(.createPlaylist, [("playlistId", list.id)] + songs.map { ("songId", $0.id) }); try check(api)
+        try? await loadPlaylists(api)
+    }
+    /// The page shows the list as it was: read again, and what to say of it.
+    private func behind(_ list: LibraryPlaylist, _ api: SubsonicAPI) async throws -> ConnectFailure {
+        try await loadPlaylists(api)
+        return ConnectFailure(code: "changed", message: "“\(list.name)”已经变了，请再试一次。")
     }
     /// Moves the song at `index` before the one at `target` (the count: to the end), as the list is on the screen.
     public func move(from index: Int, to target: Int, of shown: [Song], in list: LibraryPlaylist, store: MusicStore) async -> [Song]? {
@@ -308,25 +331,13 @@ struct StructuredLyrics: Decodable {
         var moved = shown
         let song = moved.remove(at: index)
         moved.insert(song, at: target > index ? target - 1 : target)
-        return await rewrite(list, from: shown, to: moved, store: store) ? moved : nil
-    }
-    @discardableResult private func rewrite(_ list: LibraryPlaylist, from shown: [Song], to songs: [Song], store: MusicStore) async -> Bool {
-        await rewrite(list, from: shown, store: store) { api in
-            try await api.write(.createPlaylist, [("playlistId", list.id)] + songs.map { ("songId", $0.id) })
-        }
-    }
-    /// Places are those of the list as it was shown: when it is another one by now, nothing is changed.
-    private func rewrite(_ list: LibraryPlaylist, from shown: [Song], store: MusicStore, by change: @escaping @MainActor (SubsonicAPI) async throws -> Void) async -> Bool {
-        let done: Void? = await perform(store) { api in
+        // Places are those of the list as it was shown: when it is another one by now, nothing is changed.
+        let done: Void? = await perform(store) { [moved] api in
             let now = try await api.playlistSongs(list.id); try self.check(api)
-            guard now.map(\.id) == shown.map(\.id) else {
-                try await self.loadPlaylists(api)
-                throw ConnectFailure(code: "changed", message: "“\(list.name)”刚在别处改过，请再试一次。")
-            }
-            try await change(api); try self.check(api)
-            try await self.loadPlaylists(api)
+            guard now.map(\.id) == shown.map(\.id) else { throw try await self.behind(list, api) }
+            try await self.write(moved, to: list, api)
         }
-        return done != nil
+        return done == nil ? nil : moved
     }
 
     @discardableResult public func deletePlaylist(_ id: String, store: MusicStore) async -> Bool {

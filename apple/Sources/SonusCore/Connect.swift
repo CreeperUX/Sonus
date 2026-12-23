@@ -40,6 +40,8 @@ private final class ConnectRedirectDelegate: NSObject, URLSessionTaskDelegate {
     private var backoff = 1
     private var generation: UInt = 0
     public private(set) var isAvailable = false
+    /// Another connection is this device now: only what the user does here takes it back, never the app by itself.
+    public private(set) var isReplaced = false
     private var explicitGoodbye = false
     private var model: ConnectModel
     private var volume = 1.0
@@ -77,6 +79,7 @@ private final class ConnectRedirectDelegate: NSObject, URLSessionTaskDelegate {
     public func start() {
         guard socket == nil, retry == nil else { return }
         guard let url else { onFailure(ConnectFailure(code: "invalid", message: "Connect 的地址无效。")); return }
+        isReplaced = false
         generation &+= 1
         let task = transport.webSocketTask(with: url)
         socket = task
@@ -101,17 +104,24 @@ private final class ConnectRedirectDelegate: NSObject, URLSessionTaskDelegate {
         receive(on: task)
     }
 
-    /// Tries now rather than when the time between tries is over; after another connection took this device's place, takes it back.
-    public func reconnect() {
-        guard !isAvailable else { return }
+    /// Tries now rather than when the time between tries is over. `byUser`: also when another connection took this device's
+    /// place, which that takes back.
+    public func reconnect(byUser: Bool = false) {
+        guard !isAvailable, byUser || !isReplaced else { return }
         retry?.cancel(); retry = nil; backoff = 1
         start()
     }
+    /// The computer slept: the connection may be dead without a word. A new one says how things are.
+    func renew() {
+        guard !isReplaced else { return }
+        if let socket { disconnected(socket) }
+        reconnect()
+    }
 
-    /// Waits for the connection: a command given while it is being made. False: it did not come.
+    /// Waits for the connection: a command of the user's, given while it is being made. False: it did not come.
     func ready(within seconds: Double = 3) async -> Bool {
         if isAvailable { return true }
-        reconnect()
+        reconnect(byUser: true)
         refs += 1; let id = refs
         return await withCheckedContinuation { continuation in
             waiting.append((id: id, resume: { continuation.resume(returning: $0) }))
@@ -261,6 +271,7 @@ private final class ConnectRedirectDelegate: NSObject, URLSessionTaskDelegate {
         let replaced = [4000, 4001].contains(task.closeCode.rawValue)
         task.cancel()
         if replaced {
+            isReplaced = true
             model.forget()
             backoff = 1
         } else {

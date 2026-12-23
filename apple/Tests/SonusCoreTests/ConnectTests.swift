@@ -205,9 +205,13 @@ private func welcome(_ rev: Int = 7) -> Object {
         try peer.replace(closeCode)
         try await until { availability.last == false && replaced }
         try await Task.sleep(for: .milliseconds(1250))
-        #expect(peer.connections.count == 2)
-        link.start()
+        // Neither the network's coming back nor the computer's waking takes the place back: only the user does.
+        link.reconnect(); link.renew()
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(peer.connections.count == 2 && link.isReplaced)
+        link.reconnect(byUser: true)
         try await until { peer.frames.count == 3 }
+        #expect(!link.isReplaced)
         #expect(peer.frames[2]["resume"] == nil)
     }
 

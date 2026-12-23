@@ -39,6 +39,7 @@ extension MusicStore {
     /// shuffling already (rule P5).
     public func play(_ songs: [Song], from context: PlaybackContext, at index: Int? = nil, shuffle: Bool = false) {
         guard api != nil, !songs.isEmpty else { return }
+        wishes += 1
         learn(songs)
         let ids = songs.map(\.id), start = index.flatMap { ids.indices.contains($0) ? ids[$0] : nil }
         let shuffle = shuffle && !playbackOrder.isShuffled
@@ -59,6 +60,19 @@ extension MusicStore {
             return args
         })
     }
+    /// The same for a list that has to be fetched first. When something else is to play before it is here, it does not.
+    public func play(from context: PlaybackContext, at index: Int? = nil, shuffle: Bool = false, empty: String = "这个歌单还是空的",
+                     fetch: @escaping @MainActor () async throws -> [Song]) {
+        wishes += 1
+        let wish = wishes
+        Task {
+            do {
+                let songs = try await fetch()
+                guard wish == wishes else { return }
+                if songs.isEmpty { notices.say(empty) } else { play(songs, from: context, at: index, shuffle: shuffle) }
+            } catch { if wish == wishes { notices.say(error) } }
+        }
+    }
     /// A song in a list, from the first copy of it on.
     public func play(_ song: Song, in songs: [Song]) {
         let album = song.albumId.flatMap { id in songs.allSatisfy { $0.albumId == id } ? id : nil }
@@ -70,16 +84,13 @@ extension MusicStore {
     /// and its genre at random.
     public func startRadio(from song: Song) {
         guard let api else { return }
-        Task {
-            do {
-                var others = try await api.similar(to: song.id).filter { $0.id != song.id }
-                if others.isEmpty {
-                    let genre = song.genre ?? ""
-                    others = songs.filter { $0.id != song.id && ($0.artistKey == song.artistKey || (!genre.isEmpty && $0.genre == genre)) }.shuffled()
-                }
-                guard !others.isEmpty else { notices.say("没有找到相似的歌曲。"); return }
-                play([song] + others.prefix(50), from: PlaybackContext(kind: "radio", id: song.id, label: "\(song.title) 电台"), at: 0)
-            } catch { notices.say(error) }
+        play(from: PlaybackContext(kind: "radio", id: song.id, label: "\(song.title) 电台"), at: 0, empty: "没有找到相似的歌曲。") { [self] in
+            var others = try await api.similar(to: song.id).filter { $0.id != song.id }
+            if others.isEmpty {
+                let genre = song.genre ?? ""
+                others = songs.filter { $0.id != song.id && ($0.artistKey == song.artistKey || (!genre.isEmpty && $0.genre == genre)) }.shuffled()
+            }
+            return others.isEmpty ? [] : [song] + others.prefix(50)
         }
     }
 
@@ -143,28 +154,44 @@ extension MusicStore {
         command("add", with: { ["ids": ids, "next": next] }, done: done)
     }
 
-    public func move(_ move: QueueMove) {
-        guard move.snapshot == queueEntries else { notices.say(Self.queueMoved, .warning); return }
+    public func move(_ move: QueueMove) { Task { await perform(move) } }
+    /// True: it was done.
+    @discardableResult private func perform(_ move: QueueMove) async -> Bool {
+        guard move.snapshot == queueEntries else { notices.say(Self.queueMoved, .warning); return false }
         guard link != nil else {
-            if queue.move(move) { refreshQueue(); save() }
-            return
+            guard queue.move(move) else { return false }
+            refreshQueue(); save(); return true
         }
-        Task {
-            // 播放位置的报告也会推进 rev。只对未变的完整快照、且确实收到更高版本时重发；不能把一次过期拖拽套用到另一份顺序。
-            var sent = -1
-            for _ in 0..<3 {
-                guard move.snapshot == queueEntries, let rev = state?.revision, rev > sent else { break }
-                sent = rev
-                do { try await ask("move") { move.arguments.merging(["rev": rev]) { _, new in new } }; return }
-                catch let failure as ConnectFailure where failure.code == "stale" { continue }
-                catch { notices.say(error); return }
-            }
-            notices.say(Self.queueMoved, .warning)
+        // 播放位置的报告也会推进 rev。只对未变的完整快照、且确实收到更高版本时重发；不能把一次过期拖拽套用到另一份顺序。
+        var sent = -1
+        for _ in 0..<3 {
+            guard move.snapshot == queueEntries, let rev = state?.revision, rev > sent else { break }
+            sent = rev
+            do { try await ask("move") { move.arguments.merging(["rev": rev]) { _, new in new } }; return true }
+            catch let failure as ConnectFailure where failure.code == "stale" { continue }
+            catch { notices.say(error); return false }
         }
+        notices.say(Self.queueMoved, .warning)
+        return false
+    }
+    /// One place up or down in its own part of the queue. Answers the key the song has there (a song of the list gets a new
+    /// one with each place); nil: it was not moved.
+    public func shift(_ key: String, by step: Int) async -> String? {
+        let snapshot = queueEntries
+        guard let entry = snapshot.first(where: { $0.id == key }) else { return nil }
+        let part = snapshot.filter { $0.manual == entry.manual }
+        guard let i = part.firstIndex(of: entry), part.indices.contains(i + step) else { return nil }
+        let before = step < 0 ? i + step : i + step + 1
+        guard let move = QueueMove(snapshot: snapshot, keys: [key], before: part.indices.contains(before) ? part[before].id : nil, manual: entry.manual),
+              await perform(move) else { return nil }
+        for _ in 0..<40 where queueEntries == snapshot { try? await Task.sleep(for: .milliseconds(25)) } // (its new order is on the way)
+        let now = queueEntries.filter { $0.manual == entry.manual }
+        return now.indices.contains(i + step) && now[i + step].trackID == entry.trackID ? now[i + step].id : nil
     }
     private static let queueMoved = "队列已变化，请重新拖动。"
 
     public func jump(to entry: PlaybackQueueEntry) {
+        wishes += 1
         if link != nil { command("jump", with: { ["entry": entry.id] }); return }
         if queue.jump(entry.id) != nil { failures = 0; localLoad() }
     }
@@ -200,7 +227,8 @@ extension MusicStore {
     public func resume() {
         if current == nil && !queueEntries.contains(where: \.manual) { playSomething(); return }
         failures = 0
-        if link != nil && !isOnItsOwn {
+        // (On its own with a song that is over and nothing loaded ahead, there is nothing here that could go on.)
+        if link != nil && (!isOnItsOwn || ended != nil) {
             Task {
                 do {
                     try await ask("play")
@@ -238,8 +266,7 @@ extension MusicStore {
             if let ms = ConnectMessage.milliseconds(p) { command("seek", with: { ["positionMs": ms] }) }
             return
         }
-        listen()
-        streams.seek(p); position = p; save()
+        move(to: p); save()
     }
 
     // MARK: Devices

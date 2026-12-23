@@ -1,4 +1,5 @@
 #if os(macOS)
+import AVFoundation
 import Foundation
 import Testing
 @testable import SonusCore
@@ -30,8 +31,8 @@ extension DemoPlaybackTests {
             try await Task.sleep(for: .milliseconds(50))
         }
     }
-    private func player(_ id: String, _ api: SubsonicAPI) async throws -> MusicStore {
-        let output = AudioOutput(); output.volume = 0
+    private func player(_ id: String, _ api: SubsonicAPI, sound: AVQueuePlayer? = nil) async throws -> MusicStore {
+        let output = AudioOutput(player: sound); output.volume = 0
         let store = MusicStore(deviceID: id, name: id, output: output)
         try await store.load { api }
         return store
@@ -151,6 +152,126 @@ extension DemoPlaybackTests {
         a.clearQueue(manual: false); try await until("清除列表剩下的") { a.queueEntries.allSatisfy(\.manual) }
         let log: Log = try await ask(api, "log")
         #expect(log.scrobbles.allSatisfy { !$0.submission }) // the server counts
+    }
+
+    /// The session's clock goes on while the player waits for data; told where it is afterwards, nobody takes that for a jump.
+    @Test func aWaitForDataIsNoJump() async throws {
+        let (server, api) = try await demo(connect: true); defer { server.terminate() }
+        let sound = AVQueuePlayer(), a = try await player("waiting_mac", api, sound: sound); defer { a.close() }
+        try await until("连上") { a.connected }
+        let song = try #require(a.songs.first { $0.duration > 100 })
+        a.play([song], from: .library, at: 0); try await until("出声") { a.output.isAudible }
+        a.seek(60); try await until("跳到 60 秒") { a.output.isAudible && a.output.position > 60 && a.lastAudible == true && a.waitingSince == nil }
+        sound.pause() // (what a player that ran out of data looks like from here: it is to sound and does not)
+        try await until("在等") { a.waitingSince != nil }
+        try await Task.sleep(for: .seconds(4))
+        #expect(a.playing && a.state?.playing == true)
+        let at = a.output.position, rev = a.state?.revision ?? 0
+        sound.play()
+        try await until("会话知道它停过") { (a.state?.revision ?? 0) > rev && a.waitingSince == nil && abs((a.state?.position ?? 0) - at) < 1.5 }
+        a.enqueue(a.songs[5]); try await until("别的变化") { a.queueEntries.first?.manual == true }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(a.output.isAudible && a.output.position < at + 3)
+    }
+
+    /// The system stopped the player (its output went), the computer goes to sleep, the chosen output is gone.
+    @Test func whatTheComputerStopsIsNotSaidToPlay() async throws {
+        let (server, api) = try await demo(connect: true); defer { server.terminate() }
+        let sound = AVQueuePlayer(), a = try await player("system_mac", api, sound: sound); defer { a.close() }
+        a.playerIsPaused = { sound.timeControlStatus == .paused }
+        try await until("连上") { a.connected }
+        a.play(Array(a.songs.prefix(2)), from: .library, at: 0)
+        try await until("出声") { a.output.isAudible && a.soundedSource == a.output.source }
+        sound.pause()
+        try await until("说成暂停") { !a.playing && a.state?.playing == false && !a.output.wantsPlayback }
+        a.toggle(); try await until("接着放") { a.output.isAudible && a.playing && a.state?.playing == true }
+
+        a.systemWillSleep(); #expect(!a.playing && !a.output.wantsPlayback)
+        try await until("会话也暂停") { a.state?.playing == false }
+        a.systemDidWake(); #expect(!a.connected) // a new connection says how things are
+        try await until("重新连上") { a.connected }
+        #expect(!a.playing && !a.output.isAudible)
+        a.toggle(); try await until("人按了才放") { a.output.isAudible && a.state?.playing == true }
+
+        a.outputLost("耳机"); #expect(!a.playing && a.trouble?.gone == true && !a.output.wantsPlayback)
+        #expect(a.notices.shown.contains { $0.action == "重试" && $0.text.contains("耳机") })
+        try await until("会话停下") { a.state?.playing == false && a.trouble?.told == true }
+        a.toggle(); try await until("再试一次") { a.output.isAudible && a.trouble == nil && a.playing }
+    }
+
+    @Test func aPauseGivenElsewhereWhileItWentOnByItselfHolds() async throws {
+        let (server, api) = try await demo(connect: true); defer { server.terminate() }
+        let a = try await player("went_on_mac", api), phone = try await player("pausing_phone", api)
+        defer { a.close(); phone.close() }
+        try await until("两端上线") { a.connected && phone.connected && phone.devices.count == 2 }
+        let songs = Array(a.songs.prefix(3)); a.play(songs, from: .library, at: 0)
+        try await until("出声") { a.output.isAudible }
+        a.seek(songs[0].duration - 5)
+        try await until("下一首已备好") { a.output.isAudible && a.streams.following?.id == songs[1].id }
+        try await hook(api, "connect2/drop?device=went_on_mac&hold=5500")
+        try await until("自己接着放下一首") { !a.connected && a.current?.id == songs[1].id && a.output.isAudible }
+        phone.pause(); try await until("手机上暂停") { phone.state?.playing == false }
+        try await patiently("回来后停下") { a.connected && a.unsaid.isEmpty && a.state?.trackID == songs[1].id && a.state?.playing == false }
+        try await until("不出声") { !a.playing && !a.output.wantsPlayback && !a.output.isAudible }
+        #expect(a.current?.id == songs[1].id && phone.state?.playing == false)
+        phone.resume(); try await until("手机上接着放") { a.output.isAudible && a.playing && a.current?.id == songs[1].id }
+    }
+
+    /// Nothing was loaded ahead when the last song ended: play cannot do anything before the connection is back, and says so.
+    @Test func nothingToGoOnWithWhileTheConnectionIsDown() async throws {
+        let (server, api) = try await demo(connect: true); defer { server.terminate() }
+        let a = try await player("over_mac", api); defer { a.close() }
+        try await until("连上") { a.connected }
+        let song = a.songs[0]; a.play([song], from: .library, at: 0); try await until("出声") { a.output.isAudible }
+        a.seek(song.duration - 4); try await until("快到结尾") { a.output.isAudible && a.output.position > song.duration - 4.5 }
+        try await hook(api, "connect2/drop?device=over_mac&hold=14000")
+        try await until("放完了") { !a.connected && a.ended != nil && !a.playing }
+        a.toggle(); try await until("说连不上") { a.notices.shown.contains { $0.text == ConnectFailure.offline.message } }
+        #expect(!a.playing && !a.output.isAudible)
+    }
+
+    /// Only the WebSocket is down: said at once, and told to the session when it is back.
+    @Test func aSongThatCannotPlayWhileTheConnectionIsDown() async throws {
+        let (server, api) = try await demo(connect: true); defer { server.terminate() }
+        let a = try await player("unheard_mac", SubsonicAPI(login: api.login) { request in
+            if request.url?.path.contains("ping") == true { try await Task.sleep(for: .milliseconds(700)) } // (time to cut the line)
+            return try await URLSession.shared.data(for: request)
+        }); defer { a.close() }
+        try await until("连上") { a.connected }
+        let missing = try #require(a.songs.first { $0.id == "t57" }), other = try #require(a.songs.first { $0.id == "t0" })
+        a.play([missing, other], from: .library, at: 0)
+        try await until("载入") { a.streams.key != nil }
+        try await hook(api, "connect2/drop?device=unheard_mac&hold=5000")
+        try await until("说了，可以重试") { !a.connected && a.trouble != nil && a.notices.shown.contains { $0.action == "重试" && $0.text.contains(missing.title) } }
+        try await patiently("回来后跳过") { a.connected && a.current?.id == other.id && a.output.isAudible && a.unsaid.isEmpty }
+    }
+
+    @Test func onlyTheLastWishToPlayCounts() async throws {
+        let (server, api) = try await demo(connect: false); defer { server.terminate() }
+        let a = try await player("wishes_mac", api); defer { a.close() }
+        let songs = Array(a.songs.prefix(3))
+        a.play(from: .liked) { try await Task.sleep(for: .milliseconds(400)); return [songs[0]] }
+        a.play([songs[1]], from: .library); a.enqueue(songs[2]) // (what is queued is no other wish)
+        try await Task.sleep(for: .milliseconds(900))
+        #expect(a.current?.id == songs[1].id && a.queueEntries.map(\.trackID) == [songs[2].id])
+        a.play(from: .liked) { [songs[0]] }; try await until("取来就放") { a.current?.id == songs[0].id && a.isCurrent(.liked) }
+        a.play(from: .library) { [] }; try await until("空的") { a.notices.shown.contains { $0.text == "这个歌单还是空的" } }
+        #expect(a.current?.id == songs[0].id)
+    }
+
+    /// A song of the list has another key at each place: the one it has now is what the next step needs.
+    @Test(arguments: [true, false]) func aSongIsMovedStepAfterStep(connect: Bool) async throws {
+        let (server, api) = try await demo(connect: connect); defer { server.terminate() }
+        let a = try await player("steps_mac", api); defer { a.close() }
+        try await until("就绪") { a.connected == connect }
+        a.play(Array(a.songs.prefix(5)), from: .library, at: 0); try await until("队列") { a.queueEntries.count == 4 }
+        let first = a.queueEntries[0]
+        let second = try #require(await a.shift(first.id, by: 1))
+        let third = try #require(await a.shift(second, by: 1))
+        #expect(a.queueEntries[2].id == third && a.queueEntries[2].trackID == first.trackID)
+        let back = try #require(await a.shift(third, by: -1)); #expect(a.queueEntries[1].id == back)
+        let top = await a.shift(a.queueEntries[0].id, by: -1), gone = await a.shift("c99:x", by: 1)
+        #expect(top == nil && gone == nil && a.notices.shown.isEmpty)
     }
 
     @Test func nothingLoadedPlaysTheLikedSongs() async throws {

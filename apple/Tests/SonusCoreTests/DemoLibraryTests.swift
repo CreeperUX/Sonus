@@ -28,9 +28,18 @@ extension DemoPlaybackTests {
         store.notices.act(try #require(store.notices.shown.last { $0.action == "撤销" }).id)
         try await until("移除后撤销") { extras.playlists.first { $0.id == list.id }?.songCount == 3 }
         #expect(try await other.playlistSongs(list.id).map(\.id) == moved.map(\.id))
+        // Two taken out one after the other both come back, whatever else changed meanwhile.
+        let once = try #require(await extras.remove(at: 1, of: moved, from: list, store: store))
+        #expect(await extras.remove(at: 0, of: once, from: list, store: store)?.map(\.id) == [track.id])
+        let undos = store.notices.shown.filter { $0.action == "撤销" }.map(\.id); #expect(undos.count == 2)
+        let late = try #require(store.songs.first { song in !moved.contains { $0.id == song.id } })
+        try await other.write(.updatePlaylist, [("playlistId", list.id), ("songIdToAdd", late.id)])
+        for undo in undos.reversed() { store.notices.act(undo) }
+        try await until("两次都撤销") { extras.playlists.first { $0.id == list.id }?.songCount == 4 }
+        #expect(try await other.playlistSongs(list.id).map(\.id) == moved.map(\.id) + [late.id])
         await extras.remove(at: 1, of: moved, from: list, store: store); await extras.remove(at: 0, of: [moved[0], moved[2]], from: list, store: store)
         await extras.renamePlaylist(list.id, name: "更新后的歌单", store: store)
-        #expect(try await other.playlistSongs(list.id).count == 1)
+        #expect(try await other.playlistSongs(list.id).map(\.id) == [track.id, late.id])
         #expect(try await other.playlists().first { $0.id == list.id }?.name == "更新后的歌单")
         await extras.deletePlaylist(list.id, store: store)
         #expect(extras.smartPlaylistPage(store: store)?.absoluteString == api.login.server + "/#/smart/new")

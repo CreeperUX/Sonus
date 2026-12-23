@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import Foundation
 
@@ -86,7 +87,9 @@ import Foundation
     /// The connection is new: what is true now, the session or this device, is not settled.
     var isRejoining = false
     /// What ended here while the connection was down, to be said when it is back.
-    var unsaid: [(trackID: String, position: Double, play: Int?)] = []
+    var unsaid: [Unsaid] = []
+    /// Somebody paused the session while this device had gone on by itself: that holds for the song it is at by now.
+    var pausedMeanwhile = false
     /// The number of the play that was last said to have ended then.
     var toldEnd: Int?
     /// The key of the song this device went on to by itself while the connection was down.
@@ -100,8 +103,15 @@ import Foundation
     var loads = 0
     /// How much of the song had been heard (ms) when it was tried once more after the network had been away.
     var retriedAfter: Double?
+    /// It is to sound and does not: while it loads, after a seek, or for want of data.
     var waitingSince: TimeInterval?, askedAt = -TimeInterval.infinity
-    var stalledSince: TimeInterval?
+    /// A seek is under way in the player.
+    var isSeeking = false
+    /// What sounded last, and for how many looks the system's player has stood still on it by itself.
+    var soundedSource: Int?, stillLooks = 0
+    var playerIsPaused: () -> Bool = { false }
+    /// Another number for each wish to play something: a list that is still fetched for an earlier one is not played.
+    var wishes = 0
     var lastReport = Date.distantPast
     var lastAudible: Bool?
     var announced = false
@@ -123,7 +133,9 @@ import Foundation
         let defaults = UserDefaults.standard, key = "SonusConnectDeviceID"
         let id = defaults.string(forKey: key) ?? UUID().uuidString
         defaults.set(id, forKey: key)
-        self.init(deviceID: id, name: DeviceName.here(), output: AudioOutput(), defaults: defaults)
+        let player = AVQueuePlayer()
+        self.init(deviceID: id, name: DeviceName.here(), output: AudioOutput(player: player), defaults: defaults)
+        playerIsPaused = { [weak player] in player?.timeControlStatus == .paused }
         network = PlaybackNetwork { [weak self] value in
             Task { @MainActor in
                 guard let self else { return }
@@ -145,10 +157,11 @@ import Foundation
         streams.configure(quality, metered: metered, downshift: 0)
         streams.onBadge = { [weak self] value in self?.qualityBadge = value }
         output.onStall = { [weak self] in
-            guard let self, self.stalledSince == nil else { return }; self.stalledSince = ProcessInfo.processInfo.systemUptime
+            guard let self, self.waitingSince == nil, self.streams.wantsPlayback else { return }
+            self.waitingSince = ProcessInfo.processInfo.systemUptime
         }
         output.onReady = { [weak self] in self?.reportLoaded() }
-        output.onSeek = { [weak self] in self?.report("position") }
+        output.onSeek = { [weak self] in self?.isSeeking = false; self?.report("position") }
         output.onFinish = { [weak self] ended in self?.finished(ended) }
     }
 
@@ -260,7 +273,7 @@ import Foundation
         client.start()
     }
     /// Pressed on the words that say it is lost (rule W2).
-    public func reconnect() { link?.reconnect() }
+    public func reconnect() { link?.reconnect(byUser: true) }
 
     func updateDeviceLabel() {
         guard let state, let id = state.activeDevice else { activeDeviceName = nil; return }

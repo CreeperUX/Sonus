@@ -90,12 +90,12 @@ struct LibraryExtrasTests {
         // The very copy that was picked goes, and comes back.
         #expect(await extras.remove(at: 1, of: songs, from: list, store: store)?.map(\.id) == ["t+1"])
         #expect(await extras.move(from: 0, to: 1, of: songs, in: list, store: store) == nil) // where it is
-        #expect(await extras.remove(at: 0, of: Array(songs.prefix(1)), from: list, store: store) == nil) // the page is behind
+        #expect(await extras.remove(at: 0, of: [Song(id: "gone", title: "x")], from: list, store: store) == nil) // the page is behind
         #expect(await extras.deletePlaylist("p", store: store))
         #expect(await fixture.writes == [["unstar", "id=t+1"], ["star", "id=t+1"], ["createPlaylist", "name=新 + & 曲"],
             ["updatePlaylist", "playlistId=p", "songIdToAdd=t+1"], ["updatePlaylist", "playlistId=p", "name=New" + String(repeating: "长", count: 77)],
             ["updatePlaylist", "playlistId=p", "songIndexToRemove=1"], ["deletePlaylist", "id=p"]])
-        #expect(store.notices.shown.contains { $0.text == "“Mix”刚在别处改过，请再试一次。" && $0.kind == .failure })
+        #expect(store.notices.shown.contains { $0.text == "“Mix”已经变了，请再试一次。" && $0.kind == .failure })
     }
 
     @Test(arguments: [true, false]) func legacyLyricsAndPlainServerWrites(advertisesLyrics: Bool) async throws {

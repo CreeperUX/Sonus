@@ -46,10 +46,23 @@ import Testing
         notices.say(ConnectFailure.offline); #expect(notices.shown.last?.text == "正在重新连接服务器，稍后再试。")
         notices.clear(); #expect(notices.shown.isEmpty)
     }
-    @Test func itGoesByItself() async {
+    @Test func eachUndoIsItsOwn() {
+        let notices = Notices(sleep: { _ in try? await Task.sleep(for: .seconds(60)) })
+        var back: [Int] = []
+        notices.say("已移除“同名”", action: "撤销") { back.append(1) }
+        notices.say("已移除“同名”", action: "撤销") { back.append(2) }
+        #expect(notices.shown.count == 2)
+        for id in notices.shown.map(\.id) { notices.act(id) }
+        #expect(back == [1, 2])
+        notices.say("停在这里", .failure, action: "重试") {}; notices.say("停在这里", .failure, action: "重试") {}
+        #expect(notices.shown.count == 1) // trying again is the same whichever is pressed
+        notices.clear()
+    }
+    @Test func itGoesByItself() async throws {
         let notices = Notices(sleep: { _ in })
         notices.say("好了")
-        for _ in 0..<20 { await Task.yield() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !notices.shown.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
         #expect(notices.shown.isEmpty)
     }
 }

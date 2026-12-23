@@ -23,10 +23,11 @@ public struct Notice: Identifiable {
 
     init(sleep: @escaping (Double) async -> Void = { try? await Task.sleep(for: .seconds($0)) }) { self.sleep = sleep }
 
-    /// The same words again take the place of the ones on show. Answers a number to take it back with.
+    /// The same words again take the place of the ones on show, but not of ones with a button of their own: each 撤销 puts
+    /// something else back. (重试 does the same as before.) Answers a number to take it back with.
     @discardableResult public func say(_ text: String, _ kind: Notice.Kind = .plain, action: String? = nil,
                                        perform: (() -> Void)? = nil) -> Int {
-        for same in shown where same.text == text { dismiss(same.id) }
+        for same in shown where same.text == text && same.action == action && (action == nil || kind == .failure) { dismiss(same.id) }
         sequence += 1
         let id = sequence, stays = kind == .failure && action != nil
         let notice = Notice(id: id, kind: kind, text: text, action: action, duration: stays ? nil : action == nil ? 5 : 12)
