@@ -3,10 +3,10 @@
 # 用法：sh apple/tools/capture-pages.sh 新输出目录（先用 build-app.sh debug 构建；--visual-check 只在 debug 版里有）
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-out=$1
+mkdir -p "$1"
+out=$(CDPATH= cd -- "$1" && pwd)
 port=${SONUS_DEMO_PORT:-4561}
-app="$root/.build/debug-app/Sonus.app/Contents/MacOS/SonusMac"
-mkdir -p "$out"
+app="$root/.build/debug-app/Sonus.app"
 SONUS_DEMO_CONNECT=2 node "$root/../tools/demo-server/demo-server.mjs" "$port" > /dev/null &
 server=$!
 trap 'kill "$server" 2>/dev/null || true' EXIT
@@ -14,9 +14,20 @@ sleep 2
 # 名字 页面 主题 宽 其他参数
 while read -r name page theme width more; do
     [ -n "$name" ] || continue
+    # 用 open 启动，窗口才会像平常那样打开。每张最多等 30 秒。
     # shellcheck disable=SC2086
-    SONUS_DEMO_PORT=$port SONUS_CAPTURE_WIDTH=$width SONUS_CAPTURE_HEIGHT=900 SONUS_CAPTURE_PNG="$out/$name.png" \
-        "$app" --visual-check --sonus-page "$page" -SonusTheme "$theme" $more < /dev/null || printf '没有拍到 %s\n' "$name"
+    open -n "$app" --env "SONUS_DEMO_PORT=$port" --env "SONUS_CAPTURE_WIDTH=$width" --env SONUS_CAPTURE_HEIGHT=900 \
+        --env "SONUS_CAPTURE_PNG=$out/$name.png" --stderr "$out/$name.txt" \
+        --args --visual-check --sonus-page "$page" -SonusTheme "$theme" $more < /dev/null || true
+    left=60
+    while [ "$left" -gt 0 ] && [ ! -s "$out/$name.png" ]; do sleep 0.5; left=$((left - 1)); done
+    if [ -s "$out/$name.png" ]; then rm -f "$out/$name.txt"
+    else
+        printf '没有拍到 %s\n' "$name"
+        # 在 CI 里留下整个屏幕，好知道它停在哪里。
+        [ -z "${CI:-}" ] || screencapture -x "$out/$name-screen.png" || true
+    fi
+    pkill -f -- "--visual-check --sonus-page" 2>/dev/null || true
 done <<'PAGES'
 home-dark home dark 1440 --play
 home-light home light 1440 --play

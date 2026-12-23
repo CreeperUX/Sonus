@@ -23,7 +23,7 @@ jobs:
       - name: 用演示数据给几个页面各拍一张
         if: ${{ !cancelled() }}
         continue-on-error: true
-        timeout-minutes: 6
+        timeout-minutes: 8
         run: sh apple/build-app.sh debug && sh apple/tools/capture-pages.sh "$RUNNER_TEMP/pages"
       - name: 存下这些图
         if: ${{ !cancelled() }}
