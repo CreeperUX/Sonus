@@ -686,5 +686,8 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 button.cm-where { border: 0; background: none; font: inherit; font-size: var(--cx-fs-sm); cursor: pointer; text-align: start; }
 button.cm-where:focus-visible { outline: 2px solid var(--cx-focus); outline-offset: -2px; }
 .cm-dev-row > .ui-device[aria-disabled="true"] { color: var(--cx-quiet); cursor: default; }
+button.cm-bar-where { width: 100%; box-sizing: border-box; }
+/* without its separator (under 1100) the library keeps the gap to the page */
+.cm .ui-ws-start:not([hidden], [data-floating]) + .ui-ws-sep[hidden] + .ui-ws-main { margin-inline-start: 8px; }
 .cm-dev-help { margin: 0; padding: 8px 10px 0; border-top: 1px solid var(--cx-line); color: var(--cx-muted); font-size: var(--cx-fs-sm); }
 .cm-start-out { display: flex; margin: 12px auto 0; }

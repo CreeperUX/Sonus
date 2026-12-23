@@ -94,14 +94,14 @@ export function mountPanel(slot, ctx) {
   // press. With a finger one tap plays it (rule P1).
   const entryMenu = tr => [{ id: 'now', label: t.playNow, icon: 'play' }, { id: 'unqueue', label: t.removeQueue, icon: 'close' }, { separator: true }, ...ctx.trackMenu([tr._trackId]).filter(i => i.id !== 'queue')];
   const onEntryMenu = (item, tr) => (item.id === 'now' ? playEntry(ctx.queue.find(q => q.id === tr.id)) : item.id === 'unqueue' ? ctx.run(ctx.adapter.queueRemove([tr.id])) : ctx.onTrackMenu(item, [tr._trackId]));
-  let touch = false, pressed = null; // pressed: the song whose menu this press opened
+  let touch = false, pressed = false, menuSong = null; // pressed: this press opened a menu, that of menuSong
   ql.list.update({ menu: entryMenu, onMenu: e => onEntryMenu(e.item, e.track) });
-  ql.list.root.addEventListener('pointerdown', e => { touch = e.pointerType === 'touch'; pressed = null; }, true);
+  ql.list.root.addEventListener('pointerdown', e => { touch = e.pointerType === 'touch'; pressed = false; }, true);
   const rowMenu = UI.createContextMenu(ql.list.root, {
-    items: e => { pressed = e.type === 'keydown' ? null : e.target.closest?.('.ui-tr')?._row ?? null; return pressed ? entryMenu(pressed) : []; },
-    onSelect: e => onEntryMenu(e.item, pressed),
+    items: e => { const row = e.type === 'keydown' ? null : e.target.closest?.('.ui-tr')?._row; if (!row) return []; pressed = true; menuSong = row; return entryMenu(row); },
+    onSelect: e => onEntryMenu(e.item, menuSong),
   }, ctx.S);
-  ql.list.table.update({ onRowClick: e => { if (touch && ctx.pressedOverMenu) rowMenu.close(); else if (touch && !pressed) playEntry(ctx.queue.find(q => q.id === e.key)); } });
+  ql.list.table.update({ onRowClick: e => { if (ctx.pressedOverMenu) rowMenu.close(); else if (touch && !pressed) playEntry(ctx.queue.find(q => q.id === e.key)); } });
   /** Clearing asks nothing; what was queued by hand can be taken back (rule W6). */
   async function clear(section) {
     const ids = ctx.queue.filter(q => q.section === section).map(q => q.trackId);

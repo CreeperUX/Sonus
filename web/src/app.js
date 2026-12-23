@@ -316,7 +316,7 @@ async function start() {
   ctx.S = UI.createServices({ root, locale: prefs.locale });
   ctx.S.i18n.add(prefs.locale, T.kit); // the kit's own words where the specification has others (rules W1, W3)
   // whether a press began while a menu was open: it closes the menu, and is nothing else (views/common.js)
-  window.addEventListener('pointerdown', () => { ctx.pressedOverMenu = ctx.S.overlays.stack.length > 0; }, true);
+  window.addEventListener('pointerdown', () => { ctx.pressedOverMenu = ctx.S.overlays.stack.some(l => l.kind !== 'toast' && l.kind !== 'tooltip'); }, true);
   const t = ctx.t;
 
   const askSignOut = ctx.askSignOut = () => UI.confirm({ title: t.set.signOutTitle, message: t.set.signOutMessage, confirmLabel: t.set.signOut }, ctx.S); // (rule W6)
@@ -346,7 +346,7 @@ async function start() {
     const mainMin = wide ? 420 : Math.max(420, w - 340);
     if (size === was) { ws.update({ mainMin }); return; }
     ws.update({ mainMin,
-      start: { ...START, width: size === 'covers' ? 72 : prefs.startWidth, open: wide ? prefs.startOpen : true, resizable: wide },
+      start: { ...START, width: size === 'covers' ? 72 : wide ? prefs.startWidth : Math.min(prefs.startWidth, 300), open: wide ? prefs.startOpen : true, resizable: wide },
       end: { ...END, width: prefs.endWidth, open: wide ? prefs.endOpen : true } });
     ctx.emit('layout', { ...ws.layout, reason: 'mode' });
   }

@@ -252,3 +252,9 @@ export class PlayQueue {
     return this;
   }
 }
+
+/** A key for every row of a list that may hold a song twice: the song's id, and for its further copies `id#2`, `id#3` … */
+export function rowKeys(ids) {
+  const seen = new Map();
+  return ids.map(id => { const n = (seen.get(id) ?? 0) + 1; seen.set(id, n); return n === 1 ? id : `${id}#${n}`; });
+}

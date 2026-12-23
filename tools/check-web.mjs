@@ -558,6 +558,8 @@ for (const [engine, launch] of engines) {
       const rows = page.locator('.cm-view[data-view="playlist"] .ui-tracklist .ui-tr:not(.ui-tr-head)');
       await until(async () => (await rows.count()) === 6, 'six rows');
       await page.getByRole('button', { name: '编辑歌单' }).click();
+      const old = page.locator('.ui-toast').filter({ hasText: '已移除' }).getByRole('button', { name: '关闭' });
+      while (await old.count()) { await old.first().click(); await sleep(300); } // (those of the checks before)
       const remove = async at => { await rows.nth(at).click({ button: 'right' }); await page.getByRole('menuitem', { name: '从歌单中移除' }).click(); };
       await rows.nth(0).click(); await remove(0); // the first of the two copies
       await until(async () => await entries() === [b, a, c, d, e5].join(), 'the first copy went');
@@ -572,6 +574,10 @@ for (const [engine, launch] of engines) {
       await undo.last().click();
       await until(async () => (await entries()).split(',').length === 6, `both are back (${offered} offered): ${[a, b, c, d, e5]} | ${await entries()}`);
       assert((await entries()).split(',').filter(x => x === a).length === 2, await entries());
+      // two moves, the second before the first is answered: each moves the song it was asked for
+      const was = (await entries()).split(','), first = was[0], second = was[1];
+      await app(id => Promise.all([__app.adapter.playlistMove(id, [0], null), __app.adapter.playlistMove(id, [1], null)]), id);
+      assert(await entries() === [...was.slice(2), first, second].join(), `moved: ${was} → ${await entries()}`);
       // changed on another device: nothing is done to it, and it is shown
       await api('updatePlaylist', { playlistId: id, songIdToAdd: b });
       const all = await entries();
@@ -832,8 +838,11 @@ for (const [engine, launch] of engines) {
       await pt.goto(`${site}/?theme=dark#/album/${album.id}`);
       await pt.waitForFunction(() => window.__ready === true, null, { timeout: 30000 });
       const want = await app(id => __app.lib.albums.get(id).trackIds[2], album.id, pt);
+      await app(() => __app.adapter.queueClear('queue').then(() => __app.onTrackMenu({ id: 'queue' }, [__app.lib.trackList[0].id])), undefined, pt);
+      await pt.locator('.ui-toast').first().waitFor(); // with something said on the screen
       await pt.locator('.cm-view .ui-tracklist .ui-tr:not(.ui-tr-head)').nth(2).tap();
       await until(() => app(id => __app.player.trackId === id && __app.player.state === 'playing', want, pt), 'the song plays', 8000);
+      await app(() => __app.adapter.queueClear('queue'), undefined, pt);
       await app(() => __app.adapter.pause(), undefined, pt);
       await ctx3.close();
     });

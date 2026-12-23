@@ -83,12 +83,12 @@ function sessionPicker(slot, ctx, placement) {
     if (now && rows.get(now.id).el.parentNode !== nowBox) nowBox.append(rows.get(now.id).el);
     let before = null; // (rows that are where they belong are not touched: moving one would end a drag)
     for (const x of all.filter(x => !x.active)) { const el = rows.get(x.id).el; if (el.previousElementSibling !== before || el.parentNode !== list) list.insertBefore(el, before ? before.nextSibling : list.firstChild); before = el; }
+    nowBox.hidden = !now; list.hidden = all.length <= (now ? 1 : 0);
+    for (const x of all) rows.get(x.id).update(x);
     if (focus && !content.contains(document.activeElement) && pop.isOpen) { // the control that had the focus went: the same one of that device, or the list
       const again = rows.get(was)?.el;
       ((slider ? again?.querySelector('[role="slider"]') : again?.querySelector('button.ui-device')) ?? again?.querySelector('[role="slider"]') ?? pop.root).focus({ preventScroll: true });
     }
-    nowBox.hidden = !now; list.hidden = all.length <= (now ? 1 : 0);
-    for (const x of all) rows.get(x.id).update(x);
     const w = ctx.player.where, label = w?.playing ? d.elsewhere(w.name) : d.label;
     slot.toggleAttribute('data-elsewhere', !!w?.playing); // in the accent colour, as the Windows app's devices button
     button.update({ label, icon: ICON[now?.kind] ?? 'speaker' });

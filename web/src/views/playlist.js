@@ -2,7 +2,8 @@
 // order) or one whose songs you cannot change (another user's, or a smart playlist, which shows its rules in words).
 import { h, longDuration } from '../dom.js';
 import { parseRules, describe } from '../smart.js';
-import { scope, tint, hero, actionRow, stickyBar, trackList, rowKeys } from './common.js';
+import { scope, tint, hero, actionRow, stickyBar, trackList } from './common.js';
+import { rowKeys } from '../api/queue.js';
 
 export function playlistView(holder, route, ctx) {
   const t = ctx.t, bag = scope();

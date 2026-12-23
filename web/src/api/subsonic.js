@@ -29,7 +29,7 @@
 // apiKeyAuthentication), kept as { server, user, apiKey } and given back to the server on signing out.
 import { orderToBar, barToOrder } from './contract.js';
 import { lower, parseLyrics } from './lyrics.js';
-import { PlayQueue, grouped } from './queue.js';
+import { PlayQueue, grouped, rowKeys } from './queue.js';
 import { createHeard, enough } from './heard.js';
 import { createMarks } from './marks.js';
 import { md5 } from './md5.js';
@@ -311,7 +311,16 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
 
   // ---------------------------------------------------------------- playlists
   const isSmart = p => !!p.validUntil; // only a smart playlist's songs are good for a while
+  const touched = new Map(); // id → when a playlist was last changed here: a reading that began before that does not know it
+  /** A change that was made here, written to the playlist as it is kept now. */
+  function keep(id, what) {
+    touched.set(id, Date.now());
+    const p = pls.find(x => x.id === id);
+    if (p) Object.assign(p, what, { changed: Date.now() });
+    emitPlaylists();
+  }
   async function loadPlaylists() {
+    const began = Date.now(), newer = id => (touched.get(id) ?? 0) >= began;
     const list = (await call('getPlaylists')).playlists?.playlist ?? [];
     const next = [];
     for (let i = 0; i < list.length; i += 4) { // four at a time
@@ -321,7 +330,8 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
         return { id: p.id, name: p.name, owner: p.owner, comment: p.comment, changed: Date.parse(p.changed) || Date.now(), readonly: !!p.readonly || (p.owner && p.owner !== login.user), smart: isSmart(d), entries };
       })));
     }
-    pls = next;
+    // (made, changed or deleted here meanwhile: as it is here)
+    pls = [...next.map(p => (newer(p.id) ? pls.find(x => x.id === p.id) : p)).filter(Boolean), ...pls.filter(p => newer(p.id) && !next.some(x => x.id === p.id))];
   }
   function appPlaylists() {
     const liked = library.tracks.filter(t => t.liked).sort((a, b) => b.starredAt - a.starredAt).map(t => t.id);
@@ -347,7 +357,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   async function unchanged(p) {
     const now = await songsOf(p);
     if (now.join() === p.entries.join()) return;
-    p.entries = now; p.changed = Date.now(); emitPlaylists();
+    keep(p.id, { entries: now });
     throw new Error(CHANGED);
   }
   /** One change of a playlist after the other: each begins with the songs the one before left. */
@@ -357,7 +367,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     turns.set(id, mine);
     return mine;
   }
-  async function rewrite(p, entries) { await call('createPlaylist', { playlistId: p.id, songId: entries }, { post: true }); p.entries = entries; p.changed = Date.now(); emitPlaylists(); }
+  async function rewrite(p, entries) { await call('createPlaylist', { playlistId: p.id, songId: entries }, { post: true }); keep(p.id, { entries }); }
 
   // ---------------------------------------------------------------- playback: two <audio> elements, the second loads what comes next
   const audio = [new Audio(), new Audio()];
@@ -875,7 +885,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   }
   function stop() { transcodeOffsetSec = 0; pendingSeekSec = null; el().pause(); Object.assign(player, { state: 'stopped', position: 0 }); try { el().currentTime = 0; } catch { /* nothing loaded */ } pushPlayer(); }
   /** Another network or setting: the automatic quality begins anew. */
-  function qualityAnew() { autoDowngradeSteps = 0; smoothTracksSinceDowngrade = 0; waited = false; }
+  function qualityAnew() { autoDowngradeSteps = 0; smoothTracksSinceDowngrade = 0; waited = waitingSince > 0; } // (a wait that began before is not held against the new one)
   function stepDown() {
     if (!extensions.has('sonusRenditions') || player.alwaysOriginal || activeQuality() !== 'auto' || autoDowngradeSteps >= (isMeteredConnection() ? 1 : 3)) return;
     autoDowngradeSteps += 1;
@@ -966,7 +976,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     if (sess && sayPositionAt && Date.now() >= sayPositionAt) { sayPositionAt = 0; say('position'); } // a seek done
     if (waitingSince && ['playing', 'loading'].includes(player.state) && Date.now() - Math.max(waitingSince, stallSeenAt) >= STALL) { stallSeenAt = Date.now(); giveUp(el(), '', true); }
     // a song that waits this long is not smooth, and the next one is asked for a step lower: one step for a song (rule S2)
-    if (waitingSince && !waited && Date.now() - waitingSince >= 4500) { waited = true; stepDown(); }
+    if (waitingSince && !waited && Date.now() - waitingSince >= 4500) { waited = true; smoothTracksSinceDowngrade = 0; stepDown(); }
     if (player.state !== 'playing') return;
     player.position = currentPos();
     emit({ type: 'position', position: player.position });
@@ -1538,12 +1548,12 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       const r = await call('createPlaylist', { name, songId: trackIds }, { post: true });
       let id = r.playlist?.id;
       if (!id) { await loadPlaylists(); id = [...pls].filter(p => p.name === name).sort((a, b) => b.changed - a.changed)[0]?.id; } // an older server answers without the playlist
-      else pls.push({ id, name, owner: login.user, comment: '', changed: Date.now(), readonly: false, entries: [...trackIds] });
+      else { pls.push({ id, name, owner: login.user, comment: '', changed: Date.now(), readonly: false, entries: [...trackIds] }); touched.set(id, Date.now()); }
       emitPlaylists();
       return appPlaylists().find(p => p.id === id) ?? { id, name, kind: 'user', trackIds: [...trackIds], updated: Date.now() };
     },
-    async playlistRename(id, name) { const p = own(id, { songs: false }); await call('updatePlaylist', { playlistId: id, name }, { post: true }); p.name = name; p.changed = Date.now(); emitPlaylists(); },
-    async playlistDelete(id) { own(id, { songs: false }); await call('deletePlaylist', { id }, { post: true }); pls = pls.filter(p => p.id !== id); emitPlaylists(); },
+    async playlistRename(id, name) { own(id, { songs: false }); await call('updatePlaylist', { playlistId: id, name }, { post: true }); keep(id, { name }); },
+    async playlistDelete(id) { own(id, { songs: false }); await call('deletePlaylist', { id }, { post: true }); pls = pls.filter(p => p.id !== id); keep(id); },
     // smart playlists' rules (the server's own methods, extension `sonusSmartPlaylists`)
     canEditSmart: () => extensions.has('sonusSmartPlaylists'),
     /** Reads one playlist again: the server picks a smart playlist's songs anew when it is read. */
@@ -1574,32 +1584,33 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       const next = { id, name: d.name, owner: d.owner || login.user, comment: d.comment, changed: Date.now(), readonly: true, smart: true, entries };
       const at = pls.findIndex(p => p.id === id);
       if (at < 0) pls.push(next); else pls[at] = next;
+      touched.set(id, Date.now());
       emitPlaylists();
       return appPlaylists().find(p => p.id === id);
     },
     async playlistAdd(id, trackIds) {
       if (id === 'liked') { for (const t of trackIds) await api.setLiked(t, true); return; }
-      const p = own(id);
+      own(id);
       await inTurn(id, async () => {
+        const p = own(id);
         await call('updatePlaylist', { playlistId: id, songIdToAdd: trackIds }, { post: true });
-        p.changed = Date.now();
-        p.entries = await songsOf(p).catch(() => [...p.entries, ...trackIds]); // (as the server has it: another device may have changed it, too)
-        emitPlaylists();
+        keep(id, { entries: await songsOf(p).catch(() => [...p.entries, ...trackIds]) }); // (as the server has it: another device may have changed it, too)
       });
     },
     /** `at`: the places of these songs in the playlist (one of two copies); without them every copy goes. Resolves with
      *  what takes it back: these songs at their places again, whatever has changed since. */
     async playlistRemove(id, trackIds, { at } = {}) {
       if (id === 'liked') { for (const t of trackIds) await api.setLiked(t, false); return async () => { for (const t of trackIds) await api.setLiked(t, true); }; }
-      const p = own(id);
+      own(id);
       return inTurn(id, async () => {
+        const p = own(id);
         await unchanged(p);
         const before = p.entries;
         if (at && !trackIds.every((t, i) => t !== undefined && before[at[i]] === t)) throw new Error(CHANGED);
         const drop = new Set(at ?? before.flatMap((t, i) => (trackIds.includes(t) ? [i] : []))), indices = [...drop].sort((a, b) => a - b);
         if (!indices.length) return undefined;
         await call('updatePlaylist', { playlistId: id, songIndexToRemove: indices }, { post: true });
-        p.entries = before.filter((_, i) => !drop.has(i)); p.changed = Date.now(); emitPlaylists();
+        keep(id, { entries: before.filter((_, i) => !drop.has(i)) });
         return () => inTurn(id, async () => {
           const now = own(id), entries = [...await songsOf(now)];
           for (const i of indices) entries.splice(Math.min(i, entries.length), 0, before[i]);
@@ -1609,9 +1620,15 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     },
     /** The songs at the places `from` now stand before the one at `before` (null: at the end). */
     async playlistMove(id, from, before = null) {
-      const p = own(id);
+      const shown = own(id).entries;
       await inTurn(id, async () => {
+        const p = own(id);
         await unchanged(p);
+        if (p.entries !== shown) { // another change of it was under way: the same rows, where they are now
+          const was = rowKeys(shown), now = new Map(rowKeys(p.entries).map((k, i) => [k, i])), place = i => now.get(was[i]);
+          from = from.map(place); if (before !== null) before = place(before);
+          if (before === undefined || from.includes(undefined)) throw new Error(CHANGED);
+        }
         const moving = new Set(from), at = before ?? p.entries.length, kept = i => !moving.has(i);
         await rewrite(p, [...p.entries.filter((_, i) => i < at && kept(i)), ...p.entries.filter((_, i) => moving.has(i)), ...p.entries.filter((_, i) => i >= at && kept(i))]);
       });

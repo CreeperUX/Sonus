@@ -2,6 +2,7 @@
 // filter chips, file information and the Properties dialog.
 import { h, ic, playButton, audioSummary, isHiRes, isLossless, fitCount, shade } from '../dom.js';
 import { readCover } from '../api/mirror.js';
+import { rowKeys } from '../api/queue.js';
 
 /** Collects what a view must undo: kit handles, listeners, observers. */
 export function scope() {
@@ -72,12 +73,14 @@ export function actionRow(ctx, bag, { kind, id, label, ids, shuffle = true, extr
     shuf.element.classList.add('cm-action-icon');
   }
   for (const x of extra) row.append(x);
+  let more = null; // not there while there is nothing in it
   if (menu) {
-    const mb = bag.add(ctx.UI.createMenuButton(row, { label: t.moreX(label), icon: 'more', iconOnly: true, variant: 'ghost', items: menu, onSelect: e => onMenu?.(e.item) }, ctx.S));
+    const mb = more = bag.add(ctx.UI.createMenuButton(row, { label: t.moreX(label), icon: 'more', iconOnly: true, variant: 'ghost', items: menu, onSelect: e => onMenu?.(e.item) }, ctx.S));
     mb.element.classList.add('cm-action-icon');
   }
-  const sync = () => { play.set({ playing: playing(), label: playing() ? t.pauseX(label) : t.playX(label) }); };
-  bag.add(ctx.on('player', sync));
+  const sync = () => { play.set({ playing: playing(), label: playing() ? t.pauseX(label) : t.playX(label) }); if (more) more.element.hidden = !menu().length; };
+  sync();
+  bag.add(ctx.on('player', sync)); bag.add(ctx.on('playlists', sync));
   return { root: row, play, sync };
 }
 
@@ -109,10 +112,6 @@ export function stickyBar(holder, ctx, bag, titleEl, { title, kind, id, ids }) {
  * A list that shows part of a playlist (filtered) says with `o.rows()` where its rows stand there and which keys they have:
  * { places, keys }; without it they are as listed.
  */
-export function rowKeys(ids) {
-  const seen = new Map();
-  return ids.map(id => { const n = (seen.get(id) ?? 0) + 1; seen.set(id, n); return n === 1 ? id : `${id}#${n}`; });
-}
 export function trackList(container, ctx, bag, o) {
   let ids = o.ids, keys = [], places = null, at = new Map(); // at: a row's key → its index in `ids`
   let sorted = false, touch = false, menuShown = false;
@@ -160,7 +159,7 @@ export function trackList(container, ctx, bag, o) {
   // a finger plays a song with one tap (rule P1): there is no pointer to rest on a row, and nothing to select by
   list.root.addEventListener('pointerdown', e => { touch = e.pointerType === 'touch'; menuShown = false; }, true);
   list.table.update({ onRowClick: e => {
-    if (touch && ctx.pressedOverMenu) rowMenu.close(); // (that tap was to close it)
+    if (ctx.pressedOverMenu) rowMenu.close(); // (that press was to close it)
     else if (touch && !menuShown && !list.root.closest('[data-editing]') && !(e.key === currentKey() && ctx.isActive())) play(e.key);
   } });
   // the row's menu at the pointer: a right click, or a long press (after which the finger that lets go plays nothing); the
