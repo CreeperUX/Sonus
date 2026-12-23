@@ -291,7 +291,7 @@ public sealed class MusicService : IDisposable
         switch (kind)
         {
             case "album": { var a = Library.Album(id); return (new(kind, id, a?.Title ?? ""), ids ?? a?.TrackIds ?? []); }
-            case "playlist": { var p = Playlist(id); return (new(kind, id, p?.Name ?? ""), ids ?? p?.TrackIds ?? []); }
+            case "playlist": { var p = Playlist(id); return (new(kind, id, p?.Name ?? ""), ids ?? p?.Entries ?? []); }
             case "artist": return (new(kind, id, Library.Artist(id)?.Name ?? ""), ids ?? Library.ArtistTracks(id));
             case "genre": return (new(kind, id, id), ids ?? Library.Tracks.Where(t => t.Genre == id).Select(t => t.Id).ToList());
             case "search": return (new(kind, id, $"搜索“{id}”"), ids ?? []);
@@ -1406,38 +1406,36 @@ public sealed class MusicService : IDisposable
         if (id == "liked") { foreach (var t in trackIds) await SetLikedAsync(t, true); return; }
         var p = Own(id);
         await Client.UpdatePlaylistAsync(id, add: trackIds);
-        p.Entries = [.. p.Entries, .. trackIds]; p.Changed = DateTimeOffset.Now;
-        PlaylistsChanged?.Invoke();
+        Show(p, [.. p.Entries, .. trackIds]);
     }
 
-    public async Task RemoveFromPlaylistAsync(string id, IReadOnlyList<string> trackIds)
+    /// <summary>Takes one song out of a playlist: the one shown at <paramref name="index"/>, not another copy of it.</summary>
+    public async Task RemoveFromPlaylistAsync(string id, int index, string trackId)
     {
-        if (id == "liked") { foreach (var t in trackIds) await SetLikedAsync(t, false); return; }
+        if (id == "liked") { await SetLikedAsync(trackId, false); return; }
         var p = Own(id);
-        var drop = trackIds.ToHashSet();
-        var indexes = p.Entries.Select((t, i) => (t, i)).Where(x => drop.Contains(x.t)).Select(x => x.i).ToList();
-        if (indexes.Count == 0) return;
-        await Client.UpdatePlaylistAsync(id, removeIndexes: indexes);
-        p.Entries = p.Entries.Where(t => !drop.Contains(t)).ToList(); p.Changed = DateTimeOffset.Now;
-        PlaylistsChanged?.Invoke();
+        int at = p.Find(index, trackId);
+        if (at < 0) return;
+        await Client.UpdatePlaylistAsync(id, removeIndexes: [at]);
+        var entries = p.Entries.ToList();
+        entries.RemoveAt(at);
+        Show(p, entries);
     }
 
-    /// <summary>A playlist in a new order: <paramref name="moved"/> now sit before <paramref name="before"/> (null: at the end);
-    /// songs listed twice keep both places. Without a move, <paramref name="order"/> is the order wanted (Undo).</summary>
-    public async Task ReorderPlaylistAsync(string id, IReadOnlyList<string> order, IReadOnlyList<string>? moved = null, string? before = null)
+    /// <summary>A playlist's songs in another order: the one shown at <paramref name="from"/> now sits before the one at
+    /// <paramref name="before"/> (null: at the end).</summary>
+    public Task MoveInPlaylistAsync(string id, int from, int? before) => SetPlaylistAsync(id, Own(id).Moved(from, before));
+
+    /// <summary>A playlist holds exactly these songs (after a move, or Undo).</summary>
+    public async Task SetPlaylistAsync(string id, List<string> entries)
     {
         var p = Own(id);
-        List<string> entries;
-        if (moved is null || moved.Count == 0) entries = [.. order];
-        else
-        {
-            var set = moved.ToHashSet();
-            var kept = p.Entries.Where(t => !set.Contains(t)).ToList();
-            var movedEntries = p.Entries.Where(set.Contains).ToList();
-            int at = before is null ? kept.Count : Math.Max(0, kept.IndexOf(before));
-            entries = [.. kept.Take(at), .. movedEntries, .. kept.Skip(at)];
-        }
         await Client.OverwritePlaylistAsync(id, entries);
+        Show(p, entries);
+    }
+
+    private void Show(Playlist p, List<string> entries)
+    {
         p.Entries = entries; p.Changed = DateTimeOffset.Now;
         PlaylistsChanged?.Invoke();
     }

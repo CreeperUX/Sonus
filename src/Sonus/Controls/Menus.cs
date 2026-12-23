@@ -10,9 +10,9 @@ namespace Sonus.Controls;
 /// </summary>
 public static class Menus
 {
-    /// <summary>A song's menu. <paramref name="playlistId"/>: the playlist it is shown in, when it can be taken out of it;
-    /// <paramref name="queued"/>: its entry, in the queue panel.</summary>
-    public static void Song(IList<MenuFlyoutItemBase> menu, MusicService music, IShell shell, Track t, string? playlistId = null, QueueEntry? queued = null)
+    /// <summary>A song's menu. <paramref name="playlistId"/>: the playlist it is shown in, at <paramref name="index"/>, when it
+    /// can be taken out of it; <paramref name="queued"/>: its entry, in the queue panel.</summary>
+    public static void Song(IList<MenuFlyoutItemBase> menu, MusicService music, IShell shell, Track t, string? playlistId = null, int index = -1, QueueEntry? queued = null)
     {
         if (queued is not null)
         {
@@ -27,9 +27,9 @@ public static class Menus
             menu.Add(Ui.Item(pl.Kind == PlaylistKind.Liked ? "从我喜欢的音乐中移除" : "从歌单中移除", Glyphs.Delete, () => _ = shell.Run(async () =>
             {
                 var before = pl.Entries.ToList();
-                await music.RemoveFromPlaylistAsync(pl.Id, [t.Id]);
-                shell.ShowToast(new("已移除 1 首", ActionLabel: pl.Kind == PlaylistKind.User ? "撤销" : null,
-                    Action: pl.Kind == PlaylistKind.User ? () => _ = shell.Run(() => music.ReorderPlaylistAsync(pl.Id, before)) : null));
+                await music.RemoveFromPlaylistAsync(pl.Id, index, t.Id);
+                shell.ShowToast(new("已移除 1 首", ActionLabel: "撤销",
+                    Action: () => _ = shell.Run(() => pl.Kind == PlaylistKind.Liked ? music.SetLikedAsync(t.Id, true) : music.SetPlaylistAsync(pl.Id, before))));
             })));
         menu.Add(Ui.Item("开始电台", Glyphs.Radio, () => _ = shell.Run(async () => { if (!await music.StartRadioAsync(t.Id)) shell.ShowToast(new("没有找到相似的歌曲。")); })));
         menu.Add(Ui.Item(t.Liked ? "取消喜欢" : "喜欢", t.Liked ? Glyphs.HeartFill : Glyphs.Heart, () => _ = shell.Run(() => music.SetLikedAsync(t.Id, !t.Liked))));
@@ -88,8 +88,23 @@ public static class Menus
         var own = music.Playlists.Where(p => p.IsEditable).ToList();
         if (own.Count > 0) add.Items.Add(new MenuFlyoutSeparator());
         foreach (var p in own)
-            add.Items.Add(Ui.Item(p.Name, Glyphs.Playlist, () => _ = shell.Run(async () => { await music.AddToPlaylistAsync(p.Id, ids); shell.ShowToast(new($"已将 {ids.Count} 首加入“{p.Name}”")); })));
+            add.Items.Add(Ui.Item(p.Name, Glyphs.Playlist, () => _ = shell.Run(() => AddAsync(music, shell, p.Id, ids))));
         return add;
+    }
+
+    /// <summary>Adds songs to a playlist. Those it holds already are not added again unless the person says so (rule D4).</summary>
+    private static async Task AddAsync(MusicService music, IShell shell, string playlistId, IReadOnlyList<string> ids)
+    {
+        if (music.Playlist(playlistId) is not { } p) return;
+        var (added, there) = p.Split(ids);
+        if (added.Count > 0) await music.AddToPlaylistAsync(p.Id, added);
+        if (there.Count == 0) { shell.ShowToast(new($"已将 {added.Count} 首加入“{p.Name}”")); return; }
+        shell.ShowToast(new(added.Count == 0 ? $"已经在“{p.Name}”里了" : $"已将 {added.Count} 首加入“{p.Name}”，另外 {there.Count} 首已经在里面了",
+            ActionLabel: "仍要添加", Action: () => _ = shell.Run(async () =>
+            {
+                await music.AddToPlaylistAsync(p.Id, there);
+                shell.ShowToast(new($"已将 {there.Count} 首加入“{p.Name}”"));
+            })));
     }
 
     private static async Task Rename(MusicService music, IShell shell, Playlist p)

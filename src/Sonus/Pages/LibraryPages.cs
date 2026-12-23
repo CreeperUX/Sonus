@@ -166,7 +166,7 @@ public sealed class PlaylistPage : View
         if (music.Playlist(id) is not { } p) { Scaffold().Body.Children.Add(Ui.Text("找不到这个歌单。", "SectionTitleStyle")); return; }
         var (body, tint) = ListScaffold();
         _title = p.Name;
-        var ids = p.TrackIds;
+        var ids = p.Entries;
         if (p.Kind == PlaylistKind.Liked) tint.Background = Ui.Tint(Ui.Rgb(0x8a, 0x62, 0x00)); // the special covers' colours
         else if (p.Kind == PlaylistKind.Library) tint.Background = Ui.Tint(Ui.Rgb(0x3c, 0x4f, 0x59));
         else TintFrom(tint, music.Library.Track(ids.FirstOrDefault())?.AlbumId);
@@ -182,15 +182,19 @@ public sealed class PlaylistPage : View
         body.Children.Add(Hero.Actions(music, "playlist", p.Id, p.Name, more, sync => On(() => music.PlayerChanged += sync, () => music.PlayerChanged -= sync)));
         var empty = Ui.Column(6, Ui.Text("这个歌单还是空的", "SectionTitleStyle"), Ui.Text("在任意歌曲的“更多选项”里选择“加入歌单”。", "MutedTextStyle"));
         var list = new TrackList(music, shell, "playlist", p.Id, ids, covers: true, reorderable: p.IsEditable, label: $"{p.Name} 的歌曲") { PlaylistId = p.Kind is PlaylistKind.User or PlaylistKind.Liked ? p.Id : null };
-        list.Reordered += (moved, before) => _ = shell.Run(() => music.ReorderPlaylistAsync(p.Id, list.Ids, moved, before));
+        list.Reordered += (from, before) => _ = shell.Run(async () =>
+        {
+            try { await music.MoveInPlaylistAsync(p.Id, from, before); }
+            catch { if (music.Playlist(id) is { } was) list.SetIds(was.Entries); throw; } // refused: as it was
+        });
         empty.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         body.Children.Add(empty);
         ShowList(list, body, tint);
         void Sync()
         {
             if (music.Playlist(id) is not { } now) return;
-            list.SetIds(now.TrackIds);
-            size.Text = Size(now.TrackIds);
+            list.SetIds(now.Entries);
+            size.Text = Size(now.Entries);
             empty.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
         On(() => music.PlaylistsChanged += Sync, () => music.PlaylistsChanged -= Sync);

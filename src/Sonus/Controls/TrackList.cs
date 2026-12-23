@@ -74,12 +74,15 @@ public sealed class TrackList : UserControl
     private readonly Func<IReadOnlyList<string>>? _contextIds;
     private readonly bool _showAlbum, _covers;
     private bool _page, _jumped;
+    private IReadOnlyList<string> _ids = []; // the songs it was made from: rows know their places in it
 
     public string ContextKind { get; }
     public string ContextId { get; }
     /// <summary>The playlist the rows belong to (its menu offers "remove from playlist").</summary>
     public string? PlaylistId { get; init; }
-    public event Action<IReadOnlyList<string>, string?>? Reordered;
+    /// <summary>A song was dragged: from its place in the list it was made from, to before the song at the second place (null:
+    /// to the end).</summary>
+    public event Action<int, int?>? Reordered;
 
     private const string RowTemplate = """
         <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
@@ -201,7 +204,7 @@ public sealed class TrackList : UserControl
     }
 
     /// <summary>The row of the song that plays: where the queue is in this context when the song is there (a song can be
-    /// in a playlist twice), else its first row.</summary>
+    /// in a playlist twice), else its first row (shuffled, only the server knows which copy it is).</summary>
     private TrackRow? PlayingRow()
     {
         if (_music.Queue.Current is not { } current) return null;
@@ -232,6 +235,7 @@ public sealed class TrackList : UserControl
     /// removed changes one row, not thousands.</summary>
     public void SetIds(IReadOnlyList<string> ids)
     {
+        _ids = [.. ids];
         var rows = new List<TrackRow>(ids.Count);
         int i = 0, place = -1;
         foreach (var id in ids)
@@ -264,14 +268,14 @@ public sealed class TrackList : UserControl
         JumpToPlaying(); // the songs may arrive after the page (a playlist read from the server)
     }
 
-    public IReadOnlyList<string> Ids => _rows.Select(r => r.Track.Id).ToList();
     public int Count => _rows.Count;
 
     private void SyncState()
     {
         string? current = _music.Queue.Current;
         bool here = _music.IsContext(ContextKind, ContextId) || ContextKind is "artist-popular" or "search";
-        foreach (var r in _rows) r.SetState(here && r.Track.Id == current, _music.IsActive);
+        var playing = here && current is not null ? PlayingRow() : null; // one row, also of a song that is there twice
+        foreach (var r in _rows) r.SetState(r == playing, _music.IsActive);
     }
 
     private void OnTrackChanged(Track t) { foreach (var r in _rows.Where(r => r.Track.Id == t.Id)) r.RefreshLike(); }
@@ -294,7 +298,7 @@ public sealed class TrackList : UserControl
     /// <summary>Plays the list's context from that song.</summary>
     public void PlayFrom(TrackRow r)
     {
-        var ids = _contextIds?.Invoke() ?? Ids;
+        var ids = _contextIds?.Invoke() ?? _ids;
         string kind = ContextKind == "artist-popular" ? "artist" : ContextKind;
         _music.PlayContext(kind, ContextId, r.Track.Id, ids: ids, index: r.Place);
     }
@@ -302,21 +306,19 @@ public sealed class TrackList : UserControl
     private void ShowMenu(TrackRow r, FrameworkElement anchor, Windows.Foundation.Point? at)
     {
         var flyout = new MenuFlyout();
-        Menus.Song(flyout.Items, _music, _shell, r.Track, PlaylistId);
+        Menus.Song(flyout.Items, _music, _shell, r.Track, PlaylistId, r.Place);
         flyout.ShouldConstrainToRootBounds = Testing.E2EChannel.Enabled || flyout.ShouldConstrainToRootBounds;
         if (at is { } p) flyout.ShowAt(anchor, new Microsoft.UI.Xaml.Controls.Primitives.FlyoutShowOptions { Position = p });
         else flyout.ShowAt(anchor);
     }
 
-    private async void OnDragged(ListViewBase sender, DragItemsCompletedEventArgs args)
+    private void OnDragged(ListViewBase sender, DragItemsCompletedEventArgs args)
     {
-        if (args.DropResult == Windows.ApplicationModel.DataTransfer.DataPackageOperation.None || PlaylistId is null) return;
-        var moved = args.Items.OfType<TrackRow>().Select(r => r.Track.Id).ToList();
-        var order = Ids.ToList();
-        int last = order.IndexOf(moved[^1]);
-        string? before = last + 1 < order.Count ? order[last + 1] : null;
-        for (int k = 0; k < _rows.Count; k++) _rows[k].Index = k + 1;
-        Reordered?.Invoke(moved, before);
-        await Task.CompletedTask;
+        if (args.DropResult == Windows.ApplicationModel.DataTransfer.DataPackageOperation.None || PlaylistId is null || args.Items.FirstOrDefault() is not TrackRow moved) return;
+        int at = _rows.IndexOf(moved), from = moved.Place;
+        int? before = at + 1 < _rows.Count ? _rows[at + 1].Place : null;
+        for (int k = 0; k < _rows.Count; k++) (_rows[k].Index, _rows[k].Place) = (k + 1, k);
+        _ids = _rows.Select(r => r.Track.Id).ToList();
+        if (at >= 0 && at != from) Reordered?.Invoke(from, before);
     }
 }

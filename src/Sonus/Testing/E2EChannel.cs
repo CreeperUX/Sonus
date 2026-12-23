@@ -306,7 +306,7 @@ internal static class E2EChannel
             loudnessLevel = m?.LoudnessLevel.ToString(), loudnessMode = m?.LoudnessMode.ToString(), alwaysOriginal = m?.AlwaysOriginal,
             order = m?.Queue.Order.ToString(), context = m?.Queue.Context, queue = m?.Queue.Entries.Select(e => e.TrackId).Take(20), manual = m?.Queue.Entries.Count(e => e.Manual),
             online = m?.IsOnline, lyric = W?.Panel?.CurrentLyric, services = Services.MusicService.Alive, songs = m?.Library.Tracks.Count, albums = m?.Library.Albums.Count, artists = m?.Library.Artists.Count,
-            playlists = m?.Playlists.Select(p => new { p.Id, p.Name, kind = p.Kind.ToString(), count = p.TrackIds.Count, p.Owner }),
+            playlists = m?.Playlists.Select(p => new { p.Id, p.Name, kind = p.Kind.ToString(), count = p.Entries.Count, p.Owner }),
             liked = m?.Playlists.FirstOrDefault(p => p.Kind == PlaylistKind.Liked)?.Entries.Take(5),
             connect = W?.Devices is { } c ? new
             {

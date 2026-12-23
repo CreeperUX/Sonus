@@ -90,10 +90,35 @@ public sealed class Playlist
     public string Owner { get; init; } = "";
     public string? Comment { get; init; }
     public DateTimeOffset Changed { get; set; } = DateTimeOffset.Now;
-    /// <summary>The playlist as stored: a song may appear more than once.</summary>
+    /// <summary>The playlist as stored, and as it is shown: a song may appear more than once (rule D4).</summary>
     public List<string> Entries { get; set; } = [];
-    /// <summary>Each song once, in order (what lists show).</summary>
-    public IReadOnlyList<string> TrackIds => Entries.Distinct().ToList();
+
+    /// <summary>Of songs to be added: those it does not hold, and those it holds already (which are asked about).</summary>
+    public (List<string> New, List<string> There) Split(IEnumerable<string> ids)
+    {
+        var held = Entries.ToHashSet();
+        var parts = ids.ToLookup(held.Contains);
+        return (parts[false].ToList(), parts[true].ToList());
+    }
+
+    /// <summary>Its songs with the one at <paramref name="from"/> moved before the one at <paramref name="before"/> (null: to
+    /// the end). Another copy of it stays where it is.</summary>
+    public List<string> Moved(int from, int? before)
+    {
+        var entries = Entries.ToList();
+        int to = before ?? entries.Count;
+        entries.Insert(to, entries[from]);
+        entries.RemoveAt(from < to ? from : from + 1);
+        return entries;
+    }
+
+    /// <summary>Where the song shown at <paramref name="index"/> is now: there, or, when the playlist changed meanwhile, the
+    /// copy nearest to it. −1: it is gone.</summary>
+    public int Find(int index, string id)
+    {
+        if (index >= 0 && index < Entries.Count && Entries[index] == id) return index;
+        return Entries.Select((e, i) => (e, i)).Where(x => x.e == id).Select(x => x.i).OrderBy(i => Math.Abs(i - index)).FirstOrDefault(-1);
+    }
     /// <summary>The user's own, not somebody else's.</summary>
     public bool IsMine { get; init; } = true;
     /// <summary>Its songs are picked by rules (docs/protocol/smart-playlists.md): the server fills it.</summary>

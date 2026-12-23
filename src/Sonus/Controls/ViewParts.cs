@@ -128,7 +128,7 @@ public static class Cards
     public static string KindOf(Playlist p) => p.Kind == PlaylistKind.Library ? "音乐库" : p.IsSmart ? "智能歌单" : "歌单";
 
     public static string? PlaylistCover(MusicService music, Playlist? p) =>
-        p is null || p.Kind is PlaylistKind.Liked or PlaylistKind.Library ? null : music.CoverUrl(p.TrackIds.Select(id => music.Library.Track(id)?.AlbumId).FirstOrDefault(a => a is not null));
+        p is null || p.Kind is PlaylistKind.Liked or PlaylistKind.Library ? null : music.CoverUrl(p.Entries.Select(id => music.Library.Track(id)?.AlbumId).FirstOrDefault(a => a is not null));
 
     /// <summary>Liked songs and the library show a gradient and a glyph, not art (foobar2k's special covers).</summary>
     public static void Decorate(Artwork art, Playlist? p)

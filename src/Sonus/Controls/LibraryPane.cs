@@ -158,8 +158,8 @@ public sealed class LibraryPane : UserControl
         }
         foreach (var p in _music.Playlists)
         {
-            var recent = p.TrackIds.Take(50).Select(id => lib.Track(id)?.LastPlayed ?? DateTimeOffset.MinValue).DefaultIfEmpty(DateTimeOffset.MinValue).Max();
-            string sub = $"{Cards.KindOf(p)} · {(p.IsMine || p.Kind != PlaylistKind.ReadOnly ? Formats.Songs(p.TrackIds.Count) : p.Owner)}";
+            var recent = p.Entries.Take(50).Select(id => lib.Track(id)?.LastPlayed ?? DateTimeOffset.MinValue).DefaultIfEmpty(DateTimeOffset.MinValue).Max();
+            string sub = $"{Cards.KindOf(p)} · {(p.IsMine || p.Kind != PlaylistKind.ReadOnly ? Formats.Songs(p.Entries.Count) : p.Owner)}";
             yield return new($"playlist:{p.Id}", "playlist", p.Id, p.Name, sub, Cards.PlaylistCover(_music, p), p, p.Kind is PlaylistKind.Liked or PlaylistKind.Library, recent > p.Changed ? recent : p.Changed, p.Changed, p.Owner);
         }
         foreach (var a in lib.Albums) yield return new($"album:{a.Id}", "album", a.Id, a.Title, $"专辑 · {a.Artist}", _music.CoverUrl(a.Id, 96), null, false, lastAlbum.GetValueOrDefault(a.Id), addedAlbum.GetValueOrDefault(a.Id), a.Artist);
