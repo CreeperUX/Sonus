@@ -85,12 +85,9 @@ impl Walk {
         self.left.get_or_insert_with(places).pop()
     }
 
-    /// Begins at a library's folder. Some: it is not there (its disk is away), so nothing can be said of anything in it.
+    /// Begins at a library's folder. Some: it is away, so nothing can be said of anything in it.
     fn enter(root: &str) -> Option<Next> {
-        match std::fs::metadata(root) {
-            Ok(_) => None,
-            Err(e) => Some(Next::Broken(AWAY, format!("the library's folder {root}: {e}"))),
-        }
+        away(root).map(|why| Next::Broken(AWAY, why))
     }
 
     /// Notes what a place held. Some: the walk stops here.
@@ -120,12 +117,22 @@ impl Walk {
 // ---------------------------------------------------------------- files
 
 /// A file's time in nanoseconds since 1970, as Go's `ModTime().UnixNano()`; 0 when it cannot be told.
-fn mtime(meta: &std::fs::Metadata) -> i64 {
+pub fn mtime(meta: &std::fs::Metadata) -> i64 {
     let nanos = |since: std::time::Duration| i64::try_from(since.as_nanos()).unwrap_or(0);
     match meta.modified().map(|time| time.duration_since(UNIX_EPOCH)) {
         Ok(Ok(since)) => nanos(since),
         Ok(Err(before)) => -nanos(before.duration()),
         Err(_) => 0,
+    }
+}
+
+/// Why a library's folder has nothing to show, though there are items in it: it is not there, or empty (the place of a disk
+/// that is not mounted).
+pub fn away(root: &str) -> Option<String> {
+    match std::fs::read_dir(root).map(|mut files| files.next().is_none()) {
+        Err(e) => Some(format!("the library's folder {root}: {e}")),
+        Ok(true) => Some(format!("the library's folder {root} is empty")),
+        Ok(false) => None,
     }
 }
 

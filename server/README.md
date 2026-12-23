@@ -447,8 +447,8 @@ the picture itself while the client waits: `find.rs` (which picture an album, ar
 it is looked for), `folders.rs` (the folders of an album and their images; the discs' covers go by it as well) and
 `src/scanner/tags/pictures.rs` (the picture in a song's file: MP3, FLAC, MP4, Ogg, WAV, AIFF, DSF, DSDIFF, Monkey's Audio,
 WavPack, Musepack). Nobody outside is asked, and nothing is noted: `queue.rs` puts the item in `artwork_queue` a moment later,
-as Navidrome does, and Navidrome's worker settles it (not while the library's folder is away: the worker would give up and
-note that there is no picture). An item whose noted picture cannot be shown any more (its file changed or is gone) is queued,
+as Navidrome does, and Navidrome's worker settles it (not while the library's folder is away, or empty as the place of a disk
+that is not mounted: the worker would note that there is no picture). An item whose noted picture cannot be shown any more (its file changed or is gone) is queued,
 too, and has the placeholder until then.
 
 `sonus-server artwork-check --db <a copy of navidrome.db>` looks for every cover the copy has noted and says which would be
@@ -456,7 +456,7 @@ another one: the source, the file and its time, the picture's hash, kind and siz
 nobody outside. It fails when nothing could be compared (a library's folder is away or empty), and counts what it had to leave
 out: files changed or gone since, items Navidrome has not settled. Its settings (`CoverArtPriority`, `ArtistArtPriority`, the music's folder in the database, …) are those of
 the server it is run as. `tools/contract/covers.mjs` runs it on a library of the hard cases, settled by the real Navidrome, and
-asks both servers for every cover of a copy where nothing is noted.
+asks both servers for every cover, with the notes and without.
 
 ### Smart playlists
 
@@ -666,7 +666,7 @@ two resizes at once (`SECURITY.md`).
 
 | | As Navidrome |
 |---|---|
-| Placeholders | no id, an item settled without a picture, an item the user does not see or that is gone: Navidrome's own album or artist placeholder, `Cache-Control: no-store`, no validators |
+| Placeholders | no id, an item without a picture, one whose noted picture cannot be shown, one the user does not see or that is gone but of which a picture is noted: Navidrome's own album or artist placeholder, `Cache-Control: no-store`, no validators |
 | A short answer | a picture within Go's 2048-byte buffer goes out with its `Content-Length`, a longer one chunked, as Go's server sends it |
 | Not the same | an animated GIF in another size is its first picture (Navidrome has ffmpeg make an animated WebP of it); a file that is no picture is sent as `application/octet-stream`, whatever Go would call it; the bytes of a resize (another encoder, other pixels at the edges of the scaling): the same format, width and height; a square over 8192 × 8192 (a picture of extreme shape): the original here, where Navidrome allocates the canvas (`SECURITY.md`) |
 
@@ -693,7 +693,11 @@ come over. Without the secret, or for an address Go would write otherwise, the a
 `SONUS_RETIRE_LEGACY_UI` on, `/share/img` answers `404` with the rest of `/share`, so the links lead nowhere; they are
 still written, until Navidrome is gone (`docs/navidrome-retirement.md`, section 4).
 
-**Navidrome's still (covers):** a radio's, and new sizes with `EnableWebPEncoding`.
+**Navidrome's still (covers):** a radio's, new sizes with `EnableWebPEncoding`, and, as for every method, an error asked for
+in another format than JSON and a database that cannot be read.
+
+**Not now:** covers take turns (half as many at once as processor cores, at least four), and so do resizes (two); one that
+has waited a minute is answered `503` with `Retry-After` (Navidrome: 429).
 
 **Navidrome's still:** a transcoding with a command of its own (the owner's template), several ranges in one request
 (its multipart answer has a random boundary), a song whose file cannot be opened or is not a regular file (Navidrome's error names the path), a

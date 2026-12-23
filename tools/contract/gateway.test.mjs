@@ -211,6 +211,10 @@ test('the library’s reads are answered by the Rust server: Navidrome sees noth
     ['getCoverArt', { id: `al-${ids['album.folderCover']}` }],
     ['getCoverArt', { id: `al-${ids['album.compilation']}` }],
     ['getCoverArt', { id: `dc-${ids['album.twoDiscs']}:1` }],
+    ['getCoverArt', { id: `dc-${ids['album.twoDiscs']}` }],
+    ['getCoverArt', { id: `mf-${ids['track.embeddedCover']}` }],
+    ['getCoverArt', { id: ids['album.folderCover'] }],
+    ['getCoverArt', { id: 'no-such-thing' }],
   ].map(([method, params], i) => [method, { ...params, mark: `taken-${i}-${method}${params.type === 'random' ? '-random' : ''}` }]);
   const left = [
     ['getSong', { id: ids['track.flac'], f: 'xml', mark: 'left-xml' }],
@@ -219,7 +223,7 @@ test('the library’s reads are answered by the Rust server: Navidrome sees noth
     ['getPlaylist', { id: ids['playlist.otherUser'], f: 'xml', mark: 'left-playlist-xml' }],
     ['search3', { query: 'kenji', musicFolderId: 1, mark: 'left-search-music-folder' }],
     ['getLyricsBySongId', { id: ids['track.syncedLyrics'], enhanced: true, mark: 'left-enhanced-lyrics' }],
-    ['getCoverArt', { id: `dc-${ids['album.twoDiscs']}`, mark: 'left-disc-cover-without-a-number' }],
+    ['getCoverArt', { id: 'ra-no-such-radio', mark: 'left-radio-cover' }],
     ['getScanStatus', { mark: 'left-scan-status' }],
   ];
   for (const [method] of taken) assert.ok(ANSWERED_BY_RUST.includes(method), method);

@@ -14,6 +14,8 @@
 //       that differ, never values; then who answered (counted, with the Rust server's reasons for leaving requests to
 //       Navidrome) and the times per method, the servers asked one at a time. The original is never opened.
 //       --release: the Rust server's release build (for the times; a release build does not mark its answers).
+//       The music is not there unless --env ND_MUSICFOLDER=<folder> says where; --data <folder>: with that data folder's
+//       pictures. --all-here: a request the Rust server left to Navidrome is a difference.
 //   Options: --json <file> writes the full report (with the answers that differ: keep it where nothing is committed);
 //   --only <text> runs the requests whose name contains it.
 //
@@ -286,6 +288,7 @@ export async function runDiff({ a, b, manifest, corpus, only, expected = [], who
   const results = [];
   const savedA = {}, savedB = {};
   let byRust = 0;
+  const covers = [];
   for (const e of expected) log(`  expected to differ, and compared with that applied to A: ${e.what}`);
   for (const r of requests) {
     if (r.waitMs) await new Promise(done => setTimeout(done, r.waitMs));
@@ -308,7 +311,9 @@ export async function runDiff({ a, b, manifest, corpus, only, expected = [], who
     const volatile = [...(corpus.volatile ?? []), ...(r.volatile ?? [])].map(inJson);
     const unordered = [...(corpus.unordered ?? []), ...(r.unordered ?? [])].map(inJson);
     const diffs = compare(ra, rb, volatile, [], [], unordered);
-    if (whoAnswered === 'count') {
+    if (whoAnswered === 'all') {
+      if (rb.answeredBy === 'rust') byRust++; else diffs.push({ path: '(who answered)', a: 'the Rust server is to answer this itself', b: 'left to Navidrome' });
+    } else if (whoAnswered === 'count') {
       // only counted: on a database of unknown content, which requests the Rust server leaves to Navidrome is a finding
       if (rb.answeredBy === 'rust') byRust++;
     } else if (whoAnswered) {
@@ -321,6 +326,8 @@ export async function runDiff({ a, b, manifest, corpus, only, expected = [], who
       name: r.name, method: r.method, same: diffs.length === 0, diffs, a: diffs.length ? ra : undefined, b: diffs.length ? rb : undefined,
       ms: { a: ra.ms, b: rb.ms }, answeredBy: rb.answeredBy,
     });
+    // (a placeholder has no validator)
+    if (r.method === 'getCoverArt') covers.push(ra.status < 400 && !!ra.headers?.etag);
     if (!diffs.length) { if (!quiet) log(`  ✓ ${r.name}`); continue; }
     log(`  ✗ ${r.name}`);
     // quiet: where they differ, not what they say (the data may be private)
@@ -330,8 +337,10 @@ export async function runDiff({ a, b, manifest, corpus, only, expected = [], who
   }
   const different = results.filter(x => !x.same).length;
   log(`\n${results.length} requests: ${results.length - different} the same, ${different} different`);
+  const pictures = covers.filter(Boolean).length;
+  if (covers.length) log(`${covers.length} covers: ${pictures} pictures, ${covers.length - pictures} placeholders and errors`);
   if (whoAnswered) log(`${byRust} answered by the Rust server itself (${ANSWERED_BY_RUST.join(', ')}), ${results.length - byRust} by Navidrome behind it or by the sign-in check`);
-  return { requests: results.length, different, byRust, results, timings: timings(results) };
+  return { requests: results.length, different, byRust, pictures, results, timings: timings(results) };
 }
 
 /** A JSON value with every string equal to a saved id written as its placeholder ({{saved.NAME}}). */
@@ -361,7 +370,7 @@ export function timings(results) {
  * no scans, no external services, no sign-in limits). Returns { a, b, manifest, stop, gatewayLog }: the manifest is
  * made here and held in memory only (users u1…un in the order they were created, as corpus-from-db.mjs names them).
  */
-export async function startPairOnDatabase(file, { env = {}, navidrome, release = false } = {}) {
+export async function startPairOnDatabase(file, { env = {}, data, navidrome, release = false } = {}) {
   const { databaseCopy } = await import('../fixtures/serve.mjs');
   const { freePort, navidromeExe, setPasswordWithCli, startNavidrome } = await import('../fixtures/lib/navidrome.mjs');
   const { DatabaseSync } = await import('node:sqlite');
@@ -375,7 +384,7 @@ export async function startPairOnDatabase(file, { env = {}, navidrome, release =
     ND_ENABLEINSIGHTSCOLLECTOR: 'false', ND_AUTHREQUESTLIMIT: '0', ND_SCANNER_SCHEDULE: '0', ND_SCANNER_WATCHERWAIT: '0',
     ND_ENABLEARTWORKPRECACHE: 'false', ...env,
   };
-  const copies = [await databaseCopy(file, { env: settings }), await databaseCopy(file, { env: settings })];
+  const copies = [await databaseCopy(file, { env: settings, data }), await databaseCopy(file, { env: settings, data })];
   const stops = [];
   const stop = async () => { for (const s of stops.reverse()) await s(); for (const c of copies) await c.remove(); };
   try {
@@ -494,13 +503,14 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     'go-vs-gateway': { type: 'boolean' }, 'go-vs-go': { type: 'boolean' }, json: { type: 'string' }, only: { type: 'string' },
     state: { type: 'boolean' },
     db: { type: 'string' }, env: { type: 'string', multiple: true }, release: { type: 'boolean' },
+    data: { type: 'string' }, 'all-here': { type: 'boolean' },
   } });
   if (values.db) {
     if (!values.corpus) throw new Error('--db needs --corpus (node tools/contract/corpus-from-db.mjs makes one)');
     const corpus = JSON.parse(await readFile(resolve(values.corpus), 'utf8'));
     const env = Object.fromEntries((values.env ?? []).map(kv => [kv.slice(0, kv.indexOf('=')), kv.slice(kv.indexOf('=') + 1)]));
     console.log('Copying the database twice and setting throwaway passwords; starting Navidrome (A) and the Rust server (B)…');
-    const pair = await startPairOnDatabase(resolve(values.db), { env, release: !!values.release });
+    const pair = await startPairOnDatabase(resolve(values.db), { env, data: values.data && resolve(values.data), release: !!values.release });
     // a release build does not mark its own answers: who answered is then known from its log only
     if (values.release) console.log('A release build of the Rust server: for the times; it does not mark the answers it made itself');
     try {
@@ -508,7 +518,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       console.log(`Before: ${show(pair.holds())}`);
       // quiet: request names and paths only (the database may be private); one server at a time, for the timings
       const before = values.state ? (await import('./db-state.mjs')).knownIds(pair.files[0]) : null, since = Date.now();
-      const report = await runDiff({ a: pair.a, b: pair.b, manifest: pair.manifest, corpus, only: values.only, whoAnswered: values.release ? false : 'count', quiet: true, sequential: true, expected: [EXPECTED.artistInfoWithoutPictures] });
+      const report = await runDiff({ a: pair.a, b: pair.b, manifest: pair.manifest, corpus, only: values.only, whoAnswered: values.release ? false : values['all-here'] ? 'all' : 'count', quiet: true, sequential: true, expected: [EXPECTED.artistInfoWithoutPictures] });
       if (values.state) report.state = await stateReport(pair.files, { since, before, quiet: true });
       report.passedToNavidrome = passThroughReasons(pair.gatewayLog());
       if (values.release) {

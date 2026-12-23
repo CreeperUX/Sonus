@@ -149,6 +149,8 @@ pub struct Library {
     /// Covers resized here, and how many are resized at once.
     images: Option<Arc<filecache::Cache>>,
     resizing: Arc<tokio::sync::Semaphore>,
+    /// Turns at a cover, from looking for it to its last byte in memory.
+    covers: Arc<tokio::sync::Semaphore>,
     public_signer: Option<crate::jwt::Signer>,
     link_settings: links::Settings,
     /// How many requests were answered here, and how many went on to Navidrome.
@@ -318,6 +320,7 @@ impl Library {
             transcoder,
             images,
             resizing: Arc::new(tokio::sync::Semaphore::new(RESIZES)),
+            covers: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(4, |cores| cores.get() / 2).max(4))),
             link_settings,
             public_signer: setup.public_signer,
             answered: AtomicU64::new(0),
@@ -583,6 +586,15 @@ impl Library {
         let mirror = self.mirror.get().filter(|mirror| mirror.health.ok()).cloned();
         let renditions = self.renditions.get().cloned();
         let redirect = params.get(MIRROR_PARAM) == b"1" && mirror.as_ref().is_some_and(|mirror| mirror.sends(address));
+        // covers take turns: each may read songs' files and hold a whole picture. Held until the answer is made, by the task
+        // that reads, too, which goes on when the client has left
+        let turn = match cover.then(|| tokio::time::timeout(COVER_WAIT, self.covers.clone().acquire_owned())) {
+            None => None,
+            Some(turn) => match turn.await {
+                Ok(Ok(turn)) => Some(turn),
+                _ => return Ok(self.cover_not_now("too many covers at once", headers)),
+            },
+        };
         let reply = tokio::task::spawn_blocking(move || {
             let wanted = std::cell::RefCell::default();
             let run = |conn: &rusqlite::Connection| {
@@ -619,15 +631,15 @@ impl Library {
             } else {
                 db.read_blocking(run)
             };
-            reply.map(|reply| reply.map(|reply| (reply, wanted.into_inner())))
+            reply.map(|reply| reply.map(|reply| (reply, wanted.into_inner(), turn)))
         })
         .await;
-        let reply = match reply {
-            Ok(Ok(Ok((reply, wanted)))) => {
+        let (reply, _turn) = match reply {
+            Ok(Ok(Ok((reply, wanted, turn)))) => {
                 if !matches!(reply, Reply::Navidrome(_)) {
                     self.wants.add(&self.db, wanted);
                 }
-                reply
+                (reply, turn)
             }
             Ok(Ok(Err(QueryError::Unreadable(what)))) => {
                 warn!(method, what, "the library cannot read a row as Navidrome does: Navidrome answers");
@@ -803,8 +815,9 @@ fn transcoder_settings(options: &LibraryOptions) -> transcoder::Settings {
 /// How many covers are resized at once: each decode may take up to `resize::MAX_PIXELS` × 4 bytes.
 const RESIZES: usize = 2;
 
-/// How long a resize waits for its turn (Navidrome gives `getCoverArt` 10 s) before the placeholder is shown.
-const RESIZE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a cover waits for its turn, and then for its resize, before the client is told to ask again (Navidrome's
+/// `DevArtworkThrottleBacklogTimeout`).
+const COVER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The cache of covers resized here: `<CacheFolder>/sonus-images`, `ImageCacheSize` (Navidrome's; `0`: none).
 fn images_cache(options: &LibraryOptions) -> Option<Arc<filecache::Cache>> {
@@ -845,17 +858,22 @@ fn file_body(file: std::fs::File, length: u64) -> Body {
 }
 
 impl Library {
+    /// No cover now: 503, to be asked for again. Not the placeholder: some clients keep whatever comes with a 200.
+    fn cover_not_now(&self, why: &'static str, request: &HeaderMap) -> Response<Body> {
+        warn!(why, "a cover could not be made in time: the client is to ask again");
+        let (content_type, body) =
+            respond::render(&self.envelope, &Format::Json, &Payload::Error { code: respond::GENERIC, message: "too busy, please retry shortly" });
+        let extra = vec![(header::RETRY_AFTER, HeaderValue::from_static("5")), (header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];
+        let mut response = self.response(content_type, body, request, None, extra);
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        response
+    }
+
     /// A cover resized here (`resizedItem.Reader`): the new bytes, or the original's where Navidrome keeps it as it
-    /// is, kept in the cache under the representation's key either way, sent with the picture's headers. The placeholder,
-    /// which no client keeps, when it cannot be made now.
+    /// is, kept in the cache under the representation's key either way, sent with the picture's headers.
     async fn resize(&self, pending: media::PendingResize, request: &HeaderMap) -> Response<Body> {
-        let not_now = |why: &str| {
-            warn!(why, "a cover could not be resized: a placeholder is shown");
-            let (body, headers) = media::placeholder_image(false);
-            self.picture(StatusCode::OK, Some("image/webp"), body, request, headers)
-        };
-        let Ok(Ok(permit)) = tokio::time::timeout(RESIZE_WAIT, self.resizing.clone().acquire_owned()).await else {
-            return not_now("every resize is busy for too long");
+        let Ok(Ok(permit)) = tokio::time::timeout(COVER_WAIT, self.resizing.clone().acquire_owned()).await else {
+            return self.cover_not_now("every resize is busy for too long", request);
         };
         let media::PendingResize { original, size, square, quality, key, headers, cover } = pending;
         let made = tokio::task::spawn_blocking(move || {
@@ -866,7 +884,7 @@ impl Library {
             }
         })
         .await;
-        let Ok(made) = made else { return not_now("the resize did not finish") };
+        let Ok(made) = made else { return self.cover_not_now("the resize did not finish", request) };
         let content_type = media::content_type(&made);
         if let Some(cache) = &self.images {
             if let Some(mut entry) = cache.clone().begin(&key) {

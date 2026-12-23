@@ -8,8 +8,9 @@
 // `sonus-server artwork-check` compares (server/src/artwork/check.rs): the source, the file and its time, the picture's
 // hash, kind and size, and the way there. Nobody outside is asked by either side (EnableExternalServices=false).
 //
-// Then `getCoverArt` for every item of a copy where nothing is noted, asked of both servers (diff.mjs): each looks for the
-// picture while the client waits (server/src/library/media.rs). The copy takes no notes, so that it stays that way.
+// Then `getCoverArt` for every item, asked of both servers (diff.mjs), twice: with the notes, and of a copy where nothing is
+// noted, so that each looks for the picture while the client waits (server/src/library/media.rs). That copy takes no notes,
+// so that it stays that way. Every answer must be the Rust server's own, and enough of them pictures.
 //
 // Not here, because the two differ on purpose: a picture that is broken after its header (Navidrome decodes it whole and
 // gives up on it), one only ffmpeg finds, and one in a WMA file.
@@ -172,6 +173,8 @@ function library() {
   files('Other images and nothing else', { 'scan.jpg': jpg() });
   files('WebP', { 'cover.webp': webp() });
   files('A picture nobody decodes', { 'cover.bmp': bmp() });
+  files('JFIF', { 'cover.jfif': jpg() });
+  files('An icon', { 'cover.ico': Buffer.concat([Buffer.from([0, 0, 1, 0, 1, 0]), latin1("an icon"), Buffer.alloc(40)]) });
   files('A name with letters · 封面', { 'Cover.jpg': jpg() });
   files('Nothing', {});
   // folders of discs
@@ -245,9 +248,11 @@ async function settle(name, settings, exe) {
     const wanted = songsIn(music) + songsIn(second);
     const added = await fetch(`${nd.url}/api/library`, { method: 'POST', headers: { 'X-ND-Authorization': `Bearer ${token}` }, body: JSON.stringify({ name: 'Second', path: second }) });
     if (!added.ok) throw new Error(`the second library: HTTP ${added.status} ${await added.text()}`);
-    for (let i = 0; i < 240 && rows('SELECT count(*) n FROM media_file')[0].n < wanted; i++) await sleep(250);
+    // (the scan a new library starts is refused while another one runs: it is asked for again)
+    const scan = () => fetch(`${nd.url}/rest/startScan?u=${admin.username}&p=${admin.password}&v=1.16.1&c=covers`).then(r => r.arrayBuffer());
+    for (let i = 0; i < 240 && rows('SELECT count(*) n FROM media_file')[0].n < wanted; i++) { await sleep(250); if (i % 40 === 39) await scan(); }
     const songs = rows('SELECT id FROM media_file');
-    if (songs.length !== wanted) console.log(`  (${wanted} songs were made, ${songs.length} are in the library)`);
+    if (songs.length !== wanted) throw new Error(`${wanted} songs were made, ${songs.length} are in the library`);
     await drained();
     // uploads, and a radio that is not looked at
     const upload = async (what, where, picture, type) => {
@@ -270,18 +275,19 @@ async function settle(name, settings, exe) {
   console.log(`\n== ${name}: ${songs_(rows)}\n${said.trim()}`);
   // nothing was touched since, so nothing may be excused
   if (!/\d+ compared, 0 changed or gone since, 0 gone or not looked for/.test(said)) { console.log('something was left out'); code ||= 1; }
-  code = Math.max(code, answers(file, settings));
+  for (const noted of [true, false]) code = Math.max(code, answers(file, data, settings, noted));
   if (failed.length) console.log(`Navidrome could not settle ${failed.length}: ${failed.map(f => `${f.item_kind} ${f.item_id} ${f.trace}`).join('\n  ')}`);
   return code;
 }
-/** Every cover asked of both servers where nothing is noted: 0, the same. */
-function answers(file, settings) {
-  const copy = `${file}.nothing-noted.db`, corpus = `${file}.covers.json`;
+/** Every cover asked of both servers: 0, the same. */
+function answers(file, data, settings, noted) {
+  const copy = `${file}.${noted ? 'noted' : 'nothing-noted'}.db`, corpus = `${file}.covers.json`;
   cpSync(file, copy);
   const db = new DatabaseSync(copy);
   // (the Sonus server takes a database with one library only)
   for (const { name } of db.prepare("SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c ON c.name = 'library_id' WHERE m.type = 'table'").all()) db.exec(`DELETE FROM "${name}" WHERE library_id <> 1`);
-  db.exec(`DELETE FROM library WHERE id <> 1; DELETE FROM item_artwork; DELETE FROM artwork; DELETE FROM artwork_queue;
+  db.exec('DELETE FROM library WHERE id <> 1; DELETE FROM artwork_queue');
+  if (!noted) db.exec(`DELETE FROM item_artwork; DELETE FROM artwork;
     CREATE TRIGGER nothing_is_noted BEFORE INSERT ON item_artwork BEGIN SELECT RAISE(IGNORE); END;`);
   const ids = sql => db.prepare(sql).all().map(r => r.id);
   const items = { al: ids('SELECT id FROM album'), ar: ids('SELECT id FROM artist'), pl: ids('SELECT id FROM playlist'), mf: ids('SELECT id FROM media_file'),
@@ -293,11 +299,13 @@ function answers(file, settings) {
   requests.push(...items.al.map(id => ({ name: `al-${id}, 100`, method: 'getCoverArt', params: { id: `al-${id}`, size: 100 },
     volatile: ['@sha256', '@length', '@headers.content-length', '@headers.transfer-encoding'] })));
   writeFileSync(corpus, JSON.stringify({ volatile: [], requests }));
-  const env = Object.entries(settings).flatMap(([k, v]) => ['--env', `${k}=${v}`]);
+  const env = Object.entries({ ND_MUSICFOLDER: music, ...settings }).flatMap(([k, v]) => ['--env', `${k}=${v}`]);
   let said, code = 0;
-  try { said = execFileSync(process.execPath, [join(root, 'tools/contract/diff.mjs'), '--db', copy, '--corpus', corpus, ...env], { stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 1 << 28 }).toString(); }
+  try { said = execFileSync(process.execPath, [join(root, 'tools/contract/diff.mjs'), '--db', copy, '--data', data, '--all-here', '--corpus', corpus, ...env], { stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 1 << 28 }).toString(); }
   catch (e) { said = e.stdout?.toString() ?? String(e); code = 1; }
-  console.log(said.split('\n').filter(line => /✗|requests:|^ +(json|status|headers|sha|length|\()|getCoverArt:|answered by/.test(line)).slice(0, 80).join('\n'));
+  const pictures = Number(/covers: (\d+) pictures/.exec(said)?.[1] ?? 0);
+  if (pictures < 300) { said += `\n✗ only ${pictures} pictures: the two were not looking at the music`; code = 1; }
+  console.log(`-- asked for, ${noted ? 'as noted' : 'nothing noted'}\n${said.split('\n').filter(line => /✗|requests:|covers:|^ +(json|status|headers|sha|length|\()|getCoverArt:/.test(line)).slice(0, 80).join('\n')}`);
   return code;
 }
 const songs_ = rows => `${rows('SELECT count(*) n FROM media_file')[0].n} songs, ${rows('SELECT count(*) n FROM album')[0].n} albums, ${rows('SELECT count(*) n FROM artist')[0].n} artists, ${rows('SELECT count(*) n FROM playlist')[0].n} playlists`;

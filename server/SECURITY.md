@@ -373,8 +373,9 @@ proxy's user are still Navidrome's, as for every Subsonic method.
   `user_library`, as Navidrome joins them).
 
 - **Lyrics** are a song's: read only for a song the user may see.
-- **Covers.** A picture is served for an item that is there for this user (the same check Navidrome makes); for
-  anything else the request goes to Navidrome, which answers with its placeholder.
+- **Covers.** A picture is served for an item that is there for this user (the same check Navidrome makes). For anything
+  else the answer is Navidrome's own: a placeholder where a picture is noted of the item, error 70 where none is (which
+  tells a user who guesses the id of an item they may not see that it exists, as Navidrome does).
 
 **Files.** Lyrics and covers are the first answers that read files. No part of a request becomes a path:
 
@@ -388,8 +389,9 @@ proxy's user are still Navidrome's, as for every Subsonic method.
 
 What is read is sent under the content type its first bytes name (JPEG, PNG, GIF, WebP, BMP, ICO), anything else as
 `application/octet-stream` (never as a page, whatever Go would call it), always with `nosniff`. A file is read
-whole into memory before it is sent, at most 64 MiB; a signed-in user can ask for many at once, as they can of
-Navidrome. A cover nothing is noted of is looked for in the files at the request: "Finding covers".
+whole into memory before it is sent, at most 64 MiB. Covers take turns, all users together: half as many at once as there
+are processor cores, at least four (looking for a picture, reading it, resizing it); one that waits a minute is answered
+`503`. A cover nothing is noted of is looked for in the files at the request: "Finding covers".
 
 **What is typed into a search.** It never becomes SQL: it is bound as an argument, either inside LIKE patterns or as
 one FTS5 MATCH expression. The expression is built by a port of Navidrome's `buildFTS5Query`, which keeps only
@@ -504,9 +506,9 @@ with a path in it (a file that cannot be opened).
 
 ## Media: resizing covers
 
-`src/library/resize.rs`, the resize path of `src/library/media.rs`. The picture comes only from where Navidrome's
-artwork state says (its folder file, with the modification time Navidrome noted, or its image store), as for the full
-size (above): no path from the client, which names an item by kind and id.
+`src/library/resize.rs`, the resize path of `src/library/media.rs`. The picture is the one the full
+size would be (above): from where Navidrome's artwork state says, or looked for in the files ("Finding covers", and a
+disc's below): no path from the client, which names an item by kind and id.
 
 **Decompression bombs.** At most `MaxImageSize` bytes (Navidrome's setting, default 20 MB) are taken to resize; a
 larger picture is not shown in other sizes (the placeholder is). Before anything is decoded the picture's declared width and height are read, and a
@@ -516,8 +518,9 @@ whose frames claim more than its header cannot make it allocate more. Only JPEG,
 `image` crate, pure Rust); anything else is served as it is. Of an animated GIF (which Navidrome turns into an animated
 WebP with ffmpeg) the first picture is taken; animated WebP and PNG are served as they are.
 
-**CPU and memory.** At most two resizes at once, on blocking threads; a request waits at most 10 s for its turn
-(Navidrome gives `getCoverArt` 10 s), then gets the placeholder, which no client keeps. A fitted output is never larger than the size asked for
+**CPU and memory.** At most two resizes at once, on blocking threads; a request waits at most a minute for its turn
+(as long as Navidrome lets one wait), then is answered `503` with `Retry-After`: not the placeholder, because clients keep
+what comes with a `200` (Android's image cache does not look at `Cache-Control`). A fitted output is never larger than the size asked for
 nor than the picture (never enlarged), so it is at most the original's pixel count. A **square** is a canvas of
 size × size whatever the picture's own area, so a picture of extreme shape (65535 × 1, within the pixel cap) asked for
 as a square at its own size would need gigabytes: a square canvas over 64 Mi pixels (above 8192 × 8192) is never

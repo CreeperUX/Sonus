@@ -1160,8 +1160,10 @@ async fn a_cover_nothing_is_noted_of_is_looked_for_now_and_queued() {
         assert_eq!(w.wanted(kind, id).await, 0, "{id}");
     }
     w.placeholder("id=al-").await;
-    // the library's folder is away: nothing is known, and nothing is queued
+    // the library's folder is away, or the empty place of a disk that is not mounted: nothing is known, and nothing is queued
     w.db().execute("UPDATE library SET path = path || '-away'", []).unwrap();
+    w.placeholder("id=al-al-2").await;
+    std::fs::create_dir(music.with_file_name("music-away")).unwrap();
     w.placeholder("id=al-al-2").await;
     assert_eq!(w.wanted("al", "al-2").await, 0);
     assert!(w.reached().is_empty(), "Navidrome saw nothing");
@@ -1190,6 +1192,12 @@ async fn a_noted_cover_that_cannot_be_shown_is_queued() {
     state("source_path = ?1 WHERE item_id = 'al-b'", &music.join("a").join("One.flac").to_string_lossy());
     w.placeholder("id=al-al-b").await;
     assert_eq!(w.wanted("al", "al-b").await, 50);
+    // every kind of file the scanner lists as an image is one
+    let jfif = music.join("a").join("cover.jfif");
+    std::fs::write(&jfif, JPEG).unwrap();
+    state("ref_mtime = ?1 WHERE item_id = 'al-b'", &mtime_nanos(&jfif));
+    state("source_path = ?1 WHERE item_id = 'al-b'", &jfif.to_string_lossy());
+    assert_eq!(w.cover("id=al-al-b", None).await.2, JPEG);
     // bytes that are no picture go out as bytes; the store's file is gone
     let stored = data.join("artwork").join("hashed").join("33").join("40").join(format!("{STORE_HASH}.jpg"));
     std::fs::write(&stored, b"<html>").unwrap();

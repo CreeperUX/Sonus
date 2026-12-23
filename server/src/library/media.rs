@@ -6,10 +6,10 @@
 //! looked for in the files right now (artwork/find.rs; nobody outside is asked) and shown, and the item is queued so that
 //! it is settled (artwork/queue.rs); so is one whose noted picture cannot be shown any more. Nothing is noted here itself.
 //!
-//! Left to Navidrome: a radio's picture, and new sizes while it encodes them as WebP (`EnableWebPEncoding`).
+//! Left to Navidrome: a radio's picture, and new sizes while it encodes them as WebP (`EnableWebPEncoding`); and what every
+//! method leaves to it (mod.rs: an error in another format than JSON, a database that cannot be read).
 
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use hyper::header::{self, HeaderName, HeaderValue};
 use rusqlite::OptionalExtension;
@@ -19,13 +19,13 @@ use sha1::{Digest, Sha1};
 use crate::artwork::{Kind, find, max_image_bytes, queue, read_file};
 use crate::config::LibraryOptions;
 use crate::gotime;
+use crate::scanner::walk::is_image_file;
 use crate::subsonic::respond::GENERIC;
 
 use super::browse::{int_or, string};
-use super::lyrics::extension;
 use super::query::{self, Cond, ListOptions, QueryError, Song, Viewer};
 use super::writes::{self, Item};
-use super::{NOT_FOUND, Reply, Scope, entities};
+use super::{NOT_FOUND, Reply, Scope};
 
 /// A cover art id as Navidrome's `model.ParseArtworkID` reads it.
 #[derive(Debug, PartialEq)]
@@ -109,8 +109,7 @@ pub fn artwork_file(data_folder: &Path, hash: &str, mime: &str) -> PathBuf {
 
 /// A file's change time in nanoseconds since 1970, as Go's `ModTime().UnixNano()`.
 fn mtime_nanos(path: &Path) -> Option<i64> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    i64::try_from(modified.duration_since(UNIX_EPOCH).ok()?.as_nanos()).ok()
+    Some(find::mtime(&std::fs::metadata(path).ok()?))
 }
 
 /// The most a picture read into memory may be.
@@ -261,14 +260,8 @@ const ARTIST_PLACEHOLDER: &[u8] = include_bytes!("../assets/artist-placeholder.w
 
 /// `placeholderImage`: never cached, no validators (`imghttp.WriteImageHeaders`).
 fn placeholder(kind: &str) -> Reply {
-    let (body, headers) = placeholder_image(kind == "ar");
-    Reply::Bytes { content_type: "image/webp", body, headers }
-}
-
-/// The placeholder of an artist or of anything else, a WebP, and its headers.
-pub fn placeholder_image(artist: bool) -> (Vec<u8>, Vec<(HeaderName, HeaderValue)>) {
-    let body = if artist { ARTIST_PLACEHOLDER } else { ALBUM_PLACEHOLDER };
-    (body.to_vec(), vec![(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))])
+    let body = if kind == "ar" { ARTIST_PLACEHOLDER } else { ALBUM_PLACEHOLDER };
+    Reply::Bytes { content_type: "image/webp", body: body.to_vec(), headers: vec![(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))] }
 }
 
 fn not_found() -> Reply {
@@ -352,14 +345,12 @@ fn serve(scope: &Scope, kind: &str, item: &str, size: i64, square: bool, request
         return Ok(placeholder(kind));
     }
     let file_backed = state.source == "folder" || state.source == "upload";
-    let is_image_file =
-        entities::content_type(extension(&state.source_path.replace('\\', "/")).trim_start_matches('.')).is_some_and(|kind| kind.starts_with("image/"));
     // `dangling`: what is noted cannot be shown; it is looked for anew, and until then there is the placeholder
     let dangling = || {
         want(scope, kind, item, queue::SCAN);
         Ok(placeholder(kind))
     };
-    if state.hash.is_empty() || (file_backed && !is_image_file) {
+    if state.hash.is_empty() || (file_backed && !is_image_file(&state.source_path)) {
         return dangling();
     }
     let etag = if size == 0 && !square { state.hash.clone() } else { representation_tag(&state.hash, size, square, options) };

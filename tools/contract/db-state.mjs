@@ -98,7 +98,7 @@ export function dumpState(file, { since = 0, before = { playqueue: new Set(), pl
           if (row.updated_at?.startsWith?.('<now')) { row.hash = '<made anew during the run>'; row.trace = '<…>'; }
         }
         if (table === 'artwork_queue') {
-          row.item_id = renameItem(row.item_id);
+          if (row.item_kind === 'pl') row.item_id = renameItem(row.item_id);
           // an item the worker cannot find (a playlist deleted after its cover was queued) stays queued, retried on
           // the worker's own schedule: how often it has tried by now differs between two servers
           row.attempts = row.attempts > 0 ? '<tried>' : 0;

@@ -112,11 +112,7 @@ fn is_gone(conn: &Connection, kind: Kind, id: &str) -> rusqlite::Result<bool> {
 fn library_away(conn: &Connection) -> rusqlite::Result<Option<String>> {
     let sql = "SELECT path, EXISTS (SELECT 1 FROM media_file WHERE library_id = library.id AND NOT missing) FROM library ORDER BY id";
     let libraries: Vec<(String, bool)> = conn.prepare(sql)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-    Ok(libraries.into_iter().find_map(|(path, songs)| match std::fs::read_dir(&path).map(|mut files| files.next().is_none()) {
-        Err(e) => Some(format!("the library's folder {path}: {e}")),
-        Ok(true) if songs => Some(format!("the library's folder {path} is empty")),
-        Ok(_) => None,
-    }))
+    Ok(libraries.into_iter().filter(|(path, songs)| *songs || !Path::new(path).is_dir()).find_map(|(path, _)| find::away(&path)))
 }
 
 /// Compares what is found now with what was noted; what differs, in words.
