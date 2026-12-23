@@ -141,6 +141,23 @@ public class ConnectSessionTests
     }
 
     [Fact]
+    public async Task WhatWasHeardIsSaidBeforeTheGoodbye()
+    {
+        await using var demo = await Demo.StartAsync();
+        var pc = await demo.DeviceAsync("tests-pc-0011", "书房电脑");
+        await pc.CommandAsync("playContext", new { context = Album, ids = Songs, startId = "t20" });
+        await Until(() => pc.IsActive, "active");
+        long play = pc.Session.Play;
+        await pc.CommandAsync("next");
+        // the app closes: two plays it has not told, not waited for, and the goodbye right behind them
+        _ = pc.HeardAsync(new(play, "t20", 300_000, "run"));
+        _ = pc.HeardAsync(new(play + 1, "t21", 300_000, "run"));
+        await pc.DisposeAsync();
+        for (int i = 0; i < 40 && (await demo.PlaysAsync()).Count < 2; i++) await Task.Delay(50);
+        Assert.Equal(["t20", "t21"], await demo.PlaysAsync());
+    }
+
+    [Fact]
     public async Task ADeviceThatWentOnByItselfWhileAwayGoesThroughTheEndsOneByOne()
     {
         await using var demo = await Demo.StartAsync();

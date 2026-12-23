@@ -1234,8 +1234,9 @@ public sealed class MusicService : IDisposable
             case EngineState.Error: return; // what becomes of it is being found out (GiveUpAsync)
             case EngineState.Stopped:
                 // the song ended here: played again from the session's position when the session plays on (repeat one,
-                // play after the end); near its end the session has not yet heard of it
-                if (s.Playing && (step == FollowStep.Again || Duration <= 0 || want < Duration - 2)) { LoadEntry(cur, play: true, want); return; }
+                // play after the end); near its end the session has not yet heard of it (a server that numbers the plays
+                // leaves no doubt: FollowStep.Wait)
+                if (s.Playing && (step == FollowStep.Again || s.Play > 0 || Duration <= 0 || want < Duration - 2)) { LoadEntry(cur, play: true, want); return; }
                 if (!s.Playing) { Position = want; SetState(PlayerState.Paused); PositionChanged?.Invoke(want); }
                 return;
         }

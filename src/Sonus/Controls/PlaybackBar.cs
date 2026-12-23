@@ -161,6 +161,7 @@ public sealed class PlaybackBar : UserControl
         var transport = Ui.Row(12, _shuffle, _prev, _play, _next, _repeat);
         transport.HorizontalAlignment = HorizontalAlignment.Center;
         AutomationProperties.SetName(_progress, "播放进度");
+        _progress.SmallChange = 5; // ← → while it has the focus (rule T6)
         StyleSlimSlider(_progress, whiteAtRest: true);
         _progress.ValueChanged += (_, e) => { if (!_syncing) { _seeking = true; _at.Text = Formats.Duration(e.NewValue); } };
         _progress.PointerCaptureLost += (_, _) => Commit();

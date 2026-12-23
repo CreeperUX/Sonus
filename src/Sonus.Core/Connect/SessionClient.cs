@@ -118,6 +118,7 @@ public sealed partial class SessionClient : IAsyncDisposable
     private readonly SemaphoreSlim _sending = new(1, 1);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<SessionReply>> _waiting = new();
     private ClientWebSocket? _ws;
+    private TaskCompletionSource _over = new(TaskCreationOptions.RunContinuationsAsynchronously); // the connection that is open has ended
     private Task? _loop;
     private long _offset; // server clock − ours, ms
     private int _refs;
@@ -247,6 +248,7 @@ public sealed partial class SessionClient : IAsyncDisposable
             try
             {
                 await ws.ConnectAsync(Address(), stop).ConfigureAwait(false);
+                _over = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 _ws = ws;
                 var hello = new JsonObject { ["type"] = "hello", ["deviceId"] = DeviceId, ["name"] = _name, ["kind"] = _kind, ["canPlay"] = _canPlay, ["client"] = _clientName, ["can"] = new JsonArray("marks") };
                 if (VolumeNow is { } said) { var (volume, muted) = said(); hello["volume"] = Math.Round(volume, 3); hello["muted"] = muted; }
@@ -258,6 +260,7 @@ public sealed partial class SessionClient : IAsyncDisposable
             finally
             {
                 _ws = null;
+                _over.TrySetResult();
                 foreach (var w in _waiting.Values) w.TrySetResult(new SessionReply(false, Session.Rev, "offline", "连接断开了。"));
                 if (IsConnected) { IsConnected = false; ConnectionChanged?.Invoke(false); }
             }
@@ -353,8 +356,19 @@ public sealed partial class SessionClient : IAsyncDisposable
         if (_ws is { State: WebSocketState.Open } ws)
         {
             using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            try { await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "bye", wait.Token).ConfigureAwait(false); }
+            bool mine = false;
+            try
+            {
+                await _sending.WaitAsync(wait.Token).ConfigureAwait(false); // after what is being sent (the last of what was heard)
+                mine = true;
+                var over = _over.Task;
+                await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "bye", wait.Token).ConfigureAwait(false);
+                // until the server has closed its side: it has read everything then (a connection torn down before that takes
+                // with it what is still on the way)
+                await over.WaitAsync(wait.Token).ConfigureAwait(false);
+            }
             catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException or OperationCanceledException or InvalidOperationException) { }
+            finally { if (mine) _sending.Release(); }
         }
         _stop.Cancel();
         if (_loop is not null) { try { await _loop.ConfigureAwait(false); } catch (OperationCanceledException) { } }
