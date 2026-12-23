@@ -45,7 +45,7 @@ use tracing::{debug, warn};
 use crate::db::Db;
 use crate::gateway::Body;
 use crate::subsonic::{SignIn, SignedIn, Subsonic};
-use queue::{Id, Manual};
+use queue::Lists;
 use session::{ConnectSession, Env, GRACE_MS, MAX_DEVICES, Out};
 use store::UserLibrary;
 
@@ -143,8 +143,6 @@ struct State {
     /// When the timer set for the grace period's end fires.
     timer_at: Option<i64>,
 }
-
-type Lists = (Vec<Id>, Vec<Id>, Vec<Manual>);
 
 /// What goes into a connection's outbox.
 pub(crate) enum Frame {

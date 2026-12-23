@@ -12,7 +12,7 @@ const shuffled = mode => mode.startsWith('shuffle');
 
 test('the end of the shuffling, as the server has it', () => {
   let seen = 0;
-  for (const c of V.cases) {
+  for (const c of V.cases.filter(c => !c.server)) { // (this queue tells songs apart by id)
     let source = [], before = null;
     for (const [i, { send, expect }] of c.steps.entries()) {
       const refused = expect.replies.some(r => r.msg?.type === 'error');

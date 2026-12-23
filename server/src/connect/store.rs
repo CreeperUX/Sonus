@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{Value, json};
 use tracing::warn;
 
-use super::queue::{Library, Song};
+use super::queue::{Id, Library, Mode, Song};
 use crate::db::{Db, DbError};
 
 /// The version of Connect's part of the schema this server writes.
@@ -77,7 +77,9 @@ fn create(tx: &Transaction) -> rusqlite::Result<()> {
 }
 
 /// The lists of a saved session (`ConnectSession::save`), apart from the rest.
-const LISTS: [&str; 3] = ["context", "source", "manual"];
+const LISTS: [&str; 4] = ["context", "source", "manual", PLACES];
+/// The one that a server from before it did not write.
+const PLACES: &str = "places";
 
 /// A saved session in its two parts: (`session`, `lists`).
 pub fn split(mut saved: Value) -> (Value, Value) {
@@ -100,7 +102,11 @@ fn join(mut session: Value, lists: Value) -> Option<Value> {
         _ => return None,
     };
     for name in LISTS {
-        queue.insert(name.into(), lists.remove(name)?);
+        match lists.remove(name) {
+            Some(list) => queue.insert(name.into(), list),
+            None if name == PLACES => None,
+            None => return None,
+        };
     }
     Some(session)
 }
@@ -210,6 +216,27 @@ impl Library for UserLibrary<'_> {
                 .optional()
         })
         .flatten()
+    }
+
+    fn groups(&self, ids: &[Id], order: Mode) -> Vec<String> {
+        let found = self.query("the songs' albums and folders", |conn| {
+            let mut song = conn.prepare_cached("SELECT album_id, library_id, path FROM media_file WHERE id = ?1")?;
+            ids.iter()
+                .map(|id| {
+                    let key = song.query_row([&**id], |r| {
+                        if order == Mode::ShuffleAlbums {
+                            return r.get(0);
+                        }
+                        // (a path need not be UTF-8)
+                        let library: i64 = r.get(1)?;
+                        let path = String::from_utf8_lossy(r.get_ref(2)?.as_bytes_or_null()?.unwrap_or_default());
+                        Ok(format!("{library}:{}", path.rsplit_once(['/', '\\']).map_or("", |(folder, _)| folder)))
+                    });
+                    Ok(key.optional()?.unwrap_or_default())
+                })
+                .collect()
+        });
+        found.unwrap_or_else(|| vec![String::new(); ids.len()])
     }
 }
 

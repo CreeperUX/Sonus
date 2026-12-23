@@ -264,6 +264,11 @@ impl Device {
         self.find("the session", |m| m["type"] == "session" && m["session"]["rev"] == *rev).await["session"].take()
     }
 
+    /// The queue that session is about.
+    async fn queue(&mut self, session: &Value) -> Value {
+        self.find("the queue", |m| m["type"] == "queue" && m["queue"]["queueRev"] == session["queueRev"]).await["queue"].take()
+    }
+
     /// Sends a command and waits for its ack: the session it gave.
     async fn command(&mut self, action: &str, fields: Value) -> Value {
         let mut msg = json!({ "type": "command", "ref": action, "action": action });
@@ -803,6 +808,58 @@ async fn explicit_goodbye_releases_only_the_sending_connection_without_grace() {
 }
 
 #[tokio::test]
+async fn albums_and_folders_are_arranged_from_the_library() {
+    let (dir, file) = make_database();
+    let mut world = world_on(&dir, &file, Options::default()).await;
+    world.owns = true;
+    for (id, album, path) in
+        [("s1", "x", "A/1.flac"), ("s2", "y", "A/2.flac"), ("s3", "x", "B/3.flac"), ("s4", "y", "B/4.flac"), ("s5", "x", "A/5.flac"), ("s6", "z", "6.flac")]
+    {
+        world.db().execute("UPDATE media_file SET album_id = ?2, path = ?3 WHERE id = ?1", (id, album, path)).unwrap();
+    }
+    // a file name that is not UTF-8
+    world.db().execute("UPDATE media_file SET path = CAST(x'ff2e666c6163' AS TEXT) WHERE id = 's6'", []).unwrap();
+    let (mut pc, welcome) = world.device(&alice(), PC, "书房电脑").await;
+    assert_eq!(welcome["can"], json!(["arrange", "startIndex"]));
+    let all = ["s1", "s2", "s3", "s4", "s5", "s6"];
+    let groups = |of: &'static dyn Fn(&str) -> char| {
+        move |order: &[Value]| {
+            let keys: Vec<char> = order.iter().map(|id| of(id.as_str().unwrap())).collect();
+            let mut runs = keys.clone();
+            runs.dedup();
+            assert_eq!(runs.len(), 3, "{order:?}: each group in one piece");
+            // within a group the list's order
+            for key in runs {
+                let ids: Vec<&str> = order.iter().map(|id| id.as_str().unwrap()).filter(|id| of(id) == key).collect();
+                assert!(ids.is_sorted(), "{order:?}");
+            }
+        }
+    };
+    let albums = groups(&|id| match id {
+        "s1" | "s3" | "s5" => 'x',
+        "s2" | "s4" => 'y',
+        _ => 'z',
+    });
+    let folders = groups(&|id| match id {
+        "s1" | "s2" | "s5" => 'A',
+        "s3" | "s4" => 'B',
+        _ => '-',
+    });
+    pc.command("mode", json!({ "mode": "shuffleAlbums" })).await;
+    let session = pc.command("playContext", play(&all, "s4")).await;
+    let queue = pc.queue(&session).await;
+    let order = queue["order"].as_array().unwrap().clone();
+    albums(&order);
+    assert_eq!((&order[0], &order[1], &queue["pointer"]), (&json!("s2"), &json!("s4"), &json!(1)), "the song's album first");
+    pc.command("mode", json!({ "mode": "shuffleTracks" })).await;
+    let session = pc.command("mode", json!({ "mode": "shuffleFolders" })).await;
+    let queue = pc.queue(&session).await;
+    let order = queue["order"].as_array().unwrap().clone();
+    folders(&order);
+    assert_eq!((&order[0], &order[1], &queue["pointer"]), (&json!("s3"), &json!("s4"), &json!(1)), "the song's folder first");
+}
+
+#[tokio::test]
 async fn the_session_is_kept_in_the_database_and_is_back_after_a_restart() {
     let (dir, file) = make_database();
     let world = world_on(&dir, &file, Options::default()).await;
@@ -829,7 +886,10 @@ async fn the_session_is_kept_in_the_database_and_is_back_after_a_restart() {
     until("the session written", || world.stored("id-alice").is_some_and(|(stored, _)| stored["rev"] == session["rev"])).await;
     let (stored, lists) = world.stored("id-alice").unwrap();
     assert_eq!(stored["queue"], json!({ "pointer": 1, "nextId": 1, "current": "s2", "currentKey": "c1:s2", "order": "repeatAll", "stopAfterCurrent": false }));
-    assert_eq!(lists, json!({ "context": ["s1", "s2", "s3", "s4"], "source": ["s1", "s2", "s3", "s4"], "manual": [{ "key": "q1", "trackId": "s6" }] }));
+    assert_eq!(
+        lists,
+        json!({ "context": ["s1", "s2", "s3", "s4"], "places": null, "source": ["s1", "s2", "s3", "s4"], "manual": [{ "key": "q1", "trackId": "s6" }] })
+    );
     // a change of the position alone rewrites the small part only
     world.db().execute("UPDATE sonus_connect_session SET lists = '\"untouched\"'", []).unwrap();
     let session = pc.command("seek", json!({ "positionMs": 50_000 })).await;
