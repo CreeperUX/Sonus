@@ -1,5 +1,6 @@
 #if os(macOS)
 import SwiftUI
+import SonusCore
 
 /// How things move (docs/experience/README.md, section 10). When the system asks for less motion nothing moves, it only
 /// fades in (rule V5).
