@@ -556,7 +556,7 @@ internal static class E2EChannel
         {
             switch (element)
             {
-                case TextBox box: box.Text = text; box.SelectAll(); return "set: " + name;
+                case TextBox box: box.Text = text; box.SelectAll(); return "set: " + name; // selected, as after typing Ctrl + A: a picture shows how that looks
                 case PasswordBox box: box.Password = text; return "set: " + name;
                 case RangeBase range: range.Value = double.Parse(text, System.Globalization.CultureInfo.InvariantCulture); return "set: " + name;
             }
