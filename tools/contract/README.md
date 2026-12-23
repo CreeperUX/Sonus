@@ -112,7 +112,7 @@ SONUS_TEST_NAVIDROME_OFF=1 node tools/contract/covers.mjs
   saying what it needs Navidrome for (`besideNavidrome`): `admin-users`, `admin-step2`, three of `writes`, one each of
   `gateway` and `auth-routes`.
 
-A difference that is written down and does not come up is reported and fails the run, in both lists: a list nobody checks
+A difference a request or a test names, and that does not come up, is reported and fails the run (those of every answer are only counted): a list nobody checks
 would go on excusing what has long been put right. `off.test.mjs` tests all this between two stand-ins, without a server.
 
 `without-navidrome.test.mjs` has what there is nothing in Navidrome to compare with. It says itself how each server

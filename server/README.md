@@ -180,8 +180,13 @@ done: a request made meanwhile waits.
    (`src/artwork/worker.rs`), and the database's statistics (`src/analyze.rs`: a full `ANALYZE`, index by index, when a scan
    asked for it or the last is a day old, never during a scan; `EnableScheduledDBAnalyze`).
 
-While the music is not there (a disk mounted later), or its folder is empty and the library is not, nothing is scanned and
-nothing watched, and it is looked for again (5 s, doubling to 5 minutes). Navidrome marked every song missing then.
+While the music is not there (a disk mounted later), or its folder is empty and the library is not, nothing is scanned, also when
+somebody asks for a scan, and nothing watched, and it is looked for again (5 s, doubling to 5 minutes). Navidrome marked every
+song missing then. Where `Scanner.PurgeMissing` lets a scan delete songs, a folder with none of the library's is taken for the wrong one, too.
+Whoever did empty the folder leaves any file in it.
+
+Two servers must not run on one data folder; nothing prevents it (nor did Navidrome). Leave `TZ` as it is: the times in the database are
+written with it, and with another the server scans nothing until it is set back (this ends with step 8f).
 
 **What is not provided**
 
@@ -221,14 +226,23 @@ start with it.
   whose `X-Forwarded-For` is believed);
 - a setting that would leave the owner believing in something that is not there: `Backup.Schedule` where Navidrome made backups
   (this server makes none), `DevAutoCreateAdminPassword`, `EnforceNonRootUser` when the server runs as root;
-- a command-line flag or a word nobody knows, which Navidrome refused by itself;
-- no web client to serve: the image has it, elsewhere `SONUS_WEB_DIR` names it.
+- a command-line flag or a word nobody knows, which Navidrome refused by itself.
+
+Without a web client to serve (the image has it, elsewhere `SONUS_WEB_DIR` names it) the server starts and says so in the log: the apps
+go on with the sign-ins they have, and no app is offered the browser sign-in, which needs its page.
 
 **A forgotten password.** Navidrome's `user edit --set-password` went with it. `sonus-server reset-password` sets a new one on
 the server's own command line, for an admin nobody else can let in; it works with and without Navidrome, beside the running server.
 The password is typed, or read from standard input, and is never an argument.
 
-<!-- TODO(8c): the exact options of `sonus-server reset-password`, with an example for `docker exec` -->
+    docker exec -it <container> /app/sonus-server reset-password <user name>
+    printf '%s\n' "$NEW" | docker exec -i <container> /app/sonus-server reset-password <user name>
+
+The first asks for it twice and does not show it; the second takes one line. The user's web sessions end; app passwords, the apps that are
+signed in, and two-step verification stay. `--reset-two-factor` removes two-step verification too (a lost phone and no recovery codes), and
+where it is required prints the code to set it up again. The command reads the server's settings (`ND_*`, the config file); flags the
+container starts the server with have to be repeated (`--datafolder`, `--configfile`), and `--` goes before a name that starts with a dash.
+After a new `PasswordEncryptionKey` start the server once first. Exit code: 0, or 1 when nothing was changed or something is left to do.
 
 **Going back.** Set `SONUS_NAVIDROME=on` (or remove it), keep `SONUS_SCANNER=rust` or set it again (without it Navidrome's
 scanner scans from then on), and make the container anew; no backup is needed and nothing is scanned anew. Navidrome finds its secrets, its passwords and its covers as it left them, with what was changed meanwhile.

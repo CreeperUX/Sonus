@@ -29,13 +29,18 @@ song "Bob/Second/01.flac" "Three" "Bob" "Second" 460
 song "Cee/Third Album/01.flac" "Four" "Cee" "Third Album" 480
 ffmpeg -f lavfi -i color=c=red:s=400x400 -frames:v 1 "/music/Ann/First/cover.jpg"
 ffmpeg -f lavfi -i color=c=blue:s=400x400 -frames:v 1 "/music/Bob/Second/cover.jpg"
+ffmpeg -f lavfi -i color=c=green:s=400x400 -frames:v 1 "/music/Ann/artist.jpg"
+# one with its picture inside, which nobody has asked for before the rehearsal does
+ffmpeg -f lavfi -i "sine=frequency=490:duration=1" -i /music/Bob/Second/cover.jpg -map 0:a -map 1:v -c:v copy -disposition:v attached_pic \
+  -metadata title="Five" -metadata artist="Dee" -metadata album="Fourth" -c:a flac "/music/Cee/Third Album/05.flac"
 
 production() { # [<docker option>...]
   docker run -d --name "$PROD" -p 127.0.0.1:14536:4533 -v "$WORK/music:/music:ro" -v "$WORK/appdata/navidrome:/data" \
     -e SONUS_SCANNER=rust -e SONUS_RETIRE_LEGACY_UI=true -e ND_ENABLEINSIGHTSCOLLECTOR=false -e ND_ENABLEEXTERNALSERVICES=false \
     -e ND_PASSWORDENCRYPTIONKEY=ci-key-ci-key-ci-key-ci-key-ci-k "$@" "$IMAGE" >/dev/null
 }
-production -e ND_SONUS_TWOFACTOR=off
+# (a new database is Navidrome's to make, and its own scanner's to fill: the Rust scanner comes second, as it did for real)
+production -e ND_SONUS_TWOFACTOR=off -e SONUS_SCANNER=go
 URL="http://127.0.0.1:14536"
 PASS="ciRetirePass12345"
 MADE=0
@@ -51,7 +56,7 @@ said_ok() { jq -e '.["subsonic-response"].status == "ok"' >/dev/null; }
 SONGS='{}'
 for _ in $(seq 1 90); do
   SONGS=$(rest search3 -d query= -d songCount=20 -d albumCount=0 -d artistCount=0 || echo '{}')
-  [ "$(echo "$SONGS" | jq '.["subsonic-response"].searchResult3.song | length')" = 4 ] && ! rest getScanStatus | jq -e '.["subsonic-response"].scanStatus.scanning' >/dev/null && break
+  [ "$(echo "$SONGS" | jq '.["subsonic-response"].searchResult3.song | length')" = 5 ] && ! rest getScanStatus | jq -e '.["subsonic-response"].scanStatus.scanning' >/dev/null && break
   sleep 1
 done
 field() { echo "$SONGS" | jq -r --arg t "$1" ".[\"subsonic-response\"].searchResult3.song[] | select(.title == \$t) | .$2"; }
@@ -66,11 +71,17 @@ db() { sudo sqlite3 -readonly -cmd '.timeout 15000' "$WORK/appdata/navidrome/nav
 for _ in $(seq 1 90); do [ "$(db "SELECT count(*) FROM item_artwork WHERE item_kind = 'al' AND hash <> ''")" -ge 2 ] && [ "$(db 'SELECT count(*) FROM artwork_queue WHERE attempts = 0')" = 0 ] && break; sleep 1; done
 test "$(db "SELECT count(*) FROM item_artwork WHERE item_kind = 'al' AND hash <> ''")" -ge 2
 
-# from here on two-step verification is required, as it is by default
+scanned() { docker logs "$PROD" 2>&1 | grep -c 'msg="Scan completed"' >/dev/null; }
+for _ in $(seq 1 60); do scanned && break; sleep 1; done
+scanned
+sleep 2
+
+# from here on the Rust scanner scans and two-step verification is required, as it is by default
 docker stop -t 30 "$PROD" >/dev/null; docker rm "$PROD" >/dev/null
 production
 for _ in $(seq 1 90); do docker logs "$PROD" 2>&1 | grep -c 'scan finished scan_type=' >/dev/null && break; sleep 1; done
-sleep 2
+docker logs "$PROD" 2>&1 | grep -c 'scan finished scan_type=' >/dev/null
+sleep 5
 data_state() { db "SELECT count(*), sum(starred), sum(rating), sum(play_count) FROM annotation; SELECT count(*) FROM album; SELECT count(*) FROM playlist_tracks; SELECT count(*) FROM item_artwork; SELECT password FROM user;" | sha256sum; ls -A "$WORK/appdata"; }
 BEFORE=$(data_state)
 
@@ -108,5 +119,11 @@ refused() { # <what it says> <docker option>...
   if [ "$code" != 2 ] || ! grep -q "$said" "$WORK/refused.txt"; then echo "not refused ($said):"; cat "$WORK/refused.txt"; return 1; fi
 }
 refused 'does not use the Rust scanner' -e SONUS_SCANNER=go
+# what the real server would not start with is a failure of the rehearsal, however well the copies do
+docker rm -f "$PROD" >/dev/null
+production -e ND_BACKUP_PATH=/data/backup -e ND_BACKUP_SCHEDULE='0 4 * * *' -e ND_BACKUP_COUNT=3
+for _ in $(seq 1 90); do docker logs "$PROD" 2>&1 | grep -c 'scan finished scan_type=' >/dev/null && break; sleep 1; done
+CODE=0; sudo env IMAGE="$IMAGE" CONTAINER="$PROD" bash "$SCRIPT" > "$WORK/backups.txt" 2>&1 || CODE=$?
+if [ "$CODE" != 1 ] || ! grep -q 'FAILED  Navidrome makes scheduled backups' "$WORK/backups.txt" || ! grep -q 'REHEARSAL: 1 checks FAILED' "$WORK/backups.txt"; then cat "$WORK/backups.txt"; exit 1; fi
 refused 'sets ND_CONFIGFILE' -e ND_CONFIGFILE=/etc/nd.toml
 echo "The rehearsal of the way without Navidrome works"
