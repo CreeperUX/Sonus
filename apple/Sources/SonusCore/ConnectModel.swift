@@ -67,6 +67,11 @@ public struct ConnectState: Sendable {
         return duration > 0 ? min(projected, max(duration, reportedPosition)) : projected
     }
 
+    /// Nobody played, paused or sought since `other`, and the same song is on. (The queue may be another one.)
+    func playsAs(_ other: ConnectState) -> Bool {
+        key == other.key && play == other.play && playing == other.playing && reportedPosition == other.reportedPosition && at == other.at
+    }
+
     fileprivate init(_ session: WireSession, serverTime: Double) {
         key = session.current?.key
         trackID = session.current?.trackId

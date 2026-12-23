@@ -86,19 +86,20 @@ import Foundation
     /// The connection is new: what is true now, the session or this device, is not settled.
     var isRejoining = false
     /// What ended here while the connection was down, to be said when it is back.
-    var unsaid: [(trackID: String, position: Double)] = []
+    var unsaid: [(trackID: String, position: Double, play: Int?)] = []
     /// The number of the play that was said to have ended then: the session that answers has another one.
     var toldEnd: Int?
     /// The key of the song this device went on to by itself while the connection was down.
     var aloneKey: String?
     var aloneCount = 0
-    /// The entry that ended here, and the number its play had.
-    var ended: (key: String, play: Int?)?
+    /// The song that ended here: the session was told, or (`kept`) will be.
+    var ended: (key: String, position: Double, play: Int?, kept: Bool)?
     /// The song that began by itself when the last one ended, before the queue or the session said so.
     var beganAhead: String?
     /// Another number for each load: what an answer is still about.
     var loads = 0
-    var retriedAt: Double?
+    /// How much of the song had been heard (ms) when it was tried once more after the network had been away.
+    var retriedAfter: Double?
     var waitingSince: TimeInterval?, askedAt = -TimeInterval.infinity
     var stalledSince: TimeInterval?
     var lastReport = Date.distantPast
@@ -237,7 +238,7 @@ import Foundation
         client.onAvailability = { [weak self] ready in
             guard let self else { return }
             self.connected = ready
-            if !ready { self.lostAt = Date(); return }
+            if !ready { self.lostAt = Date(); self.goOnAlone(); return }
             if let lost = self.lostAt, Date().timeIntervalSince(lost) > 3 { self.notices.say("已重新连接服务器", .done) }
             self.lostAt = nil
         }
