@@ -130,10 +130,11 @@ say "snapshot: $(sql -separator ' ' "$SNAP" "SELECT (SELECT count(*) FROM media_
 docker network create --internal --label "$LABEL" "$NAME" >/dev/null || stop "cannot make the network"
 ADMIN="$(sql "$SNAP" 'SELECT user_name FROM user WHERE is_admin = 1 ORDER BY created_at LIMIT 1')"
 [ -n "$ADMIN" ] || stop "no admin in the database"
+in_sql() { printf '%s' "$1" | sed "s/'/''/g"; }
 # the account with the most plays, stars and ratings (the admin, where nobody has any)
 LISTENER="$(sql "$SNAP" 'SELECT u.user_name FROM annotation a JOIN user u ON u.id = a.user_id GROUP BY u.id ORDER BY count(*) DESC, u.created_at LIMIT 1')"
 LISTENER="${LISTENER:-$ADMIN}"
-marks_of() { sql "$SNAP" "SELECT count(*) || ' (' || coalesce(sum(a.play_count > 0), 0) || ' played, ' || coalesce(sum(a.starred), 0) || ' starred, ' || coalesce(sum(a.rating > 0), 0) || ' rated)' FROM annotation a JOIN user u ON u.id = a.user_id WHERE u.user_name = '$(printf '%s' "$1" | sed "s/'/''/g")'"; }
+marks_of() { sql "$SNAP" "SELECT count(*) || ' (' || coalesce(sum(a.play_count > 0), 0) || ' played, ' || coalesce(sum(a.starred), 0) || ' starred, ' || coalesce(sum(a.rating > 0), 0) || ' rated)' FROM annotation a JOIN user u ON u.id = a.user_id WHERE u.user_name = '$(in_sql "$1")'"; }
 if [ "$LISTENER" = "$ADMIN" ]; then say "asked as the admin, whose marks are the most: $(marks_of "$ADMIN")"
 else say "asked as two accounts; marks of the one that listens most: $(marks_of "$LISTENER"), of the admin: $(marks_of "$ADMIN")"; fi
 case "$(marks_of "$LISTENER")" in *'(0 played'*) say "  look    nobody has played anything: the lists of plays are compared empty" ;; esac
@@ -232,7 +233,7 @@ if docker run --rm --label "$LABEL" --network none --env-file "$WORK/nd.env" -v 
 echo "== 2. the same questions to both"
 pick() { sql "$SNAP" "$1"; }
 questions_of() { # <user>: what this account is to be asked. Of the playlists only those it may see: the others are refused, rightly
-  local me; me="$(printf '%s' "$1" | sed "s/'/''/g")"
+  local me; me="$(in_sql "$1")"
   pick "SELECT 'getAlbum id=' || id FROM album ORDER BY id LIMIT 150"
   # (artists whose page is known: for the others both ask Deezer first, which this network has no way to)
   pick "SELECT 'getArtistInfo2 id=' || id FROM artist WHERE coalesce(biography, '') <> '' ORDER BY id LIMIT 20"
@@ -319,7 +320,9 @@ echo "== 3. without Navidrome: nothing changed by itself, and it can be used"
 sleep 20 # (the covers' worker has looked at its queue by now)
 snapshot_of off off-ran
 same_state off-start off-ran "a first run without Navidrome changes nothing of the owner's: users, playlists, plays, stars, ratings, covers, ids, secrets"
-SONG="$(pick "SELECT id FROM media_file WHERE missing = 0 AND id NOT IN (SELECT item_id FROM annotation WHERE item_type = 'media_file' AND starred = 1) ORDER BY id LIMIT 1")"
+# (used as the admin: a song the admin has not starred, whoever else has)
+SONG="$(pick "SELECT id FROM media_file WHERE missing = 0 AND id NOT IN (SELECT a.item_id FROM annotation a JOIN user u ON u.id = a.user_id WHERE u.user_name = '$(in_sql "$ADMIN")' AND a.item_type = 'media_file' AND a.starred = 1) ORDER BY id LIMIT 1")"
+[ -n "$SONG" ] || bad "the admin has starred every song: there is none to try a star with"
 plays() { call getSong --data-urlencode "id=$SONG" | sed -n 's/.*"playCount":\([0-9]*\).*/\1/p'; }
 P="$(plays)"; P="${P:-0}"
 call scrobble --data-urlencode "id=$SONG" -d submission=true | fine && [ "$(plays)" = $((P + 1)) ] && ok "a play counts" || bad "a play does not count"
