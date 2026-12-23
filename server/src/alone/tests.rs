@@ -414,7 +414,7 @@ fn the_music_folder_is_the_settings_one() {
     fs::create_dir_all(w.0.join("empty")).unwrap();
     for folder in ["none", "empty"] {
         let why = moved(folder, false).unwrap_err();
-        assert!(why.contains(&w.text(folder)) && why.contains("missing"), "{why}");
+        assert!(why.contains(&w.text(folder)) && why.contains("taken for gone"), "{why}");
         assert_eq!(w.library(), library);
     }
     // songs that are missing already are the library's, too

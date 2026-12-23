@@ -258,7 +258,8 @@ async fn a_new_database_is_not_mirrored_before_the_next_start() {
     ];
     for (start, runs) in [("first", false), ("next", true)] {
         let server = w.start_with(&mirror).await;
-        w.until("it is up", SCANNED).await;
+        // (the first answer comes when everything is there)
+        send(server.addr, Request::get("/rest/getOpenSubsonicExtensions?f=json").header("host", "sonus.test").body(empty()).unwrap()).await;
         assert_eq!(w.0.join("data/sonus-mirror.db").exists(), runs, "the {start} start");
         server.stop().await;
     }

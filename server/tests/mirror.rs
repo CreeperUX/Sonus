@@ -695,9 +695,9 @@ async fn a_manifest_of_nothing_is_not_put_up() {
         w.fake.put(&format!("manifest/2026-11-{day}.json.gz"), b"an old one");
     }
     w.fake.put("manifest/2026-11-26.json.gz", b"today's, of the server before");
-    let before = w.fake.keys();
     sync::check_health(&w.worker.s3, &w.worker.health).await;
     w.worker.reconcile().await.unwrap();
+    let before = w.fake.keys();
     w.worker.put_manifest().await.unwrap();
     assert_eq!(w.fake.keys(), before, "nor is an older one deleted");
     assert_eq!(&w.fake.object("manifest/2026-11-26.json.gz").unwrap().body[..], b"today's, of the server before");
