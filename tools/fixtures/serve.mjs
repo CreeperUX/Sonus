@@ -41,13 +41,16 @@ export async function goldenCopy({ data, empty = false } = {}) {
 /**
  * A copy of any Navidrome database (with its -wal file, so a consistent backup taken while Navidrome ran is whole) in a
  * folder of its own under .work/runs, never opened where it is: { folder, db, env, remove }. `env`: the settings to
- * serve it with (the data folder, cache folder and an empty music folder are set here, and no scan at start-up).
+ * serve it with (the data folder, cache folder and, unless given, an empty music folder are set here, and no scan at
+ * start-up; Navidrome writes the music folder into the copy's library). `data`: a data folder whose pictures (`artwork/`)
+ * are copied, too.
  */
-export async function databaseCopy(file, { env = {} } = {}) {
+export async function databaseCopy(file, { env = {}, data } = {}) {
   const folder = join(WORK, 'runs', `${process.pid}-${Date.now()}-${runs++}`);
   await rm(folder, { recursive: true, force: true });
   await mkdir(join(folder, 'music'), { recursive: true });
   await copyFile(file, join(folder, 'navidrome.db'));
+  if (data && existsSync(join(data, 'artwork'))) await cp(join(data, 'artwork'), join(folder, 'artwork'), { recursive: true, preserveTimestamps: true });
   if (existsSync(`${file}-wal`)) await copyFile(`${file}-wal`, join(folder, 'navidrome.db-wal'));
   const all = {
     ND_MUSICFOLDER: join(folder, 'music'), ...env,

@@ -288,7 +288,8 @@ server that runs on its own: then it only passes requests through.
 to pick (every format with several pictures of several types, ID3v2.2 to 2.4, image files that compete, folders of discs,
 artists' pictures at every place one is looked for, a second library, uploads, playlists with pictures of their own), lets the frozen
 Navidrome scan it and settle every cover under three sets of settings, and runs `sonus-server artwork-check` on each
-database: 0 different is expected.
+database: 0 different is expected. Then it asks both servers for every cover, by `diff.mjs`, with the notes and of a copy without
+any; it fails when the Rust server left one to Navidrome, or when few of the answers were pictures.
 
 ### Smart playlists: `smart-playlists.mjs`
 

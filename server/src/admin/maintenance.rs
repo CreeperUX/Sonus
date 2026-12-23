@@ -36,6 +36,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_f
 use serde_json::Value;
 use tracing::{debug, error, warn};
 
+use crate::artwork::{Kind, queue};
 use crate::db::{Db, DbError};
 use crate::gotime;
 use crate::scanner::album::{Album, to_album};
@@ -433,14 +434,7 @@ fn renumber(tx: &Transaction, id: &str) -> rusqlite::Result<()> {
 
 /// `enqueueCoverRebuild` (`artworkQueueRepository.Enqueue` of the playlist's primary image at scan priority).
 fn enqueue_cover(conn: &Connection, id: &str) -> rusqlite::Result<()> {
-    let now = gotime::now_local();
-    conn.execute(
-        "INSERT INTO artwork_queue (item_kind, item_id, image_type, priority, attempts, retry_at, enqueued_at) VALUES ('pl', ?1, 'primary', 50, 0, ?2, ?2) \
-         ON CONFLICT (item_kind, item_id, image_type) DO UPDATE SET priority = MAX(priority, excluded.priority), retry_at = excluded.retry_at, \
-         attempts = 0, enqueued_at = excluded.enqueued_at, trace = '[]'",
-        params![id, now],
-    )?;
-    Ok(())
+    queue::start_over(conn, Kind::Playlist, id, queue::SCAN)
 }
 
 /// `refreshCounters`: the playlist's length, size and number of songs from its tracks (Navidrome reads the sums into

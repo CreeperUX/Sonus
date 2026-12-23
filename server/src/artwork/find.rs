@@ -34,7 +34,7 @@ use crate::scanner::tags::pictures::{self, NoPicture};
 use crate::scanner::walk::is_image_file;
 
 use super::folders::{self, compare_image_files, glob, json_strings};
-use super::{Outcome, Trace, max_image_bytes};
+use super::{Kind, Outcome, Trace, max_image_bytes};
 
 /// A picture that was found.
 #[derive(Debug, PartialEq)]
@@ -85,12 +85,9 @@ impl Walk {
         self.left.get_or_insert_with(places).pop()
     }
 
-    /// Begins at a library's folder. Some: it is not there (its disk is away), so nothing can be said of anything in it.
+    /// Begins at a library's folder. Some: it is away, so nothing can be said of anything in it.
     fn enter(root: &str) -> Option<Next> {
-        match std::fs::metadata(root) {
-            Ok(_) => None,
-            Err(e) => Some(Next::Broken("resolve", format!("the library's folder {root}: {e}"))),
-        }
+        away(root).map(|why| Next::Broken(AWAY, why))
     }
 
     /// Notes what a place held. Some: the walk stops here.
@@ -120,12 +117,22 @@ impl Walk {
 // ---------------------------------------------------------------- files
 
 /// A file's time in nanoseconds since 1970, as Go's `ModTime().UnixNano()`; 0 when it cannot be told.
-fn mtime(meta: &std::fs::Metadata) -> i64 {
+pub fn mtime(meta: &std::fs::Metadata) -> i64 {
     let nanos = |since: std::time::Duration| i64::try_from(since.as_nanos()).unwrap_or(0);
     match meta.modified().map(|time| time.duration_since(UNIX_EPOCH)) {
         Ok(Ok(since)) => nanos(since),
         Ok(Err(before)) => -nanos(before.duration()),
         Err(_) => 0,
+    }
+}
+
+/// Why a library's folder has nothing to show, though there are items in it: it is not there, or empty (the place of a disk
+/// that is not mounted).
+pub fn away(root: &str) -> Option<String> {
+    match std::fs::read_dir(root).map(|mut files| files.next().is_none()) {
+        Err(e) => Some(format!("the library's folder {root}: {e}")),
+        Ok(true) => Some(format!("the library's folder {root} is empty")),
+        Ok(false) => None,
     }
 }
 
@@ -227,7 +234,7 @@ fn stem(name: &str) -> &str {
 }
 
 /// Letters by which `strings.EqualFold` tells texts apart: one for each of a letter's cases (a Turkish `ı` has no other).
-fn folded(text: &str) -> String {
+pub(crate) fn folded(text: &str) -> String {
     fn one(mut cases: impl Iterator<Item = char>, or: char) -> char {
         cases.next().filter(|_| cases.next().is_none()).unwrap_or(or)
     }
@@ -518,6 +525,8 @@ pub struct Playlist {
     file: String,
     /// The image its file names: a path or an address.
     image: String,
+    /// The libraries' folders, where its file and its songs are.
+    roots: Vec<String>,
 }
 
 pub fn playlist(conn: &Connection, viewer: &Viewer, options: &LibraryOptions, id: &str) -> Loaded<Playlist> {
@@ -527,7 +536,8 @@ pub fn playlist(conn: &Connection, viewer: &Viewer, options: &LibraryOptions, id
     let sql = format!("SELECT coalesce(uploaded_image, ''), path, coalesce(external_image_url, '') FROM playlist WHERE id = ? AND {}", seen.sql);
     let row: Option<(String, String, String)> =
         conn.prepare_cached(&sql)?.query_row(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
-    Ok(Ok(row.map(|(upload, file, image)| Playlist { upload: upload_path(options, "playlist", &upload), file, image })))
+    let roots = conn.prepare_cached("SELECT path FROM library")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(Ok(row.map(|(upload, file, image)| Playlist { upload: upload_path(options, "playlist", &upload), file, image, roots })))
 }
 
 /// `classifyPlaylistImage`: the path of an image named by a playlist; None: an address, which is not asked for.
@@ -591,7 +601,8 @@ impl Playlist {
                 }
             }
         }
-        Next::Over
+        // (nothing can be said of what is in a library that is away: its file's picture, its songs')
+        self.roots.iter().find_map(|root| Walk::enter(root)).unwrap_or(Next::Over)
     }
 }
 
@@ -629,6 +640,49 @@ impl Song {
         }
         Next::Over
     }
+}
+
+/// The step at which a library's folder is not there: nothing can be said of the item, not even that it is to be looked for.
+pub const AWAY: &str = "resolve";
+
+/// What is found of an item without asking anybody outside.
+#[derive(Debug)]
+pub struct Local {
+    pub picture: Option<Picture>,
+    pub trace: Trace,
+    /// Something that could not be read comes before the end of the way: that there is no picture is not certain.
+    pub unreadable: bool,
+    /// There is a picture and it cannot be taken, or the library's folder is away ([`AWAY`]): in what step, and why.
+    pub broken: Option<(&'static str, String)>,
+    /// Outside would have been asked: nothing before it had a picture.
+    pub outside: bool,
+}
+
+/// Looks for an item's picture in the files. None: no such item for this user, or a radio, whose picture is not looked for
+/// here.
+pub fn local(conn: &Connection, viewer: &Viewer, options: &LibraryOptions, kind: Kind, id: &str) -> Loaded<Local> {
+    fn go_on(mut next: impl FnMut(&mut Walk) -> Next) -> Local {
+        let (mut walk, mut outside) = (Walk::default(), false);
+        let (picture, broken) = loop {
+            match next(&mut walk) {
+                Next::Found(picture) => break (Some(picture), None),
+                Next::Broken(stage, why) => break (None, Some((stage, why))),
+                Next::Over => break (None, None),
+                Next::Outside => {
+                    outside = true;
+                    walk.trace.add("external", Outcome::Skipped, "");
+                }
+            }
+        };
+        Local { picture, trace: walk.trace, unreadable: walk.unreadable, broken, outside }
+    }
+    Ok(match kind {
+        Kind::Album => album(conn, viewer, id)?.map(|found| found.map(|album| go_on(|walk| album.next(walk, options)))),
+        Kind::Artist => artist(conn, viewer, options, id)?.map(|found| found.map(|artist| go_on(|walk| artist.next(walk, options)))),
+        Kind::Playlist => playlist(conn, viewer, options, id)?.map(|found| found.map(|playlist| go_on(|walk| playlist.next(walk, options)))),
+        Kind::Song => song(conn, viewer, id)?.map(|found| found.map(|song| go_on(|walk| song.next(walk, options)))),
+        Kind::Radio => Ok(None),
+    })
 }
 
 #[cfg(test)]

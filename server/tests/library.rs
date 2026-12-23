@@ -54,6 +54,8 @@ struct Seen {
 }
 
 struct World {
+    /// The turns at reading covers' pictures.
+    turns: Arc<tokio::sync::Semaphore>,
     gateway: SocketAddr,
     seen: Arc<Mutex<Vec<Seen>>>,
     database: PathBuf,
@@ -222,6 +224,7 @@ async fn world_full(
     if let Some(ledger) = renditions {
         library.set_renditions(Arc::new(sonus_server::renditions::Renditions::new(ledger, dir.join("playback"))));
     }
+    let turns = library.cover_turns();
     let rust_scanner = scan.is_some();
     if let Some(scan) = scan {
         library.set_scan(scan, Some(Signer::new(SESSION_SECRET.as_bytes())));
@@ -236,7 +239,7 @@ async fn world_full(
         ..GatewaySetup::default()
     };
     let (gateway, _) = gateway(navidrome, setup).await;
-    World { gateway, seen, database: file, dir }
+    World { turns, gateway, seen, database: file, dir }
 }
 
 async fn world() -> World {
@@ -1042,7 +1045,7 @@ async fn a_cover_is_resized_here_unless_navidrome_has_made_it() {
     assert_eq!(w.cover("id=al-al-b&size=300", None).await.2, first);
     // Navidrome's own cache comes first: an entry it finished is served as it is
     cache_resized(&data, &format!("h-{FOLDER_HASH}.64.false.q75"), PNG, false);
-    w.navidromes(&format!("/rest/getCoverArt?{ALICE}&id=al-al-b&size=64")).await;
+    w.placeholder("id=al-al-b&size=64").await;
     cache_resized(&data, &format!("h-{FOLDER_HASH}.64.false.q75"), PNG, true);
     let (_, headers, body) = w.cover("id=al-al-b&size=64", None).await;
     assert_eq!((body.as_slice(), headers["content-type"].to_str().unwrap()), (PNG, "image/png"));
@@ -1090,54 +1093,182 @@ async fn other_settings_other_cache_entries() {
     }
 }
 
+impl World {
+    /// A cover that is answered here with the placeholder.
+    async fn placeholder(&self, query: &str) {
+        let (status, headers, body) = self.cover(query, None).await;
+        assert_eq!((status, &body[8..12]), (StatusCode::OK, &b"WEBP"[..]), "{query}");
+        assert_eq!((headers["cache-control"].to_str().unwrap(), headers[library::ANSWERED_HEADER].to_str().unwrap()), ("no-store", "rust"), "{query}");
+        assert!(headers.get("etag").is_none(), "{query}");
+    }
+
+    /// The priority the item is queued with, once what was asked for has been written; 0: it is not queued.
+    async fn wanted(&self, kind: &str, id: &str) -> i64 {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let sql = "SELECT coalesce(max(priority), 0) FROM artwork_queue WHERE item_kind = ?1 AND item_id = ?2 AND image_type = 'primary' AND attempts = 0";
+        self.db().query_row(sql, [kind, id], |r| r.get(0)).unwrap()
+    }
+}
+
+/// A FLAC without sound: STREAMINFO, then a front cover.
+fn flac_with_picture(picture: &[u8]) -> Vec<u8> {
+    let info = [&[0x10, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0xc4, 0x42, 0xf0][..], &[0; 20]].concat();
+    let mut block = [3u32.to_be_bytes(), 10u32.to_be_bytes()].concat();
+    block.extend_from_slice(b"image/jpeg");
+    for number in [0, 1, 1, 24, 0, picture.len() as u32] {
+        block.extend_from_slice(&number.to_be_bytes());
+    }
+    block.extend_from_slice(picture);
+    [&b"fLaC\0\0\0\x22"[..], &info, &[0x86], &(block.len() as u32).to_be_bytes()[1..], &block].concat()
+}
+
+#[tokio::test]
+async fn a_cover_nothing_is_noted_of_is_looked_for_now_and_queued() {
+    let (w, music, _data) = world_with_pictures().await;
+    add_folders(&w, r#"["cover.jpg"]"#);
+    w.db().execute("DELETE FROM item_artwork", []).unwrap();
+    // an album's: the file in its folder, under its own hash
+    let hash = sonus_server::artwork::hash(JPEG);
+    let (status, headers, body) = w.cover("id=al-al-b", None).await;
+    assert_eq!((status, body.as_slice(), headers[library::ANSWERED_HEADER].to_str().unwrap()), (StatusCode::OK, JPEG, "rust"));
+    assert_eq!((headers["etag"].to_str().unwrap(), headers["cache-control"].to_str().unwrap()), (format!("\"{hash}\"").as_str(), "public, no-cache"));
+    assert!(headers.contains_key("last-modified"), "the file's time");
+    assert_eq!(w.wanted("al", "al-b").await, 100);
+    assert_eq!(w.cover(&format!("id=al-al-b_{hash}"), None).await.1["cache-control"], "public, max-age=31536000, immutable");
+    assert_eq!(w.cover("id=al-al-b", Some(&format!("\"{hash}\""))).await.0, StatusCode::NOT_MODIFIED);
+    assert_eq!(w.cover("id=al-al-b&size=300", None).await.1["etag"], format!("\"{hash}.300.false.q75\""));
+    // nothing in the files: the placeholder, and it is queued all the same
+    w.placeholder("id=al-al-10").await;
+    assert_eq!(w.wanted("al", "al-10").await, 100);
+    // a song's own picture, out of its file, also by the song's own id without the kind
+    let own = [JPEG, b" of the song"].concat();
+    std::fs::write(music.join("a").join("One.flac"), flac_with_picture(&own)).unwrap();
+    w.db().execute("UPDATE media_file SET has_cover_art = (id = 's-1')", []).unwrap();
+    assert_eq!(w.cover("id=mf-s-1", None).await.2, own);
+    assert_eq!(w.cover("id=s-1", None).await.2, own);
+    assert_eq!(w.wanted("mf", "s-1").await, 100);
+    // a file without one after all: its disc's
+    std::fs::write(music.join("a").join("One.flac"), b"not really audio").unwrap();
+    assert_eq!(w.cover("id=mf-s-1", None).await.2, JPEG);
+    // a song that has none
+    assert_eq!(w.cover("id=s-2", None).await.2, JPEG);
+    assert_eq!(w.wanted("mf", "s-2").await, 0);
+    // what is not there, or not for this user, is not queued
+    for id in ["al-nope", "nope", "mf-nope", "ar-nope", "pl-nope", "%ff"] {
+        assert_eq!(String::from_utf8(w.cover(&format!("id={id}"), None).await.2).unwrap(), failed(70, "Artwork not found"), "{id}");
+    }
+    let bob = w.request(Request::get(format!("/rest/getCoverArt?{BOB}&id=al-al-b")).body(empty()).unwrap()).await;
+    assert_eq!(String::from_utf8(bob.2).unwrap(), failed(70, "Artwork not found"));
+    for (kind, id) in [("al", "nope"), ("mf", "nope")] {
+        assert_eq!(w.wanted(kind, id).await, 0, "{id}");
+    }
+    w.placeholder("id=al-").await;
+    // the library's folder is away, or the empty place of a disk that is not mounted: nothing is known, and nothing is queued
+    w.db().execute("UPDATE library SET path = path || '-away'", []).unwrap();
+    w.placeholder("id=al-al-2").await;
+    std::fs::create_dir(music.with_file_name("music-away")).unwrap();
+    w.placeholder("id=al-al-2").await;
+    assert_eq!(w.wanted("al", "al-2").await, 0);
+    assert!(w.reached().is_empty(), "Navidrome saw nothing");
+}
+
+#[tokio::test]
+async fn covers_take_turns_at_reading_pictures_only() {
+    let (w, music, _data) = world_with_pictures().await;
+    real_cover(&music, &w);
+    let (_, _, made) = w.cover("id=al-al-b&size=300", None).await;
+    // every turn is taken: what needs no picture read is answered all the same
+    let all = w.turns.available_permits() as u32;
+    let taken = w.turns.clone().acquire_many_owned(all).await.unwrap();
+    assert_eq!(w.cover("id=al-al-b&size=300", None).await.2, made, "made before");
+    w.placeholder("id=al-al-c").await;
+    assert_eq!(String::from_utf8(w.cover("id=al-nope", None).await.2).unwrap(), failed(70, "Artwork not found"));
+    // a picture that has to be read waits, a minute at most (the clock runs ahead while nothing else happens)
+    let request = Request::get(format!("/rest/getCoverArt?{ALICE}&id=al-al-b&size=301")).body(empty()).unwrap();
+    let mut client = connect(w.gateway).await;
+    let (response, ()) = tokio::join!(client.send_request(request), async {
+        // once the request has arrived
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::pause();
+    });
+    let response = response.unwrap();
+    let (status, headers) = (response.status(), response.headers().clone());
+    assert_eq!((status, headers["cache-control"].to_str().unwrap()), (StatusCode::SERVICE_UNAVAILABLE, "no-store"), "not the placeholder");
+    assert!(headers.contains_key("retry-after"));
+    tokio::time::resume();
+    // and is answered as soon as one is free, which it then gives back
+    let waiting = w.cover("id=al-al-b&size=301", None);
+    let (answer, ()) = tokio::join!(waiting, async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(taken);
+    });
+    assert_eq!((answer.0, dimensions(&answer.2)), (StatusCode::OK, (301, 225)));
+    assert_eq!(w.turns.available_permits() as u32, all);
+    assert!(w.reached().is_empty(), "Navidrome saw nothing");
+}
+
+#[tokio::test]
+async fn a_noted_cover_that_cannot_be_shown_is_queued() {
+    let (w, music, data) = world_with_pictures().await;
+    let cover = music.join("a").join("cover.jpg");
+    let state = |sql: &str, value: &dyn rusqlite::ToSql| {
+        w.db().execute("DELETE FROM artwork_queue", []).unwrap();
+        w.db().execute(&format!("UPDATE item_artwork SET {sql}"), [value]).unwrap();
+    };
+    // its hash is in no row
+    state("hash = ?1 WHERE item_id = 'al-b'", &"ffffffffffffffff");
+    w.placeholder("id=al-al-b").await;
+    assert_eq!(w.wanted("al", "al-b").await, 50);
+    // the file changed since
+    state("hash = ?1, ref_mtime = ref_mtime + 1 WHERE item_id = 'al-b'", &FOLDER_HASH);
+    w.placeholder("id=al-al-b").await;
+    assert_eq!(w.wanted("al", "al-b").await, 50);
+    state("ref_mtime = ?1 WHERE item_id = 'al-b'", &mtime_nanos(&cover));
+    assert_eq!(w.cover("id=al-al-b", None).await.2, JPEG);
+    assert_eq!(w.wanted("al", "al-b").await, 0);
+    // a source that is no picture's file
+    state("source_path = ?1 WHERE item_id = 'al-b'", &music.join("a").join("One.flac").to_string_lossy());
+    w.placeholder("id=al-al-b").await;
+    assert_eq!(w.wanted("al", "al-b").await, 50);
+    // every kind of file the scanner lists as an image is one
+    let jfif = music.join("a").join("cover.jfif");
+    std::fs::write(&jfif, JPEG).unwrap();
+    state("ref_mtime = ?1 WHERE item_id = 'al-b'", &mtime_nanos(&jfif));
+    state("source_path = ?1 WHERE item_id = 'al-b'", &jfif.to_string_lossy());
+    assert_eq!(w.cover("id=al-al-b", None).await.2, JPEG);
+    // bytes that are no picture go out as bytes; the store's file is gone
+    let stored = data.join("artwork").join("hashed").join("33").join("40").join(format!("{STORE_HASH}.jpg"));
+    std::fs::write(&stored, b"<html>").unwrap();
+    assert_eq!(w.cover("id=al-al-2", None).await.1["content-type"], "application/octet-stream");
+    std::fs::remove_file(stored).unwrap();
+    w.placeholder("id=al-al-2").await;
+    assert_eq!(w.wanted("al", "al-2").await, 50);
+    // an item that is gone is not looked for
+    w.db().execute("INSERT INTO item_artwork (item_kind, item_id, hash, source) VALUES ('al', 'al-gone', ?1, 'embedded')", [STORE_HASH]).unwrap();
+    w.placeholder("id=al-al-gone").await;
+    assert_eq!(w.wanted("al", "al-gone").await, 0);
+    assert!(w.reached().is_empty(), "Navidrome saw nothing");
+}
+
 #[tokio::test]
 async fn covers_that_stay_navidromes() {
-    let (w, music, data) = world_with_pictures().await;
-    let navidromes = async |query: &str| {
-        w.navidromes(&format!("/rest/getCoverArt?{ALICE}&{query}")).await;
-    };
-    // a disc's cover (no state: a walk through the album's folders), a song's without state, an id without its kind
-    navidromes("id=dc-al-b:1").await;
-    navidromes("id=mf-s-1").await;
-    navidromes("id=al-b").await;
-    navidromes("id=s-1").await;
-    navidromes("id=ra-1").await;
-    // no state yet (Navidrome looks, and notes what it finds), an unknown item
-    navidromes("id=al-al-10").await;
-    navidromes("id=al-nope").await;
-    // state for an item that is gone, or that is not this user's to see
-    w.db()
-        .execute(
-            "INSERT INTO item_artwork (item_kind, item_id, hash, source, updated_at) VALUES ('al', 'al-gone', ?1, 'embedded', '2026-11-24 23:42:38+01:00')",
-            [STORE_HASH],
-        )
-        .unwrap();
-    // a picture Navidrome has no row for, state without its time, a hash that is none
-    w.db().execute("UPDATE item_artwork SET hash = 'ffffffffffffffff' WHERE item_id = 'al-gone'", []).unwrap();
-    navidromes("id=al-al-gone").await;
-    // the picture's file changed since Navidrome hashed it: Navidrome looks again
-    let cover = music.join("a").join("cover.jpg");
-    w.db().execute("UPDATE item_artwork SET ref_mtime = ref_mtime + 1 WHERE item_id = 'al-b'", []).unwrap();
-    navidromes("id=al-al-b").await;
-    w.db().execute("UPDATE item_artwork SET ref_mtime = ?1 WHERE item_id = 'al-b'", [mtime_nanos(&cover)]).unwrap();
-    assert_eq!(w.cover("id=al-al-b", None).await.0, StatusCode::OK);
-    // a source that is not a picture's file; bytes that are no picture Navidrome stores
-    w.db().execute("UPDATE item_artwork SET source_path = ?1 WHERE item_id = 'al-b'", [music.join("a").join("One.flac").to_string_lossy()]).unwrap();
-    navidromes("id=al-al-b").await;
-    std::fs::write(data.join("artwork").join("hashed").join("33").join("40").join(format!("{STORE_HASH}.jpg")), b"<svg/>").unwrap();
-    navidromes("id=al-al-2").await;
-    // the store's file is gone, or the song it came from changed
-    std::fs::remove_file(data.join("artwork").join("hashed").join("33").join("40").join(format!("{STORE_HASH}.jpg"))).unwrap();
-    navidromes("id=al-al-2").await;
-    // EnableMediaFileCoverArt off: a song's own cover is not served as such
-    w.db()
-        .execute(
-            "INSERT INTO item_artwork (item_kind, item_id, hash, source, updated_at) VALUES ('mf', 's-1', ?1, 'embedded', '2026-11-24 23:42:38+01:00')",
-            [FOLDER_HASH],
-        )
-        .unwrap();
+    let (w, music, _data) = world_with_pictures().await;
+    w.navidromes(&format!("/rest/getCoverArt?{ALICE}&id=ra-1")).await;
+    // new sizes in WebP
+    let webp = world_with(LibraryOptions { enable_webp_encoding: true, ..LibraryOptions::default() }, true).await;
+    webp.db().execute("UPDATE library SET path = ?1", [music.to_string_lossy()]).unwrap();
+    add_folders(&webp, r#"["cover.jpg"]"#);
+    webp.db().execute("DELETE FROM item_artwork", []).unwrap();
+    webp.navidromes(&format!("/rest/getCoverArt?{ALICE}&id=al-al-b&size=64")).await;
+    assert_eq!(webp.wanted("al", "al-b").await, 0, "Navidrome queues it itself");
+    // EnableMediaFileCoverArt off: a song's own cover is not served as such, but its disc's or album's
     let off = world_with(LibraryOptions { enable_media_file_cover_art: false, ..LibraryOptions::default() }, true).await;
-    off.navidromes(&format!("/rest/getCoverArt?{ALICE}&id=mf-s-1")).await;
+    off.db().execute("UPDATE library SET path = ?1", [music.to_string_lossy()]).unwrap();
+    add_folders(&off, r#"["cover.jpg"]"#);
+    off.db().execute("UPDATE media_file SET has_cover_art = 1", []).unwrap();
+    for id in ["mf-s-1", "s-1"] {
+        assert_eq!(off.cover(&format!("id={id}"), None).await.2, JPEG);
+    }
 }
 
 #[tokio::test]
@@ -2091,9 +2222,13 @@ async fn a_discs_cover_is_looked_for_as_navidrome_looks_for_it() {
     // an album bob may not read: Navidrome's error
     let bob = w.request(Request::get(format!("/rest/getCoverArt?{BOB}&id=dc-al-b:1")).body(empty()).unwrap()).await;
     assert_eq!(String::from_utf8(bob.2).unwrap(), failed(70, "Artwork not found"));
-    // what stays Navidrome's: a disc id it cannot read
-    w.navidromes(&format!("/rest/getCoverArt?{ALICE}&id=dc-al-b")).await;
-    assert!(w.reached().iter().all(|t| !t.contains("dc-al-b%3A1") && !t.contains("dc-al-b:1")));
+    // an id without a disc's number
+    let refused = failed(0, "Internal Server Error: invalid disc artwork id 'al-b': invalid disc artwork id");
+    assert_eq!(String::from_utf8(w.cover("id=dc-al-b", None).await.2).unwrap(), refused);
+    // an image that cannot be read: the next one
+    std::fs::remove_file(music.join("a").join("disc2.png")).unwrap();
+    assert_eq!(w.cover("id=dc-al-b:2", None).await.2, JPEG);
+    assert!(w.reached().is_empty(), "Navidrome saw nothing");
 }
 
 #[tokio::test]

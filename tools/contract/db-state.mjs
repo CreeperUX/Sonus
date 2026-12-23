@@ -30,9 +30,11 @@ const TABLES = {
           UNION ALL SELECT 'playlist', id, average_rating FROM playlist WHERE average_rating <> 0`,
     times: [],
   },
-  // what Navidrome does to a playlist's cover when the playlist changes: queued for its artwork worker...
-  artwork_queue: { sql: "SELECT * FROM artwork_queue WHERE item_kind = 'pl'", times: ['retry_at', 'enqueued_at'] },
-  // ... which makes it anew (a grid of the playlist's album covers, picked at random: see below)
+  // covers to be looked for: a playlist's when it changes, any item's when somebody looks at it and nothing is noted...
+  artwork_queue: { sql: 'SELECT * FROM artwork_queue', times: ['retry_at', 'enqueued_at'] },
+  // ... which Navidrome's artwork worker then notes
+  artwork: { sql: "SELECT * FROM item_artwork WHERE item_kind <> 'pl'", times: ['attempted_at', 'updated_at'] },
+  // a playlist's it makes anew (a grid of the playlist's album covers, picked at random: see below)
   playlist_artwork: { sql: "SELECT * FROM item_artwork WHERE item_kind = 'pl'", times: ['ref_mtime', 'attempted_at', 'updated_at'] },
   // the players requests register (phase 5: registered by the Rust server for the requests it answers)
   player: { sql: 'SELECT * FROM player', times: ['last_seen'] },
@@ -96,7 +98,7 @@ export function dumpState(file, { since = 0, before = { playqueue: new Set(), pl
           if (row.updated_at?.startsWith?.('<now')) { row.hash = '<made anew during the run>'; row.trace = '<…>'; }
         }
         if (table === 'artwork_queue') {
-          row.item_id = renameItem(row.item_id);
+          if (row.item_kind === 'pl') row.item_id = renameItem(row.item_id);
           // an item the worker cannot find (a playlist deleted after its cover was queued) stays queued, retried on
           // the worker's own schedule: how often it has tried by now differs between two servers
           row.attempts = row.attempts > 0 ? '<tried>' : 0;
@@ -136,7 +138,7 @@ export function compareState(a, b) {
 export const counts = state => Object.fromEntries(Object.entries(state).map(([t, rows]) => [t, rows.length]));
 
 /**
- * Waits (up to `ms`) until no playlist is left in any of the databases' artwork queues: Navidrome's worker polls its
+ * Waits (up to `ms`) until no item that is there is left untried in any of the databases' artwork queues: Navidrome's worker polls its
  * queue every 5 s, so a cover queued by a write is made a few seconds later, at its own moment on each side.
  */
 export async function settle(files, { ms = 120_000 } = {}) {
@@ -145,7 +147,7 @@ export async function settle(files, { ms = 120_000 } = {}) {
     const left = files.map(f => {
       const db = new DatabaseSync(f, { readOnly: true });
       // (a deleted playlist's cover stays queued, retried: not waited for)
-      try { return db.prepare("SELECT count(*) AS n FROM artwork_queue WHERE item_kind = 'pl' AND item_id IN (SELECT id FROM playlist)").get().n; } finally { db.close(); }
+      try { return db.prepare("SELECT count(*) AS n FROM artwork_queue WHERE CASE item_kind WHEN 'pl' THEN item_id IN (SELECT id FROM playlist) ELSE attempts = 0 END").get().n; } finally { db.close(); }
     });
     if (left.every(n => n === 0) || Date.now() > deadline) return left;
     await new Promise(done => setTimeout(done, 500));
