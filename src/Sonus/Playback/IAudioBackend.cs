@@ -32,6 +32,11 @@ internal interface IAudioBackend : IDisposable
     event Action? Ended;
     event Action? NextRequested;
     event Action? PreviousRequested;
+    /// <summary>Play, pause and a new position from the system's media controls (the media keys, the card in the volume
+    /// flyout): the player decides what they mean, as for its own buttons.</summary>
+    event Action? PlayRequested;
+    event Action? PauseRequested;
+    event Action<double>? SeekRequested;
     /// <summary>Raised when a pinned output device failed and playback fell back to the system default device (null).</summary>
     event Action<string?>? OutputDeviceFallback;
 
@@ -42,4 +47,6 @@ internal interface IAudioBackend : IDisposable
     void Stop();
     void Seek(double seconds);
     Task SetOutputAsync(string? deviceId);
+    /// <summary>What another device plays, for the system's media controls while this one is silent; null: nothing.</summary>
+    void ShowRemote(EngineItem? item, bool playing, double position);
 }

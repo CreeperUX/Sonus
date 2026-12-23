@@ -119,8 +119,9 @@ internal sealed class NativeAudioBackend : IAudioBackend
     {
         _ui = ui;
         _smtc = new SmtcBridge(ui);
-        _smtc.PlayPressed += () => Play();
-        _smtc.PausePressed += () => Pause();
+        _smtc.PlayPressed += () => Post(() => PlayRequested?.Invoke());
+        _smtc.PausePressed += () => Post(() => PauseRequested?.Invoke());
+        _smtc.PositionDragged += to => Post(() => SeekRequested?.Invoke(to));
         _smtc.NextPressed += () => Post(() => NextRequested?.Invoke());
         _smtc.PreviousPressed += () => Post(() => PreviousRequested?.Invoke());
 
@@ -182,6 +183,9 @@ internal sealed class NativeAudioBackend : IAudioBackend
     public event Action? Ended;
     public event Action? NextRequested;
     public event Action? PreviousRequested;
+    public event Action? PlayRequested;
+    public event Action? PauseRequested;
+    public event Action<double>? SeekRequested;
     public event Action<string?>? OutputDeviceFallback;
 
     private void RunEngineLoop()
@@ -253,6 +257,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
             _ring?.Clear();
             ClearReadyNext();
 
+            _remoteShown = null;
             _smtc.UpdateMetadata(item);
             _smtc.UpdateStatus(autoplay ? EngineState.Loading : EngineState.Paused);
             _loadClock = autoplay ? Stopwatch.StartNew() : null;
@@ -352,6 +357,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
             StopOutputLocked();
             _ring?.Clear();
             ClearReadyNext();
+            _remoteShown = null;
             _smtc.Clear();
         });
     }
@@ -1555,6 +1561,22 @@ internal sealed class NativeAudioBackend : IAudioBackend
         Post(gen, () => Ended?.Invoke());
     }
 
+    private string? _remoteShown; // the song of another device that the media controls show (engine thread)
+
+    public void ShowRemote(EngineItem? item, bool playing, double position)
+    {
+        int gen = Volatile.Read(ref _generation);
+        Do(() =>
+        {
+            if (gen != Volatile.Read(ref _generation) || _currentId is not null) return; // this device plays again
+            if (item is null) { if (_remoteShown is not null) _smtc.Clear(); _remoteShown = null; return; }
+            if (_remoteShown != item.Id) _smtc.UpdateMetadata(item);
+            _remoteShown = item.Id;
+            _smtc.UpdateStatus(playing ? EngineState.Playing : EngineState.Paused);
+            _smtc.UpdateTimeline(position, item.DurationHint);
+        });
+    }
+
     private void UpdateSmtcTimeline()
     {
         if (_state is EngineState.Playing or EngineState.Paused)
@@ -1582,6 +1604,9 @@ internal sealed class NativeAudioBackend : IAudioBackend
                 fb.Ended += () => { if (_usingFallback) Ended?.Invoke(); };
                 fb.NextRequested += () => { if (_usingFallback) NextRequested?.Invoke(); };
                 fb.PreviousRequested += () => { if (_usingFallback) PreviousRequested?.Invoke(); };
+                fb.PlayRequested += () => { if (_usingFallback) PlayRequested?.Invoke(); };
+                fb.PauseRequested += () => { if (_usingFallback) PauseRequested?.Invoke(); };
+                fb.SeekRequested += to => { if (_usingFallback) SeekRequested?.Invoke(to); };
                 if (_preferredDeviceId is { } dev) _ = fb.SetOutputAsync(dev);
                 _fallback = fb;
             }

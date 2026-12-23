@@ -96,6 +96,7 @@ public sealed class SearchPage : View
         SearchResult r;
         try { r = await Music.SearchAsync(_query); }
         catch (Exception ex) when (ex is ServerUnreachableException or SubsonicException) { status.Text = ex.Message; return; }
+        catch (System.Text.Json.JsonException) { status.Text = "搜索失败：服务器的回应无法识别。"; return; } // not "nothing found" (rule L4)
         var playlists = Music.SearchPlaylists(_query).Select(p => p.Id).ToList();
         if (r.Count + playlists.Count == 0)
         {
@@ -379,7 +380,7 @@ public sealed class SettingsPage : View
         }
         On(() => music.PlayerChanged += SyncPlay, () => music.PlayerChanged -= SyncPlay);
 
-        var quality = Section("音质与音量", "支持播放库的服务器按所选档位串流；两项均选“无损”即为强制无损。仅在“自动”且缓冲较慢时临时降一档，手动选定的档位不会自动降档。");
+        var quality = Section("音质与音量", "支持播放库的服务器按所选档位串流；两项均选“无损”即为强制无损。选“自动”时，如果缓冲太慢，下一首会降一档（Wi-Fi 下最多三档，移动网络下最多一档），顺畅以后再升回来；手动选定的档位不会变。");
         bool syncingQuality = false;
         var qualityOptions = new[]
         {

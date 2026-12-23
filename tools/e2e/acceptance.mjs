@@ -1013,6 +1013,9 @@ try {
       await app.send('nav settings'); await sleep(800);
       await shot('settings');
       await app.invoke('退出登录');
+      await until(async () => Number(await app.send('popups')) > 0, 'asked first');
+      assert((await state()).ready, '没有确认就退出了');
+      await app.invoke('退出登录'); // the dialog's
       await until(async () => hasName('服务器地址'), 'login page');
       assert(!credentialKept(), '凭据还在');
       assert((await state()).services === 0, `退出后还有 ${(await state()).services} 个会话在运行（播放器、计时器）`);
@@ -1154,6 +1157,9 @@ try {
     await check('退出登录：把应用密钥还给服务器（随即失效），凭据被删除', async () => {
       await app.send('nav settings'); await sleep(800);
       await app.invoke('退出登录');
+      await until(async () => Number(await app.send('popups')) > 0, 'asked first');
+      assert((await state()).ready, '没有确认就退出了');
+      await app.invoke('退出登录'); // the dialog's
       await until(async () => hasName('服务器地址'), 'login page');
       assert(!credentialKept(), '凭据还在');
       await until(async () => (await newKeys()).length === 0, 'the key given back');

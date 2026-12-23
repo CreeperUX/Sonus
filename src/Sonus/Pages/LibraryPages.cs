@@ -253,7 +253,8 @@ public sealed class ArtistPage : View
         body.Children.Add(bio);
         _ = LoadBio(a.Id, bio);
 
-        var related = music.Library.Artists.Where(x => x.Id != a.Id && x.AlbumIds.Count > 0).OrderBy(x => x.Genre == a.Genre ? 0 : 1).Take(8).Select(x => new CardRef("artist", x.Id)).ToList();
+        // (an artist without a genre has none in common with others)
+        var related = music.Library.Artists.Where(x => x.Id != a.Id && x.AlbumIds.Count > 0 && a.Genre != "—" && x.Genre == a.Genre).Take(12).Select(x => new CardRef("artist", x.Id)).ToList();
         body.Children.Add(Cards.Shelf(music, shell, "同流派艺人", related));
     }
 

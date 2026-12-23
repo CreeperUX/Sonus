@@ -62,6 +62,10 @@ public sealed class MusicService : IDisposable
         Engine.Ended += OnEnded;
         Engine.NextRequested += () => Next();
         Engine.PreviousRequested += () => Previous();
+        // the system's media controls do what the app's buttons do, on the device that plays (rule I2)
+        Engine.PlayRequested += () => { if (!IsActive) Resume(); };
+        Engine.PauseRequested += () => { if (IsActive) Pause(); };
+        Engine.SeekRequested += Seek;
         Engine.OutputDeviceFallback += OnOutputDeviceFallback;
         Queue.Changed += (_, _) => { QueueChanged?.Invoke(); RefreshPreload(); ScheduleSave(); };
         client.ConnectionChanged += OnConnection;
@@ -737,7 +741,10 @@ public sealed class MusicService : IDisposable
         if (Elsewhere)
         {
             // another device plays (or none): the session's position, moving on while it plays there
-            if (State == PlayerState.Playing && _session is { } s) { Position = s.PositionAt(Session!.ServerNow) / 1000.0; PositionChanged?.Invoke(Position); }
+            if (State != PlayerState.Playing || _session is not { } s) return;
+            Position = s.PositionAt(Session!.ServerNow) / 1000.0;
+            PositionChanged?.Invoke(Position);
+            if (Environment.TickCount64 - _remoteShownAt >= 1000) ShowRemote(s);
             return;
         }
         Listen();
@@ -1164,6 +1171,24 @@ public sealed class MusicService : IDisposable
         Error = null;
         Position = s.PositionAt(Session!.ServerNow) / 1000.0;
         PositionChanged?.Invoke(Position);
+        ShowRemote(s);
+    }
+
+    private long _remoteShownAt;
+
+    /// <summary>What the session plays elsewhere, for the system's media controls: they control that device (rule I2).</summary>
+    private void ShowRemote(PlaybackSession s)
+    {
+        _remoteShownAt = Environment.TickCount64;
+        EngineItem? item = null;
+        if (s.Current is { } cur)
+        {
+            var t = Library.Track(cur.TrackId);
+            string? art = t is null ? s.Now?.CoverArt : Library.Album(t.AlbumId)?.CoverArt ?? t.CoverArt;
+            item = new EngineItem(cur.TrackId, "", t?.Title ?? s.Now?.Title ?? "", t?.Artist ?? s.Now?.Artist ?? "", t?.Album ?? s.Now?.Album ?? "",
+                art is null ? null : Client.CoverUrl(art, 512), DurationHint: Duration > 0 ? Duration : null);
+        }
+        Engine.ShowRemote(item, s.Playing, Position);
     }
 
     /// <summary>The active device's engine made to match the session: the current entry loaded, the position (when more than

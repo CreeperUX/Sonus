@@ -28,6 +28,8 @@ internal sealed unsafe class SmtcBridge : IDisposable
     public event Action? PausePressed;
     public event Action? NextPressed;
     public event Action? PreviousPressed;
+    /// <summary>The position was dragged in the system's media card (seconds).</summary>
+    public event Action<double>? PositionDragged;
 
     /// <summary>Acquires the window's SMTC instance on the UI thread (blocking briefly if called off-UI).</summary>
     public void Initialize()
@@ -50,6 +52,8 @@ internal sealed unsafe class SmtcBridge : IDisposable
                 smtc.IsPreviousEnabled = true;
                 smtc.PlaybackStatus = MediaPlaybackStatus.Stopped;
                 smtc.ButtonPressed += OnButtonPressed;
+                // the card's bar can be dragged when somebody listens and the timeline says how far (UpdateTimeline)
+                smtc.PlaybackPositionChangeRequested += OnPositionDragged;
                 _smtc = smtc;
                 Log.Write($"[smtc] ready (hwnd=0x{hwnd:X})");
             }
@@ -94,6 +98,9 @@ internal sealed unsafe class SmtcBridge : IDisposable
             WindowsDeleteString(hstring);
         }
     }
+
+    private void OnPositionDragged(SystemMediaTransportControls sender, PlaybackPositionChangeRequestedEventArgs args) =>
+        PositionDragged?.Invoke(args.RequestedPlaybackPosition.TotalSeconds);
 
     private void OnButtonPressed(SystemMediaTransportControls sender, SystemMediaTransportControlsButtonPressedEventArgs args)
     {
@@ -197,6 +204,7 @@ internal sealed unsafe class SmtcBridge : IDisposable
         try
         {
             smtc.ButtonPressed -= OnButtonPressed;
+            smtc.PlaybackPositionChangeRequested -= OnPositionDragged;
             smtc.PlaybackStatus = MediaPlaybackStatus.Stopped;
             smtc.DisplayUpdater.ClearAll();
             smtc.DisplayUpdater.Update();

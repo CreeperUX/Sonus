@@ -104,6 +104,7 @@ public sealed partial class MainWindow : Window, IShell
             UiThread.Post(DispatcherQueue, "fitting the top bar", FitTopBar, Microsoft.UI.Dispatching.DispatcherQueuePriority.Low);
         };
         RootGrid.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnPointerPressed), true);
+        RootGrid.PreviewKeyDown += OnSpace;
         RootGrid.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(OnKeyDown), true);
         Updates = new UpdateService(_settings);
         Updates.AvailableChanged += SyncUpdatePill;
@@ -203,7 +204,7 @@ public sealed partial class MainWindow : Window, IShell
         catch (Exception ex) when (ex is ServerUnreachableException or SubsonicException or System.Text.Json.JsonException or HttpRequestException)
         {
             music.Dispose(); // 重试 starts a new one
-            MainHost.Child = Offline(ex.Message, () => _ = Connect(login));
+            MainHost.Child = Offline(ex.Message, () => _ = Connect(login), () => _ = AskSignOut());
             return;
         }
         _music = music;
@@ -226,22 +227,30 @@ public sealed partial class MainWindow : Window, IShell
         return p;
     }
 
-    private static FrameworkElement Offline(string message, Action retry)
+    private static FrameworkElement Offline(string message, Action retry, Action signOut)
     {
         var b = new Button { Content = "重试", Style = Ui.Style("PillButtonStyle") };
         b.Click += (_, _) => retry();
-        var p = Ui.Column(12, Ui.Text("无法连接到音乐服务器", "SectionTitleStyle"), Ui.Text(message, "MutedTextStyle"), b);
+        var leave = new Button { Content = "退出登录", Style = Ui.Style("PillButtonStyle") };
+        leave.Click += (_, _) => signOut();
+        var p = Ui.Column(12, Ui.Text("无法连接到音乐服务器", "SectionTitleStyle"), Ui.Text(message, "MutedTextStyle"), Ui.Row(8, b, leave));
         p.HorizontalAlignment = HorizontalAlignment.Center; p.VerticalAlignment = VerticalAlignment.Center;
         return p;
     }
 
+    /// <summary>Signs out, once the person has said so (rule W6).</summary>
+    private async Task AskSignOut()
+    {
+        if (await Confirm("退出登录？", "这台电脑上保存的登录信息会删除。歌单、喜欢和播放次数都在服务器上，不受影响。", "退出登录")) await SignOut();
+    }
+
     private async Task SignOut()
     {
+        _connect?.Dispose(); _connect = null;
+        _session?.Dispose(); _session = null; // (it says the last of what was heard)
         // a key from the browser sign-in is given back: it stops working on the server at once (best effort; the user
         // can also revoke it on the server's web page)
         if (_music?.Client.Login is { IsApiKey: true } keyed) _ = DeviceLogin.RevokeAsync(keyed);
-        _connect?.Dispose(); _connect = null;
-        _session?.Dispose(); _session = null;
         _music?.Dispose();
         _music = null; Ready = false;
         _view?.Leave(); _view = null;
@@ -676,7 +685,7 @@ public sealed partial class MainWindow : Window, IShell
             "genre" => new CollectionPage(music, this, "genre", arg),
             "shelf" => new CollectionPage(music, this, "shelf", arg),
             "lyrics" => new LyricsPage(music, this),
-            "settings" => new SettingsPage(music, this, SignOut),
+            "settings" => new SettingsPage(music, this, AskSignOut),
             _ => new HomePage(music, this),
         };
         _view = view;
@@ -719,16 +728,30 @@ public sealed partial class MainWindow : Window, IShell
         else if (props.IsXButton2Pressed) { GoForward(); e.Handled = true; }
     }
 
-    /// <summary>Space plays or pauses (not while typing); Ctrl + ← → change songs, Ctrl + ↑ ↓ the volume, Ctrl + K or / search,
-    /// Alt + ← → navigate, Alt + Shift + B likes the playing song.</summary>
+    private static bool IsTyping(object? focused) => focused is TextBox or PasswordBox or AutoSuggestBox;
+    private static bool IsDown(VirtualKey key) => Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+
+    /// <summary>Space plays or pauses, but not while typing, and a button the focus was moved to with the keyboard has it to
+    /// itself; one that was only clicked does not (rule I1). Before the focused control sees the key, so that never both happen.</summary>
+    private void OnSpace(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.Space || _music is not { } m || IsDown(VirtualKey.Control) || IsDown(VirtualKey.Menu)) return;
+        var focused = FocusManager.GetFocusedElement(Content.XamlRoot);
+        if (IsTyping(focused)) return;
+        if (focused is Control { FocusState: FocusState.Keyboard } and (Microsoft.UI.Xaml.Controls.Primitives.ButtonBase or ToggleSwitch or ComboBox or ComboBoxItem)) return;
+        e.Handled = true;
+        if (e.KeyStatus.WasKeyDown) return; // held down
+        if (_connect?.Target is not null) _ = _connect.SendAsync(new Core.Connect.ConnectCommand(Core.Connect.ConnectCommand.Toggle));
+        else m.TogglePlay();
+    }
+
+    /// <summary>Ctrl + ← → change songs, Ctrl + ↑ ↓ the volume (not while typing: there they move the caret), Ctrl + K or /
+    /// search, Alt + ← → navigate, Alt + Shift + B likes the playing song.</summary>
     private void OnKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (_music is not { } m) return;
         var focused = FocusManager.GetFocusedElement(Content.XamlRoot);
-        bool typing = focused is TextBox or PasswordBox or AutoSuggestBox;
-        var mods = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-        var alt = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-        var shift = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        bool typing = IsTyping(focused), mods = IsDown(VirtualKey.Control), alt = IsDown(VirtualKey.Menu), shift = IsDown(VirtualKey.Shift);
         // while the bar controls another device (Sonus Connect), the transport keys do too
         var remote = _connect?.Target;
         bool Remote(string action, double? level = null)
@@ -748,11 +771,10 @@ public sealed partial class MainWindow : Window, IShell
         }
         switch (e.Key)
         {
-            case VirtualKey.Space when !typing && !mods && !alt: if (!Remote(Core.Connect.ConnectCommand.Toggle)) m.TogglePlay(); e.Handled = true; break;
-            case VirtualKey.Right when mods: if (!Remote(Core.Connect.ConnectCommand.Next)) m.Next(); e.Handled = true; break;
-            case VirtualKey.Left when mods: if (!Remote(Core.Connect.ConnectCommand.Previous)) m.Previous(); e.Handled = true; break;
-            case VirtualKey.Up when mods: if (!Remote(Core.Connect.ConnectCommand.Volume, Math.Min(1, remoteVolume + 0.05)) && !Volume(0.05)) m.SetVolume(m.Volume + 0.05); e.Handled = true; break;
-            case VirtualKey.Down when mods: if (!Remote(Core.Connect.ConnectCommand.Volume, Math.Max(0, remoteVolume - 0.05)) && !Volume(-0.05)) m.SetVolume(m.Volume - 0.05); e.Handled = true; break;
+            case VirtualKey.Right when mods && !typing: if (!Remote(Core.Connect.ConnectCommand.Next)) m.Next(); e.Handled = true; break;
+            case VirtualKey.Left when mods && !typing: if (!Remote(Core.Connect.ConnectCommand.Previous)) m.Previous(); e.Handled = true; break;
+            case VirtualKey.Up when mods && !typing: if (!Remote(Core.Connect.ConnectCommand.Volume, Math.Min(1, remoteVolume + 0.05)) && !Volume(0.05)) m.SetVolume(m.Volume + 0.05); e.Handled = true; break;
+            case VirtualKey.Down when mods && !typing: if (!Remote(Core.Connect.ConnectCommand.Volume, Math.Max(0, remoteVolume - 0.05)) && !Volume(-0.05)) m.SetVolume(m.Volume - 0.05); e.Handled = true; break;
             case VirtualKey.K when mods: case (VirtualKey)191 when !typing:
                 if (IsActive) _search?.Focus(FocusState.Keyboard);
                 e.Handled = true; break;
