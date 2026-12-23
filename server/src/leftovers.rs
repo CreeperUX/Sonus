@@ -1,7 +1,7 @@
 //! What still goes to Navidrome, counted: which method or path, why, and how often (`docs/navidrome-retirement.md`,
 //! 3.5). Written to the log once a day and when the server stops, so that before Navidrome is taken away the owner's own
 //! use has shown what still needs it. Neither users nor parameters are kept, and both names come from this server's own
-//! lists, so no request can make the list grow.
+//! lists, so no request can make the list grow. Where there is no Navidrome nothing is counted, and nothing written.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -13,7 +13,8 @@ use tracing::info;
 pub const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub struct Leftovers {
-    counted: Mutex<Counted>,
+    /// None: there is no Navidrome.
+    counted: Option<Mutex<Counted>>,
 }
 
 struct Counted {
@@ -23,18 +24,26 @@ struct Counted {
 
 impl Default for Leftovers {
     fn default() -> Self {
-        Leftovers { counted: Mutex::new(Counted { since: Instant::now(), times: BTreeMap::new() }) }
+        Leftovers { counted: Some(Mutex::new(Counted { since: Instant::now(), times: BTreeMap::new() })) }
     }
 }
 
 impl Leftovers {
+    /// Where there is no Navidrome (`SONUS_NAVIDROME=off`).
+    pub fn none() -> Leftovers {
+        Leftovers { counted: None }
+    }
+
     pub fn count(&self, what: &'static str, why: &'static str) {
-        *self.counted.lock().expect("the counts' lock").times.entry((what, why)).or_default() += 1;
+        if let Some(counted) = &self.counted {
+            *counted.lock().expect("the counts' lock").times.entry((what, why)).or_default() += 1;
+        }
     }
 
     /// What was counted since the last time, the most first, and starts over.
     pub fn take(&self) -> (Duration, Vec<(&'static str, &'static str, u64)>) {
-        let mut counted = self.counted.lock().expect("the counts' lock");
+        let Some(counted) = &self.counted else { return (Duration::ZERO, Vec::new()) };
+        let mut counted = counted.lock().expect("the counts' lock");
         let since = std::mem::replace(&mut counted.since, Instant::now()).elapsed();
         let mut all: Vec<_> = std::mem::take(&mut counted.times).into_iter().map(|((what, why), times)| (what, why, times)).collect();
         all.sort_by(|a, b| b.2.cmp(&a.2).then(a.cmp(b)));
@@ -43,6 +52,9 @@ impl Leftovers {
 
     /// Writes the summary: one line, and one per kind.
     pub fn report(&self) {
+        if self.counted.is_none() {
+            return;
+        }
         let (since, all) = self.take();
         let hours = (since.as_secs_f64() / 3600.0 * 10.0).round() / 10.0;
         let requests: u64 = all.iter().map(|(_, _, times)| times).sum();
@@ -92,6 +104,9 @@ mod tests {
             [("getPlaylist", "a smart playlist", 3), ("getCoverArt", "no artwork state yet", 1), ("getPlaylist", "the player has a transcoding set", 1)]
         );
         assert!(left.take().1.is_empty(), "from the start again");
+        let nobody = Leftovers::none();
+        nobody.count("getPlaylist", "a smart playlist");
+        assert!(nobody.take().1.is_empty(), "no Navidrome, nothing left to it");
     }
 
     #[test]

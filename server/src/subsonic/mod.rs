@@ -10,6 +10,9 @@
 //!   to Navidrome as it came, and Navidrome decides as before. So does everything the caller keeps away from here:
 //!   a trusted proxy's user header, CORS preflights, paths that are not Subsonic methods.
 //!
+//! Where there is no Navidrome (`SONUS_NAVIDROME=off`) nothing goes on: what is not ours above is refused here too
+//! (gateway/alone.rs).
+//!
 //! The gateway never names a user that is not in the database, and never names one without having checked the
 //! credentials sent. See `server/SECURITY.md`.
 
@@ -330,8 +333,8 @@ impl Subsonic {
             Ok((params, _, _)) => params,
             Err(outcome) => match *outcome {
                 Outcome::Respond(response) => return Err(Box::new(response)),
-                Outcome::Untouched(body) => return Err(Box::new(self.unreadable(http_method, headers, query, body).await)),
-                _ => return Err(Box::new(self.unreadable(http_method, headers, query, full(Bytes::new())).await)),
+                Outcome::Untouched(mut body) => return Err(Box::new(self.unreadable(http_method, headers, query, &mut body).await)),
+                _ => return Err(Box::new(self.unreadable(http_method, headers, query, &mut full(Bytes::new())).await)),
             },
         };
         let format = Format::of(params.get("f"), params.get("callback"));
@@ -342,10 +345,11 @@ impl Subsonic {
     }
 
     /// Error 0, Go's answer to a request whose query or form its parser refuses (`postFormToQueryParams`), for a
-    /// method answered here whatever comes (the scan methods with the Rust scanner): `ParseForm`'s own error, the
-    /// form's before the query's, in the format the query asks for as Go reads it (`URL.Query()`, the bad pairs left
-    /// out). `body`: as `check` left it (a form that was read, or the request's, unread).
-    pub async fn unreadable(&self, http_method: &Method, headers: &HeaderMap, query: Option<&str>, body: Body) -> Response<Body> {
+    /// method answered here whatever comes (the scan methods with the Rust scanner, every method without Navidrome):
+    /// `ParseForm`'s own error, the form's before the query's, in the format the query asks for as Go reads it
+    /// (`URL.Query()`, the bad pairs left out). `body`: as `check` left it (a form that was read, or the request's,
+    /// unread); what this does not read of it stays the caller's.
+    pub async fn unreadable(&self, http_method: &Method, headers: &HeaderMap, query: Option<&str>, body: &mut Body) -> Response<Body> {
         let raw_query = query.unwrap_or("").as_bytes();
         let lenient = Params::lenient(raw_query);
         let format = Format::of(lenient.get("f"), lenient.get("callback"));
@@ -364,6 +368,41 @@ impl Subsonic {
         }
         let message = message.or_else(|| params::parse_error(raw_query)).unwrap_or_else(|| "invalid request".to_string());
         self.error_response(&format, headers, respond::GENERIC, &message)
+    }
+
+    /// `getOpenSubsonicExtensions` where there is no Navidrome: `list`, for anyone who asks (no sign-in), in the format the
+    /// request asks for, its form read as every method's is. With what is left of the request's body.
+    pub async fn extensions(
+        &self,
+        http_method: &Method,
+        headers: &HeaderMap,
+        query: Option<&str>,
+        body: Incoming,
+        list: &[(&str, &[u64])],
+    ) -> (Response<Body>, Body) {
+        let raw_query = query.unwrap_or("").as_bytes();
+        let (params, _, body) = match self.read_params(http_method, headers, raw_query, body).await {
+            Ok(read) => read,
+            Err(outcome) => match *outcome {
+                Outcome::Respond(response) => return (response, full(Bytes::new())),
+                Outcome::Untouched(mut body) => return (self.unreadable(http_method, headers, query, &mut body).await, body),
+                _ => return (self.unreadable(http_method, headers, query, &mut full(Bytes::new())).await, full(Bytes::new())),
+            },
+        };
+        let format = Format::of(params.get("f"), params.get("callback"));
+        let (json, xml) = crate::connect::extensions::write(list);
+        let (content_type, answer) = respond::render_member(&self.envelope, &format, &json, &xml);
+        (respond::response(content_type, answer, headers, &self.frame_options), body)
+    }
+
+    /// A Subsonic error in the format the request's parameters ask for.
+    pub fn refuse(&self, params: &Params, headers: &HeaderMap, code: i32, message: &str) -> Response<Body> {
+        self.error_response(&Format::of(params.get("f"), params.get("callback")), headers, code, message)
+    }
+
+    /// `HTTPHeaders.FrameOptions`, for the answers that are no Subsonic ones.
+    pub fn frame_options(&self) -> &HeaderValue {
+        &self.frame_options
     }
 
     /// A web session's sign-in (`jwt`) for a method answered here, under the same limit as a password's (Navidrome's
@@ -561,7 +600,7 @@ impl Subsonic {
 }
 
 /// A form's bytes, at most Navidrome's limit; Err: Go's words when it cannot be read (too long, or cut off).
-async fn read_form(mut body: Body) -> Result<Vec<u8>, &'static str> {
+async fn read_form(body: &mut Body) -> Result<Vec<u8>, &'static str> {
     let mut form = Vec::new();
     while let Some(frame) = body.frame().await {
         let Ok(data) = frame.map_err(|_| "unexpected EOF")?.into_data() else { continue };

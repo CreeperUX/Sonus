@@ -2,8 +2,9 @@
 //! part, each in its own module. Everything else passes through (gateway.rs).
 //!
 //! To add a part: a variant of `Local`, its paths in `find`, and its arm where the gateway dispatches
-//! (`Gateway::handle`). Paths are matched as Navidrome's router (chi) matches them: literally and case-sensitively,
-//! under `BaseURL`'s path; a path spelled any other way is not ours, so Navidrome answers it as it always did.
+//! (`Gateway::handle`, and `Gateway::answer_alone` where there is no Navidrome). Paths are matched as Navidrome's
+//! router (chi) matches them: literally and case-sensitively, under `BaseURL`'s path; a path spelled any other way is
+//! not ours, so Navidrome answers it as it always did.
 
 use hyper::header::HeaderMap;
 use hyper::{Method, header};
@@ -22,7 +23,7 @@ pub enum Local {
     /// included; nothing under it ever reaches Navidrome. The path after `/sonus/v1`.
     Admin(String),
     /// `getOpenSubsonicExtensions`: Navidrome answers it, and the gateway adds what this server speaks itself to the
-    /// list (connect/extensions.rs).
+    /// list; without Navidrome the list is this server's own (connect/extensions.rs).
     Extensions,
 }
 
@@ -36,32 +37,37 @@ pub fn is_connect_v2(local: &Local, query: Option<&str>) -> bool {
 /// What the gateway does itself with a request, None for what is Navidrome's alone. `base_path` is `BaseURL`'s path
 /// (`/music`), empty when none.
 pub fn find(method: &Method, path: &str, headers: &HeaderMap, base_path: &str) -> Option<Local> {
+    let local = named(path, base_path)?;
+    // Navidrome's router answers every HTTP method under /rest/ and checks the sign-in for each, so each is checked
+    // here: none is a second door with a limiter of its own. Only a CORS preflight is answered by Navidrome before
+    // any sign-in (its CORS middleware), and carries none; so is one under /auth. The management API answers its own.
+    let preflight = method == Method::OPTIONS && headers.contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    (!preflight || matches!(local, Local::Admin(_))).then_some(local)
+}
+
+/// The part of the API a path names, whatever the request's method: `find` without Navidrome's exceptions, for the
+/// gateway that has no Navidrome (gateway/alone.rs).
+pub fn named(path: &str, base_path: &str) -> Option<Local> {
     let path = path.strip_prefix(base_path.trim_end_matches('/'))?;
     if let Some(name) = path.strip_prefix("/rest/") {
-        // Navidrome's router answers every HTTP method there and checks the sign-in for each, so each is checked
-        // here: none is a second door with a limiter of its own. Only a CORS preflight is answered by Navidrome before
-        // any sign-in (its CORS middleware), and carries none.
-        if method == Method::OPTIONS && headers.contains_key(header::ACCESS_CONTROL_REQUEST_METHOD) {
-            return None;
-        }
         if name == "getOpenSubsonicExtensions" || name == "getOpenSubsonicExtensions.view" {
             return Some(Local::Extensions);
         }
         return subsonic::protected_method(name).map(Local::Subsonic);
     }
-    if let Some(rest) = path.strip_prefix("/auth") {
-        // a CORS preflight is Navidrome's CORS middleware's to answer, here too
-        let preflight = method == Method::OPTIONS && headers.contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
-        if (rest.is_empty() || rest.starts_with('/')) && !preflight {
-            return Some(Local::Auth(rest.to_string()));
-        }
-    }
-    if let Some(rest) = path.strip_prefix("/sonus/v1") {
-        if rest.is_empty() || rest.starts_with('/') {
-            return Some(Local::Admin(rest.to_string()));
-        }
-    }
-    None
+    let under = |prefix: &str| path.strip_prefix(prefix).filter(|rest| rest.is_empty() || rest.starts_with('/')).map(str::to_string);
+    under("/auth").map(Local::Auth).or_else(|| under("/sonus/v1").map(Local::Admin))
+}
+
+/// Whether a request is a CORS preflight that Navidrome's CORS middleware answers (go-chi/cors: `OPTIONS` with an `Origin`
+/// and a method asked for) on the way to its Subsonic API or its `/auth` routes: without Navidrome it is answered here.
+pub fn is_preflight(method: &Method, path: &str, headers: &HeaderMap, base_path: &str) -> bool {
+    let Some(path) = path.strip_prefix(base_path.trim_end_matches('/')) else { return false };
+    let under = |prefix: &str| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    method == Method::OPTIONS
+        && headers.contains_key(header::ORIGIN)
+        && headers.get(header::ACCESS_CONTROL_REQUEST_METHOD).is_some_and(|asked| !asked.is_empty())
+        && (under("/rest") || under("/auth"))
 }
 
 #[cfg(test)]
@@ -135,6 +141,25 @@ mod tests {
         assert!(!is_connect_v2(&connect, Some("protocol=02")));
         assert!(!is_connect_v2(&connect, Some("protocol=2;x")), "a query Go refuses is Navidrome's to answer");
         assert!(!is_connect_v2(&get("/rest/ping", "").unwrap(), Some("protocol=2")));
+    }
+
+    #[test]
+    fn a_preflight_is_known_as_navidromes_cors_middleware_knows_it() {
+        let headers = |pairs: &[(&'static str, &'static str)]| -> HeaderMap {
+            pairs.iter().map(|(name, value)| (header::HeaderName::from_static(name), header::HeaderValue::from_static(value))).collect()
+        };
+        let asked = headers(&[("origin", "https://app.example"), ("access-control-request-method", "GET")]);
+        for path in ["/rest/ping", "/rest/nothing", "/rest", "/rest/getOpenSubsonicExtensions", "/auth/login", "/auth"] {
+            assert!(is_preflight(&Method::OPTIONS, path, &asked, ""), "{path}");
+            assert!(is_preflight(&Method::OPTIONS, &format!("/music{path}"), &asked, "/music"), "{path}");
+        }
+        for path in ["/sonus/v1/users", "/restaurant", "/", "/api/song"] {
+            assert!(!is_preflight(&Method::OPTIONS, path, &asked, ""), "{path}");
+        }
+        assert!(!is_preflight(&Method::GET, "/rest/ping", &asked, ""));
+        assert!(!is_preflight(&Method::OPTIONS, "/rest/ping", &headers(&[("access-control-request-method", "GET")]), ""), "no origin");
+        assert!(!is_preflight(&Method::OPTIONS, "/rest/ping", &headers(&[("origin", "x"), ("access-control-request-method", "")]), ""));
+        assert_eq!(named("/rest/ping", ""), Some(Local::Subsonic("ping")), "whatever the method");
     }
 
     #[test]

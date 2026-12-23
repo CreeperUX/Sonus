@@ -6,8 +6,8 @@
 //! What Navidrome's `server/auth.go` and the fork's `sonus_twofactor.go` and `sonus_device.go` answer, this answers
 //! the same: the same JSON, the same status codes, the same session tokens (`jwt.rs`), so the web UI signs in here and
 //! goes on to use Navidrome's `/api` with the token it got. Everything under `/auth` is answered here, unknown paths
-//! too (404, 405, as Navidrome's router): nothing under it reaches Navidrome but CORS preflights, so Navidrome's own
-//! sign-in is not a second door.
+//! too (404, 405, as Navidrome's router): nothing under it reaches Navidrome but CORS preflights (answered by the
+//! gateway where there is no Navidrome), so Navidrome's own sign-in is not a second door.
 //!
 //! Three things are stricter here than in Navidrome's fork, on purpose (the security review of 2026-11-24, "weaknesses
 //! by design"): with the policy `required`, an account's first set-up takes a one-time enrolment code besides the

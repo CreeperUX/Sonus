@@ -1,7 +1,7 @@
 //! `getOpenSubsonicExtensions`: Navidrome answers it, and the gateway adds what the Rust server speaks itself
 //! (`docs/server-roadmap.md`, phase 1). Only the list changes: an extension both know gets the versions of both, one
 //! only this server knows is added at the end. The rest of the answer stays as Navidrome wrote it, byte for byte, in
-//! each of its three formats (JSON, JSONP, XML).
+//! each of its three formats (JSON, JSONP, XML). Without Navidrome the list is written here whole (`ALONE`).
 
 use serde_json::{Value, json};
 
@@ -11,6 +11,23 @@ use serde_json::{Value, json};
 pub const OURS: &[(&str, &[u64])] = &[("sonusConnect", &[2]), ("sonusAdmin", &[1]), ("sonusSmartPlaylists", &[1])];
 /// Advertised when the playback library (`SONUS_RENDITIONS_ENABLED`) is on.
 pub const OURS_WITH_RENDITIONS: &[(&str, &[u64])] = &[("sonusConnect", &[2]), ("sonusAdmin", &[1]), ("sonusSmartPlaylists", &[1]), ("sonusRenditions", &[1])];
+
+/// The whole list where there is no Navidrome (`SONUS_NAVIDROME=off`, docs/navidrome-retirement.md 3.5). A client goes
+/// without what is not named here and says nothing, so it is written out. `songLyrics` is version 1: this server does not
+/// answer version 2's word-by-word lyrics.
+pub const ALONE: &[(&str, &[u64])] = &[
+    ("formPost", &[1]),
+    ("songLyrics", &[1]),
+    ("transcodeOffset", &[1]),
+    ("playbackReport", &[1]),
+    ("apiKeyAuthentication", &[1]),
+    ("sonusDeviceLogin", &[1]),
+    ("sonusConnect", &[2]),
+    ("sonusAdmin", &[1]),
+    ("sonusSmartPlaylists", &[1]),
+];
+/// What is added to it while the playback library is on.
+pub const RENDITIONS: (&str, &[u64]) = ("sonusRenditions", &[1]);
 
 const JSON_LIST: &[u8] = b"\"openSubsonicExtensions\":[";
 
@@ -85,6 +102,18 @@ fn merge_json(body: &[u8], open: usize, ours: &[(&str, &[u64])]) -> Option<Vec<u
 fn xml_element(name: &str, versions: &[u64]) -> String {
     let versions: String = versions.iter().map(|v| format!("<versions>{v}</versions>")).collect();
     format!("<openSubsonicExtensions name=\"{name}\">{versions}</openSubsonicExtensions>")
+}
+
+/// A list as Go writes it in an answer: the JSON member and the XML elements (`respond::render_member`).
+pub fn write(list: &[(&str, &[u64])]) -> (String, String) {
+    let json: Vec<String> = list
+        .iter()
+        .map(|(name, versions)| {
+            let versions: Vec<String> = versions.iter().map(u64::to_string).collect();
+            format!("{{\"name\":\"{name}\",\"versions\":[{}]}}", versions.join(","))
+        })
+        .collect();
+    (format!("\"openSubsonicExtensions\":[{}]", json.join(",")), list.iter().map(|(name, versions)| xml_element(name, versions)).collect())
 }
 
 fn merge_xml(body: &[u8], ours: &[(&str, &[u64])]) -> Option<Vec<u8>> {
@@ -197,6 +226,19 @@ mod tests {
             merged(empty, OURS_WITH_RENDITIONS),
             r#"{"subsonic-response":{"status":"ok","openSubsonicExtensions":[{"name":"sonusConnect","versions":[2]},{"name":"sonusAdmin","versions":[1]},{"name":"sonusSmartPlaylists","versions":[1]},{"name":"sonusRenditions","versions":[1]}]}}"#
         );
+    }
+
+    #[test]
+    fn a_list_is_written_as_navidrome_writes_one() {
+        let list: &[(&str, &[u64])] = &[("songLyrics", &[1, 2]), ("sonusConnect", &[1]), ("sonusDeviceLogin", &[1])];
+        let (json, xml) = write(list);
+        assert!(XML.ends_with(&format!(r#" openSubsonic="true">{xml}</subsonic-response>"#)), "{xml}");
+        assert_eq!(JSON.replace(r#"{"name":"formPost","versions":[1]},"#, "").split_once(r#""openSubsonic":true,"#).unwrap().1, format!("{json}}}}}"));
+        // every extension of the merged list that this server answers alone is in its own
+        for extension in OURS {
+            assert!(ALONE.contains(extension), "{extension:?}");
+        }
+        assert!(OURS_WITH_RENDITIONS.contains(&RENDITIONS));
     }
 
     #[test]

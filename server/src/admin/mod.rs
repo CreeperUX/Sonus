@@ -1283,8 +1283,8 @@ impl Admin {
         ok(json!({
             "version": crate::version(),
             "uptimeSeconds": self.facts.started.elapsed().as_secs(),
-            // the Rust gateway in front of the frozen Navidrome (phase 6)
-            "mode": "gateway",
+            // the Rust gateway in front of the frozen Navidrome (phase 6), or this server alone (phase 8)
+            "mode": if self.facts.alone() { "standalone" } else { "gateway" },
             "legacyRetired": self.facts.legacy_retired,
             "webServing": self.facts.web_serving,
             "stats": stats,
@@ -1705,6 +1705,8 @@ impl Admin {
                 self.hub.send(AdminEvent::Resource { resource: "playlists", action: "updated", id: Some(id.to_string()) });
                 ok(playlist)
             }
+            // (its words name Navidrome)
+            Err(Fault::Conflict(code @ "unreadable_rules", _)) if self.facts.alone() => err(StatusCode::CONFLICT, code, "This playlist's rules cannot be read"),
             Err(fault) => fault_err(fault),
         }
     }
