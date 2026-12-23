@@ -52,7 +52,7 @@ struct LyricLines: View {
             // The line that is sung stands in the upper third; whoever scrolls is left alone for 5 s (rule L8).
             .onChange(of: active, initial: true) { _, i in
                 guard let i, follow.follows(at: Date()) else { return }
-                withAnimation(still ? nil : .easeOut(duration: 0.4)) { reader.scrollTo(i, anchor: UnitPoint(x: 0, y: 0.33)) }
+                withAnimation(still ? nil : Motion.enter(0.32)) { reader.scrollTo(i, anchor: UnitPoint(x: 0, y: 0.33)) }
             }
         }
     }
@@ -117,7 +117,7 @@ struct LyricsPage: View {
             }
             Spacer(minLength: 0)
         }.padding(.horizontal, 32).padding(.top, 24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .foregroundStyle(Brand.text).background(Brand.panel)
+            .modifier(PageEntrance()).foregroundStyle(Brand.text).background(Brand.panel)
     }
 }
 #endif

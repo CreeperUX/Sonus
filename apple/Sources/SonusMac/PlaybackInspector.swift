@@ -6,6 +6,15 @@ import UniformTypeIdentifiers
 /// The three things the right panel shows (rule N2).
 enum InspectorPage: String, CaseIterable {
     case now = "正在播放", queue = "播放队列", devices = "连接到设备"
+
+    static var first: Self {
+        #if DEBUG
+        // For the pictures of tools/capture-pages.sh.
+        let args = ProcessInfo.processInfo.arguments
+        if let flag = args.firstIndex(of: "--panel"), let page = args.dropFirst(flag + 1).first { return page == "queue" ? .queue : page == "devices" ? .devices : .now }
+        #endif
+        return .now
+    }
 }
 
 private struct QueueDragTicket: Codable, Transferable {

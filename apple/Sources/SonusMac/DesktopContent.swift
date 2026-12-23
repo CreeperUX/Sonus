@@ -59,6 +59,7 @@ struct DesktopPage: View {
             }
             .environment(\.revealRow) { row in reader.scrollTo(row, anchor: .center) }
         }
+        .modifier(PageEntrance())
         .background(alignment: .top) {
             DesktopBackdrop(cover: backdropCover, liked: route == .liked)
                 .frame(height: 420).allowsHitTesting(false).accessibilityHidden(true)
@@ -199,7 +200,7 @@ private struct DesktopBackdrop: View {
         LinearGradient(stops: [.init(color: Color(nsColor: color).opacity(dark ? 0.66 : 0.30), location: 0),
                                .init(color: half.opacity(dark ? 0.46 : 0.21), location: 0.55),
                                .init(color: half.opacity(0), location: 1)], startPoint: .top, endPoint: .bottom)
-        .background(Brand.panel)
+        .background(Brand.panel).animation(Motion.tint, value: tint)
         .onChange(of: cover, initial: true) { _, id in tint = cache.tint(for: id) }
         .onReceive(cache.didLoad.filter { $0 == cover }) { tint = cache.tint(for: $0) }
     }

@@ -21,6 +21,13 @@ import SonusCore
         let w = min(2200, max(640, Int(env["SONUS_CAPTURE_WIDTH"] ?? "") ?? 1440))
         let h = min(1400, max(500, Int(env["SONUS_CAPTURE_HEIGHT"] ?? "") ?? 860))
         window.setContentSize(NSSize(width: w, height: h)); window.orderFront(nil)
+        // 静音播放第一张专辑，再手动加入两首，让播放栏、列表标记和队列都有内容。
+        if CommandLine.arguments.contains("--play") {
+            let album = store.songs.prefix(8)
+            store.play(Array(album), from: PlaybackContext(kind: "album", id: album.first?.albumId ?? "", label: album.first?.album ?? ""), at: 1)
+            try await wait { store.playing && store.position > 0.5 }
+            store.enqueue(Array(store.songs.suffix(2))); try await wait { store.queueEntries.contains(where: \.manual) }
+        }
         let handoff = CommandLine.arguments.contains("--check-web-handoff")
         if handoff { try await wait { store.connected && store.playing && store.activeDeviceName != nil } }
         // 留出网络封面载入和 SwiftUI 两轮布局的时间。

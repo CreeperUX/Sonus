@@ -31,60 +31,13 @@ enum Brand {
 }
 
 extension Brand {
-    static func title(_ size: CGFloat) -> Font { .system(size: size, weight: .bold) }
-}
-
-struct DesktopSettings: View {
-    @ObservedObject var store: MusicStore
-    @AppStorage("SonusTheme") private var theme = "dark"
-    @EnvironmentObject private var outputs: MacOutputDevices
-    @ViewState private var confirmLogout = false
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                Text("设置").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-                section("播放") {
-                    Picker("播放顺序", selection: Binding(get: { store.playbackOrder }, set: store.setPlaybackOrder)) {
-                        ForEach(PlaybackOrder.allCases, id: \.self) { Text(verbatim: $0.name).tag($0) }
-                    }
-                    Toggle("播完当前歌曲后停止", isOn: Binding(get: { store.stopAfterCurrent }, set: store.setStopAfterCurrent)).toggleStyle(.switch)
-                }
-                section("音质与音量") { PlaybackQualitySettings(store: store) }
-                section("输出设备") {
-                    Picker("这台 Mac 的输出设备", selection: Binding(get: { outputs.selection }, set: outputs.choose)) {
-                        Text("系统默认设备").tag("")
-                        ForEach(outputs.devices) { device in Text(verbatim: device.name).tag(device.id) }
-                        if !outputs.selection.isEmpty, !outputs.devices.contains(where: { $0.id == outputs.selection }) {
-                            Text("所选设备已断开（暂用系统默认设备）").tag(outputs.selection)
-                        }
-                    }
-                }
-                section("外观") {
-                    Picker("主题", selection: $theme) { Text("深色").tag("dark"); Text("浅色").tag("light"); Text("跟随系统").tag("system") }.pickerStyle(.segmented)
-                }
-                if let login = store.libraryAPI?.login {
-                    section("账号") {
-                        LabeledContent("服务器") { Text(login.server).lineLimit(2).textSelection(.enabled) }
-                        LabeledContent("用户名", value: login.user)
-                        LabeledContent("登录方式", value: login.apiKey == nil ? "用户名和密码" : "浏览器授权")
-                        LabeledContent("凭证存储", value: "macOS 钥匙串")
-                        Button("退出登录") { confirmLogout = true }
-                    }
-                }
-                section("软件更新") { MacUpdateSection() }
-                section("关于") {
-                    LabeledContent("Sonus for Mac", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版")
-                }
-            }.padding(24).frame(maxWidth: 680, alignment: .leading).frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .alert("退出此服务器？", isPresented: $confirmLogout) {
-            Button("取消", role: .cancel) {}; Button("退出登录", role: .destructive) { store.signOut() }
-        } message: { Text("将停止这台 Mac 的播放，并清除保存在钥匙串中的凭证。") }
-    }
-    private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title).font(.title2.bold()); content()
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(16).background(Brand.raised, in: RoundedRectangle(cornerRadius: 8))
+    /// Titles: Latin letters and figures in Chakra Petch, which the app brings along (Resources/Fonts), Chinese in the
+    /// system's bold.
+    static func title(_ size: CGFloat) -> Font {
+        let system = NSFont.systemFont(ofSize: size, weight: .bold)
+        guard let latin = NSFont(name: "ChakraPetch-SemiBold", size: size) else { return Font(system as CTFont) }
+        let both = latin.fontDescriptor.addingAttributes([.cascadeList: [system.fontDescriptor]])
+        return Font((NSFont(descriptor: both, size: size) ?? latin) as CTFont)
     }
 }
 #endif

@@ -9,7 +9,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 @MainActor
 struct SonusMacApp: App {
     @StateObject private var store: MusicStore
-    @AppStorage("SonusTheme") private var theme = "dark"
+    @AppStorage("SonusTheme") private var theme = "system"
     @StateObject private var outputs = MacOutputDevices()
 
     init() {
@@ -190,9 +190,9 @@ private struct LoginView: View {
         GeometryReader { geo in
             ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 10) { SonusMark().frame(width: 40, height: 40); Text(verbatim: "Sonus").font(.title2.bold()) }
+                HStack(spacing: 10) { SonusMark().frame(width: 40, height: 40); Text(verbatim: "Sonus").font(Brand.title(22)) }
                 Text("连接你的音乐服务器").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-                Text("登录自己的 Sonus 或 Navidrome 服务器。你的歌单、喜欢和播放次数会在设备间共享。")
+                Text("登录你自己的 Sonus 服务器，或其他兼容 Subsonic 的服务器。歌单、喜欢和播放次数都保存在服务器上，所有设备共用。")
                     .foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading) {

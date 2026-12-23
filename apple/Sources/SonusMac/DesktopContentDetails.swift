@@ -238,6 +238,7 @@ private struct DesktopTracks: View {
     @ViewState private var hovered: Int?
     @ViewState private var target: Int?
     @ViewState private var list = UUID()
+    @ViewState private var entered = false
     private var movable: Bool { if case .playlist = edit { return true } else { return false } }
 
     var body: some View {
@@ -260,12 +261,13 @@ private struct DesktopTracks: View {
                 if albumOrder, position == 0 ? (songs.last?.discNumber ?? 1) != (song.discNumber ?? 1) : (songs[position-1].discNumber ?? 1) != (song.discNumber ?? 1) {
                     Label("碟片 \(song.discNumber ?? 1)", systemImage: "opticaldisc").font(.headline).padding(.vertical, 10)
                 }
-                row(song, position)
+                row(song, position).modifier(RowEntrance(place: position, shown: entered))
             }
             if case .playlist(_, let move) = edit, count > 1 {
                 Color.clear.frame(height: 16).modifier(TrackDrop(list: list, target: count, over: $target, move: move))
             }
         }
+        .onAppear { entered = true }
         .task {
             // Opened from what plays: that song in the middle, once (rule N5).
             guard !compact, context.isSame(as: now.context), let id = now.songID, let position = songs.prefix(count).firstIndex(where: { $0.id == id }) else { return }
@@ -281,12 +283,13 @@ private struct DesktopTracks: View {
     }
     private func content(_ song: Song, _ position: Int) -> some View {
         let current = song.id == now.songID, playing = now.playing, active = hovered == position || focused == position
+        let ticket = TrackDragTicket(list: list, position: position)
         return HStack(spacing: 10) {
             if movable {
                 Image(systemName: "line.3.horizontal").font(.caption).foregroundStyle(Brand.muted).opacity(active ? 1 : 0)
                     .frame(width: 12, height: 40).contentShape(Rectangle()).help("拖动以调整次序")
                     .onDrag {
-                        let provider = NSItemProvider(); provider.register(TrackDragTicket(list: list, position: position)); return provider
+                        let provider = NSItemProvider(); provider.register(ticket); return provider
                     }.accessibilityHidden(true) // (Alt with the arrow keys does the same)
             }
             Button { play(position) } label: {

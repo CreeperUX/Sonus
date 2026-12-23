@@ -30,11 +30,16 @@ import SonusCore
 /// The notices at the bottom of the window (rule W5). A failure does not look like the others, and each is read out (A3).
 struct NoticesView: View {
     @ObservedObject var notices: Notices
+    @Environment(\.accessibilityReduceMotion) private var still
 
     var body: some View {
         VStack(spacing: 8) {
-            ForEach(notices.shown) { notice in row(notice) }
+            ForEach(notices.shown) { notice in
+                row(notice).transition(.asymmetric(insertion: (still ? AnyTransition.opacity : .opacity.combined(with: .offset(y: 12))).animation(Motion.enter(0.14)),
+                                                   removal: .opacity.animation(Motion.leave(0.09))))
+            }
         }.padding(.bottom, 14).padding(.horizontal, 20)
+            .animation(still ? nil : Motion.enter(0.2), value: notices.shown.map(\.id))
             .onChange(of: notices.shown.last?.id) { _, id in
                 guard let id, let notice = notices.shown.first(where: { $0.id == id }) else { return }
                 AccessibilityNotification.Announcement(notice.text).post()

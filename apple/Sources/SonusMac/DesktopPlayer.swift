@@ -18,6 +18,7 @@ struct DesktopPlayer: View {
     @StateObject private var extras = LibraryExtras()
     @StateObject private var now = DesktopNowPlaying()
     @StateObject private var actions = DesktopActions()
+    @StateObject private var keys = DesktopKeys()
     // Subscribe only to shell inputs. Playback position changes twice a second and
     // must not invalidate the content tree, especially while showing search results.
     @ViewState private var songs: [Song] = []
@@ -31,7 +32,7 @@ struct DesktopPlayer: View {
     @AppStorage("desktop.inspectorOpen") private var inspectorOpen = true
     @ViewState private var narrowLibraryOpen = false
     @ViewState private var inspectorPopover = false
-    @ViewState private var page: InspectorPage = .now
+    @ViewState private var page = InspectorPage.first
 
     var body: some View {
         GeometryReader { geometry in
@@ -81,7 +82,9 @@ struct DesktopPlayer: View {
         .onAppear {
             query = history.route.searchTerm ?? ""; now.watch(store)
             actions.attach(store, extras) { navigate($0) }
+            keys.start(store, actions)
         }
+        .onDisappear { keys.stop() }
         .onChange(of: scenePhase) { old, new in
             if old == .active { lastActive = Date() }
             // Back in front after a minute (rule L1): what changed elsewhere, without reading the whole library for it.
