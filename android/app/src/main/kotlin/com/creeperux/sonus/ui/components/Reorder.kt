@@ -42,7 +42,7 @@ import kotlinx.coroutines.isActive
  * it was left until the list itself changes (or, should nobody move it, for [LEFT_MS]).
  */
 @Stable
-class Reorder<T : Any>(private val list: LazyListState, items: List<T>, private val key: (T) -> Any, private val edge: Float) {
+class Reorder<T : Any>(private val list: LazyListState, items: List<T>, private val key: (T) -> Any, private val edge: Float, internal val leftMs: Long = LEFT_MS) {
     /** The rows in the order they are drawn in: as the finger has them now. */
     var shown by mutableStateOf(items)
         private set
@@ -62,7 +62,8 @@ class Reorder<T : Any>(private val list: LazyListState, items: List<T>, private 
         left = false
     }
 
-    internal fun undo() = reset(base)
+    /** As the list itself has them: what was moved has been done (the list changed), or not. */
+    fun undo() = reset(base)
 
     private fun place(k: Any?) = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key == k }
 
@@ -131,16 +132,16 @@ class Reorder<T : Any>(private val list: LazyListState, items: List<T>, private 
     }
 }
 
-/** [onDrop]: the row, and its place among the rows with it moved there. */
+/** [leftMs]: how long a row that was let go stays where it was left, for the list to change (see [Reorder.undo]). */
 @Composable
-fun <T : Any> rememberReorder(list: LazyListState, items: List<T>, key: (T) -> Any): Reorder<T> {
+fun <T : Any> rememberReorder(list: LazyListState, items: List<T>, leftMs: Long = Reorder.LEFT_MS, key: (T) -> Any): Reorder<T> {
     val edge = with(LocalDensity.current) { 56.dp.toPx() }
-    val state = remember(list) { Reorder(list, items, key, edge) }
+    val state = remember(list) { Reorder(list, items, key, edge, leftMs) }
     remember(items) { state.reset(items) } // at once: a row that is gone is not drawn once more
     LaunchedEffect(state.dragged != null) { state.scrollAtEdges() }
     LaunchedEffect(state.left) {
         if (!state.left) return@LaunchedEffect
-        delay(Reorder.LEFT_MS)
+        delay(state.leftMs)
         state.undo() // it was refused, or changed nothing
     }
     return state
@@ -148,7 +149,7 @@ fun <T : Any> rememberReorder(list: LazyListState, items: List<T>, key: (T) -> A
 
 /**
  * The grip of a row: dragged, the row goes with it. For who does not drag, it offers 上移 and 下移 to the screen reader.
- * [name]: the song's.
+ * [name]: the song's. [onDrop]: the row, and its place among the rows with it moved there.
  */
 @Composable
 fun <T : Any> Grip(state: Reorder<T>, item: T, name: String, tint: Color, up: (() -> Unit)?, down: (() -> Unit)?, onDrop: (T, Int) -> Unit) {

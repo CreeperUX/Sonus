@@ -1,5 +1,6 @@
 package com.creeperux.sonus.core
 
+import com.creeperux.sonus.core.PlaylistEdits.Copy
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import kotlinx.coroutines.runBlocking
@@ -731,22 +732,36 @@ class PlaylistEditTests {
     }
 
     @Test
-    fun theCopyThatWasPickedIsRemovedAndComesBackWhereItWas() {
-        val at = PlaylistEdits.placeOf(held, "a", 2)
-        assertThat(at).isEqualTo(2)
-        val without = PlaylistEdits.without(held, at)
-        assertThat(without).containsExactly("a", "b", "c").inOrder()
-        assertThat(PlaylistEdits.with(without, at, "a")).isEqualTo(held)
-        assertThat(PlaylistEdits.with(listOf("b"), 2, "a")).containsExactly("b", "a").inOrder() // it is shorter now
-        assertThat(PlaylistEdits.placeOf(held, "c", 1)).isEqualTo(3) // moved meanwhile
-        assertThat(PlaylistEdits.placeOf(held, "x", 1)).isEqualTo(-1)
+    fun theCopyThatWasPickedIsFoundInAPlaylistThatChanged() {
+        assertThat(PlaylistEdits.placeOf(held, Copy("a", 2))).isEqualTo(2)
+        assertThat(PlaylistEdits.placeOf(held, Copy("c", 1))).isEqualTo(3) // moved meanwhile
+        assertThat(PlaylistEdits.placeOf(listOf("x", "a", "b", "a"), Copy("a", 2))).isEqualTo(1) // of two as near the first
+        assertThat(PlaylistEdits.placeOf(held, Copy("x", 1))).isEqualTo(-1)
     }
 
     @Test
-    fun anEntryIsMovedToItsPlace() {
-        assertThat(PlaylistEdits.moved(held, 0, 3)).containsExactly("b", "a", "c", "a").inOrder()
-        assertThat(PlaylistEdits.moved(held, 3, 0)).containsExactly("c", "a", "b", "a").inOrder()
-        assertThat(PlaylistEdits.moved(held, 1, 1)).isEqualTo(held)
+    fun aSongIsPutBackBeforeTheOneItStoodBefore() {
+        assertThat(PlaylistEdits.with(listOf("a", "b", "c"), "x", Copy("c", 2))).containsExactly("a", "b", "x", "c").inOrder()
+        assertThat(PlaylistEdits.with(listOf("n", "a", "b", "c"), "x", Copy("c", 2))).containsExactly("n", "a", "b", "x", "c").inOrder()
+        assertThat(PlaylistEdits.with(listOf("a", "b"), "x", null)).containsExactly("a", "b", "x").inOrder()
+        assertThat(PlaylistEdits.with(listOf("a", "b"), "x", Copy("gone", 1))).containsExactly("a", "x", "b").inOrder() // where it stood
+        assertThat(PlaylistEdits.with(listOf("a"), "x", Copy("gone", 5))).containsExactly("a", "x").inOrder()
+    }
+
+    @Test
+    fun aSongIsMovedBeforeItsNewNeighbour() {
+        val list = listOf("a", "b", "c", "d")
+        assertThat(PlaylistEdits.moved(list, Copy("a", 0), Copy("d", 3))).containsExactly("b", "c", "a", "d").inOrder()
+        assertThat(PlaylistEdits.moved(list, Copy("d", 3), Copy("a", 0))).containsExactly("d", "a", "b", "c").inOrder()
+        assertThat(PlaylistEdits.moved(list, Copy("b", 1), null)).containsExactly("a", "c", "d", "b").inOrder()
+        assertThat(PlaylistEdits.moved(list, Copy("a", 0), Copy("b", 1))).isEqualTo(list) // where it is
+        assertThat(PlaylistEdits.moved(list, Copy("x", 1), null)).isNull()
+        // copies of one song, and before one another
+        assertThat(PlaylistEdits.moved(held, Copy("a", 2), Copy("a", 0))).containsExactly("a", "a", "b", "c").inOrder()
+        assertThat(PlaylistEdits.moved(held, Copy("a", 0), Copy("c", 3))).containsExactly("b", "a", "a", "c").inOrder()
+        assertThat(PlaylistEdits.moved(held, Copy("a", 0), Copy("a", 2))).containsExactly("b", "a", "a", "c").inOrder()
+        // the playlist is another by now: both are found
+        assertThat(PlaylistEdits.moved(listOf("n", "a", "b", "c", "d", "m"), Copy("a", 0), Copy("d", 3))).containsExactly("n", "b", "c", "a", "d", "m").inOrder()
     }
 }
 

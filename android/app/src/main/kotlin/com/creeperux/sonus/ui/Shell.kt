@@ -160,12 +160,12 @@ private fun Failed(message: String, retry: () -> Unit, signOut: () -> Unit) {
     }
 }
 
-/** 退出登录, which asks first (rule W6). */
+/** 退出登录, which asks first (rule W6). [playing]: something sounds on this device, and stops then. */
 @Composable
-fun SignOutButton(signOut: () -> Unit, modifier: Modifier = Modifier, icon: String? = null) {
+fun SignOutButton(signOut: () -> Unit, modifier: Modifier = Modifier, icon: String? = null, playing: Boolean = false) {
     var asking by remember { mutableStateOf(false) }
     PillButton("退出登录", { asking = true }, modifier, icon = icon)
-    if (asking) ConfirmDialog("退出登录？", "音乐会停下。喜欢、歌单和播放记录都在服务器上，再登录就能看到。", "退出登录", { asking = false }, signOut)
+    if (asking) ConfirmDialog("退出登录？", (if (playing) "音乐会停下。" else "") + "喜欢、歌单和播放记录都在服务器上，再登录就能看到。", "退出登录", { asking = false }, signOut)
 }
 
 /** Signed in: the phone's tabs, or the tablet's panels, as wide as the window allows. */
@@ -203,6 +203,8 @@ private fun Main(graph: AppGraph, session: MusicSession) {
                 maxWidth < 1100.dp -> Layout.Tablet
                 else -> Layout.TabletWide
             }
+            // where the panel stands beside the page, or there is none, nothing lies over it: Back would close what nobody sees
+            LaunchedEffect(layout) { if (layout == Layout.TabletWide || layout == Layout.Phone) nav.panelOver.value = false }
             CompositionLocalProvider(LocalLayout provides layout) {
                 if (layout == Layout.Phone) PhoneShell(nav) else TabletShell(nav, layout)
                 // above the mini player and the tabs; over the cover while the phone's full player is open, so a message
@@ -271,7 +273,6 @@ internal fun PhoneTabs(nav: Navigator) {
 private fun TabletShell(nav: Navigator, layout: Layout) {
     val c = Sonus.colors
     val panelShape = RoundedCornerShape(Shapes.panel)
-    LaunchedEffect(layout) { if (layout == Layout.TabletWide) nav.panelOver.value = false }
     Column(Modifier.fillMaxSize().background(c.window).systemBarsPadding()) {
         TabletTopBar()
         Box(Modifier.weight(1f).fillMaxWidth()) {

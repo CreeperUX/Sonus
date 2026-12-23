@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -72,6 +73,7 @@ class SessionClient(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessionFlow = MutableStateFlow(PlaybackSession())
     private val queueFlow = MutableStateFlow(SessionQueue.Empty)
+    private val viewFlow = MutableStateFlow(SessionView())
     private val devicesFlow = MutableStateFlow<List<SessionDevice>>(emptyList())
     private val connectedFlow = MutableStateFlow(false)
     private val errorFlow = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 16)
@@ -91,6 +93,9 @@ class SessionClient(
     /** The session as last heard (kept while reconnecting). */
     val session: StateFlow<PlaybackSession> = sessionFlow.asStateFlow()
     val queue: StateFlow<SessionQueue> = queueFlow.asStateFlow()
+
+    /** Both, and with which connection they came: for who has to know that a session is the first one after a loss. */
+    val view: StateFlow<SessionView> = viewFlow.asStateFlow()
     val devices: StateFlow<List<SessionDevice>> = devicesFlow.asStateFlow()
 
     /** Connected and welcomed. */
@@ -147,9 +152,9 @@ class SessionClient(
     }
 
     /** A command (any device): its action and fields, as in connect.md. Answers when the server applied or refused it
-     *  (code "offline" without a connection, "timeout" without an answer). */
+     *  (code "offline" without a connection, "timeout" without an answer: somebody waits, so not for long). */
     suspend fun command(action: String, fields: JsonObject = JsonObject(emptyMap())): SessionReply =
-        request("command", JsonObject(fields + ("action" to JsonPrimitive(action))))
+        request("command", JsonObject(fields + ("action" to JsonPrimitive(action))), COMMAND_WAIT_MS)
 
     /** A report (the active device only): what really happened to the entry [key], and how long was [heard] of its play. */
     suspend fun report(event: String, key: String, positionMs: Long, rev: Long, durationMs: Long? = null, now: SessionNow? = null, heard: SessionHeard? = null): SessionReply =
@@ -186,7 +191,7 @@ class SessionClient(
     suspend fun device(volume: Double, muted: Boolean): SessionReply =
         request("device", buildJsonObject { put("volume", volume); put("muted", muted) })
 
-    private suspend fun request(type: String, fields: JsonObject): SessionReply {
+    private suspend fun request(type: String, fields: JsonObject, waitMs: Long = 10_000): SessionReply {
         val ws = socket
         if (ws == null || !connected.value) return SessionReply(false, session.value.rev, "offline", "未连接到服务器。")
         val ref = refs.incrementAndGet().toString()
@@ -195,7 +200,14 @@ class SessionClient(
         try {
             val message = JsonObject(fields + mapOf("type" to JsonPrimitive(type), "ref" to JsonPrimitive(ref)))
             if (!ws.send(message.toString())) return SessionReply(false, session.value.rev, "offline", "未连接到服务器。")
-            return withTimeoutOrNull(10_000) { reply.await() } ?: SessionReply(false, session.value.rev, "timeout", "服务器没有回应。")
+            withTimeoutOrNull(waitMs) { reply.await() }?.let { return it }
+            // the server answers everything: this connection leads nowhere any more (the network changed, and nothing said
+            // so). It is given up now, not when its pings go unanswered, and another one is made.
+            if (ws === socket) {
+                onProblem?.invoke("no answer to a $type in $waitMs ms: the connection is given up")
+                ws.cancel()
+            }
+            return SessionReply(false, session.value.rev, "timeout", "服务器没有回应。")
         } finally {
             waiting.remove(ref)
         }
@@ -307,10 +319,17 @@ class SessionClient(
                 sessionFlow.value = PlaybackSession.parse(root["session"]) ?: PlaybackSession()
                 devicesFlow.value = J.array(root, "devices").mapNotNull(SessionDevice::parse)
                 connectedFlow.value = true
+                viewFlow.update { SessionView(sessionFlow.value, queueFlow.value, it.welcome + 1) }
                 return true
             }
-            "session" -> PlaybackSession.parse(root["session"])?.let { s -> if (s.rev >= sessionFlow.value.rev) sessionFlow.value = s }
-            "queue" -> SessionQueue.parse(root["queue"])?.let { q -> if (q.queueRev >= queueFlow.value.queueRev) queueFlow.value = q }
+            "session" -> PlaybackSession.parse(root["session"])?.takeIf { it.rev >= sessionFlow.value.rev }?.let { s ->
+                sessionFlow.value = s
+                viewFlow.update { it.copy(session = s) }
+            }
+            "queue" -> SessionQueue.parse(root["queue"])?.takeIf { it.queueRev >= queueFlow.value.queueRev }?.let { q ->
+                queueFlow.value = q
+                viewFlow.update { it.copy(queue = q) }
+            }
             "devices" -> devicesFlow.value = J.array(root, "devices").mapNotNull(SessionDevice::parse)
             "deviceCommand" -> if (J.str(root, "action") == "volume") {
                 val muted = (root["muted"] as? JsonPrimitive)?.takeIf { it !is JsonNull && !it.isString }?.content?.toBooleanStrictOrNull()
@@ -351,6 +370,7 @@ class SessionClient(
 
     companion object {
         const val VERSION = 2
+        const val COMMAND_WAIT_MS = 5_000L
         private val idPattern = Regex("^[A-Za-z0-9_-]{8,64}$")
 
         fun isValidId(id: String?) = id != null && idPattern.matches(id)

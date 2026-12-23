@@ -572,7 +572,7 @@ fun QueueView(modifier: Modifier = Modifier, light: Boolean = false) {
     }
     val current = session.lib.track(state.trackId)
     val list = rememberLazyListState()
-    val reorder = rememberReorder(list, rows, QueueItem::key)
+    val reorder = rememberReorder(list, rows, key = QueueItem::key)
     fun move(id: String, step: Int) {
         QueueMove.by(player.queueEntries, id, step)?.let(player::queueMove)
     }

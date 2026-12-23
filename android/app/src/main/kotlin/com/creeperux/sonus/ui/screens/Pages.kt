@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import com.creeperux.sonus.core.AlbumType
 import com.creeperux.sonus.core.ArtistInfo
 import com.creeperux.sonus.core.Formats
+import com.creeperux.sonus.core.PlaylistEdits
 import com.creeperux.sonus.core.PlaylistKind
 import com.creeperux.sonus.core.Track
 import com.creeperux.sonus.ui.Layout
@@ -329,6 +330,7 @@ fun ArtistPage(id: String) {
 /** A song of a playlist and its place there (it may be there twice). */
 private data class PlaylistRow(val index: Int, val track: Track) {
     val key: String get() = "$index:${track.id}"
+    val copy: PlaylistEdits.Copy get() = PlaylistEdits.Copy(track.id, index)
 }
 
 /** A playlist (LibraryPages.cs:140-195): 我喜欢的音乐, the whole library, or one of the server's playlists. The songs of one's
@@ -356,7 +358,18 @@ fun PlaylistPage(id: String) {
     }
     var arranging by rememberSaveable(id) { mutableStateOf(false) }
     val list = rememberLazyListState()
-    val reorder = rememberReorder(list, rows, PlaylistRow::key)
+    val reorder = rememberReorder(list, rows, leftMs = 30_000, PlaylistRow::key) // (the server is read before it is told)
+    /** A song to the place before another one (null: to the end). */
+    fun move(row: PlaylistRow, next: PlaylistRow?) {
+        scope.attempt(session) {
+            var moved = false
+            try {
+                moved = session.movePlaylistSong(id, row.copy, next?.copy)
+            } finally {
+                if (!moved) reorder.undo()
+            }
+        }
+    }
     // which copy plays, when the playlist holds the song more than once and this is the list that plays
     val here = state.context?.let { it.kind == "playlist" && it.id == id } == true
     val playingAt = remember(here, state.queueVersion, state.trackId, p.entries) { if (here) player.placeIn(p.entries) else null }
@@ -383,7 +396,6 @@ fun PlaylistPage(id: String) {
             }
             itemsIndexed(reorder.shown, key = { _, r -> r.key }) { i, r ->
                 val t = r.track
-                fun move(to: Int): Unit = run { scope.attempt(session) { session.movePlaylistSong(id, r.index, rows[to].index) } }
                 TrackRow(
                     t, i + 1, true,
                     onClick = { session.contextOf("playlist", id).let { (ctx, songs) -> player.play(ctx, songs, t.id, startIndex = r.index) } },
@@ -392,8 +404,8 @@ fun PlaylistPage(id: String) {
                     grip = if (arranging && p.isEditable) ({
                         Grip(
                             reorder, r, t.title, Sonus.colors.textMuted,
-                            up = if (i > 0) ({ move(i - 1) }) else null, down = if (i < rows.size - 1) ({ move(i + 1) }) else null,
-                        ) { row, to -> scope.attempt(session) { session.movePlaylistSong(id, row.index, rows[to].index) } }
+                            up = if (i > 0) ({ move(r, rows[i - 1]) }) else null, down = if (i < rows.size - 1) ({ move(r, rows.getOrNull(i + 2)) }) else null,
+                        ) { row, to -> move(row, reorder.shown.getOrNull(to + 1)) }
                     }) else null,
                 )
             }

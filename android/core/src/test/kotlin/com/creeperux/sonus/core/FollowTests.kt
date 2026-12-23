@@ -98,22 +98,61 @@ class FollowTests {
     }
 
     @Test
-    fun backAfterALossThisDeviceSaysWhatItDidMeanwhile() {
-        // nothing was asked of the session: this device's own state is the truth (paused or sought here meanwhile)
-        assertThat(Follow.back(session("a", rev = 10), sounding, 10)).isEqualTo(Back.State)
-        assertThat(Follow.back(session("a", rev = 10), sounding.copy(playing = false), 10)).isEqualTo(Back.State)
-        // somebody asked something: that wins
-        assertThat(Follow.back(session("a", rev = 11), sounding, 10)).isEqualTo(Back.Follow)
-        assertThat(Follow.back(session("b", rev = 11), sounding, 10)).isEqualTo(Back.Follow)
-        // the song is over here: said again (it may never have got there), whatever else changed
+    fun aCallIsNoReasonToJump() {
+        val waits = sounding.copy(suppressed = true) // the session has run on meanwhile
+        assertThat(Follow.of(session("a"), waits, 90_000)).isEqualTo(Follow.Keep(null, null))
+        assertThat(Follow.of(session("a"), waits, 90_000, jumped = true)).isEqualTo(Follow.Keep(90_000, null)) // somebody sought
+    }
+
+    @Test
+    fun oneBadSongThatRepeatsFailsAgainWithoutNumbersToo() {
+        val failed = PlayerNow(State.Failed, "c0:a", overPlay = 0, failedRev = 10)
+        assertThat(Follow.of(session("a", play = 0, rev = 10), failed, 0)).isEqualTo(Follow.Wait)
+        assertThat(Follow.of(session("a", play = 0, rev = 11), failed, 0)).isEqualTo(Follow.Load("c0:a", "a", 0, true)) // until the session stops
+    }
+
+    @Test
+    fun backAfterALossThisDevicesOwnStateIsTheTruthUnlessPlaybackWasAskedForSomething() {
+        val before = session("a", rev = 10).copy(positionMs = 20_000, at = 5_000)
+        fun back(s: PlaybackSession, now: PlayerNow = sounding, said: Follow.Said? = null) = Follow.back(s, now, before, said)
+        assertThat(back(before)).isEqualTo(Back.State)
+        assertThat(back(before, sounding.copy(playing = false))).isEqualTo(Back.State) // paused here meanwhile
+        // a song was queued, the order changed, stop after this song: nothing that touches how it plays
+        assertThat(back(before.copy(rev = 14, queueRev = 3, mode = "random", stopAfterCurrent = true))).isEqualTo(Back.State)
+        // somebody paused, sought, or played it anew: that wins
+        assertThat(back(before.copy(rev = 11, playing = false, positionMs = 31_000, at = 16_000))).isEqualTo(Back.Follow)
+        assertThat(back(before.copy(rev = 11, positionMs = 90_000, at = 16_000))).isEqualTo(Back.Follow)
+        assertThat(back(before.copy(rev = 11, play = 6, positionMs = 0, at = 16_000))).isEqualTo(Back.Follow)
+        assertThat(back(session("b", rev = 11))).isEqualTo(Back.Follow)
+        assertThat(Follow.back(before, sounding, null)).isEqualTo(Back.Follow) // nothing was followed yet
+    }
+
+    @Test
+    fun theAnswerToOnesOwnLastReportWasLostWithTheConnection() {
+        val before = session("a", rev = 10).copy(positionMs = 0, at = 5_000)
+        val answer = before.copy(rev = 11, positionMs = 30_015, at = 35_020)
+        val paused = sounding.copy(playing = false)
+        assertThat(Follow.back(answer, paused, before, Follow.Said("c0:a", null, 30_015))).isEqualTo(Back.State)
+        assertThat(Follow.back(answer, paused, before, Follow.Said("c0:a", true, 30_015))).isEqualTo(Back.State)
+        assertThat(Follow.back(answer.copy(playing = false), paused, before, Follow.Said("c0:a", false, 30_015))).isEqualTo(Back.State)
+        // the same place, but somebody paused it there; another place; another entry
+        assertThat(Follow.back(answer.copy(playing = false), sounding, before, Follow.Said("c0:a", true, 30_015))).isEqualTo(Back.Follow)
+        assertThat(Follow.back(answer, paused, before, Follow.Said("c0:a", true, 29_000))).isEqualTo(Back.Follow)
+        assertThat(Follow.back(answer, paused, before, Follow.Said("c4:x", true, 30_015))).isEqualTo(Back.Follow)
+    }
+
+    @Test
+    fun whatEndedOrFailedMeanwhileIsSaidWhateverElseChanged() {
+        val before = session("a", rev = 10)
         val gone = sounding.copy(goneOnTo = "b", overPlay = 5)
-        assertThat(Follow.back(session("a", rev = 12), gone, 10)).isEqualTo(Back.Ended)
-        assertThat(Follow.back(session("a", rev = 10), PlayerNow(State.Ended, "c0:a", overPlay = 5), 10)).isEqualTo(Back.Ended)
-        assertThat(Follow.back(session("a", play = 6, rev = 12), gone, 10)).isEqualTo(Back.Follow) // it began again there
-        assertThat(Follow.back(session("b", "c1:b", play = 6, rev = 12), gone, 10)).isEqualTo(Back.Follow)
+        val touched = session("a", rev = 12).copy(positionMs = 7_000, at = 9_000)
+        assertThat(Follow.back(touched, gone, before)).isEqualTo(Back.Ended)
+        assertThat(Follow.back(before, PlayerNow(State.Ended, "c0:a", overPlay = 5), before)).isEqualTo(Back.Ended)
+        assertThat(Follow.back(session("a", play = 6, rev = 12), gone, before)).isEqualTo(Back.Follow) // it began again there
+        assertThat(Follow.back(session("b", "c1:b", play = 6, rev = 12), gone, before)).isEqualTo(Back.Follow)
         // a failure as well, but not to a session that is paused
         val failed = PlayerNow(State.Failed, "c0:a", overPlay = 5)
-        assertThat(Follow.back(session("a", rev = 12), failed, 10)).isEqualTo(Back.Failed)
-        assertThat(Follow.back(session("a", rev = 12, playing = false), failed, 10)).isEqualTo(Back.Follow)
+        assertThat(Follow.back(touched, failed, before)).isEqualTo(Back.Failed)
+        assertThat(Follow.back(session("a", rev = 12, playing = false), failed, before)).isEqualTo(Back.Follow)
     }
 }

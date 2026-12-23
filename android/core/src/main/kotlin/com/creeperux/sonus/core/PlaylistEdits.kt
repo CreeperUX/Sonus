@@ -18,16 +18,28 @@ object PlaylistEdits {
         else -> "已将 $added 首加入“$name”，另外 $held 首已经在里面了"
     }
 
-    /** The place of the copy that was picked: [index], when the song is still there, else the copy nearest to it; −1: gone. */
-    fun placeOf(entries: List<String>, id: String, index: Int): Int =
-        if (entries.getOrNull(index) == id) index
-        else entries.indices.filter { entries[it] == id }.minByOrNull { kotlin.math.abs(it - index) } ?: -1
+    /** A song in a playlist as somebody saw it: which one, and where. The playlist may be another by now. */
+    data class Copy(val id: String, val index: Int)
+
+    /** Where that copy is: at its place, when the song is still there, else the copy nearest to it; −1: gone. */
+    fun placeOf(entries: List<String>, copy: Copy): Int =
+        if (entries.getOrNull(copy.index) == copy.id) copy.index
+        else entries.indices.filter { entries[it] == copy.id }.minByOrNull { kotlin.math.abs(it - copy.index) } ?: -1
 
     fun without(entries: List<String>, index: Int): List<String> = entries.filterIndexed { i, _ -> i != index }
 
-    /** A song put back where it was (at the end, when the playlist is shorter now). */
-    fun with(entries: List<String>, index: Int, id: String): List<String> = entries.toMutableList().apply { add(index.coerceIn(0, size), id) }
+    /** [id] put in before [next] (null: at the end). When [next] is gone meanwhile: at the place it had. */
+    fun with(entries: List<String>, id: String, next: Copy?): List<String> {
+        val at = if (next == null) entries.size else placeOf(entries, next).takeIf { it >= 0 } ?: next.index.coerceIn(0, entries.size)
+        return entries.toMutableList().apply { add(at, id) }
+    }
 
-    /** The entry at [from] at the place [to]. */
-    fun moved(entries: List<String>, from: Int, to: Int): List<String> = entries.toMutableList().apply { add(to.coerceIn(0, size - 1), removeAt(from)) }
+    /** [copy] moved to the place before [next] (null: to the end). Null: the song is gone. */
+    fun moved(entries: List<String>, copy: Copy, next: Copy?): List<String>? {
+        val from = placeOf(entries, copy)
+        if (from < 0) return null
+        // (the places of the others, without the one that moves: the neighbour can be another copy of the same song)
+        val rest = without(entries, from)
+        return with(rest, copy.id, next?.let { if (it.index > copy.index) it.copy(index = it.index - 1) else it })
+    }
 }

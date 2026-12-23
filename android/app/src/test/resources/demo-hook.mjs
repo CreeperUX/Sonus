@@ -1,23 +1,63 @@
-// Loaded into the demo server before it starts (node --import), for the player tests (PlayerDesk.kt).
+// Loaded into the demo server before it starts (node --import), for the player tests (PlayerDesk.kt): a server that can go
+// wrong, on a clock of its own.
+//
 // SONUS_TEST_SPEED: the server's clock runs so many times as fast, as the tests' own does: a song of four minutes is over
-// in a few seconds. SONUS_TEST_OLD: the server says nothing of what it can do beyond the first version 2 of Connect.
+// in a few seconds. SONUS_TEST_OLD: the server says nothing of what it can do beyond the first version 2 of Connect, and
+// gives its plays no numbers.
+//
 // GET /__test/break: from now on every stream's connection is cut before it answers, until the server is asked for a ping
-// (a network that was away for a moment). GET /__test/hang: no request to the API gets an answer any more.
+// (a network that was away for a moment). /__test/hang: no request to the API gets an answer any more. /__test/dead: what
+// the player's connection to the session carries goes nowhere from now on, either way, and nobody is told; /__test/mute: only
+// what the server says on it. /__test/bad?on=1|0: no song's file is there. /__test/slow?m=stream&ms=100: that method answers so
+// many (real) ms later. /__test/refuse?m=star&on=1|0: that method is refused. /__test/said: what the devices said to the session.
 import { Server } from 'node:http';
 
 const real = Date.now, start = real(), speed = Number(process.env.SONUS_TEST_SPEED) || 1;
 Date.now = () => Math.round(start + (real() - start) * speed);
-if (process.env.SONUS_TEST_OLD) (await import(new URL('../../../../../tools/demo-server/connect-session.mjs', import.meta.url))).CAN.length = 0;
 
-let broken = false, hanging = false;
+const { CAN, ConnectSession } = await import(new URL('../../../../../tools/demo-server/connect-session.mjs', import.meta.url));
+const said = [], message = ConnectSession.prototype.message, view = ConnectSession.prototype.session;
+if (process.env.SONUS_TEST_OLD) {
+  CAN.length = 0;
+  ConnectSession.prototype.session = function () { const { play, ...s } = view.call(this); return s; };
+}
+ConnectSession.prototype.message = function (id, msg) {
+  // (a cover the server had written another way, as the Rust server does: `loaded` changes the session)
+  if (msg?.event === 'loaded' && msg.now) msg.now.coverArt = `al-x_${msg.now.coverArt}`;
+  const out = message.call(this, id, msg);
+  said.push({ device: id, what: msg?.event ?? msg?.action ?? msg?.type, positionMs: msg?.positionMs ?? null, playing: this.playing });
+  return out;
+};
+
+let broken = false, hanging = false, bad = false;
+const slow = {}, refused = {}, lines = [];
 const emit = Server.prototype.emit;
+const answer = (res, body) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body)); return true; };
 Server.prototype.emit = function (type, req, res) {
-  if (type === 'request') {
-    if (req.url === '/__test/break') { broken = true; res.end('{}'); return true; }
-    if (req.url === '/__test/hang') { hanging = true; res.end('{}'); return true; }
-    if (hanging && req.url.startsWith('/rest/')) return true;
-    if (req.url.startsWith('/rest/ping')) broken = false;
-    if (broken && req.url.startsWith('/rest/stream')) { req.socket.destroy(); return true; }
+  if (type === 'upgrade' && decodeURIComponent(req.url).includes('(Test)')) {
+    const line = { dead: false, mute: false }, { emit: hear, write } = res;
+    lines.push(line);
+    res.emit = function (event, ...rest) { return line.dead && event === 'data' ? true : hear.call(this, event, ...rest); };
+    res.write = function (...rest) { return line.dead || line.mute ? true : write.apply(this, rest); };
   }
+  if (type !== 'request') return emit.apply(this, arguments);
+  const { pathname, searchParams: q } = new URL(req.url, 'http://x'), on = q.get('on') === '1';
+  switch (pathname) {
+    case '/__test/break': broken = true; return answer(res, {});
+    case '/__test/hang': hanging = true; return answer(res, {});
+    case '/__test/dead': for (const l of lines) l.dead = true; return answer(res, {});
+    case '/__test/mute': for (const l of lines) l.mute = true; return answer(res, {});
+    case '/__test/bad': bad = on; return answer(res, {});
+    case '/__test/slow': slow[q.get('m')] = Number(q.get('ms')); return answer(res, {});
+    case '/__test/refuse': refused[q.get('m')] = on; return answer(res, {});
+    case '/__test/said': return answer(res, { said });
+  }
+  const method = pathname.replace(/^\/rest\//, '').replace(/\.view$/, '');
+  if (hanging && pathname.startsWith('/rest/')) return true;
+  if (method === 'ping') broken = false;
+  if (method === 'stream' && broken) { req.socket.destroy(); return true; }
+  if (method === 'stream' && bad) { res.statusCode = 404; res.end(); return true; }
+  if (refused[method]) return answer(res, { 'subsonic-response': { status: 'failed', version: '1.16.1', error: { code: 0, message: '服务器拒绝了请求。' } } });
+  if (slow[method]) { setTimeout(() => emit.call(this, type, req, res), slow[method]); return true; }
   return emit.apply(this, arguments);
 };

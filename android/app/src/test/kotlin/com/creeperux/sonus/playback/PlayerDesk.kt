@@ -49,7 +49,7 @@ import java.util.UUID
  * (demo-hook.mjs) and this process's (Robolectric's, turned by [run]). Needs node, as core's DemoServerTest does.
  *
  * @param connect with the user's session (Sonus Connect), or as with a server that has none.
- * @param old the server says nothing of what it can do beyond the first version 2.
+ * @param old the server says nothing of what it can do beyond the first version 2, and has no numbers for plays.
  * @param graceMs how long the session waits for a device that lost its connection, in real time.
  */
 class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 60_000) : AutoCloseable {
@@ -80,18 +80,24 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         }.getOrNull()
         assumeTrue("node is on the PATH", started != null)
         server = started!!
-        check(server.inputStream.bufferedReader().readLine().contains("demo server"))
-        music = wait { MusicSession(client("Sonus (Test)"), scope).also { it.start() } }
-        scope.launch { music.toast.collect { toasts += it } }
-        playback.attach(music)
-        if (connect) {
-            link = SessionLink(context, music, playback, "test-player-01", "手机", "phone", "Sonus test", scope).also {
-                playback.attachLink(it)
-                it.start()
+        try {
+            val said = server.inputStream.bufferedReader().readLine().orEmpty()
+            check(said.contains("demo server")) { said }
+            music = wait { MusicSession(client("Sonus (Test)"), scope).also { it.start() } }
+            scope.launch { music.toast.collect { toasts += it } }
+            playback.attach(music)
+            if (connect) {
+                link = SessionLink(context, music, playback, "test-player-01", "手机", "phone", "Sonus test", scope).also {
+                    playback.attachLink(it)
+                    it.start()
+                }
+                until("connected") { link!!.isConnected }
             }
-            until("connected") { link!!.isConnected }
+            run(1) // everybody listens
+        } catch (e: Throwable) {
+            server.destroy() // nobody will close what was not made
+            throw e
         }
-        run(1) // everybody listens
     }
 
     private suspend fun client(name: String) = SubsonicClient(SubsonicClient.signIn(base, "demo", "demo", name), name).also { it.connect() }
@@ -168,6 +174,39 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         hook("hang")
     }
 
+    /** What this device's connection to the session carries goes nowhere, and nobody is told. [heardThere]: the server still
+     *  hears this device, only its answers are lost. */
+    fun deadLine(heardThere: Boolean = false) {
+        hook(if (heardThere) "mute" else "dead")
+    }
+
+    /** No song's file is there. */
+    fun noFiles() {
+        hook("bad?on=1")
+    }
+
+    /** That method answers so many (real) ms later. */
+    fun slow(method: String, ms: Int) {
+        hook("slow?m=$method&ms=$ms")
+    }
+
+    fun refuse(method: String) {
+        hook("refuse?m=$method&on=1")
+    }
+
+    /** What this device said to the session: "playing", "paused", "ended", "next" … */
+    val saidToSession: List<String>
+        get() = hook("said")["said"]!!.jsonArray.map { it.jsonObject }.filter { it["device"]!!.jsonPrimitive.content == "test-player-01" }.map { it["what"]!!.jsonPrimitive.content }
+
+    /** The app goes to the background, or comes to the front (the process has no activities here). */
+    fun background(on: Boolean) {
+        SessionLink::class.java.getDeclaredField("foreground").apply { isAccessible = true }.set(link, !on)
+        SessionLink::class.java.getDeclaredMethod("keepOrSleep").apply { isAccessible = true }.invoke(link)
+    }
+
+    /** A second client of the same user, for what another device does to playlists. */
+    fun elsewhere(): SubsonicClient = wait { client("Sonus (Desk)") }
+
     /** This device's connection to the session breaks (nothing else does), and cannot come back before [connectAgain]. */
     fun cutConnect() {
         hook("connect2/drop?device=test-player-01&hold=${3_600_000L * SPEED}")
@@ -200,11 +239,13 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
 
     /** An album with a song whose file is gone, and its place there (not the first one). */
     val broken: Pair<Album, Int> by lazy {
-        library.albums.firstNotNullOf { a -> a.trackIds.indexOfFirst(::isGone).takeIf { it in 1..a.trackIds.size - 2 }?.let { a to it } }
+        val gone = goneSong ?: library.albums.flatMap { it.trackIds.drop(1).dropLast(1) }.first(::isGone).also { goneSong = it }
+        library.album(library.track(gone)!!.albumId)!!.let { it to it.trackIds.indexOf(gone) }
     }
 
     private fun isGone(id: String): Boolean {
         val c = URI(music.client.streamUrl(id)).toURL().openConnection() as HttpURLConnection
+        c.requestMethod = "HEAD"
         return (c.responseCode >= 400).also { c.disconnect() }
     }
 
@@ -238,7 +279,11 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
     }
 
     companion object {
-        const val SPEED = 40L
+        /** The demo server's catalogue is always the same: looked for once. */
+        private var goneSong: String? = null
+
+        /** How many times as fast the clocks run (SONUS_TEST_SPEED): less on a slow machine. */
+        val SPEED: Long = System.getenv("SONUS_TEST_SPEED")?.toLongOrNull()?.coerceIn(1, 100) ?: 40
     }
 }
 

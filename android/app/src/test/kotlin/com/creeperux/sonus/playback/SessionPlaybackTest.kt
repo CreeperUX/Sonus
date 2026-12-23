@@ -1,6 +1,12 @@
 package com.creeperux.sonus.playback
 
+import android.content.Context
+import android.content.Intent
+import android.media.AudioManager
+import androidx.media3.common.Player
+import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.creeperux.sonus.core.PlayContext
 import com.creeperux.sonus.core.PlaybackOrder
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
@@ -11,6 +17,7 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Shadows.shadowOf
 
 /** The player as the active device of the user's session, against the demo server (docs/protocol/connect.md). */
 @RunWith(AndroidJUnit4::class)
@@ -282,7 +289,7 @@ class SessionPlaybackTest {
     @Test
     fun theCopyThatWasPickedPlays() = desk { d ->
         val (a, b) = d.album.trackIds
-        d.playback.play(com.creeperux.sonus.core.PlayContext("playlist", "x", "X"), listOf(a, b, a, b), a, startIndex = 2)
+        d.playback.play(PlayContext("playlist", "x", "X"), listOf(a, b, a, b), a, startIndex = 2)
         d.untilPlaying(a)
         assertThat(d.session.current!!.key).isEqualTo("c2:$a")
     }
@@ -308,5 +315,298 @@ class SessionPlaybackTest {
         d.ask("playContext", context(d.album.id, d.album.trackIds, b))
         d.untilPlaying(b)
         assertThat(d.session.activeDevice).isEqualTo("test-player-01")
+    }
+
+    // ---------------------------------------------------------------- without a connection, and back
+
+    private fun queue(vararg songs: String) = buildJsonObject {
+        putJsonArray("ids") { songs.forEach { add(JsonPrimitive(it)) } }
+        put("next", false)
+    }
+
+    @Test
+    fun aPauseWithoutAConnectionStandsThoughASongIsQueuedElsewhere() = desk { d ->
+        d.other()
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(10)
+        d.cutConnect()
+        d.playback.pause()
+        d.run(2)
+        assertThat(d.ask("add", queue(d.album.trackIds[2])).ok).isTrue()
+        d.connectAgain()
+        d.until("the session is paused, too") { !d.session.playing }
+        d.run(5)
+        assertThat(d.sounds).isFalse()
+        assertThat(d.status).isEqualTo(PlayerStatus.Paused)
+        assertThat(d.playback.queueEntries.first().trackId).isEqualTo(d.album.trackIds[2])
+    }
+
+    @Test
+    fun theAnswerToThisDevicesOwnReportIsNobodyAskingForSomething() = desk { d ->
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(20)
+        d.deadLine(heardThere = true)
+        d.run(15) // it said where it is, and the server took it: nobody here knows
+        d.cutConnect()
+        d.playback.pause()
+        d.run(2)
+        d.connectAgain()
+        d.until("the session is paused, too") { !d.session.playing }
+        d.run(5)
+        assertThat(d.sounds).isFalse()
+    }
+
+    @Test
+    fun aSongThatEndedOnADeadConnectionIsNotTakenForTheNextOne() = desk { d ->
+        val (a, b) = d.album.trackIds
+        d.playAlbum()
+        d.untilPlaying(a)
+        d.run(d.seconds(a) - 6)
+        d.deadLine() // `ended` goes nowhere
+        d.untilPlaying(b)
+        d.run(3)
+        d.until("the connection is given up") { !d.link!!.isConnected }
+        d.cutConnect()
+        d.playback.pause()
+        d.run(2)
+        val at = d.position
+        d.playback.resume()
+        d.untilPlaying(b)
+        assertThat(d.position).isWithin(5.0).of(at)
+        d.playback.seek(60.0)
+        d.run(2)
+        assertThat(d.position).isGreaterThan(59.0)
+        assertThat(d.song).isEqualTo(b)
+        d.connectAgain()
+        d.until("the session is there, too") { d.session.let { it.current?.trackId == b && it.playing } }
+        d.run(3)
+        assertThat(d.song).isEqualTo(b)
+        assertThat(d.sounds).isTrue()
+    }
+
+    @Test
+    fun aDeadConnectionIsSaidAndStopsNoPause() = desk { d ->
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(5)
+        d.deadLine()
+        d.playback.queueAdd(listOf(d.album.trackIds[2]))
+        d.playback.pause()
+        d.run(1)
+        assertThat(d.sounds).isFalse() // at once
+        d.until("said") { d.toasts.isNotEmpty() }
+        assertThat(d.said()).containsExactly("正在重新连接服务器，稍后再试。") // and not that the song was added
+        d.until("connected anew") { d.link!!.isConnected && !d.session.playing }
+        d.run(5)
+        assertThat(d.sounds).isFalse()
+    }
+
+    @Test
+    fun playAfterTheEndWithoutAConnectionBeginsTheSongAgain() = desk { d ->
+        val a = d.album.trackIds[0]
+        d.playback.play(PlayContext("search", "x", "X"), listOf(a), a)
+        d.untilPlaying(a)
+        d.playback.seek(d.seconds(a) - 5.0)
+        d.until("over") { !d.session.playing && d.status == PlayerStatus.Paused }
+        d.cutConnect()
+        d.playback.resume()
+        d.untilPlaying(a)
+        assertThat(d.position).isLessThan(5.0)
+        d.connectAgain()
+        d.until("the session plays, too") { d.session.playing }
+        d.run(3)
+        assertThat(d.sounds).isTrue()
+    }
+
+    @Test
+    fun pausedInTheBackgroundForLongPlayComesBackToTheSession() = desk { d ->
+        val a = d.album.trackIds[0]
+        d.playAlbum()
+        d.untilPlaying(a)
+        d.run(20)
+        d.background(true)
+        d.playback.pause()
+        d.run(100)
+        assertThat(d.link!!.isAwake).isFalse() // it said goodbye
+        d.playback.sessionPlayer.play() // the headset, the notification
+        d.untilPlaying(a)
+        d.until("the session plays here") { d.session.let { it.playing && it.activeDevice == "test-player-01" } }
+        assertThat(d.position).isAtLeast(19.0)
+        d.background(false)
+        d.run(20)
+        assertThat(d.sounds).isTrue()
+        assertThat(d.position).isAtLeast(35.0)
+    }
+
+    // ---------------------------------------------------------------- pauses
+
+    @Test
+    fun aPauseWhileTheServerIsAskedWhetherItIsThereStands() = desk { d ->
+        d.other()
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(20)
+        d.slow("ping", 2_000 / PlayerDesk.SPEED.toInt()) // 2 s
+        d.breakStreams()
+        d.playback.exo.stop()
+        d.playback.exo.prepare()
+        d.until("the stream failed") { d.playback.exo.playerError != null }
+        assertThat(d.ask("pause").ok).isTrue()
+        d.run(30)
+        assertThat(d.sounds).isFalse()
+        assertThat(d.status).isEqualTo(PlayerStatus.Paused)
+        assertThat(d.session.playing).isFalse()
+        d.playback.resume()
+        d.untilPlaying(d.album.trackIds[0])
+    }
+
+    @Test
+    fun draggingThePositionAfterTheLastSongMakesNoSound() = desk { d ->
+        val a = d.album.trackIds[0]
+        d.playback.play(PlayContext("search", "x", "X"), listOf(a), a)
+        d.untilPlaying(a)
+        d.playback.seek(d.seconds(a) - 5.0)
+        d.until("over") { !d.session.playing && d.status == PlayerStatus.Paused }
+        val sounded = mutableListOf<Boolean>()
+        d.playback.exo.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                sounded += isPlaying
+            }
+        })
+        d.playback.seek(30.0)
+        d.run(10)
+        assertThat(sounded).isEmpty()
+        d.playback.resume()
+        d.untilPlaying(a)
+        assertThat(d.position).isAtLeast(30.0)
+    }
+
+    @Test
+    fun aSongThatArrivesPausedLeavesNothingLoading() = desk { d ->
+        val (a, b) = d.album.trackIds
+        d.other()
+        d.playAlbum()
+        d.untilPlaying(a)
+        d.run(10)
+        d.cutConnect()
+        assertThat(d.ask("next").ok).isTrue()
+        assertThat(d.ask("pause").ok).isTrue()
+        d.connectAgain()
+        d.until("the other song") { d.song == b }
+        d.run(5)
+        assertThat(d.status).isEqualTo(PlayerStatus.Paused)
+        assertThat(d.sounds).isFalse()
+        d.playback.togglePlay()
+        d.untilPlaying(b)
+    }
+
+    private val app get() = ApplicationProvider.getApplicationContext<Context>()
+    private val audio get() = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+    @Test
+    fun headphonesPulledOutWhileASongLoadsPauseIt() = desk { d ->
+        d.other()
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.slow("stream", 400)
+        d.playback.queueJump(d.playback.queueEntries[1].id)
+        d.until("loading") { d.status == PlayerStatus.Loading && d.playback.exo.playbackState == Player.STATE_BUFFERING }
+        app.sendBroadcast(Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+        d.until("paused, for the session too") { d.status == PlayerStatus.Paused && !d.session.playing }
+        d.run(30)
+        assertThat(d.ask("add", queue(d.album.trackIds[0])).ok).isTrue() // the session changes: no reason to play
+        d.run(5)
+        assertThat(d.sounds).isFalse()
+        assertThat(d.session.playing).isFalse()
+    }
+
+    @Test
+    fun aSoundThatIsRefusedIsAPause() = desk { d ->
+        shadowOf(audio).setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        d.playAlbum()
+        d.until("paused, for the session too") { d.status == PlayerStatus.Paused && d.session.let { it.current != null && !it.playing } }
+        assertThat(d.sounds).isFalse()
+    }
+
+    @Test
+    fun aCallHoldsTheSongWhereItIs() = desk { d ->
+        d.other()
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(10)
+        val asked = shadowOf(audio).lastAudioFocusRequest
+        val told = asked.listener ?: asked.audioFocusRequest!!.let { it.javaClass.getMethod("getOnAudioFocusChangeListener").invoke(it) as AudioManager.OnAudioFocusChangeListener }
+        told.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        d.run(60)
+        val at = d.position
+        assertThat(d.ask("add", queue(d.album.trackIds[2])).ok).isTrue() // the session has run on, and changes
+        d.run(3)
+        told.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+        d.until("it goes on") { d.sounds }
+        d.run(3)
+        assertThat(d.position).isWithin(6.0).of(at)
+        assertThat(d.session.positionMs).isLessThan(20_000)
+    }
+
+    @Test
+    fun aSongThatWaitedForDataGoesOnWhereItWas() = desk { d ->
+        d.other()
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(10)
+        val at = d.position
+        d.slow("stream", 9_000 / PlayerDesk.SPEED.toInt()) // 9 s
+        d.playback.exo.stop() // what it had loaded is used up
+        d.playback.exo.prepare()
+        d.until("it plays on") { d.sounds }
+        assertThat(d.ask("add", queue(d.album.trackIds[2])).ok).isTrue() // any change of the session, whose clock ran on
+        d.run(3)
+        assertThat(d.position).isWithin(6.0).of(at)
+        assertThat(d.session.positionMs / 1000.0).isWithin(6.0).of(at)
+    }
+
+    // ---------------------------------------------------------------- slow songs, and songs that cannot play
+
+    @Test
+    fun aSongThatTakesLongToStartStartsAtItsBeginning() = desk { d ->
+        val jumps = mutableListOf<String>()
+        d.playback.exo.addListener(object : Player.Listener {
+            override fun onPositionDiscontinuity(from: Player.PositionInfo, to: Player.PositionInfo, reason: Int) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) jumps += "${from.positionMs} to ${to.positionMs}"
+            }
+        })
+        d.slow("stream", 4_000 / PlayerDesk.SPEED.toInt()) // 4 s
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(5)
+        assertThat(jumps).isEmpty()
+        assertThat(d.position).isLessThan(8.0)
+    }
+
+    @Test
+    fun afterFiveSongsInARowItStopsAndSaysNoMore() = desk { d ->
+        d.noFiles()
+        val all = d.music.lib.tracks.map { it.id }.take(20)
+        d.playback.play(PlayContext("search", "x", "X"), all, all[0])
+        d.until("it stopped") { d.saidToSession.count { it == "failed" } == 5 && !d.session.playing }
+        d.run(5)
+        assertThat(d.said().last()).endsWith("；连续 5 首都无法播放，已停止播放。")
+        val before = d.saidToSession.size
+        d.run(60)
+        assertThat(d.saidToSession.drop(before)).isEmpty()
+        assertThat(d.status).isEqualTo(PlayerStatus.Error) // the sixth: not reported, it waits for somebody to press play
+    }
+
+    @Test
+    fun oneBadSongOnRepeatStopsWithAnOldServerToo() = desk(old = true) { d ->
+        val a = d.album.trackIds[0]
+        d.noFiles()
+        d.playback.setOrder(PlaybackOrder.RepeatPlaylist)
+        d.until("the mode") { d.session.mode == "repeatAll" }
+        d.playback.play(PlayContext("search", "x", "X"), listOf(a), a)
+        d.until("it stopped") { d.session.let { it.current != null && !it.playing } }
+        assertThat(d.saidToSession.count { it == "failed" }).isEqualTo(5)
     }
 }

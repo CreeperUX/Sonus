@@ -231,22 +231,23 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
     suspend fun getPlaylists(remember: (JsonElement) -> String): List<Playlist> = coroutineScope {
         val list = J.array(J.obj(call("getPlaylists"), "playlists"), "playlist")
         val gate = Semaphore(4)
-        list.map { p ->
-            async {
-                gate.withPermit {
-                    val d = J.obj(call("getPlaylist", listOf("id" to J.str(p, "id"))), "playlist")
-                    val owner = J.str(p, "owner") ?: login.user
-                    val mine = owner.equals(login.user, ignoreCase = true)
-                    Playlist(
-                        id = J.str(p, "id")!!, name = J.str(p, "name").orEmpty(), owner = owner, comment = J.str(p, "comment"),
-                        kind = if (J.bool(p, "readonly") || !mine) PlaylistKind.ReadOnly else PlaylistKind.User,
-                        mine = mine, smart = J.str(d, "validUntil") != null || J.str(p, "validUntil") != null, // only a smart playlist's songs are good for a while
-                        changed = J.date(p, "changed") ?: System.currentTimeMillis(),
-                        entries = J.array(d, "entry").map(remember),
-                    )
-                }
-            }
-        }.awaitAll()
+        list.map { p -> async { gate.withPermit { playlistOf(J.obj(call("getPlaylist", listOf("id" to J.str(p, "id"))), "playlist"), p, remember) } } }.awaitAll()
+    }
+
+    /** One playlist as the server has it now. */
+    suspend fun getPlaylist(id: String, remember: (JsonElement) -> String): Playlist = J.obj(call("getPlaylist", listOf("id" to id)), "playlist").let { playlistOf(it, it, remember) }
+
+    /** [d]: the answer with its songs; [p]: as the list of playlists has it. */
+    private fun playlistOf(d: JsonObject?, p: JsonElement?, remember: (JsonElement) -> String): Playlist {
+        val owner = J.str(p, "owner") ?: login.user
+        val mine = owner.equals(login.user, ignoreCase = true)
+        return Playlist(
+            id = J.str(p, "id").orEmpty(), name = J.str(p, "name").orEmpty(), owner = owner, comment = J.str(p, "comment"),
+            kind = if (J.bool(p, "readonly") || !mine) PlaylistKind.ReadOnly else PlaylistKind.User,
+            mine = mine, smart = J.str(d, "validUntil") != null || J.str(p, "validUntil") != null, // only a smart playlist's songs are good for a while
+            changed = J.date(p, "changed") ?: System.currentTimeMillis(),
+            entries = J.array(d, "entry").map(remember),
+        )
     }
 
     /** A new playlist; its id (an older server answers without the playlist: null). */

@@ -64,6 +64,7 @@ class SessionLink(
     val client = SessionClient(music.client, deviceId, name, kind, canPlay = true, clientLabel = clientLabel, clock = SystemClock::elapsedRealtime)
     private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val changed = MutableStateFlow(0)
+    private var appliedWelcome = 0
     private var appliedRev = -1L
     private var appliedQueueRev = -1L
     private var sentVolume = -1.0
@@ -78,16 +79,20 @@ class SessionLink(
 
     val id: String get() = client.deviceId
     val isConnected: Boolean get() = client.connected.value
-    val session: PlaybackSession get() = client.session.value
-    val queue: SessionQueue get() = client.queue.value
+    val session: PlaybackSession get() = client.view.value.session
+    val queue: SessionQueue get() = client.view.value.queue
     val devices: List<SessionDevice> get() = client.devices.value
     val serverNow: Long get() = client.serverNow
 
     /** What the server does beyond the first version 2 (none of it before the first welcome, and on older servers). */
     fun can(what: ServerCan): Boolean = client.can(what)
 
-    /** This device plays the session. */
-    val isActiveHere: Boolean get() = client.isActive
+    /** This device plays the session (as last heard: while the link sleeps it has said goodbye, see [isAwake]). */
+    val isActiveHere: Boolean get() = session.activeDevice == id
+
+    /** Connected, or trying to be. Not in the background with nothing playing: the session is nobody's then, and a command
+     *  ([send]) connects again first. */
+    val isAwake: Boolean get() = client.isStarted
 
     /** How this device calls itself in the device list. */
     val hereName: String = if (kind == "tablet") "这台平板" else "这台手机"
@@ -127,8 +132,7 @@ class SessionLink(
         client.volumeNow = { volumeHere to mutedHere } // said in each hello (AudioManager may be read from any thread)
         client.onProblem = { Log.w(TAG, "Connect: $it") }
         jobs += scope.launch { client.connected.collect { onConnection(it) } }
-        jobs += scope.launch { client.session.collect { apply(); keepOrSleep() } }
-        jobs += scope.launch { client.queue.collect { apply() } }
+        jobs += scope.launch { client.view.collect { apply(); keepOrSleep() } }
         jobs += scope.launch {
             client.devices.collect {
                 changed.value++
@@ -186,29 +190,34 @@ class SessionLink(
 
     // ---------------------------------------------------------------- the session, shown and followed
 
-    /** [welcome]: the connection is back (or there for the first time). */
-    private fun apply(welcome: Boolean = false) {
-        if (closed) return
-        val s = session
-        val q = queue
-        if (q.queueRev < s.queueRev) return // the queue message comes first: wait for it when the session names a newer one
-        if (s.rev == appliedRev && q.queueRev == appliedQueueRev) return
+    /** The session or its queue changed. The first one of a connection is told apart: it need not know what this device did
+     *  while there was none. */
+    private fun apply() {
+        val view = client.view.value
+        if (closed || view.welcome == 0) return
+        val s = view.session
+        val q = view.queue
+        val welcome = view.welcome != appliedWelcome
+        if (!welcome) {
+            if (q.queueRev < s.queueRev) return // the queue message comes first: wait for it when the session names a newer one
+            if (s.rev == appliedRev && q.queueRev == appliedQueueRev) return
+        }
+        appliedWelcome = view.welcome
         appliedRev = s.rev
         appliedQueueRev = q.queueRev
         playback.applySession(s, q, isActiveHere, welcome)
-        changed.value++
-    }
-
-    private fun onConnection(on: Boolean) {
-        if (closed) return
-        if (on) {
-            appliedRev = -1 // the welcome's session is applied whatever its rev; what happened here meanwhile is said then
-            apply(welcome = true)
+        if (welcome) {
             // likes and plays from elsewhere since the library was read, or since this device last asked (rule L1)
             music.followMarks(client.can(ServerCan.Marks), serverNow - System.currentTimeMillis())
             sentVolume = -1.0
             sayVolume()
         }
+        changed.value++
+    }
+
+    private fun onConnection(on: Boolean) {
+        if (closed) return
+        if (!on) playback.connectionLost()
         Log.i(TAG, if (on) "connected as $id" else "connection lost")
         changed.value++
     }
@@ -226,8 +235,14 @@ class SessionLink(
     // ---------------------------------------------------------------- what this device does: commands
 
     /** A command for the session; a refusal comes back as a toast. While the connection is down it is tried again at once
-     *  and the command waits a few seconds for it. [done]: once the server has done it. */
-    fun send(action: String, fields: JsonObject = JsonObject(emptyMap()), done: () -> Unit = {}) {
+     *  and the command waits a few seconds for it. [done]: once the server has done it. [lost]: the server could not be told,
+     *  or did not answer (without it: said as a toast). */
+    fun send(action: String, fields: JsonObject = JsonObject(emptyMap()), lost: (() -> Unit)? = null, done: () -> Unit = {}) =
+        send(action, lost, done) { fields }
+
+    /** [fields] are asked for once there is a connection: what the server can do, and its queue, are known then. */
+    private fun send(action: String, lost: (() -> Unit)?, done: () -> Unit, fields: () -> JsonObject?) {
+        fun failed() = if (lost != null) lost() else music.say(Toast("正在重新连接服务器，稍后再试。", isError = true))
         scope.launch {
             if (!isConnected) {
                 if (!client.isStarted) client.start()
@@ -236,20 +251,19 @@ class SessionLink(
                     if (isConnected || closed) break
                     delay(50)
                 }
-                if (!isConnected) {
-                    music.say(Toast("正在重新连接服务器，稍后再试。", isError = true))
-                    return@launch
-                }
+                if (!isConnected) return@launch failed()
             }
-            if (client.command(action, fields).ok) done()
+            val r = client.command(action, fields() ?: return@launch)
+            if (r.ok) done() else if (!r.arrived) failed()
         }
     }
 
     /** Plays a context (rule 3) from [startId], the copy at [startIndex] of [ids]. The server arranges it; a server from
      *  before it could takes albums and folders only as this device shuffled them. */
-    fun playContext(context: PlayContext, ids: List<String>, startId: String?, startIndex: Int?, shuffle: Boolean, order: PlaybackOrder) {
+    fun playContext(context: PlayContext, ids: List<String>, startId: String?, startIndex: Int?, shuffle: Boolean) = send("playContext", null, {}) {
         val list = SessionModes.window(ids, startId, startIndex, known = { music.lib.track(it) != null })
-        if (list.ids.isEmpty()) return
+        val was = SessionModes.parse(session.mode)
+        val order = if (shuffle && !PlayQueue.shuffled(was)) PlaybackOrder.ShuffleTracks else was
         var start = startId
         var arranged: List<String>? = null
         if (PlayQueue.grouped(order) && !can(ServerCan.Arrange)) {
@@ -257,29 +271,27 @@ class SessionLink(
             start = q.start(context, list.ids, startId, shuffle) ?: startId
             arranged = q.contextIds
         }
-        send(
-            "playContext",
-            buildJsonObject {
-                putJsonObject("context") { put("kind", context.kind); put("id", context.id); put("label", context.label) }
-                put("ids", JsonArray(list.ids.map(::JsonPrimitive)))
-                start?.let { put("startId", it) }
-                if (list.startIndex != null && can(ServerCan.StartIndex)) put("startIndex", list.startIndex)
-                if (shuffle) put("shuffle", true)
-                arranged?.let { put("order", JsonArray(it.map(::JsonPrimitive))) }
-            },
-        )
+        if (list.ids.isEmpty()) null
+        else buildJsonObject {
+            putJsonObject("context") { put("kind", context.kind); put("id", context.id); put("label", context.label) }
+            put("ids", JsonArray(list.ids.map(::JsonPrimitive)))
+            start?.let { put("startId", it) }
+            if (list.startIndex != null && can(ServerCan.StartIndex)) put("startIndex", list.startIndex)
+            if (shuffle) put("shuffle", true)
+            arranged?.let { put("order", JsonArray(it.map(::JsonPrimitive))) }
+        }
     }
 
-    fun setMode(order: PlaybackOrder) {
+    fun setMode(order: PlaybackOrder) = send("mode", null, {}) {
         var arranged: List<String>? = null
-        if (PlayQueue.grouped(order) && !can(ServerCan.Arrange) && queue.order.isNotEmpty()) {
+        if (PlayQueue.grouped(order) && !can(ServerCan.Arrange)) {
             val q = PlayQueue({ music.lib.track(it) })
             val s = session
             q.mirror(null, queue.order, queue.pointer, queue.manual.map { it.key to it.trackId }, s.current?.trackId, s.current?.key, SessionModes.parse(s.mode), s.stopAfterCurrent)
             q.changeOrder(order)
             arranged = q.contextIds
         }
-        send("mode", buildJsonObject { put("mode", SessionModes.of(order)); arranged?.let { put("order", JsonArray(it.map(::JsonPrimitive))) } })
+        buildJsonObject { put("mode", SessionModes.of(order)); arranged?.let { put("order", JsonArray(it.map(::JsonPrimitive))) } }
     }
 
     /** Moves playback to that device (rule 4); the one it leaves stops. Playing as before unless said. */
@@ -299,12 +311,14 @@ class SessionLink(
     // ---------------------------------------------------------------- what this device's player does: reports
 
     /** A report about the entry [key] (the active device only), with how long was [heard] of its play; [taken]: the server
-     *  has that. Without a connection nothing is said: when it is back, the player says how it stands (LocalPlayback). */
+     *  has that. Without a connection nothing is said: when it is back, the player says how it stands (LocalPlayback). It is
+     *  said of the session the player has followed: one that came since, and that it has not, makes it out of date. */
     fun report(event: String, key: String, positionSeconds: Double, durationSeconds: Double? = null, now: SessionNow? = null, heard: SessionHeard? = null, taken: () -> Unit = {}) {
         if (closed || !isActiveHere || !isConnected) return
         val ms = (maxOf(0.0, positionSeconds) * 1000).toLong()
         val durationMs = durationSeconds?.takeIf { it > 0 }?.let { (it * 1000).toLong() }
-        scope.launch { if (client.report(event, key, ms, session.rev, durationMs, now, heard).arrived) taken() }
+        val rev = appliedRev
+        scope.launch { if (client.report(event, key, ms, rev, durationMs, now, heard).arrived) taken() }
     }
 
     /** How long was heard of a play of the session, and nothing else (from any device: the one playback just left, too). */

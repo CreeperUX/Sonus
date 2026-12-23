@@ -125,7 +125,7 @@ class LocalPlayback(
     private var triedAgain: Pair<String, Double>? = null // the song and the place that were tried once more after a network error
     private var stallAskedAt = 0L // when the server was last asked whether it is there, the player waiting for data
     private val noPreload = mutableSetOf<String>() // songs whose early load failed: loaded only when they come up
-    private var seekingUntil = 0L // a seek done here at once is on its way to the session: what it says until then is of before
+    private var aheadUntil = 0L // the session is being told where the player is (a seek, playing on after a wait): until it has it, where it thinks the player is is of before
     private var positionHeldUntil = 0L // a seek sent for another device: the session's position is not shown until it says so
     private data class CachedRenditions(val data: SongRenditions, val fetchedAtMs: Long)
 
@@ -154,7 +154,9 @@ class LocalPlayback(
     private var overAt = 0.0 // where that song ended, in seconds
     private var fetching = false // the session's song is not in this library yet: it is being read
     private val asked = mutableSetOf<String>() // songs of the session this library lacks, asked for once
-    private var lostRev = 0L // the session as it was when `paused` was said for a lost server
+    private var toldRev = 0L // the session as it was when it was told of the error on show (`paused` for a lost server, `failed`)
+    private var said: Follow.Said? = null // how this device said last that it plays
+    private var changing = false // the player is being given another song: what it reports meanwhile is nothing it does by itself
     private var loadedSaid = false // `loaded` was reported for engineKey
     private var saidAt = 0L
     private var sayPositionAt = 0L
@@ -328,6 +330,7 @@ class LocalPlayback(
         goneOnTo = null
         overPlay = null
         fetching = false
+        said = null
         asked.clear()
         lost = false
         renditionsCache.clear()
@@ -362,19 +365,25 @@ class LocalPlayback(
 
     /** A command for the session (true: done that way). Without a connection the active device does what its player can
      *  do by itself ([playerOffline]: pause, play, seek; the reports tell the server later); anything else waits a moment
-     *  for the connection. */
-    private fun command(action: String, fields: JsonObject = JsonObject(emptyMap()), playerOffline: Boolean = false, done: () -> Unit = {}): Boolean {
+     *  for the connection, and so does all of it while the link sleeps: it said goodbye, and nothing plays here. [lost]:
+     *  instead of saying that the server could not be told. */
+    private fun command(
+        action: String, fields: JsonObject = JsonObject(emptyMap()), playerOffline: Boolean = false, lost: (() -> Unit)? = null, done: () -> Unit = {},
+    ): Boolean {
         val l = linkFlow.value ?: return false
-        if (!l.isConnected && playerOffline && l.isActiveHere) return false
-        l.send(action, fields, done)
+        if (!l.isConnected && playerOffline && l.isActiveHere && l.isAwake) return false
+        l.send(action, fields, lost, done)
         return true
     }
+
+    /** The song that is on here: the queue's, or the one the player went on to by itself before the session knew. */
+    private val songHere: String? get() = goneOnTo ?: queue.current
 
     // ---------------------------------------------------------------- playing
 
     override fun play(context: PlayContext, ids: List<String>, startId: String?, shuffle: Boolean, startIndex: Int?) {
         linkFlow.value?.let { l ->
-            l.playContext(context, ids, startId, startIndex, shuffle, if (shuffle && !PlayQueue.shuffled(queue.order)) PlaybackOrder.ShuffleTracks else queue.order)
+            l.playContext(context, ids, startId, startIndex, shuffle)
             return
         }
         val start = queue.start(context, ids, startId, shuffle, startIndex) ?: return
@@ -403,36 +412,64 @@ class LocalPlayback(
     }
 
     override fun resume() {
-        val id = queue.current
-        if (id == null) {
+        if (songHere == null) {
             playSomething()
             return
         }
-        val status = state.value.status
-        val failed = status == PlayerStatus.Error
-        if (failed) {
+        if (state.value.status == PlayerStatus.Error) {
             rested = true
             triedAgain = null
         }
-        // a song that failed here is tried again through the session: it plays there before anything sounds here
-        if (command("play", playerOffline = true)) return
+        // through the session, a song that failed here too: it plays there before anything sounds here. Only when the server
+        // cannot be told the active device plays by itself
+        val here = linkFlow.value?.isActiveHere == true
+        if (command("play", playerOffline = true, lost = if (here) ({ if (!elsewhere && !state.value.isActive) playHere() }) else null)) return
+        playHere()
+    }
+
+    /** The song that is on plays (again), without asking anybody. */
+    private fun playHere() {
+        val id = songHere ?: return
+        val status = state.value.status
+        val failed = status == PlayerStatus.Error
         failures = 0
-        if (failed || status == PlayerStatus.Stopped || currentPlayerId() != id) {
-            load(id, autoplay = true, at = if (status == PlayerStatus.Stopped) 0.0 else position.value, samePlay = failed)
-            return
+        when {
+            failed || status == PlayerStatus.Stopped || currentPlayerId() != id -> load(id, autoplay = true, at = position.value, samePlay = failed)
+            exo.playbackState == Player.STATE_ENDED -> load(id, autoplay = true) // from its start again
+            else -> {
+                // loading first: play() may report playing at once (from its own call), which must not be overwritten
+                setStatus(PlayerStatus.Loading)
+                if (exo.playbackState == Player.STATE_IDLE) exo.prepare()
+                startSound()
+                startTicker()
+            }
         }
-        // loading first: play() may report playing at once (from its own call), which must not be overwritten
-        setStatus(PlayerStatus.Loading)
-        if (exo.playbackState == Player.STATE_IDLE) exo.prepare()
+    }
+
+    /** The player plays as soon as it has the data. The sound may be refused (somebody is on the phone): paused, then. */
+    private fun startSound() {
         exo.play()
-        startTicker()
+        if (!exo.playWhenReady) soundTaken()
+    }
+
+    /** The system took the sound away before the song could be heard (headphones pulled out, a call, another app): paused, and
+     *  the session hears it, or its next change would start the music, on the phone's speaker perhaps. */
+    private fun soundTaken() {
+        if (elsewhere || state.value.status == PlayerStatus.Error) return
+        setStatus(PlayerStatus.Paused)
+        scheduleSave(soon = true)
+        sayHere("paused")
     }
 
     override fun pause() {
-        if (command("pause", playerOffline = true)) return
-        exo.pause()
-        if (queue.current != null) setStatus(PlayerStatus.Paused)
-        scheduleSave(soon = true)
+        val l = linkFlow.value
+        // the player that sounds here stops at once, whatever becomes of the command
+        if (l == null || (l.isActiveHere && l.isAwake)) {
+            exo.pause()
+            if (state.value.isActive) setStatus(PlayerStatus.Paused)
+            scheduleSave(soon = true)
+        }
+        command("pause", playerOffline = true, lost = if (l?.isActiveHere == true) ({}) else null)
     }
 
     override fun next() {
@@ -530,25 +567,25 @@ class LocalPlayback(
     override fun seek(seconds: Double) {
         val d = state.value.duration
         val at = seconds.coerceIn(0.0, if (d > 0) d else seconds.coerceAtLeast(0.0))
-        if (command("seek", buildJsonObject { put("positionMs", (at * 1000).toLong()) }, playerOffline = true) { seekingUntil = 0 }) {
+        if (command("seek", buildJsonObject { put("positionMs", (at * 1000).toLong()) }, playerOffline = true, lost = if (elsewhere) null else ({})) { aheadUntil = 0 }) {
             positionFlow.value = at
             if (elsewhere) {
                 positionHeldUntil = now() + 2_000 // until the session says where it is now
-            } else if (state.value.status != PlayerStatus.Error && currentPlayerId() == queue.current) { // (after an error: where the next try starts)
-                if (isLiveTranscodeUnseekable(queue.current)) {
-                    seekLiveTranscode(queue.current!!, at, exo.playWhenReady)
+            } else if (state.value.status != PlayerStatus.Error && currentPlayerId() == songHere) { // (after an error: where the next try starts)
+                if (isLiveTranscodeUnseekable(songHere)) {
+                    seekLiveTranscode(songHere!!, at, exo.playWhenReady)
                 } else {
                     // the active device seeks at once: the session's answer then matches, and is not applied again
-                    seekingUntil = now() + 2_000
+                    aheadUntil = now() + AHEAD_MS
                     exo.seekTo((at * 1000).toLong())
                 }
             }
             return
         }
         positionFlow.value = at
-        if (state.value.status != PlayerStatus.Error && currentPlayerId() == queue.current) {
-            if (isLiveTranscodeUnseekable(queue.current)) {
-                seekLiveTranscode(queue.current!!, at, exo.playWhenReady)
+        if (state.value.status != PlayerStatus.Error && currentPlayerId() == songHere) {
+            if (isLiveTranscodeUnseekable(songHere)) {
+                seekLiveTranscode(songHere!!, at, exo.playWhenReady)
             } else {
                 exo.seekTo((at * 1000).toLong())
             }
@@ -623,7 +660,7 @@ class LocalPlayback(
     // ---------------------------------------------------------------- Sonus Connect version 2: the session
 
     /** The session changed: its queue is shown; this device's player follows it while this is the active device, and is
-     *  stopped at once otherwise (rule 4). [welcome]: the connection is back. */
+     *  stopped at once otherwise (rule 4). [welcome]: it is the first one of a connection. */
     fun applySession(s: PlaybackSession, q: SessionQueue, here: Boolean, welcome: Boolean = false) {
         listen()
         val before = remote
@@ -637,10 +674,10 @@ class LocalPlayback(
         if (cur != null) ensureRenditions(*(listOf(cur.trackId) + queue.entries.take(19).map { it.trackId }).toTypedArray())
         learn(listOfNotNull(cur?.trackId.takeIf { !here }, s.next))
         if (!here) showElsewhere(s)
-        else when (if (welcome) Follow.back(s, playerNow(), before?.rev) else Follow.Back.Follow) {
+        else when (if (welcome) Follow.back(s, playerNow(), before, said) else Follow.Back.Follow) {
             Follow.Back.Follow -> followHere(s, before)
             Follow.Back.Ended -> sayEnded()
-            Follow.Back.Failed -> sayHere("failed")
+            Follow.Back.Failed -> sayFailed()
             Follow.Back.State -> {
                 loadedSaid = false
                 sayState()
@@ -650,6 +687,11 @@ class LocalPlayback(
         tellHeard(all = welcome || !here)
         stateFlow.update { it.copy(queueVersion = it.queueVersion + 1) }
         sessionPlayer.refresh()
+    }
+
+    /** The connection is gone. What the player went on to by itself is shown in the queue, too, until the session is told. */
+    fun connectionLost() {
+        if (goneOnTo != null && goneOnTo != queue.current && queue.peek() == goneOnTo) queue.next(ended = true)
     }
 
     /** Signing out, or another sign-in: what was heard is said while the session's connection is still there. */
@@ -717,7 +759,8 @@ class LocalPlayback(
             }
         },
         key = engineKey, positionMs = (currentPositionSec() * 1000).toLong(), playing = exo.playWhenReady,
-        goneOnTo = goneOnTo, overPlay = overPlay, rested = rested,
+        goneOnTo = goneOnTo, overPlay = overPlay, rested = rested, failedRev = toldRev,
+        suppressed = exo.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE,
     )
 
     /** The active device's player made to match the session ([Follow]): the current entry loaded, the position (when more
@@ -725,7 +768,8 @@ class LocalPlayback(
     private fun followHere(s: PlaybackSession, before: PlaybackSession?) {
         val want = sessionPosition(s)
         val player = playerNow()
-        when (val step = Follow.of(s, player, want, Follow.jumped(before, s, linkFlow.value?.serverNow ?: s.at))) {
+        val jumped = Follow.jumped(before, s, linkFlow.value?.serverNow ?: s.at)
+        when (val step = Follow.of(s, player, want, jumped)) {
             Follow.Stop -> {
                 ticket++
                 if (engineKey != null) exo.stop()
@@ -742,8 +786,7 @@ class LocalPlayback(
                 goneOnTo = null
                 overPlay = null
                 loadedSaid = false
-                if (session?.lib?.track(step.trackId) == null) fetchAndLoad(step, s)
-                else load(step.trackId, autoplay = step.play, at = step.positionMs / 1000.0, samePlay = samePlay)
+                load(step.trackId, autoplay = step.play, at = step.positionMs / 1000.0, samePlay = samePlay)
             }
             is Follow.Arrived -> {
                 // the player is there already (it went on by itself): only the entry is new
@@ -756,16 +799,18 @@ class LocalPlayback(
             }
             is Follow.Rest -> {
                 rested = true
+                exo.pause() // (it may still be waiting to go on: for the server's answer after an error, or at the end of the song)
                 positionFlow.value = step.positionMs / 1000.0
                 if (state.value.status != PlayerStatus.Error) setStatus(PlayerStatus.Paused)
             }
-            Follow.Wait -> if (lost && s.rev != lostRev && goneOnTo == null) sayHere("paused") // it was said of a session that had changed meanwhile
+            Follow.Wait -> if (lost && s.rev != toldRev && goneOnTo == null) sayHere("paused") // it was said of a session that had changed meanwhile
             is Follow.Keep -> {
                 if (fetching) {
+                    step.seekMs?.let { positionFlow.value = it / 1000.0 }
                     setStatus(if (s.playing) PlayerStatus.Loading else PlayerStatus.Paused)
                     return
                 }
-                step.seekMs?.takeIf { now() >= seekingUntil }?.let {
+                step.seekMs?.takeIf { jumped || now() >= aheadUntil }?.let {
                     val at = it / 1000.0
                     sayPositionAt = now() + 500
                     if (isLiveTranscodeUnseekable(s.current?.trackId)) {
@@ -777,7 +822,7 @@ class LocalPlayback(
                 }
                 if (step.play == true) {
                     setStatus(PlayerStatus.Loading)
-                    exo.play()
+                    startSound()
                     startTicker()
                 } else if (step.play == false) {
                     exo.pause()
@@ -788,26 +833,27 @@ class LocalPlayback(
         }
     }
 
-    /** The session's song is not in this library: the player is silent (the song before must not sound on under this one),
-     *  the song is read from the server and played. */
-    private fun fetchAndLoad(step: Follow.Load, s: PlaybackSession) {
-        val my = ++ticket
+    /** A song this library does not have (a session named it: added since the library was read): the player is silent (the song
+     *  before must not sound on under this one), the song is read from the server and played. */
+    private fun fetchAndLoad(trackId: String, autoplay: Boolean, at: Double, samePlay: Boolean) {
+        val from = session ?: return
         fetching = true
-        lost = false
+        changing = true
         exo.stop()
         exo.clearMediaItems()
-        heard.cut()
-        positionFlow.value = step.positionMs / 1000.0
+        changing = false
+        val my = ticket
+        val s = remote?.takeIf { it.current?.trackId == trackId }
+        positionFlow.value = at
         stateFlow.update {
             it.copy(
-                trackId = step.trackId, duration = s.durationMs / 1000.0, error = null, qualityBadge = null, qualityIsLossless = false,
-                status = if (step.play) PlayerStatus.Loading else PlayerStatus.Paused,
+                trackId = trackId, duration = (s?.durationMs ?: 0) / 1000.0, error = null, qualityBadge = null, qualityIsLossless = false,
+                status = if (autoplay) PlayerStatus.Loading else PlayerStatus.Paused,
             )
         }
-        val from = session ?: return
         scope.launch {
             val found = try {
-                from.fetch(step.trackId)
+                from.fetch(trackId)
             } catch (e: SubsonicException) {
                 if (e.isAnswer) false else null
             } catch (_: ServerUnreachableException) {
@@ -815,16 +861,20 @@ class LocalPlayback(
             }
             if (my != ticket) return@launch
             fetching = false
-            val now = remote ?: return@launch
+            // (it may have been paused meanwhile, or moved)
+            val plays = state.value.isActive
             when (found) {
-                true -> load(step.trackId, autoplay = now.playing, at = sessionPosition(now) / 1000.0)
-                false -> cannotPlay(now.now?.title, "服务器上找不到这首歌")
-                null -> giveUp("连不上服务器，${named(now.now?.title)}停在这里。")
+                true -> load(trackId, autoplay = plays, at = position.value, samePlay = samePlay)
+                false -> {
+                    exo.playWhenReady = plays // (as the failure of a song that could be loaded finds it)
+                    cannotPlay(s?.now?.title, "服务器上找不到这首歌")
+                }
+                null -> if (plays) giveUp("连不上服务器，${named(s?.now?.title)}停在这里。") else exo.playWhenReady = false
             }
         }
     }
 
-    /** What the player really did, for the session (the active device only): `loaded` first for a new entry. Nothing is said
+    /** What the player really did, for the session (the active device only), with `loaded` for a new entry. Nothing is said
      *  of the song before once the player went on to the next by itself, nor without a connection: when it is back,
      *  [applySession] says how things stand. */
     private fun sayHere(event: String) {
@@ -834,7 +884,11 @@ class LocalPlayback(
         listen()
         val failed = state.value.status == PlayerStatus.Error
         val p = if (failed) position.value else currentPositionSec()
-        if (failed && lost) lostRev = l.session.rev
+        if (failed) toldRev = remote?.rev ?: 0
+        if (event != "failed") said = Follow.Said(key, if (event == "position") null else event == "playing", (maxOf(0.0, p) * 1000).toLong())
+        report(l, event, key, p)
+        // after how it plays: the answer to `loaded` would have the session where it would be, had the song started at once, and
+        // the player would jump there
         if (!loadedSaid && !failed) {
             loadedSaid = true
             val t = session?.lib?.track(currentPlayerId() ?: queue.current)
@@ -846,7 +900,6 @@ class LocalPlayback(
                 t?.let { SessionNow(it.title, it.artist, it.album, it.albumId, session?.lib?.album(it.albumId)?.coverArt ?: it.coverArt) },
             )
         }
-        report(l, event, key, p)
         saidAt = now()
     }
 
@@ -854,7 +907,12 @@ class LocalPlayback(
     private fun report(l: SessionLink, event: String, key: String, seconds: Double) {
         val p = heard.current?.takeIf { serverCounts && it.ms > 0 }
         val what = p?.let(heard::saying)
-        l.report(event, key, seconds, heard = what) { if (what != null) heard.told(p, what) }
+        // (after a wait for data, or a call, the session's clock has run on: this sets it right)
+        if (event == "playing") aheadUntil = now() + AHEAD_MS
+        l.report(event, key, seconds, heard = what) {
+            if (event == "playing") aheadUntil = 0
+            if (what != null) heard.told(p, what)
+        }
     }
 
     /** The player came to the end of the entry it had: the session hears it, and says what follows. */
@@ -1108,7 +1166,7 @@ class LocalPlayback(
         if (goneOnTo == null) overPlay = null
         val t = session?.lib?.track(trackId)
         if (t == null) {
-            setStatus(PlayerStatus.Error, "这首歌已不在音乐库中。")
+            fetchAndLoad(trackId, autoplay, at, samePlay)
             return
         }
         if (!samePlay) {
@@ -1146,18 +1204,22 @@ class LocalPlayback(
                 qualityBadge = badge.text.ifEmpty { null }, qualityIsLossless = badge.isLossless,
             )
         }
+        changing = true // (the song before stops: that is not this one paused)
+        if (!autoplay) exo.pause()
         exo.setMediaItems(items, 0, if (timeOffset > 0) 0L else (at * 1000).toLong())
         exo.prepare()
-        exo.playWhenReady = autoplay
-        if (autoplay) startTicker()
+        changing = false
+        if (!autoplay) return
+        startSound()
+        startTicker()
     }
 
     /** The song after the current one changed (queued by hand, the order …): load that one early instead. */
     private fun refreshPreload() {
         if (exo.mediaItemCount == 0) return
         val i = exo.currentMediaItemIndex
-        if (exo.getMediaItemAt(i).mediaId != queue.current) return
-        val wanted = nextItem(queue.current)
+        if (exo.getMediaItemAt(i).mediaId != songHere) return
+        val wanted = nextItem(songHere)
         val have = if (i + 1 < exo.mediaItemCount) exo.getMediaItemAt(i + 1) else null
         if (have?.mediaId == wanted?.mediaId && have?.localConfiguration?.uri == wanted?.localConfiguration?.uri) return
         if (i + 1 < exo.mediaItemCount) exo.removeMediaItems(i + 1, exo.mediaItemCount)
@@ -1226,8 +1288,14 @@ class LocalPlayback(
             applyVolume(current)
         }
 
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            // while a song sounds onIsPlayingChanged says it; one that loads was not playing yet
+            val taken = reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS || reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY
+            if (!playWhenReady && taken && !changing && state.value.status == PlayerStatus.Loading) soundTaken()
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            if (elsewhere) return
+            if (elsewhere || changing) return
             if (isPlaying) {
                 val curId = currentPlayerId()
                 if (curId != null && curId == pendingMidStartTrackId && pendingMidStartAtSec >= 1.0 &&
@@ -1645,6 +1713,7 @@ class LocalPlayback(
     private companion object {
         const val TAG = "Sonus"
         const val RESUME_WAIT_MS = 1_000L // how long a reconnect's hello waits for the main thread to read the player
+        const val AHEAD_MS = 2_000L
         const val STALL_MS = 10_000L // of waiting for data: the server is asked whether it is there, and again each time
         const val SLOW_ANSWER_MS = 2_000L // a server that takes this long to say it is there may have been away
         const val MAX_FAILURES = 5

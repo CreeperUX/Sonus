@@ -149,8 +149,9 @@ fun AddToPlaylistDialog(ids: List<String>, onDismiss: () -> Unit) {
         scope.attempt(session) {
             val name = session.playlist(id)?.name.orEmpty()
             val done = session.addToPlaylist(id, songs, again)
-            // a song that is there already is not added unasked (rule D4); a liked one cannot be liked twice
-            session.say(Toast(PlaylistEdits.said(name, done.new.size, done.held.size), actionLabel = "仍要添加".takeIf { done.held.isNotEmpty() && id != "liked" }) { add(id, done.held, again = true) })
+            // a song that is there already is not added unasked (rule D4); a liked one cannot be liked twice. (Neither: the
+            // server refused, and that has been said)
+            if (done.new.isNotEmpty() || done.held.isNotEmpty()) session.say(Toast(PlaylistEdits.said(name, done.new.size, done.held.size), actionLabel = "仍要添加".takeIf { done.held.isNotEmpty() && id != "liked" }) { add(id, done.held, again = true) })
         }
     }
     AlertDialog(
