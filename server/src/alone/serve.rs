@@ -63,9 +63,10 @@ pub async fn run(start: Start, stop: impl Future<Output = ()>) -> Result<(), Str
     let scanner = local.scanner.ok_or("there is no scan control")?;
     gateway.set_connect(local.connect);
     gateway.set_library(local.library);
-    gateway.set_subsonic(local.subsonic);
     gateway.set_auth(local.auth);
     gateway.set_admin(local.admin);
+    // the last: with it the gateway is open
+    gateway.set_subsonic(local.subsonic);
     // `checkFFmpegInstallation`
     if gateway.library().is_some_and(|library| library.transcoder().ffmpeg_path().is_none()) {
         warn!("no ffmpeg found (FFmpegPath): songs are played as they are, and none in a lower quality");

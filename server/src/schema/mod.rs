@@ -304,20 +304,27 @@ fn one_line(sql: &str) -> String {
 pub fn take_over(conn: &mut Connection) -> Result<bool, String> {
     let failed = |e: rusqlite::Error| format!("cannot take the library's structure over: {e}");
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
-    refuse_newer(&tx, MIGRATIONS)?;
-    if version(&tx).map_err(failed)?.is_some() {
+    let taken = take_over_in(&tx)?;
+    tx.commit().map_err(failed)?;
+    Ok(taken)
+}
+
+/// [`take_over`] as a part of what `tx` does: kept or not with the rest of it.
+pub fn take_over_in(tx: &Transaction) -> Result<bool, String> {
+    let failed = |e: rusqlite::Error| format!("cannot take the library's structure over: {e}");
+    refuse_newer(tx, MIGRATIONS)?;
+    if version(tx).map_err(failed)?.is_some() {
         return Ok(false);
     }
-    db::check_schema(&tx)?;
-    let differences = differences(&tx)?;
+    db::check_schema(tx)?;
+    let differences = differences(tx)?;
     if !differences.is_empty() {
         return Err(format!(
             "the database's structure is not the one Navidrome 0.64.2 makes, so this server does not take it over (nothing was changed): {}",
             differences.join("; ")
         ));
     }
-    record(&tx, BASELINE).map_err(failed)?;
-    tx.commit().map_err(failed)?;
+    record(tx, BASELINE).map_err(failed)?;
     Ok(true)
 }
 

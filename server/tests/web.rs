@@ -314,6 +314,22 @@ fn the_switch_without_a_web_client_stops_the_server() {
     std::fs::remove_dir_all(dir.parent().unwrap()).ok();
 }
 
+#[test]
+fn without_navidrome_the_server_runs_without_a_web_client_too() {
+    let dir = folder(false);
+    let find = |dir| sonus_server::web::without_navidrome(dir, "", "DENY");
+    let (web, problem) = find(Some(dir.join("nowhere")));
+    assert!(!web.unwrap().available());
+    let problem = problem.unwrap();
+    assert!(problem.contains("nowhere") && !problem.contains("SONUS_RETIRE_LEGACY_UI"), "nobody set that: {problem}");
+    let (web, problem) = find(None);
+    assert!(web.is_none() && problem.is_none());
+    // with one: Navidrome's own interface is gone all the same
+    let (web, problem) = find(Some(dir.clone()));
+    assert!(web.unwrap().retired() && problem.is_none());
+    std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+}
+
 #[tokio::test]
 async fn under_a_base_path_with_the_old_interface_kept() {
     let dir = folder(false);

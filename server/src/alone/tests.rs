@@ -277,6 +277,7 @@ fn a_wrong_key_or_none_stops_the_start() {
         let why = w.start(key).unwrap_err();
         assert!(why.contains(if key.is_empty() { "taken away" } else { "was changed" }) && !why.contains("another key"), "{why}");
         assert_eq!((w.properties(), w.password("ann")), (properties, password), "nothing is written");
+        assert_eq!(schema::version(&w.conn()).unwrap(), None, "nor is it taken over");
 
         // Navidrome had started with it once: its own secrets are new ones, but nobody can sign in
         w.set(SESSION_SECRET, Some(&sealed(key, "a new secret")));

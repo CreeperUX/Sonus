@@ -6,9 +6,9 @@
 //! serving is work.rs.
 //!
 //! In order: the database is one this server knows; where there is none, one is made, but only in a data folder nobody
-//! used before; its structure is taken over and brought up to date (`schema`); the music folder of the settings, the key
-//! the passwords are sealed with and the secrets sessions are signed with are as Navidrome would leave them, so that a
-//! server that runs Navidrome again finds everything it expects.
+//! used before; its structure is taken over (`schema`); the music folder of the settings, the key the passwords are sealed
+//! with and the secrets sessions are signed with are as Navidrome would leave them, so that a server that runs Navidrome
+//! again finds everything it expects; and the structure is brought up to date.
 //!
 //! Different from Navidrome on purpose, each time because it would go on with what is most likely a mistake:
 //!
@@ -94,18 +94,12 @@ pub fn prepare(settings: &Settings) -> Result<Prepared, String> {
         schema::create(&path, &settings.music_folder)?;
         info!(database = %path.display(), "a new database: the first account made is the admin's");
     }
-    let mut conn = open(&path)?;
-    let taken_over = schema::take_over(&mut conn)?;
-    if taken_over {
-        info!(database = %path.display(), "the database is this server's from now on; a server with Navidrome can still open it");
-    }
-    // (nobody else may have it open while its structure changes)
-    drop(conn);
-    schema::migrate_file(&path, schema::MIGRATIONS)?;
-
+    // All of it or nothing: a start that is refused, for a wrong key or music folder, leaves the database as it was. And
+    // before the structure changes, which only a backup undoes.
     let mut conn = open(&path)?;
     let failed = |e: rusqlite::Error| format!("prepare the database {}: {e}", path.display());
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
+    let taken_over = schema::take_over_in(&tx)?;
     store_music_folder(&tx, settings)?;
     settle_key(&tx, &settings.password_encryption_key)?;
     for secret in [SESSION_SECRET, PUBLIC_SECRET] {
@@ -116,6 +110,12 @@ pub fn prepare(settings: &Settings) -> Result<Prepared, String> {
         put(&tx, INITIAL_SETUP, &format!("{} +0000 UTC", gotime::now_utc().trim_end_matches("+00:00")))?;
     }
     tx.commit().map_err(failed)?;
+    if taken_over {
+        info!(database = %path.display(), "the database is this server's from now on; a server with Navidrome can still open it");
+    }
+    // (nobody may have it open while its structure changes)
+    drop(conn);
+    schema::migrate_file(&path, schema::MIGRATIONS)?;
     Ok(Prepared { database: path, made, taken_over })
 }
 

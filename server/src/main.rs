@@ -187,7 +187,18 @@ async fn main() -> ExitCode {
     // (the owner's decision, 2026-12-02): its paths say so, everything else works. Retiring Navidrome's own interface
     // needs the web client served (it is where `/app/` sends): without it the server does not start. Before Navidrome
     // starts, as the port: a server that cannot start does not start Navidrome for nothing.
-    let web = match sonus_server::web::from_settings(config.web_dir.clone(), &config.base_path, &config.shared.frame_options, config.retire_legacy_ui) {
+    // Without Navidrome there is no such page, and the server runs without a web client too, for the apps.
+    let web = if config.alone {
+        Ok(sonus_server::web::without_navidrome(config.web_dir.clone(), &config.base_path, &config.shared.frame_options))
+    } else {
+        sonus_server::web::from_settings(config.web_dir.clone(), &config.base_path, &config.shared.frame_options, config.retire_legacy_ui)
+    };
+    let web = match web {
+        Ok((web, problem)) if config.alone && !web.as_ref().is_some_and(|web| web.available()) => {
+            let why = problem.unwrap_or_else(|| "there is no web client (SONUS_WEB_DIR, or the image's /app/web)".into());
+            error!("{why}: no web pages, so no settings and accounts in a browser; the apps go on");
+            web
+        }
         Ok((web, problem)) => {
             match (&web, problem) {
                 (_, Some(e)) => error!("{e}: the web client is not served (the APIs, Sonus Connect, the playback library and /app/ go on)"),
