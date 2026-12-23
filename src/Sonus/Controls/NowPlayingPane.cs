@@ -30,10 +30,10 @@ public sealed class NowPlayingPane : UserControl
     private int _sheetMoves;
     private string _mode = "now";
     private string? _shownTrack;
-    private IReadOnlyList<LyricLine>? _lyrics;
+    private LyricsFollower? _lyrics;
     private StackPanel? _lyricLines;
     private ScrollViewer? _lyricScroll;
-    private int _lyricAt = -2, _lyricLoad;
+    private int _lyricLoad;
 
     public NowPlayingPane(MusicService music, IShell shell, ConnectService connect, SessionService? session)
     {
@@ -142,7 +142,7 @@ public sealed class NowPlayingPane : UserControl
         if (!force && t?.Id == _shownTrack && _body.Content is not null) return;
         bool another = t?.Id != _shownTrack; // a new song comes in; the same one redrawn (liked, say) does not move
         _shownTrack = t?.Id;
-        _lyrics = null; _lyricLines = null; _lyricAt = -2; CurrentLyric = null;
+        _lyrics = null; _lyricLines = null; CurrentLyric = null;
         if (t is null)
         {
             var icon = Ui.Icon(Glyphs.Music, 32, Ui.Brush("TextTertiaryBrush"));
@@ -177,6 +177,7 @@ public sealed class NowPlayingPane : UserControl
         // lyrics card: a few lines around the current one
         _lyricLines = new StackPanel { Spacing = 6 };
         _lyricScroll = new ScrollViewer { Content = _lyricLines, Height = 170, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden };
+        Ui.OnScrolledByHand(_lyricScroll, () => _lyrics?.Scrolled());
         var full = Ui.IconButton(Glyphs.Expand, "全屏查看歌词", (_, _) => _shell.Navigate("lyrics"), 30, 12);
         body.Children.Add(Card("歌词", _lyricScroll, full));
         _ = LoadLyrics(t);
@@ -236,18 +237,25 @@ public sealed class NowPlayingPane : UserControl
     private async Task LoadLyrics(Track t)
     {
         int load = ++_lyricLoad;
-        IReadOnlyList<LyricLine>? lyrics = null;
-        try { lyrics = await _music.LyricsAsync(t); } catch (Exception ex) { Log.Write($"lyrics: {ex.Message}"); }
+        IReadOnlyList<LyricLine>? lines = null;
+        bool failed = false;
+        try { lines = await _music.LyricsAsync(t); } catch (Exception ex) { Log.Write($"lyrics: {ex.Message}"); failed = true; }
         if (load != _lyricLoad || _shownTrack != t.Id || _lyricLines is null) return; // a newer load (or another song) owns the card
-        _lyrics = lyrics;
-        _lyricAt = -2;
+        _lyrics = null;
         _lyricLines.Children.Clear();
-        if (_lyrics is not { Count: > 0 }) { _lyricLines.Children.Add(Ui.Text("这首歌没有歌词", "MutedTextStyle")); return; }
-        foreach (var l in _lyrics)
+        if (failed) // not "no lyrics" (rule L4)
         {
-            var tb = Ui.Text(l.Text.Length > 0 ? l.Text : "♪", size: 15, foreground: Ui.Brush("TextPrimaryBrush"), bold: true);
+            _lyricLines.Children.Add(Ui.Text("歌词未能载入", "MutedTextStyle"));
+            _lyricLines.Children.Add(Ui.Link("重试", () => _ = LoadLyrics(t), 13, Ui.Brush("AccentTextBrush")));
+            return;
+        }
+        if (lines is not { Count: > 0 }) { _lyricLines.Children.Add(Ui.Text("这首歌没有歌词", "MutedTextStyle")); return; }
+        _lyrics = new LyricsFollower(lines);
+        foreach (var l in lines)
+        {
+            var tb = Ui.Text(l.Text.Length > 0 ? l.Text : _lyrics.IsTimed ? "♪" : " ", size: 15, foreground: Ui.Brush("TextPrimaryBrush"), bold: true);
             tb.TextWrapping = TextWrapping.Wrap;
-            tb.Opacity = Dim;
+            tb.Opacity = _lyrics.IsTimed ? Dim : 1; // without times no line is lit: all are there to be read
             Motion.OpacityFade(tb);
             _lyricLines.Children.Add(tb);
         }
@@ -256,18 +264,20 @@ public sealed class NowPlayingPane : UserControl
 
     private void FollowLyrics(double position)
     {
-        if (_lyrics is not { Count: > 0 } || _lyricLines is null || _lyricScroll is null) return;
-        int at = LyricsParser.CurrentLine(_lyrics, position);
-        if (at == _lyricAt) return;
-        _lyricAt = at;
-        for (int i = 0; i < _lyricLines.Children.Count; i++)
-            if (_lyricLines.Children[i] is TextBlock tb) tb.Opacity = i == at ? 1 : Dim;
-        CurrentLyric = at >= 0 && _lyricLines.Children[at] is TextBlock line ? line.Text : null;
-        if (at >= 0 && _lyricLines.Children[at] is FrameworkElement el)
+        if (_lyrics is not { IsTimed: true } lyrics || _lyricLines is null || _lyricScroll is null) return;
+        var (lit, bring) = lyrics.At(position);
+        int at = lyrics.Line;
+        if (lit)
+        {
+            for (int i = 0; i < _lyricLines.Children.Count; i++)
+                if (_lyricLines.Children[i] is TextBlock tb) tb.Opacity = i == at ? 1 : Dim;
+            CurrentLyric = at >= 0 && _lyricLines.Children[at] is TextBlock line ? line.Text : null;
+        }
+        if (bring && _lyricLines.Children[at] is FrameworkElement el)
         {
             _lyricScroll.UpdateLayout(); // lines just added are not measured yet: scrolling to them would do nothing
             var p = el.TransformToVisual(_lyricLines).TransformPoint(new Windows.Foundation.Point(0, 0));
-            _lyricScroll.ChangeView(null, Math.Max(0, p.Y - 50), null, disableAnimation: !Motion.Enabled);
+            _lyricScroll.ChangeView(null, Math.Max(0, p.Y - _lyricScroll.ViewportHeight / 3), null, disableAnimation: !Motion.Enabled);
         }
     }
 

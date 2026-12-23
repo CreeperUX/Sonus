@@ -437,8 +437,13 @@ public sealed class SubsonicClient
     }
 
     // ---------------------------------------------------------------- lyrics, radio, artist information
+    /// <summary>The song's lyrics; null when it has none. A server that could not say throws: that is not "no lyrics"
+    /// (rule L4).</summary>
     public async Task<IReadOnlyList<LyricLine>?> LyricsAsync(Track t, CancellationToken cancel = default)
     {
+        // (a refusal, or a method the server does not have, is an answer; one that failed on the way is none)
+        static bool Failed(SubsonicException ex) => ex.HttpStatus is >= 500 and not 501;
+        SubsonicException? failed = null;
         if (Extensions.Contains("songLyrics"))
         {
             try
@@ -454,14 +459,14 @@ public sealed class SubsonicClient
                     return Array(pick, "line").Select(l => new LyricLine(synced ? Math.Max(0, Num(l, "start") / 1000 - offset) : null, Str(l, "value") ?? "")).ToList();
                 }
             }
-            catch (SubsonicException) { /* fall back to getLyrics */ }
+            catch (SubsonicException ex) { if (Failed(ex)) failed = ex; /* fall back to getLyrics */ }
         }
         try
         {
             var r = Obj(await CallAsync("getLyrics", P(("artist", t.Artist), ("title", t.Title)), cancel: cancel).ConfigureAwait(false), "lyrics");
-            return LyricsParser.Parse(Str(r, "value"));
+            return LyricsParser.Parse(Str(r, "value")) ?? (failed is null ? null : throw failed);
         }
-        catch (SubsonicException) { return null; }
+        catch (SubsonicException ex) when (ex != failed && !Failed(ex)) { return failed is null ? null : throw failed; }
     }
 
     /// <summary>Songs similar to one (getSimilarSongs2: needs Last.fm on the server); unknown songs are remembered.</summary>

@@ -120,6 +120,21 @@ public class MarksTests
     public async Task WhetherTheServerAnswers(int status, string body, bool answers) =>
         Assert.Equal(answers, await Client(new Server(_ => (status, body))).AnswersAsync(TimeSpan.FromMilliseconds(status == 0 ? 50 : 5000)));
 
+    [Theory] // rule L4: lyrics that could not be read are not "no lyrics"
+    [InlineData(200, null, false)]  // an empty answer: none
+    [InlineData(404, 200, false)]   // a method it does not have, and none by the other
+    [InlineData(502, 200, true)]    // the one that would know failed, the other knows of none
+    [InlineData(200, 502, true)]
+    [InlineData(502, 502, true)]
+    public async Task LyricsThatFailedAreNoLyricsOnlyWhenTheServerSaysSo(int byId, int? byName, bool fails)
+    {
+        var client = Client(new Server(path => path.Contains("getLyricsBySongId") ? (byId, Ok(",\"lyricsList\":{}")) : (byName ?? 200, Ok(",\"lyrics\":{}"))));
+        client.Extensions.Add("songLyrics");
+        var t = new Track { Id = "a", Title = "A", Artist = "", ArtistId = "", Album = "", AlbumId = "", AlbumArtist = "" };
+        if (fails) await Assert.ThrowsAsync<SubsonicException>(() => client.LyricsAsync(t));
+        else Assert.Null(await client.LyricsAsync(t));
+    }
+
     [Fact]
     public async Task ASongTheServerDoesNotHave()
     {

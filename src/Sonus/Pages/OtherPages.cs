@@ -211,21 +211,23 @@ public sealed class CollectionPage : View
     }
 }
 
-/// <summary>The playing song's lyrics, large; the current line lit and kept in view; click a line to go there.</summary>
+/// <summary>The playing song's lyrics, large; the current line lit and kept in view (not for 5 s after the person scrolled);
+/// click a line to go there. Lyrics without times are all lit, to be read.</summary>
 public sealed class LyricsPage : View
 {
     public override string Title => "歌词";
     private readonly StackPanel _head = new() { Spacing = 2, Margin = new Thickness(0, 0, 0, 12) };
     private readonly StackPanel _lines = new() { Spacing = 14 };
     private readonly ScrollViewer _scroller;
-    private IReadOnlyList<LyricLine>? _lyrics;
+    private LyricsFollower? _lyrics;
     private string? _for;
-    private int _current = -2;
+    private int _loads;
 
     public LyricsPage(MusicService music, IShell shell) : base(music, shell)
     {
         var (scroller, body, tint) = Scaffold(48);
         _scroller = scroller;
+        Ui.OnScrolledByHand(scroller, () => _lyrics?.Scrolled());
         tint.Height = 2000;
         TintFrom(tint, music.Current?.AlbumId);
         body.Children.Add(_head);
@@ -239,7 +241,8 @@ public sealed class LyricsPage : View
     {
         var t = Music.Current;
         if (t?.Id == _for) return;
-        _for = t?.Id; _current = -2; _lyrics = null;
+        _for = t?.Id; _lyrics = null;
+        int load = ++_loads;
         _head.Children.Clear();
         _lines.Children.Clear();
         if (t is null) { _head.Visibility = Visibility.Collapsed; _lines.Children.Add(Ui.Text("没有正在播放的歌曲", "PageTitleStyle")); return; }
@@ -250,10 +253,28 @@ public sealed class LyricsPage : View
         _head.Children.Add(songTitle);
         _head.Children.Add(artist);
         _head.Visibility = Visibility.Visible;
-        try { _lyrics = await Music.LyricsAsync(t); } catch (Exception ex) { Log.Write($"lyrics: {ex.Message}"); }
-        if (_for != t.Id) return;
-        if (_lyrics is not { Count: > 0 }) { _lines.Children.Add(Ui.Text("这首歌没有歌词", "PageTitleStyle")); return; }
-        foreach (var l in _lyrics)
+        IReadOnlyList<LyricLine>? lyrics = null;
+        bool failed = false;
+        try { lyrics = await Music.LyricsAsync(t); } catch (Exception ex) { Log.Write($"lyrics: {ex.Message}"); failed = true; }
+        if (load != _loads) return;
+        if (failed) // not "no lyrics" (rule L4)
+        {
+            var retry = new Button { Content = "重试", Style = Ui.Style("PillButtonStyle") };
+            retry.Click += (_, _) => { _for = null; Reload(); };
+            _lines.Children.Add(Ui.Text("歌词未能载入", "PageTitleStyle"));
+            _lines.Children.Add(retry);
+            return;
+        }
+        if (lyrics is not { Count: > 0 }) { _lines.Children.Add(Ui.Text("这首歌没有歌词", "PageTitleStyle")); return; }
+        _lyrics = new LyricsFollower(lyrics);
+        if (!_lyrics.IsTimed)
+        {
+            foreach (var l in lyrics)
+                _lines.Children.Add(new TextBlock { Text = l.Text.Length > 0 ? l.Text : " ", FontSize = 28, FontWeight = Microsoft.UI.Text.FontWeights.Bold, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, FontFamily = (FontFamily)Application.Current.Resources["AppDisplayFont"], Foreground = Ui.Brush("TextPrimaryBrush") });
+            Motion.Enter(_lines, rise: 12, move: Motion.Push);
+            return;
+        }
+        foreach (var l in lyrics)
         {
             var line = new Button
             {
@@ -272,7 +293,7 @@ public sealed class LyricsPage : View
             line.PointerEntered += (_, _) => line.Opacity = Math.Max(line.Opacity, 0.85);
             line.PointerExited += (_, _) => line.Opacity = OpacityOf(index);
             AutomationProperties.SetName(line, l.Text.Length > 0 ? l.Text : "间奏");
-            if (l.Time is { } time) line.Click += (_, _) => Music.Seek(time);
+            if (l.Time is { } time) line.Click += (_, _) => { _lyrics?.Chosen(); Music.Seek(time); };
             _lines.Children.Add(line);
         }
         Motion.Enter(_lines, rise: 12, move: Motion.Push);
@@ -282,21 +303,21 @@ public sealed class LyricsPage : View
     private const double Sung = 0.6, Ahead = 0.38; // the lit line is 1
     private const float Behind = 0.94f;              // the other lines' size: the sung one comes forward
 
-    private double OpacityOf(int line) => line == _current ? 1 : line < _current ? Sung : Ahead;
+    private double OpacityOf(int line) => _lyrics is not { } lyrics ? Ahead : line == lyrics.Line ? 1 : line < lyrics.Line ? Sung : Ahead;
 
     private void Follow(double position)
     {
-        if (_lyrics is null || _lyrics.Count == 0) return;
-        int at = LyricsParser.CurrentLine(_lyrics, position);
-        if (at == _current) return;
-        _current = at;
-        for (int i = 0; i < _lines.Children.Count; i++)
-            if (_lines.Children[i] is Button b) { b.Opacity = OpacityOf(i); float s = i == at ? 1 : Behind; b.Scale = new System.Numerics.Vector3(s, s, 1); }
-        if (at >= 0 && _lines.Children[at] is FrameworkElement el)
+        if (_lyrics is not { IsTimed: true } lyrics) return;
+        var (lit, bring) = lyrics.At(position);
+        int at = lyrics.Line;
+        if (lit)
+            for (int i = 0; i < _lines.Children.Count; i++)
+                if (_lines.Children[i] is Button b) { b.Opacity = OpacityOf(i); float s = i == at ? 1 : Behind; b.Scale = new System.Numerics.Vector3(s, s, 1); }
+        if (bring && _lines.Children[at] is FrameworkElement el)
         {
             _scroller.UpdateLayout();
-            var p = el.TransformToVisual(_lines).TransformPoint(new Windows.Foundation.Point(0, 0));
-            _scroller.ChangeView(null, Math.Max(0, p.Y - _scroller.ViewportHeight / 3), null, disableAnimation: !Motion.Enabled);
+            var p = el.TransformToVisual(_scroller).TransformPoint(new Windows.Foundation.Point(0, 0));
+            _scroller.ChangeView(null, Math.Max(0, _scroller.VerticalOffset + p.Y - _scroller.ViewportHeight / 3), null, disableAnimation: !Motion.Enabled);
         }
     }
 }

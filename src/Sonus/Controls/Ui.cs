@@ -251,6 +251,29 @@ public static class Ui
         return null;
     }
 
+    /// <summary>Tells when the person scrolls (the wheel, touch, the keys, the scroll bar), not when the app does.</summary>
+    public static void OnScrolledByHand(ScrollViewer scroller, Action scrolled)
+    {
+        bool bar = false; // the scroll bar is held
+        scroller.AddHandler(UIElement.PointerWheelChangedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) => scrolled()), true);
+        scroller.DirectManipulationStarted += (_, _) => scrolled();
+        scroller.AddHandler(UIElement.KeyDownEvent, new Microsoft.UI.Xaml.Input.KeyEventHandler((_, e) =>
+        {
+            if (e.Key is Windows.System.VirtualKey.Up or Windows.System.VirtualKey.Down or Windows.System.VirtualKey.PageUp or Windows.System.VirtualKey.PageDown
+                or Windows.System.VirtualKey.Home or Windows.System.VirtualKey.End or Windows.System.VirtualKey.Tab) scrolled();
+        }), true);
+        scroller.AddHandler(UIElement.PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, e) =>
+        {
+            bar = false;
+            for (var at = e.OriginalSource as DependencyObject; at is not null && at != scroller && !bar; at = VisualTreeHelper.GetParent(at)) bar = at is ScrollBar;
+            if (bar) scrolled();
+        }), true);
+        void Released(object s, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e) => bar = false;
+        scroller.AddHandler(UIElement.PointerReleasedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler(Released), true);
+        scroller.AddHandler(UIElement.PointerCaptureLostEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler(Released), true);
+        scroller.ViewChanged += (_, _) => { if (bar) scrolled(); };
+    }
+
     /// <summary>A flyout menu item.</summary>
     public static MenuFlyoutItem Item(string text, string glyph, Action click, bool enabled = true)
     {
