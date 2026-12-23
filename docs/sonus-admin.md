@@ -194,7 +194,7 @@
 | `404` | `not_found` | 资源 ID 不存在，或路径不存在 |
 | `405` | `method_not_allowed` | 不支持的 HTTP 方法 |
 | `408` | `request_timeout` | 请求体读取超过 10 秒 |
-| `409` | `conflict` / `username_taken` / `scan_in_progress` | 用户名（忽略大小写）已存在、扫描正在进行时重复触发 |
+| `409` | `conflict` / `username_taken` / `scan_in_progress` / `scan_refused` | 用户名（忽略大小写）已存在、扫描正在进行时重复触发；没有 Navidrome 时音乐不在，或时区改过，这时扫描会把歌都当成丢失（原因在 `error` 里） |
 | `413` | `payload_too_large` | 请求体超过 64 KiB |
 | `429` | `rate_limited` / `too_many_codes` / `too_many_streams` | 触发 IP 限流、错码超限、SSE 连接数达上限 |
 | `500` / `503` | `internal_error` / `upstream_unavailable` | 数据库异常、阶段 6 转发扫描时 Go 进程暂不可达 |
