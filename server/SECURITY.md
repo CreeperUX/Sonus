@@ -1133,15 +1133,17 @@ one opinion about every request. The gateway holds no client to ask anybody else
 **What is this server's alone now**
 
 - **The session secret and the secret of public links** (`JWTSecret`, `JWTPublicSecret`): made by this server when they are missing, from the
-  system's random numbers, and sealed as Navidrome seals them. One that is there and cannot be opened with
-  `PasswordEncryptionKey` stops the start: Navidrome would have made another, which signs everybody out.
+  system's random numbers, and sealed as Navidrome seals them. The key is settled first (next point), so one that still cannot
+  be opened is damaged: then another is made, as Navidrome does, which signs everybody out.
 - **Which key the passwords are sealed with** (`PasswordsEncryptedKey`, a hash of the key's hash): noted or compared at every
-  start. With another key than the noted one the server does not start. A key set for the first time has the passwords
-  sealed anew with it, as Navidrome does. Without the note, a later start with Navidrome would take the passwords for ones
+  start, and what counts is whether the passwords open. With a key that was changed or taken away, so that they do not, the server does
+  not start and changes nothing (Navidrome went on and made new secrets). A key set for the first time has the passwords and the
+  secrets sealed anew with it, all in one transaction. Without the note, a later start with Navidrome would take the passwords for ones
   sealed with the built-in key and spoil them.
 - **Making a database.** Whoever comes first to a server without users becomes its admin, as with Navidrome. So an empty one is
-  made only in a data folder that shows no trace of a server before it: a wrong path in a template, or a disk that is not
-  mounted, would otherwise put a new server, open to its first visitor, in the place of the owner's.
+  made only in a data folder that is there and shows no trace of a server before it: a wrong path in a template, or a disk that is not
+  mounted, would otherwise put a new server, open to its first visitor, in the place of the owner's. (A folder that is
+  there and empty cannot be told from a new server's: the disk's mount point is one. Nothing but the empty library shows it then.)
 - **Every authorization check**: what a user may see and change was Navidrome's to decide for what it answered. What
   is left of that is answered here, by the checks in the sections above, or not at all (a Subsonic error, before anything
   is read or written). A write asked for in XML or JSONP is refused before it is done.

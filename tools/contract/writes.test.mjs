@@ -13,7 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { Subsonic } from './lib/subsonic.mjs';
 import { ANSWERED_HEADER, startGatewayOnGolden } from './diff.mjs';
-import { besideNavidrome, withoutNavidrome } from './lib/off.mjs';
+import { besideNavidrome } from './lib/off.mjs';
 
 const CLIENT = 'sonus-writes-test';
 const sleep = ms => new Promise(done => setTimeout(done, ms));
@@ -138,13 +138,8 @@ test('a write waits out a long write lock and a scan, and fails nothing', { time
   assert.ok(answeredAt >= releasedAt, `the star was answered after the lock was let go (${answeredAt - started} ms, released at ${releasedAt - started} ms)`);
 
   // a full scan (Navidrome's, or without it the Rust server's), with writes all through it
-  // (a scan is an admin's to start; the Rust scanner may take none in the server's first seconds)
-  let scan;
-  for (const until = Date.now() + (withoutNavidrome() ? 30_000 : 0); ; await sleep(500)) {
-    scan = (await as('admin').call('startScan', { fullScan: true })).body;
-    if (scan.status === 'ok' || Date.now() >= until) break;
-  }
-  assert.equal(scan.status, 'ok', JSON.stringify(scan.error));
+  // (a scan is an admin's to start)
+  const scan = await as('admin').ok('startScan', { fullScan: true });
   assert.equal(scan.scanStatus.scanning, true);
   // (one round at a time, so that the last of each is known)
   for (let i = 0; i < 40; i++) {

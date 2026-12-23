@@ -165,20 +165,23 @@ settings' names and the port are the same, and nothing in the database is change
 the way back stays open. What this section says holds for `off` only; the rest of this file describes `on`, and where it
 says that a request goes to Navidrome, `off` has an answer of its own.
 
-**What a start does**, in this order, answering 503 until it is done:
+**What a start does**, in this order (`src/alone`). The port is taken first and nothing is answered before all of it is
+done: a request made meanwhile waits.
 
-1. a database whose structure a newer server changed is refused, as with Navidrome;
-2. where there is no database, one is made, exactly as the frozen Navidrome's first start makes it (`schema::create`), but
-   only in a data folder that has nothing of ours in it (below);
-3. a database Navidrome made is taken over when its structure is the frozen Navidrome's to the letter: one row
-   in `sonus_server_schema` says so, nothing else is written;
-4. what Navidrome writes at its start: the two sealed secrets and the note of the first start when they are missing;
-   at every start which `PasswordEncryptionKey` the passwords are sealed with, and `MusicFolder` in the library's row;
-5. then the server answers, the Rust scanner starts (the start-up scan, the folder watcher), and so does the search for
-   covers (`src/artwork/worker.rs`).
+1. A database whose structure a newer server changed is refused, as with Navidrome, and so is one that cannot be read.
+2. Where there is no database, one is made, exactly as the frozen Navidrome's first start makes it (`schema::create`), but
+   only in a data folder where no server has run (below).
+3. A database Navidrome made is taken over when its structure is the frozen Navidrome's to the letter: one row
+   in `sonus_server_schema` says so, nothing else is written.
+4. What Navidrome settles at its start: `MusicFolder` in the library's row; which `PasswordEncryptionKey` the passwords are
+   sealed with (a key set for the first time seals them anew); the two sealed secrets and the note of the first start,
+   when they are missing.
+5. Then the server answers, and beside the answers run the start-up scan and the folder watcher, the search for covers
+   (`src/artwork/worker.rs`), and the database's statistics (`src/analyze.rs`: a full `ANALYZE`, index by index, when a scan
+   asked for it or the last is a day old, never during a scan; `EnableScheduledDBAnalyze`).
 
-The database's statistics are brought up to date here too, as Navidrome does it (a full `ANALYZE` when a scan asked for
-one or the last is a day old, never during a scan; `EnableScheduledDBAnalyze`).
+While the music is not there (a disk mounted later), or its folder is empty and the library is not, nothing is scanned and
+nothing watched, and it is looked for again (5 s, doubling to 5 minutes). Navidrome marked every song missing then.
 
 **What is not provided**
 
@@ -205,10 +208,15 @@ start with it.
 
 **What stops a start** (besides [what does with Navidrome](#what-stops-it)), with the reason in the log:
 
-- a data folder that has a Sonus server's files (`artwork/`, `cache/`, anything named `sonus-…`) and no database: the
+- a data folder that is not there, or that has what a server leaves (something in `artwork/` or `cache/`, anything named `sonus-…`,
+  what is left or was copied of a database, backups) and no database: the
   path is wrong, or the disk is not there. A new, empty server would otherwise open there, with its page for the first
-  admin, and nobody would know;
+  admin, and nobody would know. To begin anew on purpose, move those files away;
 - a database whose structure is not the frozen Navidrome's, or that is locked by another program;
+- a `PasswordEncryptionKey` that was changed or taken away, so that passwords no longer open. Navidrome went on, and nobody could
+  sign in;
+- a `MusicFolder` changed to a folder that is away or empty while the library has songs, or to one with none of them while
+  `Scanner.PurgeMissing` lets a scan delete what it does not find;
 - `SONUS_SCANNER=go`; `SONUS_NAVIDROME_URL`; `ExtAuth.UserHeader` with a header's name (`ExtAuth.TrustedSources` stays: it says
   whose `X-Forwarded-For` is believed);
 - a setting that would leave the owner believing in something that is not there: `Backup.Schedule` where Navidrome made backups
@@ -1324,7 +1332,11 @@ real (`ci/smoke.sh`): once with Navidrome and once without, each on an empty dat
 - `tests/supervisor.rs`: the real binary running a fake Navidrome (the test binary itself, started again, which makes
   its database first): the settings it gets (from a `navidrome.toml`), the random user header, exit codes passed on, a
   refused setting stopping it, a sign-in checked and passed on under that header, a database of another schema
-  stopping the server.
+  stopping the server;
+- without Navidrome (`SONUS_NAVIDROME=off`): `src/alone/tests.rs`, what a start does to a data folder and a database, case
+  by case; `tests/alone.rs`, the answer to everything Navidrome used to get, and a server from an empty folder to its end
+  and its next start; `src/config/settings.rs`, every one of Navidrome's settings against what is really read;
+  `tests/password.rs`, the command that sets a password.
 
 Against the real Navidrome (`tools/contract`, not part of `cargo test`: it needs the fork's binary):
 

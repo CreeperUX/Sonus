@@ -427,6 +427,12 @@ export async function startPairOnDatabase(file, { env = {}, data, navidrome, rel
     ND_ENABLEARTWORKPRECACHE: 'false', ...env,
   };
   const copies = [await databaseCopy(file, { env: settings, data }), await databaseCopy(file, { env: settings, data })];
+  // Without Navidrome a library that has songs is not given another, empty folder (the next scan would take them all for
+  // gone): unless the settings say where the music is, both sides are told the folder the database has.
+  if (withoutNavidrome() && !env.ND_MUSICFOLDER) for (const c of copies) {
+    const db = new DatabaseSync(c.db);
+    try { c.env.ND_MUSICFOLDER = db.prepare('SELECT path FROM library WHERE id = 1').get().path; } finally { db.close(); }
+  }
   const stops = [];
   const stop = async () => { for (const s of stops.reverse()) await s(); for (const c of copies) await c.remove(); };
   try {
