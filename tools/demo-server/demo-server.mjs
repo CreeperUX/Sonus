@@ -18,7 +18,7 @@
 // Accounts: demo / demo (yours), friend / friend (owns one public playlist).
 // Test hooks (not part of the API): GET /__test/log → the stream, scrobble and cover requests seen, and how many streams
 // are open;
-// GET /__test/offline?on=1|0 drops every /rest connection (Connect's WebSockets too) while on;
+// GET /__test/offline?on=1|0 drops every /rest connection (Connect's WebSockets too, but with sockets=keep) while on;
 // GET /__test/devices?u=demo → the user's connected devices and what they play (Connect version 1);
 // GET /__test/connect2?u=demo, /__test/connect2/drop → Connect version 2's session (connect2.mjs);
 // GET /__test/device?code=BCDF-GHJK&decide=allow|deny[&u=demo] → decides a browser sign-in as the user would on the
@@ -339,7 +339,7 @@ const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname.startsWith('/__test/')) {
-    if (url.pathname === '/__test/offline') { offline = url.searchParams.get('on') === '1'; if (offline) { connect.dropAll(); connect2.dropAll(); } }
+    if (url.pathname === '/__test/offline') { offline = url.searchParams.get('on') === '1'; if (offline && url.searchParams.get('sockets') !== 'keep') { connect.dropAll(); connect2.dropAll(); } }
     const body = url.pathname.startsWith('/__test/connect2') ? connect2.test(url) : url.pathname === '/__test/log' ? log : url.pathname === '/__test/devices' ? connect.devices(url.searchParams.get('u') ?? 'demo')
       : url.pathname === '/__test/device' ? decideLogin(url.searchParams) : { offline };
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));

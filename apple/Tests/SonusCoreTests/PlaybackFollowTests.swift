@@ -83,18 +83,19 @@ extension DemoPlaybackTests {
         try await until("就绪") { a.connected == connect }
         let songs = Array(a.songs.prefix(3)); a.play(songs, from: .library, at: 0)
         try await until("出声") { a.output.isAudible }
-        try await hook(api, "offline?on=1")
-        if connect { try await until("断线") { !a.connected } }
-        a.seek(400) // nothing of that is here yet
-        try await patiently("停在原处") { a.trouble != nil }
-        #expect(a.trouble?.gone == true && !a.playing && a.current?.id == songs[0].id && abs(a.position - 400) < 2)
-        #expect(a.notices.shown.contains { $0.action == "重试" && $0.duration == nil })
+        try await hook(api, "offline?on=1&sockets=keep")
+        a.next()
+        try await patiently("停在下一首，不再往下跳") { a.trouble != nil }
+        #expect(a.trouble?.gone == true && !a.playing && a.current?.id == songs[1].id)
+        #expect(a.notices.shown.contains { $0.action == "重试" && $0.duration == nil && $0.text.contains(songs[1].title) })
+        if connect { try await until("会话也停下") { a.state?.playing == false && a.trouble?.told == true } }
+        // Moved meanwhile, it goes on from there.
+        a.seek(30); try await until("换了位置") { abs(a.position - 30) < 1 && (!connect || abs((a.state?.position ?? 0) - 30) < 1) }
         try await hook(api, "offline?on=0")
-        if connect { try await patiently("回来") { a.connected && a.state?.playing == false } }
-        #expect(a.trouble != nil && a.current?.id == songs[0].id)
         a.toggle()
-        try await patiently("从原处接着放") { a.output.isAudible && a.trouble == nil && a.output.position > 399 }
-        #expect(a.current?.id == songs[0].id && !a.notices.shown.contains { $0.action == "重试" })
+        try await patiently("从那里接着放") { a.output.isAudible && a.trouble == nil && a.output.position > 29.5 }
+        #expect(a.current?.id == songs[1].id && !a.notices.shown.contains { $0.action == "重试" })
+        if connect { try await until("会话知道") { a.state?.playing == true && abs((a.state?.position ?? 0) - a.output.position) < 1.5 } }
     }
 
     @Test(arguments: [true, false]) func aMissingFileIsSkippedAndSaid(connect: Bool) async throws {
