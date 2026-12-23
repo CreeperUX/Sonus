@@ -900,7 +900,7 @@ for (const [engine, launch] of engines) {
         await signIn(p);
         await p.waitForFunction(() => window.__ready === true, null, { timeout: 60000 });
         await app(id => { location.hash = `#/album/${id}`; }, album.id, p);
-        await until(() => p.evaluate(() => { const v = document.querySelector('.cm-view')?.style.getPropertyValue('--cm-tint'); return !!v && v !== '#3a4148'; }), 'the album page is tinted from its cover');
+        await until(() => p.evaluate(() => { const v = document.querySelector('.cm-view')?.style.getPropertyValue('--cm-dark-tint'); return !!v && v !== '#3a4148'; }), 'the album page is tinted from its cover');
         await sleep(500);
       } finally { await cx.close(); other?.stop(); }
     });
