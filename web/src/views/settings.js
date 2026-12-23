@@ -91,7 +91,7 @@ export function settingsView(holder, route, ctx) {
     }
   }
   bag.add(UI.createButton(row(accSec), { label: s.signOut, icon: 'logout', variant: 'secondary', onClick: async () => {
-    if (!(await UI.confirm({ title: s.signOutTitle, message: s.signOutMessage, confirmLabel: s.signOut }, ctx.S))) return;
+    if (!(await ctx.askSignOut())) return;
     await a.signOut(); location.replace(`${location.pathname}#/`); location.reload(); } }, ctx.S));
 
   // ------------------------------------------------ appearance (this interface)

@@ -181,7 +181,7 @@ ctx.cardMenu = ref => cardMenu(ctx, ref);
 ctx.onRefMenu = (ref, item) => onRefMenu(ctx, ref, item);
 /** Adds to a playlist. Songs it holds already are not added again unasked: the toast says so and offers it (D4). */
 async function addToPlaylist(p, ids) {
-  const t = ctx.t, held = new Set(p.trackIds), again = ids.filter(id => held.has(id)), fresh = ids.filter(id => !held.has(id));
+  const t = ctx.t, held = new Set(p.trackIds), again = [...new Set(ids)].filter(id => held.has(id)), fresh = [...new Set(ids)].filter(id => !held.has(id));
   const added = n => UI.toast({ kind: 'ok', message: t.addedPlaylist(n, p.name) }, ctx.S);
   if (fresh.length && !(await ctx.run(adapter.playlistAdd(p.id, fresh)))) return;
   if (!again.length) { added(fresh.length); return; }
@@ -196,7 +196,7 @@ ctx.onTrackMenu = async (item, ids, { playlistId, at } = {}) => {
     return;
   }
   if (id === 'queue' || id === 'next') { if (await ctx.run(adapter.queueAdd(ids, { next: id === 'next' }))) UI.toast({ kind: 'ok', message: t.addedQueue(ids.length) }, ctx.S); }
-  else if (id === 'pl:@new') { const p = await adapter.playlistCreate(t.newPlaylistName(ctx.playlists.filter(x => x.kind === 'user').length + 1), ids).catch(e => ctx.run(Promise.reject(e))); if (p) { UI.toast({ kind: 'ok', message: t.created(p.name), action: { label: t.playlists, onClick: () => ctx.go(`/playlist/${p.id}`) } }, ctx.S); } }
+  else if (id === 'pl:@new') { const p = await adapter.playlistCreate(t.newPlaylistName(ctx.playlists.filter(x => x.kind === 'user').length + 1), ids).catch(e => ctx.run(Promise.reject(e))); if (p) { UI.toast({ kind: 'ok', duration: 12_000, message: t.created(p.name), action: { label: t.playlists, onClick: () => ctx.go(`/playlist/${p.id}`) } }, ctx.S); } }
   else if (id.startsWith('pl:')) { const p = ctx.playlist(id.slice(3)); if (p) await addToPlaylist(p, ids); }
   else if (id === 'like') ctx.setLiked(one.id, !one.liked);
   else if (id === 'artist') ctx.go(`/artist/${one.artistId}`);
@@ -214,7 +214,7 @@ adapter.subscribe(e => {
   else if (e.type === 'tracks') { for (const t of e.tracks) ctx.lib.tracks.set(t.id, t); ctx.lib.trackList = ctx.lib.trackList.map(t => ctx.lib.tracks.get(t.id)); ctx.emit('tracks', new Set(e.tracks.map(t => t.id))); }
   else if (e.type === 'outputs') { ctx.outputs = e.outputs; ctx.emit('outputs', e.outputs); }
   else if (e.type === 'devices') { ctx.devices = e.devices; ctx.emit('devices', e.devices); } // Sonus Connect: the user's devices
-  else if (e.type === 'notice') { if (ctx.S && ctx.ready) UI.toast({ kind: e.kind, message: e.message }, ctx.S); }
+  else if (e.type === 'notice') { if (ctx.S && ctx.ready) UI.toast({ kind: e.kind === 'error' ? 'fail' : e.kind, message: e.message, duration: e.kind === 'error' ? undefined : 5000 }, ctx.S); }
   else if (e.type === 'library') { loadLibrary(e.library); ctx.emit('library', e.library); if (e.changed && ctx.ready && !view?.staysOpen) ctx.refreshView(); } // a real library changes under us
   else if (e.type === 'connection') {
     ctx.connection = e.status; ctx.emit('connection', e.status);
@@ -314,28 +314,41 @@ async function start() {
   applyLook();
   registerAppIcons();
   ctx.S = UI.createServices({ root, locale: prefs.locale });
+  ctx.S.i18n.add(prefs.locale, T.kit); // the kit's own words where the specification has others (rules W1, W3)
+  // whether a press began while a menu was open: it closes the menu, and is nothing else (views/common.js)
+  window.addEventListener('pointerdown', () => { ctx.pressedOverMenu = ctx.S.overlays.stack.length > 0; }, true);
   const t = ctx.t;
 
-  let covers = false; // the library is a column of covers because the window is narrow
+  const askSignOut = ctx.askSignOut = () => UI.confirm({ title: t.set.signOutTitle, message: t.set.signOutMessage, confirmLabel: t.set.signOut }, ctx.S); // (rule W6)
+  const START = { label: t.library, min: 72, max: 480 }, END = { label: t.nowPlaying, min: 280, max: 480 };
+  let size = null; // which of the four widths the window has: 'phone', 'covers', 'middle', 'wide'
   const ws = ctx.ws = UI.createWorkspace(root, {
-    start: { label: t.library, width: prefs.startWidth, min: 72, max: 480, open: prefs.startOpen },
-    end: { label: t.nowPlaying, width: prefs.endWidth, min: 280, max: 480, open: prefs.endOpen },
+    start: { ...START, width: prefs.startWidth, open: prefs.startOpen },
+    end: { ...END, width: prefs.endWidth, open: prefs.endOpen },
     mainLabel: t.mainLabel, bottomLabel: t.player, mainMin: 420, narrowBelow: 600,
     onLayoutChange: e => {
-      if (!covers) prefs.startWidth = e.start.width;
-      prefs.endWidth = e.end.width;
-      if (e.reason === 'toggle' || e.reason === 'escape' || e.reason === 'outside') { if (e.region === 'start') prefs.startOpen = e.start.open; if (e.region === 'end') prefs.endOpen = e.end.open; }
-      savePrefs(); ctx.emit('layout', e);
+      // the person's choices are those made in a wide window; what a narrower one does is not kept (rule N4)
+      if (size === 'wide') {
+        prefs.startWidth = e.start.width; prefs.endWidth = e.end.width;
+        if (['toggle', 'escape', 'outside'].includes(e.reason)) { if (e.region === 'start') prefs.startOpen = e.start.open; if (e.region === 'end') prefs.endOpen = e.end.open; }
+        savePrefs();
+      }
+      ctx.emit('layout', e);
     },
   }, ctx.S);
   root.classList.add('cm');
   // The widths of the specification (section 2): under 860 the library is a column of covers, and from 1100 the panel on the
-  // right stands beside the page; under that it opens over it. What a narrow window does is not the person's choice, and is
-  // not kept as one (rule N4).
+  // right stands beside the page; under that it opens over it, and the library cannot be closed (the kit floats the end side
+  // only while both sides are open and do not fit: `mainMin` says so for every width under 1100, with room to spare).
   function fit() {
-    const w = window.innerWidth, narrow = w >= 600 && w < 860;
-    ws.update({ mainMin: w >= 1100 ? 420 : Math.max(420, w - 351) }); // (351: one less than both sides need, so the panel floats)
-    if (narrow !== covers) { covers = narrow; ws.setWidth('start', narrow ? 72 : prefs.startWidth); }
+    const w = window.innerWidth, was = size, wide = w >= 1100;
+    size = w < 600 ? 'phone' : w < 860 ? 'covers' : wide ? 'wide' : 'middle';
+    const mainMin = wide ? 420 : Math.max(420, w - 340);
+    if (size === was) { ws.update({ mainMin }); return; }
+    ws.update({ mainMin,
+      start: { ...START, width: size === 'covers' ? 72 : prefs.startWidth, open: wide ? prefs.startOpen : true, resizable: wide },
+      end: { ...END, width: prefs.endWidth, open: wide ? prefs.endOpen : true } });
+    ctx.emit('layout', { ...ws.layout, reason: 'mode' });
   }
   fit(); window.addEventListener('resize', fit);
 
@@ -351,7 +364,7 @@ async function start() {
     // the server refused the saved sign-in (the password changed): sign in again
     if (err?.code === 40 || err?.code === 41 || err?.code === 44) { signOut(); root.replaceChildren(); root.classList.remove('cm'); showLogin(err.message); return; }
     UI.createEmptyState(ws.main, { title: t.offline, message: err?.message || t.offlineMsg, action: { label: t.retry, onClick: () => location.reload() } }, ctx.S);
-    UI.createButton(ws.main, { label: t.set.signOut, icon: 'logout', variant: 'ghost', onClick: async () => { await signOut(); location.reload(); } }, ctx.S).element.classList.add('cm-start-out'); // (rule W2)
+    UI.createButton(ws.main, { label: t.set.signOut, icon: 'logout', variant: 'ghost', onClick: async () => { if (await askSignOut()) { await signOut(); location.reload(); } } }, ctx.S).element.classList.add('cm-start-out'); // (rule W2)
     return;
   }
 

@@ -350,6 +350,9 @@ for (const [engine, launch] of engines) {
         await until(() => app(mine => Math.abs(__app.adapter.devices().find(d => d.self).volume - (mine - 0.05)) < 0.02, mine), 'this browser\'s volume from the list');
         assert(Math.abs((await app(() => __app.player.volume)) - 0.3) < 0.01, 'the playing device\'s changed with it');
         await snap(page, 'connect-list');
+        await page.keyboard.press('Escape'); await until(() => page.locator('.cm-dev').isHidden(), 'closed');
+        await page.locator('.cm-bar-where').click(); // the strip opens it, too (C2)
+        await page.locator('.cm-dev-now').waitFor();
         { const v = await axe(); assert(!v.length, v.join(' | ')); }
         await page.keyboard.press('Escape');
         await app(() => __app.adapter.setVolume(1), undefined, p2);
@@ -546,6 +549,37 @@ for (const [engine, launch] of engines) {
       await app(() => __app.adapter.pause());
       await app(id => __app.adapter.playlistDelete(id), id);
     });
+    await check('songs ticked in a playlist: only those are removed, and none stays ticked after; Undo puts back what it took, whatever was done since', async () => {
+      const five = await app(() => __app.lib.trackList.filter(t => !t.unavailable).slice(0, 5).map(t => t.id)), [a, b, c, d, e5] = five;
+      const { id } = (await api('createPlaylist', { name: `ticks ${Date.now()}`, songId: [a, b, a, c, d, e5] })).playlist;
+      const entries = async () => ((await api('getPlaylist', { id })).playlist.entry ?? []).map(e => e.id).join();
+      await app(() => __app.adapter.refresh());
+      await app(id => { location.hash = `#/playlist/${id}`; }, id);
+      const rows = page.locator('.cm-view[data-view="playlist"] .ui-tracklist .ui-tr:not(.ui-tr-head)');
+      await until(async () => (await rows.count()) === 6, 'six rows');
+      await page.getByRole('button', { name: '编辑歌单' }).click();
+      const remove = async at => { await rows.nth(at).click({ button: 'right' }); await page.getByRole('menuitem', { name: '从歌单中移除' }).click(); };
+      await rows.nth(0).click(); await remove(0); // the first of the two copies
+      await until(async () => await entries() === [b, a, c, d, e5].join(), 'the first copy went');
+      await until(async () => (await rows.count()) === 5, 'five rows');
+      assert(await page.locator('.cm-view .ui-tr[aria-selected="true"]').count() === 0, 'something is still ticked');
+      await rows.nth(2).click(); await remove(2);
+      await until(async () => await entries() === [b, a, d, e5].join(), 'and then only the one that was ticked');
+      // the first removal is taken back after the second: the second stays
+      const undo = page.locator('.ui-toast').filter({ hasText: '已移除' }).getByRole('button', { name: '撤销' });
+      const offered = await undo.count();
+      await undo.first().click(); await until(async () => (await undo.count()) === offered - 1, 'the first is taken back');
+      await undo.last().click();
+      await until(async () => (await entries()).split(',').length === 6, `both are back (${offered} offered): ${[a, b, c, d, e5]} | ${await entries()}`);
+      assert((await entries()).split(',').filter(x => x === a).length === 2, await entries());
+      // changed on another device: nothing is done to it, and it is shown
+      await api('updatePlaylist', { playlistId: id, songIdToAdd: b });
+      const all = await entries();
+      await app(id => __app.adapter.playlistMove(id, [0], null).catch(() => {}), id);
+      assert(await entries() === all, 'the other device\'s song was lost');
+      await until(() => app(([id, all]) => __app.playlist(id).trackIds.join() === all, [id, all]), 'the new one is shown');
+      await app(id => __app.adapter.playlistDelete(id), id);
+    });
     await check('cards have the menu of their page, with Play and Shuffle first (M2)', async () => {
       await app(() => { location.hash = '#/library/artists'; });
       const card = page.locator('.cm-libpage .ui-mcard').first();
@@ -565,13 +599,27 @@ for (const [engine, launch] of engines) {
       await app(() => __app.panel.show('queue'));
       const left = section => app(s => __app.queue.filter(q => q.section === s).length, section);
       await until(async () => (await left('queue')) === 2 && (await left('context')) > 0, 'both parts there');
-      await page.locator('.cm-panel-queue .ui-queue-bar').getByRole('button', { name: /接下来播放：/ }).click();
+      await page.locator('.cm-panel-queue .ui-queue-bar').getByRole('button', { name: /接下来：/ }).click();
       await until(async () => (await left('context')) === 0 && (await left('queue')) === 2, 'the rest of the list cleared');
       await page.locator('.cm-panel-queue .ui-queue-bar').getByRole('button').click();
       await until(async () => (await left('queue')) === 0, 'the queued songs cleared');
       await page.locator('.ui-toast').filter({ hasText: '已清除' }).getByRole('button', { name: '撤销' }).click();
       await until(async () => (await left('queue')) === 2, 'and back');
       await app(() => __app.adapter.queueClear('queue')); await app(() => __app.adapter.pause());
+    });
+    await check('the light theme that follows the system reads as well as the chosen one (D3)', async () => {
+      await page.emulateMedia({ colorScheme: 'light' });
+      const theme = await app(() => { const was = __app.root.dataset.theme ?? ''; delete __app.root.dataset.theme; return was; });
+      for (const hash of [`#/album/${album.id}`, `#/artist/${await app(id => __app.lib.albums.get(id).artistId, album.id)}`]) {
+        await app(h => { location.hash = h; }, hash); await sleep(900);
+        for (const top of [0, 400]) {
+          await app(top => { __app.ws.main.scrollTop = top; }, top); await sleep(400);
+          const v = await axe(); assert(!v.length, `${hash} at ${top}: ${v.join(' | ')}`);
+        }
+      }
+      assert(await page.evaluate(() => getComputedStyle(document.body).backgroundColor) === 'rgb(218, 212, 202)', 'the page behind it is dark');
+      await app(theme => { if (theme) __app.root.dataset.theme = theme; }, theme);
+      await page.emulateMedia({ colorScheme: null });
     });
     await check('lyrics that cannot be fetched are not "no lyrics" (L4)', async () => {
       const cut = r => r.abort();
@@ -595,6 +643,15 @@ for (const [engine, launch] of engines) {
         }
       }
       assert((await app(() => __app.prefs.startWidth)) === kept, 'the narrow width was kept');
+      assert(await app(() => __app.prefs.endOpen), 'closing it in a narrow window was kept');
+      // closed in a wide window: the first press in a narrow one opens it, and it is closed in the wide one again
+      await app(() => __app.ws.close('end'));
+      await page.setViewportSize({ width: 1000, height: 900 });
+      await page.locator('.cm-bar').getByRole('button', { name: '播放队列' }).click();
+      await until(async () => (await sides()).panel === 'over', 'the first press opens it');
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await until(async () => { const s = await sides(); return s.panel === '' && Math.abs(s.lib - kept) <= 1; }, `closed again: ${JSON.stringify(await sides())}`);
+      await app(() => __app.panel.show('now'));
     });
     if (!cat.othersPlaylist) skip('another user\'s playlist plays but cannot be changed', 'no other user\'s public playlist on this server, and no second test user (users.other)');
     else await check('another user\'s playlist plays but cannot be changed', async () => {

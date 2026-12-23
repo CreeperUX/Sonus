@@ -25,7 +25,7 @@ export function playButton({ label, playing = false, size = 'lg', onClick }) {
 }
 
 /** Seconds → "1 小时 12 分钟" / "1 hr 12 min". */
-export function longDuration(seconds, t) { const m = Math.round(seconds / 60); return t.hours(Math.floor(m / 60), m % 60); }
+export function longDuration(seconds, t) { const m = Math.max(1, Math.round(seconds / 60)); return t.hours(Math.floor(m / 60), m % 60); }
 
 // codec names: "FLAC", "Monkey's Audio", "DSD64", "DST64", "PCM", "MP3", "AAC" …
 const SHORT = { "Monkey's Audio": 'APE', WavPack: 'WV', 'True Audio': 'TTA' };

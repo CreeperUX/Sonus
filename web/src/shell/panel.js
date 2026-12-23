@@ -1,7 +1,7 @@
 // The end side: Now playing (artwork, title, like; then lyrics, the file's audio details, the artist and what plays
 // next, as cards) or the Queue (songs queued by hand, then the rest of what is playing).
 import { h, ic } from '../dom.js';
-import { badges, factsList } from '../views/common.js';
+import { badges, factsList, showLyrics } from '../views/common.js';
 import { whereLine } from './devices.js';
 
 export function mountPanel(slot, ctx) {
@@ -72,13 +72,7 @@ export function mountPanel(slot, ctx) {
       artistName.textContent = ar?.name ?? c.artist; artistName.href = `#/artist/${c.artistId}`;
       const n = ar?.albumIds.length ?? 0, songs = ar?.albumIds.reduce((s, id) => s + (ctx.lib.albums.get(id)?.trackIds.length ?? 0), 0) ?? 0;
       artistMeta.textContent = `${ar?.genre ?? ''} · ${t.nAlbums(n)} · ${t.nSongs(songs)}`;
-      lyricsCtl?.abort(); lyricsCtl = new AbortController();
-      const my = lyricsCtl;
-      lyrics.update({ lines: null, state: 'loading' });
-      ctx.adapter.lyrics(c.id, my.signal).then(lines => {
-        if (my.signal.aborted) return;
-        lyrics.update(lines?.length ? { lines, synced: true, state: 'ready', position: ctx.player.position } : { lines: [{ text: c.instrumental ? t.instrumental : t.noLyrics }], synced: false, state: 'ready' });
-      }, () => { if (!my.signal.aborted) lyrics.update({ state: 'error' }); });
+      lyricsCtl = showLyrics(ctx, lyrics, c, lyricsCtl);
     }
   }
   function renderNext() {
@@ -96,11 +90,18 @@ export function mountPanel(slot, ctx) {
     onReorder: e => ctx.run(ctx.adapter.queueMove({ order: e.order, keys: e.keys, section: e.section })), // shown once the client confirms
     onRemove: e => ctx.run(ctx.adapter.queueRemove(e.ids)),
     onClear: e => clear(e.section) }, ctx.S);
-  // a queued song's menu (rule M1): play it now, take it out, then what any song's menu has
-  ql.list.update({
-    menu: tr => [{ id: 'now', label: t.playNow, icon: 'play' }, { id: 'unqueue', label: t.removeQueue, icon: 'close' }, { separator: true }, ...ctx.trackMenu([tr._trackId]).filter(i => i.id !== 'queue')],
-    onMenu: e => (e.item.id === 'now' ? playEntry(ctx.queue.find(q => q.id === e.track.id)) : e.item.id === 'unqueue' ? ctx.run(ctx.adapter.queueRemove([e.track.id])) : ctx.onTrackMenu(e.item, [e.track._trackId])),
-  });
+  // a queued song's menu (rule M1): play it now, take it out, then what any song's menu has; also with a right click or a long
+  // press. With a finger one tap plays it (rule P1).
+  const entryMenu = tr => [{ id: 'now', label: t.playNow, icon: 'play' }, { id: 'unqueue', label: t.removeQueue, icon: 'close' }, { separator: true }, ...ctx.trackMenu([tr._trackId]).filter(i => i.id !== 'queue')];
+  const onEntryMenu = (item, tr) => (item.id === 'now' ? playEntry(ctx.queue.find(q => q.id === tr.id)) : item.id === 'unqueue' ? ctx.run(ctx.adapter.queueRemove([tr.id])) : ctx.onTrackMenu(item, [tr._trackId]));
+  let touch = false, pressed = null; // pressed: the song whose menu this press opened
+  ql.list.update({ menu: entryMenu, onMenu: e => onEntryMenu(e.item, e.track) });
+  ql.list.root.addEventListener('pointerdown', e => { touch = e.pointerType === 'touch'; pressed = null; }, true);
+  const rowMenu = UI.createContextMenu(ql.list.root, {
+    items: e => { pressed = e.type === 'keydown' ? null : e.target.closest?.('.ui-tr')?._row ?? null; return pressed ? entryMenu(pressed) : []; },
+    onSelect: e => onEntryMenu(e.item, pressed),
+  }, ctx.S);
+  ql.list.table.update({ onRowClick: e => { if (touch && ctx.pressedOverMenu) rowMenu.close(); else if (touch && !pressed) playEntry(ctx.queue.find(q => q.id === e.key)); } });
   /** Clearing asks nothing; what was queued by hand can be taken back (rule W6). */
   async function clear(section) {
     const ids = ctx.queue.filter(q => q.section === section).map(q => q.trackId);

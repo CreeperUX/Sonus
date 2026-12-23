@@ -2,7 +2,7 @@
 // order) or one whose songs you cannot change (another user's, or a smart playlist, which shows its rules in words).
 import { h, longDuration } from '../dom.js';
 import { parseRules, describe } from '../smart.js';
-import { scope, tint, hero, actionRow, stickyBar, trackList } from './common.js';
+import { scope, tint, hero, actionRow, stickyBar, trackList, rowKeys } from './common.js';
 
 export function playlistView(holder, route, ctx) {
   const t = ctx.t, bag = scope();
@@ -25,10 +25,12 @@ export function playlistView(holder, route, ctx) {
   holder.append(body);
   let filter = '', sorted = false;
   // the places of the rows in the playlist: all of them, or those the filter leaves
-  let places = [];
+  let places = [], keys = [];
   function visible() {
+    const all = rowKeys(p.trackIds);
     places = p.trackIds.map((_, i) => i);
     if (filter) places = places.filter(i => { const x = ctx.track(p.trackIds[i]); return [x.title, x.artist, x.album].some(s => s.toLowerCase().includes(filter)); });
+    keys = places.map(i => all[i]);
     return places.map(i => p.trackIds[i]);
   }
 
@@ -68,7 +70,7 @@ export function playlistView(holder, route, ctx) {
   body.append(row.root);
 
   const list = trackList(body, ctx, bag, {
-    kind: 'playlist', id: p.id, playlistId: p.id, ids: visible(), places: () => places, numbered: true, label: p.name,
+    kind: 'playlist', id: p.id, playlistId: p.id, ids: visible(), rows: () => ({ places, keys }), numbered: true, label: p.name,
     virtual: p.trackIds.length > 600 ? { height: 'calc(100dvh - 15rem)' } : false, // a whole media library: only the rows in view
     columns: ['index', 'title', 'album', 'added', 'like', 'duration'],
     empty: { title: t.emptyPlaylist, message: t.emptyPlaylistMsg },
@@ -82,7 +84,7 @@ export function playlistView(holder, route, ctx) {
     const changed = next.trackIds.join() !== p.trackIds.join(), renamed = next.name !== p.name;
     p = next;
     if (renamed) { titleEl.textContent = p.name; }
-    if (changed) { list.setIds(visible()); metaText.textContent = `${t.nSongs(p.trackIds.length)}，${t.about(longDuration(total(), t))}`; }
+    if (changed) { list.setIds(visible(), { changed: true }); metaText.textContent = `${t.nSongs(p.trackIds.length)}，${t.about(longDuration(total(), t))}`; }
   }));
   return { title: p.name, revealCurrent: () => list.revealCurrent(), destroy: () => { gone = true; bag.destroy(); } };
 }

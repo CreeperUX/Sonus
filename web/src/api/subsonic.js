@@ -340,6 +340,23 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     if (p.readonly && (songs || !p.smart)) throw new Error(p.smart ? '智能歌单的歌由规则决定，不能手动增减。' : '这个歌单跟着服务器上的文件走，只能播放，不能修改。');
     return p;
   };
+  /** A playlist's songs as the server has them now. */
+  const songsOf = async p => ((await call('getPlaylist', { id: p.id })).playlist?.entry ?? []).map(s => { if (!T.has(s.id)) T.set(s.id, trackOf(s)); return s.id; });
+  const CHANGED = '这个歌单刚刚在别处改过，现在显示的是新的。请再试一次。';
+  /** Before a change that says places: when another device changed the playlist meanwhile, the new one is shown, and nothing is done to it. */
+  async function unchanged(p) {
+    const now = await songsOf(p);
+    if (now.join() === p.entries.join()) return;
+    p.entries = now; p.changed = Date.now(); emitPlaylists();
+    throw new Error(CHANGED);
+  }
+  /** One change of a playlist after the other: each begins with the songs the one before left. */
+  const turns = new Map(); // id → the last change under way
+  function inTurn(id, change) {
+    const mine = (turns.get(id) ?? Promise.resolve()).catch(() => {}).then(change);
+    turns.set(id, mine);
+    return mine;
+  }
   async function rewrite(p, entries) { await call('createPlaylist', { playlistId: p.id, songId: entries }, { post: true }); p.entries = entries; p.changed = Date.now(); emitPlaylists(); }
 
   // ---------------------------------------------------------------- playback: two <audio> elements, the second loads what comes next
@@ -374,7 +391,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   mine.order = modeOf(storage.get('sonus.order')); player.order = orderOf(mine.order); // (kept here: with Connect the session has its own)
   const RENDITIONS_TTL_INCOMPLETE_MS = 30_000, RENDITIONS_TTL_COMPLETE_MS = 10 * 60_000;
   const renditionsCache = new Map(), renditionsLoading = new Set(), requestedTiers = new Map();
-  let autoDowngradeSteps = 0, smoothTracksSinceDowngrade = 0, waitingSince = 0, downgradedThisStall = false;
+  let autoDowngradeSteps = 0, smoothTracksSinceDowngrade = 0, waitingSince = 0, waited = false; // waited: this song waited 4.5 s for data (rule S2)
   const STALL = 10_000; // ms of waiting for sound after which the server is asked whether it is there, and again each time
   let stallSeenAt = 0;
   let audioCtx = null, dryGainNode = null, wetGainNode = null, boostLimiter = null, audioWired = false;
@@ -711,8 +728,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     const metered = isMeteredConnection();
     if (metered === lastMetered) return;
     lastMetered = metered;
-    autoDowngradeSteps = 0;
-    smoothTracksSinceDowngrade = 0;
+    qualityAnew();
     if (preloadId) { unload(audio[1 - cur]); preloadId = null; }
   });
 
@@ -721,10 +737,10 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     listen();
     const my = ++ticket;
     trouble = null;
-    if (!again) triedMs = null;
+    if (!again) { triedMs = null; waited = false; }
     if (!sess && !again) heard.begin(trackId);
     const t = T.get(trackId);
-    waitingSince = 0; downgradedThisStall = false; transcodeOffsetSec = 0; pendingSeekSec = null;
+    waitingSince = 0; transcodeOffsetSec = 0; pendingSeekSec = null;
     Object.assign(player, { trackId, state: autoplay ? 'loading' : 'paused', error: null, position: at, duration: t?.duration || null });
     if (!t) { // added since the library was read, perhaps; what played before does not sound on under it
       unload(audio[0]); unload(audio[1]); preloadId = null; pendingSeekSec = at; pushPlayer(); // (where it is meanwhile)
@@ -858,6 +874,14 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     return strangers.get(id);
   }
   function stop() { transcodeOffsetSec = 0; pendingSeekSec = null; el().pause(); Object.assign(player, { state: 'stopped', position: 0 }); try { el().currentTime = 0; } catch { /* nothing loaded */ } pushPlayer(); }
+  /** Another network or setting: the automatic quality begins anew. */
+  function qualityAnew() { autoDowngradeSteps = 0; smoothTracksSinceDowngrade = 0; waited = false; }
+  function stepDown() {
+    if (!extensions.has('sonusRenditions') || player.alwaysOriginal || activeQuality() !== 'auto' || autoDowngradeSteps >= (isMeteredConnection() ? 1 : 3)) return;
+    autoDowngradeSteps += 1;
+    smoothTracksSinceDowngrade = 0;
+    if (preloadId) { unload(audio[1 - cur]); preloadId = null; } // loaded ahead in the better quality
+  }
   /** What plays after the current song, without moving there (for loading it early). */
   const peekNext = () => (sess ? sess.state.session.next : mine.peek());
   /** Without Connect: this browser's own queue, as the interface shows it. */
@@ -902,11 +926,12 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     a.addEventListener('ended', () => {
       if (a !== el()) return;
       // Keep any already-preloaded next song so it starts without a cold gap; the recovered tier takes effect on the song after it.
-      if (autoDowngradeSteps > 0 && !downgradedThisStall && ++smoothTracksSinceDowngrade >= 2) {
+      if (waited) smoothTracksSinceDowngrade = 0;
+      else if (autoDowngradeSteps > 0 && ++smoothTracksSinceDowngrade >= 2) {
         autoDowngradeSteps -= 1;
         smoothTracksSinceDowngrade = 0;
       }
-      waitingSince = 0; downgradedThisStall = false;
+      waitingSince = 0; waited = false;
       resumeAudioContextIfNeeded();
       listen();
       if (sess) { say('ended'); return; } // the session says what follows
@@ -920,7 +945,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       goOn(next);
     });
     a.addEventListener('waiting', () => { if (a === el() && !a.paused) waitingSince ||= Date.now(); });
-    a.addEventListener('playing', () => { if (a === el()) { waitingSince = 0; downgradedThisStall = false; resumeAudioContextIfNeeded(); } });
+    a.addEventListener('playing', () => { if (a === el()) { waitingSince = 0; resumeAudioContextIfNeeded(); } });
     a.addEventListener('canplay', () => { if (a === el()) waitingSince = 0; });
     a.addEventListener('error', () => { if (a.error) streamFailed(a); }); // src changes clear .error
     a.addEventListener('durationchange', () => { if (a === el() && Number.isFinite(a.duration) && a.duration > 0 && !player.duration) { player.duration = a.duration; pushPlayer(); } });
@@ -940,14 +965,8 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     }
     if (sess && sayPositionAt && Date.now() >= sayPositionAt) { sayPositionAt = 0; say('position'); } // a seek done
     if (waitingSince && ['playing', 'loading'].includes(player.state) && Date.now() - Math.max(waitingSince, stallSeenAt) >= STALL) { stallSeenAt = Date.now(); giveUp(el(), '', true); }
-    if (waitingSince && !downgradedThisStall && Date.now() - waitingSince >= 4500 &&
-        extensions.has('sonusRenditions') && !player.alwaysOriginal && activeQuality() === 'auto' &&
-        autoDowngradeSteps < (isMeteredConnection() ? 1 : 3)) {
-      downgradedThisStall = true;
-      autoDowngradeSteps += 1;
-      smoothTracksSinceDowngrade = 0;
-      if (preloadId) { unload(audio[1 - cur]); preloadId = null; }
-    }
+    // a song that waits this long is not smooth, and the next one is asked for a step lower: one step for a song (rule S2)
+    if (waitingSince && !waited && Date.now() - waitingSince >= 4500) { waited = true; stepDown(); }
     if (player.state !== 'playing') return;
     player.position = currentPos();
     emit({ type: 'position', position: player.position });
@@ -1409,13 +1428,13 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     async setReplayGain(mode) { player.replayGain = mode; storage.set('sonus.replaygain', mode); applyVolume(); pushPlayer(); },
     async setWifiQuality(q) {
       player.wifiQuality = q; storage.set('sonus.quality.wifi', q);
-      autoDowngradeSteps = 0; smoothTracksSinceDowngrade = 0;
+      qualityAnew();
       if (preloadId) { unload(audio[1 - cur]); preloadId = null; }
       pushPlayer();
     },
     async setCellularQuality(q) {
       player.cellularQuality = q; storage.set('sonus.quality.cellular', q);
-      autoDowngradeSteps = 0; smoothTracksSinceDowngrade = 0;
+      qualityAnew();
       if (preloadId) { unload(audio[1 - cur]); preloadId = null; }
       pushPlayer();
     },
@@ -1426,7 +1445,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     async setLoudnessMode(mode) { player.loudnessMode = mode; storage.set('sonus.loudness.mode', mode); applyVolume({ fromGesture: true }); pushPlayer(); },
     async setAlwaysOriginal(on) {
       player.alwaysOriginal = !!on; storage.set('sonus.quality.original', player.alwaysOriginal);
-      autoDowngradeSteps = 0; smoothTracksSinceDowngrade = 0;
+      qualityAnew();
       if (preloadId) { unload(audio[1 - cur]); preloadId = null; }
       pushPlayer();
     },
@@ -1561,31 +1580,47 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     async playlistAdd(id, trackIds) {
       if (id === 'liked') { for (const t of trackIds) await api.setLiked(t, true); return; }
       const p = own(id);
-      await call('updatePlaylist', { playlistId: id, songIdToAdd: trackIds }, { post: true });
-      p.entries = [...p.entries, ...trackIds]; p.changed = Date.now(); emitPlaylists();
+      await inTurn(id, async () => {
+        await call('updatePlaylist', { playlistId: id, songIdToAdd: trackIds }, { post: true });
+        p.changed = Date.now();
+        p.entries = await songsOf(p).catch(() => [...p.entries, ...trackIds]); // (as the server has it: another device may have changed it, too)
+        emitPlaylists();
+      });
     },
     /** `at`: the places of these songs in the playlist (one of two copies); without them every copy goes. Resolves with
-     *  what takes it back: the playlist as it was, songs it holds twice included. */
+     *  what takes it back: these songs at their places again, whatever has changed since. */
     async playlistRemove(id, trackIds, { at } = {}) {
       if (id === 'liked') { for (const t of trackIds) await api.setLiked(t, false); return async () => { for (const t of trackIds) await api.setLiked(t, true); }; }
-      const p = own(id), before = p.entries;
-      if (at && !trackIds.every((t, i) => before[at[i]] === t)) throw new Error('歌单刚刚变了，这个操作没有执行。');
-      const drop = new Set(at ?? before.flatMap((t, i) => (trackIds.includes(t) ? [i] : []))), indices = [...drop].sort((a, b) => a - b);
-      if (!indices.length) return undefined;
-      await call('updatePlaylist', { playlistId: id, songIndexToRemove: indices }, { post: true });
-      p.entries = before.filter((_, i) => !drop.has(i)); p.changed = Date.now(); emitPlaylists();
-      return () => rewrite(own(id), before);
+      const p = own(id);
+      return inTurn(id, async () => {
+        await unchanged(p);
+        const before = p.entries;
+        if (at && !trackIds.every((t, i) => t !== undefined && before[at[i]] === t)) throw new Error(CHANGED);
+        const drop = new Set(at ?? before.flatMap((t, i) => (trackIds.includes(t) ? [i] : []))), indices = [...drop].sort((a, b) => a - b);
+        if (!indices.length) return undefined;
+        await call('updatePlaylist', { playlistId: id, songIndexToRemove: indices }, { post: true });
+        p.entries = before.filter((_, i) => !drop.has(i)); p.changed = Date.now(); emitPlaylists();
+        return () => inTurn(id, async () => {
+          const now = own(id), entries = [...await songsOf(now)];
+          for (const i of indices) entries.splice(Math.min(i, entries.length), 0, before[i]);
+          await rewrite(now, entries);
+        });
+      });
     },
     /** The songs at the places `from` now stand before the one at `before` (null: at the end). */
     async playlistMove(id, from, before = null) {
-      const p = own(id), moving = new Set(from), at = before ?? p.entries.length;
-      const moved = p.entries.filter((_, i) => moving.has(i)), kept = i => !moving.has(i);
-      await rewrite(p, [...p.entries.filter((_, i) => i < at && kept(i)), ...moved, ...p.entries.filter((_, i) => i >= at && kept(i))]);
+      const p = own(id);
+      await inTurn(id, async () => {
+        await unchanged(p);
+        const moving = new Set(from), at = before ?? p.entries.length, kept = i => !moving.has(i);
+        await rewrite(p, [...p.entries.filter((_, i) => i < at && kept(i)), ...p.entries.filter((_, i) => moving.has(i)), ...p.entries.filter((_, i) => i >= at && kept(i))]);
+      });
     },
 
     // artwork: the server scales it; the URL is the same every time (a fixed salt), so the browser's cache keeps it
     artworkNow: (albumId, size = 600) => { const art = A.get(albumId)?.coverArt; return art ? mediaUrl('getCoverArt', { id: art, size }) : null; },
     artwork(albumId) { return Promise.resolve(api.artworkNow(albumId)); },
+    /** Null or none: the server says there are none. When it could not be asked this fails (rule L4). */
     async lyrics(trackId, signal) {
       const t = T.get(trackId); if (!t) return null;
       if (extensions.has('songLyrics')) {
@@ -1594,10 +1629,9 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
           const pick = list.find(l => l.synced && l.line?.length) ?? list.find(l => l.line?.length);
           // OpenSubsonic: a positive offset shows the lyrics sooner (as the Windows app reads it)
           if (pick) return pick.synced ? pick.line.map(l => ({ time: Math.max(0, (l.start ?? 0) / 1000 - (pick.offset ?? 0) / 1000), text: l.value ?? '' })) : pick.line.map(l => ({ text: l.value ?? '' }));
-        } catch (err) { if (err?.name === 'AbortError') throw err; }
+        } catch (err) { if (!err?.refused) throw err; }
       }
-      // (a server that could not be asked is not a song without lyrics, rule L4)
-      const r = await call('getLyrics', { artist: t.artist, title: t.title }, { signal }).catch(err => { if (err?.code === undefined || err.name === 'AbortError') throw err; return null; });
+      const r = await call('getLyrics', { artist: t.artist, title: t.title }, { signal }).catch(err => { if (!err?.refused) throw err; return null; });
       return parseLyrics(r?.lyrics?.value ?? '');
     },
     async search(query) {

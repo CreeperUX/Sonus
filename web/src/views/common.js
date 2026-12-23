@@ -105,14 +105,20 @@ export function stickyBar(holder, ctx, bag, titleEl, { title, kind, id, ids }) {
  * follows likes, and opens the shared track menu (for every selected row when the menu's row is selected), also with a right
  * click or a long press.
  *
- * A list may hold a song twice (D4). The kit knows rows by their id, so the second copy's row has a key of its own: `key(i)` of
- * the row at i. `o.places()` says where the rows stand in the playlist (a filtered list shows some of it); without it, as listed.
+ * A list may hold a song twice (D4). The kit knows rows by their id, so the second copy's row has a key of its own (`rowKeys`).
+ * A list that shows part of a playlist (filtered) says with `o.rows()` where its rows stand there and which keys they have:
+ * { places, keys }; without it they are as listed.
  */
+export function rowKeys(ids) {
+  const seen = new Map();
+  return ids.map(id => { const n = (seen.get(id) ?? 0) + 1; seen.set(id, n); return n === 1 ? id : `${id}#${n}`; });
+}
 export function trackList(container, ctx, bag, o) {
-  let ids = o.ids, keys = [], at = new Map(), sorted = false, touch = false, menuShown = false; // at: a row's key → its index in `ids`
+  let ids = o.ids, keys = [], places = null, at = new Map(); // at: a row's key → its index in `ids`
+  let sorted = false, touch = false, menuShown = false;
   function index() {
-    const seen = new Map();
-    keys = ids.map(id => { const n = (seen.get(id) ?? 0) + 1; seen.set(id, n); return n === 1 ? id : `${id}#${n}`; });
+    const rows = o.rows?.();
+    keys = rows?.keys ?? rowKeys(ids); places = rows?.places ?? null;
     at = new Map(keys.map((k, i) => [k, i]));
   }
   index();
@@ -120,22 +126,27 @@ export function trackList(container, ctx, bag, o) {
   function play(key) {
     const rows = sorted ? list.table.rows.map(r => at.get(r.id)) : null, id = ids[at.get(key)];
     const all = rows ? rows.map(i => ids[i]) : o.contextIds ? o.contextIds() : ids;
+    if (id === undefined) return;
+    ctx.playedRows = { kind: o.kind, id: o.id, keys: rows ? rows.map(i => keys[i]) : o.contextIds ? null : keys }; // to mark the copy that plays
     ctx.playContext(o.kind, o.id, { trackId: id, ids: all, index: rows ? rows.indexOf(at.get(key)) : o.contextIds ? all.indexOf(id) : at.get(key) });
   }
   const tracks = () => ids.map((id, i) => { const t = ctx.kitTrack(ctx.track(id), { numbered: !!o.numbered }); return t && { ...t, id: keys[i] }; }).filter(Boolean);
   /** The row of the song that is loaded: the copy that plays, where that is known. */
   const currentKey = () => {
     const { trackId, at: place } = ctx.player;
-    if (place != null && ids[place] === trackId && !o.contextIds && ctx.isContext(o.kind, o.id)) return keys[place];
-    return trackId;
+    if (place == null || !ctx.isContext(o.kind, o.id)) return trackId;
+    const played = ctx.playedRows, key = played?.kind === o.kind && played.id === o.id ? played.keys?.[place] : keys[place];
+    return key !== undefined && ids[at.get(key)] === trackId ? key : trackId;
   };
-  // what a menu acts on: the row, or every selected one when it is one of them
-  const targets = key => { const sel = list.selected; return (sel.length > 1 && sel.includes(key) ? [...sel] : [key]).map(k => at.get(k)); };
-  const menuOf = key => ctx.trackMenu(targets(key).map(i => ids[i]), { playlistId: o.playlistId });
-  function onMenu(item, key) {
-    const rows = targets(key), places = o.places?.();
-    ctx.onTrackMenu(item, rows.map(i => ids[i]), { playlistId: o.playlistId, at: rows.map(i => places?.[i] ?? i) });
+  // What a menu acts on: the row, or every selected one when it is one of them, as they were when it opened (the list may
+  // change under an open menu).
+  let targets = { ids: [], at: [] };
+  function menuOf(key) {
+    const sel = list.selected, rows = (sel.length > 1 && sel.includes(key) ? sel : [key]).map(k => at.get(k)).filter(i => i !== undefined);
+    targets = { ids: rows.map(i => ids[i]), at: rows.map(i => places?.[i] ?? i) };
+    return rows.length ? ctx.trackMenu(targets.ids, { playlistId: o.playlistId }) : [];
   }
+  const onMenu = item => { if (targets.ids.length) ctx.onTrackMenu(item, targets.ids, { playlistId: o.playlistId, at: targets.at }); };
   const list = bag.add(ctx.M.createTrackList(container, {
     tracks: tracks(), label: o.label, columns: o.columns || ['index', 'title', 'album', 'like', 'duration'], virtual: o.virtual ?? false, height: o.height,
     selectable: o.selectable ?? false, // rows are selected only while a playlist is being edited (playlist.js)
@@ -143,20 +154,25 @@ export function trackList(container, ctx, bag, o) {
     onPlay: e => { if (!(touch && e.via === 'double-click')) play(e.id); }, // (the first tap of two played it)
     onPause: () => ctx.run(ctx.adapter.pause()),
     onLike: e => ctx.setLiked(ids[at.get(e.id)], e.liked),
-    menu: t => menuOf(t.id), onMenu: e => onMenu(e.item, e.track.id),
+    menu: t => menuOf(t.id), onMenu: e => onMenu(e.item),
     onReorder: o.onReorder && (e => o.onReorder({ from: e.keys.map(k => at.get(k)), before: e.before == null ? null : at.get(e.before) })), onSortChange: e => { sorted = !!e; o.onSortChange?.(e); }, empty: o.empty, stacked: 'auto', animateRows: !!o.onReorder,
   }, ctx.S));
   // a finger plays a song with one tap (rule P1): there is no pointer to rest on a row, and nothing to select by
   list.root.addEventListener('pointerdown', e => { touch = e.pointerType === 'touch'; menuShown = false; }, true);
   list.table.update({ onRowClick: e => {
-    if (touch && !menuShown && !list.root.closest('[data-editing]') && !(e.key === currentKey() && ctx.isActive())) play(e.key);
+    if (touch && ctx.pressedOverMenu) rowMenu.close(); // (that tap was to close it)
+    else if (touch && !menuShown && !list.root.closest('[data-editing]') && !(e.key === currentKey() && ctx.isActive())) play(e.key);
   } });
   // the row's menu at the pointer: a right click, or a long press (after which the finger that lets go plays nothing); the
   // table opens it itself for the keyboard
-  let menuKey = null;
-  bag.add(ctx.UI.createContextMenu(list.root, {
-    items: e => { if (e.type === 'keydown') return []; menuKey = e.target.closest?.('.ui-tr')?._key ?? null; if (!at.has(menuKey)) return []; menuShown = true; return menuOf(menuKey); },
-    onSelect: e => onMenu(e.item, menuKey),
+  const rowMenu = bag.add(ctx.UI.createContextMenu(list.root, {
+    items: e => {
+      const key = e.type === 'keydown' ? null : e.target.closest?.('.ui-tr')?._key;
+      if (!at.has(key)) return [];
+      menuShown = true;
+      return menuOf(key);
+    },
+    onSelect: e => onMenu(e.item),
   }, ctx.S));
   // The kit table re-renders all its rows on every update; with a row focused (after a double-click) Chromium then
   // resets the main area's scroll position to the top. Keep it where it was (restored before the next paint).
@@ -180,7 +196,25 @@ export function trackList(container, ctx, bag, o) {
     requestAnimationFrame(() => { centre(); requestAnimationFrame(centre); });
     return true;
   }
-  return { list, revealCurrent, update, setIds(next) { ids = next; index(); update({ tracks: tracks(), current: currentKey() }); }, get ids() { return ids; } };
+  return { list, revealCurrent, update, /** `changed`: other songs, not another part of the same ones: what was ticked is not any more. */
+    setIds(next, { changed = false } = {}) { ids = next; index(); update({ tracks: tracks(), current: currentKey(), ...(changed && list.selected.length ? { selected: [] } : {}) }); }, get ids() { return ids; } };
+}
+
+// ---------------------------------------------------------------- lyrics
+/** Fetches a song's lyrics into the kit's lyrics view: there, none, or not to be had now (rule L4), with Retry. Returns what
+ *  stops it; `was`: that of the song before. */
+export function showLyrics(ctx, view, track, was) {
+  const t = ctx.t, ctl = new AbortController();
+  was?.abort();
+  const load = () => {
+    view.update({ lines: null, state: 'loading' });
+    ctx.adapter.lyrics(track.id, ctl.signal).then(lines => {
+      if (ctl.signal.aborted) return;
+      view.update(lines?.length ? { lines, synced: lines.some(l => l.time != null), state: 'ready', position: ctx.player.position } : { lines: [{ text: track.instrumental ? t.instrumental : t.noLyrics }], synced: false, state: 'ready' });
+    }, () => { if (!ctl.signal.aborted) view.update({ state: 'error', onRetry: load }); });
+  };
+  load();
+  return ctl;
 }
 
 // ---------------------------------------------------------------- cards and shelves
