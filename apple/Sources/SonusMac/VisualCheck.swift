@@ -23,6 +23,12 @@ import SonusCore
             try await Task.sleep(for: .milliseconds(50))
         }
     }
+    fileprivate static func picture(of view: NSView) -> Data? {
+        view.layoutSubtreeIfNeeded(); view.window?.displayIfNeeded()
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        return bitmap.representation(using: .png, properties: [:])
+    }
     static func capture(store: MusicStore) async throws {
         let env = ProcessInfo.processInfo.environment
         guard let path = env["SONUS_CAPTURE_PNG"], path.hasSuffix(".png") else { throw Failure.invalidOutput }
@@ -44,10 +50,7 @@ import SonusCore
         if handoff { try await wait { store.connected && store.playing && store.activeDeviceName != nil } }
         // 留出网络封面载入和 SwiftUI 两轮布局的时间。
         try await Task.sleep(for: .seconds(2))
-        view.layoutSubtreeIfNeeded(); window.displayIfNeeded()
-        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw Failure.noBitmap }
-        view.cacheDisplay(in: view.bounds, to: bitmap)
-        guard let png = bitmap.representation(using: .png, properties: [:]) else { throw Failure.noBitmap }
+        guard let png = picture(of: view) else { throw Failure.noBitmap }
         try png.write(to: URL(fileURLWithPath: path), options: .withoutOverwriting)
         if handoff {
             let track = store.current?.id
@@ -170,7 +173,10 @@ extension VisualCheck {
         await expect("the music plays on", { store.playing && store.position > at + 1 })
         if let file = file(".closed") { try? Data().write(to: file) }
         await expect("opening the app again brings the window back", { self.window != nil })
-        await expect("with what it showed", { shown("queue-0") != nil && store.playing })
+        if let window = self.window { results.append("        it is \(window.contentView?.bounds.size ?? .zero)") }
+        await expect("with the page it showed", { shown("track-0") != nil && store.playing })
+        await expect("and the queue", { shown("queue-0") != nil })
+        if let file = file(".back.png"), let view = self.window?.contentView { try? picture(of: view)?.write(to: file) }
     }
 }
 
