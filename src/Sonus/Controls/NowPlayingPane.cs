@@ -352,12 +352,12 @@ public sealed class NowPlayingPane : UserControl
         }
         if (manual.Count > 0)
         {
-            AddSection("接下来播放", () => _music.QueueClear(manual: true), true);
+            AddSection("接下来播放", () => Clear(manual: true), true);
             foreach (var e in manual) if (_music.Library.Track(e.TrackId) is { } t) AddRow(new QueueRow(_music, _shell, t, e));
         }
         if (rest.Count > 0)
         {
-            AddSection($"接下来：{_music.Queue.Context?.Label}", () => _music.QueueClear(manual: false), false);
+            AddSection($"接下来：{_music.Queue.Context?.Label}", () => Clear(manual: false), false);
             foreach (var e in rest) if (_music.Library.Track(e.TrackId) is { } t) AddRow(new QueueRow(_music, _shell, t, e));
         }
         if (current is null && entries.Count == 0) _queueRows.Children.Add(Ui.Text("队列里没有歌曲", "MutedTextStyle"));
@@ -369,6 +369,13 @@ public sealed class NowPlayingPane : UserControl
             UiThread.Post(DispatcherQueue, "the focus in the queue", () => { if (row.IsLoaded) row.Focus(how); }, Microsoft.UI.Dispatching.DispatcherQueuePriority.Low); // once it is laid out
         }
     }
+
+    /// <summary>Clearing asks nothing; what was queued by hand can be taken back (rule W6).</summary>
+    private void Clear(bool manual) => _ = _shell.Run(async () =>
+    {
+        if (await _music.QueueClearAsync(manual) is { Count: > 0 } songs)
+            _shell.ShowToast(new($"已清除 {songs.Count} 首", ActionLabel: "撤销", Action: () => _ = _shell.Run(() => _music.QueueAddAsync(songs, next: true))));
+    });
 
     /// <summary>One move at a time: the next one is worked out from the queue as the server has it then.</summary>
     private async void Move(QueueMove? move, bool keepFocus = false)

@@ -33,6 +33,8 @@ public sealed class SessionFollow
     public long Play { get; private set; }
     /// <summary>That entry has ended here and the session is still at it, as far as this device knows.</summary>
     public bool IsBehind => _ahead.Count > 0 || _ended;
+    /// <summary>The songs the engine went on to by itself, in order, that the session has not followed to.</summary>
+    public IEnumerable<string> Ahead => _ahead;
 
     /// <summary>The engine plays nothing of the session.</summary>
     public void Leave() { _ahead.Clear(); _ended = false; Key = null; Play = 0; }
@@ -47,9 +49,19 @@ public sealed class SessionFollow
     /// <summary>What ended here plays again (repeat one, or the user pressed play while the connection was down).</summary>
     public void Restarted() => _ended = false;
 
-    /// <summary>The session is at this entry, in this play.</summary>
-    public FollowStep Follow(SessionCurrent current, long play)
+    /// <summary>The session is at this entry, in this play. <paramref name="fromStart"/>: it was put at its
+    /// very beginning.</summary>
+    public FollowStep Follow(SessionCurrent current, long play, bool fromStart = false)
     {
+        if (current.Key == Key && play == 0 && fromStart && IsBehind)
+        {
+            // a server without numbers has heard of the end, and is at that entry again: waiting for play (the end of the
+            // queue, "stop after this song") or playing it once more. The engine may have gone on to another
+            bool gone = _ahead.Count > 0;
+            _ahead.Clear();
+            _ended = false;
+            return gone ? FollowStep.Load : FollowStep.Same;
+        }
         bool ahead = _ahead.Count > 0;
         // (a server that numbers the plays gives another number after an end, whatever the entry)
         if (current.Key == Key && play == Play) return ahead || (_ended && play > 0) ? FollowStep.Wait : FollowStep.Same;
@@ -67,10 +79,60 @@ public sealed class SessionFollow
 }
 
 /// <summary>
+/// How the session plays as far as this device knows: as it was when this device last followed it, or as a report of its own
+/// left it that nothing answered (the connection broke meanwhile). When it is like that still, now that the connection is
+/// back, nobody has played, paused or sought in it: what this device does by now is the truth, whatever else has changed in
+/// the session (a song was queued, the order is another one).
+/// </summary>
+public sealed class SessionAsLeft
+{
+    private const long Near = 1500; // ms: what a device lets pass before it seeks
+    private readonly List<PlaybackSession> _said = [];
+    private PlaybackSession? _followed;
+    private long? _ownAt;
+
+    /// <summary>This device follows the session as it is now.</summary>
+    public void Followed(PlaybackSession session)
+    {
+        if (_said.Exists(s => s.PositionMs == session.PositionMs && s.Current?.Key == session.Current?.Key)) _ownAt = session.At;
+        _followed = session;
+    }
+
+    /// <summary>The session's position is one that this device reported. The session's clock runs ahead of the sound then, by
+    /// what the way to the server took and by every wait for data: nothing to seek for (docs/protocol/connect.md, What each
+    /// device does with a <c>session</c>). Known by the time the server gave it: a seek may ask for the same position.</summary>
+    public bool IsOwn(PlaybackSession session) => session.At == _ownAt;
+
+    /// <summary>This device reports how it plays (<paramref name="playing"/> null: only where it is), at the server's time
+    /// <paramref name="at"/>. What it returns is for <see cref="Answered"/>.</summary>
+    public PlaybackSession? Says(bool? playing, long positionMs, long at)
+    {
+        if ((_said.Count > 0 ? _said[^1] : _followed) is not { } was || _followed is not { } session) return null;
+        var now = session with { Playing = playing ?? was.Playing, PositionMs = positionMs, At = at };
+        _said.Add(now);
+        return now;
+    }
+
+    /// <summary>The server took or refused that report: the session that says so has arrived, too.</summary>
+    public void Answered(PlaybackSession? said) { if (said is not null) _said.Remove(said); }
+
+    /// <summary>Whether the session (as a welcome has it) plays as this device left it; <paramref name="resumed"/>: as it said
+    /// it in the hello.</summary>
+    public bool Is(PlaybackSession session, PlaybackSession? resumed = null) =>
+        _said.Append(_followed).Append(resumed).OfType<PlaybackSession>().Any(was =>
+            was.Current is not null && was.Current.Key == session.Current?.Key && was.Play == session.Play && was.Playing == session.Playing && !session.JumpedSince(was, Near));
+
+    /// <summary>The reports of a connection that is gone get no answer any more.</summary>
+    public void Forget() => _said.Clear();
+}
+
+/// <summary>
 /// The current song stopped here with an error, and what the session was told of it. When the server or the output device is
 /// gone, no song is at fault (rule T9 of docs/experience/README.md): "paused". A song that cannot play is "failed", but not
 /// while the session is paused: the server stops at the fifth in a row, and would move on again at the sixth. Once the session
 /// is paused and then plays again (any device pressed play), this device tries again rather than look as if it played.
+/// A server without numbers for the plays that comes back to the very song that failed (one song on repeat) does not say so:
+/// nothing can be tried again for it, and it is told "paused" rather than left to say that the song plays.
 /// </summary>
 public sealed class StoppedHere(StoppedHere.Report said, long rev)
 {
@@ -86,13 +148,14 @@ public sealed class StoppedHere(StoppedHere.Report said, long rev)
     /// <summary>Play was pressed here: whatever the session has heard of this, the next one that plays means it.</summary>
     public void PlayAsked() => _paused = true;
 
-    /// <summary>The session as it is now, still at that song.</summary>
-    public Step Follow(bool playing, long rev)
+    /// <summary>The session as it is now, still at that song; <paramref name="play"/>: the number of its play (0: none).</summary>
+    public Step Follow(bool playing, long rev, long play)
     {
         if (!playing) { _paused = true; return Step.Nothing; }
         if (_paused) return Step.TryAgain;
-        if (said != Report.Paused || rev == _rev) return Step.Nothing;
+        if (rev == _rev || (said == Report.Failed && play > 0)) return Step.Nothing;
         _rev = rev;
-        return Step.SayPaused; // it was said of a session that had changed meanwhile, and refused
+        // paused: it was said of a session that had changed meanwhile, and refused; failed: the server is at this song again
+        return Step.SayPaused;
     }
 }
