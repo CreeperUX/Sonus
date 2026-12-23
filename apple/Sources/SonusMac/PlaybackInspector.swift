@@ -55,15 +55,17 @@ struct PlaybackInspector: View {
                         .accessibilityAddTraits(page == other ? .isSelected : [])
                 }
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    switch page {
-                    case .now: nowPlaying
-                    case .queue: PlaybackQueue(store: store)
-                    case .devices: PlaybackDevices(store: store)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }.id(page)
+            ScrollViewReader { reader in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        switch page {
+                        case .now: nowPlaying
+                        case .queue: PlaybackQueue(store: store) { reader.scrollTo($0) }
+                        case .devices: PlaybackDevices(store: store)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.id(page)
+            }
         }
         .padding(16).frame(maxHeight: .infinity, alignment: .top)
         .background(Brand.panel).foregroundStyle(Brand.text)
@@ -148,9 +150,13 @@ private struct AboutArtistCard: View {
 /// 播放队列 (rules Q1 and Q2): what plays, the songs queued by hand, and what is left of the list, by its name.
 private struct PlaybackQueue: View {
     @ObservedObject var store: MusicStore
+    /// Scrolls just far enough to see this entry.
+    let reveal: (String) -> Void
     @ViewState private var drag: (ticket: UUID, snapshot: [PlaybackQueueEntry], key: String)?
     @ViewState private var hovered: String?
     @ViewState private var moving = false
+    /// Where the focus goes by the keys.
+    @ViewState private var going: String?
     @FocusState private var focused: String?
 
     var body: some View {
@@ -213,7 +219,7 @@ private struct PlaybackQueue: View {
                     let isDown = press.key == .downArrow
                     if press.modifiers.contains(.option) { (isDown ? down : up)?(); return .handled }
                     guard let i = snapshot.firstIndex(of: entry), snapshot.indices.contains(i + (isDown ? 1 : -1)) else { return .ignored }
-                    focused = snapshot[i + (isDown ? 1 : -1)].id; return .handled
+                    go(to: snapshot[i + (isDown ? 1 : -1)].id); return .handled
                 }
                 .accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton)
                 .accessibilityLabel(Text(verbatim: "\(song.title)，\(song.artist)")).accessibilityHint("双击或按回车播放").accessibilityAction(.default, play)
@@ -222,9 +228,9 @@ private struct PlaybackQueue: View {
                 .accessibilityLabel(Text("\(song.title) 的更多选项")).help("更多选项")
         }.frame(height: Size.queueRow).background(focused == entry.id ? Brand.raised : hovered == entry.id ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: Corner.row))
             .onHover { inside in if inside { hovered = entry.id } else if hovered == entry.id { hovered = nil } }
-            .simultaneousGesture(TapGesture().onEnded { focused = entry.id })
+            .simultaneousGesture(TapGesture().onEnded { going = nil; focused = entry.id })
             .contextMenu { menu }
-            .probe("queue-\(snapshot.firstIndex(of: entry) ?? -1)")
+            .probe("queue-\(snapshot.firstIndex(of: entry) ?? -1)", focused: focused == entry.id)
             .modifier(QueueDropTarget { accept($0, before: entry.id, manual: manual) })
     }
 
@@ -234,11 +240,17 @@ private struct PlaybackQueue: View {
         guard !moving else { return }
         moving = true
         Task {
-            if let key = await store.shift(entry.id, by: step) {
-                try? await Task.sleep(for: .milliseconds(30)) // (until the row is there)
-                if !DesktopKeys.typing { focused = key }
-            }
+            if let key = await store.shift(entry.id, by: step), !DesktopKeys.typing { go(to: key) }
             moving = false
+        }
+    }
+    private func go(to key: String) {
+        going = key; focused = key; reveal(key)
+        Task {
+            // (The row may be new, or out of sight until now.)
+            try? await Task.sleep(for: .milliseconds(50))
+            guard going == key, focused == nil, !DesktopKeys.typing else { return }
+            reveal(key); focused = key
         }
     }
     private func accept(_ ticket: QueueDragTicket, before anchor: String?, manual: Bool) -> Bool {

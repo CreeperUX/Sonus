@@ -66,8 +66,8 @@ import SonusCore
 /// system's keyboard navigation; a song is moved step after step; a closed window ends nothing and comes back. The events go
 /// into this process only, so no permission is needed.
 extension VisualCheck {
-    fileprivate final class Place { weak var view: NSView?; init(_ view: NSView) { self.view = view } }
-    fileprivate static var places: [String: Place] = [:]
+    fileprivate final class Place: NSView { var name = "", focused = false }
+    fileprivate static let places = NSHashTable<Place>.weakObjects()
     private static var results: [String] = []
     private static var window: NSWindow? { NSApp.windows.first { $0.title == "Sonus" && $0.isVisible } }
     private static func file(_ ending: String = "") -> URL? {
@@ -80,9 +80,13 @@ extension VisualCheck {
             if await condition() { results.append("ok      \(what)"); return true }
             try? await Task.sleep(for: .milliseconds(100))
         }
-        results.append("FAILED  \(what)"); return false
+        let there = places.allObjects.filter { $0.window != nil }
+        results.append("FAILED  \(what)")
+        results.append("        rows: \(there.map(\.name).sorted().joined(separator: " ")); focus: \(there.filter(\.focused).map(\.name)), \(window?.firstResponder.map { "\(type(of: $0))" } ?? "none")")
+        return false
     }
-    private static func shown(_ name: String) -> NSView? { places[name]?.view.flatMap { $0.window === window && $0.window != nil ? $0 : nil } }
+    private static func shown(_ name: String) -> NSView? { places.allObjects.first { $0.name == name && $0.window != nil && $0.window === window } }
+    private static func focus(_ name: String) -> Bool { places.allObjects.contains { $0.name == name && $0.focused && $0.window != nil } }
     private static func click(_ name: String) async {
         guard await expect("\(name) is there", { shown(name) != nil }), let view = shown(name), let window = view.window else { return }
         try? await Task.sleep(for: .milliseconds(400)) // (the page has come in)
@@ -140,6 +144,7 @@ extension VisualCheck {
         try? await Task.sleep(for: .milliseconds(300))
         await down(alt); await expect("⌥↓ again moves it on", { await order([0, 2, 3, 1]) })
         try? await Task.sleep(for: .milliseconds(300))
+        await expect("the focus went with it, out of sight or not", { focus("track-3") })
         await up(alt); await expect("⌥↑ moves it back", { await order([0, 2, 1, 3]) })
         try? await Task.sleep(for: .milliseconds(300))
         await down(); await enter()
@@ -171,17 +176,18 @@ extension VisualCheck {
 
 private struct ProbeView: NSViewRepresentable {
     let name: String
-    func makeNSView(context: Context) -> NSView { NSView() }
-    func updateNSView(_ view: NSView, context: Context) { VisualCheck.places[name] = VisualCheck.Place(view) }
+    let focused: Bool
+    func makeNSView(context: Context) -> VisualCheck.Place { let view = VisualCheck.Place(); VisualCheck.places.add(view); return view }
+    func updateNSView(_ view: VisualCheck.Place, context: Context) { view.name = name; view.focused = focused }
 }
 #endif
 
 #if os(macOS)
 extension View {
     /// Where this is in the window, for VisualCheck. Nothing in the app people get.
-    @ViewBuilder func probe(_ name: @autoclosure () -> String) -> some View {
+    @ViewBuilder func probe(_ name: @autoclosure () -> String, focused: Bool) -> some View {
         #if DEBUG
-        if VisualCheck.argument("--check") != nil { background(ProbeView(name: name())) } else { self }
+        if VisualCheck.argument("--check") != nil { background(ProbeView(name: name(), focused: focused)) } else { self }
         #else
         self
         #endif

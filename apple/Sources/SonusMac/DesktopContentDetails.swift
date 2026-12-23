@@ -160,6 +160,8 @@ struct DesktopPlaylistDetail: View {
     private enum Phase { case loading, loaded([Song]), failed(String) }
     @ViewState private var phase = Phase.loading
     @ViewState private var attempt = 0
+    /// How often it was changed here: what was read before the last change is behind.
+    @ViewState private var changes = 0
     private struct Key: Hashable { let id: String, changed: String?, count, attempt: Int }
 
     var body: some View {
@@ -172,8 +174,12 @@ struct DesktopPlaylistDetail: View {
         }.task(id: Key(id: playlist.id, changed: playlist.changed, count: playlist.songCount, attempt: attempt)) {
             // The songs there are stay on the screen until the new ones are here.
             do {
-                let songs = try await extras.playlistSongs(playlist.id, store: page.store)
-                try Task.checkCancellation(); phase = .loaded(songs)
+                var songs: [Song], seen: Int
+                repeat {
+                    seen = changes; songs = try await extras.playlistSongs(playlist.id, store: page.store)
+                    try Task.checkCancellation()
+                } while seen != changes
+                phase = .loaded(songs)
             } catch { if !Task.isCancelled { phase = .failed(Notices.words(error)) } }
         }
     }
@@ -200,7 +206,7 @@ struct DesktopPlaylistDetail: View {
     }
     /// Shown when the server did it; when it did not, read again: never changed from a copy that is behind.
     @discardableResult private func show(_ songs: [Song]?) -> Bool {
-        if let songs { phase = .loaded(songs) } else { attempt += 1 }
+        if let songs { phase = .loaded(songs); changes += 1 } else { attempt += 1 }
         return songs != nil
     }
 }
@@ -241,6 +247,8 @@ private struct DesktopTracks: View {
     @ViewState private var list = UUID()
     @ViewState private var entered = false
     @ViewState private var moving = false
+    /// Where the focus goes by the keys.
+    @ViewState private var going: Int?
     private var movable: Bool { if case .playlist = edit { return true } else { return false } }
 
     var body: some View {
@@ -274,7 +282,7 @@ private struct DesktopTracks: View {
             // Opened from what plays: that song in the middle, once (rule N5).
             guard !compact, context.isSame(as: now.context), let id = now.songID, let position = songs.prefix(count).firstIndex(where: { $0.id == id }) else { return }
             try? await Task.sleep(for: .milliseconds(50)) // (after the first layout)
-            reveal(position.rowID)
+            reveal(position.rowID, true)
         }
         .accessibilityLabel("歌曲列表")
     }
@@ -325,7 +333,7 @@ private struct DesktopTracks: View {
                     if press.modifiers.contains(.option) {
                         guard case .playlist(_, let move) = edit else { return .ignored }
                         shift(position, by: step, move)
-                    } else { focused = min(count - 1, max(0, position + step)) }
+                    } else { go(to: min(count - 1, max(0, position + step))) }
                     return .handled
                 }
                 .accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton)
@@ -350,17 +358,25 @@ private struct DesktopTracks: View {
         }.padding(.horizontal, 8).frame(height: Size.songRow)
             .background(focused == position ? Brand.raised : hovered == position ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: Corner.row))
             .onHover { inside in if inside { hovered = position } else if hovered == position { hovered = nil } }
-            .simultaneousGesture(TapGesture().onEnded { focused = position }) // (anywhere in the row)
+            .simultaneousGesture(TapGesture().onEnded { going = nil; focused = position }) // (anywhere in the row)
             .contextMenu { menu(song, position) }
-            .probe("track-\(position)")
+            .probe("track-\(position)", focused: focused == position)
     }
     /// ⌥↑ and ⌥↓: one place on, and the focus goes with it. A key that is held down waits for the server.
     private func shift(_ position: Int, by step: Int, _ move: @escaping @MainActor (Int, Int) async -> Bool) {
         guard !moving, (0..<count).contains(position + step) else { return }
         moving = true
         Task {
-            if await move(position, step > 0 ? position + 2 : position - 1), !DesktopKeys.typing { focused = position + step }
+            if await move(position, step > 0 ? position + 2 : position - 1), !DesktopKeys.typing { go(to: position + step) }
             moving = false
+        }
+    }
+    private func go(to position: Int) {
+        going = position; focused = position; reveal(position.rowID, false)
+        Task {
+            // A row that was out of sight is there, and can take the focus, only after the page has scrolled.
+            try? await Task.sleep(for: .milliseconds(50))
+            if going == position, focused == nil, !DesktopKeys.typing { focused = position }
         }
     }
     private func drop(_ ticket: TrackDragTicket, before target: Int, _ move: @escaping @MainActor (Int, Int) async -> Bool) -> Bool {

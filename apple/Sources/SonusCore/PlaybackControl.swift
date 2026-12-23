@@ -154,14 +154,19 @@ extension MusicStore {
         command("add", with: { ["ids": ids, "next": next] }, done: done)
     }
 
-    public func move(_ move: QueueMove) { Task { await perform(move) } }
+    public func move(_ move: QueueMove) {
+        if link == nil { moveHere(move) } else { Task { await perform(move) } }
+    }
+    @discardableResult private func moveHere(_ move: QueueMove) -> Bool {
+        guard move.snapshot == queueEntries else { notices.say(Self.queueMoved, .warning); return false }
+        guard queue.move(move) else { return false }
+        refreshQueue(); save()
+        return true
+    }
     /// True: it was done.
     @discardableResult private func perform(_ move: QueueMove) async -> Bool {
+        guard link != nil else { return moveHere(move) }
         guard move.snapshot == queueEntries else { notices.say(Self.queueMoved, .warning); return false }
-        guard link != nil else {
-            guard queue.move(move) else { return false }
-            refreshQueue(); save(); return true
-        }
         // 播放位置的报告也会推进 rev。只对未变的完整快照、且确实收到更高版本时重发；不能把一次过期拖拽套用到另一份顺序。
         var sent = -1
         for _ in 0..<3 {

@@ -162,6 +162,7 @@ extension DemoPlaybackTests {
         let song = try #require(a.songs.first { $0.duration > 100 })
         a.play([song], from: .library, at: 0); try await until("出声") { a.output.isAudible }
         a.seek(60); try await until("跳到 60 秒") { a.output.isAudible && a.output.position > 60 && a.lastAudible == true && a.waitingSince == nil }
+        try await Task.sleep(for: .seconds(1)) // (each answer to a report starts the player that is to play)
         sound.pause() // (what a player that ran out of data looks like from here: it is to sound and does not)
         try await until("在等") { a.waitingSince != nil }
         try await Task.sleep(for: .seconds(4))
@@ -182,6 +183,7 @@ extension DemoPlaybackTests {
         try await until("连上") { a.connected }
         a.play(Array(a.songs.prefix(2)), from: .library, at: 0)
         try await until("出声") { a.output.isAudible && a.soundedSource == a.output.source }
+        try await Task.sleep(for: .seconds(1))
         sound.pause()
         try await until("说成暂停") { !a.playing && a.state?.playing == false && !a.output.wantsPlayback }
         a.toggle(); try await until("接着放") { a.output.isAudible && a.playing && a.state?.playing == true }

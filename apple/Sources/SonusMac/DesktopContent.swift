@@ -57,7 +57,7 @@ struct DesktopPage: View {
                     .padding(.horizontal, inset).padding(.top, 20).padding(.bottom, 32)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .environment(\.revealRow) { row in reader.scrollTo(row, anchor: .center) }
+            .environment(\.revealRow) { row, centred in reader.scrollTo(row, anchor: centred ? .center : nil) }
         }
         .modifier(PageEntrance())
         .background(alignment: .top) {
@@ -175,12 +175,12 @@ struct DesktopPage: View {
     }
 }
 
-/// Scrolls the page to a row of its list of songs.
+/// Scrolls the page to a row of its list of songs: to the middle, or just far enough to see it.
 struct DesktopRowID: Hashable { let position: Int }
 extension Int { var rowID: DesktopRowID { DesktopRowID(position: self) } }
-private struct RevealRowKey: EnvironmentKey { static let defaultValue: (DesktopRowID) -> Void = { _ in } }
+private struct RevealRowKey: EnvironmentKey { static let defaultValue: (DesktopRowID, _ centred: Bool) -> Void = { _, _ in } }
 extension EnvironmentValues {
-    var revealRow: (DesktopRowID) -> Void {
+    var revealRow: (DesktopRowID, _ centred: Bool) -> Void {
         get { self[RevealRowKey.self] }
         set { self[RevealRowKey.self] = newValue }
     }
