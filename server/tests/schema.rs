@@ -146,3 +146,90 @@ fn navidrome_opens_a_database_made_or_taken_over_here() {
         assert_eq!(lines(&conn, "PRAGMA integrity_check"), ["ok"]);
     }
 }
+
+/// Runs Navidrome's server on a data folder until it answers, then stops it.
+fn go_serves(w: &World, data: &Path, key: &str) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut command = Command::new(&w.navidrome);
+    for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_string_lossy().to_uppercase().starts_with("ND_")) {
+        command.env_remove(name);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // no window
+    }
+    let mut server = command
+        .current_dir(data)
+        .env("ND_DATAFOLDER", data)
+        .env("ND_MUSICFOLDER", w.dir.join("music"))
+        .env("ND_ADDRESS", "127.0.0.1")
+        .env("ND_PORT", port.to_string())
+        .env("ND_PASSWORDENCRYPTIONKEY", key)
+        .env("ND_SCANNER_ENABLED", "false")
+        .env("ND_LOGLEVEL", "warn")
+        .env("ND_ENABLEINSIGHTSCOLLECTOR", "false")
+        .env("ND_ENABLEEXTERNALSERVICES", "false")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let ask = || -> std::io::Result<String> {
+        use std::io::{Read, Write};
+        // (a sign-in, even a wrong one, makes it settle its key)
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port))?;
+        stream.write_all(b"GET /rest/ping?u=nobody&p=x&v=1.16.1&c=test&f=json HTTP/1.1\r\nHost: sonus.test\r\nConnection: close\r\n\r\n")?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).map(|_| answer)
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let answered = loop {
+        match ask() {
+            Ok(answer) if answer.contains("subsonic-response") => break true,
+            _ if std::time::Instant::now() > deadline => break false,
+            _ => std::thread::sleep(std::time::Duration::from_millis(200)),
+        }
+    };
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(answered, "Navidrome answers");
+}
+
+/// What a start without Navidrome (`alone::prepare`) leaves is what Navidrome's own first start leaves, and Navidrome takes
+/// it as its own: the same secrets, so whoever was signed in stays so.
+#[test]
+fn navidrome_goes_on_with_what_a_start_without_it_made() {
+    use sonus_server::alone::{self, PUBLIC_SECRET, SESSION_SECRET};
+    let Some(w) = World::new("started") else { return };
+    for key in ["", "a key of the test's"] {
+        let (go, ours) = (w.data(&format!("go{}", key.len())), w.data(&format!("ours{}", key.len())));
+        go_serves(&w, &go, key);
+        let settings = alone::Settings {
+            data_folder: ours.to_string_lossy().into_owned(),
+            db_path: String::new(),
+            music_folder: w.music(),
+            password_encryption_key: key.into(),
+            purges_missing: false,
+        };
+        assert!(alone::prepare(&settings).unwrap().made);
+        // (Navidrome's own: what it notes of statistics, of covers' settings and for its makers)
+        let names =
+            "SELECT id FROM property WHERE id NOT LIKE '%DBAnalyze%' AND id NOT IN ('ArtConfFingerprint', 'InsightsID', 'FullScanAfterMigration') ORDER BY id";
+        assert_eq!(lines(&open(&ours), names), lines(&open(&go), names));
+        let sums = "SELECT value FROM property WHERE id = 'PasswordsEncryptedKey'";
+        assert_eq!(lines(&open(&ours), sums), lines(&open(&go), sums));
+        let lengths = "SELECT id || length(value) FROM property WHERE id LIKE 'JWT%' ORDER BY id";
+        assert_eq!(lines(&open(&ours), lengths), lines(&open(&go), lengths));
+
+        let kept = format!(
+            "SELECT id || value FROM property WHERE id IN ('{SESSION_SECRET}', '{PUBLIC_SECRET}', 'InitialSetup', 'PasswordsEncryptedKey') ORDER BY id"
+        );
+        let before = lines(&open(&ours), &kept);
+        assert_eq!(before.len(), if key.is_empty() { 3 } else { 4 });
+        go_serves(&w, &ours, key);
+        assert_eq!(lines(&open(&ours), &kept), before, "kept to the letter");
+        // and back again
+        assert_eq!(alone::prepare(&settings).map(|p| (p.made, p.taken_over)), Ok((false, false)));
+        assert_eq!(lines(&open(&ours), &kept), before);
+    }
+}

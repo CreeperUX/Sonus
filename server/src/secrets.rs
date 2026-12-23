@@ -102,6 +102,12 @@ impl std::fmt::Display for SecretError {
     }
 }
 
+/// What Navidrome notes of a `PasswordEncryptionKey` once the passwords are sealed with it (`initPasswordEncryptionKey`), to
+/// tell another one from it.
+pub fn key_sum(password_encryption_key: &str) -> String {
+    hex(&sha256(&sha256(password_encryption_key.as_bytes())))
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }

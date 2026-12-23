@@ -5,13 +5,14 @@
 //! ([`BASELINE`]), recorded in `sonus_server_schema` like the parts this server always owned, and every later change is
 //! one of [`MIGRATIONS`].
 //!
-//! In use now, neither changing anything in a database:
+//! With or without Navidrome, neither changing anything in a database:
 //! - [`check_file`], before Navidrome is started, and [`check_current`], with every schema check: a database whose structure a newer server
 //!   has already changed is refused, by this server and so by the last one that still runs Navidrome. Going back past a
 //!   change means going back to the backup made before it.
 //! - `sonus-server schema-check`: is this database the baseline, statement by statement?
 //!
-//! Written and tested, called by nobody until phase 8:
+//! Only at the start of a server that runs no Navidrome (`SONUS_NAVIDROME=off`, `alone::prepare`):
+//! - [`check_own_file`]: `check_file`, and one that cannot be read is refused too.
 //! - [`take_over`]: an existing database becomes this server's, if it is the baseline to the letter. One row is written.
 //!   Nothing else changes, so a server with Navidrome can still open it as long as it stays at version 1.
 //! - [`create`]: a new database as Navidrome's first start makes it, for an installation that never had Navidrome.
@@ -117,21 +118,45 @@ fn check_file_within(path: &Path, wait: Duration) -> Result<(), String> {
     if !path.is_file() {
         return Ok(());
     }
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let read = Connection::open_with_flags(path, flags).and_then(|conn| {
-        conn.busy_timeout(wait)?;
-        version(&conn).map(|_| conn)
-    });
-    match read {
+    match open_and_read(path, wait) {
         Ok(conn) => refuse_newer(&conn, MIGRATIONS),
-        Err(rusqlite::Error::SqliteFailure(e, _)) if matches!(e.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
-            Err(format!("{} is locked by another program: is another server running on it?", path.display()))
-        }
+        Err(e) if is_locked(&e) => Err(locked(path)),
         Err(e) => {
             warn!("{}: the version of its structure cannot be read ({e}); Navidrome opens it next", path.display());
             Ok(())
         }
     }
+}
+
+/// [`check_file`] where no Navidrome opens the file next and says what is wrong with it: one that cannot be read is refused
+/// too. Whether there is a database: not without a file, nor in one without a single table (what is left of a try to make
+/// one that was cut short).
+pub fn check_own_file(path: &Path) -> Result<bool, String> {
+    // (an empty file is not even opened: SQLite would delete a -wal beside it, which may be all that is left of a database)
+    if !fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() > 0) {
+        return Ok(false);
+    }
+    let conn = open_and_read(path, BUSY_TIMEOUT)
+        .map_err(|e| if is_locked(&e) { locked(path) } else { format!("the database {} cannot be read: {e}. Nothing was changed in it", path.display()) })?;
+    refuse_newer(&conn, MIGRATIONS)?;
+    let objects: i64 =
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0)).map_err(|e| format!("read the database {}: {e}", path.display()))?;
+    Ok(objects > 0)
+}
+
+/// Opens a database that is there and reads the version of its structure.
+fn open_and_read(path: &Path, wait: Duration) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.busy_timeout(wait)?;
+    version(&conn).map(|_| conn)
+}
+
+fn is_locked(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(e, _) if matches!(e.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
+}
+
+fn locked(path: &Path) -> String {
+    format!("{} is locked by another program: is another server running on it?", path.display())
 }
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(15);
