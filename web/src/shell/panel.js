@@ -1,9 +1,8 @@
 // The end side: Now playing (artwork, title, like; then lyrics, the file's audio details, the artist and what plays
 // next, as cards) or the Queue (songs queued by hand, then the rest of what is playing).
 import { h, ic } from '../dom.js';
-import { badges, factsList, showLyrics } from '../views/common.js';
+import { badges, factsList, showLyrics, tint } from '../views/common.js';
 import { whereLine } from './devices.js';
-import { TINT } from '../values.js';
 
 export function mountPanel(slot, ctx) {
   const { UI, M, t } = ctx;
@@ -64,8 +63,8 @@ export function mountPanel(slot, ctx) {
     np.body.hidden = !c;
     if (!c) return;
     const al = ctx.lib.albums.get(c.albumId), ar = ctx.lib.artists.get(c.artistId);
-    el.style.setProperty('--cm-tint', al?.color ?? TINT.neutral);
-    if (al && !al.color) ctx.albumColor(al.id).then(col => { if (col && ctx.player.trackId === c.id) el.style.setProperty('--cm-tint', col); });
+    tint(el, al?.color);
+    if (al && !al.color) ctx.albumColor(al.id).then(col => { if (col && ctx.player.trackId === c.id) tint(el, col); });
     audioBody.replaceChildren(badges(ctx, c), factsList(ctx, c));
     if (shownTrack !== c.id) {
       shownTrack = c.id;

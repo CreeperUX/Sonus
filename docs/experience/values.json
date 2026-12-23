@@ -46,8 +46,9 @@
       "hover": { "dark": { "color": "#EFEBE5", "opacity": 0.07 }, "light": { "color": "#050607", "opacity": 0.06 }, "use": "list rows under the pointer", "why": "the kit's hover is solid and would cover the page's tint" },
       "onPlay": { "dark": "#111416", "light": "#F8F6F1", "use": "the icon on play", "why": "play is dark in the light theme, so onAccent would not show on it" },
       "tile": { "dark": { "color": "#F4F1EB", "opacity": 0.09 }, "light": { "color": "#111416", "opacity": 0.09 }, "use": "the quick tiles of the home page" },
-      "tileHover": { "dark": { "color": "#F4F1EB", "opacity": 0.17 }, "light": { "color": "#111416", "opacity": 0.17 }, "use": "tile under the pointer" },
-      "mutedOnWindow": { "dark": "#A9B0B3", "light": "#43484B", "use": "secondary text on the top bar and the playback bar", "why": "they lie on window, which is darker than a panel in the light theme" },
+      "tileHover": { "dark": { "color": "#F4F1EB", "opacity": 0.15 }, "light": { "color": "#111416", "opacity": 0.15 }, "use": "tile under the pointer" },
+      "accentTextOnWindow": { "dark": "#F8B700", "light": "#5A3F00", "use": "the accent as text on the top bar and the playback bar, and on a page that takes its cover's colour", "why": "both are darker than a panel in the light theme" },
+      "mutedOnWindow": { "dark": "#A9B0B3", "light": "#43484B", "use": "secondary text there" },
       "quietOnWindow": { "dark": "#839196", "light": "#4B5053", "use": "text less important still, on the same bars" },
       "play": { "as": "text", "use": "the playback bar's play button (V1)" },
       "progress": { "as": "text", "use": "the played part of the position (V1)" },
@@ -59,11 +60,12 @@
       "sample": { "value": 12, "use": "the cover is scaled to this many pixels each way, and their average taken" },
       "luminance": { "value": [0.2126, 0.7152, 0.0722], "use": "how much red, green and blue count for the brightness", "why": "the specification does not say; these are the Windows app's (rule 2 of section 1)" },
       "maxLuminance": { "value": 120, "use": "of 255: a brighter colour is darkened to it" },
+      "lightMinLuminance": { "value": 120, "use": "of 255, in the light theme: a darker colour is mixed with white up to it", "why": "a page is never darker than window then, so that the colours named OnWindow can be read on it" },
       "height": { "value": 420, "use": "the panel's own colour is reached here" },
-      "topMix": { "dark": 0.66, "light": 0.3, "use": "how much of the colour is mixed into the panel at the top" },
+      "topMix": { "dark": 0.66, "light": 0.27, "use": "how much of the colour is mixed into the panel at the top" },
       "middle": { "value": 0.55, "use": "where the middle is, of the height" },
       "middleShade": { "value": 0.5, "use": "how much darker the colour is there" },
-      "middleMix": { "dark": 0.46, "light": 0.21, "use": "how much of that darker colour is mixed into the panel there", "why": "light: reduced as topMix is; the specification gives one number for both" }
+      "middleMix": { "dark": 0.46, "light": 0.18, "use": "how much of that darker colour is mixed into the panel there", "why": "light: reduced as topMix is; the specification gives one number for both" }
     },
     "size": {
       "songRow": { "mouse": 54, "touch": 56, "use": "the height of a song's row" },

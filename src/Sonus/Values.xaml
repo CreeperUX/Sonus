@@ -9,119 +9,123 @@
     <ResourceDictionary.ThemeDictionaries>
         <!-- dark: WinUI looks for "Default" when there is no dictionary of the theme's name, in high contrast too -->
         <ResourceDictionary x:Key="Default">
-            <Color x:Key="SonusPanelColor">#FF151B1F</Color>                       <!-- the panels -->
+            <Color x:Key="SonusPanelColor">#FF151B1F</Color>                           <!-- the panels -->
             <SolidColorBrush x:Key="SonusPanelBrush" Color="#FF151B1F" />
-            <Color x:Key="SonusLineColor">#24EFEBE5</Color>                        <!-- separators -->
+            <Color x:Key="SonusLineColor">#24EFEBE5</Color>                            <!-- separators -->
             <SolidColorBrush x:Key="SonusLineBrush" Color="#24EFEBE5" />
-            <Color x:Key="SonusTextColor">#FFF4F1EB</Color>                        <!-- text and titles -->
+            <Color x:Key="SonusTextColor">#FFF4F1EB</Color>                            <!-- text and titles -->
             <SolidColorBrush x:Key="SonusTextBrush" Color="#FFF4F1EB" />
-            <Color x:Key="SonusMutedColor">#FFA9B0B3</Color>                       <!-- secondary text -->
+            <Color x:Key="SonusMutedColor">#FFA9B0B3</Color>                           <!-- secondary text -->
             <SolidColorBrush x:Key="SonusMutedBrush" Color="#FFA9B0B3" />
-            <Color x:Key="SonusQuietColor">#FF839196</Color>                       <!-- text less important still -->
+            <Color x:Key="SonusQuietColor">#FF839196</Color>                           <!-- text less important still -->
             <SolidColorBrush x:Key="SonusQuietBrush" Color="#FF839196" />
-            <Color x:Key="SonusAccentColor">#FFF8B700</Color>                      <!-- the accent -->
+            <Color x:Key="SonusAccentColor">#FFF8B700</Color>                          <!-- the accent -->
             <SolidColorBrush x:Key="SonusAccentBrush" Color="#FFF8B700" />
-            <Color x:Key="SonusAccentHiColor">#FFFFC522</Color>                    <!-- the accent under the pointer -->
+            <Color x:Key="SonusAccentHiColor">#FFFFC522</Color>                        <!-- the accent under the pointer -->
             <SolidColorBrush x:Key="SonusAccentHiBrush" Color="#FFFFC522" />
-            <Color x:Key="SonusAccentTextColor">#FFF8B700</Color>                  <!-- the accent as text (on a light panel the accent itself is too pale) -->
+            <Color x:Key="SonusAccentTextColor">#FFF8B700</Color>                      <!-- the accent as text (on a light panel the accent itself is too pale) -->
             <SolidColorBrush x:Key="SonusAccentTextBrush" Color="#FFF8B700" />
-            <Color x:Key="SonusAccentMarkColor">#FFF8B700</Color>                  <!-- the accent as a small mark: the position being dragged, the song that plays (on a light panel the accent itself is too pale) -->
+            <Color x:Key="SonusAccentMarkColor">#FFF8B700</Color>                      <!-- the accent as a small mark: the position being dragged, the song that plays (on a light panel the accent itself is too pale) -->
             <SolidColorBrush x:Key="SonusAccentMarkBrush" Color="#FFF8B700" />
-            <Color x:Key="SonusOnAccentColor">#FF111416</Color>                    <!-- text and icons on the accent -->
+            <Color x:Key="SonusOnAccentColor">#FF111416</Color>                        <!-- text and icons on the accent -->
             <SolidColorBrush x:Key="SonusOnAccentBrush" Color="#FF111416" />
-            <Color x:Key="SonusGoodColor">#FF80AB9E</Color>                        <!-- going well: connected, done -->
+            <Color x:Key="SonusGoodColor">#FF80AB9E</Color>                            <!-- going well: connected, done -->
             <SolidColorBrush x:Key="SonusGoodBrush" Color="#FF80AB9E" />
-            <Color x:Key="SonusWarnColor">#FFD9A441</Color>                        <!-- a warning -->
+            <Color x:Key="SonusWarnColor">#FFD9A441</Color>                            <!-- a warning -->
             <SolidColorBrush x:Key="SonusWarnBrush" Color="#FFD9A441" />
-            <Color x:Key="SonusBadColor">#FFC1877C</Color>                         <!-- an error -->
+            <Color x:Key="SonusBadColor">#FFC1877C</Color>                             <!-- an error -->
             <SolidColorBrush x:Key="SonusBadBrush" Color="#FFC1877C" />
-            <Color x:Key="SonusInfoColor">#FF6497A7</Color>                        <!-- a remark -->
+            <Color x:Key="SonusInfoColor">#FF6497A7</Color>                            <!-- a remark -->
             <SolidColorBrush x:Key="SonusInfoBrush" Color="#FF6497A7" />
-            <Color x:Key="SonusToastColor">#FF1B2227</Color>                       <!-- toasts -->
+            <Color x:Key="SonusToastColor">#FF1B2227</Color>                           <!-- toasts -->
             <SolidColorBrush x:Key="SonusToastBrush" Color="#FF1B2227" />
-            <Color x:Key="SonusWindowColor">#FF040607</Color>                      <!-- behind the panels -->
+            <Color x:Key="SonusWindowColor">#FF040607</Color>                          <!-- behind the panels -->
             <SolidColorBrush x:Key="SonusWindowBrush" Color="#FF040607" />
-            <Color x:Key="SonusRaisedColor">#FF20272C</Color>                      <!-- cards and chips -->
+            <Color x:Key="SonusRaisedColor">#FF20272C</Color>                          <!-- cards and chips -->
             <SolidColorBrush x:Key="SonusRaisedBrush" Color="#FF20272C" />
-            <Color x:Key="SonusRaisedHiColor">#FF2A3338</Color>                    <!-- raised under the pointer -->
+            <Color x:Key="SonusRaisedHiColor">#FF2A3338</Color>                        <!-- raised under the pointer -->
             <SolidColorBrush x:Key="SonusRaisedHiBrush" Color="#FF2A3338" />
-            <Color x:Key="SonusHoverColor">#12EFEBE5</Color>                       <!-- list rows under the pointer -->
+            <Color x:Key="SonusHoverColor">#12EFEBE5</Color>                           <!-- list rows under the pointer -->
             <SolidColorBrush x:Key="SonusHoverBrush" Color="#12EFEBE5" />
-            <Color x:Key="SonusOnPlayColor">#FF111416</Color>                      <!-- the icon on play -->
+            <Color x:Key="SonusOnPlayColor">#FF111416</Color>                          <!-- the icon on play -->
             <SolidColorBrush x:Key="SonusOnPlayBrush" Color="#FF111416" />
-            <Color x:Key="SonusTileColor">#17F4F1EB</Color>                        <!-- the quick tiles of the home page -->
+            <Color x:Key="SonusTileColor">#17F4F1EB</Color>                            <!-- the quick tiles of the home page -->
             <SolidColorBrush x:Key="SonusTileBrush" Color="#17F4F1EB" />
-            <Color x:Key="SonusTileHoverColor">#2BF4F1EB</Color>                   <!-- tile under the pointer -->
-            <SolidColorBrush x:Key="SonusTileHoverBrush" Color="#2BF4F1EB" />
-            <Color x:Key="SonusMutedOnWindowColor">#FFA9B0B3</Color>               <!-- secondary text on the top bar and the playback bar -->
+            <Color x:Key="SonusTileHoverColor">#26F4F1EB</Color>                       <!-- tile under the pointer -->
+            <SolidColorBrush x:Key="SonusTileHoverBrush" Color="#26F4F1EB" />
+            <Color x:Key="SonusAccentTextOnWindowColor">#FFF8B700</Color>              <!-- the accent as text on the top bar and the playback bar, and on a page that takes its cover's colour -->
+            <SolidColorBrush x:Key="SonusAccentTextOnWindowBrush" Color="#FFF8B700" />
+            <Color x:Key="SonusMutedOnWindowColor">#FFA9B0B3</Color>                   <!-- secondary text there -->
             <SolidColorBrush x:Key="SonusMutedOnWindowBrush" Color="#FFA9B0B3" />
-            <Color x:Key="SonusQuietOnWindowColor">#FF839196</Color>               <!-- text less important still, on the same bars -->
+            <Color x:Key="SonusQuietOnWindowColor">#FF839196</Color>                   <!-- text less important still, on the same bars -->
             <SolidColorBrush x:Key="SonusQuietOnWindowBrush" Color="#FF839196" />
-            <Color x:Key="SonusPlayColor">#FFF4F1EB</Color>                        <!-- the playback bar's play button (V1) -->
+            <Color x:Key="SonusPlayColor">#FFF4F1EB</Color>                            <!-- the playback bar's play button (V1) -->
             <SolidColorBrush x:Key="SonusPlayBrush" Color="#FFF4F1EB" />
-            <Color x:Key="SonusProgressColor">#FFF4F1EB</Color>                    <!-- the played part of the position (V1) -->
+            <Color x:Key="SonusProgressColor">#FFF4F1EB</Color>                        <!-- the played part of the position (V1) -->
             <SolidColorBrush x:Key="SonusProgressBrush" Color="#FFF4F1EB" />
-            <Color x:Key="SonusProgressActiveColor">#FFF8B700</Color>              <!-- progress under the pointer or while dragged (V1) -->
+            <Color x:Key="SonusProgressActiveColor">#FFF8B700</Color>                  <!-- progress under the pointer or while dragged (V1) -->
             <SolidColorBrush x:Key="SonusProgressActiveBrush" Color="#FFF8B700" />
-            <Color x:Key="SonusPagePlayColor">#FFF8B700</Color>                    <!-- the big play button of a page, with onAccent on it (V1) -->
+            <Color x:Key="SonusPagePlayColor">#FFF8B700</Color>                        <!-- the big play button of a page, with onAccent on it (V1) -->
             <SolidColorBrush x:Key="SonusPagePlayBrush" Color="#FFF8B700" />
         </ResourceDictionary>
         <ResourceDictionary x:Key="Light">
-            <Color x:Key="SonusPanelColor">#FFF8F6F1</Color>                       <!-- the panels -->
+            <Color x:Key="SonusPanelColor">#FFF8F6F1</Color>                           <!-- the panels -->
             <SolidColorBrush x:Key="SonusPanelBrush" Color="#FFF8F6F1" />
-            <Color x:Key="SonusLineColor">#26050607</Color>                        <!-- separators -->
+            <Color x:Key="SonusLineColor">#26050607</Color>                            <!-- separators -->
             <SolidColorBrush x:Key="SonusLineBrush" Color="#26050607" />
-            <Color x:Key="SonusTextColor">#FF111416</Color>                        <!-- text and titles -->
+            <Color x:Key="SonusTextColor">#FF111416</Color>                            <!-- text and titles -->
             <SolidColorBrush x:Key="SonusTextBrush" Color="#FF111416" />
-            <Color x:Key="SonusMutedColor">#FF5C6265</Color>                       <!-- secondary text -->
+            <Color x:Key="SonusMutedColor">#FF5C6265</Color>                           <!-- secondary text -->
             <SolidColorBrush x:Key="SonusMutedBrush" Color="#FF5C6265" />
-            <Color x:Key="SonusQuietColor">#FF5F6466</Color>                       <!-- text less important still -->
+            <Color x:Key="SonusQuietColor">#FF5F6466</Color>                           <!-- text less important still -->
             <SolidColorBrush x:Key="SonusQuietBrush" Color="#FF5F6466" />
-            <Color x:Key="SonusAccentColor">#FFF8B700</Color>                      <!-- the accent -->
+            <Color x:Key="SonusAccentColor">#FFF8B700</Color>                          <!-- the accent -->
             <SolidColorBrush x:Key="SonusAccentBrush" Color="#FFF8B700" />
-            <Color x:Key="SonusAccentHiColor">#FFFFC522</Color>                    <!-- the accent under the pointer -->
+            <Color x:Key="SonusAccentHiColor">#FFFFC522</Color>                        <!-- the accent under the pointer -->
             <SolidColorBrush x:Key="SonusAccentHiBrush" Color="#FFFFC522" />
-            <Color x:Key="SonusAccentTextColor">#FF6C4C00</Color>                  <!-- the accent as text (on a light panel the accent itself is too pale) -->
+            <Color x:Key="SonusAccentTextColor">#FF6C4C00</Color>                      <!-- the accent as text (on a light panel the accent itself is too pale) -->
             <SolidColorBrush x:Key="SonusAccentTextBrush" Color="#FF6C4C00" />
-            <Color x:Key="SonusAccentMarkColor">#FF8A6200</Color>                  <!-- the accent as a small mark: the position being dragged, the song that plays (on a light panel the accent itself is too pale) -->
+            <Color x:Key="SonusAccentMarkColor">#FF8A6200</Color>                      <!-- the accent as a small mark: the position being dragged, the song that plays (on a light panel the accent itself is too pale) -->
             <SolidColorBrush x:Key="SonusAccentMarkBrush" Color="#FF8A6200" />
-            <Color x:Key="SonusOnAccentColor">#FF111416</Color>                    <!-- text and icons on the accent -->
+            <Color x:Key="SonusOnAccentColor">#FF111416</Color>                        <!-- text and icons on the accent -->
             <SolidColorBrush x:Key="SonusOnAccentBrush" Color="#FF111416" />
-            <Color x:Key="SonusGoodColor">#FF326D5D</Color>                        <!-- going well: connected, done -->
+            <Color x:Key="SonusGoodColor">#FF326D5D</Color>                            <!-- going well: connected, done -->
             <SolidColorBrush x:Key="SonusGoodBrush" Color="#FF326D5D" />
-            <Color x:Key="SonusWarnColor">#FF805B00</Color>                        <!-- a warning -->
+            <Color x:Key="SonusWarnColor">#FF805B00</Color>                            <!-- a warning -->
             <SolidColorBrush x:Key="SonusWarnBrush" Color="#FF805B00" />
-            <Color x:Key="SonusBadColor">#FF944E46</Color>                         <!-- an error -->
+            <Color x:Key="SonusBadColor">#FF944E46</Color>                             <!-- an error -->
             <SolidColorBrush x:Key="SonusBadBrush" Color="#FF944E46" />
-            <Color x:Key="SonusInfoColor">#FF406878</Color>                        <!-- a remark -->
+            <Color x:Key="SonusInfoColor">#FF406878</Color>                            <!-- a remark -->
             <SolidColorBrush x:Key="SonusInfoBrush" Color="#FF406878" />
-            <Color x:Key="SonusToastColor">#FFFFFFFF</Color>                       <!-- toasts -->
+            <Color x:Key="SonusToastColor">#FFFFFFFF</Color>                           <!-- toasts -->
             <SolidColorBrush x:Key="SonusToastBrush" Color="#FFFFFFFF" />
-            <Color x:Key="SonusWindowColor">#FFDAD4CA</Color>                      <!-- behind the panels -->
+            <Color x:Key="SonusWindowColor">#FFDAD4CA</Color>                          <!-- behind the panels -->
             <SolidColorBrush x:Key="SonusWindowBrush" Color="#FFDAD4CA" />
-            <Color x:Key="SonusRaisedColor">#FFECE7DF</Color>                      <!-- cards and chips -->
+            <Color x:Key="SonusRaisedColor">#FFECE7DF</Color>                          <!-- cards and chips -->
             <SolidColorBrush x:Key="SonusRaisedBrush" Color="#FFECE7DF" />
-            <Color x:Key="SonusRaisedHiColor">#FFE3DDD3</Color>                    <!-- raised under the pointer -->
+            <Color x:Key="SonusRaisedHiColor">#FFE3DDD3</Color>                        <!-- raised under the pointer -->
             <SolidColorBrush x:Key="SonusRaisedHiBrush" Color="#FFE3DDD3" />
-            <Color x:Key="SonusHoverColor">#0F050607</Color>                       <!-- list rows under the pointer -->
+            <Color x:Key="SonusHoverColor">#0F050607</Color>                           <!-- list rows under the pointer -->
             <SolidColorBrush x:Key="SonusHoverBrush" Color="#0F050607" />
-            <Color x:Key="SonusOnPlayColor">#FFF8F6F1</Color>                      <!-- the icon on play -->
+            <Color x:Key="SonusOnPlayColor">#FFF8F6F1</Color>                          <!-- the icon on play -->
             <SolidColorBrush x:Key="SonusOnPlayBrush" Color="#FFF8F6F1" />
-            <Color x:Key="SonusTileColor">#17111416</Color>                        <!-- the quick tiles of the home page -->
+            <Color x:Key="SonusTileColor">#17111416</Color>                            <!-- the quick tiles of the home page -->
             <SolidColorBrush x:Key="SonusTileBrush" Color="#17111416" />
-            <Color x:Key="SonusTileHoverColor">#2B111416</Color>                   <!-- tile under the pointer -->
-            <SolidColorBrush x:Key="SonusTileHoverBrush" Color="#2B111416" />
-            <Color x:Key="SonusMutedOnWindowColor">#FF43484B</Color>               <!-- secondary text on the top bar and the playback bar -->
+            <Color x:Key="SonusTileHoverColor">#26111416</Color>                       <!-- tile under the pointer -->
+            <SolidColorBrush x:Key="SonusTileHoverBrush" Color="#26111416" />
+            <Color x:Key="SonusAccentTextOnWindowColor">#FF5A3F00</Color>              <!-- the accent as text on the top bar and the playback bar, and on a page that takes its cover's colour -->
+            <SolidColorBrush x:Key="SonusAccentTextOnWindowBrush" Color="#FF5A3F00" />
+            <Color x:Key="SonusMutedOnWindowColor">#FF43484B</Color>                   <!-- secondary text there -->
             <SolidColorBrush x:Key="SonusMutedOnWindowBrush" Color="#FF43484B" />
-            <Color x:Key="SonusQuietOnWindowColor">#FF4B5053</Color>               <!-- text less important still, on the same bars -->
+            <Color x:Key="SonusQuietOnWindowColor">#FF4B5053</Color>                   <!-- text less important still, on the same bars -->
             <SolidColorBrush x:Key="SonusQuietOnWindowBrush" Color="#FF4B5053" />
-            <Color x:Key="SonusPlayColor">#FF111416</Color>                        <!-- the playback bar's play button (V1) -->
+            <Color x:Key="SonusPlayColor">#FF111416</Color>                            <!-- the playback bar's play button (V1) -->
             <SolidColorBrush x:Key="SonusPlayBrush" Color="#FF111416" />
-            <Color x:Key="SonusProgressColor">#FF111416</Color>                    <!-- the played part of the position (V1) -->
+            <Color x:Key="SonusProgressColor">#FF111416</Color>                        <!-- the played part of the position (V1) -->
             <SolidColorBrush x:Key="SonusProgressBrush" Color="#FF111416" />
-            <Color x:Key="SonusProgressActiveColor">#FF8A6200</Color>              <!-- progress under the pointer or while dragged (V1) -->
+            <Color x:Key="SonusProgressActiveColor">#FF8A6200</Color>                  <!-- progress under the pointer or while dragged (V1) -->
             <SolidColorBrush x:Key="SonusProgressActiveBrush" Color="#FF8A6200" />
-            <Color x:Key="SonusPagePlayColor">#FFF8B700</Color>                    <!-- the big play button of a page, with onAccent on it (V1) -->
+            <Color x:Key="SonusPagePlayColor">#FFF8B700</Color>                        <!-- the big play button of a page, with onAccent on it (V1) -->
             <SolidColorBrush x:Key="SonusPagePlayBrush" Color="#FFF8B700" />
         </ResourceDictionary>
     </ResourceDictionary.ThemeDictionaries>

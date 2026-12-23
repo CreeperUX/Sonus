@@ -313,7 +313,8 @@ export function buildWritesCorpus(db, { seed = 1 } = {}) {
     req(user, 'createPlaylist replace the songs', 'createPlaylist', { playlistId: `{{saved.${b}}}`, songId: mine(songs, 3) }, { post: true });
     req(user, 'getPlaylist after the changes', 'getPlaylist', { id: `{{saved.${a}}}` });
     req(user, 'getPlaylist of the replaced one', 'getPlaylist', { id: `{{saved.${b}}}` });
-    const own = all(`select id from playlist where owner_id = '${users[u].replaceAll("'", "''")}' and coalesce(rules, '') = '' order by id`).map(r => r.id);
+    // (not one with a song nobody sees: its places are counted differently on purpose, server/README.md)
+    const own = all(`select id from playlist where owner_id = '${users[u].replaceAll("'", "''")}' and coalesce(rules, '') = '' and not exists (select 1 from playlist_tracks t left join media_file f on f.id = t.media_file_id where t.playlist_id = playlist.id and coalesce(f.missing, 1)) order by id`).map(r => r.id);
     if (own.length) {
       const first = own[0];
       const theirs = all(`select media_file_id from playlist_tracks where playlist_id = '${first.replaceAll("'", "''")}' order by id`).map(r => r.media_file_id);

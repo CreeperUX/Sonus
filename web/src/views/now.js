@@ -10,9 +10,10 @@ import { mountDevicePicker, whereLine } from '../shell/devices.js';
 
 export function nowView(holder, route, ctx) {
   const { t, UI, M, P, S, adapter } = ctx, bag = scope();
-  holder.classList.add('cm-now', 'cx-ui');
-  // on a phone it is dark in both themes (rule V2)
-  const night = () => { if (window.innerWidth < LAYOUT.phoneBelow) holder.dataset.theme = 'dark'; else delete holder.dataset.theme; };
+  holder.classList.add('cm-now');
+  // on a phone it is dark in both themes (rule V2): a theme of its own, which begins with the kit's class. Without one that
+  // class would take the system's theme, not the one that was chosen
+  const night = () => { const phone = window.innerWidth < LAYOUT.phoneBelow; holder.classList.toggle('cx-ui', phone); if (phone) holder.dataset.theme = 'dark'; else delete holder.dataset.theme; };
   night(); bag.add(ctx.on('layout', e => { if (e.reason === 'mode') night(); }));
   const empty = h('div', { class: 'cm-now-empty' });
   const stage = h('div', { class: 'cm-now-stage' });

@@ -13,34 +13,35 @@ public enum SonusValues {
 
     /// The colours of one theme.
     public struct Palette: Sendable, Equatable {
-        public let panel: Shade          // the panels
-        public let line: Shade           // separators
-        public let text: Shade           // text and titles
-        public let muted: Shade          // secondary text
-        public let quiet: Shade          // text less important still
-        public let accent: Shade         // the accent
-        public let accentHi: Shade       // the accent under the pointer
-        public let accentText: Shade     // the accent as text (on a light panel the accent itself is too pale)
-        public let accentMark: Shade     // the accent as a small mark: the position being dragged, the song that plays (on a light panel the accent itself is too pale)
-        public let onAccent: Shade       // text and icons on the accent
-        public let good: Shade           // going well: connected, done
-        public let warn: Shade           // a warning
-        public let bad: Shade            // an error
-        public let info: Shade           // a remark
-        public let toast: Shade          // toasts
-        public let window: Shade         // behind the panels
-        public let raised: Shade         // cards and chips
-        public let raisedHi: Shade       // raised under the pointer
-        public let hover: Shade          // list rows under the pointer
-        public let onPlay: Shade         // the icon on play
-        public let tile: Shade           // the quick tiles of the home page
-        public let tileHover: Shade      // tile under the pointer
-        public let mutedOnWindow: Shade  // secondary text on the top bar and the playback bar
-        public let quietOnWindow: Shade  // text less important still, on the same bars
-        public let play: Shade           // the playback bar's play button (V1)
-        public let progress: Shade       // the played part of the position (V1)
-        public let progressActive: Shade // progress under the pointer or while dragged (V1)
-        public let pagePlay: Shade       // the big play button of a page, with onAccent on it (V1)
+        public let panel: Shade              // the panels
+        public let line: Shade               // separators
+        public let text: Shade               // text and titles
+        public let muted: Shade              // secondary text
+        public let quiet: Shade              // text less important still
+        public let accent: Shade             // the accent
+        public let accentHi: Shade           // the accent under the pointer
+        public let accentText: Shade         // the accent as text (on a light panel the accent itself is too pale)
+        public let accentMark: Shade         // the accent as a small mark: the position being dragged, the song that plays (on a light panel the accent itself is too pale)
+        public let onAccent: Shade           // text and icons on the accent
+        public let good: Shade               // going well: connected, done
+        public let warn: Shade               // a warning
+        public let bad: Shade                // an error
+        public let info: Shade               // a remark
+        public let toast: Shade              // toasts
+        public let window: Shade             // behind the panels
+        public let raised: Shade             // cards and chips
+        public let raisedHi: Shade           // raised under the pointer
+        public let hover: Shade              // list rows under the pointer
+        public let onPlay: Shade             // the icon on play
+        public let tile: Shade               // the quick tiles of the home page
+        public let tileHover: Shade          // tile under the pointer
+        public let accentTextOnWindow: Shade // the accent as text on the top bar and the playback bar, and on a page that takes its cover's colour
+        public let mutedOnWindow: Shade      // secondary text there
+        public let quietOnWindow: Shade      // text less important still, on the same bars
+        public let play: Shade               // the playback bar's play button (V1)
+        public let progress: Shade           // the played part of the position (V1)
+        public let progressActive: Shade     // progress under the pointer or while dragged (V1)
+        public let pagePlay: Shade           // the big play button of a page, with onAccent on it (V1)
     }
 
     public static let dark = Palette(
@@ -65,7 +66,8 @@ public enum SonusValues {
         hover: Shade(0xEFEBE5, 0.07),
         onPlay: Shade(0x111416),
         tile: Shade(0xF4F1EB, 0.09),
-        tileHover: Shade(0xF4F1EB, 0.17),
+        tileHover: Shade(0xF4F1EB, 0.15),
+        accentTextOnWindow: Shade(0xF8B700),
         mutedOnWindow: Shade(0xA9B0B3),
         quietOnWindow: Shade(0x839196),
         play: Shade(0xF4F1EB),
@@ -96,7 +98,8 @@ public enum SonusValues {
         hover: Shade(0x050607, 0.06),
         onPlay: Shade(0xF8F6F1),
         tile: Shade(0x111416, 0.09),
-        tileHover: Shade(0x111416, 0.17),
+        tileHover: Shade(0x111416, 0.15),
+        accentTextOnWindow: Shade(0x5A3F00),
         mutedOnWindow: Shade(0x43484B),
         quietOnWindow: Shade(0x4B5053),
         play: Shade(0x111416),
@@ -107,19 +110,20 @@ public enum SonusValues {
 
     /// How a page takes its cover's colour (V2).
     public enum Tint {
-        public static let neutral = Shade(0x3A4148)  // a page without a cover (V2)
-        public static let sample: Int = 12           // the cover is scaled to this many pixels each way, and their average taken
-        public static let luminanceRed = 0.2126      // how much red, green and blue count for the brightness
+        public static let neutral = Shade(0x3A4148)       // a page without a cover (V2)
+        public static let sample: Int = 12                // the cover is scaled to this many pixels each way, and their average taken
+        public static let luminanceRed = 0.2126           // how much red, green and blue count for the brightness
         public static let luminanceGreen = 0.7152
         public static let luminanceBlue = 0.0722
-        public static let maxLuminance: Double = 120 // of 255: a brighter colour is darkened to it
-        public static let height: CGFloat = 420      // the panel's own colour is reached here
-        public static let topMixDark = 0.66          // how much of the colour is mixed into the panel at the top
-        public static let topMixLight = 0.3
-        public static let middle: Double = 0.55      // where the middle is, of the height
-        public static let middleShade: Double = 0.5  // how much darker the colour is there
-        public static let middleMixDark = 0.46       // how much of that darker colour is mixed into the panel there
-        public static let middleMixLight = 0.21
+        public static let maxLuminance: Double = 120      // of 255: a brighter colour is darkened to it
+        public static let lightMinLuminance: Double = 120 // of 255, in the light theme: a darker colour is mixed with white up to it
+        public static let height: CGFloat = 420           // the panel's own colour is reached here
+        public static let topMixDark = 0.66               // how much of the colour is mixed into the panel at the top
+        public static let topMixLight = 0.27
+        public static let middle: Double = 0.55           // where the middle is, of the height
+        public static let middleShade: Double = 0.5       // how much darker the colour is there
+        public static let middleMixDark = 0.46            // how much of that darker colour is mixed into the panel there
+        public static let middleMixLight = 0.18
     }
 
     /// Heights and widths: the Mac has those of a mouse, an iPhone and an iPad those of touch.

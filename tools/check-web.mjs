@@ -627,6 +627,26 @@ for (const [engine, launch] of engines) {
       await app(theme => { if (theme) __app.root.dataset.theme = theme; }, theme);
       await page.emulateMedia({ colorScheme: null });
     });
+    await check('a theme that was chosen is everywhere, whatever the system\'s; Now playing on a phone is dark in both (V2)', async () => {
+      const theme = await app(() => __app.root.dataset.theme ?? '');
+      await app(id => __app.playContext('album', id), album.id); await until(() => app(() => !!__app.currentTrack()), 'a song is on'); await app(() => __app.adapter.pause());
+      const bright = await app(() => { const c = document.createElement('canvas').getContext('2d', { willReadFrequently: true }); window.__bright = color => { c.clearRect(0, 0, 1, 1); c.fillStyle = color; c.fillRect(0, 0, 1, 1); const [r, g, b] = c.getImageData(0, 0, 1, 1).data; return (r + g + b) / 3; }; return true; });
+      assert(bright, 'no canvas');
+      const title = () => app(() => window.__bright(getComputedStyle(document.querySelector('.cm-now h1, .cm-now-title')).color));
+      for (const [chosen, system] of [['light', 'dark'], ['dark', 'light']]) {
+        await page.emulateMedia({ colorScheme: system }); await app(t => { __app.root.dataset.theme = t; location.hash = '#/now'; }, chosen); await sleep(900);
+        const v = await axe(); assert(!v.length, `Now playing, ${chosen} on a ${system} system: ${v.join(' | ')}`);
+        const wide = await title(), behind = await app(() => window.__bright(getComputedStyle(document.querySelector('.cm-now')).getPropertyValue('--cx-panel')));
+        assert(chosen === 'light' ? wide < 90 && behind > 200 : wide > 200 && behind < 60, `${chosen} on a ${system} system: a title of the brightness ${wide} on ${behind}`);
+        await page.setViewportSize({ width: 390, height: 844 }); await sleep(900);
+        const phone = await title(), tint = await app(() => { const s = getComputedStyle(document.querySelector('.cm-now')); return [s.getPropertyValue('--cm-tint'), s.getPropertyValue('--cm-dark-tint')].map(window.__bright); });
+        assert(phone > 200 && Math.abs(tint[0] - tint[1]) < 1, `on a phone, ${chosen} chosen: the title's brightness ${phone}, the page's ${tint[0]} for ${tint[1]}`);
+        await page.setViewportSize({ width: 1440, height: 900 }); await sleep(300);
+        await app(() => { location.hash = '#/'; }); await sleep(300);
+      }
+      await app(theme => { if (theme) __app.root.dataset.theme = theme; else delete __app.root.dataset.theme; }, theme);
+      await page.emulateMedia({ colorScheme: null });
+    });
     await check('lyrics that cannot be fetched are not "no lyrics" (L4)', async () => {
       const cut = r => r.abort();
       await page.route(/getLyrics/, cut);
@@ -900,7 +920,7 @@ for (const [engine, launch] of engines) {
         await signIn(p);
         await p.waitForFunction(() => window.__ready === true, null, { timeout: 60000 });
         await app(id => { location.hash = `#/album/${id}`; }, album.id, p);
-        await until(() => p.evaluate(() => { const v = document.querySelector('.cm-view')?.style.getPropertyValue('--cm-tint'); return !!v && v !== '#3a4148'; }), 'the album page is tinted from its cover');
+        await until(() => p.evaluate(() => { const v = document.querySelector('.cm-view')?.style.getPropertyValue('--cm-dark-tint'); return !!v && v !== '#3a4148'; }), 'the album page is tinted from its cover');
         await sleep(500);
       } finally { await cx.close(); other?.stop(); }
     });
