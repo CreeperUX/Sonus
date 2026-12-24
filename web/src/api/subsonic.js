@@ -1095,6 +1095,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   let welcomed = null;          // the session as the last `welcome` brought it, before this device said anything
   let goesOn = false;           // a song was asked for here on a dead connection, and nobody knows whether the server heard it
   let picked = 0, songsSent = 0; // the commands for another song: pressed, and sent
+  let wishedAt = 0;             // `picked` when play or pause was pressed last
   let overSaid = null;          // the song that ended here last: whether the server was told (or will be, at the welcome)
   const presses = { play: 0, seek: 0 };
   let lastPress = null;         // 'play' or 'pause'
@@ -1176,6 +1177,8 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     const over = same ? pending.filter(r => r.key === engKey) : [];
     if (pending.length && !over.length) overSaid = false; // (it is not told: this is not the active device now)
     pending = [];
+    // paused here, then a song was picked, and the server had heard both: it plays
+    if (wish === 'pause' && wishedAt !== picked && here() && s.playing && s.current?.key !== engKey) wish = null;
     // the server had heard it, and the session stopped at the new song because this device was away
     if (goesOn && wish !== 'pause' && engKey !== null && s.current && s.current.key !== engKey && stoppedWithoutUs(s)) wish = 'play';
     goesOn = false;
@@ -1355,7 +1358,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
           return [{ ok: !!done, code: 'changed', message: '服务器没有回应。' }];
         }
         if (song && paused && soundsHere()) { // (paused since: the new song waits)
-          songsSent++; wish = 'pause'; const asked = sess.request(command(action, made())); owe(sess.request(command('pause'))); return [asked];
+          songsSent++; wish = 'pause'; wishedAt = picked; const asked = sess.request(command(action, made())); owe(sess.request(command('pause'))); return [asked];
         }
       }
       if (song) songsSent++;
@@ -1372,12 +1375,13 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   async function cmd(action, fields) {
     if (!sess) return false;
     if (SONGS.includes(action)) picked++;
-    const s = sess.state.session, as = { rev: s.rev, play: s.play, key: s.current?.key, now: sess.state.serverNow(), presses: presses.play, alone: soundsHere() && player.state !== 'paused' };
+    const s = sess.state.session, as = { rev: s.rev, play: s.play, key: s.current?.key, now: sess.state.serverNow(), presses: presses.play };
     let r = await ask(action, fields);
-    if (['timeout', 'offline'].includes(r.code) && sess && !sess.replaced && action !== 'volume') {
+    const unanswered = () => ['timeout', 'offline', 'away'].includes(r.code);
+    if (unanswered() && r.code !== 'away' && sess && !sess.replaced && action !== 'volume') {
       r = await ask(action, fields, { as });
-      // away for longer, and it may have been done: seen at the `welcome`
-      if (r.code === 'away' && as.alone && soundsHere() && SONGS.includes(action) && presses.play === as.presses && wish !== 'pause') goesOn = true;
+      // away for longer, or again, and it may have been done: seen at the `welcome`
+      if (unanswered() && soundsHere() && player.state !== 'paused' && SONGS.includes(action) && presses.play === as.presses && wish !== 'pause') goesOn = true;
     }
     refused(r);
     return true;
@@ -1390,7 +1394,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     const kind = action === 'seek' ? 'seek' : 'play', n = ++presses[kind], songs = picked, alone = soundsHere();
     if (kind === 'play') lastPress = action;
     const doIt = () => {
-      if (kind === 'play') wish = action; else wish ??= 'place';
+      if (kind === 'play') { wish = action; wishedAt = songs; } else wish ??= 'place';
       ownWord(fields?.positionMs ?? Math.max(0, Math.round(currentPos() * 1000)));
       if (kind === 'seek') moved = true;
       if (action === 'play' && !sess.connected) sess.reconnect(); // (now, not when the time between two tries is over)
@@ -1412,7 +1416,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   function pressedOutside(action) {
     if (sess && soundsHere() && (wish !== null || !sess.connected)) { press(action, undefined, () => {}); return; }
     say(action === 'play' ? 'playing' : 'paused');
-    if (sess && here()) { presses.play++; lastPress = action; wish = action; owe(ask(action)); } // (a report is refused when the session has just changed)
+    if (sess && here()) { presses.play++; lastPress = action; wish = action; wishedAt = picked; owe(ask(action)); } // (a report is refused when the session has just changed)
   }
   /** What a server that does not arrange albums and folders itself is sent (connect.md, Albums and folders); undefined: nothing. */
   function arranged(mode, ids, startId, startIndex) {

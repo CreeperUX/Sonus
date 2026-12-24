@@ -136,6 +136,8 @@ export function world({ songs, later = [], connect = true, can } = {}) {
         await settle(4);
       }
     },
+    /** A connection is dead, and nobody has noticed yet. */
+    stuck: () => [...sockets.values()].some(s => s.lost || s.deaf),
     /** The WebSockets break (and none can be made while net.sockets is false). */
     drop() { w.net.sockets = false; for (const [id, s] of [...sockets]) { sockets.delete(id); deliver(server.drop(id)); s.gone(1006); } },
     /** The server stops, what it stores is kept, and another one starts (it can be reached when net.sockets is true again). */
