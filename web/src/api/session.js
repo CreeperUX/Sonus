@@ -10,7 +10,8 @@
 //   (focus, a click on play): `reconnect()`.
 import { createSessionState, hello } from './connect.js';
 
-const REPLY_TIMEOUT = 10_000;
+const REPLY_TIMEOUT = 10_000, REPLY_LONGEST = 30_000;
+const WELCOME_TIMEOUT = 15_000, OPEN_TIMEOUT = 30_000;
 
 /**
  * @param {{ url: () => string, deviceId: string, name: string, client: string, kind?: string,
@@ -20,6 +21,7 @@ const REPLY_TIMEOUT = 10_000;
 export function openSession(o) {
   const state = createSessionState({ deviceId: o.deviceId });
   let ws = null, connected = false, closed = false, replaced = false, wait = 1000, timer = 0, refs = 0;
+  let heardAt = 0, patience = REPLY_TIMEOUT; // when something last came from the server, and how long an answer may take: longer on a slow connection
   const waiting = new Map(); // ref → resolve
   const settleAll = reply => { for (const done of waiting.values()) done(reply); waiting.clear(); };
 
@@ -29,11 +31,14 @@ export function openSession(o) {
     let sock;
     try { sock = new WebSocket(o.url()); } catch { return retry(); }
     ws = sock;
+    setTimeout(() => { if (ws === sock && sock.readyState === WebSocket.CONNECTING) lost(); }, OPEN_TIMEOUT);
     sock.onopen = () => {
+      setTimeout(() => { if (ws === sock && !connected) lost(); }, Math.max(WELCOME_TIMEOUT, patience));
       const v = o.volume();
       sock.send(JSON.stringify(hello({ deviceId: o.deviceId, name: o.name, kind: o.kind ?? 'web', canPlay: true, client: o.client, volume: v.volume, muted: v.muted, can: ['marks'], resume: o.resume(state) ?? undefined })));
     };
     sock.onmessage = e => {
+      heardAt = Date.now();
       let msg; try { msg = JSON.parse(e.data); } catch { return; }
       const what = state.receive(msg);
       if (what.welcome) { connected = true; wait = 1000; o.onConnection('online'); }
@@ -55,19 +60,37 @@ export function openSession(o) {
     };
     sock.onerror = () => { /* onclose follows */ };
   }
+  /** Nothing answers on this connection: it is given up, and another one made. (Closed with no code: a network loss for the server.) */
+  function lost() {
+    const sock = ws, was = connected;
+    ws = null; connected = false; state.disconnected();
+    sock.onopen = null; sock.onmessage = null; try { sock.close(); } catch { /* gone */ }
+    settleAll({ ok: false, code: 'timeout', message: '服务器没有回应。' });
+    if (was) { o.onConnection('offline'); connect(); } else retry();
+  }
   function retry() {
     if (closed || replaced || timer) return;
     timer = setTimeout(() => { timer = 0; connect(); }, wait);
     wait = Math.min(30_000, wait * 2);
   }
 
-  /** Sends a message and waits for the server's answer: { ok, rev } or { ok: false, code, message }. */
+  /** Sends a message and waits for the server's answer: { ok, rev } or { ok: false, code, message }. When
+   *  nothing at all comes from the server for so long either, the connection is dead, though nobody has said so (the computer
+   *  slept, the network is another one), and another one is made; should it only have been slow, the next one is given more time. */
   async function request(message) {
     if (!connected || ws?.readyState !== WebSocket.OPEN) return { ok: false, code: 'offline', message: '未连接到服务器。' };
-    const ref = String(++refs);
+    const ref = String(++refs), sock = ws, sentAt = Date.now();
     return new Promise(resolve => {
-      const t = setTimeout(() => { waiting.delete(ref); resolve({ ok: false, code: 'timeout', message: '服务器没有回应。' }); }, REPLY_TIMEOUT);
-      waiting.set(ref, r => { clearTimeout(t); resolve(r); });
+      const late = () => {
+        const more = Math.min(heardAt + patience, sentAt + 3 * patience) - Date.now();
+        if (more > 0) { t = setTimeout(late, more); return; }
+        if (ws === sock) { patience = Math.min(REPLY_LONGEST, patience * 2); lost(); } // (answers them all, in their order)
+      };
+      let t = setTimeout(late, patience);
+      waiting.set(ref, r => {
+        clearTimeout(t); resolve(r);
+        if (r.code !== 'offline' && r.code !== 'timeout') patience = Math.min(REPLY_LONGEST, Math.max(REPLY_TIMEOUT, 2 * (Date.now() - sentAt)));
+      });
       try { ws.send(JSON.stringify({ ...message, ref })); } catch { waiting.delete(ref); clearTimeout(t); resolve({ ok: false, code: 'offline', message: '未连接到服务器。' }); }
     });
   }

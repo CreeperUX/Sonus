@@ -37,7 +37,7 @@ export function newDeviceId(random = n => globalThis.crypto.getRandomValues(new 
 export const validDeviceId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(id);
 
 /** Errors the user is not told about: the session moved on meanwhile, and what it is now is on its way (connect.md). */
-export const QUIET_ERRORS = new Set(['stale', 'notActive', 'timeout']);
+export const QUIET_ERRORS = new Set(['stale', 'notActive']);
 
 /**
  * The session as this device knows it. `receive(message, localNow)` takes a server message and says what changed:
