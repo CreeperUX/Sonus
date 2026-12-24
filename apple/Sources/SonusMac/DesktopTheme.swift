@@ -2,76 +2,44 @@
 import SwiftUI
 import SonusCore
 
-// 与 Windows / Android 的 Sonus 调色板相同，深浅外观由系统解析。
+// The shared sizes, those of a mouse; what is written as a number elsewhere is this app's own (rule V0).
+typealias Size = SonusValues.Size.Mouse
+typealias FontSize = SonusValues.FontSize.Mouse
+typealias Space = SonusValues.Space
+typealias Corner = SonusValues.Corner
+
+/// The colours every Sonus client shares (docs/experience/README.md, section 10), light or dark as the system says.
 enum Brand {
-    private static func color(_ rgb: Int) -> NSColor {
-        NSColor(srgbRed: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255, alpha: 1)
+    private static func color(_ shade: SonusValues.Shade) -> NSColor {
+        NSColor(srgbRed: Double(shade.rgb >> 16) / 255, green: Double((shade.rgb >> 8) & 255) / 255, blue: Double(shade.rgb & 255) / 255, alpha: shade.opacity)
     }
-    private static func adaptive(_ dark: Int, _ light: Int) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            color(appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light)
-        })
+    private static func color(_ rgb: Int) -> NSColor { color(SonusValues.Shade(rgb)) }
+    private static func shared(_ name: KeyPath<SonusValues.Palette, SonusValues.Shade>) -> Color {
+        let dark = color(SonusValues.dark[keyPath: name]), light = color(SonusValues.light[keyPath: name])
+        return Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light })
     }
-    static let window = adaptive(0x040607, 0xDAD4CA), panel = adaptive(0x151B1F, 0xF8F6F1)
-    static let raised = adaptive(0x20272C, 0xECE7DF), muted = adaptive(0xA9B0B3, 0x5C6265)
-    static let text = adaptive(0xF4F1EB, 0x111416), accentText = adaptive(0xF8B700, 0x6C4C00)
-    static let accent = adaptive(0xF8B700, 0xF8B700), playButton = text, onPlayButton = adaptive(0x111416, 0xF8F6F1)
+    static let window = shared(\.window), panel = shared(\.panel), raised = shared(\.raised), raisedHi = shared(\.raisedHi)
+    static let text = shared(\.text), muted = shared(\.muted), quiet = shared(\.quiet)
+    static let mutedOnWindow = shared(\.mutedOnWindow), quietOnWindow = shared(\.quietOnWindow)
+    static let accent = shared(\.accent), accentHi = shared(\.accentHi), accentText = shared(\.accentText), accentMark = shared(\.accentMark)
+    static let playButton = shared(\.play), onPlayButton = shared(\.onPlay), pagePlay = shared(\.pagePlay), toast = shared(\.toast)
+    static let progress = shared(\.progress), progressActive = shared(\.progressActive)
+    static let good = shared(\.good), warn = shared(\.warn), bad = shared(\.bad), info = shared(\.info)
+    static let line = shared(\.line), hover = shared(\.hover), tile = shared(\.tile), tileHover = shared(\.tileHover)
+    /// What a page is tinted with that has no cover, and the page of the liked songs.
+    static let noCover = color(SonusValues.Tint.neutral), liked = color(0x6B4E0A)
     static let gold = Color(nsColor: color(0xFFCE3D)), amber = Color(nsColor: color(0xE69900))
-    static let graphite = Color(nsColor: color(0x293338)), ink = Color(nsColor: color(0x111416))
+    static let graphite = Color(nsColor: color(0x293338)), ink = shared(\.onAccent)
 }
 
-struct DesktopSettings: View {
-    @ObservedObject var store: MusicStore
-    @AppStorage("SonusTheme") private var theme = "dark"
-    @EnvironmentObject private var outputs: MacOutputDevices
-    @ViewState private var confirmLogout = false
-    private let orders: [(PlaybackOrder, String)] = [(.default,"顺序播放"),(.shuffleTracks,"按曲目随机"),(.shuffleAlbums,"按专辑随机"),(.shuffleFolders,"按文件夹随机"),(.random,"完全随机"),(.repeatAll,"列表循环"),(.repeatOne,"单曲循环")]
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                Text("设置").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-                section("播放") {
-                    Picker("播放顺序", selection: Binding(get: { store.playbackOrder }, set: store.setPlaybackOrder)) {
-                        ForEach(orders, id: \.0) { item in Text(item.1).tag(item.0) }
-                    }
-                    Toggle("播完当前歌曲后停止", isOn: Binding(get: { store.stopAfterCurrent }, set: store.setStopAfterCurrent)).toggleStyle(.switch)
-                }
-                section("音质与音量") { PlaybackQualitySettings(store: store) }
-                section("输出设备") {
-                    Picker("这台 Mac 的输出设备", selection: Binding(get: { outputs.selection }, set: outputs.choose)) {
-                        Text("系统默认设备").tag("")
-                        ForEach(outputs.devices) { device in Text(verbatim: device.name).tag(device.id) }
-                        if !outputs.selection.isEmpty, !outputs.devices.contains(where: { $0.id == outputs.selection }) {
-                            Text("所选设备已断开（暂用系统默认设备）").tag(outputs.selection)
-                        }
-                    }
-                }
-                section("外观") {
-                    Picker("主题", selection: $theme) { Text("深色").tag("dark"); Text("浅色").tag("light"); Text("跟随系统").tag("system") }.pickerStyle(.segmented)
-                }
-                if let login = store.libraryAPI?.login {
-                    section("账号") {
-                        LabeledContent("服务器") { Text(login.server).lineLimit(2).textSelection(.enabled) }
-                        LabeledContent("用户名", value: login.user)
-                        LabeledContent("登录方式", value: login.apiKey == nil ? "用户名和密码" : "浏览器授权")
-                        LabeledContent("凭证存储", value: "macOS 钥匙串")
-                        Button("退出登录") { confirmLogout = true }
-                    }
-                }
-                section("软件更新") { MacUpdateSection() }
-                section("关于") {
-                    LabeledContent("Sonus for Mac", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版")
-                }
-            }.padding(24).frame(maxWidth: 680, alignment: .leading).frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .alert("退出此服务器？", isPresented: $confirmLogout) {
-            Button("取消", role: .cancel) {}; Button("退出登录", role: .destructive) { store.signOut() }
-        } message: { Text("将停止这台 Mac 的播放，并清除保存在钥匙串中的凭证。") }
-    }
-    private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title).font(.title2.bold()); content()
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(16).background(Brand.raised, in: RoundedRectangle(cornerRadius: 8))
+extension Brand {
+    /// Titles: Latin letters and figures in Chakra Petch, which the app brings along (Resources/Fonts), Chinese in the
+    /// system's bold.
+    static func title(_ size: CGFloat) -> Font {
+        let system = NSFont.systemFont(ofSize: size, weight: .bold)
+        guard let latin = NSFont(name: "ChakraPetch-SemiBold", size: size) else { return Font(system as CTFont) }
+        let both = latin.fontDescriptor.addingAttributes([.cascadeList: [system.fontDescriptor]])
+        return Font((NSFont(descriptor: both, size: size) ?? latin) as CTFont)
     }
 }
 #endif

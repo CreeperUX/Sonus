@@ -3,6 +3,7 @@ import Foundation
 import Testing
 @testable import SonusCore
 
+extension SoundTests {
 // 设置 SONUS_TEST_NODE 为 Node 可执行文件的绝对路径即可运行。只启动本地的临时演示服务器，不访问钥匙串。
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["SONUS_TEST_NODE"] != nil))
 @MainActor struct DemoPlaybackTests {
@@ -63,5 +64,6 @@ import Testing
         let stored = try #require(try await api.savedQueue())
         #expect(stored.current == song.id && abs(stored.position - 24) < 1)
     }
+}
 }
 #endif

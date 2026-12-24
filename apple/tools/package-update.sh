@@ -43,6 +43,8 @@ prepare)
     icons="$work/Sonus.iconset"
     mkdir -p "$app/Contents/Resources" "$app/Contents/MacOS" "$icons"
     cp "$root/Info.plist" "$app/Contents/Info.plist"
+    mkdir -p "$app/Contents/Resources/Fonts"
+    cp "$root/../src/Sonus/Assets/Fonts/ChakraPetch-SemiBold.ttf" "$root/../src/Sonus/Assets/Fonts/OFL-Chakra-Petch.txt" "$app/Contents/Resources/Fonts/"
     cp "$bin/SonusMac" "$app/Contents/MacOS/SonusMac"
     [ "$(/usr/bin/lipo -archs "$app/Contents/MacOS/SonusMac")" = "$arch" ] || fail '实际构建架构不符。'
     for size in 16 32 128 256; do cp "$root/../assets/icon-$size.png" "$icons/icon_${size}x${size}.png"; done
