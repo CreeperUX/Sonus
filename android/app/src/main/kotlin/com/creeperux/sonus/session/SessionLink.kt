@@ -265,10 +265,13 @@ class SessionLink(
         val sounded = !playback.elsewhere // it is about what is heard here
         val command = Command(action, session, serverNow)
         val presses = playback.presses
+        val entry = playback.entryHere ?: session.current?.key // what is on as it is given: a place is one in that
+        val goneOnTo = playback.goneOnTo
         var until = SystemClock.elapsedRealtime() + CONNECT_WAIT_MS // then it waits for a connection no more
         var again = false // it went out already, and got no answer
         var unsure = false // whether it was done is seen in the next welcome
-        var heardHere = false // then: what it asked for is to be heard here
+        var heardHere = false // then: something sounded here, and what it asked for was to be heard instead
+        var ended = false // the music stopped here by itself since ([musicStopped])
 
         fun byItself() {
             own?.also { own = null }?.invoke()
@@ -349,6 +352,11 @@ class SessionLink(
             val g = given.removeFirst()
             val s = session
             val other = s.activeDevice != null && s.activeDevice != id
+            // (and so was one that finds the session at another entry by now, whoever went there)
+            if (g.action == "seek" && s.current?.key != g.entry && (g.goneOnTo == null || s.current?.trackId != g.goneOnTo)) {
+                drop(g)
+                continue
+            }
             if (g.sounded && g.action in Command.OF_THE_SOUND && other && s.playing) { // it was about the music here, and another device plays by now
                 drop(g)
                 continue
@@ -367,6 +375,20 @@ class SessionLink(
                 if (r.ok) g.done(r.rev) else if (r.arrived) g.refused() else unanswered(g)
             }
         }
+    }
+
+    /** The music stopped here by itself (rule T9): a play and a song that were asked for before have ended with it. They are
+     *  not given any more. Answers whether one of them went out and has no answer: the server may do it yet, or have done it. */
+    fun musicStopped(): Boolean {
+        fun toSound(g: Given) = g.action == "play" || g.action in Command.SONGS
+        val unsure = missed != null || out.any(::toSound) || given.any { it.unsure && toSound(it) }
+        for (g in given.filter(::toSound)) drop(g)
+        for (g in out.filter(::toSound)) {
+            g.ended = true
+            g.own = null
+        }
+        missed = null
+        return unsure
     }
 
     /** It is not to be done any more, and nobody has to hear of it. */
@@ -397,12 +419,13 @@ class SessionLink(
      *  at the welcome as it is then; only when a song was asked for before it, it has to come after that. */
     private fun unanswered(g: Given) {
         if (closed) return
+        if (g.ended) return g.refused()
         val follows = (given + out).any { it.number < g.number && it.action in Command.SONGS }
         if (g.isOwn && (g.action == "seek" || !follows)) return g.byItself()
         if (g.again || g.action == "volume") return failed(g, "服务器没有回应。")
         g.again = true
         g.unsure = true
-        g.heardHere = !playback.elsewhere || g.action == "playContext"
+        g.heardHere = playback.soundsHere // (a phone that is silent does not begin by itself)
         g.until = SystemClock.elapsedRealtime() + CONNECT_WAIT_MS
         given.add(given.indexOfFirst { it.number > g.number }.takeIf { it >= 0 } ?: given.size, g)
         goOut()
@@ -413,7 +436,7 @@ class SessionLink(
         val late = missed.also { missed = null }
         for (g in listOfNotNull(late) + given.filter { it.unsure }) {
             g.unsure = false
-            val became = g.command.became(s, { g.fields() ?: JsonObject(emptyMap()) }, id, g.heardHere, playback.pausedSince(g.presses))
+            val became = g.command.became(s, { g.fields() ?: JsonObject(emptyMap()) }, id, g.heardHere && playback.soundsYet, playback.pausedSince(g.presses))
             if (became == Command.Became.Nothing) continue
             if (g.action in Command.SONGS) playback.pauseGivesWay(g.presses)
             val i = maxOf(0, given.indexOf(g))
@@ -462,7 +485,7 @@ class SessionLink(
         if (g.isOwn) g.byItself() else say(words)
         if (g.again && g.action in Command.SONGS) {
             missed = g
-            g.heardHere = playback.soundsHere // (a phone that is silent does not begin by itself a while after)
+            g.heardHere = playback.soundsHere
         }
     }
 

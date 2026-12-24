@@ -189,6 +189,13 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         hook("mute?next=1")
     }
 
+    /** The music stops here by itself, as when the server cannot be reached or the sound output fails (rule T9). (They can be:
+     *  what would begin again is heard.) */
+    fun stopsByItself() {
+        LocalPlayback::class.java.getDeclaredMethod("giveUp", String::class.java).apply { isAccessible = true }.invoke(playback, "停在这里。")
+        check(!sounds && status == PlayerStatus.Error) { describe() }
+    }
+
     /** No song's file is there. */
     fun noFiles() {
         hook("bad?on=1")

@@ -814,7 +814,8 @@ class SessionPlaybackTest {
         assertThat(d.position).isWithin(1.5).of(at)
         val jumps = d.jumps()
         val sound = d.sound()
-        d.run(20)
+        d.until("the connection is given up, and there is another one", within = 60) { d.link!!.session.playing }
+        d.run(5)
         assertThat(jumps).isEmpty()
         assertThat(sound).isEmpty()
         isTheSessions(d)

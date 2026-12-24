@@ -27,8 +27,8 @@ class Command(val action: String, val was: PlaybackSession, val at: Long) {
     }
 
     /** [session]: as the `welcome` brought it, since what this device says after that changes it, too. [fields]: those of the
-     *  command; [device]: this one; [heardHere]: what plays was to be heard here when the answer was found lost; [paused]: a pause was
-     *  pressed here since the command. */
+     *  command; [device]: this one; [heardHere]: the song before sounded here when the answer was found lost, and does so still;
+     *  [paused]: a pause was pressed here since the command. */
     fun became(session: PlaybackSession, fields: () -> JsonObject, device: String, heardHere: Boolean, paused: Boolean): Became = when {
         session.rev == was.rev || (action in OF_THE_PLAY && session.at <= at) -> Became.Nothing
         action in SONGS && heardHere && !paused && session.activeDevice == null && session.lastDevice?.id == device && another(session) -> Became.Stopped

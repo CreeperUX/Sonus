@@ -1,5 +1,6 @@
 package com.creeperux.sonus.playback
 
+import androidx.media3.common.Player
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.creeperux.sonus.core.Album
 import com.creeperux.sonus.core.PlayContext
@@ -396,7 +397,277 @@ class LostConnectionTest {
         assertThat(d.said()).isEmpty()
     }
 
+    // ---------------------------------------------------------------- it stops here by itself (rule T9)
+
+    /** Nothing sounds, and the session does not say so either; pressed again, it plays. */
+    private fun staysSilent(d: PlayerDesk, how: String) {
+        val sound = d.sound()
+        d.run(20)
+        assertWithMessage("$how: ${d.describe()}").that(sound).doesNotContain(true)
+        assertWithMessage("$how: ${d.describe()}").that(d.sounds).isFalse()
+        assertWithMessage("$how: ${d.describe()}").that(d.session.playing).isFalse()
+    }
+
+    private fun playsWhenAsked(d: PlayerDesk, how: String) {
+        d.playback.resume()
+        d.until("$how: it plays", within = 20) { d.sounds }
+        d.run(5)
+        agree(d, plays = true)
+    }
+
+    @Test
+    fun whatWasPressedToPlayEndsWhenTheMusicStopsHere() {
+        for (dead in listOf(false, true)) for (elsewhere in listOf("", "there", "gone")) for (after in listOf(1.0, 5.0)) desk { d ->
+            val how = "dead $dead, the other device $elsewhere, after $after s"
+            d.other()
+            playing(d)
+            d.playback.pause()
+            d.run(3)
+            if (dead) d.deadLine() else d.cutConnect()
+            d.playback.resume()
+            d.run(after)
+            d.stopsByItself()
+            if (dead) d.refuseConnect(3_600)
+            d.run(10)
+            if (elsewhere != "") {
+                assertThat(d.ask("transfer", buildJsonObject { put("to", "test-desk-0001"); put("play", true) }).ok).isTrue()
+                d.run(30)
+                assertThat(d.ask("pause").ok).isTrue()
+                if (elsewhere == "gone") d.wait { d.other().stop() }
+            }
+            val place = d.session.positionMs
+            d.connectAgain()
+            staysSilent(d, how)
+            assertWithMessage(how).that(d.session.activeDevice).isEqualTo(mapOf("" to "test-player-01", "there" to "test-desk-0001")[elsewhere])
+            if (elsewhere != "") assertWithMessage(how).that(d.session.positionMs).isEqualTo(place) // (where the other one left it)
+            if (elsewhere != "there") return@desk playsWhenAsked(d, how)
+            d.playback.resume()
+            d.until("it plays there") { d.session.playing }
+        }
+    }
+
+    @Test
+    fun aPlaceAskedForStandsWhenTheMusicStopsHere() {
+        for (elsewhere in listOf(false, true)) desk { d ->
+            d.other()
+            playing(d)
+            d.playback.pause()
+            d.run(3)
+            d.cutConnect()
+            d.playback.resume()
+            d.run(1)
+            d.playback.seek(80.0)
+            d.run(1)
+            d.stopsByItself()
+            if (elsewhere) assertThat(d.ask("transfer", buildJsonObject { put("to", "test-desk-0001"); put("play", false) }).ok).isTrue()
+            d.connectAgain()
+            staysSilent(d, "$elsewhere")
+            assertWithMessage("$elsewhere").that(d.session.positionMs / 1000.0).isWithin(3.0).of(80.0)
+        }
+    }
+
+    @Test
+    fun itStopsHereWhileTheServerIsToldOfThePlay() = desk { d ->
+        var told = 0
+        for (step in 0..18) {
+            val wait = step * 0.25
+            d.farAway(0.0)
+            playing(d)
+            d.playback.pause()
+            d.run(3)
+            d.farAway(0.5)
+            d.cutConnect()
+            d.playback.resume()
+            d.playback.seek(40.0)
+            d.run(1)
+            d.letIn()
+            d.link!!.client.reconnectNow()
+            d.run(wait)
+            if (d.session.playing) told++
+            d.stopsByItself()
+            d.connected()
+            staysSilent(d, "after $wait s")
+            assertWithMessage("after $wait s").that(d.status).isEqualTo(PlayerStatus.Error)
+        }
+        assertThat(told).isIn(Range.closed(1, 18)) // (before the server had it, and after)
+    }
+
+    @Test
+    fun itStopsHereJustAfterPlayWasPressed() = desk { d ->
+        for (step in 0..10) {
+            val wait = step * 0.3
+            d.farAway(0.0)
+            playing(d)
+            d.playback.pause()
+            d.run(3)
+            d.farAway(1.0)
+            d.playback.resume()
+            d.run(wait)
+            d.stopsByItself()
+            staysSilent(d, "after $wait s")
+            assertWithMessage("after $wait s").that(d.status).isEqualTo(PlayerStatus.Error)
+            // what somebody presses after that is another matter
+            assertThat(d.ask("play").ok).isTrue()
+            d.until("tried again", within = 20) { d.sounds }
+        }
+    }
+
+    @Test
+    fun afterItStoppedHereTheSessionIsFollowedStill() = desk { d ->
+        d.other()
+        for (step in 0..12) for (before in listOf(0.1, 0.3, 0.5)) {
+            val how = "${step * 0.25} s, $before s"
+            d.farAway(0.0)
+            playing(d)
+            d.playback.pause()
+            d.run(3)
+            d.farAway(0.5)
+            d.cutConnect()
+            d.playback.resume()
+            d.run(1)
+            d.letIn()
+            d.link!!.client.reconnectNow()
+            d.run(step * 0.25)
+            assertThat(d.ask("next").ok).isTrue()
+            d.run(before)
+            if (d.song == d.album.trackIds[0]) d.stopsByItself()
+            d.connected()
+            d.run(20)
+            assertWithMessage("$how: ${d.describe()}").that(d.song).isEqualTo(d.session.current?.trackId)
+            assertWithMessage("$how: ${d.describe()}").that(d.sounds).isEqualTo(d.session.playing)
+        }
+    }
+
+    @Test
+    fun aSongAskedForBeforeTheMusicStoppedDoesNotBeginLater() {
+        val b = 1
+        // (before the connection is gone, while the song waits for another one, and after it was said that it cannot be done)
+        for (heardThere in listOf(false, true)) for (grace in listOf(1, 600)) for ((away, stops) in listOf(1 to -1, 8 to -1, 8 to 1, 8 to 5)) desk(graceSeconds = grace) { d ->
+            val how = "heard there $heardThere, grace $grace s, away $away s, it stops after $stops s"
+            playing(d)
+            d.deadLine(heardThere = heardThere)
+            d.playback.next()
+            d.run(1)
+            if (stops < 0) d.stopsByItself()
+            d.refuseConnect(away)
+            d.until("the connection is gone") { !d.link!!.isConnected }
+            if (stops >= 0) {
+                d.run(stops.toDouble())
+                d.stopsByItself()
+            }
+            d.run(away.toDouble())
+            d.connected()
+            staysSilent(d, how)
+            assertWithMessage(how).that(d.session.current?.trackId).isEqualTo(d.album.trackIds[if (heardThere) b else 0])
+            assertWithMessage(how).that(d.song).isEqualTo(d.session.current?.trackId)
+            playsWhenAsked(d, how)
+        }
+    }
+
     // ---------------------------------------------------------------- the line
+
+    @Test
+    fun aSongThatEndsOnADeadConnectionIsFollowedByTheNext() = desk { d ->
+        val (a, b) = d.album.trackIds
+        d.playback.play(PlayContext("album", d.album.id, "A"), d.album.trackIds.take(2), a, startIndex = 0)
+        d.untilPlaying(a)
+        d.run(d.seconds(a) - 6)
+        d.toasts.clear()
+        d.deadLine() // and nobody knows
+        d.untilPlaying(b)
+        d.until("the session is there, too", within = 90) { d.session.current?.trackId == b } // (up to 30 s until it is given up)
+        d.run(5)
+        agree(d, plays = true)
+        assertThat(d.counted).containsExactly(a)
+        assertThat(d.said()).isEmpty()
+    }
+
+    @Test
+    fun aSongDoneUnheardIsNotPlayedWhenTheOldOneIsOver() = desk(graceSeconds = 1) { d ->
+        val list = d.album.trackIds
+        d.playback.play(PlayContext("album", d.album.id, "A"), list.take(2), list[0], startIndex = 0)
+        d.untilPlaying(list[0])
+        d.run(5)
+        d.deadLine(heardThere = true)
+        d.playback.next()
+        d.until("done there") { d.session.current?.trackId == list[1] }
+        d.refuseConnect(3_600)
+        d.until("the session stopped") { !d.session.playing }
+        d.run(10)
+        assertThat(d.song).isEqualTo(list[0])
+        assertThat(d.sounds).isTrue()
+        d.playback.exo.let { it.seekTo(it.duration - 3_000) }
+        d.run(3)
+        d.playback.exo.let { it.seekTo(it.duration - 3_000) } // (the next one was loaded early)
+        d.until("all is over") { d.playback.exo.playbackState == Player.STATE_ENDED }
+        d.connectAgain()
+        staysSilent(d, "over")
+    }
+
+    @Test
+    fun anAlbumPickedInSilenceAndDoneUnheardIsNotPlayedLater() {
+        for (away in listOf(2, 8)) desk(graceSeconds = 1) { d ->
+            val other = another(d)
+            playing(d)
+            d.playback.pause()
+            d.run(3)
+            d.deadLine(heardThere = true)
+            d.playAlbum(other)
+            d.until("done there") { d.session.current?.trackId == other.trackIds[0] }
+            d.refuseConnect(away)
+            d.until("the session stopped") { !d.session.playing }
+            d.connected()
+            staysSilent(d, "$away s")
+            assertThat(d.song).isEqualTo(other.trackIds[0])
+            assertThat(d.said()).hasSize(1) // (it was not done, as far as anybody can tell)
+        }
+    }
+
+    @Test
+    fun aPlaceInTheOldSongIsNotOneInTheNew() {
+        for (paused in listOf(false, true)) desk { d ->
+            val b = d.album.trackIds[1]
+            playing(d)
+            d.deadLine(heardThere = true)
+            d.playback.next()
+            d.until("done there") { d.session.current?.trackId == b }
+            d.cutConnect()
+            if (paused) d.playback.pause()
+            d.playback.seek(50.0)
+            d.run(0.5)
+            assertThat(d.position).isGreaterThan(49.0)
+            d.connectAgain()
+            d.until("the next song", within = 20) { d.song == b }
+            d.run(5)
+            agree(d, plays = !paused)
+            assertWithMessage("paused $paused").that(d.position).isLessThan(20.0)
+            assertWithMessage("paused $paused").that(d.said()).isEmpty()
+        }
+    }
+
+    @Test
+    fun aPlaceInTheSongOnAnotherDeviceIsNotOneInItsNext() = desk { d ->
+        val b = d.album.trackIds[1]
+        d.other()
+        playing(d)
+        assertThat(d.ask("transfer", buildJsonObject { put("to", "test-desk-0001"); put("play", true) }).ok).isTrue()
+        d.until("shown here") { d.playback.elsewhere }
+        d.cutConnect()
+        assertThat(d.ask("next").ok).isTrue()
+        d.playback.seek(90.0)
+        d.connectAgain()
+        d.run(5)
+        assertThat(d.song).isEqualTo(b)
+        assertThat(d.session.positionMs).isLessThan(20_000)
+        assertThat(d.askedFor("seek")).isEqualTo(0)
+        // the same song still: it goes there
+        d.cutConnect()
+        d.playback.seek(90.0)
+        d.connectAgain()
+        d.until("there") { d.session.positionMs == 90_000L }
+        assertThat(d.said()).isEmpty()
+    }
+
 
     @Test
     fun aPauseDoesNotOvertakeTheAlbumBeforeIt() = desk { d ->
@@ -456,7 +727,7 @@ class LostConnectionTest {
     }
 
     @Test
-    fun playAndAtOnceAPlaceInTheSong() = desk { d ->
+    fun playAndAtOnceAPlaceInTheSong() = desk(graceSeconds = 60) { d -> // (should the other device's goodbye get lost)
         for (nobodys in listOf(false, true)) for (far in listOf(0.0, 0.1, 0.5)) for (between in listOf(0.0, 0.25, 1.0)) {
             playing(d)
             d.playback.seek(60.0)
