@@ -115,8 +115,9 @@ import Foundation
     /// The key of the song this device went on to by itself while the connection was down.
     var aloneKey: String?
     var aloneCount = 0
-    /// The song that ended here: the session was told, and its answer is on the way (`waits`), or it will be (`kept`).
-    var ended: (key: String, position: Double, play: Int?, kept: Bool, waits: Bool, number: Int)?
+    /// The song that ended here: the session was told, and its answer is on the way (`waits`), or it will be (`kept`). `plays`: how
+    /// often play or pause had been pressed by then.
+    var ended: (key: String, position: Double, play: Int?, kept: Bool, waits: Bool, number: Int, plays: Int)?
     var endCount = 0
     /// The song that began by itself when the last one ended, before the queue or the session said so.
     var beganAhead: String?

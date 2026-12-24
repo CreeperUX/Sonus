@@ -125,6 +125,7 @@ extension MusicStore {
     /// again since. `done`: it is, here or there; or what the server had against it.
     func press(_ what: Presses.Wish, at seconds: Double? = nil, byItself: @escaping () -> Void, done: @escaping (ConnectFailure?) -> Void) {
         guard let link else { return }
+        if what != .place { isHoldingStopped = false } // (a pause that stands is the person's own from now on)
         let press = presses.press(what), action = what == .place ? "seek" : what.rawValue
         let milliseconds = seconds.flatMap(ConnectMessage.milliseconds)
         if let milliseconds { sought = sought.suffix(4) + [milliseconds] }
@@ -198,18 +199,32 @@ extension MusicStore {
     }
 
     /// The session plays here, and it is not to: paused, just before the server heard that the song was over; or stopped by itself.
-    /// The place is the session's own. Nothing that somebody has done there since is undone: another try only when it was no more
-    /// than the queue, or a place that was sought here.
-    func holdTheNext(_ session: ConnectState) {
+    /// The place is the session's own, but for one that was sought here and is not known there (`withPlace`). Nothing that somebody
+    /// has done there since is undone: another try only when it was no more than the queue, or a place of this device's. After
+    /// five the last one goes without the revision (somebody keeps changing the queue).
+    func holdTheNext(_ session: ConnectState, withPlace: Bool = false, tries: Int = 0) {
         guard let link else { return }
         if presses.isStopped, presses.wish != .pause { isHoldingStopped = true }
         presses.stand(.pause); presses.isTelling = true
-        let plays = presses.plays
-        link.request("pause", ["rev": session.revision]) { [self] answer in
+        let plays = presses.plays, revision = tries < 5 ? session.revision : nil
+        let own = withPlace ? ConnectMessage.milliseconds(place) : nil
+        let answered: (ConnectAnswer) -> Void = { [self] answer in
             if answer.failure?.code == "stale", presses.isStopped || presses.plays == plays, let now = state,
-               now.playsAs(session) || (now.isSamePlay(as: session) && sought.contains(where: now.isAt)) {
-                holdTheNext(now)
+               now.playsAs(session) || (now.isSamePlay(as: session) && (own.map(now.isAt) == true || sought.contains(where: now.isAt))) {
+                holdTheNext(now, withPlace: withPlace, tries: tries + 1)
             } else { isHoldingStopped = false; told() }
+        }
+        let pause: (Int?) -> Void = { revision in
+            var fields: [String: Any] = [:]
+            fields["rev"] = revision
+            link.request("pause", fields, answer: answered)
+        }
+        guard let own else { pause(revision); return }
+        ownPosition.say(own, now: uptime)
+        var fields: [String: Any] = ["positionMs": own]
+        fields["rev"] = revision
+        link.request("seek", fields) { answer in
+            if answer.failure == nil { pause(revision == nil ? nil : answer.revision) } else { answered(answer) }
         }
     }
 

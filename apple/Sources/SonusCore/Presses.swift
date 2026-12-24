@@ -34,7 +34,8 @@ struct Presses {
     var goesOn = false
 
     /// The music stopped here by itself (rule T9, or the computer sleeps), and nothing has been pressed, nor has it played, since:
-    /// a play or a song that was asked for before has ended with it. How often that has happened.
+    /// a play or a song that was asked for before has ended with it. (Over, too, when none of that can play here any more.) How
+    /// often that has happened.
     private(set) var isStopped = false, stops = 0
     /// Then: the session's play, the latest command that was on its way to the server (0: none), and whether a play was, or
     /// stood here, so the server may have it.
@@ -43,6 +44,8 @@ struct Presses {
     /// The session as the last `welcome` brought it, before this device said anything over the new connection.
     private(set) var welcomed: ConnectState?
     private var welcomedQueue = ConnectQueue.empty
+    /// Something was heard here then.
+    private var sounded = false
 
     // MARK: Pressed
 
@@ -73,7 +76,7 @@ struct Presses {
     }
     /// What was pressed to play or pause does not stand any more.
     mutating func rest() { wish = moved ? .place : nil }
-    /// It plays again.
+    /// It plays again, or whatever plays here later was pressed by somebody.
     mutating func begin() { isStopped = false }
 
     mutating func pick() { picked += 1; isStopped = false }
@@ -88,7 +91,7 @@ struct Presses {
     /// told of songs that ended here.
     /// `sounds`: something is heard here still.
     mutating func welcome(_ session: ConnectState, queue: ConnectQueue = .empty, deviceID: String, known: String?, ends: Bool, sounds: Bool = true) {
-        welcomed = session; welcomedQueue = queue
+        welcomed = session; welcomedQueue = queue; sounded = sounds
         let isHere = session.activeDevice == deviceID, elsewhere = session.key != nil && session.key != known
         // Paused here, then a song was asked for, and the server had heard both: it plays.
         if wish == .pause, pickedThen != picked, isHere, session.playing, elsewhere { drop() }
@@ -150,7 +153,8 @@ struct Presses {
         if action == "play", isPaused { return .done } // (a pause was pressed since, or it stopped by itself)
         let isStill = was.revision == pressed.revision || ((isSong || ["play", "pause", "seek"].contains(action)) && was.at <= pressed.now)
         if isStill { return isSong && isPaused && hasSound ? .sendThenPause : .send }
-        if isSong, now.stopped(without: deviceID), was.play != pressed.play || was.key != pressed.key { return isPaused ? .done : .play }
+        // (When the old song was not heard any more, nothing begins by itself.)
+        if isSong, now.stopped(without: deviceID), was.play != pressed.play || was.key != pressed.key, isPaused || sounded { return isPaused ? .done : .play }
         return Self.shows(was, welcomedQueue, action, fields, pressed: pressed) ? .done : .unknown
     }
     /// The session, or its queue, is what was asked for. (Where a song that was dragged is now does not say so, nor that one of the

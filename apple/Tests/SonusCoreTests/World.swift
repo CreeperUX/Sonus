@@ -251,6 +251,11 @@ import Testing
         isAsleep = false
         tell("the computer is awake")
     }
+    /// The server sees that this app's connection is gone, and nobody has noticed here.
+    func vanish() {
+        tell("the server sees the connection go")
+        if let socket = sockets[Self.mac] { gone(socket, saidGoodbye: false); socket.isLost = true }
+    }
     /// The connection is dead, and this app has not noticed yet.
     var isStuck: Bool { latest?.isStuck == true }
 

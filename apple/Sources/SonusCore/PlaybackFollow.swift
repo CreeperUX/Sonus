@@ -90,9 +90,12 @@ extension MusicStore {
             // it has gone on there: that waits. (Not what another device begins on this one later.)
             if isStoppedOpen || isWaitingForStopped { isWaitingForStopped = true; trouble?.told = false; settleHeard(); return }
             if back, presses.mayPlay || s.key != streams.key || s.play != presses.stoppedPlay {
-                trouble?.told = false; settleHeard(); holdTheNext(s); return
+                // (Where it stopped, when a place was sought here: that stands.)
+                trouble?.told = false; settleHeard(); holdTheNext(s, withPlace: presses.moved && s.key == streams.key); return
             }
         }
+        // Nothing of what was asked for before that can play here any more: whatever does later was pressed by somebody.
+        if presses.isStopped, !isHere || !s.playing, !isStoppedOpen, !isWaitingForStopped, !presses.isTelling, presses.owed == 0 { presses.begin() }
         if back, let wish = presses.wish { settleHeard(); tell(wish); return }
         // Paused just before the server heard that the song was over, and it goes on to the next one all the same: so is that one,
         // when the answer to the end is here (endAnswered).
@@ -156,13 +159,16 @@ extension MusicStore {
         presses.isStopped || presses.wish == .pause || (presses.wish == nil && (trouble.map(\.gone) ?? !streams.wantsPlayback))
     }
     /// The answer to a song that ended here is there, and the session was before it: at the next song, say, though a pause was
-    /// pressed just before the end. That one waits, unless somebody has done something since: then the session is right.
+    /// pressed just before the end. That one waits, unless somebody has done something since, or play was pressed here (the server
+    /// may have heard it together with the end, and it changed nothing): then the session is right.
     private func endAnswered(_ answer: ConnectAnswer) {
         ended?.waits = false
         guard let state, link?.isAvailable == true else { return }
         guard state.activeDevice == deviceID, state.playing, !isAtTheEnd, isPausedHere, !presses.isTelling, presses.owed == 0 else { settle(); return }
-        if presses.isStopped, isStoppedOpen { isWaitingForStopped = true; return }
-        if presses.isStopped || (answer.failure == nil && answer.revision == state.revision && presses.underWay == 0) { holdTheNext(state); return }
+        if presses.last != .play || presses.plays == ended?.plays {
+            if presses.isStopped, isStoppedOpen { isWaitingForStopped = true; return }
+            if presses.isStopped || (answer.failure == nil && answer.revision == state.revision && presses.underWay == 0) { holdTheNext(state); return }
+        }
         presses.drop() // (what was pressed was about a song that is over, or another one was asked for since)
         follow(state)
     }
@@ -327,7 +333,7 @@ extension MusicStore {
         if let next { beganAhead = next.id; heard.begin(next.id) }
         endCount += 1
         let number = endCount
-        ended = (key: key, position: end, play: s.play, kept: false, waits: false, number: number)
+        ended = (key: key, position: end, play: s.play, kept: false, waits: false, number: number, plays: presses.plays)
         let isSaid = key == s.key && link?.report("ended", key: key, position: end) { [weak self] in
             if let self, self.ended?.number == number, self.ended?.waits == true { self.endAnswered($0) }
         } == true
