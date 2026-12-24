@@ -30,7 +30,7 @@ public sealed class DevicesView : UserControl
         _music = music; _connect = connect; _session = session;
         var footer = Ui.Column(2,
             Ui.Text("没看到你的设备？", size: 14, foreground: Ui.Brush("TextPrimaryBrush"), bold: true),
-            Wrapped(Ui.Text("在那台电脑或手机上打开 Sonus，登录同一个账号，它就会出现在这里。", size: 12.5, foreground: Ui.Brush("TextSecondaryBrush"))));
+            Wrapped(Ui.Text("在那台电脑或手机上打开 Sonus，登录同一个账号，它就会出现在这里。", size: SonusValues.FontSize.Secondary, foreground: Ui.Brush("TextSecondaryBrush"))));
         footer.Margin = new Thickness(4, 16, 4, 0);
         var root = new Grid { Padding = new Thickness(16, 0, 16, 16) };
         root.RowDefinitions.Add(new RowDefinition());
@@ -120,7 +120,7 @@ public sealed class DevicesView : UserControl
         icon.VerticalAlignment = VerticalAlignment.Center;
         var title = Ui.Text(name, size: 16, foreground: Ui.Brush("AccentTextBrush"), bold: true);
         title.TextTrimming = TextTrimming.CharacterEllipsis;
-        var sub = Ui.Text(status, size: 13, foreground: Ui.Brush("TextSecondaryBrush"));
+        var sub = Ui.Text(status, size: SonusValues.FontSize.Secondary, foreground: Ui.Brush("TextSecondaryBrush"));
         sub.TextTrimming = TextTrimming.CharacterEllipsis;
         var text = Ui.Column(2, title, sub);
         text.VerticalAlignment = VerticalAlignment.Center;
@@ -137,7 +137,7 @@ public sealed class DevicesView : UserControl
             body.Children.Add(new Border { Height = 1, Background = Ui.Brush("LineBrush"), Margin = new Thickness(0, 14, 0, 10) });
             body.Children.Add(volume);
         }
-        var card = new Border { Background = Ui.Brush("RaisedBrush"), CornerRadius = new CornerRadius(8), Padding = new Thickness(16, 14, 16, volume is null ? 14 : 8), Margin = new Thickness(0, 0, 0, 12), Child = body };
+        var card = new Border { Background = Ui.Brush("RaisedBrush"), CornerRadius = new CornerRadius(SonusValues.Corner.Panel), Padding = new Thickness(16, 14, 16, volume is null ? 14 : 8), Margin = new Thickness(0, 0, 0, 12), Child = body };
         AutomationProperties.SetName(card, $"当前设备：{name}");
         return card;
     }
@@ -152,7 +152,7 @@ public sealed class DevicesView : UserControl
         FrameworkElement text = title;
         if (status is not null)
         {
-            var sub = Ui.Text(status, size: 12.5, foreground: Ui.Brush("TextSecondaryBrush"));
+            var sub = Ui.Text(status, size: SonusValues.FontSize.Secondary, foreground: Ui.Brush("TextSecondaryBrush"));
             sub.TextTrimming = TextTrimming.CharacterEllipsis;
             text = Ui.Column(1, title, sub);
         }
@@ -166,7 +166,7 @@ public sealed class DevicesView : UserControl
         var button = new Button
         {
             Content = label, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Background = clear, BorderThickness = new Thickness(0), Padding = new Thickness(12, 10, 8, 10), CornerRadius = new CornerRadius(6), IsEnabled = canPlay,
+            Background = clear, BorderThickness = new Thickness(0), Padding = new Thickness(12, 10, 8, 10), CornerRadius = new CornerRadius(SonusValues.Corner.Row), IsEnabled = canPlay,
         };
         button.Resources["ButtonBackgroundPointerOver"] = clear; // the whole line lights up instead
         button.Resources["ButtonBackgroundPressed"] = clear;
@@ -174,7 +174,7 @@ public sealed class DevicesView : UserControl
         AutomationProperties.SetName(button, name);
         AutomationProperties.SetHelpText(button, canPlay ? "在这台设备上播放" : "只能遥控，不能播放");
         button.Click += (_, _) => pick();
-        var line = new Grid { CornerRadius = new CornerRadius(6), Background = clear };
+        var line = new Grid { CornerRadius = new CornerRadius(SonusValues.Corner.Row), Background = clear };
         line.ColumnDefinitions.Add(new ColumnDefinition());
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         line.Children.Add(button);
@@ -219,13 +219,7 @@ public sealed class DevicesView : UserControl
     private (Grid Row, Slider Level, DispatcherTimer Send) VolumeSlider(string id, string name, double volume, bool muted, SessionService session)
     {
         var level = new Slider { Minimum = 0, Maximum = 100, StepFrequency = 1, Value = muted ? 0 : volume * 100, IsThumbToolTipEnabled = false, VerticalAlignment = VerticalAlignment.Center };
-        level.Resources["SliderHorizontalHeight"] = 24.0;
-        level.Resources["SliderTrackThemeHeight"] = 3.0;
-        level.Resources["SliderHorizontalThumbWidth"] = 12.0;
-        level.Resources["SliderHorizontalThumbHeight"] = 12.0;
-        level.Resources["SliderInnerThumbWidth"] = 6.0;
-        level.Resources["SliderInnerThumbHeight"] = 6.0;
-        level.Resources["SliderThumbCornerRadius"] = new CornerRadius(6);
+        PlaybackBar.StyleSlimSlider(level, position: false);
         AutomationProperties.SetName(level, $"「{name}」的音量");
         var speaker = Ui.Icon(muted || volume == 0 ? Glyphs.Mute : Glyphs.Volume, 15, Ui.Brush("TextSecondaryBrush"));
         speaker.VerticalAlignment = VerticalAlignment.Center;

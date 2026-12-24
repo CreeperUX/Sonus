@@ -16,6 +16,8 @@ namespace Sonus.Controls;
 public sealed class TrackRow(Track track, int index) : INotifyPropertyChanged
 {
     public Track Track { get; } = track;
+    /// <summary>Its place in the list it was made from: which copy it is of a song that is there twice.</summary>
+    public int Place { get; set; }
     private int _index = index;
     public int Index { get => _index; set { if (_index == value) return; _index = value; Raise(nameof(IndexText)); } }
     public string Title => Track.Title;
@@ -28,14 +30,14 @@ public sealed class TrackRow(Track track, int index) : INotifyPropertyChanged
 
     public string IndexText => Index.ToString(System.Globalization.CultureInfo.InvariantCulture);
     /// <summary>The playing row shows level bars in place of its number (moving while it plays), as foobar2k's.</summary>
-    public UIElement? Indicator => IsCurrent ? new EqBars(IsPlaying) : null;
+    public UIElement? Indicator => IsCurrent ? new EqBars(IsPlaying, colour: "AccentTextOnWindowBrush") : null;
     public Visibility NumberVisibility => IsCurrent ? Visibility.Collapsed : Visibility.Visible;
     public UIElement HeartIcon => new KitIcon(Track.Liked ? Glyphs.HeartFill : Glyphs.Heart, 15);
     public UIElement MoreIcon => new KitIcon(Glyphs.More, 16);
-    public Brush TitleBrush => IsCurrent ? Ui.Brush("AccentTextBrush") : Ui.Brush("TextPrimaryBrush");
-    public Brush IndexBrush => IsCurrent ? Ui.Brush("AccentTextBrush") : Ui.Brush("TextSecondaryBrush");
+    public Brush TitleBrush => IsCurrent ? Ui.Brush("AccentTextOnWindowBrush") : Ui.Brush("TextPrimaryBrush");
+    public Brush IndexBrush => IsCurrent ? Ui.Brush("AccentTextOnWindowBrush") : Ui.Brush("MutedOnWindowBrush");
     public string HeartGlyph => Track.Liked ? Glyphs.HeartFill : Glyphs.Heart;
-    public Brush HeartBrush => Track.Liked ? Ui.Brush("AccentBrush") : Ui.Brush("TextTertiaryBrush");
+    public Brush HeartBrush => Track.Liked ? Ui.Brush("AccentTextOnWindowBrush") : Ui.Brush("QuietOnWindowBrush");
     public string HeartName => (Track.Liked ? "取消喜欢 " : "喜欢 ") + Track.Title;
     public string MoreName => $"{Track.Title} 的更多选项";
 
@@ -72,34 +74,37 @@ public sealed class TrackList : UserControl
     private readonly Func<IReadOnlyList<string>>? _contextIds;
     private readonly bool _showAlbum, _covers;
     private bool _page, _jumped;
+    private IReadOnlyList<string> _ids = []; // the songs it was made from: rows know their places in it
 
     public string ContextKind { get; }
     public string ContextId { get; }
     /// <summary>The playlist the rows belong to (its menu offers "remove from playlist").</summary>
     public string? PlaylistId { get; init; }
-    public event Action<IReadOnlyList<string>, string?>? Reordered;
+    /// <summary>A song was dragged: the songs as they were shown, its place among them, and the place of the song it is before
+    /// now (null: at the end).</summary>
+    public event Action<IReadOnlyList<string>, int, int?>? Reordered;
 
     private const string RowTemplate = """
         <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-          <Grid Height="54" ColumnSpacing="12" Background="Transparent">
+          <Grid Height="{StaticResource SonusSizeSongRow}" ColumnSpacing="12" Background="Transparent">
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="32"/><ColumnDefinition Width="{{CoverWidth}}"/><ColumnDefinition Width="3*"/><ColumnDefinition Width="{{AlbumWidth}}"/>
               <ColumnDefinition Width="32"/><ColumnDefinition Width="48"/><ColumnDefinition Width="32"/>
             </Grid.ColumnDefinitions>
             <Grid>
-              <TextBlock Text="{Binding IndexText}" Visibility="{Binding NumberVisibility}" FontFamily="{StaticResource AppFigureFont}" Foreground="{Binding IndexBrush}" FontSize="13" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+              <TextBlock Text="{Binding IndexText}" Visibility="{Binding NumberVisibility}" FontFamily="{StaticResource AppFigureFont}" Foreground="{Binding IndexBrush}" FontSize="{StaticResource SonusFontSizeFigures}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
               <ContentPresenter Content="{Binding Indicator}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,1,0"/>
             </Grid>
-            <Border Grid.Column="1" Width="40" Height="40" CornerRadius="4" Background="{StaticResource RaisedBrush}" Visibility="{{CoverVisibility}}">
+            <Border Grid.Column="1" Width="{StaticResource SonusSizeSongCover}" Height="{StaticResource SonusSizeSongCover}" CornerRadius="{StaticResource SonusCornerSmallCover}" Background="{ThemeResource SonusRaisedBrush}" Visibility="{{CoverVisibility}}">
               <Image x:Name="Cover" Stretch="UniformToFill"/>
             </Border>
             <StackPanel Grid.Column="2" VerticalAlignment="Center" Spacing="1">
-              <TextBlock Text="{Binding Title}" Foreground="{Binding TitleBrush}" FontSize="14" TextTrimming="CharacterEllipsis"/>
-              <TextBlock Text="{Binding Artist}" Foreground="{StaticResource TextSecondaryBrush}" FontSize="12.5" TextTrimming="CharacterEllipsis"/>
+              <TextBlock Text="{Binding Title}" Foreground="{Binding TitleBrush}" FontSize="{StaticResource SonusFontSizeSongTitle}" TextTrimming="CharacterEllipsis"/>
+              <TextBlock Text="{Binding Artist}" Style="{StaticResource MutedOnPageStyle}"/>
             </StackPanel>
-            <TextBlock Grid.Column="3" Text="{Binding Album}" Foreground="{StaticResource TextSecondaryBrush}" FontSize="13" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            <TextBlock Grid.Column="3" Text="{Binding Album}" Style="{StaticResource MutedOnPageStyle}" VerticalAlignment="Center"/>
             <Button x:Name="LikeButton" Grid.Column="4" Style="{StaticResource IconButtonStyle}" Width="32" Height="32" FontSize="14" Content="{Binding HeartIcon}" Foreground="{Binding HeartBrush}" AutomationProperties.Name="{Binding HeartName}"/>
-            <TextBlock Grid.Column="5" Text="{Binding Duration}" Style="{StaticResource FigureTextStyle}" FontSize="13" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="5" Text="{Binding Duration}" Style="{StaticResource FigureTextStyle}" Foreground="{ThemeResource SonusMutedOnWindowBrush}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
             <Button x:Name="MoreButton" Grid.Column="6" Style="{StaticResource IconButtonStyle}" Width="32" Height="32" Content="{Binding MoreIcon}" AutomationProperties.Name="{Binding MoreName}"/>
           </Grid>
         </DataTemplate>
@@ -109,7 +114,7 @@ public sealed class TrackList : UserControl
         bool reorderable = false, Func<IReadOnlyList<string>>? contextIds = null, string label = "歌曲", bool header = true)
     {
         _music = music; _shell = shell; ContextKind = contextKind; ContextId = contextId; _showAlbum = showAlbum; _covers = covers; _contextIds = contextIds;
-        string xaml = RowTemplate.Replace("{{CoverWidth}}", covers ? "40" : "0").Replace("{{CoverVisibility}}", covers ? "Visible" : "Collapsed").Replace("{{AlbumWidth}}", showAlbum ? "2*" : "0");
+        string xaml = RowTemplate.Replace("{{CoverWidth}}", covers ? $"{SonusValues.Size.SongCover:0}" : "0").Replace("{{CoverVisibility}}", covers ? "Visible" : "Collapsed").Replace("{{AlbumWidth}}", showAlbum ? "2*" : "0");
         _list = new ListView
         {
             ItemsSource = _rows, ItemTemplate = (DataTemplate)XamlReader.Load(xaml), SelectionMode = ListViewSelectionMode.Single,
@@ -145,13 +150,13 @@ public sealed class TrackList : UserControl
     {
         // lined up with the rows: a ListViewItem's content starts 16 px in and ends 12 px before its edge
         var g = new Grid { ColumnSpacing = 12, Padding = new Thickness(16, 0, 12, 8), BorderBrush = Ui.Brush("LineBrush"), BorderThickness = new Thickness(0, 0, 0, 1), Margin = new Thickness(0, 0, 0, 8) };
-        foreach (var w in new[] { new GridLength(32), new GridLength(_covers ? 40 : 0), new GridLength(3, GridUnitType.Star), _showAlbum ? new GridLength(2, GridUnitType.Star) : new GridLength(0), new GridLength(32), new GridLength(48), new GridLength(32) })
+        foreach (var w in new[] { new GridLength(32), new GridLength(_covers ? SonusValues.Size.SongCover : 0), new GridLength(3, GridUnitType.Star), _showAlbum ? new GridLength(2, GridUnitType.Star) : new GridLength(0), new GridLength(32), new GridLength(48), new GridLength(32) })
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = w });
         void Add(FrameworkElement e, int col) { Grid.SetColumn(e, col); g.Children.Add(e); }
-        var hash = Ui.Text("#", "MutedTextStyle"); hash.HorizontalAlignment = HorizontalAlignment.Right; Add(hash, 0);
-        Add(Ui.Text("标题", "MutedTextStyle"), 2);
-        if (_showAlbum) Add(Ui.Text("专辑", "MutedTextStyle"), 3);
-        var clock = Ui.Icon(Glyphs.Clock, 13); clock.HorizontalAlignment = HorizontalAlignment.Right; Ui.Name(clock, "时长"); Add(clock, 5);
+        var hash = Ui.Text("#", "MutedOnPageStyle"); hash.HorizontalAlignment = HorizontalAlignment.Right; Add(hash, 0);
+        Add(Ui.Text("标题", "MutedOnPageStyle"), 2);
+        if (_showAlbum) Add(Ui.Text("专辑", "MutedOnPageStyle"), 3);
+        var clock = Ui.Icon(Glyphs.Clock, 13, Ui.Brush("MutedOnWindowBrush")); clock.HorizontalAlignment = HorizontalAlignment.Right; Ui.Name(clock, "时长"); Add(clock, 5);
         return g;
     }
 
@@ -199,7 +204,7 @@ public sealed class TrackList : UserControl
     }
 
     /// <summary>The row of the song that plays: where the queue is in this context when the song is there (a song can be
-    /// in a playlist twice), else its first row.</summary>
+    /// in a playlist twice), else its first row (shuffled, only the server knows which copy it is).</summary>
     private TrackRow? PlayingRow()
     {
         if (_music.Queue.Current is not { } current) return null;
@@ -230,11 +235,15 @@ public sealed class TrackList : UserControl
     /// removed changes one row, not thousands.</summary>
     public void SetIds(IReadOnlyList<string> ids)
     {
+        _ids = [.. ids];
         var rows = new List<TrackRow>(ids.Count);
-        int i = 0;
+        int i = 0, place = -1;
         foreach (var id in ids)
+        {
+            place++;
             if (_music.Library.Track(id) is { } t)
-                rows.Add(new TrackRow(t, _covers ? ++i : t.Number > 0 && ContextKind == "album" ? t.Number : ++i) { Cover = _covers ? _music.CoverUrl(t.AlbumId, 96) : null });
+                rows.Add(new TrackRow(t, _covers ? ++i : t.Number > 0 && ContextKind == "album" ? t.Number : ++i) { Place = place, Cover = _covers ? _music.CoverUrl(t.AlbumId, 96) : null });
+        }
         if (ContextKind != "album") for (int k = 0; k < rows.Count; k++) rows[k].Index = k + 1;
 
         // the same songs (the same objects: a reloaded library has new ones) at the start and at the end stay
@@ -252,21 +261,21 @@ public sealed class TrackList : UserControl
         {
             for (int k = 0; k < removed; k++) old.RemoveAt(prefix);
             for (int k = 0; k < added; k++) old.Insert(prefix + k, rows[prefix + k]);
-            for (int k = 0; k < old.Count; k++) old[k].Index = rows[k].Index;
+            for (int k = 0; k < old.Count; k++) (old[k].Index, old[k].Place) = (rows[k].Index, rows[k].Place);
         }
         if (_columns is not null) _columns.Visibility = _rows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         SyncState();
         JumpToPlaying(); // the songs may arrive after the page (a playlist read from the server)
     }
 
-    public IReadOnlyList<string> Ids => _rows.Select(r => r.Track.Id).ToList();
     public int Count => _rows.Count;
 
     private void SyncState()
     {
         string? current = _music.Queue.Current;
         bool here = _music.IsContext(ContextKind, ContextId) || ContextKind is "artist-popular" or "search";
-        foreach (var r in _rows) r.SetState(here && r.Track.Id == current, _music.IsActive);
+        var playing = here && current is not null ? PlayingRow() : null; // one row, also of a song that is there twice
+        foreach (var r in _rows) r.SetState(r == playing, _music.IsActive);
     }
 
     private void OnTrackChanged(Track t) { foreach (var r in _rows.Where(r => r.Track.Id == t.Id)) r.RefreshLike(); }
@@ -274,10 +283,10 @@ public sealed class TrackList : UserControl
     private void Wire(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
         if (args.ItemContainer.ContentTemplateRoot is not Grid root) return;
-        if (!args.InRecycleQueue && args.ItemIndex < 14 && DateTime.UtcNow - _shownAt < TimeSpan.FromMilliseconds(600)) Motion.Stagger(args.ItemContainer, args.ItemIndex, rise: 12);
+        if (!args.InRecycleQueue && args.ItemIndex < 14 && DateTime.UtcNow - _shownAt < TimeSpan.FromMilliseconds(600)) Motion.Stagger(args.ItemContainer, args.ItemIndex);
         // covers: downloaded by the app (Covers), set as a row comes into view, cleared when it is recycled
         if (_covers && root.FindName("Cover") is Image cover)
-            Covers.Show(cover, args.InRecycleQueue ? null : (args.Item as TrackRow)?.Cover, 40);
+            Covers.Show(cover, args.InRecycleQueue ? null : (args.Item as TrackRow)?.Cover, (int)SonusValues.Size.SongCover);
         if (args.InRecycleQueue || root.Tag is "wired") return;
         root.Tag = "wired";
         if (root.FindName("LikeButton") is Button like)
@@ -289,70 +298,27 @@ public sealed class TrackList : UserControl
     /// <summary>Plays the list's context from that song.</summary>
     public void PlayFrom(TrackRow r)
     {
-        var ids = _contextIds?.Invoke() ?? Ids;
+        var ids = _contextIds?.Invoke() ?? _ids;
         string kind = ContextKind == "artist-popular" ? "artist" : ContextKind;
-        _music.PlayContext(kind, ContextId, r.Track.Id, ids: ids);
+        _music.PlayContext(kind, ContextId, r.Track.Id, ids: ids, index: r.Place);
     }
 
     private void ShowMenu(TrackRow r, FrameworkElement anchor, Windows.Foundation.Point? at)
     {
-        var flyout = TrackMenu.Build(_music, _shell, [r.Track.Id], PlaylistId);
+        var flyout = new MenuFlyout();
+        Menus.Song(flyout.Items, _music, _shell, r.Track, PlaylistId, r.Place, _ids);
         flyout.ShouldConstrainToRootBounds = Testing.E2EChannel.Enabled || flyout.ShouldConstrainToRootBounds;
         if (at is { } p) flyout.ShowAt(anchor, new Microsoft.UI.Xaml.Controls.Primitives.FlyoutShowOptions { Position = p });
         else flyout.ShowAt(anchor);
     }
 
-    private async void OnDragged(ListViewBase sender, DragItemsCompletedEventArgs args)
+    private void OnDragged(ListViewBase sender, DragItemsCompletedEventArgs args)
     {
-        if (args.DropResult == Windows.ApplicationModel.DataTransfer.DataPackageOperation.None || PlaylistId is null) return;
-        var moved = args.Items.OfType<TrackRow>().Select(r => r.Track.Id).ToList();
-        var order = Ids.ToList();
-        int last = order.IndexOf(moved[^1]);
-        string? before = last + 1 < order.Count ? order[last + 1] : null;
-        for (int k = 0; k < _rows.Count; k++) _rows[k].Index = k + 1;
-        Reordered?.Invoke(moved, before);
-        await Task.CompletedTask;
-    }
-}
-
-/// <summary>The song menu: queue, play next, add to playlist, radio, like, go to artist / album, properties, remove.</summary>
-public static class TrackMenu
-{
-    public static MenuFlyout Build(MusicService music, IShell shell, IReadOnlyList<string> ids, string? playlistId = null)
-    {
-        var menu = new MenuFlyout();
-        var one = ids.Count == 1 ? music.Library.Track(ids[0]) : null;
-        menu.Items.Add(Ui.Item("加入播放队列", Glyphs.Queue, () => { music.QueueAdd(ids); shell.ShowToast(new(ids.Count > 1 ? $"已将 {ids.Count} 首加入播放队列" : "已加入播放队列")); }));
-        menu.Items.Add(Ui.Item("下一首播放", Glyphs.Next, () => { music.QueueAdd(ids, next: true); shell.ShowToast(new("将在下一首播放")); }));
-        var add = new MenuFlyoutSubItem { Text = "加入歌单", Icon = KitIcon.Element(Glyphs.Add) };
-        add.Items.Add(Ui.Item("新建歌单", Glyphs.Add, () => _ = shell.Run(async () =>
-        {
-            var p = await music.CreatePlaylistAsync($"我的歌单 #{music.Playlists.Count(x => x.Kind == PlaylistKind.User) + 1}", ids);
-            shell.ShowToast(new($"已创建“{p.Name}”", ActionLabel: "查看", Action: () => shell.Navigate($"playlist:{p.Id}")));
-        })));
-        var own = music.Playlists.Where(p => p.Kind == PlaylistKind.User).ToList();
-        if (own.Count > 0) add.Items.Add(new MenuFlyoutSeparator());
-        foreach (var p in own)
-            add.Items.Add(Ui.Item(p.Name, Glyphs.Playlist, () => _ = shell.Run(async () => { await music.AddToPlaylistAsync(p.Id, ids); shell.ShowToast(new($"已将 {ids.Count} 首加入“{p.Name}”")); })));
-        menu.Items.Add(add);
-        if (playlistId is not null && music.Playlist(playlistId) is { Kind: PlaylistKind.User or PlaylistKind.Liked } pl)
-            menu.Items.Add(Ui.Item(pl.Kind == PlaylistKind.Liked ? "从我喜欢的音乐中移除" : "从歌单中移除", Glyphs.Delete, () => _ = shell.Run(async () =>
-            {
-                var before = pl.Entries.ToList();
-                await music.RemoveFromPlaylistAsync(pl.Id, ids);
-                shell.ShowToast(new($"已移除 {ids.Count} 首", ActionLabel: pl.Kind == PlaylistKind.User ? "撤销" : null,
-                    Action: pl.Kind == PlaylistKind.User ? () => _ = shell.Run(() => music.ReorderPlaylistAsync(pl.Id, before)) : null));
-            })));
-        if (one is not null)
-        {
-            menu.Items.Add(Ui.Item("开始电台", Glyphs.Radio, () => _ = shell.Run(async () => { if (!await music.StartRadioAsync(one.Id)) shell.ShowToast(new("没有找到相似的歌曲。")); })));
-            menu.Items.Add(Ui.Item(one.Liked ? "取消喜欢" : "喜欢", one.Liked ? Glyphs.HeartFill : Glyphs.Heart, () => _ = shell.Run(() => music.SetLikedAsync(one.Id, !one.Liked))));
-            menu.Items.Add(new MenuFlyoutSeparator());
-            menu.Items.Add(Ui.Item("查看艺人", Glyphs.Artist, () => shell.Navigate($"artist:{one.ArtistId}")));
-            menu.Items.Add(Ui.Item("查看专辑", Glyphs.Album, () => shell.Navigate($"album:{one.AlbumId}")));
-            menu.Items.Add(new MenuFlyoutSeparator());
-            menu.Items.Add(Ui.Item("属性", Glyphs.Info, () => shell.ShowProperties(one)));
-        }
-        return menu;
+        if (args.DropResult == Windows.ApplicationModel.DataTransfer.DataPackageOperation.None || PlaylistId is null || args.Items.FirstOrDefault() is not TrackRow moved) return;
+        if (PlaylistPlaces.Dropped([.. _rows.Select(r => r.Place)], _rows.IndexOf(moved)) is not { } to) return;
+        var was = _ids;
+        for (int k = 0; k < _rows.Count; k++) (_rows[k].Index, _rows[k].Place) = (k + 1, k);
+        _ids = _rows.Select(r => r.Track.Id).ToList();
+        Reordered?.Invoke(was, to.From, to.Before);
     }
 }

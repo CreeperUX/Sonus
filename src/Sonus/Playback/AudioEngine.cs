@@ -97,6 +97,9 @@ public sealed class AudioEngine : IDisposable
     /// <summary>The last loaded song ended and nothing followed.</summary>
     public event Action? Ended;
     public event Action? NextRequested, PreviousRequested;
+    /// <summary>From the system's media controls (<see cref="IAudioBackend.PlayRequested"/>).</summary>
+    public event Action? PlayRequested, PauseRequested;
+    public event Action<double>? SeekRequested;
     /// <summary>Raised when a pinned output device became unavailable and playback fell back to the default device.</summary>
     public event Action<string?>? OutputDeviceFallback;
 
@@ -125,6 +128,9 @@ public sealed class AudioEngine : IDisposable
         b.Ended += () => { if (ReferenceEquals(_backend, b)) Ended?.Invoke(); };
         b.NextRequested += () => { if (ReferenceEquals(_backend, b)) NextRequested?.Invoke(); };
         b.PreviousRequested += () => { if (ReferenceEquals(_backend, b)) PreviousRequested?.Invoke(); };
+        b.PlayRequested += () => { if (ReferenceEquals(_backend, b)) PlayRequested?.Invoke(); };
+        b.PauseRequested += () => { if (ReferenceEquals(_backend, b)) PauseRequested?.Invoke(); };
+        b.SeekRequested += to => { if (ReferenceEquals(_backend, b)) SeekRequested?.Invoke(to); };
         b.OutputDeviceFallback += dev => { if (ReferenceEquals(_backend, b)) { UsingFallbackOutputDevice = dev is null && !string.IsNullOrEmpty(_outputDeviceId); OutputDeviceFallback?.Invoke(dev); } };
         return b;
     }
@@ -135,6 +141,8 @@ public sealed class AudioEngine : IDisposable
     public void Pause() => _backend.Pause();
     public void Stop() => _backend.Stop();
     public void Seek(double seconds) => _backend.Seek(seconds);
+    /// <summary>See <see cref="IAudioBackend.ShowRemote"/>.</summary>
+    public void ShowRemote(EngineItem? item, bool playing, double position) => _backend.ShowRemote(item, playing, position);
 
     // ---------------------------------------------------------------- output devices
     public static async Task<List<OutputDevice>> OutputDevicesAsync()

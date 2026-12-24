@@ -41,12 +41,12 @@ public class ConnectSessionTests
         }
 
         /// <summary>A device of the demo user, connected.</summary>
-        public async Task<SessionClient> DeviceAsync(string id, string name, bool canPlay = true, Func<SessionResume?>? resume = null)
+        public async Task<SessionClient> DeviceAsync(string id, string name, bool canPlay = true, Func<SessionResume?>? resume = null, SessionTransport? transport = null)
         {
             var client = new SubsonicClient(await SubsonicClient.SignInAsync(Url, "demo", "demo", $"Sonus (tests {name})"), $"Sonus (tests {name})");
             await client.ConnectAsync();
             Assert.True(SessionClient.Supported(client), "the demo server offers version 2");
-            var device = new SessionClient(client, id, name, "desktop", canPlay, "Sonus tests") { Resume = resume };
+            var device = new SessionClient(client, id, name, "desktop", canPlay, "Sonus tests", transport) { Resume = resume };
             device.Start();
             _devices.Add(device);
             await Until(() => device.IsConnected, $"{name} connected");
@@ -61,12 +61,67 @@ public class ConnectSessionTests
             Assert.Contains("\"dropped\":true", r);
         }
 
+        /// <summary>The plays the server counted.</summary>
+        public async Task<List<string>> PlaysAsync()
+        {
+            using var http = new HttpClient();
+            using var log = System.Text.Json.JsonDocument.Parse(await http.GetStringAsync($"{Url}/__test/log"));
+            return log.RootElement.GetProperty("plays").EnumerateArray().Select(p => p.GetProperty("trackId").GetString()!).ToList();
+        }
+
         public async ValueTask DisposeAsync()
         {
             foreach (var d in _devices) await d.DisposeAsync();
             try { _node.Kill(); } catch (InvalidOperationException) { }
             _node.Dispose();
         }
+    }
+
+    /// <summary>A way to the server that can go silent: nothing comes through any more, and neither end hears of it.</summary>
+    private sealed class Way : IDisposable
+    {
+        private readonly TcpListener _here = new(IPAddress.Loopback, 0);
+        private readonly List<TcpClient> _ends = [];
+        private volatile int _silent;
+        private int _count;
+
+        public Way(int to)
+        {
+            _here.Start();
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        var near = await _here.AcceptTcpClientAsync();
+                        var far = new TcpClient();
+                        lock (_ends) _ends.AddRange([near, far]);
+                        await far.ConnectAsync(IPAddress.Loopback, to);
+                        int number = ++_count;
+                        _ = Carry(near, far, number); _ = Carry(far, near, number);
+                    }
+                }
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException or InvalidOperationException) { }
+            });
+        }
+
+        public int Port => ((IPEndPoint)_here.LocalEndpoint).Port;
+        /// <summary>The connections there are now say nothing more; those made after this work.</summary>
+        public void GoSilent() => _silent = _count;
+
+        private async Task Carry(TcpClient from, TcpClient to, int number)
+        {
+            var buffer = new byte[4096];
+            try
+            {
+                while (await from.GetStream().ReadAsync(buffer) is > 0 and var n)
+                    if (number > _silent) await to.GetStream().WriteAsync(buffer.AsMemory(0, n));
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException) { }
+        }
+
+        public void Dispose() { _here.Stop(); lock (_ends) _ends.ForEach(e => e.Dispose()); }
     }
 
     private static async Task Until(Func<bool> ok, string what, int ms = 8000)
@@ -102,6 +157,75 @@ public class ConnectSessionTests
         // the position moves on while it plays, on the server's clock
         await Task.Delay(400);
         Assert.InRange(phone.Session.PositionAt(phone.ServerNow), 300, 3000);
+    }
+
+    [Fact]
+    public async Task ThePickedCopyPlaysAndTheServerArrangesAndCounts()
+    {
+        await using var demo = await Demo.StartAsync();
+        var pc = await demo.DeviceAsync("tests-pc-0009", "书房电脑");
+        Assert.All(new[] { "arrange", "startIndex", "counts" }, what => Assert.True(pc.ServerCan(what), what));
+        Assert.False(pc.ServerCan("nonsense"));
+        await pc.CommandAsync("playContext", new { context = Album, ids = new[] { "t21", "t22", "t21", "t23" }, startId = "t21", startIndex = 2 });
+        await Until(() => pc.Session.Current?.Key == "c2:t21", "the second copy");
+        Assert.Equal("t23", pc.Session.Next);
+        long play = pc.Session.Play;
+        Assert.True(play > 0);
+        // half of it was heard: the server writes the play, once, whatever is said after
+        long half = pc.Session.DurationMs / 2 + 1000;
+        Assert.True((await pc.ReportAsync("playing", "c2:t21", 5000, pc.Session.Rev, heard: new(play, "t21", 5000, "run"))).Ok);
+        Assert.Empty(await demo.PlaysAsync());
+        Assert.True((await pc.HeardAsync(new(play, "t21", half, "run"))).Ok);
+        Assert.True((await pc.ReportAsync("ended", "c2:t21", half * 2, pc.Session.Rev, heard: new(play, "t21", half * 2, "run"))).Ok);
+        Assert.Equal(["t21"], await demo.PlaysAsync());
+        await Until(() => pc.Session.Current?.TrackId == "t23", "the next song");
+        Assert.Equal(play + 1, pc.Session.Play);
+        // albums stay together without an order from here, also from a shuffled context
+        await pc.CommandAsync("mode", new { mode = "shuffleTracks" });
+        Assert.True((await pc.CommandAsync("mode", new { mode = "shuffleAlbums" })).Ok);
+        await Until(() => pc.Session.Mode == "shuffleAlbums", "the mode");
+        Assert.Equal(["t21", "t22", "t21", "t23"], pc.Queue.Order); // one album: as the list has it
+    }
+
+    [Fact]
+    public async Task WhatWasHeardIsSaidBeforeTheGoodbye()
+    {
+        await using var demo = await Demo.StartAsync();
+        var pc = await demo.DeviceAsync("tests-pc-0011", "书房电脑");
+        await pc.CommandAsync("playContext", new { context = Album, ids = Songs, startId = "t20" });
+        await Until(() => pc.IsActive, "active");
+        long play = pc.Session.Play;
+        await pc.CommandAsync("next");
+        // the app closes: two plays it has not told, not waited for, and the goodbye right behind them
+        _ = pc.HeardAsync(new(play, "t20", 300_000, "run"));
+        _ = pc.HeardAsync(new(play + 1, "t21", 300_000, "run"));
+        await pc.DisposeAsync();
+        for (int i = 0; i < 40 && (await demo.PlaysAsync()).Count < 2; i++) await Task.Delay(50);
+        Assert.Equal(["t20", "t21"], await demo.PlaysAsync());
+    }
+
+    [Fact]
+    public async Task ADeviceThatWentOnByItselfWhileAwayGoesThroughTheEndsOneByOne()
+    {
+        await using var demo = await Demo.StartAsync();
+        var pc = await demo.DeviceAsync("tests-pc-0010", "书房电脑");
+        // it finished t20 and plays t21 when it is back: it names the entry the session still has, at its end
+        pc.Resume = () => new SessionResume(pc.Session.Rev, true, pc.Session.DurationMs, "c0:t20");
+        await pc.CommandAsync("playContext", new { context = Album, ids = Songs, startId = "t20" });
+        await Until(() => pc.IsActive, "active");
+        long play = pc.Session.Play;
+        var follow = new SessionFollow();
+        Assert.Equal(FollowStep.Load, follow.Follow(pc.Session.Current!, play));
+        await demo.DropAsync(pc, holdMs: GraceMs + 1000);
+        follow.WentOn("t21");
+        await Until(() => !pc.IsConnected, "gone");
+        await Until(() => pc.IsConnected, "pc back", 15_000);
+        Assert.True(pc.IsActive); // the resume was taken
+        Assert.Equal(FollowStep.Wait, follow.Follow(pc.Session.Current!, pc.Session.Play));
+        Assert.True((await pc.ReportAsync("ended", follow.Key!, pc.Session.DurationMs, pc.Session.Rev)).Ok);
+        await Until(() => pc.Session.Current?.TrackId == "t21", "the session follows");
+        Assert.Equal(FollowStep.There, follow.Follow(pc.Session.Current!, pc.Session.Play));
+        Assert.True(pc.Session.Playing);
     }
 
     [Fact]
@@ -223,6 +347,26 @@ public class ConnectSessionTests
         Assert.Null(phone.Session.ActiveDevice);
         Assert.Equal("t23", phone.Session.Current?.TrackId);
         Assert.Equal("笔记本", phone.Session.LastDevice?.Name);
+    }
+
+    [Fact]
+    public async Task AConnectionThatDoesNotAnswerIsMadeAnew()
+    {
+        await using var demo = await Demo.StartAsync();
+        using var way = new Way(new Uri(demo.Url).Port);
+        var open = new SessionTransport().OpenAsync; // a real socket
+        int opened = 0;
+        var pc = await demo.DeviceAsync("tests-pc-0010", "书房电脑", transport: new()
+        {
+            ReplyTimeout = TimeSpan.FromMilliseconds(600),
+            OpenAsync = (address, stop) => { opened++; return open(new UriBuilder(address) { Port = way.Port }.Uri, stop); },
+        });
+        Assert.True((await pc.CommandAsync("playContext", new { context = Album, ids = Songs })).Ok);
+        way.GoSilent();
+        Assert.Equal("timeout", (await pc.CommandAsync("pause")).Code);
+        await Until(() => opened == 2 && pc.IsConnected, "connected anew", 4000);
+        Assert.True((await pc.CommandAsync("pause")).Ok);
+        Assert.False(pc.Session.Playing);
     }
 
     [Fact]

@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Sonus.Core;
 using Windows.UI;
 
 namespace Sonus.Controls;
@@ -27,25 +28,26 @@ public static class Glyphs
 /// <summary>Small factories so views read as layout, not property plumbing.</summary>
 public static class Ui
 {
-    public static Brush Brush(string key) => (Brush)Application.Current.Resources[key];
-    public static Color ColorOf(string key) => (Color)Application.Current.Resources[key];
+    /// <summary>A colour of the theme that is on, as a brush that changes with the theme (<see cref="Brushes"/>).</summary>
+    public static Brush Brush(string key) => Brushes.Of(key);
     public static Style Style(string key) => (Style)Application.Current.Resources[key];
-    public static SolidColorBrush Solid(Color c) => new(c);
-    public static Color Rgb(byte r, byte g, byte b, byte a = 255) => Color.FromArgb(a, r, g, b);
+    public static Color ToColor(Rgb c) => Color.FromArgb(255, c.R, c.G, c.B);
+    public static Rgb ToRgb(Color c) => new(c.R, c.G, c.B);
 
     /// <summary>A control's own brush for lightweight-styling <paramref name="keys"/> (hover, pressed colours) that follow
     /// some state, starting as the colour of the app brush <paramref name="like"/>. A visual state looks its resource up
     /// when it is entered, so a new Resources[key] does not show while the pointer rests on the control (the pill clicked
-    /// to reconnect would stay red under it); recolouring this brush shows at once.</summary>
+    /// to reconnect would stay red under it); recolouring this brush shows at once. Whoever keeps it recolours it when the
+    /// theme changes, too (<see cref="Brushes.Changed"/>).</summary>
     public static SolidColorBrush OwnBrush(FrameworkElement e, string like, params string[] keys)
     {
-        var b = new SolidColorBrush(((SolidColorBrush)Brush(like)).Color);
+        var b = new SolidColorBrush(Brushes.Of(like).Color);
         foreach (var k in keys) e.Resources[k] = b;
         return b;
     }
 
     /// <summary>Recolours a brush from <see cref="OwnBrush"/> to the colour of the app brush <paramref name="like"/>.</summary>
-    public static void Recolor(SolidColorBrush own, string like) => own.Color = ((SolidColorBrush)Brush(like)).Color;
+    public static void Recolor(SolidColorBrush own, string like) => own.Color = Brushes.Of(like).Color;
 
     /// <summary>An icon (the kit's, KitIcon) in a colour of its own.</summary>
     public static KitIcon Icon(string glyph, double size = 16, Brush? foreground = null) => new(glyph, size) { Foreground = foreground ?? Brush("TextSecondaryBrush") };
@@ -96,7 +98,24 @@ public static class Ui
         return b;
     }
 
-    /// <summary>Checked shows as an amber glyph, not a filled button (lightweight styling of the toggle's template).</summary>
+    /// <summary>A pill-shaped button on a raised plate. <paramref name="onCard"/>: on a card, which has that colour itself: a
+    /// lighter (in the light theme, darker) plate and a line round it.</summary>
+    public static Button PillButton(object content, string? name = null, bool onCard = false)
+    {
+        var b = new Button { Content = content, Style = Style("PillButtonStyle") };
+        string under = onCard ? "SurfaceHoverBrush" : "RaisedHiBrush";
+        foreach (var key in new[] { "ButtonBackgroundPointerOver", "ButtonBackgroundPressed" }) b.Resources[key] = Brush(under);
+        if (onCard)
+        {
+            b.Background = Brush("RaisedHiBrush"); b.BorderBrush = Brush("LineBrush"); b.BorderThickness = new Thickness(1);
+            foreach (var key in new[] { "ButtonBorderBrushPointerOver", "ButtonBorderBrushPressed" }) b.Resources[key] = Brush("LineBrush");
+        }
+        if (name is not null) AutomationProperties.SetName(b, name);
+        return b;
+    }
+
+    /// <summary>Checked shows as an amber glyph, not a filled button (lightweight styling of the toggle's template); the icon
+    /// toggles are all on the top bar and the playback bar.</summary>
     public static void QuietChecked(ToggleButton b, Brush? background = null, Brush? foreground = null)
     {
         var clear = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
@@ -107,7 +126,7 @@ public static class Ui
         b.Resources["ToggleButtonBorderBrushCheckedPointerOver"] = clear;
         b.Resources["ToggleButtonBorderBrushCheckedPressed"] = clear;
         foreach (var k in new[] { "ToggleButtonForegroundChecked", "ToggleButtonForegroundCheckedPointerOver", "ToggleButtonForegroundCheckedPressed" })
-            b.Resources[k] = foreground ?? Brush("AccentTextBrush");
+            b.Resources[k] = foreground ?? Brush("AccentTextOnWindowBrush");
     }
 
     /// <param name="dot">Marks "on" with a dot under the icon as well as the amber (foobar2k's media toggles).</param>
@@ -117,7 +136,7 @@ public static class Ui
         var b = new ToggleButton { Style = Style("IconToggleStyle"), Width = size, Height = size, CornerRadius = new CornerRadius(size / 2), FontSize = glyphSize, Padding = new Thickness(0) };
         if (dot)
         {
-            var mark = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 4, Height = 4, Fill = Brush("AccentBrush"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, -1), Opacity = 0 };
+            var mark = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 4, Height = 4, Fill = Brush("AccentMarkBrush"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, -1), Opacity = 0 };
             Motion.OpacityFade(mark);
             b.Content = new Grid { Width = size, Height = size, Children = { icon, mark } };
             b.RegisterPropertyChangedCallback(ToggleButton.IsCheckedProperty, (_, _) => mark.Opacity = b.IsChecked == true ? 1 : 0);
@@ -162,48 +181,30 @@ public static class Ui
         return p;
     }
 
-    /// <summary>A quiet text link (artist and album names).</summary>
-    public static HyperlinkButton Link(string text, Action click, double size = 13, Brush? foreground = null, bool bold = false)
+    /// <summary>Which way a link's room to click reaches past its text: both, or away from another link right below or above it.</summary>
+    public enum Reach { Both, Up, Down }
+
+    /// <summary>A quiet text link (artist and album names). It takes the room of its text, but can be clicked over the least
+    /// size a target has (28 × 28): past its text above and below, and after a short name.</summary>
+    public static HyperlinkButton Link(string text, Action click, double size = SonusValues.FontSize.Secondary, Brush? foreground = null, bool bold = false, Reach reach = Reach.Both)
     {
         var l = new HyperlinkButton
         {
             Content = new TextBlock { Text = text, TextTrimming = TextTrimming.CharacterEllipsis, FontSize = size, FontWeight = bold ? Microsoft.UI.Text.FontWeights.Bold : Microsoft.UI.Text.FontWeights.Normal },
-            Padding = new Thickness(0), Foreground = foreground ?? Brush("TextSecondaryBrush"), MinHeight = 0,
+            Foreground = foreground ?? Brush("TextSecondaryBrush"), MinHeight = 0,
         };
+        double more = Math.Max(0, SonusValues.Size.MinTarget - Math.Floor(size * 1.3)); // (a line of text is at least 1.3 × its size high)
+        var (up, down) = reach switch { Reach.Up => (more, 0.0), Reach.Down => (0.0, more), _ => (Math.Ceiling(more / 2), Math.Ceiling(more / 2)) };
+        void Extend(double after) { l.Padding = new Thickness(0, up, after, down); l.Margin = new Thickness(0, -up, -after, -down); }
+        Extend(0);
+        // (the text's width is known once it is laid out, and changes with the song in the playback bar)
+        ((TextBlock)l.Content).SizeChanged += (_, e) => Extend(e.NewSize.Width > 0 ? Math.Ceiling(Math.Max(0, SonusValues.Size.MinTarget - e.NewSize.Width)) : 0);
+        // it lights up as text, without a plate
+        foreach (var key in new[] { "HyperlinkButtonBackgroundPointerOver", "HyperlinkButtonBackgroundPressed" }) l.Resources[key] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
         AutomationProperties.SetName(l, text);
         l.Click += (_, _) => click();
         return l;
     }
-
-    /// <summary>A darker shade of a colour (−1 black … 0 the colour).</summary>
-    public static Color Shade(Color c, double amount)
-    {
-        double f = 1 + amount;
-        return Color.FromArgb(c.A, (byte)Math.Clamp(c.R * f, 0, 255), (byte)Math.Clamp(c.G * f, 0, 255), (byte)Math.Clamp(c.B * f, 0, 255));
-    }
-
-    /// <summary><paramref name="a"/> mixed into <paramref name="b"/>: <paramref name="amount"/> of a (CSS color-mix).</summary>
-    public static Color Mix(Color a, Color b, double amount) => Rgb(
-        (byte)Math.Round(a.R * amount + b.R * (1 - amount)), (byte)Math.Round(a.G * amount + b.G * (1 - amount)), (byte)Math.Round(a.B * amount + b.B * (1 - amount)));
-
-    /// <summary>The page's tint, as foobar2k's: the colour mixed into the panel (66 %) at the top, a deeper shade of it in
-    /// the middle, the panel by the bottom of the tint layer.</summary>
-    public static Brush Tint(Color c)
-    {
-        var panel = ColorOf("PanelColor");
-        return new LinearGradientBrush
-        {
-            StartPoint = new Windows.Foundation.Point(0, 0), EndPoint = new Windows.Foundation.Point(0, 1),
-            GradientStops =
-            {
-                new GradientStop { Color = Mix(c, panel, 0.66), Offset = 0 },
-                new GradientStop { Color = Mix(Shade(c, -0.5), panel, 0.46), Offset = 0.55 },
-                new GradientStop { Color = panel, Offset = 1 },
-            },
-        };
-    }
-
-    public static readonly Color NeutralTint = Rgb(0x3a, 0x41, 0x48);
 
     public static void Name(FrameworkElement e, string name) => AutomationProperties.SetName(e, name);
 
@@ -251,6 +252,31 @@ public static class Ui
         return null;
     }
 
+    /// <summary>Tells when the person scrolls (the wheel, touch, the keys, the scroll bar), not when the app does.</summary>
+    public static void OnScrolledByHand(ScrollViewer scroller, Action scrolled)
+    {
+        bool bar = false; // the scroll bar is held
+        scroller.AddHandler(UIElement.PointerWheelChangedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) => scrolled()), true);
+        // touch, a pen or a touchpad moves the content itself. ChangeView does not raise this, animated or not (WinUI's own
+        // ScrollViewerIntegrationTests::ValidateDMStartedAndCompletedEvents holds it to that), nor do the wheel and the keys.
+        scroller.DirectManipulationStarted += (_, _) => scrolled();
+        scroller.AddHandler(UIElement.KeyDownEvent, new Microsoft.UI.Xaml.Input.KeyEventHandler((_, e) =>
+        {
+            if (e.Key is Windows.System.VirtualKey.Up or Windows.System.VirtualKey.Down or Windows.System.VirtualKey.PageUp or Windows.System.VirtualKey.PageDown
+                or Windows.System.VirtualKey.Home or Windows.System.VirtualKey.End or Windows.System.VirtualKey.Tab) scrolled();
+        }), true);
+        scroller.AddHandler(UIElement.PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, e) =>
+        {
+            bar = false;
+            for (var at = e.OriginalSource as DependencyObject; at is not null && at != scroller && !bar; at = VisualTreeHelper.GetParent(at)) bar = at is ScrollBar;
+            if (bar) scrolled();
+        }), true);
+        void Released(object s, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e) => bar = false;
+        scroller.AddHandler(UIElement.PointerReleasedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler(Released), true);
+        scroller.AddHandler(UIElement.PointerCaptureLostEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler(Released), true);
+        scroller.ViewChanged += (_, _) => { if (bar) scrolled(); };
+    }
+
     /// <summary>A flyout menu item.</summary>
     public static MenuFlyoutItem Item(string text, string glyph, Action click, bool enabled = true)
     {
@@ -259,20 +285,32 @@ public static class Ui
         return i;
     }
 
-    /// <summary>Applies Sonus's cool dark palette to a ContentDialog (WinUI's default template resolves warm-grey brushes
-    /// from its merged ThemeDictionaries unless overridden on the dialog itself).</summary>
+    /// <summary>A menu that is put together each time it opens: a list has hundreds of rows, and what a menu offers changes.</summary>
+    public static MenuFlyout LazyMenu(Action<IList<MenuFlyoutItemBase>> fill)
+    {
+        var menu = new MenuFlyout();
+        menu.Items.Add(new MenuFlyoutSeparator()); // (an empty one would not open)
+        menu.Opening += (_, _) => { menu.Items.Clear(); fill(menu.Items); };
+        return menu;
+    }
+
+    /// <summary>Gives a ContentDialog the app's colours, and the window's theme for as long as it is open: it is not inside the
+    /// window's content, so it would have Windows' theme when another is chosen.</summary>
     public static ContentDialog ThemeDialog(ContentDialog d)
     {
-        var top = Brush("ToastBrush");       // #1B2227: content area
-        var footer = Brush("PanelBrush");    // #151B1F: command bar
-        var line = Brush("LineBrush");
-        d.Background = footer;
-        d.BorderBrush = line;
-        d.Resources["ContentDialogBackground"] = footer;
-        d.Resources["ContentDialogTopOverlay"] = top;
-        d.Resources["ContentDialogBorderBrush"] = line;
-        d.Resources["ContentDialogSeparatorBorderBrush"] = line;
-        d.Resources["ContentDialogSmokeFill"] = new SolidColorBrush(Rgb(3, 5, 6, 140));
+        if (d.XamlRoot?.Content is FrameworkElement root)
+        {
+            void Follow(FrameworkElement? sender = null, object? args = null) => d.RequestedTheme = root.ActualTheme;
+            Follow();
+            d.Opened += (_, _) => { root.ActualThemeChanged += Follow; Follow(); };
+            d.Closed += (_, _) => root.ActualThemeChanged -= Follow;
+        }
+        d.Background = Brush("PanelBrush"); // the buttons' row
+        d.BorderBrush = Brush("LineBrush");
+        d.Resources["ContentDialogBackground"] = Brush("PanelBrush");
+        d.Resources["ContentDialogTopOverlay"] = Brush("ToastBrush"); // what it says
+        d.Resources["ContentDialogBorderBrush"] = Brush("LineBrush");
+        d.Resources["ContentDialogSeparatorBorderBrush"] = Brush("LineBrush");
         return d;
     }
 }
@@ -284,7 +322,7 @@ public sealed class Artwork : Grid
     private readonly KitIcon _placeholder;
     private string? _url;
 
-    public Artwork(double size, bool circle = false, string glyph = Glyphs.Music, double radius = 6)
+    public Artwork(double size, bool circle = false, string glyph = Glyphs.Music, double radius = SonusValues.Corner.SmallCover)
     {
         Width = size; Height = size;
         CornerRadius = new CornerRadius(circle ? size / 2 : radius);
@@ -344,19 +382,22 @@ public sealed class Artwork : Grid
     }
 }
 
-/// <summary>A colour from an image (the average of a small copy), for page tints. Cached per URL.</summary>
+/// <summary>A colour from an image (the average of a small copy), for page tints (rule V2). Cached per URL.</summary>
 public static class ArtworkColor
 {
-    private static readonly Dictionary<string, Task<Color?>> Cache = [];
+    private static readonly Dictionary<string, Task<Rgb?>> Cache = [];
 
-    public static Task<Color?> GetAsync(string? url)
+    /// <summary>How the brightness of a cover's colour is reckoned.</summary>
+    public static readonly Brightness Brightness = new(SonusValues.Tint.LuminanceRed, SonusValues.Tint.LuminanceGreen, SonusValues.Tint.LuminanceBlue);
+
+    public static Task<Rgb?> GetAsync(string? url)
     {
-        if (url is null) return Task.FromResult<Color?>(null);
+        if (url is null) return Task.FromResult<Rgb?>(null);
         if (!Cache.TryGetValue(url, out var task)) Cache[url] = task = Sample(url);
         return task;
     }
 
-    private static async Task<Color?> Sample(string url)
+    private static async Task<Rgb?> Sample(string url)
     {
         try
         {
@@ -365,16 +406,10 @@ public static class ArtworkColor
             await stream.WriteAsync(System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.AsBuffer(bytes));
             stream.Seek(0);
             var decoder = await Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(stream);
-            var transform = new Windows.Graphics.Imaging.BitmapTransform { ScaledWidth = 12, ScaledHeight = 12 };
+            var transform = new Windows.Graphics.Imaging.BitmapTransform { ScaledWidth = SonusValues.Tint.Sample, ScaledHeight = SonusValues.Tint.Sample };
             var data = await decoder.GetPixelDataAsync(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8, Windows.Graphics.Imaging.BitmapAlphaMode.Ignore, transform,
                 Windows.Graphics.Imaging.ExifOrientationMode.IgnoreExifOrientation, Windows.Graphics.Imaging.ColorManagementMode.DoNotColorManage);
-            var px = data.DetachPixelData();
-            long r = 0, g = 0, b = 0; int n = px.Length / 4;
-            for (int i = 0; i < px.Length; i += 4) { b += px[i]; g += px[i + 1]; r += px[i + 2]; }
-            var c = Ui.Rgb((byte)(r / n), (byte)(g / n), (byte)(b / n));
-            // keep text readable on it: not too bright, not grey-black
-            double lum = 0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B;
-            return lum > 120 ? Ui.Shade(c, -(1 - 120 / lum)) : c;
+            return CoverTint.From(data.DetachPixelData(), Brightness, SonusValues.Tint.MaxLuminance);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Runtime.InteropServices.COMException or ArgumentException)
         {

@@ -11,12 +11,14 @@
 // server (the default) every check is as it always was; against another one the same behaviour is checked with what
 // that server has, and a check the server's library cannot give is reported as skipped, with the reason.
 // Usage: node tools/e2e/acceptance.mjs [--arch=x64|ARM64] [--no-build] [--only=signin,pages,playback,playlists,search,devices,connect,layout,offline,smtc,restart,updates,former,browser] [--exe=<path>]
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync, readFileSync, readdirSync, copyFileSync, existsSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { build, TestApp, instances, sleep, work, exeFor, credentialKept, forgetCredential, mediaSessions, formerCredentialKept, forgetFormerCredential, writeFormerCredential, writeCredential, testCredential, formerCredential } from './e2e.mjs';
 import { startTarget } from './target.mjs';
 import { startFakeGitHub } from './fake-github.mjs';
+import { load } from '../values/values.mjs';
 
 const args = process.argv.slice(2);
 const only = args.find(a => a.startsWith('--only='))?.slice(7).split(',');
@@ -145,6 +147,14 @@ const names = async () => app.names();
 const hasName = async n => (await names()).some(x => x.startsWith(`${n} [`));
 const shot = async name => app.shot(`acc-${name}`);
 const audit = async () => (await app.send('audit')).split('\u001e').filter(Boolean);
+// the colour an icon is drawn in, and the shared one it is to have in the theme that is on (docs/experience/values.json)
+const values = load().color;
+const iconIs = async (icon, value) => {
+  const is = (await app.send(`iconcolor ${icon}`)).toUpperCase(), want = `#FF${values[value][(await state()).light ? 'light' : 'dark'].color.slice(1)}`;
+  assert(is === want, `“${icon}”的图标是 ${is}，不是 ${value} ${want}`);
+};
+/** The texts, icons and level bars with too little contrast (4.5; large text and icons 3), measured on what the window drew. */
+const pale = async (least = 20) => { const [n, ...found] = (await app.send('contrast', 30000)).split('\u001e'); assert(Number(n) >= least, `只量到 ${n} 处`); return found; };
 
 try {
   // ---------------------------------------------------------------- 1. first start and sign-in
@@ -193,15 +203,13 @@ try {
     await check('首页：问候、快捷入口、各个卡片架', async () => {
       await sleep(1500);
       const t = await app.texts();
-      for (const x of ['最近播放', '你的歌单', '你常听的艺人', '高解析度收藏', '最近添加到媒体库']) assert(t.includes(x), `缺少 ${x}`);
+      for (const x of ['最近播放', '你的歌单', '你常听的艺人', '高解析度收藏', '最近添加']) assert(t.includes(x), `缺少 ${x}`);
       assert(await hasName('快捷入口'), '没有快捷入口');
       await shot('home');
     });
-    await check('刚启动时图标就是该有的颜色：播放键是深色，其他按钮是灰色', async () => {
-      const color = async name => (await app.send(`iconcolor ${name}`)).toUpperCase();
-      assert((await color('播放')) === '#FF111416', `播放键图标是 ${await color('播放')}`);
-      for (const name of ['上一首', '下一首', '随机播放', '循环播放', '设置'])
-        assert((await color(name)) === '#FFA9B0B3', `${name} 图标是 ${await color(name)}`);
+    await check('刚启动时图标就是该有的颜色：播放键的图标和其他按钮的灰色，都是共用数值里的', async () => {
+      await iconIs('播放', 'onPlay');
+      for (const name of ['上一首', '下一首', '随机播放', '循环播放', '设置']) await iconIs(name, 'mutedOnWindow');
     });
     quiet(app);
   }
@@ -212,13 +220,13 @@ try {
     const others = cat.othersPlaylist; // another user's public playlist (the demo's friend's)
     const pages = [
       [`album:${cat.browse.id}`, 'AlbumPage', cat.browse.title], [`playlist:${cat.ownPlaylist.id}`, 'PlaylistPage', cat.ownPlaylist.name], ['playlist:liked', 'PlaylistPage', '我喜欢的音乐'],
-      ['playlist:library', 'PlaylistPage', '媒体库 · 全部歌曲'], ...(others ? [[`playlist:${others.id}`, 'PlaylistPage', others.name]] : []), [`artist:${cat.artist.id}`, 'ArtistPage', cat.artist.name],
+      ['playlist:library', 'PlaylistPage', '音乐库 · 全部歌曲'], ...(others ? [[`playlist:${others.id}`, 'PlaylistPage', others.name]] : []), [`artist:${cat.artist.id}`, 'ArtistPage', cat.artist.name],
       ['search:', 'SearchPage', '浏览全部'], ...(cat.genre ? [[`genre:${cat.genre}`, 'CollectionPage', cat.genre]] : []), ['shelf:recent', 'CollectionPage', '最近播放'], ['settings', 'SettingsPage', '设置'],
     ];
     if (!others) skip('别人的歌单页', '服务器上没有别的用户的公开歌单，也没有第二个测试用户（users.other）');
     if (!cat.genre) skip('流派页', '服务器上的歌都没有流派');
     for (const [route, view, text] of pages) {
-      await check(`${route}：${view} 显示“${text}”，控件都有名称`, async () => {
+      await check(`${route}：${view} 显示“${text}”，控件都有名称，能点的地方都有 28 px`, async () => {
         await app.send(`nav ${route}`);
         await until(async () => (await state()).view === view, view);
         await sleep(900);
@@ -226,7 +234,7 @@ try {
         // a list fills the rows below the window in idle time (the x64 build under emulation takes over a second):
         // their buttons have no song, so no name, until then
         let problems = [];
-        await until(async () => (problems = (await audit()).filter(p => !p.startsWith('small'))).length === 0, 'every control named', 5000).catch(() => {});
+        await until(async () => (problems = await audit()).length === 0, 'every control named, and 28 px to click', 5000).catch(() => {});
         assert(problems.length === 0, problems.slice(0, 3).join(' | '));
         await shot(`page-${route.replace(/[:]/g, '-').replace(/-$/, '')}`);
       });
@@ -239,7 +247,10 @@ try {
     });
     if (others) await check('别人的歌单只能播放：没有重命名和删除', async () => {
       await app.send(`nav playlist:${others.id}`); await sleep(600);
-      assert(!(await hasName(`${others.name} 的更多选项`)), '出现了“更多选项”');
+      await app.invoke(`${others.name} 的更多选项`);
+      await until(async () => await hasName('加入播放队列'), 'menu open');
+      assert(!(await hasName('重命名')) && !(await hasName('删除歌单')), '别人的歌单能改名或删除');
+      await app.send('closepopups');
       assert((await app.texts()).includes('歌单（只读）'), '没有标成只读');
     });
     else skip('别人的歌单只能播放：没有重命名和删除', '服务器上没有别的用户的公开歌单');
@@ -264,6 +275,51 @@ try {
       await shot('zoom-90');
       await app.invoke('100%'); await sleep(600);
       assert(Math.abs((await width()) - before) < 2, '没有复原');
+    });
+    await check('主题：没有选过时跟随 Windows；设置里选浅色、深色当场换，选的记在设置里', async () => {
+      const windows = execFileSync('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize', '/v', 'AppsUseLightTheme'], { encoding: 'utf8' }).includes('0x1');
+      const s = await state();
+      assert(s.theme === 'System' && s.light === windows, `${s.theme}，${s.light ? '浅色' : '深色'}；Windows 是${windows ? '浅色' : '深色'}`);
+      await app.send('nav settings'); await sleep(600);
+      for (const [label, theme, light, kept] of [['浅色', 'Light', true, 2], ['深色', 'Dark', false, 1], ['跟随系统', 'System', windows, 0]]) {
+        await app.invoke(`主题：${label}`); await sleep(500);
+        const now = await state();
+        assert(now.theme === theme && now.light === light, `选“${label}”后是 ${now.theme}，${now.light ? '浅色' : '深色'}`);
+        assert(JSON.parse(readFileSync(join(app.data, 'settings.json'), 'utf8')).Theme === kept, '设置文件里没有记下');
+        await iconIs('播放', 'onPlay'); await iconIs('下一首', 'mutedOnWindow'); await iconIs('设置', 'accentTextOnWindow');
+        const found = await pale();
+        assert(found.length === 0, found.slice(0, 3).join(' | '));
+        if (theme !== 'System') await shot(`theme-${theme.toLowerCase()}`);
+      }
+    });
+    await check('换主题时，已经打开的页面整页跟着变：和直接在那个主题里打开的一模一样，文字和图标的对比度都够', async () => {
+      for (const [from, to] of [['Dark', 'Light'], ['Light', 'Dark']]) {
+        for (const route of ['home', `album:${cat.browse.id}`, 'playlist:liked', `search:${cat.search.term}`]) {
+          await app.send(`do theme ${from}`); await app.send(`nav ${route}`); await sleep(1600);
+          await app.send(`do theme ${to}`); await sleep(500);
+          const found = await pale();
+          assert(found.length === 0, `${route}：${found.slice(0, 3).join(' | ')}`);
+          await app.send('drawing keep');
+          await app.send(`nav ${route}`); await sleep(1600);
+          const changed = Number(await app.send('drawing compare'));
+          assert(changed < 400, `${route}（${from} → ${to}）：有 ${changed} 个像素和重新打开的不同`);
+        }
+      }
+      await app.send('do theme System');
+    });
+    await check('对话框开着时换主题，它也跟着变', async () => {
+      await app.send(`nav playlist:${cat.ownPlaylist.id}`); await sleep(900);
+      for (const [from, to] of [['Dark', 'Light'], ['Light', 'Dark']]) {
+        await app.send(`do theme ${from}`);
+        await app.invoke(`${cat.ownPlaylist.name} 的更多选项`); await sleep(400); await app.invoke('重命名');
+        await until(async () => (await app.texts()).includes('重命名歌单'), 'the dialog'); await sleep(500);
+        await app.send(`do theme ${to}`); await sleep(500);
+        const found = await pale(4);
+        await shot(`dialog-${to.toLowerCase()}`);
+        await app.invoke('取消'); await sleep(500);
+        assert(found.length === 0, `${from} → ${to}：${found.slice(0, 3).join(' | ')}`);
+      }
+      await app.send('do theme System');
     });
     await check('窗口按钮能点：顶栏里可点的部分跟着按钮走，不盖住最小化、最大化、关闭（各种缩放下）', async () => {
       // "buttons 2394; passthrough 797,28,1088,72 1995,28,374,72; end 1995,28,374,72" (window pixels)
@@ -350,12 +406,21 @@ try {
       await until(async () => { const s = await state(); return s.engineTrack === pt[0] && s.engine === 'Playing'; }, 'back to playable track 0', 10000);
     });
     else skip('FLAC 开播立刻跳进度（仅要求新核心通过，1 秒内出声）', '旧核心（Media Foundation）开播立刻跳 FLAC 已知失败');
-    await check('播过一半计一次播放（scrobble），服务器和界面都 +1', async () => {
-      const before = (await api('getSong', { id: pt[0] })).song.playCount ?? 0;
-      const d = (await state()).duration;
-      await app.send(`do seek ${Math.min(d / 2 + 2, 245)}`);
-      await until(async () => (await api('getSong', { id: pt[0] })).song.playCount === before + 1, 'server +1', 8000);
-      await until(async () => JSON.parse(await app.send(`do track ${pt[0]}`)).PlayCount === before + 1, 'app +1');
+    await check('真的听了一半才算播放一次：拖过去的不算，听够了服务器和界面都 +1', async () => {
+      // the shortest song there is: half of it has to be heard (rule T10)
+      const song = (await api('search3', { query: '', songCount: 500 })).searchResult3.song.filter(x => ['flac', 'mp3', 'opus', 'wav'].includes(x.suffix) && x.duration >= 30 && x.id !== cat.missing).sort((a, b) => a.duration - b.duration)[0];
+      const count = async () => (await api('getSong', { id: song.id })).song.playCount ?? 0;
+      const before = await count();
+      await app.send(`do play album ${song.albumId} ${song.id}`);
+      await until(async () => { const s = await state(); return s.engineTrack === song.id && s.engine === 'Playing'; }, 'plays', 10000);
+      await app.send(`do seek ${Math.floor(song.duration / 2) + 5}`);
+      await sleep(3000);
+      assert(await count() === before, '拖过一半就算了一次');
+      await app.send('do seek 0');
+      await until(async () => await count() === before + 1, 'server +1', (Math.min(song.duration / 2, 240) + 10) * 1000);
+      await until(async () => JSON.parse(await app.send(`do track ${song.id}`)).PlayCount === before + 1, 'app +1', 8000);
+      await app.send(`do play album ${cat.playable.id} 0`);
+      await until(async () => { const s = await state(); return s.engineTrack === pt[0] && s.engine === 'Playing'; }, 'back to playable track 0', 10000);
     });
     await check('无缝切歌：下一首提前载入，播完自动接上', async () => {
       const d = (await state()).duration;
@@ -390,13 +455,13 @@ try {
       await until(async () => (await state()).track === pt[1], `previous ${pt[1]}`);
     });
     await check('随机与循环按钮切换播放顺序', async () => {
-      const color = async name => (await app.send(`iconcolor ${name}`)).toUpperCase();
+      const turns = async (icon, value) => { let wrong; await until(async () => { try { await iconIs(icon, value); return true; } catch (e) { wrong = e; return false; } }, '', 5000).catch(() => { throw wrong; }); };
       await app.invoke('随机播放');
       await until(async () => (await state()).order === 'ShuffleTracks', 'shuffle');
-      await until(async () => (await color('随机播放')) === '#FFF8B700', 'the shuffle icon in amber'); // on: the accent
+      await turns('随机播放', 'accentTextOnWindow'); // on: the accent
       await app.invoke('随机播放');
       await until(async () => (await state()).order === 'Default', 'shuffle off');
-      await until(async () => (await color('随机播放')) === '#FFA9B0B3', 'the shuffle icon grey again');
+      await turns('随机播放', 'mutedOnWindow');
       await app.invoke('循环播放'); await until(async () => (await state()).order === 'RepeatPlaylist', 'repeat all');
       await app.invoke('列表循环'); await until(async () => (await state()).order === 'RepeatTrack', 'repeat one');
       await app.invoke('单曲循环'); await until(async () => (await state()).order === 'Default', 'repeat off');
@@ -468,14 +533,14 @@ try {
       await shot('play-error');
     });
     else skip('服务器给不出文件的歌：像 Spotify 一样跳到下一首，并说哪首无法播放', '清单里没有文件已丢失的歌（track.missingFile）');
-    await check('回放增益：按音轨降低音量', async () => {
+    await check('回放增益：按歌曲降低音量', async () => {
       await app.send(`do play album ${cat.playable.id} 0`);
       await until(async () => (await state()).engine === 'Playing', 'playing');
       await app.send('do volume 1'); await app.send('do replaygain Track');
       // the song's own gain (or its album's when it has none); with neither, the volume stays at full
       const t = JSON.parse(await app.send(`do track ${pt[0]}`)), v = (await state()).volume, gain = t.TrackGain ?? t.AlbumGain;
       assert(Math.abs(v - (gain == null ? 1 : Math.min(1, 10 ** (gain / 20)))) < 0.01, `gain ${t.TrackGain}, volume ${v}`);
-      if (!server.demo) log(`    音轨增益 ${t.TrackGain ?? '无'}，专辑增益 ${t.AlbumGain ?? '无'}，音量 ${v.toFixed(3)}`);
+      if (!server.demo) log(`    歌曲增益 ${t.TrackGain ?? '无'}，专辑增益 ${t.AlbumGain ?? '无'}，音量 ${v.toFixed(3)}`);
       await app.send('do replaygain Album'); await app.send('do volume 0.3');
     });
     if (server.demo || cat.lyrics) await check('全屏歌词：当前行随播放变亮', async () => {
@@ -933,7 +998,7 @@ try {
       assert(!n.some(x => x.startsWith('在音乐库中搜索 [TextBox')), '音乐库没有收起');
       assert(n.some(x => x.startsWith('搜索 [TextBox')), '窄窗口里没有搜索框');
       // the rail's items are covers only: no names or subtitles
-      assert(!(await app.texts()).some(t => /^媒体库 · \d+ 首歌曲$/.test(t)), '封面栏里还显示着文字');
+      assert(!(await app.texts()).some(t => /^音乐库 · \d+ 首歌曲$/.test(t)), '封面栏里还显示着文字');
       await shot('narrow');
     });
     await check('窗口变回宽：右侧面板和音乐库恢复成原来的样子（自动收起不改设置）', async () => {
@@ -941,7 +1006,7 @@ try {
       const n = await names();
       assert(n.some(x => x.startsWith('关闭右侧面板 [')), '右侧面板没有回来');
       assert(n.some(x => x.startsWith('在音乐库中搜索 [TextBox')), '音乐库还是封面栏');
-      assert((await app.texts()).some(t => /^媒体库 · \d+ 首歌曲$/.test(t)), '音乐库的文字没有回来');
+      assert((await app.texts()).some(t => /^音乐库 · \d+ 首歌曲$/.test(t)), '音乐库的文字没有回来');
       const saved = JSON.parse(readFileSync(join(app.data, 'settings.json'), 'utf8'));
       assert(saved.LibraryOpen === true && saved.PanelOpen === true, JSON.stringify({ LibraryOpen: saved.LibraryOpen, PanelOpen: saved.PanelOpen }));
     });
@@ -1001,6 +1066,9 @@ try {
       await app.send('nav settings'); await sleep(800);
       await shot('settings');
       await app.invoke('退出登录');
+      await until(async () => Number(await app.send('popups')) > 0, 'asked first');
+      assert((await state()).ready, '没有确认就退出了');
+      await app.invoke('退出登录'); // the dialog's
       await until(async () => hasName('服务器地址'), 'login page');
       assert(!credentialKept(), '凭据还在');
       assert((await state()).services === 0, `退出后还有 ${(await state()).services} 个会话在运行（播放器、计时器）`);
@@ -1142,6 +1210,9 @@ try {
     await check('退出登录：把应用密钥还给服务器（随即失效），凭据被删除', async () => {
       await app.send('nav settings'); await sleep(800);
       await app.invoke('退出登录');
+      await until(async () => Number(await app.send('popups')) > 0, 'asked first');
+      assert((await state()).ready, '没有确认就退出了');
+      await app.invoke('退出登录'); // the dialog's
       await until(async () => hasName('服务器地址'), 'login page');
       assert(!credentialKept(), '凭据还在');
       await until(async () => (await newKeys()).length === 0, 'the key given back');
