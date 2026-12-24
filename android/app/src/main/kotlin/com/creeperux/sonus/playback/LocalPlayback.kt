@@ -824,6 +824,9 @@ class LocalPlayback(
         if (welcome) {
             telling = null
             ahead = false
+            // (the player went on at once when a pause was taken back, and nobody has heard of the play: should the session be
+            // nobody's by now, it plays by itself)
+            if (playsHere && wish?.let { it.play && !it.told } == true) alone = true
         }
         // something was done here that the session may not know. When it is this device's, it is told; also when it is nobody's, or
         // another device has it paused, and this one plays by itself: it plays on until the session is told ([tell]). Paused

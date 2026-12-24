@@ -374,6 +374,28 @@ class LostConnectionTest {
         d.until("it is paused") { !d.sounds }
     }
 
+    @Test
+    fun aPauseTakenBackDuringALossGoesOnThoughTheSessionStopped() = desk(graceSeconds = 5) { d ->
+        playing(d)
+        d.deadLine(heardThere = true)
+        d.playback.pause()
+        d.run(4)
+        assertThat(d.session.playing).isFalse()
+        d.deadLine() // the play goes nowhere
+        d.playback.resume()
+        d.until("it plays", within = 5) { d.sounds }
+        d.run(1)
+        val sound = d.sound()
+        d.refuseConnect(9)
+        d.until("nobody's") { d.session.activeDevice == null }
+        d.connected()
+        d.until("the session plays, too") { d.session.playing }
+        d.run(10)
+        assertThat(sound).isEmpty()
+        agree(d, plays = true)
+        assertThat(d.said()).isEmpty()
+    }
+
     // ---------------------------------------------------------------- the line
 
     @Test
