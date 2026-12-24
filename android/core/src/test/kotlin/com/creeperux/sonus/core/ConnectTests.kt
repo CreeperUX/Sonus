@@ -6,7 +6,6 @@ import com.creeperux.sonus.core.connect.ServerCan
 import com.creeperux.sonus.core.connect.SessionHeard
 import com.creeperux.sonus.core.connect.SessionModes
 import com.creeperux.sonus.core.connect.SessionResume
-import com.google.common.collect.Range
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import kotlinx.coroutines.CoroutineStart
@@ -316,6 +315,14 @@ class ConnectDemoTest {
             withTimeout(10_000) { s.connected.first { it } }
             assertThat(asked.get()).isEqualTo(2)
             assertThat(problems.joinToString(" | ")).contains("the connection failed")
+            // the session as the welcome brought it is kept, whatever is said after that
+            val first = s.view.value.first
+            assertThat(first).isEqualTo(s.view.value.session)
+            suspend fun mode(mode: String) = s.command("mode", buildJsonObject { put("mode", mode) })
+            assertThat(mode(if (first.mode == "repeatAll") "default" else "repeatAll").ok).isTrue()
+            assertThat(s.view.value.session.rev).isGreaterThan(first.rev)
+            assertThat(s.view.value.first).isEqualTo(first)
+            assertThat(mode(first.mode).ok).isTrue()
         } finally {
             s.stop()
         }
@@ -402,9 +409,16 @@ class ConnectSessionTest {
     }
 
     @Test
-    fun aLongMessageGetsTheTimeToGoOut() {
-        assertThat(SessionClient.answerWithin(5_000, 80)).isLessThan(5_050)
-        assertThat(SessionClient.answerWithin(5_000, 250_000)).isAtLeast(35_000) // 10,000 songs at 64 kbit/s
-        assertThat(SessionClient.answerWithin(5_000, 80, coming = 300_000)).isIn(Range.closed(14_000L, 15_000L)) // the next one of them
+    fun aConnectionIsGivenUpWhenNothingComesForAWhile() {
+        assertThat(SessionClient.givenUpAt(outAt = 1_000, heardAt = 0, patience = 10_000)).isEqualTo(11_000)
+        assertThat(SessionClient.givenUpAt(outAt = 1_000, heardAt = 8_000, patience = 10_000)).isEqualTo(18_000) // something came
+        assertThat(SessionClient.givenUpAt(outAt = 1_000, heardAt = 30_000, patience = 10_000)).isEqualTo(31_000) // but no answer
+        // twice as long as the latest answer took
+        assertThat(SessionClient.patienceAfter(200)).isEqualTo(10_000)
+        assertThat(SessionClient.patienceAfter(8_000)).isEqualTo(16_000)
+        assertThat(SessionClient.patienceAfter(20_000)).isEqualTo(30_000)
+        // a long message gets the time to go out
+        assertThat(SessionClient.goesOutIn(80)).isLessThan(50)
+        assertThat(SessionClient.goesOutIn(250_000)).isAtLeast(30_000) // 10,000 songs at 64 kbit/s
     }
 }

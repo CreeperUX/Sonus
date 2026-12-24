@@ -91,13 +91,19 @@ class SessionClient(
     private var last: Job? = null // it, or the one before, which may still be saying goodbye
 
     @Volatile
-    private var queueSize = 0 // the queue came in so many bytes last
+    private var heardAt = 0L // when something last came from the server ([clock])
 
-    /** A message that is not answered yet, [size] bytes long; [brings]: about so many come before its answer. */
-    private class Asked(val size: Int, val brings: Int, val reply: CompletableDeferred<SessionReply> = CompletableDeferred())
+    @Volatile
+    private var patience = ANSWER_WAIT_MS // so long nothing may come while an answer is waited for
+
+    /** A message that is not answered yet, [size] bytes long. */
+    private class Asked(val size: Int, val reply: CompletableDeferred<SessionReply> = CompletableDeferred())
 
     @Volatile
     private var socket: WebSocket? = null
+
+    @Volatile
+    private var givenUp: WebSocket? = null
 
     @Volatile
     private var wake = CompletableDeferred<Unit>()
@@ -172,9 +178,9 @@ class SessionClient(
     }
 
     /** A command (any device): its action and fields, as in connect.md. Answers when the server applied or refused it
-     *  (code "offline" without a connection, "timeout" without an answer: somebody waits, so not for long). */
+     *  (code "offline" without a connection, "timeout" when none came and the connection was given up). */
     suspend fun command(action: String, fields: JsonObject = JsonObject(emptyMap())): SessionReply =
-        request("command", JsonObject(fields + ("action" to JsonPrimitive(action))), COMMAND_WAIT_MS)
+        request("command", JsonObject(fields + ("action" to JsonPrimitive(action))))
 
     /** A report (the active device only): what really happened to the entry [key], and how long was [heard] of its play. */
     suspend fun report(event: String, key: String, positionMs: Long, rev: Long, durationMs: Long? = null, now: SessionNow? = null, heard: SessionHeard? = null): SessionReply =
@@ -211,22 +217,34 @@ class SessionClient(
     suspend fun device(volume: Double, muted: Boolean): SessionReply =
         request("device", buildJsonObject { put("volume", volume); put("muted", muted) })
 
-    private suspend fun request(type: String, fields: JsonObject, waitMs: Long = 10_000): SessionReply {
+    /**
+     * Sends a message and waits for its answer. The server answers everything: when nothing at all comes for so long
+     * ([patience]), the connection leads nowhere any more (the network changed, the device slept, and nothing said so). It is
+     * given up then, not when its pings go unanswered, and another one is made; should it only have been slow, the next one is
+     * given more time. After three times that, also when other things did come.
+     */
+    private suspend fun request(type: String, fields: JsonObject): SessionReply {
         val ws = socket
         if (ws == null || !connected.value) return SessionReply(false, session.value.rev, "offline", "未连接到服务器。")
         val ref = refs.incrementAndGet().toString()
         val message = JsonObject(fields + mapOf("type" to JsonPrimitive(type), "ref" to JsonPrimitive(ref))).toString()
-        // (the queue comes before the answer: as long as it was, and what this adds to it)
-        val asked = Asked(message.length, if ((J.str(fields, "action") ?: J.str(fields, "event")) in BRINGS_QUEUE) queueSize + message.length else 0)
+        val asked = Asked(message.length)
         waiting[ref] = asked
+        val sentAt = clock()
         try {
             if (!ws.send(message)) return SessionReply(false, session.value.rev, "offline", "未连接到服务器。")
-            val within = answerWithin(waitMs, waiting.values.sumOf { it.size.toLong() }, waiting.values.sumOf { it.brings.toLong() })
-            withTimeoutOrNull(within) { asked.reply.await() }?.let { return it }
-            // the server answers everything: this connection leads nowhere any more (the network changed, and nothing said
-            // so). It is given up now, not when its pings go unanswered, and another one is made.
-            if (ws === socket) {
-                onProblem?.invoke("no answer to a $type in $within ms: the connection is given up")
+            val outAt = sentAt + goesOutIn(waiting.values.sumOf { it.size.toLong() })
+            while (true) {
+                val left = givenUpAt(outAt, heardAt, patience) - clock()
+                if (left <= 0) break
+                val reply = withTimeoutOrNull(left) { asked.reply.await() } ?: continue
+                if (reply.arrived) patience = patienceAfter(clock() - sentAt)
+                return reply
+            }
+            if (ws === socket && ws !== givenUp) {
+                givenUp = ws // (once, however many messages wait on it)
+                onProblem?.invoke("no answer to a $type in ${clock() - sentAt} ms: the connection is given up")
+                patience = patienceAfter(patience)
                 ws.cancel()
             }
             return SessionReply(false, session.value.rev, "timeout", "服务器没有回应。")
@@ -245,6 +263,7 @@ class SessionClient(
         var wait = 1_000L
         while (scope.isActive && loop === me) {
             val closed = CompletableDeferred<Unit>()
+            val opened = CompletableDeferred<Unit>()
             val listener = object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     // what the app is asked for is read first, each on its own: one that throws is left out of the
@@ -276,9 +295,11 @@ class SessionClient(
                         }
                     }
                     webSocket.send(hello.toString())
+                    opened.complete(Unit)
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    heardAt = clock()
                     if (handle(text)) wait = 1_000L
                 }
 
@@ -298,9 +319,16 @@ class SessionClient(
             }
             val ws = http.newWebSocket(Request.Builder().url(address()).build(), listener)
             socket = ws
+            // (no answer at all would be waited for for ever; once it is open, the pings notice)
+            val late = scope.launch {
+                if (withTimeoutOrNull(OPEN_WAIT_MS) { opened.await() } != null) return@launch
+                onProblem?.invoke("the server does not answer: the connection is given up")
+                ws.cancel()
+            }
             try {
                 closed.await()
             } finally {
+                late.cancel()
                 socket = null
                 ws.cancel()
                 for (w in waiting.values) w.reply.complete(SessionReply(false, session.value.rev, "offline", "连接断开了。"))
@@ -342,8 +370,7 @@ class SessionClient(
                 queueFlow.value = SessionQueue.parse(root["queue"]) ?: SessionQueue.Empty
                 sessionFlow.value = PlaybackSession.parse(root["session"]) ?: PlaybackSession()
                 devicesFlow.value = J.array(root, "devices").mapNotNull(SessionDevice::parse)
-                queueSize = text.length
-                viewFlow.update { SessionView(sessionFlow.value, queueFlow.value, it.welcome + 1) }
+                viewFlow.update { SessionView(sessionFlow.value, queueFlow.value, it.welcome + 1, first = sessionFlow.value) }
                 connectedFlow.value = true // (last: who sees it finds this connection's session)
                 return true
             }
@@ -352,7 +379,6 @@ class SessionClient(
                 viewFlow.update { it.copy(session = s) }
             }
             "queue" -> SessionQueue.parse(root["queue"])?.takeIf { it.queueRev >= queueFlow.value.queueRev }?.let { q ->
-                queueSize = text.length
                 queueFlow.value = q
                 viewFlow.update { it.copy(queue = q) }
             }
@@ -398,21 +424,24 @@ class SessionClient(
 
     companion object {
         const val VERSION = 2
-        const val COMMAND_WAIT_MS = 5_000L
+        const val ANSWER_WAIT_MS = 10_000L
+        private const val LONGEST_WAIT_MS = 30_000L
+        private const val OPEN_WAIT_MS = 30_000L // for the server to take a connection
 
-        /** A connection that carries less than this in a ms (64 kbit/s out, 256 kbit/s in) is as good as none: no music comes
-         *  over it. (In is counted faster, too, because `next` waits for it: a dead connection is to be noticed soon.) */
-        private const val SLOWEST_OUT = 8
-        private const val SLOWEST_IN = 32
+        /** A connection that carries less than this in a ms (64 kbit/s) is as good as none. */
+        private const val SLOWEST_BYTES_PER_MS = 8
 
-        /** What changes the queue: the server sends all of it before the answer, some 300 KB for 10,000 songs. */
-        private val BRINGS_QUEUE = setOf("playContext", "next", "previous", "jump", "add", "move", "remove", "clear", "mode", "ended", "failed")
+        /** How long nothing may come from now on, when the latest answer took so long. */
+        internal fun patienceAfter(tookMs: Long): Long = (2 * tookMs).coerceIn(ANSWER_WAIT_MS, LONGEST_WAIT_MS)
 
-        /** How long the answer to a message may take, with so many bytes not answered yet, its own among them, and so many that
-         *  come before the answers: a list of thousands of songs takes its time on a weak network, both ways. (How far they
-         *  are cannot be seen: the system takes hundreds of KB from the socket at once, and OkHttp tells of a message when
-         *  all of it is here.) */
-        internal fun answerWithin(waitMs: Long, unanswered: Long, coming: Long = 0): Long = waitMs + unanswered / SLOWEST_OUT + coming / SLOWEST_IN
+        /** When a connection is given up on which a message that went out at [outAt] has no answer yet, and something else came
+         *  at [heardAt] last. */
+        internal fun givenUpAt(outAt: Long, heardAt: Long, patience: Long): Long = minOf(maxOf(outAt, heardAt) + patience, outAt + 3 * patience)
+
+        /** How long so many bytes may take to go out, those that are not answered yet: a list of thousands of songs takes its time
+         *  on a weak network, and nothing comes meanwhile. (How far they are cannot be seen: the system takes hundreds of KB
+         *  from the socket at once.) */
+        internal fun goesOutIn(unanswered: Long): Long = unanswered / SLOWEST_BYTES_PER_MS
 
         private val idPattern = Regex("^[A-Za-z0-9_-]{8,64}$")
 

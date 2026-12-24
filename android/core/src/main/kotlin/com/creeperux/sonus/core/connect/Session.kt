@@ -114,8 +114,12 @@ data class SessionQueue(val queueRev: Long, val order: List<String>, val pointer
     }
 }
 
-/** The session and its queue as they came last; [welcome]: with which connection (1, 2, …; 0: none yet). */
-data class SessionView(val session: PlaybackSession = PlaybackSession(), val queue: SessionQueue = SessionQueue.Empty, val welcome: Int = 0)
+/** The session and its queue as they came last; [welcome]: with which connection (1, 2, …; 0: none yet). [first]: the session as
+ *  that one's `welcome` brought it, before this device said anything on it. */
+data class SessionView(
+    val session: PlaybackSession = PlaybackSession(), val queue: SessionQueue = SessionQueue.Empty, val welcome: Int = 0,
+    val first: PlaybackSession = PlaybackSession(),
+)
 
 /** One of the user's connected devices (this one included). */
 data class SessionDevice(
