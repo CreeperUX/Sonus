@@ -366,6 +366,9 @@ and what it is now is on its way.
   - When a pause was pressed after a command for another song, that song waits (`pause` follows it). A pause that was pressed
     before it, and had no answer either, is not done any more; nor is a seek that waits behind such a command, or that finds the
     session at another entry than it was pressed for: it was about the song before.
+    A seek pressed while such a command is still without its answer waits for it: only then is it known which song is there.
+    What is pressed after the seek does not wait for it, and another song asked for meanwhile ends it (also when the entry stays
+    the same: `previous`, or the same album again).
   - A command for another song may have been done unheard, and the session stopped since because this device was away: it stands
     at another song than the one that sounds here (when the loss is found, and still at the `welcome`), with no `activeDevice`
     and this device as `lastDevice`. Then `play` follows,
@@ -402,9 +405,9 @@ away, and after a restart of the server; and it does not when somebody paused it
 noticed, in the grace period or later. `positionMs` is where the device is, with two exceptions: a place the song got since
 `resume.rev` stands (another device's `seek`, the song begun again by a command or by an end); and when the songs are over and the
 session is back at the last one's start, a device that still stands at its end (the last 2 s) is paused at the start, whatever it
-says, so that play begins the song again. In every other case the `resume` is not taken: the device stops and shows the session
-as it now is. When play was pressed on it while it was away, a client should then send `play` itself, if no other device is
-active; the same goes for a device that had said goodbye (before the system put it to sleep, say).
+says, so that play begins the song again. In every other case the `resume` is not taken, and the device follows the session as it
+now is, unless something was pressed on it while it was away: then what the person hears goes on (What each device does with a
+`session`). The same goes for a device that had said goodbye (before the system put it to sleep, say).
 
 **Gone on while the connection was down.** A device that is still active when it is back (in time, or by `resume`), and has finished
 the song the session is at, does not load that one again: it reports `ended` for it, waits for the `session` that answers, and if

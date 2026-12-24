@@ -155,6 +155,149 @@ for (let wait = 1000; wait <= 4500; wait += 250) scene(`it stops here ${wait} ms
   assert.deepEqual([c.api.player().state, c.element.paused, w.server.playing], ['error', true, false]);
 });
 
+const quiet = (w, c) => assert.deepEqual([w.server.playing, c.audio.every(a => a.paused || a.ended || !a.getAttribute('src'))], [false, true], `${c.api.player().trackId} ${c.api.player().state}`);
+const pick = (c, what) => (what === 'next' ? c.api.next() : c.api.play({ context: { kind: 'album', id: 'y', label: 'y', trackIds: ['three', 'two'] } }));
+const goneHere = async (w, c) => { w.net.down = true; w.broken = () => 2; c.element.fail(2); await settle(40); assert.equal(c.api.player().state, 'error'); };
+
+for (const what of ['next', 'an album']) for (const how of ['was not heard', 'was done unheard']) for (const away of [700, 2500, 6000]) scene(`${what} was pressed and ${how}, then it stopped here; back after ${away} ms: nothing sounds by itself, and the person is told`, { songs: LIST }, async w => {
+  const c = await w.client(); w.step = 50;
+  await c.play(LIST); await w.run(5000); w.lag = 40;
+  w.net[how === 'was not heard' ? 'dead' : 'deaf'] = true;
+  const told = pick(c, what).then(() => null, err => err.message); await w.run(300);
+  await goneHere(w, c); await w.run(100); w.drop();
+  await w.run(away); w.net.down = w.net.dead = w.net.deaf = false; w.broken = () => 0; w.net.sockets = true; await w.run(20_000);
+  quiet(w, c); assert.match(await told ?? '', /没有回应|正在重新连接/);
+  assert.equal(c.api.player().trackId, w.server.current.trackId);
+  await during(w, c.api.resume(), 2000); assert.equal(w.server.playing, true); // (pressed again, it plays)
+});
+
+for (const what of ['next', 'an album']) for (const how of ['paused', 'stopped here']) scene(`${what} was done unheard, and the server started again: with the old song ${how} the new one does not begin by itself`, { songs: LIST }, async w => {
+  const c = await w.client(); w.step = 50;
+  await c.play(LIST); await w.run(5000); w.lag = 300;
+  if (how === 'paused') { await during(w, c.api.pause(), 2000); }
+  w.net.deaf = true; const p = pick(c, what); p.catch(() => {}); await w.run(500);
+  w.restart(); w.net.deaf = false; await w.run(100);
+  if (how === 'stopped here') await goneHere(w, c);
+  await w.run(400); w.net.down = false; w.broken = () => 0; w.net.sockets = true; await w.run(20_000);
+  quiet(w, c); assert.notEqual(w.server.current.trackId, 'one');
+});
+
+for (const lag of [100, 300, 1000]) test(`the phone went to the next song while this page was away; play pressed here, and it stops here while the server is told (${lag} ms one way): silent`, async () => {
+  let hit = 0;
+  for (const leaves of [false, true]) for (let wait = 1000; wait <= 2200 + 6 * lag; wait += lag / 2) {
+    const w = world({ songs: LIST });
+    try {
+      const c = await w.client(); w.step = 50;
+      await c.play(LIST); await w.run(5000); await c.do('pause'); await w.run(1000);
+      w.lag = lag; w.drop(); const phone = w.phone(); await phone({ action: 'next' }); await phone({ action: 'pause' }); if (leaves) w.server.leave('a-phone-of-the-user');
+      c.api.resume().catch(() => {}); await settle(); w.net.sockets = true;
+      await w.run(wait); if (c.api.player().trackId !== 'one' || c.api.player().state === 'error') continue;
+      hit++; await goneHere(w, c); w.net.down = false; w.broken = () => 0; await w.run(20_000);
+      quiet(w, c);
+      await during(w, c.api.resume(), 5000); assert.equal(w.server.playing, true, `${wait}`);
+    } finally { w.end(); }
+  }
+  assert.ok(hit > 10, `${hit}`);
+});
+
+test('a song was done unheard, it stopped here, and the connection breaks again while the pause is told: silent', async () => {
+  for (const what of ['next', 'an album']) for (let cut = 0; cut <= 1000; cut += 50) {
+    const w = world({ songs: LIST });
+    try {
+      const c = await w.client(); w.step = 50;
+      await c.play(LIST); await w.run(5000); w.lag = 100; w.net.deaf = true; pick(c, what).catch(() => {}); await w.run(400);
+      await goneHere(w, c); w.drop(); await w.run(500); w.net.down = w.net.deaf = false; w.broken = () => 0; w.net.sockets = true;
+      await w.run(600 + cut); w.drop(); await w.run(300); w.net.sockets = true; await w.run(30_000);
+      quiet(w, c);
+    } finally { w.end(); }
+  }
+});
+
+for (const what of ['next', 'an album']) scene(`${what} was sent twice, both answers were lost, then it stopped here: silent`, { songs: LIST }, async w => {
+  const c = await w.client(); w.step = 50;
+  await c.play(LIST); await w.run(5000); w.lag = 100; w.net.dead = true; pick(c, what).catch(() => {}); await w.run(300);
+  w.drop(); w.net.dead = false; w.net.sockets = true; const n = w.sent.length;
+  for (let i = 0; i < 100 && !w.sent.slice(n).some(m => ['next', 'playContext'].includes(m.action)); i++) await w.run(50);
+  w.net.deaf = true; await w.run(300); assert.notEqual(w.server.current.trackId, 'one');
+  w.drop(); await w.run(100); await goneHere(w, c); await w.run(2000);
+  w.net.deaf = w.net.down = false; w.broken = () => 0; w.net.sockets = true; await w.run(30_000);
+  quiet(w, c);
+});
+
+scene('paused, the same album is picked again, and a seek right behind it, on a very slow line: it plays as soon as the server says so', { songs: LIST }, async w => {
+  const c = await w.client(); w.step = 50; const again = () => c.api.play({ context: { kind: 'album', id: 'y', label: 'y', trackIds: LIST } });
+  await during(w, again(), 5000); await c.do('pause'); await w.run(1000); w.lag = 1900; await w.run(4000);
+  const p = again(); await settle(); c.api.seek(50).catch(() => {});
+  await w.run(4000); assert.deepEqual([c.api.player().trackId, c.element.paused, w.server.playing], ['one', false, true]);
+  await during(w, p, 15_000); assert.deepEqual([c.element.paused, w.server.playing], [false, true]);
+  assert.ok(w.server.positionAt() >= 50_000 && Math.abs(w.server.positionAt() / 1000 - c.api.player().position) <= 4, `${w.server.positionAt()}, ${c.api.player().position}`);
+});
+
+for (const lag of [700, 1600, 1750, 1900]) test(`while it plays, the same album is picked again, and a seek right behind it (${lag} ms one way): it goes on from there, here and on the server`, async () => {
+  for (const between of [0, 100, 300, 600, 1000]) {
+    const w = world({ songs: LIST });
+    try {
+      const c = await w.client(); w.step = 50; const again = () => c.api.play({ context: { kind: 'album', id: 'y', label: 'y', trackIds: LIST } });
+      await during(w, again(), 5000); w.lag = lag; await w.run(4000);
+      const p = again(); await settle(); await w.run(between); c.api.seek(50).catch(() => {});
+      let last = 0, back = 0; for (let i = 0; i < 400; i++) { await w.run(50); const at = c.element.currentTime; if (last >= 49 && at < 40) back++; last = at; }
+      await during(w, p); const here = c.api.player().position, there = w.server.positionAt() / 1000;
+      assert.deepEqual([back, c.element.paused, w.server.playing], [0, false, true], `${between}`);
+      assert.ok(here >= 50 && there >= 50 && Math.abs(here - there) <= 4, `${between}: ${here}, ${there}`);
+    } finally { w.end(); }
+  }
+});
+
+for (const last of [4000, 7000, 9000]) scene(`a dead connection: next, pause, a seek, and ${last} ms later next again: it plays (what waits for an answer holds up nothing)`, { songs: LIST }, async w => {
+  const c = await w.client(); w.step = 50;
+  await c.play(LIST); await w.run(5000); w.lag = 40; w.net.dead = true;
+  c.api.next().catch(() => {}); await w.run(300); c.api.pause().catch(() => {}); await w.run(300); c.api.seek(50).catch(() => {});
+  await w.run(last); c.api.next().catch(() => {}); await w.run(300);
+  w.net.dead = false; await w.run(40_000);
+  assert.deepEqual([c.element.paused, w.server.playing, c.api.player().trackId], [false, true, w.server.current.trackId]);
+});
+
+for (const lag of [100, 300, 1000, 1900]) for (const first of ['previous', 'the same album']) for (const last of ['next', 'an album', 'the same album']) scene(`${first}, a seek, and ${last} before the first answer (${lag} ms one way): the new song begins at its start`, { songs: LIST }, async w => {
+  const c = await w.client(); w.step = 10; const same = () => c.api.play({ context: { kind: 'album', id: 'same', label: 'same', trackIds: LIST } });
+  await during(w, same(), 5000); w.lag = lag; w.step = 50; await w.run(5000); w.step = 10;
+  const step = Math.min(100, lag / 2), presses = [first === 'previous' ? c.api.previous() : same()]; await w.run(step);
+  presses.push(c.api.seek(50)); await w.run(step); presses.push(last === 'the same album' ? same() : pick(c, last));
+  await during(w, Promise.allSettled(presses)); w.step = 50; await w.run(3 * lag + 1000);
+  const there = w.server.positionAt() / 1000, here = c.api.player().position;
+  assert.equal(c.api.player().trackId, w.server.current.trackId); assert.equal(w.server.playing, true);
+  assert.ok(there < 30 && Math.abs(there - here) <= 4, `${w.server.current.trackId}: ${there}, ${here}`);
+});
+
+scene('next, then play, both done unheard, and the server started again: the next song plays, also after longer than 3 s', { songs: LIST }, async w => {
+  const c = await w.client(); w.step = 10;
+  await c.play(LIST); await w.run(5000); w.lag = 40;
+  w.drop(); await w.run(300); c.api.next().catch(() => {}); await w.run(50); c.api.resume().catch(() => {}); w.net.sockets = true;
+  for (let i = 0; i < 100 && !(w.server.current.trackId === 'two' && w.server.playing); i++) await w.run(10); // (both are done; the answers are on their way)
+  assert.equal(c.api.player().trackId, 'one');
+  w.restart(); await w.run(4500); w.net.sockets = true; await w.run(20_000);
+  assert.deepEqual([w.server.current.trackId, w.server.playing, c.api.player().trackId, c.element.paused], ['two', true, 'two', false]);
+});
+
+scene('play that waits behind a song that is queued, and then it stops here: nothing sounds by itself', { songs: LIST }, async w => {
+  const c = await w.client(); w.step = 50;
+  await c.play(LIST); await w.run(5000); await c.do('pause'); await w.run(1000); w.lag = 40;
+  w.drop(); await w.run(200); c.api.queueAdd(['three']).catch(() => {}); await w.run(50); c.api.resume().catch(() => {}); await w.run(300);
+  await goneHere(w, c); await w.run(1500); w.net.down = false; w.broken = () => 0; w.net.sockets = true; await w.run(20_000);
+  quiet(w, c);
+});
+
+for (const lag of [300, 700]) for (const [what, before] of [['next', []], ['an album', []], ['previous', ['next']], ['next at the end', ['next', 'next']]]) scene(`a seek right behind ${what}, before its answer (${lag} ms one way): in the song it was pressed for, or nowhere`, { songs: LIST }, async w => {
+  const c = await w.client(); w.step = 50;
+  await c.play(LIST); await w.run(2000); for (const x of before) { await c.api[x](); await w.run(2000); }
+  w.lag = lag; await w.run(2000); const was = c.api.player().trackId;
+  const p = what === 'previous' ? c.api.previous() : pick(c, what === 'an album' ? what : 'next'); p.catch(() => {});
+  await w.run(100); assert.equal(c.api.player().trackId, was);
+  c.api.seek(50).catch(() => {}); await w.run(15_000);
+  const at = w.server.positionAt() / 1000, song = w.server.current.trackId;
+  assert.equal(c.api.player().trackId, song);
+  if (song === was) assert.ok(at >= 49, `${song} at ${at}`); else assert.ok(at < 20, `${song} at ${at}`);
+});
+
 test('it stops here while the server is told, and the phone goes to the next song just then: that one is followed', async () => {
   let hit = 0;
   for (let wait = 2000; wait <= 3600; wait += 100) for (const gap of [100, 300, 500]) {
