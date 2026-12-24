@@ -337,6 +337,10 @@ and what it is now is on its way.
   position it reported itself: while `positionMs` and `at` are still what the server made of its own last `position`,
   `playing` or `paused`, the session's clock is only ahead by the way to the server and by what it waited for data. (On a
   slow connection each answer would pull it back otherwise, it would report the seek, and so on.)
+  Several reports may be under way at once, so it keeps the last few positions it said, not only the last one: a session
+  that carries one of them answers it and those said before it. Both values are compared, since a seek made elsewhere may
+  come to the server in the same millisecond. What was said and not answered is forgotten when a connection is welcomed
+  (it was lost with the old one, or the welcome holds it) and when another entry is loaded.
 - **A device that stops being active** (a transfer to another, or the session moved on without it) stops its audio at
   once and releases it.
 
