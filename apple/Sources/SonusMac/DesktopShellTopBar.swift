@@ -51,6 +51,7 @@ struct DesktopShellTopBar<Panel: View>: View {
                 }
                 .padding(.horizontal, 14).frame(height: 44).background(Brand.raised, in: Capsule())
                 .overlay { Capsule().strokeBorder(searching.wrappedValue ? Brand.accentText : .clear, lineWidth: 2).allowsHitTesting(false) }
+                .probe("search", focused: searching.wrappedValue)
             }
             .frame(maxWidth: 540).frame(maxWidth: .infinity)
             HStack(spacing: 4) {

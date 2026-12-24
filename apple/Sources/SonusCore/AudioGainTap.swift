@@ -12,7 +12,8 @@ final class AudioGainControl {
 }
 
 /// The probe is nil in production. Samples are borrowed, post-gain and **before** the player/device mixer.
-/// No frames and an invalid time: the source gave no sound for this block, and none is heard.
+/// No frames and an invalid time: the source gave no sound for this block, and none is heard. (Frames with an invalid time are
+/// the silence the system asks for before the item begins.)
 /// A probe must not retain the buffers. The supplied time range is on the individual asset's timeline.
 typealias AudioPCMProbe = (AudioStreamBasicDescription, UnsafeMutablePointer<AudioBufferList>, Int, CMTimeRange) -> Void
 

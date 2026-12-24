@@ -55,7 +55,7 @@ node tools/demo-server/demo-server.mjs
 sh apple/build-app.sh debug && sh apple/tools/capture-pages.sh 新输出目录
 ```
 
-点按、键盘和关窗要有真的窗口才试得出来，用同一个 debug 版：`sh apple/tools/check-window.sh 新输出目录`。它只把事件发给应用自己，系统的「键盘导航」关着和开着各试一遍；结果逐条打印，也存在那个目录的 `window.txt` 和 `keys.txt` 里。以 2 结束是没有试成（比如别的程序占着键盘），不是应用的毛病。
+点按、键盘和关窗要有真的窗口才试得出来，用同一个 debug 版：`sh apple/tools/check-window.sh 新输出目录`。它只把事件发给应用自己，分两遍：全部试一遍，再在系统的「键盘导航」开着时试一遍。这是整台电脑的设置，脚本只在 CI 里替你改；在自己的 Mac 上请先在“系统设置 › 键盘”里打开，不然第二遍试不成。结果逐条打印，也存在那个目录的 `window.txt` 和 `keys.txt` 里。以 2 结束是没有试成（比如别的程序占着键盘），不是应用的毛病。
 
 ## 验证
 

@@ -88,14 +88,17 @@ extension VisualCheck {
     }
 
     @discardableResult private static func expect(_ what: String, _ condition: () async -> Bool) async -> Bool {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        let began = ContinuousClock.now, deadline = began.advanced(by: .seconds(8))
         while ContinuousClock.now < deadline {
-            if await condition() { write("ok      \(what)"); return true }
+            if await condition() {
+                let waited = (ContinuousClock.now - began) / .seconds(1)
+                write("ok      \(what)" + (waited < 0.05 ? "" : String(format: " (%.1f s)", waited))); return true
+            }
             try? await Task.sleep(for: .milliseconds(100))
         }
         let there = places.allObjects.filter { $0.window != nil }
         write("FAILED  \(what)")
-        write("        rows: \(there.map(\.name).sorted().joined(separator: " ")); focus: \(there.filter(\.focused).map(\.name)), \(window?.firstResponder.map { "\(type(of: $0))" } ?? "none")")
+        write("        there: \(there.map(\.name).sorted().joined(separator: " ")); focus: \(there.filter(\.focused).map(\.name)), \(window?.firstResponder.map { "\(type(of: $0))" } ?? "none")")
         return false
     }
     /// The keys go to one window of the whole computer, and another program may take them at any time: taken back, or said in
@@ -139,15 +142,19 @@ extension VisualCheck {
     private static func enter() async throws { try await press(36, "\r") }
     private static func space() async throws { try await press(49, " ") }
 
-    /// `--check window`: everything, without the keyboard navigation. `--check keys`: what that changes, with it.
+    /// `--check window`: everything, whatever the keyboard navigation is. `--check keys`: what that changes, with it.
     static func behave(store: MusicStore) async {
         let withNavigation = argument("--check") == "keys"
         do {
             guard await expect("a window", { self.window != nil }) else { throw Stopped() }
             window?.setContentSize(NSSize(width: 1440, height: 900))
             try await takeKeys()
-            await expect("the system's keyboard navigation is \(withNavigation ? "on" : "off")", { NSApp.isFullKeyboardAccessEnabled == withNavigation })
-            if withNavigation { try await navigation(store) } else {
+            // It is a setting of the whole computer, and an argument does not change it.
+            write("        the system's keyboard navigation is \(NSApp.isFullKeyboardAccessEnabled ? "on" : "off")")
+            if withNavigation {
+                guard NSApp.isFullKeyboardAccessEnabled else { write("BLOCKED switch the keyboard navigation on for this (System Settings, Keyboard)"); throw Stopped() }
+                try await navigation(store)
+            } else {
                 try await search(store); try await playlist(store); try await queue(store); await closing(store); await dock(store)
             }
         } catch {}
@@ -170,6 +177,8 @@ extension VisualCheck {
 
     /// From the search field to a row: Return plays it, and Space pauses instead of typing.
     private static func search(_ store: MusicStore) async throws {
+        // (The library is read; its page is drawn after that, and only then there is a ⌘K.)
+        guard await expect("the search field is there", { shown("search") != nil }) else { return }
         try await press(40, "k", .command)
         guard await expect("⌘K goes into the search field", { DesktopKeys.typing }) else { return }
         (window?.firstResponder as? NSTextView)?.insertText("月", replacementRange: NSRange(location: NSNotFound, length: 0))

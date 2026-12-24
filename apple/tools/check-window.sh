@@ -12,14 +12,16 @@ trap 'stop_demo; pkill -f -- "--visual-check --check" 2>/dev/null || true' EXIT
 wrong=0 blocked=0
 
 # 试一遍：做什么（也是结果文件的名字） 系统的「键盘导航」（0 关，2 开）
+# 「键盘导航」是整台电脑的设置，只在 CI 用完就扔的机器上替它改；在自己的 Mac 上不动它：没有开着，第二遍就试不成。
 try() {
     result="$out/$1.txt"
     rm -f "$result" "$result.away" "$result.done" "$result.err"
     echo "== $1"
     start_demo "$port" || { blocked=1; return 0; }
+    [ -z "${CI:-}" ] || defaults write -g AppleKeyboardUIMode -int "$2"
     # shellcheck disable=SC2086
     open -n "$app" --env "SONUS_DEMO_PORT=$port" --env "SONUS_CHECK_RESULT=$result" --stderr "$result.err" \
-        --args -NSTreatUnknownArgumentsAsOpen NO -AppleKeyboardUIMode "$2" $settings --visual-check --check "$1" --panel queue
+        --args -NSTreatUnknownArgumentsAsOpen NO $settings --visual-check --check "$1" --panel queue
     left=400
     while [ "$left" -gt 0 ] && [ ! -e "$result.done" ]; do
         # 窗口关上了，或者在程序坞里：像点程序坞的图标那样再打开一次。

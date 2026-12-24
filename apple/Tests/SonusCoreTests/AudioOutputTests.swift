@@ -55,6 +55,8 @@ extension SoundTests {
             let time, length: Double; let samples: [Float]
             /// Our tap was asked for it and it came to nothing, or it cannot be read: why.
             var refused: String?
+            /// The system gave it no place in the file.
+            var timeless = false
         }
         private var kept: [Block] = []
         private let lock = NSLock()
@@ -65,11 +67,11 @@ extension SoundTests {
             func keep(_ block: Block) { lock.lock(); kept.append(block); lock.unlock() }
             func refuse(_ why: String) { keep(Block(time: now, length: 0, samples: [], refused: why)) }
             guard count > 0 else { refuse("no frames"); return }
-            guard range.start.seconds.isFinite else { refuse("no time"); return }
             guard format.mFormatFlags & kAudioFormatFlagIsFloat != 0, format.mBitsPerChannel == 32,
                   let b = UnsafeMutableAudioBufferListPointer(list).first, let p = b.mData?.assumingMemoryBound(to: Float.self) else { refuse("no floats"); return }
             let stride = Int(b.mNumberChannels), there = min(count, Int(b.mDataByteSize) / (4 * stride))
-            keep(Block(time: now, length: Double(there) / format.mSampleRate, samples: (0..<there).map { p[$0 * stride] }))
+            keep(Block(time: now, length: Double(there) / format.mSampleRate, samples: (0..<there).map { p[$0 * stride] },
+                       timeless: !range.start.seconds.isFinite))
         }
         var blocks: [Block] { lock.lock(); defer { lock.unlock() }; return kept }
 
@@ -79,7 +81,8 @@ extension SoundTests {
         /// for, and what follows comes when it would have come anyway. So one whole block may be missing between two others of
         /// the same gain when the clock says that a cycle was left out there. A second one, a loss at an edge of the file, at a
         /// change of the gain or without that gap in the clock is a fault, and so is a block that comes twice, or one that our
-        /// tap was asked for and that came to nothing.
+        /// tap was asked for and that came to nothing. Before the item begins the system asks for a block or two that have no
+        /// time: they must be silent, and there is none of them within the file.
         func gains(of ramp: Ramp, among gains: [Float]) throws -> [Float] {
             if let why = blocks.lazy.compactMap(\.refused).first { throw Failure.sound("a block was refused, \(why): \(story(of: ramp, gains))") }
             var used: [Float] = [], next = 0, last: (block: Block, gain: Float)?, missed = false
@@ -88,6 +91,7 @@ extension SoundTests {
                 var samples = block.samples[...]
                 if next == 0 { samples = samples.drop { abs($0) < 0.001 } }
                 if next == 0 || next == ramp.frames, silent(samples) { continue }
+                if block.timeless { throw Failure.sound("no time at frame \(next): \(story(of: ramp, gains))") }
                 func gain(at start: Int) -> Float? {
                     let inside = samples.prefix(max(0, ramp.frames - start))
                     guard !inside.isEmpty, silent(samples.dropFirst(inside.count)) else { return nil }
@@ -113,12 +117,13 @@ extension SoundTests {
             return blocks.map { block in
                 let ms = Int((block.time - began) * 1_000)
                 if let why = block.refused { return "(\(why))@\(ms)" }
-                guard let sample = block.samples.first(where: { abs($0) > 0.001 }) else { return "–@\(ms)" }
+                let mark = block.timeless ? "(no time)" : ""
+                guard let sample = block.samples.first(where: { abs($0) > 0.001 }) else { return "\(mark)–@\(ms)" }
                 let place = gains.lazy.compactMap { gain -> String? in
                     let number = Int(((abs(sample / gain) - abs(ramp.base)) / Ramp.step).rounded())
                     return (0...ramp.frames / 1_024).contains(number) ? "\(number)×\(gain)" : nil
                 }.first
-                return "\(place ?? "\(sample)")+\(block.samples.count)@\(ms)"
+                return "\(mark)\(place ?? "\(sample)")+\(block.samples.count)@\(ms)"
             }.joined(separator: " ")
         }
     }
@@ -152,6 +157,17 @@ extension SoundTests {
         var refused = blocks([0, 1, 3, 4, 5, 6, 7, 8, 9], late: [3: 1]).blocks
         refused.insert(.init(time: refused[1].time + length, length: 0, samples: [], refused: "no frames"), at: 2)
         #expect(throws: Failure.self) { try Capture(refused).gains(of: ramp, among: [1, 2]) }
+        // Blocks without a time: silence around the file is nothing, silence within it and sound are faults.
+        let whole = blocks(Array(0..<10)).blocks
+        func silence(at time: Double) -> Capture.Block { .init(time: time, length: length, samples: Array(repeating: 0, count: size), timeless: true) }
+        #expect(try Capture([silence(at: 99.9)] + whole + [silence(at: 102)]).gains(of: ramp, among: [1, 2]) == [1, 2])
+        var within = blocks([0, 1, 3, 4, 5, 6, 7, 8, 9], late: [3: 1]).blocks
+        within.insert(silence(at: within[1].time + length), at: 2)
+        #expect(throws: Failure.self) { try Capture(within).gains(of: ramp, among: [1, 2]) }
+        for i in [0, 4, 9] {
+            var sounding = whole; sounding[i].timeless = true
+            #expect(throws: Failure.self) { try Capture(sounding).gains(of: ramp, among: [1, 2]) }
+        }
     }
 
     @Test func nativeQueueHandsOffWAVToFLACWithDistinctDecodedGainAndSessionKeys() async throws {
