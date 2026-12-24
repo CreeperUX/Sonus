@@ -1261,7 +1261,7 @@ impl ConnectSession {
     /// What the server stores (rule 6): restored with no active device, paused where it was at `now`.
     pub fn save(&self, now: i64) -> Value {
         let cut_off = match &self.active_device {
-            Some(active) => Some(active).filter(|_| self.grace.as_ref().is_none_or(|g| !g.paused)),
+            Some(active) => self.grace.as_ref().is_none_or(|g| !g.paused).then_some(active),
             None => self.cut_off.as_ref(),
         };
         json!({
