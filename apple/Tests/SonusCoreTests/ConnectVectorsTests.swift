@@ -56,7 +56,10 @@ struct ConnectVectorsTests {
                     // (This client can always play; the vectors have a device that only controls the others.)
                     #expect(same(ours.filter { message[$0.key] != nil && !["resume", "canPlay"].contains($0.key) }, message.filter { !["resume", "canPlay"].contains($0.key) }), place)
                     if let resume, let sent = ours["resume"] as? Fields {
-                        #expect(same(sent.filter { $0.key != "key" }, resume.filter { $0.key != "key" }), place)
+                        #expect(same(sent.filter { !["key", "rev"].contains($0.key) }, resume.filter { !["key", "rev"].contains($0.key) }), place)
+                        // (The clients here hear everything; the vectors have a device that was gone before the last messages reached it.)
+                        let known = client.model.state?.revision ?? -1
+                        #expect(sent["rev"] as? Int == known && resume["rev"] as? Int ?? .max <= known, place)
                         #expect(text(sent["key"]) == client.model.state?.key, place)
                     }
                 }
