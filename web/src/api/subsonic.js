@@ -1135,7 +1135,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
           if (what.volume.volume !== undefined) setVolumeHere(what.volume.volume);
         }
         // errors that answer a command come back to the caller; the others (a song this device could not play) are said here
-        if (what.error && what.error.ref == null && !QUIET_ERRORS.has(what.error.code)) emit({ type: 'notice', kind: what.error.code === 'unplayable' ? 'warn' : 'error', message: what.error.message || '服务器拒绝了这个操作。' });
+        if (what.error && (what.error.ref == null || what.error.code === 'unplayable') && !QUIET_ERRORS.has(what.error.code)) emit({ type: 'notice', kind: what.error.code === 'unplayable' ? 'warn' : 'error', message: what.error.message || '服务器拒绝了这个操作。' });
         if (what.welcome) { welcomed = st.session; rejoin(); } else if (what.session || what.queue) applySession();
         if (what.welcome && st.can('marks')) marks.from(st.serverNow(readAt));
         if (what.marks || what.welcome) lookForMarks();
@@ -1188,7 +1188,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     const left = same && ['playing', 'positionMs', 'at', 'play'].every(k => s[k] === followed?.[k]);
     if (same && (over.length || left)) {
       applySession(true, { follow: false });
-      for (const r of over) sess.send(report(r.event, r.key, r.positionMs, s.rev));
+      for (const r of over) sess.send(report(r.event, r.key, r.positionMs, s.rev), true);
       if (over.length) { if (wish !== null) owe(ask('pause')); return; } // (the next song waits, then)
       if (player.state === 'error') { if (trouble?.gone) say('paused'); else if (trouble && !trouble.told) say('failed'); }
       else if (el().ended) { if (s.playing) say('ended'); } // (it was said to a connection that was dead already; the songs are over: the place is the start)
@@ -1301,7 +1301,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     }
     const send = (ev, extra) => {
       const p = serverCounts() && ev !== 'loaded' && heard.current?.play != null && heard.current.ms > 0 ? heard.current : null, what = p && heard.saying(p);
-      if (sess.send(report(ev, key, at, sess.state.session.rev, { ...extra, heard: what ?? undefined })) && p) heard.told(p, what);
+      if (sess.send(report(ev, key, at, sess.state.session.rev, { ...extra, heard: what ?? undefined }), ev === 'ended' || ev === 'failed') && p) heard.told(p, what);
     };
     send(event);
     if (['position', 'playing', 'paused'].includes(event)) saidMs = [...saidMs.slice(-4), Math.max(0, Math.round(at))];

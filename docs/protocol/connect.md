@@ -353,6 +353,7 @@ and what it is now is on its way.
 - **A connection that is dead although nobody noticed** (the computer slept, another network) is given up when a message that
   wants an answer has none, and nothing else came either, for 10 s; on a slow connection for twice as long as the latest answer
   took, at most 30 s; and after three times that also when other things came. So is one that has not opened after 30 s.
+  `ended` and `failed` want an answer (they carry a `ref`), too: what plays next is in it, and without one nothing would.
 - **A command without an answer**, because the connection closed or was given up, is sent once more on the new connection when
   that is there within 3 s of the loss (not `volume`). After longer the person is told, and it is not done later.
   - It is sent only when the session is still as it was at the press, so that nothing is done twice and nobody's later press is

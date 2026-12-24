@@ -195,6 +195,24 @@ scene('a song that ended on a connection that was dead already: the next one pla
   assert.deepEqual([c.api.player().trackId, c.api.player().state, w.server.playing], ['two', 'playing', true]);
 });
 
+scene('a song that ends on a connection nobody knows to be dead: it is found out, and the next song plays', { songs: LIST }, async w => {
+  const c = await w.client();
+  await c.play(LIST); await w.run(95_000);
+  w.net.dead = true; await w.run(6000);
+  assert.ok(c.element.ended); assert.ok(w.stuck());
+  w.net.dead = false; await w.run(14_000); // (nothing is pressed, and the network says nothing)
+  assert.deepEqual([c.api.player().trackId, c.api.player().state, w.server.current.trackId, w.server.playing], ['two', 'playing', 'two', true]);
+  assert.deepEqual([w.plays, c.notices], [['one'], []]);
+});
+
+scene('a song that cannot play is said so once, also as an answer to this device', { songs: LIST }, async w => {
+  const c = await w.client();
+  w.broken = id => (id === 'one' ? 4 : 0);
+  await c.play(LIST); await w.run(10_000);
+  assert.equal(c.api.player().trackId, 'two');
+  assert.equal(c.notices.filter(n => /无法播放/.test(n.message ?? n)).length, 1, JSON.stringify(c.notices));
+});
+
 scene('the server restarts while a song plays: the music goes on, without a gap', { songs: LIST }, async w => {
   const c = await w.client();
   await c.play(LIST); await w.run(20_000);
