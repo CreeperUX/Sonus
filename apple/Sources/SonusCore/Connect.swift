@@ -166,15 +166,15 @@ import UIKit
             answer(ConnectAnswer(failure: ConnectFailure(code: "invalid", message: "这次操作的数据太多了，没有发出去。"))); return
         }
         requests.append((ref: ref, sent: sent, answer: answer))
-        look(after: ref, sent: sent, on: socket, in: patience)
+        look(sent: sent, on: socket, in: patience) { [weak self] in self?.requests.contains { $0.ref == ref } != true }
     }
     /// Without the answer by then: when nothing else has come for so long either, the connection is dead, and another one is made.
     /// Should it only have been slow, the next one is given more time.
-    private func look(after ref: String, sent: TimeInterval, on old: any ConnectSocket, in seconds: TimeInterval) {
+    private func look(sent: TimeInterval, on old: any ConnectSocket, in seconds: TimeInterval, isAnswered: @escaping () -> Bool) {
         timing.after(seconds) { [weak self, weak old] in
-            guard let self, let old, self.socket === old, self.requests.contains(where: { $0.ref == ref }) else { return }
+            guard let self, let old, self.socket === old, !isAnswered() else { return }
             let more = min(self.heardAt + self.patience, sent + 3 * self.patience) - self.timing.now()
-            if more > 0.001 { self.look(after: ref, sent: sent, on: old, in: more); return }
+            if more > 0.001 { self.look(sent: sent, on: old, in: more, isAnswered: isAnswered); return }
             self.patience = min(Self.slowest, self.patience * 2)
             self.lose(old, givenUp: true)
         }
@@ -186,11 +186,20 @@ import UIKit
         request.answer(answer)
     }
 
-    /// What really happened here (the active device): about the entry it plays, at the revision it last followed.
+    /// What really happened here (the active device): about the entry it plays, at the revision it last followed. The session goes
+    /// on after an end or a failure, so these want an answer, too.
     @discardableResult func report(_ event: String, key: String, position: Double, duration: Double? = nil, heard: [String: Any]? = nil) -> Bool {
         guard isAvailable, let socket, let state = model.state, model.isActive, key == state.key,
-              let report = ConnectMessage.report(event, key: key, position: position, revision: state.revision, duration: duration, heard: heard) else { return false }
-        return send(report, on: socket)
+              let report = ConnectMessage.report(event, key: key, position: position, revision: state.revision, duration: duration, heard: heard),
+              send(report, on: socket) else { return false }
+        if event == "ended" || event == "failed" {
+            let sent = timing.now()
+            look(sent: sent, on: socket, in: patience) { [weak self] in
+                guard let self, let now = self.model.state, self.model.isActive, now.key == key else { return true }
+                return now.play != state.play || (now.play == nil && self.heardAt > sent)
+            }
+        }
+        return true
     }
     /// How long a play was heard, by itself. Any device may say it, also one that playback was just taken from.
     func report(heard: [String: Any]) -> Bool {

@@ -23,6 +23,8 @@ struct Presses {
 
     /// The songs that were asked for here, and those of them that were sent to the server.
     private(set) var picked = 0, sent = 0
+    /// How many of these have no answer yet: the session is on its way to another song.
+    private(set) var underWay = 0
     /// How often play or pause, or a place, was pressed; which of the first two it was.
     private(set) var plays = 0, places = 0, last: Wish?
     /// `picked` when the wish to play or pause was pressed.
@@ -54,7 +56,8 @@ struct Presses {
     mutating func drop() { wish = nil; moved = false }
 
     mutating func pick() { picked += 1 }
-    mutating func send(song: Bool) { if song { sent += 1 } }
+    mutating func send(song: Bool) { if song { sent += 1; underWay += 1 } }
+    mutating func answered(song: Bool) { if song { underWay = max(0, underWay - 1) } }
     /// The new song waits: a pause was pressed after it.
     mutating func holdTheNew() { wish = .pause; pickedThen = picked }
 

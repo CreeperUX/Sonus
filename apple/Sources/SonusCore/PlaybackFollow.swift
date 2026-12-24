@@ -67,15 +67,17 @@ extension MusicStore {
         if said { isSayingEnds = false; presses.isTelling = false }
         if isHere, let key = s.key, let id = s.trackID, aloneKey != nil, streams.key == aloneKey, streams.song?.id == id, ended == nil, !presses.isTelling {
             // The session is where this device went on to by itself: the same sound, under the session's name for it. Where it is by
-            // now, and that it is paused, the server is told.
+            // now, and that it is paused, the server is told; not when another song was asked for since.
             aloneKey = nil
             streams.rename(key)
             if serverCounts { heard.begin(id, number: s.play) }
-            show(s); playing = streams.wantsPlayback
             lastAudible = nil; position = streams.position
-            reportLoaded(); settleHeard(); updatePreload()
-            tell(streams.wantsPlayback ? presses.wish ?? .place : .pause)
-            return
+            if presses.underWay == 0 {
+                show(s); playing = streams.wantsPlayback
+                reportLoaded(); settleHeard(); updatePreload()
+                tell(streams.wantsPlayback ? presses.wish ?? .place : .pause)
+                return
+            }
         }
         if said {
             // Paused here since the song ended: so is the next one.
@@ -85,7 +87,10 @@ extension MusicStore {
         if back, let wish = presses.wish { settleHeard(); tell(wish); return }
         if isHere, trouble == nil, !presses.isTelling, presses.owed == 0, goesOn(s, after: before) {
             // Paused just before the server heard that the song was over, and it goes on to the next one all the same: so is that one.
-            if s.playing, presses.wish == .pause || (presses.wish == nil && !streams.wantsPlayback) { settleHeard(); tell(.pause); return }
+            // (Not when another song was asked for since.)
+            if s.playing, presses.underWay == 0, presses.wish == .pause || (presses.wish == nil && !streams.wantsPlayback) {
+                settleHeard(); tell(.pause); return
+            }
             presses.drop()
         }
         if presses.wish != nil, streams.key != nil {

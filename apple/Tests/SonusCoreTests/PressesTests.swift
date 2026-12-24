@@ -452,6 +452,22 @@ extension SoundTests {
         mac.resume(); await w.run(5); check(w, "two", plays: true, "\(lag), \(here)", apart: 1 + 2 * lag)
     }
 
+    /// The next song was asked for after that pause: it plays.
+    @Test(arguments: [0.005, 0.015, 0.2, 0.7, 1.4], [0.25, 0.75, 1.25, 2.5]) func anotherSongAfterAPauseJustBeforeTheEnd(lag: Double, later: Double) async throws {
+        let w = try World(), mac = try await w.playing()
+        w.lag = lag; mac.seek(99); await w.run(1 + lag); mac.pause(); await w.run(later * lag); mac.next(); await w.run(15)
+        check(w, w.server.track ?? "none", plays: true, "\(lag), \(later)", apart: 1 + 2 * lag); #expect(w.server.track != "one" && w.complaints.isEmpty)
+    }
+
+    /// Nothing was pressed, and the connection is dead without a word: that is seen when the session does not go on after the end.
+    @Test(arguments: [true, false]) func aSongThatEndsOnADeadConnection(hears: Bool) async throws {
+        let w = try World(), mac = try await w.playing(at: 95), opened = w.openings.count
+        if hears { w.isDeaf = true } else { w.isDead = true }
+        await w.run(10); expect(w, w.sound.isAudible && w.openings.count == opened, "the next one sounds")
+        await w.run(10); expect(w, w.openings.count == opened + 1 && w.sound.isAudible && mac.current?.id == "two", "another connection")
+        await w.comeBack(5); check(w, "two", plays: true, "\(hears)"); #expect(w.sound.stops == 0 && w.complaints.isEmpty)
+    }
+
     /// Paused elsewhere when it was about to end, and over here before that arrived; then the connection is gone, with what was
     /// said of the end (`arrives`: the server had heard it). Play goes on with the next song.
     @Test(arguments: [true, false], [3, 15.0]) func playAfterASongThatWasPausedAtItsEnd(arrives: Bool, away: Double) async throws {
@@ -531,7 +547,7 @@ extension SoundTests {
     /// SEEDS and SEED in the environment: how many, from which one on.
     private func atRandom(_ things: [String], _ act: (String, World, inout Dice) async -> Void, wrong: (World) -> [String]) async throws {
         let environment = ProcessInfo.processInfo.environment
-        let first = environment["SEED"].flatMap(Int.init) ?? 4001, count = environment["SEEDS"].flatMap(Int.init) ?? 4000
+        let first = environment["SEED"].flatMap(Int.init) ?? 8001, count = environment["SEEDS"].flatMap(Int.init) ?? 4000
         var failed: [String] = [], stories: [String] = []
         for seed in first..<(first + count) {
             var dice = Dice(seed), did: [String] = []
@@ -547,7 +563,7 @@ extension SoundTests {
             }
             w.isDead = false; w.hasNetwork = true; w.tell("— the network is right again")
             await w.run(35); await w.run(until: { w.store.connected }, within: 120); await w.run(10)
-            if w.store.ended != nil { await w.run(10) } // (the session is on its way to the next song)
+            if w.store.ended != nil { await w.run(until: { w.store.ended == nil }, within: 100); await w.run(10) } // (on the way to the next song)
             var all = wrong(w)
             let presses = w.store.presses
             if !w.isStuck, presses.wish != nil || presses.isTelling || presses.owed != 0 || !w.store.line.isEmpty || !w.store.untilTold.isEmpty || !w.store.unsaid.isEmpty {

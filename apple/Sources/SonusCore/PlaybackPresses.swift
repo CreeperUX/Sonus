@@ -75,8 +75,9 @@ extension MusicStore {
     }
     private func send(_ action: String, _ fields: [String: Any], _ answer: @escaping (ConnectAnswer) -> Void) {
         guard let link else { answer(.unanswered(.offline)); return }
-        presses.send(song: Presses.songs.contains(action))
-        link.request(action, fields, answer: answer)
+        let isSong = Presses.songs.contains(action)
+        presses.send(song: isSong)
+        link.request(action, fields) { [self] in presses.answered(song: isSong); answer($0) }
     }
 
     /// The commands that wait, one after the other. Each says when it is the next one's turn.
