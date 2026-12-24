@@ -19,6 +19,8 @@ export const CAN = ['arrange', 'startIndex', 'counts'];
 
 /** A song counts as played when half of it, or this much, was heard. */
 const COUNTS_AT = 240_000;
+/** A device this near a song's end stands at its end. */
+const END_MS = 2000;
 /** The plays before the current one that a device may still say something about. */
 const EARLIER_PLAYS = 4;
 /** Players (a device, each time its client started) that a play keeps the time of. */
@@ -78,7 +80,7 @@ export class ConnectSession {
     this.graceStop = null; // { revBefore, revAfter }: the grace ran out and stopped the session
     this.cutOff = null;   // the active device the session lost (its grace ran out, or the server stopped), while no other took over
     this.stoppedRev = 0;  // while paused: the rev at which a command or the end of the songs stopped the music (0: neither did)
-    this.placedRev = 0;   // the rev at which the current play last got its place from a command, or began
+    this.placedRev = 0;   // the rev at which the current play began, or last got its place from another device's command
     this.failures = 0;    // songs in a row that failed
     this.play = { n: 0, trackId: null, lengthMs: 0, heard: {}, startedAt: null, counted: false }; // this time the current song is played; heard: how long, by player
     this.earlier = [];    // the plays before it, the last first
@@ -149,8 +151,12 @@ export class ConnectSession {
       if (this.grace?.device === id) this.grace = null; // back in time: still the active device
       else if (d.canPlay && this.#goesOn(id, msg.resume)) {
         this.#activate(id);
-        this.playing = Boolean(msg.resume.playing);
-        if (isNum(msg.resume.positionMs) && msg.resume.rev >= this.placedRev) this.positionMs = played(msg.resume.positionMs);
+        const at = isNum(msg.resume.positionMs) && msg.resume.rev >= this.placedRev ? played(msg.resume.positionMs) : null;
+        // The songs are over and the session is back at the last one's start, while the device still stands at its end: nothing
+        // plays there, and play begins it again.
+        const over = at !== null && this.stoppedRev > 0 && this.positionMs === 0 && this.durationMs > 0 && at >= this.durationMs - END_MS;
+        this.playing = Boolean(msg.resume.playing) && !over;
+        if (at !== null && !over) this.positionMs = at;
         this.at = t;
         this.graceStop = null;
         return { out, welcome: true, command: true };
@@ -413,7 +419,7 @@ export class ConnectSession {
       }
       default: fail('invalid', `未知的命令：${c.action}`);
     }
-    return { command: true, stops: playingBefore || c.action === 'pause', placed: this.play.n !== playBefore || ['seek', 'previous'].includes(c.action) };
+    return { command: true, stops: playingBefore || c.action === 'pause', placed: this.play.n !== playBefore || (['seek', 'previous'].includes(c.action) && this.activeDevice !== id) };
   }
 
   // ---------------------------------------------------------------- reports (the active device)

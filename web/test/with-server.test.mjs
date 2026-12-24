@@ -249,6 +249,23 @@ scene('stopped after the current song, and the answer lost with the connection: 
   assert.deepEqual([c.api.player().state, c.element.paused, w.server.playing], ['playing', false, true]);
 });
 
+scene('the songs are over; the server restarts, or the connection was away: play begins the last one again', { songs: LIST }, async w => {
+  const c = await w.client();
+  const away = {
+    'a restart': async () => { w.restart(); await w.run(5000); },
+    'a loss of 3 s': async () => { w.drop(); await w.run(3000); },
+    'a loss of 15 s': async () => { w.drop(); await w.run(15_000); },
+  };
+  for (const [what, gone] of Object.entries(away)) {
+    await c.play(['one']); await w.run(110_000);
+    assert.deepEqual([c.element.ended, c.api.player().state, w.server.playing], [true, 'paused', false], what);
+    await gone(); w.net.sockets = true; await w.run(31_000);
+    assert.deepEqual([c.api.player().state, w.server.playing, w.server.positionMs], ['paused', false, 0], what);
+    await c.do('resume'); await w.run(3000);
+    assert.deepEqual([c.api.player().state, c.element.paused, w.server.playing], ['playing', false, true], what); near(c.element.currentTime, 3, what);
+  }
+});
+
 scene('paused here while the server restarts: its place is kept', { songs: LIST }, async w => {
   const c = await w.client();
   await c.play(LIST); await w.run(20_000);

@@ -21,6 +21,8 @@ pub const CAN: [&str; 4] = ["arrange", "startIndex", "counts", "marks"];
 
 /// A song counts as played when half of it, or this much, was heard.
 const COUNTS_AT_MS: i64 = 240_000;
+/// A device this near a song's end stands at its end.
+const END_MS: i64 = 2000;
 /// The plays before the current one that a device may still say something about.
 const EARLIER_PLAYS: usize = 4;
 /// Players (a device, each time its client started) that a play keeps the time of.
@@ -246,7 +248,7 @@ pub struct ConnectSession {
     cut_off: Option<String>,
     /// While paused: the rev at which a command or the end of the songs stopped the music (0: neither did).
     stopped_rev: u64,
-    /// The rev at which the current play last got its place from a command, or began.
+    /// The rev at which the current play began, or last got its place from another device's command.
     placed_rev: u64,
     /// Songs in a row that failed.
     failures: u32,
@@ -594,10 +596,15 @@ impl ConnectSession {
                 s.grace = None; // back in time: still the active device
             } else if let Some(resume) = msg.get("resume").and_then(Value::as_object).filter(|r| can_play && s.goes_on(&id, r)) {
                 s.activate(&id);
-                s.playing = truthy(resume.get("playing"));
-                let placed_since = num(resume.get("rev")).is_none_or(|rev| rev < s.placed_rev as f64);
-                if let Some(p) = num(resume.get("positionMs")).filter(|_| !placed_since) {
-                    s.position_ms = played(p);
+                let heard = num(resume.get("rev")).is_some_and(|rev| rev >= s.placed_rev as f64);
+                let at = num(resume.get("positionMs")).filter(|_| heard).map(played);
+                // The songs are over and the session is back at the last one's start, while the device still stands at
+                // its end: nothing plays there, and play begins it again.
+                let ended = s.stopped_rev > 0 && s.position_ms == 0 && s.duration_ms > 0;
+                let over = ended && at.is_some_and(|at| at >= s.duration_ms - END_MS);
+                s.playing = truthy(resume.get("playing")) && !over;
+                if let Some(at) = at.filter(|_| !over) {
+                    s.position_ms = at;
                 }
                 s.at = t;
                 s.grace_stop = None;
@@ -1105,7 +1112,7 @@ impl ConnectSession {
         Ok(Applied {
             command: true,
             stops: playing_before || action == Some("pause"),
-            placed: self.play.n != play_before || matches!(action, Some("seek" | "previous")),
+            placed: self.play.n != play_before || (matches!(action, Some("seek" | "previous")) && self.active_device.as_deref() != Some(id)),
             ..Applied::default()
         })
     }

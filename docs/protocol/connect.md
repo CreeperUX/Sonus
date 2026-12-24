@@ -359,15 +359,19 @@ with a `resume`, it is the active device again, `playing` as it says, if all of 
 - `resume.key` is the session's current entry. A device that went on to `next` by itself meanwhile gives the `key` of the entry
   the session still has, with the position at its end. Without a `key`: only if the session has not changed since `resume.rev`,
   but for the stop at the end of the grace period;
-- if it says `playing: true`: it knows of whatever stopped the music. A session that was paused by a command, or came to the end
-  of its songs, remembers the rev of that stop until it plays again; a `resume.rev` from before it is not taken.
+- if it says `playing: true`: it knows of whatever stopped the music. A session that was paused by a command, came to the end of
+  its songs or had five in a row fail remembers the rev of that stop until it plays again; a `resume.rev` from before it is not
+  taken, nor one the session has not reached (the server lost its last changes);
+- `resume.rev` is a number.
 
 So the music goes on when somebody queued a song or changed the order meanwhile, when play was pressed on the device while it was
 away, and after a restart of the server; and it does not when somebody paused it from another device, whether before the loss was
-noticed, in the grace period or later. `positionMs` is where the device is, unless a command has given the song its place since
-`resume.rev` (a `seek`, a song started again): then that stands. In every other case the `resume` is not taken: the device stops
-and shows the session as it now is. When play was pressed on it while it was away, it then sends `play` itself, if no other
-device is active; the same goes for a device that had said goodbye (before the system put it to sleep, say).
+noticed, in the grace period or later. `positionMs` is where the device is, with two exceptions: a place the song got since
+`resume.rev` stands (another device's `seek`, the song begun again by a command or by an end); and when the songs are over and the
+session is back at the last one's start, a device that still stands at its end (the last 2 s) is paused at the start, whatever it
+says, so that play begins the song again. In every other case the `resume` is not taken: the device stops and shows the session
+as it now is. When play was pressed on it while it was away, a client should then send `play` itself, if no other device is
+active; the same goes for a device that had said goodbye (before the system put it to sleep, say).
 
 **Gone on while the connection was down.** A device that is still active when it is back (in time, or by `resume`), and has finished
 the song the session is at, does not load that one again: it reports `ended` for it, waits for the `session` that answers, and if

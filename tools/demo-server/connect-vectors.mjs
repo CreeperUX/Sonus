@@ -395,6 +395,12 @@ const CASES = [
     [131_000, PHONE, cmd('play')],
     [140_000, PHONE, { leave: PHONE }],
     [141_000, PC, s => hello(PC, '书房电脑', { resume: { rev: s.rev - 3, playing: true, positionMs: 60_000, key: s.current.key } })],
+    // a place it chose itself, and it was gone before the answer came: it has played on from there since
+    [142_000, PC, cmd('play')],
+    [143_000, PC, cmd('seek', { positionMs: 30_000 })],
+    [143_010, PC, { drop: PC }],
+    [153_010, PHONE, { tick: true }],
+    [160_000, PC, s => hello(PC, '书房电脑', { resume: { rev: s.rev - 2, playing: true, positionMs: 47_000, key: s.current.key } })],
   ] },
   { name: 'music that somebody stopped does not go on: paused before the loss was noticed, in the grace period or after it, unless the device knew; and the end of the songs', random: [], steps: [
     [0, PC, hello(PC, '书房电脑')],
@@ -432,7 +438,20 @@ const CASES = [
     [66_000, PC, { drop: PC }],
     [67_000, PHONE, cmd('next')],
     [76_000, PHONE, { tick: true }],
-    [77_000, PC, s => hello(PC, '书房电脑', { resume: { rev: s.rev - 2, playing: true, positionMs: 11_000, key: s.current?.key ?? 'c1:t1' } })],
+    [77_000, PC, s => hello(PC, '书房电脑', { resume: { rev: s.rev - 2, playing: true, positionMs: 11_000, key: s.current.key } })],
+    // ended by itself, which the device heard; it still stands at the song's end: it is the active one, paused at the start
+    [78_000, PC, cmd('play')],
+    [79_000, PC, report('ended', { positionMs: 181_000 })],
+    [80_000, PC, { drop: PC }],
+    [90_000, PHONE, { tick: true }],
+    [91_000, PC, s => hello(PC, '书房电脑', { resume: { rev: s.rev - 1, playing: false, positionMs: 181_000, key: s.current.key } })],
+    [92_000, PC, { drop: PC }],
+    [102_000, PHONE, { tick: true }],
+    [103_000, PC, s => hello(PC, '书房电脑', { resume: { rev: s.rev - 1, playing: true, positionMs: 180_500, key: s.current.key } })],
+    // played again there while it was away
+    [104_000, PC, { drop: PC }],
+    [114_000, PHONE, { tick: true }],
+    [130_000, PC, s => hello(PC, '书房电脑', { resume: { rev: s.rev - 1, playing: true, positionMs: 20_000, key: s.current.key } })],
   ] },
   { name: 'a device that leaves with a goodbye has no grace period: the session stops at once, and another can play it', random: [], steps: [
     [0, PC, hello(PC, '书房电脑')],
