@@ -82,6 +82,10 @@ extension MusicStore {
             presses.drop() // (what else was pressed was about a song that is over)
         }
         if back, let wish = presses.wish { settleHeard(); tell(wish); return }
+        if isHere, s.playing, presses.wish == nil, trouble == nil, !streams.wantsPlayback, goesOn(s, after: before) {
+            // Paused just before the server heard that the song was over, and it goes on to the next one all the same: so is that one.
+            settleHeard(); tell(.pause); return
+        }
         if presses.wish != nil, streams.key != nil {
             if isHere, s.key == streams.key, let id = s.trackID, serverCounts { heard.begin(id, number: s.play) }
             settleHeard(); updatePreload(); return
@@ -119,8 +123,8 @@ extension MusicStore {
         case .idle:
             if !s.playing {
                 if trouble != nil { streams.seek(s.position) } // somebody may have moved it: tried again from there
-                else { streams.setPlaying(false) } // the songs are over
-            }
+                else { streams.setPlaying(false) } // the songs are over, or it was paused at its end
+            } else if trouble == nil { streams.setPlaying(true) } // (the next one, that is loaded already)
             if !s.playing || trouble == nil { position = s.position }
         case .load(let key, let id, let at, let play):
             load(id, key: key, at: at, play: play)
@@ -129,6 +133,12 @@ extension MusicStore {
             streams.setPlaying(play)
         }
         settleHeard(); updatePreload()
+    }
+
+    /// The answer to a song that ended here: the session is at the one that was next.
+    private func goesOn(_ s: ConnectState, after before: ConnectState?) -> Bool {
+        guard let end = ended, !end.kept, let before, before.key == end.key, before.play == end.play else { return false }
+        return (s.key != end.key || s.play != end.play) && s.trackID == before.nextID
     }
 
     /// The session's song, for the bar. (The position of what plays here is the player's.)

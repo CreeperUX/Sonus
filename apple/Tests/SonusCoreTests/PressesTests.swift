@@ -442,6 +442,16 @@ extension SoundTests {
         expect(w, w.sound.moves.count == moves && mac.place < 9, "\(lag): \(w.sound.moves)")
     }
 
+    /// Paused when it was about to end, here or on the phone, and over before the answer: the server hears of the pause, then of the
+    /// end, and goes on to the next song. That one waits.
+    @Test(arguments: [0.005, 0.015, 0.2, 0.7, 1.4], [true, false]) func aPauseJustBeforeTheEndHoldsTheNextSong(lag: Double, here: Bool) async throws {
+        let w = try World(), mac = try await w.playing()
+        w.lag = lag; mac.seek(99) // (it is over 1 s after the answer)
+        if here { await w.run(1 + lag); mac.pause() } else { await w.run(1 + 1.5 * lag); w.phone("pause") }
+        await w.run(10); check(w, "two", plays: false, "\(lag), \(here)"); expect(w, w.complaints.isEmpty, "\(w.complaints)")
+        mac.resume(); await w.run(5); check(w, "two", plays: true, "\(lag), \(here)", apart: 1 + 2 * lag)
+    }
+
     /// Paused elsewhere when it was about to end, and over here before that arrived; then the connection is gone, with what was
     /// said of the end (`arrives`: the server had heard it). Play goes on with the next song.
     @Test(arguments: [true, false], [3, 15.0]) func playAfterASongThatWasPausedAtItsEnd(arrives: Bool, away: Double) async throws {
@@ -537,6 +547,7 @@ extension SoundTests {
             }
             w.isDead = false; w.hasNetwork = true; w.tell("— the network is right again")
             await w.run(35); await w.run(until: { w.store.connected }, within: 120); await w.run(10)
+            if w.store.ended != nil { await w.run(10) } // (the session is on its way to the next song)
             var all = wrong(w)
             let presses = w.store.presses
             if !w.isStuck, presses.wish != nil || presses.isTelling || presses.owed != 0 || !w.store.line.isEmpty || !w.store.untilTold.isEmpty || !w.store.unsaid.isEmpty {
@@ -572,8 +583,10 @@ extension SoundTests {
             case "play": presses.append(Press(plays: true)); w.store.resume()
             case "next": w.store.command("next", with: { [:] }, done: pressed(Press(plays: true, orNot: true))) // (as `next()` does)
             case "album": w.album(["three", "one", "two"], done: pressed(Press(plays: true)))
-            case "seek": w.store.seek(5 + Double(dice.roll(10)))
-            case "end": w.store.seek(World.length - 1)
+            case "seek", "end":
+                // (There was nothing more to play without the server, so it stands paused: a place in that song does not start it.)
+                if w.store.ended != nil, !w.store.playing { pressed(Press(plays: false))(.offline) }
+                w.store.seek(what == "end" ? World.length - 1 : 5 + Double(dice.roll(10)))
             case "add": w.phone("add", ["ids": ["three"]])
             default: await change(what, w)
             }

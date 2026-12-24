@@ -186,8 +186,8 @@ extension MusicStore {
         presses.isTelling = false
         settle(); goOnWithLine()
     }
-    /// The song here is over, and the server heard so: what the session is now is on its way.
-    private var isOverAndSaid: Bool { ended?.kept == false }
+    /// The song here is over, and the server was told so: what the session is now is on its way.
+    private var isOverAndSaid: Bool { ended.map { !$0.kept && $0.key == state?.key && $0.play == state?.play } ?? false }
 
     /// Nothing is told any more, nor owed: the session is right again, and is followed.
     private func settle() {
