@@ -8,7 +8,7 @@
 // GET /__test/break: from now on every stream's connection is cut before it answers, until the server is asked for a ping
 // (a network that was away for a moment). /__test/hang: no request to the API gets an answer any more. /__test/dead: what
 // the player's connection to the session carries goes nowhere from now on, either way, and nobody is told; /__test/mute: only
-// what the server says on it. /__test/bad?on=1|0: no song's file is there. /__test/slow?m=stream&ms=100: that method answers so
+// what the server says on it; /__test/mute?next=1: that of the connection it makes next, but for the welcome. /__test/bad?on=1|0: no song's file is there. /__test/slow?m=stream&ms=100: that method answers so
 // many (real) ms later. /__test/far?ms=100: what the player says to the session, and what it hears, takes so long each way.
 // /__test/thin?bytes=5000: what it hears comes in at so many bytes a (real) second.
 // /__test/refuse?m=star&on=1|0: that method is refused. /__test/said: what the devices said to the session.
@@ -31,14 +31,15 @@ ConnectSession.prototype.message = function (id, msg) {
   return out;
 };
 
-let broken = false, hanging = false, bad = false, far = 0, thin = 0;
+let broken = false, hanging = false, bad = false, muteNext = false, far = 0, thin = 0;
 const slow = {}, refused = {}, lines = [];
 const emit = Server.prototype.emit;
 const answer = (res, body) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body)); return true; };
 Server.prototype.emit = function (type, req, res) {
   if (type === 'upgrade' && decodeURIComponent(req.url).includes('(Test)')) {
-    const line = { dead: false, mute: false, last: Promise.resolve() }, { emit: hear, write } = res;
+    const line = { dead: false, mute: false, welcomes: muteNext, last: Promise.resolve() }, { emit: hear, write } = res;
     lines.push(line);
+    muteNext = false;
     res.emit = function (event, ...rest) {
       if (event !== 'data') return hear.call(this, event, ...rest);
       if (!line.dead) if (far) setTimeout(() => hear.call(this, event, ...rest), far); else return hear.call(this, event, ...rest);
@@ -46,6 +47,7 @@ Server.prototype.emit = function (type, req, res) {
     };
     res.write = function (...rest) {
       if (line.dead || line.mute) return true;
+      if (line.welcomes && String(rest[0]).includes('"type":"welcome"')) line.mute = true;
       if (thin) line.last = line.last.then(() => new Promise(done => setTimeout(done, rest[0].length * 1000 / thin))).then(() => write.apply(this, rest));
       else if (far) setTimeout(() => write.apply(this, rest), far);
       else return write.apply(this, rest);
@@ -58,7 +60,7 @@ Server.prototype.emit = function (type, req, res) {
     case '/__test/break': broken = true; return answer(res, {});
     case '/__test/hang': hanging = true; return answer(res, {});
     case '/__test/dead': for (const l of lines) l.dead = true; return answer(res, {});
-    case '/__test/mute': for (const l of lines) l.mute = true; return answer(res, {});
+    case '/__test/mute': if (q.get('next')) muteNext = true; else for (const l of lines) l.mute = true; return answer(res, {});
     case '/__test/bad': bad = on; return answer(res, {});
     case '/__test/far': far = Number(q.get('ms')); return answer(res, {});
     case '/__test/thin': thin = Number(q.get('bytes')); return answer(res, {});

@@ -68,6 +68,7 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         private set
     private var other: SessionClient? = null
     private var clock = Instant.now()
+    private var refused = false // the server does not let this device in
 
     init {
         val repo = File("../..").canonicalFile
@@ -121,8 +122,10 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
     }
 
     /** So many seconds pass. */
-    fun run(seconds: Int) {
-        val until = SystemClock.elapsedRealtime() + seconds * 1000L
+    fun run(seconds: Int) = run(seconds.toDouble())
+
+    fun run(seconds: Double) {
+        val until = SystemClock.elapsedRealtime() + (seconds * 1000).toLong()
         while (SystemClock.elapsedRealtime() < until) tick()
     }
 
@@ -181,6 +184,11 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         hook(if (heardThere) "mute" else "dead")
     }
 
+    /** The connection it makes next brings the session as it is then, and nothing after that: the server hears this device. */
+    fun nextLineOnlyWelcomes() {
+        hook("mute?next=1")
+    }
+
     /** No song's file is there. */
     fun noFiles() {
         hook("bad?on=1")
@@ -223,21 +231,32 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
 
     /** This device's connection to the session breaks (nothing else does), and cannot come back before [connectAgain]. */
     fun cutConnect() {
+        refused = true
         hook("connect2/drop?device=test-player-01&hold=${3_600_000L * SPEED}")
         until("the connection is gone") { !link!!.isConnected }
     }
 
     /** This device's connection to the session breaks (or there is none now): the server does not let it in for so many seconds. */
     fun refuseConnect(seconds: Int) {
+        refused = true
         hook("connect2/drop?device=test-player-01&hold=${seconds * 1_000}")
     }
 
     fun connectAgain() {
-        hook("connect2/drop?device=test-player-01&hold=1")
-        until("connected again") {
-            link!!.client.reconnectNow() // (it would wait up to 30 s of real time)
-            link!!.isConnected
-        }
+        refused = true // (one it has by now breaks, too)
+        letIn()
+        connected()
+    }
+
+    /** The server lets this device in, if it did not. */
+    fun letIn() {
+        if (refused) hook("connect2/drop?device=test-player-01&hold=1")
+        refused = false
+    }
+
+    fun connected() = until("connected again") {
+        link!!.client.reconnectNow() // (it would wait up to 30 s of real time)
+        link!!.isConnected
     }
 
     /** This device gives up its connection, over which no answer comes, and has another one. */

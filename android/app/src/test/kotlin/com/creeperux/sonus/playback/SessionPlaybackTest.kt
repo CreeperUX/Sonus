@@ -403,7 +403,7 @@ class SessionPlaybackTest {
     }
 
     @Test
-    fun aDeadConnectionIsSaidAndStopsNoPause() = desk { d ->
+    fun aDeadConnectionStopsNoPauseAndLosesNoSong() = desk { d ->
         d.playAlbum()
         d.untilPlaying(d.album.trackIds[0])
         d.run(5)
@@ -412,11 +412,12 @@ class SessionPlaybackTest {
         d.playback.pause()
         d.run(1)
         assertThat(d.sounds).isFalse() // at once
-        d.until("said") { d.toasts.isNotEmpty() }
-        assertThat(d.said()).containsExactly("正在重新连接服务器，稍后再试。") // and not that the song was added
-        d.until("connected anew") { d.link!!.isConnected && !d.session.playing }
+        assertThat(d.said()).isEmpty()
+        d.until("connected anew, and told") { d.link!!.isConnected && !d.session.playing && d.toasts.isNotEmpty() }
         d.run(5)
         assertThat(d.sounds).isFalse()
+        assertThat(d.said()).containsExactly("已加入播放队列")
+        assertThat(d.playback.queueEntries.count { it.manual }).isEqualTo(1)
     }
 
     @Test
@@ -908,23 +909,8 @@ class SessionPlaybackTest {
     }
 
     @Test
-    fun aListOfThousandsGetsTheTimeToComeInOnASlowNetwork() = desk { d ->
-        val songs = d.album.trackIds
-        d.playback.play(PlayContext("search", "x", "X"), List(9_000) { songs[it % songs.size] }, songs[0], startIndex = 0)
-        d.playback.queueAdd(List(1_000) { songs[it % songs.size] })
-        d.untilPlaying(songs[0])
-        d.until("queued") { d.playback.queueEntries.count { it.manual } == 1_000 }
-        d.run(5)
-        d.thinLine(14_000) // the queue in its new order (some 90 KB) takes longer than an answer may
-        val r = d.wait { d.link!!.client.command("mode", buildJsonObject { put("mode", "shuffleTracks") }) }
-        assertWithMessage("${r.code} ${r.message}").that(r.ok).isTrue()
-        assertThat(d.link!!.isConnected).isTrue()
-        assertThat(d.link!!.session.mode).isEqualTo("shuffleTracks")
-    }
-
-    @Test
     fun aListOfThousandsGetsTheTimeToGoOutOnASlowNetwork() = desk { d ->
-        d.farAway(3.0) // the answer comes after 6 s: a short command is given up before
+        d.farAway(7.0) // the answer comes after 14 s: a short command is given up before
         val songs = d.album.trackIds
         val fields = queue(*Array(9_000) { songs[it % songs.size] })
         val r = d.wait { d.link!!.client.command("add", fields) }

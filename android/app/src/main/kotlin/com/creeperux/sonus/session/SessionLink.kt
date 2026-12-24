@@ -14,6 +14,7 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.creeperux.sonus.core.PlayContext
 import com.creeperux.sonus.core.PlayQueue
 import com.creeperux.sonus.core.PlaybackOrder
+import com.creeperux.sonus.core.connect.Command
 import com.creeperux.sonus.core.connect.PlaybackSession
 import com.creeperux.sonus.core.connect.ServerCan
 import com.creeperux.sonus.core.connect.SessionClient
@@ -208,6 +209,8 @@ class SessionLink(
         val welcome = view.welcome != appliedWelcome
         if (welcome) {
             if (!isConnected) return // (it is about to be, or not any more)
+            if (flying.any { it != view.welcome }) return // (what went out before has not come back yet: tell)
+            decide(view.first)
         } else {
             if (q.queueRev < s.queueRev) return // the queue message comes first: wait for it when the session names a newer one
             if (s.rev == appliedRev && q.queueRev == appliedQueueRev) return
@@ -223,6 +226,7 @@ class SessionLink(
             sayVolume()
         }
         changed.value++
+        if (welcome && given.isNotEmpty()) goOut()
     }
 
     private fun onConnection(on: Boolean) {
@@ -249,40 +253,68 @@ class SessionLink(
 
     // ---------------------------------------------------------------- what this device does: commands
 
-    /** A command that was given: [until] then it waits for a connection. [fields] are asked for once there is one: what the
-     *  server can do, and its queue, are known then. [here]: a play that means this device ([playHere]). */
-    private class Given(
-        val action: String, val until: Long, val lost: (() -> Unit)?, val refused: () -> Unit, val done: (Long) -> Unit, val here: Boolean,
+    /** A command that was given. [fields] are asked for when it goes out: what the server can do, and its queue, are known then.
+     *  [own]: it is about the player here, which does it by itself when no answer comes soon (called once). [here]: a play that
+     *  means this device ([playHere]). */
+    private inner class Given(
+        val action: String, var own: (() -> Unit)? = null, val refused: () -> Unit = {}, val done: (Long) -> Unit = {}, val here: Boolean = false,
         val fields: () -> JsonObject?,
-    )
+    ) {
+        val number = ++numbers
+        val isOwn = own != null
+        val sounded = !playback.elsewhere // it is about what is heard here
+        val command = Command(action, session, serverNow)
+        val presses = playback.presses
+        var until = SystemClock.elapsedRealtime() + CONNECT_WAIT_MS // then it waits for a connection no more
+        var again = false // it went out already, and got no answer
+        var unsure = false // whether it was done is seen in the next welcome
+        var heardHere = false // then: what it asked for is to be heard here
 
+        fun byItself() {
+            own?.also { own = null }?.invoke()
+        }
+    }
+
+    private var numbers = 0
     private val given = ArrayDeque<Given>() // those that wait, in their order: they go out in it
-    private var unanswered = 0 // those that went out, and have no answer yet
+    private val out = mutableListOf<Given>() // those that went out, and have no answer yet
+    private val flying = mutableListOf<Int>() // of all that went out and has no answer: with which connection
+    private var gone = 0 // the connection on which something got no answer: nothing goes out on it any more, though it may still seem to be there
+    private var missed: Given? = null // a command for another song that got no answer, and is not given again: the server may have done it
     private var waits: Job? = null
 
     /** Something was asked for here that the server may not have, or has and has not answered. */
-    val isAsking: Boolean get() = given.isNotEmpty() || unanswered > 0
+    val isAsking: Boolean get() = given.isNotEmpty() || out.isNotEmpty()
 
     /** Connected, and what the player did without a connection has been said: what is asked for here comes after that, since it
      *  is about what this device plays (the next song after this one, not after the one the session still has). */
-    private val isReady: Boolean get() = isConnected && client.view.value.welcome == appliedWelcome && !playback.takesOver
+    private val isReady: Boolean get() = isConnected && appliedWelcome != gone && client.view.value.welcome == appliedWelcome && !playback.tells
 
-    /** A command for the session; a refusal ([refused]) comes back as a toast. While the connection is down it is tried again
-     *  at once and the command waits a few seconds for it. [done]: once the server has done it, with the rev of the session
-     *  that has it. [lost]: the server could not be told, or did not answer (without it: said as a toast). */
+    /** A command for the session; a refusal ([refused]) comes back as a toast. All commands go in one line, in the order they
+     *  were given: while the connection is down it is tried again at once, and each waits a few seconds for it. [done]: once
+     *  the server has done it, with the rev of the session that has it. Without an answer it is sent once more, when the next
+     *  connection is there within these seconds and nothing changed since ([decide]), or the user is told. [own]: the player here
+     *  does it by itself, and says so when it can: called after the same few seconds without an answer. */
     fun send(
-        action: String, fields: JsonObject = JsonObject(emptyMap()), lost: (() -> Unit)? = null, refused: () -> Unit = {}, done: (Long) -> Unit = {},
-    ) = give(action, lost, refused, done) { fields }
+        action: String, fields: JsonObject = JsonObject(emptyMap()), own: (() -> Unit)? = null, refused: () -> Unit = {}, done: (Long) -> Unit = {},
+    ) = give(Given(action, own, refused, done) { fields })
 
     /** Play, asked for while the session was this device's as far as it knew (it has said goodbye since): it plays here, also
      *  when another device has the session by then, if that one has it paused. */
-    fun playHere(lost: () -> Unit, refused: () -> Unit, done: (Long) -> Unit) = give("play", lost, refused, done, here = true) { JsonObject(emptyMap()) }
+    fun playHere(own: () -> Unit, refused: () -> Unit, done: (Long) -> Unit) = give(Given("play", own, refused, done, here = true) { JsonObject(emptyMap()) })
 
-    private fun give(
-        action: String, lost: (() -> Unit)? = null, refused: () -> Unit = {}, done: (Long) -> Unit = {}, here: Boolean = false, fields: () -> JsonObject?,
-    ) {
+    private fun give(g: Given) {
         if (closed) return
-        given += Given(action, SystemClock.elapsedRealtime() + CONNECT_WAIT_MS, lost, refused, done, here, fields)
+        given += g
+        if (g.isOwn) scope.launch {
+            delay(CONNECT_WAIT_MS)
+            g.byItself()
+        }
+        goOut()
+    }
+
+    /** What is in the line goes out, now or when it can. */
+    private fun goOut() {
         if (isReady) return sendGiven()
         if (!isConnected) {
             if (!client.isStarted) client.start()
@@ -291,42 +323,131 @@ class SessionLink(
         if (waits?.isActive == true) return
         waits = scope.launch {
             while (given.isNotEmpty() && !closed) {
-                val left = given.first().until - SystemClock.elapsedRealtime()
-                if (isReady) sendGiven()
-                else if (isConnected) changed.first { isReady || !isConnected }
-                else if (left > 0) withTimeoutOrNull(left) { client.connected.first { it } }
-                else failed(given.removeFirst())
+                if (isReady) {
+                    sendGiven()
+                } else if (isConnected) {
+                    changed.first { isReady || !isConnected }
+                    if (!isConnected) client.reconnectNow()
+                } else {
+                    val now = SystemClock.elapsedRealtime()
+                    for (g in given.filter { it.until <= now }) {
+                        given -= g
+                        failed(g, AWAY)
+                    }
+                    val left = (given.minOfOrNull { it.until } ?: break) - now
+                    withTimeoutOrNull(left) { client.connected.first { it } }
+                }
             }
             keepOrSleep() // (it may have been woken for nothing)
         }
     }
 
     private fun sendGiven() {
+        // (a place that waits behind another song was one in the song before it)
+        for (g in given.dropWhile { it.action !in Command.SONGS }.filter { it.action == "seek" }) drop(g)
         while (given.isNotEmpty()) {
             val g = given.removeFirst()
-            unanswered++
-            scope.launch {
-                val r = try {
-                    val s = session
-                    if (g.here && s.activeDevice != null && s.activeDevice != id && !s.playing) client.command("transfer", buildJsonObject { put("to", id); put("play", true) })
-                    else client.command(g.action, g.fields() ?: return@launch)
-                } finally {
-                    unanswered--
+            val s = session
+            val other = s.activeDevice != null && s.activeDevice != id
+            if (g.sounded && g.action in Command.OF_THE_SOUND && other && s.playing) { // it was about the music here, and another device plays by now
+                drop(g)
+                continue
+            }
+            out += g
+            tell({
+                val fields = g.fields()
+                when {
+                    fields == null -> SessionReply(true, s.rev) // (there is nothing to ask for)
+                    g.here && other -> client.command("transfer", buildJsonObject { put("to", id); put("play", true) })
+                    else -> client.command(g.action, fields)
                 }
-                if (r.ok) g.done(r.rev) else if (r.arrived) g.refused() else failed(g)
+            }) { r ->
+                out -= g
+                if (r.arrived) g.own = null
+                if (r.ok) g.done(r.rev) else if (r.arrived) g.refused() else unanswered(g)
             }
         }
     }
 
-    /** Commands of that kind that still wait for a connection are not given any more. */
-    fun withdraw(action: String) {
-        given.removeAll { it.action == action }
+    /** It is not to be done any more, and nobody has to hear of it. */
+    private fun drop(g: Given) {
+        given -= g
+        g.own = null
+        g.refused()
     }
 
-    /** A command at once, for the session as it was at [rev]: when somebody changed it since, it is refused (`stale`). The
-     *  session that came before the answer has been followed by then. */
-    suspend fun ask(action: String, rev: Long, fields: JsonObjectBuilder.() -> Unit = {}): SessionReply {
-        val r = client.command(action, buildJsonObject { fields(); put("rev", rev) })
+    /** Sends something, and takes what became of it. A welcome is followed ([apply]) once all that went out on the connection
+     *  before has come back here: what got no answer is known then. */
+    private fun tell(send: suspend () -> SessionReply, then: (SessionReply) -> Unit) {
+        val on = client.view.value.welcome
+        flying += on
+        scope.launch {
+            try {
+                val r = if (client.view.value.welcome == on) send() else SessionReply(false, 0, "offline")
+                if (!r.arrived) gone = on
+                then(r)
+            } finally {
+                flying -= on
+                if (client.view.value.welcome != appliedWelcome) apply()
+            }
+        }
+    }
+
+    /** No answer, and the connection is gone: it goes back to its place in the line. But what the player does by itself is said
+     *  at the welcome as it is then; only when a song was asked for before it, it has to come after that. */
+    private fun unanswered(g: Given) {
+        if (closed) return
+        val follows = (given + out).any { it.number < g.number && it.action in Command.SONGS }
+        if (g.isOwn && (g.action == "seek" || !follows)) return g.byItself()
+        if (g.again || g.action == "volume") return failed(g, "服务器没有回应。")
+        g.again = true
+        g.unsure = true
+        g.heardHere = !playback.elsewhere || g.action == "playContext"
+        g.until = SystemClock.elapsedRealtime() + CONNECT_WAIT_MS
+        given.add(given.indexOfFirst { it.number > g.number }.takeIf { it >= 0 } ?: given.size, g)
+        goOut()
+    }
+
+    /** The session [s] as a new connection's welcome brought it: what became of the commands without an answer. */
+    private fun decide(s: PlaybackSession) {
+        val late = missed.also { missed = null }
+        for (g in listOfNotNull(late) + given.filter { it.unsure }) {
+            g.unsure = false
+            val became = g.command.became(s, { g.fields() ?: JsonObject(emptyMap()) }, id, g.heardHere, playback.pausedSince(g.presses))
+            if (became == Command.Became.Nothing) continue
+            if (g.action in Command.SONGS) playback.pauseGivesWay(g.presses)
+            val i = maxOf(0, given.indexOf(g))
+            given -= g
+            when {
+                // it was to be heard here (unless yet another song is asked for by now)
+                became == Command.Became.Stopped -> if (given.none { it.number > g.number && it.action in Command.SONGS }) {
+                    given.add(i, Given("play") { if (session.playing || session.play != s.play) null else buildJsonObject { put("rev", session.rev) } })
+                }
+                g === late -> Unit // (the user has been told)
+                became == Command.Became.Done -> g.done(s.rev)
+                g.isOwn -> g.byItself()
+                else -> say("服务器没有回应。")
+            }
+        }
+        // (a pause of the system's is not in the line)
+        val song = given.lastOrNull { it.again && it.action in Command.SONGS } ?: return
+        if (playback.pausedSince(song.presses) && given.none { it.number > song.number && it.action == "pause" }) {
+            given.add(given.indexOf(song) + 1, Given("pause") { JsonObject(emptyMap()) })
+        }
+    }
+
+    /** Commands of that kind that still wait are not given any more. */
+    fun withdraw(action: String) {
+        for (g in given.filter { it.action == action }) {
+            g.own = null
+            given -= g
+        }
+    }
+
+    /** A command at once, for the session as it was at [rev] (null: whatever it is): when somebody changed it since, it is
+     *  refused (`stale`). The session that came before the answer has been followed by then. */
+    suspend fun ask(action: String, rev: Long?, fields: JsonObjectBuilder.() -> Unit = {}): SessionReply {
+        val r = client.command(action, buildJsonObject { fields(); rev?.let { put("rev", it) } })
         if (r.arrived) apply()
         return r
     }
@@ -336,14 +457,23 @@ class SessionLink(
         changed.value++
     }
 
-    private fun failed(g: Given) = if (g.lost != null) g.lost.invoke() else sayAway()
+    /** It was not done, or nobody knows. */
+    private fun failed(g: Given, words: String) {
+        if (g.isOwn) g.byItself() else say(words)
+        if (g.again && g.action in Command.SONGS) {
+            missed = g
+            g.heardHere = playback.soundsHere // (a phone that is silent does not begin by itself a while after)
+        }
+    }
 
     /** The server cannot be told what was asked for. */
-    fun sayAway() = music.say(Toast("正在重新连接服务器，稍后再试。", isError = true))
+    fun sayAway() = say(AWAY)
+
+    private fun say(words: String) = music.say(Toast(words, isError = true))
 
     /** Plays a context (rule 3) from [startId], the copy at [startIndex] of [ids]. The server arranges it; a server from
      *  before it could takes albums and folders only as this device shuffled them. */
-    fun playContext(context: PlayContext, ids: List<String>, startId: String?, startIndex: Int?, shuffle: Boolean) = give("playContext") {
+    fun playContext(context: PlayContext, ids: List<String>, startId: String?, startIndex: Int?, shuffle: Boolean) = give(Given("playContext") {
         val list = SessionModes.window(ids, startId, startIndex, known = { music.lib.track(it) != null })
         val was = SessionModes.parse(session.mode)
         val order = if (shuffle && !PlayQueue.shuffled(was)) PlaybackOrder.ShuffleTracks else was
@@ -363,9 +493,9 @@ class SessionLink(
             if (shuffle) put("shuffle", true)
             arranged?.let { put("order", JsonArray(it.map(::JsonPrimitive))) }
         }
-    }
+    })
 
-    fun setMode(order: PlaybackOrder) = give("mode") {
+    fun setMode(order: PlaybackOrder) = give(Given("mode") {
         var arranged: List<String>? = null
         if (PlayQueue.grouped(order) && !can(ServerCan.Arrange)) {
             val q = PlayQueue({ music.lib.track(it) })
@@ -375,7 +505,7 @@ class SessionLink(
             arranged = q.contextIds
         }
         buildJsonObject { put("mode", SessionModes.of(order)); arranged?.let { put("order", JsonArray(it.map(::JsonPrimitive))) } }
-    }
+    })
 
     /** Moves playback to that device (rule 4); the one it leaves stops. Playing as before unless said. */
     fun transfer(deviceId: String, play: Boolean? = null) =
@@ -396,20 +526,20 @@ class SessionLink(
     /** A report about the entry [key] (the active device only), with how long was [heard] of its play. Without a connection
      *  nothing is said: when it is back, the player says how it stands (LocalPlayback). It is said of the session the player
      *  has followed: one that came since, and that it has not, makes it out of date. [answered]: with whether it was so, and
-     *  that one has been followed by now. */
+     *  that one has been followed by now. Answers whether it was said. */
     fun report(
         event: String, key: String, positionSeconds: Double, durationSeconds: Double? = null, now: SessionNow? = null, heard: SessionHeard? = null,
         answered: (reply: SessionReply, late: Boolean) -> Unit = { _, _ -> },
-    ) {
-        if (closed || !isActiveHere || !isConnected) return
+    ): Boolean {
+        if (closed || !isActiveHere || !isConnected) return false
         val ms = (maxOf(0.0, positionSeconds) * 1000).toLong()
         val durationMs = durationSeconds?.takeIf { it > 0 }?.let { (it * 1000).toLong() }
         val rev = appliedRev
-        scope.launch {
-            val r = client.report(event, key, ms, rev, durationMs, now, heard)
+        tell({ client.report(event, key, ms, rev, durationMs, now, heard) }) { r ->
             if (r.code == "stale") apply() // (the session that made it so came before the answer)
             answered(r, r.code == "stale" && appliedRev > rev)
         }
+        return true
     }
 
     /** How long was heard of a play of the session, and nothing else (from any device: the one playback just left, too). */
@@ -450,7 +580,8 @@ class SessionLink(
     }
 
     private companion object {
-        const val CONNECT_WAIT_MS = 3_000L // a command waits so long for a connection
+        const val CONNECT_WAIT_MS = 3_000L // a command waits so long for a connection, and for the player here to do it by itself
+        const val AWAY = "正在重新连接服务器，稍后再试。"
         const val TAG = "Sonus"
     }
 }
