@@ -29,6 +29,7 @@ struct MacOutputDevice: Identifiable, Hashable { let id: String; let name: Strin
         guard AudioObjectGetPropertyDataSize(system, &list, 0, nil, &size) == noErr else { return }
         var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
         if !ids.isEmpty && AudioObjectGetPropertyData(system, &list, 0, nil, &size, &ids) != noErr { return }
+        let chosen = devices.first { $0.id == selection }
         devices = ids.compactMap { id in
             var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
             var bytes: UInt32 = 0
@@ -36,6 +37,8 @@ struct MacOutputDevice: Identifiable, Hashable { let id: String; let name: Strin
                   let uid = Self.property(id, kAudioDevicePropertyDeviceUID), let name = Self.property(id, kAudioObjectPropertyName) else { return nil }
             return MacOutputDevice(id: uid, name: name)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        // Gone while it plays: it stops, rather than going on in the room (rule T9).
+        if let chosen, !devices.contains(where: { $0.id == chosen.id }) { store?.outputLost(chosen.name) }
         apply()
     }
     private static func property(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String? {

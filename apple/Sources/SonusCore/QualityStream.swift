@@ -126,7 +126,8 @@ public struct StreamPlan: Sendable {
                                 isHiRes: (bitDepth ?? 0) > 16 || (sampleRate ?? 0) > 48000)
         }
         guard let format, !format.isEmpty else { return .empty }
-        let label = ["opus": "Opus", "vorbis": "Vorbis", "ogg": "Ogg"][format] ?? format.uppercased()
+        // A file is called by its extension: what is in an .m4a that is not lossless, or in an original .ogg.
+        let label = ["opus": "Opus", "vorbis": "Vorbis", "ogg": quality == "original" ? "Vorbis" : "Ogg", "m4a": "AAC", "mp4": "AAC"][format] ?? format.uppercased()
         let rate = bitRate ?? (format == "opus" ? ["veryhigh": 256, "high": 160, "normal": 96][quality ?? ""] : nil)
         let text = rate.flatMap { $0 > 0 ? "\(label) \($0)" : nil } ?? label
         return QualityBadge(text: text, isLossless: false, isHiRes: false)

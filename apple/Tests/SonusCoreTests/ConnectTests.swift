@@ -1,7 +1,7 @@
 import Foundation
 import Network
 import Testing
-import SonusCore
+@testable import SonusCore
 
 private typealias Object = [String: Any]
 private let localID = "swift-device"
@@ -102,12 +102,11 @@ private func welcome(_ rev: Int = 7) -> Object {
         var availability: [Bool] = [], volume: [Double] = [], errors: [String] = []
         link.onState = { states.append($0) }
         var keys: [String] = []
-        link.onQueueSnapshot = { entries, _ in keys = entries.map(\.id) }
-        link.onQueue = { queues.append($0) }
+        link.onQueue = { keys = $0.entries.map(\.id); queues.append($0.entries.map(\.trackID)) }
         link.onDevices = { devices.append($0) }
         link.onAvailability = { availability.append($0) }
-        link.onVolume = { volume.append($0) }
-        link.onError = { errors.append($0) }
+        link.onDeviceVolume = { volume.append($1 ? 0 : $0) }
+        link.onFailure = { errors.append($0.message) }
         link.start()
         link.start()
         try await until { peer.frames.count == 1 }
@@ -116,6 +115,7 @@ private func welcome(_ rev: Int = 7) -> Object {
         #expect(hello["deviceId"] as? String == localID)
         #expect(hello["name"] as? String == "Kitchen")
         #expect(hello["canPlay"] as? Bool == true)
+        #expect(hello["can"] as? [String] == ["marks"])
         #expect(availability.isEmpty)
         try peer.send(welcome())
         try await until { states.count == 1 }
@@ -124,14 +124,15 @@ private func welcome(_ rev: Int = 7) -> Object {
         #expect(first.lastDeviceName == "Kitchen" && first.playing && first.revision == 7)
         #expect(first.duration == 12 && (5.5..<6.5).contains(first.position))
         #expect(first.now?.title == "Remote song" && first.now?.coverArt == "remote-cover")
-        #expect(first.mode == .shuffleTracks && first.stopAfterCurrent == false && first.contextLabel == "Album" && first.nextID == "next-song")
+        #expect(first.mode == .shuffleTracks && first.stopAfterCurrent == false && first.context?.label == "Album" && first.nextID == "next-song")
         #expect(keys == ["q8", "c2:a", "c3:a"])
         #expect(devices.first?.first?.volume == 1 && devices.first?.first?.muted == false)
         #expect(queues == [["by-hand", "a", "a"]])
         #expect(devices.first?.map(\.canPlay) == [true, false])
         #expect(availability == [true])
 
-        link.command("seek", ["positionMs": 1725])
+        var answers: [String?] = []
+        link.request("seek", ["positionMs": 1725]) { answers.append($0?.code) }
         link.report("position", key: "old-key", position: 100)
         link.report("position", key: "q3", position: 1.2346)
         try await until { peer.frames.count == 3 }
@@ -140,6 +141,11 @@ private func welcome(_ rev: Int = 7) -> Object {
         #expect(peer.frames[2]["type"] as? String == "report" && peer.frames[2]["event"] as? String == "position")
         #expect(peer.frames[2]["rev"] as? Int == 7 && peer.frames[2]["positionMs"] as? Int == 1235)
         #expect(peer.frames[2]["key"] as? String == "q3")
+        // The answer decides whether it was done.
+        let ref = try #require(peer.frames[1]["ref"] as? String)
+        #expect(answers.isEmpty)
+        try peer.send(["type": "ack", "ref": ref, "rev": 7])
+        try await until { answers == [nil] }
 
         try peer.send(["type": "session", "serverTime": 13_000, "session": session(4)])
         try peer.send(["type": "queue", "queue": ["queueRev": 4, "order": ["stale"], "pointer": -1, "manual": []] as Object])
@@ -190,6 +196,7 @@ private func welcome(_ rev: Int = 7) -> Object {
         try await until { peer.frames.count == 2 }
         let resume = try #require(peer.frames[1]["resume"] as? Object)
         #expect(resume["rev"] as? Int == 7 && resume["playing"] as? Bool == true && resume["positionMs"] as? Int == 8250)
+        #expect(resume["key"] as? String == "q3")
         try peer.send(welcome(1))
         try await until { revisions == [7, 1] }
         #expect(availability == [true, false, true])
@@ -198,10 +205,48 @@ private func welcome(_ rev: Int = 7) -> Object {
         try peer.replace(closeCode)
         try await until { availability.last == false && replaced }
         try await Task.sleep(for: .milliseconds(1250))
-        #expect(peer.connections.count == 2)
-        link.start()
+        // Neither the network's coming back nor the computer's waking takes the place back: only the user does.
+        link.reconnect(); link.renew()
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(peer.connections.count == 2 && link.isReplaced)
+        link.reconnect(byUser: true)
         try await until { peer.frames.count == 3 }
+        #expect(!link.isReplaced)
         #expect(peer.frames[2]["resume"] == nil)
+    }
+
+    @Test func whatTheServerCanDoItsRefusalsAndALostConnection() async throws {
+        let peer = try Peer()
+        defer { peer.stop() }
+        let link = try await peer.link()
+        defer { link.stop() }
+        var marks = 0, answers: [String?] = []
+        link.onMarks = { marks += 1 }
+        link.start()
+        try await until { peer.frames.count == 1 }
+        async let ready = link.ready(within: 4)
+        var message = welcome()
+        message["can"] = ["arrange", "startIndex", "counts", "marks"]
+        try peer.send(message)
+        #expect(await ready)
+        #expect(link.can("startIndex") && !link.can("dance") && marks == 1) // asked on every welcome
+        try peer.send(["type": "marks"])
+        try await until { marks == 2 }
+
+        link.request("jump", ["entry": "c9:x"]) { answers.append($0?.code) }
+        link.request("next") { answers.append($0?.code) }
+        try await until { peer.frames.count == 3 }
+        try peer.send(["type": "error", "ref": peer.frames[1]["ref"] ?? "", "code": "stale", "message": "moved on", "entries": ["c9:x"]])
+        try await until { answers == ["stale"] }
+        #expect(link.report(heard: ["play": 3, "trackId": "song", "ms": 1200, "run": "r"]))
+        try await until { peer.frames.count == 4 }
+        #expect(peer.frames[3]["event"] as? String == "heard" && (peer.frames[3]["heard"] as? Object)?["ms"] as? Int == 1200)
+        // What was still open is answered when the connection breaks, and nothing is taken any more.
+        peer.connections[0].forceCancel()
+        try await until { answers == ["stale", "offline"] }
+        link.request("next") { answers.append($0?.code) }
+        #expect(answers.count == 3 && !link.report("position", key: "q3", position: 1))
+        #expect(await link.ready(within: 0.1) == false)
     }
 
     @Test func stopDuringWelcomeGuardsRemainingCallbacksAndPendingRetry() async throws {
