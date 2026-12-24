@@ -336,7 +336,8 @@ and what it is now is on its way.
   more than 1.5 s from where it is, play or pause as `playing` says, preload `next`; then report. It does not seek for a
   position it reported itself: while `positionMs` and `at` (both) are still what the server made of its own last `position`,
   `playing` or `paused`, or of its `resume`, the session's clock is only ahead by the way to the server and by what it waited
-  for data. (On a slow connection each answer would pull it back otherwise, it would report the seek, and so on.)
+  for data. (On a slow connection each answer would pull it back otherwise, it would report the seek, and so on.) While a song
+  is loading the session's clock goes ahead of it: only a place that a command went to meanwhile is gone to.
 - **What is pressed on the active device works there, whatever the connection does.** Play, pause and a seek are done at once,
   or at the latest when no answer came within 3 s. What was pressed last then stands, whatever an older session says: while the
   connection is away, while the server is told at its return (next point), and while one of the device's own commands is
@@ -346,12 +347,18 @@ and what it is now is on its way.
   it tells the server: `seek` to its place when the session is at the same entry, whichever device was the last, then `pause`,
   or `play`, or `transfer` to itself with `play: true` when another device has the session paused. Each carries the `rev` it
   was decided on; after `stale` it is decided anew, and after five times sent without one. It sounds on meanwhile, and goes to
-  the session's song when that is another one. Commands pressed here meanwhile wait until this is told, in their order (a pause
-  is done here at once all the same); when another device plays by then, they are dropped.
+  the session's song when that is another one. After a seek alone only the place is told: playing or paused is as the session
+  says. Commands pressed here meanwhile wait until this is told, in their order (a pause is done here at once all the same);
+  when another device plays by then, `play`, `pause`, `seek`, `next` and `previous` are dropped: they were about the music here.
 - **A connection that is dead although nobody noticed** (the computer slept, another network) is given up when a message that
-  wants an answer has none, and nothing else came either, for 10 s; on a slow connection twice the slowest answer, at most
-  30 s. What can be sent twice without harm is sent once more on the new one; of the rest (`next`, `previous`, `add`) the
-  person is told that the server did not answer.
+  wants an answer has none, and nothing else came either, for 10 s; on a slow connection for twice as long as the latest answer
+  took, at most 30 s; and after three times that also when other things came.
+- **A command without an answer** is sent once more on the new connection when the session is still as it was, so that nothing
+  is done twice and nobody's later press is undone: its `rev` is the same, or, for a command about what plays (`play`, `pause`,
+  `seek`, `next`, `previous`, `jump`, `playContext`), its `at` is not after the press. When a pause was pressed after a command
+  for another song, that song waits (`pause` follows it). Otherwise the person is told that the server did not answer, unless
+  the session is what was asked for. A command for another song that was done, while the session then stopped because this
+  device was away, is followed by `play`: the song was to be heard here.
 - **A device that stops being active** (a transfer to another, or the session moved on without it) stops its audio at
   once and releases it.
 

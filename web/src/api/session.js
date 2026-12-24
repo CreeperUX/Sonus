@@ -11,7 +11,7 @@
 import { createSessionState, hello } from './connect.js';
 
 const REPLY_TIMEOUT = 10_000, REPLY_LONGEST = 30_000;
-const WELCOME_TIMEOUT = 15_000;
+const WELCOME_TIMEOUT = 15_000, OPEN_TIMEOUT = 30_000;
 
 /**
  * @param {{ url: () => string, deviceId: string, name: string, client: string, kind?: string,
@@ -31,6 +31,7 @@ export function openSession(o) {
     let sock;
     try { sock = new WebSocket(o.url()); } catch { return retry(); }
     ws = sock;
+    setTimeout(() => { if (ws === sock && sock.readyState === WebSocket.CONNECTING) lost(); }, OPEN_TIMEOUT);
     sock.onopen = () => {
       setTimeout(() => { if (ws === sock && !connected) lost(); }, Math.max(WELCOME_TIMEOUT, patience));
       const v = o.volume();
@@ -63,8 +64,8 @@ export function openSession(o) {
   function lost() {
     const sock = ws, was = connected;
     ws = null; connected = false; state.disconnected();
-    sock.onmessage = null; try { sock.close(); } catch { /* gone */ }
-    settleAll({ ok: false, code: 'offline', message: '连接断开了。' });
+    sock.onopen = null; sock.onmessage = null; try { sock.close(); } catch { /* gone */ }
+    settleAll({ ok: false, code: 'timeout', message: '服务器没有回应。' });
     if (was) { o.onConnection('offline'); connect(); } else retry();
   }
   function retry() {
@@ -89,7 +90,7 @@ export function openSession(o) {
       let t = setTimeout(late, patience);
       waiting.set(ref, r => {
         clearTimeout(t); resolve(r);
-        if (r.code !== 'offline') patience = Math.min(REPLY_LONGEST, Math.max(REPLY_TIMEOUT, 2 * (Date.now() - sentAt)));
+        if (r.code !== 'offline' && r.code !== 'timeout') patience = Math.min(REPLY_LONGEST, Math.max(REPLY_TIMEOUT, 2 * (Date.now() - sentAt)));
       });
       try { ws.send(JSON.stringify({ ...message, ref })); } catch { waiting.delete(ref); clearTimeout(t); resolve({ ok: false, code: 'offline', message: '未连接到服务器。' }); }
     });

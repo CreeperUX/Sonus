@@ -359,7 +359,8 @@ scene('what is pressed while the server is only just hearing of it comes first, 
 });
 
 /** The time goes on while this is done; then until everything has arrived. */
-const during = async (w, p, after = 0) => { let done = false; p.then(() => { done = true; }, () => { done = true; }); for (let i = 0; i < 1200 && !done; i++) await w.run(250); await p; await w.run(after); };
+const during = async (w, p, after = 0) => { let done = false; p.then(() => { done = true; }, () => { done = true; }); for (let i = 0; i < 1200 && !done; i++) await w.run(250); const r = await p; await w.run(after); return r; };
+const online = async (w, c) => { await w.run(250); while (!c.api.devices()[0].connected) await w.run(250); await w.run(1000); };
 const untilSaid = async (w, what) => { const n = w.sent.length; for (let i = 0; i < 200 && !w.sent.slice(n).some(what); i++) await w.run(50); assert.ok(w.sent.slice(n).some(what)); };
 
 scene('the phone queues a song in the moment this browser is back: play and pause pressed during the loss stand', { songs: LIST }, async w => {
@@ -419,14 +420,88 @@ scene('the song ends here while the server is told that it plays here: the next 
 });
 
 scene('nothing plays anywhere, and the connection is dead: play and an album are done on the new one; next says that it was not', { songs: LIST }, async w => {
-  const c = await w.client(), phone = w.phone();
-  const idle = async () => { w.net.dead = false; w.drop(); w.net.sockets = true; await w.run(2000); w.phone(); await c.play(LIST); await w.run(5000); await phone({ action: 'transfer', to: 'a-phone-of-the-user' }); await phone({ action: 'pause' }); w.server.leave('a-phone-of-the-user'); await w.run(1000); await c.do('setStopAfterCurrent', false); assert.equal(w.server.activeDevice, null); w.net.dead = true; };
+  const c = await w.client(), phone = w.phone(), album = (...ids) => c.api.play({ context: { kind: 'album', id: ids[0], label: ids[0], trackIds: ids } });
+  const idle = async () => { w.net.dead = false; w.drop(); w.net.sockets = true; await online(w, c); w.phone(); await during(w, album(...LIST), 5000); await phone({ action: 'transfer', to: 'a-phone-of-the-user' }); await phone({ action: 'pause' }); w.server.leave('a-phone-of-the-user'); await w.run(1000); await c.do('setStopAfterCurrent', true); await c.do('setStopAfterCurrent', false); assert.equal(w.server.activeDevice, null); w.net.dead = true; };
   for (const press of [() => c.api.resume(), () => c.api.play({ context: { kind: 'album', id: 'y', label: 'y', trackIds: ['two', 'three'] } })]) {
     await idle(); const p = press(); await w.run(5000); w.net.dead = false; await during(w, p, 3000);
     assert.deepEqual([c.api.player().state, w.server.playing, c.audio.some(a => !a.paused && a.src)], ['playing', true, true]);
   }
   assert.deepEqual([c.api.player().trackId, c.notices], ['two', []]);
-  await idle(); await assert.rejects(during(w, c.api.next()), /没有回应/);
+  await idle(); await assert.rejects(during(w, c.api.next()), /重新连接/); // (still dead)
+  await idle(); const p = c.api.next(); await w.run(5000); w.net.dead = false; await during(w, p, 3000); assert.equal(w.server.current.trackId, 'two');
+  await idle(); const twice = [c.api.next(), c.api.next()]; await w.run(5000); w.net.dead = false; await during(w, Promise.all(twice), 3000); assert.equal(w.server.current.trackId, 'three');
+});
+
+scene('no answer, and what is sent once more: nothing twice, no later press undone', { songs: LIST }, async w => {
+  const c = await w.client(), phone = w.phone(), ID = 'a-phone-of-the-user', album = (...ids) => c.api.play({ context: { kind: 'album', id: ids[0], label: ids[0], trackIds: ids } });
+  const start = async plays => { w.net.deaf = w.net.dead = false; w.drop(); w.net.sockets = true; await online(w, c); w.phone(); await during(w, album(...LIST), 3000); await phone({ action: 'transfer', to: ID, play: plays }); await w.run(1000); };
+  const back = async (...ps) => { w.net.deaf = w.net.dead = false; await during(w, Promise.allSettled(ps), 8000); };
+  // two albums, on a dead connection: the last one
+  for (const gap of [250, 1000, 5000, 9000]) {
+    await start(false); w.server.leave(ID); w.net.dead = true; const a = album('one'), b = (await w.run(gap), album('two', 'three')); await w.run(500); await back(a, b);
+    assert.deepEqual([w.server.current?.trackId, w.server.playing], ['two', true], `albums, ${gap}`);
+  }
+  // play, and again, as an impatient person does
+  for (const gap of [1000, 3000, 9000]) {
+    await start(false); await phone({ action: 'transfer', to: c.api.devices().find(d => d.self).id, play: false }); await phone({ action: 'transfer', to: ID, play: false });
+    await w.run(1000); w.net.dead = true; const a = c.api.resume(); await w.run(gap); const b = c.api.resume(); await w.run(500); await back(a, b); assert.equal(w.server.playing, true, `play twice, ${gap}`);
+  }
+  // the phone starts something else meanwhile
+  await start(true); w.net.dead = true; const a = album('three'); await w.run(5000); await phone({ action: 'playContext', context: { kind: 'album', id: 'p', label: 'p' }, ids: ['two'] }); await back(a);
+  assert.equal(w.server.current.trackId, 'two');
+  // the server did it, only the answer is lost
+  await start(true); w.net.deaf = true; const p = c.api.pause(); await w.run(4000); assert.equal(w.server.playing, false); await phone({ action: 'play' }); await w.run(1000); await back(p); assert.equal(w.server.playing, true, 'the phone played again');
+  await start(true); w.net.deaf = true; const q = c.api.next(); await w.run(5000); await back(q); assert.equal(w.server.current.trackId, 'two');
+  await start(true); w.net.deaf = true; const n = w.server.play.n, r = album('three'); await w.run(5000); await back(r); assert.deepEqual([w.server.current.trackId, w.server.play.n], ['three', n + 1]);
+});
+
+scene('play, and at once a place in the song: it is gone to, also while the song is still loading', { songs: LIST }, async w => {
+  const c = await w.client();
+  for (const lag of [0, 200, 1000]) for (const gap of [0, 250, 500]) {
+    w.lag = 0; await c.play(LIST); await w.run(1000); await c.do('seek', 40); await c.do('pause'); await w.run(1000);
+    w.lag = lag; const a = c.api.resume(); await w.run(gap); await during(w, Promise.all([a, c.api.seek(5)]), 6000);
+    assert.ok(c.element.currentTime < 20, `${lag}, ${gap}: ${c.element.currentTime}`); near(w.server.positionAt() / 1000, c.element.currentTime, `the server's place, ${lag}, ${gap}`);
+  }
+});
+
+scene('next and then pause, pressed during a short loss: paused at the next song', { songs: LIST }, async w => {
+  w.step = 10; const c = await w.client();
+  for (const gap of [100, 200, 300, 500, 700]) for (const away of [20, 330, 1010]) for (const lag of [0, 40]) {
+    w.lag = 0; await c.play(LIST); await w.run(1000); w.lag = lag; w.drop(); await w.run(100);
+    const a = c.api.next(); await w.run(gap); const b = c.api.pause(); await w.run(away); w.net.sockets = true; const [next] = await during(w, Promise.allSettled([a, b]), 5000);
+    if (next.status === 'rejected') continue; // (away for more than 3 s: said)
+    assert.deepEqual([c.api.player().trackId, c.api.player().state, w.server.playing, c.audio.some(x => !x.paused)], ['two', 'paused', false, false], `${gap}, ${away}, ${lag}`);
+  }
+});
+
+scene('the song ends just when this browser is back and tells what was pressed: once', { songs: LIST }, async w => {
+  w.step = 50; const c = await w.client();
+  for (const what of ['stop', 'last', 'one']) for (const lag of [40, 100, 300]) for (let rest = 0; rest <= 3000; rest += 150) {
+    w.lag = 0; await c.play(what === 'last' ? ['three'] : LIST); await c.api.setStopAfterCurrent(what === 'stop'); await c.do('setOrder', what === 'one' ? 'repeat-track' : 'default'); await w.run(500); await c.do('pause');
+    w.lag = lag; w.drop(); await w.run(1000); await c.do('resume'); await c.do('seek', 100 - 0.05 * 20 - rest / 1000); while (100 - c.element.currentTime > rest / 1000 + 0.001) await w.run(50);
+    const n = w.server.play.n; w.net.sockets = true; await w.run(lag * 8 + 3000);
+    const at = `${what}, ${lag}, ${rest}`;
+    if (what === 'one') assert.deepEqual([w.server.play.n - n, w.server.playing, c.element.paused], [1, true, false], at);
+    else { assert.deepEqual([w.server.playing, c.api.player().state, c.audio.some(a => !a.paused)], [false, 'paused', false], at); await during(w, c.api.resume(), 3000); assert.deepEqual([w.server.playing, c.audio.some(a => !a.paused)], [true, true], `${at}: play again`); }
+  }
+});
+
+scene('pause after the song ended during a loss: the next one waits', { songs: LIST }, async w => {
+  const c = await w.client();
+  for (const away of [1000, 20_000]) {
+    await c.play(LIST); await w.run(1000); await c.do('seek', 98); w.drop(); await w.run(4000); await c.do('pause'); await w.run(away); w.net.sockets = true; await w.run(40_000);
+    assert.deepEqual([c.api.player().trackId, c.api.player().state, w.server.playing, c.audio.some(a => !a.paused)], ['two', 'paused', false, false], `${away}`);
+  }
+});
+
+scene('only a seek here during a loss, and a pause on the phone: paused, at the place sought', { songs: LIST }, async w => {
+  const c = await w.client(), phone = w.phone();
+  for (const away of [2000, 15_000]) {
+    await c.play(LIST); await w.run(5000); w.drop(); await w.run(500); await c.do('seek', 50); w.phone(); await phone({ action: 'pause' }); await w.run(away); w.net.sockets = true; await w.run(35_000);
+    assert.deepEqual([c.api.player().state, w.server.playing, c.audio.some(a => !a.paused)], ['paused', false, false], `${away}`);
+    assert.ok(w.server.positionAt() > 49_000, `${away}: ${w.server.positionAt()}`);
+    await c.do('resume');
+  }
 });
 
 scene('a slow connection is not a dead one: it is kept, and what is pressed is done', { songs: LIST }, async w => {
@@ -450,32 +525,35 @@ scene('a phone that keeps sending does not silence what was started here', { son
 });
 
 scene('whatever is pressed here last stands, however the connection is meanwhile (random)', { songs: LIST }, async w => {
-  const c = await w.client(), seeds = Number(process.env.SEEDS) || 60, from = Number(process.env.SEED) || 1;
+  const c = await w.client(), seeds = Number(process.env.SEEDS) || 60, from = Number(process.env.SEED) || 1; w.step = Number(process.env.STEP) || 250;
   for (let seed = from; seed < from + seeds; seed++) {
     let x = seed * 2654435761 >>> 0; const r = n => { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x % n; };
-    w.lag = 0; w.drop(); w.net.sockets = true; await w.run(2000); await c.play(LIST); await w.run(1000); await c.do('seek', 5); const did = [], waiting = []; let plays = true;
+    w.lag = 0; w.drop(); w.net.sockets = true; await online(w, c); await c.play(LIST); await c.do('setOrder', 'repeat-playlist'); await w.run(1000); await c.do('seek', 5); const did = [], waiting = [], presses = [];
+    const pressed = (plays, p, orNot = false) => { const it = { plays, orNot, done: true }; presses.push(it); waiting.push(p.catch(() => { it.done = false; })); }; // (refused, and said: done or not)
     const phone = w.phone(); w.lag = [0, 40, 200, 700, 1900][r(5)]; did.push(`lag ${w.lag}`);
     for (let i = 0; i < 7; i++) {
-      const what = ['pause', 'play', 'seek', 'pause', 'play', 'drop', 'back', 'dead', 'alive', 'add', 'restart'][r(11)]; did.push(what);
-      if (what === 'pause') { plays = false; waiting.push(c.api.pause()); }
-      if (what === 'play') { plays = true; waiting.push(c.api.resume()); }
+      const what = ['pause', 'play', 'seek', 'pause', 'play', 'drop', 'back', 'dead', 'alive', 'add', 'restart', 'next', 'album'][r(13)]; did.push(what);
+      if (what === 'pause') pressed(false, c.api.pause());
+      if (what === 'play') pressed(true, c.api.resume());
+      if (what === 'next') pressed(true, c.api.next(), did.includes('restart')); // (with no active device it moves the session and leaves it paused)
+      if (what === 'album') pressed(true, c.api.play({ context: { kind: 'album', id: `${did.length}`, label: 'y', trackIds: ['three', 'one', 'two'] } }));
       if (what === 'seek') waiting.push(c.api.seek(5 + r(10)));
       if (what === 'drop') w.drop();
       if (what === 'back') w.net.sockets = true;
       if (what === 'dead') w.net.dead = true;
       if (what === 'alive') w.net.dead = false;
-      if (what === 'restart') { w.restart(); w.phone(); }
+      if (what === 'restart') { await w.run(2 * w.lag + 250); w.restart(); w.phone(); }
       if (what === 'add') { w.phone(); await phone({ action: 'stopAfterCurrent', on: false }); }
       const t = [0, 50, 200, 600, 2000, 4000][r(6)]; did.push(t); await w.run(t);
     }
     w.net.dead = false; w.net.sockets = true; await during(w, Promise.all(waiting), 35_000);
     for (let i = 0; i < 400 && !c.api.devices()[0].connected; i++) await w.run(250); // (it may be waiting to try again)
     await w.run(10_000);
-    const what = `seed ${seed}: ${did.join(' ')}`;
-    assert.deepEqual([!c.element.paused, c.api.player().state, w.server.playing], [plays, plays ? 'playing' : 'paused', plays], what);
+    const ends = presses.reduce((can, p) => (p.done && !p.orNot ? [p.plays] : [...can, p.plays]), [true]), plays = w.server.playing, what = `seed ${seed}: ${did.join(' ')}`;
+    assert.deepEqual([!c.element.paused, c.api.player().state, w.server.playing], [plays, plays ? 'playing' : 'paused', plays], what); assert.ok(ends.includes(plays), `${what}: ${plays}`);
     assert.ok(Math.abs(w.server.positionAt() / 1000 - c.api.player().position) <= 2.5, `${what}: ${w.server.positionAt() / 1000}, ${c.api.player().position}`);
   }
-  assert.deepEqual(c.notices, []);
+  w.step = 250; assert.deepEqual(c.notices, []);
 });
 
 scene('play pressed here while the server was away, but the phone plays by then: silent here', { songs: LIST }, async w => {
