@@ -172,7 +172,8 @@ public class PlayerFuzzTests(ReferenceServer server) : WorldTests(server)
     });
 
     /// <summary>Things are pressed and connections lost, and then the music stops here by itself (rule T9): whatever the server has
-    /// heard of it, nothing sounds until somebody presses play.</summary>
+    /// heard of it, nothing sounds until somebody presses play. (Songs are not asked for when there may be a connection by then: the
+    /// server's answer to that is followed.)</summary>
     [Fact]
     public void StoppedHereItStaysSo() => All(200, (seed, story) =>
     {
@@ -181,11 +182,12 @@ public class PlayerFuzzTests(ReferenceServer server) : WorldTests(server)
         int Some() => new[] { 0, 10, 60, 300, 1000, 2900, 9000 }[r.Next(7)];
         void Do(string what, Action act) { int then = Some(); story.Add($"{w.Clock.Ms / 1000.0:0.00} {what}, then {then} ms"); act(); w.Run(then); }
         void Lose() { if (r.Next(3) is 0) Do("the connection breaks", w.Drop); else if (r.Next(3) is 0) Do("the server is started again", w.Restart); else Do("the connection is dead, unnoticed", w.Die); }
+        bool lost = r.Next(2) == 0;
         pc.Play("s0", "s1", "s2", "s3"); w.Run(3000); w.Lag = new[] { 0, 5, 20, 100, 400 }[r.Next(5)]; w.Run(1500);
         for (int i = r.Next(1, 5); i > 0; i--)
         {
             double at = r.NextDouble() * 60;
-            var (what, press) = r.Next(7) switch
+            var (what, press) = (lost ? r.Next(7) : new[] { 0, 1, 1, 5, 6 }[r.Next(5)]) switch
             {
                 0 => ("pause", (Action<MusicService>)(m => m.Pause())),
                 < 3 => ("play", m => m.Resume()),
@@ -197,18 +199,20 @@ public class PlayerFuzzTests(ReferenceServer server) : WorldTests(server)
             Do(what, () => pc.Do(press, 0));
             if (r.Next(3) == 0) Lose();
         }
-        if (r.Next(2) == 0) w.Drop(); else w.Die();
+        if (!lost) { w.Down = true; Do("a connection is possible", w.Back); }
+        else if (r.Next(2) == 0) w.Drop(); else w.Die();
         if (pc.Engine.State is not (EngineState.Playing or EngineState.Loading)) return null;
-        int loads = pc.Engine.Loads.Count;
+        int loads = pc.Engine.Loads.Count, told = pc.Engine.Told.Count, stops = pc.Music.Stops;
         w.Down = true; w.Broken = _ => Fault.Network; pc.Engine.Break(r.Next(2) == 0 ? Fault.Network : Fault.OutputDevice);
         Do("the music stops here", () => w.Run(100));
-        if (pc.State != PlayerState.Error) return pc.Engine.Loads.Count > loads ? null : $"it did not stop: {pc.State}"; // (a new connection just then, and the next song came)
-        int told = pc.Engine.Told.Count;
+        if (pc.Music.Stops == stops) return pc.Engine.Loads.Count > loads ? null : $"it did not stop: {pc.State}"; // (a new connection just then, and the next song came)
+        if (lost) told = pc.Engine.Told.Count; // (a new connection just then, and the next song came: it stopped, too)
         for (int i = r.Next(4); i > 0; i--)
         {
             int n = r.Next(4);
             if (n < 2) Do("a connection is possible", w.Back); else if (n == 2) Lose(); else Do("the phone queues", () => w.PhoneQueues("s3"));
         }
+        if (r.Next(2) == 0) w.Run(6000);
         w.Down = false; w.Broken = _ => null; w.Back(); w.Run(Reconnected);
         story.AddRange(w.Trace.TakeLast(25));
         if (w.Playing) return "the session plays";

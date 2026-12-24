@@ -224,6 +224,72 @@ public class PlayerAgainTests(ReferenceServer server) : WorldTests(server)
         Assert.False(w.Playing); Silent(pc, told); Assert.Equal(["three"], w.Queued);
     }
 
+    /// <summary>The music stops here just while the server is told of a play (at its return, or as it is pressed on a slow
+    /// connection): play does not follow, and the answer to the one that had gone out already is nobody's new press.</summary>
+    [Theory, InlineData("lost"), InlineData("lost for long"), InlineData("slow"), InlineData("the phone had it"), InlineData("the phone has it")]
+    [InlineData("lost, a song is queued"), InlineData("lost for long, a song is queued"), InlineData("slow, a song is queued"), InlineData("the phone had it, a song is queued"), InlineData("the phone has it, a song is queued")]
+    public void ItStopsHereWhileTheServerIsToldOfAPlay(string how)
+    {
+        foreach (int lag in new[] { 20, 500 })
+            for (int wait = 0; wait <= (8 * lag) + 1200; wait += Math.Max(40, lag / 5))
+            {
+                var w = New(); var pc = w.Start();
+                pc.Play(List); w.Run(20_000); pc.Do(m => m.Pause(), 1000); w.PhoneQueues("three"); w.Lag = lag; w.Run(4 * lag);
+                if (!how.StartsWith("slow", StringComparison.Ordinal)) Away(w, how);
+                w.Down = true; w.Broken = _ => Fault.Network;
+                pc.Do(m => m.Resume(), 0); w.Back();
+                if (how.Contains("queued")) { int before = Math.Min(wait, lag); w.Run(wait - before); w.PhoneQueues("three"); w.Run(before); } else w.Run(wait);
+                int told = pc.Engine.Told.Count;
+                Stops(w, pc);
+                int sent = w.Sent.Count;
+                w.Run(5000); w.Down = false; w.Broken = _ => null; w.Run(20_000);
+                Assert.False(w.Playing, $"{lag}, {wait}: the session plays"); Silent(pc, told);
+                Assert.Equal((w.PlaysHere ? PlayerState.Error : PlayerState.Paused, "one"), (pc.State, pc.Song)); // (as the session, when it is not here)
+                Assert.DoesNotContain(w.Said.Skip(sent), what => what is "play" or "transfer");
+                pc.Do(m => m.Resume(), 3000);
+                if (how.Contains("has it")) continue; // (the phone plays, then)
+                Is(w, pc, "one", PlayerState.Playing); Assert.True(w.PlaysHere); Near(w.Position, pc.Engine.Position);
+            }
+    }
+
+    private static void Away(World w, string how)
+    {
+        w.Drop(); w.Run(how.Contains("long") ? 15_000 : 100);
+        if (how.Contains("phone")) { w.ToThePhone(); w.Phone("pause"); if (how.Contains("had")) w.PhoneLeaves(); }
+    }
+
+    private static void Stops(World w, Pc pc)
+    {
+        int stops = pc.Music.Stops;
+        pc.Engine.Break(Fault.Network); w.Run(40); Assert.Equal(stops + 1, pc.Music.Stops);
+    }
+
+    /// <summary>And the phone goes to the next song, or plays this one, just then: that is followed.</summary>
+    [Theory, InlineData("next", "lost"), InlineData("next", "lost for long"), InlineData("next", "the phone had it"), InlineData("next", "the phone has it")]
+    [InlineData("play", "lost"), InlineData("play", "lost for long"), InlineData("play", "the phone had it"), InlineData("play", "the phone has it")]
+    public void ItStopsHereAndThePhonePressesSomethingJustThen(string what, string how)
+    {
+        int hit = 0;
+        foreach (int lag in new[] { 100, 500 })
+            for (int wait = lag; wait <= (8 * lag) + 1200; wait += Math.Max(100, lag / 4))
+                foreach (int gap in new[] { -lag, 0, lag / 2 }) // (before it stops, and after)
+                {
+                    var w = New(); var pc = w.Start();
+                    pc.Play(List); w.Run(20_000); pc.Do(m => m.Pause(), 1000); w.PhoneQueues("three"); w.Lag = lag; w.Run(4 * lag);
+                    Away(w, how); w.Down = true; w.Broken = _ => Fault.Network;
+                    pc.Do(m => m.Resume(), 0); w.Back(); w.Run(wait - Math.Max(0, gap)); if (gap >= 0) w.Phone(what); w.Run(Math.Max(0, gap));
+                    if (pc.Song != "one" || pc.Engine.State is not (EngineState.Playing or EngineState.Loading)) continue; // (followed already)
+                    pc.Engine.Break(Fault.Network); w.Run(40); if (pc.Music.Stops == 0) continue; // (the phone has it by now)
+                    hit++; if (gap < 0) { w.Run(-gap); w.Phone(what); }
+                    w.Down = false; w.Broken = _ => null; w.Run(30_000);
+                    string where = $"{lag}, {wait}, {gap}: ";
+                    Assert.Equal(where + w.Song, where + pc.Song);
+                    Assert.Equal((where, w.Playing && w.PlaysHere), (where, pc.State == PlayerState.Playing && pc.Engine.State == EngineState.Playing));
+                    if (what == "next" && how == "lost") Assert.Equal((where + "three", true), (where + w.Song, w.Playing));
+                }
+        Assert.True(hit > 20, $"{hit}");
+    }
+
     /// <summary>The server went to the next song, and only the answer was lost: a place pressed meanwhile in the song before is
     /// not one in the new song.</summary>
     [Theory, InlineData(true), InlineData(false)]

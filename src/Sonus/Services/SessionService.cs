@@ -151,6 +151,7 @@ public sealed class SessionService : IDisposable
     private async Task TellAsync(bool? play)
     {
         var reply = new SessionReply(true, Session.Rev);
+        int stops = _music.Stops;
         for (int tries = 0; !_disposed && IsConnected && !AnotherStands(play); tries++)
         {
             long? rev = tries < 5 ? Session.Rev : null;
@@ -167,8 +168,9 @@ public sealed class SessionService : IDisposable
                 if (rev is not null) rev = reply.Rev;
             }
             if (play is null || (play == false && !IsActiveHere)) break;
-            reply = await (Session.ActiveDevice is { } other && other != Id ? _client.CommandAsync("transfer", new { to = Id, play = true, rev })
-                : _client.CommandAsync(play == true ? "play" : "pause", new { rev }));
+            if (play == true && stops != _music.Stops) break; // (the music has stopped here meanwhile)
+            reply = await (Session.ActiveDevice is { } other && other != Id ? CommandAsync("transfer", new { to = Id, play = true, rev }, plays: true)
+                : CommandAsync(play == true ? "play" : "pause", new { rev }, plays: play == true));
             if (reply.Code != "stale") break;
         }
         _telling--; // (another time already when the answer of the connection before comes late)
@@ -245,7 +247,7 @@ public sealed class SessionService : IDisposable
         if (_disposed) return Offline;
         var one = new InLine(++_asked, action, fields, isDone, Session, ServerNow, PlaysHere, _music.LastPress.Number, _music.Stops, Connection, _music.Time.GetTimestamp()) { IsOver = isOver };
         var sent = !IsConnected || !(first || (_ready && _telling == 0 && _line.Count == 0)) ? WaitInLineAsync(one)
-            : isOver?.Invoke() == true ? Task.FromResult(new SessionReply(true, Session.Rev)) : _client.CommandAsync(action, fields?.Invoke());
+            : isOver?.Invoke() == true ? Task.FromResult(new SessionReply(true, Session.Rev)) : CommandAsync(action, fields?.Invoke(), action == "play");
         bool done = false;
         if (here is not null)
         {
@@ -270,6 +272,22 @@ public sealed class SessionService : IDisposable
             one = one with { Sounds = PlaysHere && _music.IsActive };
             if (one is { AnotherSong: true, Here: true }) _song = one;
         }
+    }
+
+    private int _plays;     // how many went out
+    private int? _playOut;  // how often the music had stopped here when the last one did, until the server answers
+
+    /// <summary>The play that was sent last has no answer yet, and the music has stopped here since (rule T9): when the session
+    /// plays now, that may be why, and nobody has pressed anything since.</summary>
+    internal bool IsPlayOver => _playOut is { } stops && stops != _music.Stops;
+
+    private async Task<SessionReply> CommandAsync(string action, object? fields, bool plays)
+    {
+        if (!plays) return await _client.CommandAsync(action, fields);
+        (int mine, _playOut) = (++_plays, _music.Stops);
+        var reply = await _client.CommandAsync(action, fields);
+        if (mine == _plays) _playOut = null;
+        return reply;
     }
 
     /// <summary>A place in the song. <paramref name="own"/>: this device has gone there already, and the session that says so is
@@ -382,7 +400,7 @@ public sealed class SessionService : IDisposable
         bool IsDone(InLine one) => one.IsDone?.Invoke(_welcomed) ?? (one.Action == "play" ? _welcomed.Playing : one.Action == "pause" && !_welcomed.Playing);
         async Task Send(InLine one, string action, object? fields)
         {
-            try { one.Reply.TrySetResult(await _client.CommandAsync(action, fields)); }
+            try { one.Reply.TrySetResult(await CommandAsync(action, fields, action == "play")); }
             catch (Exception ex) { one.Reply.TrySetException(ex); }
         }
     }

@@ -937,7 +937,7 @@ public sealed class MusicService : IDisposable
     private async Task PressAsync(bool play, Action? here = null, bool late = false)
     {
         var s = Session!;
-        int press = ++_presses;
+        int press = ++_presses, stops = Stops;
         if (!late) LastPress = (LastPress.Number + 1, play);
         _pressed = s.PlaysHere ? play : null; // (what another device plays is that one's)
         // (done, and there is no connection: told when there is one again, unless something else waits to be told before it)
@@ -951,7 +951,7 @@ public sealed class MusicService : IDisposable
         if (reply.Code is "offline" or "timeout" or "away") { if (s.Connection != connection && _session is { } now) SettlePress(now); return; }
         // The session that answers has this device try again (FollowHere). None comes when it was playing already: it had
         // not heard yet that the song stopped here.
-        if (reply.Ok && play && _stopped is not null && s.IsActiveHere && _session is { Playing: true, Current: { } cur } && cur.Key == _follow.Key)
+        if (reply.Ok && play && _stopped is not null && stops == Stops && s.IsActiveHere && _session is { Playing: true, Current: { } cur } && cur.Key == _follow.Key)
             LoadEntry(cur, play: true, Position, samePlay: true);
         if (_pressed is null) return;
         _pressed = null;
@@ -1461,7 +1461,7 @@ public sealed class MusicService : IDisposable
         if (_fetching == cur.Key) return;
         if (_stopped is { } stopped)
         {
-            var next = stopped.Follow(s.Playing, s.Rev, s.Play);
+            var next = stopped.Follow(s.Playing, s.Rev, s.Play, asked: Session!.IsPlayOver && _pressed != true);
             if (plays && (next == StoppedHere.Step.TryAgain || (step == FollowStep.Again && s.Playing))) LoadEntry(cur, play: true, want, samePlay: step == FollowStep.Same);
             else if (next == StoppedHere.Step.SayPaused) SayHere("paused");
             else if (!s.Playing) { Position = want; PositionChanged?.Invoke(want); } // where it goes on from
