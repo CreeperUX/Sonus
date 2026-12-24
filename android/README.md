@@ -191,7 +191,7 @@ node tools\demo-server\demo-server.mjs 4633
 .\tools\test-device.ps1
 ```
 
-脚本会：启动演示服务器；没有设备时无窗口、静音地启动模拟器；做 `adb reverse`；运行测试；把截图收集到 `android\screenshots\`（不提交）。测试内容：
+脚本会：启动演示服务器；只用这个项目的模拟器（名字以 `sonus-` 开头）和连着的手机、平板；没有设备时无窗口、静音地启动模拟器；做 `adb reverse`；运行测试；把截图收集到 `android\screenshots\`（不提交）。测试内容：
 
 - 登录，打开专辑并播放，确认服务器收到音频流请求和"正在播放"的 scrobble；
 - 跳过歌曲的一半，确认不算播放一次；
