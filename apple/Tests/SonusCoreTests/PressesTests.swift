@@ -547,7 +547,7 @@ extension SoundTests {
     /// SEEDS and SEED in the environment: how many, from which one on.
     private func atRandom(_ things: [String], _ act: (String, World, inout Dice) async -> Void, wrong: (World) -> [String]) async throws {
         let environment = ProcessInfo.processInfo.environment
-        let first = environment["SEED"].flatMap(Int.init) ?? 8001, count = environment["SEEDS"].flatMap(Int.init) ?? 4000
+        let first = environment["SEED"].flatMap(Int.init) ?? 1, count = environment["SEEDS"].flatMap(Int.init) ?? 8000
         var failed: [String] = [], stories: [String] = []
         for seed in first..<(first + count) {
             var dice = Dice(seed), did: [String] = []
@@ -562,8 +562,13 @@ extension SoundTests {
                 let wait = dice.one(of: [0, 0.05, 0.2, 0.6, 2, 4, 12]); did.append("\(wait)"); await w.run(wait)
             }
             w.isDead = false; w.hasNetwork = true; w.tell("— the network is right again")
-            await w.run(35); await w.run(until: { w.store.connected }, within: 120); await w.run(10)
-            if w.store.ended != nil { await w.run(until: { w.store.ended == nil }, within: 100); await w.run(10) } // (on the way to the next song)
+            await w.run(35)
+            // (Until nothing happens any more: no connection is being made, and no song has just ended.)
+            for _ in 0..<20 {
+                let isCalm = w.store.connected && w.store.ended == nil
+                await w.run(10)
+                if isCalm, w.store.connected, w.store.ended == nil { break }
+            }
             var all = wrong(w)
             let presses = w.store.presses
             if !w.isStuck, presses.wish != nil || presses.isTelling || presses.owed != 0 || !w.store.line.isEmpty || !w.store.untilTold.isEmpty || !w.store.unsaid.isEmpty {
