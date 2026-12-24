@@ -39,7 +39,7 @@ class Media extends EventTarget {
  */
 export function world({ songs, later = [], connect = true, can } = {}) {
   let now = 1_800_000_000_000;
-  const all = [...songs, ...later], w = { step: 250, net: { down: false, sockets: true }, broken: () => 0, sent: [], plays: [], calls: [], clients: [] };
+  const all = [...songs, ...later], w = { step: 250, net: { down: false, sockets: true }, broken: () => 0, sent: [], nobody: 0, plays: [], calls: [], clients: [] };
   const about = id => (all.includes(id) ? { title: id, artist: 'a', album: 'al', albumId: `al-${id}`, durationMs: SECONDS * 1000, folder: '' } : null);
   const start = saved => { server = w.server = new ConnectSession({ now: () => now, has: id => !!about(id), lookup: about, saved }); };
   let server; start(null);
@@ -66,7 +66,7 @@ export function world({ songs, later = [], connect = true, can } = {}) {
       constructor() { setImmediate(() => { if (!w.net.sockets) return this.gone(1006); this.readyState = 1; this.onopen?.(); }); }
       gone(code) { this.readyState = 3; this.onclose?.({ code }); }
       send(text) {
-        const m = JSON.parse(text); w.sent.push(m);
+        const m = JSON.parse(text); w.sent.push(m); if (m.action === 'next' && !server.activeDevice) w.nobody++;
         if (this.lost ||= w.net.dead) return; // nobody has noticed yet that the connection is gone (and it does not come back)
         soon(() => {
           if (this.readyState !== 1) return;

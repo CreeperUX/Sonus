@@ -84,8 +84,7 @@ export function openSession(o) {
       const late = () => {
         const more = Math.min(heardAt + patience, sentAt + 3 * patience) - Date.now();
         if (more > 0) { t = setTimeout(late, more); return; }
-        waiting.delete(ref); resolve({ ok: false, code: 'timeout', message: '服务器没有回应。' });
-        if (ws === sock) { patience = Math.min(REPLY_LONGEST, patience * 2); lost(); }
+        if (ws === sock) { patience = Math.min(REPLY_LONGEST, patience * 2); lost(); } // (answers them all, in their order)
       };
       let t = setTimeout(late, patience);
       waiting.set(ref, r => {
