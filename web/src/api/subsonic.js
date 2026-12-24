@@ -860,7 +860,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     Object.assign(player, { state: 'error', error: message });
     el().pause();
     pushPlayer();
-    if (gone && wish === 'play') { wish = 'pause'; wishedAt = picked; } // (the play that was pressed ends here: nothing sounds by itself when the server is back)
+    if (gone) { goesOn = false; if (wish === 'play') wish = moved ? 'place' : null; } // (what was pressed to play ends here: nothing sounds by itself when the server is back)
     if (!trouble.told) say(gone ? 'paused' : 'failed');
   }
   /** This song cannot play here: with a session the server skips it and says so; without one this does (rule T8). */
@@ -1103,6 +1103,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   const SONGS = ['next', 'previous', 'jump', 'playContext']; // the commands that go to a song
   let sentVolume = null;
   const here = () => !!sess?.state.isActive && !sess.replaced; // another tab of this browser may be this device now
+  const sounds = () => ['playing', 'loading'].includes(player.state) && !el().ended;
   const sessPosition = () => sess.state.positionAt(sess.state.serverNow()) / 1000;
   /** A goodbye: the session stops at once if it played here. */
   function leaveSession() { listen(); tellHeard(); sess.close(); sess = null; }
@@ -1181,7 +1182,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     // paused here, then a song was picked, and the server had heard both: it plays
     if (wish === 'pause' && wishedAt !== picked && here() && s.playing && s.current?.key !== engKey) wish = null;
     // the server had heard it, and the session stopped at the new song because this device was away
-    if (goesOn && wish !== 'pause' && engKey !== null && s.current && s.current.key !== engKey && stoppedWithoutUs(s)) wish = 'play';
+    if (goesOn && sounds() && wish !== 'pause' && engKey !== null && s.current && s.current.key !== engKey && stoppedWithoutUs(s)) wish = 'play';
     goesOn = false;
     if (over.length ? wish !== 'pause' : same && !moved && s.playing === (wish === 'play')) wish = null; // (as it was pressed here: the `resume` said so)
     moved = false;
@@ -1340,13 +1341,15 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
    *  the session of now: this device has told what plays here, and others in the line went before.) */
   async function ask(action, fields, { as } = {}) {
     const made = () => (typeof fields === 'function' ? fields() : fields);
-    if (sess.connected && !as && (action === 'volume' || (!telling && !inLine))) return sess.request(command(action, made()));
     const until = Date.now() + 3000, alone = soundsHere(), songs = songsSent, song = SONGS.includes(action);
+    const entry = () => sess?.state.session.current?.key, about = alone && engKey !== null ? engKey : entry();
+    const before = () => action === 'seek' && (songs !== songsSent || (sess?.connected && entry() !== about)); // (it is about the song before)
+    if (sess.connected && !as && (action === 'volume' || (!telling && !inLine))) return before() ? { ok: true } : sess.request(command(action, made()));
     const turn = line.then(async () => {
       if (!sess?.connected && !(await sess?.ready(Math.max(0, until - Date.now())))) return [{ ok: false, code: 'away', message: '正在重新连接服务器，稍后再试。' }];
       if (telling) await telling;
       if (alone && sess?.connected && sess.state.session.playing && !here() && ['play', 'pause', 'seek', 'next', 'previous'].includes(action)) return [{ ok: true }];
-      if (action === 'seek' && songs !== songsSent) return [{ ok: true }]; // (it was about the song before)
+      if (before()) return [{ ok: true }];
       if (as && sess?.connected) {
         const was = welcomed, paused = as.presses !== presses.play && lastPress === 'pause';
         if (was.rev !== as.rev && !((song || ['play', 'pause', 'seek'].includes(action)) && was.at <= as.now)) {
@@ -1382,7 +1385,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     if (unanswered() && r.code !== 'away' && sess && !sess.replaced && action !== 'volume') {
       r = await ask(action, fields, { as });
       // away for longer, or again, and it may have been done: seen at the `welcome`
-      if (unanswered() && soundsHere() && player.state !== 'paused' && SONGS.includes(action) && presses.play === as.presses && wish !== 'pause') goesOn = true;
+      if (unanswered() && soundsHere() && sounds() && SONGS.includes(action) && presses.play === as.presses && wish !== 'pause') goesOn = true;
     }
     refused(r);
     return true;

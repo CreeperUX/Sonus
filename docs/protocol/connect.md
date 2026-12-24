@@ -342,8 +342,8 @@ and what it is now is on its way.
   or at the latest when no answer came within 3 s. What was pressed last then stands, whatever an older session says: while the
   connection is away, while the server is told at its return (next point), and while one of the device's own commands is
   unanswered. When none of these is so, the session is right and is followed. When the music stops here by itself, because the
-  server cannot be reached or the sound output failed (rule T9), a `play` that was pressed before has ended with it and stands as
-  a `pause`: nothing begins to sound later, when nobody presses anything.
+  server cannot be reached or the sound output failed (rule T9), a `play` or a song that was asked for before has ended with it:
+  nothing begins to sound later, when nobody presses anything.
 - **What the person hears goes on, where it is.** A play, pause or seek was pressed on a device while the server could not be
   told, and the `welcome` has a session that is not as it was pressed. When another device plays, this one is silent. Otherwise
   it tells the server: `seek` to its place when the session is at the same entry, whichever device was the last, then `pause`,
@@ -364,10 +364,11 @@ and what it is now is on its way.
     them, is the session as the `welcome` brought it: what the device reports and tells after it changes `rev` and `at`, too.
   - Otherwise the person is told that the server did not answer, unless that session shows what was asked for.
   - When a pause was pressed after a command for another song, that song waits (`pause` follows it). A pause that was pressed
-    before it, and had no answer either, is not done any more; nor is a seek that waits behind such a command: it was about the
-    song before.
+    before it, and had no answer either, is not done any more; nor is a seek that waits behind such a command, or that finds the
+    session at another entry than it was pressed for: it was about the song before.
   - A command for another song may have been done unheard, and the session stopped since because this device was away: it stands
-    at another song than the one that sounds here, with no `activeDevice` and this device as `lastDevice`. Then `play` follows,
+    at another song than the one that sounds here (when the loss is found, and still at the `welcome`), with no `activeDevice`
+    and this device as `lastDevice`. Then `play` follows,
     also after longer than 3 s, unless a pause was pressed here: the song was to be heard here.
 - **A device that stops being active** (a transfer to another, or the session moved on without it) stops its audio at
   once and releases it.
