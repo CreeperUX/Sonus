@@ -11,6 +11,7 @@
 import { createSessionState, hello } from './connect.js';
 
 const REPLY_TIMEOUT = 10_000;
+const WELCOME_TIMEOUT = 15_000;
 
 /**
  * @param {{ url: () => string, deviceId: string, name: string, client: string, kind?: string,
@@ -29,6 +30,7 @@ export function openSession(o) {
     let sock;
     try { sock = new WebSocket(o.url()); } catch { return retry(); }
     ws = sock;
+    setTimeout(() => { if (ws === sock && !connected) lost(); }, WELCOME_TIMEOUT);
     sock.onopen = () => {
       const v = o.volume();
       sock.send(JSON.stringify(hello({ deviceId: o.deviceId, name: o.name, kind: o.kind ?? 'web', canPlay: true, client: o.client, volume: v.volume, muted: v.muted, can: ['marks'], resume: o.resume(state) ?? undefined })));
@@ -55,18 +57,27 @@ export function openSession(o) {
     };
     sock.onerror = () => { /* onclose follows */ };
   }
+  /** Nothing answers on this connection: it is given up, and another one made. (Closed with no code: a network loss for the server.) */
+  function lost() {
+    const sock = ws, was = connected;
+    ws = null; connected = false; state.disconnected();
+    sock.onmessage = null; try { sock.close(); } catch { /* gone */ }
+    settleAll({ ok: false, code: 'offline', message: '连接断开了。' });
+    if (was) { o.onConnection('offline'); connect(); } else retry();
+  }
   function retry() {
     if (closed || replaced || timer) return;
     timer = setTimeout(() => { timer = 0; connect(); }, wait);
     wait = Math.min(30_000, wait * 2);
   }
 
-  /** Sends a message and waits for the server's answer: { ok, rev } or { ok: false, code, message }. */
-  async function request(message) {
+  /** Sends a message and waits for the server's answer: { ok, rev } or { ok: false, code, message }. None within `ms`: the
+   *  connection is dead, though nobody has said so (the computer slept, the network is another one). */
+  async function request(message, ms = REPLY_TIMEOUT) {
     if (!connected || ws?.readyState !== WebSocket.OPEN) return { ok: false, code: 'offline', message: '未连接到服务器。' };
-    const ref = String(++refs);
+    const ref = String(++refs), sock = ws;
     return new Promise(resolve => {
-      const t = setTimeout(() => { waiting.delete(ref); resolve({ ok: false, code: 'timeout', message: '服务器没有回应。' }); }, REPLY_TIMEOUT);
+      const t = setTimeout(() => { waiting.delete(ref); if (ws === sock) lost(); resolve({ ok: false, code: 'timeout', message: '服务器没有回应。' }); }, ms);
       waiting.set(ref, r => { clearTimeout(t); resolve(r); });
       try { ws.send(JSON.stringify({ ...message, ref })); } catch { waiting.delete(ref); clearTimeout(t); resolve({ ok: false, code: 'offline', message: '未连接到服务器。' }); }
     });
