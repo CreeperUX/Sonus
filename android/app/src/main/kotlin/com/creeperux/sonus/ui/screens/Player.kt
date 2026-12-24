@@ -90,6 +90,7 @@ import com.creeperux.sonus.core.Track
 import com.creeperux.sonus.playback.PlayerState
 import com.creeperux.sonus.playback.PlayerStatus
 import com.creeperux.sonus.ui.LocalGraph
+import com.creeperux.sonus.ui.Layout
 import com.creeperux.sonus.ui.LocalLayout
 import com.creeperux.sonus.ui.LocalNav
 import com.creeperux.sonus.ui.LocalPlayer
@@ -117,6 +118,7 @@ import com.creeperux.sonus.ui.components.px
 import com.creeperux.sonus.ui.components.rememberCoverColor
 import com.creeperux.sonus.ui.components.rememberReorder
 import com.creeperux.sonus.ui.components.shade
+import com.creeperux.sonus.ui.components.tints
 import com.creeperux.sonus.ui.icons.KitIcon
 import com.creeperux.sonus.ui.pressScale
 import com.creeperux.sonus.ui.rememberHaptics
@@ -125,6 +127,7 @@ import com.creeperux.sonus.ui.theme.OnTint
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
 import com.creeperux.sonus.ui.theme.SonusValues
+import com.creeperux.sonus.ui.theme.Tints
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -391,7 +394,7 @@ fun FullPlayer(
                 }
                 Heart(t, light = true)
             }
-            if (state.status == PlayerStatus.Error) Text(state.error.orEmpty(), style = Sonus.type.caption, color = c.bad, modifier = pad)
+            if (state.status == PlayerStatus.Error) Text(state.error.orEmpty(), style = Sonus.type.caption, color = OnTint.bad, modifier = pad)
         }
         Spacer(Modifier.height(12.dp))
         SeekBar(pad, light = true)
@@ -434,6 +437,7 @@ fun LyricsView(t: Track, style: LyricsStyle, modifier: Modifier = Modifier, ligh
     }
     val answer = asked
     val fg = if (light) Color.White else c.text
+    val ink = !light && !c.isDark // dark on light, where less of it than of white on dark is still to be read
     if (answer == null) {
         Box(modifier.fillMaxSize())
         return
@@ -449,7 +453,7 @@ fun LyricsView(t: Track, style: LyricsStyle, modifier: Modifier = Modifier, ligh
     }
     if (list.isEmpty()) {
         Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("这首歌没有歌词", style = Sonus.type.body, color = fg.copy(alpha = 0.6f), modifier = Modifier.testTag("no-lyrics"))
+            Text("这首歌没有歌词", style = Sonus.type.body, color = fg.copy(alpha = if (ink) 0.7f else 0.6f), modifier = Modifier.testTag("no-lyrics"))
         }
         return
     }
@@ -467,9 +471,9 @@ fun LyricsView(t: Track, style: LyricsStyle, modifier: Modifier = Modifier, ligh
                 val alpha = when {
                     now < 0 && line.time == null -> 0.9f
                     i == now -> 1f
-                    style == LyricsStyle.Card -> 0.45f
-                    i < now -> 0.6f
-                    else -> 0.38f
+                    style == LyricsStyle.Card -> if (ink) 0.55f else 0.45f
+                    i < now -> if (ink) 0.68f else 0.6f
+                    else -> if (ink) 0.52f else 0.38f
                 }
                 val a by animateFloatAsState(alpha, tween(250), label = "line")
                 val s by animateFloatAsState(if (i == now || style == LyricsStyle.Card) 1f else 0.94f, tween(250), label = "scale")
@@ -528,17 +532,18 @@ private fun rememberFollowing(list: LazyListState): Following {
     return following
 }
 
-/** The tablet's lyrics page: full height, on the cover's colour (OtherPages.cs:189-266). */
+/** The tablet's lyrics page: full height, on the cover's colour (OtherPages.cs:189-266), in the light theme as light as any page. */
 @Composable
 fun LyricsPage() {
     val session = LocalSession.current
     val t = currentTrack()
     val tint = rememberCoverColor(t?.let { session.trackCoverUrl(it, 64) })
     val c = Sonus.colors
-    val back = tint?.let { lerp(c.panel, it, 0.7f) } ?: c.raised
-    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(back, back.shade(0.4f)))).padding(horizontal = 48.dp)) {
+    val back = if (c.isDark) (tint?.let { lerp(c.panel, it, 0.7f) } ?: c.raised).let { listOf(it, it.shade(0.4f)) }
+    else tints(tint ?: Tints.Neutral, c).toList()
+    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(back)).padding(horizontal = 48.dp)) {
         if (t == null) EmptyState("还没有播放任何歌曲", "点任意歌曲开始播放。")
-        else LyricsView(t, LyricsStyle.Full, light = true)
+        else LyricsView(t, LyricsStyle.Full, light = c.isDark)
     }
 }
 
@@ -658,6 +663,8 @@ fun TabletTopBar() {
     val scope = rememberCoroutineScope()
     val online by session.online.collectAsState()
     val server by session.serverInfo.collectAsState()
+    // the search in the middle; where there is less room, more of it for the end: the server's name, settings, the panel
+    val wide = LocalLayout.current == Layout.TabletWide
     Row(Modifier.fillMaxWidth().height(SonusValues.Size.topBar).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
             KitIcon("waveform", size = 18.dp, tint = c.accentMark)
@@ -666,15 +673,15 @@ fun TabletTopBar() {
         }
         RoundButton("home", "首页", { nav.go(Route.Home) }, raised = true, size = 48.dp)
         Spacer(Modifier.width(8.dp))
-        SearchField(Modifier.widthIn(max = 480.dp).weight(2f))
-        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+        SearchField(Modifier.widthIn(max = 480.dp).weight(if (wide) 2f else 1.6f))
+        Row(Modifier.weight(if (wide) 1f else 1.6f), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
             Row(
-                Modifier.clip(RoundedCornerShape(16.dp)).background(c.raised).pressable({ if (!online) scope.launch { session.goOnline() } }).padding(horizontal = 12.dp, vertical = 8.dp),
+                Modifier.weight(1f, fill = false).clip(RoundedCornerShape(16.dp)).background(c.raised).pressable({ if (!online) scope.launch { session.goOnline() } }).padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 OnlineDot(online)
                 Spacer(Modifier.width(8.dp))
-                Text(if (online) server.name else "未连接到服务器", style = Sonus.type.caption, color = c.text)
+                Text(if (online) server.name else "未连接到服务器", style = Sonus.type.caption, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Spacer(Modifier.width(4.dp))
             val update by LocalGraph.current.updater.available.collectAsState()
@@ -729,7 +736,8 @@ fun PlaybackBar() {
     val link = rememberLink()
     val hasWhere = link != null && link.where != null && link.session.activeDevice?.takeIf { it != link.id && link.session.current != null } == null
     Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().height(SonusValues.Size.playbackBar).padding(horizontal = 16.dp).testTag("playback-bar"), verticalAlignment = Alignment.CenterVertically) {
+        // (higher with a large font: the times are under the position)
+        Row(Modifier.fillMaxWidth().heightIn(min = SonusValues.Size.playbackBar).padding(horizontal = 16.dp).testTag("playback-bar"), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 if (t != null) {
                     Cover(session.trackCoverUrl(t, 56.dp.px()), 56.dp, follows = true)

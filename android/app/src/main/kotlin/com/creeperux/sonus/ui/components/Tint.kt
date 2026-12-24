@@ -26,6 +26,7 @@ import coil3.request.allowHardware
 import coil3.toBitmap
 import com.creeperux.sonus.ui.Motion
 import com.creeperux.sonus.ui.theme.Sonus
+import com.creeperux.sonus.ui.theme.SonusColors
 import com.creeperux.sonus.ui.theme.SonusValues
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -63,12 +64,33 @@ private fun average(b: Bitmap): Color {
     var rr = r / px.size.toDouble()
     var gg = g / px.size.toDouble()
     var bb = bl / px.size.toDouble()
-    val luma = SonusValues.Tint.LUMINANCE_RED * rr + SonusValues.Tint.LUMINANCE_GREEN * gg + SonusValues.Tint.LUMINANCE_BLUE * bb
+    val luma = luminance(rr, gg, bb)
     if (luma > SonusValues.Tint.MAX_LUMINANCE) {
         val k = SonusValues.Tint.MAX_LUMINANCE / luma
         rr *= k; gg *= k; bb *= k
     }
     return Color(rr.toFloat() / 255f, gg.toFloat() / 255f, bb.toFloat() / 255f)
+}
+
+private fun luminance(r: Double, g: Double, b: Double) = SonusValues.Tint.LUMINANCE_RED * r + SonusValues.Tint.LUMINANCE_GREEN * g + SonusValues.Tint.LUMINANCE_BLUE * b
+
+/** So much of [other] in this colour, channel by channel as every client mixes a page's colour (Compose's lerp goes another way). */
+internal fun Color.mixed(other: Color, amount: Float) =
+    Color(red + (other.red - red) * amount, green + (other.green - green) * amount, blue + (other.blue - blue) * amount)
+
+/** A page's colour in the light theme: a dark one is mixed with white, so that text reads on the page. */
+internal fun Color.lightened(): Color {
+    val luma = luminance(red * 255.0, green * 255.0, blue * 255.0)
+    val least = SonusValues.Tint.LIGHT_MIN_LUMINANCE
+    return if (luma >= least) this else mixed(Color.White, ((least - luma) / (255 - luma)).toFloat())
+}
+
+/** A page's colour at its top and halfway down, in the panel's. */
+internal fun tints(color: Color, c: SonusColors): Pair<Color, Color> {
+    val tint = if (c.isDark) color else color.lightened()
+    val deep = tint.mixed(Color.Black, SonusValues.Tint.MIDDLE_SHADE)
+    return c.panel.mixed(tint, if (c.isDark) SonusValues.Tint.TOP_MIX_DARK else SonusValues.Tint.TOP_MIX_LIGHT) to
+        c.panel.mixed(deep, if (c.isDark) SonusValues.Tint.MIDDLE_MIX_DARK else SonusValues.Tint.MIDDLE_MIX_LIGHT)
 }
 
 /** A colour made darker by [amount] (0–1). */
@@ -77,7 +99,7 @@ fun Color.shade(amount: Float): Color = lerp(this, Color.Black, amount)
 /**
  * The page tint behind a page's header (rule V2): the colour mixed into the panel at the top, a darker shade of it further
  * down, the panel's own colour at the end, less of it all in the light. It fades in, is drawn from the top of its box
- * downwards over [height], and scrolls with the page.
+ * downwards over [height], and scrolls with the page. What lies on it is OnWindow (Theme.kt).
  */
 @Composable
 fun Modifier.pageTint(color: Color?, height: Dp = SonusValues.Tint.height): Modifier {
@@ -86,16 +108,11 @@ fun Modifier.pageTint(color: Color?, height: Dp = SonusValues.Tint.height): Modi
     LaunchedEffect(color) {
         if (color != null) alpha.animateTo(1f, tween(Motion.TINT))
     }
-    val panel = c.panel
-    val topMix = if (c.isDark) SonusValues.Tint.TOP_MIX_DARK else SonusValues.Tint.TOP_MIX_LIGHT
-    val middleMix = if (c.isDark) SonusValues.Tint.MIDDLE_MIX_DARK else SonusValues.Tint.MIDDLE_MIX_LIGHT
     return this.drawBehind {
-        val tint = color ?: return@drawBehind
+        val (top, middle) = tints(color ?: return@drawBehind, c)
         val h = height.toPx()
-        val top = lerp(panel, tint, topMix)
-        val middle = lerp(panel, tint.shade(SonusValues.Tint.MIDDLE_SHADE), middleMix)
         drawRect(
-            Brush.verticalGradient(0f to top, SonusValues.Tint.MIDDLE to middle, 1f to panel, startY = 0f, endY = h),
+            Brush.verticalGradient(0f to top, SonusValues.Tint.MIDDLE to middle, 1f to c.panel, startY = 0f, endY = h),
             size = androidx.compose.ui.geometry.Size(size.width, h),
             alpha = alpha.value,
         )

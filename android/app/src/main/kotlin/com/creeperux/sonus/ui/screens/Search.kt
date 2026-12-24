@@ -138,7 +138,7 @@ fun SearchScreen() {
     Box(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize().testTag("search"), state = list, contentPadding = PaddingValues(bottom = 32.dp)) {
             item {
-                Column(Modifier.fillMaxWidth().pageTint(Tints.Search).pageTop().padding(horizontal = pageEdge(), vertical = 16.dp)) {
+                Column(Modifier.fillMaxWidth().pageTint(Tints.Neutral).pageTop().padding(horizontal = pageEdge(), vertical = 16.dp)) {
                     if (phone) {
                         Text("搜索", style = Sonus.type.pageTitle, color = c.text)
                         Spacer(Modifier.height(12.dp))

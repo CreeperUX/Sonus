@@ -91,6 +91,7 @@ import com.creeperux.sonus.ui.screens.SettingsScreen
 import com.creeperux.sonus.ui.screens.ShelfPage
 import com.creeperux.sonus.ui.screens.SignInScreen
 import com.creeperux.sonus.ui.screens.TabletTopBar
+import com.creeperux.sonus.ui.theme.OnWindow
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
 import com.creeperux.sonus.ui.theme.SonusValues
@@ -227,19 +228,19 @@ private fun Main(graph: AppGraph, session: MusicSession) {
     }
 }
 
-/** A page by its route. */
+/** A page by its route. (Those with a colour behind their header, or all over, are [OnWindow].) */
 @Composable
 fun Page(route: Route) {
     when (route) {
-        Route.Home -> HomeScreen()
-        Route.Search -> SearchScreen()
+        Route.Home -> OnWindow { HomeScreen() }
+        Route.Search -> OnWindow { SearchScreen() }
         Route.Library -> LibraryScreen()
         Route.Settings -> SettingsScreen()
-        Route.Lyrics -> LyricsPage()
-        is Route.Album -> AlbumPage(route.id)
-        is Route.Artist -> ArtistPage(route.id)
-        is Route.Playlist -> PlaylistPage(route.id)
-        is Route.Genre -> GenrePage(route.name)
+        Route.Lyrics -> OnWindow { LyricsPage() }
+        is Route.Album -> OnWindow { AlbumPage(route.id) }
+        is Route.Artist -> OnWindow { ArtistPage(route.id) }
+        is Route.Playlist -> OnWindow { PlaylistPage(route.id) }
+        is Route.Genre -> OnWindow { GenrePage(route.name) }
         is Route.Shelf -> ShelfPage(route.key)
     }
 }
@@ -275,7 +276,7 @@ private fun TabletShell(nav: Navigator, layout: Layout) {
     val c = Sonus.colors
     val panelShape = RoundedCornerShape(Shapes.panel)
     Column(Modifier.fillMaxSize().background(c.window).systemBarsPadding()) {
-        TabletTopBar()
+        OnWindow { TabletTopBar() }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             Row(Modifier.fillMaxSize().padding(horizontal = SonusValues.Space.panelGap), horizontalArrangement = Arrangement.spacedBy(SonusValues.Space.panelGap)) {
                 Box(Modifier.width(if (layout == Layout.TabletNarrow) 80.dp else 300.dp).fillMaxHeight().clip(panelShape).background(c.panel)) {
@@ -290,7 +291,7 @@ private fun TabletShell(nav: Navigator, layout: Layout) {
             }
             if (layout != Layout.TabletWide) PanelOver(nav)
         }
-        PlaybackBar()
+        OnWindow { PlaybackBar() }
     }
 }
 

@@ -294,7 +294,7 @@ App 读 `https://api.github.com/repos/CreeperUX/Sonus/releases`（`core/.../Upda
 
 - **图标**：`app/.../ui/icons/KitIconData.kt` 由 `node android/tools/kit-icons.mjs` 从 Windows 版的 `src/Sonus/Controls/KitIcons.g.cs` 生成，来自 CreeperUX 设计套件的 77 个图标轮廓。不要手改。
 - **字体**：标题字体 Chakra Petch SemiBold 和 Windows 版相同，依 SIL OFL 1.1 授权，许可证文本在 `app/src/main/assets/licenses/`。中文自动用系统字体，按粗体显示。
-- **颜色和尺寸**：颜色、尺寸、间距、圆角、字号、动画和封面染色都来自 `ui/theme/SonusValues.kt`，由 `node tools/values/generate.mjs` 从 [`docs/experience/values.json`](../docs/experience/values.json) 生成，不要手改；`Theme.kt` 只是把它们接到 App 用的名字上。主题可以在设置里选：跟随系统（默认）、深色或浅色。
+- **颜色和尺寸**：颜色、尺寸、间距、圆角、字号、动画和封面染色都来自 `ui/theme/SonusValues.kt`，由 `node tools/values/generate.mjs` 从 [`docs/experience/values.json`](../docs/experience/values.json) 生成，不要手改；`Theme.kt` 只是把它们接到 App 用的名字上。主题可以在设置里选：跟随系统（默认）、深色或浅色。染了封面颜色的页面和底栏、顶栏比面板暗，上面的次要文字用 `OnWindow { }` 里的那一套颜色；浅色主题里太暗的封面颜色先掺白。
 
 ## 已知限制
 

@@ -7,6 +7,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
@@ -34,9 +35,10 @@ data class SonusColors(
     val text: Color,
     val textMuted: Color,
     val textQuiet: Color,
-    /** Secondary text on the window's colour: the tablet's bars, the phone's tabs. */
+    /** Text on the window's colour (the tablet's bars, the phone's tabs) and on a page that takes its cover's: see [OnWindow]. */
     val mutedOnWindow: Color,
     val quietOnWindow: Color,
+    val accentTextOnWindow: Color,
     val accent: Color,
     val onAccent: Color,
     /** The accent as text (the light mode's fill colour is too pale for it). */
@@ -60,7 +62,7 @@ data class SonusColors(
 
 private fun colors(dark: Boolean, v: SonusPalette) = SonusColors(
     isDark = dark, window = v.window, panel = v.panel, raised = v.raised, raisedHover = v.raisedHi, tile = v.tile, divider = v.line,
-    text = v.text, textMuted = v.muted, textQuiet = v.quiet, mutedOnWindow = v.mutedOnWindow, quietOnWindow = v.quietOnWindow,
+    text = v.text, textMuted = v.muted, textQuiet = v.quiet, mutedOnWindow = v.mutedOnWindow, quietOnWindow = v.quietOnWindow, accentTextOnWindow = v.accentTextOnWindow,
     accent = v.accent, onAccent = v.onAccent, accentText = v.accentText, accentMark = v.accentMark,
     bad = v.bad, good = v.good, warn = v.warn, info = v.info, toast = v.toast, playButton = v.play, onPlayButton = v.onPlay,
     progress = v.progress, progressActive = v.progressActive, pagePlay = v.pagePlay,
@@ -77,7 +79,6 @@ object Tints {
     val Neutral = SonusValues.Tint.neutral
     val Liked = Color(0xFF8A6200)
     val Library = Color(0xFF3C4F59)
-    val Search = Color(0xFF2B3439)
 }
 
 /** Chakra Petch SemiBold for titles (Latin only; Chinese falls back to the system font, drawn bold to match). */
@@ -129,6 +130,15 @@ val LocalColors = staticCompositionLocalOf { DarkColors }
 object Sonus {
     val colors: SonusColors @Composable get() = LocalColors.current
     val type: SonusType get() = Type
+}
+
+/** What lies on the window's colour, or on a page that takes its cover's: both are darker than a panel in the light theme, and
+ *  secondary text and the accent as text have colours of their own there. */
+@Composable
+fun OnWindow(content: @Composable () -> Unit) {
+    val c = Sonus.colors
+    val there = remember(c) { c.copy(textMuted = c.mutedOnWindow, textQuiet = c.quietOnWindow, accentText = c.accentTextOnWindow) }
+    CompositionLocalProvider(LocalColors provides there, content = content)
 }
 
 @Composable
