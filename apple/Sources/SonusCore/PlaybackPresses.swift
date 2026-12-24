@@ -187,11 +187,16 @@ extension MusicStore {
         settle(); goOnWithLine()
     }
     /// The song here is over, and the server was told so: what the session is now is on its way.
-    private var isOverAndSaid: Bool { ended.map { !$0.kept && $0.key == state?.key && $0.play == state?.play } ?? false }
+    private var isOverAndSaid: Bool {
+        guard let end = ended, let state else { return false }
+        return !end.kept && state.activeDevice == deviceID && end.key == state.key && end.play == state.play
+    }
 
-    /// Nothing is told any more, nor owed: the session is right again, and is followed.
-    private func settle() {
-        guard presses.wish != nil, !presses.isTelling, presses.owed == 0, link?.isAvailable == true, let state else { return }
+    /// Nothing is told any more, nor owed: the session is right again, and is followed. (Not that of a song that is over: the answer
+    /// to that is on its way. Without numbers nobody knows whether it was here already.)
+    func settle() {
+        guard presses.wish != nil, !presses.isTelling, presses.owed == 0, link?.isAvailable == true, let state,
+              ended?.play == nil || !isOverAndSaid else { return }
         presses.drop()
         follow(state)
         // The session's clock began when the command arrived, the sound here when it was pressed, or later.

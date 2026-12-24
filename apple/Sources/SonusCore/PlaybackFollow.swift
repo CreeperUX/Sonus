@@ -45,6 +45,7 @@ extension MusicStore {
     /// pressed here and the server has not heard of yet stands before it (Presses).
     func follow(_ s: ConnectState) {
         match(s)
+        settle() // (what stood until a song that ended here had its answer)
         goOnWithLine()
     }
     private func match(_ s: ConnectState) {
@@ -82,9 +83,10 @@ extension MusicStore {
             presses.drop() // (what else was pressed was about a song that is over)
         }
         if back, let wish = presses.wish { settleHeard(); tell(wish); return }
-        if isHere, s.playing, presses.wish == nil, trouble == nil, !streams.wantsPlayback, goesOn(s, after: before) {
+        if isHere, trouble == nil, !presses.isTelling, presses.owed == 0, goesOn(s, after: before) {
             // Paused just before the server heard that the song was over, and it goes on to the next one all the same: so is that one.
-            settleHeard(); tell(.pause); return
+            if s.playing, presses.wish == .pause || (presses.wish == nil && !streams.wantsPlayback) { settleHeard(); tell(.pause); return }
+            presses.drop()
         }
         if presses.wish != nil, streams.key != nil {
             if isHere, s.key == streams.key, let id = s.trackID, serverCounts { heard.begin(id, number: s.play) }
