@@ -49,7 +49,7 @@ export function world({ songs, later = [], connect = true, can } = {}) {
   const deliver = out => {
     for (const o of out) {
       if (o.play) { w.plays.push(o.play.trackId); continue; }
-      const s = sockets.get(o.to); if (!s || !o.msg) continue;
+      const s = sockets.get(o.to); if (!s || !o.msg || (s.lost ||= w.net.dead && !!s.send)) continue;
       const msg = o.msg.type === 'welcome' && can ? { ...o.msg, can } : o.msg;
       soon(() => { if (s.readyState === 1) s.onmessage?.({ data: JSON.stringify(msg) }); });
     }
@@ -67,7 +67,7 @@ export function world({ songs, later = [], connect = true, can } = {}) {
       gone(code) { this.readyState = 3; this.onclose?.({ code }); }
       send(text) {
         const m = JSON.parse(text); w.sent.push(m);
-        if (w.net.dead) return; // nobody has noticed yet that the connection is gone
+        if (this.lost ||= w.net.dead) return; // nobody has noticed yet that the connection is gone (and it does not come back)
         soon(() => {
           if (this.readyState !== 1) return;
           if (m.type !== 'hello') { deliver(server.message(this.id, m)); return; }

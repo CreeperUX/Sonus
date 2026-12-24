@@ -338,14 +338,20 @@ and what it is now is on its way.
   `playing` or `paused`, or of its `resume`, the session's clock is only ahead by the way to the server and by what it waited
   for data. (On a slow connection each answer would pull it back otherwise, it would report the seek, and so on.)
 - **What is pressed on the active device works there, whatever the connection does.** Play, pause and a seek are done at once,
-  or at the latest when no answer comes within 3 s: the connection is then dead although nobody noticed, and is made anew. Until
-  the session shows what was pressed, an older session does not undo it.
-- **What the person hears goes on, where it is.** Play was pressed on a device while the server could not be told, it plays by
-  itself, and its `resume` was not taken (the session was paused elsewhere meanwhile, or had been nobody's). At the `welcome`:
-  when another device plays, this one is silent. Otherwise it tells the server: `seek` to its place when the session is at the
-  same entry, whichever device was the last, then `play`, or `transfer` to itself with `play: true` when another device has
-  the session paused. Each carries the `rev` it was decided on; after `stale` it is decided anew. It sounds on meanwhile, and
-  goes to the session's song when that is another one. Other commands pressed here wait until this is told, except a pause.
+  or at the latest when no answer came within 3 s. What was pressed last then stands, whatever an older session says: while the
+  connection is away, while the server is told at its return (next point), and while one of the device's own commands is
+  unanswered. When none of these is so, the session is right and is followed.
+- **What the person hears goes on, where it is.** A play, pause or seek was pressed on a device while the server could not be
+  told, and the `welcome` has a session that is not as it was pressed. When another device plays, this one is silent. Otherwise
+  it tells the server: `seek` to its place when the session is at the same entry, whichever device was the last, then `pause`,
+  or `play`, or `transfer` to itself with `play: true` when another device has the session paused. Each carries the `rev` it
+  was decided on; after `stale` it is decided anew, and after five times sent without one. It sounds on meanwhile, and goes to
+  the session's song when that is another one. Commands pressed here meanwhile wait until this is told, in their order (a pause
+  is done here at once all the same); when another device plays by then, they are dropped.
+- **A connection that is dead although nobody noticed** (the computer slept, another network) is given up when a message that
+  wants an answer has none, and nothing else came either, for 10 s; on a slow connection twice the slowest answer, at most
+  30 s. What can be sent twice without harm is sent once more on the new one; of the rest (`next`, `previous`, `add`) the
+  person is told that the server did not answer.
 - **A device that stops being active** (a transfer to another, or the session moved on without it) stops its audio at
   once and releases it.
 
