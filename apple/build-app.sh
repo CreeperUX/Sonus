@@ -13,6 +13,8 @@ for size in 16 32 128 256; do cp "$root/../assets/icon-$size.png" "$icons/icon_$
 for size in 16 32 128; do cp "$root/../assets/icon-$((size * 2)).png" "$icons/icon_${size}x${size}@2x.png"; done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/Sonus.icns"
 cp "$root/Info.plist" "$app/Contents/Info.plist"
+mkdir -p "$app/Contents/Resources/Fonts"
+cp "$root/../src/Sonus/Assets/Fonts/ChakraPetch-SemiBold.ttf" "$root/../src/Sonus/Assets/Fonts/OFL-Chakra-Petch.txt" "$app/Contents/Resources/Fonts/"
 cp "$bin/SonusMac" "$app/Contents/MacOS/SonusMac"
 codesign --force --sign - "$app"
 printf '%s\n' "$app"

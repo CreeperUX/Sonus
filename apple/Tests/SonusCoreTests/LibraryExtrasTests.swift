@@ -59,6 +59,7 @@ struct LibraryExtrasTests {
         let store = try await store(client), extras = LibraryExtras()
         defer { store.close() }
         await extras.refresh(store: store)
+        #expect(extras.editable.map(\.id) == ["p"])
         let list = try #require(extras.playlists.first)
         #expect(list.id == "p" && list.owner == "demo" && list.name == "Mix")
         #expect(list.songCount == 2 && list.coverArt == nil)
@@ -72,19 +73,29 @@ struct LibraryExtrasTests {
         #expect(last.bitDepth == nil && last.played == nil && last.genre == nil && last.samplingRate == 44100)
         #expect(try await extras.lyrics(for: first, store: store) == [.init(seconds: 0, text: "起"), .init(seconds: 1.25, text: "落")])
 
-        async let one: Void = extras.toggleLike(first, store: store)
-        async let two: Void = extras.toggleLike(first, store: store)
-        _ = await (one, two)
+        // A like shows at once; a change of mind meanwhile is sent after it (rule L6).
+        let one = Task { await extras.toggleLike(first, store: store) }
+        while extras.liked.contains(first.id) { await Task.yield() }
+        while await fixture.writes.isEmpty { await Task.yield() }
+        await extras.toggleLike(first, store: store); await one.value
         #expect(extras.liked == ["t+1"])
+        #expect(store.notices.shown.isEmpty)
         await extras.createPlaylist(name: " 新 + & 曲 ", store: store)
-        await extras.addToPlaylist("p", song: first, store: store)
-        await extras.renamePlaylist("p", name: "New", store: store)
-        await extras.removeFromPlaylist("p", at: 1, store: store)
-        await extras.deletePlaylist("p", store: store)
+        // A song it holds already is offered, not added (rule D4).
+        await extras.add([first], to: list, store: store)
+        #expect(await fixture.writes.count == 3); #expect(store.notices.shown.map(\.text) == ["已经在“Mix”里了"])
+        store.notices.act(try #require(store.notices.shown.first).id)
+        while await fixture.writes.count < 4 { await Task.yield() }
+        await extras.renamePlaylist("p", name: "New" + String(repeating: "长", count: 100), store: store)
+        // The very copy that was picked goes, and comes back.
+        #expect(await extras.remove(at: 1, of: songs, from: list, store: store)?.map(\.id) == ["t+1"])
+        #expect(await extras.move(from: 0, to: 1, of: songs, in: list, store: store) == nil) // where it is
+        #expect(await extras.remove(at: 0, of: [Song(id: "gone", title: "x")], from: list, store: store) == nil) // the page is behind
+        #expect(await extras.deletePlaylist("p", store: store))
         #expect(await fixture.writes == [["unstar", "id=t+1"], ["star", "id=t+1"], ["createPlaylist", "name=新 + & 曲"],
-            ["updatePlaylist", "playlistId=p", "songIdToAdd=t+1"], ["updatePlaylist", "playlistId=p", "name=New"],
+            ["updatePlaylist", "playlistId=p", "songIdToAdd=t+1"], ["updatePlaylist", "playlistId=p", "name=New" + String(repeating: "长", count: 77)],
             ["updatePlaylist", "playlistId=p", "songIndexToRemove=1"], ["deletePlaylist", "id=p"]])
-        #expect(extras.errorMessage == nil)
+        #expect(store.notices.shown.contains { $0.text == "“Mix”已经变了，请再试一次。" && $0.kind == .failure })
     }
 
     @Test(arguments: [true, false]) func legacyLyricsAndPlainServerWrites(advertisesLyrics: Bool) async throws {
@@ -122,9 +133,10 @@ struct LibraryExtrasTests {
             }
         }
         let store = try await store(client), extras = LibraryExtras(); defer { store.close() }
+        await extras.refresh(store: store)
         await extras.toggleLike(Song(id: "t", title: "T"), store: store)
         #expect(extras.liked == ["t"])
-        #expect(extras.errorMessage == APIError.subsonic(50).localizedDescription)
+        #expect(store.notices.shown.map(\.text) == [APIError.subsonic(50).localizedDescription])
     }
 
     @Test func apiKeyDoesNotMixAuthenticationMechanisms() throws {
@@ -152,13 +164,13 @@ struct LibraryExtrasTests {
         let store = try await store(old), extras = LibraryExtras(); defer { store.close() }
         await extras.refresh(store: store)
         let read = Task { try await extras.playlistSongs("p", store: store) }
-        let edit = Task { await extras.addToPlaylist("p", song: Song(id: "t+1", title: ""), store: store) }
+        let edit = Task { await extras.renamePlaylist("p", name: "x", store: store) }
         await readGate.awaitRequest(); await editGate.awaitRequest()
         try await store.load { new }; await extras.refresh(store: store)
         await readGate.release(); await editGate.release()
         await #expect(throws: CancellationError.self) { try await read.value }
         await edit.value
         #expect(extras.playlists.map(\.id) == ["p"] && extras.liked == ["t+1"])
-        #expect(extras.errorMessage == nil); #expect(await fixture.writes.isEmpty)
+        #expect(store.notices.shown.isEmpty); #expect(await fixture.writes.isEmpty)
     }
 }

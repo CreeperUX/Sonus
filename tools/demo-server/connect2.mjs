@@ -8,7 +8,8 @@
 // production server today); SONUS_DEMO_CONNECT_GRACE=<ms> shortens the grace period for tests.
 // Test hooks (routed from demo-server.mjs): GET /__test/connect2?u=demo → the user's session, queue and devices;
 // GET /__test/connect2/drop?u=demo&device=<id>[&hold=<ms>] → cuts that device's connection without a goodbye (a network
-// loss), and refuses its reconnecting for hold ms.
+// loss), and refuses its reconnecting for hold ms;
+// GET /__test/connect2/slow?u=demo&device=<id>&ms=<ms> → what that device says takes so long to arrive (0: no longer).
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { ConnectSession } from './connect-session.mjs';
@@ -27,7 +28,7 @@ export const isV2 = req => new URL(req.url, 'http://x').searchParams.get('protoc
  * marked(user): a like or a play of theirs was written, dropAll(), test(url) }.
  */
 export function attachConnect2({ authenticate, isOffline = () => false, has = () => true, lookup = () => null, played = () => {} }) {
-  const users = new Map(); // user → { session, sockets: Map(deviceId → Socket), timer, held: Map(deviceId → until) }
+  const users = new Map(); // user → { session, sockets: Map(deviceId → Socket), timer, held: Map(deviceId → until), slow: Map(deviceId → ms) }
   const all = new Set();
   let saving = null;
 
@@ -35,7 +36,7 @@ export function attachConnect2({ authenticate, isOffline = () => false, has = ()
   function room(user) {
     let r = users.get(user);
     if (!r) {
-      r = { session: new ConnectSession({ has, lookup, graceMs: GRACE, saved: saved[user] ?? null }), sockets: new Map(), timer: null, held: new Map() };
+      r = { session: new ConnectSession({ has, lookup, graceMs: GRACE, saved: saved[user] ?? null }), sockets: new Map(), timer: null, held: new Map(), slow: new Map() };
       users.set(user, r);
     }
     return r;
@@ -99,7 +100,8 @@ export function attachConnect2({ authenticate, isOffline = () => false, has = ()
         return;
       }
       if (msg?.type === 'goodbye') { ws.explicitGoodbye = true; ws.close(1000, 'goodbye'); return; }
-      deliver(r, r.session.message(id, msg), ws);
+      const take = () => deliver(r, r.session.message(id, msg), ws), slow = r.slow.get(id);
+      if (slow) setTimeout(take, slow); else take();
     };
     ws.onClose = () => {
       if (id === null || ws.dropped || r.sockets.get(id) !== ws) return;
@@ -114,6 +116,11 @@ export function attachConnect2({ authenticate, isOffline = () => false, has = ()
   function test(url) {
     const r = room(url.searchParams.get('u') ?? 'demo');
     if (url.pathname === '/__test/connect2/last-close') return r.lastClose ?? {};
+    if (url.pathname === '/__test/connect2/slow') {
+      const ms = Number(url.searchParams.get('ms') ?? 0);
+      r.slow.set(url.searchParams.get('device') ?? '', ms);
+      return { slow: ms };
+    }
     if (url.pathname === '/__test/connect2/drop') {
       const device = url.searchParams.get('device') ?? '';
       const hold = Number(url.searchParams.get('hold') ?? 0);

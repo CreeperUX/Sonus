@@ -72,7 +72,7 @@ extension MusicStore {
         do { try await load { SubsonicAPI(login: login) } }
         catch { await BrowserAuthorization.revoke(login); throw error }
         if signedIn {
-            do { try CredentialStore.save(login) } catch { message = "已登录，但未能将登录凭证存入钥匙串。" }
+            do { try CredentialStore.save(login) } catch { notices.say("已登录，但未能将登录信息存入钥匙串。", .warning) }
         } else { await BrowserAuthorization.revoke(login) }
     }
 }

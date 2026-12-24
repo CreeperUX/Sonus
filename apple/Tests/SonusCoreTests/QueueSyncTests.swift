@@ -3,6 +3,7 @@ import Foundation
 import Testing
 @testable import SonusCore
 
+extension SoundTests {
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["SONUS_TEST_NODE"] != nil))
 @MainActor struct QueueSyncTests {
     @Test func remoteMovesMirrorServerKeysWithoutTakingPlaybackOrEditingInAdvance() async throws {
@@ -71,5 +72,6 @@ import Testing
         let saved = try #require(try await api.savedQueue())
         #expect(saved.ids == [ids[0], ids[2], ids[1]] && saved.current == ids[0])
     }
+}
 }
 #endif

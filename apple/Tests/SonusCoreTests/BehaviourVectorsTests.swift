@@ -9,24 +9,16 @@ struct BehaviourVectorsTests {
     private typealias Fields = [String: Any]
 
     /// What this app is known to do otherwise: "section/case" → why. A case that starts to pass must be taken off.
-    private static let known = [
-        "replayGain/never up, whatever room the peak leaves": "S3: goes up when the peak is known",
-        "badge/an AAC file, called by its extension": "S5: says M4A",
-        "badge/a Vorbis file, called by its extension": "S5: says Ogg"
-    ]
+    private static let known: [String: String] = [:]
 
-    private static let run: Set<String> = ["autoQuality", "gain", "replayGain", "badge", "lyrics", "structuredLyrics"]
+    private static let run: Set<String> = ["played", "autoQuality", "gain", "replayGain", "badge", "longLength", "songs", "greeting",
+                                           "lyrics", "structuredLyrics", "currentLine"]
 
     /// Sections whose code these tests cannot get at: section → where it is.
     private static let notReached = [
-        "played": "MusicStore.tick, private",
         "length": "SonusMac, run by SonusMacTests",
         "hiRes": "SonusMac, run by SonusMacTests",
-        "longUnheard": "SonusMac, run by SonusMacTests",
-        "longLength": "SonusMac has no such words; its pages say the length as 1:20:00",
-        "songs": "inside the views of SonusMac",
-        "greeting": "inside the home page of SonusMac",
-        "currentLine": "inside LyricLines of SonusMac"
+        "longUnheard": "SonusMac, run by SonusMacTests"
     ]
 
     private static func sections() throws -> [String: Fields] {
@@ -62,9 +54,16 @@ struct BehaviourVectorsTests {
 
     private static func wrong(_ section: String, _ c: Fields) throws -> String? {
         switch section {
+        case "played": return said(HeardPlays.enough(milliseconds: number(c["heardMs"]) ?? -1, duration: (number(c["lengthMs"]) ?? 0) / 1000), flag(c["counts"]))
         case "autoQuality": return try autoQuality(c)
         case "gain", "replayGain": return gain(c)
         case "badge": return badge(c)
+        case "longLength": return said(Words.length(number(c["seconds"]) ?? -1), c["text"] as? String)
+        case "songs": return said(Words.songs(whole(c["count"]) ?? -1), c["text"] as? String)
+        case "greeting": return said(Words.greeting(hour: whole(c["hour"]) ?? -1), c["text"] as? String)
+        case "currentLine":
+            let lines = (c["times"] as? [Any] ?? []).map { LibraryLyric(seconds: number($0), text: "") }
+            return said(LibraryLyric.current(in: lines, at: number(c["position"]) ?? -1) ?? -1, whole(c["line"]))
         case "lyrics": return sameLines(LibraryLyric.parse(c["text"] as? String ?? ""), c)
         case "structuredLyrics":
             let entry = try JSONSerialization.data(withJSONObject: c["entry"] as? Fields ?? [:])
@@ -73,7 +72,9 @@ struct BehaviourVectorsTests {
         }
     }
 
-    /// The quality for so many steps down. Counting the steps is private to MusicStore, out of reach here.
+    private static func said<T: Equatable>(_ it: T, _ wanted: T?) -> String? { it == wanted ? nil : "\(it)" }
+
+    /// Here as in MusicStore: a song that begins, waits or ends is told to AutoQuality; another network or setting begins anew.
     private static func autoQuality(_ c: Fields) throws -> String? {
         func quality(_ value: Any?) throws -> AudioQuality {
             let quality = AudioQuality(rawValue: value as? String ?? "")
@@ -83,22 +84,26 @@ struct BehaviourVectorsTests {
         var prefs = QualityPreferences(wifi: try quality(c["wifi"]), metered: try quality(c["mobile"]), alwaysOriginal: flag(c["original"]))
         let start = prefs.tier(metered: mobile, downshift: 0)
         if start != c["start"] as? String { return "\(start) at the start" }
-        var n = 0
+        var n = 0, auto = AutoQuality()
+        auto.begin()
         for step in c["steps"] as? [Fields] ?? [] {
             n += 1
             switch step["do"] as? String ?? "" {
-            case "network": mobile = step["to"] as? String == "mobile"
+            case "network": mobile = step["to"] as? String == "mobile"; auto = AutoQuality()
             case "setting":
                 let to = try quality(step["to"])
                 if step["of"] as? String == "mobile" { prefs.metered = to } else { prefs.wifi = to }
-            case "original": prefs.alwaysOriginal = flag(step["on"])
-            case "stall", "end", "skip": break
+                auto = AutoQuality()
+            case "original": prefs.alwaysOriginal = flag(step["on"]); auto = AutoQuality()
+            case "stall":
+                if (number(step["ms"]) ?? 0) >= AutoQuality.patience * 1000 { auto.wait(most: prefs.maxDownshift(metered: mobile)) }
+            case "end": auto.end(); auto.begin()
+            case "skip": auto.begin()
             default: return "step \(n) is one this test does not know"
             }
-            let lowered = whole(step["lowered"]) ?? 0
-            let tier = prefs.tier(metered: mobile, downshift: lowered)
+            if auto.lowered != whole(step["lowered"]) { return "\(auto.lowered) steps down after step \(n)" }
+            let tier = prefs.tier(metered: mobile, downshift: auto.lowered)
             if tier != step["tier"] as? String { return "\(tier) after step \(n)" }
-            if lowered > prefs.maxDownshift(metered: mobile) { return "step \(n) is lower than the app goes" }
         }
         return nil
     }

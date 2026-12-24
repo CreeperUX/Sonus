@@ -12,6 +12,8 @@ final class AudioGainControl {
 }
 
 /// The probe is nil in production. Samples are borrowed, post-gain and **before** the player/device mixer.
+/// No frames and an invalid time: the source gave no sound for this block, and none is heard. (Frames with an invalid time are
+/// the silence the system asks for before the item begins.)
 /// A probe must not retain the buffers. The supplied time range is on the individual asset's timeline.
 typealias AudioPCMProbe = (AudioStreamBasicDescription, UnsafeMutablePointer<AudioBufferList>, Int, CMTimeRange) -> Void
 
@@ -87,8 +89,12 @@ enum AudioGainTap {
             process: { tap, requested, _, list, produced, flags in
                 var range = CMTimeRange.invalid
                 let status = MTAudioProcessingTapGetSourceAudio(tap, requested, list, flags, &range, produced)
-                guard status == noErr else { produced.pointee = 0; return }
                 let state = tapState(tap)
+                guard status == noErr else {
+                    produced.pointee = 0
+                    state.probe?(state.format, list, 0, .invalid)
+                    return
+                }
                 state.process(list, frames: produced.pointee)
                 state.probe?(state.format, list, produced.pointee, range)
             })

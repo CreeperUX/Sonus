@@ -4,121 +4,9 @@ import ImageIO
 import SwiftUI
 import SonusCore
 
-struct AlbumGroup: Identifiable {
-    enum ID: Hashable {
-        case server(String)
-        case metadata(String, String)
-    }
-    let id: ID
-    let title: String
-    let artist: String
-    let cover: Song
-    let tracks: [Song]
-}
+func playbackTime(_ seconds: Double) -> String { Words.time(seconds) }
 
-struct ArtistGroup: Identifiable {
-    let id: String
-    let name: String
-    let tracks: [Song]
-    let albums: [AlbumGroup]
-    let cover: Song?
-    let plays: Int
-}
-
-extension Song {
-    var desktopAlbumID: AlbumGroup.ID {
-        if let albumId, !albumId.isEmpty { return .server(albumId) }
-        return .metadata(album, artist)
-    }
-    var desktopArtistID: String { artistId.flatMap { $0.isEmpty ? nil : $0 } ?? artist }
-    var desktopHiRes: Bool { (bitDepth ?? 0) > 16 || (samplingRate ?? 0) > 48_000 }
-}
-
-struct LibraryIndex {
-    let revision = UUID()
-    let tracks: [Song]
-    let albums: [AlbumGroup]
-    let artists: [ArtistGroup]
-    let recent: [AlbumGroup]
-    let added: [AlbumGroup]
-    let forgotten: [AlbumGroup]
-    let hiRes: [AlbumGroup]
-    let topArtists: [ArtistGroup]
-    let genres: [(name: String, cover: Song)]
-
-    init(songs: [Song], now: Date = Date()) {
-        tracks = songs
-        let groups = Dictionary(grouping: songs, by: \.desktopAlbumID)
-        albums = groups.compactMap { id, entries in
-            let ordered = entries.sorted { a, b in
-                if (a.discNumber ?? 1) != (b.discNumber ?? 1) { return (a.discNumber ?? 1) < (b.discNumber ?? 1) }
-                if (a.track ?? Int.max) != (b.track ?? Int.max) { return (a.track ?? Int.max) < (b.track ?? Int.max) }
-                return a.title.localizedStandardCompare(b.title) == .orderedAscending
-            }
-            guard let first = ordered.first else { return nil }
-            let artists = Set(ordered.map(\.artist).filter { !$0.isEmpty })
-            return AlbumGroup(id: id, title: first.album.isEmpty ? "未知专辑" : first.album,
-                              artist: artists.count > 1 ? "多位艺人" : artists.first ?? "未知艺人",
-                              cover: ordered.first(where: { $0.coverArt?.isEmpty == false }) ?? first,
-                              tracks: ordered)
-        }.sorted {
-            let order = $0.title.localizedStandardCompare($1.title)
-            if order == .orderedSame { return $0.artist.localizedStandardCompare($1.artist) == .orderedAscending }
-            return order == .orderedAscending
-        }
-
-        let byAlbum = Dictionary(uniqueKeysWithValues: albums.map { ($0.id, $0) })
-        artists = Dictionary(grouping: songs, by: \.desktopArtistID).map { id, tracks in
-            let releases = Set(tracks.map(\.desktopAlbumID)).compactMap { byAlbum[$0] }.sorted {
-                $0.title.localizedStandardCompare($1.title) == .orderedAscending
-            }
-            return ArtistGroup(id: id, name: tracks.first(where: { !$0.artist.isEmpty })?.artist ?? "未知艺人",
-                               tracks: tracks, albums: releases, cover: tracks.first(where: { $0.coverArt?.isEmpty == false }),
-                               plays: tracks.reduce(0) { $0 + max(0, $1.playCount ?? 0) })
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        topArtists = artists.filter { $0.plays > 0 }.sorted { $0.plays > $1.plays }
-
-        // Parse once per library snapshot, not on every playback tick or during comparisons.
-        let withFraction = ISO8601DateFormatter(), whole = ISO8601DateFormatter()
-        withFraction.formatOptions.insert(.withFractionalSeconds)
-        func timestamp(_ value: String?) -> Date? {
-            guard let value, !value.hasPrefix("0001-01-01") else { return nil } // .NET's empty timestamp
-            return withFraction.date(from: value) ?? whole.date(from: value)
-        }
-        var last: [AlbumGroup.ID: Date] = [:], created: [AlbumGroup.ID: Date] = [:]
-        for track in songs {
-            let id = track.desktopAlbumID
-            if let date = timestamp(track.played), date <= now { last[id] = max(last[id] ?? date, date) }
-            if let date = timestamp(track.created), date <= now { created[id] = max(created[id] ?? date, date) }
-        }
-        func dated(_ albums: [AlbumGroup], _ dates: [AlbumGroup.ID: Date]) -> [AlbumGroup] {
-            albums.compactMap { album in dates[album.id].map { (album, $0) } }
-                .sorted { $0.1 > $1.1 }.map(\.0)
-        }
-        recent = dated(albums, last)
-        added = dated(albums, created)
-        let cutoff = now.addingTimeInterval(-30 * 86_400)
-        forgotten = recent.reversed().filter { last[$0.id].map { $0 < cutoff } == true }
-        hiRes = albums.filter { $0.tracks.contains(where: \.desktopHiRes) }
-        let genreTracks = Dictionary(grouping: songs) { $0.genre?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
-        let names = genreTracks.keys.filter { !$0.isEmpty }.sorted { a, b in
-            let ac = genreTracks[a]?.count ?? 0, bc = genreTracks[b]?.count ?? 0
-            return ac != bc ? ac > bc : a.localizedStandardCompare(b) == .orderedAscending
-        }
-        genres = names.compactMap { name in
-            guard let rows = genreTracks[name], let cover = rows.first(where: { $0.coverArt?.isEmpty == false }) ?? rows.first else { return nil }
-            return (name, cover)
-        }
-    }
-
-}
-
-func playbackTime(_ seconds: Double) -> String {
-    guard seconds.isFinite, seconds >= 0, seconds < Double(Int.max) else { return "–:––" }
-    let total = Int(seconds)
-    if total >= 3600 { return String(format: "%d:%02d:%02d", total / 3600, total / 60 % 60, total % 60) }
-    return String(format: "%d:%02d", total / 60, total % 60)
-}
+extension Song { var desktopHiRes: Bool { isHiRes } }
 
 @MainActor
 final class CoverCache: ObservableObject {
@@ -128,21 +16,42 @@ final class CoverCache: ObservableObject {
     init() { images.totalCostLimit = 32 * 1024 * 1024; colors.countLimit = 256 }
 
     // Only sample artwork already decoded for a visible sleeve. Page tints never issue cover requests.
-    func tint(for id: String?) -> Color? {
+    func tint(for id: String?) -> NSColor? {
         guard let id else { return nil }; let key = id as NSString
-        if let color = colors.object(forKey: key) { return Color(nsColor: color) }
+        if let color = colors.object(forKey: key) { return color }
         guard let cg = images.object(forKey: key)?.cgImage(forProposedRect: nil, context: nil, hints: nil),
               let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        var pixel = [UInt8](repeating: 0, count: 4)
-        let ok = pixel.withUnsafeMutableBytes { bytes in
-            guard let context = CGContext(data: bytes.baseAddress, width: 1, height: 1, bitsPerComponent: 8,
-                                          bytesPerRow: 4, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
-            context.interpolationQuality = .high; context.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1)); return true
+        // The average of the cover made very small, and no brighter than it may be (rule V2).
+        let side = SonusValues.Tint.sample
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        let ok = pixels.withUnsafeMutableBytes { bytes in
+            guard let context = CGContext(data: bytes.baseAddress, width: side, height: side, bitsPerComponent: 8,
+                                          bytesPerRow: side * 4, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.interpolationQuality = .high; context.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side)); return true
         }
-        guard ok, pixel[3] > 0 else { return nil }
-        let alpha = CGFloat(pixel[3])
-        let color = NSColor(srgbRed: CGFloat(pixel[0])/alpha, green: CGFloat(pixel[1])/alpha, blue: CGFloat(pixel[2])/alpha, alpha: 1)
-        colors.setObject(color, forKey: key); return Color(nsColor: color)
+        guard ok, let color = Self.tint(pixels) else { return nil }
+        colors.setObject(color, forKey: key); return color
+    }
+}
+
+extension CoverCache {
+    /// `pixels`: red, green, blue and alpha, premultiplied. Nil: nothing to see.
+    nonisolated static func tint(_ pixels: [UInt8]) -> NSColor? {
+        var sum = [0.0, 0, 0, 0]
+        for i in stride(from: 0, to: pixels.count - 3, by: 4) { for n in 0..<4 { sum[n] += Double(pixels[i + n]) } }
+        guard sum[3] > 0 else { return nil }
+        let average = sum.prefix(3).map { $0 / sum[3] * 255 } // (premultiplied by an alpha of up to 255)
+        typealias Tint = SonusValues.Tint
+        let brightness = Tint.luminanceRed * average[0] + Tint.luminanceGreen * average[1] + Tint.luminanceBlue * average[2]
+        let shade = brightness > Tint.maxLuminance ? Tint.maxLuminance / brightness : 1
+        return NSColor(srgbRed: average[0] * shade / 255, green: average[1] * shade / 255, blue: average[2] * shade / 255, alpha: 1)
+    }
+}
+
+/// A cover's corners: a small one, in a row, has smaller ones than a card's or a page's.
+struct CoverShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        RoundedRectangle(cornerRadius: rect.width < 100 ? Corner.smallCover : Corner.panel).path(in: rect)
     }
 }
 
@@ -171,7 +80,7 @@ struct CoverArt: View {
             }.frame(width: proxy.size.width, height: proxy.size.height).clipped()
         }
         .aspectRatio(1, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .clipShape(CoverShape())
         .accessibilityHidden(true)
         .task(id: coverID) { await load() }
     }

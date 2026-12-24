@@ -72,7 +72,8 @@ public struct QualityPreferences: Codable, Equatable, Sendable {
         }
         guard loudnessLevel != .off || replayGain != .off, let tags = song.replayGain,
               let db = selected(tags.albumGain, tags.trackGain) else { return 1 }
-        return multiplier(db: db + (target + 18), albumPeak: tags.albumPeak, trackPeak: tags.trackPeak)
+        let gain = multiplier(db: db + (target + 18), albumPeak: tags.albumPeak, trackPeak: tags.trackPeak)
+        return loudnessLevel == .off ? min(1, gain) : gain // switched off, the tags only ever lower (rule S3)
     }
 }
 

@@ -6,8 +6,9 @@ import Foundation
 import Testing
 @testable import SonusCore
 
+extension SoundTests {
 @Suite(.serialized) @MainActor struct AudioOutputTests {
-    enum Failure: Error { case timeout(String) }
+    enum Failure: Error { case timeout(String), sound(String) }
     let rate = 48_000.0
 
     func directory() throws -> URL {
@@ -33,29 +34,139 @@ import Testing
         }
     }
 
-    /// Per-item render quanta include pre/post-roll silence; the fixture itself has *no* zero samples.
-    /// A device loopback would be needed to align the two taps on one device clock.
+    /// What a file sounds like whose value says which 1,024 frames are heard.
+    struct Ramp {
+        static let step: Float = 0.0005
+        let frames: Int, base: Float
+        /// One frame that is another value: a marker at an edge.
+        var marker: (frame: Int, value: Float)?
+        func value(_ frame: Int) -> Float { frame == marker?.frame ? marker!.value : base + (base < 0 ? -1 : 1) * Float(frame / 1_024) * Self.step }
+        func sounds(_ sample: Float, at frame: Int, gain: Float) -> Bool {
+            let x = value(frame) * gain
+            // Amplified beyond the knee it is limited, not clipped.
+            return abs(x) > 0.9 ? abs(sample) > 0.98 && abs(sample) < 1 && (sample < 0) == (x < 0) : abs(sample - x) < 0.0001
+        }
+    }
+
+    /// The blocks one item was asked for, and when. They include silence before and after the file, which has *no* zero samples.
+    /// A device loopback would be needed to align the taps of two items on one device clock.
     final class Capture {
-        private var samples: [Float]
-        private var used = 0
+        struct Block {
+            let time, length: Double; let samples: [Float]
+            /// Our tap was asked for it and it came to nothing, or it cannot be read: why.
+            var refused: String?
+            /// The system gave it no place in the file.
+            var timeless = false
+        }
+        private var kept: [Block] = []
         private let lock = NSLock()
-        init(_ frames: Int) { samples = .init(repeating: .nan, count: frames + 48_000) }
+        init(_ blocks: [Block] = []) { kept = blocks; kept.reserveCapacity(4_096) }
         func receive(_ format: AudioStreamBasicDescription, _ list: UnsafeMutablePointer<AudioBufferList>,
                      _ count: Int, _ range: CMTimeRange) {
-            guard count > 0, range.start.seconds.isFinite, format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
-                  format.mBitsPerChannel == 32, let b = UnsafeMutableAudioBufferListPointer(list).first,
-                  let p = b.mData?.assumingMemoryBound(to: Float.self) else { return }
-            let stride = Int(b.mNumberChannels)
-            lock.lock(); defer { lock.unlock() }
-            for i in 0..<min(count, Int(b.mDataByteSize) / (4 * stride)) where used < samples.count {
-                samples[used] = p[i * stride]; used += 1
-            }
+            let now = ProcessInfo.processInfo.systemUptime
+            func keep(_ block: Block) { lock.lock(); kept.append(block); lock.unlock() }
+            func refuse(_ why: String) { keep(Block(time: now, length: 0, samples: [], refused: why)) }
+            guard count > 0 else { refuse("no frames"); return }
+            guard format.mFormatFlags & kAudioFormatFlagIsFloat != 0, format.mBitsPerChannel == 32,
+                  let b = UnsafeMutableAudioBufferListPointer(list).first, let p = b.mData?.assumingMemoryBound(to: Float.self) else { refuse("no floats"); return }
+            let stride = Int(b.mNumberChannels), there = min(count, Int(b.mDataByteSize) / (4 * stride))
+            keep(Block(time: now, length: Double(there) / format.mSampleRate, samples: (0..<there).map { p[$0 * stride] },
+                       timeless: !range.start.seconds.isFinite))
         }
-        var result: ArraySlice<Float> {
-            lock.lock(); defer { lock.unlock() }
-            let raw = samples.prefix(used)
-            guard let start = raw.firstIndex(where: { abs($0) > 0.001 }), let end = raw.lastIndex(where: { abs($0) > 0.001 }) else { return [] }
-            return raw[start...end] // do not filter interior samples: silence or duplication inside fails the checks
+        var blocks: [Block] { lock.lock(); defer { lock.unlock() }; return kept }
+
+        /// Every frame of the file was heard once, in order and at one of the gains; answers those, in order.
+        ///
+        /// One thing is accepted: on a crowded machine the system misses a render cycle now and then. That block is never asked
+        /// for, and what follows comes when it would have come anyway. So one whole block may be missing between two others of
+        /// the same gain when the clock says that a cycle was left out there. A second one, a loss at an edge of the file, at a
+        /// change of the gain or without that gap in the clock is a fault, and so is a block that comes twice, or one that our
+        /// tap was asked for and that came to nothing. Before the item begins the system asks for a block or two that have no
+        /// time: they must be silent, and there is none of them within the file.
+        func gains(of ramp: Ramp, among gains: [Float]) throws -> [Float] {
+            if let why = blocks.lazy.compactMap(\.refused).first { throw Failure.sound("a block was refused, \(why): \(story(of: ramp, gains))") }
+            var used: [Float] = [], next = 0, last: (block: Block, gain: Float)?, missed = false
+            func silent(_ samples: ArraySlice<Float>) -> Bool { samples.allSatisfy { abs($0) < 0.001 } }
+            for block in blocks {
+                var samples = block.samples[...]
+                if next == 0 { samples = samples.drop { abs($0) < 0.001 } }
+                if next == 0 || next == ramp.frames, silent(samples) { continue }
+                if block.timeless { throw Failure.sound("no time at frame \(next): \(story(of: ramp, gains))") }
+                func gain(at start: Int) -> Float? {
+                    let inside = samples.prefix(max(0, ramp.frames - start))
+                    guard !inside.isEmpty, silent(samples.dropFirst(inside.count)) else { return nil }
+                    return gains.first { gain in zip(start..., inside).allSatisfy { ramp.sounds($1, at: $0, gain: gain) } }
+                }
+                var start = next, found = gain(at: next)
+                if found == nil, !missed, let last, ((block.time - last.block.time) / last.block.length).rounded() == 2 {
+                    start = next + last.block.samples.count
+                    found = gain(at: start).flatMap { $0 == last.gain ? $0 : nil }
+                    missed = found != nil
+                    if missed { print("The system missed a render cycle at frame \(next): \(story(of: ramp, gains))") }
+                }
+                guard let found else { throw Failure.sound("not what comes at frame \(next): \(story(of: ramp, gains))") }
+                if used.last != found { used.append(found) }
+                next = min(ramp.frames, start + samples.count); last = (block, found)
+            }
+            guard next == ramp.frames else { throw Failure.sound("ends at frame \(next) of \(ramp.frames): \(story(of: ramp, gains))") }
+            return used
+        }
+        /// Which 1,024 frames each block began with, at which gain and when (ms).
+        private func story(of ramp: Ramp, _ gains: [Float]) -> String {
+            let blocks = blocks, began = blocks.first?.time ?? 0
+            return blocks.map { block in
+                let ms = Int((block.time - began) * 1_000)
+                if let why = block.refused { return "(\(why))@\(ms)" }
+                let mark = block.timeless ? "(no time)" : ""
+                guard let sample = block.samples.first(where: { abs($0) > 0.001 }) else { return "\(mark)–@\(ms)" }
+                let place = gains.lazy.compactMap { gain -> String? in
+                    let number = Int(((abs(sample / gain) - abs(ramp.base)) / Ramp.step).rounded())
+                    return (0...ramp.frames / 1_024).contains(number) ? "\(number)×\(gain)" : nil
+                }.first
+                return "\(mark)\(place ?? "\(sample)")+\(block.samples.count)@\(ms)"
+            }.joined(separator: " ")
+        }
+    }
+
+    /// What the check of the sound lets pass and what not.
+    @Test func onlyACycleTheSystemLeftOutMayBeMissing() throws {
+        let ramp = Ramp(frames: 40_000, base: 0.125), size = 4_096, length = Double(size) / rate
+        // 300 frames of silence first, ten blocks, the last one silent at its end; the gain changes with the sixth.
+        func blocks(_ numbers: [Int], late: [Int: Double] = [:], gain: (Int) -> Float = { $0 < 5 ? 1 : 2 }) -> Capture {
+            var time = 100.0
+            return Capture(numbers.map { n in
+                time += length * (1 + (late[n] ?? 0))
+                return .init(time: time, length: length, samples: (0..<size).map { i in
+                    let frame = n * size + i - 300
+                    return (0..<ramp.frames).contains(frame) ? ramp.value(frame) * gain(n) : 0
+                })
+            })
+        }
+        #expect(try blocks(Array(0..<10)).gains(of: ramp, among: [1, 2]) == [1, 2])
+        #expect(try blocks([0, 1, 3, 4, 5, 6, 7, 8, 9], late: [3: 0.8]).gains(of: ramp, among: [1, 2]) == [1, 2])
+        for (wrong, late) in [([0, 1, 3, 4, 5, 6, 7, 8, 9], [:]), // no gap in the clock
+                              ([0, 1, 4, 5, 6, 7, 8, 9], [4: 1]), // more is missing than the clock says
+                              ([0, 1, 4, 5, 6, 7, 8, 9], [4: 2]), ([0, 2, 4, 5, 6, 7, 8, 9], [2: 1, 4: 1]), // two cycles
+                              ([0, 1, 2, 3, 4, 6, 7, 8, 9], [6: 1]), // where the gain changes
+                              ([1, 2, 3, 4, 5, 6, 7, 8, 9], [1: 1]), ([0, 1, 2, 3, 4, 5, 6, 7, 8], [:]), // at an edge
+                              ([0, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9], [:]), ([0, 2, 1, 3, 4, 5, 6, 7, 8, 9], [2: 1])] as [([Int], [Int: Double])] {
+            #expect(throws: Failure.self) { try blocks(wrong, late: late).gains(of: ramp, among: [1, 2]) }
+        }
+        #expect(throws: Failure.self) { try blocks(Array(0..<10), gain: { _ in 1.1 }).gains(of: ramp, among: [1, 2]) }
+        // Our own tap was asked and gave nothing: the clock alone would excuse it.
+        var refused = blocks([0, 1, 3, 4, 5, 6, 7, 8, 9], late: [3: 1]).blocks
+        refused.insert(.init(time: refused[1].time + length, length: 0, samples: [], refused: "no frames"), at: 2)
+        #expect(throws: Failure.self) { try Capture(refused).gains(of: ramp, among: [1, 2]) }
+        // Blocks without a time: silence around the file is nothing, silence within it and sound are faults.
+        let whole = blocks(Array(0..<10)).blocks
+        func silence(at time: Double) -> Capture.Block { .init(time: time, length: length, samples: Array(repeating: 0, count: size), timeless: true) }
+        #expect(try Capture([silence(at: 99.9)] + whole + [silence(at: 102)]).gains(of: ramp, among: [1, 2]) == [1, 2])
+        var within = blocks([0, 1, 3, 4, 5, 6, 7, 8, 9], late: [3: 1]).blocks
+        within.insert(silence(at: within[1].time + length), at: 2)
+        #expect(throws: Failure.self) { try Capture(within).gains(of: ramp, among: [1, 2]) }
+        for i in [0, 4, 9] {
+            var sounding = whole; sounding[i].timeless = true
+            #expect(throws: Failure.self) { try Capture(sounding).gains(of: ramp, among: [1, 2]) }
         }
     }
 
@@ -63,9 +174,9 @@ import Testing
         let d = try directory(); defer { try? FileManager.default.removeItem(at: d) }
         let w = d.appendingPathComponent("a.wav"), f = d.appendingPathComponent("b.flac")
         let n = 16_384, m = 23_040 // five complete 4,608-frame FLAC blocks
-        try write(w, frames: n) { $0 == n - 1 ? 0.75 : 0.125 }
-        try write(f, frames: m) { $0 == 0 ? -0.75 : -0.25 }
-        let a = Capture(n), b = Capture(m), player = AVQueuePlayer(), out = AudioOutput(player: player)
+        let first = Ramp(frames: n, base: 0.125, marker: (n - 1, 0.75)), second = Ramp(frames: m, base: -0.25, marker: (0, -0.75))
+        try write(w, frames: n, sample: first.value); try write(f, frames: m, sample: second.value)
+        let a = Capture(), b = Capture(), player = AVQueuePlayer(), out = AudioOutput(player: player)
         defer { out.clear() }; out.volume = 0
         out.pcmProbe = { url in url == w ? a.receive : b.receive }
         var keys = [String](), positions = [Double](), stallCount = 0
@@ -93,19 +204,16 @@ import Testing
         try await until("both natural ends") { keys.count == 2 }
         #expect(keys == ["old-session", "new-session"]); #expect(stallCount == 1); #expect(out.volume == 0)
         #expect(abs(positions[0] - Double(n) / rate) < 0.001); #expect(abs(positions[1] - Double(m) / rate) < 0.001)
-        let left = a.result, right = b.result
-        #expect(left.count == n); #expect(right.count == m)
-        #expect(left.dropLast().allSatisfy { abs($0 - 0.25) < 0.0002 }) // 0.125 amplified >1 independently of mute
-        let last = try #require(left.last), first = try #require(right.first)
-        #expect(last > 0.98 && last < 1) // soft-limited marker, not hard-clipped
-        #expect(abs(first + 0.375) < 0.0002); #expect(right.dropFirst().allSatisfy { abs($0 + 0.125) < 0.0002 })
+        // Amplified >1 independently of mute; the marker at the end of the first is limited, not clipped.
+        #expect(try a.gains(of: first, among: [2]) == [2]); #expect(try b.gains(of: second, among: [0.5]) == [0.5])
     }
 
     @Test func changingGainAffectsUpcomingPCMWithoutChangingVolumeOrTheStagedGain() async throws {
         let d = try directory(); defer { try? FileManager.default.removeItem(at: d) }
         let w = d.appendingPathComponent("long.wav"), f = d.appendingPathComponent("short.wav")
-        let frames = 144_000; try write(w, frames: frames) { _ in 0.125 }; try write(f, frames: 9_216) { _ in -0.5 }
-        let a = Capture(frames), b = Capture(9_216), player = AVQueuePlayer(), out = AudioOutput(player: player)
+        let long = Ramp(frames: 144_000, base: 0.125), short = Ramp(frames: 9_216, base: -0.5)
+        try write(w, frames: long.frames, sample: long.value); try write(f, frames: short.frames, sample: short.value)
+        let a = Capture(), b = Capture(), player = AVQueuePlayer(), out = AudioOutput(player: player)
         defer { out.clear() }; out.volume = 0
         out.pcmProbe = { url in url == w ? a.receive : b.receive }
         var keys = [String?]()
@@ -118,9 +226,7 @@ import Testing
         out.setGain(2); #expect(out.volume == 0)
         try await until("both items ended") { keys.count == 2 }
         #expect(keys == ["A", "B"])
-        let left = a.result, right = b.result
-        #expect(left.count == frames); #expect(left.first == 0.125); #expect(left.last == 0.25)
-        #expect(right.count == 9_216); #expect(right.allSatisfy { abs($0 + 0.25) < 0.0002 })
+        #expect(try a.gains(of: long, among: [1, 2]) == [1, 2]); #expect(try b.gains(of: short, among: [0.5]) == [0.5])
     }
 
     @Test func repeatLateAdoptionRevocationAndFailureAreScopedByOccurrence() async throws {
@@ -200,4 +306,5 @@ import Testing
         out.preload(nil, id: nil); #expect(player.items().isEmpty); #expect(!out.wantsPlayback)
         out.clear(); #expect(!out.adoptPreloaded(id: "next", key: "lost", play: true)); #expect(out.key == nil)
     }
+}
 }

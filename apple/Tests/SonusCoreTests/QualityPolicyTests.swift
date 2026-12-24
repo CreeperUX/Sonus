@@ -48,7 +48,8 @@ struct QualityPolicyTests {
         #expect(track.replayGain?.albumGain == nil)
         let prefs = QualityPreferences(loudnessLevel: .normal, replayGain: .off)
         #expect(prefs.gain(for: track) == 1 / 0.6)
-        #expect(abs(QualityPreferences(replayGain: .track).gain(for: track) - pow(10, 2.0 / 20)) < 1e-10)
+        #expect(QualityPreferences(replayGain: .track).gain(for: track) == 1) // (only ever lowered)
+        #expect(abs(QualityPreferences(replayGain: .track).gain(for: song(.init(trackGain: -3))) - pow(10, -3.0 / 20)) < 1e-10)
         for peak in [nil, Double.nan, 0, .infinity, -1.0, 0.00001] as [Double?] {
             #expect(prefs.gain(for: song(.init(albumGain: 100, albumPeak: peak))) == 1)
             #expect(prefs.gain(for: song(), metadata: catalog(trackLUFS: -100, trackPeak: peak, albumLUFS: nil, albumPeak: nil)) == 1)
