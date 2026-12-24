@@ -36,6 +36,10 @@ import Testing
     private(set) var openings: [TimeInterval] = []
     /// `next` asked for while no device was the active one: the session moves, and stays paused.
     private(set) var nextForNobody = 0
+    /// Songs that ended here, as the server heard, and it has stopped at the next one before this app heard of that. (The `resume`
+    /// is about the song before, then, and is not taken: this device stops, says connect.md, The music goes on.)
+    private(set) var stoppedAfterAnEnd = 0
+    private var lastEnded: String?
     /// What happened, for the log of a test that failed.
     private(set) var story: [String] = []
     var log: String { story.suffix(150).joined(separator: "\n") }
@@ -167,9 +171,12 @@ import Testing
             let old = sockets[id]
             socket.device = id; sockets[id] = socket
             if let old, old !== socket { old.close(by: 4000) }
+            let now = server, resume = message["resume"] as? Fields
+            if id == Self.mac, let key = resume?["key"] as? String, key == lastEnded, key != now.current?.key, now.activeDevice == nil { stoppedAfterAnEnd += 1 }
             serve("hello", Self.text(message))
         } else if let id = socket.device, sockets[id] === socket {
             if message["action"] as? String == "next", server.activeDevice == nil { nextForNobody += 1 }
+            if message["event"] as? String == "ended" { lastEnded = message["key"] as? String }
             serve("message", id, Self.text(message))
         }
     }

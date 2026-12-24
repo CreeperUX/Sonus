@@ -293,9 +293,11 @@ extension MusicStore {
     }
 
     /// The connection is down, and a song ended here that the session does not know of (or was told of when nobody listened
-    /// any more): this device goes on with what it has, and says so when it is back.
+    /// any more): this device goes on with what it has, and says so when it is back. Not when the songs are over, and the session
+    /// knows: its play has another number then.
     func goOnAlone() {
-        guard ended != nil, hasSound, state?.playing == true || presses.wish == .play, let song = streams.song else { return }
+        guard let end = ended, hasSound, let s = state, let song = streams.song else { return }
+        guard s.playing || presses.wish == .play || (end.play != nil && end.play == s.play) else { return }
         goOnAlone(after: song)
     }
     /// The song that is over here once more, from there: it was pressed, and nothing follows it here. That it had ended nobody

@@ -244,7 +244,10 @@ extension MusicStore {
     private func playHere() {
         if trouble != nil { retryHere() }
         else if ended != nil, streams.following == nil { beginAgain(at: 0, play: true) }
-        else { playing = true; streams.setPlaying(true) }
+        else {
+            playing = true; streams.setPlaying(true)
+            if !connected { goOnAlone() } // (with the next song, when this one is over)
+        }
     }
     private func sayFailure(_ failure: ConnectFailure?) { if let failure { notices.say(failure) } }
     private func playSomething() {

@@ -43,9 +43,10 @@ extension MusicStore {
         if link.isAvailable, pressed == nil, action == "volume" || (!presses.isTelling && line.isEmpty) {
             send(action, fields(), answer); return
         }
-        let until = timing.now() + Self.patience, wasHere = hasSound, songs = presses.sent
+        let until = timing.now() + Self.patience, wasHere = hasSound, songs = presses.sent, takesBack = link.isReplaced
         inLine { [self] next in
-            guard self.link === link else { next(); answer(.unanswered(.offline)); return }
+            // (Pressed before another connection became this device: that does not take it back.)
+            guard self.link === link, takesBack || !link.isReplaced else { next(); answer(.unanswered(.offline)); return }
             link.whenReady(within: until - timing.now()) { [self] isThere in
                 guard isThere, self.link === link else { next(); answer(.unanswered(.away)); return }
                 whenTold { [self] in
