@@ -334,9 +334,12 @@ and what it is now is on its way.
   device's name when none plays.
 - **The active device** makes its audio match: load `current` if it is a different entry, seek when the position is
   more than 1.5 s from where it is, play or pause as `playing` says, preload `next`; then report. It does not seek for a
-  position it reported itself: while `positionMs` and `at` are still what the server made of its own last `position`,
-  `playing` or `paused`, the session's clock is only ahead by the way to the server and by what it waited for data. (On a
-  slow connection each answer would pull it back otherwise, it would report the seek, and so on.)
+  position it reported itself: while `positionMs` and `at` (both) are still what the server made of its own last `position`,
+  `playing` or `paused`, or of its `resume`, the session's clock is only ahead by the way to the server and by what it waited
+  for data. (On a slow connection each answer would pull it back otherwise, it would report the seek, and so on.)
+- **What is pressed on the active device works there, whatever the connection does.** Play, pause and a seek are done at once,
+  or at the latest when no answer comes within 3 s: the connection is then dead although nobody noticed, and is made anew. Until
+  the session shows what was pressed, an older session does not undo it.
 - **A device that stops being active** (a transfer to another, or the session moved on without it) stops its audio at
   once and releases it.
 
