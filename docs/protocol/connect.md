@@ -403,9 +403,9 @@ away, and after a restart of the server; and it does not when somebody paused it
 noticed, in the grace period or later. `positionMs` is where the device is, with two exceptions: a place the song got since
 `resume.rev` stands (another device's `seek`, the song begun again by a command or by an end); and when the songs are over and the
 session is back at the last one's start, a device that still stands at its end (the last 2 s) is paused at the start, whatever it
-says, so that play begins the song again. In every other case the `resume` is not taken: the device stops and shows the session
-as it now is. When play was pressed on it while it was away, a client should then send `play` itself, if no other device is
-active; the same goes for a device that had said goodbye (before the system put it to sleep, say).
+says, so that play begins the song again. In every other case the `resume` is not taken, and the device follows the session as it
+now is, unless something was pressed on it while it was away: then what the person hears goes on (What each device does with a
+`session`). The same goes for a device that had said goodbye (before the system put it to sleep, say).
 
 **Gone on while the connection was down.** A device that is still active when it is back (in time, or by `resume`), and has finished
 the song the session is at, does not load that one again: it reports `ended` for it, waits for the `session` that answers, and if
