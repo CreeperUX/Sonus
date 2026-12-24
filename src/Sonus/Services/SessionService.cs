@@ -247,7 +247,9 @@ public sealed class SessionService : IDisposable
     {
         if (_disposed) return Offline;
         var one = new InLine(++_asked, action, fields, isDone, Session, ServerNow, PlaysHere, _music.LastPress.Number, _music.Stops, Connection, _music.Time.GetTimestamp()) { IsOver = isOver };
-        var sent = !IsConnected || !(first || (_ready && _telling == 0 && _line.Count == 0)) || (action == "seek" && _songsOut > 0) ? WaitInLineAsync(one)
+        if (one.AnotherSong) SeekIsOver(one);
+        var sent = !IsConnected || !(first || (_ready && _telling == 0 && _line.Count == 0)) ? WaitInLineAsync(one)
+            : action == "seek" && _songsOut > 0 ? WaitForSongAsync(one)
             : isOver?.Invoke() == true ? Task.FromResult(new SessionReply(true, Session.Rev)) : CommandAsync(action, fields?.Invoke(), action == "play");
         bool done = false;
         if (here is not null)
@@ -293,8 +295,11 @@ public sealed class SessionService : IDisposable
         if (song) _songsOut++;
         var reply = await _client.CommandAsync(action, fields);
         if (plays && mine == _plays && !(reply.Code is "timeout" or "offline" && _playOut is { Taken: true })) _playOut = null;
-        // (a seek has waited for it. Not when the connection is about to end: the next one sends what waits)
-        if (song && --_songsOut == 0 && (reply.Code is not ("timeout" or "offline") || connection != Connection) && !_disposed && CanSendLine) SendLine();
+        if (song && --_songsOut == 0 && !_disposed && _seek is { } seek)
+        {
+            _seek = null;
+            _ = WaitInLineAsync(seek, send: reply.Code is not ("timeout" or "offline") || connection != Connection); // (else the connection is about to end)
+        }
         return reply;
     }
 
@@ -340,6 +345,8 @@ public sealed class SessionService : IDisposable
     // no answer. They wait together and go in the order they were given in: play and pause, pressed one after the other, would
     // mean the opposite the other way round.
     private readonly List<InLine> _line = [];
+    // A place pressed while the server has not answered yet which song is there. What is pressed after it does not wait for it.
+    private InLine? _seek;
     private bool _lineWaits, _pastNext; // (the song had ended here when the connection came back)
     private bool _ready;  // the connection is there, and what this device did without it has been told
     private long _lostAt; // when the last connection ended
@@ -348,15 +355,32 @@ public sealed class SessionService : IDisposable
     internal int Connection { get; private set; }
 
     /// <summary>Commands wait to be sent.</summary>
-    internal bool HasLine => _line.Count > 0;
+    internal bool HasLine => _line.Count > 0 || _seek is not null;
 
-    private Task<SessionReply> WaitInLineAsync(InLine one)
+    /// <summary>A seek waits for the answer to the song asked for before it, and then goes the way of the others.</summary>
+    private Task<SessionReply> WaitForSongAsync(InLine seek)
+    {
+        SeekIsOver(seek);
+        _seek = seek;
+        return seek.Reply.Task;
+    }
+
+    /// <summary>Another song, or another place, was asked for after the seek that waits: that one is over, also when the entry stays the
+    /// same (the song before once more, the same album again).</summary>
+    private void SeekIsOver(InLine by)
+    {
+        if (_seek is not { } seek || seek.Number > by.Number) return;
+        _seek = null;
+        seek.Reply.TrySetResult(new(true, Session.Rev));
+    }
+
+    private Task<SessionReply> WaitInLineAsync(InLine one, bool send = true)
     {
         int at = _line.FindIndex(x => x.Number > one.Number);
         _line.Insert(at < 0 ? _line.Count : at, one);
         ReconnectNow();
         if (!IsConnected) { if (!_lineWaits) _ = GiveUpAsync(); }
-        else if (CanSendLine) SendLine(); // (there is another connection already)
+        else if (send && CanSendLine) SendLine(); // (there is another connection already)
         return one.Reply.Task;
     }
 
@@ -390,10 +414,11 @@ public sealed class SessionService : IDisposable
         bool song = false;
         while (_line.Count > 0 && _line[0] is var next)
         {
-            if (next.Action == "seek" && _songsOut > 0 && (!song || next.Connection == Connection)) return;
             _line.RemoveAt(0);
+            if (next.AnotherSong) SeekIsOver(next);
             if (next.Here && !IsActiveHere && Session.Playing && next.Action is "play" or "pause" or "seek" or "next" or "previous") next.Reply.TrySetResult(new(false, Session.Rev, "elsewhere"));
-            else if (next.IsOver?.Invoke() == true || (song && next.Action == "seek")) next.Reply.TrySetResult(new(true, Session.Rev)); // (a place in the song before)
+            else if (next.IsOver?.Invoke() == true || (song && next.Action == "seek" && next.Connection != Connection)) next.Reply.TrySetResult(new(true, Session.Rev)); // (a place in the song before)
+            else if (next.Action == "seek" && _songsOut > 0) _ = WaitForSongAsync(next);
             else if (StoppedSince(next))
             {
                 if (next.AnotherSong && !IsDone(next)) SayNoAnswer(); // (else it would be gone without a word)

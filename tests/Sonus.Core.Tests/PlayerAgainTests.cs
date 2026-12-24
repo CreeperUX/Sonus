@@ -397,6 +397,39 @@ public class PlayerAgainTests(ReferenceServer server) : WorldTests(server)
             }
     }
 
+    /// <summary>And another song pressed after that place, still before the first answer, ends it, although the entry is the same until
+    /// then: the new song begins at its start. What is pressed after the place does not wait for it.</summary>
+    [Theory, InlineData(100), InlineData(300), InlineData(1000), InlineData(1900)]
+    public void ASongAfterThePlaceBeforeTheFirstAnswer(int lag)
+    {
+        foreach (string first in new[] { "previous", "the same" })
+            foreach (string last in new[] { "next", "album", "the same", "pause" })
+            {
+                string where = $"{first}, {last}: ";
+                var w = New(); var pc = w.Start();
+                pc.Play(List); w.Run(5000); w.Lag = lag; w.Run(5000);
+                double step = Math.Min(100, lag / 2);
+                pc.Do(m => Press(m, first), step); pc.Do(m => m.Seek(50), step);
+                int sent = w.Sent.Count; pc.Do(m => { if (last == "pause") m.Pause(); else Press(m, last); }, 0);
+                Assert.True(w.Sent.Count > sent, $"{where}it waits");
+                w.Run((6 * lag) + 3000);
+                Is(w, pc, last switch { "next" => "two", "album" => "three", _ => "one" }, last == "pause" ? PlayerState.Paused : PlayerState.Playing);
+                if (last == "pause") Assert.InRange(w.Position, 49.9, 52); else Assert.InRange(w.Position, 0, 20);
+                Near(w.Position, pc.Music.Position, 1.5 + (lag / 1000.0)); Assert.Empty(pc.Toasts);
+            }
+    }
+
+    /// <summary>The phone takes the music over, and plays, while a place waits: that was about the music here.</summary>
+    [Theory, InlineData(300), InlineData(1000)]
+    public void AnotherDevicePlaysWhileAPlaceWaits(int lag)
+    {
+        var w = New(); var pc = w.Start();
+        pc.Play(List); w.Run(5000); w.Lag = lag; w.Run(5000);
+        pc.Do(m => Press(m, "the same"), 50); pc.Do(m => m.Seek(50), 0); w.ToThePhone();
+        w.Run((6 * lag) + 3000);
+        Assert.False(w.PlaysHere); Assert.True(w.Playing); Assert.InRange(w.Position, 0, 20); Assert.NotEqual(EngineState.Playing, pc.Engine.State);
+    }
+
     /// <summary>A place pressed while the server has not answered yet what was pressed before it: the start of the song that begins again
     /// (the end of the list) is not gone to when its answers come.</summary>
     [Fact]
