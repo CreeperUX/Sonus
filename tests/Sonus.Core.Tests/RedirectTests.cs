@@ -66,7 +66,7 @@ public sealed class RedirectTests(DemoServer demo) : IClassFixture<DemoServer>, 
         // started at the redirecting address itself (the POST is sent on as a POST, not turned into a GET)
         var start = await DeviceLogin.StartAsync(redirecting, "Sonus", "书房电脑");
         Assert.Equal(demo.Url, start.Server);
-        Assert.StartsWith($"{demo.Url}/app/#/device", start.VerificationUrl.ToString());
+        Assert.StartsWith($"{demo.Url}/#/device", start.VerificationUrl.ToString());
         var waiting = DeviceLogin.WaitAsync(start);
         await Task.Delay(300);
         Assert.Contains("\"decided\":true", await Http.GetStringAsync($"{demo.Url}/__test/device?code={start.UserCode}&decide=allow"));
@@ -74,7 +74,7 @@ public sealed class RedirectTests(DemoServer demo) : IClassFixture<DemoServer>, 
         Assert.Equal(DeviceLoginState.Approved, state);
         Assert.Equal(demo.Url, login!.Server);
         var client = new SubsonicClient(login, "Sonus (Test)", Http);
-        Assert.Equal("Navidrome", (await client.ConnectAsync()).Name);
+        Assert.Equal("Sonus", (await client.ConnectAsync()).Name);
         // given back through the redirecting address too (a POST): the key stops working
         Assert.True(await DeviceLogin.RevokeAsync(login with { Server = redirecting }));
         var e = await Assert.ThrowsAsync<SubsonicException>(() => client.ConnectAsync());

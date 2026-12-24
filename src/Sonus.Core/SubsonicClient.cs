@@ -303,7 +303,9 @@ public sealed class SubsonicClient
         }
         catch (SubsonicException) { /* plain Subsonic */ }
         string type = Str(r, "type") ?? "";
-        string name = type == "navidrome" ? "Navidrome" : type.Length > 0 ? char.ToUpperInvariant(type[0]) + type[1..] : "Subsonic";
+        // named as the web client names it: what offers Sonus's own extensions is a Sonus server, whatever stands behind it
+        string name = Extensions.Any(x => x.StartsWith("sonus", StringComparison.Ordinal)) ? "Sonus"
+            : type.Length > 0 ? char.ToUpperInvariant(type[0]) + type[1..] : "Subsonic";
         return new ServerInfo(name, $"{name} {Str(r, "serverVersion")}".Trim(), Str(r, "version") ?? ApiVersion, Bool(r, "openSubsonic"));
     }
 

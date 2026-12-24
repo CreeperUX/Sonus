@@ -68,7 +68,7 @@ public class ServerTests(TestServer server, ITestOutputHelper output) : IClassFi
         var lib = await c.LoadLibraryAsync();
         if (server.IsDemo)
         {
-            Assert.Equal("Navidrome", info.Name);
+            Assert.Equal("Sonus", info.Name); // it offers Sonus's extensions, though its type is "navidrome"
             Assert.Equal(293, lib.Tracks.Count);
             Assert.Equal(34, lib.Albums.Count);
             Assert.Equal(17, lib.Artists.Count);
