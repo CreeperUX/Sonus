@@ -341,7 +341,9 @@ and what it is now is on its way.
 - **What is pressed on the active device works there, whatever the connection does.** Play, pause and a seek are done at once,
   or at the latest when no answer came within 3 s. What was pressed last then stands, whatever an older session says: while the
   connection is away, while the server is told at its return (next point), and while one of the device's own commands is
-  unanswered. When none of these is so, the session is right and is followed.
+  unanswered. When none of these is so, the session is right and is followed. When the music stops here by itself, because the
+  server cannot be reached or the sound output failed (rule T9), a `play` that was pressed before has ended with it and stands as
+  a `pause`: nothing begins to sound later, when nobody presses anything.
 - **What the person hears goes on, where it is.** A play, pause or seek was pressed on a device while the server could not be
   told, and the `welcome` has a session that is not as it was pressed. When another device plays, this one is silent. Otherwise
   it tells the server: `seek` to its place when the session is at the same entry, whichever device was the last, then `pause`,

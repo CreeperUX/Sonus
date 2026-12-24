@@ -860,6 +860,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     Object.assign(player, { state: 'error', error: message });
     el().pause();
     pushPlayer();
+    if (gone && wish === 'play') { wish = 'pause'; wishedAt = picked; } // (the play that was pressed ends here: nothing sounds by itself when the server is back)
     if (!trouble.told) say(gone ? 'paused' : 'failed');
   }
   /** This song cannot play here: with a session the server skips it and says so; without one this does (rule T8). */

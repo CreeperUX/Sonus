@@ -121,6 +121,27 @@ scene('after the server was gone a seek moves the place it goes on from', { song
   assert.equal(c.api.player().state, 'playing'); near(c.element.currentTime, 71);
 });
 
+for (const [how, lose] of Object.entries({
+  'the connection is gone': w => w.drop(),
+  'the connection is dead, and nobody knows': w => { w.net.dead = true; },
+})) for (const elsewhere of [false, true]) {
+  scene(`play was pressed, and the server was gone (${how}${elsewhere ? '; a phone played and paused meanwhile' : ''}): nothing sounds by itself later`, { songs: LIST }, async w => {
+    const c = await w.client(), me = c.api.devices().find(d => d.self).id;
+    await c.play(LIST); await w.run(20_000); await c.do('pause'); await w.run(1000);
+    lose(w); w.net.down = true; w.broken = () => 2;
+    await c.do('resume'); c.element.fail(2); await settle(40);
+    assert.equal(c.api.player().state, 'error'); assert.match(c.api.player().error, /停在这里/);
+    await w.run(60_000);
+    const phone = w.phone();
+    if (elsewhere) { await phone({ action: 'transfer', to: 'a-phone-of-the-user', play: true }); await phone({ action: 'pause' }); }
+    w.net.dead = w.net.down = false; w.net.sockets = true; w.broken = () => 0; await w.run(60_000);
+    assert.deepEqual([w.server.playing, c.element.paused], [false, true]);
+    assert.equal(w.server.activeDevice, elsewhere ? 'a-phone-of-the-user' : me);
+    await c.do('resume'); await w.run(2000); // (pressed again, it plays)
+    assert.deepEqual([c.api.player().state, w.server.playing, w.server.activeDevice], ['playing', true, elsewhere ? 'a-phone-of-the-user' : me]);
+  });
+}
+
 scene('a song added since the library was read plays; the one before does not sound on under it', { songs: ['one'], later: ['new'] }, async w => {
   const c = await w.client(), phone = w.phone();
   await c.play(['one']); await w.run(10_000);
