@@ -111,20 +111,46 @@ class FollowTests {
         assertThat(Follow.of(session("a"), sounding, 90_000, jumped = true, own = true)).isEqualTo(Follow.Keep(null, null))
 
         val words = OwnWords()
-        fun at(positionMs: Long, at: Long) = session("a").copy(positionMs = positionMs, at = at)
-        assertThat(words.isIn(at(0, 1_000))).isFalse()
-        words.say(5_000)
-        words.say(9_000)
-        words.say(12_000)
-        assertThat(words.isIn(at(0, 1_000))).isFalse() // on their way
-        assertThat(words.isIn(at(9_000, 14_000))).isTrue() // (the first was out of date)
-        assertThat(words.isIn(at(9_000, 14_000).copy(rev = 12))).isTrue() // a song was queued: still the same word
-        assertThat(words.isIn(at(12_000, 18_000))).isTrue()
-        assertThat(words.isIn(at(12_000, 25_000))).isFalse() // somebody sought, to that very place
-        assertThat(words.isIn(at(5_000, 30_000))).isFalse()
-        words.say(1_000)
+        fun say(positionMs: Long) = words.say(Follow.Said("c0:a", null, positionMs))
+        fun own(positionMs: Long, at: Long, rev: Long = 11): Boolean {
+            val s = session("a", rev = rev).copy(positionMs = positionMs, at = at)
+            words.hear(s)
+            return words.isOwn(s)
+        }
+        assertThat(own(0, 1_000)).isFalse()
+        say(5_000)
+        say(9_000)
+        say(12_000)
+        assertThat(own(0, 1_000)).isFalse() // on their way
+        assertThat(own(9_000, 14_000)).isTrue() // (the first was out of date)
+        assertThat(own(9_000, 14_000, rev = 12)).isTrue() // a song was queued: still the same word
+        assertThat(own(12_000, 18_000)).isTrue()
+        assertThat(own(60_000, 18_000)).isFalse() // somebody sought in the same millisecond
+        assertThat(own(12_000, 25_000)).isFalse() // and to that very place, later
+        assertThat(own(5_000, 30_000)).isFalse()
+    }
+
+    @Test
+    fun whatIsUnderWayIsForgottenWithTheConnection() {
+        val words = OwnWords()
+        val report = Follow.Said("c0:a", null, 30_000)
+        words.say(report)
+        words.say(Follow.Said("c0:a", false, 31_000))
+        val there = session("a").copy(positionMs = 31_000, at = 5_000)
+        words.hear(there)
+        assertThat(words.isOwn(there)).isTrue()
+        assertThat(words.drop()).isEmpty() // both have been shown: the one that was out of date, too
+        words.say(report)
+        assertThat(words.drop()).containsExactly(report)
+        val sought = session("a").copy(positionMs = 30_000, at = 9_000)
+        words.hear(sought)
+        assertThat(words.isOwn(sought)).isFalse() // to where a report was that never arrived: somebody else's
+        assertThat(words.isOwn(there)).isTrue() // (what the session has shown stays this device's own)
         words.forget()
-        assertThat(words.isIn(at(1_000, 40_000))).isFalse()
+        assertThat(words.isOwn(there)).isFalse()
+        words.say(Follow.Said("c4:x", null, 30_000)) // of another entry
+        words.hear(sought)
+        assertThat(words.isOwn(sought)).isFalse()
     }
 
     @Test
@@ -137,7 +163,7 @@ class FollowTests {
     @Test
     fun backAfterALossThisDevicesOwnStateIsTheTruthUnlessPlaybackWasAskedForSomething() {
         val before = session("a", rev = 10).copy(positionMs = 20_000, at = 5_000)
-        fun back(s: PlaybackSession, now: PlayerNow = sounding, said: Follow.Said? = null) = Follow.back(s, now, before, said)
+        fun back(s: PlaybackSession, now: PlayerNow = sounding) = Follow.back(s, now, before)
         assertThat(back(before)).isEqualTo(Back.State)
         assertThat(back(before, sounding.copy(playing = false))).isEqualTo(Back.State) // paused here meanwhile
         // a song was queued, the order changed, stop after this song: nothing that touches how it plays
@@ -155,13 +181,48 @@ class FollowTests {
         val before = session("a", rev = 10).copy(positionMs = 0, at = 5_000)
         val answer = before.copy(rev = 11, positionMs = 30_015, at = 35_020)
         val paused = sounding.copy(playing = false)
-        assertThat(Follow.back(answer, paused, before, Follow.Said("c0:a", null, 30_015))).isEqualTo(Back.State)
-        assertThat(Follow.back(answer, paused, before, Follow.Said("c0:a", true, 30_015))).isEqualTo(Back.State)
-        assertThat(Follow.back(answer.copy(playing = false), paused, before, Follow.Said("c0:a", false, 30_015))).isEqualTo(Back.State)
+        fun back(session: PlaybackSession, vararg said: Follow.Said) = Follow.back(session, paused, before, said.toList())
+        assertThat(back(answer, Follow.Said("c0:a", null, 30_015))).isEqualTo(Back.State)
+        assertThat(back(answer, Follow.Said("c0:a", true, 30_015))).isEqualTo(Back.State)
+        assertThat(back(answer.copy(playing = false), Follow.Said("c0:a", false, 30_015))).isEqualTo(Back.State)
         // the same place, but somebody paused it there; another place; another entry
-        assertThat(Follow.back(answer.copy(playing = false), sounding, before, Follow.Said("c0:a", true, 30_015))).isEqualTo(Back.Follow)
-        assertThat(Follow.back(answer, paused, before, Follow.Said("c0:a", true, 29_000))).isEqualTo(Back.Follow)
-        assertThat(Follow.back(answer, paused, before, Follow.Said("c4:x", true, 30_015))).isEqualTo(Back.Follow)
+        assertThat(back(answer.copy(playing = false), Follow.Said("c0:a", true, 30_015))).isEqualTo(Back.Follow)
+        assertThat(back(answer, Follow.Said("c0:a", true, 29_000))).isEqualTo(Back.Follow)
+        assertThat(back(answer, Follow.Said("c4:x", true, 30_015))).isEqualTo(Back.Follow)
+        assertThat(back(answer)).isEqualTo(Back.Follow)
+    }
+
+    @Test
+    fun anyOfTheWordsUnderWayMayBeTheLastTheServerHeard() {
+        val before = session("a", rev = 10).copy(positionMs = 0, at = 5_000)
+        val sought = Follow.Said("c0:a", null, 80_000)
+        val paused = Follow.Said("c0:a", false, 81_000)
+        val later = Follow.Said("c0:a", null, 90_000)
+        fun back(playing: Boolean, positionMs: Long) =
+            Follow.back(before.copy(rev = 12, playing = playing, positionMs = positionMs, at = 35_000), sounding.copy(playing = false), before, listOf(sought, paused, later))
+        assertThat(back(true, 80_000)).isEqualTo(Back.State)
+        assertThat(back(false, 81_000)).isEqualTo(Back.State)
+        assertThat(back(false, 90_000)).isEqualTo(Back.State) // (a position says nothing of playing: paused, as said before it)
+        // somebody else had the last word
+        assertThat(back(false, 80_000)).isEqualTo(Back.Follow)
+        assertThat(back(true, 90_000)).isEqualTo(Back.Follow)
+        assertThat(back(true, 10_000)).isEqualTo(Back.Follow)
+    }
+
+    @Test
+    fun whatPlayedHereAloneGoesOnUnlessSomebodyUsedTheSession() {
+        val before = session("a", playing = false, rev = 10).copy(positionMs = 20_000, at = 5_000)
+        val nobodys = before.copy(rev = 11, activeDevice = null)
+        assertThat(Follow.leftAlone(nobodys, before)).isTrue()
+        assertThat(Follow.leftAlone(nobodys.copy(rev = 14, queueRev = 3, mode = "random"), before)).isTrue() // a song was queued
+        assertThat(Follow.leftAlone(nobodys.copy(activeDevice = "you", playing = true), before)).isFalse()
+        assertThat(Follow.leftAlone(nobodys.copy(positionMs = 60_000, at = 9_000), before)).isFalse() // it played on elsewhere, or was sought
+        assertThat(Follow.leftAlone(nobodys.copy(play = 6), before)).isFalse()
+        assertThat(Follow.leftAlone(session("b", "c1:b", playing = false).copy(activeDevice = null), before)).isFalse()
+        assertThat(Follow.leftAlone(session(null).copy(activeDevice = null), before)).isFalse()
+        // a session that was playing stopped because this device was gone for too long: it stays stopped
+        assertThat(Follow.leftAlone(nobodys, before.copy(playing = true))).isFalse()
+        assertThat(Follow.leftAlone(nobodys, null)).isFalse()
     }
 
     @Test

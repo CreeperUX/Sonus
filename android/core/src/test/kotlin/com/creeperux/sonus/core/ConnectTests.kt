@@ -372,4 +372,10 @@ class ConnectSessionTest {
         assertThat(SessionClient.isValidId(SessionClient.newDeviceId())).isTrue()
         assertThat(SessionClient.isValidId("short")).isFalse()
     }
+
+    @Test
+    fun aLongMessageGetsTheTimeToGoOut() {
+        assertThat(SessionClient.answerWithin(5_000, 80)).isLessThan(5_050)
+        assertThat(SessionClient.answerWithin(5_000, 250_000)).isAtLeast(35_000) // 10,000 songs at 64 kbit/s
+    }
 }

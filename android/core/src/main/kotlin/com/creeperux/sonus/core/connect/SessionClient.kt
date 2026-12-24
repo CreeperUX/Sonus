@@ -79,10 +79,13 @@ class SessionClient(
     private val errorFlow = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 16)
     private val volumeFlow = MutableSharedFlow<VolumeAsk>(extraBufferCapacity = 8)
     private val marksFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-    private val waiting = ConcurrentHashMap<String, CompletableDeferred<SessionReply>>()
+    private val waiting = ConcurrentHashMap<String, Asked>()
     private val refs = AtomicInteger()
     private val offset = AtomicLong() // the server's clock − ours, ms
     private var loop: Job? = null
+
+    /** A message that is not answered yet, [size] bytes long. */
+    private class Asked(val size: Int, val reply: CompletableDeferred<SessionReply> = CompletableDeferred())
 
     @Volatile
     private var socket: WebSocket? = null
@@ -195,16 +198,17 @@ class SessionClient(
         val ws = socket
         if (ws == null || !connected.value) return SessionReply(false, session.value.rev, "offline", "未连接到服务器。")
         val ref = refs.incrementAndGet().toString()
-        val reply = CompletableDeferred<SessionReply>()
-        waiting[ref] = reply
+        val message = JsonObject(fields + mapOf("type" to JsonPrimitive(type), "ref" to JsonPrimitive(ref))).toString()
+        val asked = Asked(message.length)
+        waiting[ref] = asked
         try {
-            val message = JsonObject(fields + mapOf("type" to JsonPrimitive(type), "ref" to JsonPrimitive(ref)))
-            if (!ws.send(message.toString())) return SessionReply(false, session.value.rev, "offline", "未连接到服务器。")
-            withTimeoutOrNull(waitMs) { reply.await() }?.let { return it }
+            if (!ws.send(message)) return SessionReply(false, session.value.rev, "offline", "未连接到服务器。")
+            val within = answerWithin(waitMs, waiting.values.sumOf { it.size.toLong() })
+            withTimeoutOrNull(within) { asked.reply.await() }?.let { return it }
             // the server answers everything: this connection leads nowhere any more (the network changed, and nothing said
             // so). It is given up now, not when its pings go unanswered, and another one is made.
             if (ws === socket) {
-                onProblem?.invoke("no answer to a $type in $waitMs ms: the connection is given up")
+                onProblem?.invoke("no answer to a $type in $within ms: the connection is given up")
                 ws.cancel()
             }
             return SessionReply(false, session.value.rev, "timeout", "服务器没有回应。")
@@ -280,7 +284,7 @@ class SessionClient(
             } finally {
                 socket = null
                 ws.cancel()
-                for (w in waiting.values) w.complete(SessionReply(false, session.value.rev, "offline", "连接断开了。"))
+                for (w in waiting.values) w.reply.complete(SessionReply(false, session.value.rev, "offline", "连接断开了。"))
                 connectedFlow.value = false
             }
             // the wait before the next attempt, cut short by reconnectNow()
@@ -336,11 +340,11 @@ class SessionClient(
                 volumeFlow.tryEmit(VolumeAsk(J.numOrNull(root, "volume"), muted, J.str(root, "from").orEmpty()))
             }
             "marks" -> marksFlow.tryEmit(Unit)
-            "ack" -> J.str(root, "ref")?.let { waiting[it]?.complete(SessionReply(true, J.numOrNull(root, "rev")?.toLong() ?: session.value.rev)) }
+            "ack" -> J.str(root, "ref")?.let { waiting[it]?.reply?.complete(SessionReply(true, J.numOrNull(root, "rev")?.toLong() ?: session.value.rev)) }
             "error" -> {
                 val code = J.str(root, "code").orEmpty()
                 val message = J.str(root, "message").orEmpty()
-                J.str(root, "ref")?.let { waiting[it]?.complete(SessionReply(false, session.value.rev, code, message)) }
+                J.str(root, "ref")?.let { waiting[it]?.reply?.complete(SessionReply(false, session.value.rev, code, message)) }
                 errorFlow.tryEmit(code to message)
             }
         }
@@ -371,6 +375,15 @@ class SessionClient(
     companion object {
         const val VERSION = 2
         const val COMMAND_WAIT_MS = 5_000L
+
+        /** A connection that carries less than this in a ms (64 kbit/s) is as good as none. */
+        private const val SLOWEST_BYTES_PER_MS = 8
+
+        /** How long the answer to a message may take, with so many bytes not answered yet, its own among them: they have to go
+         *  out first, and a list of thousands of songs takes its time on a weak network. (That they are out cannot be seen:
+         *  the system takes hundreds of KB from the socket at once.) */
+        internal fun answerWithin(waitMs: Long, unanswered: Long): Long = waitMs + unanswered / SLOWEST_BYTES_PER_MS
+
         private val idPattern = Regex("^[A-Za-z0-9_-]{8,64}$")
 
         fun isValidId(id: String?) = id != null && idPattern.matches(id)

@@ -219,6 +219,11 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         until("the connection is gone") { !link!!.isConnected }
     }
 
+    /** This device's connection to the session breaks (or there is none now): the server does not let it in for so many seconds. */
+    fun refuseConnect(seconds: Int) {
+        hook("connect2/drop?device=test-player-01&hold=${seconds * 1_000}")
+    }
+
     fun connectAgain() {
         hook("connect2/drop?device=test-player-01&hold=1")
         until("connected again") {
@@ -253,6 +258,15 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         val c = URI(music.client.streamUrl(id)).toURL().openConnection() as HttpURLConnection
         c.requestMethod = "HEAD"
         return (c.responseCode >= 400).also { c.disconnect() }
+    }
+
+    /** Every time the player begins to sound, or stops, from now on. */
+    fun sound(): List<Boolean> = mutableListOf<Boolean>().also { sound ->
+        playback.exo.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                sound += isPlaying
+            }
+        })
     }
 
     /** Every place the player was made to go to from now on. */

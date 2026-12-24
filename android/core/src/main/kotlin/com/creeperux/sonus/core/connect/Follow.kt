@@ -105,12 +105,12 @@ sealed interface Follow {
 
         /**
          * The connection is back and this is still the active device: what it says first. [before]: the session it followed
-         * last; [said]: how it said last that it plays. Ended: the song the session is at came to its end here meanwhile
+         * last; [said]: what it said of how it plays that no session has shown yet, in its order. Ended: the song the session is at came to its end here meanwhile
          * (`ended`, and again for the next one when that did, too). Failed: it could not play. State: nothing was asked of
          * playback meanwhile (songs may have been queued, the order changed), so this device's own state is the truth
          * (`playing` or `paused`, where it is), not the welcome's. Follow: as any other session.
          */
-        fun back(session: PlaybackSession, now: PlayerNow, before: PlaybackSession?, said: Said? = null): Back {
+        fun back(session: PlaybackSession, now: PlayerNow, before: PlaybackSession?, said: List<Said> = emptyList()): Back {
             if (session.current == null || session.current.key != now.key) return Back.Follow
             if (over(session, now)) {
                 if (now.goneOnTo != null || now.state == PlayerNow.State.Ended) return Back.Ended
@@ -119,49 +119,64 @@ sealed interface Follow {
             return if (before != null && untouched(session, before, said)) Back.State else Back.Follow
         }
 
-        /** Nobody played, paused or sought in the [session] since [before], or it is the answer to what this device [said]
-         *  last that got lost with the connection. */
-        private fun untouched(session: PlaybackSession, before: PlaybackSession, said: Said?): Boolean {
+        /** Nobody played, paused or sought in the [session] since [before], or it is the answer to something this device [said]
+         *  that got lost with the connection (what it said after that then never was heard). */
+        private fun untouched(session: PlaybackSession, before: PlaybackSession, said: List<Said>): Boolean {
             if (session.play != before.play || session.current?.key != before.current?.key) return false
             if (session.playing == before.playing && session.positionMs == before.positionMs && session.at == before.at) return true
-            return said != null && said.key == session.current?.key && session.positionMs == said.positionMs && session.playing == (said.playing ?: before.playing)
+            var playing = before.playing
+            return said.any {
+                playing = it.playing ?: playing
+                it.key == session.current?.key && session.positionMs == it.positionMs && session.playing == playing
+            }
         }
+
+        /** The [session] is nobody's, and as this device left it when it went away, paused ([before]): what was played here
+         *  since, without a connection, may go on. */
+        fun leftAlone(session: PlaybackSession, before: PlaybackSession?): Boolean =
+            before != null && session.activeDevice == null && !before.playing && session.current != null &&
+                session.current.key == before.current?.key && session.play == before.play && session.positionMs == before.positionMs
     }
 
-    /** What this device said last of the entry [key]: `playing`, `paused`, or (null) just its position. */
+    /** What this device said of the entry [key]: `playing`, `paused`, or (null) just a position: where it is, or was sought to. */
     data class Said(val key: String, val playing: Boolean?, val positionMs: Long)
 
     enum class Back { Ended, Failed, State, Follow }
 }
 
 /**
- * The positions this device told the session, to know its own words again: as long as a session's position and time are what
- * the server made of them, the player does not go there. On a slow connection each answer would pull it back otherwise, it
+ * What this device told the session of how it plays, to know its own words again: as long as a session's position and time are
+ * what the server made of them, the player does not go there. On a slow connection each answer would pull it back otherwise, it
  * would say where it is then, and so on.
  */
 class OwnWords {
-    private val said = ArrayDeque<Long>() // not seen in a session yet
-    private var at: Long? = null
+    private val said = ArrayDeque<Follow.Said>() // no session has shown them yet
+    private var own: Pair<Long, Long>? = null // the last one that did: its time and position
 
-    fun say(positionMs: Long) {
-        said += positionMs
+    fun say(word: Follow.Said) {
+        said += word
         if (said.size > MOST) said.removeFirst()
     }
 
-    /** Asked of every session that comes, in their order: whether its position is this device's own. By its time: another device
-     *  can move it to the very same place. */
-    fun isIn(session: PlaybackSession): Boolean {
-        val i = said.indexOf(session.positionMs)
-        if (i >= 0) {
-            repeat(i + 1) { said.removeFirst() }
-            at = session.at
-        }
-        return session.at == at
+    /** A session came (asked of every one, in their order): [isOwn] is known after it. */
+    fun hear(session: PlaybackSession) {
+        val i = said.indexOfFirst { it.key == session.current?.key && it.positionMs == session.positionMs }
+        if (i < 0) return
+        repeat(i + 1) { said.removeFirst() }
+        own = session.at to session.positionMs
     }
+
+    /** The session's position is this device's own word. By its time, too: another device can move it to the very same place;
+     *  and not by its time alone: the server can take the report and somebody's seek in the same millisecond. */
+    fun isOwn(session: PlaybackSession): Boolean = own == session.at to session.positionMs
+
+    /** What no session has shown never will be: the connection was lost (its answer is the next one's welcome, or it was not
+     *  heard at all), or the player went where somebody else wants it, or to another entry. Answers what it was. */
+    fun drop(): List<Follow.Said> = said.toList().also { said.clear() }
 
     fun forget() {
         said.clear()
-        at = null
+        own = null
     }
 
     private companion object {

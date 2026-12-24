@@ -441,7 +441,188 @@ class SessionPlaybackTest {
         assertThat(d.position).isAtLeast(35.0)
     }
 
+    /** Paused, and for so long in the background that this device said goodbye. Answers where it is. */
+    private fun asleep(d: PlayerDesk): Double {
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(20)
+        d.background(true)
+        d.playback.pause()
+        d.run(100)
+        assertThat(d.link!!.isAwake).isFalse()
+        assertThat(d.session.activeDevice).isNull()
+        return d.position
+    }
+
+    @Test
+    fun playFromSleepPlaysOnThoughTheConnectionTakesLong() = desk { d ->
+        val at = asleep(d)
+        d.refuseConnect(6)
+        val sound = d.sound()
+        val jumps = d.jumps()
+        d.playback.sessionPlayer.play()
+        d.run(40)
+        assertWithMessage(d.describe()).that(sound).containsExactly(true) // it began, and went on
+        assertThat(jumps).isEmpty()
+        assertThat(d.position).isIn(Range.closed(at + 20, at + 41))
+        // the session is told, and plays where the music is
+        assertThat(d.session.activeDevice).isEqualTo("test-player-01")
+        assertThat(d.session.playing).isTrue()
+        assertThat(d.link!!.session.positionAt(d.link!!.serverNow) / 1000.0).isWithin(3.0).of(d.position)
+        assertThat(d.said()).isEmpty()
+        d.playback.pause()
+        d.until("paused, for the session too") { !d.session.playing }
+        assertThat(d.sounds).isFalse()
+    }
+
+    @Test
+    fun whatPlaysAloneCanBePausedAgainBeforeTheSessionKnows() = desk { d ->
+        val at = asleep(d)
+        d.refuseConnect(30)
+        d.playback.sessionPlayer.play()
+        d.run(18)
+        assertThat(d.sounds).isTrue()
+        d.playback.sessionPlayer.pause()
+        val there = d.position
+        assertThat(there).isGreaterThan(at + 5)
+        val sound = d.sound()
+        d.run(60)
+        assertThat(sound).isEmpty()
+        assertThat(d.status).isEqualTo(PlayerStatus.Paused)
+        assertThat(d.position).isWithin(1.0).of(there)
+        assertThat(d.session.playing).isFalse()
+        assertThat(d.session.positionMs / 1000.0).isWithin(1.0).of(there) // any device goes on from there
+    }
+
+    @Test
+    fun whatPlaysAloneStopsForAnotherDevicesPlayback() = desk { d ->
+        asleep(d)
+        d.refuseConnect(20)
+        d.playback.sessionPlayer.play()
+        d.run(12)
+        assertThat(d.sounds).isTrue()
+        assertThat(d.ask("play").ok).isTrue() // the session was nobody's: the other device has it now
+        d.until("it stops here") { !d.sounds }
+        d.run(10)
+        assertThat(d.sounds).isFalse()
+        assertThat(d.playback.elsewhere).isTrue()
+        assertThat(d.session.activeDevice).isEqualTo("test-desk-0001")
+        assertThat(d.session.playing).isTrue()
+    }
+
+    @Test
+    fun whatIsAskedForWithoutAConnectionIsDoneInItsOrder() = desk { d ->
+        val (a, _, c) = d.album.trackIds
+        d.playAlbum()
+        d.untilPlaying(a)
+        d.refuseConnect(2)
+        d.until("the connection is gone") { !d.link!!.isConnected }
+        d.playback.queueAdd(listOf(a))
+        d.run(1)
+        d.playback.queueAdd(listOf(c))
+        d.playback.queueAdd(listOf(a))
+        d.until("connected again") {
+            d.link!!.client.reconnectNow()
+            d.link!!.isConnected
+        }
+        d.until("all three are there") { d.playback.queueEntries.count { it.manual } == 3 }
+        assertThat(d.playback.queueEntries.filter { it.manual }.map { it.trackId }).containsExactly(a, c, a).inOrder()
+    }
+
+    @Test
+    fun aListOfThousandsGetsTheTimeToGoOutOnASlowNetwork() = desk { d ->
+        d.farAway(3.0) // the answer comes after 6 s: a short command is given up before
+        val songs = d.album.trackIds
+        val fields = queue(*Array(9_000) { songs[it % songs.size] })
+        val r = d.wait { d.link!!.client.command("add", fields) }
+        assertWithMessage("${r.code} ${r.message}").that(r.arrived).isTrue()
+        assertThat(d.link!!.isConnected).isTrue()
+    }
+
     // ---------------------------------------------------------------- pauses
+
+    @Test
+    fun aPauseStandsThoughAnotherDevicesChangeWasOnItsWay() = desk { d ->
+        d.other()
+        d.farAway(1.0)
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(15)
+        val sound = d.sound()
+        assertThat(d.ask("add", queue(d.album.trackIds[2])).ok).isTrue() // that session, a second away, plays
+        d.playback.pause()
+        d.run(12)
+        assertThat(sound).containsExactly(false)
+        assertThat(d.status).isEqualTo(PlayerStatus.Paused)
+        assertThat(d.session.playing).isFalse()
+        // and what somebody else asks for later is done
+        assertThat(d.ask("play").ok).isTrue()
+        d.untilPlaying(d.album.trackIds[0])
+    }
+
+    @Test
+    fun playAndPausePressedQuicklyEndAsTheLastOne() = desk { d ->
+        d.farAway(0.5)
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(15)
+        val sound = d.sound()
+        d.playback.pause()
+        d.run(3)
+        d.playback.resume()
+        d.run(1)
+        d.playback.pause()
+        d.run(12)
+        assertThat(sound.last()).isFalse()
+        assertThat(sound.count { it }).isAtMost(1) // the one that was asked for, if it came to it
+        assertThat(d.status).isEqualTo(PlayerStatus.Paused)
+        assertThat(d.session.playing).isFalse()
+        d.playback.resume()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(5)
+        val then = d.sound()
+        d.playback.pause()
+        d.playback.resume()
+        d.run(12)
+        assertThat(then).isIn(listOf(emptyList(), listOf(false, true))) // taken back at once: nothing stops again
+        assertThat(d.sounds).isTrue()
+        assertThat(d.session.playing).isTrue()
+    }
+
+    @Test
+    fun aPauseAfterASeekWhoseAnswerWasLostStands() = desk { d ->
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(15)
+        d.deadLine(heardThere = true)
+        d.playback.seek(80.0)
+        d.run(1)
+        d.cutConnect()
+        d.playback.pause()
+        d.run(2)
+        val sound = d.sound()
+        d.connectAgain()
+        d.run(6)
+        assertThat(sound).isEmpty()
+        assertThat(d.status).isEqualTo(PlayerStatus.Paused)
+        assertThat(d.position).isWithin(3.0).of(81.0)
+        assertThat(d.session.playing).isFalse()
+        assertThat(d.session.positionMs / 1000.0).isWithin(3.0).of(81.0)
+    }
+
+    @Test
+    fun theLastSeekWinsOverOneThatWasOnItsWay() = desk { d ->
+        d.other()
+        d.farAway(1.0)
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(15)
+        assertThat(d.ask("seek", buildJsonObject { put("positionMs", 30_000) }).ok).isTrue()
+        d.playback.seek(100.0)
+        d.run(12)
+        assertThat(d.position).isIn(Range.closed(100.0, 114.0))
+        assertThat(d.session.positionMs).isAtLeast(100_000)
+    }
 
     @Test
     fun aPauseWhileTheServerIsAskedWhetherItIsThereStands() = desk { d ->
@@ -470,12 +651,7 @@ class SessionPlaybackTest {
         d.untilPlaying(a)
         d.playback.seek(d.seconds(a) - 5.0)
         d.until("over") { !d.session.playing && d.status == PlayerStatus.Paused }
-        val sounded = mutableListOf<Boolean>()
-        d.playback.exo.addListener(object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                sounded += isPlaying
-            }
-        })
+        val sounded = d.sound()
         d.playback.seek(30.0)
         d.run(10)
         assertThat(sounded).isEmpty()
@@ -524,6 +700,22 @@ class SessionPlaybackTest {
     }
 
     @Test
+    fun headphonesPulledOutStayPausedThoughAnotherDevicesChangeWasOnItsWay() = desk { d ->
+        d.other()
+        d.farAway(1.0)
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(15)
+        val sound = d.sound()
+        assertThat(d.ask("add", queue(d.album.trackIds[2])).ok).isTrue()
+        app.sendBroadcast(Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+        d.run(12)
+        assertThat(sound).containsExactly(false) // not a note from the phone's speaker
+        assertThat(d.status).isEqualTo(PlayerStatus.Paused)
+        assertThat(d.session.playing).isFalse()
+    }
+
+    @Test
     fun aSoundThatIsRefusedIsAPause() = desk { d ->
         shadowOf(audio).setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
         d.playAlbum()
@@ -537,8 +729,7 @@ class SessionPlaybackTest {
         d.playAlbum()
         d.untilPlaying(d.album.trackIds[0])
         d.run(10)
-        val asked = shadowOf(audio).lastAudioFocusRequest
-        val told = asked.listener ?: asked.audioFocusRequest!!.let { it.javaClass.getMethod("getOnAudioFocusChangeListener").invoke(it) as AudioManager.OnAudioFocusChangeListener }
+        val told = focus()
         told.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
         d.run(60)
         val at = d.position
@@ -549,6 +740,28 @@ class SessionPlaybackTest {
         d.run(3)
         assertThat(d.position).isWithin(6.0).of(at)
         assertThat(d.session.positionMs).isLessThan(20_000)
+    }
+
+    @Test
+    fun anAppThatTakesTheSoundForGoodDuringACallPausesIt() = desk { d ->
+        d.other()
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(10)
+        val told = focus()
+        told.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        d.run(5)
+        told.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+        d.until("paused, for the session too") { d.status == PlayerStatus.Paused && !d.session.playing }
+        assertThat(d.ask("add", queue(d.album.trackIds[2])).ok).isTrue()
+        d.run(5)
+        assertThat(d.sounds).isFalse()
+    }
+
+    /** What the system tells the player of the sound. */
+    private fun focus(): AudioManager.OnAudioFocusChangeListener {
+        val asked = shadowOf(audio).lastAudioFocusRequest
+        return asked.listener ?: asked.audioFocusRequest!!.let { it.javaClass.getMethod("getOnAudioFocusChangeListener").invoke(it) as AudioManager.OnAudioFocusChangeListener }
     }
 
     /** What it had loaded is used up, and more takes so many seconds. */

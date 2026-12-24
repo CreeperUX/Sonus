@@ -148,7 +148,10 @@ data class SessionResume(val rev: Long, val playing: Boolean, val positionMs: Lo
 data class SessionHeard(val play: Long, val trackId: String, val ms: Long, val run: String)
 
 /** The server's answer to a message: applied (the session's rev then), or an error code and message. */
-data class SessionReply(val ok: Boolean, val rev: Long, val code: String? = null, val message: String? = null)
+data class SessionReply(val ok: Boolean, val rev: Long, val code: String? = null, val message: String? = null) {
+    /** The server did answer (what was heard it takes even from a report it refuses). */
+    val arrived: Boolean get() = code != "offline" && code != "timeout"
+}
 
 /** Another device changed this one's volume (volume, muted, from whom). */
 data class VolumeAsk(val volume: Double?, val muted: Boolean?, val from: String)
