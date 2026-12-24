@@ -217,7 +217,8 @@ extension MusicStore {
     public func toggle() { if playing { pause() } else { resume() } }
 
     public func pause() {
-        guard current != nil else { return }
+        // (Another window is this device by now, and nothing plays here: no reason to take that back.)
+        guard current != nil, link?.isReplaced != true || streams.key != nil else { return }
         let here: () -> Void = { [self] in playing = false; streams.setPlaying(false); save() }
         if link != nil { press(.pause, byItself: here, done: sayFailure) } else { here() }
     }
@@ -228,11 +229,12 @@ extension MusicStore {
         if current == nil && !queueEntries.contains(where: \.manual) { playSomething(); return }
         failures = 0
         if link != nil {
-            press(.play, byItself: { [self] in playHere() }, done: { [self] failure in
+            let press = presses.plays + 1
+            self.press(.play, byItself: { [self] in playHere() }, done: { [self] failure in
                 sayFailure(failure)
                 // The session that answered has a song that stood here tried again (follow). One that played all the while had
-                // nothing new to say.
-                if failure == nil, trouble != nil, state?.activeDevice == deviceID, state?.playing == true { retryHere() }
+                // nothing new to say. (Not when it has stopped, or was paused, since.)
+                if failure == nil, trouble != nil, presses.plays == press, state?.activeDevice == deviceID, state?.playing == true { retryHere() }
             })
             return
         }
@@ -242,8 +244,8 @@ extension MusicStore {
     }
     /// Without the server. A song that is over, with none after it here, begins once more.
     private func playHere() {
-        if trouble != nil { retryHere() }
-        else if ended != nil, streams.following == nil { beginAgain(at: 0, play: true) }
+        if ended != nil, streams.following == nil { beginAgain(at: 0, play: true) }
+        else if trouble != nil { retryHere() }
         else {
             playing = true; streams.setPlaying(true)
             if !connected { goOnAlone() } // (with the next song, when this one is over)

@@ -80,6 +80,10 @@ public struct ConnectState: Sendable {
     func jumped(from other: ConnectState) -> Bool {
         key == other.key && abs(reportedPosition - other.reportedPosition - (other.playing ? max(0, at - other.at) / 1000 : 0)) > 1.5
     }
+    /// The same play goes on as in `other`, whatever its place is by now.
+    func isSamePlay(as other: ConnectState) -> Bool {
+        key == other.key && play == other.play && playing == other.playing && activeDevice == other.activeDevice
+    }
     /// Nobody plays, and that device was the last that did: it was away for too long, or the server stopped.
     func stopped(without device: String) -> Bool { !playing && activeDevice == nil && lastDeviceID == device }
 

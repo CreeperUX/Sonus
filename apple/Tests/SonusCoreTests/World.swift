@@ -16,7 +16,8 @@ import Testing
 
     private final class Clock: @unchecked Sendable { var now = 1_000_000.0 }
     private let clock = Clock()
-    private var timers: [(at: TimeInterval, later: Later)] = []
+    /// `here`: of this computer, which stands still while it sleeps.
+    private var timers: [(at: TimeInterval, later: Later, here: Bool)] = []
     var now: TimeInterval { clock.now }
 
     /// Seconds a message takes, each way. (Never none: the server tells what was before a press from what came after it by its
@@ -28,6 +29,10 @@ import Testing
     var isDead = false
     /// The same, but only what the server says is lost.
     var isDeaf = false
+    /// Without the network the player has data for that many seconds, and then it is silent.
+    var buffer = Double.infinity
+    private var lostAt: TimeInterval?
+    private(set) var isAsleep = false
     /// Kinds of messages of the server's that never arrive.
     var hidden: Set<String> = []
     /// What this app sent, when.
@@ -40,6 +45,9 @@ import Testing
     /// is about the song before, then, and is not taken: this device stops, says connect.md, The music goes on.)
     private(set) var stoppedAfterAnEnd = 0
     private var lastEnded: String?
+    /// The music here has just stopped by itself (rule T9); the songs are over, here or for the server.
+    var onTrouble: () -> Void = {}, onOver: () -> Void = {}
+    private var isHeld = false, isOut = false
     /// What happened, for the log of a test that failed.
     private(set) var story: [String] = []
     var log: String { story.suffix(150).joined(separator: "\n") }
@@ -66,7 +74,9 @@ import Testing
                 script += String(line.hasPrefix("export ") ? line.dropFirst(7) : line) + "\n"
             }
         }
+        // (What it takes at random is the same each time.)
         js.evaluateScript(script + """
+        var luck = 1; Math.random = () => (luck = luck * 48271 % 2147483647) / 2147483647;
         var theTime = 0, server, world = {
           start(saved) {
             const about = id => ({ title: id, artist: 'a', album: 'al', albumId: 'al-' + id, durationMs: \(Int(Self.length * 1000)), folder: '' });
@@ -86,15 +96,15 @@ import Testing
     // MARK: Time
 
     /// `work`, at that time, after what was to happen then already.
-    fileprivate func at(_ time: TimeInterval, _ work: @escaping @MainActor () -> Void) -> Later {
+    @discardableResult fileprivate func at(_ time: TimeInterval, here: Bool = false, _ work: @escaping @MainActor () -> Void) -> Later {
         let later = Later(work)
-        timers.append((at: time, later: later))
+        timers.append((at: time, later: later, here: here))
         return later
     }
     fileprivate var timing: Timing {
         let clock = clock
         return Timing(now: { clock.now }, uptime: { clock.now }, schedule: { [weak self] seconds, work in
-            self?.at(clock.now + seconds, work) ?? Later(work)
+            self?.at(clock.now + seconds, here: true, work) ?? Later(work)
         })
     }
 
@@ -103,12 +113,12 @@ import Testing
         let end = clock.now + seconds
         var turns = 0
         hear()
-        while let i = timers.indices.filter({ timers[$0].at <= end }).min(by: { timers[$0].at < timers[$1].at }) {
+        while let i = timers.indices.filter({ timers[$0].at <= end && !(isAsleep && timers[$0].here) }).min(by: { timers[$0].at < timers[$1].at }) {
             let timer = timers.remove(at: i)
             guard !timer.later.isOver else { continue }
             clock.now = max(clock.now, timer.at)
             timer.later.happen()
-            hear()
+            hear(); look()
             turns += 1
             if turns % 50 == 0 { await Task.yield() }
         }
@@ -127,6 +137,13 @@ import Testing
     func tell(_ line: String) { story.append(String(format: "%9.3f  ", clock.now - 1_000_000) + line) }
     private func hear() {
         for notice in store?.notices.shown ?? [] where notice.id > notices.last?.id ?? 0 { notices.append(notice); tell("NOTICE \(notice.text)") }
+    }
+    /// Whether the music here has just stopped by itself, or is over.
+    func look() {
+        let held = store?.trouble != nil, out = store != nil && store.ended != nil && !store.playing
+        if held, !isHeld { onTrouble() }
+        if out, !isOut { onOver() }
+        isHeld = held; isOut = out
     }
     /// What went wrong, as the person was told.
     var complaints: [String] { hear(); return notices.filter { $0.kind == .failure || $0.kind == .warning }.map(\.text) }
@@ -178,6 +195,7 @@ import Testing
             if message["action"] as? String == "next", server.activeDevice == nil { nextForNobody += 1 }
             if message["event"] as? String == "ended" { lastEnded = message["key"] as? String }
             serve("message", id, Self.text(message))
+            if ["ended", "failed"].contains(message["event"] as? String ?? "") || message["action"] as? String == "next", !server.playing { onOver() }
         }
     }
     /// The server sees that a connection is gone.
@@ -189,6 +207,13 @@ import Testing
 
     // MARK: The network
 
+    private var isReachable: Bool { hasNetwork && !isDead }
+    /// The player's data comes over it, from now on.
+    func feed() {
+        lostAt = isReachable ? nil : lostAt ?? now
+        sound.starve(lostAt.map { now - $0 >= buffer } ?? false)
+        at(now + 0.25) { [weak self] in self?.feed() }
+    }
     fileprivate func note(_ message: Fields) { sent.append((at: now, message: message)) }
     /// The connection breaks, here and there, and none can be made until `hasNetwork` is true again.
     func breakDown() {
@@ -213,6 +238,18 @@ import Testing
         let isBack = await run(until: { store.connected }, within: 120)
         #expect(isBack, "no connection any more")
         await run(seconds)
+    }
+    /// The computer sleeps for that long: nothing happens here, and the server sees the connection go.
+    func sleep(_ seconds: Double) async {
+        tell("the computer sleeps")
+        store.systemWillSleep()
+        let socket = sockets[Self.mac]
+        await run(lag + 0.001)
+        isAsleep = true
+        if let socket { if !socket.isLost { gone(socket, saidGoodbye: false) }; socket.isLost = true }
+        await run(seconds)
+        isAsleep = false
+        tell("the computer is awake")
     }
     /// The connection is dead, and this app has not noticed yet.
     var isStuck: Bool { latest?.isStuck == true }
@@ -242,6 +279,7 @@ import Testing
             self.latest = socket
             return socket
         }
+        store.askServer = { [unowned self] _, then in self.at(self.now + 0.05, here: true) { then(self.isReachable) } }
         let songs = Self.songs.map { #"{"id":"\#($0)","title":"\#($0)","albumId":"al-\#($0)","suffix":"mp3","duration":\#(Self.length)}"# }.joined(separator: ",")
         let api = SubsonicAPI(login: try Login(server: "https://music.invalid", user: "u", salt: "salt", token: "token")) { request in
             let url = request.url!, method = url.lastPathComponent
@@ -291,7 +329,8 @@ import Testing
     var onClose: (Int) -> Void = { _ in }
     var device: String?
     private unowned let world: World
-    private var isOver = false, isBroken = false, isLost = false, isDeaf = false
+    private var isOver = false, isBroken = false, isDeaf = false
+    var isLost = false
     /// When the last message of each direction arrives: none overtakes another.
     private var there = 0.0, here = 0.0
 
@@ -320,7 +359,7 @@ import Testing
         guard !isDeaf, !world.hidden.contains(message["type"] as? String ?? ""), let data = try? JSONSerialization.data(withJSONObject: message) else { return }
         here = max(here, world.now + world.lag)
         _ = world.at(here) { [weak self] in
-            guard let self, !self.isOver else { return }
+            guard let self, !self.isOver, !self.world.isAsleep else { return }
             self.world.tell("← \(Self.short(message))")
             self.onText(data)
         }
@@ -370,7 +409,7 @@ import Testing
     private(set) var stops = 0, moves: [(from: Double, to: Double)] = []
 
     private let timing: Timing
-    private var active: Slot?, next: Slot?, serial = 0
+    private var active: Slot?, next: Slot?, serial = 0, isStarved = false
     init(_ timing: Timing) { self.timing = timing }
 
     var onReady: () -> Void = {}, onSeek: () -> Void = {}, onStall: () -> Void = {}, onFinish: (Bool) -> Void = { _ in }
@@ -393,21 +432,35 @@ import Testing
         clear()
         let s = slot(song, key: key, at: at)
         active = s; wantsPlayback = play
-        timing.after(loading) { [weak self, weak s] in
+        load(s) { [weak self, weak s] in
             guard let self, let s, self.active === s else { return }
-            s.isLoaded = true; self.onReady()
+            self.onReady()
             guard self.active === s else { return }
             self.setPlaying(self.wantsPlayback); self.onSeek()
         }
+    }
+    /// `then`: its data is here.
+    private func load(_ s: Slot, after seconds: Double? = nil, _ then: @escaping @MainActor () -> Void) {
+        timing.after(seconds ?? loading) { [weak self, weak s] in
+            guard let self, let s, self.active === s || self.next === s else { return }
+            if self.isStarved { self.load(s, after: 0.5, then); return }
+            s.isLoaded = true; then()
+        }
+    }
+    /// No data comes any more, or it does again.
+    func starve(_ on: Bool) {
+        guard isStarved != on else { return }
+        isStarved = on
+        if on { for s in [active, next] { if let s, s.since != nil { s.at = place(s); s.since = nil; s.end?.callOff(); onStall() } } }
+        else if wantsPlayback, let s = active ?? next { begin(s) }
     }
     func preload(_ song: String?) {
         if let next { silence(next); self.next = nil; if active == nil { wantsPlayback = false } }
         guard let song, active != nil else { return }
         let s = slot(song, key: nil, at: 0)
         next = s
-        timing.after(loading) { [weak self, weak s] in
-            guard let self, let s, self.next === s || self.active === s else { return }
-            s.isLoaded = true
+        load(s) { [weak self, weak s] in
+            guard let self, let s else { return }
             if self.wantsPlayback, self.active == nil || self.active === s { self.begin(s) }
         }
     }
@@ -441,7 +494,7 @@ import Testing
     }
 
     private func begin(_ s: Slot) {
-        guard s.isLoaded, s.since == nil, !s.isOver else { return }
+        guard s.isLoaded, s.since == nil, !s.isOver, !isStarved else { return }
         s.since = timing.now()
         s.end = timing.after(World.length - s.at) { [weak self, weak s] in if let self, let s { self.finish(s) } }
     }

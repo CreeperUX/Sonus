@@ -86,6 +86,16 @@ import Foundation
     /// The commands that wait for the connection, or for the server to be told, in their order.
     var line: [(@escaping () -> Void) -> Void] = []
     var untilTold: [() -> Void] = []
+    /// The latest places that were sought here (ms): a session that is there was moved from here.
+    var sought: [Int] = []
+    /// The music stopped here by itself, and the session plays on what was asked for before: until all of that has its answer, that
+    /// is not followed.
+    var isWaitingForStopped = false
+    /// The pause that stands is not one that was pressed (holdTheNext).
+    var isHoldingStopped = false
+    /// How many own reports that it plays, or is paused, have no answer yet; a session that says otherwise is not followed before
+    /// that, or two of them that cross would start and stop the music for ever.
+    var saidStates = 0, isUnsettled = false
 
     // PlaybackFollow.swift
     var heard = HeardPlays()
@@ -105,8 +115,9 @@ import Foundation
     /// The key of the song this device went on to by itself while the connection was down.
     var aloneKey: String?
     var aloneCount = 0
-    /// The song that ended here: the session was told, or (`kept`) will be.
-    var ended: (key: String, position: Double, play: Int?, kept: Bool)?
+    /// The song that ended here: the session was told, and its answer is on the way (`waits`), or it will be (`kept`).
+    var ended: (key: String, position: Double, play: Int?, kept: Bool, waits: Bool, number: Int)?
+    var endCount = 0
     /// The song that began by itself when the last one ended, before the queue or the session said so.
     var beganAhead: String?
     /// Another number for each load: what an answer is still about.
@@ -121,6 +132,10 @@ import Foundation
     /// What sounded last, and for how many looks the system's player has stood still on it by itself.
     var soundedSource: Int?, stillLooks = 0
     var playerIsPaused: () -> Bool = { false }
+    /// Asks whether the server is there. (The tests answer in their own time.)
+    var askServer: @MainActor (SubsonicAPI?, @escaping @MainActor (Bool) -> Void) -> Void = { api, then in
+        Task { @MainActor in then(await api?.answers() == true) }
+    }
     /// Another number for each wish to play something: a list that is still fetched for an earlier one is not played.
     var wishes = 0
     var lastReport = -TimeInterval.infinity
@@ -263,12 +278,16 @@ import Foundation
             self.connected = ready
             if !ready {
                 self.lostAt = self.timing.now()
+                self.saidStates = 0; self.isWaitingForStopped = false
+                if self.isHoldingStopped { self.isHoldingStopped = false; if self.presses.wish == .pause { self.presses.rest() } }
+                self.followAsItIs()
                 if self.isSayingEnds { self.isSayingEnds = false; self.presses.isTelling = false } // from the beginning, next time
                 self.goOnAlone(); self.goOnWithLine(); return
             }
             if let lost = self.lostAt, self.timing.now() - lost > 3 { self.notices.say("已重新连接服务器", .done) }
             self.lostAt = nil
         }
+        client.onAnswer = { [weak self] in self?.answered() }
         client.onFailure = { [weak self] failure in self?.notices.say(failure.message, failure.code == "unplayable" ? .warning : .failure) }
         client.onMarks = { [weak self] in
             guard let self, let state = self.state else { return }
@@ -366,7 +385,7 @@ import Foundation
     public func signOut() {
         let login = api?.login
         close(); api = nil; songs = []; byID = [:]; strangers = [:]; queue = LocalQueue(mode: queue.mode); devices = []; publishQueue([])
-        sessionQueue = .empty; localContext = nil; sentList = []; unsaid = []; isSayingEnds = false; toldEnd = nil; presses = Presses(); heard = HeardPlays(); likes = [:]; likings = [:]; marks = nil; lostAt = nil; knownCount = nil
+        sessionQueue = .empty; localContext = nil; sentList = []; unsaid = []; isSayingEnds = false; toldEnd = nil; presses = Presses(); sought = []; saidStates = 0; isUnsettled = false; heard = HeardPlays(); likes = [:]; likings = [:]; marks = nil; lostAt = nil; knownCount = nil
         if let login, login.apiKey != nil { Task { await BrowserAuthorization.revoke(login) } }
         signedIn = false; busy = false; connected = false; playing = false; current = nil; unreachable = nil; lastLogin = nil
         activeDeviceName = nil; duration = 0; position = 0; message = nil; notices.clear()

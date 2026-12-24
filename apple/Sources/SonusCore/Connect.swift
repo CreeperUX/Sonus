@@ -18,6 +18,8 @@ import UIKit
     public var onAvailability: (Bool) -> Void = { _ in }
     /// What no request is waiting for: a song that could not be played here, say. Not that the session moved on.
     public var onFailure: (ConnectFailure) -> Void = { _ in }
+    /// Something this device said has its answer, and whoever waited for that has heard of it.
+    var onAnswer: () -> Void = {}
     /// Likes, ratings or plays changed, on any device.
     var onMarks: () -> Void = {}
     /// Actual player state, in seconds, when recovering a dropped active session: asked for when the new connection is open.
@@ -46,8 +48,8 @@ import UIKit
     private var volume = 1.0
     private var muted = false
     private var refs = 0
-    /// The commands without an answer yet, in the order they were sent.
-    private var requests: [(ref: String, sent: TimeInterval, answer: (ConnectAnswer) -> Void)] = []
+    /// The commands and reports without an answer yet, in the order they were sent.
+    private var requests: [(ref: Int, sent: TimeInterval, answer: (ConnectAnswer) -> Void)] = []
     /// When something last came from the server, and how long an answer may take by now: longer on a slow connection.
     private var heardAt = -TimeInterval.infinity, patience = ConnectLink.answers
     private var waiting: [(id: Int, resume: (Bool) -> Void)] = []
@@ -161,13 +163,20 @@ import UIKit
     func request(_ action: String, _ args: [String: Any] = [:], answer: @escaping (ConnectAnswer) -> Void) {
         guard isAvailable, let socket else { answer(.unanswered(.offline)); return }
         refs += 1
-        let ref = String(refs), sent = timing.now()
-        guard send(ConnectMessage.command(action, args.merging(["ref": ref]) { _, new in new }), on: socket) else {
+        let ref = refs
+        guard send(ConnectMessage.command(action, args.merging(["ref": String(ref)]) { _, new in new }), on: socket) else {
             answer(ConnectAnswer(failure: ConnectFailure(code: "invalid", message: "这次操作的数据太多了，没有发出去。"))); return
         }
+        expect(ref, on: socket, answer)
+    }
+    private func expect(_ ref: Int, on socket: any ConnectSocket, _ answer: @escaping (ConnectAnswer) -> Void) {
+        let sent = timing.now()
         requests.append((ref: ref, sent: sent, answer: answer))
         look(sent: sent, on: socket, in: patience) { [weak self] in self?.requests.contains { $0.ref == ref } != true }
     }
+    /// The number of the latest of what has no answer yet; nil: everything has one.
+    var latestOpen: Int? { requests.last?.ref }
+    func hasOpen(upTo ref: Int) -> Bool { requests.contains { $0.ref <= ref } }
     /// Without the answer by then: when nothing else has come for so long either, the connection is dead, and another one is made.
     /// Should it only have been slow, the next one is given more time.
     private func look(sent: TimeInterval, on old: any ConnectSocket, in seconds: TimeInterval, isAnswered: @escaping () -> Bool) {
@@ -180,24 +189,33 @@ import UIKit
         }
     }
     private func settle(_ ref: String, _ answer: ConnectAnswer) {
-        guard let i = requests.firstIndex(where: { $0.ref == ref }) else { return }
+        guard let i = requests.firstIndex(where: { String($0.ref) == ref }) else { return }
         let request = requests.remove(at: i)
         patience = min(Self.slowest, max(Self.answers, 2 * (timing.now() - request.sent)))
         request.answer(answer)
+        onAnswer()
     }
 
-    /// What really happened here (the active device): about the entry it plays, at the revision it last followed. The session goes
-    /// on after an end or a failure, so these want an answer, too.
-    @discardableResult func report(_ event: String, key: String, position: Double, duration: Double? = nil, heard: [String: Any]? = nil) -> Bool {
+    /// The reports that want an answer: the session goes on after an end or a failure, and what plays next is in it; and whether it
+    /// plays here is not to stay unknown on a connection that is dead.
+    private static let answered: Set<String> = ["ended", "failed", "playing", "paused"]
+
+    /// What really happened here (the active device): about the entry it plays, at the revision it last followed. `answer`: what
+    /// became of one that wants an answer.
+    @discardableResult func report(_ event: String, key: String, position: Double, duration: Double? = nil, heard: [String: Any]? = nil,
+                                   answer: @escaping (ConnectAnswer) -> Void = { _ in }) -> Bool {
         guard isAvailable, let socket, let state = model.state, model.isActive, key == state.key,
-              let report = ConnectMessage.report(event, key: key, position: position, revision: state.revision, duration: duration, heard: heard),
-              send(report, on: socket) else { return false }
-        if event == "ended" || event == "failed" {
-            let sent = timing.now()
-            look(sent: sent, on: socket, in: patience) { [weak self] in
-                guard let self, let now = self.model.state, self.model.isActive, now.key == key else { return true }
-                return now.play != state.play || (now.play == nil && self.heardAt > sent)
-            }
+              var report = ConnectMessage.report(event, key: key, position: position, revision: state.revision, duration: duration, heard: heard)
+        else { return false }
+        guard Self.answered.contains(event) else { return send(report, on: socket) }
+        refs += 1
+        let ref = refs
+        report["ref"] = String(ref)
+        guard send(report, on: socket) else { return false }
+        expect(ref, on: socket) { [weak self] in
+            // (The song could not play, and the session is at the next: said, as without a `ref`.)
+            if let failure = $0.failure, failure.code == "unplayable" { self?.onFailure(failure) }
+            answer($0)
         }
         return true
     }

@@ -9,8 +9,19 @@ extension MusicStore {
 
     /// This device has the sound: the session says so, or it plays by itself.
     var hasSound: Bool { state?.activeDevice == deviceID || (presses.wish != nil && link?.isReplaced == false) }
-    /// Where the sound is: a song that is over stands at its end.
-    var place: Double { ended?.position ?? streams.position }
+    /// Something is heard here, or about to be.
+    var sounds: Bool { streams.wantsPlayback && trouble == nil && ended == nil }
+    /// Where the sound is: a song that is over stands at its end, until the session has gone on from there.
+    var place: Double {
+        guard let ended else { return streams.position }
+        return isAtTheEnd ? ended.position : state?.position ?? ended.position
+    }
+    /// The song here is over, and the session, as this device knows it, has not gone on from it.
+    var isAtTheEnd: Bool {
+        guard let end = ended else { return false }
+        guard let state, end.key == streams.key, end.key != aloneKey else { return true }
+        return end.key == state.key && end.play == state.play
+    }
 
     // MARK: A command
 
@@ -18,15 +29,16 @@ extension MusicStore {
     /// and there is a new one: it is sent once more when the session is still as it was, so nothing is done twice, and nobody's
     /// later press undone. `fields` are worked out when it is sent: what the server can do is known then.
     func command(_ action: String, with fields: @escaping () -> [String: Any], done: @escaping (ConnectFailure?) -> Void) {
-        let pressed = state.map(presses.moment), isSong = Presses.songs.contains(action)
+        let pressed = state.map { presses.moment($0, queue: sessionQueue) }, isSong = Presses.songs.contains(action)
         if isSong { presses.pick() }
         ask(action, fields) { [self] answer in
             guard let pressed, let link, !link.isReplaced, answer.isUnanswered, answer.failure?.code != "away", action != "volume" else {
                 done(answer.failure); return
             }
             ask(action, fields, pressed: pressed) { [self] answer in
-                // Away for longer, or again, and it may have been done: seen at the next `welcome`.
-                if answer.isUnanswered, isSong, hasSound, streams.key == nil || streams.wantsPlayback, presses.isLast(since: pressed), presses.wish != .pause {
+                // Away for longer, or again, and it may have been done: seen at the next `welcome`. (After "stopped here", or when the
+                // songs are over, nothing begins by itself.)
+                if answer.isUnanswered, isSong, hasSound, sounds, presses.isLast(since: pressed), presses.wish != .pause {
                     presses.goesOn = true
                 }
                 done(answer.failure)
@@ -40,27 +52,36 @@ extension MusicStore {
     private func ask(_ action: String, _ fields: @escaping () -> [String: Any], pressed: Presses.Moment? = nil,
                      answer: @escaping (ConnectAnswer) -> Void) {
         guard let link else { answer(.unanswered(.offline)); return }
-        if link.isAvailable, pressed == nil, action == "volume" || (!presses.isTelling && line.isEmpty) {
-            send(action, fields(), answer); return
+        let songs = presses.sent, about = hasSound ? streams.key ?? state?.key : state?.key, load = about != nil && about == aloneKey ? loads : nil
+        // A seek is about the song it was pressed in: over when another one was asked for since, or the session is at another. (The one
+        // this device went on to by itself gets the session's name.)
+        let isOver: () -> Bool = { [self] in
+            guard action == "seek" else { return false }
+            return songs != presses.sent || (link.isAvailable && state != nil && state?.key != (load == loads ? streams.key : about))
         }
-        let until = timing.now() + Self.patience, wasHere = hasSound, songs = presses.sent, takesBack = link.isReplaced
+        if link.isAvailable, pressed == nil, action == "volume" || (!presses.isTelling && line.isEmpty) {
+            if isOver() { answer(.done) } else { send(action, fields(), answer) }
+            return
+        }
+        let until = timing.now() + Self.patience, wasHere = hasSound, stops = presses.stops, takesBack = link.isReplaced
         inLine { [self] next in
             // (Pressed before another connection became this device: that does not take it back.)
             guard self.link === link, takesBack || !link.isReplaced else { next(); answer(.unanswered(.offline)); return }
             link.whenReady(within: until - timing.now()) { [self] isThere in
                 guard isThere, self.link === link else { next(); answer(.unanswered(.away)); return }
                 whenTold { [self] in
-                    takeTurn(action, fields(), pressed: pressed, wasHere: wasHere, songs: songs, answer)
+                    // (The music stopped here by itself since: a play or a song that waited has ended with it.)
+                    if isOver() || (stops != presses.stops && (action == "play" || Presses.songs.contains(action))) { answer(.done) }
+                    else { takeTurn(action, fields(), pressed: pressed, wasHere: wasHere, answer) }
                     next() // (it is sent)
                 }
             }
         }
     }
-    private func takeTurn(_ action: String, _ fields: [String: Any], pressed: Presses.Moment?, wasHere: Bool, songs: Int,
+    private func takeTurn(_ action: String, _ fields: [String: Any], pressed: Presses.Moment?, wasHere: Bool,
                           _ answer: @escaping (ConnectAnswer) -> Void) {
         guard let link, link.isAvailable, let state else { send(action, fields, answer); return }
         if wasHere, state.playing, state.activeDevice != deviceID, Presses.aboutThisSound.contains(action) { answer(.done); return }
-        if action == "seek", songs != presses.sent { answer(.done); return } // it was about the song before
         guard let pressed else { send(action, fields, answer); return }
         switch presses.again(action, fields, pressed: pressed, now: state, deviceID: deviceID, hasSound: hasSound) {
         case .send: send(action, fields, answer)
@@ -106,6 +127,7 @@ extension MusicStore {
         guard let link else { return }
         let press = presses.press(what), action = what == .place ? "seek" : what.rawValue
         let milliseconds = seconds.flatMap(ConnectMessage.milliseconds)
+        if let milliseconds { sought = sought.suffix(4) + [milliseconds] }
         let fields: () -> [String: Any] = { milliseconds.map { ["positionMs": $0] } ?? [:] }
         let doIt: () -> Void = { [self] in
             presses.stand(press)
@@ -131,18 +153,61 @@ extension MusicStore {
         ask(action, fields) { [self] answer in
             guard !late.isOver else { paid(); return } // it was too late: done here already
             late.callOff()
-            if answer.isUnanswered { doItStill() } else { done(answer.failure) }
+            if answer.isUnanswered { doItStill(); return }
+            if answer.failure == nil { followAsItIs() } // (the server did it after whatever this device had said)
+            done(answer.failure)
         }
     }
 
-    /// Paused by the computer, not in this app: done already, and it counts like a pause pressed here.
+    /// Paused by the computer, not in this app: done already, and it counts like a pause pressed here. (A report is refused when
+    /// the session has just changed, so there is a command, too.)
     func pausedOutside() {
         guard let link, hasSound else { return }
-        if !link.isAvailable || presses.wish != nil || presses.isTelling { press(.pause, byItself: {}, done: { _ in }); return }
-        report("paused")
-        let pressed = presses.press(.pause)
-        presses.stand(pressed)
-        owe { ask("pause", { [:] }, answer: $0) } // (a report is refused when the session has just changed)
+        if link.isAvailable, presses.wish == nil, !presses.isTelling { report("paused") }
+        let press = presses.press(.pause)
+        presses.stand(press)
+        if let own = ConnectMessage.milliseconds(place) { ownPosition.say(own, now: uptime) }
+        if link.isAvailable || !line.isEmpty { owe { pauseTheSession(press, tries: 0, $0) } }
+    }
+    /// With the revision, so it does not reach a device that has just taken the music; once more while the music is this one's.
+    private func pauseTheSession(_ press: Presses.Press, tries: Int, _ answer: @escaping (ConnectAnswer) -> Void) {
+        ask("pause", { [self] in state.map { ["rev": $0.revision] as [String: Any] } ?? [:] }) { [self] in
+            if $0.failure?.code == "stale", tries < 5, presses.isLast(press), state?.playing == true, state?.activeDevice == deviceID {
+                pauseTheSession(press, tries: tries + 1, answer)
+            } else { answer($0) }
+        }
+    }
+
+    /// The music stopped here by itself: the server or the output is gone (rule T9), or the computer sleeps while nothing sounds.
+    /// What was pressed to play before has ended with it, so nothing begins to sound later when nobody presses anything.
+    func stoppedByItself() {
+        guard let link else { return }
+        presses.stop(play: state?.play, open: link.latestOpen)
+    }
+    /// What was asked for before that is still without an answer.
+    var isStoppedOpen: Bool { presses.stoppedOpen > 0 && link?.hasOpen(upTo: presses.stoppedOpen) == true }
+    /// Something has its answer. The last of what was asked for before the music stopped: a session that plays here all the same waits.
+    func answered() {
+        guard isWaitingForStopped, !isStoppedOpen else { return }
+        isWaitingForStopped = false
+        guard link?.isAvailable == true, let state else { return }
+        if presses.isStopped, !presses.isTelling, state.playing, state.activeDevice == deviceID { holdTheNext(state) } else { follow(state) }
+    }
+
+    /// The session plays here, and it is not to: paused, just before the server heard that the song was over; or stopped by itself.
+    /// The place is the session's own. Nothing that somebody has done there since is undone: another try only when it was no more
+    /// than the queue, or a place that was sought here.
+    func holdTheNext(_ session: ConnectState) {
+        guard let link else { return }
+        if presses.isStopped, presses.wish != .pause { isHoldingStopped = true }
+        presses.stand(.pause); presses.isTelling = true
+        let plays = presses.plays
+        link.request("pause", ["rev": session.revision]) { [self] answer in
+            if answer.failure?.code == "stale", presses.isStopped || presses.plays == plays, let now = state,
+               now.playsAs(session) || (now.isSamePlay(as: session) && sought.contains(where: now.isAt)) {
+                holdTheNext(now)
+            } else { isHoldingStopped = false; told() }
+        }
     }
 
     /// An own command for something that is done here already: until it is answered, that stands.
@@ -162,12 +227,12 @@ extension MusicStore {
         tell(wish, tries: 0)
     }
     private func tell(_ wish: Presses.Wish, tries: Int) {
-        guard tries < 8, let link, link.isAvailable, let state, tries == 0 || !isOverAndSaid,
+        guard tries < 8, let link, link.isAvailable, let state, tries == 0 || ended?.waits != true,
               let telling = Presses.telling(wish, state, deviceID: deviceID, key: streams.key, sure: tries < 5) else { told(); return }
         let revision = tries < 5 ? state.revision : nil
         let then: (Int?) -> Void = { [self] revision in
-            // (When it ended meanwhile, the session goes on from there.)
-            guard let command = telling.command, !isOverAndSaid else { told(); return }
+            // (When it ended meanwhile, the session goes on from there; and what stopped by itself is not played.)
+            guard let command = telling.command, ended?.waits != true, wish != .play || trouble?.gone != true else { told(); return }
             var fields: [String: Any] = command == .transfer ? ["to": deviceID, "play": true] : [:]
             fields["rev"] = revision
             link.request(command.rawValue, fields) { [self] in told($0, wish, tries: tries) }
@@ -187,23 +252,24 @@ extension MusicStore {
         presses.isTelling = false
         settle(); goOnWithLine()
     }
-    /// The song here is over, and the server was told so: what the session is now is on its way.
-    private var isOverAndSaid: Bool {
-        guard let end = ended, let state else { return false }
-        return !end.kept && state.activeDevice == deviceID && end.key == state.key && end.play == state.play
-    }
-
     /// Nothing is told any more, nor owed: the session is right again, and is followed. (Not that of a song that is over: the answer
-    /// to that is on its way. Without numbers nobody knows whether it was here already.)
+    /// to that is on its way.)
     func settle() {
-        guard presses.wish != nil, !presses.isTelling, presses.owed == 0, link?.isAvailable == true, let state,
-              ended?.play == nil || !isOverAndSaid else { return }
+        guard presses.wish != nil, !presses.isTelling, presses.owed == 0, link?.isAvailable == true, state != nil, ended?.waits != true else { return }
         presses.drop()
-        follow(state)
+        isUnsettled = true; followAsItIs()
         // The session's clock began when the command arrived, the sound here when it was pressed, or later.
         timing.after(0.5) { [weak self] in self?.sayPlace() }
     }
-    private func sayPlace() {
+    /// The session was not followed while this device had said something else of itself; it is now.
+    func followAsItIs() {
+        guard isUnsettled, let state else { isUnsettled = false; return }
+        let open = saidStates
+        saidStates = 0; isUnsettled = false
+        follow(state)
+        saidStates += open
+    }
+    func sayPlace() {
         guard presses.wish == nil, !presses.isTelling, ended == nil, trouble == nil, output.key != nil, streams.key == state?.key,
               output.isAudible || !streams.wantsPlayback else { return }
         report("position")

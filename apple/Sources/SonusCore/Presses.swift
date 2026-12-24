@@ -32,15 +32,24 @@ struct Presses {
 
     /// A song was asked for here on a connection that was dead, and nobody knows whether the server heard it.
     var goesOn = false
+
+    /// The music stopped here by itself (rule T9, or the computer sleeps), and nothing has been pressed, nor has it played, since:
+    /// a play or a song that was asked for before has ended with it. How often that has happened.
+    private(set) var isStopped = false, stops = 0
+    /// Then: the session's play, the latest command that was on its way to the server (0: none), and whether a play was, or
+    /// stood here, so the server may have it.
+    private(set) var stoppedPlay: Int?, stoppedOpen = 0, mayPlay = false
+
     /// The session as the last `welcome` brought it, before this device said anything over the new connection.
     private(set) var welcomed: ConnectState?
+    private var welcomedQueue = ConnectQueue.empty
 
     // MARK: Pressed
 
     /// A press, to be known again by.
     struct Press { let what: Wish; fileprivate let number, picked: Int }
     mutating func press(_ what: Wish) -> Press {
-        if what == .place { places += 1 } else { plays += 1; last = what }
+        if what == .place { places += 1 } else { plays += 1; last = what; isStopped = false }
         return Press(what: what, number: what == .place ? places : plays, picked: picked)
     }
     /// Not pressed again since. (Nor was a song asked for, which a pause before it is not about.)
@@ -55,7 +64,19 @@ struct Presses {
     mutating func stand(_ what: Wish) { wish = what }
     mutating func drop() { wish = nil; moved = false }
 
-    mutating func pick() { picked += 1 }
+    /// It stopped by itself. A play that stands ends with it, and is no pause: nothing is told of it. (A seek stands.)
+    mutating func stop(play: Int?, open: Int?) {
+        mayPlay = open != nil || wish == .play || (isStopped && mayPlay)
+        _ = press(.pause)
+        isStopped = true; stops += 1; stoppedPlay = play; stoppedOpen = open ?? 0; goesOn = false
+        if wish == .play { rest() }
+    }
+    /// What was pressed to play or pause does not stand any more.
+    mutating func rest() { wish = moved ? .place : nil }
+    /// It plays again.
+    mutating func begin() { isStopped = false }
+
+    mutating func pick() { picked += 1; isStopped = false }
     mutating func send(song: Bool) { if song { sent += 1; underWay += 1 } }
     mutating func answered(song: Bool) { if song { underWay = max(0, underWay - 1) } }
     /// The new song waits: a pause was pressed after it.
@@ -65,16 +86,18 @@ struct Presses {
 
     /// `session`: what the `welcome` brought. `known`: the entry of the session this device was at. `ends`: it still has to be
     /// told of songs that ended here.
-    mutating func welcome(_ session: ConnectState, deviceID: String, known: String?, ends: Bool) {
-        welcomed = session
+    /// `sounds`: something is heard here still.
+    mutating func welcome(_ session: ConnectState, queue: ConnectQueue = .empty, deviceID: String, known: String?, ends: Bool, sounds: Bool = true) {
+        welcomed = session; welcomedQueue = queue
         let isHere = session.activeDevice == deviceID, elsewhere = session.key != nil && session.key != known
         // Paused here, then a song was asked for, and the server had heard both: it plays.
         if wish == .pause, pickedThen != picked, isHere, session.playing, elsewhere { drop() }
-        // The server had heard of the song, and the session has stopped at it since, because this device was away.
-        if goesOn, wish != .pause, known != nil, elsewhere, session.stopped(without: deviceID) { wish = .play }
+        // The server had heard of the song, and the session has stopped at it since, because this device was away. (When nothing is
+        // heard here by now, nothing begins by itself.)
+        if goesOn, sounds, wish != .pause, known != nil, elsewhere, session.stopped(without: deviceID) { wish = .play }
         goesOn = false
         // As it was pressed: the `resume` said so.
-        if !ends, isHere, known != nil, session.key == known, !moved, session.playing == (wish == .play) { drop() }
+        if !ends, owed == 0, isHere, known != nil, session.key == known, !moved, session.playing == (wish == .play) { drop() }
     }
 
     /// What the server is told of a wish: the place, when the session is at the song that sounds here, and then a command.
@@ -98,13 +121,13 @@ struct Presses {
 
     // MARK: No answer
 
-    /// The session when a command was pressed.
+    /// The session when a command was pressed, and the songs that were queued by hand.
     struct Moment {
         fileprivate let revision: Int, play: Int?, key: String?, now: Double
-        fileprivate let plays: Int
+        fileprivate let plays: Int, manual: Set<String>
     }
-    func moment(_ session: ConnectState) -> Moment {
-        Moment(revision: session.revision, play: session.play, key: session.key, now: session.serverNow, plays: plays)
+    func moment(_ session: ConnectState, queue: ConnectQueue = .empty) -> Moment {
+        Moment(revision: session.revision, play: session.play, key: session.key, now: session.serverNow, plays: plays, manual: Set(queue.manual.map(\.key)))
     }
     func isLast(since moment: Moment) -> Bool { plays == moment.plays }
 
@@ -124,12 +147,15 @@ struct Presses {
     func again(_ action: String, _ fields: [String: Any], pressed: Moment, now: ConnectState, deviceID: String, hasSound: Bool) -> Again {
         guard let was = welcomed else { return .unknown }
         let isSong = Self.songs.contains(action), isPaused = plays != pressed.plays && last == .pause
+        if action == "play", isPaused { return .done } // (a pause was pressed since, or it stopped by itself)
         let isStill = was.revision == pressed.revision || ((isSong || ["play", "pause", "seek"].contains(action)) && was.at <= pressed.now)
         if isStill { return isSong && isPaused && hasSound ? .sendThenPause : .send }
         if isSong, now.stopped(without: deviceID), was.play != pressed.play || was.key != pressed.key { return isPaused ? .done : .play }
-        return Self.shows(was, action, fields) ? .done : .unknown
+        return Self.shows(was, welcomedQueue, action, fields, pressed: pressed) ? .done : .unknown
     }
-    private static func shows(_ session: ConnectState, _ action: String, _ fields: [String: Any]) -> Bool {
+    /// The session, or its queue, is what was asked for. (Where a song that was dragged is now does not say so, nor that one of the
+    /// list is gone: the others of the list have other keys then.)
+    private static func shows(_ session: ConnectState, _ queue: ConnectQueue, _ action: String, _ fields: [String: Any], pressed: Moment) -> Bool {
         switch action {
         case "play": return session.playing
         case "pause": return !session.playing
@@ -140,6 +166,19 @@ struct Presses {
             let context = fields["context"] as? [String: String], start = fields["startId"] as? String
             return session.playing && context != nil && session.context?.kind == context?["kind"] && session.context?.id == context?["id"]
                 && (start == nil || session.trackID == start)
+        case "transfer":
+            guard let to = fields["to"] as? String, session.activeDevice == to else { return false }
+            return (fields["play"] as? Bool).map { $0 == session.playing } ?? true
+        case "stopAfterCurrent": return session.stopAfterCurrent == fields["on"] as? Bool
+        case "add":
+            let new = queue.manual.filter { !pressed.manual.contains($0.key) }.map(\.trackId), ids = fields["ids"] as? [String] ?? []
+            return !ids.isEmpty && new.count >= ids.count && (0...(new.count - ids.count)).contains { Array(new[$0..<($0 + ids.count)]) == ids }
+        case "remove":
+            let keys = Set(fields["entries"] as? [String] ?? [])
+            return !keys.isEmpty && keys.isSubset(of: pressed.manual) && !queue.manual.contains { keys.contains($0.key) }
+                && session.key.map { !keys.contains($0) } ?? true // (nor has it begun)
+        case "clear":
+            return (fields["manual"] as? Bool).map { manual in !queue.entries.contains { $0.manual == manual } } ?? false
         default: return false
         }
     }
