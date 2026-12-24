@@ -6,10 +6,11 @@ namespace Sonus.Services;
 
 /// <summary>
 /// Sonus Connect version 2 in the app (docs/protocol/connect.md), on a server that offers it: the user has one playback
-/// session, kept on the server. Every device shows it; what the user does here (play something, queue, skip, seek, change
-/// the order) is sent as a command, and the session's active device plays it. This device's engine plays only while it is
-/// the active device (MusicService follows the session then, and reports what really happens); the device picker moves
-/// playback (a transfer). UI thread only; the client's events are brought here.
+/// session, kept on the server. Every device shows it; what the user does here (play something, queue, skip, change the
+/// order) is sent as a command, and the session's active device plays it. This device's engine plays only while it is the
+/// active device (MusicService follows the session then, and reports what really happens; play, pause and a seek pressed here
+/// it does at once, and reports them); the device picker moves playback (a transfer). UI thread only; the client's events are
+/// brought here.
 /// </summary>
 public sealed class SessionService : IDisposable
 {
@@ -65,6 +66,10 @@ public sealed class SessionService : IDisposable
     /// <summary>This device plays the session.</summary>
     public bool IsActiveHere => _client.IsActive;
 
+    /// <summary>This device plays the session, or is about to again: play was pressed on it while the server had given it up
+    /// (<see cref="GoOnAsync"/>). The music does not stop until the server has answered.</summary>
+    public bool PlaysHere => IsActiveHere || (Session.ActiveDevice is null && _music.GoesOn(Session));
+
     /// <summary>Another device plays the session (not this one, not none).</summary>
     public SessionDevice? ActiveElsewhere => Session.ActiveDevice is { } a && a != Id ? Devices.FirstOrDefault(d => d.Id == a) ?? new SessionDevice(a, NameOf(a), "other", "", true, 0, 1, false) : null;
 
@@ -73,8 +78,8 @@ public sealed class SessionService : IDisposable
     /// <summary>Where the session plays, as the bar says it: "正在「手机」上播放" while another device plays it, "上次在「书房电脑」
     /// 播放" when none does; null while this device plays it, or when there is nothing to play.</summary>
     public string? Where =>
-        Session.Current is null ? null
-        : Session.ActiveDevice is { } a ? a == Id ? null : $"正在「{NameOf(a)}」上播放"
+        Session.Current is null || PlaysHere ? null
+        : Session.ActiveDevice is { } a ? $"正在「{NameOf(a)}」上播放"
         : Session.LastDevice is { } last ? $"上次在「{NameOf(last.Id)}」播放" : null;
 
     /// <summary>The session, its queue or the devices changed (or the connection came or went).</summary>
@@ -92,7 +97,7 @@ public sealed class SessionService : IDisposable
         if (s.Rev == _appliedRev && q.QueueRev == _appliedQueueRev) return;
         _appliedRev = s.Rev; _appliedQueueRev = q.QueueRev;
         _left.Followed(s);
-        _music.ApplySession(s, q, IsActiveHere, follow, _left.IsOwn(s));
+        _music.ApplySession(s, q, PlaysHere, follow && IsActiveHere, _left.IsOwn(s), _left.Waits);
         Changed?.Invoke();
     }
 
@@ -104,15 +109,65 @@ public sealed class SessionService : IDisposable
             // Nobody played, paused or sought in the session while the connection was down: what this device does is the truth,
             // and is told now. Otherwise the session as it is now is followed first: a command given meanwhile wins.
             bool left = IsActiveHere && _music.HasLoaded(Session.Current?.Key) && _left.Is(Session, _resumed);
+            if (IsActiveHere && !_left.Plays(Session, _resumed)) _music.ForgetPress();
             _left.Forget();
             _appliedRev = -1;
             Apply(follow: !left);
             _music.SessionIsBack();
             _sentVolume = -1; SayVolume();
+            if (WantsToGoOn) _ = GoOnAsync();
+            SendLine();
         }
         else _music.SessionIsAway();
         Log.Write($"[session] {(on ? "connected" : "connection lost")} as {Id}");
         Changed?.Invoke();
+    }
+
+    /// <summary>Play was pressed here, and no device plays.</summary>
+    private bool WantsToGoOn => !_disposed && IsConnected && _music.PlayPressed && Session is { ActiveDevice: null, Current: not null };
+
+    /// <summary>Play was pressed here while the connection was away, for longer than the server keeps a device's place, and it
+    /// did not take what the hello said (somebody had paused it, or this device had said goodbye before the computer slept):
+    /// this device takes the session on again, from where it is by now when it was the last to play. Each command is about the
+    /// session as this device knows it (its rev): when another device has begun to play meanwhile, that one plays (rule 4 of
+    /// docs/protocol/connect.md).</summary>
+    private async Task GoOnAsync()
+    {
+        _goingOn++; // (another time already when the answer of the connection before comes late)
+        try { await GoOnInTurnAsync(); }
+        finally { _goingOn--; }
+        // (paused here meanwhile, and the session has not been taken on: there is nothing to say)
+        if (!_disposed && IsConnected && !_music.PlayPressed && Session.ActiveDevice is null) { _music.ForgetPress(); _appliedRev = -1; Apply(follow: true); }
+    }
+
+    private int _goingOn;
+    internal bool IsGoingOn => _goingOn > 0;
+
+    private async Task GoOnInTurnAsync()
+    {
+        var reply = Offline;
+        for (int tries = 0; tries < 5 && WantsToGoOn; tries++)
+        {
+            long rev = Session.Rev;
+            if (_music.GoesOn(Session) && Session.LastDevice?.Id == Id)
+            {
+                long at = _music.PlaceIn(Session);
+                var says = _left.Says(null, at, ServerNow);
+                reply = await _client.CommandAsync("seek", new { positionMs = at, rev });
+                _left.Answered(says);
+                if (reply.Code == "stale") continue;
+                if (!reply.Ok) break;
+                if (!WantsToGoOn) return;
+                rev = reply.Rev;
+            }
+            else _music.GoesToThePlace();
+            reply = await _client.CommandAsync("play", new { rev });
+            if (_disposed) return;
+            if (reply.Ok) { _music.SessionIsBack(); return; }
+            if (reply.Code != "stale") break;
+        }
+        // (without an answer the connection is gone again: this is done once more when it is back)
+        if (WantsToGoOn && reply.Code is not ("offline" or "timeout")) _music.ForgetPress();
     }
 
     /// <summary>What this device says when it reconnects while it is the active one. Called on the connection's thread.</summary>
@@ -136,24 +191,61 @@ public sealed class SessionService : IDisposable
     // ---------------------------------------------------------------- what this device does: commands
     /// <summary>A command for the session; a refusal comes back as a toast. While the connection is down it is tried again
     /// at once and the command waits a few seconds for it. <paramref name="fields"/> are put together once there is a
-    /// connection: they can depend on what the server can do.</summary>
-    public async Task<SessionReply> SendAsync(string action, Func<object?>? fields = null)
+    /// connection: they can depend on what the server can do. <paramref name="here"/>: when the server cannot be asked, whether
+    /// this device has done it by itself.</summary>
+    public async Task<SessionReply> SendAsync(string action, Func<object?>? fields = null, Func<bool>? here = null)
     {
-        var offline = new SessionReply(false, Session.Rev, "offline");
-        if (_disposed) return offline;
-        if (!IsConnected)
-        {
-            _client.ReconnectNow();
-            for (int i = 0; i < 60 && !IsConnected && !_disposed; i++) await Task.Delay(TimeSpan.FromMilliseconds(50), _music.Time);
-            if (_disposed) return offline;
-            if (!IsConnected) { SayOffline(); return offline; }
-        }
-        var reply = await _client.CommandAsync(action, fields?.Invoke());
+        if (_disposed) return Offline;
+        var reply = await (IsConnected && _line.Count == 0 ? _client.CommandAsync(action, fields?.Invoke()) : WaitInLineAsync(action, fields));
         // (what the server refuses it says itself: OnError)
-        if (!_disposed && reply.Code == "timeout") _music.RaiseToast(new("服务器没有回应，稍后再试。", true));
-        else if (!_disposed && reply.Code == "offline" && !IsConnected) SayOffline();
+        if (_disposed || reply.Code is not ("timeout" or "offline") || here?.Invoke() == true) return reply;
+        if (reply.Code == "timeout") _music.RaiseToast(new("服务器没有回应，稍后再试。", true)); else SayOffline();
         return reply;
     }
+
+    private SessionReply Offline => new(false, Session.Rev, "offline");
+
+    // Commands given while there is no connection. They wait for it together and go in the order they were given in: play and
+    // pause, pressed one after the other, would mean the opposite the other way round.
+    private sealed record InLine(string Action, Func<object?>? Fields, long Until, TaskCompletionSource<SessionReply> Reply);
+    private readonly Queue<InLine> _line = new();
+    private bool _lineWaits;
+
+    private Task<SessionReply> WaitInLineAsync(string action, Func<object?>? fields)
+    {
+        var last = new InLine(action, fields, _music.Time.GetTimestamp() + (3 * _music.Time.TimestampFrequency), new());
+        _line.Enqueue(last);
+        _client.ReconnectNow();
+        if (!_lineWaits) _ = GiveUpAsync();
+        return last.Reply.Task;
+    }
+
+    /// <summary>Those that have waited for three seconds have waited in vain.</summary>
+    private async Task GiveUpAsync()
+    {
+        _lineWaits = true;
+        while (_line.TryPeek(out var first))
+        {
+            var left = _music.Time.GetElapsedTime(_music.Time.GetTimestamp(), first.Until);
+            if (left > TimeSpan.Zero && !_disposed) await Task.Delay(left, _music.Time);
+            else { _line.Dequeue(); first.Reply.TrySetResult(Offline); }
+        }
+        _lineWaits = false;
+    }
+
+    /// <summary>The connection is there.</summary>
+    private void SendLine()
+    {
+        while (_line.TryDequeue(out var next)) _ = Send(next);
+        async Task Send(InLine one)
+        {
+            try { one.Reply.TrySetResult(await _client.CommandAsync(one.Action, one.Fields?.Invoke())); }
+            catch (Exception ex) { one.Reply.TrySetException(ex); }
+        }
+    }
+
+    /// <summary>The connection is tried again now, not when it is due: somebody wants something.</summary>
+    internal void ReconnectNow() { if (!IsConnected) _client.ReconnectNow(); }
 
     public void Send(string action, object? fields = null) => _ = SendAsync(action, () => fields);
 
@@ -228,13 +320,16 @@ public sealed class SessionService : IDisposable
     public void Tell(SessionHeard heard) { if (IsConnected) _ = ToldAsync(_client.HeardAsync(heard), heard); }
 
     /// <summary>The server takes what was heard also when it refuses the rest of the report.</summary>
-    private async Task ToldAsync(Task<SessionReply> sent, SessionHeard? heard, PlaybackSession? says = null)
+    private async Task ToldAsync(Task<SessionReply> sent, SessionHeard? heard, SessionAsLeft.Report? says = null)
     {
         var reply = await sent;
         if (reply.Code is "offline" or "timeout") return;
         if (heard is not null) _music.Heard.Told(heard);
         _left.Answered(says);
-        if (says is not null && reply.Code == "stale") _music.SayAgain();
+        if (says is null || _disposed) return;
+        if (reply.Code == "stale") _music.SayAgain();
+        // the session has what was pressed here. (Something else was pressed on another device since: that is followed)
+        else if (says.Playing is { } plays && !_left.Waits && _music.PressIsTold(plays) && Session.Playing != plays) { _appliedRev = -1; Apply(follow: true); }
     }
 
     /// <summary>This device's volume, for the others' pickers (on every change).</summary>

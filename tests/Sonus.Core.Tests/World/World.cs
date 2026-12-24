@@ -103,6 +103,21 @@ public sealed class World : HttpMessageHandler
             _open.Remove(id);
             Deliver(Ask("drop", id));
         }
+        Break();
+    }
+
+    /// <summary>The server is started again (an upgrade): the session is as it was stored, and there is no connection until
+    /// <see cref="Back"/>.</summary>
+    public void Restart()
+    {
+        _reachable = _phone = false;
+        _open.Clear();
+        Ask("restart");
+        Break();
+    }
+
+    private void Break()
+    {
         foreach (var socket in _sockets.ToList()) socket.Break();
         _sockets.Clear();
     }
@@ -151,6 +166,8 @@ public sealed class World : HttpMessageHandler
     public void PhoneQueues(params string[] ids) => Phone("add", new { ids });
     public void ToThePhone() => Phone("transfer", new { to = PhoneId });
     public void ToThePc() => Phone("transfer", new { to = PcId });
+    /// <summary>The app on the phone is closed.</summary>
+    public void PhoneLeaves() { Deliver(Ask("leave", PhoneId)); _phone = false; }
 
     private JsonArray Ask(string op, string? id = null, JsonNode? msg = null)
     {
@@ -192,6 +209,7 @@ public sealed class World : HttpMessageHandler
         private TaskCompletionSource<WebSocketReceiveResult>? _reading;
         private ArraySegment<byte> _into;
         private WebSocketState _state = WebSocketState.Open;
+        private Exception? _why;
         private string? _id;
 
         public bool Dead { get; set; }
@@ -208,7 +226,7 @@ public sealed class World : HttpMessageHandler
             world.Traced(Dead ? "→ (lost)" : "→", m);
             if (!Dead) world.Clock.In(world.Lag, () =>
             {
-                if (Dead || _state != WebSocketState.Open) return;
+                if (Dead || _state is not (WebSocketState.Open or WebSocketState.CloseSent)) return;
                 if (What(m) == "hello") { _id = m["deviceId"]!.GetValue<string>(); world._open[_id] = this; world.Deliver(world.Ask("hello", _id, m)); }
                 else if (_id is not null && world._open.GetValueOrDefault(_id) == this) world.Deliver(world.Ask("message", _id, m));
             });
@@ -225,12 +243,19 @@ public sealed class World : HttpMessageHandler
 
         public void Arrive(byte[] text) { if (Dead) return; world.Traced("←", JsonNode.Parse(text)!.AsObject()); _arrived.Enqueue(text); Hand(); }
 
-        public void Break() { if (_state != WebSocketState.Open) return; _state = WebSocketState.Aborted; Hand(); }
+        public void Break() => End(new WebSocketException("the connection broke"));
+
+        private void End(Exception why)
+        {
+            if (_state is not (WebSocketState.Open or WebSocketState.CloseSent)) return;
+            (_state, _why) = (WebSocketState.Aborted, why);
+            Hand();
+        }
 
         private void Hand()
         {
             if (_reading is not { } reading) return;
-            if (_state == WebSocketState.Aborted) { _reading = null; reading.TrySetException(new WebSocketException("the connection broke")); return; }
+            if (_state == WebSocketState.Aborted) { _reading = null; reading.TrySetException(_why!); return; }
             if (_state == WebSocketState.Closed) { _reading = null; reading.TrySetResult(new(0, WebSocketMessageType.Close, true)); return; }
             if (!_arrived.TryDequeue(out var text)) return;
             _reading = null;
@@ -241,6 +266,7 @@ public sealed class World : HttpMessageHandler
         /// <summary>A goodbye: the server closes its side once it has read it.</summary>
         public override Task CloseOutputAsync(WebSocketCloseStatus status, string? why, CancellationToken stop)
         {
+            _state = WebSocketState.CloseSent;
             if (!Dead) world.Clock.In(world.Lag, () =>
             {
                 if (_id is null || world._open.GetValueOrDefault(_id) != this) return;
@@ -252,7 +278,18 @@ public sealed class World : HttpMessageHandler
         }
 
         public override Task CloseAsync(WebSocketCloseStatus status, string? why, CancellationToken stop) => CloseOutputAsync(status, why, stop);
-        public override void Abort() => Break();
+        /// <summary>The app gives the connection up: what reads from it hears of that in the way of the real one, and so does the
+        /// server when there is a way there.</summary>
+        public override void Abort()
+        {
+            End(new OperationCanceledException("Aborted"));
+            if (!Dead) world.Clock.In(world.Lag, () =>
+            {
+                if (_id is null || world._open.GetValueOrDefault(_id) != this) return;
+                world._open.Remove(_id);
+                world.Deliver(world.Ask("drop", _id));
+            });
+        }
         public override void Dispose() { }
     }
 

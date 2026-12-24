@@ -87,7 +87,7 @@ public sealed class SessionFollow
 public sealed class SessionAsLeft
 {
     private const long Near = 1500; // ms: what a device lets pass before it seeks
-    private readonly List<PlaybackSession> _said = [];
+    private readonly List<Report> _said = [];
     private PlaybackSession? _followed;
     private (long At, long PositionMs)? _own;
 
@@ -95,7 +95,8 @@ public sealed class SessionAsLeft
     public void Followed(PlaybackSession session)
     {
         // (several can be on their way; the server takes them in turn, so those before the one it shows are done with, too)
-        int answered = _said.FindIndex(s => s.PositionMs == session.PositionMs && s.Current?.Key == session.Current?.Key);
+        int answered = _said.FindIndex(s => s.Session.PositionMs == session.PositionMs && s.Session.Current?.Key == session.Current?.Key
+            && (s.Playing ?? session.Playing) == session.Playing);
         if (answered >= 0) { _own = (session.At, session.PositionMs); _said.RemoveRange(0, answered + 1); }
         _followed = session;
     }
@@ -106,24 +107,35 @@ public sealed class SessionAsLeft
     /// same position, or come in the same millisecond.</summary>
     public bool IsOwn(PlaybackSession session) => _own == (session.At, session.PositionMs);
 
+    /// <summary>A report of this device: the session as it is with it, and whether it plays (null: it was about the position).</summary>
+    public sealed record Report(PlaybackSession Session, bool? Playing);
+
+    /// <summary>This device has said that it plays or is paused, and the session has not answered yet.</summary>
+    public bool Waits => _said.Exists(s => s.Playing is not null);
+
     /// <summary>This device reports how it plays (<paramref name="playing"/> null: only where it is), at the server's time
     /// <paramref name="at"/>. What it returns is for <see cref="Answered"/>.</summary>
-    public PlaybackSession? Says(bool? playing, long positionMs, long at)
+    public Report? Says(bool? playing, long positionMs, long at)
     {
-        if ((_said.Count > 0 ? _said[^1] : _followed) is not { } was || _followed is not { } session) return null;
-        var now = session with { Playing = playing ?? was.Playing, PositionMs = positionMs, At = at };
+        if ((_said.Count > 0 ? _said[^1].Session : _followed) is not { } was || _followed is not { } session) return null;
+        var now = new Report(session with { Playing = playing ?? was.Playing, PositionMs = positionMs, At = at }, playing);
         _said.Add(now);
         return now;
     }
 
     /// <summary>The server took or refused that report: the session that says so has arrived, too.</summary>
-    public void Answered(PlaybackSession? said) { if (said is not null) _said.Remove(said); }
+    public void Answered(Report? said) { if (said is not null) _said.Remove(said); }
 
     /// <summary>Whether the session (as a welcome has it) plays as this device left it; <paramref name="resumed"/>: as it said
     /// it in the hello.</summary>
-    public bool Is(PlaybackSession session, PlaybackSession? resumed = null) =>
-        _said.Append(_followed).Append(resumed).OfType<PlaybackSession>().Any(was =>
-            was.Current is not null && was.Current.Key == session.Current?.Key && was.Play == session.Play && was.Playing == session.Playing && !session.JumpedSince(was, Near));
+    public bool Is(PlaybackSession session, PlaybackSession? resumed = null) => Left(session, resumed).Any(was => !session.JumpedSince(was, Near));
+
+    /// <summary>Whether nobody has played or paused it since (somebody may have sought in it).</summary>
+    public bool Plays(PlaybackSession session, PlaybackSession? resumed = null) => Left(session, resumed).Any();
+
+    private IEnumerable<PlaybackSession> Left(PlaybackSession session, PlaybackSession? resumed) =>
+        _said.Select(s => s.Session).Append(_followed).Append(resumed).OfType<PlaybackSession>().Where(was =>
+            was.Current is not null && was.Current.Key == session.Current?.Key && was.Play == session.Play && was.Playing == session.Playing);
 
     /// <summary>The reports of a connection that is gone get no answer any more.</summary>
     public void Forget() => _said.Clear();

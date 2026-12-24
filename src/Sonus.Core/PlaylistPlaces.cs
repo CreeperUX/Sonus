@@ -26,6 +26,18 @@ public static class PlaylistPlaces
         return songs;
     }
 
+    /// <summary>A row was dragged to <paramref name="at"/>; <paramref name="places"/>: where the rows' songs are in the playlist, as
+    /// the rows stand now. Not every song has a row (one that this device cannot find has none), so a row's number says nothing
+    /// about its place. The song's place, and that of the one it is to stand before (null: the end). Null: it was let go where
+    /// it had been.</summary>
+    public static (int From, int? Before)? Dropped(IReadOnlyList<int> places, int at)
+    {
+        if (at < 0 || at >= places.Count) return null;
+        int from = places[at];
+        bool after = at == 0 || places[at - 1] < from, before = at == places.Count - 1 || from < places[at + 1];
+        return after && before ? null : (from, at + 1 < places.Count ? places[at + 1] : null);
+    }
+
     /// <summary>The songs as they are now, with one put back that was taken out at <paramref name="index"/>, which left
     /// <paramref name="left"/>: behind the song it followed (when that is gone: behind the one before it).</summary>
     public static List<string> PutBack(IReadOnlyList<string> left, IReadOnlyList<string> now, int index, string song)

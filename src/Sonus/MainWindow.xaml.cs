@@ -82,8 +82,7 @@ public sealed partial class MainWindow : Window, IShell
             _closing = true;
             if (_music is null) return;
             e.Cancel = true;
-            await LeaveAsync(_music);
-            Close();
+            await LeaveAndCloseAsync(_music);
         };
         RootGrid.SizeChanged += (_, _) => Fit();
         foreach (var part in new FrameworkElement[] { TopBar, TopCenter, TopEnd, Brand }) part.SizeChanged += (_, _) => FitTopBar();
@@ -118,8 +117,15 @@ public sealed partial class MainWindow : Window, IShell
         if (_closing) return;
         _closing = true;
         Log.Write("[window] closing for the update");
-        if (_music is { } m) await LeaveAsync(m);
-        Close();
+        if (_music is { } m) await LeaveAndCloseAsync(m); else Close();
+    }
+
+    /// <summary>Whatever becomes of the last words, the window closes.</summary>
+    private async Task LeaveAndCloseAsync(MusicService music)
+    {
+        try { await LeaveAsync(music); }
+        catch (Exception ex) { Log.Write($"[window] leaving: {ex}"); }
+        finally { Close(); }
     }
 
     /// <summary>The last of what the server is told before the app ends: the queue's position (for another device), or what was
@@ -128,6 +134,7 @@ public sealed partial class MainWindow : Window, IShell
     private async Task LeaveAsync(MusicService music)
     {
         AppWindow.Hide();
+        music.Engine.Muted = true; // (not music.SetMuted, which is kept for the next start)
         await music.SaveQueueNowAsync();
         _connect?.Dispose();
         var goodbye = _session?.LeaveAsync();

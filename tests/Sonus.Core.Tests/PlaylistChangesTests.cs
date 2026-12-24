@@ -135,6 +135,31 @@ public class PlaylistChangesTests(ReferenceServer server) : WorldTests(server)
     public void ASongIsMoved(string was, string now, int from, int? before, string? then) =>
         Assert.Equal(then, PlaylistPlaces.Moved(S(was), S(now), from, before) is { } songs ? string.Concat(songs) : null);
 
+    /// <summary>The places of the rows' songs after the drop. A song that this device cannot find has no row (2 in "0134").</summary>
+    [Theory]
+    [InlineData("0123", 2, null, null)] // let go where it was
+    [InlineData("0231", 3, 1, null)]
+    [InlineData("3012", 0, 3, 0)]
+    [InlineData("0213", 2, 1, 3)]
+    [InlineData("0134", 2, null, null)] // the song at 2 has no row: the row at 2 has not moved
+    [InlineData("0143", 2, 4, 3)]
+    [InlineData("0314", 1, 3, 1)]
+    [InlineData("0341", 3, 1, null)]
+    [InlineData("0423", 1, 4, 2)]
+    [InlineData("0243", 1, null, null)]
+    [InlineData("2", 0, null, null)]
+    public void ARowIsDragged(string places, int at, int? from, int? before) =>
+        Assert.Equal(from is { } f ? (f, before) : null, PlaylistPlaces.Dropped([.. places.Select(p => p - '0')], at));
+
+    [Fact]
+    public void ARowDraggedToTheRowThatHasTheNumberOfItsPlace()
+    {
+        // b cannot be found here: the rows are a c d e, and c, the song at 2, is dragged behind d: it is row 2 now
+        var to = PlaylistPlaces.Dropped([0, 3, 2, 4], 2);
+        Assert.Equal((2, 4), to);
+        Assert.Equal("abdce", string.Concat(PlaylistPlaces.Moved(S("abcde"), S("abcde"), 2, 4)!));
+    }
+
     [Theory]
     [InlineData("ac", "ac", 1, "aBc")]
     [InlineData("ac", "acx", 2, "acBx")]

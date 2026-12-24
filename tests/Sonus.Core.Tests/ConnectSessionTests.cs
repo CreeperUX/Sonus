@@ -41,12 +41,12 @@ public class ConnectSessionTests
         }
 
         /// <summary>A device of the demo user, connected.</summary>
-        public async Task<SessionClient> DeviceAsync(string id, string name, bool canPlay = true, Func<SessionResume?>? resume = null)
+        public async Task<SessionClient> DeviceAsync(string id, string name, bool canPlay = true, Func<SessionResume?>? resume = null, SessionTransport? transport = null)
         {
             var client = new SubsonicClient(await SubsonicClient.SignInAsync(Url, "demo", "demo", $"Sonus (tests {name})"), $"Sonus (tests {name})");
             await client.ConnectAsync();
             Assert.True(SessionClient.Supported(client), "the demo server offers version 2");
-            var device = new SessionClient(client, id, name, "desktop", canPlay, "Sonus tests") { Resume = resume };
+            var device = new SessionClient(client, id, name, "desktop", canPlay, "Sonus tests", transport) { Resume = resume };
             device.Start();
             _devices.Add(device);
             await Until(() => device.IsConnected, $"{name} connected");
@@ -75,6 +75,53 @@ public class ConnectSessionTests
             try { _node.Kill(); } catch (InvalidOperationException) { }
             _node.Dispose();
         }
+    }
+
+    /// <summary>A way to the server that can go silent: nothing comes through any more, and neither end hears of it.</summary>
+    private sealed class Way : IDisposable
+    {
+        private readonly TcpListener _here = new(IPAddress.Loopback, 0);
+        private readonly List<TcpClient> _ends = [];
+        private volatile int _silent;
+        private int _count;
+
+        public Way(int to)
+        {
+            _here.Start();
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        var near = await _here.AcceptTcpClientAsync();
+                        var far = new TcpClient();
+                        lock (_ends) _ends.AddRange([near, far]);
+                        await far.ConnectAsync(IPAddress.Loopback, to);
+                        int number = ++_count;
+                        _ = Carry(near, far, number); _ = Carry(far, near, number);
+                    }
+                }
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException or InvalidOperationException) { }
+            });
+        }
+
+        public int Port => ((IPEndPoint)_here.LocalEndpoint).Port;
+        /// <summary>The connections there are now say nothing more; those made after this work.</summary>
+        public void GoSilent() => _silent = _count;
+
+        private async Task Carry(TcpClient from, TcpClient to, int number)
+        {
+            var buffer = new byte[4096];
+            try
+            {
+                while (await from.GetStream().ReadAsync(buffer) is > 0 and var n)
+                    if (number > _silent) await to.GetStream().WriteAsync(buffer.AsMemory(0, n));
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException) { }
+        }
+
+        public void Dispose() { _here.Stop(); lock (_ends) _ends.ForEach(e => e.Dispose()); }
     }
 
     private static async Task Until(Func<bool> ok, string what, int ms = 8000)
@@ -300,6 +347,26 @@ public class ConnectSessionTests
         Assert.Null(phone.Session.ActiveDevice);
         Assert.Equal("t23", phone.Session.Current?.TrackId);
         Assert.Equal("笔记本", phone.Session.LastDevice?.Name);
+    }
+
+    [Fact]
+    public async Task AConnectionThatDoesNotAnswerIsMadeAnew()
+    {
+        await using var demo = await Demo.StartAsync();
+        using var way = new Way(new Uri(demo.Url).Port);
+        var open = new SessionTransport().OpenAsync; // a real socket
+        int opened = 0;
+        var pc = await demo.DeviceAsync("tests-pc-0010", "书房电脑", transport: new()
+        {
+            ReplyTimeout = TimeSpan.FromMilliseconds(600),
+            OpenAsync = (address, stop) => { opened++; return open(new UriBuilder(address) { Port = way.Port }.Uri, stop); },
+        });
+        Assert.True((await pc.CommandAsync("playContext", new { context = Album, ids = Songs })).Ok);
+        way.GoSilent();
+        Assert.Equal("timeout", (await pc.CommandAsync("pause")).Code);
+        await Until(() => opened == 2 && pc.IsConnected, "connected anew", 4000);
+        Assert.True((await pc.CommandAsync("pause")).Ok);
+        Assert.False(pc.Session.Playing);
     }
 
     [Fact]

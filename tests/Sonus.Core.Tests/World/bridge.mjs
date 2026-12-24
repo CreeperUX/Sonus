@@ -16,6 +16,7 @@ const does = {
   message: m => session.message(m.id, m.msg),
   leave: m => session.leave(m.id),
   drop: m => session.drop(m.id),
+  restart: () => { session = new ConnectSession({ now: () => now, has: id => id in songs, lookup: id => songs[id] ?? null, random, saved: JSON.parse(JSON.stringify(session.save())) }); return []; },
   tick: () => session.tick(),
   look: () => [],
 };

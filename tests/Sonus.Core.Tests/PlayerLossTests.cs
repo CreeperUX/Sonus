@@ -318,8 +318,8 @@ public class PlayerLossTests(ReferenceServer server) : WorldTests(server)
     public void AServerWithoutNumbersStoppedAfterASongTheEngineHadLeft()
     {
         var w = New(old: true); var pc = w.Start();
-        pc.Play(List); w.Run(50_000);
-        w.Die(); w.Run(55_000);
+        pc.Play(List); w.Run(97_000);
+        w.Die(); w.Run(8000);
         Assert.Equal("two", pc.Engine.CurrentId);
         w.Phone("stopAfterCurrent", new { on = true });
         w.Drop(); w.Back(); w.Run(5000);

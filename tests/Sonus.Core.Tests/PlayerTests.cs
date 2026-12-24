@@ -72,7 +72,7 @@ public class PlayerTests(ReferenceServer server) : WorldTests(server)
         Assert.Equal(EngineState.Stopped, pc.Engine.State); // silent at once
         Assert.False(goodbye.IsCompleted);
         w.Run(200);
-        Assert.True(goodbye.IsCompletedSuccessfully);
+        Ended(goodbye);
         Assert.Null(w.ActiveDevice); Assert.False(w.Playing); // no grace period: another device can go on at once
         Near(40, w.Sent.Last(m => m["heard"] is not null)["heard"]!["ms"]!.GetValue<double>() / 1000);
         var again = w.Start();
@@ -91,7 +91,7 @@ public class PlayerTests(ReferenceServer server) : WorldTests(server)
         w.Run(100);
         var goodbye = pc.Close();
         w.Run(1000);
-        Assert.True(goodbye.IsCompletedSuccessfully);
+        Ended(goodbye);
     }
 
     // ---------------------------------------------------------------- songs that cannot play (rules T8, T9)
@@ -321,9 +321,9 @@ public class PlayerTests(ReferenceServer server) : WorldTests(server)
         var w = New(); var pc = w.Start();
         pc.Play(List); w.Run(10_000);
         w.Lag = 1500;
-        pc.Do(m => m.Seek(50), 3000); // (the way there and back)
+        pc.Do(m => m.Seek(50), 3000); // (the way there and back; it does not wait for that)
         double at = pc.Engine.Position;
-        Near(50, at);
+        Near(53, at);
         w.Run(20_000);
         Near(at + 20, pc.Engine.Position, 0.3);
     }

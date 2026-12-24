@@ -52,6 +52,8 @@ public sealed class AudioEngine : IDisposable
     // what the tests look at and do
     /// <summary>The songs it loaded, and from where: "one@0".</summary>
     public List<string> Loads { get; } = [];
+    /// <summary>What it was told to do: "load one@0", "play", "pause", "seek 23.4", "stop".</summary>
+    public List<string> Told { get; } = [];
     /// <summary>How long each song sounded, in ms.</summary>
     public Dictionary<string, double> Heard { get; } = [];
     /// <summary>The song of another device that the system's media controls show.</summary>
@@ -83,6 +85,7 @@ public sealed class AudioEngine : IDisposable
     {
         int load = ++_load;
         Loads.Add(FormattableString.Invariant($"{item.Id}@{item.StartAt:0.#}{(autoplay ? "" : " paused")}"));
+        Told.Add("load " + Loads[^1]);
         (Error, ErrorIsNetwork, ErrorIsOutputDevice) = (null, false, false);
         (CurrentId, Duration, Position) = (item.Id, item.DurationHint, item.StartAt);
         (_next, _nextReady, _open, _wanted) = (next, false, false, autoplay);
@@ -115,6 +118,7 @@ public sealed class AudioEngine : IDisposable
 
     public void Play()
     {
+        Told.Add("play");
         if (State is EngineState.Error or EngineState.Stopped) return;
         _wanted = true;
         if (State == EngineState.Paused) Set(EngineState.Loading);
@@ -122,19 +126,21 @@ public sealed class AudioEngine : IDisposable
 
     public void Pause()
     {
+        Told.Add("pause");
         _wanted = false;
         if (State is EngineState.Playing or EngineState.Loading) Set(EngineState.Paused);
     }
 
     public void Stop()
     {
+        Told.Add("stop");
         _load++;
         (CurrentId, Duration, _next, _nextReady, _open, _wanted) = (null, null, null, false, false, false);
         (Error, ErrorIsNetwork, ErrorIsOutputDevice) = (null, false, false);
         Set(EngineState.Stopped);
     }
 
-    public void Seek(double seconds) => Position = Math.Max(0, seconds);
+    public void Seek(double seconds) { Told.Add(FormattableString.Invariant($"seek {seconds:0.#}")); Position = Math.Max(0, seconds); }
     public Task SetOutputAsync(string? deviceId) => Task.CompletedTask;
     public void ShowRemote(EngineItem? item, bool playing, double position) => Remote = item?.Id;
 

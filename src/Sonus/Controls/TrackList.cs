@@ -315,11 +315,10 @@ public sealed class TrackList : UserControl
     private void OnDragged(ListViewBase sender, DragItemsCompletedEventArgs args)
     {
         if (args.DropResult == Windows.ApplicationModel.DataTransfer.DataPackageOperation.None || PlaylistId is null || args.Items.FirstOrDefault() is not TrackRow moved) return;
-        int at = _rows.IndexOf(moved), from = moved.Place;
-        int? before = at + 1 < _rows.Count ? _rows[at + 1].Place : null;
+        if (PlaylistPlaces.Dropped([.. _rows.Select(r => r.Place)], _rows.IndexOf(moved)) is not { } to) return;
         var was = _ids;
         for (int k = 0; k < _rows.Count; k++) (_rows[k].Index, _rows[k].Place) = (k + 1, k);
         _ids = _rows.Select(r => r.Track.Id).ToList();
-        if (at >= 0 && at != from) Reordered?.Invoke(was, from, before);
+        Reordered?.Invoke(was, to.From, to.Before);
     }
 }

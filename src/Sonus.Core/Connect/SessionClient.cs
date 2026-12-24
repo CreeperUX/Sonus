@@ -107,6 +107,9 @@ public static class SessionModes
 public sealed class SessionTransport
 {
     public TimeProvider Time { get; init; } = TimeProvider.System;
+    /// <summary>How long an answer is waited for. After that the connection is gone, whether anybody has noticed or not (the
+    /// computer slept, the network is another one): it is dropped and made anew.</summary>
+    public TimeSpan ReplyTimeout { get; init; } = TimeSpan.FromSeconds(10);
     /// <summary>Opens a WebSocket.</summary>
     public Func<Uri, CancellationToken, Task<WebSocket>> OpenAsync { get; init; } = async (address, stop) =>
     {
@@ -130,7 +133,6 @@ public sealed partial class SessionClient : IAsyncDisposable
 {
     public const int Version = 2;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
-    private static readonly TimeSpan ReplyTimeout = TimeSpan.FromSeconds(10);
 
     private readonly SubsonicClient _client;
     private readonly string _name, _kind, _clientName;
@@ -218,7 +220,7 @@ public sealed partial class SessionClient : IAsyncDisposable
     }
 
     /// <summary>A command (any device): its action and fields, as in connect.md. Answers when the server applied or
-    /// refused it (code "offline" without a connection, "timeout" without an answer).</summary>
+    /// refused it (code "offline" without a connection, "timeout" without an answer: the connection is dropped then).</summary>
     public Task<SessionReply> CommandAsync(string action, object? fields = null) => RequestAsync("command", fields, ("action", action));
 
     /// <summary>A report (the active device only): what really happened to the entry <paramref name="key"/>, and how long
@@ -246,8 +248,10 @@ public sealed partial class SessionClient : IAsyncDisposable
         try
         {
             if (!await SendAsync(ws, message).ConfigureAwait(false)) return new SessionReply(false, Session.Rev, "offline", "未连接到服务器。");
-            var done = await Task.WhenAny(waiter.Task, Task.Delay(ReplyTimeout, _transport.Time, _stop.Token)).ConfigureAwait(false);
-            return done == waiter.Task ? waiter.Task.Result : new SessionReply(false, Session.Rev, "timeout", "服务器没有回应。");
+            var done = await Task.WhenAny(waiter.Task, Task.Delay(_transport.ReplyTimeout, _transport.Time, _stop.Token)).ConfigureAwait(false);
+            if (done == waiter.Task) return waiter.Task.Result;
+            if (!_stop.IsCancellationRequested && _ws == ws) { ReconnectNow(); ws.Abort(); }
+            return new SessionReply(false, Session.Rev, "timeout", "服务器没有回应。");
         }
         catch (OperationCanceledException) { return new SessionReply(false, Session.Rev, "offline", "未连接到服务器。"); }
         finally { _waiting.TryRemove(reference, out _); }
@@ -285,7 +289,8 @@ public sealed partial class SessionClient : IAsyncDisposable
                 if (await SendAsync(ws, hello).ConfigureAwait(false)) await ReceiveAsync(ws, stop, () => wait = TimeSpan.FromSeconds(1)).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
-            catch (Exception ex) when (ex is WebSocketException or HttpRequestException or IOException or JsonException or InvalidOperationException or KeyNotFoundException) { }
+            // (OperationCanceledException: also what reading from an aborted connection throws)
+            catch (Exception ex) when (ex is WebSocketException or HttpRequestException or IOException or JsonException or InvalidOperationException or KeyNotFoundException or OperationCanceledException) { }
             finally
             {
                 _ws = null;
@@ -305,7 +310,7 @@ public sealed partial class SessionClient : IAsyncDisposable
     {
         var buffer = new byte[64 * 1024];
         using var message = new MemoryStream();
-        while (ws.State == WebSocketState.Open)
+        while (ws.State is WebSocketState.Open or WebSocketState.CloseSent) // (after a goodbye: until the server has closed its side)
         {
             var r = await ws.ReceiveAsync(buffer, stop).ConfigureAwait(false);
             if (r.MessageType == WebSocketMessageType.Close) return;

@@ -35,8 +35,10 @@ public class PlayerFuzzTests(ReferenceServer server) : WorldTests(server)
 
     /// <summary>Whatever went before, a loss of the connection by itself changes nothing, and what is done here during it holds
     /// (a pause, play, a seek), whatever the phone queues meanwhile.</summary>
-    [Theory, InlineData(false, false, false), InlineData(true, false, false), InlineData(false, true, false), InlineData(true, true, false), InlineData(false, true, true), InlineData(true, true, true)]
-    public void ALossChangesNothing(bool old, bool acts, bool phoneQueues) => All(40, (seed, story) =>
+    /// <param name="unnoticed">Nobody knows of the loss at first.</param>
+    [Theory, InlineData(false, false, false, false), InlineData(true, false, false, false), InlineData(false, true, false, false), InlineData(true, true, false, false), InlineData(false, true, true, false), InlineData(true, true, true, false)]
+    [InlineData(false, false, false, true), InlineData(true, false, false, true), InlineData(false, true, false, true), InlineData(true, true, false, true), InlineData(false, true, true, true), InlineData(true, true, true, true)]
+    public void ALossChangesNothing(bool old, bool acts, bool phoneQueues, bool unnoticed) => All(40, (seed, story) =>
     {
         const double length = 200;
         var r = new Random(seed);
@@ -70,14 +72,17 @@ public class PlayerFuzzTests(ReferenceServer server) : WorldTests(server)
 
         (string? song, bool plays, long since) = (w.Song, w.Playing, w.Clock.Ms);
         double Now() => position + (plays ? (w.Clock.Ms - since) / 1000.0 : 0);
-        // (with a change meanwhile it has to be back within the server's 10 s: the app tries after 1, 3 and 7 s, then after 15)
-        int away = phoneQueues ? r.Next(300, 6500) : new[] { 300, 2000, 6000, 15_000, 35_000 }[r.Next(5)];
-        w.Drop(); w.Run(200); story.Add($"loss of {away} ms ({(plays ? "plays" : "paused")} {song} at {position:0.0})");
+        int press = r.Next(3);
+        // (with a change meanwhile it has to be back within the server's 10 s: the app tries after 1, 3 and 7 s, then after 15.
+        // After play or pause pressed here it need not)
+        int away = phoneQueues && press == 2 ? r.Next(300, 6500) : new[] { 300, 2000, 6000, 15_000, 35_000 }[r.Next(5)];
+        if (unnoticed) w.Die(); else w.Drop();
+        w.Run(200); story.Add($"loss of {away} ms ({(plays ? "plays" : "paused")} {song} at {position:0.0})");
         if (acts)
         {
             double at = r.NextDouble() * (length - 100);
             position = Now(); since = w.Clock.Ms;
-            switch (r.Next(3))
+            switch (press)
             {
                 case 0: pc.Do(m => m.Pause(), 0); plays = false; story.Add("pause"); break;
                 case 1: pc.Do(m => m.Resume(), 0); plays = true; story.Add("resume"); break;
@@ -85,10 +90,54 @@ public class PlayerFuzzTests(ReferenceServer server) : WorldTests(server)
             }
         }
         if (phoneQueues) { w.PhoneQueues("s4"); story.Add("the phone queues s4"); }
-        w.Run(away); w.Back(); w.Run(Reconnected);
+        w.Run(away); if (unnoticed) w.Drop();
+        w.Back(); w.Run(Reconnected);
         if (w.Song != song || pc.Song != song) return $"another song: {w.Song}, here {pc.Song}";
         if (w.Playing != plays || pc.Music.IsActive != plays) return $"{(w.Playing ? "plays" : "is paused")}, here {pc.State}";
         return Math.Abs(w.Position - Now()) > 2.5 || Math.Abs(pc.Music.Position - Now()) > 2.5 ? $"at {w.Position:0.0}, here {pc.Music.Position:0.0}, not {Now():0.0}" : null;
+    });
+
+    /// <summary>Play and pause pressed on the device that plays: the last of them holds, at once and without a break, however the
+    /// connection is and whatever the phone queues.</summary>
+    [Theory, InlineData(false), InlineData(true)]
+    public void TheLastPressHolds(bool old) => All(100, (seed, story) =>
+    {
+        var r = new Random(seed);
+        var w = New(Six, old: old, seconds: 5000); var pc = w.Start();
+        pc.Play(Six); w.Run(3000);
+        w.Lag = r.Next(5, 400); story.Add($"lag {w.Lag}");
+        bool dead = false;
+        for (int left = r.Next(2, 12); left > 0; left--)
+        {
+            int then = new[] { 0, 10, 50, 200, 600, 2000, 12_000 }[r.Next(7)];
+            double at = r.Next(4000);
+            (string what, Action act) = r.Next(12) switch
+            {
+                < 3 => ("pause", () => pc.Do(m => m.Pause(), 0)),
+                < 6 => ("resume", (Action)(() => pc.Do(m => m.Resume(), 0))),
+                6 => ($"seek {at}", () => pc.Do(m => m.Seek(at), 0)),
+                < 9 => ("the phone queues s4", () => w.PhoneQueues("s4")),
+                9 => ("the connection breaks", () => { w.Drop(); dead = false; }),
+                10 => ("the connection is dead, unnoticed", () => { w.Die(); dead = true; }),
+                _ => ("a connection is possible", w.Back),
+            };
+            story.Add($"{w.Clock.Ms / 1000.0:0.00} {what}, then {then} ms");
+            act(); w.Run(then);
+        }
+        if (!pc.Session!.PlaysHere) return null; // (it has lost its place, and nothing was pressed: it is a command then)
+        bool play = r.Next(2) == 0;
+        int told = pc.Engine.Told.Count, later = r.Next(0, 3000);
+        story.Add($"{w.Clock.Ms / 1000.0:0.00} {(play ? "resume" : "pause")}, the last, then {later} ms");
+        pc.Do(m => { if (play) m.Resume(); else m.Pause(); }, 100);
+        if ((pc.Engine.State is EngineState.Playing or EngineState.Loading) != play) return $"not at once: {pc.Engine.State}";
+        w.Run(later / 2); w.PhoneQueues("s4"); w.Run(later);
+        if (dead) w.Drop();
+        w.Back(); w.Run(Reconnected);
+        story.AddRange(w.Trace.TakeLast(25));
+        if (Agree(w, pc) is { } wrong) return wrong;
+        if (w.Playing != play) return $"the session {(w.Playing ? "plays" : "is paused")}";
+        // (paused, and no longer the device that plays: what it had loaded is let go)
+        return pc.Engine.Told.Skip(told + 1).FirstOrDefault(t => !t.StartsWith("seek", StringComparison.Ordinal) && (play || t != "stop")) is { } other ? $"told to {other}" : null;
     });
 
     /// <summary>Anything in any order; then everything works again, and the app and the server have to agree.</summary>
