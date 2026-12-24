@@ -1156,7 +1156,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       for (const r of over) sess.send(report(r.event, r.key, r.positionMs, s.rev));
       if (over.length) return;
       if (player.state === 'error') { if (trouble?.gone) say('paused'); else if (trouble && !trouble.told) say('failed'); }
-      else if (el().ended && s.playing) say('ended'); // (it was said to a connection that was dead already)
+      else if (el().ended) { if (s.playing) say('ended'); } // (it was said to a connection that was dead already; the songs are over: the place is the start)
       else if (player.state !== 'loading') say(player.state === 'playing' ? 'playing' : 'paused');
     } else applySession(true);
   }

@@ -34,13 +34,15 @@ class Media extends EventTarget {
 /**
  * `songs`: the library; `later`: songs added after the clients read it; `can`: what the server says it can (default: all).
  * → { server, net: { down, sockets, dead }, broken(id) → an error code or 0, hold: no song's data comes, wait: what getSong waits
- *   for, lag: how long a message takes each way, sent, plays, calls, client(), run(ms), drop(), phone() }
+ *   for, lag: how long a message takes each way, sent, plays, calls, client(), run(ms), drop(),
+ *   restart(), phone() }
  */
 export function world({ songs, later = [], connect = true, can } = {}) {
   let now = 1_800_000_000_000;
   const all = [...songs, ...later], w = { net: { down: false, sockets: true }, broken: () => 0, sent: [], plays: [], calls: [], clients: [] };
   const about = id => (all.includes(id) ? { title: id, artist: 'a', album: 'al', albumId: `al-${id}`, durationMs: SECONDS * 1000, folder: '' } : null);
-  const server = w.server = new ConnectSession({ now: () => now, has: id => !!about(id), lookup: about });
+  const start = saved => { server = w.server = new ConnectSession({ now: () => now, has: id => !!about(id), lookup: about, saved }); };
+  let server; start(null);
   const sockets = new Map(), store = new Map();
   let timers = [], ticks = [], audio = [];
   const soon = fn => { if (w.lag) timers.push({ fn, at: now + w.lag }); else setImmediate(fn); };
@@ -136,6 +138,8 @@ export function world({ songs, later = [], connect = true, can } = {}) {
     },
     /** The WebSockets break (and none can be made while net.sockets is false). */
     drop() { w.net.sockets = false; for (const [id, s] of [...sockets]) { sockets.delete(id); deliver(server.drop(id)); s.gone(1006); } },
+    /** The server stops, what it stores is kept, and another one starts (it can be reached when net.sockets is true again). */
+    restart() { const saved = JSON.parse(JSON.stringify(server.save())); w.net.sockets = false; for (const [id, s] of [...sockets]) { sockets.delete(id); s.gone(1001); } start(saved); },
     /** Another device of the user: → send(command). */
     phone() {
       const id = 'a-phone-of-the-user';
