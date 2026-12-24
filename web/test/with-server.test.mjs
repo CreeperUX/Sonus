@@ -183,10 +183,12 @@ for (const what of ['next', 'an album']) for (const how of ['paused', 'stopped h
 });
 
 scene('next, then play, both done unheard, and the server started again: the next song plays, also after longer than 3 s', { songs: LIST }, async w => {
-  const c = await w.client(); w.step = 50;
+  const c = await w.client(); w.step = 10;
   await c.play(LIST); await w.run(5000); w.lag = 40;
-  w.net.deaf = true; c.api.next().catch(() => {}); await w.run(50); c.api.resume().catch(() => {}); await w.run(300);
-  w.restart(); w.net.deaf = false; await w.run(4500); w.net.sockets = true; await w.run(20_000);
+  w.drop(); await w.run(300); c.api.next().catch(() => {}); await w.run(50); c.api.resume().catch(() => {}); w.net.sockets = true;
+  for (let i = 0; i < 100 && !(w.server.current.trackId === 'two' && w.server.playing); i++) await w.run(10); // (both are done; the answers are on their way)
+  assert.equal(c.api.player().trackId, 'one');
+  w.restart(); await w.run(4500); w.net.sockets = true; await w.run(20_000);
   assert.deepEqual([w.server.current.trackId, w.server.playing, c.api.player().trackId, c.element.paused], ['two', true, 'two', false]);
 });
 
