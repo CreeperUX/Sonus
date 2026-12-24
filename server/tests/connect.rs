@@ -935,6 +935,29 @@ async fn albums_and_folders_are_arranged_from_the_library() {
     assert_eq!((&order[0], &order[1], &queue["pointer"]), (&json!("s3"), &json!("s4"), &json!(1)), "the song's folder first");
 }
 
+/// An upgrade of the server stops no music: the device that played on is the active one again, at the place it says.
+#[tokio::test]
+async fn a_device_that_plays_on_is_the_active_one_again_after_a_restart() {
+    let (dir, file) = make_database();
+    let world = world_on(&dir, &file, Options::default()).await;
+    let (mut pc, _) = world.device(&alice(), PC, "PC").await;
+    let session = pc.command("playContext", play(&["s1", "s2", "s3"], "s2")).await;
+    within("the server stopping", world.connect.stop()).await;
+    assert_eq!(pc.closed().await, Some(close::GOING_AWAY));
+    drop(world);
+
+    let world = world_on(&dir, &file, Options::default()).await;
+    let (mut phone, welcome) = world.device(&alice(), PHONE, "Phone").await;
+    assert_eq!((&welcome["session"]["activeDevice"], &welcome["session"]["playing"]), (&Value::Null, &json!(false)));
+    let hello = json!({ "type": "hello", "deviceId": PC, "name": "PC", "kind": "desktop", "canPlay": true, "client": "t",
+        "resume": { "rev": session["rev"], "playing": true, "positionMs": 12_000, "key": session["current"]["key"] } });
+    let (_pc, welcome) = world.device_with(&alice(), hello).await;
+    let now = &welcome["session"];
+    assert_eq!((&now["activeDevice"], &now["playing"], &now["positionMs"]), (&json!(PC), &json!(true), &json!(12_000)));
+    assert_eq!(now["play"], session["play"], "the same time it plays: counted once");
+    assert_eq!(phone.session(&now["rev"]).await["activeDevice"], PC, "the others are told");
+}
+
 #[tokio::test]
 async fn the_session_is_kept_in_the_database_and_is_back_after_a_restart() {
     let (dir, file) = make_database();

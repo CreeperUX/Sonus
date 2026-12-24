@@ -162,6 +162,8 @@ struct Grace {
     device: String,
     until: i64,
     dropped_at: i64,
+    /// Somebody paused the session since.
+    paused: bool,
 }
 
 /// The grace period ran out and stopped the session.
@@ -215,6 +217,7 @@ struct Before {
     now: Option<Now>,
     context: Option<Context>,
     grace: Option<Grace>,
+    cut_off: Option<String>,
     failures: u32,
     play: Play,
     earlier: Vec<Play>,
@@ -238,6 +241,9 @@ pub struct ConnectSession {
     cmd_rev: u64,
     grace: Option<Grace>,
     grace_stop: Option<GraceStop>,
+    /// The active device the session lost (its grace ran out, or the server stopped), while no other has taken over and
+    /// nobody has paused it: what it still plays goes on.
+    cut_off: Option<String>,
     /// Songs in a row that failed.
     failures: u32,
     play: Play,
@@ -400,6 +406,7 @@ impl ConnectSession {
             cmd_rev: 0,
             grace: None,
             grace_stop: None,
+            cut_off: None,
             failures: 0,
             play: Play::default(),
             earlier: Vec::new(),
@@ -584,8 +591,14 @@ impl ConnectSession {
                 let same_rev = stopped.is_some_and(|before| num(resume.get("rev")) == Some(before as f64));
                 // (it says which entry, too: it may have gone on by itself)
                 let same_key = resume.get("key").is_none_or(|key| key.is_null() || key.as_str() == s.queue.current_key.as_deref());
-                if s.active_device.is_none() && can_play && same_rev && same_key && s.has_current() {
-                    // it kept playing through a short network loss, and nothing changed since: the active device again
+                // it kept playing through a short network loss, and nothing changed since
+                let unchanged = same_rev && same_key;
+                // or it still plays the session's song, whatever was queued since, and no other device took over
+                let goes_on = s.cut_off.as_deref() == Some(id.as_str())
+                    && truthy(resume.get("playing"))
+                    && text(resume.get("key")).is_some_and(|key| Some(key) == s.queue.current_key.as_deref());
+                if s.active_device.is_none() && can_play && s.has_current() && (unchanged || goes_on) {
+                    // the active device again
                     s.activate(&id);
                     s.playing = truthy(resume.get("playing"));
                     if let Some(p) = num(resume.get("positionMs")) {
@@ -633,7 +646,7 @@ impl ConnectSession {
         device.online = false;
         if self.active_device.as_deref() == Some(id) {
             // listed until the grace ends
-            self.grace = Some(Grace { device: id.to_string(), until: t.saturating_add(self.grace_ms), dropped_at: t });
+            self.grace = Some(Grace { device: id.to_string(), until: t.saturating_add(self.grace_ms), dropped_at: t, paused: false });
             return Vec::new();
         }
         self.forget(id);
@@ -662,6 +675,7 @@ impl ConnectSession {
             }
             Ok(Applied { devices: true, ..Applied::default() })
         });
+        self.cut_off = (!grace.paused).then(|| grace.device.clone());
         self.grace_stop = Some(GraceStop { device: grace.device, rev_before, rev_after: self.rev });
         out
     }
@@ -821,6 +835,9 @@ impl ConnectSession {
         self.position_ms = self.position_at(t);
         self.at = t;
         self.playing = on && self.active_device.is_some();
+        if let Some(grace) = &mut self.grace {
+            grace.paused = !self.playing;
+        }
     }
 
     /// The queue moved to another song (or the same one again): from its start.
@@ -1194,6 +1211,7 @@ impl ConnectSession {
             now: self.now.clone(),
             context: self.context.clone(),
             grace: self.grace.clone(),
+            cut_off: self.cut_off.clone(),
             failures: self.failures,
             play: self.play.clone(),
             earlier: self.earlier.clone(),
@@ -1211,6 +1229,7 @@ impl ConnectSession {
         self.now = before.now;
         self.context = before.context;
         self.grace = before.grace;
+        self.cut_off = before.cut_off;
         self.failures = before.failures;
         self.play = before.play;
         self.earlier = before.earlier;
@@ -1221,6 +1240,7 @@ impl ConnectSession {
         let name = self.device(id).map(|d| d.name.clone()).unwrap_or_else(|| id.to_string());
         self.last_device = Some(Named { id: id.to_string(), name });
         self.grace = None;
+        self.cut_off = None;
     }
 
     /// A new current song: what the server knows of it, until the active device reports `loaded`.
@@ -1240,11 +1260,16 @@ impl ConnectSession {
 
     /// What the server stores (rule 6): restored with no active device, paused where it was at `now`.
     pub fn save(&self, now: i64) -> Value {
+        let cut_off = match &self.active_device {
+            Some(active) => Some(active).filter(|_| self.grace.as_ref().is_none_or(|g| !g.paused)),
+            None => self.cut_off.as_ref(),
+        };
         json!({
             "version": 2,
             "rev": self.rev,
             "queueRev": self.queue_rev,
             "lastDevice": self.last_device.as_ref().map(Named::to_json),
+            "cutOff": cut_off,
             "positionMs": self.position_at(now),
             "durationMs": self.duration_ms,
             "now": self.now.as_ref().map(Now::to_json),
@@ -1268,6 +1293,7 @@ impl ConnectSession {
             Value::Null => None,
             device => Some(Named { id: device.get("id")?.as_str()?.to_string(), name: device.get("name")?.as_str()?.to_string() }),
         };
+        s.cut_off = text(saved.get("cutOff")).map(str::to_string); // (none: stored by a server from before it was kept)
         s.position_ms = saved.get("positionMs")?.as_i64()?.max(0);
         s.at = now;
         s.duration_ms = saved.get("durationMs")?.as_i64()?.max(0);

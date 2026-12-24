@@ -195,6 +195,40 @@ scene('a song that ended on a connection that was dead already: the next one pla
   assert.deepEqual([c.api.player().trackId, c.api.player().state, w.server.playing], ['two', 'playing', true]);
 });
 
+scene('the server restarts while a song plays: the music goes on, without a gap', { songs: LIST }, async w => {
+  const c = await w.client();
+  await c.play(LIST); await w.run(20_000);
+  const place = c.element.currentTime; let stops = 0;
+  const pause = c.element.pause; c.element.pause = function () { stops++; return pause.call(this); };
+  w.restart(); await w.run(6000);
+  assert.deepEqual([w.server.activeDevice, w.server.playing, c.element.paused], [null, false, false]);
+  w.net.sockets = true; await w.run(10_000);
+  near(c.element.currentTime, place + 16, 'the place'); assert.equal(stops, 0);
+  assert.deepEqual([c.api.player().trackId, c.api.player().state, w.server.playing, c.api.devices().find(d => d.self).active], ['one', 'playing', true, true]);
+  await w.run(80_000);
+  assert.deepEqual([c.api.player().trackId, w.server.current.trackId, w.plays], ['two', 'two', ['one']]); // counted once
+});
+
+scene('a long loss while the phone queues a song: the music goes on, and the queued song is next', { songs: LIST }, async w => {
+  const c = await w.client();
+  await c.play(LIST); await w.run(10_000);
+  w.drop(); await w.run(15_000);
+  const phone = w.phone(); await phone({ action: 'add', ids: ['three'] });
+  w.net.sockets = true; await w.run(20_000); // (it tries again after 31 s)
+  assert.deepEqual([c.api.player().trackId, c.api.player().state, w.server.playing], ['one', 'playing', true]); near(c.element.currentTime, 45, 'the place');
+  await w.run(60_000);
+  assert.equal(c.api.player().trackId, 'three');
+});
+
+scene('a long loss while the phone plays: this browser is silent when it is back', { songs: LIST }, async w => {
+  const c = await w.client();
+  await c.play(LIST); await w.run(10_000);
+  w.drop(); await w.run(15_000);
+  const phone = w.phone(); await phone({ action: 'play' });
+  w.net.sockets = true; await w.run(20_000);
+  assert.ok(c.audio.every(a => !a.src || a.paused)); assert.deepEqual([w.server.playing, w.server.activeDevice], [true, 'a-phone-of-the-user']);
+});
+
 scene('paused here during a loss while the phone queues a song: it stays paused', { songs: LIST }, async w => {
   const c = await w.client(), phone = w.phone();
   await c.play(LIST); await w.run(10_000);

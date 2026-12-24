@@ -363,6 +363,36 @@ const CASES = [
     [52_000, PC, s => hello(PC, '书房电脑', { resume: { rev: s.rev - 2, playing: true, positionMs: 41_000 } })],
     [53_000, PC, report('position', { positionMs: 42_000 })],
   ] },
+  { name: 'music goes on: a device that still plays the session\'s song is the active one again whatever was queued meanwhile, but not once somebody paused it or another device took over', random: [], steps: [
+    [0, PC, hello(PC, '书房电脑')],
+    [10, PHONE, hello(PHONE, '手机')],
+    [1000, PC, cmd('playContext', { context: album, ids: all.slice(0, 8), startId: 't2' })],
+    [4000, PC, { drop: PC }],
+    [14_000, PHONE, { tick: true }],
+    [15_000, PHONE, cmd('add', { ids: ['t5'], next: false })],
+    [16_000, PHONE, cmd('mode', { mode: 'repeatAll' })],
+    [20_000, PC, s => hello(PC, '书房电脑', { resume: { rev: s.rev - 3, playing: true, positionMs: 19_000, key: s.current.key } })],
+    [21_000, PC, report('position', { positionMs: 20_000 })],
+    // paused from the phone during the grace period: that holds
+    [30_000, PC, { drop: PC }],
+    [32_000, PHONE, cmd('pause')],
+    [40_000, PHONE, { tick: true }],
+    [41_000, PC, s => hello(PC, '书房电脑', { resume: { rev: s.rev - 2, playing: true, positionMs: 40_000, key: s.current.key } })],
+    [42_000, PC, cmd('play')],
+    // it says it is paused: nothing goes on
+    [50_000, PC, { drop: PC }],
+    [60_000, PHONE, { tick: true }],
+    [61_000, PHONE, cmd('add', { ids: ['t6'], next: false })],
+    [62_000, PC, s => hello(PC, '书房电脑', { resume: { rev: s.rev - 2, playing: false, positionMs: 50_000, key: s.current.key } })],
+    [63_000, PC, { drop: PC }],
+    // another song by now
+    [64_000, PC, s => hello(PC, '书房电脑', { resume: { rev: s.rev - 2, playing: true, positionMs: 50_000, key: 'c9:t9' } })],
+    [65_000, PC, { drop: PC }],
+    // the phone played it meanwhile, and left
+    [66_000, PHONE, cmd('play')],
+    [70_000, PHONE, { leave: PHONE }],
+    [71_000, PC, s => hello(PC, '书房电脑', { resume: { rev: s.rev - 3, playing: true, positionMs: 60_000, key: s.current.key } })],
+  ] },
   { name: 'a device that leaves with a goodbye has no grace period: the session stops at once, and another can play it', random: [], steps: [
     [0, PC, hello(PC, '书房电脑')],
     [10, PHONE, hello(PHONE, '手机')],

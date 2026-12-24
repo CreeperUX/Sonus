@@ -353,8 +353,15 @@ where it was when the connection dropped, or where a command put it since (rule 
 + 1), so a `resume` is taken when the session has not changed since the stop and `resume.rev` is the rev from before
 it: the device is made active again, `playing` and `positionMs` as it says (it never stopped playing: a short network
 loss). A device that went on to `next`
-by itself meanwhile gives the `key` of the entry the session still has, with the position at its end. In every other case it stops
-and shows the session as it now is.
+by itself meanwhile gives the `key` of the entry the session still has, with the position at its end.
+
+**The music goes on.** What sounds does not stop because the server was away. A `resume` with `playing: true` and the `key` of the
+session's current entry is also taken when the session did change since, as long as it is still that device's: no other device has
+been the active one since, and nobody paused it during the grace period. So the music goes on when somebody queued a song or
+changed the order meanwhile, when play was pressed on the device while it was away, and **after a restart of the server** (the
+session it stores names the device it was playing on). In every other case the `resume` is not taken: the device stops and shows
+the session as it now is. When play was pressed on it while it was away, it then sends `play` itself, if no other device is
+active; the same goes for a device that had said goodbye (before the system put it to sleep, say).
 
 **Gone on while the connection was down.** A device that is still active when it is back (in time, or by `resume`), and has finished
 the song the session is at, does not load that one again: it reports `ended` for it, waits for the `session` that answers, and if
