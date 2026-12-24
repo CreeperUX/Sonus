@@ -79,7 +79,11 @@ import Foundation
     /// The session has an entry of its own for what plays already.
     func rename(_ key: String) { self.key = key; output.rename(key) }
 
-    func setPlaying(_ play: Bool) { desiredPlaying = play; if output.key != nil { output.setPlaying(play) } }
+    func setPlaying(_ play: Bool) {
+        desiredPlaying = play
+        // (Also when this song is over and the next one sounds already.)
+        if output.key != nil || output.hasNext || !play { output.setPlaying(play) }
+    }
     func seek(_ position: Double) {
         desiredPosition = max(0, position)
         guard let plan, output.key != nil else { return }

@@ -44,9 +44,9 @@ import Testing
     #expect(try isOwn(60_900, at: 6600, now: 4.4))
     #expect(try !isOwn(60_900, at: 9000, now: 5)) // the same place, said by somebody else
     own.say(0, now: 5)
-    #expect(try !isOwn(0, at: 20_000, now: 16)) // it was refused, and this is another's
-    own.say(5_000, now: 20); own.forget() // said on a connection that was dead
-    #expect(try !isOwn(5_000, at: 30_000, now: 21)) // and somebody moved the song to that very place
+    #expect(try !isOwn(0, at: 20_000, now: 36)) // it was refused, and this is another's
+    own.say(5_000, now: 40); own.forget() // said on a connection that was dead
+    #expect(try !isOwn(5_000, at: 30_000, now: 41)) // and somebody moved the song to that very place
 
     let state = try session(ms: 60_250, at: 6000), player = SessionFollow.Player(key: "q1", phase: .playing, position: 60.5)
     #expect(SessionFollow.step(state, deviceID: "a", player: player, want: 64.25, own: true) == .adjust(seek: nil, play: true))

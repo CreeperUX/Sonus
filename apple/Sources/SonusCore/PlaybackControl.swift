@@ -5,23 +5,18 @@ import Foundation
 extension MusicStore {
     // MARK: Commands of the session
 
-    /// The answer decides (rule M3): returns when the server did it. Waits a moment for the connection; `args` is worked out
-    /// after that, when it is known what the server can do.
-    private func ask(_ action: String, _ args: () -> [String: Any] = { [:] }) async throws {
-        guard let link else { return }
-        if !link.isAvailable, await !link.ready() { throw ConnectFailure.offline }
-        let fields = args()
+    /// The answer decides (rule M3): returns when the server did it. `args` is worked out when it is sent, when it is known what
+    /// the server can do.
+    private func ask(_ action: String, _ args: @escaping () -> [String: Any]) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            link.request(action, fields) { failure in
+            command(action, with: args) { failure in
                 if let failure { continuation.resume(throwing: failure) } else { continuation.resume() }
             }
         }
     }
     /// The same, from a button: what went wrong is said, `done` follows what the server did.
     private func command(_ action: String, with args: @escaping () -> [String: Any] = { [:] }, done: @escaping () -> Void = {}) {
-        Task {
-            do { try await ask(action, args); done() } catch { notices.say(error) }
-        }
+        command(action, with: args) { [self] (failure: ConnectFailure?) in if let failure { notices.say(failure) } else { done() } }
     }
 
     // MARK: Playing a list
@@ -172,7 +167,7 @@ extension MusicStore {
         for _ in 0..<3 {
             guard move.snapshot == queueEntries, let rev = state?.revision, rev > sent else { break }
             sent = rev
-            do { try await ask("move") { move.arguments.merging(["rev": rev]) { _, new in new } }; return true }
+            do { try await ask("move", { move.arguments.merging(["rev": rev]) { _, new in new } }); return true }
             catch let failure as ConnectFailure where failure.code == "stale" { continue }
             catch { notices.say(error); return false }
         }
@@ -222,9 +217,10 @@ extension MusicStore {
     public func toggle() { if playing { pause() } else { resume() } }
 
     public func pause() {
-        guard current != nil else { return }
-        if link != nil && !isOnItsOwn { command("pause"); return }
-        playing = false; streams.setPlaying(false); save()
+        // (Another window is this device by now, and nothing plays here: no reason to take that back.)
+        guard current != nil, link?.isReplaced != true || streams.key != nil else { return }
+        let here: () -> Void = { [self] in playing = false; streams.setPlaying(false); save() }
+        if link != nil { press(.pause, byItself: here, done: sayFailure) } else { here() }
     }
 
     /// Goes on, tries the song that stands here again, or starts something when nothing is there: the songs queued by hand,
@@ -232,23 +228,30 @@ extension MusicStore {
     public func resume() {
         if current == nil && !queueEntries.contains(where: \.manual) { playSomething(); return }
         failures = 0
-        // (On its own with a song that is over and nothing loaded ahead, there is nothing here that could go on.)
-        if link != nil && (!isOnItsOwn || ended != nil) {
-            Task {
-                do {
-                    try await ask("play")
-                    // The session that answered has a song that stood here tried again (follow). One that played all the while
-                    // had nothing new to say.
-                    if trouble != nil, state?.activeDevice == deviceID, state?.playing == true { retryHere() }
-                } catch { notices.say(error) }
-            }
+        if link != nil {
+            let press = presses.plays + 1
+            self.press(.play, byItself: { [self] in playHere() }, done: { [self] failure in
+                sayFailure(failure)
+                // The session that answered has a song that stood here tried again (follow). One that played all the while had
+                // nothing new to say. (Not when it has stopped, or was paused, since.)
+                if failure == nil, trouble != nil, presses.plays == press, state?.activeDevice == deviceID, state?.playing == true { retryHere() }
+            })
             return
         }
         if trouble != nil { retryHere(); return }
-        if link != nil { playing = true; streams.setPlaying(true); return }
         if current == nil { if queue.next() != nil { localLoad() }; return }
         if streams.key == nil { localLoad(at: position) } else { playing = true; streams.setPlaying(true); save() }
     }
+    /// Without the server. A song that is over, with none after it here, begins once more.
+    private func playHere() {
+        if ended != nil, streams.following == nil { beginAgain(at: 0, play: true) }
+        else if trouble != nil { retryHere() }
+        else {
+            playing = true; streams.setPlaying(true)
+            if !connected { goOnAlone() } // (with the next song, when this one is over)
+        }
+    }
+    private func sayFailure(_ failure: ConnectFailure?) { if let failure { notices.say(failure) } }
     private func playSomething() {
         let liked = likedSongs()
         if !liked.isEmpty { play(liked, from: .liked) } else { play(songs, from: .library) }
@@ -267,11 +270,11 @@ extension MusicStore {
     public func seek(_ seconds: Double) {
         guard seconds.isFinite, current != nil else { return }
         let p = max(0, duration > 0 ? min(duration, seconds) : seconds)
-        if link != nil && !isOnItsOwn {
-            if let ms = ConnectMessage.milliseconds(p) { command("seek", with: { ["positionMs": ms] }) }
-            return
+        let here: () -> Void = { [self] in
+            if link != nil, ended != nil, streams.following == nil { beginAgain(at: p, play: playing) } else { move(to: p) }
+            save()
         }
-        move(to: p); save()
+        if link != nil { press(.place, at: p, byItself: here, done: sayFailure) } else { here() }
     }
 
     // MARK: Devices
