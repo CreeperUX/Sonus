@@ -102,10 +102,10 @@ struct ConnectVectorsTests {
                 guard let to = text(reply["to"]), let answer = reply["msg"] as? Fields else { continue }
                 let change = try clients[to]?.receive(answer), ref = text(answer["ref"])
                 switch text(answer["type"]) {
-                case "ack": #expect(change == .answer(ref: ref ?? "", nil), place)
+                case "ack": #expect(change == .answer(ref: ref ?? "", ConnectAnswer(revision: answer["rev"] as? Int)), place)
                 case "error":
                     let failure = ConnectFailure(code: text(answer["code"]) ?? "", message: text(answer["message"]) ?? "")
-                    let wanted: ConnectModel.Change = ref.map { ConnectModel.Change.answer(ref: $0, failure) } ?? .failure(failure)
+                    let wanted: ConnectModel.Change = ref.map { ConnectModel.Change.answer(ref: $0, ConnectAnswer(failure: failure)) } ?? .failure(failure)
                     #expect(change == wanted, place)
                     #expect(failure.isQuiet == ["stale", "notActive"].contains(failure.code), place)
                 case "deviceCommand": #expect(change == .volume(answer["volume"] as? Double, muted: answer["muted"] as? Bool), place)

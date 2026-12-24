@@ -7,7 +7,8 @@ struct OwnPosition {
     /// somebody had just moved the song, never comes back.)
     private var said: [(ms: Int, time: TimeInterval)] = []
     private var taken: (ms: Int, at: Double)?
-    private static let patience: TimeInterval = 10
+    /// No answer takes longer: the connection is given up before (ConnectLink).
+    private static let patience: TimeInterval = 30
 
     mutating func say(_ ms: Int, now: TimeInterval) { said.append((ms: ms, time: now)) }
     /// What is not answered by now never will be: the connection was another one, or the song.

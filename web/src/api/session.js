@@ -94,9 +94,11 @@ export function openSession(o) {
       try { ws.send(JSON.stringify({ ...message, ref })); } catch { waiting.delete(ref); clearTimeout(t); resolve({ ok: false, code: 'offline', message: '未连接到服务器。' }); }
     });
   }
-  /** Sends without waiting (reports, the device's volume). */
-  function send(message) {
+  /** Sends without waiting (reports, the device's volume). `wanted`: an answer has to come all the same (what plays next is
+   *  in it), or the connection is dead. */
+  function send(message, wanted = false) {
     if (!connected || ws?.readyState !== WebSocket.OPEN) return false;
+    if (wanted) { request(message); return true; }
     try { ws.send(JSON.stringify(message)); return true; } catch { return false; }
   }
 
