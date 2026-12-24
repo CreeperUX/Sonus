@@ -562,30 +562,29 @@ class SessionPlaybackTest {
 
     @Test
     fun playAndPausePressedQuicklyEndAsTheLastOne() = desk { d ->
-        d.farAway(0.5)
+        d.farAway(1.0)
         d.playAlbum()
         d.untilPlaying(d.album.trackIds[0])
         d.run(15)
-        val sound = d.sound()
         d.playback.pause()
-        d.run(3)
-        d.playback.resume()
+        d.run(4)
+        d.playback.resume() // (the session that plays again is there after two seconds)
         d.run(1)
         d.playback.pause()
+        val sound = d.sound()
         d.run(12)
-        assertThat(sound.last()).isFalse()
-        assertThat(sound.count { it }).isAtMost(1) // the one that was asked for, if it came to it
+        assertThat(sound).doesNotContain(true)
         assertThat(d.status).isEqualTo(PlayerStatus.Paused)
         assertThat(d.session.playing).isFalse()
         d.playback.resume()
         d.untilPlaying(d.album.trackIds[0])
         d.run(5)
-        val then = d.sound()
         d.playback.pause()
         d.playback.resume()
+        assertThat(d.sounds).isTrue() // taken back at once
+        val then = d.sound()
         d.run(12)
-        assertThat(then).isIn(listOf(emptyList(), listOf(false, true))) // taken back at once: nothing stops again
-        assertThat(d.sounds).isTrue()
+        assertThat(then).isEmpty()
         assertThat(d.session.playing).isTrue()
     }
 
@@ -595,6 +594,7 @@ class SessionPlaybackTest {
         d.untilPlaying(d.album.trackIds[0])
         d.run(15)
         d.deadLine(heardThere = true)
+        d.slow("stream", 3_000 / PlayerDesk.SPEED.toInt()) // (it does not play there before the connection is gone)
         d.playback.seek(80.0)
         d.run(1)
         d.cutConnect()
@@ -702,7 +702,7 @@ class SessionPlaybackTest {
     @Test
     fun headphonesPulledOutStayPausedThoughAnotherDevicesChangeWasOnItsWay() = desk { d ->
         d.other()
-        d.farAway(1.0)
+        d.farAway(2.0)
         d.playAlbum()
         d.untilPlaying(d.album.trackIds[0])
         d.run(15)
