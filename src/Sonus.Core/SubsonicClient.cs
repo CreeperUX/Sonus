@@ -410,6 +410,14 @@ public sealed class SubsonicClient
         return result.ToList();
     }
 
+    /// <summary>A playlist's songs as the server has them now.</summary>
+    public async Task<List<string>> PlaylistSongsAsync(string id, Func<JsonElement, string> remember, CancellationToken cancel = default)
+    {
+        var p = Obj(await CallAsync("getPlaylist", P(("id", id)), cancel: cancel).ConfigureAwait(false), "playlist");
+        if (p.ValueKind != JsonValueKind.Object) throw new JsonException("no playlist in the answer"); // (not an empty one: it may be written back)
+        return Array(p, "entry").Select(remember).ToList();
+    }
+
     /// <summary>A new playlist; its id (an older server answers without the playlist: null).</summary>
     public async Task<string?> CreatePlaylistAsync(string name, IReadOnlyList<string> songIds, CancellationToken cancel = default) =>
         Str(Obj(await CallAsync("createPlaylist", P(("name", name), ("songId", songIds)), post: true, cancel: cancel).ConfigureAwait(false), "playlist"), "id");

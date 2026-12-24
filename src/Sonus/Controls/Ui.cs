@@ -257,6 +257,8 @@ public static class Ui
     {
         bool bar = false; // the scroll bar is held
         scroller.AddHandler(UIElement.PointerWheelChangedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) => scrolled()), true);
+        // touch, a pen or a touchpad moves the content itself. ChangeView does not raise this, animated or not (WinUI's own
+        // ScrollViewerIntegrationTests::ValidateDMStartedAndCompletedEvents holds it to that), nor do the wheel and the keys.
         scroller.DirectManipulationStarted += (_, _) => scrolled();
         scroller.AddHandler(UIElement.KeyDownEvent, new Microsoft.UI.Xaml.Input.KeyEventHandler((_, e) =>
         {

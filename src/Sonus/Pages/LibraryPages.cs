@@ -181,9 +181,9 @@ public sealed class PlaylistPage : View
         body.Children.Add(Hero.Actions(music, "playlist", p.Id, p.Name, more, sync => On(() => music.PlayerChanged += sync, () => music.PlayerChanged -= sync)));
         var empty = Ui.Column(6, Ui.Text("这个歌单还是空的", "SectionTitleStyle"), Ui.Text("在任意歌曲的“更多选项”里选择“加入歌单”。", "MutedOnPageStyle"));
         var list = new TrackList(music, shell, "playlist", p.Id, ids, covers: true, reorderable: p.IsEditable, label: $"{p.Name} 的歌曲") { PlaylistId = p.Kind is PlaylistKind.User or PlaylistKind.Liked ? p.Id : null };
-        list.Reordered += (from, before) => _ = shell.Run(async () =>
+        list.Reordered += (shown, from, before) => _ = shell.Run(async () =>
         {
-            try { await music.MoveInPlaylistAsync(p.Id, from, before); }
+            try { await music.MoveInPlaylistAsync(p.Id, from, before, shown); }
             catch { if (music.Playlist(id) is { } was) list.SetIds(was.Entries); throw; } // refused: as it was
         });
         empty.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;

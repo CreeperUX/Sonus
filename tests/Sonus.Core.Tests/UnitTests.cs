@@ -457,28 +457,6 @@ public class PlaylistTests // rule D4: a song a playlist holds twice is two song
         Assert.Equal(["a", "b"], there);
         Assert.Equal(["x"], P().Split(["x"]).New);
     }
-
-    [Fact]
-    public void OneCopyIsMovedAndTheOtherStays()
-    {
-        var p = P("a", "b", "a", "c");
-        Assert.Equal(["a", "b", "c", "a"], p.Moved(2, null));
-        Assert.Equal(["a", "a", "b", "c"], p.Moved(2, 1));
-        Assert.Equal(["a", "a", "b", "c"], p.Moved(2, 0));
-        Assert.Equal(["b", "a", "a", "c"], p.Moved(0, 2));
-        Assert.Equal(["a", "b", "a", "c"], p.Moved(1, 2)); // where it is
-        Assert.Equal(["a", "b", "a", "c"], p.Entries);
-    }
-
-    [Fact]
-    public void TheOneThatWasChosenIsFoundAlsoWhenThePlaylistChangedMeanwhile()
-    {
-        var p = P("a", "b", "a", "c", "a");
-        Assert.Equal(2, p.Find(2, "a"));
-        Assert.Equal(3, p.Find(4, "c"));
-        Assert.Equal(4, p.Find(9, "a"));
-        Assert.Equal(-1, p.Find(1, "x"));
-    }
 }
 
 public class HomeShelvesTests

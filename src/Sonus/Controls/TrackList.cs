@@ -80,9 +80,9 @@ public sealed class TrackList : UserControl
     public string ContextId { get; }
     /// <summary>The playlist the rows belong to (its menu offers "remove from playlist").</summary>
     public string? PlaylistId { get; init; }
-    /// <summary>A song was dragged: from its place in the list it was made from, to before the song at the second place (null:
-    /// to the end).</summary>
-    public event Action<int, int?>? Reordered;
+    /// <summary>A song was dragged: the songs as they were shown, its place among them, and the place of the song it is before
+    /// now (null: at the end).</summary>
+    public event Action<IReadOnlyList<string>, int, int?>? Reordered;
 
     private const string RowTemplate = """
         <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
@@ -306,7 +306,7 @@ public sealed class TrackList : UserControl
     private void ShowMenu(TrackRow r, FrameworkElement anchor, Windows.Foundation.Point? at)
     {
         var flyout = new MenuFlyout();
-        Menus.Song(flyout.Items, _music, _shell, r.Track, PlaylistId, r.Place);
+        Menus.Song(flyout.Items, _music, _shell, r.Track, PlaylistId, r.Place, _ids);
         flyout.ShouldConstrainToRootBounds = Testing.E2EChannel.Enabled || flyout.ShouldConstrainToRootBounds;
         if (at is { } p) flyout.ShowAt(anchor, new Microsoft.UI.Xaml.Controls.Primitives.FlyoutShowOptions { Position = p });
         else flyout.ShowAt(anchor);
@@ -317,8 +317,9 @@ public sealed class TrackList : UserControl
         if (args.DropResult == Windows.ApplicationModel.DataTransfer.DataPackageOperation.None || PlaylistId is null || args.Items.FirstOrDefault() is not TrackRow moved) return;
         int at = _rows.IndexOf(moved), from = moved.Place;
         int? before = at + 1 < _rows.Count ? _rows[at + 1].Place : null;
+        var was = _ids;
         for (int k = 0; k < _rows.Count; k++) (_rows[k].Index, _rows[k].Place) = (k + 1, k);
         _ids = _rows.Select(r => r.Track.Id).ToList();
-        if (at >= 0 && at != from) Reordered?.Invoke(from, before);
+        if (at >= 0 && at != from) Reordered?.Invoke(was, from, before);
     }
 }

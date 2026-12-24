@@ -68,9 +68,22 @@ public sealed class NowPlayingPane : UserControl
             double by = y < edge ? y - edge : y > _queueScroll.ViewportHeight - edge ? y - (_queueScroll.ViewportHeight - edge) : 0;
             if (by != 0) _queueScroll.ChangeView(null, _queueScroll.VerticalOffset + by / 2, null, disableAnimation: true);
         }), true);
+        // a song may be let go anywhere in the list, in the gap between two rows too
+        _queueRows.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent); // (else the gaps are not there for the pointer)
+        _queueRows.AllowDrop = true;
+        _queueRows.DragOver += (_, e) => Mark(QueueRow.Accept(e) ? Beside(e) : null);
+        _queueRows.DragLeave += (_, _) => Mark(null);
+        _queueRows.Drop += (_, e) =>
+        {
+            var to = QueueRow.Accept(e) ? Beside(e) : null;
+            Mark(null);
+            if (to is var (over, after) && _dragged?.Entry is { } moved) Move(QueueMoves.To(_music.Queue.Entries, moved.Id, over.Entry!.Id, after));
+            _dragged = null;
+        };
         AutomationProperties.SetName(_queueRows, "播放队列");
         music.PlayerChanged += () => { if (_mode == "now" && music.Queue.Current != _shownTrack) RenderNow(); else if (_mode == "queue") RenderQueue(); UpdateHeading(); };
         music.QueueChanged += () => { if (_mode == "queue") RenderQueue(); else RenderNext(); };
+        music.LibraryChanged += () => { if (_mode == "queue") RenderQueue(); else if (_mode == "now") RenderNow(force: true); }; // the songs are other objects now
         music.TrackChanged += t => { if (_mode == "now" && t.Id == _shownTrack) RenderNow(force: true); };
         music.PositionChanged += FollowLyrics;
         RenderNow();
@@ -299,7 +312,7 @@ public sealed class NowPlayingPane : UserControl
     // ---------------------------------------------------------------- Queue
     private readonly StackPanel _queueRows = new() { Spacing = 8, Padding = new Thickness(8, 0, 8, 24) };
     private readonly ScrollViewer _queueScroll;
-    private string _shownQueue = "";
+    private List<object?> _shownQueue = [];
     private QueueRow? _dragged;
     private bool _moving;
     private int? _focusAt; // the moved song's place among the entries: its row gets the focus back
@@ -311,8 +324,9 @@ public sealed class NowPlayingPane : UserControl
         var entries = _music.Queue.Entries;
         var manual = entries.Where(e => e.Manual).ToList();
         var rest = entries.Where(e => !e.Manual).Take(100).ToList();
-        string shown = $"{current?.Id}|{_music.Queue.Context?.Label}|{string.Join('|', manual.Concat(rest).Select(e => e.Id + e.TrackId))}";
-        bool same = !animate && shown == _shownQueue && _body.Content as ScrollViewer == _queueScroll;
+        // (with the songs themselves: one becomes known, and all are others once the library was read again)
+        List<object?> shown = [current, _music.Queue.Context?.Label, .. manual.Concat(rest).SelectMany(e => new object?[] { e.Id, _music.Library.Track(e.TrackId) })];
+        bool same = !animate && shown.SequenceEqual(_shownQueue) && _body.Content as ScrollViewer == _queueScroll;
         _shownQueue = shown;
         if (same) return;
         // the row that has the focus: the one in its place gets it
@@ -329,7 +343,6 @@ public sealed class NowPlayingPane : UserControl
             if (animate && rowIndex < SonusValues.Motion.RowCount) Motion.Stagger(row, rowIndex);
             rowIndex++;
             row.Dragged += r => _dragged = r;
-            row.Dropped += (over, after) => { if (_dragged?.Entry is { } moved) Move(QueueMoves.To(_music.Queue.Entries, moved.Id, over.Entry!.Id, after)); _dragged = null; };
             row.Stepped += (r, direction) => Move(QueueMoves.Step(_music.Queue.Entries, r.Entry!.Id, direction), keepFocus: true);
             _queueRows.Children.Add(row);
         }
@@ -340,7 +353,7 @@ public sealed class NowPlayingPane : UserControl
             {
                 // dropped on a heading: to the start of its songs
                 head.AllowDrop = true;
-                head.DragOver += (_, e) => QueueRow.Accept(e);
+                head.DragOver += (_, e) => { if (QueueRow.Accept(e)) Mark(null); };
                 head.Drop += (_, e) => { if (QueueRow.Accept(e) && _dragged?.Entry is { } moved) Move(QueueMoves.ToStart(_music.Queue.Entries, moved.Id, section)); _dragged = null; };
             }
             _queueRows.Children.Add(head);
@@ -352,12 +365,12 @@ public sealed class NowPlayingPane : UserControl
         }
         if (manual.Count > 0)
         {
-            AddSection("接下来播放", () => _music.QueueClear(manual: true), true);
+            AddSection("接下来播放", () => Clear(manual: true), true);
             foreach (var e in manual) if (_music.Library.Track(e.TrackId) is { } t) AddRow(new QueueRow(_music, _shell, t, e));
         }
         if (rest.Count > 0)
         {
-            AddSection($"接下来：{_music.Queue.Context?.Label}", () => _music.QueueClear(manual: false), false);
+            AddSection($"接下来：{_music.Queue.Context?.Label}", () => Clear(manual: false), false);
             foreach (var e in rest) if (_music.Library.Track(e.TrackId) is { } t) AddRow(new QueueRow(_music, _shell, t, e));
         }
         if (current is null && entries.Count == 0) _queueRows.Children.Add(Ui.Text("队列里没有歌曲", "MutedTextStyle"));
@@ -368,6 +381,30 @@ public sealed class NowPlayingPane : UserControl
             var row = now[Math.Clamp(at, 0, now.Count - 1)];
             UiThread.Post(DispatcherQueue, "the focus in the queue", () => { if (row.IsLoaded) row.Focus(how); }, Microsoft.UI.Dispatching.DispatcherQueuePriority.Low); // once it is laid out
         }
+    }
+
+    /// <summary>Clearing asks nothing; what was queued by hand can be taken back (rule W6).</summary>
+    private void Clear(bool manual) => _ = _shell.Run(async () =>
+    {
+        if (await _music.QueueClearAsync(manual) is { Count: > 0 } songs)
+            _shell.ShowToast(new($"已清除 {songs.Count} 首", ActionLabel: "撤销", Action: () => _ = _shell.Run(() => _music.QueueAddAsync(songs, next: true))));
+    });
+
+    /// <summary>The row beside which a song let go here goes, and whether after it.</summary>
+    private (QueueRow Row, bool After)? Beside(DragEventArgs e)
+    {
+        var rows = _queueRows.Children.OfType<QueueRow>().Where(r => r.Entry is not null).ToList();
+        return QueueMoves.Beside(rows.Select(r => ((double)r.ActualOffset.Y, r.ActualOffset.Y + r.ActualHeight)).ToList(), e.GetPosition(_queueRows).Y) is var (row, after) ? (rows[row], after) : null;
+    }
+
+    private QueueRow? _marked;
+
+    /// <summary>Shows where the dragged song will go (null: nowhere here).</summary>
+    private void Mark((QueueRow Row, bool After)? to)
+    {
+        if (_marked != to?.Row) _marked?.ShowLine(null);
+        _marked = to?.Row;
+        _marked?.ShowLine(to?.After);
     }
 
     /// <summary>One move at a time: the next one is worked out from the queue as the server has it then.</summary>

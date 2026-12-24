@@ -82,10 +82,7 @@ public sealed partial class MainWindow : Window, IShell
             _closing = true;
             if (_music is null) return;
             e.Cancel = true;
-            await _music.SaveQueueNowAsync(); // the position, for another device
-            _connect?.Dispose();
-            _session?.Dispose();
-            _music.Dispose();
+            await LeaveAsync(_music);
             Close();
         };
         RootGrid.SizeChanged += (_, _) => Fit();
@@ -121,8 +118,21 @@ public sealed partial class MainWindow : Window, IShell
         if (_closing) return;
         _closing = true;
         Log.Write("[window] closing for the update");
-        if (_music is { } m) { await m.SaveQueueNowAsync(); _connect?.Dispose(); _session?.Dispose(); m.Dispose(); }
+        if (_music is { } m) await LeaveAsync(m);
         Close();
+    }
+
+    /// <summary>The last of what the server is told before the app ends: the queue's position (for another device), or what was
+    /// heard and a goodbye to the session. The window is gone and the music is silent meanwhile; a server that does not answer
+    /// is not waited for longer than a second or two.</summary>
+    private async Task LeaveAsync(MusicService music)
+    {
+        AppWindow.Hide();
+        await music.SaveQueueNowAsync();
+        _connect?.Dispose();
+        var goodbye = _session?.LeaveAsync();
+        music.Dispose();
+        if (goodbye is not null) await goodbye;
     }
 
     private ConnectService? _connect;

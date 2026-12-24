@@ -27,8 +27,6 @@ public sealed class QueueRow : UserControl
 
     /// <summary>It is being dragged (told before anything is dropped).</summary>
     public event Action<QueueRow>? Dragged;
-    /// <summary>What is dragged was let go over this row: before it, or after it.</summary>
-    public event Action<QueueRow, bool>? Dropped;
     /// <summary>Alt + ↑ (−1) or ↓ (+1).</summary>
     public event Action<QueueRow, int>? Stepped;
 
@@ -63,7 +61,7 @@ public sealed class QueueRow : UserControl
         ContextFlyout = Ui.LazyMenu(menu => Menus.Song(menu, music, shell, t, queued: entry));
 
         CanDrag = true;
-        AllowDrop = true;
+        AllowDrop = true; // (the panel takes what is let go over it)
         DragStarting += (_, e) =>
         {
             e.Data.SetData("Sonus.QueueEntry", entry.Id); // for this panel only: nothing else takes it
@@ -73,13 +71,6 @@ public sealed class QueueRow : UserControl
             Dragged?.Invoke(this);
         };
         DropCompleted += (_, _) => Opacity = 1;
-        DragOver += (_, e) => { if (Accept(e)) ShowLine(After(e)); };
-        DragLeave += (_, _) => _line.Visibility = Visibility.Collapsed;
-        Drop += (_, e) =>
-        {
-            _line.Visibility = Visibility.Collapsed;
-            if (Accept(e)) Dropped?.Invoke(this, After(e));
-        };
     }
 
     /// <summary>Whether what is dragged is one of this panel's songs; then it is taken here.</summary>
@@ -93,11 +84,11 @@ public sealed class QueueRow : UserControl
         return true;
     }
 
-    private bool After(DragEventArgs e) => e.GetPosition(this).Y > ActualHeight / 2;
-
-    /// <summary>Where it will go: a line above or below this row.</summary>
-    private void ShowLine(bool after)
+    /// <summary>Where it will go: a line above or below this row (null: none).</summary>
+    internal void ShowLine(bool? where)
     {
+        _line.Visibility = Visibility.Collapsed;
+        if (where is not { } after) return;
         _line.VerticalAlignment = after ? VerticalAlignment.Bottom : VerticalAlignment.Top;
         _line.Margin = after ? new Thickness(8, 0, 8, -5) : new Thickness(8, -5, 8, 0); // the middle of the gap
         _line.Visibility = Visibility.Visible;

@@ -51,6 +51,10 @@ public sealed record PlaybackSession
         long p = Playing ? PositionMs + Math.Max(0, serverNow - At) : PositionMs;
         return DurationMs > 0 ? Math.Min(p, Math.Max(DurationMs, PositionMs)) : p;
     }
+
+    /// <summary>The position was moved since the session was as <paramref name="was"/>: it did not go on from there (or stand
+    /// still). <paramref name="by"/>: how far off is nothing yet (ms).</summary>
+    public bool JumpedSince(PlaybackSession was, long by) => Math.Abs(was.PositionAt(At) - PositionMs) > by;
 }
 
 public sealed record SessionManual(string Key, string TrackId);
@@ -99,6 +103,23 @@ public static class SessionModes
     }
 }
 
+/// <summary>What a <see cref="SessionClient"/> gets from outside: the clock and its connections. Tests have their own.</summary>
+public sealed class SessionTransport
+{
+    public TimeProvider Time { get; init; } = TimeProvider.System;
+    /// <summary>Opens a WebSocket.</summary>
+    public Func<Uri, CancellationToken, Task<WebSocket>> OpenAsync { get; init; } = async (address, stop) =>
+    {
+        var ws = new ClientWebSocket();
+        ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(25);
+        try { await ws.ConnectAsync(address, stop).ConfigureAwait(false); return ws; }
+        catch { ws.Dispose(); throw; }
+    };
+    /// <summary>Everything happens in turn, on one thread, and what one thing sets off runs through this (a test's clock);
+    /// null: on the thread pool.</summary>
+    internal Action<Action>? InTurn { get; init; }
+}
+
 /// <summary>
 /// Sonus Connect version 2, the client side (docs/protocol/connect.md): a WebSocket on rest/connect?protocol=2 that shows
 /// this device the user's one playback session, its queue and devices, and carries this device's commands and, while it
@@ -114,27 +135,33 @@ public sealed partial class SessionClient : IAsyncDisposable
     private readonly SubsonicClient _client;
     private readonly string _name, _kind, _clientName;
     private readonly bool _canPlay;
+    private readonly SessionTransport _transport;
     private readonly CancellationTokenSource _stop = new();
     private readonly SemaphoreSlim _sending = new(1, 1);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<SessionReply>> _waiting = new();
-    private ClientWebSocket? _ws;
-    private TaskCompletionSource _over = new(TaskCreationOptions.RunContinuationsAsynchronously); // the connection that is open has ended
+    private WebSocket? _ws;
+    private TaskCompletionSource _over = new(); // the connection that is open has ended
     private Task? _loop;
     private long _offset; // server clock − ours, ms
     private int _refs;
     private volatile IReadOnlySet<string> _can = new HashSet<string>();
-    private CancellationTokenSource _wake = new(); // cuts the wait between two attempts short
+    private TaskCompletionSource _woken; // cuts the wait between two attempts short
 
     /// <param name="deviceId">This device's own id, made once per installation and kept (<see cref="NewDeviceId"/>).</param>
     /// <param name="name">How the other devices list this one ("书房电脑").</param>
     /// <param name="kind">desktop, web, phone, tablet, speaker or other.</param>
     /// <param name="canPlay">False: a remote that never plays.</param>
     /// <param name="clientName">The app and its version ("Sonus 0.6.0 (Windows)").</param>
-    public SessionClient(SubsonicClient client, string deviceId, string name, string kind = "desktop", bool canPlay = true, string? clientName = null)
+    public SessionClient(SubsonicClient client, string deviceId, string name, string kind = "desktop", bool canPlay = true, string? clientName = null, SessionTransport? transport = null)
     {
         if (!IsValidId(deviceId)) throw new ArgumentException("A device id is 8–64 letters, digits, _ or -.", nameof(deviceId));
         _client = client; DeviceId = deviceId; _name = name; _kind = kind; _canPlay = canPlay; _clientName = clientName ?? client.ClientName;
+        _transport = transport ?? new();
+        _woken = new(Later);
     }
+
+    /// <summary>How what waits goes on: on the thread pool, not in the middle of what it waited for.</summary>
+    private TaskCreationOptions Later => _transport.InTurn is null ? TaskCreationOptions.RunContinuationsAsynchronously : TaskCreationOptions.None;
 
     /// <summary>The server offers version 2 (getOpenSubsonicExtensions, read when connecting).</summary>
     public static bool Supported(SubsonicClient client) => client.ExtensionVersions.TryGetValue(ConnectClient.Extension, out var v) && v.Contains(Version);
@@ -158,7 +185,7 @@ public sealed partial class SessionClient : IAsyncDisposable
     public bool IsActive => Session.ActiveDevice == DeviceId;
 
     /// <summary>The server's clock now (ms since the Unix epoch), for <see cref="PlaybackSession.PositionAt"/>.</summary>
-    public long ServerNow => ServerTimeOf(DateTimeOffset.UtcNow);
+    public long ServerNow => ServerTimeOf(_transport.Time.GetUtcNow());
 
     /// <summary>The server's clock (ms) at that time of this device's.</summary>
     public long ServerTimeOf(DateTimeOffset here) => here.ToUnixTimeMilliseconds() + Interlocked.Read(ref _offset);
@@ -181,10 +208,14 @@ public sealed partial class SessionClient : IAsyncDisposable
     /// <summary>An error from the server (code, message), also those answering a message that is waited for.</summary>
     public event Action<string, string>? Failed;
 
-    public void Start() => _loop ??= Task.Run(() => RunAsync(_stop.Token));
+    public void Start() => _loop ??= _transport.InTurn is null ? Task.Run(() => RunAsync(_stop.Token)) : RunAsync(_stop.Token);
 
     /// <summary>Tries again now rather than after the backoff (the server is reachable again, or the user wants something).</summary>
-    public void ReconnectNow() { try { _wake.Cancel(); } catch (ObjectDisposedException) { } }
+    public void ReconnectNow()
+    {
+        var woken = _woken;
+        if (_transport.InTurn is { } later) later(() => woken.TrySetResult()); else woken.TrySetResult();
+    }
 
     /// <summary>A command (any device): its action and fields, as in connect.md. Answers when the server applied or
     /// refused it (code "offline" without a connection, "timeout" without an answer).</summary>
@@ -210,19 +241,19 @@ public sealed partial class SessionClient : IAsyncDisposable
         foreach (var (k, v) in head) message[k] = v;
         if (fields is not null && JsonSerializer.SerializeToNode(fields, Json) is JsonObject extra)
             foreach (var (k, v) in extra) message[k] = v?.DeepClone();
-        var waiter = new TaskCompletionSource<SessionReply>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waiter = new TaskCompletionSource<SessionReply>(Later);
         _waiting[reference] = waiter;
         try
         {
             if (!await SendAsync(ws, message).ConfigureAwait(false)) return new SessionReply(false, Session.Rev, "offline", "未连接到服务器。");
-            var done = await Task.WhenAny(waiter.Task, Task.Delay(ReplyTimeout, _stop.Token)).ConfigureAwait(false);
+            var done = await Task.WhenAny(waiter.Task, Task.Delay(ReplyTimeout, _transport.Time, _stop.Token)).ConfigureAwait(false);
             return done == waiter.Task ? waiter.Task.Result : new SessionReply(false, Session.Rev, "timeout", "服务器没有回应。");
         }
         catch (OperationCanceledException) { return new SessionReply(false, Session.Rev, "offline", "未连接到服务器。"); }
         finally { _waiting.TryRemove(reference, out _); }
     }
 
-    private async Task<bool> SendAsync(ClientWebSocket ws, JsonNode message)
+    private async Task<bool> SendAsync(WebSocket ws, JsonNode message)
     {
         byte[] data = JsonSerializer.SerializeToUtf8Bytes(message, Json);
         try { await _sending.WaitAsync(_stop.Token).ConfigureAwait(false); }
@@ -243,12 +274,10 @@ public sealed partial class SessionClient : IAsyncDisposable
         var wait = TimeSpan.FromSeconds(1);
         while (!stop.IsCancellationRequested)
         {
-            using var ws = new ClientWebSocket();
-            ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(25);
             try
             {
-                await ws.ConnectAsync(Address(), stop).ConfigureAwait(false);
-                _over = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var ws = await _transport.OpenAsync(Address(), stop).ConfigureAwait(false);
+                _over = new(Later);
                 _ws = ws;
                 var hello = new JsonObject { ["type"] = "hello", ["deviceId"] = DeviceId, ["name"] = _name, ["kind"] = _kind, ["canPlay"] = _canPlay, ["client"] = _clientName, ["can"] = new JsonArray("marks") };
                 if (VolumeNow is { } said) { var (volume, muted) = said(); hello["volume"] = Math.Round(volume, 3); hello["muted"] = muted; }
@@ -264,15 +293,15 @@ public sealed partial class SessionClient : IAsyncDisposable
                 foreach (var w in _waiting.Values) w.TrySetResult(new SessionReply(false, Session.Rev, "offline", "连接断开了。"));
                 if (IsConnected) { IsConnected = false; ConnectionChanged?.Invoke(false); }
             }
-            var wake = _wake;
-            using var waiting = CancellationTokenSource.CreateLinkedTokenSource(stop, wake.Token);
-            try { await Task.Delay(wait, waiting.Token).ConfigureAwait(false); wait = TimeSpan.FromSeconds(Math.Min(30, wait.TotalSeconds * 2)); }
-            catch (OperationCanceledException) when (!stop.IsCancellationRequested) { _wake = new(); wake.Dispose(); wait = TimeSpan.FromSeconds(1); } // woken
-            catch (OperationCanceledException) { break; }
+            using var waiting = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            await Task.WhenAny(_woken.Task, Task.Delay(wait, _transport.Time, waiting.Token)).ConfigureAwait(false);
+            waiting.Cancel();
+            wait = TimeSpan.FromSeconds(_woken.Task.IsCompleted ? 1 : Math.Min(30, wait.TotalSeconds * 2));
+            if (_woken.Task.IsCompleted) _woken = new(Later);
         }
     }
 
-    private async Task ReceiveAsync(ClientWebSocket ws, CancellationToken stop, Action welcomed)
+    private async Task ReceiveAsync(WebSocket ws, CancellationToken stop, Action welcomed)
     {
         var buffer = new byte[64 * 1024];
         using var message = new MemoryStream();
@@ -347,7 +376,7 @@ public sealed partial class SessionClient : IAsyncDisposable
     private void SetClock(JsonElement root)
     {
         if (root.TryGetProperty("serverTime", out var s) && s.TryGetInt64(out long server))
-            Interlocked.Exchange(ref _offset, server - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            Interlocked.Exchange(ref _offset, server - _transport.Time.GetUtcNow().ToUnixTimeMilliseconds());
     }
 
     public async ValueTask DisposeAsync()
@@ -355,7 +384,7 @@ public sealed partial class SessionClient : IAsyncDisposable
         // a goodbye first: the server then knows this device left on purpose (no grace period), then the loop stops
         if (_ws is { State: WebSocketState.Open } ws)
         {
-            using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(2), _transport.Time);
             bool mine = false;
             try
             {

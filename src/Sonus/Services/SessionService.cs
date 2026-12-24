@@ -19,20 +19,23 @@ public sealed class SessionService : IDisposable
     private long _appliedRev = -1, _appliedQueueRev = -1;
     private double _sentVolume = -1;
     private bool _sentMuted, _disposed;
+    private readonly SessionAsLeft _left = new();
+    private volatile PlaybackSession? _resumed; // how this device said it plays in the last hello
 
-    public SessionService(MusicService music, DispatcherQueue ui, AppSettings settings, string name)
+    /// <param name="transport">The connection's clock and sockets (tests have their own).</param>
+    public SessionService(MusicService music, DispatcherQueue ui, AppSettings settings, string name, SessionTransport? transport = null)
     {
         _music = music; _ui = ui;
         // this device's own id, made once and kept: a reconnect, or the next start, is the same device
         if (!SessionClient.IsValidId(settings.ConnectDeviceId)) { settings.ConnectDeviceId = SessionClient.NewDeviceId(); settings.Save(); }
-        _client = new SessionClient(music.Client, settings.ConnectDeviceId!, name, "desktop", canPlay: true, $"Sonus {Updates.UpdateService.Current.ToString(3)} (Windows)")
+        _client = new SessionClient(music.Client, settings.ConnectDeviceId!, name, "desktop", canPlay: true, $"Sonus {Updates.UpdateService.Current.ToString(3)} (Windows)", transport)
         {
-            Resume = () => _client!.IsActive ? _music.StillPlays(_client.Session) : null,
+            Resume = StillPlays,
             VolumeNow = () => (_music.Volume, _music.Muted),
         };
         _client.ConnectionChanged += on => UiThread.Post(_ui, "session connection", () => OnConnection(on));
-        _client.SessionChanged += () => UiThread.Post(_ui, "session", Apply);
-        _client.QueueChanged += () => UiThread.Post(_ui, "session queue", Apply);
+        _client.SessionChanged += () => UiThread.Post(_ui, "session", () => Apply(follow: true));
+        _client.QueueChanged += () => UiThread.Post(_ui, "session queue", () => Apply(follow: true));
         _client.DevicesChanged += () => UiThread.Post(_ui, "session devices", () => { if (!_disposed) Changed?.Invoke(); });
         _client.VolumeAsked += (volume, muted, _) => UiThread.Post(_ui, "session volume", () =>
         {
@@ -78,7 +81,8 @@ public sealed class SessionService : IDisposable
     public event Action? Changed;
 
     // ---------------------------------------------------------------- the session, shown and followed
-    private void Apply()
+    /// <param name="follow">False: what this device does is the truth, and the session is to follow it.</param>
+    private void Apply(bool follow)
     {
         if (_disposed) return;
         var s = Session;
@@ -87,7 +91,8 @@ public sealed class SessionService : IDisposable
         if (q.QueueRev < s.QueueRev) return;
         if (s.Rev == _appliedRev && q.QueueRev == _appliedQueueRev) return;
         _appliedRev = s.Rev; _appliedQueueRev = q.QueueRev;
-        _music.ApplySession(s, q, IsActiveHere);
+        _left.Followed(s);
+        _music.ApplySession(s, q, IsActiveHere, follow, _left.IsOwn(s));
         Changed?.Invoke();
     }
 
@@ -96,14 +101,27 @@ public sealed class SessionService : IDisposable
         if (_disposed) return;
         if (on)
         {
-            // Nothing was asked of the session while the connection was down: what this device does is the truth, and is told
-            // now. Otherwise the session as it is now is followed first, whatever its rev: a command given meanwhile wins.
-            if (!IsActiveHere || Session.Rev != _appliedRev || _client.Queue.QueueRev != _appliedQueueRev) { _appliedRev = -1; Apply(); }
+            // Nobody played, paused or sought in the session while the connection was down: what this device does is the truth,
+            // and is told now. Otherwise the session as it is now is followed first: a command given meanwhile wins.
+            bool left = IsActiveHere && _music.HasLoaded(Session.Current?.Key) && _left.Is(Session, _resumed);
+            _left.Forget();
+            _appliedRev = -1;
+            Apply(follow: !left);
             _music.SessionIsBack();
             _sentVolume = -1; SayVolume();
         }
+        else _music.SessionIsAway();
         Log.Write($"[session] {(on ? "connected" : "connection lost")} as {Id}");
         Changed?.Invoke();
+    }
+
+    /// <summary>What this device says when it reconnects while it is the active one. Called on the connection's thread.</summary>
+    private SessionResume? StillPlays()
+    {
+        var s = _client.Session;
+        var resume = _client.IsActive ? _music.StillPlays(s) : null;
+        _resumed = resume is null ? null : s with { Playing = resume.Playing, PositionMs = resume.PositionMs, At = ServerNow };
+        return resume;
     }
 
     private void OnError(string code, string message)
@@ -126,7 +144,7 @@ public sealed class SessionService : IDisposable
         if (!IsConnected)
         {
             _client.ReconnectNow();
-            for (int i = 0; i < 60 && !IsConnected && !_disposed; i++) await Task.Delay(50);
+            for (int i = 0; i < 60 && !IsConnected && !_disposed; i++) await Task.Delay(TimeSpan.FromMilliseconds(50), _music.Time);
             if (_disposed) return offline;
             if (!IsConnected) { SayOffline(); return offline; }
         }
@@ -201,17 +219,22 @@ public sealed class SessionService : IDisposable
     {
         if (_disposed || !IsActiveHere || !IsConnected) return;
         long? durationMs = duration is { } d && d > 0 ? (long)(d * 1000) : null;
-        _ = ToldAsync(_client.ReportAsync(evt, key, (long)Math.Max(0, position * 1000), _appliedRev, durationMs, now, heard), heard);
+        long at = (long)Math.Max(0, position * 1000);
+        var says = evt is "playing" or "paused" or "position" ? _left.Says(evt == "position" ? null : evt == "playing", at, ServerNow) : null;
+        _ = ToldAsync(_client.ReportAsync(evt, key, at, _appliedRev, durationMs, now, heard), heard, says);
     }
 
     /// <summary>How long this device made sound in a play (any device: one that just left a song).</summary>
     public void Tell(SessionHeard heard) { if (IsConnected) _ = ToldAsync(_client.HeardAsync(heard), heard); }
 
     /// <summary>The server takes what was heard also when it refuses the rest of the report.</summary>
-    private async Task ToldAsync(Task<SessionReply> sent, SessionHeard? heard)
+    private async Task ToldAsync(Task<SessionReply> sent, SessionHeard? heard, PlaybackSession? says = null)
     {
         var reply = await sent;
-        if (heard is not null && reply.Code is not ("offline" or "timeout")) _music.Heard.Told(heard);
+        if (reply.Code is "offline" or "timeout") return;
+        if (heard is not null) _music.Heard.Told(heard);
+        _left.Answered(says);
+        if (says is not null && reply.Code == "stale") _music.SayAgain();
     }
 
     /// <summary>This device's volume, for the others' pickers (on every change).</summary>
@@ -225,13 +248,18 @@ public sealed class SessionService : IDisposable
         _ = _client.DeviceAsync(v, m);
     }
 
-    public void Dispose()
+    /// <summary>Leaves the session for good: the last of what was heard, then a goodbye. Ends when the server has read them,
+    /// or after a second.</summary>
+    public async Task LeaveAsync()
     {
         if (_disposed) return;
-        _music.LeaveSession(); // the last of what was heard, while there is a connection
+        _music.LeaveSession(); // while there is a connection
         _disposed = true;
         _music.PlayerChanged -= SayVolume;
         _music.ConnectionChanged -= OnServerReachable;
-        _ = _client.DisposeAsync().AsTask();
+        try { await _client.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(1), _music.Time); }
+        catch (Exception ex) { Log.Write($"[session] no answer to the goodbye: {ex.Message}"); } // (nothing keeps the app from closing)
     }
+
+    public void Dispose() => _ = LeaveAsync();
 }
