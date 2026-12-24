@@ -5,8 +5,8 @@ import { scope, tint, trackList, shelf, chips, mediaCard } from './common.js';
 
 export function searchView(holder, route, ctx) {
   const t = ctx.t, bag = scope(), q = route.id.trim();
-  holder.classList.add('cm-search');
-  tint(holder, '#2b3439');
+  holder.classList.add('cm-search', 'cm-tinted');
+  tint(holder);
   const body = h('div', { class: 'cm-pad' });
   holder.append(body);
   if (!q) { browse(body, ctx, bag); return { title: t.search, destroy: () => bag.destroy() }; }

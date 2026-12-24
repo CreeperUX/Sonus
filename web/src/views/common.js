@@ -1,6 +1,6 @@
 // Parts the views share: the coloured header, the action row, the sticky title bar, track lists, shelves of cards,
 // filter chips, file information and the Properties dialog.
-import { h, ic, playButton, audioSummary, isHiRes, isLossless, fitCount, shade } from '../dom.js';
+import { h, ic, playButton, audioSummary, isHiRes, isLossless, fitCount, lightened, shade } from '../dom.js';
 import { readCover } from '../api/mirror.js';
 import { rowKeys } from '../api/queue.js';
 import { TINT } from '../values.js';
@@ -38,7 +38,14 @@ export function mosaic(sources, key) {
 /** Tints a view with an album's colour once it is known (app.js albumColor: sampled from the cover, once per album). */
 export function tintFrom(holder, ctx, albumId) { if (albumId) ctx.albumColor(albumId).then(c => { if (c && holder.isConnected) tint(holder, c); }); }
 
-export function tint(holder, color) { holder.style.setProperty('--cm-tint', color || TINT.neutral); holder.style.setProperty('--cm-tint-deep', shade(color || TINT.neutral, -TINT.middleShade)); }
+/** The page's colour, and the darker one halfway down, for each theme: styles.css takes the one or the other. */
+export function tint(holder, color) {
+  const dark = color || TINT.neutral, light = lightened(dark);
+  for (const [name, c] of [['dark', dark], ['light', light]]) {
+    holder.style.setProperty(`--cm-${name}-tint`, c);
+    holder.style.setProperty(`--cm-${name}-tint-deep`, shade(c, -TINT.middleShade));
+  }
+}
 
 // ---------------------------------------------------------------- header
 export function hero(holder, ctx, bag, { kind, title, art, meta = [], description, placeholder, round = false, banner = false, tintAlbum }) {
