@@ -406,7 +406,9 @@ fun PlaylistPage(id: String) {
                     grip = if (arranging && p.isEditable) ({
                         Grip(
                             reorder, r, t.title, Sonus.colors.textMuted,
-                            up = if (i > 0) ({ move(r, rows[i - 1]) }) else null, down = if (i < rows.size - 1) ({ move(r, rows.getOrNull(i + 2)) }) else null,
+                            // (the neighbours as they are seen: a row that was let go is at its new place before the list is)
+                            up = if (i > 0) ({ reorder.shown.getOrNull(i - 1)?.let { move(r, it) } }) else null,
+                            down = if (i < reorder.shown.size - 1) ({ move(r, reorder.shown.getOrNull(i + 2)) }) else null,
                         ) { row, to -> move(row, reorder.shown.getOrNull(to + 1)) }
                     }) else null,
                 )

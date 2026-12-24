@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -31,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
@@ -128,7 +130,9 @@ fun TrackRow(
                 { scope.launch { session.setLiked(t.id, !t.liked) } }, iconSize = 15.dp, checked = t.liked,
                 tint = if (t.liked) c.accentMark else c.textMuted,
             )
-            Text(Formats.duration(t.duration), style = Sonus.type.numbers, color = c.textMuted, modifier = Modifier.width(48.dp).padding(start = 8.dp))
+            // (as wide as "00:00" at the font's size, and more for an hour)
+            val figures = with(LocalDensity.current) { Sonus.type.numbers.fontSize.toDp() } * 3.4f
+            Text(Formats.duration(t.duration), style = Sonus.type.numbers, color = c.textMuted, maxLines = 1, softWrap = false, modifier = Modifier.padding(start = 8.dp).widthIn(min = figures))
         }
         if (grip != null) grip()
         else Box {

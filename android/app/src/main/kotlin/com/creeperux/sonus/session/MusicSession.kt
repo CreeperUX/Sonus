@@ -326,7 +326,7 @@ class MusicSession(val client: SubsonicClient, scope: CoroutineScope = MainScope
     /** The name a new playlist gets by itself (rule L5): "我的歌单 #3". */
     fun newPlaylistName() = "我的歌单 #${playlists.value.count { it.kind == PlaylistKind.User } + 1}"
 
-    suspend fun renamePlaylist(id: String, name: String) {
+    suspend fun renamePlaylist(id: String, name: String): Unit = editing.withLock { // (a change of its songs shows it as it read it before)
         val p = playlist(id)?.takeIf { it.canRename } ?: own(id)
         client.updatePlaylist(id, name = name)
         show((playlist(id) ?: p).copy(name = name, changed = System.currentTimeMillis()))
