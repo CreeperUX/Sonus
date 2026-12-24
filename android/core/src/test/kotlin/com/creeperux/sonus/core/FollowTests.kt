@@ -133,6 +133,31 @@ class FollowTests {
     }
 
     @Test
+    fun aClockThatBeganAnewWhereItHadComeToIsItsOwnWordStill() {
+        val words = OwnWords()
+        fun own(positionMs: Long, at: Long, playing: Boolean = true): Boolean {
+            val s = session("a").copy(positionMs = positionMs, at = at, playing = playing)
+            words.hear(s)
+            return words.isOwn(s)
+        }
+        words.say(Follow.Said("c0:a", true, 9_000))
+        assertThat(own(9_000, 14_000)).isTrue()
+        assertThat(own(12_500, 17_500)).isTrue() // `play`, though it plays: where it would be anyway
+        assertThat(own(12_400, 17_500)).isFalse() // somebody moved it, if not far
+        assertThat(own(13_500, 18_500, playing = false)).isFalse() // paused elsewhere
+        // `paused`, `playing` and `play` in one go, the second session not seen
+        words.say(Follow.Said("c0:a", false, 20_000))
+        words.say(Follow.Said("c0:a", true, 20_000))
+        assertThat(own(20_000, 30_000, playing = false)).isTrue()
+        assertThat(own(20_004, 30_010)).isTrue()
+        assertThat(own(20_304, 30_310)).isTrue()
+        // but not a place somebody else went to
+        words.say(Follow.Said("c0:a", true, 40_000))
+        assertThat(own(42_000, 50_000)).isFalse()
+        assertThat(own(39_900, 51_000)).isFalse()
+    }
+
+    @Test
     fun whatIsUnderWayIsForgottenWithTheConnection() {
         val words = OwnWords()
         val report = Follow.Said("c0:a", null, 30_000)

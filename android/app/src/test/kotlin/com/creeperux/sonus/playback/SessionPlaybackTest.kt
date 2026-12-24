@@ -968,6 +968,20 @@ class SessionPlaybackTest {
     }
 
     @Test
+    fun playPressedOnceMoreOnASlowNetworkDoesNotGoBackInTheSong() = desk { d ->
+        d.farAway(1.5)
+        d.playAlbum()
+        d.untilPlaying(d.album.trackIds[0])
+        d.run(4)
+        val jumps = d.jumps()
+        d.playback.resume() // (a headset's play, say: the session's clock begins anew, where it has come to)
+        d.run(6)
+        assertThat(d.session.positionMs).isGreaterThan(3_000)
+        assertThat(jumps).isEmpty()
+        assertThat(d.sounds).isTrue()
+    }
+
+    @Test
     fun aPauseAfterASeekWhoseAnswerWasLostStands() = desk { d ->
         d.playAlbum()
         d.untilPlaying(d.album.trackIds[0])

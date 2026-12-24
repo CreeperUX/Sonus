@@ -166,7 +166,7 @@ sealed interface Follow {
  */
 class OwnWords {
     private val said = ArrayDeque<Follow.Said>() // no session has shown them yet
-    private var own: Pair<Long, Long>? = null // the last one that did: its time and position
+    private var own: PlaybackSession? = null // the last one that did
 
     fun say(word: Follow.Said) {
         said += word
@@ -175,15 +175,23 @@ class OwnWords {
 
     /** A session came (asked of every one, in their order): [isOwn] is known after it. */
     fun hear(session: PlaybackSession) {
-        val i = said.indexOfFirst { it.key == session.current?.key && it.positionMs == session.positionMs }
+        fun find(at: (Follow.Said) -> Boolean) = said.indexOfFirst { it.key == session.current?.key && at(it) }
+        var i = find { it.positionMs == session.positionMs }
+        // (`play` right after the report: the session's clock began anew before anybody saw it, see [isOwn])
+        if (i < 0 && session.playing) i = find { it.playing != false && session.positionMs - it.positionMs in 0..ANEW_MS }
         if (i < 0) return
         repeat(i + 1) { said.removeFirst() }
-        own = session.at to session.positionMs
+        own = session
     }
 
     /** The session's position is this device's own word. By its time, too: another device can move it to the very same place;
-     *  and not by its time alone: the server can take the report and somebody's seek in the same millisecond. */
-    fun isOwn(session: PlaybackSession): Boolean = own == session.at to session.positionMs
+     *  and not by its time alone: the server can take the report and somebody's seek in the same millisecond. `play` for a
+     *  session that plays begins its clock anew where it has come to: that is the same place at any time, so nobody moved it. */
+    fun isOwn(session: PlaybackSession): Boolean {
+        val o = own ?: return false
+        if (o.at == session.at && o.positionMs == session.positionMs) return true
+        return o.playing && session.playing && o.current?.key == session.current?.key && session.positionMs - o.positionMs == session.at - o.at
+    }
 
     /** What no session has shown never will be: the connection was lost (its answer is the next one's welcome, or it was not
      *  heard at all), or the player went where somebody else wants it, or to another entry. Answers what it was. */
@@ -196,5 +204,6 @@ class OwnWords {
 
     private companion object {
         const val MOST = 8 // (a report that came too late is not in any session)
+        const val ANEW_MS = 250L
     }
 }
