@@ -149,6 +149,18 @@ public class SessionFollowTests
         Assert.True(left.IsOwn(echo));                                        // also with another on the way
         Assert.True(left.IsOwn(echo with { Rev = 12, Mode = "random" }));     // a song queued since
         Assert.False(left.IsOwn(echo with { At = 9000 }));                    // somebody sought to that very position
+        Assert.False(left.IsOwn(echo with { PositionMs = 50_000 }));          // or somewhere else, in the same millisecond
+        // a report is answered once: the same position later is a seek, also before the server's word on the report is here
+        var second = Plays with { PositionMs = 13_000, At = 5500 };
+        left.Followed(second);
+        Assert.True(left.IsOwn(second));
+        left.Followed(second with { At = 9000 });
+        Assert.False(left.IsOwn(second with { At = 9000 }));
+        // and one that a dead connection swallowed is none once the next connection is there
+        left.Says(null, 20_000, at: 12_000);
+        left.Forget();
+        left.Followed(Plays with { PositionMs = 20_000, At = 15_000 });
+        Assert.False(left.IsOwn(Plays with { PositionMs = 20_000, At = 15_000 }));
     }
 
     [Fact]

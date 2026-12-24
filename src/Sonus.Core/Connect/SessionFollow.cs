@@ -89,19 +89,22 @@ public sealed class SessionAsLeft
     private const long Near = 1500; // ms: what a device lets pass before it seeks
     private readonly List<PlaybackSession> _said = [];
     private PlaybackSession? _followed;
-    private long? _ownAt;
+    private (long At, long PositionMs)? _own;
 
     /// <summary>This device follows the session as it is now.</summary>
     public void Followed(PlaybackSession session)
     {
-        if (_said.Exists(s => s.PositionMs == session.PositionMs && s.Current?.Key == session.Current?.Key)) _ownAt = session.At;
+        // (several can be on their way; the server takes them in turn, so those before the one it shows are done with, too)
+        int answered = _said.FindIndex(s => s.PositionMs == session.PositionMs && s.Current?.Key == session.Current?.Key);
+        if (answered >= 0) { _own = (session.At, session.PositionMs); _said.RemoveRange(0, answered + 1); }
         _followed = session;
     }
 
     /// <summary>The session's position is one that this device reported. The session's clock runs ahead of the sound then, by
     /// what the way to the server took and by every wait for data: nothing to seek for (docs/protocol/connect.md, What each
-    /// device does with a <c>session</c>). Known by the time the server gave it: a seek may ask for the same position.</summary>
-    public bool IsOwn(PlaybackSession session) => session.At == _ownAt;
+    /// device does with a <c>session</c>). Known by the time the server gave it and the position together: a seek may ask for the
+    /// same position, or come in the same millisecond.</summary>
+    public bool IsOwn(PlaybackSession session) => _own == (session.At, session.PositionMs);
 
     /// <summary>This device reports how it plays (<paramref name="playing"/> null: only where it is), at the server's time
     /// <paramref name="at"/>. What it returns is for <see cref="Answered"/>.</summary>

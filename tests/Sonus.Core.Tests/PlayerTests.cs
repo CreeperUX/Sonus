@@ -277,6 +277,9 @@ public class PlayerTests(ReferenceServer server) : WorldTests(server)
         w.NoData = true; w.Run(4000); w.PhoneQueues("three"); w.Run(500);
         w.NoData = false; w.Run(1000);
         Near(at + 1, pc.Engine.Position, 0.3); Near(pc.Engine.Position, w.Position, 0.3);
+        // but a place that was asked for is gone to
+        w.Phone("seek", new { positionMs = 0 }); w.Run(1000);
+        Near(1, pc.Engine.Position, 0.3); Near(pc.Engine.Position, w.Position, 0.3);
     }
 
     [Theory, InlineData(1000), InlineData(2000)]
@@ -294,6 +297,22 @@ public class PlayerTests(ReferenceServer server) : WorldTests(server)
         w.PhoneQueues("three"); w.Run(40_000);
         Near(at + 55.6, pc.Engine.Position, 0.5);
         Assert.Equal(["one@0"], pc.Engine.Loads);
+    }
+
+    [Fact]
+    public void ASeekInTheSameMillisecondAsAReportIsDone()
+    {
+        var w = New(); var pc = w.Start();
+        pc.Play(List); w.Run(10_000);
+        pc.Do(m => m.Seek(30), 0);
+        w.Until(() => w.Said.Last() == "position");
+        long at = w.Session["at"]!.GetValue<long>();
+        for (int i = 0; i < 100 && w.Session["at"]!.GetValue<long>() == at; i++) w.Run(1);
+        at = w.Session["at"]!.GetValue<long>();
+        w.Phone("seek", new { positionMs = 70_000 }); // the server has just taken the report
+        Assert.Equal(at, w.Session["at"]!.GetValue<long>());
+        w.Run(2000);
+        Near(72, pc.Engine.Position); Near(72, w.Position);
     }
 
     [Fact]
