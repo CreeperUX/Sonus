@@ -132,7 +132,7 @@ private func welcome(_ rev: Int = 7) -> Object {
         #expect(availability == [true])
 
         var answers: [String?] = []
-        link.request("seek", ["positionMs": 1725]) { answers.append($0?.code) }
+        link.request("seek", ["positionMs": 1725]) { answers.append($0.failure?.code) }
         link.report("position", key: "old-key", position: 100)
         link.report("position", key: "q3", position: 1.2346)
         try await until { peer.frames.count == 3 }
@@ -233,8 +233,8 @@ private func welcome(_ rev: Int = 7) -> Object {
         try peer.send(["type": "marks"])
         try await until { marks == 2 }
 
-        link.request("jump", ["entry": "c9:x"]) { answers.append($0?.code) }
-        link.request("next") { answers.append($0?.code) }
+        link.request("jump", ["entry": "c9:x"]) { answers.append($0.failure?.code) }
+        link.request("next") { answers.append($0.failure?.code) }
         try await until { peer.frames.count == 3 }
         try peer.send(["type": "error", "ref": peer.frames[1]["ref"] ?? "", "code": "stale", "message": "moved on", "entries": ["c9:x"]])
         try await until { answers == ["stale"] }
@@ -244,7 +244,7 @@ private func welcome(_ rev: Int = 7) -> Object {
         // What was still open is answered when the connection breaks, and nothing is taken any more.
         peer.connections[0].forceCancel()
         try await until { answers == ["stale", "offline"] }
-        link.request("next") { answers.append($0?.code) }
+        link.request("next") { answers.append($0.failure?.code) }
         #expect(answers.count == 3 && !link.report("position", key: "q3", position: 1))
         #expect(await link.ready(within: 0.1) == false)
     }

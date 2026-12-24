@@ -58,7 +58,6 @@ extension SoundTests.DemoPlaybackTests {
         a.seek(100); try await until("跳到 100 秒") { a.output.isAudible && a.output.position > 100 }
         try await hook(api, "connect2/drop?device=broken_mac&hold=2500")
         try await until("断线") { !a.connected }
-        #expect(a.isOnItsOwn)
         a.pause(); #expect(!a.playing) // its own audio does as it is told all the same
         try await until("本机暂停") { !a.output.isAudible }
         a.seek(130)
@@ -106,17 +105,56 @@ extension SoundTests.DemoPlaybackTests {
         }
     }
 
-    /// The line breaks before the server has the seek: that is said, and the song goes on from where it is.
-    @Test func aSeekThatDidNotArriveIsSaid() async throws {
+    /// Nor is a place lost that is sought while the song is still being loaded.
+    @Test func aSeekBeforeTheBeginning() async throws {
+        let (server, api) = try await demo(connect: true); defer { server.terminate() }
+        let a = try await player("loading_seek_mac", api); defer { a.close() }
+        try await until("连上") { a.connected }
+        let songs = Array(a.songs.filter { $0.duration > 100 }.prefix(5))
+        for round in 0..<20 {
+            let song = songs[round % songs.count]
+            a.play([song], from: .library, at: 0)
+            try await until("第 \(round) 次载入") { a.streams.song?.id == song.id }
+            try await Task.sleep(for: .milliseconds(round * 7 % 60))
+            a.seek(60)
+            try await until("第 \(round) 次跳转", of: a) { a.output.isAudible && a.output.position >= 60 }
+        }
+    }
+
+    /// Its successor sounds already when a song is over, before the session is there: it is paused like any other, and so is the
+    /// session.
+    @Test func aPauseBetweenTwoSongs() async throws {
+        let (server, api) = try await demo(connect: true); defer { server.terminate() }
+        let a = try await player("between_mac", api); defer { a.close() }
+        try await until("连上") { a.connected }
+        let songs = Array(a.songs.filter { $0.duration > 100 }.prefix(2)); a.play(songs, from: .library, at: 0)
+        try await until("出声") { a.output.isAudible }
+        a.seek(songs[0].duration - 5)
+        try await until("跳到结尾前，下一首已备好", of: a) { a.output.isAudible && a.output.position > songs[0].duration - 5.5 && a.streams.following?.id == songs[1].id }
+        try await hook(api, "connect2/slow?device=between_mac&ms=4000")
+        try await until("第一首放完，下一首在响", of: a) { a.ended != nil && a.output.key == nil && a.output.isAudible }
+        a.pause()
+        try await until("3 秒后在本机停下", of: a) { !a.output.isAudible && !a.playing }
+        #expect(a.ended != nil && a.output.key == nil) // (the session has not answered yet)
+        try await patiently("会话停在下一首") { a.state?.trackID == songs[1].id && a.state?.playing == false && a.streams.key == a.state?.key }
+        try await Task.sleep(for: .seconds(1)); #expect(!a.output.isAudible && !a.playing && a.output.position < 6)
+        try await hook(api, "connect2/slow?device=between_mac&ms=0")
+        a.resume(); try await until("接着放") { a.output.isAudible && a.playing && a.current?.id == songs[1].id }
+    }
+
+    /// The line breaks before the server has the seek: it is done here all the same, and told when the connection is back.
+    @Test func aSeekThatDidNotArriveIsDoneHere() async throws {
         let (server, api) = try await demo(connect: true); defer { server.terminate() }
         let a = try await player("lost_seek_mac", api); defer { a.close() }
         try await until("连上") { a.connected }
-        let song = a.songs[0]; a.play([song], from: .library, at: 0); try await until("出声") { a.output.isAudible }
+        let song = try #require(a.songs.first { $0.duration > 100 }); a.play([song], from: .library, at: 0); try await until("出声") { a.output.isAudible }
         try await hook(api, "connect2/slow?device=lost_seek_mac&ms=3000")
-        a.seek(song.duration - 5); try await Task.sleep(for: .milliseconds(300))
+        a.seek(60); try await Task.sleep(for: .milliseconds(300)); #expect(a.output.position < 10)
         try await hook(api, "connect2/drop?device=lost_seek_mac&hold=5500")
-        try await until("说没有做到") { !a.connected && a.notices.shown.contains { $0.text == ConnectFailure.offline.message } }
-        #expect(a.output.isAudible && a.playing && a.output.position < 10)
+        try await until("本机跳过去", of: a) { !a.connected && a.output.isAudible && a.output.position >= 60 }
+        try await hook(api, "connect2/slow?device=lost_seek_mac&ms=0") // (a place that takes 3 s to arrive is 3 s old)
+        try await patiently("会话也在那里") { a.connected && a.state?.playing == true && (a.state?.position ?? 0) > 60 && abs((a.state?.position ?? 0) - a.output.position) < 1.5 }
+        #expect(a.output.isAudible && a.playing && !a.notices.shown.contains { $0.kind == .failure })
     }
 
     @Test(arguments: [true, false]) func aServerThatIsGoneIsNoSongThatCannotPlay(connect: Bool) async throws {
@@ -287,17 +325,18 @@ extension SoundTests.DemoPlaybackTests {
         phone.resume(); try await until("手机上接着放") { a.output.isAudible && a.playing && a.current?.id == songs[1].id }
     }
 
-    /// Nothing was loaded ahead when the last song ended: play cannot do anything before the connection is back, and says so.
-    @Test func nothingToGoOnWithWhileTheConnectionIsDown() async throws {
+    /// Nothing was loaded ahead when the last song ended: play begins it again, and the session hears of it.
+    @Test func playAfterTheLastSongWhileTheConnectionIsDown() async throws {
         let (server, api) = try await demo(connect: true); defer { server.terminate() }
         let a = try await player("over_mac", api); defer { a.close() }
         try await until("连上") { a.connected }
         let song = a.songs[0]; a.play([song], from: .library, at: 0); try await until("出声") { a.output.isAudible }
         a.seek(song.duration - 4); try await until("快到结尾", of: a) { a.output.isAudible && a.output.position > song.duration - 4.5 }
-        try await hook(api, "connect2/drop?device=over_mac&hold=14000")
-        try await until("放完了") { !a.connected && a.ended != nil && !a.playing }
-        a.toggle(); try await until("说连不上") { a.notices.shown.contains { $0.text == ConnectFailure.offline.message } }
-        #expect(!a.playing && !a.output.isAudible)
+        try await hook(api, "connect2/drop?device=over_mac&hold=9000")
+        try await until("放完了") { !a.connected && a.ended != nil && !a.playing && !a.output.isAudible }
+        a.toggle(); try await until("从头再放", of: a) { a.output.isAudible && a.playing && a.output.position < 5 }
+        try await patiently("会话也在放") { a.connected && a.state?.playing == true && abs((a.state?.position ?? 99) - a.output.position) < 1.5 }
+        #expect(a.output.isAudible && a.unsaid.isEmpty && a.state?.trackID == song.id)
     }
 
     /// Only the WebSocket is down: said at once, and told to the session when it is back.
