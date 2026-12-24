@@ -73,6 +73,11 @@ extension VisualCheck {
     fileprivate static let places = NSHashTable<Place>.weakObjects()
     /// The check cannot go on; why is written already.
     private struct Stopped: Error {}
+    /// A row is not there, and what was to be done with it would only mislead.
+    private struct Missing: Error {}
+    private static func part(_ steps: () async throws -> Void) async throws {
+        do { try await steps() } catch is Missing { write("        (what comes after it is left out)") }
+    }
     private static var window: NSWindow? { NSApp.windows.first { $0.title == "Sonus" && $0.isVisible } }
 
     private static func file(_ ending: String = "") -> URL? {
@@ -117,7 +122,7 @@ extension VisualCheck {
     private static func shown(_ name: String) -> NSView? { places.allObjects.first { $0.name == name && $0.window != nil && $0.window === window } }
     private static func focus(_ name: String) -> Bool { places.allObjects.contains { $0.name == name && $0.focused && $0.window != nil } }
     private static func click(_ name: String) async throws {
-        guard await expect("\(name) is there", { shown(name) != nil }) else { return }
+        guard await expect("\(name) is there", { shown(name) != nil }) else { throw Missing() }
         try? await Task.sleep(for: .milliseconds(400)) // (the page has come in)
         try await takeKeys()
         guard let view = shown(name), let window = view.window else { return }
@@ -148,6 +153,8 @@ extension VisualCheck {
         do {
             guard await expect("a window", { self.window != nil }) else { throw Stopped() }
             window?.setContentSize(NSSize(width: 1440, height: 900))
+            // (The library is read; its page is drawn after that, and only then it hears anything.)
+            guard await expect("its page", { shown("search") != nil }) else { throw Stopped() }
             try await takeKeys()
             // It is a setting of the whole computer, and an argument does not change it.
             write("        the system's keyboard navigation is \(NSApp.isFullKeyboardAccessEnabled ? "on" : "off")")
@@ -155,7 +162,8 @@ extension VisualCheck {
                 guard NSApp.isFullKeyboardAccessEnabled else { write("BLOCKED switch the keyboard navigation on for this (System Settings, Keyboard)"); throw Stopped() }
                 try await navigation(store)
             } else {
-                try await search(store); try await playlist(store); try await queue(store); await closing(store); await dock(store)
+                try await part { try await search(store) }; try await part { try await playlist(store) }; try await part { try await queue(store) }
+                await closing(store); await dock(store)
             }
         } catch {}
         mark(".done")
@@ -167,18 +175,21 @@ extension VisualCheck {
         NotificationCenter.default.post(name: visit, object: "songs")
         store.play(all, from: .library, at: 0); await expect("a song plays", { store.playing && store.queueEntries.count == 5 })
         for row in ["track-1", "queue-0"] {
-            try await click(row)
-            try await press(48, "\t"); try await press(48, "\u{19}", .shift) // away and back, by the keyboard
-            await expect("⇥ and ⇧⇥ come back to \(row)", { focus(row) })
-            try await space(); await expect("Space pauses there", { !store.playing })
-            try await space(); await expect("and goes on", { store.playing })
+            try await part {
+                try await click(row)
+                try await press(48, "\t"); await expect("⇥ goes away from \(row)", { !focus(row) })
+                try await press(48, "\u{19}", .shift)
+                guard await expect("⇧⇥ comes back to \(row)", { focus(row) }) else { throw Missing() }
+                guard await expect("the song still plays", { store.playing }) else { throw Missing() }
+                try await space(); await expect("Space pauses there", { !store.playing })
+                try await space(); await expect("and goes on", { store.playing })
+                if row == "queue-0" { try await enter(); await expect("Return plays it", { store.current?.id == all[1].id && store.playing }) }
+            }
         }
     }
 
     /// From the search field to a row: Return plays it, and Space pauses instead of typing.
     private static func search(_ store: MusicStore) async throws {
-        // (The library is read; its page is drawn after that, and only then there is a ⌘K.)
-        guard await expect("the search field is there", { shown("search") != nil }) else { return }
         try await press(40, "k", .command)
         guard await expect("⌘K goes into the search field", { DesktopKeys.typing }) else { return }
         (window?.firstResponder as? NSTextView)?.insertText("月", replacementRange: NSRange(location: NSNotFound, length: 0))
