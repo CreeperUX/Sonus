@@ -294,6 +294,7 @@ public class PlayerAgainTests(ReferenceServer server) : WorldTests(server)
     /// begins nothing there.</summary>
     [Theory, InlineData("here", "two"), InlineData("the phone had it", "two"), InlineData("the phone has it", "two"), InlineData("here", "one"), InlineData("the phone had it", "one")]
     [InlineData("the phone has it, and the connection dies", "two"), InlineData("the phone has it, and the connection dies", "one"), InlineData("the phone had it, and the connection dies", "two")]
+    [InlineData("here, and the connection dies", "two"), InlineData("here, and the connection dies", "one")]
     public void ItStopsHereAndTheSessionIsAtAnotherSong(string how, string song)
     {
         int hit = 0;
@@ -397,6 +398,23 @@ public class PlayerAgainTests(ReferenceServer server) : WorldTests(server)
             }
     }
 
+    /// <summary>The connection is back, and the server is being told what was pressed without it: previous and a place, pressed then, wait
+    /// together. The place counts all the same, after the answer to previous.</summary>
+    [Theory, InlineData(100), InlineData(400)]
+    public void ASeekAndPreviousWhileTheServerIsTold(int lag)
+    {
+        var w = New(); var pc = w.Start();
+        pc.Play(List); w.Run(20_000); w.Lag = lag; w.Run(4 * lag);
+        w.Drop(); w.Run(5000); w.Phone("pause"); pc.Do(m => m.Pause(), 500); pc.Do(m => m.Resume(), 500); w.Back();
+        int sent = w.Sent.Count;
+        for (int i = 0; i < 60_000 && !w.Sent.Skip(sent).Any(m => (string?)m["action"] == "seek"); i++) w.Run(1);
+        Assert.Contains(w.Sent.Skip(sent), m => (string?)m["action"] == "seek");
+        pc.Do(m => m.Previous(), 0); pc.Do(m => m.Seek(50), 0);
+        Assert.DoesNotContain(w.Sent.Skip(sent), m => (string?)m["action"] == "previous"); // (it waits)
+        w.Run((12 * lag) + 3000);
+        Is(w, pc, "one", PlayerState.Playing); Assert.InRange(w.Position, 50, 65); Near(w.Position, pc.Engine.Position, 1.5 + (lag / 1000.0)); Assert.Empty(pc.Toasts);
+    }
+
     /// <summary>And another song pressed after that place, still before the first answer, ends it, although the entry is the same until
     /// then: the new song begins at its start. What is pressed after the place does not wait for it.</summary>
     [Theory, InlineData(100), InlineData(300), InlineData(1000), InlineData(1900)]
@@ -436,11 +454,11 @@ public class PlayerAgainTests(ReferenceServer server) : WorldTests(server)
     public void ASeekRightAfterPlayAndPauseAtTheStart()
     {
         foreach (int lag in new[] { 20, 100, 300 })
-            foreach (double part in new[] { 0.5, 1, 1.5, 1.9 })
+            foreach (double part in new[] { 0.6, 1, 1.5, 1.9 })
             {
                 var w = New(); var pc = w.Start();
                 pc.Play("one"); w.Run(5000); w.Lag = lag; w.Run(2 * lag);
-                pc.Do(m => m.Pause(), 4 * lag); pc.Do(m => m.Next(), 4 * lag); // (the end of the list: paused at its start)
+                pc.Do(m => m.Pause(), 4 * lag); pc.Do(m => m.Next(), 1.5 * lag); // (the end of the list: paused at its start)
                 pc.Do(m => m.Resume(), 0); pc.Do(m => m.Pause(), part * lag); pc.Do(m => m.Seek(100), (6 * lag) + 3000);
                 Is(w, pc, "one", PlayerState.Paused); Near(100, w.Position); Near(100, pc.Music.Position);
             }

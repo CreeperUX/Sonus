@@ -278,9 +278,10 @@ public sealed class SessionService : IDisposable
     }
 
     private int _plays;     // how many went out
-    // how often the music had stopped here when the last one did, and the session's song; until the server answers. Taken: the session
-    // was not this device's, which says nothing of itself then when it reconnects: the next welcome can still play because of it
-    private (int Stops, string? Key, bool Taken)? _playOut;
+    // how often the music had stopped here when the last one did, and the session's song; until the server answers. Untold: the session
+    // was not this device's, or at another song than this one. What this device says of itself when it reconnects does not end the
+    // play then: the next welcome can still play because of it
+    private (int Stops, string? Key, bool Untold)? _playOut;
     private int _songsOut;  // commands for another song that have no answer yet
 
     /// <summary>The play that was sent last has no answer yet, and the music has stopped here since (rule T9): when the session
@@ -290,11 +291,11 @@ public sealed class SessionService : IDisposable
     private async Task<SessionReply> CommandAsync(string action, object? fields, bool plays = false)
     {
         int mine = plays ? ++_plays : 0, connection = Connection;
-        if (plays) _playOut = (_music.Stops, Session.Current?.Key, !IsActiveHere);
+        if (plays) _playOut = (_music.Stops, Session.Current?.Key, !IsActiveHere || !_music.HasLoaded(Session.Current?.Key));
         bool song = IsSong(action);
         if (song) _songsOut++;
         var reply = await _client.CommandAsync(action, fields);
-        if (plays && mine == _plays && !(reply.Code is "timeout" or "offline" && _playOut is { Taken: true })) _playOut = null;
+        if (plays && mine == _plays && !(reply.Code is "timeout" or "offline" && _playOut is { Untold: true })) _playOut = null;
         if (song && --_songsOut == 0 && !_disposed && _seek is { } seek)
         {
             _seek = null;
