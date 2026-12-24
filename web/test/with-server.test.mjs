@@ -233,6 +233,30 @@ scene('paused, the same album is picked again, and a seek right behind it, on a 
   assert.ok(w.server.positionAt() >= 50_000 && Math.abs(w.server.positionAt() / 1000 - c.api.player().position) <= 4, `${w.server.positionAt()}, ${c.api.player().position}`);
 });
 
+for (const lag of [700, 1600, 1750, 1900]) test(`while it plays, the same album is picked again, and a seek right behind it (${lag} ms one way): it goes on from there, here and on the server`, async () => {
+  for (const between of [0, 100, 300, 600, 1000]) {
+    const w = world({ songs: LIST });
+    try {
+      const c = await w.client(); w.step = 50; const again = () => c.api.play({ context: { kind: 'album', id: 'y', label: 'y', trackIds: LIST } });
+      await during(w, again(), 5000); w.lag = lag; await w.run(4000);
+      const p = again(); await settle(); await w.run(between); c.api.seek(50).catch(() => {});
+      let last = 0, back = 0; for (let i = 0; i < 400; i++) { await w.run(50); const at = c.element.currentTime; if (last >= 49 && at < 40) back++; last = at; }
+      await during(w, p); const here = c.api.player().position, there = w.server.positionAt() / 1000;
+      assert.deepEqual([back, c.element.paused, w.server.playing], [0, false, true], `${between}`);
+      assert.ok(here >= 50 && there >= 50 && Math.abs(here - there) <= 4, `${between}: ${here}, ${there}`);
+    } finally { w.end(); }
+  }
+});
+
+for (const last of [4000, 7000, 9000]) scene(`a dead connection: next, pause, a seek, and ${last} ms later next again: it plays (what waits for an answer holds up nothing)`, { songs: LIST }, async w => {
+  const c = await w.client(); w.step = 50;
+  await c.play(LIST); await w.run(5000); w.lag = 40; w.net.dead = true;
+  c.api.next().catch(() => {}); await w.run(300); c.api.pause().catch(() => {}); await w.run(300); c.api.seek(50).catch(() => {});
+  await w.run(last); c.api.next().catch(() => {}); await w.run(300);
+  w.net.dead = false; await w.run(40_000);
+  assert.deepEqual([c.element.paused, w.server.playing, c.api.player().trackId], [false, true, w.server.current.trackId]);
+});
+
 scene('next, then play, both done unheard, and the server started again: the next song plays, also after longer than 3 s', { songs: LIST }, async w => {
   const c = await w.client(); w.step = 10;
   await c.play(LIST); await w.run(5000); w.lag = 40;

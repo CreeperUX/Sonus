@@ -1168,7 +1168,8 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     appliedRev = s.rev; appliedQueueRev = q.queueRev; followed = s;
     listen();
     if (s.playing && !here() || !s.current) { wish = null; moved = false; } // another device sounds
-    if (wish === 'place' && s.playing && s.current.key === engKey && before && s.play !== before.play) { wish = null; moved = false; } // begun again: the place was one in the time before
+    // begun again by a command, and paused here: it plays, and the answer to the seek brings its place
+    if (wish === 'place' && el().paused && s.playing && s.current.key === engKey && before && s.play !== before.play) { wish = null; moved = false; saidMs = []; }
     if (here() && s.current && serverCounts() && (wish === null || s.current.key === engKey)) heard.begin(s.current.trackId, s.play);
     contextIds = q.order; pointer = q.pointer; queue = q.manual.map(m => ({ id: m.key, trackId: m.trackId }));
     Object.assign(player, { order: orderOf(s.mode), stopAfterCurrent: s.stopAfterCurrent, context: s.context ? { kind: s.context.kind, id: s.context.id, label: s.context.label } : null });
@@ -1370,9 +1371,9 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     const until = Date.now() + 3000, alone = soundsHere(), songs = songsSent, song = SONGS.includes(action), stopsThen = as?.stops ?? stops;
     const entry = () => sess?.state.session.current?.key, about = alone && engKey !== null ? engKey : entry();
     const before = () => action === 'seek' && (songs !== songsSent || (sess?.connected && entry() !== about)); // (it is about the song before)
-    if (sess.connected && !as && (action === 'volume' || (!telling && !inLine && !(action === 'seek' && songOut)))) return before() ? { ok: true } : sent(action, made());
+    if (action === 'seek' && songOut) await songOut; // (its answer says whether this is still about the song it was pressed for; what is pressed next does not wait for that)
+    if (sess?.connected && !as && (action === 'volume' || (!telling && !inLine))) return before() ? { ok: true } : sent(action, made());
     const turn = line.then(async () => {
-      if (action === 'seek' && songOut) await songOut; // (its answer says whether this is still about the song it was pressed for)
       if (!sess?.connected && !(await sess?.ready(Math.max(0, until - Date.now())))) return [{ ok: false, code: 'away', message: '正在重新连接服务器，稍后再试。' }];
       if (telling) await telling;
       if (alone && sess?.connected && sess.state.session.playing && !here() && ['play', 'pause', 'seek', 'next', 'previous'].includes(action)) return [{ ok: true }];
