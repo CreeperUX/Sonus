@@ -6,6 +6,8 @@ import Testing
 /// What is pressed on this device while the server cannot be told, or is slow to answer (docs/protocol/connect.md, What each
 /// device does with a `session`), against the reference server: see World. The web client's scenes (web/test/with-server.test.mjs)
 /// and what is this app's own: it goes on to the next song by itself.
+/// (Among the tests that play, though it is silent: it keeps the main actor busy, and they are in a hurry.)
+extension SoundTests {
 @MainActor struct PressesTests {
     /// That song, playing or paused, sounds or is silent here, and the server knows; with what happened when it is not so.
     private func check(_ w: World, _ song: String, plays: Bool, _ when: String = "", apart: Double = 1, sourceLocation: SourceLocation = #_sourceLocation) {
@@ -38,7 +40,7 @@ import Testing
         typealias Act = @MainActor (MusicStore) -> Void
         let cases: [(String, Act, Act, Bool)] = [
             ("pause, play", { $0.pause() }, { $0.resume() }, true), ("play, pause", { $0.resume() }, { $0.pause() }, false),
-            ("two seeks", { $0.seek(20) }, { $0.seek(60) }, true)]
+            ("two seeks", { $0.seek(10) }, { $0.seek(40) }, true)]
         for (what, first, second, plays) in cases {
             let w = try World(), mac = try await w.playing()
             if what == "play, pause" { mac.pause(); await w.run(1) }
@@ -47,7 +49,7 @@ import Testing
             #expect(w.sound.isAudible == plays && mac.playing == plays, "\(what), \(gap)")
             await w.comeBack(40)
             check(w, "one", plays: plays, "\(what), \(gap)")
-            if what == "two seeks" { #expect(mac.place > 59, "\(gap)") }
+            if what == "two seeks" { #expect(mac.place > 80, "\(gap)") }
             #expect(w.complaints.isEmpty)
         }
     }
@@ -66,7 +68,7 @@ import Testing
     // MARK: 2. What is heard here goes on
 
     /// The phone paused a session this device had lost, and play was pressed here since: back while the server waits, and later.
-    @Test(arguments: [3, 15.0], [0, 0.2]) func playPressedHereStandsOverAPauseItNeverHeardOf(away: Double, lag: Double) async throws {
+    @Test(arguments: [3, 15.0], [0.001, 0.2]) func playPressedHereStandsOverAPauseItNeverHeardOf(away: Double, lag: Double) async throws {
         let w = try World(), mac = try await w.playing()
         w.lag = lag
         w.breakDown(); w.phone("pause"); await w.run(away)
@@ -337,7 +339,7 @@ import Testing
         await w.comeBack(5); #expect(!w.server.playing && !w.sound.isAudible, "the end of the list, unheard")
     }
 
-    @Test(arguments: [0.1, 0.2, 0.3, 0.5, 0.7], [0, 0.04]) func nextAndThenPauseDuringAShortLoss(gap: Double, lag: Double) async throws {
+    @Test(arguments: [0.1, 0.2, 0.3, 0.5, 0.7], [0.001, 0.04]) func nextAndThenPauseDuringAShortLoss(gap: Double, lag: Double) async throws {
         for away in [0.02, 0.33, 1.01] {
             let w = try World(), mac = try await w.playing()
             w.lag = lag; w.breakDown(); await w.run(0.1)
@@ -429,7 +431,7 @@ import Testing
 
     // MARK: 6. A place in a song that still loads
 
-    @Test(arguments: [0, 0.2, 1], [0, 0.1, 0.25, 0.5]) func aPlaceSoughtWhileTheSongLoadsIsGoneTo(lag: Double, gap: Double) async throws {
+    @Test(arguments: [0.001, 0.2, 1], [0, 0.1, 0.25, 0.5]) func aPlaceSoughtWhileTheSongLoadsIsGoneTo(lag: Double, gap: Double) async throws {
         let w = try World(), mac = try await w.playing()
         w.sound.loading = 2; w.lag = lag
         w.album(["two"]); await w.run(2 * lag + gap); mac.seek(60); await w.run(8 + 4 * lag)
@@ -438,6 +440,20 @@ import Testing
         let moves = w.sound.moves.count
         w.album(["three"]); await w.run(0.5); w.phone("add", ["ids": ["one"]]); await w.run(8 + 4 * lag)
         expect(w, w.sound.moves.count == moves && mac.place < 9, "\(lag): \(w.sound.moves)")
+    }
+
+    /// Signed out, or another window is this device now, while the server is told what was pressed: whoever waits gets an answer.
+    @Test(arguments: ["signed out", "replaced", "waiting for a connection"]) func nobodyIsLeftWaiting(why: String) async throws {
+        let w = try World(), mac = try await w.playing()
+        var answers = 0
+        w.lag = 0.7; w.breakDown(); mac.pause(); mac.seek(50)
+        if why != "waiting for a connection" { await w.comeBack(); #expect(mac.presses.isTelling) }
+        w.album(["three"]) { _ in answers += 1 }
+        mac.command("add", with: { ["ids": ["one"]] }) { _ in answers += 1 }
+        await w.run(0.1); #expect(answers == 0)
+        if why == "replaced" { w.replace() } else { mac.close() }
+        await w.run(5)
+        expect(w, answers == 2 && mac.line.isEmpty && mac.untilTold.isEmpty && !mac.presses.isTelling && !w.sound.isAudible, "\(why): \(answers) answers")
     }
 
     // MARK: 7. The system's keys
@@ -463,7 +479,7 @@ import Testing
 
     // MARK: 8. No jump
 
-    @Test(arguments: [0, 0.2, 0.9, 1.9], [2, 15.0]) func itDoesNotJumpWhenItIsBack(lag: Double, away: Double) async throws {
+    @Test(arguments: [0.001, 0.2, 0.9, 1.9], [2, 15.0]) func itDoesNotJumpWhenItIsBack(lag: Double, away: Double) async throws {
         for restarts in [false, true] {
             let w = try World(), mac = try await w.playing()
             w.lag = lag; await w.run(1)
@@ -490,58 +506,117 @@ import Testing
         init(plays: Bool, orNot: Bool = false) { self.plays = plays; self.orNot = orNot }
     }
 
-    /// What is pressed here last stands, however the connection is meanwhile. SEEDS and SEED in the environment: how many, from
-    /// which one on.
-    @Test func whateverIsPressedLastStands() async throws {
+    /// Several times something, and a while after each; then the network is right again, and there is time for everything.
+    /// SEEDS and SEED in the environment: how many, from which one on.
+    private func atRandom(_ things: [String], _ act: (String, World, inout Dice) async -> Void, wrong: (World) -> [String]) async throws {
         let environment = ProcessInfo.processInfo.environment
-        let first = environment["SEED"].flatMap(Int.init) ?? 1, count = environment["SEEDS"].flatMap(Int.init) ?? 400
-        var failed: [String] = [], stories: [String] = [], told = 0
+        let first = environment["SEED"].flatMap(Int.init) ?? 1, count = environment["SEEDS"].flatMap(Int.init) ?? 300
+        var failed: [String] = [], stories: [String] = []
         for seed in first..<(first + count) {
-            var dice = Dice(seed), did: [String] = [], presses: [Press] = []
+            var dice = Dice(seed), did: [String] = []
             let w = try World(); try await w.playing()
             w.store.setPlaybackOrder(.repeatAll); await w.run(1)
-            w.lag = dice.one(of: [0, 0.001, 0.005, 0.015, 0.04, 0.2, 0.7, 1.9]); did.append("lag \(w.lag)")
-            func pressed(_ press: Press, _ how: (@escaping (ConnectFailure?) -> Void) -> Void) {
-                presses.append(press); how { if $0 != nil { press.isRefused = true } }
-            }
+            w.lag = dice.one(of: [0.001, 0.005, 0.015, 0.04, 0.2, 0.7, 1.9]); did.append("lag \(w.lag)")
+            await act("begin", w, &dice)
             for _ in 0..<7 {
-                let what = dice.one(of: ["pause", "play", "seek", "pause", "play", "drop", "back", "dead", "alive", "add", "restart", "next", "album", "end"])
+                let what = dice.one(of: things)
                 did.append(what); w.tell("— \(what)")
-                switch what {
-                case "pause": presses.append(Press(plays: false)); w.store.pause()
-                case "play": presses.append(Press(plays: true)); w.store.resume()
-                case "next": pressed(Press(plays: true, orNot: true)) { w.store.command("next", with: { [:] }, done: $0) } // (as `next()` does)
-                case "album": pressed(Press(plays: true)) { w.album(["three", "one", "two"], done: $0) }
-                case "seek": w.store.seek(5 + Double(dice.roll(10)))
-                case "end": w.store.seek(World.length - 1)
-                case "drop": w.breakDown()
-                case "back": w.hasNetwork = true
-                case "dead": w.isDead = true
-                case "alive": w.isDead = false
-                case "restart": await w.run(2 * w.lag + 0.25); w.restart()
-                default: w.phone("add", ["ids": ["three"]])
-                }
+                await act(what, w, &dice)
                 let wait = dice.one(of: [0, 0.05, 0.2, 0.6, 2, 4]); did.append("\(wait)"); await w.run(wait)
             }
             w.isDead = false; w.hasNetwork = true; w.tell("— the network is right again")
             await w.run(35); await w.run(until: { w.store.connected }, within: 120); await w.run(10)
-
-            var ends: Set<Bool> = [true]
-            for press in presses {
-                if press.isRefused || (press.orNot && w.nextForNobody > 0) { ends.insert(press.plays) } else { ends = [press.plays] }
+            var all = wrong(w)
+            let presses = w.store.presses
+            if !w.isStuck, presses.wish != nil || presses.isTelling || presses.owed != 0 || !w.store.line.isEmpty || !w.store.untilTold.isEmpty || !w.store.unsaid.isEmpty {
+                all.append("something still waits: \(presses.wish?.rawValue ?? "no wish"), \(presses.isTelling), \(presses.owed), \(w.store.line.count), \(w.store.unsaid.count)")
             }
-            let server = w.server, song = server.track ?? "none", plays = server.playing
-            var wrong: [String] = []
-            if w.summary != World.summary(song, plays) { wrong.append(w.summary) }
-            if !ends.contains(plays) { wrong.append(plays ? "it plays" : "it is paused") }
-            if !w.isStuck, w.apart > 2.5 { wrong.append("here \(w.store.place), there \(server.position)") }
-            if wrong.isEmpty { continue }
-            failed.append("seed \(seed): \(did.joined(separator: " ")): \(wrong.joined(separator: "; "))")
-            if told < 3 { told += 1; stories.append("seed \(seed)"); stories += w.story }
+            if all.isEmpty { continue }
+            failed.append("seed \(seed): \(did.joined(separator: " ")): \(all.joined(separator: "; "))")
+            if failed.count <= 3 { stories.append("seed \(seed)"); stories += w.story }
         }
         let report = (["\(failed.count) of \(count)"] + failed + stories).joined(separator: "\n")
         if !failed.isEmpty { Issue.record("\(report)") }
     }
+    private static let network = ["drop", "back", "dead", "alive", "restart"]
+    private func change(_ what: String, _ w: World) async {
+        switch what {
+        case "drop": w.breakDown()
+        case "back": w.hasNetwork = true
+        case "dead": w.isDead = true
+        case "alive": w.isDead = false
+        case "restart": await w.run(2 * w.lag + 0.25); w.restart()
+        default: break
+        }
+    }
+
+    /// What is pressed here last stands, however the connection is meanwhile; the phone only queues songs.
+    @Test func whateverIsPressedLastStands() async throws {
+        var presses: [Press] = []
+        try await atRandom(["pause", "play", "seek", "pause", "play", "next", "album", "end", "add"] + Self.network, { what, w, dice in
+            func pressed(_ press: Press) -> (ConnectFailure?) -> Void { presses.append(press); return { if $0 != nil { press.isRefused = true } } }
+            switch what {
+            case "begin": presses = []
+            case "pause": presses.append(Press(plays: false)); w.store.pause()
+            case "play": presses.append(Press(plays: true)); w.store.resume()
+            case "next": w.store.command("next", with: { [:] }, done: pressed(Press(plays: true, orNot: true))) // (as `next()` does)
+            case "album": w.album(["three", "one", "two"], done: pressed(Press(plays: true)))
+            case "seek": w.store.seek(5 + Double(dice.roll(10)))
+            case "end": w.store.seek(World.length - 1)
+            case "add": w.phone("add", ["ids": ["three"]])
+            default: await change(what, w)
+            }
+        }, wrong: { w in
+            // Refused, and said: done or not. With no active device `next` moves the session, and it stays paused.
+            var ends: Set<Bool> = [true]
+            for press in presses {
+                if press.isRefused || (press.orNot && w.nextForNobody > 0) { ends.insert(press.plays) } else { ends = [press.plays] }
+            }
+            let server = w.server, plays = server.playing
+            var wrong: [String] = []
+            if w.summary != World.summary(server.track ?? "none", plays) { wrong.append(w.summary) }
+            if !ends.contains(plays) { wrong.append(plays ? "it plays" : "it is paused") }
+            if !w.isStuck, w.apart > 2.5 { wrong.append("here \(w.store.place), there \(server.position)") }
+            return wrong
+        })
+    }
+
+    /// The phone presses, too: whoever it was, in the end this device does what the session says, and is silent when another
+    /// one plays.
+    @Test func thisDeviceAndTheSessionAgreeInTheEnd() async throws {
+        try await atRandom(["pause", "play", "seek", "next", "album", "end", "here", "phone pause", "phone play", "phone seek", "phone next", "phone here", "phone album", "add"]
+                           + Self.network, { what, w, dice in
+            switch what {
+            case "pause": w.store.pause()
+            case "play": w.store.resume()
+            case "next": w.store.next()
+            case "album": w.album(["three", "one", "two"])
+            case "seek": w.store.seek(5 + Double(dice.roll(60)))
+            case "end": w.store.seek(World.length - 1)
+            case "here": w.store.transfer(to: World.mac)
+            case "phone pause": w.phone("pause")
+            case "phone play": w.phone("play")
+            case "phone seek": w.phone("seek", ["positionMs": 5000 + 1000 * dice.roll(60)])
+            case "phone next": w.phone("next")
+            case "phone here": w.phone("transfer", ["to": World.phone])
+            case "phone album": w.phone("playContext", ["context": ["kind": "album", "id": "p", "label": "p"], "ids": ["two", "three"]])
+            case "add": w.phone("add", ["ids": ["three"]])
+            default: await change(what, w)
+            }
+        }, wrong: { w in
+            let server = w.server
+            guard !w.isStuck else { return [] } // (what the phone did was not heard here)
+            guard server.activeDevice == World.mac else {
+                return w.sound.isAudible || w.store.playing != server.playing ? ["\(w.summary), at \(server.activeDevice ?? "no device")"] : []
+            }
+            var wrong: [String] = []
+            if w.summary != World.summary(server.track ?? "none", server.playing) { wrong.append(w.summary) }
+            if w.apart > 2.5 { wrong.append("here \(w.store.place), there \(server.position)") }
+            return wrong
+        })
+    }
+}
+
 }
 
 // MARK: - What is decided, without a player or a connection

@@ -11,7 +11,7 @@ import Testing
     typealias Fields = [String: Any]
     /// Every song is this long, in seconds.
     static let length = 100.0
-    static let songs = ["one", "two", "three"]
+    nonisolated static let songs = ["one", "two", "three"]
     static let mac = "the-mac-of-the-user", phone = "a-phone-of-the-user"
 
     private final class Clock: @unchecked Sendable { var now = 1_000_000.0 }
@@ -19,8 +19,9 @@ import Testing
     private var timers: [(at: TimeInterval, later: Later)] = []
     var now: TimeInterval { clock.now }
 
-    /// Seconds a message takes, each way.
-    var lag = 0.0
+    /// Seconds a message takes, each way. (Never none: the server tells what was before a press from what came after it by its
+    /// clock, in milliseconds.)
+    var lag = 0.001
     /// Whether connections can be made.
     var hasNetwork = true
     /// The connection is dead, and nobody has noticed: nothing arrives, and what was sent on it by then never will.
@@ -196,6 +197,8 @@ import Testing
         serve("restart")
         latest?.close(by: 1001); hear()
     }
+    /// Another connection is this device now.
+    func replace() { tell("another connection is this device"); latest?.close(by: 4000); hear() }
     /// The network is right again; until this app is connected, and then `seconds` more.
     func comeBack(_ seconds: Double = 0) async {
         hasNetwork = true; isDead = false; isDeaf = false; hidden = []
