@@ -45,6 +45,8 @@ public sealed class AppSettings
     public string LibraryFilter { get; set; } = "";
     public string LibrarySort { get; set; } = "recent";
     public string LastServer { get; set; } = "";
+    /// <summary>Dark, light, or as Windows has it (设置 › 外观): so by default, also for who used the app when it was only dark.</summary>
+    public ThemeChoice Theme { get; set; } = ThemeChoice.System;
     /// <summary>The interface zoom, as a browser's (0.8 … 1.25).</summary>
     public double Zoom { get; set; } = 1;
     /// <summary>Check GitHub for a newer version once a day after starting (设置 › 更新).</summary>

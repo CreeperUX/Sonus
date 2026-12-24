@@ -149,6 +149,17 @@ public static class QualityPolicy
     }
 
     /// <summary>
+    /// With the levelling off: the file's own ReplayGain as a factor (rule S3), which only lowers (by album: the album's, else
+    /// the song's; by song the other way round).
+    /// </summary>
+    public static double ReplayGain(ReplayGainMode mode, Track? t)
+    {
+        double? gain = t is null || mode == ReplayGainMode.Off ? null
+            : mode == ReplayGainMode.Album ? t.AlbumGain ?? t.TrackGain : t.TrackGain ?? t.AlbumGain;
+        return gain is { } g ? Math.Min(1, Math.Pow(10, g / 20)) : 1;
+    }
+
+    /// <summary>
     /// Computes the linear amplitude multiplier for loudness normalization.
     /// Uses server-measured EBU R128 loudness when available (with true-peak protection so positive boost cannot clip),
     /// falling back to ReplayGain tags (referenced to -18 LUFS) when EBU R128 metadata is unavailable.

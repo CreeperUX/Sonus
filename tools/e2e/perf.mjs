@@ -31,8 +31,8 @@ try {
   for (const route of ['playlist:library', 'home', 'album:al3', 'artist:ar5', 'playlist:liked', 'search:夜', 'shelf:recent', 'shelf:added', 'shelf:artists'])
     results.push(await measure(`打开 ${route}`, () => app.send(`nav ${route}`, 60000), 2000));
   await app.send('nav playlist:library', 60000); await sleep(1500);
-  results.push(await measure('媒体库滚到底', () => app.send('scroll 100'), 2000));
-  results.push(await measure('媒体库滚回中间', () => app.send('scroll 50'), 2000));
+  results.push(await measure('音乐库滚到底', () => app.send('scroll 100'), 2000));
+  results.push(await measure('音乐库滚回中间', () => app.send('scroll 50'), 2000));
   await app.send('nav search:夜', 60000); await sleep(2500);
   results.push(await measure('搜索结果选“歌曲”', () => app.invoke('歌曲'), 2000));
   await app.send('shot tools/e2e/.work/shots/perf-search-songs.png', 30000);

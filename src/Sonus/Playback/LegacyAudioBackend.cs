@@ -76,7 +76,8 @@ internal sealed class LegacyAudioBackend : IAudioBackend
     public event Action? StateChanged;
     public event Action<string>? Advanced;
     public event Action? Ended;
-    public event Action? NextRequested, PreviousRequested;
+    public event Action? NextRequested, PreviousRequested, PlayRequested, PauseRequested;
+    public event Action<double>? SeekRequested;
     public event Action<string?>? OutputDeviceFallback { add { } remove { } }
 
     private void Run()
@@ -145,6 +146,10 @@ internal sealed class LegacyAudioBackend : IAudioBackend
         commands.NextBehavior.EnablingRule = MediaCommandEnablingRule.Always;
         commands.PreviousBehavior.EnablingRule = MediaCommandEnablingRule.Always;
         commands.NextReceived += (_, e) => { e.Handled = true; Post(() => NextRequested?.Invoke()); };
+        // these the MediaPlayer would do by itself; the player does them as its own buttons (a session is told, an error tried again)
+        commands.PlayReceived += (_, e) => { e.Handled = true; Post(() => PlayRequested?.Invoke()); };
+        commands.PauseReceived += (_, e) => { e.Handled = true; Post(() => PauseRequested?.Invoke()); };
+        commands.PositionReceived += (_, e) => { e.Handled = true; double to = _timeOffsetSec + e.Position.TotalSeconds; Post(() => SeekRequested?.Invoke(to)); };
         commands.PreviousReceived += (_, e) => { e.Handled = true; Post(() => PreviousRequested?.Invoke()); };
         _poll = new Timer(_ => Do(Poll), null, 200, 200);
     }
@@ -546,6 +551,9 @@ internal sealed class LegacyAudioBackend : IAudioBackend
         _state = s;
         Post(() => StateChanged?.Invoke());
     }
+
+    /// <summary>Not with this core: the media controls are the MediaPlayer's own and show what it has loaded.</summary>
+    public void ShowRemote(EngineItem? item, bool playing, double position) { }
 
     public async Task SetOutputAsync(string? deviceId)
     {

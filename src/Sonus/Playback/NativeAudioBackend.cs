@@ -93,6 +93,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
     private double? _duration;
     private volatile bool _muted;
     private volatile bool _wantPlay;
+    private int _wishes; // how often a song was loaded, played, paused or stopped from outside: the last one counts
     private volatile bool _audioStartedForGen;
     private volatile bool _endedSignaledForGen;
     private volatile bool _buffering;
@@ -119,8 +120,9 @@ internal sealed class NativeAudioBackend : IAudioBackend
     {
         _ui = ui;
         _smtc = new SmtcBridge(ui);
-        _smtc.PlayPressed += () => Play();
-        _smtc.PausePressed += () => Pause();
+        _smtc.PlayPressed += () => Post(() => PlayRequested?.Invoke());
+        _smtc.PausePressed += () => Post(() => PauseRequested?.Invoke());
+        _smtc.PositionDragged += to => Post(() => SeekRequested?.Invoke(to));
         _smtc.NextPressed += () => Post(() => NextRequested?.Invoke());
         _smtc.PreviousPressed += () => Post(() => PreviousRequested?.Invoke());
 
@@ -182,6 +184,9 @@ internal sealed class NativeAudioBackend : IAudioBackend
     public event Action? Ended;
     public event Action? NextRequested;
     public event Action? PreviousRequested;
+    public event Action? PlayRequested;
+    public event Action? PauseRequested;
+    public event Action<double>? SeekRequested;
     public event Action<string?>? OutputDeviceFallback;
 
     private void RunEngineLoop()
@@ -203,8 +208,11 @@ internal sealed class NativeAudioBackend : IAudioBackend
     private void Post(Action action) => _ui.TryEnqueue(() => { try { action(); } catch (Exception ex) { Log.Write($"[engine ui] {ex}"); } });
 
     // ---------------------------------------------------------------- public commands (from UI thread, return immediately)
-    public void Load(EngineItem item, EngineItem? next, bool autoplay) =>
+    public void Load(EngineItem item, EngineItem? next, bool autoplay)
+    {
+        Interlocked.Increment(ref _wishes);
         LoadInternal(item, next, autoplay, isRecoveryReload: false);
+    }
 
     private void LoadInternal(EngineItem item, EngineItem? next, bool autoplay, bool isRecoveryReload)
     {
@@ -253,6 +261,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
             _ring?.Clear();
             ClearReadyNext();
 
+            _remoteShown = null;
             _smtc.UpdateMetadata(item);
             _smtc.UpdateStatus(autoplay ? EngineState.Loading : EngineState.Paused);
             _loadClock = autoplay ? Stopwatch.StartNew() : null;
@@ -285,12 +294,13 @@ internal sealed class NativeAudioBackend : IAudioBackend
         if (_usingFallback && _fallback is not null) { _fallback.Play(); return; }
         if (_state is EngineState.Error or EngineState.Stopped) return;
         _wantPlay = true;
-        int gen = Volatile.Read(ref _generation);
+        int gen = Volatile.Read(ref _generation), wish = Interlocked.Increment(ref _wishes);
         if (_state == EngineState.Paused) SetState(EngineState.Loading);
         Do(() =>
         {
-            if (gen != Volatile.Read(ref _generation)) return;
+            if (gen != Volatile.Read(ref _generation) || wish != Volatile.Read(ref _wishes)) return;
             _wantPlay = true;
+            if (_state == EngineState.Paused) SetState(EngineState.Loading);
             if (_outputInvalidated)
             {
                 HandleDeferredOutputRecovery(gen);
@@ -298,7 +308,8 @@ internal sealed class NativeAudioBackend : IAudioBackend
             }
             if (Volatile.Read(ref _ringGeneration) == gen && (_ring is { AvailableFrames: > 0 } || _ring is { ProducerEof: true }))
             {
-                if (StartOutputSafe(gen))
+                // (starting the output takes a while: paused meanwhile, it is not playing)
+                if (StartOutputSafe(gen) && wish == Volatile.Read(ref _wishes))
                 {
                     SetState(EngineState.Playing);
                     _smtc.UpdateStatus(EngineState.Playing);
@@ -314,17 +325,22 @@ internal sealed class NativeAudioBackend : IAudioBackend
         _wantPlay = false;
         _outputStarted = false;
         Interlocked.Increment(ref _outputStopEpoch);
+        int wish = Interlocked.Increment(ref _wishes);
         if (_state is EngineState.Playing or EngineState.Loading) SetState(EngineState.Paused);
         Do(() =>
         {
-            _wantPlay = false;
+            bool last = wish == Volatile.Read(ref _wishes); // (else what came since has its turn next)
+            if (last) _wantPlay = false;
             PauseOutputLocked();
+            if (!last) return;
+            if (_state is EngineState.Playing or EngineState.Loading) SetState(EngineState.Paused); // (what was under way said so just now)
             _smtc.UpdateStatus(EngineState.Paused);
         });
     }
 
     public void Stop()
     {
+        Interlocked.Increment(ref _wishes);
         Interlocked.Increment(ref _generation);
         Volatile.Write(ref _ringGeneration, 0);
         _usingFallback = false;
@@ -352,6 +368,7 @@ internal sealed class NativeAudioBackend : IAudioBackend
             StopOutputLocked();
             _ring?.Clear();
             ClearReadyNext();
+            _remoteShown = null;
             _smtc.Clear();
         });
     }
@@ -1555,6 +1572,22 @@ internal sealed class NativeAudioBackend : IAudioBackend
         Post(gen, () => Ended?.Invoke());
     }
 
+    private string? _remoteShown; // the song of another device that the media controls show (engine thread)
+
+    public void ShowRemote(EngineItem? item, bool playing, double position)
+    {
+        int gen = Volatile.Read(ref _generation);
+        Do(() =>
+        {
+            if (gen != Volatile.Read(ref _generation) || _currentId is not null) return; // this device plays again
+            if (item is null) { if (_remoteShown is not null) _smtc.Clear(); _remoteShown = null; return; }
+            if (_remoteShown != item.Id) _smtc.UpdateMetadata(item);
+            _remoteShown = item.Id;
+            _smtc.UpdateStatus(playing ? EngineState.Playing : EngineState.Paused);
+            _smtc.UpdateTimeline(position, item.DurationHint);
+        });
+    }
+
     private void UpdateSmtcTimeline()
     {
         if (_state is EngineState.Playing or EngineState.Paused)
@@ -1582,6 +1615,9 @@ internal sealed class NativeAudioBackend : IAudioBackend
                 fb.Ended += () => { if (_usingFallback) Ended?.Invoke(); };
                 fb.NextRequested += () => { if (_usingFallback) NextRequested?.Invoke(); };
                 fb.PreviousRequested += () => { if (_usingFallback) PreviousRequested?.Invoke(); };
+                fb.PlayRequested += () => { if (_usingFallback) PlayRequested?.Invoke(); };
+                fb.PauseRequested += () => { if (_usingFallback) PauseRequested?.Invoke(); };
+                fb.SeekRequested += to => { if (_usingFallback) SeekRequested?.Invoke(to); };
                 if (_preferredDeviceId is { } dev) _ = fb.SetOutputAsync(dev);
                 _fallback = fb;
             }

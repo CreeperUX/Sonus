@@ -39,7 +39,8 @@ export function xaml(v) {
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <ResourceDictionary.ThemeDictionaries>
-        <!-- dark: WinUI looks for "Default" when there is no dictionary of the theme's name, in high contrast too -->
+        <!-- dark: WinUI takes "Default" only when there is no dictionary of the theme's name. In high contrast it looks for
+             "HighContrast" first and then goes on as ever, so a light window stays light: the app asks for dark then -->
         <ResourceDictionary x:Key="Default">
 ${theme('dark').join('\n')}
         </ResourceDictionary>
