@@ -861,7 +861,11 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     Object.assign(player, { state: 'error', error: message });
     el().pause();
     pushPlayer();
-    if (gone) { stops++; goesOn = false; if (wish === 'play') wish = moved ? 'place' : null; } // (what was pressed to play ends here: nothing sounds by itself when the server is back)
+    if (gone) { // (what was pressed to play ends here: nothing sounds by itself when the server is back)
+      stops++; goesOn = false;
+      if (playOut) { wish = 'pause'; wishedAt = picked; owe(ask('pause')); } // (the server has it, or gets it yet, of another song perhaps)
+      else if (wish === 'play') wish = moved ? 'place' : null;
+    }
     if (!trouble.told) say(gone ? 'paused' : 'failed');
   }
   /** This song cannot play here: with a session the server skips it and says so; without one this does (rule T8). */
@@ -1098,6 +1102,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   let soundedThen = false;      // something sounded here then
   let stops = 0;                // how often the music stopped here by itself (rule T9): what was asked for before has ended with it
   let unheard = null;           // the last command for a song without an answer, as it was pressed: the server may have done it
+  let playOut = false;          // the server is being told that it plays here: sent, and not answered yet
   let songOut = null;           // the last command for a song that was sent, until its answer
   let goesOn = false;           // a song was asked for here on a dead connection, and nobody knows whether the server heard it
   let picked = 0, songsSent = 0; // the commands for another song: pressed, and sent
@@ -1163,6 +1168,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     appliedRev = s.rev; appliedQueueRev = q.queueRev; followed = s;
     listen();
     if (s.playing && !here() || !s.current) { wish = null; moved = false; } // another device sounds
+    if (wish === 'place' && s.playing && s.current.key === engKey && before && s.play !== before.play) { wish = null; moved = false; } // begun again: the place was one in the time before
     if (here() && s.current && serverCounts() && (wish === null || s.current.key === engKey)) heard.begin(s.current.trackId, s.play);
     contextIds = q.order; pointer = q.pointer; queue = q.manual.map(m => ({ id: m.key, trackId: m.trackId }));
     Object.assign(player, { order: orderOf(s.mode), stopAfterCurrent: s.stopAfterCurrent, context: s.context ? { kind: s.context.kind, id: s.context.id, label: s.context.label } : null });
@@ -1190,7 +1196,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     if (goesOn && sounds() && wish !== 'pause' && engKey !== null && s.current && s.current.key !== engKey && stoppedWithoutUs(s)) wish = 'play';
     goesOn = false;
     // it plays a song that was asked for before the music stopped here
-    if (unheard && unheard.stops !== stops && wish !== 'play' && here() && s.playing && engKey !== null && s.current?.key !== engKey) wish = 'pause';
+    if (unheard && unheard.stops !== stops && wish !== 'play' && here() && s.playing && engKey !== null && s.current?.key !== engKey) { wish = 'pause'; wishedAt = picked; }
     unheard = null;
     if (over.length ? wish !== 'pause' : same && !moved && s.playing === (wish === 'play')) wish = null; // (as it was pressed here: the `resume` said so)
     moved = false;
@@ -1221,7 +1227,11 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       }
       if (overSaid && el().ended) return; // it ended meanwhile, and the session goes on from there
       if (what === 'play' && !['play', 'pause'].includes(wish)) return; // it stopped here meanwhile
-      if (r.ok && sess && (what === 'play' || (what === 'pause' && s.activeDevice))) r = await sess.request(other ? command('transfer', { to: me, play: true, rev }) : command(what, { rev }));
+      if (r.ok && sess && (what === 'play' || (what === 'pause' && s.activeDevice))) {
+        playOut = what === 'play';
+        r = await sess.request(other ? command('transfer', { to: me, play: true, rev }) : command(what, { rev }));
+        playOut = false;
+      }
       if (r.ok && what === 'play' && overSaid === false && el().ended) say('ended'); // (it was not this device's to say when it ended)
       if (r.code !== 'stale') return;
     }
@@ -1406,6 +1416,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       as.sounded = sounds();
       r = await ask(action, fields, { as });
       // away for longer, or again, and it may have been done: seen at the `welcome`
+      if (unanswered() && SONGS.includes(action) && soundsHere()) unheard = as;
       if (unanswered() && soundsHere() && sounds() && SONGS.includes(action) && !pausedSince(as) && wish !== 'pause') goesOn = true;
     }
     refused(r);
