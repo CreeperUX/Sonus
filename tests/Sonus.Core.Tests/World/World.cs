@@ -438,6 +438,7 @@ public sealed class Pc
     public Task Close()
     {
         Task goodbye = Task.CompletedTask;
+        Window.Closed = true;
         Do(m => { goodbye = Session?.LeaveAsync() ?? Task.CompletedTask; m.Dispose(); }, 0);
         return goodbye;
     }
