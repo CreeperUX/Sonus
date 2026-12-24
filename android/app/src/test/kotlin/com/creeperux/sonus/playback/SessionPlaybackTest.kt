@@ -1152,6 +1152,38 @@ class SessionPlaybackTest {
     }
 
     @Test
+    fun aPauseWhileItWaitsForDataIsWhereItWasHeard() = desk { d ->
+        val (a, b) = d.album.trackIds
+        d.playAlbum()
+        d.untilPlaying(a)
+        d.run(10)
+        val at = d.position
+        waitForData(d, 20)
+        d.run(8)
+        d.playback.pause()
+        d.until("the session is paused, too") { !d.session.playing }
+        d.run(30)
+        assertThat(d.session.positionMs / 1000.0).isWithin(3.0).of(at)
+        assertThat(d.position).isWithin(3.0).of(at)
+        // the same before the first sound of a song
+        d.playback.queueJump(d.playback.queueEntries[0].id)
+        d.until("the next song") { d.song == b && d.session.playing }
+        d.run(8)
+        assertThat(d.sounds).isFalse()
+        d.playback.pause()
+        d.until("paused again") { !d.session.playing }
+        d.run(30)
+        assertThat(d.session.positionMs).isLessThan(1_000)
+        assertThat(d.position).isLessThan(1.0)
+        val jumps = d.jumps()
+        d.playback.resume()
+        d.untilPlaying(b)
+        d.run(2)
+        assertThat(jumps).isEmpty()
+        assertThat(d.position).isLessThan(5.0)
+    }
+
+    @Test
     fun aSongThatWaitedForDataGoesOnWhereItWas() = desk { d ->
         d.other()
         d.playAlbum()

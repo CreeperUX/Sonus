@@ -613,9 +613,13 @@ class LocalPlayback(
         val w = wished(false)?.also { it.told = true }
         // the player that sounds here stops at once, whatever becomes of the command
         if (here) {
+            val waits = state.value.isActive && !fetching && !exo.isPlaying && exo.playbackState != Player.STATE_ENDED
             exo.pause()
             if (state.value.isActive) setStatus(PlayerStatus.Paused)
             scheduleSave(soon = true)
+            // (one that sounds has said so by now; for one that still loads, or waits for data, the session's clock has run on,
+            // and the player would go there: over what nobody has heard)
+            if (waits) sayHere("paused")
         }
         // (after what else was asked for and waits: an album to play, say)
         val own = { untold(w) }.takeIf { mayPlayHere }
