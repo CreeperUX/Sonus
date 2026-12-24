@@ -773,6 +773,7 @@ public sealed class MusicService : IDisposable
     {
         _stopped = new StoppedHere(said, Session?.FollowedRev ?? 0);
         if (_pressed == true) _pressed = null;
+        if (said == StoppedHere.Report.Paused) Stops++;
         SetState(PlayerState.Error, message);
         if (said == StoppedHere.Report.Paused) SayHere("paused");
         else if (said == StoppedHere.Report.Failed) SayHere("failed");
@@ -882,6 +883,10 @@ public sealed class MusicService : IDisposable
     internal void GoesOn() { if (IsActive) _pressed ??= true; }
     /// <summary>Another song was picked after the pause.</summary>
     internal void ForgetPause() { if (_pressed == false) _pressed = null; }
+    /// <summary>How often the music has stopped here by itself (rule T9). A play or a song asked for before that is over with it.</summary>
+    internal int Stops { get; private set; }
+    /// <summary>The song asked for before that waits: nothing sounds until somebody presses play.</summary>
+    internal void StaysStopped() => _pressed ??= false;
     /// <summary>The play or pause pressed here last comes after what was sent just now.</summary>
     internal void TellLastPress() => _ = PressAsync(LastPress.Play, late: true);
 
@@ -1019,11 +1024,14 @@ public sealed class MusicService : IDisposable
 
     private async Task SeekAsync(SessionService s, int seek, double to, bool now)
     {
-        string? key = _follow.Key;
+        string? key = (now ? _follow.Key : null) ?? s.Session.Current?.Key;
+        string? next = now && _follow.IsBehind ? Engine.CurrentId : null; // (the engine has gone on to it, and the session is about to)
         // (it may have waited: where it is by now)
         var reply = await s.SeekAsync(() => (long)((now && _follow.Key == key && !_follow.IsBehind ? PositionHere : to) * 1000), own: now,
-            here: now ? () => true : ByItself(() => { if (seek == _seeks) SeekIn(to); }));
+            here: now ? () => true : ByItself(() => { if (seek == _seeks) SeekIn(to); }), isOver: IsOver);
         if (reply.Ok) SeekIsTold(seek);
+        // the session is at another song than the one it was pressed for, or that one has ended here since
+        bool IsOver() => s.Session.Current is { } cur && (cur.Key != key ? next is null || cur.TrackId != next : now && next is null && _follow.IsBehind);
     }
 
     private void SeekIn(double seconds)
@@ -1454,7 +1462,7 @@ public sealed class MusicService : IDisposable
         if (_stopped is { } stopped)
         {
             var next = stopped.Follow(s.Playing, s.Rev, s.Play);
-            if (next == StoppedHere.Step.TryAgain || (step == FollowStep.Again && s.Playing)) LoadEntry(cur, play: true, want, samePlay: step == FollowStep.Same);
+            if (plays && (next == StoppedHere.Step.TryAgain || (step == FollowStep.Again && s.Playing))) LoadEntry(cur, play: true, want, samePlay: step == FollowStep.Same);
             else if (next == StoppedHere.Step.SayPaused) SayHere("paused");
             else if (!s.Playing) { Position = want; PositionChanged?.Invoke(want); } // where it goes on from
             return;

@@ -112,7 +112,7 @@ public sealed class SessionService : IDisposable
         if (on)
         {
             Connection++; _ready = false;
-            _welcomed = Session;
+            (_welcomed, _sounded) = (Session, _music.IsActive);
             SettleSong();
             // Nobody played, paused or sought in the session while the connection was down: what this device does is the truth,
             // and is told now. What the person pressed here meanwhile stands, and is told, too (TellAsync). Otherwise the session as
@@ -187,23 +187,30 @@ public sealed class SessionService : IDisposable
     private int _telling;
 
     /// <summary>Another song was asked for here, and no answer came (<see cref="SendAsync"/>). A pause pressed before that is not
-    /// done any more, unless it has come to nothing. And when the server had done it, unheard, and the session has stopped since
-    /// because this device was away for longer: the song was to be heard here, unless pause was pressed here after it.</summary>
+    /// done any more, unless the song has come to nothing. And when the server had done it, unheard, and the session has stopped
+    /// since because this device was away for longer: the song was to be heard here, unless pause was pressed here after it, or
+    /// the music has stopped here since.</summary>
     private void SettleSong()
     {
         if (_song is not { } song) return;
         _song = null;
-        bool waits = _line.Any(x => x.Number == song.Number), done = !StillSo(song);
+        bool waits = _line.Any(x => x.Number == song.Number), so = StillSo(song), moved = HasMoved(song);
+        if (StoppedSince(song)) { if (moved && IsActiveHere && Session.Playing) _music.StaysStopped(); return; }
         if (PausedSince(song)) return;
-        if (waits || done) _music.ForgetPause();
-        if (!waits && done && song.Sounds && StoppedWithoutUs(song) && !_music.HasLoaded(Session.Current?.Key)) _music.GoesOn();
+        if (moved || (waits && so)) _music.ForgetPause(); // (it was done, or is about to be)
+        if (!waits && !so && song.Sounds && StoppedWithoutUs(song) && !_music.HasLoaded(Session.Current?.Key)) _music.GoesOn();
     }
 
+    /// <summary>The connection began with another song, or another play, than there was when that was asked for.</summary>
+    private bool HasMoved(InLine one) => _welcomed.Play != one.Session.Play || _welcomed.Current?.Key != one.Session.Current?.Key;
+
     /// <summary>The session stands at another song than when that was asked for, and nobody plays: this device was the last.</summary>
-    private bool StoppedWithoutUs(InLine one) => Session is { ActiveDevice: null, Playing: false } && Session.LastDevice?.Id == Id
-        && (_welcomed.Play != one.Session.Play || _welcomed.Current?.Key != one.Session.Current?.Key);
+    private bool StoppedWithoutUs(InLine one) => HasMoved(one) && Session is { ActiveDevice: null, Playing: false } && Session.LastDevice?.Id == Id;
 
     private bool PausedSince(InLine one) => one.Presses != _music.LastPress.Number && !_music.LastPress.Play;
+
+    /// <summary>The music has stopped here by itself since that was asked for (rule T9): a play or a song has ended with it.</summary>
+    private bool StoppedSince(InLine one) => one.Stops != _music.Stops && (one.Action == "play" || one.AnotherSong);
 
     /// <summary>What this device says when it reconnects while it is the active one. Called on the connection's thread.</summary>
     private SessionResume? StillPlays()
@@ -230,12 +237,15 @@ public sealed class SessionService : IDisposable
     /// that is there within three seconds too, and the session is still as it was. <paramref name="fields"/> are put together when
     /// it is sent: they can depend on what the server can do. <paramref name="here"/>: when the server cannot be asked, or has not
     /// answered for three seconds, whether this device has done it by itself. <paramref name="first"/>: it was pressed before what
-    /// waits. <paramref name="isDone"/>: whether a session shows what was asked for.</summary>
-    public async Task<SessionReply> SendAsync(string action, Func<object?>? fields = null, Func<bool>? here = null, bool first = false, Func<PlaybackSession, bool>? isDone = null)
+    /// waits. <paramref name="isDone"/>: whether a session shows what was asked for. <paramref name="isOver"/>: whether it means
+    /// nothing any more when it is to be sent; it is dropped then, and nobody need know.</summary>
+    public async Task<SessionReply> SendAsync(string action, Func<object?>? fields = null, Func<bool>? here = null, bool first = false,
+        Func<PlaybackSession, bool>? isDone = null, Func<bool>? isOver = null)
     {
         if (_disposed) return Offline;
-        var one = new InLine(++_asked, action, fields, isDone, Session, ServerNow, PlaysHere, _music.LastPress.Number, Connection, _music.Time.GetTimestamp());
-        var sent = IsConnected && (first || (_ready && _telling == 0 && _line.Count == 0)) ? _client.CommandAsync(action, fields?.Invoke()) : WaitInLineAsync(one);
+        var one = new InLine(++_asked, action, fields, isDone, Session, ServerNow, PlaysHere, _music.LastPress.Number, _music.Stops, Connection, _music.Time.GetTimestamp()) { IsOver = isOver };
+        var sent = !IsConnected || !(first || (_ready && _telling == 0 && _line.Count == 0)) ? WaitInLineAsync(one)
+            : isOver?.Invoke() == true ? Task.FromResult(new SessionReply(true, Session.Rev)) : _client.CommandAsync(action, fields?.Invoke());
         bool done = false;
         if (here is not null)
         {
@@ -255,12 +265,16 @@ public sealed class SessionService : IDisposable
         }
         if (reply.Code is "timeout" or NotAgain) _music.RaiseToast(new("服务器没有回应，稍后再试。", true)); else if (reply.Code is "offline" or InVain) SayOffline();
         return reply;
-        void Unanswered() { if (one is { AnotherSong: true, Here: true }) _song = one with { Sounds = PlaysHere && _music.IsActive }; }
+        void Unanswered()
+        {
+            one = one with { Sounds = PlaysHere && _music.IsActive };
+            if (one is { AnotherSong: true, Here: true }) _song = one;
+        }
     }
 
     /// <summary>A place in the song. <paramref name="own"/>: this device has gone there already, and the session that says so is
-    /// not to be followed again.</summary>
-    public async Task<SessionReply> SeekAsync(Func<long> positionMs, bool own, Func<bool> here)
+    /// not to be followed again. <paramref name="isOver"/>: the session is at another song than the one it was pressed for.</summary>
+    public async Task<SessionReply> SeekAsync(Func<long> positionMs, bool own, Func<bool> here, Func<bool> isOver)
     {
         SessionAsLeft.Report? says = null;
         var reply = await SendAsync("seek", () =>
@@ -268,7 +282,7 @@ public sealed class SessionService : IDisposable
             long at = positionMs();
             if (own) says = _left.Says(null, at, ServerNow);
             return new { positionMs = at };
-        }, here, isDone: s => s.PositionMs == positionMs());
+        }, here, isDone: s => s.PositionMs == positionMs(), isOver: isOver);
         _left.Answered(says);
         return reply;
     }
@@ -279,11 +293,13 @@ public sealed class SessionService : IDisposable
     private long _asked;
     private InLine? _song;             // another song was asked for here, and no answer came
     private PlaybackSession _welcomed = new(); // the session as the connection began with it, before this device told anything
+    private bool _sounded;            // this device sounded then
 
     /// <summary>A command as it was asked for: the session and the server's time then, whether this device had the music, how
-    /// often play or pause had been pressed, and the connection.</summary>
-    private sealed record InLine(long Number, string Action, Func<object?>? Fields, Func<PlaybackSession, bool>? IsDone, PlaybackSession Session, long Now, bool Here, int Presses, int Connection, long Since)
+    /// often play or pause had been pressed and the music had stopped by itself, and the connection.</summary>
+    private sealed record InLine(long Number, string Action, Func<object?>? Fields, Func<PlaybackSession, bool>? IsDone, PlaybackSession Session, long Now, bool Here, int Presses, int Stops, int Connection, long Since)
     {
+        public Func<bool>? IsOver { get; init; }
         /// <summary>This device sounded when it was found that no answer comes.</summary>
         public bool Sounds { get; init; }
         public TaskCompletionSource<SessionReply> Reply { get; init; } = new();
@@ -345,7 +361,8 @@ public sealed class SessionService : IDisposable
         {
             _line.RemoveAt(0);
             if (next.Here && !IsActiveHere && Session.Playing && next.Action is "play" or "pause" or "seek" or "next" or "previous") next.Reply.TrySetResult(new(false, Session.Rev, "elsewhere"));
-            else if (song && next.Action == "seek") next.Reply.TrySetResult(new(true, Session.Rev)); // (a place in the song before)
+            else if (next.IsOver?.Invoke() == true || (song && next.Action == "seek")) next.Reply.TrySetResult(new(true, Session.Rev)); // (a place in the song before)
+            else if (StoppedSince(next)) next.Reply.TrySetResult(new(false, Session.Rev, "stopped"));
             else if (_pastNext && next is { Again: true, Action: "next" }) // (the song ended here meanwhile, so the next plays)
             {
                 _pastNext = false;
@@ -358,8 +375,8 @@ public sealed class SessionService : IDisposable
                 // (what was pressed after it follows it: the new song waits. Unless that waits in the line itself)
                 if (next is { Again: true, AnotherSong: true } && next.Presses != _music.LastPress.Number && PlaysHere && !_line.Any(x => x.Action is "play" or "pause")) _music.TellLastPress();
             }
-            // it was done, and the session stopped because this device was away: the new song is to be heard here
-            else if (next.AnotherSong && StoppedWithoutUs(next) && !PausedSince(next)) _ = Send(next, "play", new { rev = Session.Rev });
+            // it was done, and the session stopped because this device was away: the new song is to be heard here, as the one before
+            else if (next is { AnotherSong: true, Sounds: true } && _sounded && StoppedWithoutUs(next) && !PausedSince(next)) _ = Send(next, "play", new { rev = Session.Rev });
             else next.Reply.TrySetResult(IsDone(next) ? new(true, Session.Rev) : new(false, Session.Rev, NotAgain));
         }
         bool IsDone(InLine one) => one.IsDone?.Invoke(_welcomed) ?? (one.Action == "play" ? _welcomed.Playing : one.Action == "pause" && !_welcomed.Playing);

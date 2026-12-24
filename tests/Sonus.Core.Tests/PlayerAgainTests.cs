@@ -1,5 +1,6 @@
 using Sonus.Playback;
 using Sonus.Services;
+using Fault = Sonus.Playback.AudioEngine.Fault;
 
 namespace Sonus.Core.Tests;
 
@@ -17,6 +18,7 @@ public class PlayerAgainTests(ReferenceServer server) : WorldTests(server)
             case "previous": m.Previous(); break;
             case "jump": m.QueueJump(m.Queue.Entries.First().Id); break;
             case "album": Album(m); break;
+            case "the same": m.Play(new PlayContext("album", "x", "x"), ["one", "two", "four"], "one", index: 0); break;
             case "queue": _ = m.QueueAddAsync(["one"]); break;
             case "mode": m.SetOrder(PlaybackOrder.RepeatPlaylist); break;
             default: throw new ArgumentException(what);
@@ -111,6 +113,23 @@ public class PlayerAgainTests(ReferenceServer server) : WorldTests(server)
         }
     }
 
+    /// <summary>The song picked after a pause came to nothing (the phone sought meanwhile): the pause stands, and the person is told
+    /// of the song.</summary>
+    [Theory, InlineData("next", 0), InlineData("album", 0), InlineData("next", 5000), InlineData("album", 5000)]
+    public void ASongPickedAfterAPauseThatComesToNothing(string what, int away)
+    {
+        foreach (int lag in new[] { 0, 1, 20, 300 })
+        {
+            var w = New(); var pc = w.Start();
+            pc.Play("one", "three"); w.Run(3000); w.Lag = lag; w.Run(1000);
+            w.Die(); pc.Do(m => m.Pause(), 300); pc.Do(m => Press(m, what), 1000); int told = pc.Engine.Told.Count;
+            w.Phone("seek", new { positionMs = 50_000 });
+            if (away > 0) { w.Drop(); w.Run(away); w.Back(); }
+            w.Run(Reconnected);
+            Is(w, pc, "one", PlayerState.Paused); Silent(pc, told); Near(4, w.Position); Near(4, pc.Music.Position); Assert.Single(pc.Toasts);
+        }
+    }
+
     /// <summary>As that, away for longer than a command waits, but not long enough to be given up.</summary>
     [Theory, InlineData("next"), InlineData("album")]
     public void ASongPickedAfterAPauseAndThenAwayForAWhile(string what)
@@ -148,6 +167,102 @@ public class PlayerAgainTests(ReferenceServer server) : WorldTests(server)
         pc.Do(m => Press(m, "album"), 400); w.Die(); w.Run(5000); Assert.False(pc.Engine.State is EngineState.Playing or EngineState.Loading);
         w.Drop(); w.Run(20_000); w.Back(); w.Run(Reconnected);
         Assert.False(w.Playing); Assert.False(pc.Engine.State is EngineState.Playing or EngineState.Loading); Assert.Equal("three", w.Song); Assert.Single(pc.Toasts);
+    }
+
+    /// <summary>The server had done it, and stopped since: nothing sounded here when the loss was noticed, and nothing begins to,
+    /// also when the connection is back at once.</summary>
+    [Theory, InlineData("next"), InlineData("album")]
+    public void DoneAndStoppedWhileNothingSoundedHere(string what)
+    {
+        var w = New(["one", "two", "three", "four"]); var pc = w.Start();
+        pc.Play("one", "two", "four"); w.Run(3000); pc.Do(m => m.Pause()); w.Lag = 300;
+        pc.Do(m => Press(m, what), 400); w.Restart(); int told = pc.Engine.Told.Count; w.Run(200); w.Back(); w.Run(Reconnected);
+        Assert.Equal((what == "next" ? "two" : "three", false), (w.Song, w.Playing)); Silent(pc, told);
+    }
+
+    private static void Silent(Pc pc, int since)
+    {
+        Assert.False(pc.Engine.State is EngineState.Playing or EngineState.Loading);
+        Assert.DoesNotContain(pc.Engine.Told.Skip(since), t => t == "play" || (t.StartsWith("load", StringComparison.Ordinal) && !t.EndsWith("paused", StringComparison.Ordinal)));
+    }
+
+    /// <summary>The music stopped here by itself (rule T9), and what had been asked for before ended with it, whether the server had
+    /// heard it or not: nothing sounds until somebody presses something.</summary>
+    [Theory]
+    [InlineData("play", false, Fault.Network), InlineData("next", false, Fault.Network), InlineData("album", false, Fault.Network)]
+    [InlineData("play", true, Fault.Network), InlineData("next", true, Fault.Network), InlineData("album", true, Fault.Network)]
+    [InlineData("the same", false, Fault.Network), InlineData("the same", true, Fault.Network)]
+    [InlineData("play", false, Fault.OutputDevice), InlineData("next", false, Fault.OutputDevice), InlineData("next", true, Fault.OutputDevice)]
+    public void WhatWasAskedForEndsWhenTheMusicStopsHere(string what, bool heard, Fault fault)
+    {
+        foreach (int away in new[] { 500, 1500, 5000, 9000, 20_000, 60_000 })
+        {
+            var w = New(["one", "two", "three", "four"]); var pc = w.Start();
+            pc.Play("one", "two", "four"); w.Run(3000); if (what == "play") pc.Do(m => m.Pause());
+            if (heard) w.Lag = 300; else w.Die();
+            pc.Do(m => { if (what == "play") m.Resume(); else Press(m, what); }, 400); if (heard) w.Drop();
+            w.Down = true; w.Broken = _ => Fault.Network; pc.Engine.Break(fault); w.Run(300);
+            Assert.Equal(("one", PlayerState.Error), (pc.Song, pc.State));
+            int told = pc.Engine.Told.Count;
+            w.Run(away); w.Down = false; w.Broken = _ => null; w.Back(); w.Run(Reconnected);
+            Assert.False(w.Playing, $"{away}: the session plays"); Silent(pc, told);
+            pc.Do(m => m.Resume(), 3000);
+            Assert.Equal((PlayerState.Playing, true, true, w.Song), (pc.State, w.Playing, w.PlaysHere, pc.Song)); Near(w.Position, pc.Engine.Position);
+        }
+    }
+
+    /// <summary>As that, for a play that waits for the connection behind something else.</summary>
+    [Fact]
+    public void APlayThatWaitsEndsWhenTheMusicStopsHere()
+    {
+        var w = New(); var pc = w.Start();
+        pc.Play(List); w.Run(3000); pc.Do(m => m.Pause()); w.Drop(); w.Run(500);
+        pc.Do(m => { _ = m.QueueAddAsync(["three"]); }, 0); pc.Do(m => m.Resume(), 300);
+        w.Down = true; w.Broken = _ => Fault.Network; pc.Engine.Break(Fault.Network); w.Run(300);
+        Assert.Equal(PlayerState.Error, pc.State); int told = pc.Engine.Told.Count;
+        w.Down = false; w.Broken = _ => null; w.Back(); w.Run(Reconnected);
+        Assert.False(w.Playing); Silent(pc, told); Assert.Equal(["three"], w.Queued);
+    }
+
+    /// <summary>The server went to the next song, and only the answer was lost: a place pressed meanwhile in the song before is
+    /// not one in the new song.</summary>
+    [Theory, InlineData(true), InlineData(false)]
+    public void ASeekInTheSongBeforeIsNotToldToTheNewOne(bool paused)
+    {
+        foreach (int lag in new[] { 1, 20, 300 })
+            foreach (int away in new[] { 200, 1000, 2500, 5000 })
+            {
+                var w = New(); var pc = w.Start();
+                pc.Play(List); w.Run(20_000); w.Lag = lag; w.Run(1000);
+                pc.Do(m => m.Next(), lag + 0.5); w.Drop(); w.Run(200);
+                if (paused) pc.Do(m => m.Pause(), 100);
+                pc.Do(m => m.Seek(50), away); w.Back(); w.Run(8000);
+                Is(w, pc, "two", paused ? PlayerState.Paused : PlayerState.Playing); Assert.True(w.PlaysHere);
+                Assert.InRange(w.Position, 0, 20); Near(w.Position, pc.Music.Position);
+            }
+    }
+
+    /// <summary>Nor when it is sent at once: the session went on just now, and the window has not shown it yet.</summary>
+    [Fact]
+    public void ASeekInTheSongBeforeIsNotSentAtOnceEither()
+    {
+        var w = New(); var pc = w.Start();
+        pc.Play(List); w.Run(20_000);
+        pc.Window.Busy = true; pc.Window.TryEnqueue(() => pc.Music.Seek(50)); w.Phone("next"); w.Run(200); pc.Window.Busy = false; w.Run(3000);
+        Is(w, pc, "two", PlayerState.Playing); Assert.InRange(w.Position, 2, 5); Near(w.Position, pc.Engine.Position); Assert.DoesNotContain("seek", w.Said);
+    }
+
+    /// <summary>A place pressed in a song that has ended here since, before the server heard of it.</summary>
+    [Fact]
+    public void ASeekInASongThatHasEndedSinceIsNotToldToTheOneAfterIt()
+    {
+        foreach (int before in new[] { 1000, 200 }) // (it ends before the connection is back, and after)
+        {
+            var w = New(seconds: 30); var pc = w.Start();
+            pc.Play(List); w.Run(15_000); w.Drop(); w.Run(500);
+            pc.Do(m => Press(m, "mode"), 0); pc.Do(m => m.Seek(29.5), before); w.Back(); w.Run(8000); // (the seek waits behind the other)
+            Is(w, pc, "two", PlayerState.Playing); Assert.InRange(w.Position, 6, 10); Near(w.Position, pc.Engine.Position); Assert.Empty(pc.Toasts);
+        }
     }
 
     /// <summary>A place pressed while the next song waits was one in the song before.</summary>
