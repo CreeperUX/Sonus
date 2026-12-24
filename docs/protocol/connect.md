@@ -367,6 +367,8 @@ and what it is now is on its way.
     before it, and had no answer either, is not done any more; nor is a seek that waits behind such a command, or that finds the
     session at another entry than it was pressed for: it was about the song before.
     A seek pressed while such a command is still without its answer waits for it: only then is it known which song is there.
+    What is pressed after the seek does not wait for it, and another song asked for meanwhile ends it (also when the entry stays
+    the same: `previous`, or the same album again).
   - A command for another song may have been done unheard, and the session stopped since because this device was away: it stands
     at another song than the one that sounds here (when the loss is found, and still at the `welcome`), with no `activeDevice`
     and this device as `lastDevice`. Then `play` follows,

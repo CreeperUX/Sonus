@@ -257,6 +257,17 @@ for (const last of [4000, 7000, 9000]) scene(`a dead connection: next, pause, a 
   assert.deepEqual([c.element.paused, w.server.playing, c.api.player().trackId], [false, true, w.server.current.trackId]);
 });
 
+for (const lag of [100, 300, 1000, 1900]) for (const first of ['previous', 'the same album']) for (const last of ['next', 'an album', 'the same album']) scene(`${first}, a seek, and ${last} before the first answer (${lag} ms one way): the new song begins at its start`, { songs: LIST }, async w => {
+  const c = await w.client(); w.step = 10; const same = () => c.api.play({ context: { kind: 'album', id: 'same', label: 'same', trackIds: LIST } });
+  await during(w, same(), 5000); w.lag = lag; w.step = 50; await w.run(5000); w.step = 10;
+  const step = Math.min(100, lag / 2), presses = [first === 'previous' ? c.api.previous() : same()]; await w.run(step);
+  presses.push(c.api.seek(50)); await w.run(step); presses.push(last === 'the same album' ? same() : pick(c, last));
+  await during(w, Promise.allSettled(presses)); w.step = 50; await w.run(3 * lag + 1000);
+  const there = w.server.positionAt() / 1000, here = c.api.player().position;
+  assert.equal(c.api.player().trackId, w.server.current.trackId); assert.equal(w.server.playing, true);
+  assert.ok(there < 30 && Math.abs(there - here) <= 4, `${w.server.current.trackId}: ${there}, ${here}`);
+});
+
 scene('next, then play, both done unheard, and the server started again: the next song plays, also after longer than 3 s', { songs: LIST }, async w => {
   const c = await w.client(); w.step = 10;
   await c.play(LIST); await w.run(5000); w.lag = 40;

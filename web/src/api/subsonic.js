@@ -1370,9 +1370,10 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     const made = () => (typeof fields === 'function' ? fields() : fields);
     const until = Date.now() + 3000, alone = soundsHere(), songs = songsSent, song = SONGS.includes(action), stopsThen = as?.stops ?? stops;
     const entry = () => sess?.state.session.current?.key, about = alone && engKey !== null ? engKey : entry();
-    const before = () => action === 'seek' && (songs !== songsSent || (sess?.connected && entry() !== about)); // (it is about the song before)
-    if (action === 'seek' && songOut) await songOut; // (its answer says whether this is still about the song it was pressed for; what is pressed next does not wait for that)
-    if (sess?.connected && !as && (action === 'volume' || (!telling && !inLine))) return before() ? { ok: true } : sent(action, made());
+    const first = action === 'seek' ? songOut : null, pressed = picked;
+    const before = () => action === 'seek' && (songs !== songsSent || (first && picked !== pressed) || (sess?.connected && entry() !== about)); // (it is about the song before)
+    if (first) await first; // (its answer says whether this is still about the song it was pressed for; what is pressed next does not wait for that)
+    if (sess?.connected && !as && !first && (action === 'volume' || (!telling && !inLine))) return before() ? { ok: true } : sent(action, made());
     const turn = line.then(async () => {
       if (!sess?.connected && !(await sess?.ready(Math.max(0, until - Date.now())))) return [{ ok: false, code: 'away', message: '正在重新连接服务器，稍后再试。' }];
       if (telling) await telling;
