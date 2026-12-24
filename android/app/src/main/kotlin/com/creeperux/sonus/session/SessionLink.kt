@@ -38,6 +38,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -164,6 +165,7 @@ class SessionLink(
         ProcessLifecycleOwner.get().lifecycle.removeObserver(lifecycle)
         context.contentResolver.unregisterContentObserver(volumeObserver)
         jobs.forEach { it.cancel() }
+        waits?.cancel()
         sleeping?.cancel()
         client.close()
     }
@@ -187,8 +189,8 @@ class SessionLink(
             sleeping = scope.launch {
                 delay(60_000)
                 Log.i(TAG, "in the background with nothing playing: disconnect")
+                sleeping = null // (it may be woken, and go to sleep again, while the goodbye is said)
                 client.stop()
-                sleeping = null
                 changed.value++
             }
         }
@@ -204,7 +206,9 @@ class SessionLink(
         val s = view.session
         val q = view.queue
         val welcome = view.welcome != appliedWelcome
-        if (!welcome) {
+        if (welcome) {
+            if (!isConnected) return // (it is about to be, or not any more)
+        } else {
             if (q.queueRev < s.queueRev) return // the queue message comes first: wait for it when the session names a newer one
             if (s.rev == appliedRev && q.queueRev == appliedQueueRev) return
         }
@@ -223,7 +227,12 @@ class SessionLink(
 
     private fun onConnection(on: Boolean) {
         if (closed) return
-        if (!on) playback.connectionLost()
+        if (on) {
+            apply()
+            keepOrSleep()
+        } else {
+            playback.connectionLost()
+        }
         Log.i(TAG, if (on) "connected as $id" else "connection lost")
         changed.value++
     }
@@ -241,13 +250,22 @@ class SessionLink(
     // ---------------------------------------------------------------- what this device does: commands
 
     /** A command that was given: [until] then it waits for a connection. [fields] are asked for once there is one: what the
-     *  server can do, and its queue, are known then. */
+     *  server can do, and its queue, are known then. [here]: a play that means this device ([playHere]). */
     private class Given(
-        val action: String, val until: Long, val lost: (() -> Unit)?, val refused: () -> Unit, val done: (Long) -> Unit, val fields: () -> JsonObject?,
+        val action: String, val until: Long, val lost: (() -> Unit)?, val refused: () -> Unit, val done: (Long) -> Unit, val here: Boolean,
+        val fields: () -> JsonObject?,
     )
 
     private val given = ArrayDeque<Given>() // those that wait, in their order: they go out in it
+    private var unanswered = 0 // those that went out, and have no answer yet
     private var waits: Job? = null
+
+    /** Something was asked for here that the server may not have, or has and has not answered. */
+    val isAsking: Boolean get() = given.isNotEmpty() || unanswered > 0
+
+    /** Connected, and what the player did without a connection has been said: what is asked for here comes after that, since it
+     *  is about what this device plays (the next song after this one, not after the one the session still has). */
+    private val isReady: Boolean get() = isConnected && client.view.value.welcome == appliedWelcome && !playback.takesOver
 
     /** A command for the session; a refusal ([refused]) comes back as a toast. While the connection is down it is tried again
      *  at once and the command waits a few seconds for it. [done]: once the server has done it, with the rev of the session
@@ -256,17 +274,26 @@ class SessionLink(
         action: String, fields: JsonObject = JsonObject(emptyMap()), lost: (() -> Unit)? = null, refused: () -> Unit = {}, done: (Long) -> Unit = {},
     ) = give(action, lost, refused, done) { fields }
 
-    private fun give(action: String, lost: (() -> Unit)? = null, refused: () -> Unit = {}, done: (Long) -> Unit = {}, fields: () -> JsonObject?) {
+    /** Play, asked for while the session was this device's as far as it knew (it has said goodbye since): it plays here, also
+     *  when another device has the session by then, if that one has it paused. */
+    fun playHere(lost: () -> Unit, refused: () -> Unit, done: (Long) -> Unit) = give("play", lost, refused, done, here = true) { JsonObject(emptyMap()) }
+
+    private fun give(
+        action: String, lost: (() -> Unit)? = null, refused: () -> Unit = {}, done: (Long) -> Unit = {}, here: Boolean = false, fields: () -> JsonObject?,
+    ) {
         if (closed) return
-        given += Given(action, SystemClock.elapsedRealtime() + CONNECT_WAIT_MS, lost, refused, done, fields)
-        if (isConnected) return sendGiven()
-        if (!client.isStarted) client.start()
-        client.reconnectNow()
+        given += Given(action, SystemClock.elapsedRealtime() + CONNECT_WAIT_MS, lost, refused, done, here, fields)
+        if (isReady) return sendGiven()
+        if (!isConnected) {
+            if (!client.isStarted) client.start()
+            client.reconnectNow()
+        }
         if (waits?.isActive == true) return
         waits = scope.launch {
             while (given.isNotEmpty() && !closed) {
                 val left = given.first().until - SystemClock.elapsedRealtime()
-                if (isConnected) sendGiven()
+                if (isReady) sendGiven()
+                else if (isConnected) changed.first { isReady || !isConnected }
                 else if (left > 0) withTimeoutOrNull(left) { client.connected.first { it } }
                 else failed(given.removeFirst())
             }
@@ -277,11 +304,36 @@ class SessionLink(
     private fun sendGiven() {
         while (given.isNotEmpty()) {
             val g = given.removeFirst()
+            unanswered++
             scope.launch {
-                val r = client.command(g.action, g.fields() ?: return@launch)
+                val r = try {
+                    val s = session
+                    if (g.here && s.activeDevice != null && s.activeDevice != id && !s.playing) client.command("transfer", buildJsonObject { put("to", id); put("play", true) })
+                    else client.command(g.action, g.fields() ?: return@launch)
+                } finally {
+                    unanswered--
+                }
                 if (r.ok) g.done(r.rev) else if (r.arrived) g.refused() else failed(g)
             }
         }
+    }
+
+    /** Commands of that kind that still wait for a connection are not given any more. */
+    fun withdraw(action: String) {
+        given.removeAll { it.action == action }
+    }
+
+    /** A command at once, for the session as it was at [rev]: when somebody changed it since, it is refused (`stale`). The
+     *  session that came before the answer has been followed by then. */
+    suspend fun ask(action: String, rev: Long, fields: JsonObjectBuilder.() -> Unit = {}): SessionReply {
+        val r = client.command(action, buildJsonObject { fields(); put("rev", rev) })
+        if (r.arrived) apply()
+        return r
+    }
+
+    /** The session was told what the player did by itself: what waited for that goes out. */
+    fun tookOver() {
+        changed.value++
     }
 
     private fun failed(g: Given) = if (g.lost != null) g.lost.invoke() else sayAway()

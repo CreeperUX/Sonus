@@ -90,8 +90,11 @@ class SessionClient(
     private var loop: Job? = null // the one that keeps the connection; null once it is told to stop
     private var last: Job? = null // it, or the one before, which may still be saying goodbye
 
-    /** A message that is not answered yet, [size] bytes long. */
-    private class Asked(val size: Int, val reply: CompletableDeferred<SessionReply> = CompletableDeferred())
+    @Volatile
+    private var queueSize = 0 // the queue came in so many bytes last
+
+    /** A message that is not answered yet, [size] bytes long; [brings]: about so many come before its answer. */
+    private class Asked(val size: Int, val brings: Int, val reply: CompletableDeferred<SessionReply> = CompletableDeferred())
 
     @Volatile
     private var socket: WebSocket? = null
@@ -213,11 +216,12 @@ class SessionClient(
         if (ws == null || !connected.value) return SessionReply(false, session.value.rev, "offline", "未连接到服务器。")
         val ref = refs.incrementAndGet().toString()
         val message = JsonObject(fields + mapOf("type" to JsonPrimitive(type), "ref" to JsonPrimitive(ref))).toString()
-        val asked = Asked(message.length)
+        // (the queue comes before the answer: as long as it was, and what this adds to it)
+        val asked = Asked(message.length, if ((J.str(fields, "action") ?: J.str(fields, "event")) in BRINGS_QUEUE) queueSize + message.length else 0)
         waiting[ref] = asked
         try {
             if (!ws.send(message)) return SessionReply(false, session.value.rev, "offline", "未连接到服务器。")
-            val within = answerWithin(waitMs, waiting.values.sumOf { it.size.toLong() })
+            val within = answerWithin(waitMs, waiting.values.sumOf { it.size.toLong() }, waiting.values.sumOf { it.brings.toLong() })
             withTimeoutOrNull(within) { asked.reply.await() }?.let { return it }
             // the server answers everything: this connection leads nowhere any more (the network changed, and nothing said
             // so). It is given up now, not when its pings go unanswered, and another one is made.
@@ -338,8 +342,9 @@ class SessionClient(
                 queueFlow.value = SessionQueue.parse(root["queue"]) ?: SessionQueue.Empty
                 sessionFlow.value = PlaybackSession.parse(root["session"]) ?: PlaybackSession()
                 devicesFlow.value = J.array(root, "devices").mapNotNull(SessionDevice::parse)
-                connectedFlow.value = true
+                queueSize = text.length
                 viewFlow.update { SessionView(sessionFlow.value, queueFlow.value, it.welcome + 1) }
+                connectedFlow.value = true // (last: who sees it finds this connection's session)
                 return true
             }
             "session" -> PlaybackSession.parse(root["session"])?.takeIf { it.rev >= sessionFlow.value.rev }?.let { s ->
@@ -347,6 +352,7 @@ class SessionClient(
                 viewFlow.update { it.copy(session = s) }
             }
             "queue" -> SessionQueue.parse(root["queue"])?.takeIf { it.queueRev >= queueFlow.value.queueRev }?.let { q ->
+                queueSize = text.length
                 queueFlow.value = q
                 viewFlow.update { it.copy(queue = q) }
             }
@@ -394,13 +400,19 @@ class SessionClient(
         const val VERSION = 2
         const val COMMAND_WAIT_MS = 5_000L
 
-        /** A connection that carries less than this in a ms (64 kbit/s) is as good as none. */
-        private const val SLOWEST_BYTES_PER_MS = 8
+        /** A connection that carries less than this in a ms (64 kbit/s out, 256 kbit/s in) is as good as none: no music comes
+         *  over it. (In is counted faster, too, because `next` waits for it: a dead connection is to be noticed soon.) */
+        private const val SLOWEST_OUT = 8
+        private const val SLOWEST_IN = 32
 
-        /** How long the answer to a message may take, with so many bytes not answered yet, its own among them: they have to go
-         *  out first, and a list of thousands of songs takes its time on a weak network. (That they are out cannot be seen:
-         *  the system takes hundreds of KB from the socket at once.) */
-        internal fun answerWithin(waitMs: Long, unanswered: Long): Long = waitMs + unanswered / SLOWEST_BYTES_PER_MS
+        /** What changes the queue: the server sends all of it before the answer, some 300 KB for 10,000 songs. */
+        private val BRINGS_QUEUE = setOf("playContext", "next", "previous", "jump", "add", "move", "remove", "clear", "mode", "ended", "failed")
+
+        /** How long the answer to a message may take, with so many bytes not answered yet, its own among them, and so many that
+         *  come before the answers: a list of thousands of songs takes its time on a weak network, both ways. (How far they
+         *  are cannot be seen: the system takes hundreds of KB from the socket at once, and OkHttp tells of a message when
+         *  all of it is here.) */
+        internal fun answerWithin(waitMs: Long, unanswered: Long, coming: Long = 0): Long = waitMs + unanswered / SLOWEST_OUT + coming / SLOWEST_IN
 
         private val idPattern = Regex("^[A-Za-z0-9_-]{8,64}$")
 

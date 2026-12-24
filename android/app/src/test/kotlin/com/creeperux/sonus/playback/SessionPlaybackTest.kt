@@ -161,6 +161,20 @@ class SessionPlaybackTest {
     }
 
     @Test
+    fun nextPressedInASongItWentOnToDuringALossIsTheOneAfterThat() = desk { d ->
+        val (a, b, c) = d.album.trackIds
+        d.playAlbum()
+        d.untilPlaying(a)
+        d.run(d.seconds(a) - 20)
+        d.refuseConnect(25)
+        d.untilPlaying(b)
+        d.run(10)
+        d.playback.next() // (this tries the connection again)
+        begins(d, c)
+        assertThat(d.said()).isEmpty()
+    }
+
+    @Test
     fun aCommandGivenMeanwhileWins() = desk { d ->
         val a = d.album.trackIds[0]
         d.other()
@@ -523,6 +537,288 @@ class SessionPlaybackTest {
         assertThat(d.session.positionMs / 1000.0).isWithin(1.0).of(there) // any device goes on from there
     }
 
+    /** The other device has the session, and paused it. */
+    private fun pausedOnTheOther(d: PlayerDesk) {
+        assertThat(d.ask("play").ok).isTrue()
+        d.run(3)
+        assertThat(d.ask("pause").ok).isTrue()
+        assertThat(d.session.activeDevice).isEqualTo("test-desk-0001")
+    }
+
+    /** The session plays here, where the music is. */
+    private fun isTheSessions(d: PlayerDesk) {
+        d.until("the session plays here") { d.session.let { it.playing && it.activeDevice == "test-player-01" } }
+        d.run(5)
+        assertThat(d.session.current?.trackId).isEqualTo(d.song)
+        assertThat(d.link!!.session.positionAt(d.link!!.serverNow) / 1000.0).isWithin(3.0).of(d.position)
+        assertThat(d.said()).isEmpty()
+    }
+
+    /** What was picked begins, at its start, and not only when what is on is over. */
+    private fun begins(d: PlayerDesk, id: String) {
+        d.until("$id plays", within = 20) { d.song == id && d.sounds }
+        assertThat(d.position).isLessThan(3.0)
+    }
+
+    @Test
+    fun nextPressedWhileItPlaysAloneBeginsTheNextSong() = desk { d ->
+        asleep(d)
+        playAlone(d, 8)
+        d.playback.sessionPlayer.seekToNext() // (this tries the connection again)
+        begins(d, d.album.trackIds[1])
+        isTheSessions(d)
+        assertThat(d.position).isLessThan(9.0)
+    }
+
+    @Test
+    fun anAlbumPickedWhileItPlaysAloneBeginsAtItsStart() = desk { d ->
+        val other = d.music.lib.albums.first { it.id != d.album.id && it.trackIds.size >= 3 && it.id != d.broken.first.id }
+        asleep(d)
+        playAlone(d, 8)
+        d.playAlbum(other)
+        begins(d, other.trackIds[0])
+        isTheSessions(d)
+        assertThat(d.position).isLessThan(9.0)
+    }
+
+    @Test
+    fun previousPressedWhileItPlaysAloneGoesBackToTheStart() = desk { d ->
+        asleep(d)
+        playAlone(d, 8)
+        d.playback.sessionPlayer.seekToPrevious()
+        d.until("from its start", within = 20) { d.position < 5.0 }
+        isTheSessions(d)
+        assertThat(d.song).isEqualTo(d.album.trackIds[0])
+        assertThat(d.position).isLessThan(12.0)
+    }
+
+    @Test
+    fun nextPressedWhenItWasPausedAgainAloneShowsTheNextSongAtItsStart() = desk { d ->
+        asleep(d)
+        playAlone(d, 8)
+        d.playback.sessionPlayer.pause()
+        d.playback.sessionPlayer.seekToNext()
+        d.until("the next song") { d.song == d.album.trackIds[1] }
+        d.run(5)
+        assertThat(d.sounds).isFalse()
+        assertThat(d.position).isLessThan(1.0)
+        assertThat(d.session.positionMs).isLessThan(1_000)
+    }
+
+    @Test
+    fun nextPressedInASongItWentOnToAloneIsTheOneAfterThat() = desk { d ->
+        val (a, b, c) = d.album.trackIds
+        asleep(d)
+        d.refuseConnect(d.seconds(a) - 10)
+        d.playback.sessionPlayer.play()
+        d.until("gone on by itself") { d.sounds && d.playback.exo.currentMediaItem?.mediaId == b }
+        d.run(10)
+        assertThat(d.link!!.isConnected).isFalse()
+        d.playback.sessionPlayer.seekToNext()
+        begins(d, c)
+        isTheSessions(d)
+        assertThat(d.position).isLessThan(9.0)
+    }
+
+    @Test
+    fun aPauseStandsThoughThePlayBeforeItStillWaited() = desk { d ->
+        asleep(d)
+        val sound = d.sound()
+        d.refuseConnect(60)
+        d.playback.sessionPlayer.play()
+        d.run(1)
+        d.playback.sessionPlayer.pause()
+        d.connectAgain() // before the play is given up
+        d.run(20)
+        assertThat(sound).isEmpty()
+        assertThat(d.session.playing).isFalse()
+        assertThat(d.said()).isEmpty()
+        d.playback.sessionPlayer.play()
+        d.untilPlaying(d.album.trackIds[0])
+    }
+
+    /** This device was asleep; the app is open again, and the session is nobody's. */
+    private fun lookedAtAgain(d: PlayerDesk) {
+        asleep(d)
+        d.background(false)
+        d.until("connected") { d.link!!.isConnected }
+        d.run(5)
+        assertThat(d.link!!.session.activeDevice).isNull()
+    }
+
+    @Test
+    fun aPauseStandsThoughThePlayBeforeItFoundNoServer() = desk { d ->
+        lookedAtAgain(d)
+        val sound = d.sound()
+        d.deadLine()
+        d.playback.sessionPlayer.play()
+        d.run(1)
+        d.playback.sessionPlayer.pause()
+        d.anotherLine()
+        d.run(10)
+        assertThat(sound).isEmpty()
+        assertThat(d.session.playing).isFalse()
+        assertThat(d.said()).isEmpty()
+    }
+
+    @Test
+    fun aPauseStandsThoughTheServerHeardOnlyThePlayBeforeIt() = desk { d ->
+        lookedAtAgain(d)
+        val sound = d.sound()
+        d.deadLine(heardThere = true)
+        d.playback.sessionPlayer.play()
+        d.until("it was heard") { d.session.playing }
+        d.deadLine()
+        d.playback.sessionPlayer.pause()
+        d.anotherLine()
+        d.until("the session is paused, too") { !d.session.playing }
+        d.run(10)
+        assertThat(sound).isEmpty()
+        assertThat(d.session.playing).isFalse()
+    }
+
+    @Test
+    fun pausedInTheNextSongAloneItStaysThere() = desk { d ->
+        val (a, b) = d.album.trackIds
+        asleep(d)
+        d.refuseConnect(100_000)
+        d.playback.sessionPlayer.play()
+        d.until("gone on by itself") { d.sounds && d.playback.exo.currentMediaItem?.mediaId == b }
+        d.run(30)
+        d.playback.sessionPlayer.pause()
+        val at = d.position
+        assertThat(at).isAtLeast(25.0)
+        val sound = d.sound()
+        d.connectAgain()
+        d.until("the session is there") { d.session.current?.trackId == b && !d.session.playing }
+        d.run(5)
+        assertThat(sound).isEmpty()
+        assertThat(d.song).isEqualTo(b)
+        assertThat(d.position).isWithin(1.0).of(at)
+        assertThat(d.session.positionMs / 1000.0).isWithin(1.0).of(at)
+        assertThat(d.counted).containsExactly(a)
+        d.playback.sessionPlayer.play()
+        d.untilPlaying(b)
+        assertThat(d.position).isAtLeast(at - 1)
+    }
+
+    @Test
+    fun whatPlaysAloneGoesOnThoughAnotherDeviceHasTheSessionPaused() = desk { d ->
+        val at = asleep(d)
+        val sound = d.sound()
+        val jumps = d.jumps()
+        playAlone(d, 100_000)
+        pausedOnTheOther(d)
+        d.connectAgain()
+        isTheSessions(d)
+        assertThat(sound).containsExactly(true)
+        assertThat(jumps).isEmpty()
+        assertThat(d.position).isAtLeast(at + 15)
+    }
+
+    @Test
+    fun playFromSleepPlaysHereAlsoWhenAnotherDeviceHasTheSessionPaused() = desk { d ->
+        val at = asleep(d)
+        pausedOnTheOther(d)
+        d.playback.sessionPlayer.play() // connected at once
+        d.untilPlaying(d.album.trackIds[0])
+        isTheSessions(d)
+        assertThat(d.position).isAtLeast(at + 2)
+    }
+
+    /** The other device played the session last, and is gone; this one plays by itself for a while, on a dead line. */
+    private fun startedAgainAlone(d: PlayerDesk) {
+        val a = d.album.trackIds[0]
+        assertThat(d.ask("playContext", context(d.album.id, d.album.trackIds, a)).ok).isTrue()
+        d.run(20)
+        assertThat(d.ask("pause").ok).isTrue()
+        d.wait { d.other().stop() }
+        d.until("the session is nobody's") { d.link!!.session.let { it.activeDevice == null && it.lastDevice?.id == "test-desk-0001" } }
+        d.run(5)
+        d.deadLine()
+        d.refuseConnect(60)
+        d.playback.togglePlay()
+        d.untilPlaying(a)
+        d.run(30)
+    }
+
+    @Test
+    fun whatPlaysAloneGoesOnThoughAnotherDevicePlayedLast() = desk { d ->
+        startedAgainAlone(d)
+        val sound = d.sound()
+        val jumps = d.jumps()
+        val at = d.position
+        assertThat(at).isAtLeast(45.0)
+        d.connectAgain()
+        isTheSessions(d)
+        assertThat(sound).isEmpty()
+        assertThat(jumps).isEmpty()
+        assertThat(d.position).isAtLeast(at + 4)
+    }
+
+    @Test
+    fun whatPlaysAloneGoesOnWhenTheConnectionIsLostAgainAsItIsSaid() = desk { d ->
+        startedAgainAlone(d)
+        val sound = d.sound()
+        d.farAway(1.0)
+        d.connectAgain()
+        d.cutConnect() // before anything was answered
+        d.run(20)
+        assertThat(sound).isEmpty()
+        d.farAway(0.0)
+        d.connectAgain()
+        isTheSessions(d)
+        assertThat(sound).isEmpty()
+    }
+
+    @Test
+    fun whatAnotherDeviceAsksForWhileTheSessionIsToldWins() = desk { d ->
+        asleep(d)
+        d.other()
+        playAlone(d, 100_000)
+        d.farAway(1.0)
+        d.connectAgain() // what is said now gets there in a second
+        assertThat(d.ask("seek", buildJsonObject { put("positionMs", 90_000) }).ok).isTrue()
+        isTheSessions(d)
+        assertThat(d.position).isIn(Range.closed(90.0, 105.0))
+    }
+
+    @Test
+    fun aSongHeardAloneAfterTheAppWasLookedAtIsCounted() = desk { d ->
+        val a = d.album.trackIds[0]
+        lookedAtAgain(d)
+        d.background(true)
+        d.run(100)
+        assertThat(d.link!!.isAwake).isFalse()
+        d.refuseConnect(100_000)
+        d.playback.sessionPlayer.play()
+        d.until("it plays by itself") { d.sounds }
+        d.run(d.seconds(a) * 6 / 10)
+        assertThat(d.counted).isEmpty()
+        d.connectAgain()
+        d.until("it is counted") { d.counted.isNotEmpty() }
+        d.until("the next song") { d.song == d.album.trackIds[1] }
+        d.run(5)
+        assertThat(d.counted).containsExactly(a) // once
+        assertThat(d.scrobbled).isEmpty() // (not by this device)
+    }
+
+    @Test
+    fun aPlayWhoseAnswerWasLostDoesNotJumpAhead() = desk { d ->
+        lookedAtAgain(d)
+        val at = d.position
+        d.deadLine(heardThere = true)
+        d.playback.resume()
+        d.until("it plays by itself") { d.sounds }
+        assertThat(d.position).isWithin(1.5).of(at)
+        val jumps = d.jumps()
+        val sound = d.sound()
+        d.run(20)
+        assertThat(jumps).isEmpty()
+        assertThat(sound).isEmpty()
+        isTheSessions(d)
+    }
+
     @Test
     fun whatPlaysAloneStopsForAnotherDevicesPlayback() = desk { d ->
         asleep(d)
@@ -595,21 +891,35 @@ class SessionPlaybackTest {
 
     @Test
     fun whatIsAskedForWithoutAConnectionIsDoneInItsOrder() = desk { d ->
-        val (a, _, c) = d.album.trackIds
+        val (a, b, c) = d.album.trackIds
         d.playAlbum()
         d.untilPlaying(a)
         d.refuseConnect(2)
         d.until("the connection is gone") { !d.link!!.isConnected }
-        d.playback.queueAdd(listOf(a))
-        d.run(1)
-        d.playback.queueAdd(listOf(c))
-        d.playback.queueAdd(listOf(a))
+        for (song in listOf(c, a, b)) d.playback.queueAdd(listOf(song))
+        assertThat(d.waiting).isEqualTo(3)
+        assertThat(d.saidToSession).doesNotContain("add")
         d.until("connected again") {
             d.link!!.client.reconnectNow()
             d.link!!.isConnected
         }
         d.until("all three are there") { d.playback.queueEntries.count { it.manual } == 3 }
-        assertThat(d.playback.queueEntries.filter { it.manual }.map { it.trackId }).containsExactly(a, c, a).inOrder()
+        assertThat(d.playback.queueEntries.filter { it.manual }.map { it.trackId }).containsExactly(c, a, b).inOrder()
+    }
+
+    @Test
+    fun aListOfThousandsGetsTheTimeToComeInOnASlowNetwork() = desk { d ->
+        val songs = d.album.trackIds
+        d.playback.play(PlayContext("search", "x", "X"), List(9_000) { songs[it % songs.size] }, songs[0], startIndex = 0)
+        d.playback.queueAdd(List(1_000) { songs[it % songs.size] })
+        d.untilPlaying(songs[0])
+        d.until("queued") { d.playback.queueEntries.count { it.manual } == 1_000 }
+        d.run(5)
+        d.thinLine(14_000) // the queue in its new order (some 90 KB) takes longer than an answer may
+        val r = d.wait { d.link!!.client.command("mode", buildJsonObject { put("mode", "shuffleTracks") }) }
+        assertWithMessage("${r.code} ${r.message}").that(r.ok).isTrue()
+        assertThat(d.link!!.isConnected).isTrue()
+        assertThat(d.link!!.session.mode).isEqualTo("shuffleTracks")
     }
 
     @Test

@@ -6,6 +6,7 @@ import com.creeperux.sonus.core.connect.ServerCan
 import com.creeperux.sonus.core.connect.SessionHeard
 import com.creeperux.sonus.core.connect.SessionModes
 import com.creeperux.sonus.core.connect.SessionResume
+import com.google.common.collect.Range
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import kotlinx.coroutines.CoroutineStart
@@ -404,5 +405,6 @@ class ConnectSessionTest {
     fun aLongMessageGetsTheTimeToGoOut() {
         assertThat(SessionClient.answerWithin(5_000, 80)).isLessThan(5_050)
         assertThat(SessionClient.answerWithin(5_000, 250_000)).isAtLeast(35_000) // 10,000 songs at 64 kbit/s
+        assertThat(SessionClient.answerWithin(5_000, 80, coming = 300_000)).isIn(Range.closed(14_000L, 15_000L)) // the next one of them
     }
 }

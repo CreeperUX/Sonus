@@ -196,6 +196,14 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         hook("far?ms=${(seconds * 1000 / SPEED).toInt()}")
     }
 
+    /** What the server says to this device comes in at so many bytes a second, no more. */
+    fun thinLine(bytesPerSecond: Int) {
+        hook("thin?bytes=${bytesPerSecond * SPEED}")
+    }
+
+    /** How many commands wait here for a connection. */
+    val waiting: Int get() = (SessionLink::class.java.getDeclaredField("given").apply { isAccessible = true }.get(link) as Collection<*>).size
+
     fun refuse(method: String) {
         hook("refuse?m=$method&on=1")
     }
@@ -229,6 +237,15 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         until("connected again") {
             link!!.client.reconnectNow() // (it would wait up to 30 s of real time)
             link!!.isConnected
+        }
+    }
+
+    /** This device gives up its connection, over which no answer comes, and has another one. */
+    fun anotherLine() {
+        val before = link!!.client.view.value.welcome
+        until("another connection") {
+            link!!.client.reconnectNow()
+            link!!.isConnected && link!!.client.view.value.welcome > before
         }
     }
 

@@ -214,15 +214,19 @@ class FollowTests {
     @Test
     fun whatPlaysHereAloneGoesOnUnlessAnotherDevicePlays() {
         val nobodys = session("a", playing = false, rev = 11).copy(activeDevice = null, lastDevice = SessionDeviceRef("me", "手机"), positionMs = 20_000)
-        fun of(s: PlaybackSession) = Follow.alone(s, "c0:a", "me")
+        fun of(s: PlaybackSession) = Follow.alone(s, "c0:a")
         assertThat(of(nobodys)).isEqualTo(Alone.GoesOn)
         assertThat(of(nobodys.copy(rev = 14, queueRev = 3, mode = "random", positionMs = 60_000))).isEqualTo(Alone.GoesOn) // (queued, sought)
         assertThat(of(nobodys.copy(activeDevice = "you", playing = true))).isEqualTo(Alone.Over)
-        assertThat(of(nobodys.copy(activeDevice = "you"))).isEqualTo(Alone.Over)
         assertThat(of(session(null).copy(activeDevice = null))).isEqualTo(Alone.Over)
-        // another entry, or it played on elsewhere: play means that
-        assertThat(of(session("b", "c1:b", playing = false).copy(activeDevice = null, lastDevice = nobodys.lastDevice))).isEqualTo(Alone.TakesUp)
-        assertThat(of(nobodys.copy(lastDevice = SessionDeviceRef("you", "电脑")))).isEqualTo(Alone.TakesUp)
+        // whoever had it last, and has it: that one is silent
+        assertThat(of(nobodys.copy(lastDevice = SessionDeviceRef("you", "电脑")))).isEqualTo(Alone.GoesOn)
+        assertThat(of(nobodys.copy(activeDevice = "you"))).isEqualTo(Alone.GoesOn)
+        // another entry: play means that one
+        val other = session("b", "c1:b", playing = false)
+        assertThat(of(other.copy(activeDevice = null))).isEqualTo(Alone.Changes)
+        assertThat(of(other.copy(activeDevice = "you"))).isEqualTo(Alone.Changes)
+        assertThat(of(other.copy(activeDevice = "you", playing = true))).isEqualTo(Alone.Over)
     }
 
     @Test

@@ -131,13 +131,14 @@ sealed interface Follow {
             }
         }
 
-        /** Play was pressed here while the session could not be told, and the player plays by itself, the entry [key]: what
-         *  becomes of it now that [session] is known. (A server knows by the hello's `resume` what goes on after a loss, but
-         *  not after this device's goodbye.) */
-        fun alone(session: PlaybackSession, key: String?, me: String?): Alone = when {
-            session.activeDevice != null || session.current == null -> Alone.Over
-            session.current.key == key && session.lastDevice?.id == me -> Alone.GoesOn
-            else -> Alone.TakesUp
+        /** Play was pressed here while the server could not be told, and this device plays by itself, the entry [key]: what
+         *  becomes of it now that [session] is known, and is not this device's. What is heard goes on, where it is, whoever
+         *  had the session last, unless another device really plays. (A server knows by the hello's `resume` what goes on
+         *  after a loss, but not after this device's goodbye.) */
+        fun alone(session: PlaybackSession, key: String?): Alone = when {
+            session.current == null || (session.activeDevice != null && session.playing) -> Alone.Over
+            session.current.key == key -> Alone.GoesOn
+            else -> Alone.Changes
         }
     }
 
@@ -147,11 +148,11 @@ sealed interface Follow {
     enum class Back { Ended, Failed, State, Follow }
 
     enum class Alone {
-        /** The session is nobody's, and at the entry this device had last: it goes on where the player is. */
+        /** The session is at the entry that plays here: this device takes it, and gives it its place in the song. */
         GoesOn,
 
-        /** The session is nobody's, but was used since: play means what it has now. */
-        TakesUp,
+        /** The session is at another entry by now: this device takes it, and plays that. */
+        Changes,
 
         /** Another device plays, or there is nothing to play. */
         Over,
