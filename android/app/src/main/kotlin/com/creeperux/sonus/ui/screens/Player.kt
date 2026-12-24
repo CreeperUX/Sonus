@@ -583,9 +583,6 @@ fun QueueView(modifier: Modifier = Modifier, light: Boolean = false) {
     val current = session.lib.track(state.trackId)
     val list = rememberLazyListState()
     val reorder = rememberReorder(list, rows, key = QueueItem::key)
-    fun move(id: String, step: Int) {
-        QueueMove.by(player.queueEntries, id, step)?.let(player::queueMove)
-    }
     LazyColumn(modifier.fillMaxSize().testTag("queue"), state = list) {
         item("playing") {
             Heading("正在播放", fg)
@@ -603,13 +600,11 @@ fun QueueView(modifier: Modifier = Modifier, light: Boolean = false) {
                     if (shown.last() != QueueItem.Line || reorder.dragged != null) Heading("接下来：${state.context?.label.orEmpty()}", fg, "清除") { player.queueClear(manual = false) }
                 }
                 is QueueItem.Song -> session.lib.track(row.entry.trackId)?.let { t ->
-                    val id = row.entry.id
-                    val last = !row.entry.manual && id == entries.last().id
+                    val last = !row.entry.manual && row.entry.id == entries.last().id
                     QueueRow(t, row.entry, fg, muted, reorder.row(row, this)) {
-                        Grip(
-                            reorder, row, t.title, muted,
-                            up = if (row != shown.first()) ({ move(id, -1) }) else null, down = if (!last) ({ move(id, 1) }) else null,
-                        ) { dropped, to -> QueueMove.of(player.queueEntries, dropped.key, to)?.let(player::queueMove) }
+                        Grip(reorder, row, t.title, muted, up = row != shown.first(), down = !last) { dropped, to ->
+                            QueueMove.of(player.queueEntries, dropped.key, to)?.let(player::queueMove)
+                        }
                     }
                 }
             }

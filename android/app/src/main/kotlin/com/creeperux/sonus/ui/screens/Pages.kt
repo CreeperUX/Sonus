@@ -404,12 +404,8 @@ fun PlaylistPage(id: String) {
                     modifier = reorder.row(r, this).entrance(i + 1).padding(horizontal = pageEdge() - 8.dp).testTag("track-row"),
                     playlistId = id, index = r.index, playing = if (state.trackId != t.id) false else playingAt == null || playingAt == r.index,
                     grip = if (arranging && p.isEditable) ({
-                        Grip(
-                            reorder, r, t.title, Sonus.colors.textMuted,
-                            // (the neighbours as they are seen: a row that was let go is at its new place before the list is)
-                            up = if (i > 0) ({ reorder.shown.getOrNull(i - 1)?.let { move(r, it) } }) else null,
-                            down = if (i < reorder.shown.size - 1) ({ move(r, reorder.shown.getOrNull(i + 2)) }) else null,
-                        ) { row, to -> move(row, reorder.shown.getOrNull(to + 1)) }
+                        // (the neighbours as they are seen: a row that was let go is at its new place before the list is)
+                        Grip(reorder, r, t.title, Sonus.colors.textMuted, up = i > 0, down = i < reorder.shown.size - 1) { row, to -> move(row, reorder.shown.getOrNull(to + 1)) }
                     }) else null,
                 )
             }

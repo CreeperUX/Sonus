@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -106,6 +107,21 @@ class QueueUiTest {
         drag("歌3", over = "歌4")
         compose.waitForIdle()
         assertThat(inList).containsExactly("t4", "t3", "t5").inOrder()
+    }
+
+    @Test
+    fun theGripMovesASongAPlaceAtATimeOverTheLineToo() {
+        fun step(name: String, label: String) = grip(name).fetchSemanticsNode().config[SemanticsActions.CustomActions].single { it.label == label }.let { compose.runOnUiThread { it.action() } }
+        step("歌4", "上移")
+        step("歌4", "上移") // (nothing was drawn between the two)
+        compose.waitForIdle()
+        assertThat(inList).containsExactly("t4", "t2", "t3", "t5").inOrder()
+        step("歌4", "上移") // over the line
+        compose.waitForIdle()
+        assertThat(byHand).containsExactly("t5", "t4").inOrder()
+        step("歌4", "下移")
+        compose.waitForIdle()
+        assertThat(inList).containsExactly("t4", "t2", "t3", "t5").inOrder()
     }
 
     @Test

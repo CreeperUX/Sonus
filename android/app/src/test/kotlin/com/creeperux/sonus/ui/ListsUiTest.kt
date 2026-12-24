@@ -66,7 +66,7 @@ class ListsUiTest {
                     Row(reorder.row(r, this).fillMaxWidth().height(50.dp)) {
                         Text(r)
                         Box(Modifier.testTag("grip-$r")) {
-                            Grip(reorder, r, r, Color.Black, up = null, down = { dropped += r to -1 }) { row, to ->
+                            Grip(reorder, r, r, Color.Black, up = false, down = true) { row, to ->
                                 dropped += row to to
                                 if (follow) rows = rows.toMutableList().apply { add(to, removeAt(indexOf(row))) }
                             }
@@ -126,7 +126,21 @@ class ListsUiTest {
         val actions = node.config[SemanticsActions.CustomActions]
         assertThat(actions.map { it.label }).containsExactly("下移") // there is nowhere up
         compose.runOnUiThread { actions.single().action() }
-        assertThat(dropped).containsExactly("r3" to -1)
+        assertThat(dropped).containsExactly("r3" to 4)
+        assertThat(rows.take(5)).containsExactly("r0", "r1", "r2", "r4", "r3").inOrder()
+    }
+
+    @Test
+    fun twoStepsRightAfterOneAnotherAreTwoPlaces() {
+        list(follow = false) // the server is still being asked
+        val action = compose.onNodeWithContentDescription("拖动“r3”换位置").fetchSemanticsNode().config[SemanticsActions.CustomActions].single()
+        compose.runOnUiThread { repeat(2) { action.action() } }
+        compose.waitForIdle()
+        assertThat(dropped).containsExactly("r3" to 4, "r3" to 5).inOrder()
+        assertThat(reorder.shown.take(6)).containsExactly("r0", "r1", "r2", "r4", "r5", "r3").inOrder()
+        compose.mainClock.advanceTimeBy(Reorder.LEFT_MS + 100)
+        compose.waitForIdle()
+        assertThat(reorder.shown).isEqualTo(rows) // refused
     }
 
     @Test

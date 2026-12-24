@@ -105,6 +105,19 @@ class Reorder<T : Any>(private val list: LazyListState, items: List<T>, private 
         return shown[to] to to
     }
 
+    /** Moves a row [by] places without a finger: the row and its new place. It is seen there at once, as one that was let go, so
+     *  that the next step begins there. */
+    internal fun step(item: T, by: Int): Pair<T, Int>? {
+        val from = shown.indexOfFirst { key(it) == key(item) }
+        val to = from + by
+        if (from < 0 || to < 0) return null
+        if (to < shown.size) {
+            shown = shown.toMutableList().apply { add(to, removeAt(from)) }
+            left = true
+        }
+        return item to to // (past the last row that is shown: the list goes on)
+    }
+
     internal suspend fun scrollAtEdges() {
         while (dragged != null && kotlin.coroutines.coroutineContext.isActive) {
             withFrameNanos {}
@@ -148,14 +161,19 @@ fun <T : Any> rememberReorder(list: LazyListState, items: List<T>, leftMs: Long 
 }
 
 /**
- * The grip of a row: dragged, the row goes with it. For who does not drag, it offers 上移 and 下移 to the screen reader.
- * [name]: the song's. [onDrop]: the row, and its place among the rows with it moved there.
+ * The grip of a row: dragged, the row goes with it. For who does not drag, it offers 上移 and 下移 to the screen reader, if
+ * there is a place [up] or [down] from here. [name]: the song's. [onDrop]: the row, and its place among the rows with it moved
+ * there.
  */
 @Composable
-fun <T : Any> Grip(state: Reorder<T>, item: T, name: String, tint: Color, up: (() -> Unit)?, down: (() -> Unit)?, onDrop: (T, Int) -> Unit) {
+fun <T : Any> Grip(state: Reorder<T>, item: T, name: String, tint: Color, up: Boolean, down: Boolean, onDrop: (T, Int) -> Unit) {
     val haptics = rememberHaptics()
     val now by rememberUpdatedState(item)
     val dropped by rememberUpdatedState(onDrop)
+    fun action(label: String, by: Int) = CustomAccessibilityAction(label) {
+        state.step(now, by)?.let { (row, to) -> dropped(row, to) }
+        true
+    }
     Box(
         Modifier.size(44.dp)
             .pointerInput(state) {
@@ -174,10 +192,7 @@ fun <T : Any> Grip(state: Reorder<T>, item: T, name: String, tint: Color, up: ((
             }
             .semantics(mergeDescendants = true) { // (a stop of its own for the screen reader, not a part of the row)
                 contentDescription = "拖动“$name”换位置"
-                customActions = listOfNotNull(
-                    up?.let { CustomAccessibilityAction("上移") { it(); true } },
-                    down?.let { CustomAccessibilityAction("下移") { it(); true } },
-                )
+                customActions = listOfNotNull(action("上移", -1).takeIf { up }, action("下移", 1).takeIf { down })
             }
             .testTag("grip"),
         contentAlignment = Alignment.Center,
