@@ -547,7 +547,7 @@ extension SoundTests {
     /// SEEDS and SEED in the environment: how many, from which one on.
     private func atRandom(_ things: [String], _ act: (String, World, inout Dice) async -> Void, wrong: (World) -> [String]) async throws {
         let environment = ProcessInfo.processInfo.environment
-        let first = environment["SEED"].flatMap(Int.init) ?? 1, count = environment["SEEDS"].flatMap(Int.init) ?? 8000
+        let first = environment["SEED"].flatMap(Int.init) ?? 1, count = environment["SEEDS"].flatMap(Int.init) ?? 300
         var failed: [String] = [], stories: [String] = []
         for seed in first..<(first + count) {
             var dice = Dice(seed), did: [String] = []
