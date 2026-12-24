@@ -155,6 +155,25 @@ for (let wait = 1000; wait <= 4500; wait += 250) scene(`it stops here ${wait} ms
   assert.deepEqual([c.api.player().state, c.element.paused, w.server.playing], ['error', true, false]);
 });
 
+test('it stops here while the server is told, and the phone goes to the next song just then: that one is followed', async () => {
+  let hit = 0;
+  for (let wait = 2000; wait <= 3600; wait += 100) for (const gap of [100, 300, 500]) {
+    const v = world({ songs: LIST });
+    try {
+      const c = await v.client();
+      await c.play(LIST); await v.run(20_000); await c.do('pause'); await v.run(1000);
+      const phone = v.phone(); v.lag = 500; v.step = 50; v.drop(); v.phone(); v.net.down = true; v.broken = () => 2;
+      c.api.resume().catch(() => {}); await settle(); v.net.sockets = true;
+      await v.run(wait - gap); await phone({ action: 'next' }); await v.run(gap);
+      if (c.api.player().trackId === 'one' && c.api.player().state !== 'error') { c.element.fail(2); hit++; } await settle(40);
+      v.net.down = false; v.broken = () => 0; await v.run(20_000);
+      const p = c.api.player(), what = `${wait}, ${gap}`;
+      assert.equal(p.trackId, v.server.current.trackId, what); assert.equal(p.state === 'playing' && !c.element.paused, v.server.playing, what);
+    } finally { v.end(); }
+  }
+  assert.ok(hit > 10, `${hit}`);
+});
+
 for (const [how, over] of Object.entries({
   'then its data ended': async (w, c) => { w.net.down = true; w.broken = () => 2; c.element.fail(2); await settle(40); assert.equal(c.api.player().state, 'error'); await w.run(600_000); },
   'then it was over, long ago': async w => { await w.run(200_000); },

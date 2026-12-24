@@ -1187,7 +1187,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     goesOn = false;
     if (over.length ? wish !== 'pause' : same && !moved && s.playing === (wish === 'play')) wish = null; // (as it was pressed here: the `resume` said so)
     moved = false;
-    if (wish !== null && !over.length) { applySession(true); if (wish !== null) telling = tell(wish).finally(() => { telling = null; settle(); }); return; }
+    if (wish !== null && !over.length) { applySession(true); if (wish !== null) telling = tell(wish).finally(() => { telling = null; if (sess?.connected) wish ??= 'place'; settle(); }); return; } // (followed once more after it, also when the wish ended meanwhile)
     const left = same && ['playing', 'positionMs', 'at', 'play'].every(k => s[k] === followed?.[k]);
     if (same && (over.length || left)) {
       applySession(true, { follow: false });
