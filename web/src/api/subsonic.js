@@ -402,6 +402,10 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   const RENDITIONS_TTL_INCOMPLETE_MS = 30_000, RENDITIONS_TTL_COMPLETE_MS = 10 * 60_000;
   const renditionsCache = new Map(), renditionsLoading = new Set(), requestedTiers = new Map();
   let autoDowngradeSteps = 0, smoothTracksSinceDowngrade = 0, waitingSince = 0, waited = false; // waited: this song waited 4.5 s for data (rule S2)
+  let behind = 0; // ms waited for data since the session was last told the position
+  // The positions this device told and the session has not shown yet; and the session's position while it is one of them. Its
+  // clock runs ahead of the sound then, by what the way to the server took and by every wait: nothing to seek for.
+  let saidMs = [], ownPlace = null;
   const STALL = 10_000; // ms of waiting for sound after which the server is asked whether it is there, and again each time
   let stallSeenAt = 0;
   let audioCtx = null, dryGainNode = null, wetGainNode = null, boostLimiter = null, audioWired = false;
@@ -931,6 +935,13 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     if (serverCounts()) for (const p of heard.untold()) { const what = heard.saying(p); if (sess.send(heardReport(what))) heard.told(p, what); }
   }
 
+  /** The data is there again. The session's position moved on meanwhile: it is told, or the next change of it would make this
+   *  device jump over as much as it waited. */
+  function waitOver() {
+    if (waitingSince && player.state === 'playing' && (behind += Date.now() - waitingSince) >= 500) sayPositionAt = Date.now();
+    waitingSince = 0;
+  }
+
   for (const a of audio) {
     a.preload = 'auto';
     a.addEventListener('ended', () => {
@@ -955,8 +966,8 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       goOn(next);
     });
     a.addEventListener('waiting', () => { if (a === el() && !a.paused) waitingSince ||= Date.now(); });
-    a.addEventListener('playing', () => { if (a === el()) { waitingSince = 0; resumeAudioContextIfNeeded(); } });
-    a.addEventListener('canplay', () => { if (a === el()) waitingSince = 0; });
+    a.addEventListener('playing', () => { if (a === el()) { waitOver(); resumeAudioContextIfNeeded(); } });
+    a.addEventListener('canplay', () => { if (a === el()) waitOver(); });
     a.addEventListener('error', () => { if (a.error) streamFailed(a); }); // src changes clear .error
     a.addEventListener('durationchange', () => { if (a === el() && Number.isFinite(a.duration) && a.duration > 0 && !player.duration) { player.duration = a.duration; pushPlayer(); } });
     // paused or resumed from outside (the system's media controls, a headset button)
@@ -1103,7 +1114,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
         }
         // errors that answer a command come back to the caller; the others (a song this device could not play) are said here
         if (what.error && what.error.ref == null && !QUIET_ERRORS.has(what.error.code)) emit({ type: 'notice', kind: what.error.code === 'unplayable' ? 'warn' : 'error', message: what.error.message || '服务器拒绝了这个操作。' });
-        if (what.welcome) rejoin(); else if (what.session || what.queue) applySession();
+        if (what.welcome) { saidMs = []; rejoin(); } else if (what.session || what.queue) applySession();
         if (what.welcome && st.can('marks')) marks.from(st.serverNow(readAt));
         if (what.marks || what.welcome) lookForMarks();
         if (what.devices || what.session) { emit({ type: 'devices', devices: devices() }); if (!here()) pushPlayer(); }
@@ -1173,10 +1184,13 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   function followHere(s) {
     if (trouble && (!s.playing || s.play > trouble.play)) trouble.told = true; // (a higher number: the same song begins once more)
     else if (trouble?.gone && !trouble.told && s.rev !== trouble.rev) { trouble.rev = s.rev; say('paused'); } // it was said of a session that had changed meanwhile
+    const answered = saidMs.indexOf(s.positionMs);
+    if (answered >= 0) { ownPlace = { at: s.at, positionMs: s.positionMs }; saidMs.splice(0, answered + 1); }
     const plan = follow(s, sess.state.deviceId, engineNow(), sess.state.positionAt(sess.state.serverNow()));
+    if (ownPlace?.at === s.at && ownPlace.positionMs === s.positionMs) delete plan.seek; // (both: a seek may come in the same millisecond)
     if (plan.stop) { silence(); Object.assign(player, { trackId: null, state: 'stopped', position: 0, error: null }); pushPlayer(); return; }
     if (plan.load) {
-      engKey = plan.load.key; loadedSaid = false;
+      engKey = plan.load.key; loadedSaid = false; saidMs = [];
       if (!serverCounts()) heard.begin(plan.load.trackId);
       load(plan.load.trackId, { autoplay: plan.load.play, at: plan.load.at / 1000 });
       if (!plan.load.play && player.state !== 'error') whenLoaded(() => say('paused'));
@@ -1213,6 +1227,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   function say(event) {
     if (!sess || !here() || !engKey) return;
     listen();
+    behind = 0;
     const key = engKey, a = el(), at = (player.state === 'error' ? player.position : currentPos(a)) * 1000;
     if (!sess.connected) { // an ending is kept for when the connection is back; how things are is said then, as they are then
       if (event === 'ended' || event === 'failed') pending.push({ event, key, positionMs: at });
@@ -1223,6 +1238,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       if (sess.send(report(ev, key, at, sess.state.session.rev, { ...extra, heard: what ?? undefined })) && p) heard.told(p, what);
     };
     send(event);
+    if (['position', 'playing', 'paused'].includes(event)) saidMs = [...saidMs.slice(-4), Math.max(0, Math.round(at))];
     // (after how it plays, so that the session that answers knows that; a song that is over needs no more words)
     if (!loadedSaid && event !== 'failed' && event !== 'ended') {
       loadedSaid = true;

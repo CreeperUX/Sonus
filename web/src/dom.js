@@ -57,6 +57,13 @@ export function fitCount(el, box, cb) {
   return () => { cancelAnimationFrame(frame); ro.disconnect(); };
 }
 
+const luminance = rgb => TINT.luminance.reduce((sum, k, i) => sum + k * rgb[i], 0);
+/** A page's colour in the light theme (rule V2): a dark one is mixed with white, so that text reads on the page. */
+export function lightened(hex) {
+  const n = parseInt(hex.slice(1), 16), l = luminance([(n >> 16) & 255, (n >> 8) & 255, n & 255]);
+  return l < TINT.lightMinLuminance ? shade(hex, (TINT.lightMinLuminance - l) / (255 - l)) : hex;
+}
+
 /** The average colour of a loaded image, for tinting a header after real artwork arrives, no brighter than the limit so that text
  *  reads on it (rule V2); null if it cannot be read. */
 export function sampleColor(img) {
@@ -66,7 +73,7 @@ export function sampleColor(img) {
     g.drawImage(img, 0, 0, TINT.sample, TINT.sample);
     const d = g.getImageData(0, 0, TINT.sample, TINT.sample).data; let r = 0, gr = 0, b = 0;
     for (let i = 0; i < d.length; i += 4) { r += d[i]; gr += d[i + 1]; b += d[i + 2]; }
-    const rgb = [r, gr, b].map(v => v / (d.length / 4)), light = TINT.luminance.reduce((sum, k, i) => sum + k * rgb[i], 0);
+    const rgb = [r, gr, b].map(v => v / (d.length / 4)), light = luminance(rgb);
     return `#${rgb.map(v => Math.round(light > TINT.maxLuminance ? v * TINT.maxLuminance / light : v).toString(16).padStart(2, '0')).join('')}`;
   } catch { return null; } // another origin's image taints the canvas
 }

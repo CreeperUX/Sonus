@@ -34,7 +34,7 @@ class Media extends EventTarget {
 /**
  * `songs`: the library; `later`: songs added after the clients read it; `can`: what the server says it can (default: all).
  * → { server, net: { down, sockets, dead }, broken(id) → an error code or 0, hold: no song's data comes, wait: what getSong waits
- *   for, sent, plays, calls, client(), run(ms), drop(), phone() }
+ *   for, lag: how long a message takes each way, sent, plays, calls, client(), run(ms), drop(), phone() }
  */
 export function world({ songs, later = [], connect = true, can } = {}) {
   let now = 1_800_000_000_000;
@@ -43,12 +43,13 @@ export function world({ songs, later = [], connect = true, can } = {}) {
   const server = w.server = new ConnectSession({ now: () => now, has: id => !!about(id), lookup: about });
   const sockets = new Map(), store = new Map();
   let timers = [], ticks = [], audio = [];
+  const soon = fn => { if (w.lag) timers.push({ fn, at: now + w.lag }); else setImmediate(fn); };
   const deliver = out => {
     for (const o of out) {
       if (o.play) { w.plays.push(o.play.trackId); continue; }
       const s = sockets.get(o.to); if (!s || !o.msg) continue;
       const msg = o.msg.type === 'welcome' && can ? { ...o.msg, can } : o.msg;
-      setImmediate(() => { if (s.readyState === 1) s.onmessage?.({ data: JSON.stringify(msg) }); });
+      soon(() => { if (s.readyState === 1) s.onmessage?.({ data: JSON.stringify(msg) }); });
     }
   };
   const globals = {
@@ -65,7 +66,7 @@ export function world({ songs, later = [], connect = true, can } = {}) {
       send(text) {
         const m = JSON.parse(text); w.sent.push(m);
         if (w.net.dead) return; // nobody has noticed yet that the connection is gone
-        setImmediate(() => {
+        soon(() => {
           if (this.readyState !== 1) return;
           if (m.type !== 'hello') { deliver(server.message(this.id, m)); return; }
           const old = sockets.get(m.deviceId);
