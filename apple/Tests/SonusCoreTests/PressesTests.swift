@@ -786,9 +786,9 @@ extension SoundTests {
             case "begin":
                 presses = []
                 w.onTrouble = { presses.append(Press(plays: false)) }
-                w.onOver = { presses.append(Press(plays: false, isRefused: true)) } // (nothing is left to play, or there is)
+                w.onOver = { presses.append(Press(plays: false, isRefused: true)) } // (the songs were over: it may stay so)
             case "pause": presses.append(Press(plays: false)); w.store.pause()
-            // (Pressed here while no device has the sound: it may take another song's end to be heard.)
+            // (While the sound is not here, play is a command like any other: without an answer it may be done or not.)
             case "play": presses.append(Press(plays: true, isRefused: !w.store.hasSound)); w.store.resume()
             case "next": w.store.command("next", with: { [:] }, done: pressed(Press(plays: true, orNot: true))) // (as `next()` does)
             case "album": w.album(["three", "one", "two"], done: pressed(Press(plays: true)))
