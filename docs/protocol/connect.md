@@ -340,6 +340,12 @@ and what it is now is on its way.
 - **What is pressed on the active device works there, whatever the connection does.** Play, pause and a seek are done at once,
   or at the latest when no answer comes within 3 s: the connection is then dead although nobody noticed, and is made anew. Until
   the session shows what was pressed, an older session does not undo it.
+- **What the person hears goes on, where it is.** Play was pressed on a device while the server could not be told, it plays by
+  itself, and its `resume` was not taken (the session was paused elsewhere meanwhile, or had been nobody's). At the `welcome`:
+  when another device plays, this one is silent. Otherwise it tells the server: `seek` to its place when the session is at the
+  same entry, whichever device was the last, then `play`, or `transfer` to itself with `play: true` when another device has
+  the session paused. Each carries the `rev` it was decided on; after `stale` it is decided anew. It sounds on meanwhile, and
+  goes to the session's song when that is another one. Other commands pressed here wait until this is told, except a pause.
 - **A device that stops being active** (a transfer to another, or the session moved on without it) stops its audio at
   once and releases it.
 

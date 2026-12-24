@@ -319,6 +319,45 @@ scene('play pressed here while the server was away stands: over a pause it never
   assert.ok(c.audio.some(a => !a.paused && a.src));
 });
 
+scene('play pressed here while the server was away: what is heard here goes on, also when the phone has the song paused, or had it last', { songs: LIST }, async w => {
+  const c = await w.client(), phone = w.phone(), stops = [], pause = c.element.pause;
+  for (const gone of [false, true]) {
+    await c.play(LIST); await w.run(10_000); await c.do('pause');
+    w.drop(); await w.run(11_000); w.phone(); await phone({ action: 'play' }); await w.run(5000); await phone({ action: 'pause' });
+    if (gone) { w.server.leave('a-phone-of-the-user'); assert.equal(w.server.activeDevice, null); }
+    await c.do('resume'); await w.run(1000);
+    const at = c.element.currentTime; c.element.pause = function () { stops.push(gone); return pause.call(this); };
+    w.net.sockets = true; await w.run(33_000);
+    assert.deepEqual([c.element.paused, c.api.player().state, w.server.playing, stops], [false, 'playing', true, []], `${gone}`);
+    near(c.element.currentTime, at + 33, 'the place'); near(w.server.positionAt() / 1000, at + 33, "the server's place");
+    c.element.pause = pause;
+  }
+  assert.deepEqual(c.notices, []);
+});
+
+scene('what is pressed while the server is only just hearing of it comes first, on a slow network, too', { songs: LIST }, async w => {
+  const c = await w.client(), phone = w.phone();
+  const alone = async () => { // the music goes on here, and the server has just welcomed this browser
+    await c.play(LIST); await c.do('transfer', c.api.devices().find(d => d.self).id); await w.run(10_000); await c.do('pause');
+    w.drop(); await w.run(11_000); w.phone(); await phone({ action: 'play' }); await phone({ action: 'pause' });
+    await c.do('resume'); await w.run(1000);
+    w.lag = 800; w.net.sockets = true; const n = w.sent.length;
+    for (let i = 0; i < 200 && !w.sent.slice(n).some(m => m.action === 'seek'); i++) await w.run(250);
+    assert.ok(w.sent.slice(n).some(m => m.action === 'seek'));
+  };
+  const press = async p => { let done = false; p.finally(() => { done = true; }); for (let i = 0; i < 40 && !done; i++) await w.run(250); await p; await w.run(8000); w.lag = 0; await w.run(2000); };
+  for (const later of [0, 500, 1000, 1500, 2000, 2500]) {
+    await alone(); await w.run(later); await press(c.api.pause());
+    assert.deepEqual([c.element.paused, c.api.player().state, w.server.playing], [true, 'paused', false], `paused ${later} ms later`);
+    await alone(); await w.run(later); await press(c.api.seek(50)); assert.ok(c.element.currentTime > 50 && c.element.currentTime < 75, `sought ${later} ms later: ${c.element.currentTime}`);
+    assert.equal(w.server.playing, true); near(w.server.positionAt() / 1000, c.element.currentTime, "the server's place");
+    await alone(); await w.run(later); await press(c.api.next());
+    assert.deepEqual([c.api.player().trackId, c.api.player().state, w.server.playing, w.server.current.trackId], ['two', 'playing', true, 'two'], `next ${later} ms later`);
+    assert.ok(c.audio.some(a => !a.paused && a.src && a.currentTime < 20), `heard here ${later} ms later`);
+  }
+  assert.deepEqual(c.notices, []);
+});
+
 scene('play pressed here while the server was away, but the phone plays by then: silent here', { songs: LIST }, async w => {
   const c = await w.client(), phone = w.phone();
   await c.play(LIST); await w.run(10_000); await c.do('pause');
