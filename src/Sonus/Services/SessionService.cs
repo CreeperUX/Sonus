@@ -125,6 +125,7 @@ public sealed class SessionService : IDisposable
             if (tells) _telling++;
             _pastNext = IsActiveHere && loaded && _music.IsPast;
             Apply(follow: !left && !tells);
+            _playOut = null;
             _music.SessionIsBack(says: !tells);
             _sentVolume = -1; SayVolume();
             _ready = true;
@@ -246,7 +247,7 @@ public sealed class SessionService : IDisposable
     {
         if (_disposed) return Offline;
         var one = new InLine(++_asked, action, fields, isDone, Session, ServerNow, PlaysHere, _music.LastPress.Number, _music.Stops, Connection, _music.Time.GetTimestamp()) { IsOver = isOver };
-        var sent = !IsConnected || !(first || (_ready && _telling == 0 && _line.Count == 0)) ? WaitInLineAsync(one)
+        var sent = !IsConnected || !(first || (_ready && _telling == 0 && _line.Count == 0)) || (action == "seek" && _songsOut > 0) ? WaitInLineAsync(one)
             : isOver?.Invoke() == true ? Task.FromResult(new SessionReply(true, Session.Rev)) : CommandAsync(action, fields?.Invoke(), action == "play");
         bool done = false;
         if (here is not null)
@@ -265,7 +266,7 @@ public sealed class SessionService : IDisposable
             // (no answer again, as after a longer loss: it is settled at the next welcome, however late)
             if (reply.Code is "timeout" or "offline") Unanswered(); else if (reply.Code != InVain && _song?.Number == one.Number) _song = null;
         }
-        if (reply.Code is "timeout" or NotAgain) _music.RaiseToast(new("服务器没有回应，稍后再试。", true)); else if (reply.Code is "offline" or InVain) SayOffline();
+        if (reply.Code is "timeout" or NotAgain) SayNoAnswer(); else if (reply.Code is "offline" or InVain) SayOffline();
         return reply;
         void Unanswered()
         {
@@ -275,20 +276,29 @@ public sealed class SessionService : IDisposable
     }
 
     private int _plays;     // how many went out
-    private int? _playOut;  // how often the music had stopped here when the last one did, until the server answers
+    // how often the music had stopped here when the last one did, and the session's song; until the server answers. Taken: the session
+    // was not this device's, which says nothing of itself then when it reconnects: the next welcome can still play because of it
+    private (int Stops, string? Key, bool Taken)? _playOut;
+    private int _songsOut;  // commands for another song that have no answer yet
 
     /// <summary>The play that was sent last has no answer yet, and the music has stopped here since (rule T9): when the session
-    /// plays now, that may be why, and nobody has pressed anything since.</summary>
-    internal bool IsPlayOver => _playOut is { } stops && stops != _music.Stops;
+    /// plays that song now, that may be why, and nobody has pressed anything since.</summary>
+    internal bool IsPlayOver => _playOut is { } play && play.Stops != _music.Stops && play.Key == Session.Current?.Key;
 
-    private async Task<SessionReply> CommandAsync(string action, object? fields, bool plays)
+    private async Task<SessionReply> CommandAsync(string action, object? fields, bool plays = false)
     {
-        if (!plays) return await _client.CommandAsync(action, fields);
-        (int mine, _playOut) = (++_plays, _music.Stops);
+        int mine = plays ? ++_plays : 0, connection = Connection;
+        if (plays) _playOut = (_music.Stops, Session.Current?.Key, !IsActiveHere);
+        bool song = IsSong(action);
+        if (song) _songsOut++;
         var reply = await _client.CommandAsync(action, fields);
-        if (mine == _plays) _playOut = null;
+        if (plays && mine == _plays && !(reply.Code is "timeout" or "offline" && _playOut is { Taken: true })) _playOut = null;
+        // (a seek has waited for it. Not when the connection is about to end: the next one sends what waits)
+        if (song && --_songsOut == 0 && (reply.Code is not ("timeout" or "offline") || connection != Connection) && !_disposed && CanSendLine) SendLine();
         return reply;
     }
+
+    private static bool IsSong(string action) => action is "next" or "previous" or "jump" or "playContext";
 
     /// <summary>A place in the song. <paramref name="own"/>: this device has gone there already, and the session that says so is
     /// not to be followed again. <paramref name="isOver"/>: the session is at another song than the one it was pressed for.</summary>
@@ -323,7 +333,7 @@ public sealed class SessionService : IDisposable
         public TaskCompletionSource<SessionReply> Reply { get; init; } = new();
         /// <summary>It was sent, and no answer came.</summary>
         public bool Again { get; init; }
-        public bool AnotherSong => Action is "next" or "previous" or "jump" or "playContext";
+        public bool AnotherSong => IsSong(Action);
     }
 
     // Commands given while there is no connection, or while the server is told what was pressed here before; and those that got
@@ -346,9 +356,11 @@ public sealed class SessionService : IDisposable
         _line.Insert(at < 0 ? _line.Count : at, one);
         ReconnectNow();
         if (!IsConnected) { if (!_lineWaits) _ = GiveUpAsync(); }
-        else if (_ready && _telling == 0 && _line.All(x => !x.Again || x.Connection != Connection)) SendLine(); // (there is another connection already)
+        else if (CanSendLine) SendLine(); // (there is another connection already)
         return one.Reply.Task;
     }
+
+    private bool CanSendLine => IsConnected && _ready && _telling == 0 && _line.All(x => !x.Again || x.Connection != Connection);
 
     /// <summary>Those that have waited for a connection for three seconds have waited in vain.</summary>
     private async Task GiveUpAsync()
@@ -371,16 +383,22 @@ public sealed class SessionService : IDisposable
         || (one.Action is "play" or "pause" or "seek" or "next" or "previous" or "jump" or "playContext" && _welcomed.At <= one.Now);
 
     /// <summary>The connection is there, and the server knows what was pressed here. What was pressed about the music here is not
-    /// for another device that has begun to play meanwhile; a song or an album picked is.</summary>
+    /// for another device that has begun to play meanwhile; a song or an album picked is. A seek waits for the answer to the song
+    /// asked for before it: whether it is still about the song that plays shows then. (Both from before this connection: it is not.)</summary>
     private void SendLine()
     {
         bool song = false;
         while (_line.Count > 0 && _line[0] is var next)
         {
+            if (next.Action == "seek" && _songsOut > 0 && (!song || next.Connection == Connection)) return;
             _line.RemoveAt(0);
             if (next.Here && !IsActiveHere && Session.Playing && next.Action is "play" or "pause" or "seek" or "next" or "previous") next.Reply.TrySetResult(new(false, Session.Rev, "elsewhere"));
             else if (next.IsOver?.Invoke() == true || (song && next.Action == "seek")) next.Reply.TrySetResult(new(true, Session.Rev)); // (a place in the song before)
-            else if (StoppedSince(next)) next.Reply.TrySetResult(new(false, Session.Rev, "stopped"));
+            else if (StoppedSince(next))
+            {
+                if (next.AnotherSong && !IsDone(next)) SayNoAnswer(); // (else it would be gone without a word)
+                next.Reply.TrySetResult(new(false, Session.Rev, "stopped"));
+            }
             else if (_pastNext && next is { Again: true, Action: "next" }) // (the song ended here meanwhile, so the next plays)
             {
                 _pastNext = false;
@@ -413,6 +431,7 @@ public sealed class SessionService : IDisposable
     /// <summary>The server answers again (MusicService's requests): the session's connection is tried at once too.</summary>
     private void OnServerReachable() { if (!_disposed && _music.IsOnline && !IsConnected) _client.ReconnectNow(); }
 
+    private void SayNoAnswer() => _music.RaiseToast(new("服务器没有回应，稍后再试。", true));
     public void SayOffline() => _music.RaiseToast(new("正在重新连接服务器，稍后再试。", true));
 
     /// <summary>Plays a context (rule 3), from the copy of <paramref name="startId"/> at <paramref name="startIndex"/>. The

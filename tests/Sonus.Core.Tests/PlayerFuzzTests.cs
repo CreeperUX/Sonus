@@ -199,14 +199,19 @@ public class PlayerFuzzTests(ReferenceServer server) : WorldTests(server)
             Do(what, () => pc.Do(press, 0));
             if (r.Next(3) == 0) Lose();
         }
-        if (!lost) { w.Down = true; Do("a connection is possible", w.Back); }
+        if (!lost)
+        {
+            w.Down = true;
+            if (r.Next(2) == 0) Do("the phone goes to the next song and pauses", () => { w.Drop(); if (r.Next(2) == 0) w.ToThePhone(); w.Phone("next"); w.Phone("pause"); });
+            Do("a connection is possible", w.Back);
+        }
         else if (r.Next(2) == 0) w.Drop(); else w.Die();
         if (pc.Engine.State is not (EngineState.Playing or EngineState.Loading)) return null;
         int loads = pc.Engine.Loads.Count, told = pc.Engine.Told.Count, stops = pc.Music.Stops;
         w.Down = true; w.Broken = _ => Fault.Network; pc.Engine.Break(r.Next(2) == 0 ? Fault.Network : Fault.OutputDevice);
-        Do("the music stops here", () => w.Run(100));
-        if (pc.Music.Stops == stops) return pc.Engine.Loads.Count > loads ? null : $"it did not stop: {pc.State}"; // (a new connection just then, and the next song came)
-        if (lost) told = pc.Engine.Told.Count; // (a new connection just then, and the next song came: it stopped, too)
+        // (a new connection just then, and the next song came: that one stops, too)
+        Do("the music stops here", () => { for (int i = 0; i < 100; i++) { if (pc.Music.Stops == stops) told = pc.Engine.Told.Count; w.Run(1); } });
+        if (pc.Music.Stops == stops) return pc.Engine.Loads.Count > loads || pc.State == PlayerState.Paused ? null : $"it did not stop: {pc.State}"; // (or the phone's pause)
         for (int i = r.Next(4); i > 0; i--)
         {
             int n = r.Next(4);
@@ -220,6 +225,47 @@ public class PlayerFuzzTests(ReferenceServer server) : WorldTests(server)
         pc.Do(m => m.Resume(), 25_000); // (the last connection may be dead, and nobody knows)
         if (Agree(w, pc) is not null) w.Run(1500); // (in the middle of a change)
         return Agree(w, pc) ?? (w.Playing ? null : "play was pressed, and nothing plays");
+    });
+
+    /// <summary>A place pressed last, on a slow connection, after other songs, pauses and places: it counts when the song it was pressed
+    /// in is still the one, and is not told to another.</summary>
+    [Fact]
+    public void APlaceIsOneInItsSong() => All(200, (seed, story) =>
+    {
+        var r = new Random(seed);
+        var w = New(Six, seconds: 400); var pc = w.Start();
+        pc.Play(r.Next(2) == 0 ? ["s0"] : ["s0", "s1", "s2"]); w.Run(5000);
+        int lag = w.Lag = new[] { 5, 20, 100, 300, 700, 1800 }[r.Next(6)]; w.Run(3 * lag);
+        void Do(string what, Action<MusicService> press)
+        {
+            double then = new[] { 0, 0.5, 1, 1.5, 1.9, 2.5, 6 }[r.Next(7)] * lag;
+            story.Add($"{w.Clock.Ms / 1000.0:0.00} {what}, then {then} ms"); pc.Do(press, then);
+        }
+        for (int i = r.Next(1, 5); i > 0; i--)
+        {
+            int at = r.Next(200, 300);
+            var (what, press) = r.Next(9) switch
+            {
+                0 => ("pause", (Action<MusicService>)(m => m.Pause())),
+                1 => ("play", m => m.Resume()),
+                8 => ("the same again", m => m.Play(new PlayContext("album", "x", "x"), ["s0", "s1", "s2"], "s0", index: 0)),
+                < 4 => ("next", m => m.Next()),
+                4 => ("previous", m => m.Previous()),
+                5 => ("an album", m => m.Play(new PlayContext("album", "x", "x"), ["s4", "s5"], "s4", index: 0)),
+                6 => ($"seek {at}", m => m.Seek(at)),
+                _ => ("queue s5", m => { _ = m.QueueAddAsync(["s5"]); }),
+            };
+            Do(what, press);
+        }
+        string entry = pc.Session!.Session.Current!.Key;
+        long pressed = w.Clock.Ms;
+        Do("seek 100", m => m.Seek(100));
+        w.Run((8 * lag) + 5000);
+        story.AddRange(w.Trace.TakeLast(25));
+        if (Agree(w, pc) is { } wrong) return wrong;
+        double place = w.Position, later = (w.Clock.Ms - pressed) / 1000.0;
+        if (w.Session["current"]!["key"]!.GetValue<string>() != entry) return place < 60 ? null : $"at {place:0.0} in another song";
+        return place >= 99.9 && place <= 100 + later + 0.1 && (!w.Playing || place >= 100 + later - 1 - (5 * lag / 1000.0)) ? null : $"at {place:0.0}, {later:0.0} s after the place was pressed";
     });
 
     /// <summary>Anything in any order; then everything works again, and the app and the server have to agree.</summary>

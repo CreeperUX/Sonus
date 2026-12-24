@@ -866,6 +866,7 @@ public sealed class MusicService : IDisposable
     private bool? _pressed;
     private int _presses, _seeks; // how often play or pause was pressed, and a place: the last one counts
     private int _seeksTold;       // the last place pressed here that the server has
+    private (string? Key, double At, int Connection)? _sought; // that place, and the entry it was pressed in, until the server has answered on this connection
     private bool _pressIsSaid;    // the command is on its way, or waits for the connection
     private int _endSaidOn = -1;  // the connection on which the end of a song was reported last
 
@@ -1026,10 +1027,12 @@ public sealed class MusicService : IDisposable
     {
         string? key = (now ? _follow.Key : null) ?? s.Session.Current?.Key;
         string? next = now && _follow.IsBehind ? Engine.CurrentId : null; // (the engine has gone on to it, and the session is about to)
+        _sought = now && s.IsConnected ? (key, to, s.Connection) : null;
         // (it may have waited: where it is by now)
         var reply = await s.SeekAsync(() => (long)((now && _follow.Key == key && !_follow.IsBehind ? PositionHere : to) * 1000), own: now,
             here: now ? () => true : ByItself(() => { if (seek == _seeks) SeekIn(to); }), isOver: IsOver);
         if (reply.Ok) SeekIsTold(seek);
+        if (seek == _seeks) _sought = null;
         // the session is at another song than the one it was pressed for, or that one has ended here since
         bool IsOver() => s.Session.Current is { } cur && (cur.Key != key ? next is null || cur.TrackId != next : now && next is null && _follow.IsBehind);
     }
@@ -1437,9 +1440,12 @@ public sealed class MusicService : IDisposable
         double want = s.PositionAt(Session!.ServerNow) / 1000.0;
         bool endSaid = _follow.IsBehind && _endSaidOn == Session.Connection;
         var step = _follow.Follow(cur, s.Play, fromStart: moved && s.PositionMs == 0);
-        if (step is FollowStep.Load or FollowStep.Again) _seeksTold = _seeks; // (it was about the song before)
+        // (a place was pressed here in this song after what the session answers now: that one stands)
+        if (_sought is { } sought && sought.Key == cur.Key && sought.Connection == Session.Connection) (moved, want) = (false, step == FollowStep.Load ? sought.At : PositionHere);
+        else if (step is FollowStep.Load or FollowStep.Again) _seeksTold = _seeks; // (it was about the song before)
         if ((step == FollowStep.There || (endSaid && step != FollowStep.Wait)) && _pressed == true && !_pressIsSaid) _pressed = null; // (that the song before it ended said so)
         bool plays = _pressed ?? s.Playing;
+        bool over = _stopped is not null && _pressed != true && Session.IsPlayOver; // (what plays now may be a play from before the music stopped here)
         switch (step)
         {
             case FollowStep.Wait: return;
@@ -1455,14 +1461,15 @@ public sealed class MusicService : IDisposable
                 return;
             case FollowStep.Load:
                 _loadedSaid = false;
-                LoadEntry(cur, plays, want);
+                LoadEntry(cur, plays && !over, want);
+                if (over && _pressed is null) _ = PressAsync(false, late: true);
                 return;
         }
         if (_fetching == cur.Key) return;
         if (_stopped is { } stopped)
         {
-            var next = stopped.Follow(s.Playing, s.Rev, s.Play, asked: Session!.IsPlayOver && _pressed != true);
-            if (plays && (next == StoppedHere.Step.TryAgain || (step == FollowStep.Again && s.Playing))) LoadEntry(cur, play: true, want, samePlay: step == FollowStep.Same);
+            var next = stopped.Follow(s.Playing, s.Rev, s.Play, asked: over);
+            if (plays && (next == StoppedHere.Step.TryAgain || (step == FollowStep.Again && s.Playing && !over))) LoadEntry(cur, play: true, want, samePlay: step == FollowStep.Same);
             else if (next == StoppedHere.Step.SayPaused) SayHere("paused");
             else if (!s.Playing) { Position = want; PositionChanged?.Invoke(want); } // where it goes on from
             return;
