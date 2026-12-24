@@ -40,6 +40,19 @@ class MusicSessionTest {
     }
 
     @Test
+    fun aNewNameStaysThoughASongIsRemovedMeanwhile() = lists { l ->
+        l.d.slow("updatePlaylist", 60)
+        l.d.wait {
+            coroutineScope {
+                listOf(async { l.s.removeFromPlaylist(l.id, 1, l.songs[1]) }, async { l.s.renamePlaylist(l.id, "傍晚") }).awaitAll()
+            }
+        }
+        assertThat(l.s.playlist(l.id)!!.name).isEqualTo("傍晚")
+        assertThat(l.here).containsExactly(0, 2, 3, 4, 5).inOrder()
+        assertThat(l.there).containsExactly(0, 2, 3, 4, 5).inOrder()
+    }
+
+    @Test
     fun whatAnotherDeviceChangedStaysAndTheSongThatWasMeantIsTheOne() = lists { l ->
         l.d.wait { l.other.updatePlaylist(l.id, removeIndexes = listOf(0)) }
         l.remove(2, at = 2) // (as it is shown here still)
