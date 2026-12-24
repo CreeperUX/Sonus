@@ -110,9 +110,6 @@ public sealed class SessionAsLeft
     /// <summary>A report of this device: the session as it is with it, and whether it plays (null: it was about the position).</summary>
     public sealed record Report(PlaybackSession Session, bool? Playing);
 
-    /// <summary>This device has said that it plays or is paused, and the session has not answered yet.</summary>
-    public bool Waits => _said.Exists(s => s.Playing is not null);
-
     /// <summary>This device reports how it plays (<paramref name="playing"/> null: only where it is), at the server's time
     /// <paramref name="at"/>. What it returns is for <see cref="Answered"/>.</summary>
     public Report? Says(bool? playing, long positionMs, long at)
@@ -127,15 +124,11 @@ public sealed class SessionAsLeft
     public void Answered(Report? said) { if (said is not null) _said.Remove(said); }
 
     /// <summary>Whether the session (as a welcome has it) plays as this device left it; <paramref name="resumed"/>: as it said
-    /// it in the hello.</summary>
-    public bool Is(PlaybackSession session, PlaybackSession? resumed = null) => Left(session, resumed).Any(was => !session.JumpedSince(was, Near));
-
-    /// <summary>Whether nobody has played or paused it since (somebody may have sought in it).</summary>
-    public bool Plays(PlaybackSession session, PlaybackSession? resumed = null) => Left(session, resumed).Any();
-
-    private IEnumerable<PlaybackSession> Left(PlaybackSession session, PlaybackSession? resumed) =>
-        _said.Select(s => s.Session).Append(_followed).Append(resumed).OfType<PlaybackSession>().Where(was =>
-            was.Current is not null && was.Current.Key == session.Current?.Key && was.Play == session.Play && was.Playing == session.Playing);
+    /// it in the hello. (A position it said itself is that one however long it was on its way.)</summary>
+    public bool Is(PlaybackSession session, PlaybackSession? resumed = null) =>
+        _said.Select(s => s.Session).Append(_followed).Append(resumed).OfType<PlaybackSession>().Any(was =>
+            was.Current is not null && was.Current.Key == session.Current?.Key && was.Play == session.Play && was.Playing == session.Playing
+            && (!session.JumpedSince(was, Near) || (!ReferenceEquals(was, _followed) && was.PositionMs == session.PositionMs && was.PositionMs > 0)));
 
     /// <summary>The reports of a connection that is gone get no answer any more.</summary>
     public void Forget() => _said.Clear();

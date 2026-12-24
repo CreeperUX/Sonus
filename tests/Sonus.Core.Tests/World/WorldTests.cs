@@ -19,10 +19,6 @@ public abstract class WorldTests(ReferenceServer server) : IClassFixture<Referen
         Assert.Equal((song, state == PlayerState.Playing), (w.Song, w.Playing));
     }
 
-    /// <summary>It has ended by now. (What is cancelled at the end goes on on the thread pool, whose time is not the world's: that
-    /// is waited for, and the world's clock stands still meanwhile.)</summary>
-    protected static void Ended(Task what) => Assert.True(what.Wait(10_000));
-
     /// <summary>Until the app has tried to connect again (it waits 30 s at most between two attempts).</summary>
     protected const double Reconnected = 40_000;
 }

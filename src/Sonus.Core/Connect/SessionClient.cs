@@ -107,8 +107,9 @@ public static class SessionModes
 public sealed class SessionTransport
 {
     public TimeProvider Time { get; init; } = TimeProvider.System;
-    /// <summary>How long an answer is waited for. After that the connection is gone, whether anybody has noticed or not (the
-    /// computer slept, the network is another one): it is dropped and made anew.</summary>
+    /// <summary>How long an answer is waited for while nothing else comes, too. After that the connection is gone, whether
+    /// anybody has noticed or not (the computer slept, the network is another one): it is dropped and made anew. Up to three
+    /// times as long on a slow one, or when something else comes.</summary>
     public TimeSpan ReplyTimeout { get; init; } = TimeSpan.FromSeconds(10);
     /// <summary>Opens a WebSocket.</summary>
     public Func<Uri, CancellationToken, Task<WebSocket>> OpenAsync { get; init; } = async (address, stop) =>
@@ -148,6 +149,8 @@ public sealed partial class SessionClient : IAsyncDisposable
     private int _refs;
     private volatile IReadOnlySet<string> _can = new HashSet<string>();
     private TaskCompletionSource _woken; // cuts the wait between two attempts short
+    private long _cameAt;                // when the last message came
+    private long _patience;              // how long an answer is waited for (ticks): twice as long as the latest took
 
     /// <param name="deviceId">This device's own id, made once per installation and kept (<see cref="NewDeviceId"/>).</param>
     /// <param name="name">How the other devices list this one ("书房电脑").</param>
@@ -247,15 +250,35 @@ public sealed partial class SessionClient : IAsyncDisposable
         _waiting[reference] = waiter;
         try
         {
+            long sent = _transport.Time.GetTimestamp();
             if (!await SendAsync(ws, message).ConfigureAwait(false)) return new SessionReply(false, Session.Rev, "offline", "未连接到服务器。");
-            var done = await Task.WhenAny(waiter.Task, Task.Delay(_transport.ReplyTimeout, _transport.Time, _stop.Token)).ConfigureAwait(false);
-            if (done == waiter.Task) return waiter.Task.Result;
-            if (!_stop.IsCancellationRequested && _ws == ws) { ReconnectNow(); ws.Abort(); }
-            return new SessionReply(false, Session.Rev, "timeout", "服务器没有回应。");
+            return await IsAnsweredAsync(ws, waiter.Task, sent).ConfigureAwait(false) ? waiter.Task.Result : new SessionReply(false, Session.Rev, "timeout", "服务器没有回应。");
         }
         catch (OperationCanceledException) { return new SessionReply(false, Session.Rev, "offline", "未连接到服务器。"); }
         finally { _waiting.TryRemove(reference, out _); }
     }
+
+    /// <summary>Waits for the answer to what was sent then. False: none came in time, and the connection is given up; or the
+    /// client is done. On a slow connection the next answer is waited for longer.</summary>
+    private async Task<bool> IsAnsweredAsync(WebSocket ws, Task answer, long sent)
+    {
+        while (!answer.IsCompleted && !_stop.IsCancellationRequested)
+        {
+            // (something else came since: the connection is there, and the way is long. Not for ever)
+            long came = Interlocked.Read(ref _cameAt);
+            var (left, atMost) = (Patience - _transport.Time.GetElapsedTime(Math.Max(sent, came)), 3 * Patience - _transport.Time.GetElapsedTime(sent));
+            if (atMost < left) left = atMost;
+            if (left > TimeSpan.Zero) { await Task.WhenAny(answer, Task.Delay(left, _transport.Time, _stop.Token)).ConfigureAwait(false); continue; }
+            if (Interlocked.CompareExchange(ref _ws, null, ws) == ws) { WaitsFor(2 * Patience); ReconnectNow(); ws.Abort(); }
+            return false;
+        }
+        if (!answer.IsCompleted) return false;
+        if (_ws == ws) WaitsFor(2 * _transport.Time.GetElapsedTime(sent)); // (else the connection was closed)
+        return true;
+    }
+
+    private TimeSpan Patience => TimeSpan.FromTicks(Math.Max(_transport.ReplyTimeout.Ticks, Interlocked.Read(ref _patience)));
+    private void WaitsFor(TimeSpan patience) => Interlocked.Exchange(ref _patience, Math.Min(patience.Ticks, 3 * _transport.ReplyTimeout.Ticks));
 
     private async Task<bool> SendAsync(WebSocket ws, JsonNode message)
     {
@@ -273,6 +296,14 @@ public sealed partial class SessionClient : IAsyncDisposable
         return new Uri(url.StartsWith("https:", StringComparison.OrdinalIgnoreCase) ? "wss:" + url[6..] : "ws:" + url[5..]);
     }
 
+    /// <summary>Opens a connection; not for longer than an answer is waited for at most.</summary>
+    private async Task<WebSocket> OpenAsync(CancellationToken stop)
+    {
+        using var late = new CancellationTokenSource(3 * _transport.ReplyTimeout, _transport.Time);
+        using var either = CancellationTokenSource.CreateLinkedTokenSource(stop, late.Token);
+        return await _transport.OpenAsync(Address(), either.Token).ConfigureAwait(false);
+    }
+
     private async Task RunAsync(CancellationToken stop)
     {
         var wait = TimeSpan.FromSeconds(1);
@@ -280,13 +311,19 @@ public sealed partial class SessionClient : IAsyncDisposable
         {
             try
             {
-                using var ws = await _transport.OpenAsync(Address(), stop).ConfigureAwait(false);
+                using var ws = await OpenAsync(stop).ConfigureAwait(false);
                 _over = new(Later);
                 _ws = ws;
                 var hello = new JsonObject { ["type"] = "hello", ["deviceId"] = DeviceId, ["name"] = _name, ["kind"] = _kind, ["canPlay"] = _canPlay, ["client"] = _clientName, ["can"] = new JsonArray("marks") };
                 if (VolumeNow is { } said) { var (volume, muted) = said(); hello["volume"] = Math.Round(volume, 3); hello["muted"] = muted; }
                 if (Resume?.Invoke() is { } resume) hello["resume"] = JsonSerializer.SerializeToNode(resume, Json);
-                if (await SendAsync(ws, hello).ConfigureAwait(false)) await ReceiveAsync(ws, stop, () => wait = TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                long asked = _transport.Time.GetTimestamp();
+                if (await SendAsync(ws, hello).ConfigureAwait(false))
+                {
+                    var welcome = new TaskCompletionSource(Later);
+                    _ = IsAnsweredAsync(ws, Task.WhenAny(welcome.Task, _over.Task), asked);
+                    await ReceiveAsync(ws, stop, () => { wait = TimeSpan.FromSeconds(1); welcome.TrySetResult(); }).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
             // (OperationCanceledException: also what reading from an aborted connection throws)
@@ -295,7 +332,8 @@ public sealed partial class SessionClient : IAsyncDisposable
             {
                 _ws = null;
                 _over.TrySetResult();
-                foreach (var w in _waiting.Values) w.TrySetResult(new SessionReply(false, Session.Rev, "offline", "连接断开了。"));
+                // (in the order they were sent in: some are sent once more)
+                foreach (var (_, w) in _waiting.OrderBy(w => int.Parse(w.Key, System.Globalization.CultureInfo.InvariantCulture))) w.TrySetResult(new SessionReply(false, Session.Rev, "timeout", "连接断开了。"));
                 if (IsConnected) { IsConnected = false; ConnectionChanged?.Invoke(false); }
             }
             using var waiting = CancellationTokenSource.CreateLinkedTokenSource(stop);
@@ -314,6 +352,7 @@ public sealed partial class SessionClient : IAsyncDisposable
         {
             var r = await ws.ReceiveAsync(buffer, stop).ConfigureAwait(false);
             if (r.MessageType == WebSocketMessageType.Close) return;
+            Interlocked.Exchange(ref _cameAt, _transport.Time.GetTimestamp());
             message.Write(buffer, 0, r.Count);
             if (!r.EndOfMessage) continue;
             if (r.MessageType == WebSocketMessageType.Text && Handle(message.ToArray())) welcomed();

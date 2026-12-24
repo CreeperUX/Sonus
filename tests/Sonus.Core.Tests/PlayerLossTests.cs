@@ -90,8 +90,9 @@ public class PlayerLossTests(ReferenceServer server) : WorldTests(server)
         w.Die(); int sent = w.Sent.Count;
         w.NoData = true; w.Run(1000); w.NoData = false; w.Run(5000); // says where it plays on, and nobody hears it
         var said = Assert.Single(w.Sent.Skip(sent), m => World.What(m) == "playing");
-        w.Drop(); w.Phone("seek", new { positionMs = said["positionMs"]!.GetValue<long>() }); // the phone asks for that very place
-        w.Back(); w.Run(3000);
+        w.Drop(); w.Back(); w.Run(3000);
+        w.Phone("seek", new { positionMs = said["positionMs"]!.GetValue<long>() }); // the phone asks for that very place
+        w.Run(1500);
         Assert.True(w.PlaysHere);
         Is(w, pc, "one", PlayerState.Playing); Near(w.Position, pc.Engine.Position, 0.5);
         Assert.InRange(pc.Engine.Position, 3, 7); // (not at 11, where it had got to by itself)

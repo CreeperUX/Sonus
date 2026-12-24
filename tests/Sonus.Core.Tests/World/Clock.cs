@@ -7,7 +7,7 @@ public sealed class Clock : TimeProvider
     private static readonly DateTimeOffset Start = new(2026, 12, 23, 12, 0, 0, TimeSpan.Zero);
     private readonly PriorityQueue<Action, (long At, long Number)> _due = new();
     private readonly int _thread = Environment.CurrentManagedThreadId;
-    private long _number;
+    private long _number, _stands;
 
     /// <summary>How much has passed (ms).</summary>
     public long Ms { get; private set; }
@@ -31,7 +31,14 @@ public sealed class Clock : TimeProvider
     /// <summary>The next thing that is due until then; null: nothing is, and it is then now.</summary>
     public Action? Next(long until)
     {
-        if (_due.TryPeek(out var what, out var due) && due.At <= until) { _due.Dequeue(); Ms = Math.Max(Ms, due.At); return what; }
+        if (_due.TryPeek(out var what, out var due) && due.At <= until)
+        {
+            _due.Dequeue();
+            _stands = due.At > Ms ? 0 : _stands + 1;
+            if (_stands > 20_000) throw new InvalidOperationException("Something goes round and round, and no time passes.");
+            Ms = Math.Max(Ms, due.At);
+            return what;
+        }
         Ms = Math.Max(Ms, until);
         return null;
     }

@@ -72,7 +72,7 @@ public class PlayerTests(ReferenceServer server) : WorldTests(server)
         Assert.Equal(EngineState.Stopped, pc.Engine.State); // silent at once
         Assert.False(goodbye.IsCompleted);
         w.Run(200);
-        Ended(goodbye);
+        Assert.True(w.Ends(goodbye));
         Assert.Null(w.ActiveDevice); Assert.False(w.Playing); // no grace period: another device can go on at once
         Near(40, w.Sent.Last(m => m["heard"] is not null)["heard"]!["ms"]!.GetValue<double>() / 1000);
         var again = w.Start();
@@ -91,7 +91,7 @@ public class PlayerTests(ReferenceServer server) : WorldTests(server)
         w.Run(100);
         var goodbye = pc.Close();
         w.Run(1000);
-        Ended(goodbye);
+        Assert.True(w.Ends(goodbye));
     }
 
     // ---------------------------------------------------------------- songs that cannot play (rules T8, T9)

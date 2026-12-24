@@ -57,7 +57,7 @@ namespace Microsoft.UI.Dispatching
     /// <summary>The window's thread: what it is to do, one after the other. The test's thread is it for that while.</summary>
     public sealed class DispatcherQueue(World world) : SynchronizationContext
     {
-        private readonly Queue<Action> _waiting = new();
+        private readonly System.Collections.Concurrent.ConcurrentQueue<Action> _waiting = new(); // (at the end the thread pool has something for it, too: World.Ends)
 
         internal World World => world;
 

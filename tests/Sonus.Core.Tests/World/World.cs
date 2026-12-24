@@ -357,11 +357,23 @@ public sealed class World : HttpMessageHandler
             if (Clock.Ms > limit) throw new TimeoutException("it did not happen: " + string.Join(' ', Said.TakeLast(20)));
     }
 
+    /// <summary>Waits until that has ended, while the world's clock stands still. (What is cancelled when the app closes goes on on
+    /// the thread pool, whose time is not the world's, and then on the window's thread.)</summary>
+    public bool Ends(Task what)
+    {
+        for (int i = 0; i < 1000 && !what.IsCompleted; i++) { _pcs.ForEach(pc => pc.Window.Pump()); Task.WaitAny([what], 10); }
+        return what.IsCompleted;
+    }
+
     /// <summary>Time passes.</summary>
     public void Run(double ms)
     {
         long until = Clock.Ms + (long)ms;
-        void Pump() { while (_pcs.Aggregate(false, (any, pc) => pc.Window.Pump() || any)) { } }
+        void Pump()
+        {
+            for (int rounds = 0; _pcs.Aggregate(false, (any, pc) => pc.Window.Pump() || any); rounds++)
+                if (rounds > 20_000) throw new InvalidOperationException("The window's thread goes round and round.");
+        }
         Pump();
         while (Clock.Next(until) is { } what) { what(); Pump(); }
         if (Clock.Strayed is { } where) throw new InvalidOperationException("something went on on another thread" + where);
