@@ -306,15 +306,36 @@ test('session: music goes on through a restart of the server', () => {
   x = after(after(w.s.save()).s.save());
   x.hello(A, { resume: { rev, playing: true, positionMs: 7_000, key } });
   assert.equal(x.s.activeDevice, A);
-  // a device that was not the active one, one that does not say what it plays, and one that is paused, are not
-  for (const [id, resume] of [[B, { rev, playing: true, positionMs: 7_000, key }], [A, { rev, playing: true, positionMs: 7_000 }], [A, { rev, playing: false, positionMs: 7_000, key }]]) {
-    x = after(w.s.save()); x.hello(id, { resume });
-    assert.deepEqual([x.s.activeDevice, x.s.playing], [null, false]);
+  // paused there meanwhile: its place is kept
+  x = after(w.s.save()); x.hello(A, { resume: { rev, playing: false, positionMs: 70_000, key } });
+  assert.deepEqual([x.s.activeDevice, x.s.playing, x.s.positionMs], [A, false, 70_000]);
+  // a client that does not say which song it plays (Windows 0.8.1, Android 0.6.1): when nothing changed since it last heard
+  x = after(w.s.save()); x.hello(A, { resume: { rev, playing: true, positionMs: 7_000 } });
+  assert.deepEqual([x.s.activeDevice, x.s.playing, x.s.positionMs], [A, true, 7_000]);
+  // not taken: another device's, another song, an older rev without the song, no rev
+  for (const [id, resume] of [[B, { rev, key }], [A, { rev, key: 'c9:t9' }], [A, { rev: rev - 1 }], [A, { rev: rev + 1 }], [A, { key }]]) {
+    x = after(w.s.save()); x.hello(id, { resume: { playing: true, positionMs: 7_000, ...resume } });
+    assert.deepEqual([x.s.activeDevice, x.s.playing], [null, false], JSON.stringify(resume));
   }
-  // paused by another device while the connection was gone, and then the server restarted
-  w.hello(B); w.s.drop(A); w.cmd(B, 'pause');
-  x = after(w.s.save()); x.hello(A, { resume: { rev, playing: true, positionMs: 7_000, key } });
-  assert.equal(x.s.activeDevice, null);
+});
+
+test('session: music somebody stopped does not go on after a restart of the server', () => {
+  const w = world(), resume = () => ({ rev, playing: true, positionMs: 7_000, key });
+  w.hello(A); w.hello(B);
+  w.cmd(A, 'playContext', { ids: all.slice(0, 1), startId: all[0] });
+  const key = w.s.current.key, rev = w.s.rev;
+  const after = s => world({ saved: JSON.parse(JSON.stringify(s.save())) });
+  const quiet = (x, why) => { x.hello(A, { resume: resume() }); assert.deepEqual([x.s.activeDevice, x.s.playing], [null, false], why); };
+  // the other device is back first, and pauses
+  let x = after(w.s); x.later(1_000); x.hello(B); x.cmd(B, 'pause'); quiet(x, 'paused after the restart');
+  // (a restart in which the server lost its last changes: it is behind what the device knows)
+  x = after(w.s); x.later(1_000); x.hello(B); x.cmd(B, 'pause');
+  x.hello(A, { resume: { ...resume(), rev: rev + 5 } }); assert.equal(x.s.activeDevice, null);
+  // paused before it, while the device's connection was dead already
+  w.later(1_000); w.cmd(B, 'pause'); quiet(after(w.s), 'paused before the restart');
+  // the last song ended, and the device never heard the answer
+  w.cmd(A, 'play'); w.report(A, 'ended'); assert.equal(w.s.playing, false);
+  quiet(after(w.s), 'ended');
 });
 
 test('session: a device that leaves with a goodbye has no grace period', () => {

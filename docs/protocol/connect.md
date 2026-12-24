@@ -259,7 +259,7 @@ the one exception is `remove`, below.
 
 | type | fields | |
 |---|---|---|
-| `hello` | `deviceId`, `name`, `kind`, `canPlay`, `client`, `volume?`, `muted?`, `can?`, `resume?` | first message. `volume`/`muted`: this device's volume, as in `device`. `can`: what the client wants to be told (`marks`). `resume: {rev, playing, positionMs, key?}`: this device was active, lost the connection and is still playing (see Grace); `key`: the entry it means |
+| `hello` | `deviceId`, `name`, `kind`, `canPlay`, `client`, `volume?`, `muted?`, `can?`, `resume?` | first message. `volume`/`muted`: this device's volume, as in `device`. `can`: what the client wants to be told (`marks`). `resume: {rev, playing, positionMs, key?}`: this device was active, lost the connection and may still be playing (see Lifetime, The music goes on); `key`: the entry it means, always given (without it little of that holds) |
 | `command` | `action`, …, `rev?` | changes the session (below) |
 | `report` | `event`, `key`, `positionMs`, `durationMs?`, `now?`, `rev`, `heard?` | the active device only: what really happened (below); `heard`: see Plays |
 | `device` | `volume`, `muted` | this device's own volume, on every change |
@@ -344,24 +344,30 @@ and what it is now is on its way.
 
 **Kept on the server.** The session and its queue are stored per user (a table of the Rust server's own,
 `sonus_connect_session`), written within a second of a change and when the server stops. After a restart the session
-is back with no active device, paused at its position (rules 6, 7).
+is back with no active device, paused at its position (rules 6, 7), until the device it was playing on is back too (The
+music goes on).
 
 **Grace.** When the active device's connection drops, the server keeps it active for 10 s, the position moving as if it
 still played; it stays in `devices` meanwhile. If it reconnects in time (`hello` with the same id), it stays active and
 its next reports correct the state. Otherwise the session stops: `activeDevice: null`, `playing: false`, the position
-where it was when the connection dropped, or where a command put it since (rule 7). That stop is itself a change (rev
-+ 1), so a `resume` is taken when the session has not changed since the stop and `resume.rev` is the rev from before
-it: the device is made active again, `playing` and `positionMs` as it says (it never stopped playing: a short network
-loss). A device that went on to `next`
-by itself meanwhile gives the `key` of the entry the session still has, with the position at its end.
+where it was when the connection dropped, or where a command put it since (rule 7).
 
-**The music goes on.** What sounds does not stop because the server was away. A `resume` with `playing: true` and the `key` of the
-session's current entry is also taken when the session did change since, as long as it is still that device's: no other device has
-been the active one since, and nobody paused it during the grace period. So the music goes on when somebody queued a song or
-changed the order meanwhile, when play was pressed on the device while it was away, and **after a restart of the server** (the
-session it stores names the device it was playing on). In every other case the `resume` is not taken: the device stops and shows
-the session as it now is. When play was pressed on it while it was away, it then sends `play` itself, if no other device is
-active; the same goes for a device that had said goodbye (before the system put it to sleep, say).
+**The music goes on.** What sounds does not stop because the server or the network was away. The session keeps which device it
+lost, also when it is stored: the active one, when its grace period ran out or the server stopped. When that device comes back
+with a `resume`, it is the active device again, `playing` as it says, if all of this holds:
+- no other device has been the active one since, and it said no goodbye;
+- `resume.key` is the session's current entry. A device that went on to `next` by itself meanwhile gives the `key` of the entry
+  the session still has, with the position at its end. Without a `key`: only if the session has not changed since `resume.rev`,
+  but for the stop at the end of the grace period;
+- if it says `playing: true`: it knows of whatever stopped the music. A session that was paused by a command, or came to the end
+  of its songs, remembers the rev of that stop until it plays again; a `resume.rev` from before it is not taken.
+
+So the music goes on when somebody queued a song or changed the order meanwhile, when play was pressed on the device while it was
+away, and after a restart of the server; and it does not when somebody paused it from another device, whether before the loss was
+noticed, in the grace period or later. `positionMs` is where the device is, unless a command has given the song its place since
+`resume.rev` (a `seek`, a song started again): then that stands. In every other case the `resume` is not taken: the device stops
+and shows the session as it now is. When play was pressed on it while it was away, it then sends `play` itself, if no other
+device is active; the same goes for a device that had said goodbye (before the system put it to sleep, say).
 
 **Gone on while the connection was down.** A device that is still active when it is back (in time, or by `resume`), and has finished
 the song the session is at, does not load that one again: it reports `ended` for it, waits for the `session` that answers, and if

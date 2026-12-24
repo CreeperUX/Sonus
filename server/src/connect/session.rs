@@ -162,14 +162,11 @@ struct Grace {
     device: String,
     until: i64,
     dropped_at: i64,
-    /// Somebody paused the session since.
-    paused: bool,
 }
 
 /// The grace period ran out and stopped the session.
 #[derive(Clone, Debug, PartialEq)]
 struct GraceStop {
-    device: String,
     rev_before: u64,
     rev_after: u64,
 }
@@ -203,6 +200,10 @@ struct Applied {
     devices: bool,
     /// The sender got its answer in `out`.
     no_ack: bool,
+    /// If the session is paused now, this is what stopped the music.
+    stops: bool,
+    /// The place in the song is this change's, not the active device's.
+    placed: bool,
 }
 
 /// What a refused change is put back to (the reference's `#state`).
@@ -241,9 +242,12 @@ pub struct ConnectSession {
     cmd_rev: u64,
     grace: Option<Grace>,
     grace_stop: Option<GraceStop>,
-    /// The active device the session lost (its grace ran out, or the server stopped), while no other has taken over and
-    /// nobody has paused it: what it still plays goes on.
+    /// The active device the session lost (its grace ran out, or the server stopped), while no other took over.
     cut_off: Option<String>,
+    /// While paused: the rev at which a command or the end of the songs stopped the music (0: neither did).
+    stopped_rev: u64,
+    /// The rev at which the current play last got its place from a command, or began.
+    placed_rev: u64,
     /// Songs in a row that failed.
     failures: u32,
     play: Play,
@@ -407,6 +411,8 @@ impl ConnectSession {
             grace: None,
             grace_stop: None,
             cut_off: None,
+            stopped_rev: 0,
+            placed_rev: 0,
             failures: 0,
             play: Play::default(),
             earlier: Vec::new(),
@@ -586,32 +592,40 @@ impl ConnectSession {
             }
             if s.grace.as_ref().is_some_and(|g| g.device == id) {
                 s.grace = None; // back in time: still the active device
-            } else if let Some(resume) = msg.get("resume").and_then(Value::as_object) {
-                let stopped = s.grace_stop.as_ref().filter(|g| g.device == id && s.rev == g.rev_after).map(|g| g.rev_before);
-                let same_rev = stopped.is_some_and(|before| num(resume.get("rev")) == Some(before as f64));
-                // (it says which entry, too: it may have gone on by itself)
-                let same_key = resume.get("key").is_none_or(|key| key.is_null() || key.as_str() == s.queue.current_key.as_deref());
-                // it kept playing through a short network loss, and nothing changed since
-                let unchanged = same_rev && same_key;
-                // or it still plays the session's song, whatever was queued since, and no other device took over
-                let goes_on = s.cut_off.as_deref() == Some(id.as_str())
-                    && truthy(resume.get("playing"))
-                    && text(resume.get("key")).is_some_and(|key| Some(key) == s.queue.current_key.as_deref());
-                if s.active_device.is_none() && can_play && s.has_current() && (unchanged || goes_on) {
-                    // the active device again
-                    s.activate(&id);
-                    s.playing = truthy(resume.get("playing"));
-                    if let Some(p) = num(resume.get("positionMs")) {
-                        s.position_ms = played(p);
-                    }
-                    s.at = t;
-                    s.grace_stop = None;
-                    return Ok(Applied { out, welcome: true, command: true, ..Applied::default() });
+            } else if let Some(resume) = msg.get("resume").and_then(Value::as_object).filter(|r| can_play && s.goes_on(&id, r)) {
+                s.activate(&id);
+                s.playing = truthy(resume.get("playing"));
+                let placed_since = num(resume.get("rev")).is_none_or(|rev| rev < s.placed_rev as f64);
+                if let Some(p) = num(resume.get("positionMs")).filter(|_| !placed_since) {
+                    s.position_ms = played(p);
                 }
+                s.at = t;
+                s.grace_stop = None;
+                return Ok(Applied { out, welcome: true, command: true, ..Applied::default() });
             }
             Ok(Applied { out, welcome: true, ..Applied::default() })
         });
         (Some(id), out)
+    }
+
+    /// Is that device the active one again, as its `resume` asks? When the session lost it and no other took over, and
+    /// it is still at the session's song; and, for the music to go on, when it knows of whatever stopped the music.
+    fn goes_on(&self, id: &str, resume: &Map<String, Value>) -> bool {
+        if self.active_device.is_some() || self.cut_off.as_deref() != Some(id) || !self.has_current() {
+            return false;
+        }
+        let Some(rev) = num(resume.get("rev")) else { return false };
+        let now = self.rev as f64;
+        let same_song = match resume.get("key") {
+            // it does not say: when nothing changed since it last heard, but for the stop at the grace's end
+            None | Some(Value::Null) => {
+                rev == now || self.grace_stop.as_ref().is_some_and(|g| g.rev_after == self.rev && rev == g.rev_before as f64)
+            }
+            Some(key) => key.is_string() && key.as_str() == self.queue.current_key.as_deref(),
+        };
+        // (a rev the session has not reached: from before the server lost its last changes)
+        let knows = self.stopped_rev == 0 || (rev >= self.stopped_rev as f64 && rev <= now);
+        same_song && (knows || !truthy(resume.get("playing")))
     }
 
     /// That device's connection closed with a goodbye (WebSocket close code 1000 or 1001: the app closed, the user
@@ -620,6 +634,9 @@ impl ConnectSession {
     pub fn leave(&mut self, env: &mut Env, id: &str) -> Vec<Out> {
         if !self.is_online(id) {
             return Vec::new();
+        }
+        if self.cut_off.as_deref() == Some(id) {
+            self.cut_off = None;
         }
         if self.active_device.as_deref() != Some(id) {
             return self.drop_now(id, env.now);
@@ -646,7 +663,7 @@ impl ConnectSession {
         device.online = false;
         if self.active_device.as_deref() == Some(id) {
             // listed until the grace ends
-            self.grace = Some(Grace { device: id.to_string(), until: t.saturating_add(self.grace_ms), dropped_at: t, paused: false });
+            self.grace = Some(Grace { device: id.to_string(), until: t.saturating_add(self.grace_ms), dropped_at: t });
             return Vec::new();
         }
         self.forget(id);
@@ -675,8 +692,8 @@ impl ConnectSession {
             }
             Ok(Applied { devices: true, ..Applied::default() })
         });
-        self.cut_off = (!grace.paused).then(|| grace.device.clone());
-        self.grace_stop = Some(GraceStop { device: grace.device, rev_before, rev_after: self.rev });
+        self.cut_off = Some(grace.device);
+        self.grace_stop = Some(GraceStop { rev_before, rev_after: self.rev });
         out
     }
 
@@ -768,6 +785,14 @@ impl ConnectSession {
                 self.cmd_rev = self.rev;
             }
         }
+        if self.playing {
+            self.stopped_rev = 0;
+        } else if result.stops {
+            self.stopped_rev = self.rev;
+        }
+        if result.placed {
+            self.placed_rev = self.rev;
+        }
         let welcomed = if result.welcome { id } else { None };
         let others: Vec<String> = self.online().into_iter().filter(|x| Some(x.as_str()) != welcomed).collect();
         if let Some(id) = welcomed {
@@ -835,9 +860,6 @@ impl ConnectSession {
         self.position_ms = self.position_at(t);
         self.at = t;
         self.playing = on && self.active_device.is_some();
-        if let Some(grace) = &mut self.grace {
-            grace.paused = !self.playing;
-        }
     }
 
     /// The queue moved to another song (or the same one again): from its start.
@@ -896,6 +918,7 @@ impl ConnectSession {
         }
         let t = env.now;
         let key_before = self.queue.current_key.clone();
+        let (playing_before, play_before) = (self.playing, self.play.n);
         match action {
             Some("play") => {
                 if !self.has_current() {
@@ -1081,7 +1104,12 @@ impl ConnectSession {
             }
             _ => return fail("invalid", format!("未知的命令：{}", shown(c.get("action")))),
         }
-        Ok(Applied { command: true, ..Applied::default() })
+        Ok(Applied {
+            command: true,
+            stops: playing_before || action == Some("pause"),
+            placed: self.play.n != play_before || matches!(action, Some("seek" | "previous")),
+            ..Applied::default()
+        })
     }
 
     // ---------------------------------------------------------------- reports (the active device)
@@ -1152,7 +1180,7 @@ impl ConnectSession {
                     self.playing = true;
                 }
                 self.begins(); // (at the end, too: played again it is another play)
-                return Ok(Applied { out: counted.into_iter().map(Out::Play).collect(), ..Applied::default() });
+                return Ok(Applied { out: counted.into_iter().map(Out::Play).collect(), stops: true, placed: true, ..Applied::default() });
             }
             Some("failed") => {
                 // skipped, as Spotify does: the next song (not as at an end, so repeat one does not loop on it); five
@@ -1190,7 +1218,7 @@ impl ConnectSession {
                 extra.insert("trackId".into(), failed.as_deref().map(Value::from).unwrap_or(Value::Null));
                 extra.insert("stopped".into(), stopped.into());
                 let reply = self.reply(id, r, "unplayable", message, extra);
-                return Ok(Applied { out: vec![reply], no_ack: true, ..Applied::default() });
+                return Ok(Applied { out: vec![reply], no_ack: true, stops: true, placed: true, ..Applied::default() });
             }
             _ => return fail("invalid", format!("未知的报告：{}", shown(r.get("event")))),
         }
@@ -1260,16 +1288,14 @@ impl ConnectSession {
 
     /// What the server stores (rule 6): restored with no active device, paused where it was at `now`.
     pub fn save(&self, now: i64) -> Value {
-        let cut_off = match &self.active_device {
-            Some(active) => self.grace.as_ref().is_none_or(|g| !g.paused).then_some(active),
-            None => self.cut_off.as_ref(),
-        };
         json!({
             "version": 2,
             "rev": self.rev,
             "queueRev": self.queue_rev,
             "lastDevice": self.last_device.as_ref().map(Named::to_json),
-            "cutOff": cut_off,
+            "cutOff": self.active_device.as_ref().or(self.cut_off.as_ref()),
+            "stoppedRev": self.stopped_rev,
+            "placedRev": self.placed_rev,
             "positionMs": self.position_at(now),
             "durationMs": self.duration_ms,
             "now": self.now.as_ref().map(Now::to_json),
@@ -1293,7 +1319,10 @@ impl ConnectSession {
             Value::Null => None,
             device => Some(Named { id: device.get("id")?.as_str()?.to_string(), name: device.get("name")?.as_str()?.to_string() }),
         };
-        s.cut_off = text(saved.get("cutOff")).map(str::to_string); // (none: stored by a server from before it was kept)
+        // (none of the three: stored by a server from before they were kept)
+        s.cut_off = text(saved.get("cutOff")).map(str::to_string);
+        s.stopped_rev = saved.get("stoppedRev").and_then(Value::as_u64).unwrap_or(0);
+        s.placed_rev = saved.get("placedRev").and_then(Value::as_u64).unwrap_or(0);
         s.position_ms = saved.get("positionMs")?.as_i64()?.max(0);
         s.at = now;
         s.duration_ms = saved.get("durationMs")?.as_i64()?.max(0);

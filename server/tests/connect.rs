@@ -956,6 +956,16 @@ async fn a_device_that_plays_on_is_the_active_one_again_after_a_restart() {
     assert_eq!((&now["activeDevice"], &now["playing"], &now["positionMs"]), (&json!(PC), &json!(true), &json!(12_000)));
     assert_eq!(now["play"], session["play"], "the same time it plays: counted once");
     assert_eq!(phone.session(&now["rev"]).await["activeDevice"], PC, "the others are told");
+
+    // paused from the phone, and the server restarts before that computer has heard of it: it stays paused
+    phone.command("pause", json!({})).await;
+    within("the server stopping", world.connect.stop()).await;
+    drop(world);
+    let world = world_on(&dir, &file, Options::default()).await;
+    let hello = json!({ "type": "hello", "deviceId": PC, "name": "PC", "kind": "desktop", "canPlay": true, "client": "t",
+        "resume": { "rev": now["rev"], "playing": true, "positionMs": 20_000, "key": now["current"]["key"] } });
+    let (_pc, welcome) = world.device_with(&alice(), hello).await;
+    assert_eq!((&welcome["session"]["activeDevice"], &welcome["session"]["playing"]), (&Value::Null, &json!(false)));
 }
 
 #[tokio::test]
