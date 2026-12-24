@@ -618,9 +618,7 @@ impl ConnectSession {
         let now = self.rev as f64;
         let same_song = match resume.get("key") {
             // it does not say: when nothing changed since it last heard, but for the stop at the grace's end
-            None | Some(Value::Null) => {
-                rev == now || self.grace_stop.as_ref().is_some_and(|g| g.rev_after == self.rev && rev == g.rev_before as f64)
-            }
+            None | Some(Value::Null) => rev == now || self.grace_stop.as_ref().is_some_and(|g| g.rev_after == self.rev && rev == g.rev_before as f64),
             Some(key) => key.is_string() && key.as_str() == self.queue.current_key.as_deref(),
         };
         // (a rev the session has not reached: from before the server lost its last changes)
