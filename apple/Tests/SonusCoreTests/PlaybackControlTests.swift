@@ -3,6 +3,7 @@ import Foundation
 import Testing
 @testable import SonusCore
 
+extension SoundTests {
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["SONUS_TEST_NODE"] != nil))
 @MainActor struct PlaybackControlTests {
     @Test func remoteQueueModeAndVolumeReachTheirActualTargets() async throws {
@@ -40,5 +41,6 @@ import Testing
         #expect(close.deviceId == a.deviceID && close.explicit)
         b.toggle(); try await fixture.until("正常关闭后另一端可以直接接手") { b.activeDeviceID == b.deviceID && audioB.isAudible }
     }
+}
 }
 #endif

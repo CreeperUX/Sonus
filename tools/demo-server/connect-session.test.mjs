@@ -136,9 +136,9 @@ test('window: a context of more than 10 000 songs keeps the start song', () => {
 });
 
 // ---------------------------------------------------------------- the session
-function world({ grace = 10_000, maxDevices = 32 } = {}) {
+function world({ grace = 10_000, maxDevices = 32, saved = null } = {}) {
   let t = 1_000;
-  const s = new ConnectSession({ now: () => t, random: sequenceRandom([]), has: id => all.includes(id), graceMs: grace, maxDevices,
+  const s = new ConnectSession({ now: () => t, random: sequenceRandom([]), has: id => all.includes(id), graceMs: grace, maxDevices, saved,
     lookup: id => ({ title: `Song ${id}`, artist: 'A', album: 'X', albumId: 'al', coverArt: 'al', durationMs: 200_000 }) });
   const sent = [];
   const hello = (deviceId, extra = {}) => { const r = s.hello({ type: 'hello', deviceId, name: deviceId, kind: 'desktop', canPlay: true, client: 'test', ...extra }); sent.push(...r.out); return r; };
@@ -289,6 +289,53 @@ test('session: the grace period, and resume', () => {
   w.cmd(B, 'next');
   w.hello(A, { resume: { rev: seen2, playing: true, positionMs: 1 } });
   assert.equal(w.s.activeDevice, null);
+});
+
+test('session: music goes on through a restart of the server', () => {
+  const w = world();
+  w.hello(A);
+  w.cmd(A, 'playContext', { ids: all, startId: 't0' });
+  const key = w.s.current.key, rev = w.s.rev;
+  const after = saved => world({ saved: JSON.parse(JSON.stringify(saved)) });
+  // the session of the server that starts has no active device; the device that played on is it again
+  let x = after(w.s.save());
+  assert.deepEqual([x.s.activeDevice, x.s.playing], [null, false]);
+  x.hello(A, { resume: { rev, playing: true, positionMs: 7_000, key } });
+  assert.deepEqual([x.s.activeDevice, x.s.playing, x.s.positionMs], [A, true, 7_000]);
+  // the same when it is only back after the next restart
+  x = after(after(w.s.save()).s.save());
+  x.hello(A, { resume: { rev, playing: true, positionMs: 7_000, key } });
+  assert.equal(x.s.activeDevice, A);
+  // paused there meanwhile: its place is kept
+  x = after(w.s.save()); x.hello(A, { resume: { rev, playing: false, positionMs: 70_000, key } });
+  assert.deepEqual([x.s.activeDevice, x.s.playing, x.s.positionMs], [A, false, 70_000]);
+  // a client that does not say which song it plays (Windows 0.8.1, Android 0.6.1): when nothing changed since it last heard
+  x = after(w.s.save()); x.hello(A, { resume: { rev, playing: true, positionMs: 7_000 } });
+  assert.deepEqual([x.s.activeDevice, x.s.playing, x.s.positionMs], [A, true, 7_000]);
+  // not taken: another device's, another song, an older rev without the song, no rev
+  for (const [id, resume] of [[B, { rev, key }], [A, { rev, key: 'c9:t9' }], [A, { rev: rev - 1 }], [A, { rev: rev + 1 }], [A, { key }]]) {
+    x = after(w.s.save()); x.hello(id, { resume: { playing: true, positionMs: 7_000, ...resume } });
+    assert.deepEqual([x.s.activeDevice, x.s.playing], [null, false], JSON.stringify(resume));
+  }
+});
+
+test('session: music somebody stopped does not go on after a restart of the server', () => {
+  const w = world(), resume = () => ({ rev, playing: true, positionMs: 7_000, key });
+  w.hello(A); w.hello(B);
+  w.cmd(A, 'playContext', { ids: all.slice(0, 1), startId: all[0] });
+  const key = w.s.current.key, rev = w.s.rev;
+  const after = s => world({ saved: JSON.parse(JSON.stringify(s.save())) });
+  const quiet = (x, why) => { x.hello(A, { resume: resume() }); assert.deepEqual([x.s.activeDevice, x.s.playing], [null, false], why); };
+  // the other device is back first, and pauses
+  let x = after(w.s); x.later(1_000); x.hello(B); x.cmd(B, 'pause'); quiet(x, 'paused after the restart');
+  // (a restart in which the server lost its last changes: it is behind what the device knows)
+  x = after(w.s); x.later(1_000); x.hello(B); x.cmd(B, 'pause');
+  x.hello(A, { resume: { ...resume(), rev: rev + 5 } }); assert.equal(x.s.activeDevice, null);
+  // paused before it, while the device's connection was dead already
+  w.later(1_000); w.cmd(B, 'pause'); quiet(after(w.s), 'paused before the restart');
+  // the last song ended, and the device never heard the answer
+  w.cmd(A, 'play'); w.report(A, 'ended'); assert.equal(w.s.playing, false);
+  quiet(after(w.s), 'ended');
 });
 
 test('session: a device that leaves with a goodbye has no grace period', () => {

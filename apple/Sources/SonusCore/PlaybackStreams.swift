@@ -15,6 +15,10 @@ import Foundation
     private var prefs = QualityPreferences(), metered = false, downshift = 0
     var onBadge: (String) -> Void = { _ in }
     var position: Double { output.key == key && key != nil ? output.position : desiredPosition }
+    /// Whether it is to sound, as soon as it can.
+    var wantsPlayback: Bool { key != nil && desiredPlaying }
+    /// The song that follows without a gap, or sounds already when this one is over.
+    var following: Song? { output.hasNext ? prepared?.song : nil }
 
     init(output: AudioOutput) {
         self.output = output
@@ -56,9 +60,28 @@ import Foundation
         operation?.cancel(); operation = nil; loadID = UUID(); invalidateNext(); output.clear()
         activeAsset = UUID(); key = nil; song = nil; api = nil; plan = nil; desiredPosition = 0; desiredPlaying = false; onBadge("")
     }
+    /// The entry is known, its song not yet: silence, at that place.
+    func expect(_ key: String, api: SubsonicAPI, at position: Double, play: Bool) {
+        stop(); self.key = key; self.api = api; desiredPosition = position; desiredPlaying = play
+    }
+    /// Silence, but the entry and the place in it stay: `reopen` goes on from there.
+    func halt() {
+        let at = position
+        operation?.cancel(); operation = nil; loadID = UUID(); invalidateNext(); output.clear()
+        activeAsset = UUID(); desiredPosition = at; desiredPlaying = false; onBadge("")
+    }
+    /// The same song at the same place, asked for anew.
+    func reopen(play: Bool) {
+        let at = position, next = candidate
+        invalidateNext(); candidate = next; output.clear(); plan = nil
+        usedCompatibility = false; retryCount = 0; desiredPosition = at; desiredPlaying = play; open()
+    }
+    /// The session has an entry of its own for what plays already.
+    func rename(_ key: String) { self.key = key; output.rename(key) }
+
     func setPlaying(_ play: Bool) { desiredPlaying = play; if output.key != nil { output.setPlaying(play) } }
     func seek(_ position: Double) {
-        desiredPosition = position
+        desiredPosition = max(0, position)
         guard let plan, output.key != nil else { return }
         if let info = plan.responseInfo, !info.acceptsRanges {
             let next = candidate; invalidateNext(); candidate = next; output.clear(); open(base: plan)
@@ -159,17 +182,19 @@ import Foundation
             invalidateNext()
         }
     }
-    func retryDecode(at p: Double) -> Bool {
-        guard let plan, key != nil else { return false }
-        let fallback: StreamPlan
-        if MirrorMedia.optedIn(plan.url) {
-            // 先以相同档位从 NAS 恢复。不能直接把镜像超时或签名过期当作编解码错误。
-            fallback = plan.withoutMirror()
-        } else {
-            guard !usedCompatibility, let mp3 = plan.mp3Fallback() else { return false }
-            usedCompatibility = true; fallback = mp3
-        }
+    /// First at the same quality from the server itself (rule S7): that the mirror did not answer, or its signature ran out,
+    /// is not that the song cannot be decoded.
+    func retryAtOrigin(at p: Double) -> Bool {
+        guard let plan, key != nil, MirrorMedia.optedIn(plan.url) else { return false }
+        retry(plan.withoutMirror(), at: p); return true
+    }
+    /// Then, once, as MP3.
+    func retryAsMP3(at p: Double) -> Bool {
+        guard let plan, key != nil, !usedCompatibility, let mp3 = plan.mp3Fallback() else { return false }
+        usedCompatibility = true; retry(mp3, at: p); return true
+    }
+    private func retry(_ plan: StreamPlan, at p: Double) {
         desiredPosition = p; let next = candidate
-        invalidateNext(); candidate = next; output.clear(); open(base: fallback); return true
+        invalidateNext(); candidate = next; output.clear(); open(base: plan)
     }
 }

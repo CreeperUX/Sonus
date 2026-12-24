@@ -6,15 +6,18 @@ public struct Song: Codable, Hashable, Identifiable, Sendable {
     public let duration: Double
     public let track, discNumber: Int?
     public let suffix: String?
-    public let artistId, played, created, genre, starred, path: String?
-    public let playCount, bitDepth, samplingRate, bitRate: Int?
+    public let artistId, created, genre, path: String?
+    public let bitDepth, samplingRate, bitRate, year, size: Int?
     public let replayGain: ReplayGainInfo?
+    /// The user's own marks: they change while the library stays (`getSonusMarks`).
+    public internal(set) var played, starred: String?
+    public internal(set) var playCount: Int?
 
     public init(id: String, title: String, artist: String = "", album: String = "", albumId: String? = nil,
                 coverArt: String? = nil, duration: Double = 0, track: Int? = nil, discNumber: Int? = nil, suffix: String? = nil,
                 artistId: String? = nil, playCount: Int? = nil, played: String? = nil, created: String? = nil,
                 bitDepth: Int? = nil, samplingRate: Int? = nil, genre: String? = nil, starred: String? = nil, path: String? = nil,
-                bitRate: Int? = nil, replayGain: ReplayGainInfo? = nil) {
+                bitRate: Int? = nil, replayGain: ReplayGainInfo? = nil, year: Int? = nil, size: Int? = nil) {
         self.id = id
         self.title = title
         self.artist = artist
@@ -27,7 +30,7 @@ public struct Song: Codable, Hashable, Identifiable, Sendable {
         self.suffix = suffix
         self.artistId = artistId; self.playCount = playCount; self.played = played; self.created = created
         self.bitDepth = bitDepth; self.samplingRate = samplingRate; self.genre = genre; self.starred = starred; self.path = path
-        self.bitRate = bitRate; self.replayGain = replayGain
+        self.bitRate = bitRate; self.replayGain = replayGain; self.year = year; self.size = size
     }
 
     public init(from decoder: Decoder) throws {
@@ -47,13 +50,17 @@ public struct Song: Codable, Hashable, Identifiable, Sendable {
         func integer(_ key: CodingKeys) -> Int? { (try? fields.decode(Int.self, forKey: key)) ?? text(key).flatMap(Int.init) }
         artistId = text(.artistId); played = text(.played); created = text(.created); genre = text(.genre); starred = text(.starred); path = text(.path)
         playCount = integer(.playCount); bitDepth = integer(.bitDepth); samplingRate = integer(.samplingRate); bitRate = integer(.bitRate)
+        year = integer(.year); size = integer(.size)
         replayGain = try? fields.decode(ReplayGainInfo.self, forKey: .replayGain)
     }
 }
 
-enum APIError: Error, LocalizedError {
+enum APIError: Error, LocalizedError, Equatable {
     case invalidServer, invalidLogin, invalidResponse, invalidPosition
     case http(Int), subsonic(Int)
+
+    /// The server knows who asks, and does not let them in (any more).
+    var refusesLogin: Bool { if case .subsonic(let code) = self { return (40...44).contains(code) } else { return false } }
 
     var errorDescription: String? {
         switch self {
@@ -63,7 +70,10 @@ enum APIError: Error, LocalizedError {
         case .invalidPosition: return "队列中的播放位置无效。"
         case .http(let code): return "服务器返回了 HTTP \(code)。"
         case .subsonic(40): return "用户名或密码不正确。"
-        case .subsonic(let code): return "Subsonic 服务器拒绝了请求（\(code)）。"
+        case .subsonic(41...44): return "服务器不接受保存的登录信息，请重新登录。"
+        case .subsonic(50): return "服务器不允许这个操作。"
+        case .subsonic(70): return "服务器上没有找到它。"
+        case .subsonic(let code): return "服务器拒绝了请求（\(code)）。"
         }
     }
 }
@@ -97,7 +107,11 @@ private struct Envelope: Decodable {
 
 private struct Reply: Decodable {
     struct Failure: Decodable { let code: Int }
-    struct Search: Decodable { let song: [Song]? }
+    struct Named: Decodable { let id: String }
+    struct Search: Decodable { let song: [Song]?; let album, artist: [Named]? }
+    struct Scan: Decodable { let count: Int? }
+    struct Songs: Decodable { let song: [Song]? }
+    struct Artist: Decodable { let biography, lastFmUrl: String? }
     struct Extension: Decodable, Sendable { let name: String; let versions: [Int]? }
     struct Queue: Decodable {
         struct Entry: Decodable { let id: String }
@@ -113,14 +127,15 @@ private struct Reply: Decodable {
     let sonusRenditions: Catalog?
     let playQueue: Queue?
     struct Playlists: Decodable { let playlist: [LibraryPlaylist]? }
-    struct Playlist: Decodable { let entry: [Song]? }
+    struct Playlist: Decodable { let id: String?; let entry: [Song]? }
     struct Starred: Decodable {
-        struct Track: Decodable { let id: String }
+        struct Track: Decodable { let id: String; let starred: String? }
         let song: [Track]?
     }
     struct LyricsList: Decodable { let structuredLyrics: [StructuredLyrics]? }
     struct Lyrics: Decodable { let value: String? }
     let playlists: Playlists?, playlist: Playlist?, starred2: Starred?, lyricsList: LyricsList?, lyrics: Lyrics?
+    let song: Song?, scanStatus: Scan?, sonusMarks: SonusMarks?, similarSongs2: Songs?, artistInfo2: Artist?
 }
 
 private actor Capabilities {
@@ -196,6 +211,29 @@ public struct SubsonicAPI: Sendable {
             songs += newSongs
             offset += page.count
         }
+    }
+
+    /// Whether the server is there: it gives a Subsonic answer, be it a refusal. A timeout, a broken body or an error of a
+    /// proxy is none.
+    func answers() async -> Bool {
+        do { _ = try await call("ping", timeout: 5); return true }
+        catch APIError.subsonic { return true }
+        catch { return false }
+    }
+
+    /// A song added since the library was read.
+    func song(_ id: String) async throws -> Song {
+        guard let song = try await call("getSong", [("id", id)]).song else { throw APIError.subsonic(70) }
+        return song
+    }
+
+    /// How many songs the server has; nil when it does not say.
+    func songCount() async throws -> Int? { try await call("getScanStatus", timeout: 10).scanStatus?.count }
+
+    /// What the user likes and played, changed since `since` (docs/protocol/connect.md, Marks).
+    func marks(since: String?) async throws -> SonusMarks {
+        guard let marks = try await call("getSonusMarks", since.map { [("since", $0)] } ?? []).sonusMarks else { throw APIError.invalidResponse }
+        return marks
     }
 
     public func coverURL(id: String) -> URL { url("getCoverArt", [("id", id), ("size", "600"), ("sonusMirror", "1")]) }
@@ -277,23 +315,53 @@ public struct SubsonicAPI: Sendable {
         _ = try await call("savePlayQueue", ids.map { ("id", $0) } + [("current", current), ("position", String(ms))], form: form)
     }
 
-    public func scrobble(id: String, submission: Bool) async throws {
+    /// `at`: when the play began, for one that is reported later.
+    public func scrobble(id: String, submission: Bool, at: Date? = nil) async throws {
         let form = try await extensions().contains { $0.name == "formPost" }
-        _ = try await call("scrobble", [("id", id), ("submission", String(submission))], form: form)
+        let time = at.map { [("time", String(Int64($0.timeIntervalSince1970 * 1000)))] } ?? []
+        _ = try await call("scrobble", [("id", id), ("submission", String(submission))] + time, form: form)
     }
 
+    /// The server's search (rule L3), in its order: songs whole, albums and artists by id.
+    public func search(_ query: String) async throws -> LibrarySearch {
+        let found = try await call("search3", [("query", query), ("songCount", "200"), ("albumCount", "60"), ("artistCount", "30")]).searchResult3
+        return LibrarySearch(songs: found?.song ?? [], albums: found?.album?.map(\.id) ?? [], artists: found?.artist?.map(\.id) ?? [])
+    }
+
+    /// Songs like this one, as the server knows them; none when it does not.
+    func similar(to id: String) async throws -> [Song] {
+        do { return try await call("getSimilarSongs2", [("id", id), ("count", "50")]).similarSongs2?.song ?? [] }
+        catch APIError.subsonic, APIError.http(404), APIError.http(501) { return [] }
+    }
+
+    /// What is written about an artist, without the markup; nil when nothing is.
+    func biography(of artistID: String) async throws -> ArtistBiography? {
+        do {
+            let info = try await call("getArtistInfo2", [("id", artistID)]).artistInfo2
+            return ArtistBiography(markup: info?.biography ?? "", link: info?.lastFmUrl)
+        } catch APIError.subsonic, APIError.http(404), APIError.http(501) { return nil }
+    }
+
+    /// Whether smart playlists can be made and changed on the server's web page.
+    func hasSmartPlaylists() async throws -> Bool { try await extensions().contains { $0.name == "sonusSmartPlaylists" } }
+
     func playlists() async throws -> [LibraryPlaylist] { try await call("getPlaylists").playlists?.playlist ?? [] }
-    func likedIDs() async throws -> Set<String> { Set(try await call("getStarred2").starred2?.song?.map(\.id) ?? []) }
+    /// The liked songs, and since when.
+    func likes() async throws -> [String: String] {
+        let songs = try await call("getStarred2").starred2?.song ?? []
+        return Dictionary(songs.map { ($0.id, $0.starred ?? "") }, uniquingKeysWith: { first, _ in first })
+    }
     func playlistSongs(_ id: String) async throws -> [Song] {
         guard let playlist = try await call("getPlaylist", [("id", id)]).playlist else { throw APIError.invalidResponse }
         return playlist.entry ?? []
     }
 
     enum LibraryWrite: String { case star, unstar, createPlaylist, updatePlaylist, deletePlaylist }
-    func write(_ method: LibraryWrite, _ params: [(String, String)]) async throws {
+    /// Answers the id of a new playlist, where the server says it.
+    @discardableResult func write(_ method: LibraryWrite, _ params: [(String, String)]) async throws -> String? {
         let form = try await extensions().contains { $0.name == "formPost" }
         try Task.checkCancellation()
-        _ = try await call(method.rawValue, params, form: form)
+        return try await call(method.rawValue, params, form: form).playlist?.id
     }
 
     func lyrics(for song: Song) async throws -> [LibraryLyric] {

@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import SonusCore
 
-extension DemoPlaybackTests {
+extension SoundTests.DemoPlaybackTests {
     private struct MediaEvent: Decodable {
         let op: String; let id, fmt, method, tier, range, validator, mirror: String?; let offset, code: Int?
     }

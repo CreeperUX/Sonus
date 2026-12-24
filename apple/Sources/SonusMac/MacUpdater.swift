@@ -1,6 +1,7 @@
 #if os(macOS)
 import AppKit
 import Combine
+import SonusCore
 
 @MainActor final class MacUpdater: ObservableObject {
     enum Phase: Equatable { case idle, checking, available, downloading, ready, opening, opened }
@@ -82,7 +83,7 @@ import Combine
             message = release == nil ? "当前版本 \(current) 已是最新。" : ""
         } catch {
             phase = .idle
-            message = "检查失败。\(error.localizedDescription)"
+            message = error.isCancellation ? "" : "检查失败。\(error.localizedDescription)" // (the window was closed)
         }
     }
 
@@ -104,7 +105,7 @@ import Combine
         } catch {
             discardPrepared()
             phase = .available
-            message = "下载或验证失败。\(error.localizedDescription)"
+            message = error.isCancellation ? "" : "下载或验证失败。\(error.localizedDescription)"
         }
     }
 

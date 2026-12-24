@@ -9,8 +9,11 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 @MainActor
 struct SonusMacApp: App {
     @StateObject private var store: MusicStore
-    @AppStorage("SonusTheme") private var theme = "dark"
+    @AppStorage("SonusTheme") private var theme = "system"
     @StateObject private var outputs = MacOutputDevices()
+
+    @NSApplicationDelegateAdaptor(SonusDelegate.self) private var delegate
+    @ViewState private var restoring = true
 
     init() {
         #if DEBUG
@@ -18,12 +21,10 @@ struct SonusMacApp: App {
         #endif
         _store = StateObject(wrappedValue: MusicStore())
     }
-    @NSApplicationDelegateAdaptor(SonusDelegate.self) private var delegate
-    @ViewState private var restoring = true
 
     var body: some Scene {
-        Window("Sonus", id: "player") {
-            SessionView(store: store, restoring: $restoring)
+        Window("Sonus", id: SonusDelegate.window) {
+            SessionView(store: store, restoring: $restoring, delegate: delegate)
                 .frame(minWidth: 640, minHeight: 500)
                 .preferredColorScheme(theme == "system" ? nil : theme == "light" ? .light : .dark)
                 .environmentObject(outputs)
@@ -48,7 +49,15 @@ struct SonusMacApp: App {
 }
 
 @MainActor
-private final class SonusDelegate: NSObject, NSApplicationDelegate {
+final class SonusDelegate: NSObject, NSApplicationDelegate {
+    static let window = "player"
+    /// Opens the window again, or brings it to the front.
+    var open: () -> Void = {}
+    private var started: Task<Void, Never>?
+    /// What the app does once when it starts. It goes on when the window is closed meanwhile.
+    func start(_ work: @escaping @MainActor () async -> Void) {
+        if started == nil { started = Task { await work() } }
+    }
     private weak var store: MusicStore?
     private var media: SystemMediaControls?
     func attach(_ store: MusicStore) {
@@ -56,7 +65,25 @@ private final class SonusDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
         if VisualCheck.enabled { return }
         #endif
-        if media == nil { media = SystemMediaControls(store) }
+        guard media == nil else { return }
+        media = SystemMediaControls(store)
+        let computer = NSWorkspace.shared.notificationCenter
+        // (On the main queue, and at once: the computer waits for the first before it sleeps.)
+        computer.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak store] _ in
+            MainActor.assumeIsolated { store?.systemWillSleep() }
+        }
+        computer.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak store] _ in
+            MainActor.assumeIsolated { store?.systemDidWake() }
+        }
+    }
+
+    /// A closed window ends nothing here: the music plays on, and ⌘Q ends it (docs/experience/README.md, section 11).
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    /// The Dock's icon, or the app opened once more, brings the window back.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if let window = sender.windows.first(where: { $0.isMiniaturized }) { window.deminiaturize(nil); return false }
+        if !hasVisibleWindows { open() }
+        return hasVisibleWindows
     }
 
     private var waitingForQueue = false
@@ -78,15 +105,18 @@ private final class SonusDelegate: NSObject, NSApplicationDelegate {
 private struct SessionView: View {
     @ObservedObject var store: MusicStore
     @Binding var restoring: Bool
-    @Environment(\.colorScheme) private var scheme
+    let delegate: SonusDelegate
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Group {
             if restoring {
-                ProgressView("正在恢复登录…")
+                ProgressView("正在载入音乐库…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if store.signedIn {
                 DesktopPlayer(store: store)
+            } else if let reason = store.unreachable {
+                UnreachableView(store: store, reason: reason)
             } else {
                 LoginView(store: store)
             }
@@ -94,20 +124,25 @@ private struct SessionView: View {
         .foregroundStyle(Brand.text)
         .background(Brand.window)
         .tint(Brand.accentText)
-        .task {
-            guard restoring else { return }
-            #if DEBUG
-            if VisualCheck.enabled {
-                do {
-                    try await store.loadVisualDemo(port: VisualCheck.port)
-                    restoring = false; try await VisualCheck.capture(store: store); NSApp.terminate(nil)
-                } catch { FileHandle.standardError.write(Data("界面验收失败：\(error)\n".utf8)); exit(1) }
-                return
-            }
-            #endif
-            await store.restore()
-            restoring = false
+        .onAppear { [openWindow] in
+            delegate.open = { openWindow(id: SonusDelegate.window) }
+            delegate.start { await launch() }
         }
+    }
+    private func launch() async {
+        #if DEBUG
+        if VisualCheck.enabled {
+            do {
+                try await store.loadVisualDemo(port: VisualCheck.port)
+                restoring = false
+                if VisualCheck.argument("--check") != nil { await VisualCheck.behave(store: store) } else { try await VisualCheck.capture(store: store) }
+                NSApp.terminate(nil)
+            } catch { FileHandle.standardError.write(Data("界面验收失败：\(error)\n".utf8)); exit(1) }
+            return
+        }
+        #endif
+        await store.restore()
+        restoring = false
     }
 }
 
@@ -140,11 +175,29 @@ struct SessionMessage: View {
         } icon: {
             Image(systemName: "exclamationmark.circle")
         }
-        .font(.callout)
+        .font(.system(size: FontSize.secondary))
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
         .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// The sign-in is there, the server is not (rule W2).
+private struct UnreachableView: View {
+    @ObservedObject var store: MusicStore
+    let reason: String
+    var body: some View {
+        VStack(spacing: 14) {
+            SonusMark().frame(width: 56, height: 56)
+            Text("无法连接到音乐服务器").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            Text(verbatim: reason).foregroundStyle(Brand.muted).multilineTextAlignment(.center)
+            HStack {
+                Button("重试") { Task { await store.restore() } }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                Button("退出登录") { store.signOut() }
+            }.controlSize(.large).disabled(store.busy)
+            ProgressView().controlSize(.small).opacity(store.busy ? 1 : 0).accessibilityHidden(!store.busy)
+        }.padding(40).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -170,9 +223,9 @@ private struct LoginView: View {
         GeometryReader { geo in
             ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 10) { SonusMark().frame(width: 40, height: 40); Text(verbatim: "Sonus").font(.title2.bold()) }
+                HStack(spacing: 10) { SonusMark().frame(width: 40, height: 40); Text(verbatim: "Sonus").font(Brand.title(FontSize.section)) }
                 Text("连接你的音乐服务器").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-                Text("登录自己的 Sonus 或 Navidrome 服务器。你的歌单、喜欢和播放次数会在设备间共享。")
+                Text("登录你自己的 Sonus 服务器，或其他兼容 Subsonic 的服务器。歌单、喜欢和播放次数都保存在服务器上，所有设备共用。")
                     .foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading) {
@@ -196,7 +249,7 @@ private struct LoginView: View {
                 .disabled(submitting || store.busy)
                 if server.lowercased().hasPrefix("http://") {
                     Text("HTTP 不会加密登录令牌。请只在可信的本机或局域网使用，外网请选择 HTTPS。")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(.system(size: FontSize.secondary)).foregroundStyle(.secondary)
                 }
                 if let message = store.message { SessionMessage(message: message) }
                 HStack {
@@ -211,16 +264,20 @@ private struct LoginView: View {
                         Text("在浏览器中核对此代码，再允许这台 Mac 登录。")
                         Text(verbatim: flow.userCode).font(.title.monospaced().bold()).textSelection(.enabled)
                         HStack { Button("重新打开浏览器") { openURL(flow.verificationURL) }; Button("取消") { authorizationTask?.cancel() } }
-                    }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Brand.raised, in: RoundedRectangle(cornerRadius: 8))
+                    }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Brand.raised, in: RoundedRectangle(cornerRadius: Corner.panel))
                 }
                 Label("密码不会保存。登录令牌或设备密钥仅保存在 macOS 钥匙串中。", systemImage: "lock")
-                    .font(.callout).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                    .font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
             }
             .padding(32).frame(width: 460).background(Brand.panel, in: RoundedRectangle(cornerRadius: 12))
             .padding(24).frame(maxWidth: .infinity).frame(minHeight: geo.size.height)
             }
         }
-        .onAppear { focus = server.isEmpty ? .server : .user }
+        .onAppear {
+            // A sign-in the server no longer takes is asked for again, not begun from nothing.
+            if server.isEmpty, let last = store.lastLogin { server = last.server; user = last.user }
+            focus = server.isEmpty ? .server : user.isEmpty ? .user : .password
+        }
         .onDisappear { authorizationTask?.cancel() }
     }
 
@@ -233,7 +290,7 @@ private struct LoginView: View {
                 let request = try await BrowserAuthorization.start(server: server)
                 try Task.checkCancellation(); flow = request; openURL(request.verificationURL)
                 let login = try await request.wait(); try await store.finishAuthorization(login)
-            } catch { if !Task.isCancelled { store.message = error.localizedDescription } }
+            } catch { if !Task.isCancelled, !error.isCancellation { store.message = MusicStore.signInFailure(error, server: server) } }
         }
     }
 

@@ -6,9 +6,13 @@
     <key>CFBundleIdentifier</key><string>com.creeperux.sonus.mac</string>
     <key>CFBundleExecutable</key><string>SonusMac</string>
     <key>CFBundleIconFile</key><string>Sonus</string>
+    <key>ATSApplicationFontsPath</key><string>Fonts</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>UTExportedTypeDeclarations</key><array><dict>
         <key>UTTypeIdentifier</key><string>com.creeperux.sonus.queue-row</string>
+        <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+    </dict><dict>
+        <key>UTTypeIdentifier</key><string>com.creeperux.sonus.track-row</string>
         <key>UTTypeConformsTo</key><array><string>public.data</string></array>
     </dict></array>
     <key>CFBundleShortVersionString</key><string>0.2.1</string>

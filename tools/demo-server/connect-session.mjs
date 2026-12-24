@@ -19,6 +19,8 @@ export const CAN = ['arrange', 'startIndex', 'counts'];
 
 /** A song counts as played when half of it, or this much, was heard. */
 const COUNTS_AT = 240_000;
+/** A device this near a song's end stands at its end. */
+const END_MS = 2000;
 /** The plays before the current one that a device may still say something about. */
 const EARLIER_PLAYS = 4;
 /** Players (a device, each time its client started) that a play keeps the time of. */
@@ -75,7 +77,10 @@ export class ConnectSession {
     this.context = null;
     this.cmdRev = 0;      // the rev after the last change a command made: older playing/paused/position reports are ignored
     this.grace = null;    // { device, until, droppedAt }: the active device's connection dropped
-    this.graceStop = null; // { device, revBefore, revAfter }: the grace ran out and stopped the session
+    this.graceStop = null; // { revBefore, revAfter }: the grace ran out and stopped the session
+    this.cutOff = null;   // the active device the session lost (its grace ran out, or the server stopped), while no other took over
+    this.stoppedRev = 0;  // while paused: the rev at which a command or the end of the songs stopped the music (0: neither did)
+    this.placedRev = 0;   // the rev at which the current play began, or last got its place from another device's command
     this.failures = 0;    // songs in a row that failed
     this.play = { n: 0, trackId: null, lengthMs: 0, heard: {}, startedAt: null, counted: false }; // this time the current song is played; heard: how long, by player
     this.earlier = [];    // the plays before it, the last first
@@ -144,13 +149,14 @@ export class ConnectSession {
       this.devices.set(id, d);
       if (this.lastDevice?.id === id) this.lastDevice = { id, name: d.name };
       if (this.grace?.device === id) this.grace = null; // back in time: still the active device
-      else if (msg.resume && typeof msg.resume === 'object' && this.activeDevice === null && d.canPlay && this.graceStop?.device === id
-        && this.rev === this.graceStop.revAfter && msg.resume.rev === this.graceStop.revBefore && this.current
-        && (msg.resume.key == null || msg.resume.key === this.current.key)) {
-        // it kept playing through a short network loss, and nothing changed since: it is the active device again
+      else if (d.canPlay && this.#goesOn(id, msg.resume)) {
         this.#activate(id);
-        this.playing = Boolean(msg.resume.playing);
-        if (isNum(msg.resume.positionMs)) this.positionMs = played(msg.resume.positionMs);
+        const at = isNum(msg.resume.positionMs) && msg.resume.rev >= this.placedRev ? played(msg.resume.positionMs) : null;
+        // The songs are over and the session is back at the last one's start, while the device still stands at its end: nothing
+        // plays there, and play begins it again.
+        const over = at !== null && this.stoppedRev > 0 && this.positionMs === 0 && this.durationMs > 0 && at >= this.durationMs - END_MS;
+        this.playing = Boolean(msg.resume.playing) && !over;
+        if (at !== null && !over) this.positionMs = at;
         this.at = t;
         this.graceStop = null;
         return { out, welcome: true, command: true };
@@ -160,12 +166,26 @@ export class ConnectSession {
   }
 
   /**
+   * Is that device the active one again, as its `resume` asks? When the session lost it and no other took over, and it is
+   * still at the session's song; and, for the music to go on, when it knows of whatever stopped the music.
+   */
+  #goesOn(id, resume) {
+    if (!resume || typeof resume !== 'object' || this.activeDevice !== null || this.cutOff !== id || !this.current || !isNum(resume.rev)) return false;
+    // a device that does not say which song: when nothing changed since it last heard, but for the stop at the grace's end
+    const heardAll = resume.rev === this.rev || (this.graceStop?.revAfter === this.rev && resume.rev === this.graceStop.revBefore);
+    if (resume.key == null ? !heardAll : resume.key !== this.current.key) return false;
+    // (a rev the session has not reached: from before the server lost its last changes)
+    return !resume.playing || this.stoppedRev === 0 || (resume.rev >= this.stoppedRev && resume.rev <= this.rev);
+  }
+
+  /**
    * That device's connection closed with a goodbye (WebSocket close code 1000 or 1001: the app closed, the user signed
    * out). It left on purpose, so there is no grace period: if it was the active device, the session stops where it is now.
    */
   leave(id) {
     const d = this.devices.get(id);
     if (!d?.online) return [];
+    if (this.cutOff === id) this.cutOff = null;
     if (this.activeDevice !== id) return this.#dropNow(id, this.clock());
     return this.#change(null, {}, () => {
       const t = this.clock();
@@ -207,7 +227,8 @@ export class ConnectSession {
       if (!this.devices.get(device)?.online) this.devices.delete(device);
       return { devices: true };
     }).out;
-    this.graceStop = { device, revBefore, revAfter: this.rev };
+    this.cutOff = device;
+    this.graceStop = { revBefore, revAfter: this.rev };
     return out;
   }
 
@@ -257,6 +278,8 @@ export class ConnectSession {
       this.rev++;
       if (result.command) this.cmdRev = this.rev;
     }
+    if (this.playing) this.stoppedRev = 0; else if (result.stops) this.stoppedRev = this.rev;
+    if (result.placed) this.placedRev = this.rev;
     const t = this.clock();
     const others = this.online().filter(x => !(result.welcome && x === id));
     if (result.welcome) out.push({ to: id, msg: { type: 'welcome', version: 2, deviceId: id, serverTime: t, can: CAN, session: this.session(), queue: this.queueView(), devices: this.deviceList() } });
@@ -279,7 +302,7 @@ export class ConnectSession {
     if (c.action !== 'volume') this.failures = 0; // what the user does next gets a fresh try
     const t = this.clock();
     const sender = this.devices.get(id);
-    const keyBefore = this.queue.currentKey;
+    const keyBefore = this.queue.currentKey, playingBefore = this.playing, playBefore = this.play.n;
     const need = () => { if (!this.current) fail('nothing', MESSAGES.nothing); };
     const claim = () => { // with no active device, the sender plays (rule 6)
       if (this.activeDevice !== null) return;
@@ -396,7 +419,7 @@ export class ConnectSession {
       }
       default: fail('invalid', `未知的命令：${c.action}`);
     }
-    return { command: true };
+    return { command: true, stops: playingBefore || c.action === 'pause', placed: this.play.n !== playBefore || (['seek', 'previous'].includes(c.action) && this.activeDevice !== id) };
   }
 
   // ---------------------------------------------------------------- reports (the active device)
@@ -432,7 +455,7 @@ export class ConnectSession {
         this.positionMs = 0; this.at = t;
         if (song == null) this.playing = false; else { if (this.queue.currentKey !== keyBefore) this.#loaded(); this.playing = true; }
         this.#begins(); // (at the end, too: played again it is another play)
-        return { out };
+        return { out, stops: true, placed: true };
       }
       case 'failed': {
         // skipped, as Spotify does: the next song (not as at an end, so repeat one does not loop on it); five in a row
@@ -448,7 +471,7 @@ export class ConnectSession {
         if (song != null && this.queue.currentKey !== keyBefore) this.#loaded();
         this.#begins();
         const message = song == null ? `无法播放${name}，后面没有歌曲了。` : this.failures >= 5 ? `无法播放${name}；连续 ${this.failures} 首都无法播放，已停止播放。` : `无法播放${name}，已跳到下一首。`;
-        return { out: this.#reply(id, r, 'unplayable', message, { trackId: failed, stopped }), noAck: true };
+        return { out: this.#reply(id, r, 'unplayable', message, { trackId: failed, stopped }), noAck: true, stops: true, placed: true };
       }
       default: fail('invalid', `未知的报告：${r.event}`);
     }
@@ -484,8 +507,8 @@ export class ConnectSession {
 
   // ---------------------------------------------------------------- helpers
   #state() {
-    const { activeDevice, lastDevice, playing, positionMs, at, durationMs, now, context, grace, failures, play, earlier } = this;
-    return { queue: JSON.stringify(this.queue.toJSON()), activeDevice, lastDevice, playing, positionMs, at, durationMs, now, context, grace, failures, play: { ...play, heard: { ...play.heard } }, earlier: earlier.map(p => ({ ...p, heard: { ...p.heard } })) };
+    const { activeDevice, lastDevice, playing, positionMs, at, durationMs, now, context, grace, cutOff, failures, play, earlier } = this;
+    return { queue: JSON.stringify(this.queue.toJSON()), activeDevice, lastDevice, playing, positionMs, at, durationMs, now, context, grace, cutOff, failures, play: { ...play, heard: { ...play.heard } }, earlier: earlier.map(p => ({ ...p, heard: { ...p.heard } })) };
   }
 
   #reset({ queue, ...rest }) { this.queue.restore(JSON.parse(queue)); Object.assign(this, rest); }
@@ -494,7 +517,7 @@ export class ConnectSession {
     this.activeDevice = id;
     const d = this.devices.get(id);
     this.lastDevice = { id, name: d?.name ?? id };
-    this.grace = null;
+    this.grace = null; this.cutOff = null;
   }
 
   /** A new current song: what the server knows of it, until the active device reports `loaded`. */
@@ -511,13 +534,15 @@ export class ConnectSession {
   /** What the server stores (rule 6): restored with no active device, paused where it was. */
   save() {
     return {
-      version: 2, rev: this.rev, queueRev: this.queueRev, lastDevice: this.lastDevice, positionMs: this.positionAt(), durationMs: this.durationMs,
+      version: 2, rev: this.rev, queueRev: this.queueRev, lastDevice: this.lastDevice,
+      cutOff: this.activeDevice ?? this.cutOff, stoppedRev: this.stoppedRev, placedRev: this.placedRev, positionMs: this.positionAt(), durationMs: this.durationMs,
       now: this.now, context: this.context, play: this.play, earlier: this.earlier, queue: this.queue.toJSON(),
     };
   }
 
   #restore(s) {
     this.rev = s.rev ?? 0; this.queueRev = s.queueRev ?? 0; this.lastDevice = s.lastDevice ?? null;
+    this.cutOff = s.cutOff ?? null; this.stoppedRev = s.stoppedRev ?? 0; this.placedRev = s.placedRev ?? 0;
     this.positionMs = s.positionMs ?? 0; this.at = this.clock(); this.durationMs = s.durationMs ?? 0; this.now = s.now ?? null; this.context = s.context ?? null;
     this.queue.restore(s.queue);
     // (none: stored by a server from before plays were counted; the number is one no play had)
