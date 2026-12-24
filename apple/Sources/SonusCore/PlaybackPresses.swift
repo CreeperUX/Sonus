@@ -182,7 +182,10 @@ extension MusicStore {
     /// What was pressed to play before has ended with it, so nothing begins to sound later when nobody presses anything.
     func stoppedByItself() {
         guard let link else { return }
-        presses.stop(play: state?.play, open: link.latestOpen)
+        let open = link.latestOpen, wasPlay = presses.wish == .play
+        presses.stop(play: state?.play, open: open)
+        // (While that play stood, the session was not followed. It is, when everything has its answer.)
+        if wasPlay, open != nil { isWaitingForStopped = true }
     }
     /// What was asked for before that is still without an answer.
     var isStoppedOpen: Bool { presses.stoppedOpen > 0 && link?.hasOpen(upTo: presses.stoppedOpen) == true }

@@ -827,7 +827,7 @@ extension SoundTests {
     /// one plays.
     @Test func thisDeviceAndTheSessionAgreeInTheEnd() async throws {
         try await atRandom(["pause", "play", "seek", "next", "album", "end", "here", "phone pause", "phone play", "phone seek", "phone next", "phone here", "phone album", "add"]
-                           + Self.others, once: [837, 966, 23649], { what, w, dice in
+                           + Self.others, once: [837, 966, 23649, 288130], { what, w, dice in
             switch what {
             case "pause": w.store.pause()
             case "play": w.store.resume()
