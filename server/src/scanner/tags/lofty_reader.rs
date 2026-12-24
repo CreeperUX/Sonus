@@ -112,83 +112,6 @@ fn mp4_without_covr<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Vec
     Some(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// An atom: its 32-bit header, or a 64-bit one with `wide`.
-    fn atom(name: &[u8; 4], body: &[u8], wide: bool) -> Vec<u8> {
-        let mut out = Vec::new();
-        if wide {
-            out.extend(1u32.to_be_bytes());
-            out.extend(name);
-            out.extend((16 + body.len() as u64).to_be_bytes());
-        } else {
-            out.extend((8 + body.len() as u32).to_be_bytes());
-            out.extend(name);
-        }
-        out.extend(body);
-        out
-    }
-
-    /// `ftyp`, then `moov.udta.meta.ilst` with a title and the given `covr` atoms; `meta` full or QuickTime-style.
-    fn mp4(covrs: &[Vec<u8>], wide_moov: bool, full_meta: bool) -> Vec<u8> {
-        let title = atom(b"\xa9nam", &atom(b"data", b"\0\0\0\x01\0\0\0\0Title", false), false);
-        let mut ilst_body = title.clone();
-        for c in covrs {
-            ilst_body.extend(c);
-        }
-        let ilst = atom(b"ilst", &ilst_body, false);
-        let hdlr = atom(b"hdlr", &[0u8; 25], false);
-        let mut meta_body = if full_meta { vec![0u8; 4] } else { Vec::new() };
-        meta_body.extend(hdlr);
-        meta_body.extend(ilst);
-        let udta = atom(b"udta", &atom(b"meta", &meta_body, false), false);
-        let mvhd = atom(b"mvhd", &[0u8; 100], false);
-        let mut moov_body = mvhd;
-        moov_body.extend(udta);
-        let mut out = atom(b"ftyp", b"M4A \0\0\0\0M4A ", false);
-        out.extend(atom(b"moov", &moov_body, wide_moov));
-        out.extend(atom(b"mdat", &[0u8; 64], false));
-        out
-    }
-
-    /// Every atom on the way to `ilst` is as long as it says (its children fill it exactly), and no `covr` is left.
-    fn check(out: &[u8], full_meta: bool) {
-        use super::super::taglib_props::{Atom, mp4_children};
-        let len = out.len() as u64;
-        let mut r = std::io::Cursor::new(out.to_vec());
-        let fills = |r: &mut std::io::Cursor<Vec<u8>>, start: u64, end: u64| -> Vec<Atom> {
-            let kids = mp4_children(r, start, end);
-            assert_eq!(kids.iter().map(|a| a.length).sum::<u64>(), end - start, "children fill {start}..{end}");
-            kids
-        };
-        let top = fills(&mut r, 0, len);
-        let moov = *top.iter().find(|a| &a.name == b"moov").unwrap();
-        let udta = *fills(&mut r, moov.offset + moov.header, moov.offset + moov.length).iter().find(|a| &a.name == b"udta").unwrap();
-        let meta = *fills(&mut r, udta.offset + udta.header, udta.offset + udta.length).iter().find(|a| &a.name == b"meta").unwrap();
-        let start = meta.offset + meta.header + if full_meta { 4 } else { 0 };
-        let ilst = *fills(&mut r, start, meta.offset + meta.length).iter().find(|a| &a.name == b"ilst").unwrap();
-        let items = fills(&mut r, ilst.offset + ilst.header, ilst.offset + ilst.length);
-        assert_eq!(items.iter().map(|a| a.name).collect::<Vec<_>>(), vec![*b"\xa9nam"], "only the title is left");
-        assert!(out.windows(5).any(|w| w == b"Title"));
-    }
-
-    #[test]
-    fn an_mp4_is_copied_without_its_covr_atoms_with_every_size_right() {
-        let cover = |n: usize| atom(b"covr", &atom(b"data", &vec![0x5a; n], false), false);
-        for (wide, full) in [(false, true), (true, true), (false, false)] {
-            let file = mp4(&[cover(1000), cover(3000)], wide, full);
-            let out = mp4_without_covr(&mut std::io::Cursor::new(file.clone()), file.len() as u64).expect("a copy");
-            check(&out, full);
-            assert_eq!(out.len(), file.len() - 64 - 8 - (1000 + 16) - (3000 + 16), "ftyp and moov, less the two covrs");
-        }
-        // no covr: nothing to leave out
-        let file = mp4(&[], false, true);
-        assert!(mp4_without_covr(&mut std::io::Cursor::new(file.clone()), file.len() as u64).is_none());
-    }
-}
-
 /// How lyrics frames of an ID3v2 tag reach Navidrome: go-taglib reads the raw `USLT`/`SYLT` frames (with
 /// their language) only for MPEG, WAV and AIFF files; elsewhere (DSF, DSDIFF, FLAC's ID3v2) only TagLib's
 /// property map has them, as `LYRICS` (or `LYRICS:<description>`).
@@ -1663,5 +1586,82 @@ fn extract_riff_info(info: &RiffInfoList, tags: &mut RawTags) {
 fn push_id3v1(props: Vec<(&'static str, String)>, tags: &mut RawTags) {
     for (key, value) in props {
         push_tag(tags, key, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An atom: its 32-bit header, or a 64-bit one with `wide`.
+    fn atom(name: &[u8; 4], body: &[u8], wide: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if wide {
+            out.extend(1u32.to_be_bytes());
+            out.extend(name);
+            out.extend((16 + body.len() as u64).to_be_bytes());
+        } else {
+            out.extend((8 + body.len() as u32).to_be_bytes());
+            out.extend(name);
+        }
+        out.extend(body);
+        out
+    }
+
+    /// `ftyp`, then `moov.udta.meta.ilst` with a title and the given `covr` atoms; `meta` full or QuickTime-style.
+    fn mp4(covrs: &[Vec<u8>], wide_moov: bool, full_meta: bool) -> Vec<u8> {
+        let title = atom(b"\xa9nam", &atom(b"data", b"\0\0\0\x01\0\0\0\0Title", false), false);
+        let mut ilst_body = title.clone();
+        for c in covrs {
+            ilst_body.extend(c);
+        }
+        let ilst = atom(b"ilst", &ilst_body, false);
+        let hdlr = atom(b"hdlr", &[0u8; 25], false);
+        let mut meta_body = if full_meta { vec![0u8; 4] } else { Vec::new() };
+        meta_body.extend(hdlr);
+        meta_body.extend(ilst);
+        let udta = atom(b"udta", &atom(b"meta", &meta_body, false), false);
+        let mvhd = atom(b"mvhd", &[0u8; 100], false);
+        let mut moov_body = mvhd;
+        moov_body.extend(udta);
+        let mut out = atom(b"ftyp", b"M4A \0\0\0\0M4A ", false);
+        out.extend(atom(b"moov", &moov_body, wide_moov));
+        out.extend(atom(b"mdat", &[0u8; 64], false));
+        out
+    }
+
+    /// Every atom on the way to `ilst` is as long as it says (its children fill it exactly), and no `covr` is left.
+    fn check(out: &[u8], full_meta: bool) {
+        use super::super::taglib_props::{Atom, mp4_children};
+        let len = out.len() as u64;
+        let mut r = std::io::Cursor::new(out.to_vec());
+        let fills = |r: &mut std::io::Cursor<Vec<u8>>, start: u64, end: u64| -> Vec<Atom> {
+            let kids = mp4_children(r, start, end);
+            assert_eq!(kids.iter().map(|a| a.length).sum::<u64>(), end - start, "children fill {start}..{end}");
+            kids
+        };
+        let top = fills(&mut r, 0, len);
+        let moov = *top.iter().find(|a| &a.name == b"moov").unwrap();
+        let udta = *fills(&mut r, moov.offset + moov.header, moov.offset + moov.length).iter().find(|a| &a.name == b"udta").unwrap();
+        let meta = *fills(&mut r, udta.offset + udta.header, udta.offset + udta.length).iter().find(|a| &a.name == b"meta").unwrap();
+        let start = meta.offset + meta.header + if full_meta { 4 } else { 0 };
+        let ilst = *fills(&mut r, start, meta.offset + meta.length).iter().find(|a| &a.name == b"ilst").unwrap();
+        let items = fills(&mut r, ilst.offset + ilst.header, ilst.offset + ilst.length);
+        assert_eq!(items.iter().map(|a| a.name).collect::<Vec<_>>(), vec![*b"\xa9nam"], "only the title is left");
+        assert!(out.windows(5).any(|w| w == b"Title"));
+    }
+
+    #[test]
+    fn an_mp4_is_copied_without_its_covr_atoms_with_every_size_right() {
+        let cover = |n: usize| atom(b"covr", &atom(b"data", &vec![0x5a; n], false), false);
+        for (wide, full) in [(false, true), (true, true), (false, false)] {
+            let file = mp4(&[cover(1000), cover(3000)], wide, full);
+            let out = mp4_without_covr(&mut std::io::Cursor::new(file.clone()), file.len() as u64).expect("a copy");
+            check(&out, full);
+            assert_eq!(out.len(), file.len() - 64 - 8 - (1000 + 16) - (3000 + 16), "ftyp and moov, less the two covrs");
+        }
+        // no covr: nothing to leave out
+        let file = mp4(&[], false, true);
+        assert!(mp4_without_covr(&mut std::io::Cursor::new(file.clone()), file.len() as u64).is_none());
     }
 }
