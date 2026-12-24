@@ -854,9 +854,10 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   const titleHere = () => T.get(player.trackId)?.title ?? '这首歌';
   const serverGone = () => hold(`连不上服务器，“${titleHere()}”停在这里。`, { gone: true });
   /** The song stays where it is, silent, to be tried again. The session hears "paused" when nothing is wrong with the song,
-   *  "failed" when there is; nothing when it is paused already (told that a song it is not playing cannot play, it would move on). */
+   *  "failed" when there is; nothing when it is paused already (told that a song it is not playing cannot play, it would move on),
+   *  and is not just being told to play. */
   function hold(message, { gone = false } = {}) {
-    trouble = { gone, told: !!sess && !sess.state.session.playing, rev: sess?.state.session.rev ?? 0, play: sess?.state.session.play };
+    trouble = { gone, told: !!sess && !sess.state.session.playing && wish !== 'play', rev: sess?.state.session.rev ?? 0, play: sess?.state.session.play };
     Object.assign(player, { state: 'error', error: message });
     el().pause();
     pushPlayer();
@@ -1212,6 +1213,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
         ownWord(positionMs); r = await sess.request(command('seek', { positionMs, rev })); if (rev !== undefined) rev = r.rev;
       }
       if (overSaid && el().ended) return; // it ended meanwhile, and the session goes on from there
+      if (what === 'play' && !['play', 'pause'].includes(wish)) return; // it stopped here meanwhile
       if (r.ok && sess && (what === 'play' || (what === 'pause' && s.activeDevice))) r = await sess.request(other ? command('transfer', { to: me, play: true, rev }) : command(what, { rev }));
       if (r.ok && what === 'play' && overSaid === false && el().ended) say('ended'); // (it was not this device's to say when it ended)
       if (r.code !== 'stale') return;

@@ -144,6 +144,17 @@ for (const [how, lose] of Object.entries({
   });
 }
 
+for (let wait = 1000; wait <= 4500; wait += 250) scene(`it stops here ${wait} ms after the network is back, when the server may be told of the play just now: it stays stopped`, { songs: LIST }, async w => {
+  const c = await w.client();
+  await c.play(LIST); await w.run(20_000); await c.do('pause'); await w.run(1000);
+  w.lag = 500; w.step = 50; w.drop(); w.net.down = true; w.broken = () => 2;
+  c.api.resume().catch(() => {}); await settle(); w.net.sockets = true;
+  await w.run(wait); c.element.fail(2); await settle(40);
+  assert.equal(c.api.player().state, 'error');
+  w.net.down = false; w.broken = () => 0; await w.run(20_000);
+  assert.deepEqual([c.api.player().state, c.element.paused, w.server.playing], ['error', true, false]);
+});
+
 for (const [how, over] of Object.entries({
   'then its data ended': async (w, c) => { w.net.down = true; w.broken = () => 2; c.element.fail(2); await settle(40); assert.equal(c.api.player().state, 'error'); await w.run(600_000); },
   'then it was over, long ago': async w => { await w.run(200_000); },
