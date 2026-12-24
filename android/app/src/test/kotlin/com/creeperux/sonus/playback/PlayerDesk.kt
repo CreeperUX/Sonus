@@ -254,7 +254,8 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         refused = false
     }
 
-    fun connected() = until("connected again") {
+    /** (One that is dead before it opens is given up after 30 s of real time.) */
+    fun connected() = until("connected again", within = 400 + 35 * SPEED.toInt()) {
         link!!.client.reconnectNow() // (it would wait up to 30 s of real time)
         link!!.isConnected
     }
