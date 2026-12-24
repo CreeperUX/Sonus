@@ -8,6 +8,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.creeperux.sonus.core.PlayContext
 import com.creeperux.sonus.core.PlaybackOrder
+import com.creeperux.sonus.core.connect.SessionResume
 import com.google.common.collect.Range
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
@@ -508,6 +509,65 @@ class SessionPlaybackTest {
         assertThat(d.playback.elsewhere).isTrue()
         assertThat(d.session.activeDevice).isEqualTo("test-desk-0001")
         assertThat(d.session.playing).isTrue()
+    }
+
+    @Test
+    fun whatPlaysAloneKeepsItsPlaceThoughTheSessionWasMoved() = desk { d ->
+        val at = asleep(d)
+        d.refuseConnect(20)
+        val sound = d.sound()
+        d.playback.sessionPlayer.play()
+        d.run(12)
+        assertThat(d.ask("seek", buildJsonObject { put("positionMs", 90_000) }).ok).isTrue() // (it stays nobody's)
+        d.until("the session plays here") { d.session.let { it.playing && it.activeDevice == "test-player-01" } }
+        d.run(5)
+        assertThat(sound).containsExactly(true)
+        assertThat(d.position).isIn(Range.closed(at + 10, at + 40))
+        assertThat(d.link!!.session.positionAt(d.link!!.serverNow) / 1000.0).isWithin(3.0).of(d.position)
+    }
+
+    @Test
+    fun playFromSleepPlaysTheSongTheSessionHasNow() = desk { d ->
+        asleep(d)
+        d.refuseConnect(20)
+        d.playback.sessionPlayer.play()
+        d.run(12)
+        assertThat(d.ask("next").ok).isTrue()
+        assertThat(d.session.activeDevice).isNull()
+        d.untilPlaying(d.album.trackIds[1])
+        d.until("the session plays here") { d.session.let { it.playing && it.activeDevice == "test-player-01" } }
+        assertThat(d.session.current?.trackId).isEqualTo(d.album.trackIds[1])
+        assertThat(d.position).isLessThan(10.0)
+    }
+
+    @Test
+    fun aHelloSaysWhatPlaysHereAlsoWhatWasAskedForDuringTheLoss() = desk { d ->
+        val (a, b) = d.album.trackIds
+        d.playAlbum()
+        d.untilPlaying(a)
+        d.run(10)
+        val key = d.session.current!!.key
+        d.cutConnect()
+        d.playback.pause()
+        assertThat(d.playback.resumeState(7)).isEqualTo(SessionResume(7, false, (d.playback.exo.currentPosition), key))
+        d.playback.resume()
+        val r = d.playback.resumeState(7)!!
+        assertThat(r.playing).isTrue()
+        assertThat(r.key).isEqualTo(key)
+        d.connectAgain()
+        // while a song loads, and while one that this library does not have is being read
+        d.slow("stream", 4_000 / PlayerDesk.SPEED.toInt())
+        d.slow("getSong", 4_000 / PlayerDesk.SPEED.toInt())
+        d.forget(b)
+        d.playback.queueJump(d.playback.queueEntries[0].id)
+        d.until("the next song") { d.link!!.session.current?.trackId == b }
+        for (i in 1..3) {
+            val s = d.playback.resumeState(8)!!
+            assertWithMessage(d.describe()).that(s.playing).isTrue()
+            assertThat(s.key).isEqualTo(d.link!!.session.current!!.key)
+            d.run(2)
+        }
+        d.untilPlaying(b)
     }
 
     @Test

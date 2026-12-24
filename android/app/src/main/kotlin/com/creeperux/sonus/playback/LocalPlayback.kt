@@ -734,13 +734,14 @@ class LocalPlayback(
         val unheard = if (welcome) ownWords.drop() else emptyList()
         ownWords.hear(s)
         wish?.let { if (s.rev >= it.rev || (welcome && it.rev != Long.MAX_VALUE)) wish = null }
-        // it played by itself, and the session is nobody's (this device had said goodbye): it plays on, unless somebody has used
-        // the session since. So the session is told, and is this device's with the next one that comes
+        // it played by itself, and the session is nobody's (this device had said goodbye): it plays on, the session is told, and
+        // is this device's with one of the next that come
         val back = welcome || alone
-        val left = alone && !here && engineKey != null && s.current?.key == engineKey && Follow.leftAlone(s, before)
-        val plays = exo.playWhenReady && state.value.status != PlayerStatus.Error
+        val then = if (alone && !here) Follow.alone(s, engineKey, linkFlow.value?.id) else Follow.Alone.Over
+        val left = then == Follow.Alone.GoesOn
+        val plays = playsHere
         val stays = here || (left && (plays || !welcome))
-        val leftAt = if (left && welcome && !songOver) (if (state.value.status == PlayerStatus.Error) position.value else currentPositionSec()) else null
+        val leftAt = if (left && welcome && !songOver) placeHere else null
         alone = stays && !here
         remote = s
         positionHeldUntil = 0
@@ -753,6 +754,7 @@ class LocalPlayback(
         learn(listOfNotNull(cur?.trackId.takeIf { !stays }, s.next))
         if (!stays) showElsewhere(s)
         if (left && welcome) sayAlone(plays, leftAt)
+        if (then == Follow.Alone.TakesUp && welcome && plays) linkFlow.value?.send("play", lost = {})
         if (here) when (if (back) Follow.back(s, playerNow(), before, unheard) else Follow.Back.Follow) {
             Follow.Back.Follow -> followHere(s, before, ownWords.isOwn(s))
             Follow.Back.Ended -> sayEnded()
@@ -770,6 +772,14 @@ class LocalPlayback(
         sessionPlayer.refresh()
     }
 
+    /** It plays, or will as soon as it has the song. */
+    private val playsHere: Boolean
+        get() = if (fetching) state.value.isActive else exo.playWhenReady && state.value.status != PlayerStatus.Error
+
+    /** Where it is in the song that is on, in seconds: after an error, and while the song is being read, where it will start. */
+    private val placeHere: Double
+        get() = if (fetching || state.value.status == PlayerStatus.Error) position.value else currentPositionSec()
+
     /** The song the session is at is over here. */
     private val songOver: Boolean get() = goneOnTo != null || exo.playbackState == Player.STATE_ENDED
 
@@ -777,16 +787,18 @@ class LocalPlayback(
      *  here, which it hears when it is this device's). Paused again meanwhile, the session is left where that was. */
     private fun sayAlone(plays: Boolean, at: Double?) {
         val l = linkFlow.value ?: return
-        if (plays) l.send("play", lost = {}, refused = { remote?.takeIf { alone }?.let { alone = false; showElsewhere(it) } })
-        val ms = ((at ?: return) * 1000).toLong()
-        if (!plays && ms == remote?.positionMs) return
-        l.send("seek", buildJsonObject { put("positionMs", ms) }, lost = {}) { aheadUntil = 0 }
-        if (plays) {
-            aheadUntil = now() + AHEAD_MS
-            engineKey?.let { ownWords.say(Follow.Said(it, true, ms)) }
-        } else {
-            positionFlow.value = at
+        val ms = at?.let { (it * 1000).toLong() }
+        if (ms != null && ms != remote?.positionMs) {
+            l.send("seek", buildJsonObject { put("positionMs", ms) }, lost = {})
+            if (plays) engineKey?.let { ownWords.say(Follow.Said(it, null, ms)) }
         }
+        if (!plays) {
+            at?.let { positionFlow.value = it }
+            return
+        }
+        aheadUntil = now() + AHEAD_MS
+        l.send("play", lost = {}, refused = { remote?.takeIf { alone }?.let { alone = false; showElsewhere(it) } }) { aheadUntil = 0 }
+        engineKey?.let { ownWords.say(Follow.Said(it, true, ms ?: return@let)) }
     }
 
     /** The connection is gone. What the player went on to by itself is shown in the queue, too, until the session is told. */
@@ -1088,11 +1100,12 @@ class LocalPlayback(
     /** [resumeState], on the main thread. */
     private fun resumeHere(rev: Long): SessionResume? {
         val key = engineKey ?: return null
-        if (currentPlayerId() == null) return null
-        val failed = state.value.status == PlayerStatus.Error
+        if (currentPlayerId() == null && !fetching) return null
         // gone on to the next song meanwhile: the session is still at the one before, which is at its end
-        val at = if (goneOnTo != null) overAt else if (failed) position.value else currentPositionSec()
-        return SessionResume(rev, exo.playWhenReady && !failed, (at * 1000).toLong(), key)
+        val ms = ((if (goneOnTo != null) overAt else placeHere) * 1000).toLong()
+        val plays = playsHere
+        ownWords.say(Follow.Said(key, plays, ms)) // (a session that is taken up by it has this place)
+        return SessionResume(rev, plays, ms, key)
     }
 
     // ---------------------------------------------------------------- what was heard, and who counts it (connect.md, Plays)

@@ -2,11 +2,13 @@ package com.creeperux.sonus.core
 
 import com.creeperux.sonus.core.connect.Follow
 import com.creeperux.sonus.core.connect.OwnWords
+import com.creeperux.sonus.core.connect.Follow.Alone
 import com.creeperux.sonus.core.connect.Follow.Back
 import com.creeperux.sonus.core.connect.PlaybackSession
 import com.creeperux.sonus.core.connect.PlayerNow
 import com.creeperux.sonus.core.connect.PlayerNow.State
 import com.creeperux.sonus.core.connect.SessionCurrent
+import com.creeperux.sonus.core.connect.SessionDeviceRef
 import com.google.common.truth.Truth.assertThat
 import org.junit.Test
 
@@ -210,19 +212,17 @@ class FollowTests {
     }
 
     @Test
-    fun whatPlayedHereAloneGoesOnUnlessSomebodyUsedTheSession() {
-        val before = session("a", playing = false, rev = 10).copy(positionMs = 20_000, at = 5_000)
-        val nobodys = before.copy(rev = 11, activeDevice = null)
-        assertThat(Follow.leftAlone(nobodys, before)).isTrue()
-        assertThat(Follow.leftAlone(nobodys.copy(rev = 14, queueRev = 3, mode = "random"), before)).isTrue() // a song was queued
-        assertThat(Follow.leftAlone(nobodys.copy(activeDevice = "you", playing = true), before)).isFalse()
-        assertThat(Follow.leftAlone(nobodys.copy(positionMs = 60_000, at = 9_000), before)).isFalse() // it played on elsewhere, or was sought
-        assertThat(Follow.leftAlone(nobodys.copy(play = 6), before)).isFalse()
-        assertThat(Follow.leftAlone(session("b", "c1:b", playing = false).copy(activeDevice = null), before)).isFalse()
-        assertThat(Follow.leftAlone(session(null).copy(activeDevice = null), before)).isFalse()
-        // a session that was playing stopped because this device was gone for too long: it stays stopped
-        assertThat(Follow.leftAlone(nobodys, before.copy(playing = true))).isFalse()
-        assertThat(Follow.leftAlone(nobodys, null)).isFalse()
+    fun whatPlaysHereAloneGoesOnUnlessAnotherDevicePlays() {
+        val nobodys = session("a", playing = false, rev = 11).copy(activeDevice = null, lastDevice = SessionDeviceRef("me", "手机"), positionMs = 20_000)
+        fun of(s: PlaybackSession) = Follow.alone(s, "c0:a", "me")
+        assertThat(of(nobodys)).isEqualTo(Alone.GoesOn)
+        assertThat(of(nobodys.copy(rev = 14, queueRev = 3, mode = "random", positionMs = 60_000))).isEqualTo(Alone.GoesOn) // (queued, sought)
+        assertThat(of(nobodys.copy(activeDevice = "you", playing = true))).isEqualTo(Alone.Over)
+        assertThat(of(nobodys.copy(activeDevice = "you"))).isEqualTo(Alone.Over)
+        assertThat(of(session(null).copy(activeDevice = null))).isEqualTo(Alone.Over)
+        // another entry, or it played on elsewhere: play means that
+        assertThat(of(session("b", "c1:b", playing = false).copy(activeDevice = null, lastDevice = nobodys.lastDevice))).isEqualTo(Alone.TakesUp)
+        assertThat(of(nobodys.copy(lastDevice = SessionDeviceRef("you", "电脑")))).isEqualTo(Alone.TakesUp)
     }
 
     @Test

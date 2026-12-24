@@ -131,17 +131,31 @@ sealed interface Follow {
             }
         }
 
-        /** The [session] is nobody's, and as this device left it when it went away, paused ([before]): what was played here
-         *  since, without a connection, may go on. */
-        fun leftAlone(session: PlaybackSession, before: PlaybackSession?): Boolean =
-            before != null && session.activeDevice == null && !before.playing && session.current != null &&
-                session.current.key == before.current?.key && session.play == before.play && session.positionMs == before.positionMs
+        /** Play was pressed here while the session could not be told, and the player plays by itself, the entry [key]: what
+         *  becomes of it now that [session] is known. (A server knows by the hello's `resume` what goes on after a loss, but
+         *  not after this device's goodbye.) */
+        fun alone(session: PlaybackSession, key: String?, me: String?): Alone = when {
+            session.activeDevice != null || session.current == null -> Alone.Over
+            session.current.key == key && session.lastDevice?.id == me -> Alone.GoesOn
+            else -> Alone.TakesUp
+        }
     }
 
     /** What this device said of the entry [key]: `playing`, `paused`, or (null) just a position: where it is, or was sought to. */
     data class Said(val key: String, val playing: Boolean?, val positionMs: Long)
 
     enum class Back { Ended, Failed, State, Follow }
+
+    enum class Alone {
+        /** The session is nobody's, and at the entry this device had last: it goes on where the player is. */
+        GoesOn,
+
+        /** The session is nobody's, but was used since: play means what it has now. */
+        TakesUp,
+
+        /** Another device plays, or there is nothing to play. */
+        Over,
+    }
 }
 
 /**
