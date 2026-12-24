@@ -148,14 +148,20 @@ enum AudioFailure: Equatable {
 
     func setGain(_ gain: Double) { active?.gain.set(gain) }
     func setPlaying(_ play: Bool) {
-        guard let a = active else { if !play { wantsPlayback = false; player.pause() }; return }
+        guard let a = active else {
+            // The last song is over, and the next one sounds already, or would: paused and gone on with like any other.
+            wantsPlayback = play && next.map { $0.terminal == nil } ?? false
+            if !wantsPlayback { player.pause() } else if next?.inserted == true { player.play() }
+            return
+        }
         wantsPlayback = play
         if !play { player.pause() }
         else if a.target == nil, a.item === player.currentItem, a.item.status == .readyToPlay { player.play() }
     }
     func seek(_ seconds: Double) {
+        // (One that was at the player and is not any more is over, and will say so. One that is not there yet is moved when it is.)
         guard seconds.isFinite, let a = active, a.terminal == nil,
-              !a.inserted || a.item === player.currentItem else { return }
+              !a.inserted || !a.readyNotified || a.item === player.currentItem else { return }
         a.target = max(a.offset, seconds); a.seekID += 1; observeEnd(a)
         if a.item.status == .readyToPlay { applyTarget(a) }
     }

@@ -38,6 +38,7 @@ public struct ConnectState: Sendable {
     public let trackID: String?
     public let activeDevice: String?
     public let lastDeviceName: String?
+    let lastDeviceID: String?
     public let playing: Bool
     public let duration: Double
     public let revision: Int
@@ -53,13 +54,11 @@ public struct ConnectState: Sendable {
     /// When the position was that one (ms, on the server's clock).
     let at: Double
     private let serverTime: Double
-    private let received = ContinuousClock.now
+    private let received: TimeInterval
+    private let clock: @Sendable () -> TimeInterval
 
     /// The server's clock now (ms).
-    var serverNow: Double {
-        let elapsed = received.duration(to: .now).components
-        return serverTime + Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
-    }
+    var serverNow: Double { serverTime + (clock() - received) * 1000 }
     /// Seconds on the server's timeline. A retained snapshot advances while playing.
     public var position: Double { position(at: serverNow) }
     func position(at time: Double) -> Double {
@@ -76,12 +75,19 @@ public struct ConnectState: Sendable {
     func playsAs(_ other: ConnectState) -> Bool {
         key == other.key && play == other.play && playing == other.playing && reportedPosition == other.reportedPosition && at == other.at
     }
+    /// Somebody went to another place of the song since `other`; not that its clock went on. (By the server's clock alone: this
+    /// device's idea of it is off by the way each message took.)
+    func jumped(from other: ConnectState) -> Bool {
+        key == other.key && abs(reportedPosition - other.reportedPosition - (other.playing ? max(0, at - other.at) / 1000 : 0)) > 1.5
+    }
+    /// Nobody plays, and that device was the last that did: it was away for too long, or the server stopped.
+    func stopped(without device: String) -> Bool { !playing && activeDevice == nil && lastDeviceID == device }
 
-    fileprivate init(_ session: WireSession, serverTime: Double) {
+    fileprivate init(_ session: WireSession, serverTime: Double, clock: @escaping @Sendable () -> TimeInterval) {
         key = session.current?.key
         trackID = session.current?.trackId
         activeDevice = session.activeDevice
-        lastDeviceName = session.lastDevice?.name
+        lastDeviceName = session.lastDevice?.name; lastDeviceID = session.lastDevice?.id
         playing = session.playing
         reportedPosition = max(0, session.positionMs / 1000)
         duration = max(0, session.durationMs / 1000)
@@ -96,7 +102,7 @@ public struct ConnectState: Sendable {
             now = Song(id: id, title: item.title ?? id, artist: item.artist ?? "", album: item.album ?? "",
                        albumId: item.albumId, coverArt: item.coverArt, duration: duration)
         } else { now = nil }
-        at = session.at; self.serverTime = serverTime
+        at = session.at; self.serverTime = serverTime; self.clock = clock; received = clock()
     }
 }
 
@@ -126,11 +132,28 @@ public struct ConnectFailure: Error, LocalizedError, Equatable, Sendable {
     public var isQuiet: Bool { code == "stale" || code == "notActive" }
     static let offline = Self(code: "offline", message: "正在重新连接服务器，稍后再试。")
     static let timeout = Self(code: "timeout", message: "服务器没有回应，稍后再试。")
+    /// There was no connection, and none came while it was waited for: the server was not asked.
+    static let away = Self(code: "away", message: offline.message)
+    /// No answer, and the session has changed since: nobody knows whether it was done.
+    static let unknown = Self(code: "unknown", message: timeout.message)
+}
+
+/// What became of a command: the server did it, refused it, or gave no answer.
+struct ConnectAnswer: Equatable {
+    /// Nil: it was done.
+    var failure: ConnectFailure?
+    /// The session's, after it.
+    var revision: Int?
+    /// The connection closed or was given up, or there was none. (The server has a refusal with the code `offline`, too.)
+    var isUnanswered = false
+
+    static let done = Self()
+    static func unanswered(_ why: ConnectFailure) -> Self { Self(failure: why, isUnanswered: true) }
 }
 
 private struct WireSession: Decodable {
     struct Entry: Decodable { let key, trackId: String }
-    struct LastDevice: Decodable { let name: String }
+    struct LastDevice: Decodable { let id: String?; let name: String }
     struct Now: Decodable { let title, artist, album, albumId, coverArt: String? }
     struct Context: Decodable { let kind, id, label: String? }
     let rev: Int
@@ -148,7 +171,7 @@ private struct WireSession: Decodable {
 
 private struct ServerMessage: Decodable {
     let type: String
-    let version: Int?
+    let version, rev: Int?
     let explicitGoodbye: Bool?
     let can: [String]?
     let deviceId, action, code, message, ref: String?
@@ -165,7 +188,7 @@ struct ConnectModel {
     enum Change: Equatable {
         case welcome(explicitGoodbye: Bool), session, queue, devices, marks
         case volume(Double?, muted: Bool?)
-        case answer(ref: String, ConnectFailure?), failure(ConnectFailure)
+        case answer(ref: String, ConnectAnswer), failure(ConnectFailure)
     }
 
     let deviceID: String
@@ -175,8 +198,9 @@ struct ConnectModel {
     private(set) var queue = ConnectQueue.empty
     private(set) var devices: [ConnectDevice] = []
     private(set) var isWelcome = false
+    private let clock: @Sendable () -> TimeInterval
 
-    init(deviceID: String) { self.deviceID = deviceID }
+    init(deviceID: String, clock: @escaping @Sendable () -> TimeInterval = Timing.system.now) { self.deviceID = deviceID; self.clock = clock }
 
     var isActive: Bool { state?.activeDevice == deviceID }
 
@@ -186,22 +210,22 @@ struct ConnectModel {
         switch message.type {
         case "ack":
             guard let ref = message.ref else { return nil }
-            return .answer(ref: ref, nil)
+            return .answer(ref: ref, ConnectAnswer(revision: message.rev))
         case "error":
             let code = message.code ?? "invalid"
             let failure = ConnectFailure(code: code, message: message.message ?? "服务器拒绝了这个操作。")
-            if let ref = message.ref { return .answer(ref: ref, failure) }
+            if let ref = message.ref { return .answer(ref: ref, ConnectAnswer(failure: failure)) }
             return .failure(failure)
         case "welcome":
             guard !isWelcome, message.version == 2, message.deviceId == deviceID, let session = message.session,
                   let serverTime = message.serverTime, let queue = message.queue, let devices = message.devices else { return nil }
             // Taken whatever its rev; after it, never an older one.
             isWelcome = true; can = Set(message.can ?? [])
-            state = ConnectState(session, serverTime: serverTime); self.queue = queue; self.devices = devices
+            state = ConnectState(session, serverTime: serverTime, clock: clock); self.queue = queue; self.devices = devices
             return .welcome(explicitGoodbye: message.explicitGoodbye == true)
         case "session" where isWelcome:
             guard let session = message.session, let serverTime = message.serverTime, session.rev >= (state?.revision ?? 0) else { return nil }
-            state = ConnectState(session, serverTime: serverTime)
+            state = ConnectState(session, serverTime: serverTime, clock: clock)
             return .session
         case "queue" where isWelcome:
             guard let queue = message.queue, queue.queueRev >= self.queue.queueRev else { return nil }
@@ -222,7 +246,7 @@ struct ConnectModel {
     /// The connection is gone: the session stays shown, and the next welcome replaces it.
     mutating func disconnect() { isWelcome = false }
     /// Another connection is this device now, or this one ended on purpose.
-    mutating func forget() { self = ConnectModel(deviceID: deviceID) }
+    mutating func forget() { self = ConnectModel(deviceID: deviceID, clock: clock) }
 }
 
 /// The messages of a client (docs/protocol/connect.md, Messages).
