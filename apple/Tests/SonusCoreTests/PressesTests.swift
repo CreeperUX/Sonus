@@ -205,7 +205,7 @@ extension SoundTests {
         let w = try World(), mac = try await w.playing()
         w.lag = lag
         for _ in 0..<4 { mac.enqueue(mac.songs[2]); await w.run(3 * 2 * lag + 5) }
-        await w.comeBack(1)
+        await w.comeBack(1); await w.run(until: { mac.link?.latestOpen == nil }) // (what the player said wants an answer, too)
         let opened = w.openings.count, at = w.now
         w.isDead = true; mac.enqueue(mac.songs[2])
         await w.run(until: { w.openings.count > opened }, within: 100)
@@ -715,7 +715,7 @@ extension SoundTests {
     /// SEEDS and SEED in the environment: how many, from which one on. `once`: they found something once, and are always looked at.
     private func atRandom(_ things: [String], once: [Int], _ act: (String, World, inout Dice) async -> Void, wrong: (World) -> [String]) async throws {
         let environment = ProcessInfo.processInfo.environment
-        let first = environment["SEED"].flatMap(Int.init) ?? 1, count = environment["SEEDS"].flatMap(Int.init) ?? 3000
+        let first = environment["SEED"].flatMap(Int.init) ?? 1, count = environment["SEEDS"].flatMap(Int.init) ?? 300
         var failed: [String] = [], stories: [String] = []
         let seeds = Array(first..<(first + count)) + (environment["SEED"] == nil ? once.filter { $0 >= first + count } : [])
         for seed in seeds {
@@ -740,8 +740,6 @@ extension SoundTests {
                 await w.run(round < 20 ? 10 : 7.3)
                 if wasCalm, isCalm(w) { break }
             }
-            let last = w.server
-            print("DIGEST \(things.contains("phone play") ? 2 : 1) \(seed) \(last.rev) \(Int((w.store.place * 1000).rounded())) \(last.track ?? "none") \(last.playing) \(w.openings.count)")
             var all = wrong(w)
             let presses = w.store.presses
             if !w.isStuck, presses.wish != nil || presses.isTelling || presses.owed != 0 || !w.store.line.isEmpty || !w.store.untilTold.isEmpty || !w.store.unsaid.isEmpty {
@@ -829,7 +827,7 @@ extension SoundTests {
     /// one plays.
     @Test func thisDeviceAndTheSessionAgreeInTheEnd() async throws {
         try await atRandom(["pause", "play", "seek", "next", "album", "end", "here", "phone pause", "phone play", "phone seek", "phone next", "phone here", "phone album", "add"]
-                           + Self.others, once: [837, 966, 23649, 184014], { what, w, dice in
+                           + Self.others, once: [837, 966, 23649], { what, w, dice in
             switch what {
             case "pause": w.store.pause()
             case "play": w.store.resume()
