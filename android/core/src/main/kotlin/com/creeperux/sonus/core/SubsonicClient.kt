@@ -163,11 +163,9 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
         } catch (_: SubsonicException) {
             // plain Subsonic
         }
-        val type = J.str(r, "type").orEmpty()
-        val kind = if (type == "navidrome") "Navidrome" else if (type.isNotEmpty()) type.replaceFirstChar { it.uppercase() } else "Subsonic"
-        // a Sonus server calls itself what older clients know; what only it has tells it apart
-        val name = if (extensions.any { it.startsWith("sonus") }) "Sonus" else kind
-        return ServerInfo(name, "$kind ${J.str(r, "serverVersion").orEmpty()}".trim(), J.str(r, "version") ?: API_VERSION, J.bool(r, "openSubsonic"))
+        // (a Sonus server calls itself what older clients know: what only it has tells it apart)
+        val name = if (extensions.any { it.startsWith("sonus") }) "Sonus" else J.str(r, "type").orEmpty().ifEmpty { "Subsonic" }.replaceFirstChar { it.uppercase() }
+        return ServerInfo(name, "$name ${J.str(r, "serverVersion").orEmpty()}".trim(), J.str(r, "version") ?: API_VERSION, J.bool(r, "openSubsonic"))
     }
 
     /**

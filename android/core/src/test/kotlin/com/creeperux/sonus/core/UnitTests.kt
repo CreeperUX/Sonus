@@ -156,6 +156,24 @@ class ClientTests {
     }
 
     @Test
+    fun theServerIsCalledByWhatItIs() = runTest {
+        suspend fun name(about: String, vararg extensions: String): String {
+            server.enqueue(ok(about))
+            server.enqueue(ok(",\"openSubsonicExtensions\":[${extensions.joinToString { "{\"name\":\"$it\",\"versions\":[1]}" }}]"))
+            return SubsonicClient(Login(base(), "demo", "s", "t"), "Sonus", http).connect().let { "${it.name} / ${it.version}" }
+        }
+        // what only a Sonus server has tells it from the one it stands in front of
+        assertThat(name(",\"type\":\"navidrome\",\"serverVersion\":\"1.2\"", "formPost", "sonusConnect")).isEqualTo("Sonus / Sonus 1.2")
+        assertThat(name(",\"type\":\"navidrome\",\"serverVersion\":\"0.5\"", "formPost")).isEqualTo("Navidrome / Navidrome 0.5")
+        assertThat(name(",\"type\":\"gonic\"")).isEqualTo("Gonic / Gonic")
+        assertThat(name("")).isEqualTo("Subsonic / Subsonic")
+        // one that knows nothing of extensions
+        server.enqueue(ok(",\"type\":\"ampache\""))
+        server.enqueue(MockResponse.Builder().code(404).build())
+        assertThat(SubsonicClient(Login(base(), "demo", "s", "t"), "Sonus", http).connect().name).isEqualTo("Ampache")
+    }
+
+    @Test
     fun writesArePostedOnlyWhenTheServerReadsForms() = runTest {
         val c = SubsonicClient(Login(base(), "demo", "s", "t"), "Sonus", http)
         server.enqueue(ok(""))
