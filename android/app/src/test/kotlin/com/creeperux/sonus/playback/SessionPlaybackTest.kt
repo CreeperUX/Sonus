@@ -455,6 +455,16 @@ class SessionPlaybackTest {
         return d.position
     }
 
+    /** Play from sleep, and no connection for so many seconds: it plays by itself, for ten seconds now. */
+    private fun playAlone(d: PlayerDesk, refused: Int) {
+        d.refuseConnect(refused)
+        d.playback.sessionPlayer.play()
+        d.until("it plays by itself") { d.sounds }
+        d.run(10)
+        assertThat(d.sounds).isTrue()
+        assertThat(d.link!!.isConnected).isFalse()
+    }
+
     @Test
     fun playFromSleepPlaysOnThoughTheConnectionTakesLong() = desk { d ->
         val at = asleep(d)
@@ -477,12 +487,30 @@ class SessionPlaybackTest {
     }
 
     @Test
+    fun playFromSleepPlaysOnAlsoWhenTheAppWasLookedAtMeanwhile() = desk { d ->
+        val at = asleep(d)
+        // the app is opened: the session is nobody's by now; and it goes to sleep again
+        d.background(false)
+        d.until("connected") { d.link!!.isConnected }
+        d.run(5)
+        d.background(true)
+        d.run(100)
+        assertThat(d.link!!.isAwake).isFalse()
+        assertThat(d.link!!.session.activeDevice).isNull()
+        val sound = d.sound()
+        playAlone(d, 40)
+        assertThat(d.position).isIn(Range.closed(at + 5, at + 25))
+        d.until("the session plays here") { d.session.let { it.playing && it.activeDevice == "test-player-01" } }
+        d.run(5)
+        assertThat(sound).containsExactly(true) // it went on
+        assertThat(d.link!!.session.positionAt(d.link!!.serverNow) / 1000.0).isWithin(3.0).of(d.position)
+        assertThat(d.said()).isEmpty()
+    }
+
+    @Test
     fun whatPlaysAloneCanBePausedAgainBeforeTheSessionKnows() = desk { d ->
         val at = asleep(d)
-        d.refuseConnect(30)
-        d.playback.sessionPlayer.play()
-        d.run(18)
-        assertThat(d.sounds).isTrue()
+        playAlone(d, 40)
         d.playback.sessionPlayer.pause()
         val there = d.position
         assertThat(there).isGreaterThan(at + 5)
@@ -498,10 +526,7 @@ class SessionPlaybackTest {
     @Test
     fun whatPlaysAloneStopsForAnotherDevicesPlayback() = desk { d ->
         asleep(d)
-        d.refuseConnect(20)
-        d.playback.sessionPlayer.play()
-        d.run(12)
-        assertThat(d.sounds).isTrue()
+        playAlone(d, 40)
         assertThat(d.ask("play").ok).isTrue() // the session was nobody's: the other device has it now
         d.until("it stops here") { !d.sounds }
         d.run(10)
@@ -514,24 +539,22 @@ class SessionPlaybackTest {
     @Test
     fun whatPlaysAloneKeepsItsPlaceThoughTheSessionWasMoved() = desk { d ->
         val at = asleep(d)
-        d.refuseConnect(20)
         val sound = d.sound()
-        d.playback.sessionPlayer.play()
-        d.run(12)
+        val jumps = d.jumps()
+        playAlone(d, 40)
         assertThat(d.ask("seek", buildJsonObject { put("positionMs", 90_000) }).ok).isTrue() // (it stays nobody's)
         d.until("the session plays here") { d.session.let { it.playing && it.activeDevice == "test-player-01" } }
         d.run(5)
         assertThat(sound).containsExactly(true)
-        assertThat(d.position).isIn(Range.closed(at + 10, at + 40))
+        assertThat(jumps).isEmpty()
+        assertThat(d.position).isAtLeast(at + 10)
         assertThat(d.link!!.session.positionAt(d.link!!.serverNow) / 1000.0).isWithin(3.0).of(d.position)
     }
 
     @Test
     fun playFromSleepPlaysTheSongTheSessionHasNow() = desk { d ->
         asleep(d)
-        d.refuseConnect(20)
-        d.playback.sessionPlayer.play()
-        d.run(12)
+        playAlone(d, 40)
         assertThat(d.ask("next").ok).isTrue()
         assertThat(d.session.activeDevice).isNull()
         d.untilPlaying(d.album.trackIds[1])

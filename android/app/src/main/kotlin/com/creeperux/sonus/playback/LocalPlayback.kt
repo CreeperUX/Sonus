@@ -472,9 +472,13 @@ class LocalPlayback(
         // cannot be told the active device plays by itself, and the session hears of it when it can (applySession)
         fun byItself() {
             alone = linkFlow.value != null
+            // (the player let go of a session that was found to be nobody's: it takes the song up again)
+            if (alone && engineKey == null) engineKey = remote?.current?.takeIf { it.trackId == songHere }?.key
             playHere()
         }
-        val here = !elsewhere
+        // (nobody's, as far as this device knows: after its own goodbye)
+        fun mayPlayHere() = !elsewhere || linkFlow.value?.session?.activeDevice == null
+        val here = mayPlayHere()
         val w = wished(true)?.also { it.told = true }
         val s = remote
         val key = engineKey
@@ -486,7 +490,7 @@ class LocalPlayback(
         }
         val away: () -> Unit = {
             untold(w)
-            if (elsewhere) linkFlow.value?.sayAway() else if (!state.value.isActive) byItself()
+            if (!mayPlayHere()) linkFlow.value?.sayAway() else if (!state.value.isActive) byItself()
         }
         if (!command("play", playerOffline = true, lost = away.takeIf { here }, refused = { answered(w, null) }) { answered(w, it) }) byItself()
     }

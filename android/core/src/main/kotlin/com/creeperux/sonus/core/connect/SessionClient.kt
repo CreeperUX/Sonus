@@ -4,11 +4,13 @@ import com.creeperux.sonus.core.J
 import com.creeperux.sonus.core.SubsonicClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -18,6 +20,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
@@ -82,7 +85,10 @@ class SessionClient(
     private val waiting = ConcurrentHashMap<String, Asked>()
     private val refs = AtomicInteger()
     private val offset = AtomicLong() // the server's clock − ours, ms
-    private var loop: Job? = null
+
+    @Volatile
+    private var loop: Job? = null // the one that keeps the connection; null once it is told to stop
+    private var last: Job? = null // it, or the one before, which may still be saying goodbye
 
     /** A message that is not answered yet, [size] bytes long. */
     private class Asked(val size: Int, val reply: CompletableDeferred<SessionReply> = CompletableDeferred())
@@ -141,7 +147,15 @@ class SessionClient(
     val serverNow: Long get() = clock() + offset.get()
 
     fun start() {
-        if (loop == null) loop = scope.launch { run() }
+        if (loop != null) return
+        val before = last
+        val next = scope.launch(start = CoroutineStart.LAZY) {
+            before?.join()
+            run()
+        }
+        last = next
+        loop = next
+        next.start()
     }
 
     /** Tries again now rather than after the backoff (the server answers again, or the user wants something). */
@@ -223,8 +237,9 @@ class SessionClient(
     }
 
     private suspend fun run() {
+        val me = currentCoroutineContext()[Job]
         var wait = 1_000L
-        while (scope.isActive) {
+        while (scope.isActive && loop === me) {
             val closed = CompletableDeferred<Unit>()
             val listener = object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -287,6 +302,7 @@ class SessionClient(
                 for (w in waiting.values) w.reply.complete(SessionReply(false, session.value.rev, "offline", "连接断开了。"))
                 connectedFlow.value = false
             }
+            if (loop !== me) return // (it said goodbye: no other connection)
             // the wait before the next attempt, cut short by reconnectNow()
             val woken = wake
             val early = withTimeoutOrNull(wait) { woken.await(); true } ?: false
@@ -356,14 +372,16 @@ class SessionClient(
 
     /**
      * A goodbye (the server then knows this device left on purpose: no grace period), then the loop stops; [start] connects
-     * again (the app does both as it goes to the background and comes back).
+     * again (the app does both as it goes to the background and comes back), also while the goodbye is still being said.
      */
     suspend fun stop() {
-        socket?.close(1000, "bye")
-        delay(100)
-        loop?.cancelAndJoin()
+        val leaving = loop ?: return
         loop = null
-        connectedFlow.value = false
+        socket?.close(1000, "bye")
+        withContext(NonCancellable) {
+            withTimeoutOrNull(100) { leaving.join() } // (the server's answer to it ends the loop)
+            leaving.cancelAndJoin()
+        }
     }
 
     /** Stops for good. */

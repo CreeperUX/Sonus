@@ -8,9 +8,11 @@ import com.creeperux.sonus.core.connect.SessionModes
 import com.creeperux.sonus.core.connect.SessionResume
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -313,6 +315,31 @@ class ConnectDemoTest {
             withTimeout(10_000) { s.connected.first { it } }
             assertThat(asked.get()).isEqualTo(2)
             assertThat(problems.joinToString(" | ")).contains("the connection failed")
+        } finally {
+            s.stop()
+        }
+    }
+
+    @Test
+    fun aGoodbyeIsTheEndOfItUntilItIsStartedAgain(): Unit = runBlocking {
+        val problems = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val s = asking("test-leaves-01", resume = { null }, volume = { 0.5 to false }, problems)
+        try {
+            withTimeout(10_000) { s.connected.first { it } }
+            s.reconnectNow() // (somebody asked for it while it was connected: that was good for the next attempt)
+            s.stop()
+            assertThat(s.isStarted).isFalse()
+            assertThat(s.connected.value).isFalse()
+            assertThat(s.view.value.welcome).isEqualTo(1) // it did not come back between the goodbye and the end
+            // wanted again while it says goodbye: it comes back
+            s.start()
+            withTimeout(10_000) { s.connected.first { it } }
+            val leaving = launch(start = CoroutineStart.UNDISPATCHED) { s.stop() }
+            s.start()
+            leaving.join()
+            assertThat(s.isStarted).isTrue()
+            withTimeout(10_000) { s.view.first { it.welcome == 3 } }
+            assertThat(s.connected.value).isTrue()
         } finally {
             s.stop()
         }
