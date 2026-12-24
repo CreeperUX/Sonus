@@ -70,14 +70,18 @@ public sealed class SubsonicClient
     };
 
     private readonly HttpClient _http;
+    private readonly HttpClient? _given; // the client the caller gave, if any: POSTs otherwise go through Redirects.NoRedirects
     private bool _online = true;
 
     public SubsonicClient(Login login, string clientName, HttpClient? http = null)
     {
-        Login = login; ClientName = clientName; _http = http ?? Shared;
+        _login = login; ClientName = clientName; _http = http ?? Shared; _given = http;
     }
 
-    public Login Login { get; }
+    /// <summary>The sign-in. Its server is the address the server answers at: when a request is redirected to another
+    /// (http:// to https://, a moved host), that one from then on, for every request, the streams and covers too.</summary>
+    public Login Login { get => Volatile.Read(ref _login); private set => Volatile.Write(ref _login, value); }
+    private Login _login;
     /// <summary>What the server lists this client as (Navidrome: Players, and who saved the play queue).</summary>
     public string ClientName { get; }
     public HashSet<string> Extensions { get; } = [];
@@ -165,8 +169,8 @@ public sealed class SubsonicClient
         var client = new SubsonicClient(login, clientName, http);
         try { await client.CallAsync("ping", null, cancel: cancel).ConfigureAwait(false); }
         catch (ServerUnreachableException) { throw new ServerUnreachableException($"连不上 {baseUrl}。检查地址和网络；服务器在外网时需要 HTTPS。"); }
-        catch (JsonException) { throw new ServerUnreachableException($"{baseUrl} 不像是 Navidrome（没有 Subsonic API 的回应）。"); }
-        return login;
+        catch (JsonException) { throw new ServerUnreachableException($"{baseUrl} 不像是音乐服务器（没有 Subsonic API 的回应）。"); }
+        return client.Login; // at the address the server answered at, when it redirected
     }
 
     // ---------------------------------------------------------------- requests
@@ -228,16 +232,19 @@ public sealed class SubsonicClient
     private async Task<JsonElement> CallOnceAsync(string method, IEnumerable<KeyValuePair<string, object?>>? extra, bool post, CancellationToken cancel)
     {
         HttpResponseMessage res;
+        string url;
         var parameters = Params(extra);
         post = post && Extensions.Contains("formPost"); // a server that does not say it reads POSTed forms gets GET
         try
         {
-            string url = $"{Login.Server}/rest/{method}.view";
+            url = $"{Login.Server}/rest/{method}.view";
+            // a POST stays a POST through a redirect (HttpClient would send it on as a GET without the form)
             res = post
-                ? await _http.PostAsync(url, new FormUrlEncodedContent(parameters), cancel).ConfigureAwait(false)
+                ? await Redirects.PostAsync(_given, url, () => new FormUrlEncodedContent(parameters), cancel).ConfigureAwait(false)
                 : await _http.GetAsync($"{url}?{Query(parameters)}", cancel).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
+        catch (RedirectRefusedException ex) { throw new SubsonicException(0, ex.Message); }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
             SetOnline(false);
@@ -248,6 +255,8 @@ public sealed class SubsonicClient
             if (!res.IsSuccessStatusCode) throw new SubsonicException(0, $"服务器返回了 {(int)res.StatusCode} {res.ReasonPhrase}。") { HttpStatus = (int)res.StatusCode };
             using var doc = JsonDocument.Parse(await res.Content.ReadAsStreamAsync(cancel).ConfigureAwait(false));
             if (!doc.RootElement.TryGetProperty("subsonic-response", out var body)) throw new JsonException("not a Subsonic answer");
+            // redirected: the address it led to is the server's from now on
+            if (Redirects.MovedBase(new Uri(url), res.RequestMessage?.RequestUri, $"/rest/{method}.view") is { } moved) Login = Login with { Server = moved };
             SetOnline(true);
             if (Str(body, "status") != "ok")
             {
@@ -294,8 +303,40 @@ public sealed class SubsonicClient
         }
         catch (SubsonicException) { /* plain Subsonic */ }
         string type = Str(r, "type") ?? "";
-        string name = type == "navidrome" ? "Navidrome" : type.Length > 0 ? char.ToUpperInvariant(type[0]) + type[1..] : "Subsonic";
+        // named as the web client names it: what offers Sonus's own extensions is a Sonus server, whatever stands behind it
+        string name = Extensions.Any(x => x.StartsWith("sonus", StringComparison.Ordinal)) ? "Sonus"
+            : type.Length > 0 ? char.ToUpperInvariant(type[0]) + type[1..] : "Subsonic";
         return new ServerInfo(name, $"{name} {Str(r, "serverVersion")}".Trim(), Str(r, "version") ?? ApiVersion, Bool(r, "openSubsonic"));
+    }
+
+    /// <summary>
+    /// Whether the server is there at all (rule T9 of docs/experience/README.md): it gives a Subsonic answer, a refusal
+    /// included. No answer in time, one that is not Subsonic's, or an HTTP error (a proxy whose server is gone) is none.
+    /// </summary>
+    public async Task<bool> AnswersAsync(TimeSpan wait)
+    {
+        using var limit = new CancellationTokenSource(wait);
+        try { await CallAsync("ping", null, cancel: limit.Token).ConfigureAwait(false); return true; }
+        catch (SubsonicException ex) { return ex.HttpStatus == 0; }
+        catch (Exception ex) when (ex is ServerUnreachableException or JsonException or HttpRequestException or IOException) { return false; }
+        catch (OperationCanceledException) { SetOnline(false); return false; }
+    }
+
+    /// <summary>One song as the server has it; null when it has none by that id.</summary>
+    public async Task<JsonElement?> SongAsync(string id, CancellationToken cancel = default)
+    {
+        try { return Obj(await CallAsync("getSong", P(("id", id)), cancel: cancel).ConfigureAwait(false), "song") is { ValueKind: JsonValueKind.Object } song ? song : null; }
+        catch (SubsonicException ex) when (ex.HttpStatus == 0) { return null; }
+    }
+
+    /// <summary>The songs whose like or plays may have changed since <paramref name="since"/>, each as it is now, and what to
+    /// ask with the next time (docs/protocol/connect.md, Marks; a server whose Connect says <c>marks</c>).</summary>
+    public async Task<Connect.SonusMarks> MarksAsync(string? since, CancellationToken cancel = default)
+    {
+        var r = Obj(await CallAsync("getSonusMarks", P(("since", since)), cancel: cancel).ConfigureAwait(false), "sonusMarks");
+        if (r.ValueKind != JsonValueKind.Object) throw new JsonException("no sonusMarks in the answer");
+        return new(Str(r, "next"), Array(r, "song").Where(s => Str(s, "id") is not null)
+            .Select(s => new Connect.SongMarks(Str(s, "id")!, Date(s, "starred"), Int(s, "playCount"), Date(s, "played"))).ToList());
     }
 
     /// <summary>
@@ -365,10 +406,12 @@ public sealed class SubsonicClient
             {
                 var d = Obj(await CallAsync("getPlaylist", P(("id", Str(p, "id"))), cancel: cancel).ConfigureAwait(false), "playlist");
                 string owner = Str(p, "owner") ?? Login.User;
+                bool mine = owner.Equals(Login.User, StringComparison.OrdinalIgnoreCase);
                 result[i] = new Playlist
                 {
                     Id = Str(p, "id")!, Name = Str(p, "name") ?? "", Owner = owner, Comment = Str(p, "comment"),
-                    Kind = Bool(p, "readonly") || !owner.Equals(Login.User, StringComparison.OrdinalIgnoreCase) ? PlaylistKind.ReadOnly : PlaylistKind.User,
+                    Kind = Bool(p, "readonly") || !mine ? PlaylistKind.ReadOnly : PlaylistKind.User, IsMine = mine,
+                    IsSmart = Str(d, "validUntil") is not null || Str(p, "validUntil") is not null, // only a smart playlist's songs are good for a while
                     Changed = Date(p, "changed") ?? DateTimeOffset.Now,
                     Entries = Array(d, "entry").Select(remember).ToList(),
                 };
@@ -376,6 +419,14 @@ public sealed class SubsonicClient
             finally { gate.Release(); }
         })).ConfigureAwait(false);
         return result.ToList();
+    }
+
+    /// <summary>A playlist's songs as the server has them now.</summary>
+    public async Task<List<string>> PlaylistSongsAsync(string id, Func<JsonElement, string> remember, CancellationToken cancel = default)
+    {
+        var p = Obj(await CallAsync("getPlaylist", P(("id", id)), cancel: cancel).ConfigureAwait(false), "playlist");
+        if (p.ValueKind != JsonValueKind.Object) throw new JsonException("no playlist in the answer"); // (not an empty one: it may be written back)
+        return Array(p, "entry").Select(remember).ToList();
     }
 
     /// <summary>A new playlist; its id (an older server answers without the playlist: null).</summary>
@@ -407,8 +458,13 @@ public sealed class SubsonicClient
     }
 
     // ---------------------------------------------------------------- lyrics, radio, artist information
+    /// <summary>The song's lyrics; null when it has none. A server that could not say throws: that is not "no lyrics"
+    /// (rule L4).</summary>
     public async Task<IReadOnlyList<LyricLine>?> LyricsAsync(Track t, CancellationToken cancel = default)
     {
+        // (a refusal, or a method the server does not have, is an answer; one that failed on the way is none)
+        static bool Failed(SubsonicException ex) => ex.HttpStatus is >= 500 and not 501;
+        SubsonicException? failed = null;
         if (Extensions.Contains("songLyrics"))
         {
             try
@@ -424,14 +480,14 @@ public sealed class SubsonicClient
                     return Array(pick, "line").Select(l => new LyricLine(synced ? Math.Max(0, Num(l, "start") / 1000 - offset) : null, Str(l, "value") ?? "")).ToList();
                 }
             }
-            catch (SubsonicException) { /* fall back to getLyrics */ }
+            catch (SubsonicException ex) { if (Failed(ex)) failed = ex; /* fall back to getLyrics */ }
         }
         try
         {
             var r = Obj(await CallAsync("getLyrics", P(("artist", t.Artist), ("title", t.Title)), cancel: cancel).ConfigureAwait(false), "lyrics");
-            return LyricsParser.Parse(Str(r, "value"));
+            return LyricsParser.Parse(Str(r, "value")) ?? (failed is null ? null : throw failed);
         }
-        catch (SubsonicException) { return null; }
+        catch (SubsonicException ex) when (ex != failed && !Failed(ex)) { return failed is null ? null : throw failed; }
     }
 
     /// <summary>Songs similar to one (getSimilarSongs2: needs Last.fm on the server); unknown songs are remembered.</summary>

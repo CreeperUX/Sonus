@@ -8,32 +8,20 @@ namespace Sonus.Core.Tests;
 
 /// <summary>
 /// The shared behaviour data (docs/experience/behaviour-vectors.json; how it works: behaviour-vectors.md beside it) run
-/// against this app's own code. Every section is run here or said to be out of reach (what lives in the window's own
-/// services, src/Sonus, has no tests), and what the app is known to do otherwise is listed by name.
+/// against this app's own code: every section, and what the app is known to do otherwise is listed by name.
 /// </summary>
 public class BehaviourVectorsTests
 {
     /// <summary>What this app is known to do otherwise: "section/case" → why. A case that starts to pass must be taken off.</summary>
     private static readonly Dictionary<string, string> Known = new()
     {
-        ["longLength/half a minute counts as one, after an even number too"] = "W8: Math.Round rounds 2.5 to the even 2",
-        ["longUnheard/less than thirty days ago"] = "N7: every album that was played, the longest ago first",
-        ["longUnheard/the song played last says when"] = "N7: every album that was played, the longest ago first",
-        ["lyrics/a positive offset: sooner"] = "an [offset:] in LRC text is dropped as a header",
-        ["lyrics/a negative offset: later"] = "an [offset:] in LRC text is dropped as a header",
-        ["lyrics/an offset moves nothing before the beginning"] = "an [offset:] in LRC text is dropped as a header",
-    };
-
-    /// <summary>Sections whose code these tests cannot get at: section → where it is.</summary>
-    private static readonly Dictionary<string, string> NotReached = new()
-    {
-        ["played"] = "MusicService.OnTick (src/Sonus)",
-        ["replayGain"] = "MusicService.EffectiveVolume (src/Sonus)",
     };
 
     private static readonly Dictionary<string, Action<JsonElement>> Run = new()
     {
-        ["autoQuality"] = AutoQuality,
+        ["played"] = Played,
+        ["autoQuality"] = AutoQualitySteps,
+        ["replayGain"] = c => Assert.Equal(D(c, "gain")!.Value, QualityPolicy.ReplayGain(Enum.Parse<ReplayGainMode>(S(c, "by")!, ignoreCase: true), Tagged(c.GetProperty("tags"))), 0.0001),
         ["gain"] = Gain,
         ["badge"] = Badge,
         ["length"] = c => Assert.Equal(S(c, "text"), Formats.Duration(D(c, "seconds")!.Value)),
@@ -76,33 +64,55 @@ public class BehaviourVectorsTests
     [Fact]
     public void EverySectionIsRunOrSaidToBeOutOfReach_AndTheKnownDifferencesAreCasesOfIt()
     {
-        Assert.Equal(Sections.EnumerateObject().Select(s => s.Name).Order(), Run.Keys.Concat(NotReached.Keys).Order());
+        Assert.Equal(Sections.EnumerateObject().Select(s => s.Name).Order(), Run.Keys.Order());
         Assert.Empty(Known.Keys.Except(Keys()));
     }
 
     // ---------------------------------------------------------------- the sections that need more than a line
 
-    /// <summary>The quality for so many steps down. Counting the steps is MusicService's (src/Sonus), out of reach here.</summary>
-    private static void AutoQuality(JsonElement c)
+    /// <summary>The song sounds for heardMs, in pieces where it was moved, as the player looks at it.</summary>
+    private static void Played(JsonElement c)
+    {
+        var time = new FakeTime();
+        var heard = new HeardPlays(time);
+        heard.Begin("t");
+        double ms = D(c, "heardMs")!.Value;
+        heard.Sample("t", 0);
+        for (double at = 0; at < ms;) { double step = Math.Min(250, ms - at); time.Pass(step / 1000); at += step; heard.Sample("t", at / 1000); }
+        heard.Moved();
+        heard.Sample("t", D(c, "positionMs")!.Value / 1000);
+        Assert.Equal(B(c, "counts"), heard.TakeCounted(_ => (D(c, "lengthMs") ?? 0) / 1000).Count == 1);
+    }
+
+    private static Track? Tagged(JsonElement tags) => tags.ValueKind != JsonValueKind.Object ? Song("t", "al") : new()
+    {
+        Id = "t", Title = "", Artist = "", ArtistId = "", Album = "", AlbumId = "", AlbumArtist = "", TrackGain = D(tags, "trackGain"), AlbumGain = D(tags, "albumGain"), TrackPeak = D(tags, "trackPeak"), AlbumPeak = D(tags, "albumPeak"),
+    };
+
+    private static void AutoQualitySteps(JsonElement c)
     {
         var most = Sections.GetProperty("autoQuality").GetProperty("most");
         Assert.Equal(I(most, "wifi"), QualityPolicy.MaxAutoDowngradeSteps(metered: false));
         Assert.Equal(I(most, "mobile"), QualityPolicy.MaxAutoDowngradeSteps(metered: true));
         bool mobile = S(c, "network") == "mobile", original = B(c, "original");
         var setting = new Dictionary<string, AudioQuality> { ["wifi"] = Quality(S(c, "wifi")!), ["mobile"] = Quality(S(c, "mobile")!) };
-        string? Tier(int lowered) => QualityPolicy.ResolveTier(setting[mobile ? "mobile" : "wifi"], mobile, original, lowered, serverHasRenditions: true);
-        Assert.Equal(S(c, "start"), Tier(0));
+        var auto = new AutoQuality();
+        AudioQuality Now() => setting[mobile ? "mobile" : "wifi"];
+        string? Tier() => QualityPolicy.ResolveTier(Now(), mobile, original, auto.Lowered, serverHasRenditions: true);
+        Assert.Equal(S(c, "start"), Tier());
         foreach (var step in c.GetProperty("steps").EnumerateArray())
         {
             switch (S(step, "do"))
             {
-                case "network": mobile = S(step, "to") == "mobile"; break;
-                case "setting": setting[S(step, "of")!] = Quality(S(step, "to")!); break;
-                case "original": original = B(step, "on"); break;
-                case "stall" or "end" or "skip": break;
+                case "network": mobile = S(step, "to") == "mobile"; auto.Reset(); break;
+                case "setting": setting[S(step, "of")!] = Quality(S(step, "to")!); auto.Reset(); break;
+                case "original": original = B(step, "on"); auto.Reset(); break;
+                case "stall": if (D(step, "ms") >= AutoQuality.WaitMs && !original && Now() == AudioQuality.Auto) auto.Waited(mobile); break;
+                case "end": auto.Ended(); break;
+                case "skip": auto.Begin(); break;
                 default: throw new InvalidOperationException($"a step this test does not know: {S(step, "do")}");
             }
-            Assert.Equal(S(step, "tier"), Tier(I(step, "lowered")!.Value));
+            Assert.Equal((I(step, "lowered"), S(step, "tier")), (auto.Lowered, Tier()));
         }
     }
 

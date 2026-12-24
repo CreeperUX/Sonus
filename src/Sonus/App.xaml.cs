@@ -19,6 +19,7 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+        Controls.Brushes.AddTo(Resources); // (in the constructor there are no resources to be had yet)
         MainWindow = new MainWindow();
         if (Testing.E2EChannel.Enabled)
         {

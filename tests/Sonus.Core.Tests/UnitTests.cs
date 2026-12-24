@@ -182,6 +182,14 @@ public class LyricsTests
     }
 
     [Fact]
+    public void AnOffsetMovesTheLines()
+    {
+        Assert.Equal([4.75, 10.25], LyricsParser.Parse("[ar:x]\r\n[offset:+250]\r\n[00:05]a\r\n[00:10.5]b")!.Select(l => l.Time!.Value));
+        Assert.Equal([5.5], LyricsParser.Parse("[offset: -500]\n[00:05]a")!.Select(l => l.Time!.Value));
+        Assert.Equal([0.0, 3], LyricsParser.Parse("[offset:2000]\n[00:01]a\n[00:05]b")!.Select(l => l.Time!.Value));
+    }
+
+    [Fact]
     public void FindsTheCurrentLine()
     {
         var lines = LyricsParser.Parse("[00:05]a\n[00:10]b\n[00:15]c")!;
@@ -373,6 +381,47 @@ public class PlayQueueTests
     }
 
     [Fact]
+    public void ASongAListHoldsTwicePlaysFromTheCopyThatWasPicked() // rule P3
+    {
+        var q = Queue(5);
+        string[] ids = ["t1", "t2", "nope", "t1", "t3"];
+        Assert.Equal("t1", q.Start(Ctx, ids, "t1", startIndex: 3));
+        Assert.Equal((2, "c2:t1", "t3"), (q.Pointer, q.CurrentKey, q.Peek()));
+        q.SetOrder(PlaybackOrder.ShuffleTracks);
+        q.SetOrder(PlaybackOrder.Default);
+        Assert.Equal((2, "t3"), (q.Pointer, q.Peek()));
+        // taken over from another device: the copy that plays there
+        Assert.Equal("t1", q.Adopt(Ctx, ids, "t1", 3));
+        Assert.Equal("t3", q.Peek());
+        Assert.Equal("t1", q.Adopt(Ctx, ids, "t1"));
+        Assert.Equal("t2", q.Peek());
+    }
+
+    [Fact]
+    public void AnAlbumShuffledFromTheStartComesBackInItsOwnOrderWithWhatWasDraggedIn()
+    {
+        var q = new PlayQueue(id => Tracks.GetValueOrDefault(id), new Random(4)) { Order = PlaybackOrder.ShuffleTracks };
+        q.Add(["t9"]);
+        q.Start(Ctx, ["t0", "t1", "t2", "t3"], "t1");
+        var entries = q.Entries.Select(e => e.Id).ToList();
+        q.Move([.. entries.Skip(1), entries[0]], [entries[0]], manual: false);
+        q.SetOrder(PlaybackOrder.Default);
+        Assert.Equal(["t0", "t1", "t9", "t2", "t3"], q.ContextIds); // still to come: right after the context's song (rule Q4)
+    }
+
+    [Fact]
+    public void AlbumsAreArrangedAnewFromTracksInDisorder() // B19
+    {
+        var q = Queue(6);
+        q.Start(Ctx, All, "t5");
+        q.SetOrder(PlaybackOrder.ShuffleTracks);
+        q.SetOrder(PlaybackOrder.ShuffleAlbums);
+        Assert.Equal(["t4", "t5", "t6", "t7"], q.ContextIds.Take(4));
+        Assert.Equal(1, q.Pointer);
+        Assert.Equal(["t0", "t1", "t2", "t3"], q.ContextIds.Where(id => Tracks[id].AlbumId == "al0"));
+    }
+
+    [Fact]
     public void UnknownSongsAreLeftOut()
     {
         var q = Queue();
@@ -396,6 +445,47 @@ public class LibraryTests
     }
 }
 
+public class PlaylistTests // rule D4: a song a playlist holds twice is two songs
+{
+    private static Playlist P(params string[] songs) => new() { Id = "p", Name = "P", Kind = PlaylistKind.User, Entries = [.. songs] };
+
+    [Fact]
+    public void WhatItHoldsAlreadyIsToldApart()
+    {
+        var (added, there) = P("a", "b", "a").Split(["c", "a", "d", "b"]);
+        Assert.Equal(["c", "d"], added);
+        Assert.Equal(["a", "b"], there);
+        Assert.Equal(["x"], P().Split(["x"]).New);
+    }
+}
+
+public class HomeShelvesTests
+{
+    [Fact]
+    public void NotHeardForLongMeansThirtyDaysAndHighResolutionAnySong() // rule N7
+    {
+        var now = new DateTimeOffset(2026, 12, 23, 12, 0, 0, TimeSpan.Zero);
+        Track T(string album, int n, double? days, int bits = 16) => new()
+        {
+            Id = $"{album}{n}", Title = "", Artist = "", ArtistId = "ar", Album = album, AlbumId = album, AlbumArtist = "A", Number = n, BitDepth = bits, SampleRate = 44100, LastPlayed = days is { } d ? now.AddDays(-d) : null,
+        };
+        var lib = LibraryBuilder.Group([T("a", 1, 400), T("a", 2, 3), T("b", 1, null), T("b", 2, 45, bits: 24), T("c", 1, null), T("d", 1, 300), T("e", 1, 29.9)], []);
+        var shelves = HomeShelves.From(lib, [], now);
+        Assert.Equal(["d", "b"], shelves.Forgotten.Select(r => r.Id));
+        Assert.Equal(["b"], shelves.HiRes.Select(r => r.Id));
+    }
+
+    [Fact]
+    public void TheBestResult() // rule L3
+    {
+        Assert.Equal(new CardRef("artist", "ar"), new SearchResult(["t"], ["al"], ["ar"]).Best(["p"]));
+        Assert.Equal(new CardRef("album", "al"), new SearchResult(["t"], ["al"], []).Best(["p"]));
+        Assert.Equal(new CardRef("playlist", "p"), new SearchResult(["t"], [], []).Best(["p"]));
+        Assert.Equal(new CardRef("track", "t"), new SearchResult(["t"], [], []).Best([]));
+        Assert.Null(SearchResult.None.Best([]));
+    }
+}
+
 public class FormatTests
 {
     [Fact]
@@ -406,6 +496,14 @@ public class FormatTests
         Assert.Equal("0:00", Formats.Duration(double.NaN));
         Assert.Equal("约 1 小时 20 分钟", Formats.LongDuration(4800));
         Assert.Equal("约 1 分钟", Formats.LongDuration(10));
+        Assert.Equal("约 3 分钟", Formats.LongDuration(150)); // half a minute up, after an even number too
+    }
+
+    [Fact]
+    public void ThePlaybackOrdersInTheirOrder() // rules T3, D1
+    {
+        Assert.Equal(["按顺序", "列表循环", "单曲循环", "随机（按歌曲）", "随机（按专辑）", "随机（按文件夹）", "每次随便抽一首"], Formats.Orders.Select(Formats.Order));
+        Assert.Equal(Enum.GetValues<PlaybackOrder>().Order(), Formats.Orders.Order());
     }
 
     [Fact]

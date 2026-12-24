@@ -54,7 +54,7 @@
                                 </Grid.ColumnDefinitions>
                                 <local:KitGlyph Icon="music" VerticalAlignment="Top" HorizontalAlignment="Left" Margin="0,1,0,0" />
                                 <TextBlock Grid.Column="1" Style="{StaticResource BodyText}"
-                                           Text="连接你自己的 Navidrome（或其他兼容 Subsonic 的服务器）：歌单、喜欢和播放记录都在服务器上，所有设备共用。" />
+                                           Text="连接你自己的音乐服务器（兼容 Subsonic 的都可以）：歌单、喜欢和播放记录都在服务器上，所有设备共用。" />
                             </Grid>
                             <Grid Margin="0,12,0,0">
                                 <Grid.ColumnDefinitions>
@@ -96,7 +96,7 @@
                     <Border Style="{StaticResource Section}" Margin="0,16,0,0">
                         <StackPanel>
                             <TextBlock Style="{StaticResource BodyText}"
-                                       Text="Sonus 是连接你自己的 Navidrome（或其他兼容 Subsonic 的服务器）的 Windows 音乐播放器。" />
+                                       Text="Sonus 是连接你自己的音乐服务器（兼容 Subsonic 的都可以）的 Windows 音乐播放器。" />
                             <TextBlock Style="{StaticResource SecondaryText}" Margin="0,10,0,0"
                                        Text="界面基于 Windows App SDK（WinUI 3）和 .NET，二者都按 MIT 许可发布。" />
                             <TextBlock Style="{StaticResource SecondaryText}" Margin="0,8,0,0"

@@ -51,35 +51,25 @@ public sealed class LoginView : UserControl
         Motion.Press(_submit);
         _submit.Click += async (_, _) => await Go(_server.Text, _user.Text, _password.Password);
         _password.KeyDown += async (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) await Go(_server.Text, _user.Text, _password.Password); };
-        _browser = new Button { Content = Ui.Row(8, Ui.Icon(Glyphs.External, 14), Ui.Text("在浏览器中登录")), Style = Ui.Style("PillButtonStyle"), Padding = new Thickness(16, 8, 16, 8) };
+        _browser = Ui.PillButton(Ui.Row(8, Ui.Icon(Glyphs.External, 14), Ui.Text("在浏览器中登录")), "在浏览器中登录");
+        _browser.Padding = new Thickness(16, 8, 16, 8);
         Motion.Press(_browser);
-        AutomationProperties.SetName(_browser, "在浏览器中登录");
         ToolTipService.SetToolTip(_browser, "在服务器的网页上登录并允许这台电脑，不用在这里输密码；开启了二步验证的服务器用这个最方便。");
         _browser.Click += async (_, _) => await GoBrowser();
         var actions = Ui.Row(12, _submit, _browser);
 
         _code = new TextBlock { FontSize = 30, FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Cascadia Mono, Consolas"), CharacterSpacing = 200, Foreground = Ui.Brush("AccentTextBrush"), HorizontalAlignment = HorizontalAlignment.Center, IsTextSelectionEnabled = true };
         AutomationProperties.SetName(_code, "登录代码");
-        var codePlate = new Border { Background = Ui.Brush("PanelBrush"), BorderBrush = Ui.Brush("LineBrush"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(16, 10, 16, 10), Child = _code };
-        // buttons inside the raised waiting box need a distinct raised surface + hairline so they read as buttons
-        Button WaitButton(string label)
-        {
-            var b = new Button { Content = label, Style = Ui.Style("PillButtonStyle"), Background = Ui.Brush("RaisedHiBrush"), BorderBrush = Ui.Brush("LineBrush"), BorderThickness = new Thickness(1) };
-            b.Resources["ButtonBackgroundPointerOver"] = Ui.Brush("SurfaceHoverBrush");
-            b.Resources["ButtonBackgroundPressed"] = Ui.Brush("HoverBrush");
-            b.Resources["ButtonBorderBrushPointerOver"] = Ui.Brush("LineBrush");
-            b.Resources["ButtonBorderBrushPressed"] = Ui.Brush("LineBrush");
-            Motion.Press(b);
-            return b;
-        }
-        var reopen = WaitButton("重新打开浏览器");
+        var codePlate = new Border { Background = Ui.Brush("PanelBrush"), BorderBrush = Ui.Brush("LineBrush"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(SonusValues.Corner.Row), Padding = new Thickness(16, 10, 16, 10), Child = _code };
+        var reopen = Ui.PillButton("重新打开浏览器", onCard: true);
+        Motion.Press(reopen);
         reopen.Click += async (_, _) => { if (_started is { } s && OpenBrowser is { } open) await open(s.VerificationUrl); };
-        var cancelBrowser = WaitButton("取消");
-        AutomationProperties.SetName(cancelBrowser, "取消在浏览器中登录");
+        var cancelBrowser = Ui.PillButton("取消", "取消在浏览器中登录", onCard: true);
+        Motion.Press(cancelBrowser);
         cancelBrowser.Click += (_, _) => _browserCancel?.Cancel();
         var waitingText = Ui.Text("已在浏览器中打开服务器的登录页。在那里登录（开启了二步验证时还要输验证码），确认网页上显示的是下面这个代码，然后点“允许”。这里会自动完成登录。", size: 13);
         waitingText.TextWrapping = TextWrapping.Wrap;
-        _waiting = new StackPanel { Spacing = 12, Visibility = Visibility.Collapsed, Padding = new Thickness(16), CornerRadius = new CornerRadius(10), Background = Ui.Brush("RaisedBrush"), BorderBrush = Ui.Brush("LineBrush"), BorderThickness = new Thickness(1) };
+        _waiting = new StackPanel { Spacing = 12, Visibility = Visibility.Collapsed, Padding = new Thickness(16), CornerRadius = new CornerRadius(SonusValues.Corner.Panel), Background = Ui.Brush("RaisedBrush"), BorderBrush = Ui.Brush("LineBrush"), BorderThickness = new Thickness(1) };
         foreach (var e in new UIElement[] { waitingText, codePlate, Ui.Row(8, reopen, cancelBrowser) }) _waiting.Children.Add(e);
         AutomationProperties.SetLiveSetting(_waiting, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
 
@@ -87,23 +77,23 @@ public sealed class LoginView : UserControl
         StackPanel? demoRow = null;
         if (demoServer is not null)
         {
-            var demo = _demo = new Button { Content = Ui.Row(8, Ui.Icon(Glyphs.Music, 14), Ui.Text("使用本机的演示服务器")), Style = Ui.Style("PillButtonStyle"), Padding = new Thickness(16, 8, 16, 8) };
+            var demo = _demo = Ui.PillButton(Ui.Row(8, Ui.Icon(Glyphs.Music, 14), Ui.Text("使用本机的演示服务器")), "使用本机的演示服务器");
+            demo.Padding = new Thickness(16, 8, 16, 8);
             Motion.Press(demo);
-            AutomationProperties.SetName(demo, "使用本机的演示服务器");
             demo.Click += async (_, _) => await Go(demoServer, DemoAccount.User, DemoAccount.Password);
             demoRow = Ui.Row(12, demo);
         }
 
         var brand = Ui.Row(10, new Image { Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/Logo-64.png")), Width = 40, Height = 40 },
-            new TextBlock { FontSize = 22, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontFamily = (Microsoft.UI.Xaml.Media.FontFamily)Application.Current.Resources["AppDisplayFont"], VerticalAlignment = VerticalAlignment.Center, Text = "Sonus" });
+            new TextBlock { FontSize = 22, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontFamily = (Microsoft.UI.Xaml.Media.FontFamily)Application.Current.Resources["AppDisplayFont"], VerticalAlignment = VerticalAlignment.Center, Text = "Sonus", Foreground = Ui.Brush("TextPrimaryBrush") });
         var title = Ui.Text("连接你的音乐服务器", "PageTitleStyle");
         AutomationProperties.SetHeadingLevel(title, AutomationHeadingLevel.Level1);
-        var intro = Ui.Text("登录你自己的 Navidrome（或其他兼容 Subsonic 的服务器）。歌单、喜欢和播放次数都保存在服务器上，所有设备共用。", "MutedTextStyle");
+        var intro = Ui.Text("登录你自己的音乐服务器（兼容 Subsonic 的都可以）。歌单、喜欢和播放次数都保存在服务器上，所有设备共用。", "MutedTextStyle");
         intro.TextWrapping = TextWrapping.Wrap;
         var note = Ui.Note(Glyphs.Info, "密码不会保存：Windows 凭据管理器里只保存由它算出的登录令牌，或在浏览器中登录时服务器发给这台电脑的应用密钥。");
         var card = new StackPanel
         {
-            Spacing = 16, Width = 460, Padding = new Thickness(36), CornerRadius = new CornerRadius(12),
+            Spacing = 16, Width = 460, Padding = new Thickness(36), CornerRadius = new CornerRadius(SonusValues.Corner.Panel),
             Background = Ui.Brush("PanelBrush"), BorderBrush = Ui.Brush("LineBrush"), BorderThickness = new Thickness(1),
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
             Shadow = new Microsoft.UI.Xaml.Media.ThemeShadow(), Translation = new System.Numerics.Vector3(0, 0, 24),
@@ -159,7 +149,7 @@ public sealed class LoginView : UserControl
         try
         {
             var (server, supported) = await DeviceLogin.ProbeAsync(_server.Text, cancel: cancel.Token);
-            if (!supported) throw new ArgumentException("这个服务器不支持在浏览器中登录（需要 Sonus 的 Navidrome 改版）。请用用户名和密码登录。");
+            if (!supported) throw new ArgumentException("这个服务器不支持在浏览器中登录。请用用户名和密码登录。");
             var start = _started = await DeviceLogin.StartAsync(server, "Sonus", DeviceName, cancel: cancel.Token);
             _code.Text = start.UserCode;
             _waiting.Visibility = Visibility.Visible;

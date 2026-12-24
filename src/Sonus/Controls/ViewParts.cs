@@ -24,6 +24,13 @@ public interface IShell
     /// <summary>The interface zoom (1 = 100 %).</summary>
     double Zoom { get; }
     void SetZoom(double zoom);
+    /// <summary>Dark, light, or as Windows has it.</summary>
+    ThemeChoice Theme { get; }
+    void SetTheme(ThemeChoice theme);
+    /// <summary>The page shown, as for <see cref="Navigate"/>.</summary>
+    string Route { get; }
+    /// <summary>Opens a page of the server's web client in the browser ("smart/…").</summary>
+    void OpenWeb(string page);
     /// <summary>Newer versions on GitHub.</summary>
     Updates.UpdateService Updates { get; }
 }
@@ -32,7 +39,11 @@ public interface IShell
 public abstract class View : UserControl
 {
     private readonly List<Action> _cleanups = [];
-    protected View(MusicService music, IShell shell) { Music = music; Shell = shell; }
+    protected View(MusicService music, IShell shell)
+    {
+        Music = music; Shell = shell;
+        On(() => Brushes.Changed += ColourTints, () => Brushes.Changed -= ColourTints);
+    }
     protected MusicService Music { get; }
     protected IShell Shell { get; }
     public virtual string Title => "";
@@ -42,10 +53,39 @@ public abstract class View : UserControl
     public void Leave() { foreach (var c in _cleanups) c(); _cleanups.Clear(); OnLeave(); }
     protected virtual void OnLeave() { }
 
-    private static Border NewTint() => new() { Background = Ui.Tint(Ui.NeutralTint), Height = 420, VerticalAlignment = VerticalAlignment.Top, IsHitTestVisible = false };
+    // the tints of this page: worked out from the theme's panel colour, so they are painted anew when the theme changes
+    private readonly List<(LinearGradientBrush Brush, Rgb Colour)> _tints = [];
+
+    /// <summary>A page's tint in a colour (rule V2): the colour mixed into the panel's at the top, a deeper shade of it in the
+    /// middle, the panel's by the bottom of the tint layer; in the light theme less of it, and of a dark cover a lighter one.</summary>
+    protected Brush Tint(Rgb colour)
+    {
+        var brush = new LinearGradientBrush
+        {
+            StartPoint = new Windows.Foundation.Point(0, 0), EndPoint = new Windows.Foundation.Point(0, 1),
+            GradientStops = { new GradientStop { Offset = 0 }, new GradientStop { Offset = SonusValues.Tint.Middle }, new GradientStop { Offset = 1 } },
+        };
+        _tints.Add((brush, colour));
+        ColourTints();
+        return brush;
+    }
+
+    private void ColourTints()
+    {
+        var panel = Ui.ToRgb(Brushes.Palette.Panel);
+        var (topMix, middleMix) = Brushes.IsLight ? (SonusValues.Tint.TopMixLight, SonusValues.Tint.MiddleMixLight) : (SonusValues.Tint.TopMixDark, SonusValues.Tint.MiddleMixDark);
+        foreach (var (brush, cover) in _tints)
+        {
+            var colour = Brushes.IsLight ? CoverTint.Lightened(cover, ArtworkColor.Brightness, SonusValues.Tint.LightMinLuminance) : cover;
+            var (top, middle) = CoverTint.Stops(colour, panel, topMix, SonusValues.Tint.MiddleShade, middleMix);
+            foreach (var (stop, c) in brush.GradientStops.Zip([top, middle, panel])) stop.Color = Ui.ToColor(c);
+        }
+    }
+
+    private Border NewTint() => new() { Background = Tint(Ui.ToRgb(SonusValues.Tint.Neutral)), Height = SonusValues.Tint.Height, VerticalAlignment = VerticalAlignment.Top, IsHitTestVisible = false };
 
     /// <summary>The page body: a scroller with the page's tint behind the top of the content.</summary>
-    protected (ScrollViewer Scroller, StackPanel Body, Border TintLayer) Scaffold(double padding = 24)
+    protected (ScrollViewer Scroller, StackPanel Body, Border TintLayer) Scaffold(double padding = SonusValues.Space.PageEdge)
     {
         var tint = NewTint();
         var body = new StackPanel { Padding = new Thickness(padding, padding, padding, 32), Spacing = 18 };
@@ -65,7 +105,7 @@ public abstract class View : UserControl
     /// the page's scroller, so only the rows on screen (and a screen or so around them) exist, even for thousands of songs;
     /// <c>Head</c> scrolls above the rows as the list's header, and the tint follows. Finish it with <see cref="ShowList"/>.
     /// </summary>
-    protected (StackPanel Head, Border TintLayer) ListScaffold(double padding = 24)
+    protected (StackPanel Head, Border TintLayer) ListScaffold(double padding = SonusValues.Space.PageEdge)
     {
         var tint = NewTint();
         var head = new StackPanel { Spacing = 18, Padding = new Thickness(0, padding, 0, 0) };
@@ -91,7 +131,7 @@ public abstract class View : UserControl
     protected async void TintFrom(Border layer, string? albumId)
     {
         if (await ArtworkColor.GetAsync(Music.CoverUrl(albumId, 64)) is not { } c) return;
-        var over = new Border { Background = Ui.Tint(c), Opacity = Motion.Enabled ? 0 : 1 };
+        var over = new Border { Background = Tint(c), Opacity = Motion.Enabled ? 0 : 1 };
         Motion.OpacityFade(over, Motion.Tint);
         layer.Child = over;
         UiThread.Post(over.DispatcherQueue, "the page tint", () => over.Opacity = 1, Microsoft.UI.Dispatching.DispatcherQueuePriority.Low);
@@ -111,29 +151,43 @@ public static class Cards
             case "artist":
                 var ar = music.Library.Artist(r.Id);
                 return (ar?.Name ?? "", "艺人", music.CoverUrl(ar?.AlbumIds.FirstOrDefault()), true, Glyphs.Artist);
+            case "track":
+                var t = music.Library.Track(r.Id);
+                return (t?.Title ?? "", t?.Artist ?? "", music.CoverUrl(t?.AlbumId), false, Glyphs.Music);
             default:
                 var p = music.Playlist(r.Id);
-                return (p?.Name ?? "", p is null ? "" : $"歌单 · {p.Owner}", PlaylistCover(music, p), false, Glyphs.Playlist);
+                return (p?.Name ?? "", p is null ? "" : $"{KindOf(p)} · {p.Owner}", PlaylistCover(music, p), false, Glyphs.Playlist);
         }
     }
 
+    /// <summary>What a playlist is called: "歌单", "智能歌单" (its songs follow rules, rule L9), "音乐库".</summary>
+    public static string KindOf(Playlist p) => p.Kind == PlaylistKind.Library ? "音乐库" : p.IsSmart ? "智能歌单" : "歌单";
+
     public static string? PlaylistCover(MusicService music, Playlist? p) =>
-        p is null || p.Kind is PlaylistKind.Liked or PlaylistKind.Library ? null : music.CoverUrl(p.TrackIds.Select(id => music.Library.Track(id)?.AlbumId).FirstOrDefault(a => a is not null));
+        p is null || p.Kind is PlaylistKind.Liked or PlaylistKind.Library ? null : music.CoverUrl(p.Entries.Select(id => music.Library.Track(id)?.AlbumId).FirstOrDefault(a => a is not null));
+
+    // The covers of the liked songs and of the library, and their pages' tints: pictures, so the same in both themes, as the
+    // web client's (docs/experience/values.json does not have them).
+    private static readonly Rgb LikedDark = new(0x8a, 0x62, 0x00), LikedPale = new(0xff, 0xe0, 0x8a), LibraryDark = new(0x2c, 0x3a, 0x42), LibraryPale = new(0x5f, 0x7b, 0x88), OnLibrary = new(0xe8, 0xee, 0xf0);
+    public static readonly Rgb LikedTint = LikedDark, LibraryTint = new(0x3c, 0x4f, 0x59);
 
     /// <summary>Liked songs and the library show a gradient and a glyph, not art (foobar2k's special covers).</summary>
     public static void Decorate(Artwork art, Playlist? p)
     {
-        if (p?.Kind == PlaylistKind.Liked) art.Special([Ui.Rgb(0x8a, 0x62, 0x00), Ui.Rgb(0xf8, 0xb7, 0x00), Ui.Rgb(0xff, 0xe0, 0x8a)], Glyphs.HeartFill, Ui.ColorOf("OnAccentColor"));
-        else if (p?.Kind == PlaylistKind.Library) art.Special([Ui.Rgb(0x2c, 0x3a, 0x42), Ui.Rgb(0x5f, 0x7b, 0x88)], Glyphs.Library, Ui.Rgb(0xe8, 0xee, 0xf0));
+        if (p?.Kind == PlaylistKind.Liked) art.Special([Ui.ToColor(LikedDark), SonusValues.Dark.Accent, Ui.ToColor(LikedPale)], Glyphs.HeartFill, SonusValues.Dark.OnAccent);
+        else if (p?.Kind == PlaylistKind.Library) art.Special([Ui.ToColor(LibraryDark), Ui.ToColor(LibraryPale)], Glyphs.Library, Ui.ToColor(OnLibrary));
     }
 
     public static string RouteOf(CardRef r) => $"{r.Type}:{r.Id}";
 
+    // a card's plate reaches past its cover by this much on each side; the covers are the shared gap apart
+    private const double Edge = 10, Gap = SonusValues.Space.CardGap - 2 * Edge;
+
     /// <summary>A card: art, title, subtitle; a Play button appears on hover (always there for keyboard and screen readers).</summary>
-    public static FrameworkElement Card(MusicService music, IShell shell, CardRef r, double size = 168)
+    public static FrameworkElement Card(MusicService music, IShell shell, CardRef r, double size = SonusValues.Size.Card)
     {
         var (title, subtitle, cover, circle, glyph) = Describe(music, r);
-        var art = new Artwork(size, circle, glyph, 8) { Url = cover };
+        var art = new Artwork(size, circle, glyph, SonusValues.Corner.Panel) { Url = cover };
         if (r.Type == "playlist") Decorate(art, music.Playlist(r.Id));
         var play = Ui.PlayButton($"播放 {title}", (_, _) => music.TogglePlayContext(r.Type, r.Id), 44);
         play.HorizontalAlignment = HorizontalAlignment.Right; play.VerticalAlignment = VerticalAlignment.Bottom; play.Margin = new Thickness(0, 0, 8, 8);
@@ -142,27 +196,27 @@ public static class Cards
         var artBox = new Grid { Width = size, Height = size };
         artBox.Children.Add(art); artBox.Children.Add(play);
         var titleText = Ui.Text(title, "CardTitleStyle");
-        if (music.IsContext(r.Type, r.Id)) titleText.Foreground = Ui.Brush("AccentTextBrush");
-        var text = Ui.Column(2, titleText, Ui.Text(subtitle, "MutedTextStyle"));
+        if (music.IsContext(r.Type, r.Id)) titleText.Foreground = Ui.Brush("AccentTextOnWindowBrush");
+        var text = Ui.Column(2, titleText, Ui.Text(subtitle, "MutedOnPageStyle"));
         var open = new Button
         {
-            Content = Ui.Column(10, artBox, text), Padding = new Thickness(10), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
-            BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(8), HorizontalContentAlignment = HorizontalAlignment.Left, Width = size + 20,
+            Content = Ui.Column(10, artBox, text), Padding = new Thickness(Edge), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(SonusValues.Corner.Panel), HorizontalContentAlignment = HorizontalAlignment.Left, Width = size + 2 * Edge,
         };
         open.Resources["ButtonBackgroundPointerOver"] = Ui.Brush("HoverBrush");
         open.Resources["ButtonBackgroundPressed"] = Ui.Brush("HoverBrush");
         AutomationProperties.SetName(open, title);
         open.Click += (_, _) => shell.Navigate(RouteOf(r));
-        var root = new Grid();
+        var root = new Grid { ContextFlyout = Ui.LazyMenu(menu => Menus.Card(menu, music, shell, r.Type, r.Id)) };
         root.Children.Add(open);
         // the Play button sits over the card's art, outside the card button (a button in a button is not reachable)
-        var overlay = new Grid { Width = size, Height = size, Margin = new Thickness(10), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
+        var overlay = new Grid { Width = size, Height = size, Margin = new Thickness(Edge), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
         artBox.Children.Remove(play); overlay.Children.Add(play); root.Children.Add(overlay);
         root.PointerEntered += (_, _) => { Motion.Reveal(play, true); Motion.Lift(art, true); };
         root.PointerExited += (_, _) => { Motion.Reveal(play, music.IsContext(r.Type, r.Id) || play.FocusState != FocusState.Unfocused); Motion.Lift(art, false); };
         play.GotFocus += (_, _) => Motion.Reveal(play, true);
         play.LostFocus += (_, _) => Motion.Reveal(play, music.IsContext(r.Type, r.Id));
-        void Sync() { Ui.SetPlaying(play, music.IsContextPlaying(r.Type, r.Id), title); titleText.Foreground = music.IsContext(r.Type, r.Id) ? Ui.Brush("AccentTextBrush") : Ui.Brush("TextPrimaryBrush"); }
+        void Sync() { Ui.SetPlaying(play, music.IsContextPlaying(r.Type, r.Id), title); titleText.Foreground = music.IsContext(r.Type, r.Id) ? Ui.Brush("AccentTextOnWindowBrush") : Ui.Brush("TextPrimaryBrush"); }
         root.Loaded += (_, _) => music.PlayerChanged += Sync;
         root.Unloaded += (_, _) => music.PlayerChanged -= Sync;
         return root;
@@ -175,12 +229,12 @@ public static class Cards
         head.Children.Add(Ui.Text(title, "SectionTitleStyle"));
         if (more is not null && refs.Count > 0)
         {
-            var all = Ui.Link("显示全部", () => shell.Navigate(more), 13, Ui.Brush("TextSecondaryBrush"), bold: true);
+            var all = Ui.Link("显示全部", () => shell.Navigate(more), SonusValues.FontSize.Secondary, Ui.Brush("MutedOnWindowBrush"), bold: true);
             AutomationProperties.SetName(all, $"显示全部：{title}");
             all.HorizontalAlignment = HorizontalAlignment.Right; all.VerticalAlignment = VerticalAlignment.Center;
             head.Children.Add(all);
         }
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Margin = new Thickness(-10, 0, 0, 0) };
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = Gap, Margin = new Thickness(-Edge, 0, 0, 0) };
         int index = 0;
         foreach (var r in refs.Take(limit)) { var card = Card(music, shell, r); Motion.Stagger(card, index++); row.Children.Add(card); }
         var scroller = new ScrollViewer { Content = row, HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled };
@@ -194,8 +248,8 @@ public static class Cards
     /// view (and a screen or so around) are built: "最近添加" of a large library is every album.</summary>
     public static FrameworkElement Grid(MusicService music, IShell shell, IEnumerable<CardRef> refs)
     {
-        var grid = Ui.Repeater<CardRef>(new UniformGridLayout { MinItemWidth = 188, MinItemHeight = 250, MinColumnSpacing = 4, MinRowSpacing = 0 }, r => Card(music, shell, r), stagger: true);
-        grid.Margin = new Thickness(-10, 0, 0, 0);
+        var grid = Ui.Repeater<CardRef>(new UniformGridLayout { MinItemWidth = SonusValues.Size.Card + 2 * Edge, MinItemHeight = 250, MinColumnSpacing = Gap, MinRowSpacing = 0 }, r => Card(music, shell, r), stagger: true);
+        grid.Margin = new Thickness(-Edge, 0, 0, 0);
         grid.ItemsSource = refs.ToList();
         return grid;
     }
@@ -218,16 +272,16 @@ public static class Hero
         }
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         var text = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom, Spacing = 8 };
-        text.Children.Add(Ui.Text(kind, size: 13, foreground: Ui.Brush("TextPrimaryBrush"), bold: true));
+        text.Children.Add(Ui.Text(kind, size: SonusValues.FontSize.Secondary, foreground: Ui.Brush("TextPrimaryBrush"), bold: true));
         var heading = Ui.Text(title, "HeroTitleStyle");
         AutomationProperties.SetHeadingLevel(heading, AutomationHeadingLevel.Level1);
         text.Children.Add(heading);
-        if (!string.IsNullOrWhiteSpace(description)) { var d = Ui.Text(description!, "MutedTextStyle"); d.TextWrapping = TextWrapping.Wrap; d.MaxLines = 2; text.Children.Add(d); }
+        if (!string.IsNullOrWhiteSpace(description)) { var d = Ui.Text(description!, "MutedOnPageStyle"); d.TextWrapping = TextWrapping.Wrap; d.MaxLines = 2; text.Children.Add(d); }
         var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         bool first = true;
         foreach (var m in meta)
         {
-            if (!first) line.Children.Add(Ui.Text("·", size: 13, foreground: Ui.Brush("TextSecondaryBrush")));
+            if (!first) line.Children.Add(Ui.Text("·", "MutedOnPageStyle"));
             line.Children.Add(m); first = false;
         }
         text.Children.Add(line);
@@ -236,7 +290,7 @@ public static class Hero
         return g;
     }
 
-    public static TextBlock Fact(string text, bool strong = false) => Ui.Text(text, size: 13, foreground: strong ? Ui.Brush("TextPrimaryBrush") : Ui.Brush("TextSecondaryBrush"), bold: strong);
+    public static TextBlock Fact(string text, bool strong = false) => Ui.Text(text, size: SonusValues.FontSize.Secondary, foreground: Ui.Brush(strong ? "TextPrimaryBrush" : "MutedOnWindowBrush"), bold: strong);
 
     /// <summary>Play / pause, shuffle, and "more" for a context.</summary>
     public static StackPanel Actions(MusicService music, string kind, string id, string name, MenuFlyout? more, Action<Action> keepInSync)

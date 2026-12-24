@@ -1,11 +1,12 @@
 # 客户端测试指向任意服务器
 
-Sonus 自己的三套客户端测试默认对着演示服务器（`tools/demo-server/`）跑，和以前完全一样；设置下面的环境变量后，同样的检查可以对着任何服务器跑：冻结的 Navidrome、Rust 写的 Sonus 服务器、网关后面的服务器。
+Sonus 自己的客户端测试默认对着演示服务器（`tools/demo-server/`）跑，和以前完全一样；设置下面的环境变量后，同样的检查可以对着任何服务器跑：冻结的 Navidrome、Rust 写的 Sonus 服务器、网关后面的服务器。
 
 | 测试 | 命令 |
 |---|---|
 | 单元测试和集成测试（xUnit） | `dotnet test tests/Sonus.Core.Tests` |
 | Windows 程序的验收（14 轮，静默：窗口不出现，播放器静音（`SONUS_E2E_SILENT`）；失败时保留日志和崩溃转储，见下文） | `node tools/e2e/acceptance.mjs --arch=ARM64` |
+| Windows 程序每一页、菜单和对话框在深色和浅色下的截图，并在画出来的画面上量每段文字和每个图标的对比度（文字 4.5，大字和图标 3）、能点的地方是不是都有 28 px（只用演示服务器） | `node tools/e2e/pages.mjs --arch=ARM64` |
 | 网页版的验收 | `node tools/check-web.mjs` |
 
 ## 选择服务器

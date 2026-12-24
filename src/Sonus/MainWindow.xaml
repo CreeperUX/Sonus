@@ -5,7 +5,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="Sonus">
 
-    <Grid x:Name="RootGrid" Background="{StaticResource AppBackgroundBrush}">
+    <Grid x:Name="RootGrid" Background="{ThemeResource SonusWindowBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
@@ -22,7 +22,7 @@
             200 % and so pushed the middle off centre.) The two sides are equal columns, so the middle is the window's middle;
             the window buttons' room (AppWindow.TitleBar.RightInset) is kept free at the end of the right one.
         -->
-        <Grid x:Name="TopBar" Height="64" Background="Transparent">
+        <Grid x:Name="TopBar" Height="{StaticResource SonusSizeTopBar}" Background="Transparent">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
@@ -30,7 +30,7 @@
             </Grid.ColumnDefinitions>
             <StackPanel x:Name="Brand" Orientation="Horizontal" Spacing="10" Margin="24,0,16,0" VerticalAlignment="Center" HorizontalAlignment="Left">
                 <Image Source="ms-appx:///Assets/Logo-64.png" Width="26" Height="26" />
-                <TextBlock x:Name="BrandName" VerticalAlignment="Center" FontSize="17" FontWeight="SemiBold" FontFamily="{StaticResource AppDisplayFont}" Text="Sonus" />
+                <TextBlock x:Name="BrandName" VerticalAlignment="Center" FontSize="17" FontWeight="SemiBold" FontFamily="{StaticResource AppDisplayFont}" Foreground="{ThemeResource SonusTextBrush}" Text="Sonus" />
             </StackPanel>
             <StackPanel x:Name="TopCenter" Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" />
             <StackPanel x:Name="TopEnd" Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,12,0" />
@@ -43,15 +43,15 @@
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition x:Name="PanelColumn" Width="348" />
             </Grid.ColumnDefinitions>
-            <Border x:Name="LibraryHost" Margin="0,0,8,0" CornerRadius="8" Background="{StaticResource PanelBrush}" />
-            <Border x:Name="MainHost" Grid.Column="1" CornerRadius="8" Background="{StaticResource PanelBrush}" />
-            <Border x:Name="PanelHost" Grid.Column="2" Margin="8,0,0,0" CornerRadius="8" Background="{StaticResource PanelBrush}" />
+            <Border x:Name="LibraryHost" Margin="0,0,8,0" CornerRadius="{StaticResource SonusCornerPanel}" Background="{ThemeResource SonusPanelBrush}" />
+            <Border x:Name="MainHost" Grid.Column="1" CornerRadius="{StaticResource SonusCornerPanel}" Background="{ThemeResource SonusPanelBrush}" />
+            <Border x:Name="PanelHost" Grid.Column="2" Margin="8,0,0,0" CornerRadius="{StaticResource SonusCornerPanel}" Background="{ThemeResource SonusPanelBrush}" />
         </Grid>
 
         <Border x:Name="BarHost" Grid.Row="2" />
 
         <!-- Signed out: the sign-in page covers the panels and the bar -->
-        <Border x:Name="LoginHost" Grid.Row="1" Grid.RowSpan="2" Background="{StaticResource AppBackgroundBrush}" Visibility="Collapsed" />
+        <Border x:Name="LoginHost" Grid.Row="1" Grid.RowSpan="2" Background="{ThemeResource SonusWindowBrush}" Visibility="Collapsed" />
 
         <!-- toasts: where the kit puts them, the bottom right corner (here above the playback bar) -->
         <StackPanel x:Name="ToastHost" Grid.Row="1" Grid.RowSpan="2" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="0,0,16,100" Spacing="8" />
