@@ -90,7 +90,7 @@ fun SearchField(modifier: Modifier = Modifier, autoFocus: Boolean = false) {
         KitIcon("search", size = 16.dp, tint = c.textMuted)
         Spacer(Modifier.width(10.dp))
         Box(Modifier.weight(1f)) {
-            if (nav.query.value.isEmpty()) Text("想听什么？", style = Sonus.type.body, color = c.textQuiet)
+            if (nav.query.value.isEmpty()) Text("想听什么？", style = Sonus.type.body, color = c.textQuiet, maxLines = 1, overflow = TextOverflow.Ellipsis)
             BasicTextField(
                 nav.query.value, { nav.query.value = it; if (nav.current != Route.Search) nav.go(Route.Search) },
                 singleLine = true, textStyle = Sonus.type.body.copy(color = c.text), cursorBrush = SolidColor(c.accentMark),

@@ -165,7 +165,7 @@ fun LibraryList(pane: Boolean) {
                         KitIcon("search", size = 14.dp, tint = c.textMuted)
                         Spacer(Modifier.width(8.dp))
                         Box(Modifier.weight(1f)) {
-                            if (find.isEmpty()) Text("在音乐库中搜索", style = Sonus.type.bodySmall, color = c.textQuiet)
+                            if (find.isEmpty()) Text("在音乐库中搜索", style = Sonus.type.bodySmall, color = c.textQuiet, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             BasicTextField(find, { find = it }, singleLine = true, textStyle = Sonus.type.bodySmall.copy(color = c.text), cursorBrush = SolidColor(c.accentMark), modifier = Modifier.fillMaxWidth())
                         }
                     }

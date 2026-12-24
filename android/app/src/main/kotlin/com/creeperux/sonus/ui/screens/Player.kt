@@ -394,7 +394,7 @@ fun FullPlayer(
                 }
                 Heart(t, light = true)
             }
-            if (state.status == PlayerStatus.Error) Text(state.error.orEmpty(), style = Sonus.type.caption, color = OnTint.bad, modifier = pad)
+            if (state.status == PlayerStatus.Error) Text(state.error.orEmpty(), style = Sonus.type.caption, color = OnTint.bad, modifier = pad.padding(top = 6.dp))
         }
         Spacer(Modifier.height(12.dp))
         SeekBar(pad, light = true)
@@ -674,7 +674,7 @@ fun TabletTopBar() {
         RoundButton("home", "首页", { nav.go(Route.Home) }, raised = true, size = 48.dp)
         Spacer(Modifier.width(8.dp))
         SearchField(Modifier.widthIn(max = 480.dp).weight(if (wide) 2f else 1.6f))
-        Row(Modifier.weight(if (wide) 1f else 1.6f), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(if (wide) 1f else 1.6f).padding(start = 8.dp), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
             Row(
                 Modifier.weight(1f, fill = false).clip(RoundedCornerShape(16.dp)).background(c.raised).pressable({ if (!online) scope.launch { session.goOnline() } }).padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,

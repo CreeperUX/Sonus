@@ -51,6 +51,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import com.creeperux.sonus.ui.screens.FullPlayer
 import com.creeperux.sonus.ui.screens.MiniPlayer
+import com.creeperux.sonus.ui.theme.OnWindow
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
 import kotlinx.coroutines.CancellationException
@@ -153,12 +154,15 @@ internal fun PhoneShell(nav: Navigator) {
                             .onGloballyPositioned { miniTop = it.positionInRoot().y.roundToInt() },
                     ) {
                         transition.AnimatedVisibility({ !it }, enter = fadeIn(tween(Motion.ENTER)), exit = fadeOut(tween(Motion.EXIT))) {
-                            MiniPlayer(
-                                open = { nav.playerOpen.value = true },
-                                modifier = Modifier.onSizeChanged { miniHeight = it.height },
-                                coverModifier = sharedCover(this@AnimatedVisibility, above = false, coverConfig),
-                                verticalDrag = drag.handler(opening = true),
-                            )
+                            val cover = sharedCover(this@AnimatedVisibility, above = false, coverConfig)
+                            OnWindow { // (on the cover's colour)
+                                MiniPlayer(
+                                    open = { nav.playerOpen.value = true },
+                                    modifier = Modifier.onSizeChanged { miniHeight = it.height },
+                                    coverModifier = cover,
+                                    verticalDrag = drag.handler(opening = true),
+                                )
+                            }
                         }
                     }
                 }
