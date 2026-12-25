@@ -964,6 +964,11 @@ button.cm-bar-where { width: 100%; box-sizing: border-box; }
 .cm-player .cm-now-lyrics .ui-lyrics-scroll { padding: 0 16px; }
 .cm-player .cm-now-lyrics .ui-lyrics-line { font: 700 var(--sonus-font-size-lyrics)/1.35 var(--cx-font-display); padding-block: 6px; }
 .cm-player .cm-now-lyrics .ui-lyrics-line::before { display: none; }
+.cm-player .ui-lyrics-note { padding-inline: 8px; }
+/* one line that is not sung: there are no lyrics (views/common.js) */
+.cm-player .ui-lyrics:not([data-synced]):has(.ui-lyrics-lines > :only-child) .ui-lyrics-scroll { display: grid; align-content: center; text-align: center; }
+.cm-player .ui-lyrics:not([data-synced]):has(.ui-lyrics-lines > :only-child) .ui-lyrics-note { display: none; }
+.cm-player .cm-now-lyrics .ui-lyrics:not([data-synced]) .ui-lyrics-item:only-child .ui-lyrics-line { color: var(--cm-hero-muted); font: 400 var(--sonus-font-size-song-title)/1.4 var(--cx-font-sans); }
 .cm-player .cm-now-lyrics .ui-lyrics[data-synced] .ui-lyrics-item[data-past] .ui-lyrics-line { color: rgba(255, 255, 255, .78); }
 /* the queue: a cover, the song, the button that takes it out, the handle */
 .cm-now-queue { box-sizing: border-box; height: 100%; padding-inline: 24px; overflow: auto; overscroll-behavior: contain; touch-action: pan-y; }
@@ -995,7 +1000,7 @@ button.cm-bar-where { width: 100%; box-sizing: border-box; }
 .cm-player :is(.cm-now-meta, .cm-now-seek, .cm-now-transport, .cm-now-links) { padding-inline: 24px; }
 .cm-player .cm-now-names h1 { font-size: 1.375rem; line-height: 1.3; }
 .cm-player .cm-now-names .cm-now-artist { font-size: .9375rem; }
-.cm-player .ui-button.cm-now-like { width: 44px; height: 44px; color: rgba(255, 255, 255, .8); }
+.cm-player .ui-button.cm-now-like { width: 44px; height: 44px; border-color: transparent; color: rgba(255, 255, 255, .8); }
 .cm-player .ui-button.cm-now-like .ui-icon { width: 22.5px; height: 22.5px; }
 .cm-player .cm-now-seek { margin-top: 12px; }
 .cm-player .ui-seek { grid-template-columns: auto auto; justify-content: space-between; gap: 0; }
@@ -1026,7 +1031,8 @@ button.cm-bar-where { width: 100%; box-sizing: border-box; }
 /* ---------------------------------------------------------------- what a phone opens over the page: sheets, dialogs, menus */
 @media (max-width: 599.98px) {
   [data-cx-announcer="probe"] { padding-block: var(--cm-safe-top) var(--cm-safe-bottom) !important; } /* where the kit's menus may stand (app.js, fit) */
-  .ui-dialog-layer { padding-block: max(12px, var(--cm-safe-top)) calc(max(12px, var(--cm-safe-bottom)) + var(--cx-keyboard, 0px) + var(--ui-reserve-bottom, 0px)); }
+  :is(.ui-menu, .ui-popover, .ui-dialog-layer) { --ui-reserve-bottom: 0px; } /* they may cover the mini player and the tabs: a phone has no room to spare */
+  .ui-dialog-layer { padding-block: max(12px, var(--cm-safe-top)) calc(max(12px, var(--cm-safe-bottom)) + var(--cx-keyboard, 0px)); }
   .ui-dialog { max-height: 100%; }
   .ui-sheet[data-side="bottom"] { padding-block-end: var(--cm-safe-bottom); }
   .cm .ui-ws-side[data-floating] { box-sizing: border-box; padding-top: var(--cm-safe-top); }
