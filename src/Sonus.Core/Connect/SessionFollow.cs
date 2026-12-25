@@ -156,11 +156,13 @@ public sealed class StoppedHere(StoppedHere.Report said, long rev)
     /// <summary>Play was pressed here: whatever the session has heard of this, the next one that plays means it.</summary>
     public void PlayAsked() => _paused = true;
 
-    /// <summary>The session as it is now, still at that song; <paramref name="play"/>: the number of its play (0: none).</summary>
-    public Step Follow(bool playing, long rev, long play)
+    /// <summary>The session as it is now, still at that song; <paramref name="play"/>: the number of its play (0: none).
+    /// <paramref name="asked"/>: the server has yet to answer a play that was pressed here before the song stopped, so that one
+    /// may be what plays, and nobody's new press.</summary>
+    public Step Follow(bool playing, long rev, long play, bool asked = false)
     {
-        if (!playing) { _paused = true; return Step.Nothing; }
-        if (_paused) return Step.TryAgain;
+        if (!playing) { if (!asked) _paused = true; return Step.Nothing; }
+        if (_paused && !asked) return Step.TryAgain;
         if (rev == _rev || (said == Report.Failed && play > 0)) return Step.Nothing;
         _rev = rev;
         // paused: it was said of a session that had changed meanwhile, and refused; failed: the server is at this song again

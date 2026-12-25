@@ -89,6 +89,9 @@ public sealed class World : HttpMessageHandler
     /// <summary>How long a request takes there and back, and a message over the connection one way (ms).</summary>
     public int HttpLag { get; set; } = 30;
     public int Lag { get; set; } = 20;
+    /// <summary>How much later the app hears of the answer to a command than of the sessions the server sends (ms): that goes over the thread
+    /// pool, the sessions straight to the window.</summary>
+    public int AckLag { get; set; }
     private bool _reachable = true;
 
     /// <summary>The connection is dead: what is sent over it, either way, is lost, and nobody has noticed until it breaks.</summary>
@@ -241,7 +244,8 @@ public sealed class World : HttpMessageHandler
             return reading;
         }
 
-        public void Arrive(byte[] text) { if (Dead) return; world.Traced("←", JsonNode.Parse(text)!.AsObject()); _arrived.Enqueue(text); Hand(); }
+        public void Arrive(byte[] text) { if (Dead) return; var m = JsonNode.Parse(text)!.AsObject(); world.Traced("←", m); if (world.AckLag > 0 && (string?)m["type"] == "ack") world.Clock.In(world.AckLag, () => Read(text)); else Read(text); }
+        private void Read(byte[] text) { _arrived.Enqueue(text); Hand(); }
 
         public void Break() => End(new WebSocketException("the connection broke"));
 
@@ -438,6 +442,7 @@ public sealed class Pc
     public Task Close()
     {
         Task goodbye = Task.CompletedTask;
+        Window.Closed = true;
         Do(m => { goodbye = Session?.LeaveAsync() ?? Task.CompletedTask; m.Dispose(); }, 0);
         return goodbye;
     }

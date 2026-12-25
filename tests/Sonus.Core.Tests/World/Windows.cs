@@ -64,9 +64,13 @@ namespace Microsoft.UI.Dispatching
         /// <summary>The window's thread is busy: nothing is done until it is free again.</summary>
         public bool Busy { get; set; }
 
+        /// <summary>The window is closed. What still waits in the app is cancelled then, and .NET goes on after a cancelled wait on
+        /// the thread pool: from there it comes back here, as in the app. It says nothing any more by then.</summary>
+        public bool Closed { get; set; }
+
         public bool TryEnqueue(Action what)
         {
-            world.Clock.CheckThread();
+            if (!Closed) world.Clock.CheckThread();
             _waiting.Enqueue(what);
             return true;
         }
