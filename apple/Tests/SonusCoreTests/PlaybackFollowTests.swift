@@ -284,14 +284,23 @@ extension SoundTests.DemoPlaybackTests {
     @Test func whatTheComputerStopsIsNotSaidToPlay() async throws {
         let (server, api) = try await demo(connect: true); defer { server.terminate() }
         let sound = AVQueuePlayer(), a = try await player("system_mac", api, sound: sound); defer { a.close() }
-        a.playerIsPaused = { sound.timeControlStatus == .paused }
+        let output = try #require(a.output as? AudioOutput)
+        a.isStoppedBySystem = { output.isStopped }
         try await until("连上") { a.connected }
         a.play(Array(a.songs.prefix(2)), from: .library, at: 0)
-        try await until("出声") { a.output.isAudible && a.soundedSource == a.output.source }
-        try await Task.sleep(for: .seconds(1))
-        sound.pause()
+        try await until("出声") { a.output.isAudible }
+        try await Task.sleep(for: .milliseconds(30)) // (the player's own word for that has arrived)
+        // At once: before anybody has looked, and with the answers to this device's reports still on their way.
+        sound.pause(); #expect(output.isStopped)
         try await until("说成暂停") { !a.playing && a.state?.playing == false && !a.output.wantsPlayback }
+        try await Task.sleep(for: .seconds(1)); #expect(!a.output.isAudible && !a.playing && a.state?.playing == false)
         a.toggle(); try await until("接着放") { a.output.isAudible && a.playing && a.state?.playing == true }
+        try await Task.sleep(for: .seconds(1))
+        // Somebody queues a song in that moment.
+        sound.pause(); a.enqueue(a.songs[5])
+        try await until("加了一首，还是暂停") { a.queueEntries.first?.manual == true && !a.playing && a.state?.playing == false }
+        try await Task.sleep(for: .seconds(1)); #expect(!a.output.isAudible && !a.playing && a.state?.playing == false)
+        a.toggle(); try await until("又接着放") { a.output.isAudible && a.playing && a.state?.playing == true }
 
         a.systemWillSleep(); #expect(!a.playing && !a.output.wantsPlayback)
         try await until("会话也暂停") { a.state?.playing == false }
@@ -304,6 +313,39 @@ extension SoundTests.DemoPlaybackTests {
         #expect(a.notices.shown.contains { $0.action == "重试" && $0.text.contains("耳机") })
         try await until("会话停下") { a.state?.playing == false && a.trouble?.told == true }
         a.toggle(); try await until("再试一次") { a.output.isAudible && a.trouble == nil && a.playing }
+    }
+
+    /// The start of a song, a seek, another song, the end and a pause of one's own are none of the system's: looked at all the time.
+    @Test func ordinaryPlaybackIsNotTakenForAStop() async throws {
+        @MainActor final class Seen { var looks = 0, stops: [String] = [], step = "" }
+        let (server, api) = try await demo(connect: true); defer { server.terminate() }
+        let a = try await player("ordinary_mac", api); defer { a.close() }
+        let output = try #require(a.output as? AudioOutput), seen = Seen()
+        a.isStoppedBySystem = { output.isStopped }
+        let watch = Task { @MainActor in
+            while !Task.isCancelled {
+                seen.looks += 1
+                if output.isStopped { seen.stops.append("\(seen.step), at \(output.position)") }
+                try? await Task.sleep(for: .milliseconds(3))
+            }
+        }
+        defer { watch.cancel() }
+        func step(_ name: String, _ condition: () -> Bool) async throws {
+            seen.step = name
+            try await until(name, of: a, condition)
+            try await Task.sleep(for: .milliseconds(700)) // (what this device says of itself is answered)
+        }
+        try await until("连上") { a.connected }
+        let songs = Array(a.songs.filter { $0.duration > 100 }.prefix(4))
+        a.play(songs, from: .library, at: 0); try await step("出声") { output.isAudible }
+        for place in [60.0, 20, 80] { a.seek(place); try await step("跳到 \(place) 秒") { output.isAudible && output.position > place && output.position < place + 10 } }
+        a.enqueue(a.songs[5]); a.next(); try await step("下一首") { output.isAudible && a.current?.id == a.songs[5].id }
+        a.next(); try await step("再下一首") { output.isAudible && a.current?.id == songs[1].id && a.streams.following?.id == songs[2].id }
+        a.seek(songs[1].duration - 2); try await step("自己接着放下一首") { output.isAudible && a.current?.id == songs[2].id }
+        a.toggle(); try await step("暂停") { !output.isAudible && a.state?.playing == false }
+        a.toggle(); try await step("继续") { output.isAudible && a.state?.playing == true }
+        a.pause(); a.resume(); try await step("暂停又继续") { output.isAudible && a.state?.playing == true }
+        #expect(seen.looks > 100 && seen.stops.isEmpty && a.presses.stops == 0 && a.playing, "\(seen.looks) looks, \(seen.stops)")
     }
 
     @Test func aPauseGivenElsewhereWhileItWentOnByItselfHolds() async throws {
