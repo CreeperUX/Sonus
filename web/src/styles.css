@@ -601,7 +601,7 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 
 /* ---------------------------------------------------------------- phone: a mini player and tabs in place of the bar */
 .cm-phone { display: none; }
-.cm-mini { position: relative; margin: 6px 8px; overflow: hidden; border-radius: var(--sonus-corner-panel); background: color-mix(in srgb, color-mix(in srgb, var(--cm-tint) 65%, #000) 70%, var(--cm-raise)); --cm-tint: var(--cm-dark-tint); touch-action: none; user-select: none; transition: --cm-tint var(--sonus-motion-tint), opacity var(--sonus-motion-enter) var(--sonus-curve-enter); }
+.cm-mini { position: relative; margin: 6px 8px; overflow: hidden; border-radius: var(--sonus-corner-panel); background: color-mix(in srgb, color-mix(in srgb, var(--cm-tint) 65%, #000) 70%, var(--cm-raise)); --cm-tint: var(--cm-dark-tint); touch-action: none; user-select: none; -webkit-touch-callout: none; transition: --cm-tint var(--sonus-motion-tint), opacity var(--sonus-motion-enter) var(--sonus-curve-enter); }
 .cm[data-player="open"] .cm-mini { opacity: 0; transition: --cm-tint var(--sonus-motion-tint), opacity var(--sonus-motion-exit) var(--sonus-curve-exit); }
 .cm-mini-row { display: flex; align-items: center; height: 60px; padding: 0 8px; }
 .cm[data-theme="light"] .cm-mini { background: color-mix(in srgb, var(--cm-tint) 18%, var(--cm-raise)); }
@@ -909,13 +909,17 @@ button.cm-bar-where { width: 100%; box-sizing: border-box; }
 @media (pointer: coarse) { .cm:not([data-density="compact"]) .cm-bar.ui-pb { padding-block: 0; } .cm:not([data-density="compact"]) .cm-bar .ui-pb-center { gap: 0; } }
 /* touch: there is no hover to show a button by. A card has its Play while its own songs are loaded, a tile and a row of the
    library the level bars; Play and More are there for the keyboard and a screen reader, seen once they have the focus. A long
-   press opens the menu (gestures.js). The same twice: the density that was chosen, and a finger without the compact one. */
-[data-density="touch"] .cm-view .ui-mcard[data-layout="tile"]:not([data-loaded]) .ui-mcard-play:not(:focus-visible), [data-density="touch"] .cm-lib .ui-mcard-play:not(:focus-visible), [data-density="touch"] :is(.cm-view, .cm-lib) .ui-mcard-more:not(:focus-visible), [data-density="touch"] .cm-quick-item .cm-play:not(:focus-visible) { opacity: 0; pointer-events: none; }
-[data-density="touch"] .cm-lib .ui-mcard-actions { position: absolute; inset-inline-end: 8px; pointer-events: none; }
-[data-density="touch"] .cm-quick-link { height: 56px; gap: 10px; padding-inline-end: 10px; -webkit-touch-callout: none; }
+   press opens the menu (gestures.js). The same twice: the density that was chosen, and a finger without the compact one.
+   With a mouse that density changes only sizes: resting on a card shows its buttons, as in the others. */
+@media (hover: none) {
+  [data-density="touch"] .cm-view .ui-mcard[data-layout="tile"]:not([data-loaded]) .ui-mcard-play:not(:focus-visible), [data-density="touch"] .cm-lib .ui-mcard-play:not(:focus-visible), [data-density="touch"] :is(.cm-view, .cm-lib) .ui-mcard-more:not(:focus-visible), [data-density="touch"] .cm-quick-item .cm-play:not(:focus-visible) { opacity: 0; pointer-events: none; }
+  [data-density="touch"] .cm-lib .ui-mcard-actions { position: absolute; inset-inline-end: 8px; pointer-events: none; }
+  [data-density="touch"] .cm-quick-link { padding-inline-end: 10px; }
+  [data-density="touch"] :is(.cm-quick-item[data-current], .cm-lib:not([data-rail]) .ui-mcard[data-loaded]) .cm-eq { display: flex; }
+}
+[data-density="touch"] .cm-quick-link { height: 56px; gap: 10px; -webkit-touch-callout: none; }
 [data-density="touch"] .cm-quick-art { width: 56px; box-shadow: none; }
 [data-density="touch"] .cm-quick-title { flex: 1; min-width: 0; }
-[data-density="touch"] :is(.cm-quick-item[data-current], .cm-lib:not([data-rail]) .ui-mcard[data-loaded]) .cm-eq { display: flex; }
 [data-density="touch"] .cm-lib .ui-mcard[data-loaded] .ui-mcard-title { color: var(--cx-accent-text); }
 @media (pointer: coarse) {
   .cm:not([data-density="compact"]) .cm-view .ui-mcard[data-layout="tile"]:not([data-loaded]) .ui-mcard-play:not(:focus-visible), .cm:not([data-density="compact"]) .cm-lib .ui-mcard-play:not(:focus-visible), .cm:not([data-density="compact"]) :is(.cm-view, .cm-lib) .ui-mcard-more:not(:focus-visible), .cm:not([data-density="compact"]) .cm-quick-item .cm-play:not(:focus-visible) { opacity: 0; pointer-events: none; }
@@ -1026,6 +1030,9 @@ button.cm-bar-where { width: 100%; box-sizing: border-box; }
   .cm-now-body { flex: none; } .cm-now-middle { flex: none; height: 180px; }
   .cm-player :is(.cm-now-head, .cm-now-cover) { touch-action: none; }
 }
+
+/* a message while it is open: under its head (8 + 44 + 8), off the seek bar and the buttons */
+body:has(.cm[data-player="open"]) .ui-toasts { inset-block: calc(60px + var(--cm-safe-top)) auto; }
 
 /* ---------------------------------------------------------------- what a phone opens over the page: sheets, dialogs, menus */
 @media (max-width: 599.98px) {

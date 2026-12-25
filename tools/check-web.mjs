@@ -1007,6 +1007,29 @@ for (const [engine, launch] of engines) {
       await until(async () => !(await sheet.count()) && await p.locator('.cm-view.cm-now .cm-now-stage').isVisible(), 'a page of its own in a wide window');
       await p.setViewportSize({ width: 390, height: 844 });
       await until(async () => await isOpen() && (await page()) === '#/playlist/library', 'and the sheet again');
+      const kept = why => until(() => p.evaluate(() => Math.abs(__app.ws.main.scrollTop - 900) < 2), `the page under it is where it was ${why}`);
+      await kept('after that');
+      await p.reload(); await p.waitForFunction(() => window.__ready === true, null, { timeout: 30000 });
+      assert(await isOpen() && (await page()) === '#/playlist/library', 'reloaded, it is over another page');
+      await kept('after a reload');
+      await close();
+    });
+    await check('over a phone\'s player: back closes the devices first, and the search key goes to the search under it, its words kept', async () => {
+      const { p, hash, close } = await phoneAt('#/search/a'), sheet = p.getByRole('dialog', { name: '正在播放' }), devices = p.locator('.cm-sheet');
+      const isOpen = () => p.evaluate(() => __app.sheet.isOpen);
+      await app(id => __app.playContext('album', id), album.id, p);
+      await p.locator('.cm-mini-open').waitFor(); await app(() => __app.adapter.pause(), undefined, p);
+      await p.locator('.cm-mini-open').tap(); await until(isOpen, 'open');
+      const button = sheet.getByRole('button', { name: '连接到设备' });
+      for (const [how, act] of [['back', () => p.goBack()], ['its button', () => devices.getByRole('button', { name: '关闭' }).tap()]]) {
+        await button.tap(); await until(() => devices.isVisible(), 'the devices');
+        await act();
+        await until(async () => !(await devices.isVisible()) && !(await p.evaluate(() => history.state.sheet)), `closed with ${how}`);
+        assert(await isOpen() && (await hash()) === '#/now' && await button.evaluate(e => e === document.activeElement), `after ${how} the player is closed, or the focus is elsewhere`);
+      }
+      await p.keyboard.press('Control+k');
+      await until(async () => !(await isOpen()) && (await hash()) === '#/search/a', 'the search page');
+      assert(await p.evaluate(() => { const e = document.activeElement; return !!e.closest('.cm-search-box') && e.value === 'a' && !__app.toSearch; }), 'the field has no focus, or lost its words');
       await close();
     });
     if (engine === 'webkit') skip('fingers on a phone\'s player', 'touches are sent through Chromium\'s debugger');
@@ -1042,6 +1065,10 @@ for (const [engine, launch] of engines) {
       await drag([100, 300], [150, 300]); await sleep(400);
       assert((await song()) === b, 'a little to the side changes the song');
       await app(id => __app.playContext('album', id), album.id, p); await until(async () => (await song()) === a, 'the first song');
+      for (let i = 0; i < 2; i++) { await touch('touchStart', 300, 300); for (const x of [250, 200, 150]) { await touch('touchMove', x, 300); await sleep(8); } await touch('touchEnd'); if (!i) await sleep(60); }
+      await until(async () => (await song()) === c, 'two quick swipes: two songs on');
+      await until(() => p.evaluate(() => !document.querySelector('.cm-now-strip').hasAttribute('data-swiping')), 'the swipe is over');
+      await app(id => __app.playContext('album', id), album.id, p); await until(async () => (await song()) === a, 'the first song');
       await drag([60, 300], [360, 300], false);
       const gave = await p.evaluate(() => new DOMMatrix(getComputedStyle(document.querySelector('.cm-now-strip')).transform).e); await touch('touchEnd'); await sleep(400);
       assert(gave > 10 && gave < 70 && (await song()) === a, `at the first song it gives ${gave} px`);
@@ -1053,7 +1080,10 @@ for (const [engine, launch] of engines) {
       await touch('touchStart', r.x + 150, r.y + 30); await sleep(700); await touch('touchEnd');
       await until(() => p.getByRole('menu').isVisible(), 'the menu');
       assert((await hash()) === '#/library', 'the long press opened the page as well');
-      await p.keyboard.press('Escape');
+      const first = await p.locator('.cm-lib-phone .cm-lib-list .ui-mcard').first().boundingBox(), tap = async () => { await touch('touchStart', first.x + 100, first.y + 25); await touch('touchEnd'); };
+      await tap(); await until(async () => !(await p.getByRole('menu').isVisible()), 'a tap beside the menu closes it'); await sleep(300);
+      assert((await hash()) === '#/library', 'the tap that closed the menu opened a page');
+      await tap(); await until(async () => (await hash()) !== '#/library', 'the next tap opens the row');
       await close();
       async function shut() { await p.goBack(); await until(async () => !(await isOpen()), 'closed'); await still(null); }
     });

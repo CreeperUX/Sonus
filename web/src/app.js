@@ -12,7 +12,7 @@ import { configuredServer } from './api/config.js';
 import { retryCover } from './api/mirror.js';
 import { mountDevice } from './views/device.js';
 import { mountPhone } from './shell/phone.js';
-import { devicesOnPhone } from './shell/devices.js';
+import { devicesOnPhone, closeDevices } from './shell/devices.js';
 import { mountLogin } from './views/login.js';
 import { assertAdapter } from './api/contract.js';
 import { h, ic, sampleUrl } from './dom.js';
@@ -25,7 +25,7 @@ import { VIEWS, TABS, tabOf, parseRoute } from './views/index.js';
 import { showProperties, mosaic } from './views/common.js';
 import { pageMenu, cardMenu, onRefMenu } from './views/menus.js';
 import { createAppMotion } from './motion.js';
-import { longPress } from './gestures.js';
+import { longPress, closingTaps } from './gestures.js';
 import { TINT, LAYOUT } from './values.js';
 
 // ---------------------------------------------------------------- preferences (layout widths are the person's, D78)
@@ -97,7 +97,7 @@ const ctx = {
       replace = true;
     }
     if (!replace) { location.hash = hash; return; }
-    history.replaceState({ ...history.state, under: undefined }, '', hash); // the same place in the history (this fires no hashchange)
+    history.replaceState({ ...history.state, under: undefined, sheet: undefined }, '', hash); // the same place in the history (this fires no hashchange)
     queueMicrotask(onRoute);
   },
   route: parseRoute(location.hash),
@@ -248,15 +248,18 @@ function loadLibrary(lib) {
 
 // ---------------------------------------------------------------- routing (hash routes; the browser keeps the history)
 // Each entry's state: { cm: its place among the app's own, tab: the phone's tab it belongs to, under: at #/now, the page
-// it was opened from }. On a phone Now playing is a sheet over that page, which stays as it is.
+// it was opened from; sheet: the entry of the open device list (shell/devices.js) }. On a phone Now playing is a sheet
+// over that page, which stays as it is.
 let histIdx = 0, histMax = 0, view = null, viewEl = null, leaving = null, swiped = false;
 const scrolls = new Map();
+/** Where the page under a phone's player was scrolled to: its own entry is the one before the player's. */
+const topUnder = () => scrolls.get(histIdx - 1) ?? 0;
 const isSheet = r => ctx.phone && r.name === 'now';
 const pageUnder = () => { const r = parseRoute(history.state?.under); return r.name === 'now' ? parseRoute('') : r; };
 window.addEventListener('popstate', e => { swiped = !!e.hasUAVisualTransition; }); // the browser has shown the page going already
 function onRoute() {
   const r = parseRoute(location.hash), was = ctx.route, from = histIdx, wasTab = ctx.tab, still = swiped;
-  swiped = false;
+  swiped = false; closeDevices();
   if (!isSheet(was)) scrolls.set(histIdx, ctx.ws.main.scrollTop);
   const st = history.state;
   if (st?.cm == null) {
@@ -265,7 +268,7 @@ function onRoute() {
   } else { histIdx = st.cm; ctx.tab = TABS[r.name] ? r.name : st.tab ?? tabOf(r); }
   ctx.route = r;
   if (isSheet(r)) {
-    if (pageUnder().hash !== ctx.page.hash) mountView(pageUnder()); // (come to through the history)
+    if (pageUnder().hash !== ctx.page.hash) mountView(pageUnder(), topUnder()); // (come to through the history)
     ctx.sheet.open({ quiet: still }); named(); ctx.emit('route', routed()); return;
   }
   const under = ctx.sheet?.isOpen || isSheet(was); // from the player: the page is changed under it as it goes
@@ -347,7 +350,7 @@ function trackScroll() {
   ctx.ws.main.addEventListener('scroll', () => {
     root.toggleAttribute('data-scrolled', ctx.ws.main.scrollTop > 24); // (a phone: the page has run under the status bar)
     if (pending) return;
-    pending = setTimeout(() => { pending = 0; store.set(SCROLL_KEY, { hash: location.hash, top: ctx.ws.main.scrollTop }); }, 150);
+    pending = setTimeout(() => { pending = 0; store.set(SCROLL_KEY, { hash: ctx.page.hash, top: ctx.ws.main.scrollTop }); }, 150);
   }, { passive: true });
 }
 
@@ -376,6 +379,7 @@ async function start() {
   ctx.S.i18n.add(prefs.locale, T.kit); // the kit's own words where the specification has others (rules W1, W3)
   // whether a press began while a menu was open: it closes the menu, and is nothing else (views/common.js)
   window.addEventListener('pointerdown', () => { ctx.pressedOverMenu = ctx.S.overlays.stack.some(l => l.kind !== 'toast' && l.kind !== 'tooltip'); }, true);
+  closingTaps(ctx.S.overlays);
   const t = ctx.t;
 
   const askSignOut = ctx.askSignOut = () => UI.confirm({ title: t.set.signOutTitle, message: t.set.signOutMessage, confirmLabel: t.set.signOut }, ctx.S); // (rule W6)
@@ -417,7 +421,7 @@ async function start() {
   /** Now playing is a page of its own, or on a phone the sheet over one. */
   function atNow() {
     if (!ctx.phone) ctx.sheet.close({ quiet: true });
-    mountView(ctx.phone ? pageUnder() : ctx.route);
+    if (ctx.phone) mountView(pageUnder(), topUnder()); else mountView(ctx.route);
     if (ctx.phone) ctx.sheet.open({ quiet: true });
     named();
   }
@@ -450,9 +454,11 @@ async function start() {
   // keys: Space plays or pauses, Ctrl + ← → change track, Ctrl + ↑ ↓ the volume, Ctrl + K searches, Alt + ← → navigate
   // a button that was reached with the keyboard has Space to itself (rule I1); one that was only clicked does not
   const BUTTON = 'button, [role="button"], summary, input';
-  let clicked = null;
-  document.addEventListener('pointerdown', e => { clicked = e.target.closest?.(BUTTON) ?? null; }, true);
-  document.addEventListener('keydown', e => { if (e.key === 'Tab') clicked = null; }, true);
+  // (nor does the one the focus was moved to because of a click: the player's first button)
+  let clicked = null, pointer = false;
+  document.addEventListener('pointerdown', e => { pointer = true; clicked = e.target.closest?.(BUTTON) ?? null; }, true);
+  document.addEventListener('keydown', e => { pointer = false; if (e.key === 'Tab') clicked = null; }, true);
+  document.addEventListener('focusin', e => { if (pointer) clicked = e.target.closest?.(BUTTON) ?? null; });
   document.body.addEventListener('keydown', e => { const b = e.key === ' ' && e.target.closest?.(BUTTON); if (b && b !== clicked) e.stopPropagation(); });
   const keys = ctx.keys = P.createShortcuts(ctx.S);
   const g = t.player;
@@ -461,7 +467,12 @@ async function start() {
   keys.register({ id: 'prev', keys: 'mod+arrowleft', label: '←', group: g, handler: () => ctx.run(adapter.previous()) });
   keys.register({ id: 'vol+', keys: 'mod+arrowup', label: '+', group: g, handler: () => ctx.run(adapter.setVolume(Math.min(1, ctx.player.volume + 0.05))) });
   keys.register({ id: 'vol-', keys: 'mod+arrowdown', label: '−', group: g, handler: () => ctx.run(adapter.setVolume(Math.max(0, ctx.player.volume - 0.05))) });
-  keys.register({ id: 'search', keys: ['mod+k', '/'], label: t.search, group: t.app, handler: e => { e.preventDefault(); if (ctx.phone && ctx.route.name !== 'search') { ctx.toSearch = true; ctx.go(TABS.search); } else ctx.emit('focus-search'); } }); // (a phone's field is on its page)
+  keys.register({ id: 'search', keys: ['mod+k', '/'], label: t.search, group: t.app, handler: e => { // (a phone's field is on its page)
+    e.preventDefault();
+    if (ctx.phone && ctx.page.name !== 'search') { ctx.toSearch = true; ctx.go(TABS.search); return; }
+    ctx.closeNow(); // (over that page)
+    ctx.emit('focus-search');
+  } });
   keys.register({ id: 'back', keys: 'alt+arrowleft', label: t.back, group: t.app, handler: () => ctx.back() });
   keys.register({ id: 'fwd', keys: 'alt+arrowright', label: t.forward, group: t.app, handler: () => ctx.forward() });
   keys.register({ id: 'like', keys: 'alt+shift+b', label: t.like, group: g, handler: () => { const c = ctx.currentTrack(); if (c) ctx.setLiked(c.id, !c.liked); } });
@@ -471,9 +482,9 @@ async function start() {
   ctx.tab = TABS[ctx.route.name] ? ctx.route.name : history.state?.tab ?? tabOf(ctx.route);
   history.replaceState({ ...history.state, cm: histIdx, tab: ctx.tab }, '');
   window.addEventListener('hashchange', onRoute);
-  const kept = store.get(SCROLL_KEY);
-  mountView(isSheet(ctx.route) ? pageUnder() : ctx.route, reloaded && kept?.hash === location.hash ? kept.top : 0, { enter: true });
-  if (isSheet(ctx.route)) { ctx.sheet.open({ quiet: true }); named(); }
+  const kept = store.get(SCROLL_KEY), page = isSheet(ctx.route) ? pageUnder() : ctx.route, top = reloaded && kept?.hash === page.hash ? kept.top : 0;
+  mountView(page, top, { enter: true });
+  if (isSheet(ctx.route)) { scrolls.set(histIdx - 1, top); ctx.sheet.open({ quiet: true }); named(); }
   trackScroll();
   ctx.emit('route', routed());
   ctx.ready = true;

@@ -128,15 +128,16 @@ export function mountPlayer(ctx, mini) {
       const ms = speed > 0 ? left / speed * 1000 : Infinity;
       return opens ? { ms: within(ms, 140, OPEN) } : { ms: within(ms, 100, CLOSE), curve: speed >= FLICK ? 'line' : 'in' };
     };
+    const left = () => !up && !isOpen; // closed another way under the finger: it is on its way out, and goes on
     return {
       dir: up ? -1 : 1,
-      start() { way = up ? miniTop() : el.clientHeight; share = 0; if (up) show(); else ticket++; put(); },
-      move(d) { share = within((up ? -d : d) / way, 0, 1); put(); },
+      start() { if (left()) return; way = up ? miniTop() : el.clientHeight; share = 0; if (up) show(); else ticket++; put(); },
+      move(d) { if (left()) return; share = within((up ? -d : d) / way, 0, 1); put(); },
       end(v) {
         const on = up ? -v : v;
-        settle(share > FAR && on > -FLICK || on > FLICK, on);
+        if (!left()) settle(share > FAR && on > -FLICK || on > FLICK, on);
       },
-      cancel: () => settle(false, 0),
+      cancel: () => { if (!left()) settle(false, 0); },
     };
     function settle(done, on) {
       const p = pace(way * (done ? 1 - share : share), done ? on : -on, up === done);
