@@ -866,7 +866,9 @@ public sealed class MusicService : IDisposable
     private bool? _pressed;
     private int _presses, _seeks; // how often play or pause was pressed, and a place: the last one counts
     private int _seeksTold;       // the last place pressed here that the server has
-    private (string? Key, double At, int Connection)? _sought; // that place, and the entry it was pressed in, until the server has answered on this connection
+    // that place, and the entry it was pressed in, until the server has answered on this connection; Held: the last session (its rev)
+    // in which somebody else had gone to a place meanwhile
+    private (string? Key, double At, int Connection, long Held)? _sought;
     private bool _pressIsSaid;    // the command is on its way, or waits for the connection
     private int _endSaidOn = -1;  // the connection on which the end of a song was reported last
 
@@ -1027,12 +1029,18 @@ public sealed class MusicService : IDisposable
     {
         string? key = (now ? _follow.Key : null) ?? s.Session.Current?.Key;
         string? next = now && _follow.IsBehind ? Engine.CurrentId : null; // (the engine has gone on to it, and the session is about to)
-        _sought = now && s.IsConnected ? (key, to, s.Connection) : null;
+        _sought = now && s.IsConnected ? (key, to, s.Connection, 0) : null;
         // (it may have waited: where it is by now)
         var reply = await s.SeekAsync(() => (long)((now && _follow.Key == key && !_follow.IsBehind ? PositionHere : to) * 1000), own: now,
             here: now ? () => true : ByItself(() => { if (seek == _seeks) SeekIn(to); }), isOver: IsOver);
         if (reply.Ok) SeekIsTold(seek);
-        if (seek == _seeks) _sought = null;
+        if (seek == _seeks)
+        {
+            long held = _sought?.Held ?? 0;
+            _sought = null;
+            // (somebody sought after this one, and the session that says so was here before the answer)
+            if (reply.Ok && held > reply.Rev && s.PlaysHere && s.Session.Current?.Key == key) FollowHere(s.Session, moved: true);
+        }
         // the session is at another song than the one it was pressed for, or that one has ended here since
         bool IsOver() => s.Session.Current is { } cur && (cur.Key != key ? next is null || cur.TrackId != next : now && next is null && _follow.IsBehind);
     }
@@ -1441,7 +1449,11 @@ public sealed class MusicService : IDisposable
         bool endSaid = _follow.IsBehind && _endSaidOn == Session.Connection;
         var step = _follow.Follow(cur, s.Play, fromStart: moved && s.PositionMs == 0);
         // (a place was pressed here in this song after what the session answers now: that one stands)
-        if (_sought is { } sought && sought.Key == cur.Key && sought.Connection == Session.Connection) (moved, want) = (false, step == FollowStep.Load ? sought.At : PositionHere);
+        if (_sought is { } sought && sought.Key == cur.Key && sought.Connection == Session.Connection)
+        {
+            if (moved) _sought = sought with { Held = s.Rev };
+            (moved, want) = (false, step == FollowStep.Load ? sought.At : PositionHere);
+        }
         else if (step is FollowStep.Load or FollowStep.Again) _seeksTold = _seeks; // (it was about the song before)
         if ((step == FollowStep.There || (endSaid && step != FollowStep.Wait)) && _pressed == true && !_pressIsSaid) _pressed = null; // (that the song before it ended said so)
         bool plays = _pressed ?? s.Playing;

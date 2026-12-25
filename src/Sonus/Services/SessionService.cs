@@ -278,20 +278,20 @@ public sealed class SessionService : IDisposable
     }
 
     private int _plays;     // how many went out
-    // how often the music had stopped here when the last one did, and the session's song; until the server answers. Untold: the session
-    // was not this device's, or at another song than this one. What this device says of itself when it reconnects does not end the
-    // play then: the next welcome can still play because of it
-    private (int Stops, string? Key, bool Untold)? _playOut;
+    // how often the music had stopped here when the last one did, and the session's song and which play of it that was; until the
+    // server answers. Untold: the session was not this device's, or at another song than this one. What this device says of itself
+    // when it reconnects does not end the play then: the next welcome can still play because of it
+    private (int Stops, string? Key, long Play, bool Untold)? _playOut;
     private int _songsOut;  // commands for another song that have no answer yet
 
     /// <summary>The play that was sent last has no answer yet, and the music has stopped here since (rule T9): when the session
     /// plays that song now, that may be why, and nobody has pressed anything since.</summary>
-    internal bool IsPlayOver => _playOut is { } play && play.Stops != _music.Stops && play.Key == Session.Current?.Key;
+    internal bool IsPlayOver => _playOut is { } play && play.Stops != _music.Stops && play.Key == Session.Current?.Key && play.Play == Session.Play;
 
     private async Task<SessionReply> CommandAsync(string action, object? fields, bool plays = false)
     {
         int mine = plays ? ++_plays : 0, connection = Connection;
-        if (plays) _playOut = (_music.Stops, Session.Current?.Key, !IsActiveHere || !_music.HasLoaded(Session.Current?.Key));
+        if (plays) _playOut = (_music.Stops, Session.Current?.Key, Session.Play, !IsActiveHere || !_music.HasLoaded(Session.Current?.Key));
         bool song = IsSong(action);
         if (song) _songsOut++;
         var reply = await _client.CommandAsync(action, fields);
@@ -457,7 +457,14 @@ public sealed class SessionService : IDisposable
     /// <summary>The server answers again (MusicService's requests): the session's connection is tried at once too.</summary>
     private void OnServerReachable() { if (!_disposed && _music.IsOnline && !IsConnected) _client.ReconnectNow(); }
 
-    private void SayNoAnswer() => _music.RaiseToast(new("服务器没有回应，稍后再试。", true));
+    private void SayNoAnswer()
+    {
+        if (_noAnswerSaidAt is { } at && _music.Time.GetElapsedTime(at) < TimeSpan.FromSeconds(1)) return; // (once for several)
+        _noAnswerSaidAt = _music.Time.GetTimestamp();
+        _music.RaiseToast(new("服务器没有回应，稍后再试。", true));
+    }
+    private long? _noAnswerSaidAt;
+
     public void SayOffline() => _music.RaiseToast(new("正在重新连接服务器，稍后再试。", true));
 
     /// <summary>Plays a context (rule 3), from the copy of <paramref name="startId"/> at <paramref name="startIndex"/>. The

@@ -316,13 +316,32 @@ public class PlayerAgainTests(ReferenceServer server) : WorldTests(server)
         Assert.True(hit > 40, $"{hit}");
     }
 
+    /// <summary>But a song the phone has begun anew since then plays, also when it is the same one: that is a play of its own.</summary>
+    [Theory, InlineData(500), InlineData(4000)] // (within the 10 s after which the server gives this device up)
+    public void ThePhoneBeginsTheSongAnewAfterItStoppedHere(double gap)
+    {
+        foreach (string what in new[] { "next, previous", "the same" })
+        {
+            var w = New(); var pc = w.Start();
+            pc.Play(List); w.Run(20_000); pc.Do(m => m.Pause(), 1000);
+            w.Drop(); w.Run(500); w.ToThePhone(); w.Phone("pause");
+            int sent = w.Sent.Count; pc.Do(m => m.Resume(), 200); w.Back();
+            for (int i = 0; i < 60_000 && !w.Sent.Skip(sent).Any(m => (string?)m["action"] == "transfer"); i++) w.Run(1);
+            w.Run(w.Lag); Assert.True(w.Playing && w.PlaysHere); w.Die(); w.Run(20); // (done, and the answer is lost)
+            w.Down = true; w.Broken = _ => Fault.Network; Stops(w, pc); w.Down = false; w.Broken = _ => null; w.Drop(); w.Run(200);
+            if (what == "the same") w.PhonePlays(List); else { w.Phone("next"); w.Phone("previous"); }
+            w.Run(gap); w.Back(); w.Run(Reconnected);
+            Is(w, pc, "one", PlayerState.Playing); Assert.True(w.PlaysHere, what); Near(w.Position, pc.Engine.Position);
+        }
+    }
+
     /// <summary>A song picked just before the music stopped here is over, too, and the person is told.</summary>
-    [Theory, InlineData("next", true), InlineData("album", true), InlineData("next", false), InlineData("album", false)]
+    [Theory, InlineData("next", true), InlineData("album", true), InlineData("next", false), InlineData("album", false), InlineData("next, album", true), InlineData("next, album", false)]
     public void ASongThatEndsWhenTheMusicStopsHereIsSaid(string what, bool noticed)
     {
         var w = New(); var pc = w.Start();
         pc.Play(List); w.Run(3000); if (noticed) w.Drop(); else w.Die(); w.Run(100);
-        pc.Do(m => Press(m, what), 300);
+        foreach (string one in what.Split(", ")) pc.Do(m => Press(m, one), 300);
         w.Down = true; w.Broken = _ => Fault.Network; Stops(w, pc);
         int told = pc.Engine.Told.Count;
         w.Down = false; w.Broken = _ => null; w.Back(); w.Run(Reconnected);
@@ -413,6 +432,28 @@ public class PlayerAgainTests(ReferenceServer server) : WorldTests(server)
         Assert.DoesNotContain(w.Sent.Skip(sent), m => (string?)m["action"] == "previous"); // (it waits)
         w.Run((12 * lag) + 3000);
         Is(w, pc, "one", PlayerState.Playing); Assert.InRange(w.Position, 50, 65); Near(w.Position, pc.Engine.Position, 1.5 + (lag / 1000.0)); Assert.Empty(pc.Toasts);
+    }
+
+    /// <summary>The phone goes to a place right after this device, and that session is here before the answer to the place pressed here is: the
+    /// phone's was the last, and it counts.</summary>
+    [Theory, InlineData("seek"), InlineData("previous"), InlineData("seek, pause"), InlineData("the same")]
+    public void ThePhoneSeeksRightAfterThisDevice(string what)
+    {
+        foreach (bool paused in new[] { false, true })
+            foreach (int lag in new[] { 5, 100, 300 })
+                foreach (int late in new[] { 0, 2, 8 }) // (a thread's turn, not a round trip)
+                {
+                    var w = New(); var pc = w.Start();
+                    pc.Play(List); w.Run(5000); if (paused) pc.Do(m => m.Pause(), 1000); w.Lag = lag; w.Run(4 * lag); w.AckLag = late;
+                    pc.Do(m => m.Seek(60), lag); Near(60, w.Position); w.Run(1); // (the server has it)
+                    if (what == "the same") w.PhonePlays(List); else foreach (string one in what.Split(", ")) w.Phone(one, one == "seek" ? new { positionMs = 30_000 } : null);
+                    w.Run((4 * lag) + 3000);
+                    string where = $"{paused}, {lag}, {late}: ";
+                    double place = what.StartsWith("seek", StringComparison.Ordinal) ? 30 : 0;
+                    Assert.True(w.Position >= place - 0.1 && w.Position < place + 6, $"{where}the server is at {w.Position:0.0}");
+                    Assert.True(Math.Abs(w.Position - pc.Music.Position) < 1.5 + (lag / 1000.0), $"{where}{pc.Music.Position:0.0} here, {w.Position:0.0} there");
+                    Assert.Equal(w.Playing, pc.Engine.State == EngineState.Playing);
+                }
     }
 
     /// <summary>And another song pressed after that place, still before the first answer, ends it, although the entry is the same until

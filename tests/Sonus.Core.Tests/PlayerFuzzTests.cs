@@ -235,7 +235,7 @@ public class PlayerFuzzTests(ReferenceServer server) : WorldTests(server)
         var r = new Random(seed);
         var w = New(Six, seconds: 400); var pc = w.Start();
         pc.Play(r.Next(2) == 0 ? ["s0"] : ["s0", "s1", "s2"]); w.Run(5000);
-        int lag = w.Lag = new[] { 5, 20, 100, 300, 700, 1800 }[r.Next(6)]; w.Run(3 * lag);
+        int lag = w.Lag = new[] { 5, 20, 100, 300, 700, 1800 }[r.Next(6)]; w.Run(3 * lag); w.AckLag = r.Next(3) * 2;
         void Do(string what, Action<MusicService> press)
         {
             double then = new[] { 0, 0.5, 1, 1.5, 1.9, 2.5, 6 }[r.Next(7)] * lag;
@@ -260,9 +260,12 @@ public class PlayerFuzzTests(ReferenceServer server) : WorldTests(server)
         string entry = pc.Session!.Session.Current!.Key;
         long pressed = w.Clock.Ms;
         Do("seek 100", m => m.Seek(100));
+        bool phone = r.Next(4) == 0;
+        if (phone) { story.Add($"{w.Clock.Ms / 1000.0:0.00} the phone: seek 30"); w.Phone("seek", new { positionMs = 30_000 }); }
         w.Run((8 * lag) + 5000);
         story.AddRange(w.Trace.TakeLast(25));
         if (Agree(w, pc) is { } wrong) return wrong;
+        if (phone) return Math.Abs(w.Position - pc.Music.Position) <= 2 ? null : $"at {pc.Music.Position:0.0}, the session at {w.Position:0.0}";
         double place = w.Position, later = (w.Clock.Ms - pressed) / 1000.0;
         if (w.Session["current"]!["key"]!.GetValue<string>() != entry) return place < 60 ? null : $"at {place:0.0} in another song";
         return place >= 99.9 && place <= 100 + later + 0.1 && (!w.Playing || place >= 100 + later - 1 - (5 * lag / 1000.0)) ? null : $"at {place:0.0}, {later:0.0} s after the place was pressed";
