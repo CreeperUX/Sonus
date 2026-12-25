@@ -25,7 +25,7 @@ import { VIEWS, TABS, tabOf, parseRoute } from './views/index.js';
 import { showProperties, mosaic } from './views/common.js';
 import { pageMenu, cardMenu, onRefMenu } from './views/menus.js';
 import { createAppMotion } from './motion.js';
-import { longPress } from './gestures.js';
+import { longPress, closingTaps } from './gestures.js';
 import { TINT, LAYOUT } from './values.js';
 
 // ---------------------------------------------------------------- preferences (layout widths are the person's, D78)
@@ -379,6 +379,7 @@ async function start() {
   ctx.S.i18n.add(prefs.locale, T.kit); // the kit's own words where the specification has others (rules W1, W3)
   // whether a press began while a menu was open: it closes the menu, and is nothing else (views/common.js)
   window.addEventListener('pointerdown', () => { ctx.pressedOverMenu = ctx.S.overlays.stack.some(l => l.kind !== 'toast' && l.kind !== 'tooltip'); }, true);
+  closingTaps(ctx.S.overlays);
   const t = ctx.t;
 
   const askSignOut = ctx.askSignOut = () => UI.confirm({ title: t.set.signOutTitle, message: t.set.signOutMessage, confirmLabel: t.set.signOut }, ctx.S); // (rule W6)

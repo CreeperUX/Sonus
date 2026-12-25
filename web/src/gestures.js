@@ -28,6 +28,23 @@ export function longPress(selector) {
   document.addEventListener('click', e => { if (opened && e.target.closest?.(selector)) { e.preventDefault(); e.stopPropagation(); } opened = 0; }, true);
 }
 
+/** A finger that presses beside an open menu closes it, and does nothing else: what is under it is not pressed. */
+export function closingTaps(overlays) {
+  const menus = () => overlays.stack.map(l => l.element).filter(el => el.matches('.ui-menu, .ui-popover')); // (not the list of a field)
+  let beside = false;
+  window.addEventListener('pointerdown', e => {
+    const open = e.pointerType === 'touch' ? menus() : [];
+    beside = open.length > 0 && !open.some(el => el.contains(e.target));
+  }, true);
+  window.addEventListener('click', e => {
+    const over = beside && e.detail > 0; beside = false;
+    // the kit has closed it when the finger came down, except over what it belongs to: a button closes its own
+    if (!over || menus().length && e.target.closest('[aria-haspopup]')) return;
+    e.preventDefault(); e.stopPropagation();
+    if (menus().length) overlays.handleBack();
+  }, true);
+}
+
 /** The focus goes to `el` because of a finger: the ring stays away until a key is pressed. */
 export function focusByFinger(el) {
   if (!el) return;
