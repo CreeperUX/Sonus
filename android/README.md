@@ -94,7 +94,7 @@ $env:JAVA_HOME = "$env:LOCALAPPDATA\Programs\jdk\jdk-21.0.13.1+2"; $env:ANDROID_
 
 ## 构建
 
-从 0.6.1 开始对外发布 `release`，应用名称 **Sonus**，包名 `com.creeperux.sonus`。CI 只构建和检查未签名 APK，发布者在 Mac 上使用独立的长期密钥签名。正式标签为 `android-vX.Y.Z`，附件为 `Sonus-Android-X.Y.Z.apk`，不勾选预发布。旧测试包不能原地更新为正式包，需单独安装并重新登录。服务器数据不受影响。
+从 0.6.1 开始对外发布 `release`，应用名称 **Sonus**，包名 `com.creeperux.sonus`。CI 只构建和检查未签名 APK，发布者在自己的电脑上用独立的长期密钥签名。**0.7.0 换了签名密钥**，装了 0.6.1 的手机要先卸载再安装；此后的版本都用新密钥，可以直接更新。正式标签为 `android-vX.Y.Z`，附件为 `Sonus-Android-X.Y.Z.apk`，不勾选预发布。旧测试包不能原地更新为正式包，需单独安装并重新登录。服务器数据不受影响。
 
 下列 `preview` 流程只用于维护历史测试渠道，**不用于正式发布**。在原测试版签名电脑上先配置 JDK、Android SDK 和 Node.js，再在仓库根目录执行：
 
@@ -126,7 +126,16 @@ node android/tools/prepare-preview.mjs
 .\gradlew.bat :app:assembleRelease
 ```
 
-正式构建经过 R8 压缩，输出 `app/build/outputs/apk/release/app-release-unsigned.apk`。正式密钥不放入 Gradle、仓库或 CI。签名后用 `apksigner verify --verbose --print-certs` 确认签名有效且与首次发布证书一致；用 `aapt dump badging` 核对包名、版本、应用名及非调试状态。
+正式构建经过 R8 压缩，输出 `app/build/outputs/apk/release/app-release-unsigned.apk`。正式密钥不放入 Gradle、仓库或 CI，密码从文件读，不写在命令里：
+
+```powershell
+apksigner sign --ks <密钥.p12> --ks-pass file:<密码文件> --v4-signing-enabled false --out Sonus-Android-X.Y.Z.apk app-release-unsigned.apk
+apksigner verify --verbose --print-certs Sonus-Android-X.Y.Z.apk
+```
+
+签名后核对证书的 SHA-256，从 0.7.0 起必须是下面这个，否则装了旧版的手机无法更新；再用 `aapt dump badging` 核对包名、版本、应用名及非调试状态。
+
+`a2214d063e0c264233c6f6569d8aa3b9e7fa7161ff9bbd9a60b17401ae5bed74`
 
 ## 运行（模拟器 + 演示服务器）
 
@@ -182,7 +191,7 @@ node tools\demo-server\demo-server.mjs 4633
   - 封面尺寸档位；
   - 登录页的明文 HTTP 提醒；
   - 拖动换位置、菜单、提示条、退出登录先问；
-  - `SessionPlaybackTest`、`OwnPlaybackTest`、`LostConnectionTest`：真的 ExoPlayer 连着演示服务器放歌，声音按节奏送给一个不出声的输出（`PlayerDesk`），两边的时钟都快 32 倍（环境变量 `SONUS_TEST_SPEED` 改倍数，CI 用 16）。测算不算播放一次、掉线前后、连接断了却没人知道、等数据和来电、拔耳机、后台久停、按下播放或暂停时路上还有别的会话、服务器没了再试、放不了的歌、没读到的新歌、旧服务器；还有一项随机按键的（环境变量 `SONUS_TEST_SEEDS`、`SONUS_TEST_SEED`：跑几个、从第几个开始）。没有 node 时跳过；
+  - `SessionPlaybackTest`、`OwnPlaybackTest`、`LostConnectionTest`：真的 ExoPlayer 连着演示服务器放歌，声音按节奏送给一个不出声的输出（`PlayerDesk`），两边的时钟都快 16 倍（环境变量 `SONUS_TEST_SPEED` 改倍数；再快，电脑一停顿就会差出几秒）。测算不算播放一次、掉线前后、连接断了却没人知道、等数据和来电、拔耳机、后台久停、按下播放或暂停时路上还有别的会话、服务器没了再试、放不了的歌、没读到的新歌、旧服务器；还有一项随机按键的（环境变量 `SONUS_TEST_SEEDS`、`SONUS_TEST_SEED`：跑几个、从第几个开始）。没有 node 时跳过；
   - `MusicSessionTest`：另一台设备同时在改歌单时的增、删、移动和撤销，被服务器拒绝的喜欢。
 
 **设备上**：端到端测试 `app/src/androidTest/.../DeviceTest.kt`。

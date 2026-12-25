@@ -324,9 +324,9 @@ class SessionLink(
     ) = give(Given(action, own, refused, done) { fields })
 
     /** A place in the song that is on. [place]: in ms, asked for when it goes out; [own]: it is gone to here, and the server does
-     *  not know; [over]: it does, or it does not matter any more. */
-    fun seek(place: () -> Long, own: (() -> Unit)?, over: () -> Unit) =
-        give(Given("seek", own, over, { over() }) { buildJsonObject { put("positionMs", place()) } })
+     *  not know; [over]: it does, since that rev of the session, or (null) it does not matter any more. */
+    fun seek(place: () -> Long, own: (() -> Unit)?, over: (Long?) -> Unit) =
+        give(Given("seek", own, { over(null) }, over) { buildJsonObject { put("positionMs", place()) } })
 
     /** Such a place waits for the answer to a command for a song: what the session says of the place until then is of before. */
     val placeWaits: Boolean get() = places.isNotEmpty()

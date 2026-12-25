@@ -63,6 +63,37 @@ for (const off of [-5000, -1000, 5000]) scene(`done, and only the answer was los
   assert.equal(w.server.current.trackId, 'two'); assert.equal(c.api.player().state, 'playing');
 });
 
+for (const lag of [0, 100, 600]) for (const loads of [false, true]) for (const first of ['previous', 'album']) for (const last of ['previous', 'album']) {
+  scene(`${first}, a place, ${last} at once: the song begins at its start (${lag} ms each way${loads ? ', it still loads' : ''})`, { songs: LIST }, async w => {
+    const c = await w.client(), ask = what => (what === 'album' ? c.play(LIST) : c.do('previous')).catch(() => {}); w.step = 50;
+    await c.play(LIST); await w.run(5000);
+    w.lag = lag; w.hold = loads;
+    ask(first); await w.run(400); c.do('seek', 80).catch(() => {}); if (loads) c.element.dispatchEvent(new Event('waiting')); ask(last);
+    await w.run(2 * lag + 300);
+    w.hold = false; if (loads) { if (!c.element.readyState) c.element.arrive(); c.element.dispatchEvent(new Event('playing')); }
+    await w.run(10_000);
+    assert.ok(c.element.currentTime < 13, `it is at ${c.element.currentTime}`);
+    near(w.server.positionAt() / 1000, c.element.currentTime);
+    assert.equal(c.api.player().state, 'playing');
+  });
+}
+
+for (const lag of [0, 100, 600, 2000]) for (const wait of [0, 400]) for (const last of ['previous', 'album', 'nothing']) {
+  scene(`it still loads, a place, ${last} ${wait} ms later: from ${last === 'nothing' ? 'that place' : 'its start'} (${lag} ms each way)`, { songs: LIST }, async w => {
+    const c = await w.client(); w.step = 50;
+    await c.play(['three']); await w.run(3000);
+    w.lag = lag; w.hold = true; c.play(LIST).catch(() => {}); await w.run(2 * lag + 300);
+    c.do('seek', 80).catch(() => {}); if (wait) await w.run(wait);
+    if (last === 'album') c.play(LIST).catch(() => {}); else if (last === 'previous') c.do('previous').catch(() => {});
+    await w.run(2 * lag + 300);
+    w.hold = false; if (!c.element.readyState) c.element.arrive();
+    await w.run(10_000);
+    const from = last === 'nothing' ? 80 : 0;
+    assert.ok(c.element.currentTime >= from + 9 && c.element.currentTime < from + 11 + lag / 500, `it is at ${c.element.currentTime}`);
+    assert.ok(Math.abs(w.server.positionAt() / 1000 - c.element.currentTime) <= 1 + lag / 1000, `the server is at ${w.server.positionAt()}`);
+  });
+}
+
 scene('paused here during a loss it stays paused; paused on the phone during a loss it is paused here', { songs: LIST }, async w => {
   const c = await w.client(), phone = w.phone();
   await c.play(LIST); await w.run(10_000);

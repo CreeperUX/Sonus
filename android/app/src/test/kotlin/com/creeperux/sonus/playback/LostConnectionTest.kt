@@ -1032,6 +1032,88 @@ class LostConnectionTest {
     }
 
     @Test
+    fun aSongBeginsAgainThoughTheAppSawNothingOfThePlaceBeforeThat() {
+        // (it sounds just before the place is asked for, or still loads)
+        for (loads in listOf(400, 1_600)) for (first in listOf("previous", "the same album")) for (last in listOf("previous", "the same album")) desk { d ->
+            val how = "$first, a place, $last, loads for $loads ms"
+            fun ask(what: String) = if (what == "previous") d.playback.previous() else d.playAlbum()
+            playing(d)
+            d.slow("stream", loads / PlayerDesk.SPEED.toInt())
+            ask(first)
+            d.run(0.5)
+            d.playback.seek(80.0)
+            ask(last)
+            d.run(0.01) // (they go out)
+            Thread.sleep(30) // the app is busy for a moment: both answers are there when it looks, and the session is at 0 as before
+            d.run(10)
+            assertWithMessage("$how: ${d.describe()}").that(d.position).isLessThan(13.0)
+            agree(d, plays = true)
+            assertWithMessage(how).that(d.said()).isEmpty()
+        }
+    }
+
+    @Test
+    fun aPlaceThatIsKnownIsNotGoneToAgain() {
+        for (far in listOf(0.4, 1.0, 2.0)) for (later in listOf(1.0, 60.0)) desk { d ->
+            val how = "$far s away, paused $later s after the place"
+            playing(d)
+            d.farAway(far)
+            d.run(5)
+            d.playback.seek(80.0)
+            val jumps = d.jumps()
+            d.run(later)
+            d.playback.pause()
+            d.run(1)
+            d.playback.resume()
+            d.run(20)
+            assertWithMessage("$how: ${d.describe()}").that(jumps).isEmpty()
+            agree(d, plays = true, far)
+            assertWithMessage(how).that(d.said()).isEmpty()
+        }
+    }
+
+    @Test
+    fun aPauseThatIsHeardOfLateDoesNotTakeTheMusicBack() = desk { d ->
+        playing(d)
+        d.farAway(2.0)
+        d.run(5)
+        d.playback.seek(80.0)
+        val jumps = d.jumps()
+        d.run(1)
+        d.playback.pause()
+        d.run(1)
+        d.playback.resume()
+        d.run(2.8)
+        Thread.sleep(60) // the app is busy as the session of the pause comes, and that what was said of it came too late
+        d.run(20)
+        assertWithMessage(d.describe()).that(jumps).isEmpty()
+        agree(d, plays = true, 2.0)
+        assertThat(d.said()).isEmpty()
+    }
+
+    @Test
+    fun theStartOfTheSongIsGoneToOnceThoughThePlaceIsAnsweredLate() = desk { d ->
+        playing(d)
+        d.playAlbum()
+        d.run(0.5)
+        d.playback.pause()
+        d.run(3)
+        d.farAway(0.3)
+        d.slow("stream", 300 / PlayerDesk.SPEED.toInt())
+        d.lateAnswer("seek", 0.4) // (it sounds at the place by then, and what is said of that has not come back)
+        val jumps = d.jumps()
+        d.playback.seek(80.0)
+        d.playAlbum()
+        d.run(0.01) // (they go out)
+        Thread.sleep(50) // the app is busy for a moment: it sees the session only as it is after both
+        d.run(20)
+        assertWithMessage(d.describe()).that(jumps.size).isAtMost(2) // (to the place, and to the start)
+        assertWithMessage(d.describe()).that(d.position).isLessThan(25.0)
+        agree(d, plays = true)
+        assertThat(d.said()).isEmpty()
+    }
+
+    @Test
     fun aSongAskedForAfterAPlaceBeginsAtItsStart() {
         for (first in listOf("previous", "the same album", "")) for (last in listOf("next", "album", "the same album")) for (far in listOf(0.05, 0.4, 1.9)) desk { d ->
             val how = "$first, a place, $last, $far s away"

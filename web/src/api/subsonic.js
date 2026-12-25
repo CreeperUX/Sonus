@@ -1160,7 +1160,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   let followed = null; // how the session played when it was last followed
   /** The session changed: its queue is shown; this browser's audio follows it while this is the active device, and is
    *  silent otherwise (the device playback leaves stops at once, rule 4). */
-  function applySession(force = false, { follow: following = true } = {}) {
+  function applySession(force = false, { follow: following = true, sought = false } = {}) {
     const st = sess.state, s = st.session, q = st.queue;
     if (!st.queueReady) return; // the queue message comes first: wait for it when the session names a newer one
     if (!force && s.rev === appliedRev && q.queueRev === appliedQueueRev) return;
@@ -1180,7 +1180,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       for (const id of soon) if (!T.has(id)) meet(id).then(known => { if (known) { emit({ type: 'queue', queue: queueEntries() }); pushPlayer(); } }, () => {}); // (added since the library was read)
     }
     if (wish !== null && engKey !== null) pushPlayer(); // (as it is, until the session has heard of it)
-    else if (!here()) showElsewhere(s); else if (following) followHere(s, before); else pushPlayer();
+    else if (!here()) showElsewhere(s); else if (following) followHere(s, before, sought); else pushPlayer();
     tellHeard();
   }
   /** The connection is there, or there again. What ended here meanwhile is said first. When nobody played, paused or sought in
@@ -1242,7 +1242,8 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   function owe(asked) { owed++; asked.finally(() => { owed--; settle(); }); }
   function settle() {
     if (wish === null || telling || owed || !sess?.connected) return;
-    wish = null; moved = false; applySession(true);
+    const sought = moved; // (the answer to the place, and to what was asked for after it, may have come together)
+    wish = null; moved = false; applySession(true, { sought });
     if (here()) sayPositionAt = Date.now() + 500;
   }
   function silence() {
@@ -1266,15 +1267,17 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   }
   /** The active device's audio made to match the session: the current entry loaded, the position (when more than 1.5 s
    *  off), playing or paused, the next song preloaded. */
-  function followHere(s, before = null) {
+  function followHere(s, before = null, sought = false) {
     if (trouble && (!s.playing || s.play > trouble.play)) trouble.told = true; // (a higher number: the same song begins once more)
     else if (trouble?.gone && !trouble.told && s.rev !== trouble.rev) { trouble.rev = s.rev; say('paused'); } // it was said of a session that had changed meanwhile
     const answered = saidMs.indexOf(s.positionMs);
     if (answered >= 0) { ownPlace = { at: s.at, positionMs: s.positionMs }; saidMs.splice(0, answered + 1); }
     const plan = follow(s, sess.state.deviceId, engineNow(), sess.state.positionAt(sess.state.serverNow()));
-    // While it is loading, the session's clock goes ahead of it: only a place that somebody went to is gone to.
-    if (player.state === 'loading' && !plan.load && !plan.stop && before?.playing && s.playing && before.play === s.play && before.current?.key === s.current.key
-      && Math.abs(s.positionMs - before.positionMs - (s.at - before.at)) > 1500) plan.seek = sessPosition() * 1000;
+    // While it is loading, the session's clock goes ahead of it: only a place that somebody went to is gone to, and the start of the
+    // song when it begins again (unless it is there: what the clock is ahead by would be missing). `sought`: a place was gone to here
+    // already, and the session has heard of it.
+    if (player.state === 'loading' && !plan.load && !plan.stop && before?.playing && s.playing && before.current?.key === s.current.key
+      && Math.abs(s.positionMs - (before.play === s.play && !sought ? before.positionMs + s.at - before.at : currentPos() * 1000)) > 1500) plan.seek = sessPosition() * 1000;
     if (ownPlace?.at === s.at && ownPlace.positionMs === s.positionMs) delete plan.seek; // (both: a seek may come in the same millisecond)
     if (plan.stop) { silence(); Object.assign(player, { trackId: null, state: 'stopped', position: 0, error: null }); pushPlayer(); return; }
     if (plan.load) {
