@@ -78,7 +78,7 @@ const PAGES = ['#/library/playlists', '#/library/albums', '#/library/artists', '
 // the demo's al0, pl1, ar5, 夜 and Jazz; another server's own
 const ROUTES = cat ? ['#/', `#/album/${cat.browse.id}`, `#/playlist/${cat.ownPlaylist.id}`, '#/playlist/liked', '#/playlist/library', `#/artist/${cat.artist.id}`, '#/search/', `#/search/${e(cat.search.term)}`, ...(cat.genre ? [`#/genre/${e(cat.genre)}`] : []), '#/shelf/recent', '#/lyrics', '#/settings', ...PAGES]
   : ['#/', '#/album/al0', '#/playlist/pl1', '#/playlist/liked', '#/playlist/library', '#/artist/ar5', '#/search/', '#/search/%E5%A4%9C', '#/genre/Jazz', '#/shelf/recent', '#/lyrics', '#/settings', ...PAGES];
-const engines = [['chromium', () => chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required', '--mute-audio'] })], ['webkit', () => webkit.launch()], ['edge', () => chromium.launch({ channel: 'msedge', args: ['--autoplay-policy=no-user-gesture-required'] })]]
+const engines = [['chromium', () => chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required', '--mute-audio'] })], ['webkit', () => webkit.launch()], ['edge', () => chromium.launch({ channel: 'msedge', args: ['--autoplay-policy=no-user-gesture-required', '--mute-audio'] })]]
   .filter(([n]) => (only ? n === only : n !== 'edge'));
 const settle = page => page.waitForFunction(() => document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getTiming().iterations === Infinity), null, { timeout: 4000 }).catch(() => {});
 let failed = 0, skipped = 0;
@@ -293,10 +293,14 @@ for (const [engine, launch] of engines) {
         await until(async () => /正在「.+」上播放/.test(await p2.locator('.cm-bar-where').textContent()) && p2.locator('.cm-bar-where').isVisible(), 'its strip says where it plays');
         assert(await page.locator('.cm-bar-where').isHidden(), 'the playing browser shows a strip about itself');
         await snap(p2, 'connect-elsewhere');
-        // at phone width: the mini player's third line, and Now playing with the device picker
+        // at phone width: the strip under the mini player's song (it opens the devices), and Now playing with the device picker
         await p2.setViewportSize({ width: 390, height: 844 });
         await until(async () => /正在「.+」上播放/.test(await p2.locator('.cm-mini-where').textContent()) && p2.locator('.cm-mini-where').isVisible(), 'the mini player says where it plays');
         await snap(p2, 'connect-phone-mini');
+        await p2.locator('.cm-mini-where').click();
+        await until(async () => (await p2.locator('.ui-sheet .cm-dev-now').count()) === 1 && (await p2.locator('.ui-sheet .cm-dev-list .ui-device').count()) > 0, 'its strip opens the devices');
+        await p2.keyboard.press('Escape');
+        await until(() => p2.locator('.ui-sheet').isHidden(), 'Escape closes them');
         await app(() => { location.hash = '#/now'; }, undefined, p2);
         await until(() => p2.locator('.cm-now .cm-now-devices .ui-device-button').isVisible(), 'Now playing has the device picker');
         await until(() => p2.locator('.cm-now-where').isVisible(), 'and says where it plays');
@@ -878,12 +882,13 @@ for (const [engine, launch] of engines) {
       await app(al => __app.playContext('album', al), album.id, pp);
       await until(async () => !(await audio(pp)).paused, 'playing', 8000);
       const first = await app(() => __app.player.trackId, undefined, pp);
-      assert((await pp.locator('.cm-mini-title').textContent()) === (await app(() => __app.currentTrack().title, undefined, pp)), 'the mini player names the song');
+      assert((await pp.locator('.cm-mini-title').first().textContent()) === (await app(() => __app.currentTrack().title, undefined, pp)), 'the mini player names the song');
       await pp.locator('.cm-mini-play').click();
       await until(async () => (await audio(pp)).paused, 'paused from the mini player');
       await pp.locator('.cm-mini-open').click();
-      await pp.locator('.cm-now-stage').waitFor();
-      assert(!(await pp.locator('.cm-mini').isVisible()), 'no mini player under Now playing');
+      const sheet = pp.getByRole('dialog', { name: '正在播放' });
+      await sheet.waitFor();
+      assert(await app(() => __app.ws.root.inert && __app.page.name === 'home' && location.hash === '#/now', undefined, pp), 'Home is still there, and out of reach');
       assert((await pp.locator('.cm-now-title').textContent()) === (await app(() => __app.currentTrack().title, undefined, pp)), 'Now playing names the song');
       await pp.locator('.cm-now-play').click();
       await until(async () => !(await audio(pp)).paused, 'playing from Now playing');
@@ -897,16 +902,174 @@ for (const [engine, launch] of engines) {
       await pp.locator('.cm-now-like').click();
       await until(() => app(() => __app.currentTrack().liked === false, undefined, pp), 'unliked');
       await snap(pp, 'phone-now-playing');
-      await pp.getByRole('button', { name: '播放队列' }).click();
-      await until(() => pp.locator('.cm-panel-queue .ui-tr').count(), 'the queue opens');
+      // the lyrics and the queue come in the cover's place, the devices from below
+      await sheet.getByRole('button', { name: '歌词', exact: true }).click();
+      assert(await pp.locator('.cm-now-lyrics').isVisible() && !(await pp.locator('.cm-now-cover').isVisible()), 'the lyrics in the cover\'s place');
+      await sheet.getByRole('button', { name: '播放队列', exact: true }).click();
+      await until(() => sheet.locator('.cm-now-queue .ui-tr').count(), 'the queue opens');
       await snap(pp, 'phone-queue');
-      await pp.keyboard.press('Escape');
+      const queued = () => app(() => __app.queue.map(q => q.trackId), undefined, pp), before = await queued();
+      await sheet.locator('.cm-unqueue').first().click();
+      await until(async () => (await queued()).length === before.length - 1 && (await queued())[0] === before[1], 'a song is taken out');
+      await sheet.getByRole('button', { name: /^清除 · 接下来：/ }).click();
+      await until(async () => !(await queued()).length, 'the rest is cleared');
+      await sheet.getByRole('button', { name: '播放队列', exact: true }).click();
+      assert(await pp.locator('.cm-now-cover').isVisible(), 'pressed again, the cover is back');
+      if (await sheet.locator('.cm-now-devices .ui-device-button').count()) {
+        await sheet.locator('.cm-now-devices .ui-device-button').click();
+        await until(() => pp.locator('.ui-sheet[data-side="bottom"] .cm-dev-now').isVisible(), 'the devices');
+        await settle(pp); const v = await axe(pp); assert(!v.length, `the devices: ${v.join(' | ')}`);
+        await pp.keyboard.press('Escape');
+        await until(() => pp.locator('.ui-sheet').isHidden(), 'Escape closes the devices');
+        assert(await app(() => __app.sheet.isOpen, undefined, pp), 'and not the player with them');
+      }
+      await sheet.getByRole('button', { name: '收起' }).click();
+      await until(async () => !(await sheet.count()) && (await pp.evaluate(() => location.hash)) === '#/', 'the player closes');
       await pp.locator('.cm-tabs').getByRole('link', { name: '音乐库' }).click();
       await until(async () => (await pp.evaluate(() => location.hash)).startsWith('#/library') && (await pp.locator('.cm-tab[aria-current]').textContent()) === '音乐库', 'the Library tab');
       await pp.locator('.cm-tabs').getByRole('link', { name: '搜索' }).click();
       await until(async () => (await pp.evaluate(() => location.hash)) === '#/search/', 'the Search tab');
       await app(() => __app.adapter.pause(), undefined, pp);
       await pp.close();
+    });
+
+    /** A phone of its own: a finger, and a device of its own. */
+    const phoneAt = async hash => {
+      const state = await context.storageState();
+      for (const o of state.origins) o.localStorage = o.localStorage.filter(x => x.name !== 'sonus.connect.device');
+      const cx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, storageState: state }), p = await cx.newPage();
+      watch(p);
+      await p.goto(`${site}/?theme=dark${hash}`);
+      await p.waitForFunction(() => window.__ready === true, null, { timeout: 30000 });
+      return { p, hash: () => p.evaluate(() => location.hash), close: () => cx.close() };
+    };
+    await check('a phone has no top bar: the settings at the top of Home, an arrow on every page of a tab, the search and the library on their pages (N8)', async () => {
+      const { p, hash, close } = await phoneAt(`#/album/${album.id}`), back = p.locator('.cm-back').getByRole('button', { name: '后退' });
+      assert(!(await p.locator('.ui-ws-top').isVisible()), 'there is a top bar');
+      await back.tap(); // opened at this page: to the tab's first page
+      await until(async () => (await hash()) === '#/library' && !(await back.isVisible()), 'the arrow leads to the library, which has none');
+      await p.locator('.cm-tabs').getByRole('link', { name: '首页' }).tap();
+      const box = await p.locator('.cm-home-head').getByRole('link', { name: '设置' }).boundingBox();
+      assert(box.width >= 44 && box.height >= 44, `the settings' target is ${box.width} × ${box.height}`);
+      await p.locator('.cm-home-head').getByRole('link', { name: '设置' }).tap();
+      await until(async () => (await hash()) === '#/settings' && back.isVisible(), 'the settings, with an arrow');
+      await back.tap();
+      await until(async () => (await hash()) === '#/', 'back');
+      await p.locator('.cm-tabs').getByRole('link', { name: '搜索' }).tap();
+      await until(() => p.locator('.cm-genres > *').count(), 'the genres');
+      assert(await p.evaluate(() => getComputedStyle(document.querySelector('.cm-genres')).gridTemplateColumns.split(' ').length) === 2, 'the genres are not in two columns');
+      await p.locator('.cm-search-box input').fill(cat?.search.term ?? '夜');
+      await until(async () => (await hash()).startsWith('#/search/%') && p.locator('.cm-best-card').isVisible(), 'the results under the field');
+      await p.locator('.cm-tabs').getByRole('link', { name: '音乐库' }).tap();
+      const rows = p.locator('.cm-lib-phone .cm-lib-list .ui-mcard[data-layout="row"]');
+      await until(() => rows.count(), 'the library is a list of rows');
+      const { height } = await rows.first().boundingBox();
+      assert(height === 60, `a row is ${height} high`);
+      const names = await rows.locator('.ui-mcard-title').allTextContents();
+      assert(['全部歌曲', '我喜欢的音乐'].every(n => names.slice(0, 2).includes(n)), `first are ${names.slice(0, 2)}`);
+      await p.locator('.cm-lib-phone .cm-lib-find input').fill(album.title);
+      await until(async () => (await rows.locator('.ui-mcard-title').allTextContents()).every(n => n.toLowerCase().includes(album.title.toLowerCase())), 'the field narrows the list');
+      await rows.first().tap();
+      await until(async () => (await hash()) === `#/album/${album.id}` && (await p.locator('.cm-tab[aria-current]').textContent()) === '音乐库', 'a row opens its page, in the same tab');
+      assert(await p.locator('.cm-view .ui-tracklist [data-col="duration"]').first().isHidden() && await p.locator('.cm-view .cm-hero-art').evaluate(e => e.offsetWidth) === 220, 'the page is not a phone\'s');
+      await close();
+    });
+    await check('a phone\'s player is a sheet over the page: it closes with the button, back and Escape, and leaves the page as it was', async () => {
+      const { p, hash, close } = await phoneAt('#/now'), sheet = p.getByRole('dialog', { name: '正在播放' });
+      const isOpen = () => p.evaluate(() => __app.sheet.isOpen), page = () => p.evaluate(() => __app.page.hash);
+      assert(await isOpen() && (await page()) === '#/', 'opened at #/now it is over Home');
+      await sheet.getByRole('button', { name: '收起' }).click();
+      await until(async () => !(await sheet.count()) && (await hash()) === '#/', 'closed, Home is there');
+      await app(id => __app.playContext('album', id), album.id, p);
+      await p.locator('.cm-mini-open').waitFor();
+      await app(() => __app.adapter.pause(), undefined, p);
+      await p.evaluate(() => { location.hash = '#/playlist/library'; }); await sleep(600);
+      await p.evaluate(() => { __app.ws.main.scrollTop = 900; window.__view = document.querySelector('.cm-view'); });
+      const entries = () => p.evaluate(() => history.length), was = await entries();
+      for (const [how, act] of [['the button', () => sheet.getByRole('button', { name: '收起' }).click()], ['back', () => p.goBack()], ['Escape', () => p.keyboard.press('Escape')]]) {
+        await p.locator('.cm-mini-open').click();
+        await until(async () => (await hash()) === '#/now' && await isOpen(), 'open');
+        assert(await p.evaluate(() => __app.ws.root.inert && document.activeElement?.closest('[role="dialog"]') !== null), 'the page under it is in reach, or the focus is not in the player');
+        await act();
+        await until(async () => !(await sheet.count()) && (await hash()) === '#/playlist/library', `closed with ${how}`);
+        assert(await p.evaluate(() => !__app.ws.root.inert && document.querySelector('.cm-view') === window.__view && Math.abs(__app.ws.main.scrollTop - 900) < 2 && document.activeElement?.className === 'cm-mini-open'), `after ${how} the page is another, or elsewhere, or the focus is lost`);
+      }
+      assert((await entries()) === was + 1, 'the history grows with each opening');
+      // from the player to a page: that takes the player's place, and back leads to the page before it
+      await p.locator('.cm-mini-open').click(); await until(isOpen, 'open');
+      await sheet.locator('.cm-now-title').click();
+      await until(async () => (await hash()) === `#/album/${album.id}` && !(await sheet.count()) && (await page()) === `#/album/${album.id}`, 'the album in the player\'s place');
+      await p.goBack();
+      await until(async () => (await hash()) === '#/playlist/library' && (await page()) === '#/playlist/library', 'back');
+      // wider, it is a page again
+      await p.locator('.cm-mini-open').click(); await until(isOpen, 'open');
+      await p.setViewportSize({ width: 900, height: 800 });
+      await until(async () => !(await sheet.count()) && await p.locator('.cm-view.cm-now .cm-now-stage').isVisible(), 'a page of its own in a wide window');
+      await p.setViewportSize({ width: 390, height: 844 });
+      await until(async () => await isOpen() && (await page()) === '#/playlist/library', 'and the sheet again');
+      await close();
+    });
+    if (engine === 'webkit') skip('fingers on a phone\'s player', 'touches are sent through Chromium\'s debugger');
+    else await check('fingers on a phone\'s player: it is drawn up and down, a swipe changes the song, a long press opens a menu (I3)', async () => {
+      const { p, hash, close } = await phoneAt('#/library'), cdp = await p.context().newCDPSession(p);
+      const touch = (type, ...at) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: at.length ? [{ x: at[0], y: at[1] }] : [] });
+      /** Slowly there, and held a moment: no flick. */
+      const drag = async (from, to, release = true) => { await touch('touchStart', ...from); for (let i = 1; i <= 8; i++) { await touch('touchMove', from[0] + (to[0] - from[0]) * i / 8, from[1] + (to[1] - from[1]) * i / 8); await sleep(16); } await sleep(150); if (release) await touch('touchEnd'); };
+      const isOpen = () => p.evaluate(() => __app.sheet.isOpen), song = () => p.evaluate(() => __app.player.trackId), top = () => p.evaluate(() => { const e = document.querySelector('.cm-player'); return e.hidden ? null : Math.round(e.getBoundingClientRect().top); });
+      const still = want => until(async () => (await top()) === want, `the player rests at ${want}`);
+      await app(id => __app.playContext('album', id), album.id, p);
+      await p.locator('.cm-mini-open').waitFor();
+      const [a, b, c] = await app(id => __app.lib.albums.get(id).trackIds, album.id, p), mini = await p.locator('.cm-mini-open').boundingBox(), at = [mini.x + 120, mini.y + 30];
+      await drag(at, [at[0], at[1] - 60]);
+      await still(null); assert(!(await isOpen()) && (await hash()) === '#/library', 'a little up, and it stays closed');
+      await drag(at, [at[0], at[1] - 400], false);
+      const drawn = await top(); assert(drawn > 200 && drawn < 420, `it does not follow the finger: ${drawn}`);
+      await touch('touchEnd');
+      await until(async () => (await hash()) === '#/now' && await isOpen(), 'drawn up, it opens'); await still(0);
+      await drag([200, 250], [200, 330]); await still(0); assert(await isOpen(), 'a little down, and it stays open');
+      await drag([200, 250], [200, 700]);
+      await until(async () => (await hash()) === '#/library' && !(await isOpen()), 'drawn down, it closes'); await still(null);
+      await drag([at[0] + 100, at[1]], [at[0] - 80, at[1]]);
+      await until(async () => (await song()) === b, 'the mini player to the left: the next song');
+      await p.locator('.cm-mini-open').tap(); await until(isOpen, 'open'); await still(0);
+      await drag([300, 300], [120, 300]);
+      await until(async () => (await song()) === c, 'the cover to the left: the next song');
+      await app(() => __app.adapter.seek(8), undefined, p); await until(() => app(() => __app.player.position > 5, undefined, p), 'some seconds in');
+      await until(() => p.evaluate(() => !document.querySelector('.cm-now-strip').hasAttribute('data-swiping')), 'the swipe is over');
+      await drag([100, 300], [280, 300]);
+      await until(async () => (await song()) === b, 'the cover to the right: the song before, also after three seconds');
+      await until(() => p.evaluate(() => !document.querySelector('.cm-now-strip').hasAttribute('data-swiping')), 'the swipe is over');
+      await drag([100, 300], [150, 300]); await sleep(400);
+      assert((await song()) === b, 'a little to the side changes the song');
+      await app(id => __app.playContext('album', id), album.id, p); await until(async () => (await song()) === a, 'the first song');
+      await drag([60, 300], [360, 300], false);
+      const gave = await p.evaluate(() => new DOMMatrix(getComputedStyle(document.querySelector('.cm-now-strip')).transform).e); await touch('touchEnd'); await sleep(400);
+      assert(gave > 10 && gave < 70 && (await song()) === a, `at the first song it gives ${gave} px`);
+      await app(() => __app.adapter.pause(), undefined, p);
+      await shut();
+      // the library on a touch screen: a row has no buttons of its own, a long press has the menu
+      const row = p.locator('.cm-lib-phone .cm-lib-list .ui-mcard').nth(3), r = await row.boundingBox();
+      assert(await row.locator('.ui-mcard-play').evaluate(e => getComputedStyle(e).opacity) === '0', 'a row shows its button');
+      await touch('touchStart', r.x + 150, r.y + 30); await sleep(700); await touch('touchEnd');
+      await until(() => p.getByRole('menu').isVisible(), 'the menu');
+      assert((await hash()) === '#/library', 'the long press opened the page as well');
+      await p.keyboard.press('Escape');
+      await close();
+      async function shut() { await p.goBack(); await until(async () => !(await isOpen()), 'closed'); await still(null); }
+    });
+    await check('the round picture on an artist\'s page (data-artist-head="round"), at both widths', async () => {
+      const id = cat?.artist.id ?? 'ar5', { p, close } = await phoneAt('#/');
+      await p.evaluate(() => { __app.root.dataset.artistHead = 'round'; });
+      for (const [w, size] of [[1280, 200], [390, 220]]) {
+        await p.setViewportSize({ width: w, height: 844 });
+        await p.evaluate(() => { location.hash = '#/'; }); await sleep(400);
+        await p.evaluate(id => { location.hash = `#/artist/${id}`; }, id);
+        await p.locator('.cm-view .cm-hero-art').waitFor(); await settle(p);
+        const art = await p.evaluate(() => { const e = document.querySelector('.cm-view .cm-hero-art'), b = e.getBoundingClientRect(); return { w: Math.round(b.width), round: getComputedStyle(e).borderRadius, middle: Math.abs(b.x + b.width / 2 - innerWidth / 2) }; });
+        assert(art.w === size && art.round === '50%' && (w > 600 || art.middle < 2), `at ${w}: ${JSON.stringify(art)}`);
+        const v = await axe(p); assert(!v.length, `at ${w}: ${v.join(' | ')}`);
+      }
+      await close();
     });
 
     // ---------------------------------------------------------------- covers from another origin
@@ -1645,6 +1808,8 @@ for (const [engine, launch] of engines) {
         await rowPanel.getByRole('button', { name: '取消' }).click();
         await p2.getByRole('button', { name: '删除选中的 2 个' }).click();
         const editor = p2.locator('.cm-admin-missing .cm-admin-editor');
+        const asked = box => until(async () => !/正在载入/.test(await box.textContent()), 'what the delete asks for is loaded'); // (a code, or a password)
+        await asked(editor);
         assert((await editor.textContent()).includes('删除选中的 2 条缺失记录？它们的播放次数和收藏会一起删除，无法恢复。'), await editor.textContent());
         assert((await editor.textContent()).includes('输入你的两步验证码（6 位）以确认。'), 'the code is asked for');
         await editor.getByLabel('验证码').fill('000000');
@@ -1668,6 +1833,7 @@ for (const [engine, launch] of engines) {
         // one, from its row
         await p2.getByRole('button', { name: '删除 Song 03' }).click();
         const drawer = p2.locator('.cm-admin-missing .cm-admin-drawer');
+        await asked(drawer);
         assert((await drawer.textContent()).includes('从曲库中删除“Song 03”？文件已经不在了，删除后它的播放次数和收藏也会一起删除，无法恢复。'), await drawer.textContent());
         await sleep(300); await settle(p2);
         const open = await axe(p2); assert(!open.length, open.join(' | '));
@@ -1686,6 +1852,7 @@ for (const [engine, launch] of engines) {
         await phoneFits('admin missing files');
         // all of them
         await p2.getByRole('button', { name: '全部删除' }).click();
+        await asked(editor);
         assert((await editor.textContent()).includes('删除全部 27 条缺失记录？它们的播放次数和收藏会一起删除，无法恢复。'), await editor.textContent());
         await editor.getByLabel('验证码').fill(CODE);
         await editor.getByRole('button', { name: '删除', exact: true }).click();
