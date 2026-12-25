@@ -10,7 +10,7 @@
     <WindowsAppSdkPackageVersion>2.5.1</WindowsAppSdkPackageVersion>
     <RootNamespace>Sonus</RootNamespace>
     <AssemblyName>Sonus</AssemblyName>
-    <Version>0.8.1</Version>
+    <Version>0.9.0</Version>
     <Product>Sonus</Product>
     <Company>CreeperUX</Company>
     <Description>Sonus</Description>
