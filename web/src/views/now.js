@@ -40,7 +40,8 @@ export function nowParts(ctx, bag, { box, render: also }) {
   const lyricsBox = h('div', { class: 'cm-now-lyrics' });
   const lyrics = bag.add(M.createLyricsView(lyricsBox, { label: t.lyrics, height: '100%', resumeAfter: 5000, state: 'empty', onSeek: e => ctx.run(adapter.seek(e.time)) }, S));
 
-  let shown = null, ctl = null;
+  let shown = null, ctl = null, gone = false;
+  bag.add(() => { gone = true; }); // (`box` may outlive these parts)
   function render() {
     const c = ctx.currentTrack(), p = ctx.player;
     if (!c) { tint(box, null); also(null); return; }
@@ -66,7 +67,7 @@ export function nowParts(ctx, bag, { box, render: also }) {
       title.textContent = c.title; title.href = `#/album/${c.albumId}`;
       artist.textContent = c.artist; artist.href = `#/artist/${c.artistId}`;
       tint(box, ctx.lib.albums.get(c.albumId)?.color);
-      ctx.albumColor(c.albumId).then(col => { if (col && shown === c.id) tint(box, col); });
+      ctx.albumColor(c.albumId).then(col => { if (col && !gone && shown === c.id) tint(box, col); });
       ctl = showLyrics(ctx, lyrics, c, ctl);
     }
     also(c, another);

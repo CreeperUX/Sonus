@@ -603,7 +603,7 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 
 /* ---------------------------------------------------------------- phone: a mini player and tabs in place of the bar */
 .cm-phone { display: none; }
-.cm-mini { position: relative; margin: 6px 8px; overflow: hidden; border-radius: var(--sonus-corner-panel); background: color-mix(in srgb, color-mix(in srgb, var(--cm-tint) 65%, #000) 70%, var(--cm-raise)); --cm-tint: var(--cm-dark-tint); touch-action: none; user-select: none; transition: --cm-tint var(--sonus-motion-tint), opacity var(--sonus-motion-enter) var(--sonus-curve-enter); }
+.cm-mini { position: relative; margin: 6px 8px; overflow: hidden; border-radius: var(--sonus-corner-panel); background: color-mix(in srgb, color-mix(in srgb, var(--cm-tint) 65%, #000) 70%, var(--cm-raise)); --cm-tint: var(--cm-dark-tint); touch-action: none; user-select: none; -webkit-touch-callout: none; transition: --cm-tint var(--sonus-motion-tint), opacity var(--sonus-motion-enter) var(--sonus-curve-enter); }
 .cm[data-player="open"] .cm-mini { opacity: 0; transition: --cm-tint var(--sonus-motion-tint), opacity var(--sonus-motion-exit) var(--sonus-curve-exit); }
 .cm-mini-row { display: flex; align-items: center; height: 60px; padding: 0 8px; }
 .cm[data-theme="light"] .cm-mini { background: color-mix(in srgb, var(--cm-tint) 18%, var(--cm-raise)); }
