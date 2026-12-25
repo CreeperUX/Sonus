@@ -307,7 +307,7 @@ export function shelf(container, ctx, bag, { title, refs, more }) {
   const render = n => {
     for (const c of cards) c.destroy();
     const all = n === Infinity;
-    row.toggleAttribute('data-scrolls', all);
+    row.classList.toggle('cm-scrolls', all);
     if (!all) row.style.setProperty('--cm-cols', n);
     row.replaceChildren();
     cards = refs.slice(0, all ? SHELF_MOST : n).map(ref => { const cell = h('div', { role: 'listitem' }); row.append(cell); return mediaCard(cell, ctx, ref); }).filter(Boolean);

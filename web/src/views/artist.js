@@ -1,4 +1,5 @@
-// An artist: a banner from their artwork, Play / Shuffle, the most played tracks (play counts from the server),
+// An artist: a banner from their artwork (or a round picture beside the name, as the other clients have it, where the app's
+// root says data-artist-head="round"), Play / Shuffle, the most played tracks (play counts from the server),
 // the discography with a filter, and artists of the same genre.
 import { h, playButton } from '../dom.js';
 import { scope, tint, tintFrom, hero, actionRow, stickyBar, trackList, mediaCard, shelf, chips } from './common.js';
@@ -9,12 +10,15 @@ export function artistView(holder, route, ctx) {
   const albums = a.albumIds.map(id => ctx.lib.albums.get(id)).sort((x, y) => y.year - x.year);
   const ids = albums.flatMap(al => al.trackIds), plays = ids.reduce((s, id) => s + ctx.track(id).playCount, 0);
   tint(holder, albums[0]?.color); tintFrom(holder, ctx, albums[0]?.id);
-  holder.classList.add('cm-tinted', 'cm-artist');
-  // the banner: the newest cover, large and blurred behind the name
-  const banner = h('div', { class: 'cm-banner', 'aria-hidden': 'true' });
-  bag.add(ctx.P.createImage(banner, { src: ctx.art(albums[0]?.id), alt: '', ratio: '16 / 9', lazy: false }, ctx.S));
-  holder.append(banner);
-  const { titleEl } = hero(holder, ctx, bag, { kind: `${t.kindArtist} · ${a.genre}`, title: a.name, banner: true, meta: [t.nAlbums(albums.length), t.nSongs(ids.length), t.plays(plays)] });
+  const round = ctx.root.dataset.artistHead === 'round';
+  holder.classList.add('cm-tinted');
+  if (!round) { // the banner: the newest cover, large and blurred behind the name
+    holder.classList.add('cm-artist');
+    const banner = h('div', { class: 'cm-banner', 'aria-hidden': 'true' });
+    bag.add(ctx.P.createImage(banner, { src: ctx.art(albums[0]?.id), alt: '', ratio: '16 / 9', lazy: false }, ctx.S));
+    holder.append(banner);
+  }
+  const { titleEl } = hero(holder, ctx, bag, { kind: [t.kindArtist, a.genre].filter(Boolean).join(' · '), title: a.name, banner: !round, round, art: ctx.art(albums[0]?.id), placeholder: 'artist', meta: [t.nAlbums(albums.length), t.nSongs(ids.length), t.plays(plays)] });
   stickyBar(holder, ctx, bag, titleEl, { title: a.name, kind: 'artist', id: a.id });
 
   const body = h('div', { class: 'cm-body' }), ref = { type: 'artist', id: a.id };
@@ -34,7 +38,7 @@ export function artistView(holder, route, ctx) {
 
   // discography with a filter, all releases in a wrapping grid
   body.append(h('h2', { class: 'cm-h2' }, t.discography));
-  const grid = h('div', { class: 'cm-grid', role: 'list' });
+  const grid = h('div', { class: 'cm-grid cm-scrolls', role: 'list' });
   let cards = [];
   const renderGrid = filter => {
     cards.forEach(c => c.destroy()); grid.replaceChildren();

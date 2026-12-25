@@ -49,7 +49,7 @@ export function playlistView(holder, route, ctx) {
         list.update(e.pressed ? { selectable: 'multiple' } : { selectable: false, selected: [] });
         list.list.table.update({ selectOnClick: e.pressed }); // the media list sets click-to-select only when it is created
       } }, ctx.S));
-    editBtn.element.classList.add('cm-edit-toggle');
+    editBtn.element.classList.add('cm-edit-toggle', 'cm-action-text');
   }
   if (p.smart) ctx.adapter.playlistReload?.(p.id).catch(() => { /* the songs of before */ });
   if ((p.smart || (p.kind === 'auto' && p.mine)) && ctx.adapter.canEditSmart?.()) {
@@ -62,11 +62,16 @@ export function playlistView(holder, route, ctx) {
       if (s.problem) body.prepend(h('p', { class: 'cm-smart-problem', role: 'status' }, t.smart.problem(s.problem)));
       if (!s.editable) return;
       const b = bag.add(ctx.UI.createButton(row.root, { label: t.smart.edit, icon: 'edit', variant: 'ghost', onClick: () => onMenu({ id: 'rules' }) }, ctx.S));
-      row.root.insertBefore(b.root ?? b.element, tools);
+      b.element.classList.add('cm-action-text');
+      row.root.insertBefore(b.element, tools);
     }).catch(() => { /* the playlist plays all the same */ });
   }
   const tools = h('div', { class: 'cm-actions-end' });
-  bag.add(ctx.UI.createSearchField(tools, { label: t.findInPlaylist, hideLabel: true, placeholder: t.findInPlaylist, onInput: e => { filter = e.value.trim().toLowerCase(); list.setIds(visible()); list.list.update({ reorderable: own && !filter && !sorted }); } }, ctx.S));
+  // (a phone has the field under the row, once it is asked for)
+  const finder = bag.add(ctx.UI.createToggleButton(row.root, { label: t.findInPlaylist, icon: 'search', iconOnly: true, variant: 'ghost', pressed: false,
+    onPressedChange: e => { finder.update({ pressed: e.pressed }); row.root.toggleAttribute('data-finding', e.pressed); if (e.pressed) find.focus(); else if (filter) { find.input.value = ''; find.input.dispatchEvent(new Event('input', { bubbles: true })); } } }, ctx.S));
+  finder.element.classList.add('cm-action-icon', 'cm-phone-only');
+  const find = bag.add(ctx.UI.createSearchField(tools, { label: t.findInPlaylist, hideLabel: true, placeholder: t.findInPlaylist, onInput: e => { filter = e.value.trim().toLowerCase(); list.setIds(visible()); list.list.update({ reorderable: own && !filter && !sorted }); } }, ctx.S));
   row.root.append(tools);
   body.append(row.root);
 
