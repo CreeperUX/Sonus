@@ -10,6 +10,8 @@ struct Presses {
 
     /// The commands for another song.
     static let songs: Set<String> = ["next", "previous", "jump", "playContext"]
+    /// Those that something sounds after.
+    static let sounding = songs.union(["play"])
     /// The ones about the music that sounds here. When another device plays by the time they can be sent, they are over.
     static let aboutThisSound: Set<String> = ["play", "pause", "seek", "next", "previous"]
 

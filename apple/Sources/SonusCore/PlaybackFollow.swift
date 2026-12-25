@@ -137,8 +137,9 @@ extension MusicStore {
             settleHeard(); updatePreload()
             return
         }
-        // (What the system has stopped is not started again by this, nor is the next song begun.)
-        if s.playing, noticeStop() { settleHeard(); return }
+        // (What the system has stopped is not started again by this, nor is the next song begun. Nor by the session after a paused one:
+        // a play that was pressed before the stop may be on its way.)
+        if noticeStop() { settleHeard(); return }
         if s.playing, trouble?.told != false || streams.key != key { presses.begin() }
         let jumped = before.map(s.jumped) ?? false
         switch SessionFollow.step(s, deviceID: deviceID, player: player, want: s.position, jumped: jumped, own: own) {
@@ -576,8 +577,8 @@ extension MusicStore {
     /// unasked.
     public func outputLost(_ name: String) {
         guard trouble == nil, streams.wantsPlayback else {
-            // Nothing sounds, and what was asked for here has no answer yet: that ends with it, as before a sleep.
-            if state?.activeDevice == nil || state?.activeDevice == deviceID, link?.latestOpen != nil || !line.isEmpty { stoppedByItself() }
+            // Nothing sounds, and a play or a song that was asked for here has no answer yet: that ends with it, as before a sleep.
+            if state?.activeDevice == nil || state?.activeDevice == deviceID, link?.hasOpen(Presses.sounding) == true || !line.isEmpty { stoppedByItself() }
             return
         }
         hold("“\(name)”断开了，“\(title)”停在这里。", gone: true)
