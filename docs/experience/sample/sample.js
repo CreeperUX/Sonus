@@ -25,6 +25,8 @@ const chosen = { form: small.matches ? 'phone' : 'desktop', width: 'wide', platf
 try { const old = JSON.parse(localStorage.getItem(KEY)); if (FORMS[old?.form] && WIDTHS[old.width]) Object.assign(chosen, old, { platform: { ...chosen.platform, ...old.platform } }); } catch { /* nothing kept */ }
 const keep = () => { try { localStorage.setItem(KEY, JSON.stringify(chosen)); } catch { /* it is only a convenience */ } };
 const platform = () => (PLATFORMS[chosen.form][chosen.platform[chosen.form]] ? chosen.platform[chosen.form] : Object.keys(PLATFORMS[chosen.form])[0]);
+/** The values being tried, as what the client's stylesheets read. */
+const tried = () => Object.fromEntries(Object.values(vars).flatMap(v => v.names.map(n => [n, v.css])));
 let scene = SCENES.get(location.hash.slice(1)) ?? SCENES.get('home'), vars = {}, sizes = {}, frame = null, live = false;
 
 // ---------------------------------------------------------------- the frame
@@ -32,7 +34,7 @@ function open() {
   live = false; sizes = {};
   $('stage').dataset.loading = '';
   frame = el('iframe', { title: 'Sonus', allow: 'autoplay' });
-  frame.name = JSON.stringify({ form: chosen.form, platform: platform(), theme: chosen.theme, scene: scene.id, vars });
+  frame.name = JSON.stringify({ form: chosen.form, platform: platform(), theme: chosen.theme, scene: scene.id, vars: tried() });
   frame.src = here('./frame.html');
   $('screen').replaceChildren(frame);
   fit();
@@ -59,7 +61,7 @@ addEventListener('message', ({ source, data }) => {
   else if (data.type === 'sizes') { sizes = data.sizes; if (chosen.tab === 'sizes') notes(); }
   else if (data.type === 'error') { delete $('stage').dataset.loading; $('hint').textContent = data.message; }
 });
-const hint = () => { $('hint').textContent = chosen.form === 'desktop' ? '可以直接操作：双击播放，右键打开菜单，空格暂停。曲库是虚构的，没有声音。' : '可以直接操作：单击播放，长按打开菜单，左右划封面切歌。曲库是虚构的，没有声音。'; };
+const hint = () => { $('hint').textContent = scene.boot === 'signed-out' ? '这里的登录是假的：填什么都只留在这个页面里，不会发出去。' : chosen.form === 'desktop' ? '可以直接操作：双击播放，右键打开菜单，空格暂停。曲库是虚构的，没有声音。' : '可以直接操作：单击播放，长按打开菜单，左右划封面切歌。曲库是虚构的，没有声音。'; };
 
 // ---------------------------------------------------------------- choosing
 function show(id, { fresh = false } = {}) {
@@ -85,7 +87,7 @@ function controls() {
   choices('width', Object.fromEntries(Object.entries(WIDTHS).map(([k, [name, px]]) => [k, `${name} ${px}`])), chosen.width, v => { chosen.width = v; keep(); fit(); setTimeout(() => ask({ type: 'measure', ids: scene.sizes }), 400); });
   $('width').hidden = chosen.form !== 'desktop';
   choices('platform', PLATFORMS[chosen.form], platform(), v => { chosen.platform[chosen.form] = v; keep(); show(scene.id, { fresh: true }); });
-  choices('theme', { dark: '深色', light: '浅色' }, chosen.theme, v => { chosen.theme = v; keep(); stageTheme(); vars = {}; ask({ type: 'theme', theme: v }); show(scene.id, { fresh: !live }); });
+  choices('theme', { dark: '深色', light: '浅色' }, chosen.theme, v => { chosen.theme = v; keep(); stageTheme(); clearValues(); ask({ type: 'theme', theme: v }); show(scene.id, { fresh: !live }); });
   stageTheme();
 }
 $('scenes').append(...GROUPS.flatMap(g => [el('h2', {}, g.title), ...g.scenes.map(s => el('button', { type: 'button', value: s.id, onclick: () => show(s.id) }, s.title))]));
@@ -157,7 +159,7 @@ const NOTES = {
       lines.push(el('h3', {}, title), ...rows);
     }
     return [el('h2', {}, '数值'), el('p', {}, '改一个，样板马上跟着变，只在这里试，别人看不到。定下来以后写进 values.json，各端的代码都由它生成。'),
-      el('button', { type: 'button', class: 'reset', onclick: () => { const gone = Object.fromEntries(Object.values(vars).flatMap(v => v.names).map(n => [n, null])); vars = {}; ask({ type: 'values', vars: gone }); notes(); } }, '全部还原'), ...lines];
+      el('button', { type: 'button', class: 'reset', onclick: () => { clearValues(); notes(); } }, '全部还原'), ...lines];
   },
   platforms() {
     const mine = platform(), at = platforms.columns.indexOf(COLUMN[mine]), like = LIKE[mine], other = platforms.columns.indexOf(COLUMN[like]);
@@ -167,7 +169,8 @@ const NOTES = {
         like && cells[other] !== cells[at] ? el('dd', {}, `${COLUMN[like]}：`, ...words(cells[other])) : null)))];
   },
 };
-const sendValues = () => ask({ type: 'values', vars: Object.fromEntries(Object.values(vars).flatMap(v => v.names.map(n => [n, v.css]))) });
+function clearValues() { const gone = Object.fromEntries(Object.keys(tried()).map(n => [n, null])); vars = {}; ask({ type: 'values', vars: gone }); }
+const sendValues = () => ask({ type: 'values', vars: tried() });
 function notes() {
   for (const name of Object.keys(NOTES)) { const t = $(`tab-${name}`), on = name === chosen.tab; t.setAttribute('aria-selected', String(on)); t.tabIndex = on ? 0 : -1; }
   $('notes').setAttribute('aria-labelledby', `tab-${chosen.tab}`);
@@ -183,4 +186,8 @@ document.querySelector('.tabs').addEventListener('keydown', e => {
 // the page follows the viewer's theme: the kit's variables stand on <body>
 const follow = () => { const t = document.documentElement.dataset.theme; if (t) document.body.dataset.theme = t; else delete document.body.dataset.theme; };
 new MutationObserver(follow).observe(document.documentElement, { attributeFilter: ['data-theme'] }); follow();
-controls(); show(scene.id, { fresh: true });
+controls();
+// published, a new version loads the page again: the values that are being tried stay
+const start = was => { vars = was?.vars ?? {}; show(scene.id, { fresh: true }); };
+window.claude?.hot?.snapshot(() => ({ vars }));
+if (window.claude?.hot?.ready) window.claude.hot.ready(start); else start(window.claude?.hot?.data);
