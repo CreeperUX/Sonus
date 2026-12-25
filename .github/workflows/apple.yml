@@ -1,9 +1,9 @@
 name: Apple 客户端
 on:
   push:
-    paths: ['apple/**', 'tools/demo-server/**', 'web/src/api/queue.js', 'docs/experience/behaviour-vectors.json', 'docs/protocol/connect-vectors.json', '.github/workflows/apple.yml']
+    paths: ['apple/**', 'tools/demo-server/**', 'web/src/api/md5.js', 'web/src/api/queue.js', 'docs/experience/behaviour-vectors.json', 'docs/protocol/connect-vectors.json', '.github/workflows/apple.yml']
   pull_request:
-    paths: ['apple/**', 'tools/demo-server/**', 'web/src/api/queue.js', 'docs/experience/behaviour-vectors.json', 'docs/protocol/connect-vectors.json', '.github/workflows/apple.yml']
+    paths: ['apple/**', 'tools/demo-server/**', 'web/src/api/md5.js', 'web/src/api/queue.js', 'docs/experience/behaviour-vectors.json', 'docs/protocol/connect-vectors.json', '.github/workflows/apple.yml']
 permissions:
   contents: read
 jobs:

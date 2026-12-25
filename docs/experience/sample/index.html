@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Sonus 体验母版</title>
+<meta name="claude:search" content="A working sample of the Sonus music player's standard experience, for building and checking its clients. Pick a form (computer, tablet or phone), a platform and a page or state, click around in it, and read beside it which rules it follows, the sizes measured in it and what each platform does its own way. Dark interface with an amber accent; the library is invented and nothing makes a sound. Also known as a living style guide, design reference or component gallery.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="../../../assets/icon.svg">
+<link rel="stylesheet" href="../../../web/vendor/creeperux-gui/fonts.css">
+<link rel="stylesheet" href="../../../web/vendor/creeperux-gui/ui.bundle.css">
+<link rel="stylesheet" href="../../../web/src/values.css">
+<link rel="stylesheet" href="./sample.css">
+</head>
+<body class="cx-ui">
+<header>
+  <h1><img src="../../../assets/icon.svg" alt="" width="28" height="28">Sonus 体验母版</h1>
+  <div class="bar">
+    <fieldset id="form"><legend>形态</legend></fieldset>
+    <fieldset id="width"><legend>窗口宽度</legend></fieldset>
+    <fieldset id="platform"><legend>平台</legend></fieldset>
+    <fieldset id="theme"><legend>主题</legend></fieldset>
+    <button type="button" id="full" aria-pressed="false">铺满</button>
+  </div>
+</header>
+<div class="body">
+  <nav aria-label="页面和状态">
+    <label class="pick"><span>页面和状态</span><select id="pick"></select></label>
+    <div id="scenes"></div>
+  </nav>
+  <main>
+    <div id="stage" data-loading>
+      <div id="device">
+        <div class="strip" aria-hidden="true"></div>
+        <div id="screen"></div>
+        <div class="status" aria-hidden="true"><span>9:41</span><i></i></div>
+        <div class="home" aria-hidden="true"></div>
+      </div>
+    </div>
+    <p id="hint" role="status"></p>
+  </main>
+  <aside aria-label="说明">
+    <div class="tabs" role="tablist" aria-label="说明">
+      <button type="button" role="tab" id="tab-rules" aria-controls="notes">规则</button>
+      <button type="button" role="tab" id="tab-sizes" aria-controls="notes">尺寸</button>
+      <button type="button" role="tab" id="tab-values" aria-controls="notes">数值</button>
+      <button type="button" role="tab" id="tab-platforms" aria-controls="notes">各平台</button>
+    </div>
+    <div id="notes" role="tabpanel" tabindex="0"></div>
+  </aside>
+</div>
+<script type="module" src="./sample.js"></script>
+</body>
+</html>

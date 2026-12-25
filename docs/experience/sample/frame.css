@@ -1,0 +1,5 @@
+/* Only what the frame has beyond the client's own stylesheets: the bars a phone draws over the page, and the mark that
+   shows what a size was measured on. */
+html[data-form="phone"] .cm { --cm-safe-top: 44px; --cm-safe-bottom: 20px; }
+[data-outline] { outline: 3px solid #ff4fa3 !important; outline-offset: -3px; }
+html:not([data-keys]) .cx-ui :focus-visible:not(input, textarea) { outline-color: transparent !important; box-shadow: none; }
