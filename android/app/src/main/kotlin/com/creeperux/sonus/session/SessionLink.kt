@@ -378,7 +378,7 @@ class SessionLink(
                 drop(g)
                 continue
             }
-            if (g.sounded && g.action in Command.OF_THE_SOUND && other && s.playing) { // it was about the music here, and another device plays by now
+            if ((g.sounded || g.here) && g.action in Command.OF_THE_SOUND && other && s.playing) { // it was about the music here, and another device plays by now
                 drop(g)
                 continue
             }

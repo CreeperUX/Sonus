@@ -539,6 +539,41 @@ class LostConnectionTest {
         }
     }
 
+    @Test
+    fun playWhileAwayIsForThisDeviceThoughAnotherOneHadItSince() {
+        for (awake in listOf(false, true)) for (away in listOf(0, 6)) for (plays in listOf(false, true)) desk { d ->
+            if (awake && away == 0) return@desk // (it is without one in any case)
+            val how = "awake $awake, $away s without a connection, the other one plays $plays"
+            playing(d)
+            d.playback.pause()
+            d.background(true)
+            d.run(70)
+            assertThat(d.link!!.isAwake).isFalse()
+            d.background(false)
+            d.until("connected") { d.link!!.isConnected }
+            d.run(3)
+            assertThat(d.link!!.session.activeDevice).isNull()
+            if (awake) d.cutConnect() else {
+                d.background(true)
+                d.run(70)
+                assertThat(d.link!!.isAwake).isFalse()
+                if (away > 0) d.refuseConnect(3_600)
+            }
+            d.other()
+            assertThat(d.ask("play").ok).isTrue()
+            d.run(10)
+            if (!plays) assertThat(d.ask("pause").ok).isTrue()
+            d.playback.sessionPlayer.play()
+            d.run(maxOf(1, away))
+            if (awake || away > 0) d.connectAgain()
+            d.run(10)
+            assertWithMessage("$how: ${d.describe()}").that(d.session.playing).isTrue()
+            assertWithMessage("$how: ${d.describe()}").that(d.session.activeDevice).isEqualTo(if (plays) "test-desk-0001" else "test-player-01")
+            assertWithMessage("$how: ${d.describe()}").that(d.sounds).isEqualTo(!plays)
+            if (!plays) agree(d, plays = true)
+        }
+    }
+
     // ---------------------------------------------------------------- it stops here by itself (rule T9)
 
     /** Nothing sounds, and the session does not say so either; pressed again, it plays. */

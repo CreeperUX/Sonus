@@ -572,7 +572,8 @@ class LocalPlayback(
         }
         val l = linkFlow.value
         val here = mayPlayHere
-        val asleep = l?.isAwake == false && !elsewhere
+        // (nobody's as far as is known, and there is no connection: somebody may have had it since, and paused it)
+        val unsure = here && l != null && !l.isConnected && (elsewhere || !l.isAwake)
         // (nobody's: should the answer get lost, this is what it was)
         if (here && elsewhere && cur != null) ownWords.say(Follow.Said(cur.key, true, s.positionMs))
         val w = wished(true)?.also { it.told = true }
@@ -590,8 +591,8 @@ class LocalPlayback(
                 if (!mayPlayHere) l?.takeIf { !it.isConnected }?.sayAway() else if (!state.value.isActive) byItself()
             }
         }
-        if (asleep) {
-            l.playHere(own, refused = { answered(w, null) }) { answered(w, it) }
+        if (unsure) {
+            l?.playHere(own, refused = { answered(w, null) }) { answered(w, it) }
         } else if (!command("play", playerOffline = true, own = own.takeIf { here }, refused = { answered(w, null) }) { answered(w, it) }) {
             untold(w)
             byItself()
