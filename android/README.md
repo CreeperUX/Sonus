@@ -94,7 +94,7 @@ $env:JAVA_HOME = "$env:LOCALAPPDATA\Programs\jdk\jdk-21.0.13.1+2"; $env:ANDROID_
 
 ## 构建
 
-从 0.6.1 开始对外发布 `release`，应用名称 **Sonus**，包名 `com.creeperux.sonus`。CI 只构建和检查未签名 APK，发布者在 Mac 上使用独立的长期密钥签名。正式标签为 `android-vX.Y.Z`，附件为 `Sonus-Android-X.Y.Z.apk`，不勾选预发布。旧测试包不能原地更新为正式包，需单独安装并重新登录。服务器数据不受影响。
+从 0.6.1 开始对外发布 `release`，应用名称 **Sonus**，包名 `com.creeperux.sonus`。CI 只构建和检查未签名 APK，发布者在自己的电脑上用独立的长期密钥签名。**0.7.0 换了签名密钥**，装了 0.6.1 的手机要先卸载再安装；此后的版本都用新密钥，可以直接更新。正式标签为 `android-vX.Y.Z`，附件为 `Sonus-Android-X.Y.Z.apk`，不勾选预发布。旧测试包不能原地更新为正式包，需单独安装并重新登录。服务器数据不受影响。
 
 下列 `preview` 流程只用于维护历史测试渠道，**不用于正式发布**。在原测试版签名电脑上先配置 JDK、Android SDK 和 Node.js，再在仓库根目录执行：
 
@@ -126,7 +126,16 @@ node android/tools/prepare-preview.mjs
 .\gradlew.bat :app:assembleRelease
 ```
 
-正式构建经过 R8 压缩，输出 `app/build/outputs/apk/release/app-release-unsigned.apk`。正式密钥不放入 Gradle、仓库或 CI。签名后用 `apksigner verify --verbose --print-certs` 确认签名有效且与首次发布证书一致；用 `aapt dump badging` 核对包名、版本、应用名及非调试状态。
+正式构建经过 R8 压缩，输出 `app/build/outputs/apk/release/app-release-unsigned.apk`。正式密钥不放入 Gradle、仓库或 CI，密码从文件读，不写在命令里：
+
+```powershell
+apksigner sign --ks <密钥.p12> --ks-pass file:<密码文件> --v4-signing-enabled false --out Sonus-Android-X.Y.Z.apk app-release-unsigned.apk
+apksigner verify --verbose --print-certs Sonus-Android-X.Y.Z.apk
+```
+
+签名后核对证书的 SHA-256，从 0.7.0 起必须是下面这个，否则装了旧版的手机无法更新；再用 `aapt dump badging` 核对包名、版本、应用名及非调试状态。
+
+`a2214d063e0c264233c6f6569d8aa3b9e7fa7161ff9bbd9a60b17401ae5bed74`
 
 ## 运行（模拟器 + 演示服务器）
 
