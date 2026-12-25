@@ -48,7 +48,8 @@ class LostConnectionTest {
             "headphones" -> d.unplug()
             "another app" -> {
                 d.takeSound()
-                d.until("$how: silent", within = 2) { !d.sounds } // (the player hears of it on its own thread)
+                // (the player hears of it on its own thread, and may be silent already between two songs)
+                d.until("$how: silent", within = 2) { !d.playback.exo.playWhenReady && !d.sounds }
             }
         }
         assertWithMessage("$how: ${d.describe()}").that(d.sounds).isFalse()
