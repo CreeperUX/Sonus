@@ -249,13 +249,35 @@ export function cardProps(ctx, ref, layout = 'tile') {
   }
   return null;
 }
+/** A card (or a row) for an album, artist or playlist. It follows the player by itself: data-playing while it plays, and
+ *  data-loaded as long as what is loaded comes from it. */
 export function mediaCard(container, ctx, ref, layout = 'tile') {
   const props = cardProps(ctx, ref, layout); if (!props) return null;
   const { _special, ...rest } = props;
-  const card = ctx.P.createMediaCard(container, { ...rest, layout }, ctx.S);
+  const card = ctx.P.createMediaCard(container, { ...rest, layout }, ctx.S), destroy = card.destroy;
   if (_special === 'liked' || _special === 'library') card.root.dataset.special = _special;
+  if (layout === 'row') card.root.append(levels());
+  let playing = rest.playing;
+  const sync = () => {
+    card.root.toggleAttribute('data-loaded', ctx.isContext(ref.type, ref.id));
+    const now = ctx.isContextPlaying(ref.type, ref.id);
+    if (now !== playing) { playing = now; card.update({ playing }); }
+  };
+  sync();
+  const off = ctx.on('player', sync);
   card.ref = ref;
+  card.destroy = () => { off(); destroy(); };
   return card;
+}
+/** The level bars of what plays: they move while [data-playing] says so (styles.css). */
+export const levels = () => h('span', { class: 'cm-eq', 'aria-hidden': 'true' }, h('i'), h('i'), h('i'));
+/** The menu of a tile that is no card, for a finger that rests on it (gestures.js, longPress). */
+export function onLongPress(el, ctx, ref) {
+  el.addEventListener('contextmenu', e => {
+    if (e.isTrusted && e.pointerType !== 'touch') return;
+    e.preventDefault();
+    ctx.UI.openMenu(ctx.S, { items: ctx.cardMenu(ref), point: { x: e.clientX, y: e.clientY }, trigger: el.querySelector('a'), onSelect: item => ctx.onRefMenu(ref, item) });
+  });
 }
 
 /** The least width of a card's box and the gap between two, for grids that work out their columns in code: what styles.css has
@@ -272,7 +294,8 @@ export function cardGrid(ctx, bag, body, props) {
   return grid;
 }
 
-/** One row of cards, as many as fit; "Show all" opens the whole collection. */
+const SHELF_MOST = 12; // cards in a row that scrolls
+/** One row of cards, as many as fit; on a phone the first twelve, scrolling sideways. "Show all" opens the whole collection. */
 export function shelf(container, ctx, bag, { title, refs, more }) {
   if (!refs.length) return null;
   const row = h('div', { class: 'cm-shelf-row', role: 'list' });
@@ -283,12 +306,14 @@ export function shelf(container, ctx, bag, { title, refs, more }) {
   let cards = [];
   const render = n => {
     for (const c of cards) c.destroy();
-    row.style.setProperty('--cm-cols', n); row.replaceChildren();
-    cards = refs.slice(0, n).map(ref => { const cell = h('div', { role: 'listitem' }); row.append(cell); return mediaCard(cell, ctx, ref); }).filter(Boolean);
+    const all = n === Infinity;
+    row.toggleAttribute('data-scrolls', all);
+    if (!all) row.style.setProperty('--cm-cols', n);
+    row.replaceChildren();
+    cards = refs.slice(0, all ? SHELF_MOST : n).map(ref => { const cell = h('div', { role: 'listitem' }); row.append(cell); return mediaCard(cell, ctx, ref); }).filter(Boolean);
   };
-  bag.add(fitCount(row, () => cardBox(ctx), render));
+  bag.add(fitCount(row, () => (ctx.phone ? null : cardBox(ctx)), render));
   bag.add(() => cards.forEach(c => c.destroy()));
-  bag.add(ctx.on('player', () => { for (const c of cards) c.update({ playing: ctx.isContextPlaying(c.ref.type, c.ref.id) }); }));
   return el;
 }
 

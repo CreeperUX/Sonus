@@ -1,7 +1,8 @@
 // Home: a greeting, eight quick tiles for what was playing lately, then shelves built from the library's statistics
 // (counted by the server): recently played, your playlists, top artists, the Hi-Res collection, recently added, forgotten.
 import { h, ic, playButton, greeting, isHiRes } from '../dom.js';
-import { scope, tint, tintFrom, shelf, chips } from './common.js';
+import { scope, tint, tintFrom, shelf, chips, levels, onLongPress } from './common.js';
+import { connection, settingsLink } from '../shell/topbar.js';
 
 export function homeCollections(ctx) {
   const lib = ctx.lib, last = new Map(), plays = new Map(), added = new Map();
@@ -26,17 +27,24 @@ export function homeView(holder, route, ctx) {
   const t = ctx.t, bag = scope();
   const col = homeCollections(ctx);
   const first = ctx.lib.albums.get(col.recent[0]?.id);
-  tint(holder, first?.color); tintFrom(holder, ctx, first?.id);
+  const back = () => (ctx.phone ? null : ctx.lib.albums.get(first?.id)?.color); // (a phone's Home is neutral: no tile is under a pointer)
+  tint(holder, back()); if (!ctx.phone) tintFrom(holder, ctx, first?.id);
   holder.classList.add('cm-tinted');
 
+  // a phone has no top bar (rule N8): the connection, while there is none, and the settings are beside the greeting
+  const hello = h('h1', { class: 'cm-greeting' }, greeting(t));
+  if (ctx.phone) {
+    const conn = connection(ctx); bag.add(conn.off);
+    holder.append(h('div', { class: 'cm-home-head' }, hello, conn.el, settingsLink(ctx, 'cm-round-btn')));
+  }
   const top = h('div', { class: 'cm-home-top' });
   holder.append(top);
   let filter = null;
-  chips(top, { label: t.view, value: null, clearLabel: t.clearFilter, options: [{ value: 'album', label: t.albums }, { value: 'playlist', label: t.playlists }, { value: 'artist', label: t.artists }], onChange: v => { filter = v; renderShelves(); } });
+  chips(top, { label: t.view, value: null, clearLabel: t.clearFilter, options: [{ value: 'album', label: t.albums }, { value: 'playlist', label: t.playlists }, { value: 'artist', label: t.artists }], onChange: v => { filter = v; if (ctx.phone) quick.hidden = !!v; renderShelves(); } });
 
   const body = h('div', { class: 'cm-pad' });
   holder.append(body);
-  body.append(h('h1', { class: 'cm-greeting' }, greeting(t)));
+  if (!ctx.phone) body.append(hello);
 
   // quick tiles: liked songs first, then the latest contexts; hovering one tints the page with its colour
   const quick = h('div', { class: 'cm-quick', role: 'list' });
@@ -52,8 +60,9 @@ export function homeView(holder, route, ctx) {
     if (p?.kind === 'liked') img.root.dataset.special = 'heart-filled';
     const playing = () => ctx.isContextPlaying(ref.type, ref.id);
     const btn = playButton({ label: playing() ? t.pauseX(name) : t.playX(name), size: 'md', playing: playing(), onClick: () => ctx.togglePlayContext(ref.type, ref.id) });
-    const item = h('div', { class: 'cm-quick-item', role: 'listitem', 'data-current': ctx.isContext(ref.type, ref.id) || null, onMouseenter: () => tint(holder, color() ?? ctx.lib.albums.get(first?.id)?.color), onMouseleave: () => tint(holder, ctx.lib.albums.get(first?.id)?.color) },
-      h('a', { class: 'cm-quick-link', href: `#/${ref.type}/${ref.id}` }, artBox, h('span', { class: 'cm-quick-title' }, name), ctx.isContext(ref.type, ref.id) ? h('span', { class: 'cm-eq', 'aria-hidden': 'true' }, h('i'), h('i'), h('i')) : null), btn);
+    const item = h('div', { class: 'cm-quick-item', role: 'listitem', 'data-current': ctx.isContext(ref.type, ref.id) || null, 'data-playing': playing() || null, onMouseenter: () => { if (!ctx.phone) tint(holder, color() ?? back()); }, onMouseleave: () => tint(holder, back()) },
+      h('a', { class: 'cm-quick-link', href: `#/${ref.type}/${ref.id}` }, artBox, h('span', { class: 'cm-quick-title' }, name), levels()), btn);
+    onLongPress(item, ctx, ref);
     tiles.push({ item, btn, ref, name, playing });
     quick.append(item);
   }
@@ -74,5 +83,5 @@ export function homeView(holder, route, ctx) {
   }
   renderShelves();
   bag.add(() => shelfBag.destroy());
-  return { title: t.home, destroy: () => bag.destroy() };
+  return { title: t.home, reflow: true, destroy: () => bag.destroy() };
 }

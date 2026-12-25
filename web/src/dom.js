@@ -52,7 +52,7 @@ export function shade(hex, amount) {
 export function fitCount(el, box, cb) {
   let last = -1, frame = 0;
   // rendering changes the row's height: do it in the next frame, never inside the observer's callback (a loop)
-  const ro = new ResizeObserver(() => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => { const { min, gap } = box(), n = Math.max(1, Math.floor((el.clientWidth + gap) / (min + gap))); if (n !== last) { last = n; cb(n); } }); });
+  const ro = new ResizeObserver(() => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => { const b = box(), n = b ? Math.max(1, Math.floor((el.clientWidth + b.gap) / (b.min + b.gap))) : Infinity; if (n !== last) { last = n; cb(n); } }); });
   ro.observe(el);
   return () => { cancelAnimationFrame(frame); ro.disconnect(); };
 }

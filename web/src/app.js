@@ -14,17 +14,18 @@ import { mountDevice } from './views/device.js';
 import { mountPhone } from './shell/phone.js';
 import { mountLogin } from './views/login.js';
 import { assertAdapter } from './api/contract.js';
-import { h, sampleUrl } from './dom.js';
+import { h, ic, sampleUrl } from './dom.js';
 import { registerAppIcons } from './icons.js';
 import { mountTopbar } from './shell/topbar.js';
 import { mountLibrary } from './shell/library.js';
 import { mountPanel } from './shell/panel.js';
 import { mountBar } from './shell/bar.js';
-import { VIEWS, parseRoute } from './views/index.js';
+import { VIEWS, TABS, tabOf, parseRoute } from './views/index.js';
 import { showProperties, mosaic } from './views/common.js';
 import { pageMenu, cardMenu, onRefMenu } from './views/menus.js';
 import { createAppMotion } from './motion.js';
-import { TINT } from './values.js';
+import { longPress } from './gestures.js';
+import { TINT, LAYOUT } from './values.js';
 
 // ---------------------------------------------------------------- preferences (layout widths are the person's, D78)
 const PREFS_KEY = 'sonus.prefs';
@@ -87,8 +88,16 @@ const ctx = {
   playlists: [], player: adapter.player(), queue: [], outputs: [], devices: [], connection: 'connecting', server: null, source: 'subsonic',
   on(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); return () => listeners.get(type)?.delete(fn); },
   emit(type, payload) { for (const fn of [...(listeners.get(type) || [])]) { try { fn(payload); } catch (e) { console.error(e); } } },
-  go(path, { replace = false } = {}) { const hash = `#${path.startsWith('/') ? path : `/${path}`}`; if (location.hash === hash) return; if (replace) location.replace(hash); else location.hash = hash; },
+  go(path, { replace = false } = {}) {
+    const hash = `#${path.startsWith('/') ? path : `/${path}`}`;
+    if (location.hash === hash) return;
+    if (!replace) { location.hash = hash; return; }
+    history.replaceState(history.state, '', hash); // the same place in the history (this fires no hashchange)
+    queueMicrotask(onRoute);
+  },
   route: parseRoute(location.hash),
+  phone: false, // a window of a phone's width: no top bar, tabs and a mini player (section 2)
+  tab: 'home',  // the phone's tab the page belongs to: the one it was opened from
 };
 
 // artwork: one resolver per album, so every image of it shares the adapter's cache (the newest request wins, G61)
@@ -231,31 +240,41 @@ function loadLibrary(lib) {
 }
 
 // ---------------------------------------------------------------- routing (hash routes; the browser keeps the history)
+// Each entry's state: { cm: its place among the app's own, tab: the phone's tab it belongs to }.
 let histIdx = 0, histMax = 0, view = null;
 const scrolls = new Map();
 function onRoute() {
-  const r = parseRoute(location.hash), was = ctx.route?.name;
+  const r = parseRoute(location.hash), was = ctx.route, from = histIdx, wasTab = ctx.tab;
   scrolls.set(histIdx, ctx.ws.main.scrollTop);
   const st = history.state;
-  if (st?.cm == null) { histIdx = histMax = histIdx + 1; history.replaceState({ cm: histIdx }, ''); } else histIdx = st.cm;
+  if (st?.cm == null) { histIdx = histMax = histIdx + 1; ctx.tab = TABS[r.name] ? r.name : ctx.tab; history.replaceState({ cm: histIdx, tab: ctx.tab }, ''); }
+  else { histIdx = st.cm; ctx.tab = TABS[r.name] ? r.name : st.tab ?? tabOf(r); }
   ctx.route = r;
+  if (view?.route?.(r)) { named(); ctx.emit('route', routed()); return; } // the same page, showing something else (the phone's search)
   // floating sidebars (narrow windows) step aside once something is opened from them
   if (ctx.ws.mode === 'narrow' && ctx.ws.layout.start.open) ctx.ws.close('start');
   if (ctx.ws.mode !== 'wide' && ctx.ws.layout.end.open) ctx.ws.close('end');
-  mountView(r, scrolls.get(histIdx) ?? 0, { enter: true, quiet: was === 'search' && r.name === 'search' }); // typing a search: a quiet fade
-  ctx.emit('route', { route: r, canBack: histIdx > 1, canForward: histIdx < histMax });
+  const quiet = was.name === r.name && (r.name === 'search' || (ctx.phone && r.name === 'library')); // typing a search, another kind: a quiet fade
+  const how = quiet ? 'quiet' : ctx.tab !== wasTab ? 'tab' : histIdx < from || TABS[r.name] ? 'back' : 'forward';
+  mountView(r, scrolls.get(histIdx) ?? 0, { enter: true, how });
+  ctx.emit('route', routed());
 }
-function mountView(r, scrollTop = 0, { enter = false, quiet = false } = {}) {
+const routed = () => ({ route: ctx.route, canBack: histIdx > 1, canForward: histIdx < histMax });
+/** The arrow at the top left of a phone's page: back, or to the tab's first page when the app was opened here. */
+ctx.up = () => { if (histIdx > 1) history.back(); else ctx.go(TABS[ctx.tab], { replace: true }); };
+function named() { document.title = `${view?.title ? `${view.title} · ` : ''}${ctx.t.app}`; }
+function mountView(r, scrollTop = 0, { enter = false, how = 'forward' } = {}) {
   try { view?.destroy?.(); } catch (e) { console.error(e); }
   const holder = h('div', { class: 'cm-view', 'data-view': r.name });
   root.dataset.route = r.name; // the stylesheet lays some pages out differently on a phone (Now playing has no mini player under it)
   ctx.ws.main.replaceChildren(holder);
   view = (VIEWS[r.name] || VIEWS.home)(holder, r, ctx) || null;
+  if (!TABS[r.name]) holder.prepend(h('div', { class: 'cm-back' }, h('button', { type: 'button', class: 'cm-round-btn', 'aria-label': ctx.t.back, onClick: ctx.up }, ic('arrow-left')))); // (the stylesheet shows it on a phone)
   restoreScroll(scrollTop);
   // opened afresh (not back / forward to a kept position): an album or playlist with the playing song shows that song
   if (enter && !scrollTop) view?.revealCurrent?.();
-  if (enter) ctx.motion?.enterView(holder, { quiet }); // opened, not re-rendered in place
-  document.title = `${view?.title ? `${view.title} · ` : ''}${ctx.t.app}`;
+  if (enter) ctx.motion?.enterView(holder, { how }); // opened, not re-rendered in place
+  named();
 }
 // A new view may still be laying out (lists measuring rows, artwork arriving): a scroll position set at once can be
 // clamped to the top, so it is set again over the next frames until it holds or the user scrolls.
@@ -288,6 +307,7 @@ function trackScroll() {
   // the user takes over: stop restoring (scroll events alone can't tell, restoring itself fires them)
   for (const type of ['wheel', 'pointerdown', 'touchstart', 'keydown']) ctx.ws.main.addEventListener(type, () => { scrollWanted = null; }, { passive: true });
   ctx.ws.main.addEventListener('scroll', () => {
+    root.toggleAttribute('data-scrolled', ctx.ws.main.scrollTop > 24); // (a phone: the page has run under the status bar)
     if (pending) return;
     pending = setTimeout(() => { pending = 0; store.set(SCROLL_KEY, { hash: location.hash, top: ctx.ws.main.scrollTop }); }, 150);
   }, { passive: true });
@@ -343,13 +363,15 @@ async function start() {
   // only while both sides are open and do not fit: `mainMin` says so for every width under 1100, with room to spare).
   function fit() {
     const w = window.innerWidth, was = size, wide = w >= 1100;
-    size = w < 600 ? 'phone' : w < 860 ? 'covers' : wide ? 'wide' : 'middle';
+    size = w < LAYOUT.phoneBelow ? 'phone' : w < 860 ? 'covers' : wide ? 'wide' : 'middle';
     const mainMin = wide ? 420 : Math.max(420, w - 340);
     if (size === was) { ws.update({ mainMin }); return; }
-    ws.update({ mainMin,
+    ctx.phone = size === 'phone';
+    ws.update({ mainMin, top: !ctx.phone, // (rule N8)
       start: { ...START, width: size === 'covers' ? 72 : wide ? prefs.startWidth : Math.min(prefs.startWidth, 300), open: wide ? prefs.startOpen : true, resizable: wide },
       end: { ...END, width: prefs.endWidth, open: wide ? prefs.endOpen : true } });
     ctx.emit('layout', { ...ws.layout, reason: 'mode' });
+    if (view?.reflow && ctx.phone !== (was === 'phone')) ctx.refreshView(); // a page that a phone has in another order
   }
   fit(); window.addEventListener('resize', fit);
 
@@ -375,6 +397,7 @@ async function start() {
   mountBar(ws.bottom, ctx);
   mountPhone(ws.bottom, ctx);
   ctx.motion = createAppMotion(ctx, root);
+  longPress('.ui-mcard, .cm-quick-item'); // (lists of songs have the kit's own)
 
   // keys: Space plays or pauses, Ctrl + ← → change track, Ctrl + ↑ ↓ the volume, Ctrl + K searches, Alt + ← → navigate
   // a button that was reached with the keyboard has Space to itself (rule I1); one that was only clicked does not
@@ -390,18 +413,20 @@ async function start() {
   keys.register({ id: 'prev', keys: 'mod+arrowleft', label: '←', group: g, handler: () => ctx.run(adapter.previous()) });
   keys.register({ id: 'vol+', keys: 'mod+arrowup', label: '+', group: g, handler: () => ctx.run(adapter.setVolume(Math.min(1, ctx.player.volume + 0.05))) });
   keys.register({ id: 'vol-', keys: 'mod+arrowdown', label: '−', group: g, handler: () => ctx.run(adapter.setVolume(Math.max(0, ctx.player.volume - 0.05))) });
-  keys.register({ id: 'search', keys: ['mod+k', '/'], label: t.search, group: t.app, handler: e => { e.preventDefault(); ctx.emit('focus-search'); } });
+  keys.register({ id: 'search', keys: ['mod+k', '/'], label: t.search, group: t.app, handler: e => { e.preventDefault(); if (ctx.phone && ctx.route.name !== 'search') { ctx.toSearch = true; ctx.go(TABS.search); } else ctx.emit('focus-search'); } }); // (a phone's field is on its page)
   keys.register({ id: 'back', keys: 'alt+arrowleft', label: t.back, group: t.app, handler: () => ctx.back() });
   keys.register({ id: 'fwd', keys: 'alt+arrowright', label: t.forward, group: t.app, handler: () => ctx.forward() });
   keys.register({ id: 'like', keys: 'alt+shift+b', label: t.like, group: g, handler: () => { const c = ctx.currentTrack(); if (c) ctx.setLiked(c.id, !c.liked); } });
 
-  history.replaceState({ cm: 1 }, ''); histIdx = histMax = 1;
-  window.addEventListener('hashchange', onRoute);
   ctx.route = parseRoute(location.hash);
+  histIdx = histMax = history.state?.cm ?? 1; // (reloaded: the entries before it are still the app's)
+  ctx.tab = TABS[ctx.route.name] ? ctx.route.name : history.state?.tab ?? tabOf(ctx.route);
+  history.replaceState({ cm: histIdx, tab: ctx.tab }, '');
+  window.addEventListener('hashchange', onRoute);
   const kept = store.get(SCROLL_KEY);
   mountView(ctx.route, reloaded && kept?.hash === location.hash ? kept.top : 0, { enter: true });
   trackScroll();
-  ctx.emit('route', { route: ctx.route, canBack: false, canForward: false });
+  ctx.emit('route', routed());
   ctx.ready = true;
   offerContinue({ atStart: true });
   window.addEventListener('focus', () => offerContinue());

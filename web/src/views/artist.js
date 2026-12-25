@@ -45,7 +45,6 @@ export function artistView(holder, route, ctx) {
   body.append(grid);
   renderGrid(null);
   bag.add(() => cards.forEach(c => c.destroy()));
-  bag.add(ctx.on('player', () => { for (const c of cards) c.update({ playing: ctx.isContextPlaying('album', c.ref.id) }); }));
 
   // the biography from the server (Last.fm's), when there is one
   const bioBox = h('section', { class: 'cm-bio', hidden: '' });

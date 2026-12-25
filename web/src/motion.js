@@ -23,10 +23,11 @@ export function createAppMotion(ctx, root) {
   const m = createMotion({ roles: ROLES });
   const onScreen = (el, box) => { const b = el.getBoundingClientRect(); return b.width > 0 && b.bottom > box.top && b.top < box.bottom; };
 
-  /** A view that was just mounted (not one re-rendered in place): rise in. `quiet` (search results replacing each
-   *  other while typing): only a short fade, so the page does not jump on every key. */
-  function enterView(holder, { quiet = false } = {}) {
-    if (quiet) { m.animate(holder, { o: 1 }, { role: 'cm-view', from: { o: 0.4 } }); return; }
+  /** A view that was just mounted (not one re-rendered in place): rise in. `how`: 'quiet' (search results replacing each
+   *  other while typing): only a short fade, so the page does not jump on every key; 'forward', 'back' and 'tab' look
+   *  different on a phone only. */
+  function enterView(holder, { how = 'forward' } = {}) {
+    if (how === 'quiet') { m.animate(holder, { o: 1 }, { role: 'cm-view', from: { o: 0.4 } }); return; }
     m.animate(holder, { o: 1, y: 0 }, { role: 'cm-view', from: { o: 0, y: MOVE.pageRise } });
     const box = ctx.ws.main.getBoundingClientRect();
     const parts = [...holder.querySelectorAll(PARTS)].filter(el => onScreen(el, box)).slice(0, MAX_PARTS);

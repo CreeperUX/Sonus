@@ -96,7 +96,6 @@ export function mountLibrary(slot, ctx) {
   }
   render();
   ctx.on('route', () => { for (const c of cards.values()) c.update({ current: isCurrent(c.ref) }); });
-  ctx.on('player', ({ player, prev }) => { if (player.state !== prev?.state || player.context?.id !== prev?.context?.id) for (const c of cards.values()) c.update({ playing: ctx.isContextPlaying(c.ref.type, c.ref.id) }); });
   ctx.on('playlists', render); ctx.on('library', render);
 
   // the rail: covers only, below 140 px (the names stay as the links' accessible names)

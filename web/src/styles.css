@@ -6,6 +6,11 @@ html, body { margin: 0; height: 100%; }
 body { background: #040607; }
 #app { height: 100dvh; }
 
+/* the parts of the screen a phone's own bars and corners cover: the only place that asks for them (every phone rule takes these two) */
+.cm { --cm-safe-top: env(safe-area-inset-top, 0px); --cm-safe-bottom: env(safe-area-inset-bottom, 0px); }
+#app:not(.cm) { box-sizing: border-box; padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); } /* signing in */
+@media (min-width: 600px) { #app.cm { box-sizing: border-box; padding: var(--cm-safe-top) env(safe-area-inset-right, 0px) var(--cm-safe-bottom) env(safe-area-inset-left, 0px); } } /* a phone on its side */
+
 .cm { --cm-bg: var(--sonus-window); --cm-radius: var(--sonus-corner-panel); --cm-raise: var(--sonus-raised); --cm-raise-hi: var(--sonus-raised-hi); --cm-hover: var(--sonus-hover); --cm-mix: var(--sonus-tint-top-mix); --cm-hero-text: #fff; --cm-hero-muted: rgba(255, 255, 255, .78); }
 .cm[data-theme="light"] { --cm-hero-text: #111416; --cm-hero-muted: rgba(17, 20, 22, .84); }
 @media (prefers-color-scheme: light) { .cm:not([data-theme]) { --cm-hero-text: #111416; --cm-hero-muted: rgba(17, 20, 22, .84); } }
@@ -17,6 +22,7 @@ body:has(.cm[data-theme="light"]) { background: #dad4ca; }
 
 /* ---------------------------------------------------------------- the workspace as floating panels */
 .cm .ui-ws { background: var(--cm-bg); }
+.cm .ui-ws-mid { grid-row: 2; } .cm .ui-ws-bottom { grid-row: 3; } /* (a phone has no top bar: the others keep their places) */
 .cm .ui-ws-top, .cm .ui-ws-bottom { border: 0; background: transparent; }
 .cm .ui-ws-mid { padding-inline: 8px; }
 .cm .ui-ws-side, .cm .ui-ws-main { border-radius: var(--cm-radius); background: var(--cx-panel); }
@@ -226,7 +232,14 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 .cm-quick-item .cm-play { position: absolute; z-index: 1; inset-inline-end: 10px; opacity: 0; transition: opacity var(--cx-motion-control), scale var(--cx-motion-control); }
 .cm-quick-item:is(:hover, :focus-within, [data-playing]) .cm-play { opacity: 1; }
 @media (hover: none) { .cm-quick-item .cm-play { opacity: 1; } }
-.cm-eq { position: absolute; inset-inline-end: 66px; display: none; }
+/* the level bars of what is loaded, moving while it plays: touch layouts have them where a mouse finds a button */
+.cm-eq { flex: none; display: none; align-items: end; gap: 2px; width: 14px; height: 14px; }
+.cm-eq > i { flex: 1; height: 40%; border-radius: 1px; background: var(--cx-accent-mark); }
+.cm-eq > i:nth-child(2) { height: 80%; } .cm-eq > i:nth-child(3) { height: 60%; }
+@media (prefers-reduced-motion: no-preference) {
+  [data-playing] .cm-eq > i { animation: ui-track-eq .9s ease-in-out infinite alternate; }
+  [data-playing] .cm-eq > i:nth-child(2) { animation-delay: -.3s; } [data-playing] .cm-eq > i:nth-child(3) { animation-delay: -.6s; }
+}
 .cm-shelves { display: flex; flex-direction: column; gap: 8px; }
 .cm-shelf-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 20px 0 4px; }
 .cm-shelf-head h2 { margin: 0; font: 700 var(--sonus-font-size-section)/1.2 var(--cx-font-display); }
@@ -607,25 +620,76 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 .cm-mini-line { position: absolute; inset: auto 8px 0; height: 2px; border-radius: 1px; background: var(--cx-line); }
 .cm-mini-line i { display: block; height: 100%; border-radius: 1px; background: var(--cx-accent); }
 .cm-mini[data-state="error"] .cm-mini-line i { background: var(--cx-bad); }
-.cm-tabs { display: flex; height: 56px; padding-bottom: env(safe-area-inset-bottom, 0px); }
-.cm-tab { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-width: 0; color: var(--cx-muted); font: 500 .6875rem/1 var(--cx-font-sans); text-decoration: none; }
-.cm-tab .ui-icon { width: 1.375rem; height: 1.375rem; }
+.cm-tabs { display: flex; height: 80px; padding-bottom: var(--cm-safe-bottom); }
+.cm-tab { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-width: 0; color: var(--cx-quiet); font: 500 var(--sonus-font-size-secondary)/1.2 var(--cx-font-sans); text-decoration: none; }
+.cm-tab-icon { display: grid; place-items: center; width: 56px; height: 32px; border-radius: 16px; transition: background var(--cx-motion-control); }
+.cm-tab .ui-icon { width: 25px; height: 25px; }
 .cm-tab[aria-current] { color: var(--cx-text); }
-.cm-tab[aria-current] .ui-icon { color: var(--cx-accent-text); }
+.cm-tab[aria-current] .cm-tab-icon { background: var(--cm-raise); }
 .cm-tab:focus-visible { outline: 2px solid var(--cx-focus); outline-offset: -4px; border-radius: 8px; }
-@media (max-width: 599px) {
+/* the round buttons on a page: back, settings, the new playlist */
+.cm-round-btn { all: unset; flex: none; display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; color: var(--cx-text); cursor: pointer; }
+.cm-round-btn:hover { background: var(--cm-hover); }
+.cm-round-btn:focus-visible { outline: 2px solid var(--cx-focus); outline-offset: -2px; }
+.cm-round-btn .ui-icon { width: 22.5px; height: 22.5px; } /* (the icons leave a margin on their grid: the other clients draw them a quarter larger than their name for the size, 18 here) */
+.cm-back { display: none; }
+@media (max-width: 599.98px) {
   .cm .cm-bar, .cm .cm-bar-where { display: none; }
   .cm-phone { display: block; }
   .cm[data-route="now"] .cm-mini { display: none; }
-  .cm-top { min-height: 56px; }
-  .cm-top-center .cm-home-btn, .cm-top .cm-lib-toggle, .cm-top .cm-conn, .cm-top-end > .ui-button, .cm-search-pill .cm-pill-sep, .cm-search-pill .cm-browse { display: none; }
-  .cm-brand { margin-inline-end: 2px; }
-  .cm .ui-ws-mid { padding-inline: 0; }
-  .cm .ui-ws-main { border-radius: 0; }
-  .cm-quick { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .cm-quick-link { height: 56px; gap: 10px; padding-inline-end: 8px; font-size: var(--cx-fs-sm); }
+  .cm .ui-ws-mid { position: relative; padding-inline: 0; }
+  .cm .ui-ws-main { border-radius: 0; scroll-padding-top: calc(16px + var(--cm-safe-top)); }
+  /* the page begins under the status bar, its colour behind it; scrolled, the panel's own colour keeps the two apart */
+  .cm-view { box-sizing: border-box; padding-top: var(--cm-safe-top); }
+  .cm .ui-ws-mid::after { content: ""; position: absolute; z-index: 6; inset: 0 0 auto; height: var(--cm-safe-top); background: var(--cx-panel); opacity: 0; pointer-events: none; transition: opacity var(--cx-motion-control); }
+  .cm[data-scrolled] .ui-ws-mid::after { opacity: 1; }
+  .cm-back { position: relative; z-index: 1; display: flex; padding: 8px 16px 0; }
+  .cm-sticky { display: none; }
+  .cm-home-top { position: static; padding: 0; }
+  /* home */
+  .cm-home-head { display: flex; align-items: center; gap: 4px; padding: 16px var(--sonus-space-page-edge) 0; }
+  .cm-home-head .cm-greeting { flex: 1; min-width: 0; }
+  .cm-home-head .cm-conn[data-state="online"] { display: none; }
+  .cm-view[data-view="home"] .cm-home-top { padding: 12px var(--sonus-space-page-edge) 0; }
+  .cm-greeting { margin: 0; }
+  .cm-chip { position: relative; min-height: 34px; padding-inline: 16px; font-size: var(--sonus-font-size-secondary); }
+  .cm-chip::after { content: ""; position: absolute; inset: -5px 0; } /* (44 to press) */
+  .cm .cm-chip { min-height: 34px; }
+  .cm .cm-chip[data-clear] { width: 34px; padding: 0; }
+  .cm-quick { grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; }
+  .cm-quick[hidden] { display: none; }
+  .cm-quick-item .cm-play:not(:focus-visible) { opacity: 0; pointer-events: none; }
+  .cm-quick-link { height: 56px; gap: 10px; padding-inline-end: 10px; }
   .cm-quick-art { width: 56px; }
-  .cm-quick-item .cm-play { display: none; }
+  .cm-shelves { gap: 0; }
+  .cm-shelf-head { margin: 24px 0 8px; }
+  .cm-showall { font-weight: 400; }
+  .cm-shelf-row[data-scrolls] { display: flex; margin-inline: calc(-1 * var(--sonus-space-page-edge)); padding-inline: calc(var(--sonus-space-page-edge) - var(--cm-card-pad)); overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+  .cm-shelf-row[data-scrolls] > * { flex: 0 0 calc(var(--sonus-size-card) + 2 * var(--cm-card-pad)); min-width: 0; }
+  .cm-view .ui-mcard[data-layout="tile"] { gap: 8px; }
+  .cm-view .ui-mcard[data-layout="tile"] .ui-mcard-title { font-weight: 700; }
+  .cm-view .ui-mcard[data-layout="tile"] :is(.ui-mcard-text, .ui-mcard-sub) { -webkit-line-clamp: 1; }
+  .cm-view .ui-mcard[data-layout="tile"] .ui-mcard-art .ui-image { box-shadow: none; }
+  .cm-view[data-view="shelf"]::before { display: none; }
+  .cm-view[data-view="shelf"] .cm-greeting { margin: 0 0 24px; }
+  .cm-back + .cm-pad { padding-top: 4px; }
+  /* search */
+  .cm-search-box { height: 48px; margin-top: 12px; padding-inline: 6px; }
+  .cm-search-box .ui-input { min-height: 44px; font-size: max(1rem, var(--sonus-font-size-song-title)); } /* (under 16 iOS zooms into the page) */
+  .cm-search-box .ui-input > .ui-icon { width: 20px; height: 20px; }
+  .cm-search-content { padding-top: 12px; }
+  .cm-search-content > .cm-h2 { margin: 12px 0; }
+  .cm-search-count { margin: 0 0 8px; color: var(--cx-muted); font-size: var(--sonus-font-size-secondary); }
+  .cm-search-chips { margin-bottom: 20px; }
+  .cm-best-card { display: grid; grid-template-columns: 96px minmax(0, 1fr) auto; align-items: center; gap: 2px 16px; padding: 16px; background: var(--cm-raise); }
+  .cm-best-art { grid-row: 1 / 3; width: 96px; margin: 0; box-shadow: none; }
+  .cm-best-name { align-self: end; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-size: var(--sonus-font-size-page-title); }
+  .cm-best-sub { align-self: start; font-weight: 400; }
+  .cm-best-card .cm-play { position: relative; grid-area: 1 / 3 / 3; inset: auto; width: 48px; height: 48px; box-shadow: none; opacity: 1; translate: none; }
+  .cm-genres { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .cm-genre { aspect-ratio: auto; height: 100px; border-radius: var(--sonus-corner-panel); }
+  .cm-genre > span:first-child { inset: 12px 12px auto; font: 700 var(--sonus-font-size-song-title)/1.25 var(--cx-font-sans); }
+  .cm-genre-art { inset-inline-end: -18px; inset-block-end: -14px; width: 64px; }
   .cm-set { padding: 16px; }
   .cm-codes { grid-template-columns: minmax(0, 1fr); }
   .cm-account-top { flex-direction: column; align-items: flex-start; }
@@ -730,6 +794,25 @@ button.cm-bar-where { width: 100%; box-sizing: border-box; }
 /* touch: two rows of 44 make the bar's 88 */
 [data-density="touch"] .cm-bar.ui-pb { padding-block: 0; }
 @media (pointer: coarse) { .cm:not([data-density="compact"]) .cm-bar.ui-pb { padding-block: 0; } }
+/* touch: there is no hover to show a button by. A card has its Play while its own songs are loaded, a tile and a row of the
+   library the level bars; Play and More are there for the keyboard and a screen reader, seen once they have the focus. A long
+   press opens the menu (gestures.js). The same twice: the density that was chosen, and a finger without the compact one. */
+[data-density="touch"] .cm-view .ui-mcard[data-layout="tile"]:not([data-loaded]) .ui-mcard-play:not(:focus-visible), [data-density="touch"] .cm-lib .ui-mcard-play:not(:focus-visible), [data-density="touch"] :is(.cm-view, .cm-lib) .ui-mcard-more:not(:focus-visible), [data-density="touch"] .cm-quick-item .cm-play:not(:focus-visible) { opacity: 0; pointer-events: none; }
+[data-density="touch"] .cm-lib .ui-mcard-actions { position: absolute; inset-inline-end: 8px; pointer-events: none; }
+[data-density="touch"] .cm-quick-link { height: 56px; gap: 10px; padding-inline-end: 10px; -webkit-touch-callout: none; }
+[data-density="touch"] .cm-quick-art { width: 56px; box-shadow: none; }
+[data-density="touch"] .cm-quick-title { flex: 1; min-width: 0; }
+[data-density="touch"] :is(.cm-quick-item[data-current], .cm-lib:not([data-rail]) .ui-mcard[data-loaded]) .cm-eq { display: flex; }
+[data-density="touch"] .cm-lib .ui-mcard[data-loaded] .ui-mcard-title { color: var(--cx-accent-text); }
+@media (pointer: coarse) {
+  .cm:not([data-density="compact"]) .cm-view .ui-mcard[data-layout="tile"]:not([data-loaded]) .ui-mcard-play:not(:focus-visible), .cm:not([data-density="compact"]) .cm-lib .ui-mcard-play:not(:focus-visible), .cm:not([data-density="compact"]) :is(.cm-view, .cm-lib) .ui-mcard-more:not(:focus-visible), .cm:not([data-density="compact"]) .cm-quick-item .cm-play:not(:focus-visible) { opacity: 0; pointer-events: none; }
+  .cm:not([data-density="compact"]) .cm-lib .ui-mcard-actions { position: absolute; inset-inline-end: 8px; pointer-events: none; }
+  .cm:not([data-density="compact"]) .cm-quick-link { height: 56px; gap: 10px; padding-inline-end: 10px; -webkit-touch-callout: none; }
+  .cm:not([data-density="compact"]) .cm-quick-art { width: 56px; box-shadow: none; }
+  .cm:not([data-density="compact"]) .cm-quick-title { flex: 1; min-width: 0; }
+  .cm:not([data-density="compact"]) :is(.cm-quick-item[data-current], .cm-lib:not([data-rail]) .ui-mcard[data-loaded]) .cm-eq { display: flex; }
+  .cm:not([data-density="compact"]) .cm-lib .ui-mcard[data-loaded] .ui-mcard-title { color: var(--cx-accent-text); }
+}
 /* the play button keeps the contrast colours when the system sets them */
 @media (forced-colors: active) { .cm-bar .ui-button.ui-pb-play { background: ButtonText; border-color: ButtonText; color: Canvas; } }
 /* Now playing on a phone: dark in both themes */

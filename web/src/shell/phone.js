@@ -4,6 +4,7 @@
 // the window, and both follow the same player.
 import { h, ic } from '../dom.js';
 import { whereLine } from './devices.js';
+import { TABS } from '../views/index.js';
 
 export function mountPhone(slot, ctx) {
   const { t, P, S } = ctx;
@@ -41,14 +42,10 @@ export function mountPhone(slot, ctx) {
   ctx.on('position', progress);
 
   // ------------------------------------------------ the tabs
-  const tab = (href, icon, label, on) => { const a = h('a', { class: 'cm-tab', href }, ic(icon), h('span', {}, label)); a.on = on; return a; };
-  const tabs = [
-    tab('#/', 'home', t.home, r => r.name === 'home' || r.name === 'shelf'),
-    tab('#/search/', 'search', t.search, r => r.name === 'search' || r.name === 'genre'),
-    tab('#/library', 'library', t.library, r => ['library', 'album', 'artist', 'playlist'].includes(r.name)),
-  ];
-  root.append(h('nav', { class: 'cm-tabs', 'aria-label': t.nav }, tabs));
-  const mark = route => { for (const a of tabs) { if (a.on(route)) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); } };
-  mark(ctx.route);
-  ctx.on('route', ({ route }) => mark(route));
+  // (their names are icons' names too: home, search, library)
+  const tabs = new Map(Object.entries(TABS).map(([id, path]) => [id, h('a', { class: 'cm-tab', href: `#${path}` }, h('span', { class: 'cm-tab-icon' }, ic(id)), h('span', {}, t[id]))]));
+  root.append(h('nav', { class: 'cm-tabs', 'aria-label': t.nav }, [...tabs.values()]));
+  const mark = () => { for (const [id, a] of tabs) { if (id === ctx.tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); } };
+  mark();
+  ctx.on('route', mark);
 }
