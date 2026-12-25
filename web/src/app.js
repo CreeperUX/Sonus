@@ -452,9 +452,11 @@ async function start() {
   // keys: Space plays or pauses, Ctrl + ← → change track, Ctrl + ↑ ↓ the volume, Ctrl + K searches, Alt + ← → navigate
   // a button that was reached with the keyboard has Space to itself (rule I1); one that was only clicked does not
   const BUTTON = 'button, [role="button"], summary, input';
-  let clicked = null;
-  document.addEventListener('pointerdown', e => { clicked = e.target.closest?.(BUTTON) ?? null; }, true);
-  document.addEventListener('keydown', e => { if (e.key === 'Tab') clicked = null; }, true);
+  // (nor does the one the focus was moved to because of a click: the player's first button)
+  let clicked = null, pointer = false;
+  document.addEventListener('pointerdown', e => { pointer = true; clicked = e.target.closest?.(BUTTON) ?? null; }, true);
+  document.addEventListener('keydown', e => { pointer = false; if (e.key === 'Tab') clicked = null; }, true);
+  document.addEventListener('focusin', e => { if (pointer) clicked = e.target.closest?.(BUTTON) ?? null; });
   document.body.addEventListener('keydown', e => { const b = e.key === ' ' && e.target.closest?.(BUTTON); if (b && b !== clicked) e.stopPropagation(); });
   const keys = ctx.keys = P.createShortcuts(ctx.S);
   const g = t.player;
@@ -463,7 +465,12 @@ async function start() {
   keys.register({ id: 'prev', keys: 'mod+arrowleft', label: '←', group: g, handler: () => ctx.run(adapter.previous()) });
   keys.register({ id: 'vol+', keys: 'mod+arrowup', label: '+', group: g, handler: () => ctx.run(adapter.setVolume(Math.min(1, ctx.player.volume + 0.05))) });
   keys.register({ id: 'vol-', keys: 'mod+arrowdown', label: '−', group: g, handler: () => ctx.run(adapter.setVolume(Math.max(0, ctx.player.volume - 0.05))) });
-  keys.register({ id: 'search', keys: ['mod+k', '/'], label: t.search, group: t.app, handler: e => { e.preventDefault(); if (ctx.phone && ctx.route.name !== 'search') { ctx.toSearch = true; ctx.go(TABS.search); } else ctx.emit('focus-search'); } }); // (a phone's field is on its page)
+  keys.register({ id: 'search', keys: ['mod+k', '/'], label: t.search, group: t.app, handler: e => { // (a phone's field is on its page)
+    e.preventDefault();
+    if (ctx.phone && ctx.page.name !== 'search') { ctx.toSearch = true; ctx.go(TABS.search); return; }
+    ctx.closeNow(); // (over that page)
+    ctx.emit('focus-search');
+  } });
   keys.register({ id: 'back', keys: 'alt+arrowleft', label: t.back, group: t.app, handler: () => ctx.back() });
   keys.register({ id: 'fwd', keys: 'alt+arrowright', label: t.forward, group: t.app, handler: () => ctx.forward() });
   keys.register({ id: 'like', keys: 'alt+shift+b', label: t.like, group: g, handler: () => { const c = ctx.currentTrack(); if (c) ctx.setLiked(c.id, !c.liked); } });
