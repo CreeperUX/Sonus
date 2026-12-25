@@ -53,10 +53,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
 
       # The app's own tests by themselves, before anything is built beside them: the player tests (SessionPlaybackTest,
-      # OwnPlaybackTest) play whole songs on a clock that runs faster than the real one, here 20 times instead of 40.
+      # OwnPlaybackTest) play whole songs on a clock that runs faster than the real one, here 16 times instead of 32.
       - name: The app's tests, with the player
         env:
-          SONUS_TEST_SPEED: "20"
+          SONUS_TEST_SPEED: "16"
         run: ./gradlew :app:testDebugUnitTest --console=plain
 
       # 不向 CI 提供发布私钥；正式包交给本机签名，绝不复用临时调试证书。

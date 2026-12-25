@@ -386,7 +386,7 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         private var goneSong: String? = null
 
         /** How many times as fast the clocks run (SONUS_TEST_SPEED): less on a slow machine. */
-        val SPEED: Long = System.getenv("SONUS_TEST_SPEED")?.toLongOrNull()?.coerceIn(1, 100) ?: 40
+        val SPEED: Long = System.getenv("SONUS_TEST_SPEED")?.toLongOrNull()?.coerceIn(1, 100) ?: 32
     }
 }
 
