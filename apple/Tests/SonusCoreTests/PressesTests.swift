@@ -466,7 +466,7 @@ extension SoundTests {
     @Test(arguments: [0.001, 0.2, 1], [0, 0.1, 0.25, 0.5]) func aPlaceSoughtWhileTheSongLoadsIsGoneTo(lag: Double, gap: Double) async throws {
         let w = try World(), mac = try await w.playing()
         w.sound.loading = 2; w.lag = lag
-        w.album(["two"]); await w.run(2 * lag + gap); mac.seek(60); await w.run(8 + 4 * lag)
+        w.album(["two"]); await w.run(2 * lag + 0.001 + gap); mac.seek(60); await w.run(8 + 4 * lag) // (the answer is there: before it, the place is one in the old song)
         check(w, "two", plays: true, "\(lag), \(gap)", apart: 1.5 + lag); #expect(mac.place > 60 && mac.place < 72, "\(lag), \(gap)")
         // Its clock goes on while it loads: that is no jump.
         let moves = w.sound.moves.count
@@ -843,6 +843,26 @@ extension SoundTests {
         let starts = w.sound.starts
         mac.next(); await w.run(gap * lag); w.stopThePlayer(); await w.run(10)
         check(w, "two", plays: false, "\(lag), \(gap)"); expect(w, w.sound.starts == starts, "\(lag), \(gap): it sounded")
+    }
+    /// What is pressed after it, however soon, is not undone by it: play and another song sound, a pause and a seek do not.
+    @Test(arguments: ["play", "next", "album", "pause", "seek"], ["there", "dead", "away"]) func whatIsPressedAfterTheSystemStoppedIt(what: String, connection: String) async throws {
+        for lag in [0.02, 0.3] {
+            for later in [0, 0.3, 0.8, 1.3] {
+                let w = try World(), mac = try await w.playing(), when = "\(what), \(connection), \(lag), \(later)"
+                w.lag = lag; await w.run(1.13)
+                if connection == "dead" { w.isDead = true }
+                if connection == "away" { w.breakDown() }
+                w.stopThePlayer(); await w.run(later)
+                switch what {
+                case "pause": mac.pause()
+                case "seek": mac.seek(50)
+                default: pick(what, w)
+                }
+                await w.run(1); await w.comeBack(45)
+                check(w, ["next": "two", "album": "three"][what] ?? "one", plays: what != "pause" && what != "seek", when)
+                #expect(w.complaints.isEmpty, "\(when): \(w.complaints)")
+            }
+        }
     }
     /// Before tick has looked at the song even once.
     @Test(arguments: [0.02, 0.3], [0.02, 0.1, 0.2, 0.3, 0.4]) func aStopInTheFirstMomentOfASongIsSeen(lag: Double, after: Double) async throws {

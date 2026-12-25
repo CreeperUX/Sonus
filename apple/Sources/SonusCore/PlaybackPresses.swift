@@ -29,7 +29,9 @@ extension MusicStore {
     /// and there is a new one: it is sent once more when the session is still as it was, so nothing is done twice, and nobody's
     /// later press undone. `fields` are worked out when it is sent: what the server can do is known then.
     func command(_ action: String, with fields: @escaping () -> [String: Any], done: @escaping (ConnectFailure?) -> Void) {
-        let pressed = state.map { presses.moment($0, queue: sessionQueue) }, isSong = Presses.songs.contains(action)
+        let isSong = Presses.songs.contains(action)
+        if isSong { noticeStop() }
+        let pressed = state.map { presses.moment($0, queue: sessionQueue) }
         if isSong { presses.pick() }
         ask(action, fields) { [self] answer in
             guard let pressed, let link, !link.isReplaced, answer.isUnanswered, answer.failure?.code != "away", action != "volume" else {
@@ -147,6 +149,7 @@ extension MusicStore {
     /// again since. `done`: it is, here or there; or what the server had against it.
     func press(_ what: Presses.Wish, at seconds: Double? = nil, byItself: @escaping () -> Void, done: @escaping (ConnectFailure?) -> Void) {
         guard let link else { return }
+        noticeStop()
         if what != .place { isHoldingStopped = false } // (a pause that stands is the person's own from now on)
         let press = presses.press(what), action = what == .place ? "seek" : what.rawValue
         let milliseconds = seconds.flatMap(ConnectMessage.milliseconds)

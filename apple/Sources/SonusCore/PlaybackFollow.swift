@@ -137,8 +137,8 @@ extension MusicStore {
             settleHeard(); updatePreload()
             return
         }
-        // The system has stopped the player, and that is not counted yet (tick): this does not start it again, nor begin the next song.
-        if s.playing, standsStill, !isAboutToEnd { stopHere(); settleHeard(); return }
+        // (What the system has stopped is not started again by this, nor is the next song begun.)
+        if s.playing, noticeStop() { settleHeard(); return }
         if s.playing, trouble?.told != false || streams.key != key { presses.begin() }
         let jumped = before.map(s.jumped) ?? false
         switch SessionFollow.step(s, deviceID: deviceID, player: player, want: s.position, jumped: jumped, own: own) {
@@ -538,6 +538,13 @@ extension MusicStore {
     private var isAboutToEnd: Bool {
         let length = output.duration ?? duration
         return length > 0 && streams.position > length - 1
+    }
+    /// Before anything that may start the player: when the system has stopped it, and tick has not counted that yet, it counts now. What
+    /// is pressed comes after it then, and a session does not undo it.
+    @discardableResult func noticeStop() -> Bool {
+        guard standsStill, !isAboutToEnd else { return false }
+        stopHere()
+        return true
     }
     /// Seen three times: not when it has only just ended or failed.
     private func isHeldBySystem() -> Bool {
