@@ -94,9 +94,9 @@ sealed interface Follow {
             }
         }
 
-        /** The session is not where the one [before] went on to by [serverNow]: a command moved it within the same play. */
+        /** The session is not where the one [before] went on to by [serverNow]: a command moved it in the song, or began that again. */
         fun jumped(before: PlaybackSession?, session: PlaybackSession, serverNow: Long): Boolean =
-            before != null && before.current?.key == session.current?.key && before.play == session.play &&
+            before != null && before.current?.key == session.current?.key &&
                 abs(before.positionAt(serverNow) - session.positionAt(serverNow)) > FAR_MS
 
         private const val FAR_MS = 1_500L

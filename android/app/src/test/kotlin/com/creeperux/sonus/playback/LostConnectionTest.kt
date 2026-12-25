@@ -646,6 +646,175 @@ class LostConnectionTest {
     }
 
     @Test
+    fun aPlaceAskedForRightBehindTheNextSongIsNotOneInThat() {
+        for (what in listOf("next", "album", "previous", "next at the end")) for (far in listOf(0.3, 2.0)) for (between in listOf(0.0, 0.2)) desk { d ->
+            val how = "$what, $far s away, $between s between"
+            val songs = d.album.trackIds
+            val was = when (what) {
+                "previous" -> songs[1]
+                "next at the end" -> songs.last()
+                else -> songs[0]
+            }
+            d.playAlbum(d.album, at = songs.indexOf(was))
+            d.untilPlaying(was)
+            d.run(1)
+            d.farAway(far)
+            when (what) {
+                "album" -> d.playAlbum(another(d))
+                "previous" -> d.playback.previous()
+                else -> d.playback.next()
+            }
+            d.run(between)
+            assertWithMessage(how).that(d.song).isEqualTo(was)
+            d.playback.seek(50.0)
+            if (what in listOf("next", "album")) d.until("$how: another song", within = 60) { d.song != was && d.sounds }
+            d.run(12)
+            // (the list is over, or the song has begun again, being three seconds old when that comes to the server: in the song it
+            // was pressed for, or nowhere)
+            if (what in listOf("previous", "next at the end")) {
+                assertWithMessage("$how: ${d.describe()}").that(d.song == was && d.position >= 49 || d.position < 20).isTrue()
+                agree(d, plays = d.session.playing, far)
+                return@desk
+            }
+            assertWithMessage("$how: ${d.describe()}").that(d.song).isEqualTo(if (what == "next") songs[1] else another(d).trackIds[0])
+            assertWithMessage("$how: ${d.describe()}").that(d.position).isLessThan(20.0)
+            agree(d, plays = true, far)
+            assertWithMessage(how).that(d.askedFor("seek")).isEqualTo(0)
+            assertWithMessage(how).that(d.said()).isEmpty()
+        }
+    }
+
+    @Test
+    fun aPlaceRightBehindTheSameSongOnceMoreIsGoneTo() {
+        for (what in listOf("the same album", "previous")) for (paused in listOf(true, false)) for (far in listOf(0.1, 0.7, 1.9)) for (between in listOf(0.0, 0.4)) desk { d ->
+            if (paused && what == "previous") return@desk // (it stays paused)
+            val how = "$what, paused $paused, $far s away, $between s between"
+            playing(d)
+            if (paused) d.playback.pause()
+            d.run(3)
+            d.farAway(far)
+            d.run(4)
+            if (what == "previous") d.playback.previous() else d.playAlbum()
+            d.run(between)
+            d.playback.seek(50.0)
+            var last = 0.0
+            var back = 0
+            d.until("$how: a while", within = 60) {
+                if (last >= 49 && d.position < last - 1) back++
+                last = d.position
+                last >= 65
+            }
+            assertWithMessage("$how: ${d.describe()}").that(back).isEqualTo(0)
+            agree(d, plays = true, far)
+            assertWithMessage(how).that(d.askedFor("seek")).isEqualTo(1)
+            assertWithMessage(how).that(d.said()).isEmpty()
+        }
+    }
+
+    @Test
+    fun whatIsPressedAfterAPlaceDoesNotWaitForIt() = desk { d ->
+        val (a, b, c) = d.album.trackIds
+        playing(d)
+        d.farAway(1.9)
+        d.playback.next()
+        d.playback.seek(50.0)
+        d.playback.pause()
+        d.until("the pause is there", within = 5) { d.askedFor("pause") == 1 } // (after the answer to `next` it would take 5.7 s)
+        d.run(10)
+        assertThat(d.song).isEqualTo(b)
+        agree(d, plays = false, far = 1.9)
+        assertThat(d.position).isLessThan(5.0)
+        // on a dead connection, and another song after it
+        for (last in listOf(1.0, 4.0, 7.0, 11.0)) {
+            d.farAway(0.0)
+            playing(d)
+            d.deadLine()
+            d.playback.next()
+            d.run(0.3)
+            d.playback.pause()
+            d.run(0.3)
+            d.playback.seek(50.0)
+            d.run(last)
+            d.playback.next()
+            d.run(0.3)
+            if (last < 9) d.anotherLine() // (after ten seconds without an answer it has one by itself)
+            d.run(30)
+            agree(d, plays = true)
+            assertWithMessage("$last s").that(d.song).isEqualTo(c)
+            assertWithMessage("$last s").that(d.said()).isEmpty()
+        }
+    }
+
+    @Test
+    fun aSongAskedForAfterAPlaceBeginsAtItsStart() {
+        for (first in listOf("previous", "the same album", "")) for (last in listOf("next", "album", "the same album")) for (far in listOf(0.05, 0.4, 1.9)) desk { d ->
+            val how = "$first, a place, $last, $far s away"
+            playing(d)
+            d.farAway(far)
+            d.slow("stream", 400 / PlayerDesk.SPEED.toInt()) // (it still loads at that place, perhaps, when the song begins)
+            d.run(3)
+            val between = minOf(0.1, far / 2)
+            if (first == "previous") d.playback.previous() else if (first != "") d.playAlbum()
+            d.run(between)
+            d.playback.seek(80.0)
+            d.run(between)
+            when (last) {
+                "next" -> d.playback.next()
+                "album" -> d.playAlbum(another(d))
+                else -> d.playAlbum()
+            }
+            d.run(3 * far + 10)
+            val song = when (last) {
+                "next" -> d.album.trackIds[1]
+                "album" -> another(d).trackIds[0]
+                else -> d.album.trackIds[0]
+            }
+            assertWithMessage("$how: ${d.describe()}").that(d.song).isEqualTo(song)
+            assertWithMessage("$how: ${d.describe()}").that(d.position).isLessThan(12 + 3 * far)
+            assertWithMessage("$how: ${d.describe()}").that(d.sounds).isTrue()
+            agree(d, plays = true, far)
+            // (near by, the first answer may be there before the place is asked for)
+            if (far > 0.1) assertWithMessage(how).that(d.askedFor("seek")).isEqualTo(if (first == "") 1 else 0)
+            assertWithMessage(how).that(d.said()).isEmpty()
+        }
+    }
+
+    @Test
+    fun aPlaceStaysWhenTheSongBeforeItIsGivenUp() = desk { d ->
+        playing(d)
+        d.deadLine()
+        d.playback.next()
+        d.run(0.3)
+        d.playback.seek(50.0)
+        d.refuseConnect(3_600)
+        d.run(12)
+        assertThat(d.said()).containsExactly("正在重新连接服务器，稍后再试。")
+        val jumps = d.jumps()
+        d.connectAgain()
+        d.run(10)
+        assertThat(d.song).isEqualTo(d.album.trackIds[0])
+        assertThat(d.position).isGreaterThan(65.0)
+        assertThat(jumps).isEmpty()
+        agree(d, plays = true)
+    }
+
+    @Test
+    fun aPlaceThatHasWaitedIsNotOneOnAnotherDevice() = desk { d ->
+        d.other()
+        playing(d)
+        d.farAway(1.0)
+        d.playback.previous()
+        d.playback.seek(80.0)
+        d.run(0.2)
+        assertThat(d.ask("transfer", buildJsonObject { put("to", "test-desk-0001"); put("play", true) }).ok).isTrue()
+        d.run(10)
+        assertThat(d.sounds).isFalse()
+        assertThat(d.askedFor("previous")).isEqualTo(1)
+        assertThat(d.askedFor("seek")).isEqualTo(0)
+        assertThat(d.said()).isEmpty()
+    }
+
+    @Test
     fun aPlaceInTheSongOnAnotherDeviceIsNotOneInItsNext() = desk { d ->
         val b = d.album.trackIds[1]
         d.other()

@@ -262,6 +262,8 @@ class SessionLink(
     ) {
         val number = ++numbers
         val isOwn = own != null
+        val isSong = action in Command.SONGS
+        val isToPlay = isSong || action == "play"
         val sounded = !playback.elsewhere // it is about what is heard here
         val command = Command(action, session, serverNow)
         val presses = playback.presses
@@ -281,13 +283,14 @@ class SessionLink(
     private var numbers = 0
     private val given = ArrayDeque<Given>() // those that wait, in their order: they go out in it
     private val out = mutableListOf<Given>() // those that went out, and have no answer yet
+    private val places = mutableListOf<Given>() // seeks that wait for the answer to a command for a song that went out before them; nothing waits for them
     private val flying = mutableListOf<Int>() // of all that went out and has no answer: with which connection
     private var gone = 0 // the connection on which something got no answer: nothing goes out on it any more, though it may still seem to be there
     private var missed: Given? = null // a command for another song that got no answer, and is not given again: the server may have done it
     private var waits: Job? = null
 
     /** Something was asked for here that the server may not have, or has and has not answered. */
-    val isAsking: Boolean get() = given.isNotEmpty() || out.isNotEmpty()
+    val isAsking: Boolean get() = given.isNotEmpty() || out.isNotEmpty() || places.isNotEmpty()
 
     /** Connected, and what the player did without a connection has been said: what is asked for here comes after that, since it
      *  is about what this device plays (the next song after this one, not after the one the session still has). */
@@ -302,12 +305,22 @@ class SessionLink(
         action: String, fields: JsonObject = JsonObject(emptyMap()), own: (() -> Unit)? = null, refused: () -> Unit = {}, done: (Long) -> Unit = {},
     ) = give(Given(action, own, refused, done) { fields })
 
+    /** A place in the song that is on. [place]: in ms, asked for when it goes out; [own]: it is gone to here, and the server does
+     *  not know; [over]: it does, or it does not matter any more. */
+    fun seek(place: () -> Long, own: (() -> Unit)?, over: () -> Unit) =
+        give(Given("seek", own, over, { over() }) { buildJsonObject { put("positionMs", place()) } })
+
+    /** Such a place waits for the answer to a command for a song: what the session says of the place until then is of before. */
+    val placeWaits: Boolean get() = places.isNotEmpty()
+
     /** Play, asked for while the session was this device's as far as it knew (it has said goodbye since): it plays here, also
      *  when another device has the session by then, if that one has it paused. */
     fun playHere(own: () -> Unit, refused: () -> Unit, done: (Long) -> Unit) = give(Given("play", own, refused, done, here = true) { JsonObject(emptyMap()) })
 
     private fun give(g: Given) {
         if (closed) return
+        // (another song is asked for by now: what waits to know which song is there was not meant for that one)
+        if (g.isSong) for (p in places + given.filter(::isUnsure)) drop(p)
         given += g
         if (g.isOwn) scope.launch {
             delay(CONNECT_WAIT_MS)
@@ -347,9 +360,13 @@ class SessionLink(
 
     private fun sendGiven() {
         // (a place that waits behind another song was one in the song before it)
-        for (g in given.dropWhile { it.action !in Command.SONGS }.filter { it.action == "seek" }) drop(g)
+        for (g in given.dropWhile { !it.isSong }.filter { it.action == "seek" }) drop(g)
         while (given.isNotEmpty()) {
             val g = given.removeFirst()
+            if (isUnsure(g)) {
+                places += g
+                continue
+            }
             val s = session
             val other = s.activeDevice != null && s.activeDevice != id
             // (and so was one that finds the session at another entry by now, whoever went there)
@@ -373,17 +390,41 @@ class SessionLink(
                 out -= g
                 if (r.arrived) g.own = null
                 if (r.ok) g.done(r.rev) else if (r.arrived) g.refused() else unanswered(g)
+                if (g.isSong) sendPlaces(r.arrived)
             }
         }
     }
 
+    /** A place in a song, while a command for a song that was given before it has no answer: that says which song is there. */
+    private fun isUnsure(g: Given) = g.action == "seek" && out.any { it.isSong && it.number < g.number }
+
+    /** The answer to a command for a song is there, or ([arrived]: false) will not come: the places that waited for it go out, if
+     *  it is still the song they were asked for in ([sendGiven]). */
+    private fun sendPlaces(arrived: Boolean) {
+        if (out.any { it.isSong }) return // (they wait for that one, too)
+        for (p in places.toList()) {
+            places -= p
+            when {
+                !arrived && p.isOwn -> p.byItself() // (it is gone to here, and is told if the session is still at that song)
+                given.any { it.isSong && it.number < p.number } -> drop(p) // (that is sent once more, and this was about the song before)
+                else -> {
+                    p.until = SystemClock.elapsedRealtime() + CONNECT_WAIT_MS
+                    line(p)
+                }
+            }
+        }
+        if (given.isNotEmpty()) goOut()
+    }
+
+    /** Back into the line, at its place. */
+    private fun line(g: Given) = given.add(given.indexOfFirst { it.number > g.number }.takeIf { it >= 0 } ?: given.size, g)
+
     /** The music stopped here by itself (rule T9): a play and a song that were asked for before have ended with it. They are
      *  not given any more. Answers whether one of them went out and has no answer: the server may do it yet, or have done it. */
     fun musicStopped(): Boolean {
-        fun toSound(g: Given) = g.action == "play" || g.action in Command.SONGS
-        val unsure = missed != null || out.any(::toSound) || given.any { it.unsure && toSound(it) }
-        for (g in given.filter(::toSound)) drop(g)
-        for (g in out.filter(::toSound)) {
+        val unsure = missed != null || out.any { it.isToPlay } || given.any { it.unsure && it.isToPlay }
+        for (g in given.filter { it.isToPlay }) drop(g)
+        for (g in out.filter { it.isToPlay }) {
             g.ended = true
             g.own = null
         }
@@ -394,6 +435,7 @@ class SessionLink(
     /** It is not to be done any more, and nobody has to hear of it. */
     private fun drop(g: Given) {
         given -= g
+        places -= g
         g.own = null
         g.refused()
     }
@@ -420,14 +462,14 @@ class SessionLink(
     private fun unanswered(g: Given) {
         if (closed) return
         if (g.ended) return g.refused()
-        val follows = (given + out).any { it.number < g.number && it.action in Command.SONGS }
+        val follows = (given + out).any { it.number < g.number && it.isSong }
         if (g.isOwn && (g.action == "seek" || !follows)) return g.byItself()
         if (g.again || g.action == "volume") return failed(g, "服务器没有回应。")
         g.again = true
         g.unsure = true
         g.heardHere = playback.soundsHere // (a phone that is silent does not begin by itself)
         g.until = SystemClock.elapsedRealtime() + CONNECT_WAIT_MS
-        given.add(given.indexOfFirst { it.number > g.number }.takeIf { it >= 0 } ?: given.size, g)
+        line(g)
         goOut()
     }
 
@@ -438,7 +480,7 @@ class SessionLink(
             g.unsure = false
             val became = g.command.became(s, { g.fields() ?: JsonObject(emptyMap()) }, id, g.heardHere && playback.soundsYet, playback.pausedSince(g.presses))
             if (became == Command.Became.Nothing) continue
-            if (g.action in Command.SONGS) playback.pauseGivesWay(g.presses)
+            if (g.isSong) playback.pauseGivesWay(g.presses)
             val i = maxOf(0, given.indexOf(g))
             given -= g
             when {
@@ -483,7 +525,7 @@ class SessionLink(
     /** It was not done, or nobody knows. */
     private fun failed(g: Given, words: String) {
         if (g.isOwn) g.byItself() else say(words)
-        if (g.again && g.action in Command.SONGS) {
+        if (g.again && g.isSong) {
             missed = g
             g.heardHere = playback.soundsHere
         }

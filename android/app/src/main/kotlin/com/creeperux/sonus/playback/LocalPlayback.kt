@@ -730,9 +730,17 @@ class LocalPlayback(
     override fun seek(seconds: Double) {
         val d = state.value.duration
         val at = seconds.coerceIn(0.0, if (d > 0) d else seconds.coerceAtLeast(0.0))
-        val fields = buildJsonObject { put("positionMs", (at * 1000).toLong()) }
-        val own = ::soughtHere.takeIf { !elsewhere }
-        if (command("seek", fields, playerOffline = true, own = own, refused = { placed() }) { placed() }) {
+        val here = !elsewhere
+        val key = engineKey
+        val asked = now()
+        // (it may have waited, for the answer to a song before it say: the place the player has come to since)
+        fun place(): Long {
+            if (!here || now() - asked < 500 || engineKey != key || goneOnTo != null) return (at * 1000).toLong()
+            return (placeHere * 1000).toLong().also { ms -> key?.let { ownWords.say(Follow.Said(it, null, ms)) } }
+        }
+        val l = linkFlow.value
+        if (l != null && (l.isConnected || elsewhere || !l.isAwake)) {
+            l.seek(::place, ::soughtHere.takeIf { here }, ::placed)
             positionFlow.value = at
             if (elsewhere) {
                 positionHeldUntil = now() + 2_000 // until the session says where it is now
@@ -1146,7 +1154,8 @@ class LocalPlayback(
                     return
                 }
                 val play = step.play?.takeIf(::allowed)
-                step.seekMs?.takeIf { jumped || !ahead }?.let {
+                // (not before a place that was asked for here after that: it is still to be sent)
+                step.seekMs?.takeIf { (jumped || !ahead) && linkFlow.value?.placeWaits != true }?.let {
                     val at = it / 1000.0
                     sayPositionAt = now() + 500
                     ownWords.drop() // (a seek made here that is still on its way comes after this one)

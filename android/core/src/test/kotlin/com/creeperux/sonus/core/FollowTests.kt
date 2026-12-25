@@ -43,7 +43,8 @@ class FollowTests {
         val before = session("a").copy(positionMs = 10_000, at = 1_000)
         assertThat(Follow.jumped(before, before.copy(rev = 11, positionMs = 14_800, at = 6_000), 7_000)).isFalse() // a report: it is a little behind
         assertThat(Follow.jumped(before, before.copy(rev = 11, positionMs = 60_000, at = 6_000), 7_000)).isTrue()
-        assertThat(Follow.jumped(before, session("a", play = 6), 7_000)).isFalse() // another play begins at its start
+        assertThat(Follow.jumped(before, session("a", play = 6).copy(positionMs = 0, at = 7_000), 7_000)).isTrue() // begun again
+        assertThat(Follow.jumped(before, session("b", play = 6).copy(positionMs = 0, at = 7_000), 7_000)).isFalse() // (another song is loaded)
         assertThat(Follow.jumped(null, before, 7_000)).isFalse()
     }
 
