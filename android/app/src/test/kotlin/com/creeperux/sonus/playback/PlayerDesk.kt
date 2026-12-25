@@ -1,6 +1,9 @@
 package com.creeperux.sonus.playback
 
 import android.content.Context
+import android.content.Intent
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Looper
 import android.os.SystemClock
 import androidx.media3.common.Format
@@ -194,6 +197,20 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
     fun stopsByItself() {
         LocalPlayback::class.java.getDeclaredMethod("giveUp", String::class.java).apply { isAccessible = true }.invoke(playback, "停在这里。")
         check(!sounds && status == PlayerStatus.Error) { describe() }
+    }
+
+    /** The headphones are pulled out. */
+    fun unplug() {
+        context.sendBroadcast(Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    /** Another app takes the sound for good. */
+    fun takeSound() {
+        val asked = shadowOf(context.getSystemService(AudioManager::class.java)).lastAudioFocusRequest.audioFocusRequest
+        val listener = AudioFocusRequest::class.java.getDeclaredMethod("getOnAudioFocusChangeListener").apply { isAccessible = true }
+        (listener.invoke(asked) as AudioManager.OnAudioFocusChangeListener).onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+        shadowOf(Looper.getMainLooper()).idle()
     }
 
     /** No song's file is there. */

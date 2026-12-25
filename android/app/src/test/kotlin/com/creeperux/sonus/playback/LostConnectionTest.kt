@@ -40,6 +40,19 @@ class LostConnectionTest {
 
     private fun PlayerDesk.askedFor(what: String) = saidToSession.count { it == what }
 
+    /** One of [PAUSES]: whoever pauses, it is the same. The music is silent at once. */
+    private fun pause(d: PlayerDesk, how: String) {
+        when (how) {
+            "pressed" -> d.playback.pause()
+            "headphones" -> d.unplug()
+            "another app" -> {
+                d.takeSound()
+                d.until("$how: silent", within = 2) { !d.sounds } // (the player hears of it on its own thread)
+            }
+        }
+        assertWithMessage("$how: ${d.describe()}").that(d.sounds).isFalse()
+    }
+
     private fun place(seconds: Int) = buildJsonObject { put("positionMs", seconds * 1_000) }
 
     /** The session and this device's player agree: the same song, at the same place, and it plays here or is paused. [far]: what
@@ -178,19 +191,19 @@ class LostConnectionTest {
     @Test
     fun aPauseAfterTheNextSongHoldsThatOne() = desk { d ->
         val b = d.album.trackIds[1]
-        for (between in listOf(0.0, 2.0, 5.0, 11.0)) {
+        for (pause in PAUSES) for (between in listOf(0.0, 2.0, 5.0, 11.0)) {
+            val how = "$pause after $between s"
             playing(d)
             d.deadLine()
             d.playback.next()
             d.run(between)
-            d.playback.pause()
-            assertThat(d.sounds).isFalse()
+            pause(d, pause)
             val sound = d.sound()
             d.until("the next song", within = 30) { d.song == b }
             d.run(10)
-            assertWithMessage("$between s").that(sound).doesNotContain(true)
+            assertWithMessage(how).that(sound).doesNotContain(true)
             agree(d, plays = false)
-            assertWithMessage("$between s").that(d.said()).isEmpty()
+            assertWithMessage(how).that(d.said()).isEmpty()
         }
     }
 
@@ -395,6 +408,135 @@ class LostConnectionTest {
         assertThat(sound).isEmpty()
         agree(d, plays = true)
         assertThat(d.said()).isEmpty()
+    }
+
+    /** Play was pressed without a connection, and a pause comes at any moment from when that is back until the session has what
+     *  was done here. [asleep]: the session is nobody's (this device had said goodbye), else this device's. */
+    private fun pausedWhileItIsTold(asleep: Boolean, far: Double, steps: Int, step: Double) = desk { d ->
+        for (i in 0..steps) for (pause in if (i == 2) PAUSES else PAUSES.take(2)) {
+            val how = "$pause ${i * step} s after the connection, asleep $asleep"
+            d.farAway(0.0)
+            d.background(false)
+            playing(d)
+            d.playback.pause()
+            if (asleep) {
+                d.background(true)
+                d.run(65)
+                assertThat(d.link!!.isAwake).isFalse()
+                assertThat(d.session.activeDevice).isNull()
+                d.refuseConnect(3_600)
+            } else {
+                d.run(3)
+                d.cutConnect()
+            }
+            d.playback.resume()
+            d.until("it plays") { d.sounds }
+            d.run(3)
+            d.farAway(far)
+            d.letIn()
+            d.link!!.client.reconnectNow()
+            d.until("connected") { d.link!!.isConnected }
+            d.run(i * step)
+            pause(d, pause)
+            val sound = d.sound()
+            val at = d.position
+            d.run(8 + 6 * far)
+            assertWithMessage("$how: ${d.describe()}").that(sound).doesNotContain(true)
+            assertWithMessage("$how: ${d.describe()}").that(d.session.playing).isFalse()
+            assertWithMessage("$how: ${d.describe()}").that(d.session.positionMs / 1000.0).isWithin(1.5 + 2 * far).of(at)
+            assertWithMessage(how).that(d.said()).isEmpty()
+        }
+    }
+
+    @Test
+    fun aPauseWhileTheServerIsToldOfThePlayStands() {
+        pausedWhileItIsTold(asleep = false, far = 0.5, steps = 4, step = 0.5)
+        pausedWhileItIsTold(asleep = true, far = 0.5, steps = 6, step = 0.35)
+    }
+
+    @Test
+    fun aPauseStandsThoughItsAnswerTakesLong() {
+        pausedWhileItIsTold(asleep = false, far = 2.2, steps = 4, step = 1.8)
+        pausedWhileItIsTold(asleep = true, far = 2.2, steps = 4, step = 1.6)
+    }
+
+    @Test
+    fun aPauseHoldsTheSongThatWaitsForTheConnection() {
+        for (pause in PAUSES) for (what in listOf("next", "album")) for (far in listOf(0.05, 0.4)) desk { d ->
+            val how = "$pause, $what, $far s away"
+            playing(d)
+            d.farAway(far)
+            d.cutConnect()
+            d.run(3)
+            val song = if (what == "next") d.album.trackIds[1] else another(d).trackIds[0]
+            if (what == "next") d.playback.next() else d.playAlbum(another(d))
+            d.run(0.7)
+            pause(d, pause)
+            val sound = d.sound()
+            d.letIn()
+            d.link!!.client.reconnectNow()
+            d.until("$how: the song") { d.song == song }
+            d.run(15)
+            assertWithMessage(how).that(sound).doesNotContain(true)
+            agree(d, plays = false, far)
+            assertWithMessage(how).that(d.said()).isEmpty()
+        }
+    }
+
+    @Test
+    fun aPauseTakesBackThePlayThatWaits() {
+        for (pause in PAUSES) for (i in 0..4) desk { d ->
+            val how = "$pause, play ${i * 0.2} s after the connection"
+            playing(d)
+            d.cutConnect()
+            d.playback.pause()
+            d.run(3)
+            d.farAway(0.4)
+            d.letIn()
+            d.link!!.client.reconnectNow()
+            d.until("connected") { d.link!!.isConnected }
+            d.run(i * 0.2)
+            d.playback.resume() // (it plays at once, and waits until the server has been told of the pause)
+            d.until("it plays", within = 5) { d.sounds }
+            pause(d, pause)
+            val sound = d.sound()
+            d.run(20)
+            assertWithMessage(how).that(sound).doesNotContain(true)
+            agree(d, plays = false, far = 0.4)
+        }
+    }
+
+    @Test
+    fun headphonesPulledOutBeforeTheAnswerToPlayKeepItSilent() {
+        for (after in listOf(0.3, 0.8, 1.3)) for (what in listOf("play", "album", "without a connection")) desk { d ->
+            val how = "$what, $after s after"
+            val other = another(d)
+            playing(d)
+            d.playback.pause()
+            d.run(3)
+            if (what != "without a connection") d.farAway(1.4) else {
+                d.background(true)
+                d.run(70)
+                d.background(false) // (nobody's: it does not play before the server says so, or three seconds went by)
+                d.until("connected") { d.link!!.isConnected }
+                d.run(3)
+                assertThat(d.link!!.session.activeDevice).isNull()
+                d.cutConnect()
+            }
+            val sound = d.sound()
+            if (what == "album") d.playAlbum(other) else d.playback.resume()
+            d.run(after)
+            assertWithMessage("$how: ${d.describe()}").that(d.sounds).isFalse()
+            d.unplug()
+            d.run(6)
+            if (what == "without a connection") d.connectAgain()
+            d.run(10)
+            assertWithMessage("$how: ${d.describe()}").that(sound).doesNotContain(true)
+            assertWithMessage("$how: ${d.describe()}").that(d.session.playing).isFalse()
+            assertWithMessage(how).that(d.song).isEqualTo(if (what == "album") other.trackIds[0] else d.album.trackIds[0])
+            d.farAway(0.0)
+            playsWhenAsked(d, how)
+        }
     }
 
     // ---------------------------------------------------------------- it stops here by itself (rule T9)
@@ -979,5 +1121,10 @@ class LostConnectionTest {
             }.onFailure { wrong += "$at: ${it.message?.lines()?.joinToString(" ")}" }
         }
         assertWithMessage(wrong.joinToString("\n")).that(wrong).isEmpty()
+    }
+
+    private companion object {
+        /** Who may pause what plays here. */
+        val PAUSES = listOf("pressed", "headphones", "another app")
     }
 }

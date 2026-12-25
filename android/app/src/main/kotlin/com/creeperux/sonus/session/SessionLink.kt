@@ -292,6 +292,9 @@ class SessionLink(
     /** Something was asked for here that the server may not have, or has and has not answered. */
     val isAsking: Boolean get() = given.isNotEmpty() || out.isNotEmpty() || places.isNotEmpty()
 
+    /** Among that is something to play, and no pause was asked for since. */
+    val asksToPlay: Boolean get() = (given + out).any { it.isToPlay && !playback.pausedSince(it.presses) }
+
     /** Connected, and what the player did without a connection has been said: what is asked for here comes after that, since it
      *  is about what this device plays (the next song after this one, not after the one the session still has). */
     private val isReady: Boolean get() = isConnected && appliedWelcome != gone && client.view.value.welcome == appliedWelcome && !playback.tells
@@ -322,7 +325,8 @@ class SessionLink(
         // (another song is asked for by now: what waits to know which song is there was not meant for that one)
         if (g.isSong) for (p in places + given.filter(::isUnsure)) drop(p)
         given += g
-        if (g.isOwn) scope.launch {
+        // (a pause and a place are done here already, and what is left to do is known when the connection is gone)
+        if (g.isOwn && g.action == "play") scope.launch {
             delay(CONNECT_WAIT_MS)
             g.byItself()
         }
@@ -493,11 +497,6 @@ class SessionLink(
                 g.isOwn -> g.byItself()
                 else -> say("服务器没有回应。")
             }
-        }
-        // (a pause of the system's is not in the line)
-        val song = given.lastOrNull { it.again && it.action in Command.SONGS } ?: return
-        if (playback.pausedSince(song.presses) && given.none { it.number > song.number && it.action == "pause" }) {
-            given.add(given.indexOf(song) + 1, Given("pause") { JsonObject(emptyMap()) })
         }
     }
 

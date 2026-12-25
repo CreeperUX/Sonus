@@ -1,6 +1,10 @@
 package com.creeperux.sonus.playback
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioManager
 import android.media.audiofx.LoudnessEnhancer
 import android.net.ConnectivityManager
 import android.net.Network
@@ -609,17 +613,49 @@ class LocalPlayback(
      *  the session hears it, or its next change would start the music, on the phone's speaker perhaps. */
     private fun soundTaken() {
         if (elsewhere || state.value.status == PlayerStatus.Error) return
-        wished(false)
+        pausedByTheSystem()
         setStatus(PlayerStatus.Paused)
         scheduleSave(soon = true)
         sayHere("paused")
     }
 
+    /** Headphones pulled out, the sound taken for good: a pause like one that is pressed. (When nothing else was asked for, the
+     *  player's `paused` says it.) */
+    private fun pausedByTheSystem() {
+        val w = held() ?: return
+        if (linkFlow.value?.isAsking == true) sendPause(w)
+    }
+
+    /** Headphones pulled out while what is to play here waits for its answer, or for the song to be read: ExoPlayer does not play
+     *  yet, and says nothing when it was the headphones that paused it before. */
+    private val unplugged = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (exo.playWhenReady) return
+            if (soundsHere) soundTaken() else if (mayPlayHere && linkFlow.value?.asksToPlay == true) pausedByTheSystem()
+        }
+    }
+
+    init {
+        context.registerReceiver(unplugged, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+    }
+
+    /** Pause is the last word: a play that waits is not given any more. */
+    private fun held(): Wish? {
+        linkFlow.value?.withdraw("play")
+        return wished(false)
+    }
+
+    /** The pause [w] goes out, after what else was asked for and waits (an album to play, say): it holds that, too. */
+    private fun sendPause(w: Wish?) {
+        w?.told = true
+        val own = { untold(w) }.takeIf { mayPlayHere }
+        val offline = linkFlow.value?.isAsking != true
+        if (!command("pause", playerOffline = offline, own = own, refused = { answered(w, null) }) { answered(w, it) }) untold(w)
+    }
+
     override fun pause() {
         val here = !elsewhere
-        val l = linkFlow.value
-        l?.withdraw("play") // (one that still waits for a connection: this is the last word)
-        val w = wished(false)?.also { it.told = true }
+        val w = held()
         // the player that sounds here stops at once, whatever becomes of the command
         if (here) {
             val waits = state.value.isActive && !fetching && !exo.isPlaying && exo.playbackState != Player.STATE_ENDED
@@ -630,9 +666,7 @@ class LocalPlayback(
             // and the player would go there: over what nobody has heard)
             if (waits) sayHere("paused")
         }
-        // (after what else was asked for and waits: an album to play, say)
-        val own = { untold(w) }.takeIf { mayPlayHere }
-        if (!command("pause", playerOffline = l?.isAsking != true, own = own, refused = { answered(w, null) }) { answered(w, it) }) untold(w)
+        sendPause(w)
     }
 
     override fun next() {
@@ -984,6 +1018,8 @@ class LocalPlayback(
                     reply?.ok == true && !last -> placed = true
                     reply?.code == "stale" -> tries = if (remote?.rev != s.rev) tries + 1 else 5
                     reply?.arrived == false -> telling = null // the connection is gone: the next one's session begins this anew
+                    // (paused meanwhile, by headphones pulled out say, and nobody has told that: it is told, too)
+                    reply?.ok == true && wish?.let { !it.told && it.play != (remote?.playing == true) } == true -> Unit
                     else -> {
                         if (reply?.ok == false) { // refused: as the session says
                             alone = false
@@ -1660,7 +1696,7 @@ class LocalPlayback(
             if (playWhenReady || !taken || changing || !state.value.isActive) return
             // a song that sounds: onIsPlayingChanged comes next, and says it; one that loads, or waits for a call to end, was not
             // playing already
-            if (sounds) wished(false) else soundTaken()
+            if (sounds) pausedByTheSystem() else soundTaken()
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {

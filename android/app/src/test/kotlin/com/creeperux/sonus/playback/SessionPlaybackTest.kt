@@ -1094,6 +1094,30 @@ class SessionPlaybackTest {
     }
 
     @Test
+    fun headphonesPulledOutWhileASongIsReadPauseIt() {
+        for (paused in listOf(false, true)) desk { d ->
+            val (a, b) = d.album.trackIds
+            d.playAlbum()
+            d.untilPlaying(a)
+            if (paused) d.unplug()
+            d.run(2)
+            assertThat(d.sounds).isEqualTo(!paused)
+            d.slow("getSong", 8_000 / PlayerDesk.SPEED.toInt())
+            d.forget(b)
+            val sound = d.sound()
+            d.playback.queueJump(d.playback.queueEntries[0].id)
+            d.until("the next song") { d.status == PlayerStatus.Loading && d.song == b }
+            d.unplug()
+            d.run(20)
+            assertWithMessage("$paused: ${d.describe()}").that(sound).doesNotContain(true)
+            assertThat(d.status).isEqualTo(PlayerStatus.Paused)
+            assertThat(d.session.playing).isFalse()
+            d.playback.resume()
+            d.untilPlaying(b)
+        }
+    }
+
+    @Test
     fun headphonesPulledOutStayPausedThoughAnotherDevicesChangeWasOnItsWay() = desk { d ->
         d.other()
         d.farAway(2.0)
