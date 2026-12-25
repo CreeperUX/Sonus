@@ -890,6 +890,29 @@ extension SoundTests {
         await w.comeBack(5); check(w, "one", plays: false, "\(later)"); #expect(abs(w.server.position - 50) < 0.5)
     }
 
+    /// Play is pressed while it plays, the system stops it, and then the connection breaks: that play is not done now.
+    @Test(arguments: [0.02, 0.1, 0.3, 0.7], [0, 0.3, 0.7]) func aStopAfterAPlayWithoutAnAnswer(lag: Double, later: Double) async throws {
+        let w = try World(), mac = try await w.playing(), when = "\(lag), \(later)"
+        w.lag = lag; await w.run(1.13)
+        mac.resume(); await w.run(later * lag); #expect(w.sound.isAudible, "\(when)")
+        let starts = w.sound.starts
+        w.stopThePlayer(); w.breakDown(); await w.run(0.5); await w.comeBack(20)
+        check(w, "one", plays: false, when); expect(w, w.sound.starts == starts, "\(when): it sounded")
+        mac.resume(); await w.run(3); check(w, "one", plays: true, "\(when), again")
+    }
+    /// A pause that is taken back, and then the system stops it, all before an answer: neither the one nor the other starts it.
+    @Test(arguments: [0.02, 0.1, 0.3, 0.7], [0, 0.3, 0.7]) func aStopAfterAPauseThatWasTakenBack(lag: Double, gap: Double) async throws {
+        for later in [0, 0.3, 0.7] {
+            let w = try World(), mac = try await w.playing(), when = "\(lag), \(gap), \(later)"
+            w.lag = lag; await w.run(1.13)
+            mac.pause(); await w.run(gap * lag); mac.resume(); await w.run(later * lag); #expect(w.sound.isAudible, "\(when)")
+            let starts = w.sound.starts
+            w.stopThePlayer(); await w.run(10)
+            check(w, "one", plays: false, when); expect(w, w.sound.starts == starts, "\(when): it sounded")
+            mac.resume(); await w.run(4); check(w, "one", plays: true, "\(when), again")
+        }
+    }
+
     // MARK: 11. The output goes before anything sounds
 
     /// Paused, then something is asked for, and the chosen output goes before the answer, or before the song sounds. Pressed again it
@@ -923,6 +946,15 @@ extension SoundTests {
         w.phone("transfer", ["to": World.phone, "play": true]); await w.run(2)
         w.lag = 0.3; mac.next(); await w.run(0.1); mac.outputLost("耳机"); await w.run(5)
         expect(w, w.server.playing && w.server.activeDevice == World.phone && w.server.track == "two" && !w.sound.isAudible, "the phone plays on: \(w.summary)")
+    }
+
+    /// A song was queued here just before, which is no reason either: the phone presses play in that moment, and it plays.
+    @Test(arguments: [0.02, 0.1, 0.3, 0.7, 1.4], [0, 0.5, 1, 1.5, 2]) func anOutputThatGoesWhileASongIsQueued(lag: Double, gap: Double) async throws {
+        let w = try World(), mac = try await w.playing()
+        mac.pause(); await w.run(1); w.lag = lag; await w.run(1)
+        mac.command("add", with: { ["ids": ["three"]] }) { _ in }
+        await w.run(lag / 4); mac.outputLost("耳机"); await w.run(gap * lag); w.phone("play"); await w.run(10)
+        check(w, "one", plays: true, "\(lag), \(gap)", apart: 2.5)
     }
 
     // MARK: 12. A seek right behind a song that was asked for
@@ -1052,6 +1084,18 @@ extension SoundTests {
             check(w, w.server.track ?? "none", plays: false, when)
             expect(w, w.sound.starts == starts && unanswered(w) == 1, "\(when): \(w.notices.map(\.text))")
             mac.resume(); await w.run(3); check(w, w.server.track ?? "none", plays: true, "\(when), again")
+        }
+    }
+
+    /// Play is pressed after that, and the connection is soon back: the song plays, so there is nothing to say.
+    @Test(arguments: ["next", "album"], [0.2, 0.7]) func aSongThatPlaysInTheEndIsNotSaidToHaveNoAnswer(what: String, away: Double) async throws {
+        for lag in [0.04, 0.2] {
+            let w = try World(), mac = try await w.playing(), when = "\(what), \(away), \(lag)"
+            w.lag = lag; w.isDead = true
+            pick(what, w); await w.run(0.3); mac.outputLost("耳机"); await w.run(0.2); mac.resume(); await w.run(0.1)
+            w.breakDown(); await w.run(away); await w.comeBack(20)
+            check(w, what == "next" ? "two" : "three", plays: true, when)
+            expect(w, unanswered(w) == 0, "\(when): \(w.notices.map(\.text))")
         }
     }
 

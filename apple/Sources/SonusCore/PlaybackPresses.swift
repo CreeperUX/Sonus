@@ -43,8 +43,9 @@ extension MusicStore {
                 if answer.isUnanswered, isSong, hasSound, sounds, presses.isLast(since: pressed), presses.wish != .pause {
                     presses.goesOn = true
                 }
-                // (It stopped here by itself meanwhile: at the most the song waits there now, paused, and nobody would know why.)
-                done(answer.failure ?? (isSong && presses.hasStopped(since: pressed) ? .unknown : nil))
+                // (It stopped here by itself meanwhile: at the most the song waits there now, paused, and nobody would know why. Not
+                // when play was pressed after that.)
+                done(answer.failure ?? (isSong && presses.hasStopped(since: pressed) && presses.last != .play ? .unknown : nil))
             }
         }
     }
@@ -169,6 +170,7 @@ extension MusicStore {
             done(nil); return
         }
         let doItStill: () -> Void = { [self] in
+            noticeStop() // (it was stopped after this press, perhaps, which does not start it again then)
             if self.link === link, presses.isLast(press), hasSound { doIt() }
             done(nil)
         }

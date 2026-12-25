@@ -49,7 +49,7 @@ import UIKit
     private var muted = false
     private var refs = 0
     /// The commands and reports without an answer yet, in the order they were sent.
-    private var requests: [(ref: Int, sent: TimeInterval, answer: (ConnectAnswer) -> Void)] = []
+    private var requests: [(ref: Int, what: String, sent: TimeInterval, answer: (ConnectAnswer) -> Void)] = []
     /// When something last came from the server, and how long an answer may take by now: longer on a slow connection.
     private var heardAt = -TimeInterval.infinity, patience = ConnectLink.answers
     private var waiting: [(id: Int, resume: (Bool) -> Void)] = []
@@ -167,16 +167,18 @@ import UIKit
         guard send(ConnectMessage.command(action, args.merging(["ref": String(ref)]) { _, new in new }), on: socket) else {
             answer(ConnectAnswer(failure: ConnectFailure(code: "invalid", message: "这次操作的数据太多了，没有发出去。"))); return
         }
-        expect(ref, on: socket, answer)
+        expect(ref, action, on: socket, answer)
     }
-    private func expect(_ ref: Int, on socket: any ConnectSocket, _ answer: @escaping (ConnectAnswer) -> Void) {
+    private func expect(_ ref: Int, _ what: String, on socket: any ConnectSocket, _ answer: @escaping (ConnectAnswer) -> Void) {
         let sent = timing.now()
-        requests.append((ref: ref, sent: sent, answer: answer))
+        requests.append((ref: ref, what: what, sent: sent, answer: answer))
         look(sent: sent, on: socket, in: patience) { [weak self] in self?.requests.contains { $0.ref == ref } != true }
     }
     /// The number of the latest of what has no answer yet; nil: everything has one.
     var latestOpen: Int? { requests.last?.ref }
     func hasOpen(upTo ref: Int) -> Bool { requests.contains { $0.ref <= ref } }
+    /// Whether one of these commands has none yet.
+    func hasOpen(_ commands: Set<String>) -> Bool { requests.contains { commands.contains($0.what) } }
     /// Without the answer by then: when nothing else has come for so long either, the connection is dead, and another one is made.
     /// Should it only have been slow, the next one is given more time.
     private func look(sent: TimeInterval, on old: any ConnectSocket, in seconds: TimeInterval, isAnswered: @escaping () -> Bool) {
@@ -212,7 +214,7 @@ import UIKit
         let ref = refs
         report["ref"] = String(ref)
         guard send(report, on: socket) else { return false }
-        expect(ref, on: socket) { [weak self] in
+        expect(ref, event, on: socket) { [weak self] in
             // (The song could not play, and the session is at the next: said, as without a `ref`.)
             if let failure = $0.failure, failure.code == "unplayable" { self?.onFailure(failure) }
             answer($0)
