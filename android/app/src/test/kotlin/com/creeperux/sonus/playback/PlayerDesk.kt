@@ -231,6 +231,11 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         hook("far?ms=${(seconds * 1000 / SPEED).toInt()}")
     }
 
+    /** The answer to that command comes so many seconds after its turn: what the server says next is there before. */
+    fun lateAnswer(command: String, seconds: Double) {
+        hook("late?m=$command&ms=${(seconds * 1000 / SPEED).toInt()}")
+    }
+
     /** What this device says comes to the server one by one, so many seconds apart, though it was said at once. */
     fun oneByOne(seconds: Double) {
         hook("gap?ms=${(seconds * 1000 / SPEED).toInt()}")

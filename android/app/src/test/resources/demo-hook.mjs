@@ -11,6 +11,7 @@
 // what the server says on it; /__test/mute?next=1: that of the connection it makes next, but for the welcome. /__test/bad?on=1|0: no song's file is there. /__test/slow?m=stream&ms=100: that method answers so
 // many (real) ms later. /__test/far?ms=100: what the player says to the session, and what it hears, takes so long each way.
 // /__test/gap?ms=100: what the player says comes in so far apart.
+// /__test/late?m=seek&ms=100: the answer to that command comes so much later than its turn is (0: as ever).
 // /__test/thin?bytes=5000: what it hears comes in at so many bytes a (real) second.
 // /__test/drift?ms=-500: the server's clock is so far from where it was (all in its own time), and nobody is told.
 // /__test/refuse?m=star&on=1|0: that method is refused. /__test/said: what the devices said to the session.
@@ -30,6 +31,7 @@ if (process.env.SONUS_TEST_OLD) {
 ConnectSession.prototype.message = function (id, msg) {
   // (a cover the server had written another way, as the Rust server does: `loaded` changes the session)
   if (msg?.event === 'loaded' && msg.now) msg.now.coverArt = `al-x_${msg.now.coverArt}`;
+  if (late[msg?.action] && msg.ref != null) lateRefs.set(msg.ref, late[msg.action]);
   const out = message.call(this, id, msg);
   said.push({ device: id, what: msg?.event ?? msg?.action ?? msg?.type, positionMs: msg?.positionMs ?? null, playing: this.playing });
   return out;
@@ -58,7 +60,7 @@ function* messages(data) {
 }
 
 let broken = false, hanging = false, bad = false, muteNext = false, far = 0, gap = 0, thin = 0;
-const slow = {}, refused = {}, lines = [];
+const slow = {}, refused = {}, late = {}, lateRefs = new Map(), lines = [];
 const emit = Server.prototype.emit;
 const answer = (res, body) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body)); return true; };
 Server.prototype.emit = function (type, req, res) {
@@ -73,6 +75,12 @@ Server.prototype.emit = function (type, req, res) {
     };
     res.write = function (...rest) {
       if (line.dead || line.mute) return true;
+      const text = lateRefs.size ? String(rest[0]) : '', ref = text.includes('"type":"ack"') ? /"ref":"([^"]*)"/.exec(text)?.[1] : undefined;
+      if (lateRefs.has(ref)) {
+        setTimeout(() => res.write(...rest), lateRefs.get(ref));
+        lateRefs.delete(ref);
+        return true;
+      }
       if (line.welcomes && String(rest[0]).includes('"type":"welcome"')) line.mute = true;
       if (thin) line.last = line.last.then(() => new Promise(done => setTimeout(done, rest[0].length * 1000 / thin))).then(() => write.apply(this, rest));
       else if (!later(this, 'says', () => write.apply(this, rest))) return write.apply(this, rest);
@@ -92,6 +100,7 @@ Server.prototype.emit = function (type, req, res) {
     case '/__test/drift': drift = Number(q.get('ms')); return answer(res, {});
     case '/__test/thin': thin = Number(q.get('bytes')); return answer(res, {});
     case '/__test/slow': slow[q.get('m')] = Number(q.get('ms')); return answer(res, {});
+    case '/__test/late': late[q.get('m')] = Number(q.get('ms')); return answer(res, {});
     case '/__test/refuse': refused[q.get('m')] = on; return answer(res, {});
     case '/__test/said': return answer(res, { said });
   }
