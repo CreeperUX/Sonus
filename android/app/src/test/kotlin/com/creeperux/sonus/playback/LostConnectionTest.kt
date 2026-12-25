@@ -957,6 +957,32 @@ class LostConnectionTest {
     }
 
     @Test
+    fun aSongThatIsOnByItselfIsNotBegunAgain() = desk(graceSeconds = 10) { d ->
+        val (a, b) = d.album.trackIds
+        playing(d)
+        d.playback.seek(d.seconds(a) - 20.0)
+        d.run(4)
+        d.deadLine(heardThere = true)
+        d.playback.next()
+        d.until("done there") { d.session.current?.trackId == b }
+        d.refuseConnect(100_000)
+        d.untilPlaying(b) // the player went on to it
+        d.run(25)
+        assertThat(d.session.playing).isFalse()
+        val sound = d.sound()
+        val jumps = d.jumps()
+        val at = d.position
+        d.connectAgain()
+        d.run(10)
+        assertThat(sound).isEmpty()
+        assertThat(jumps).isEmpty()
+        assertThat(d.position).isGreaterThan(at + 8)
+        assertThat(d.song).isEqualTo(b)
+        agree(d, plays = true)
+        assertThat(d.askedFor("next")).isEqualTo(1)
+    }
+
+    @Test
     fun aPlaceInTheSongOnAnotherDeviceIsNotOneInItsNext() = desk { d ->
         val b = d.album.trackIds[1]
         d.other()

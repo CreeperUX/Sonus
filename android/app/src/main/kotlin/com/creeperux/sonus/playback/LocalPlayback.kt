@@ -498,6 +498,20 @@ class LocalPlayback(
         if (this.presses == presses && wish?.play == false) wish = null
     }
 
+    /** The song that was asked for sounds here already, since the player went on to it by itself; the session was at it, and
+     *  stopped: it is to hear where this is ([tell]). */
+    fun goesOn() {
+        alone = true
+    }
+
+    /** The session is at the entry [key] now, whose song the player went on to by itself. */
+    private fun arrivedAt(key: String) {
+        engineKey = key
+        goneOnTo = null
+        overPlay = null
+        loadedSaid = false
+    }
+
     /** The song that is on here: the queue's, or the one the player went on to by itself before the session knew. */
     private val songHere: String? get() = goneOnTo ?: queue.current
 
@@ -888,6 +902,7 @@ class LocalPlayback(
         // again meanwhile, it only says where, but for a song it went on to by itself, which takes the same way
         val back = welcome || alone
         val done = alone || telling != null || (welcome && (sought || wish?.let { !it.play && !it.told } == true))
+        if (done && !here && telling == null) s.current?.takeIf { it.trackId == goneOnTo && it.key != engineKey }?.let { arrivedAt(it.key) }
         val then = if (done && !here) Follow.alone(s, engineKey) else Follow.Alone.Over
         val nobodys = then == Follow.Alone.GoesOn && s.activeDevice == null
         val stays = here || (then != Follow.Alone.Over && (telling != null || (alone && (playsHere || (nobodys && songOver)))))
@@ -1169,10 +1184,7 @@ class LocalPlayback(
             }
             is Follow.Arrived -> {
                 // the player is there already (it went on by itself): only the entry is new
-                engineKey = step.key
-                goneOnTo = null
-                overPlay = null
-                loadedSaid = false
+                arrivedAt(step.key)
                 sayState()
                 refreshPreload()
             }

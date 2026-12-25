@@ -488,9 +488,11 @@ class SessionLink(
             val i = maxOf(0, given.indexOf(g))
             given -= g
             when {
-                // it was to be heard here (unless yet another song is asked for by now)
-                became == Command.Became.Stopped -> if (given.none { it.number > g.number && it.action in Command.SONGS }) {
-                    given.add(i, Given("play") { if (session.playing || session.play != s.play) null else buildJsonObject { put("rev", session.rev) } })
+                // it was to be heard here (unless yet another song is asked for by now), and may be already: the song before has ended
+                became == Command.Became.Stopped -> when {
+                    given.any { it.number > g.number && it.isSong } -> Unit
+                    playback.goneOnTo != null && s.current?.trackId == playback.goneOnTo -> playback.goesOn()
+                    else -> given.add(i, Given("play") { if (session.playing || session.play != s.play) null else buildJsonObject { put("rev", session.rev) } })
                 }
                 g === late -> Unit // (the user has been told)
                 became == Command.Became.Done -> g.done(s.rev)
