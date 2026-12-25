@@ -23,9 +23,33 @@ export function createAppMotion(ctx, root) {
   const m = createMotion({ roles: ROLES });
   const onScreen = (el, box) => { const b = el.getBoundingClientRect(); return b.width > 0 && b.bottom > box.top && b.top < box.bottom; };
 
+  // ------------------------------------------------ what a finger draws (the phone's player, a swipe to another song)
+  const CURVE = { out: MOTION_ROLES.enter.e, in: MOTION_ROLES.exit.e, line: [1 / 3, 1 / 3, 2 / 3, 2 / 3] };
+  /** Puts `el` there: { x, y, o }, at once. */
+  const place = (el, to) => m.animate(el, to, { role: 'instant' });
+  /** On from where it is, in `ms`. False when something else took over on the way. With reduced motion it is there at once. */
+  function glide(el, to, { ms, curve = 'out' }) {
+    ROLES['cm-glide'] = { t: 'tween', d: ms / 1000, e: CURVE[curve] };
+    return m.animate(el, to, { role: 'cm-glide' });
+  }
+
+  /**
+   * A phone's page in place of another (rule V4): one that is opened comes in from the right, going back turns that round, and
+   * another tab only fades. `old` lies over the page where it stood, and is there until the promise resolves.
+   */
+  function turnPage(holder, old, how) {
+    const part = (el, frames, role, delay = 0) => el.animate(frames, { duration: role.d * 1000, delay: delay * 1000, easing: `cubic-bezier(${role.e})`, fill: 'both' });
+    const step = m.isReduced || how === 'tab' ? 0 : ctx.ws.main.clientWidth * MOVE.pushShare * (how === 'back' ? -1 : 1);
+    const { push, enter, exit, view } = MOTION_ROLES, runs = [];
+    // (the page coming back, and the one that makes room, are under the other: they go half the way)
+    if (step) runs.push(part(holder, [{ translate: `${step > 0 ? step : step / 2}px` }, { translate: '0px' }], push), part(old, [{ translate: '0px' }, { translate: `${step > 0 ? -step / 2 : -step}px` }], push));
+    runs.push(part(holder, [{ opacity: 0 }, { opacity: 1 }], step ? enter : view, step ? 0.03 : 0.04));
+    Promise.all(runs.map(r => r.finished)).then(() => { for (const r of runs) r.cancel(); }, () => {});
+    return part(old, [{ opacity: 1 }, { opacity: 0 }], exit).finished.catch(() => {});
+  }
+
   /** A view that was just mounted (not one re-rendered in place): rise in. `how`: 'quiet' (search results replacing each
-   *  other while typing): only a short fade, so the page does not jump on every key; 'forward', 'back' and 'tab' look
-   *  different on a phone only. */
+   *  other while typing): only a short fade, so the page does not jump on every key. (A phone's pages: turnPage.) */
   function enterView(holder, { how = 'forward' } = {}) {
     if (how === 'quiet') { m.animate(holder, { o: 1 }, { role: 'cm-view', from: { o: 0.4 } }); return; }
     m.animate(holder, { o: 1, y: 0 }, { role: 'cm-view', from: { o: 0, y: MOVE.pageRise } });
@@ -59,7 +83,9 @@ export function createAppMotion(ctx, root) {
   root.addEventListener('click', onClick);
 
   return {
-    enterView, reveal,
+    enterView, turnPage, reveal, place, glide, reset: m.reset,
+    /** Movement is reduced: it is asked for by the system, and what a finger does not hold does not move (rule V5). */
+    get still() { return m.isReduced; },
     destroy() { offPlayer(); root.removeEventListener('click', onClick); m.destroy?.(); },
   };
 }

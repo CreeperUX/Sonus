@@ -3,6 +3,7 @@
 import { h, ic } from '../dom.js';
 import { badges, factsList, showLyrics, tint } from '../views/common.js';
 import { whereLine } from './devices.js';
+import { mountQueue, playEntry } from './queue.js';
 
 export function mountPanel(slot, ctx) {
   const { UI, M, t } = ctx;
@@ -80,46 +81,11 @@ export function mountPanel(slot, ctx) {
     nextCardHandle?.destroy(); nextCardHandle = null; nextBody.replaceChildren();
     if (!tr) { nextBody.append(h('p', { class: 'cm-card-meta' }, t.nothingNext)); return; }
     nextCardHandle = ctx.P.createMediaCard(nextBody, { title: tr.title, subtitle: tr.artist, layout: 'row', artwork: { src: ctx.art(tr.albumId), alt: '' }, level: 4,
-      onOpen: () => ctx.go(`/album/${tr.albumId}`), onPlay: () => playEntry(n), playLabel: t.playX(tr.title) }, ctx.S);
+      onOpen: () => ctx.go(`/album/${tr.albumId}`), onPlay: () => playEntry(ctx, n), playLabel: t.playX(tr.title) }, ctx.S);
   }
 
   // ------------------------------------------------ queue
-  const toKit = e => ({ ...ctx.kitTrack(ctx.track(e.trackId)), id: e.id, section: e.section, _trackId: e.trackId });
-  const ql = M.createQueueList(queueBox, { tracks: [], label: t.queue, sections: {}, clearable: ['queue', 'context'],
-    onPlay: e => playEntry(ctx.queue.find(q => q.id === e.id)),
-    onReorder: e => ctx.run(ctx.adapter.queueMove({ order: e.order, keys: e.keys, section: e.section })), // shown once the client confirms
-    onRemove: e => ctx.run(ctx.adapter.queueRemove(e.ids)),
-    onClear: e => clear(e.section) }, ctx.S);
-  // a queued song's menu (rule M1): play it now, take it out, then what any song's menu has; also with a right click or a long
-  // press. With a finger one tap plays it (rule P1).
-  const entryMenu = tr => [{ id: 'now', label: t.playNow, icon: 'play' }, { id: 'unqueue', label: t.removeQueue, icon: 'close' }, { separator: true }, ...ctx.trackMenu([tr._trackId]).filter(i => i.id !== 'queue')];
-  const onEntryMenu = (item, tr) => (item.id === 'now' ? playEntry(ctx.queue.find(q => q.id === tr.id)) : item.id === 'unqueue' ? ctx.run(ctx.adapter.queueRemove([tr.id])) : ctx.onTrackMenu(item, [tr._trackId]));
-  let touch = false, pressed = false, menuSong = null; // pressed: this press opened a menu, that of menuSong
-  ql.list.update({ menu: entryMenu, onMenu: e => onEntryMenu(e.item, e.track) });
-  ql.list.root.addEventListener('pointerdown', e => { touch = e.pointerType === 'touch'; pressed = false; }, true);
-  const rowMenu = UI.createContextMenu(ql.list.root, {
-    items: e => { const row = e.type === 'keydown' ? null : e.target.closest?.('.ui-tr')?._row; if (!row) return []; pressed = true; menuSong = row; return entryMenu(row); },
-    onSelect: e => onEntryMenu(e.item, menuSong),
-  }, ctx.S);
-  ql.list.table.update({ onRowClick: e => { if (ctx.pressedOverMenu) rowMenu.close(); else if (touch && !pressed) playEntry(ctx.queue.find(q => q.id === e.key)); } });
-  /** Clearing asks nothing; what was queued by hand can be taken back (rule W6). */
-  async function clear(section) {
-    const ids = ctx.queue.filter(q => q.section === section).map(q => q.trackId);
-    if (!(await ctx.run(ctx.adapter.queueClear(section))) || section !== 'queue' || !ids.length) return;
-    UI.toast({ message: t.clearedQueue(ids.length), duration: 12_000, undo: () => ctx.run(ctx.adapter.queueAdd(ids, { next: true })) }, ctx.S);
-  }
-  function renderQueue() {
-    const c = ctx.currentTrack();
-    ql.update({ tracks: ctx.queue.map(toKit), current: c ? { ...ctx.kitTrack(c), id: `now:${c.id}` } : null, playing: ctx.isActive(),
-      sections: { queue: t.nextUp, context: t.nextFrom(ctx.player.context?.label ?? t.library) } });
-  }
-  async function playEntry(entry) {
-    if (!entry) return;
-    if (ctx.adapter.playQueueEntry) { await ctx.run(ctx.adapter.playQueueEntry(entry.id)); return; }
-    await ctx.run(ctx.adapter.queueRemove([entry.id]));
-    await ctx.run(ctx.adapter.queueAdd([entry.trackId], { next: true }));
-    await ctx.run(ctx.adapter.next());
-  }
+  mountQueue(queueBox, ctx);
 
   // ------------------------------------------------ modes
   let mode = ctx.prefs.panel === 'queue' ? 'queue' : 'now';
@@ -142,11 +108,11 @@ export function mountPanel(slot, ctx) {
     toggle(m) { if (ctx.ws.layout.end.open && mode === m) ctx.ws.close('end'); else show(m); },
   };
 
-  renderNow(); renderNext(); renderQueue(); sync();
+  renderNow(); renderNext(); sync();
   ctx.on('player', ({ player, prev }) => {
-    if (player.trackId !== prev?.trackId || player.state !== prev?.state || player.context?.label !== prev?.context?.label) { renderNow(); renderQueue(); sync(); }
+    if (player.trackId !== prev?.trackId || player.state !== prev?.state || player.context?.label !== prev?.context?.label) { renderNow(); sync(); }
   });
   ctx.on('tracks', ids => { if (ids.has(ctx.player.trackId)) renderNow(); });
   ctx.on('position', pos => lyrics.update({ position: pos }));
-  ctx.on('queue', () => { renderQueue(); renderNext(); });
+  ctx.on('queue', renderNext);
 }

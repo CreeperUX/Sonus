@@ -29,7 +29,7 @@
 // apiKeyAuthentication), kept as { server, user, apiKey } and given back to the server on signing out.
 import { orderToBar, barToOrder } from './contract.js';
 import { lower, parseLyrics } from './lyrics.js';
-import { PlayQueue, grouped, rowKeys } from './queue.js';
+import { PlayQueue, grouped, rowKeys, around } from './queue.js';
 import { createHeard, enough } from './heard.js';
 import { createMarks } from './marks.js';
 import { md5 } from './md5.js';
@@ -1599,6 +1599,8 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     },
     async next() { unlockAudioContext(); if (await cmd('next')) return; failures = 0; goOn(mine.next()); },
     async previous() { unlockAudioContext(); if (await cmd('previous')) return; failures = 0; const song = player.position > 3 ? null : mine.previous(); if (song == null) await api.seek(0); else goOn(song); },
+    async previousTrack() { unlockAudioContext(); if (await cmd('previous', { force: true })) return; failures = 0; const song = mine.previous(); if (song == null) await api.seek(0); else goOn(song); },
+    around: () => around(sess ? { context: contextIds, pointer, manual: queue, order: sess.state.session.mode, currentKey: sess.state.session.current?.key } : mine),
     async seek(s) {
       unlockAudioContext();
       const byItself = () => {

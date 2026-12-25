@@ -5,7 +5,7 @@ const PAUSE = 220;
 export function mountSearchField(slot, ctx) {
   const { UI, t } = ctx;
   let timer = 0;
-  const field = UI.createSearchField(slot, { label: t.search, hideLabel: true, placeholder: t.searchPlaceholder, value: ctx.route.name === 'search' ? ctx.route.id : '',
+  const field = UI.createSearchField(slot, { label: t.search, hideLabel: true, placeholder: t.searchPlaceholder, value: ctx.page.name === 'search' ? ctx.page.id : '',
     onInput: e => {
       clearTimeout(timer);
       const v = e.value.trim();

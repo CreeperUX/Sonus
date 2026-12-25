@@ -12,6 +12,7 @@ import { configuredServer } from './api/config.js';
 import { retryCover } from './api/mirror.js';
 import { mountDevice } from './views/device.js';
 import { mountPhone } from './shell/phone.js';
+import { devicesOnPhone } from './shell/devices.js';
 import { mountLogin } from './views/login.js';
 import { assertAdapter } from './api/contract.js';
 import { h, ic, sampleUrl } from './dom.js';
@@ -91,12 +92,18 @@ const ctx = {
   go(path, { replace = false } = {}) {
     const hash = `#${path.startsWith('/') ? path : `/${path}`}`;
     if (location.hash === hash) return;
+    if (ctx.sheet?.isOpen) { // from a phone's player a page takes the player's place: going back does not open it again
+      if (hash === ctx.page.hash) { ctx.closeNow(); return; }
+      replace = true;
+    }
     if (!replace) { location.hash = hash; return; }
-    history.replaceState(history.state, '', hash); // the same place in the history (this fires no hashchange)
+    history.replaceState({ ...history.state, under: undefined }, '', hash); // the same place in the history (this fires no hashchange)
     queueMicrotask(onRoute);
   },
   route: parseRoute(location.hash),
+  page: parseRoute(''), // the route of the page there is: ctx.route, except under a phone's player
   phone: false, // a window of a phone's width: no top bar, tabs and a mini player (section 2)
+  sheet: null,  // its player (shell/player.js)
   tab: 'home',  // the phone's tab the page belongs to: the one it was opened from
 };
 
@@ -240,40 +247,71 @@ function loadLibrary(lib) {
 }
 
 // ---------------------------------------------------------------- routing (hash routes; the browser keeps the history)
-// Each entry's state: { cm: its place among the app's own, tab: the phone's tab it belongs to }.
-let histIdx = 0, histMax = 0, view = null;
+// Each entry's state: { cm: its place among the app's own, tab: the phone's tab it belongs to, under: at #/now, the page
+// it was opened from }. On a phone Now playing is a sheet over that page, which stays as it is.
+let histIdx = 0, histMax = 0, view = null, viewEl = null, leaving = null, swiped = false;
 const scrolls = new Map();
+const isSheet = r => ctx.phone && r.name === 'now';
+const pageUnder = () => { const r = parseRoute(history.state?.under); return r.name === 'now' ? parseRoute('') : r; };
+window.addEventListener('popstate', e => { swiped = !!e.hasUAVisualTransition; }); // the browser has shown the page going already
 function onRoute() {
-  const r = parseRoute(location.hash), was = ctx.route, from = histIdx, wasTab = ctx.tab;
-  scrolls.set(histIdx, ctx.ws.main.scrollTop);
+  const r = parseRoute(location.hash), was = ctx.route, from = histIdx, wasTab = ctx.tab, still = swiped;
+  swiped = false;
+  if (!isSheet(was)) scrolls.set(histIdx, ctx.ws.main.scrollTop);
   const st = history.state;
-  if (st?.cm == null) { histIdx = histMax = histIdx + 1; ctx.tab = TABS[r.name] ? r.name : ctx.tab; history.replaceState({ cm: histIdx, tab: ctx.tab }, ''); }
-  else { histIdx = st.cm; ctx.tab = TABS[r.name] ? r.name : st.tab ?? tabOf(r); }
+  if (st?.cm == null) {
+    histIdx = histMax = histIdx + 1; scrolls.delete(histIdx); ctx.tab = TABS[r.name] ? r.name : ctx.tab;
+    history.replaceState({ cm: histIdx, tab: ctx.tab, under: r.name === 'now' ? ctx.page.hash : undefined }, '');
+  } else { histIdx = st.cm; ctx.tab = TABS[r.name] ? r.name : st.tab ?? tabOf(r); }
   ctx.route = r;
-  if (view?.route?.(r)) { named(); ctx.emit('route', routed()); return; } // the same page, showing something else (the phone's search)
+  if (isSheet(r)) {
+    if (pageUnder().hash !== ctx.page.hash) mountView(pageUnder()); // (come to through the history)
+    ctx.sheet.open({ quiet: still }); named(); ctx.emit('route', routed()); return;
+  }
+  const under = ctx.sheet?.isOpen || isSheet(was); // from the player: the page is changed under it as it goes
+  ctx.sheet?.close({ quiet: still });
+  if (under && r.hash === ctx.page.hash) { named(); ctx.emit('route', routed()); return; }
+  if (view?.route?.(r)) { ctx.page = r; named(); ctx.emit('route', routed()); return; } // the same page, showing something else (the phone's search)
   // floating sidebars (narrow windows) step aside once something is opened from them
   if (ctx.ws.mode === 'narrow' && ctx.ws.layout.start.open) ctx.ws.close('start');
   if (ctx.ws.mode !== 'wide' && ctx.ws.layout.end.open) ctx.ws.close('end');
   const quiet = was.name === r.name && (r.name === 'search' || (ctx.phone && r.name === 'library')); // typing a search, another kind: a quiet fade
-  const how = quiet ? 'quiet' : ctx.tab !== wasTab ? 'tab' : histIdx < from || TABS[r.name] ? 'back' : 'forward';
+  const how = still || under ? 'still' : quiet ? 'quiet' : ctx.tab !== wasTab ? 'tab' : histIdx < from || TABS[r.name] ? 'back' : 'forward';
   mountView(r, scrolls.get(histIdx) ?? 0, { enter: true, how });
   ctx.emit('route', routed());
 }
 const routed = () => ({ route: ctx.route, canBack: histIdx > 1, canForward: histIdx < histMax });
 /** The arrow at the top left of a phone's page: back, or to the tab's first page when the app was opened here. */
 ctx.up = () => { if (histIdx > 1) history.back(); else ctx.go(TABS[ctx.tab], { replace: true }); };
-function named() { document.title = `${view?.title ? `${view.title} · ` : ''}${ctx.t.app}`; }
+/** Closes a phone's player: back to the page it was opened from. */
+ctx.closeNow = pace => {
+  if (!ctx.sheet?.isOpen) return;
+  ctx.sheet.close(pace);
+  if (histIdx > 1) history.back(); else { history.replaceState({ ...history.state, under: undefined }, '', ctx.page.hash); queueMicrotask(onRoute); }
+};
+function named() { const title = ctx.sheet?.isOpen ? ctx.t.nowPlaying : view?.title; document.title = `${title ? `${title} · ` : ''}${ctx.t.app}`; }
+/** `how` it opens: 'forward', 'back', 'tab', 'quiet' (something else on the same page), 'still' (it is just there). */
 function mountView(r, scrollTop = 0, { enter = false, how = 'forward' } = {}) {
-  try { view?.destroy?.(); } catch (e) { console.error(e); }
-  const holder = h('div', { class: 'cm-view', 'data-view': r.name });
-  root.dataset.route = r.name; // the stylesheet lays some pages out differently on a phone (Now playing has no mini player under it)
-  ctx.ws.main.replaceChildren(holder);
+  const main = ctx.ws.main, old = { view, el: viewEl, top: main.scrollTop };
+  const gone = () => { try { old.view?.destroy?.(); } catch (e) { console.error(e); } old.el?.remove(); };
+  leaving?.(); // (one page at a time goes)
+  // on a phone a page makes room for the next (rule V4): it stays to be seen until it has
+  const turns = enter && ctx.phone && ctx.motion && old.el && ['forward', 'back', 'tab'].includes(how);
+  if (turns) { old.el.inert = true; old.el.classList.add('cm-leaving'); old.el.style.height = `${main.clientHeight}px`; } else gone();
+  const holder = viewEl = h('div', { class: 'cm-view', 'data-view': r.name });
+  root.dataset.route = r.name;
+  if (turns) main.append(holder); else main.replaceChildren(holder);
+  ctx.page = r;
   view = (VIEWS[r.name] || VIEWS.home)(holder, r, ctx) || null;
   if (!TABS[r.name]) holder.prepend(h('div', { class: 'cm-back' }, h('button', { type: 'button', class: 'cm-round-btn', 'aria-label': ctx.t.back, onClick: ctx.up }, ic('arrow-left')))); // (the stylesheet shows it on a phone)
   restoreScroll(scrollTop);
   // opened afresh (not back / forward to a kept position): an album or playlist with the playing song shows that song
   if (enter && !scrollTop) view?.revealCurrent?.();
-  if (enter) ctx.motion?.enterView(holder, { how }); // opened, not re-rendered in place
+  if (turns) {
+    old.el.style.top = `${main.scrollTop}px`; old.el.scrollTop = old.top;
+    leaving = () => { leaving = null; gone(); };
+    const mine = leaving; ctx.motion.turnPage(holder, old.el, how).then(() => { if (leaving === mine) leaving(); });
+  } else if (enter && how !== 'still') ctx.motion?.enterView(holder, { how }); // opened, not re-rendered in place
   named();
 }
 // A new view may still be laying out (lists measuring rows, artwork arriving): a scroll position set at once can be
@@ -293,7 +331,7 @@ function restoreScroll(top) {
 }
 ctx.back = () => history.back();
 ctx.forward = () => history.forward();
-ctx.refreshView = () => mountView(ctx.route, ctx.ws.main.scrollTop);
+ctx.refreshView = () => mountView(ctx.page, ctx.ws.main.scrollTop);
 
 // If the page reloads (the desktop app can), come back to the same place: the route is in the URL already,
 // the scroll position is kept per tab. Reloads are counted for the settings page (a diagnostic without DevTools).
@@ -365,13 +403,23 @@ async function start() {
     const w = window.innerWidth, was = size, wide = w >= 1100;
     size = w < LAYOUT.phoneBelow ? 'phone' : w < 860 ? 'covers' : wide ? 'wide' : 'middle';
     const mainMin = wide ? 420 : Math.max(420, w - 340);
+    // what lies outside the app's root (menus, dialogs, sheets) keeps clear of the same parts of the screen
+    for (const side of ['--cm-safe-top', '--cm-safe-bottom']) document.body.style.setProperty(side, getComputedStyle(root).getPropertyValue(side));
     if (size === was) { ws.update({ mainMin }); return; }
-    ctx.phone = size === 'phone';
+    ctx.phone = size === 'phone'; devicesOnPhone(ctx.phone);
     ws.update({ mainMin, top: !ctx.phone, // (rule N8)
       start: { ...START, width: size === 'covers' ? 72 : wide ? prefs.startWidth : Math.min(prefs.startWidth, 300), open: wide ? prefs.startOpen : true, resizable: wide },
       end: { ...END, width: prefs.endWidth, open: wide ? prefs.endOpen : true } });
     ctx.emit('layout', { ...ws.layout, reason: 'mode' });
-    if (view?.reflow && ctx.phone !== (was === 'phone')) ctx.refreshView(); // a page that a phone has in another order
+    if (!view || ctx.phone === (was === 'phone')) return;
+    if (ctx.route.name === 'now') atNow(); else if (view.reflow) ctx.refreshView(); // a page that a phone has in another order
+  }
+  /** Now playing is a page of its own, or on a phone the sheet over one. */
+  function atNow() {
+    if (!ctx.phone) ctx.sheet.close({ quiet: true });
+    mountView(ctx.phone ? pageUnder() : ctx.route);
+    if (ctx.phone) ctx.sheet.open({ quiet: true });
+    named();
   }
   fit(); window.addEventListener('resize', fit);
 
@@ -395,8 +443,8 @@ async function start() {
   mountLibrary(ws.start, ctx);
   mountPanel(ws.end, ctx);
   mountBar(ws.bottom, ctx);
-  mountPhone(ws.bottom, ctx);
   ctx.motion = createAppMotion(ctx, root);
+  ctx.sheet = mountPhone(ws.bottom, ctx);
   longPress('.ui-mcard, .cm-quick-item'); // (lists of songs have the kit's own)
 
   // keys: Space plays or pauses, Ctrl + ← → change track, Ctrl + ↑ ↓ the volume, Ctrl + K searches, Alt + ← → navigate
@@ -421,10 +469,11 @@ async function start() {
   ctx.route = parseRoute(location.hash);
   histIdx = histMax = history.state?.cm ?? 1; // (reloaded: the entries before it are still the app's)
   ctx.tab = TABS[ctx.route.name] ? ctx.route.name : history.state?.tab ?? tabOf(ctx.route);
-  history.replaceState({ cm: histIdx, tab: ctx.tab }, '');
+  history.replaceState({ ...history.state, cm: histIdx, tab: ctx.tab }, '');
   window.addEventListener('hashchange', onRoute);
   const kept = store.get(SCROLL_KEY);
-  mountView(ctx.route, reloaded && kept?.hash === location.hash ? kept.top : 0, { enter: true });
+  mountView(isSheet(ctx.route) ? pageUnder() : ctx.route, reloaded && kept?.hash === location.hash ? kept.top : 0, { enter: true });
+  if (isSheet(ctx.route)) { ctx.sheet.open({ quiet: true }); named(); }
   trackScroll();
   ctx.emit('route', routed());
   ctx.ready = true;

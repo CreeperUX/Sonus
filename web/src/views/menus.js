@@ -39,12 +39,12 @@ export async function onRefMenu(ctx, ref, item) {
     const p = ctx.playlist(id);
     if (!p || !(await ctx.UI.confirm({ title: t.deleteConfirm(p.name), message: t.deleteMessage, confirmLabel: t.delete, danger: true }, ctx.S))) return;
     if (!(await ctx.run(ctx.adapter.playlistDelete(id)))) return;
-    if (ctx.route.name === 'playlist' && ctx.route.id === id) ctx.go('/'); else redraw(ctx);
+    if (ctx.page.name === 'playlist' && ctx.page.id === id) ctx.go('/'); else redraw(ctx);
   } else ctx.onTrackMenu(item, songsOf(ctx, ref));
 }
 
 /** Pages that show playlists as they were when they opened. */
-const redraw = ctx => { if (['home', 'shelf', 'search'].includes(ctx.route.name)) ctx.refreshView(); };
+const redraw = ctx => { if (['home', 'shelf', 'search'].includes(ctx.page.name)) ctx.refreshView(); };
 
 function rename(ctx, p) {
   const t = ctx.t;

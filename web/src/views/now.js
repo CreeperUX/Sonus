@@ -1,27 +1,20 @@
-// Now playing as a page (#/now): the cover, the song, the seek bar, the transport and the lyrics on the album's
-// colour. On a phone it is what the mini player opens (the playback bar and the side panel do not fit there); on a wide
-// window it works as a large "stage" view. It holds no state: it shows the player and sends it commands, like the bar.
+// Now playing: the cover, the song, the seek bar, the transport and the lyrics on the album's colour. On a wide window it
+// is a page (#/now), a large "stage" view; on a phone the same parts make a sheet over the page (shell/player.js). It
+// holds no state: it shows the player and sends it commands, like the bar.
 import { h, ic } from '../dom.js';
 import { scope, tint, showLyrics } from './common.js';
 import { orderToBar, barToOrder } from '../api/contract.js';
-import { LAYOUT } from '../values.js';
 import { formatQualityBadge } from '../api/quality.js';
 import { mountDevicePicker, whereLine } from '../shell/devices.js';
 
-export function nowView(holder, route, ctx) {
-  const { t, UI, M, P, S, adapter } = ctx, bag = scope();
-  holder.classList.add('cm-now');
-  // on a phone it is dark in both themes (rule V2): a theme of its own, which begins with the kit's class. Without one that
-  // class would take the system's theme, not the one that was chosen
-  const night = () => { const phone = window.innerWidth < LAYOUT.phoneBelow; holder.classList.toggle('cx-ui', phone); if (phone) holder.dataset.theme = 'dark'; else delete holder.dataset.theme; };
-  night(); bag.add(ctx.on('layout', e => { if (e.reason === 'mode') night(); }));
-  const empty = h('div', { class: 'cm-now-empty' });
-  const stage = h('div', { class: 'cm-now-stage' });
-  holder.append(empty, stage);
-  bag.add(UI.createEmptyState(empty, { title: t.nothingPlaying, message: t.nothingPlayingMsg, action: { label: t.home, onClick: () => ctx.go('/') } }, S));
-
+/**
+ * What Now playing is made of: { artBox, art, meta, seekBox, transport, lyricsBox, start }. The page and the sheet place
+ * them their own way. `box` takes the album's colour; `render(song, isAnother)` draws what only that place has (song:
+ * null when nothing is loaded).
+ */
+export function nowParts(ctx, bag, { box, render: also }) {
+  const { t, UI, M, P, S, adapter } = ctx;
   // ------------------------------------------------ the song
-  const context = h('p', { class: 'cm-now-context' });
   const artBox = h('div', { class: 'cm-now-art' });
   const art = bag.add(P.createImage(artBox, { alt: '', lazy: false, placeholder: 'album', shape: 'rounded' }, S));
   const title = h('a', { class: 'cm-now-title' }), artist = h('a', { class: 'cm-now-artist' });
@@ -44,32 +37,14 @@ export function nowView(holder, route, ctx) {
   const NEXT_REPEAT = { off: 'all', all: 'one', one: 'off' };
   const repeat = btn(t.repeat, 'repeat', () => ctx.run(adapter.setOrder(barToOrder({ shuffle: false, repeat: NEXT_REPEAT[orderToBar(ctx.player.order).repeat] }))), 'cm-now-toggle');
 
-  // ------------------------------------------------ what else: the queue, the album, the full lyrics
-  const links = h('div', { class: 'cm-now-links' });
-  bag.add(UI.createButton(links, { label: t.queue, icon: 'queue', variant: 'ghost', onClick: () => ctx.panel.show('queue') }, S));
-  links.append(h('a', { class: 'cm-now-link', href: '#/lyrics' }, ic('lyrics'), h('span', {}, t.lyrics)));
-  const albumLink = h('a', { class: 'cm-now-link' }, ic('album'), h('span', {}, t.goAlbum));
-  links.append(albumLink);
-  // where it plays, and the device picker (on a phone this page is the only place for it)
-  const pickSlot = h('span', { class: 'cm-output cm-now-devices' });
-  links.append(pickSlot);
-  const devicePicker = mountDevicePicker(pickSlot, ctx, { placement: 'top' });
-  bag.add(() => devicePicker.destroy());
-  const where = whereLine(ctx, 'cm-now-where');
-  bag.add(where.off);
-
   const lyricsBox = h('div', { class: 'cm-now-lyrics' });
   const lyrics = bag.add(M.createLyricsView(lyricsBox, { label: t.lyrics, height: '100%', resumeAfter: 5000, state: 'empty', onSeek: e => ctx.run(adapter.seek(e.time)) }, S));
-  const main = h('div', { class: 'cm-now-main' }, context, artBox, meta, seekBox, transport, where.el, links);
-  stage.append(main, lyricsBox);
 
   let shown = null, ctl = null;
   function render() {
     const c = ctx.currentTrack(), p = ctx.player;
-    empty.hidden = !!c; stage.hidden = !c;
-    if (!c) { tint(holder, null); return; }
+    if (!c) { tint(box, null); also(null); return; }
     const o = orderToBar(p.order), playing = ctx.isActive();
-    context.textContent = p.context?.label ? `${t.nowPlaying} · ${p.context.label}` : t.nowPlaying;
     like.update({ pressed: !!c.liked, icon: c.liked ? 'heart-filled' : 'heart', label: c.liked ? t.unlike : t.like });
     play.update({ icon: playing ? 'pause' : 'play', label: playing ? t.pause : t.play });
     shuffle.element.setAttribute('aria-pressed', String(o.shuffle));
@@ -84,20 +59,61 @@ export function nowView(holder, route, ctx) {
     qualityBadge.toggleAttribute('data-lossless', qb.isLossless);
     if (qb.text) qualityBadge.setAttribute('aria-label', t.currentQuality(qb.text));
     else qualityBadge.removeAttribute('aria-label');
-    if (shown === c.id) return;
-    shown = c.id;
-    art.update({ src: ctx.art(c.albumId) });
-    title.textContent = c.title; title.href = `#/album/${c.albumId}`;
-    artist.textContent = c.artist; artist.href = `#/artist/${c.artistId}`;
-    albumLink.href = `#/album/${c.albumId}`;
-    tint(holder, ctx.lib.albums.get(c.albumId)?.color);
-    ctx.albumColor(c.albumId).then(col => { if (col && shown === c.id) tint(holder, col); });
-    ctl = showLyrics(ctx, lyrics, c, ctl);
+    const another = shown !== c.id;
+    if (another) {
+      shown = c.id;
+      art.update({ src: ctx.art(c.albumId) });
+      title.textContent = c.title; title.href = `#/album/${c.albumId}`;
+      artist.textContent = c.artist; artist.href = `#/artist/${c.artistId}`;
+      tint(box, ctx.lib.albums.get(c.albumId)?.color);
+      ctx.albumColor(c.albumId).then(col => { if (col && shown === c.id) tint(box, col); });
+      ctl = showLyrics(ctx, lyrics, c, ctl);
+    }
+    also(c, another);
   }
-  render();
-  bag.add(ctx.on('player', render));
-  bag.add(ctx.on('tracks', ids => { if (ids.has(ctx.player.trackId)) render(); }));
-  bag.add(ctx.on('position', pos => { if (!seek.dragging) seek.update({ position: pos }); lyrics.update({ position: pos }); }));
-  bag.add(() => ctl?.abort());
+  /** Begins to follow the player: once the parts are where they belong. */
+  function start() {
+    render();
+    bag.add(ctx.on('player', render));
+    bag.add(ctx.on('tracks', ids => { if (ids.has(ctx.player.trackId)) render(); }));
+    bag.add(ctx.on('position', pos => { if (!seek.dragging) seek.update({ position: pos }); lyrics.update({ position: pos }); }));
+    bag.add(() => ctl?.abort());
+  }
+  return { artBox, art, meta, seekBox, transport, lyricsBox, start };
+}
+
+export function nowView(holder, route, ctx) {
+  const { t, UI, S } = ctx, bag = scope();
+  holder.classList.add('cm-now');
+  const empty = h('div', { class: 'cm-now-empty' });
+  const stage = h('div', { class: 'cm-now-stage' });
+  holder.append(empty, stage);
+  bag.add(UI.createEmptyState(empty, { title: t.nothingPlaying, message: t.nothingPlayingMsg, action: { label: t.home, onClick: () => ctx.go('/') } }, S));
+
+  const context = h('p', { class: 'cm-now-context' });
+  const parts = nowParts(ctx, bag, { box: holder, render(c, another) {
+    empty.hidden = !!c; stage.hidden = !c;
+    if (!c) return;
+    const from = ctx.player.context?.label;
+    context.textContent = from ? `${t.nowPlaying} · ${from}` : t.nowPlaying;
+    if (another) albumLink.href = `#/album/${c.albumId}`;
+  } });
+
+  // ------------------------------------------------ what else: the queue, the album, the full lyrics
+  const links = h('div', { class: 'cm-now-links' });
+  bag.add(UI.createButton(links, { label: t.queue, icon: 'queue', variant: 'ghost', onClick: () => ctx.panel.show('queue') }, S));
+  links.append(h('a', { class: 'cm-now-link', href: '#/lyrics' }, ic('lyrics'), h('span', {}, t.lyrics)));
+  const albumLink = h('a', { class: 'cm-now-link' }, ic('album'), h('span', {}, t.goAlbum));
+  links.append(albumLink);
+  // where it plays, and the device picker
+  const pickSlot = h('span', { class: 'cm-output cm-now-devices' });
+  links.append(pickSlot);
+  const devicePicker = mountDevicePicker(pickSlot, ctx, { placement: 'top' });
+  bag.add(() => devicePicker.destroy());
+  const where = whereLine(ctx, 'cm-now-where');
+  bag.add(where.off);
+
+  stage.append(h('div', { class: 'cm-now-main' }, context, parts.artBox, parts.meta, parts.seekBox, parts.transport, where.el, links), parts.lyricsBox);
+  parts.start();
   return { title: t.nowPlaying, destroy: () => bag.destroy() };
 }

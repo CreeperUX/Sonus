@@ -176,6 +176,8 @@
  * @property {(trackId: string, signal?: AbortSignal) => Promise<Array<{ time?: number, text: string }> | null>} lyrics
  * @property {(query: string) => Promise<{ tracks: string[], albums: string[], artists: string[], playlists: string[] }>} search   Ids.
  * @property {(entryId: string) => Promise<void>} [playQueueEntry]   Plays a queue entry at once (otherwise the app moves it to the front and skips).
+ * @property {() => { next: string | null | undefined, previous: string | null | undefined }} [around]   The songs next and previousTrack would go to. null: none; undefined: one chosen at random, not known yet.
+ * @property {() => Promise<void>} [previousTrack]   The song before, however long this one has played (a swipe; `previous` starts it over after 3 s).
  * @property {(id: string) => Promise<void>} [playlistReload]   Reads one playlist again (a smart one's songs are picked when it is read).
  * @property {() => boolean} [canEditSmart]   The server has the methods for smart playlists' rules (docs/protocol/smart-playlists.md); then also:
  * @property {(id: string) => Promise<{ id: string, name: string, comment: string, public: boolean, owner: string, editable: boolean, readOnly?: 'file' | 'owner', rules: string, problem?: string }>} [smartRules]

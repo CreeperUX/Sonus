@@ -253,6 +253,20 @@ export class PlayQueue {
   }
 }
 
+/**
+ * The songs that next() (pressed, not at a song's end) and previous() would go to, without moving: what a swipe shows beside
+ * the one that plays. Null: there is none; undefined: one chosen at random, so nobody knows yet. Takes a PlayQueue, or
+ * what a session's queue has of one.
+ */
+export function around({ context, pointer, manual, order, currentKey }) {
+  const any = order === 'random' && context.length > 0 ? undefined : null, turns = order === 'repeatAll' || shuffled(order);
+  const at = i => context[i] ?? (turns ? context.at(i < 0 ? -1 : 0) ?? null : null);
+  return {
+    next: manual.length ? manual[0].trackId : order === 'random' ? any : at(pointer + 1),
+    previous: currentKey?.startsWith('q') && context[pointer] != null ? context[pointer] : order === 'random' ? any : at(pointer - 1),
+  };
+}
+
 /** A key for every row of a list that may hold a song twice: the song's id, and for its further copies `id#2`, `id#3` … */
 export function rowKeys(ids) {
   const seen = new Map();
