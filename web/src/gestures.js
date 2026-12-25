@@ -27,3 +27,56 @@ export function longPress(selector) {
   for (const type of ['pointerup', 'pointercancel', 'scroll']) document.addEventListener(type, cancel, true);
   document.addEventListener('click', e => { if (opened && e.target.closest?.(selector)) { e.preventDefault(); e.stopPropagation(); } opened = 0; }, true);
 }
+
+/** The focus goes to `el` because of a finger: the ring stays away until a key is pressed. */
+export function focusByFinger(el) {
+  if (!el) return;
+  const off = () => { el.removeAttribute('data-touched'); el.removeEventListener('blur', off); document.removeEventListener('keydown', off, true); };
+  el.setAttribute('data-touched', '');
+  el.addEventListener('blur', off); document.addEventListener('keydown', off, true);
+  el.focus({ preventScroll: true });
+}
+
+const RECENT = 100; // ms: how fast a finger is, is what it did last
+/**
+ * One finger on `el`, where the page does not scroll with it (touch-action in the stylesheet). Once it has moved it is
+ * going sideways (`x`) or up and down (`y`), and stays with that. Each: { dir, start(), move(d), end(speed), cancel() }, or
+ * null where nothing answers; `dir`: 1 or −1 when it can only begin that way; `d` in px from where it began, on the
+ * screen (what it moves may be `el` itself), `speed` in px a second. The finger that lets go then presses nothing.
+ */
+export function follow(el, { x = null, y = null }) {
+  let g = null, until = 0;
+  const see = e => { g.seen.push([e.timeStamp, g.on === x ? e.clientX : e.clientY]); if (g.seen.length > 40) g.seen.splice(0, 20); };
+  const speed = () => {
+    const [t1, p1] = g.seen.at(-1), [t0, p0] = g.seen.find(([t]) => t1 - t <= RECENT);
+    return (p1 - p0) / Math.max(16, t1 - t0) * 1000;
+  };
+  el.addEventListener('pointerdown', e => {
+    until = 0;
+    if (e.pointerType === 'mouse' || !e.isPrimary) return;
+    g = { id: e.pointerId, x: e.clientX, y: e.clientY, t: e.timeStamp, on: null, from: 0, seen: [] };
+  });
+  el.addEventListener('pointermove', e => {
+    if (e.pointerId !== g?.id) return;
+    if (!g.on) {
+      const dx = e.clientX - g.x, dy = e.clientY - g.y, sideways = Math.abs(dx) > Math.abs(dy), d = sideways ? dx : dy;
+      if (Math.abs(d) <= SLOP) return;
+      const on = sideways ? x : y;
+      if (!on || on.dir && on.dir !== Math.sign(d)) { g = null; return; }
+      g.on = on;
+      g.from = sideways ? g.x + Math.sign(d) * SLOP : g.y; // (sideways it starts without a jump)
+      g.seen.push([g.t, sideways ? g.x : g.y]);
+      try { el.setPointerCapture(g.id); } catch { /* it is gone already */ }
+      on.start();
+    }
+    see(e);
+    g.on.move(g.seen.at(-1)[1] - g.from);
+  });
+  el.addEventListener('pointerup', e => {
+    if (e.pointerId !== g?.id) return;
+    if (g.on) { see(e); until = e.timeStamp + 400; g.on.end(speed()); }
+    g = null;
+  });
+  el.addEventListener('pointercancel', e => { if (e.pointerId !== g?.id) return; g.on?.cancel(); g = null; });
+  el.addEventListener('click', e => { if (e.detail && e.timeStamp < until) { e.preventDefault(); e.stopPropagation(); } until = 0; }, true);
+}

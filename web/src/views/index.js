@@ -27,5 +27,5 @@ export function parseRoute(hash) {
   const [name = 'home', ...rest] = path.split('/');
   let id = '';
   try { id = rest.length ? decodeURIComponent(rest.join('/')) : ''; } catch { id = rest.join('/'); } // a stray % in a typed address
-  return { name: VIEWS[name] ? name : 'home', id, query: new URLSearchParams(search) };
+  return { name: VIEWS[name] ? name : 'home', id, query: new URLSearchParams(search), hash: hash || '#/' };
 }

@@ -68,7 +68,7 @@ export function libraryList(ctx, bag, { tools, slot, scroller }) {
     const by = { recent: (a, b) => b.recent - a.recent, added: (a, b) => b.added - a.added, alpha: (a, b) => a.name.localeCompare(b.name, ctx.prefs.locale), creator: (a, b) => a.creator.localeCompare(b.creator, ctx.prefs.locale) }[ctx.prefs.libSort] || (() => 0);
     return all.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || by(a, b));
   }
-  function isCurrent(ref) { return ctx.route.name === ref.type && ctx.route.id === ref.id; }
+  function isCurrent(ref) { return ctx.page.name === ref.type && ctx.page.id === ref.id; }
   function render() {
     const all = entries(), live = new Set(all.map(keyOf));
     for (const k of [...cards.keys()]) if (!live.has(k)) cards.delete(k);
