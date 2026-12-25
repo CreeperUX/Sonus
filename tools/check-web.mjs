@@ -1073,6 +1073,13 @@ for (const [engine, launch] of engines) {
       const gave = await p.evaluate(() => new DOMMatrix(getComputedStyle(document.querySelector('.cm-now-strip')).transform).e); await touch('touchEnd'); await sleep(400);
       assert(gave > 10 && gave < 70 && (await song()) === a, `at the first song it gives ${gave} px`);
       await app(() => __app.adapter.pause(), undefined, p);
+      // beside its menu nothing is moved: not the place in the song, not the player
+      const menu = p.getByRole('menu'), bar = await p.locator('.cm-now-seek').boundingBox(), where = () => p.evaluate(() => __app.player.position), was = await where();
+      for (const beside of [async () => { await touch('touchStart', bar.x + bar.width / 2, bar.y + 22); await touch('touchEnd'); }, () => drag([100, 300], [100, 600])]) {
+        await p.locator('.cm-now-more').tap(); await until(() => menu.isVisible(), 'the player\'s menu');
+        await beside(); await until(async () => !(await menu.isVisible()), 'the menu is closed'); await sleep(400);
+        assert(await isOpen() && (await top()) === 0 && Math.abs((await where()) - was) < 1, `beside the menu: ${await top()}, ${await where()} instead of ${was}`);
+      }
       await shut();
       // the library on a touch screen: a row has no buttons of its own, a long press has the menu
       const row = p.locator('.cm-lib-phone .cm-lib-list .ui-mcard').nth(3), r = await row.boundingBox();
