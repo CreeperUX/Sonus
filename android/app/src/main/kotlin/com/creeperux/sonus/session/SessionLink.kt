@@ -302,6 +302,9 @@ class SessionLink(
     /** Among that is something to play, and no pause was asked for since. */
     val asksToPlay: Boolean get() = (given + out).any { it.isToPlay && !playback.pausedSince(it.presses) }
 
+    /** Among that is that the music goes to another device: what stops it here is not to stop it there. */
+    val handsOver: Boolean get() = (given + out).any { it.action == "transfer" && it.fields()?.get("to") != JsonPrimitive(id) }
+
     /** Connected, and what the player did without a connection has been said: what is asked for here comes after that, since it
      *  is about what this device plays (the next song after this one, not after the one the session still has). */
     private val isReady: Boolean get() = isConnected && appliedWelcome != gone && client.view.value.welcome == appliedWelcome && !playback.tells

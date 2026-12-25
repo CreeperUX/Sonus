@@ -635,10 +635,10 @@ class LocalPlayback(
     }
 
     /** Headphones pulled out, the sound taken for good: a pause like one that is pressed. (When nothing else was asked for, the
-     *  player's `paused` says it.) */
+     *  player's `paused` says it. When the music was just given to another device it is about the sound here alone.) */
     private fun pausedByTheSystem() {
         val w = held() ?: return
-        if (linkFlow.value?.isAsking == true) sendPause(w)
+        if (linkFlow.value?.run { isAsking && !handsOver } == true) sendPause(w)
     }
 
     /** Headphones pulled out while what is to play here waits for its answer, or for the song to be read: ExoPlayer does not play

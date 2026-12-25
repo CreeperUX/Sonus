@@ -542,6 +542,23 @@ class LostConnectionTest {
     }
 
     @Test
+    fun whatStopsTheSoundHereDoesNotStopTheDeviceItWasGivenTo() {
+        for (how in listOf("headphones", "another app")) for (far in listOf(0.05, 0.3, 1.0)) for (there in listOf(true, false)) desk { d ->
+            d.other()
+            playing(d)
+            d.farAway(far)
+            d.link!!.transfer(if (there) "test-desk-0001" else "test-gone-0001")
+            assertWithMessage(d.describe()).that(d.sounds).isTrue()
+            pause(d, how)
+            d.run(10)
+            val says = "$how, $far s away, the other one is there: $there: ${d.describe()}"
+            assertWithMessage(says).that(d.sounds).isFalse()
+            assertWithMessage(says).that(d.session.playing).isEqualTo(there)
+            if (there) assertWithMessage(says).that(d.session.activeDevice).isEqualTo("test-desk-0001")
+        }
+    }
+
+    @Test
     fun playWhileAwayIsForThisDeviceThoughAnotherOneHadItSince() {
         for (awake in listOf(false, true)) for (away in listOf(0, 6)) for (plays in listOf(false, true)) desk { d ->
             if (awake && away == 0) return@desk // (it is without one in any case)
