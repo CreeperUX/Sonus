@@ -97,7 +97,7 @@ fun UpdatesSection() {
             }
         }, Modifier.testTag("check-update"), enabled = !checking, icon = "refresh")
         if (available != null) PillButton("安装更新", { sheet = true }, Modifier.testTag("install-update"), primary = true, icon = "download")
-        if (checking) CircularProgressIndicator(color = c.accent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+        if (checking) CircularProgressIndicator(color = c.accentMark, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text("启动时自动检查（每天一次）", style = Sonus.type.body, color = c.text, modifier = Modifier.weight(1f))
@@ -160,7 +160,7 @@ private fun UpdateSheet(updater: Updater, release: AppRelease, onDismiss: () -> 
             }
             when (val s = step) {
                 is UpdateStep.Downloading -> {
-                    LinearProgressIndicator(progress = { s.fraction }, color = c.accent, trackColor = c.raised, modifier = Modifier.fillMaxWidth())
+                    LinearProgressIndicator(progress = { s.fraction }, color = c.accentMark, trackColor = c.raised, modifier = Modifier.fillMaxWidth())
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("正在下载… ${(s.fraction * 100).toInt()}%", style = Sonus.type.body, color = c.text, modifier = Modifier.weight(1f).testTag("update-progress"))
                         PillButton("取消", updater::cancel)
@@ -172,7 +172,7 @@ private fun UpdateSheet(updater: Updater, release: AppRelease, onDismiss: () -> 
                 }
                 UpdateStep.Installing -> {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(color = c.accent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                        CircularProgressIndicator(color = c.accentMark, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(10.dp))
                         Text("正在交给系统安装…", style = Sonus.type.body, color = c.text, modifier = Modifier.testTag("update-installing"))
                     }

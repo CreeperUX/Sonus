@@ -21,24 +21,13 @@ import kotlin.math.roundToLong
  */
 class BehaviourVectorsTest {
     /** What this app is known to do otherwise: "section/case" → why. A case that starts to pass must be taken off. */
-    private val known = mapOf(
-        "played/length not known: four minutes" to "T10: a song without a length is never counted",
-        "played/jumped past half" to "T10: the position counts, not what was heard",
-        "played/jumped past four minutes of a long song" to "T10: the position counts, not what was heard",
-        "played/went back: what is heard again is heard" to "T10: the position counts, not what was heard",
-        "longUnheard/less than thirty days ago" to "N7: every album that was played, the longest ago first",
-        "longUnheard/the song played last says when" to "N7: every album that was played, the longest ago first",
-        "lyrics/a positive offset: sooner" to "an [offset:] in LRC text is dropped as a header",
-        "lyrics/a negative offset: later" to "an [offset:] in LRC text is dropped as a header",
-        "lyrics/an offset moves nothing before the beginning" to "an [offset:] in LRC text is dropped as a header",
-    )
+    private val known = emptyMap<String, String>()
 
     /** Sections whose code these tests cannot get at: section → where it is. */
     private val notReached = mapOf("replayGain" to "LocalPlayback.applyVolume (android/app)")
 
     private val run = mapOf<String, (JsonElement) -> Unit>(
-        // the player says where the song is, not how much of it was heard
-        "played" to { c -> assertThat(Scrobbling.counts(J.num(c, "positionMs") / 1000, J.num(c, "lengthMs") / 1000)).isEqualTo(J.bool(c, "counts")) },
+        "played" to { c -> assertThat(Scrobbling.enough(J.num(c, "heardMs").toLong(), J.num(c, "lengthMs").toLong())).isEqualTo(J.bool(c, "counts")) },
         "autoQuality" to ::autoQuality,
         "gain" to ::gain,
         "badge" to ::badge,
@@ -88,7 +77,6 @@ class BehaviourVectorsTest {
 
     // ---------------------------------------------------------------- the sections that need more than a line
 
-    /** The quality for so many steps down. Counting the steps is LocalPlayback's (android/app), out of reach here. */
     private fun autoQuality(c: JsonElement) {
         val most = J.obj(sections["autoQuality"], "most")
         assertThat(QualityPolicy.maxAutoDowngradeSteps(metered = false)).isEqualTo(J.int(most, "wifi"))
@@ -98,7 +86,17 @@ class BehaviourVectorsTest {
         val setting = mutableMapOf("wifi" to quality(J.str(c, "wifi")), "mobile" to quality(J.str(c, "mobile")))
         fun tier(lowered: Int) = QualityPolicy.resolveTier(setting.getValue(if (mobile) "mobile" else "wifi"), mobile, original, lowered, serverHasRenditions = true)
         assertThat(tier(0)).isEqualTo(J.str(c, "start"))
+        val auto = AutoQuality()
+        // (as LocalPlayback.mostSteps: none for a quality that was chosen)
+        fun most() = if (original || setting.getValue(if (mobile) "mobile" else "wifi") != AudioQuality.Auto) 0 else QualityPolicy.maxAutoDowngradeSteps(mobile)
         for ((i, step) in J.array(c, "steps").withIndex()) {
+            when (J.str(step, "do")) {
+                "stall" -> if (J.num(step, "ms") >= AutoQuality.LONG_WAIT_MS) auto.waited(most())
+                "end" -> auto.ended()
+                "skip" -> auto.left()
+                else -> auto.reset()
+            }
+            assertWithMessage("lowered after step ${i + 1}").that(auto.lowered).isEqualTo(J.int(step, "lowered"))
             when (val what = J.str(step, "do")) {
                 "network" -> mobile = J.str(step, "to") == "mobile"
                 "setting" -> setting[J.str(step, "of")!!] = quality(J.str(step, "to"))

@@ -28,6 +28,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -43,6 +44,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.creeperux.sonus.core.CardRef
+import com.creeperux.sonus.core.Formats
 import com.creeperux.sonus.core.SearchResult
 import com.creeperux.sonus.ui.Layout
 import com.creeperux.sonus.ui.LocalLayout
@@ -54,10 +57,12 @@ import com.creeperux.sonus.ui.components.CardFor
 import com.creeperux.sonus.ui.components.Chip
 import com.creeperux.sonus.ui.components.Cover
 import com.creeperux.sonus.ui.components.EmptyState
+import com.creeperux.sonus.ui.components.PillButton
 import com.creeperux.sonus.ui.components.PlayButton
 import com.creeperux.sonus.ui.components.SectionHeader
 import com.creeperux.sonus.ui.components.TrackRow
 import com.creeperux.sonus.ui.components.pageTint
+import com.creeperux.sonus.ui.components.playlistKind
 import com.creeperux.sonus.ui.components.pressable
 import com.creeperux.sonus.ui.components.px
 import com.creeperux.sonus.ui.components.rememberCoverColor
@@ -68,6 +73,7 @@ import com.creeperux.sonus.ui.pageTop
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
 import com.creeperux.sonus.ui.theme.Tints
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
 /** The search field: the phone's search page carries it; the tablet's top bar does. */
@@ -84,10 +90,10 @@ fun SearchField(modifier: Modifier = Modifier, autoFocus: Boolean = false) {
         KitIcon("search", size = 16.dp, tint = c.textMuted)
         Spacer(Modifier.width(10.dp))
         Box(Modifier.weight(1f)) {
-            if (nav.query.value.isEmpty()) Text("想听什么？", style = Sonus.type.body, color = c.textQuiet)
+            if (nav.query.value.isEmpty()) Text("想听什么？", style = Sonus.type.body, color = c.textQuiet, maxLines = 1, overflow = TextOverflow.Ellipsis)
             BasicTextField(
                 nav.query.value, { nav.query.value = it; if (nav.current != Route.Search) nav.go(Route.Search) },
-                singleLine = true, textStyle = Sonus.type.body.copy(color = c.text), cursorBrush = SolidColor(c.accent),
+                singleLine = true, textStyle = Sonus.type.body.copy(color = c.text), cursorBrush = SolidColor(c.accentMark),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { manager.clearFocus() }),
                 modifier = Modifier.fillMaxWidth().focusRequester(focus).testTag("search-field"),
             )
@@ -111,22 +117,28 @@ fun SearchScreen() {
     val phone = LocalLayout.current == Layout.Phone
     val query = nav.query.value.trim()
     var result by remember { mutableStateOf<SearchResult?>(null) }
-    var searching by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf<String?>(null) } // why the server could not be asked: that is no "nothing found" (rule L4)
+    var again by remember { mutableIntStateOf(0) }
     var chip by remember { mutableStateOf("") }
-    LaunchedEffect(query) {
+    LaunchedEffect(query, again) {
         result = null
+        failed = null
         if (query.isEmpty()) return@LaunchedEffect
-        searching = true
         delay(250)
-        result = runCatching { session.search(query) }.getOrElse { SearchResult.None }
-        searching = false
+        try {
+            result = session.search(query)
+        } catch (e: CancellationException) {
+            throw e // more was typed
+        } catch (e: Exception) {
+            failed = e.message.orEmpty()
+        }
     }
     val lib = session.lib
     val list = rememberLazyListState()
     Box(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize().testTag("search"), state = list, contentPadding = PaddingValues(bottom = 32.dp)) {
             item {
-                Column(Modifier.fillMaxWidth().pageTint(Tints.Search, 240.dp).pageTop().padding(16.dp)) {
+                Column(Modifier.fillMaxWidth().pageTint(Tints.Neutral).pageTop().padding(horizontal = pageEdge(), vertical = 16.dp)) {
                     if (phone) {
                         Text("搜索", style = Sonus.type.pageTitle, color = c.text)
                         Spacer(Modifier.height(12.dp))
@@ -136,7 +148,7 @@ fun SearchScreen() {
                     if (query.isNotEmpty()) {
                         val r = result
                         Text(
-                            if (r == null) "正在搜索…" else "找到 ${r.count + session.searchPlaylists(query).size} 项",
+                            if (failed != null) "搜索失败" else if (r == null) "正在搜索…" else "找到 ${r.count + session.searchPlaylists(query).size} 项",
                             style = Sonus.type.muted, color = c.textMuted,
                         )
                         Spacer(Modifier.height(8.dp))
@@ -152,6 +164,10 @@ fun SearchScreen() {
                 item { Browse() }
                 return@LazyColumn
             }
+            failed?.let { why ->
+                item { EmptyState("搜索失败", why, icon = "offline") { PillButton("重试", { again++ }, Modifier.testTag("search-again"), icon = "refresh") } }
+                return@LazyColumn
+            }
             val r = result ?: return@LazyColumn
             val playlists = session.searchPlaylists(query)
             if (r.count == 0 && playlists.isEmpty()) {
@@ -161,22 +177,22 @@ fun SearchScreen() {
             val songs = r.tracks.mapNotNull(lib::track)
             if (chip == "" || chip == "song") {
                 if (chip == "") {
-                    item { BestResult(r) }
-                    item { SectionHeader("歌曲", Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
+                    item { BestResult(r, r.best(playlists.map { it.id })) }
+                    item { SectionHeader("歌曲", Modifier.padding(horizontal = pageEdge(), vertical = 8.dp)) }
                 }
                 val shown = if (chip == "") songs.take(4) else songs
                 items(shown.size, key = { "s${shown[it].id}" }) { i ->
                     val player = LocalPlayer.current
-                    TrackRow(shown[i], i + 1, true, { session.contextOf("search", query, r.tracks).let { (ctx, ids) -> player.play(ctx, ids, shown[i].id) } }, Modifier.padding(horizontal = 8.dp))
+                    TrackRow(shown[i], i + 1, true, { session.contextOf("search", query, r.tracks).let { (ctx, ids) -> player.play(ctx, ids, shown[i].id, startIndex = i) } }, Modifier.padding(horizontal = pageEdge() - 8.dp))
                 }
             }
             fun shelf(key: String, title: String, ids: List<String>, type: String) {
                 if (ids.isEmpty() || (chip != "" && chip != key)) return
                 item(key) {
                     Column(Modifier.padding(top = 16.dp)) {
-                        SectionHeader(title, Modifier.padding(horizontal = 16.dp))
+                        SectionHeader(title, Modifier.padding(horizontal = pageEdge()))
                         Spacer(Modifier.height(8.dp))
-                        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LazyRow(contentPadding = PaddingValues(horizontal = pageEdge()), horizontalArrangement = Arrangement.spacedBy(cardGap())) {
                             items(ids, key = { it }) { CardFor(type, it, cardWidth()) }
                         }
                     }
@@ -190,30 +206,35 @@ fun SearchScreen() {
     }
 }
 
-/** 最佳结果: the first artist, album or song found, large. */
+/** 最佳结果, large. */
 @Composable
-private fun BestResult(r: SearchResult) {
+private fun BestResult(r: SearchResult, best: CardRef?) {
     val c = Sonus.colors
     val session = LocalSession.current
     val nav = LocalNav.current
     val player = LocalPlayer.current
     val lib = session.lib
-    val artist = r.artists.firstOrNull()?.let(lib::artist)
-    val album = r.albums.firstOrNull()?.let(lib::album)
-    val track = r.tracks.firstOrNull()?.let(lib::track)
-    val (title, sub, cover, round, open, play) = when {
-        artist != null -> Best(artist.name, "艺人", session.coverUrl(artist.albumIds.firstOrNull(), 96.dp.px()), true, { nav.go(Route.Artist(artist.id)) }) {
-            session.contextOf("artist", artist.id).let { (ctx, ids) -> player.play(ctx, ids) }
+    val px = 96.dp.px()
+    fun play(kind: String, id: String) = session.contextOf(kind, id).let { (ctx, ids) -> player.play(ctx, ids) }
+    val (title, sub, cover, round, open, play) = when (best?.type) {
+        "artist" -> lib.artist(best.id)?.let { a ->
+            Best(a.name, "艺人", session.coverUrl(a.albumIds.firstOrNull(), px), true, { nav.go(Route.Artist(a.id)) }) { play("artist", a.id) }
         }
-        album != null -> Best(album.title, "专辑 · ${album.artist}", session.coverUrl(album.id, 96.dp.px()), false, { nav.go(Route.Album(album.id)) }) {
-            session.contextOf("album", album.id).let { (ctx, ids) -> player.play(ctx, ids) }
+        "album" -> lib.album(best.id)?.let { a ->
+            Best(a.title, "专辑 · ${a.artist}", session.coverUrl(a.id, px), false, { nav.go(Route.Album(a.id)) }) { play("album", a.id) }
         }
-        track != null -> Best(track.title, "歌曲 · ${track.artist}", session.trackCoverUrl(track, 96.dp.px()), false, { nav.go(Route.Album(track.albumId)) }) {
-            session.contextOf("search", nav.query.value.trim(), r.tracks).let { (ctx, ids) -> player.play(ctx, ids, track.id) }
+        "playlist" -> session.playlist(best.id)?.let { p ->
+            val first = p.entries.firstNotNullOfOrNull { lib.track(it)?.albumId }
+            Best(p.name, "${playlistKind(p)} · ${Formats.songs(p.entries.size)}", session.coverUrl(first, px), false, { nav.go(Route.Playlist(p.id)) }) { play("playlist", p.id) }
         }
-        else -> return
-    }
-    Column(Modifier.padding(horizontal = 16.dp)) {
+        "song" -> lib.track(best.id)?.let { t ->
+            Best(t.title, "歌曲 · ${t.artist}", session.trackCoverUrl(t, px), false, { nav.go(Route.Album(t.albumId)) }) {
+                session.contextOf("search", nav.query.value.trim(), r.tracks).let { (ctx, ids) -> player.play(ctx, ids, t.id) }
+            }
+        }
+        else -> null
+    } ?: return
+    Column(Modifier.padding(horizontal = pageEdge())) {
         SectionHeader("最佳结果")
         Spacer(Modifier.height(8.dp))
         Row(
@@ -243,7 +264,7 @@ private fun Browse() {
     val genres = remember(lib) {
         lib.tracks.filter { it.genre != "—" }.groupBy { it.genre }.entries.sortedByDescending { e -> e.value.size }.map { e -> e.key to e.value.first().albumId }
     }
-    Column(Modifier.padding(horizontal = 16.dp)) {
+    Column(Modifier.padding(horizontal = pageEdge())) {
         SectionHeader("浏览全部")
         Spacer(Modifier.height(12.dp))
         BoxWithConstraints {
@@ -267,6 +288,6 @@ private fun Browse() {
                 }
             }
         }
-        if (genres.isEmpty()) Text("媒体库里还没有流派信息。", style = Sonus.type.muted, color = c.textMuted)
+        if (genres.isEmpty()) Text("音乐库里还没有流派信息。", style = Sonus.type.muted, color = c.textMuted)
     }
 }

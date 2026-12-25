@@ -57,70 +57,10 @@ const bezier = m => m.slice(1, 5).map(Number).join(', ');
 const curve = n => v.curve[n].bezier.join(', ');
 
 // ---------------------------------------------------------------- Android
-const droid = client('android', 'android/app/src/main/kotlin/com/creeperux/sonus/ui/');
-if (droid) {
-  const THEME = 'theme/Theme.kt', COMPONENTS = 'components/Components.kt', LISTS = 'components/Lists.kt', TINTS = 'components/Tint.kt', PLAYER = 'screens/Player.kt', PAGES = 'screens/Pages.kt', HOME = 'screens/Home.kt', LIB = 'screens/Library.kt', MOVES = 'Motion.kt', HOST = 'PageHost.kt';
-  const names = { raisedHi: 'raisedHover', line: 'divider', muted: 'textMuted', quiet: 'textQuiet', accentHi: 'accentPressed', play: 'playButton', onPlay: 'onPlayButton' };
-  for (const t of themes) {
-    for (const n of Object.keys(v.color)) {
-      if (['progress', 'progressActive', 'pagePlay', 'tileHover'].includes(n)) continue; // below; and nothing hovers over a tile
-      droid.is(`${n} (${t})`, v.color[n][t], THEME, new RegExp(`val ${t === 'dark' ? 'Dark' : 'Light'}Colors = [\\s\\S]*?\\b${names[n] ?? n} = Color\\(0x(\\w{8})\\)`), m => argb(m[1]));
-    }
-    droid.has(`progress (${t})`, v.color.text[t], v.color.progress[t], PLAYER, /activeTrackColor = if \(slider\.isDragging\) c\.accent else text\b/);
-    droid.has(`progressActive (${t})`, v.color.accent[t], v.color.progressActive[t], PLAYER, /activeTrackColor = if \(slider\.isDragging\) c\.accent else/);
-    droid.has(`pagePlay (${t})`, v.color.accent[t], v.color.pagePlay[t], COMPONENTS, /fun PlayButton\([\s\S]*?background\(c\.accent\)/);
-  }
-  droid.has('text on a toast (light)', rgb('F4F1EB'), v.color.text.light, 'Shell.kt', /contentColor = Sonus\.colors\.text\.takeIf \{ c\.isDark \} \?: .*?Color\(0xFFF4F1EB\)/, 'goes with its dark toast');
-  droid.is('songRow', SIZE.songRow.phone, LISTS, /\.heightIn\(min = (\d+)\.dp\)/);
-  droid.is('songCover', SIZE.songCover.phone, LISTS, /Cover\(session\.trackCoverUrl\(t, 44\.dp\.px\(\)\), (\d+)\.dp\)/);
-  droid.is('queueRow', SIZE.queueRow.phone, PLAYER, /padding\(vertical = (\d+)\.dp\)\.testTag\("queue-row"\)[\s\S]*?px\(\)\), (\d+)\.dp\)/, m => 2 * m[1] + +m[2]);
-  droid.is('libraryRow', SIZE.libraryRow.phone, LIB, /vertical = (\d+)\.dp\)\s*\.testTag\("library-row"\)[\s\S]*?EntryCover\(e\.type, e\.id, (\d+)\)/, m => 2 * m[1] + +m[2]);
-  droid.is('card, phone', SIZE.card.phone, HOME, /Layout\.Phone\) (\d+)\.dp else \d+\.dp/);
-  droid.is('card, tablet', SIZE.card.tablet, HOME, /Layout\.Phone\) \d+\.dp else (\d+)\.dp/);
-  droid.is('pageCover and artistCover, phone', SIZE.pageCover.phone, PAGES, /if \(phone\) \{\s*Box[\s\S]*?art\((\d+)\.dp/);
-  droid.is('pageCover and artistCover, tablet', SIZE.pageCover.tablet, PAGES, /\} else \{\s*Row\(verticalAlignment = Alignment\.Bottom\) \{\s*Box[^\n]*?art\((\d+)\.dp/);
-  droid.is('topBar, tablet', SIZE.topBar.tablet, PLAYER, /fun TabletTopBar\(\)[\s\S]*?\.height\((\d+)\.dp\)/);
-  droid.is('playbackBar, tablet', SIZE.playbackBar.tablet, PLAYER, /\.height\((\d+)\.dp\)[^\n]*testTag\("playback-bar"\)/);
-  const small = (what, file, re) => droid.is(`minTarget, ${what}`, SIZE.minTarget.phone, file, re, undefined, 'as drawn; Compose counts a tap a little beside it too');
-  small('"more" and the heart of a song\'s row', LISTS, /RoundButton\("more-vertical".*?size = (\d+)\.dp/);
-  small('taking a song out of the queue', PLAYER, /RoundButton\("close", "从队列中移除", remove, size = (\d+)\.dp/);
-  small('shuffle, previous, next in the tablet\'s bar', PLAYER, /RoundButton\("skip-next".*?if \(big\) \d+\.dp else (\d+)\.dp/);
-  small('play in the tablet\'s bar', PLAYER, /val playSize = if \(big\) \d+\.dp else (\d+)\.dp/);
-  small('a new playlist', LIB, /raised = true, size = (\d+)\.dp, iconSize = 16\.dp\)/);
-  small('back', HOME, /RoundButton\("arrow-left".*?size = (\d+)\.dp/);
-  small('play on a card', LISTS, /PlayButton\(playing, (\d+)\.dp/);
-  small('the position', PLAYER, /\.height\((\d+)\.dp\)\.testTag\("seek"\)/);
-  small('a device\'s volume button', 'screens/Devices.kt', /testTag\("device-volume-\$\{d\.id\}"\), size = (\d+)\.dp/);
-  droid.is('panelGap, tablet', SPACE.panelGap.value, 'Shell.kt', /padding\(horizontal = 8\.dp\), horizontalArrangement = Arrangement\.spacedBy\((\d+)\.dp\)/);
-  droid.is('pageEdge, phone', SPACE.pageEdge.phone, PAGES, /pageTint\(tint\)\.pageTop\(\)\.padding\(horizontal = (\d+)\.dp\)/);
-  droid.is('pageEdge, tablet', SPACE.pageEdge.value, PAGES, /pageTint\(tint\)\.pageTop\(\)\.padding\(horizontal = (\d+)\.dp\)/, undefined, 'one number for both');
-  droid.is('cardGap, phone', SPACE.cardGap.phone, HOME, /LazyRow\(.*?spacedBy\((\d+)\.dp\)/);
-  droid.is('cardGap, tablet', SPACE.cardGap.value, HOME, /LazyRow\(.*?spacedBy\((\d+)\.dp\)/, undefined, 'one number for both');
-  for (const n of Object.keys(CORNER)) droid.is(`corner ${n}`, CORNER[n].value, THEME, new RegExp(`object Shapes[\\s\\S]*?val ${n} = (\\d+)\\.dp`));
-  for (const [n, key] of Object.entries({ hero: 'hero', pageTitle: 'pageTitle', section: 'section', songTitle: 'body', secondary: 'bodySmall', figures: 'numbers', lyrics: 'lyric' })) droid.is(`fontSize ${n}`, FONT[n].touch, THEME, new RegExp(`\\b${key} = TextStyle\\(.*?fontSize = (\\d+)\\.sp`));
-  droid.is('fontSize secondary, a song\'s artist', FONT.secondary.touch, THEME, /\bcaption = TextStyle\(.*?fontSize = (\d+)\.sp/, undefined, 'caption: also what is under a card\'s title');
-  for (const [n, key] of Object.entries({ press: 'PRESS', release: 'RELEASE', enter: 'ENTER', exit: 'EXIT', control: 'CONTROL', push: 'PUSH', sheet: 'SHEET', tint: 'TINT' })) droid.is(`motion ${n}`, MOTION[n].ms, MOVES, new RegExp(`const val ${key} = (\\d+)`));
-  droid.has('motion view, another tab fading in', MOTION.enter.ms, MOTION.view.ms, HOST, /Move\.Tab -> fadeIn\(tween\(Motion\.ENTER/, 'ENTER: it has no view');
-  droid.is('curve enter', curve('enter'), MOVES, /EaseOut = CubicBezierEasing\(([\d.]+)f, ([\d.]+)f, ([\d.]+)f, ([\d.]+)f\)/, bezier);
-  droid.has('curve exit', '0.4, 0, 1, 1', curve('exit'), 'PlayerSheet.kt', /tween\(Motion\.CLOSE, easing = FastOutLinearInEasing\)/, 'Compose\'s FastOutLinearInEasing');
-  droid.is('rowRise', v.move.rowRise.value, MOVES, /translationY = \(1f - p\) \* (\d+)\.dp/, undefined, 'phones too; the table has it for computers');
-  droid.is('rowCount', v.move.rowCount.value, MOVES, /min\(index, (\d+)\) \* \d+L/);
-  droid.is('motion rowDelay', MOTION.rowDelay.ms, MOVES, /min\(index, \d+\) \* (\d+)L/);
-  droid.is('pushShare', v.move.pushShare.value, HOST, /Move\.Forward -> \(slideInHorizontally\(slide\) \{ it \/ (\d+) \}/, m => 1 / m[1]);
-  droid.is('tint neutral', TINT.neutral.color, THEME, /val Neutral = Color\(0xFF(\w{6})\)/, m => rgb(m[1]));
-  droid.is('tint sample', TINT.sample.value, TINTS, /createScaledBitmap\(b, (\d+)/);
-  droid.is('tint luminance', TINT.luminance.value.join(', '), TINTS, /val luma = ([\d.]+) \* rr \+ ([\d.]+) \* gg \+ ([\d.]+) \* bb/, m => m.slice(1, 4).join(', '));
-  droid.is('tint maxLuminance', TINT.maxLuminance.value, TINTS, /luma > (\d+)/);
-  droid.is('tint height', TINT.height.value, TINTS, /pageTint\(color: Color\?, height: Dp = (\d+)\.dp/);
-  droid.is('tint height, home', TINT.height.value, HOME, /pageTint\(Tints\.Neutral, (\d+)\.dp\)/);
-  droid.is('tint height, search', TINT.height.value, 'screens/Search.kt', /pageTint\(Tints\.Search, (\d+)\.dp\)/);
-  const strength = droid.find(TINTS, /val strength = if \(c\.isDark\) 1f else ([\d.]+)f/)?.value ?? NaN, two = n => Math.round(n * 100) / 100;
-  for (const [n, re] of [['topMix', /lerp\(panel, tint, ([\d.]+)f \* strength\)/], ['middleMix', /tint\.shade\([\d.]+f\), ([\d.]+)f \* strength\)/]]) {
-    droid.is(`tint ${n} (dark)`, TINT[n].dark, TINTS, re);
-    droid.is(`tint ${n} (light)`, TINT[n].light, TINTS, re, m => two(m[1] * strength));
-  }
-  droid.is('tint middleShade', TINT.middleShade.value, TINTS, /tint\.shade\(([\d.]+)f\)/);
-  droid.is('tint middle', TINT.middle.value, TINTS, /0f to top, ([\d.]+)f to middle/);
+const droid = client('android', 'android/app/src/main/');
+if (droid) { // its theme takes the generated values; what is left are choices of its own, and what the system draws before the app does
+  droid.is('minTarget, the position', SIZE.minTarget.phone, 'kotlin/com/creeperux/sonus/ui/screens/Player.kt', /\.height\((\d+)\.dp\)\.testTag\("seek"\)/, undefined, 'as drawn, the bar has no room for more; Compose counts a tap a little beside it too');
+  for (const [t, dir] of [['light', 'values'], ['dark', 'values-night']]) droid.is(`window (${t}), while the app starts`, v.color.window[t], `res/${dir}/colors.xml`, /<color name="window">#(\w{6})</, m => rgb(m[1]));
 }
 
 // ---------------------------------------------------------------- the web

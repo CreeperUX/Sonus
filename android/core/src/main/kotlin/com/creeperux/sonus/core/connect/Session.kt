@@ -39,6 +39,8 @@ data class PlaybackSession(
     val stopAfterCurrent: Boolean = false,
     val context: SessionContext? = null,
     val queueRev: Long = 0,
+    /** The number of this play: +1 whenever a song begins, the same one again included (0: a server that does not count). */
+    val play: Long = 0,
 ) {
     /** The position at the server's time [serverNow]: while playing it moves on with the clock and stops at the song's
      *  end, the library's [durationMs] or the position last reported if that is further (the real file can be a second
@@ -71,9 +73,25 @@ data class PlaybackSession(
                 stopAfterCurrent = J.bool(o, "stopAfterCurrent"),
                 context = ctx?.let { SessionContext(J.str(it, "kind") ?: "queue", J.str(it, "id").orEmpty(), J.str(it, "label").orEmpty()) },
                 queueRev = long(o, "queueRev"),
+                play = long(o, "play"),
             )
         }
     }
+}
+
+/** What a server does beyond the first version 2, as its `welcome` says in `can`. */
+enum class ServerCan(val word: String) {
+    /** Arranges albums and folders itself, when no `order` is sent. */
+    Arrange("arrange"),
+
+    /** Takes `startIndex`: which copy of a song in the list to start with. */
+    StartIndex("startIndex"),
+
+    /** Counts plays, by what the devices say they heard. */
+    Counts("counts"),
+
+    /** Says when likes, ratings or plays changed, and answers `getSonusMarks`. */
+    Marks("marks"),
 }
 
 /** A song queued by hand, with the server's key ("q41"). */
@@ -95,6 +113,13 @@ data class SessionQueue(val queueRev: Long, val order: List<String>, val pointer
         }
     }
 }
+
+/** The session and its queue as they came last; [welcome]: with which connection (1, 2, …; 0: none yet). [first]: the session as
+ *  that one's `welcome` brought it, before this device said anything on it. */
+data class SessionView(
+    val session: PlaybackSession = PlaybackSession(), val queue: SessionQueue = SessionQueue.Empty, val welcome: Int = 0,
+    val first: PlaybackSession = PlaybackSession(),
+)
 
 /** One of the user's connected devices (this one included). */
 data class SessionDevice(
@@ -119,11 +144,18 @@ data class SessionDevice(
     }
 }
 
-/** What a device that was active and kept playing through a network loss says when it reconnects. */
-data class SessionResume(val rev: Long, val playing: Boolean, val positionMs: Long)
+/** What a device that was active and kept playing through a network loss says when it reconnects: [key] is the entry it
+ *  means (having gone on to the next song meanwhile: the one the session still has, with the position at its end). */
+data class SessionResume(val rev: Long, val playing: Boolean, val positionMs: Long, val key: String? = null)
+
+/** How long this device has made sound in a play of the session, all in all (connect.md, Plays). */
+data class SessionHeard(val play: Long, val trackId: String, val ms: Long, val run: String)
 
 /** The server's answer to a message: applied (the session's rev then), or an error code and message. */
-data class SessionReply(val ok: Boolean, val rev: Long, val code: String? = null, val message: String? = null)
+data class SessionReply(val ok: Boolean, val rev: Long, val code: String? = null, val message: String? = null) {
+    /** The server did answer (what was heard it takes even from a report it refuses). */
+    val arrived: Boolean get() = code != "offline" && code != "timeout"
+}
 
 /** Another device changed this one's volume (volume, muted, from whom). */
 data class VolumeAsk(val volume: Double?, val muted: Boolean?, val from: String)
@@ -150,13 +182,23 @@ object SessionModes {
         else -> PlaybackOrder.Default
     }
 
-    /** At most [limit] songs of a context (the protocol's limit): a window of them in their own order that holds the
-     *  start song (from 100 before it), or the first ones. The server does the same. */
-    fun window(ids: List<String>, startId: String?, limit: Int = 10_000): List<String> {
-        if (ids.size <= limit) return ids
-        val at = if (startId == null) -1 else ids.indexOf(startId)
-        val from = if (at < 0) 0 else maxOf(0, minOf(at - 100, ids.size - limit))
-        return ids.drop(from).take(limit)
+    /** The songs of a context that are sent, and the place among them of the copy to start with (null: not known). */
+    data class Window(val ids: List<String>, val startIndex: Int?)
+
+    /**
+     * At most [limit] songs of a context (the protocol's limit): a window of them in their own order that holds the start
+     * song (from 100 before it; the copy at [startIndex] when that is the song), or the first ones. The server does the
+     * same. Songs that are not [known] are left out first.
+     */
+    fun window(ids: List<String>, startId: String?, startIndex: Int? = null, limit: Int = 10_000, known: (String) -> Boolean = { true }): Window {
+        val kept = ids.filter(known)
+        val at = when {
+            startId == null -> -1
+            startIndex != null && ids.getOrNull(startIndex) == startId && known(startId) -> ids.take(startIndex).count(known)
+            else -> kept.indexOf(startId)
+        }
+        val from = if (kept.size <= limit || at < 0) 0 else maxOf(0, minOf(at - 100, kept.size - limit))
+        return Window(if (kept.size <= limit) kept else kept.drop(from).take(limit), if (at < 0) null else at - from)
     }
 }
 

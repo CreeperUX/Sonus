@@ -59,7 +59,7 @@ class DemoServerTest {
     fun signsInLoadsTheLibraryAndPlaylists() = runBlocking {
         val c = client()
         val info = c.connect()
-        assertThat(info.name).isEqualTo("Navidrome")
+        assertThat(info.name).isEqualTo("Sonus")
         assertThat(c.extensions).containsAtLeast("songLyrics", "formPost", DeviceLogin.EXTENSION)
         val lib = c.loadLibrary()
         assertThat(lib.tracks.size).isAtLeast(100)
@@ -132,7 +132,7 @@ class DemoServerTest {
         val (state, login) = waiting.await()
         assertThat(state).isEqualTo(DeviceLoginState.Approved)
         val c = SubsonicClient(login!!, "Sonus (Test)", http)
-        assertThat(c.connect().name).isEqualTo("Navidrome")
+        assertThat(c.connect().name).isEqualTo("Sonus")
         assertThat(c.coverUrl("x")).contains("apiKey=")
         assertThat(DeviceLogin.revoke(login, http)).isTrue()
         val e = runCatching { c.connect() }.exceptionOrNull()

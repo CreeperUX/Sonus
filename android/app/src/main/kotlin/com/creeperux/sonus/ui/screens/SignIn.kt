@@ -39,6 +39,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -187,13 +190,13 @@ fun SignInScreen(graph: AppGraph, message: String?) {
             Field("密码", password, { password = it; error = null }, "password", KeyboardType.Password, secret = true, onDone = ::signIn)
             if (error != null) {
                 Spacer(Modifier.height(12.dp))
-                Text(error.orEmpty(), style = Sonus.type.bodySmall, color = c.bad, modifier = Modifier.testTag("signin-error"))
+                Text(error.orEmpty(), style = Sonus.type.bodySmall, color = c.bad, modifier = Modifier.testTag("signin-error").semantics { liveRegion = LiveRegionMode.Assertive })
             }
             Spacer(Modifier.height(24.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 PillButton("登录", ::signIn, Modifier.testTag("signin"), primary = true, enabled = !busy && server.isNotBlank() && user.isNotBlank())
                 PillButton("在浏览器中登录", ::signInInBrowser, Modifier.testTag("signin-browser"), enabled = !busy && server.isNotBlank(), icon = "external")
-                if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = c.accent, strokeWidth = 2.dp)
+                if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = c.accentMark, strokeWidth = 2.dp)
             }
             Spacer(Modifier.height(16.dp))
             Text("Sonus 不会保存你的密码：只保存服务器给的登录凭证，并用这台设备的安全硬件加密。", style = Sonus.type.caption, color = c.textQuiet)
@@ -217,7 +220,7 @@ private fun BrowserWait(start: DeviceLoginStart, reopen: () -> Unit, cancel: () 
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             PillButton("重新打开浏览器", { reopen() }, icon = "external")
             PillButton("取消", cancel)
-            CircularProgressIndicator(Modifier.size(18.dp), color = c.accent, strokeWidth = 2.dp)
+            CircularProgressIndicator(Modifier.size(18.dp), color = c.accentMark, strokeWidth = 2.dp)
         }
     }
 }
@@ -245,8 +248,8 @@ private fun Field(
         keyboardActions = KeyboardActions(onDone = { onDone?.invoke() }),
         shape = RoundedCornerShape(8.dp),
         colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = c.accent, unfocusedBorderColor = c.divider, focusedLabelColor = c.accentText, unfocusedLabelColor = c.textMuted,
-            cursorColor = c.accent, focusedTextColor = c.text, unfocusedTextColor = c.text,
+            focusedBorderColor = c.accentMark, unfocusedBorderColor = c.divider, focusedLabelColor = c.accentText, unfocusedLabelColor = c.textMuted,
+            cursorColor = c.accentMark, focusedTextColor = c.text, unfocusedTextColor = c.text,
         ),
     )
 }

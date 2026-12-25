@@ -6,29 +6,44 @@ import com.creeperux.sonus.core.ArtistInfo
 import com.creeperux.sonus.core.LibraryBuilder
 import com.creeperux.sonus.core.LibrarySnapshot
 import com.creeperux.sonus.core.LyricLine
+import com.creeperux.sonus.core.MarksWatch
 import com.creeperux.sonus.core.PlayContext
 import com.creeperux.sonus.core.Playlist
+import com.creeperux.sonus.core.PlaylistEdits
 import com.creeperux.sonus.core.PlaylistKind
 import com.creeperux.sonus.core.RemoteQueue
 import com.creeperux.sonus.core.SearchResult
 import com.creeperux.sonus.core.ServerInfo
 import com.creeperux.sonus.core.ServerUnreachableException
+import com.creeperux.sonus.core.SonusMarks
 import com.creeperux.sonus.core.SubsonicClient
 import com.creeperux.sonus.core.SubsonicException
 import com.creeperux.sonus.core.Track
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.net.URI
 
 /** A message for the bottom of the screen, with an optional action. */
-data class Toast(val text: String, val isError: Boolean = false, val actionLabel: String? = null, val action: (() -> Unit)? = null)
+data class Toast(
+    val text: String,
+    val isError: Boolean = false,
+    val actionLabel: String? = null,
+    /** About a song that stopped on an error: it stays until something plays again. */
+    val untilPlaying: Boolean = false,
+    val action: (() -> Unit)? = null,
+)
 
 /**
  * Everything the app shows and does with the music on one server, for one sign-in (the library half of the Windows
@@ -36,13 +51,19 @@ data class Toast(val text: String, val isError: Boolean = false, val actionLabel
  * functions are called from the main thread's coroutines. What it shows is what the server reports, except a like:
  * that shows at once and goes back if the server refuses it.
  */
-class MusicSession(val client: SubsonicClient) {
-    private val server = MutableStateFlow(ServerInfo("Navidrome", "Navidrome", SubsonicClient.API_VERSION, false))
+class MusicSession(val client: SubsonicClient, scope: CoroutineScope = MainScope()) {
+    private val server = MutableStateFlow(ServerInfo("音乐服务器", "", SubsonicClient.API_VERSION, false))
     private val library = MutableStateFlow(LibrarySnapshot.Empty)
     private val playlists = MutableStateFlow<List<Playlist>>(emptyList())
     private val revision = MutableStateFlow(0)
     private val toasts = MutableSharedFlow<Toast>(extraBufferCapacity = 8)
     private var refreshedAt = 0L
+    private var readAt = 0L // when the library was last begun to be read
+    private var reads = 0
+    private var marksOffered = false
+
+    /** Likes and plays from the user's other devices, and the changes made here that go before them. */
+    val marks = MarksWatch(scope, ask = ::askForMarks, use = ::useMarks)
 
     val serverInfo: StateFlow<ServerInfo> = server.asStateFlow()
     val libraryState: StateFlow<LibrarySnapshot> = library.asStateFlow()
@@ -69,13 +90,20 @@ class MusicSession(val client: SubsonicClient) {
         val started = System.currentTimeMillis()
         server.value = client.connect()
         // the library first, then the playlists (their songs are matched against the library)
-        library.value = client.loadLibrary()
+        readLibrary()
         val loaded = System.currentTimeMillis()
         val fromServer = client.getPlaylists(::remember)
         mergeUnknown()
         playlists.value = listOf(likedPlaylist(), libraryPlaylist()) + fromServer
         refreshedAt = System.currentTimeMillis()
         Log.i(TAG, "library ${lib.tracks.size} songs in ${loaded - started} ms, playlists done at ${refreshedAt - started} ms")
+    }
+
+    private suspend fun readLibrary() {
+        val began = System.currentTimeMillis()
+        library.value = client.loadLibrary()
+        readAt = began
+        reads++
     }
 
     private val unknown = mutableListOf<JsonElement>()
@@ -99,14 +127,23 @@ class MusicSession(val client: SubsonicClient) {
         Log.i(TAG, "${added.size} songs from playlists or the queue were not in the library: added")
     }
 
+    /** A song the library does not have yet (an album added since it was read), read and added. False: the server has none. */
+    suspend fun fetch(trackId: String): Boolean {
+        if (lib.track(trackId) != null) return true
+        remember(client.song(trackId) ?: return false)
+        mergeUnknown()
+        bump()
+        return lib.track(trackId) != null
+    }
+
     private fun likedPlaylist() = Playlist(
         id = "liked", name = "我喜欢的音乐", kind = PlaylistKind.Liked, owner = client.login.user,
         entries = lib.tracks.filter { it.liked }.sortedByDescending { it.starredAt ?: Long.MIN_VALUE }.map { it.id },
     )
 
     private fun libraryPlaylist() = Playlist(
-        id = "library", name = "媒体库 · 全部歌曲", kind = PlaylistKind.Library, owner = server.value.name,
-        comment = "${server.value.name} 媒体库（${URI(client.login.server).authority}）", entries = lib.tracks.map { it.id },
+        id = "library", name = "全部歌曲", kind = PlaylistKind.Library, comment = "${URI(client.login.server).authority} 上的整个音乐库",
+        entries = lib.tracks.map { it.id },
     )
 
     private fun rebuildSpecialPlaylists() {
@@ -120,7 +157,7 @@ class MusicSession(val client: SubsonicClient) {
         refreshedAt = System.currentTimeMillis()
         try {
             val n = client.songCount()
-            if (n != null && n != lib.tracks.size) library.value = client.loadLibrary()
+            if (n != null && n != lib.tracks.size) readLibrary()
             val fromServer = client.getPlaylists(::remember)
             mergeUnknown()
             playlists.value = listOf(likedPlaylist(), libraryPlaylist()) + fromServer
@@ -129,6 +166,44 @@ class MusicSession(val client: SubsonicClient) {
         } catch (e: SubsonicException) {
             Log.i(TAG, "refresh: ${e.message}")
         }
+        lookForMarks()
+    }
+
+    // ---------------------------------------------------------------- likes and plays from elsewhere (rule L1)
+
+    /** Connected to the session: whether its server says what changed ([offered]), and its clock − ours, in ms. */
+    fun followMarks(offered: Boolean, clockOffset: Long) {
+        marksOffered = offered
+        if (!offered) return
+        marks.from(readAt + clockOffset)
+        marks.want()
+    }
+
+    fun lookForMarks() {
+        if (marksOffered) marks.want()
+    }
+
+    private suspend fun askForMarks(since: String?): SonusMarks {
+        val was = reads
+        val answer = client.marks(since)
+        check(was == reads) { "the library was read again meanwhile" } // it is newer (and asked about after that)
+        return answer
+    }
+
+    private fun useMarks(answer: SonusMarks, skip: (String) -> Boolean) {
+        var changed = false
+        for (m in answer.songs) {
+            val t = lib.track(m.id) ?: continue
+            if (skip(m.id) || (t.liked == m.liked && t.starredAt == m.starredAt && t.playCount == m.playCount && t.lastPlayed == m.lastPlayed)) continue
+            t.liked = m.liked
+            t.starredAt = m.starredAt
+            t.playCount = m.playCount
+            t.lastPlayed = m.lastPlayed
+            changed = true
+        }
+        if (!changed) return
+        bump()
+        rebuildSpecialPlaylists()
     }
 
     /** The app came to the front: refresh at most once a minute. */
@@ -151,11 +226,11 @@ class MusicSession(val client: SubsonicClient) {
     /** The songs of a context: an album, a playlist, an artist, a genre, search results, the library. */
     fun contextOf(kind: String, id: String, ids: List<String>? = null): Pair<PlayContext, List<String>> = when (kind) {
         "album" -> lib.album(id).let { PlayContext(kind, id, it?.title.orEmpty()) to (ids ?: it?.trackIds ?: emptyList()) }
-        "playlist" -> playlist(id).let { PlayContext(kind, id, it?.name.orEmpty()) to (ids ?: it?.trackIds ?: emptyList()) }
+        "playlist" -> playlist(id).let { PlayContext(kind, id, it?.name.orEmpty()) to (ids ?: it?.entries ?: emptyList()) }
         "artist" -> PlayContext(kind, id, lib.artist(id)?.name.orEmpty()) to (ids ?: lib.artistTracks(id))
         "genre" -> PlayContext(kind, id, id) to (ids ?: lib.tracks.filter { it.genre == id }.map { it.id })
         "search" -> PlayContext(kind, id, "搜索“$id”") to (ids ?: emptyList())
-        else -> PlayContext("library", "all", "媒体库") to (ids ?: lib.tracks.map { it.id })
+        else -> PlayContext("library", "all", "音乐库") to (ids ?: lib.tracks.map { it.id })
     }
 
     /** A radio from a song: the song, then similar ones from the server (without Last.fm there: songs of the same artist
@@ -178,51 +253,65 @@ class MusicSession(val client: SubsonicClient) {
     // ---------------------------------------------------------------- likes and playlists
 
     private val likeWanted = HashMap<String, Boolean>()
-    private val likeSending = HashSet<String>()
+    private val likeSending = HashMap<String, CompletableDeferred<Boolean>>()
 
     /**
      * Likes or unlikes a song. The heart changes at once and the server is told after. One request per song is on its
      * way at a time and the last wish is sent last; if the server refuses or cannot be reached, the heart shows what the
-     * server has.
+     * server has, and that is said. Answers whether it is so.
      */
-    suspend fun setLiked(trackId: String, liked: Boolean) {
-        val t = lib.track(trackId) ?: return
-        if (t.liked == liked) return
-        val before = t.starredAt
-        fun show(on: Boolean, at: Long?) {
-            t.liked = on
-            t.starredAt = at
-            bump()
-            rebuildSpecialPlaylists()
+    suspend fun setLiked(trackId: String, liked: Boolean): Boolean {
+        val t = lib.track(trackId) ?: return false
+        likeSending[trackId]?.let { sending -> // the request on its way sends this wish after it
+            if (t.liked != liked) showLiked(t, liked, if (liked) System.currentTimeMillis() else null)
+            likeWanted[trackId] = liked
+            return sending.await() == liked
         }
-        show(liked, if (liked) System.currentTimeMillis() else null)
+        if (t.liked == liked) return true
+        val before = t.starredAt
+        showLiked(t, liked, if (liked) System.currentTimeMillis() else null)
         likeWanted[trackId] = liked
-        if (!likeSending.add(trackId)) return // the request on its way sends this wish after it
+        val answer = CompletableDeferred<Boolean>() // what the server has in the end
+        likeSending[trackId] = answer
         var server = !liked // what the server has
         try {
-            while (true) {
-                val want = likeWanted[trackId] ?: break
-                if (want == server) break
-                client.setStarred(trackId, want)
-                server = want
+            marks.own(trackId) {
+                while (true) {
+                    val want = likeWanted[trackId] ?: break
+                    if (want == server) break
+                    client.setStarred(trackId, want)
+                    server = want
+                }
             }
         } catch (e: Exception) {
-            if (t.liked != server) show(server, if (server) before ?: System.currentTimeMillis() else null)
+            if ((lib.track(trackId) ?: t).liked != server) showLiked(t, server, if (server) before ?: System.currentTimeMillis() else null)
             if (e is ServerUnreachableException || e is SubsonicException) say(Toast(e.message.orEmpty(), isError = true)) else throw e
         } finally {
             likeSending.remove(trackId)
             likeWanted.remove(trackId)
+            answer.complete(server)
         }
+        return server == liked
     }
 
-    private fun own(id: String): Playlist {
-        val p = playlist(id) ?: throw IllegalStateException("找不到这个歌单。")
-        if (!p.isEditable) throw IllegalStateException("这是别人的歌单，只能播放，不能修改。")
+    private fun showLiked(t: Track, on: Boolean, at: Long?) {
+        val song = lib.track(t.id) ?: t // (the library may have been read again since)
+        song.liked = on
+        song.starredAt = at
+        bump()
+        rebuildSpecialPlaylists()
+    }
+
+    private fun own(id: String): Playlist = editable(playlist(id) ?: throw IllegalStateException("找不到这个歌单。"))
+
+    private fun editable(p: Playlist): Playlist {
+        if (!p.isEditable) throw IllegalStateException(if (p.smart) "智能歌单的歌由规则决定，不能手动增减。" else "这个歌单只能播放，不能修改。")
         return p
     }
 
-    private fun changedPlaylists() {
-        playlists.value = playlists.value.toList()
+    /** A playlist as it is now, in the place of the one before. */
+    private fun show(p: Playlist) {
+        playlists.value = playlists.value.map { if (it.id == p.id) p else it }
     }
 
     suspend fun createPlaylist(name: String, trackIds: List<String>): Playlist {
@@ -234,46 +323,96 @@ class MusicSession(val client: SubsonicClient) {
             ?: throw IllegalStateException("歌单已创建，但没能读回来。")
     }
 
-    suspend fun renamePlaylist(id: String, name: String) {
-        val p = own(id)
+    /** The name a new playlist gets by itself (rule L5): "我的歌单 #3". */
+    fun newPlaylistName() = "我的歌单 #${playlists.value.count { it.kind == PlaylistKind.User } + 1}"
+
+    suspend fun renamePlaylist(id: String, name: String): Unit = editing.withLock { // (a change of its songs shows it as it read it before)
+        val p = playlist(id)?.takeIf { it.canRename } ?: own(id)
         client.updatePlaylist(id, name = name)
-        p.name = name
-        p.changed = System.currentTimeMillis()
-        changedPlaylists()
+        show((playlist(id) ?: p).copy(name = name, changed = System.currentTimeMillis()))
     }
 
     suspend fun deletePlaylist(id: String) {
-        own(id)
+        if (playlist(id)?.canRename != true) own(id)
         client.deletePlaylist(id)
         playlists.value = playlists.value.filter { it.id != id }
     }
 
-    suspend fun addToPlaylist(id: String, trackIds: List<String>) {
-        if (id == "liked") {
-            trackIds.forEach { setLiked(it, true) }
-            return
+    /**
+     * A change of a playlist's songs. One at a time, and each begins with the playlist as the server has it now: another
+     * device, or the change before this one, may have made it another since it was shown here. [change] tells the server and
+     * answers the songs then (null: nothing was done).
+     */
+    private suspend fun edit(id: String, change: suspend (List<String>) -> List<String>?): Boolean = editing.withLock {
+        own(id)
+        var now = client.getPlaylist(id, ::remember)
+        mergeUnknown()
+        try {
+            val entries = change(editable(now).entries) ?: return@withLock false
+            now = now.copy(entries = entries, changed = System.currentTimeMillis())
+            true
+        } finally {
+            show(now) // (once, with what became of it)
         }
-        val p = own(id)
-        client.updatePlaylist(id, add = trackIds)
-        p.entries = p.entries + trackIds
-        p.changed = System.currentTimeMillis()
-        changedPlaylists()
     }
 
-    suspend fun removeFromPlaylist(id: String, trackIds: List<String>) {
+    private val editing = Mutex()
+
+    private fun sayGone(id: String) = say(Toast("这首歌已经不在“${playlist(id)?.name.orEmpty()}”里了。"))
+
+    /** Adds songs at the end. Those the playlist holds already are left out and answered, unless [again]: added all the
+     *  same (rule D4). */
+    suspend fun addToPlaylist(id: String, trackIds: List<String>, again: Boolean = false): PlaylistEdits.Adding {
         if (id == "liked") {
-            trackIds.forEach { setLiked(it, false) }
-            return
+            val (held, new) = trackIds.distinct().partition { lib.track(it)?.liked == true }
+            return PlaylistEdits.Adding(new.filter { setLiked(it, true) }, held) // (one that was refused has been said)
         }
-        val p = own(id)
-        val drop = trackIds.toSet()
-        val indexes = p.entries.withIndex().filter { it.value in drop }.map { it.index }
-        if (indexes.isEmpty()) return
-        client.updatePlaylist(id, removeIndexes = indexes)
-        p.entries = p.entries.filter { it !in drop }
-        p.changed = System.currentTimeMillis()
-        changedPlaylists()
+        var adding = PlaylistEdits.Adding(emptyList(), emptyList())
+        edit(id) { entries ->
+            adding = if (again) PlaylistEdits.Adding(trackIds, emptyList()) else PlaylistEdits.adding(entries, trackIds)
+            if (adding.new.isEmpty()) return@edit null
+            client.updatePlaylist(id, add = adding.new)
+            entries + adding.new
+        }
+        return adding
     }
+
+    /** Removes the song at [index], that copy alone. Answers how to undo it: the song goes back to where it was, whatever
+     *  else has changed (null: it was not removed, which has been said). */
+    suspend fun removeFromPlaylist(id: String, index: Int, trackId: String): (suspend () -> Unit)? {
+        if (id == "liked") return if (setLiked(trackId, false)) ({ setLiked(trackId, true) }) else null
+        var next: PlaylistEdits.Copy? = null
+        val done = edit(id) { entries ->
+            val at = PlaylistEdits.placeOf(entries, PlaylistEdits.Copy(trackId, index))
+            if (at < 0) return@edit null
+            client.updatePlaylist(id, removeIndexes = listOf(at))
+            PlaylistEdits.without(entries, at).also { rest -> next = rest.getOrNull(at)?.let { PlaylistEdits.Copy(it, at) } }
+        }
+        if (!done) {
+            sayGone(id)
+            return null
+        }
+        return { edit(id) { entries -> PlaylistEdits.with(entries, trackId, next).also { client.overwritePlaylist(id, it) } } }
+    }
+
+    /** Moves a song to the place before another one, [next] (null: to the end), both as they were seen: the copy nearest to
+     *  where it was is meant. The API can only replace all songs of a playlist to put them in another order. Answers whether
+     *  the playlist is another now. */
+    suspend fun movePlaylistSong(id: String, song: PlaylistEdits.Copy, next: PlaylistEdits.Copy?): Boolean {
+        var gone = false
+        val done = edit(id) { entries ->
+            val moved = PlaylistEdits.moved(entries, song, next)
+            gone = moved == null
+            if (moved == null || moved == entries) null else moved.also { client.overwritePlaylist(id, it) }
+        }
+        if (gone) sayGone(id)
+        return done
+    }
+
+    /** The page of this server's web client where the rules of a smart playlist are changed (rule L9), or null when the
+     *  server has none. */
+    fun rulesPage(playlistId: String): String? =
+        if ("sonusSmartPlaylists" in client.extensions) "${client.login.server.trimEnd('/')}/#/smart/${SubsonicClient.escape(playlistId)}" else null
 
     // ---------------------------------------------------------------- searching and reading
 

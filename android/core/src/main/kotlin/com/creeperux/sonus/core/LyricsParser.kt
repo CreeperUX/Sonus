@@ -2,15 +2,18 @@ package com.creeperux.sonus.core
 
 import kotlinx.serialization.json.JsonElement
 
-/** Lyrics text: "[01:02.50]line" (any number of stamps per line, LRC) becomes timed lines, plain text untimed lines. */
+/** Lyrics text: "[01:02.50]line" (any number of stamps per line, LRC) becomes timed lines, plain text untimed lines. An
+ *  "[offset:250]" (ms) shows timed lines sooner when it is positive. */
 object LyricsParser {
     private val stamp = Regex("\\[(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?]")
+    private val shift = Regex("\\[offset:\\s*([+-]?\\d{1,7})\\s*]", RegexOption.IGNORE_CASE)
     private val header = Regex("^\\[[a-z]+:.*]$", RegexOption.IGNORE_CASE)
 
     fun parse(text: String?): List<LyricLine>? {
         if (text.isNullOrBlank()) return null
         val timed = mutableListOf<LyricLine>()
         val plain = mutableListOf<LyricLine>()
+        val sooner = (shift.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: 0) / 1000.0
         for (raw in text.replace("\r", "").split('\n')) {
             val stamps = stamp.findAll(raw).toList()
             val line = header.replace(stamp.replace(raw, "").trim(), "").trim() // drops [ar:…] [ti:…] headers
@@ -18,7 +21,7 @@ object LyricsParser {
                 for (m in stamps) {
                     val (min, sec, frac) = m.destructured
                     val time = min.toInt() * 60 + sec.toInt() + (if (frac.isNotEmpty()) "0.$frac".toDouble() else 0.0)
-                    timed += LyricLine(time, line)
+                    timed += LyricLine(maxOf(0.0, time - sooner), line)
                 }
             } else if (line.isNotEmpty() || plain.isNotEmpty()) {
                 plain += LyricLine(null, line)

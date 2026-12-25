@@ -94,7 +94,7 @@ class AppGraph(private val app: Context, val scope: CoroutineScope = MainScope()
         connecting?.cancel()
         stateFlow.value = AppState.Connecting(login)
         connecting = scope.launch {
-            val session = MusicSession(SubsonicClient(login, clientName))
+            val session = MusicSession(SubsonicClient(login, clientName), scope)
             try {
                 session.start()
             } catch (e: SubsonicException) {
@@ -108,9 +108,6 @@ class AppGraph(private val app: Context, val scope: CoroutineScope = MainScope()
                 return@launch
             } catch (e: ServerUnreachableException) {
                 stateFlow.value = AppState.Failed(login, e.message.orEmpty())
-                return@launch
-            } catch (e: SubsonicClient.NotSubsonicException) {
-                stateFlow.value = AppState.Failed(login, "服务器的回答不像 Navidrome。")
                 return@launch
             }
             // the server's address redirects (http:// to https://): the sign-in keeps the one it answered at
@@ -146,6 +143,7 @@ class AppGraph(private val app: Context, val scope: CoroutineScope = MainScope()
     private fun closeLink() {
         val l = link ?: return
         link = null
+        playback.leaveSession() // what was heard is said before the goodbye
         scope.launch { l.close() }
     }
 

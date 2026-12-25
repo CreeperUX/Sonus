@@ -13,17 +13,12 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -37,16 +32,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.creeperux.sonus.core.Formats
+import com.creeperux.sonus.core.Playlist
+import com.creeperux.sonus.core.PlaylistEdits
 import com.creeperux.sonus.core.PlaylistKind
 import com.creeperux.sonus.core.Track
 import com.creeperux.sonus.playback.PlayerStatus
 import com.creeperux.sonus.session.Toast
 import com.creeperux.sonus.ui.Layout
+import com.creeperux.sonus.ui.LocalGraph
 import com.creeperux.sonus.ui.LocalLayout
 import com.creeperux.sonus.ui.LocalNav
 import com.creeperux.sonus.ui.LocalPlayer
@@ -56,6 +56,7 @@ import com.creeperux.sonus.ui.icons.KitIcon
 import com.creeperux.sonus.ui.rememberHaptics
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
+import com.creeperux.sonus.ui.theme.SonusValues
 import kotlinx.coroutines.launch
 
 /**
@@ -71,29 +72,33 @@ fun TrackRow(
     modifier: Modifier = Modifier,
     playlistId: String? = null,
     showAlbum: Boolean = LocalLayout.current != Layout.Phone,
+    index: Int = -1, // its place in the playlist
+    playing: Boolean? = null, // it is the copy that plays (null: any copy of the song that plays is)
+    grip: (@Composable () -> Unit)? = null, // instead of the menu, while the list is being put in order
 ) {
     val c = Sonus.colors
     val session = LocalSession.current
     val player = LocalPlayer.current
     val state by player.state.collectAsState()
     session.revisionState.collectAsState().value // likes change in place
-    val isCurrent = state.trackId == t.id
+    val isCurrent = playing ?: (state.trackId == t.id)
     val wide = LocalLayout.current != Layout.Phone
     var menu by remember { mutableStateOf(false) }
     val haptics = rememberHaptics()
     Row(
         modifier
             .fillMaxWidth()
-            .heightIn(min = 56.dp)
+            .heightIn(min = SonusValues.Size.songRow)
             .clip(RoundedCornerShape(Shapes.row))
+            .then(if (isCurrent) Modifier.semantics { stateDescription = "正在播放" } else Modifier)
             .combinedClickable(onClick = onClick, onLongClick = { haptics.longPress(); menu = true }, onLongClickLabel = "更多")
             .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (showCover) {
             Box(contentAlignment = Alignment.Center) {
-                Cover(session.trackCoverUrl(t, 44.dp.px()), 44.dp)
-                if (isCurrent) Box(Modifier.size(44.dp).clip(RoundedCornerShape(Shapes.smallCover)).background(c.window.copy(alpha = 0.55f)), contentAlignment = Alignment.Center) {
+                Cover(session.trackCoverUrl(t, SonusValues.Size.songCover.px()), SonusValues.Size.songCover)
+                if (isCurrent) Box(Modifier.size(SonusValues.Size.songCover).clip(RoundedCornerShape(Shapes.smallCover)).background(c.window.copy(alpha = 0.55f)), contentAlignment = Alignment.Center) {
                     LevelBars(state.status == PlayerStatus.Playing)
                 }
             }
@@ -108,7 +113,7 @@ fun TrackRow(
             Text(t.title, style = Sonus.type.body, color = if (isCurrent) c.accentText else c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (t.liked && !wide) {
-                    KitIcon("heart-filled", size = 10.dp, tint = c.accentText)
+                    KitIcon("heart-filled", size = 10.dp, tint = c.accentMark)
                     Spacer(Modifier.width(4.dp))
                 }
                 Text(t.artist, style = Sonus.type.caption, color = c.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -121,126 +126,63 @@ fun TrackRow(
         if (wide) {
             val scope = rememberCoroutineScope()
             RoundButton(
-                if (t.liked) "heart-filled" else "heart", if (t.liked) "取消喜欢" else "喜欢",
-                { scope.launch { session.setLiked(t.id, !t.liked) } }, size = 36.dp, iconSize = 15.dp,
-                tint = if (t.liked) c.accentText else c.textMuted,
+                if (t.liked) "heart-filled" else "heart", "喜欢",
+                { scope.launch { session.setLiked(t.id, !t.liked) } }, iconSize = 15.dp, checked = t.liked,
+                tint = if (t.liked) c.accentMark else c.textMuted,
             )
-            Text(Formats.duration(t.duration), style = Sonus.type.numbers, color = c.textMuted, modifier = Modifier.width(48.dp).padding(start = 8.dp))
+            // (as wide as "00:00" at the font's size, and more for an hour)
+            val figures = with(LocalDensity.current) { Sonus.type.numbers.fontSize.toDp() } * 3.4f
+            Text(Formats.duration(t.duration), style = Sonus.type.numbers, color = c.textMuted, maxLines = 1, softWrap = false, modifier = Modifier.padding(start = 8.dp).widthIn(min = figures))
         }
-        Box {
-            RoundButton("more-vertical", "更多", { menu = true }, size = 36.dp, iconSize = 16.dp, tint = c.textMuted)
-            TrackMenu(t, menu, { menu = false }, playlistId)
+        if (grip != null) grip()
+        else Box {
+            RoundButton("more-vertical", "更多", { menu = true }, iconSize = 16.dp, tint = c.textMuted)
+            TrackMenu(t, menu, { menu = false }, playlistId, index)
         }
     }
-}
-
-/** The song menu (TrackList.cs:283-319). */
-@Composable
-fun TrackMenu(t: Track, expanded: Boolean, onDismiss: () -> Unit, playlistId: String? = null) {
-    val session = LocalSession.current
-    val player = LocalPlayer.current
-    val nav = LocalNav.current
-    val scope = rememberCoroutineScope()
-    var addTo by remember { mutableStateOf(false) }
-    var info by remember { mutableStateOf(false) }
-    val c = Sonus.colors
-    DropdownMenu(expanded, onDismiss, containerColor = c.raised) {
-        @Composable
-        fun item(text: String, icon: String, action: () -> Unit) = DropdownMenuItem(
-            text = { Text(text, style = Sonus.type.body, color = c.text) },
-            leadingIcon = { KitIcon(icon, size = 15.dp, tint = c.textMuted) },
-            onClick = {
-                onDismiss()
-                action()
-            },
-        )
-        item("下一首播放", "skip-next") {
-            player.queueAdd(listOf(t.id), next = true)
-            session.say(Toast("将在下一首播放"))
-        }
-        item("加入播放队列", "queue") {
-            player.queueAdd(listOf(t.id))
-            session.say(Toast("已加入播放队列"))
-        }
-        item("加入歌单", "playlist") { addTo = true }
-        if (playlistId != null && (playlistId == "liked" || session.playlist(playlistId)?.isEditable == true)) {
-            item("从歌单中移除", "minus") {
-                scope.launch {
-                    runCatching { session.removeFromPlaylist(playlistId, listOf(t.id)) }.onFailure { session.say(Toast(it.message.orEmpty(), isError = true)) }
-                }
-            }
-        }
-        item("开始电台", "waveform") {
-            scope.launch {
-                val radio = session.radioFor(t.id)
-                if (radio == null) session.say(Toast("没有找到相似的歌曲。")) else player.play(radio.first, radio.second, t.id)
-            }
-        }
-        item(if (t.liked) "取消喜欢" else "喜欢", if (t.liked) "heart-filled" else "heart") { scope.launch { session.setLiked(t.id, !t.liked) } }
-        HorizontalDivider(color = c.divider)
-        item("查看艺人", "artist") { nav.go(Route.Artist(t.artistId)) }
-        item("查看专辑", "album") { nav.go(Route.Album(t.albumId)) }
-        item("属性", "info") { info = true }
-    }
-    if (addTo) AddToPlaylistDialog(listOf(t.id)) { addTo = false }
-    if (info) TrackInfoDialog(t) { info = false }
 }
 
 /** Picks one of the user's playlists (or a new one) for [ids]. */
 @Composable
 fun AddToPlaylistDialog(ids: List<String>, onDismiss: () -> Unit) {
     val session = LocalSession.current
-    val scope = rememberCoroutineScope()
+    val nav = LocalNav.current
+    val scope = LocalGraph.current.scope
     val playlists by session.playlistsState.collectAsState()
     val c = Sonus.colors
-    var naming by remember { mutableStateOf(false) }
-    var name by remember { mutableStateOf("") }
-    fun done(text: String) {
-        session.say(Toast(text))
-        onDismiss()
+    fun add(id: String, songs: List<String>, again: Boolean): Unit = run {
+        scope.attempt(session) {
+            val name = session.playlist(id)?.name.orEmpty()
+            val done = session.addToPlaylist(id, songs, again)
+            // a song that is there already is not added unasked (rule D4); a liked one cannot be liked twice. (Neither: the
+            // server refused, and that has been said)
+            if (done.new.isNotEmpty() || done.held.isNotEmpty()) session.say(Toast(PlaylistEdits.said(name, done.new.size, done.held.size), actionLabel = "仍要添加".takeIf { done.held.isNotEmpty() && id != "liked" }) { add(id, done.held, again = true) })
+        }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = c.raised,
-        title = { Text(if (naming) "新建歌单" else "加入歌单", style = Sonus.type.panelHeading, color = c.text) },
+        title = { Text("加入歌单", style = Sonus.type.panelHeading, color = c.text) },
         text = {
-            if (naming) {
-                OutlinedTextField(
-                    name, { name = it }, singleLine = true, label = { Text("歌单名称") },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = {}),
-                )
-            } else {
-                LazyColumn(Modifier.heightIn(max = 360.dp)) {
-                    item {
-                        PlaylistPick("新建歌单", "plus") {
-                            naming = true
-                            name = "我的歌单 #${playlists.count { it.kind == PlaylistKind.User } + 1}"
+            LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                item {
+                    PlaylistPick("新建歌单", "plus") {
+                        onDismiss()
+                        scope.attempt(session) {
+                            val p = session.createPlaylist(session.newPlaylistName(), ids)
+                            session.say(Toast("已创建“${p.name}”", actionLabel = "打开") { nav.go(Route.Playlist(p.id)) })
                         }
                     }
-                    items(playlists.filter { it.kind == PlaylistKind.User || it.kind == PlaylistKind.Liked }, key = { it.id }) { p ->
-                        PlaylistPick(p.name, if (p.kind == PlaylistKind.Liked) "heart" else "playlist") {
-                            scope.launch {
-                                runCatching { session.addToPlaylist(p.id, ids) }
-                                    .onSuccess { done("已将 ${ids.size} 首加入“${p.name}”") }
-                                    .onFailure { session.say(Toast(it.message.orEmpty(), isError = true)); onDismiss() }
-                            }
-                        }
+                }
+                items(playlists.filter { it.kind == PlaylistKind.User || it.kind == PlaylistKind.Liked }, key = { it.id }) { p ->
+                    PlaylistPick(p.name, if (p.kind == PlaylistKind.Liked) "heart" else "playlist") {
+                        onDismiss()
+                        add(p.id, ids, again = false)
                     }
                 }
             }
         },
-        confirmButton = {
-            if (naming) {
-                TextButton({
-                    scope.launch {
-                        runCatching { session.createPlaylist(name.trim().ifEmpty { "新歌单" }, ids) }
-                            .onSuccess { done("已创建“${it.name}”") }
-                            .onFailure { session.say(Toast(it.message.orEmpty(), isError = true)); onDismiss() }
-                    }
-                }) { Text("创建", color = c.accentText) }
-            }
-        },
+        confirmButton = {},
         dismissButton = { TextButton(onDismiss) { Text("取消", color = c.textMuted) } },
     )
 }
@@ -301,7 +243,7 @@ fun AudioFacts(t: Track, modifier: Modifier = Modifier) {
 
 /**
  * A card on a shelf or in a grid (ViewParts.cs:133-169): the cover (round for an artist), the title, a muted line. Its
- * amber button shows while its songs play.
+ * amber button shows while its songs play; a long press opens its [menu].
  */
 @Composable
 fun MediaCard(
@@ -312,15 +254,18 @@ fun MediaCard(
     modifier: Modifier = Modifier,
     playing: Boolean? = null,
     onPlay: (() -> Unit)? = null,
+    menu: (@Composable (expanded: Boolean, dismiss: () -> Unit) -> Unit)? = null,
     cover: @Composable (Dp, Shape) -> Unit,
 ) {
     val c = Sonus.colors
     val round = RoundedCornerShape(Shapes.panel)
-    Column(modifier.width(width).clip(RoundedCornerShape(Shapes.panel)).pressable(onClick).padding(bottom = 4.dp)) {
+    var open by remember { mutableStateOf(false) }
+    Column(modifier.width(width).clip(RoundedCornerShape(Shapes.panel)).pressable(onClick, onLongClick = if (menu != null) ({ open = true }) else null).padding(bottom = 4.dp)) {
         Box {
+            menu?.invoke(open) { open = false }
             cover(width, round)
             if (playing != null && onPlay != null) {
-                PlayButton(playing, 40.dp, onPlay, Modifier.align(Alignment.BottomEnd).padding(8.dp))
+                PlayButton(playing, SonusValues.Size.minTarget, onPlay, Modifier.align(Alignment.BottomEnd).padding(8.dp))
             }
         }
         Spacer(Modifier.size(8.dp))
@@ -341,24 +286,34 @@ fun CardFor(type: String, id: String, width: Dp, modifier: Modifier = Modifier) 
     val play = {
         if (playingHere) player.togglePlay() else session.contextOf(type, id).let { (ctx, ids) -> player.play(ctx, ids) }
     }
+    val menu: @Composable (Boolean, () -> Unit) -> Unit = { open, dismiss -> CollectionMenu(type, id, open, dismiss, card = true) }
     when (type) {
         "album" -> {
             val a = lib.album(id) ?: return
             MediaCard(a.title, listOf(a.year.takeIf { it > 0 }?.toString(), a.artist).filterNotNull().joinToString(" · "), width, { nav.go(Route.Album(id)) }, modifier,
-                playing = if (playingHere) state.isActive else null, onPlay = play) { w, s -> Cover(session.coverUrl(id, w.px()), w, shape = s) }
+                playing = if (playingHere) state.isActive else null, onPlay = play, menu = menu) { w, s -> Cover(session.coverUrl(id, w.px()), w, shape = s) }
         }
         "artist" -> {
             val a = lib.artist(id) ?: return
-            MediaCard(a.name, "艺人", width, { nav.go(Route.Artist(id)) }, modifier, playing = if (playingHere) state.isActive else null, onPlay = play) { w, _ ->
+            MediaCard(a.name, "艺人", width, { nav.go(Route.Artist(id)) }, modifier, playing = if (playingHere) state.isActive else null, onPlay = play, menu = menu) { w, _ ->
                 Cover(session.coverUrl(a.albumIds.firstOrNull(), w.px()), w, shape = CircleShape, placeholder = "artist")
             }
         }
         "playlist" -> {
             val p = session.playlist(id) ?: return
-            MediaCard(p.name, if (p.kind == PlaylistKind.Liked) "歌单 · ${p.entries.size} 首歌曲" else "歌单 · ${p.owner}", width, { nav.go(Route.Playlist(id)) }, modifier,
-                playing = if (playingHere) state.isActive else null, onPlay = play) { w, s -> PlaylistCover(id, w, s) }
+            val kind = playlistKind(p)
+            MediaCard(p.name, if (p.owner.isEmpty() || p.kind == PlaylistKind.Liked) "$kind · ${Formats.songs(p.entries.size)}" else "$kind · ${p.owner}", width, { nav.go(Route.Playlist(id)) }, modifier,
+                playing = if (playingHere) state.isActive else null, onPlay = play, menu = menu) { w, s -> PlaylistCover(id, w, s) }
         }
     }
+}
+
+/** What a playlist is, as the lists and its page say it (rule L9). */
+fun playlistKind(p: Playlist): String = when {
+    p.kind == PlaylistKind.Library -> "音乐库"
+    p.smart -> "智能歌单"
+    p.kind == PlaylistKind.ReadOnly -> "歌单（只读）"
+    else -> "歌单"
 }
 
 /** A playlist's cover: the special covers, else the cover of its first song's album. */
@@ -370,6 +325,6 @@ fun PlaylistCover(id: String, size: Dp, shape: Shape = RoundedCornerShape(Shapes
         p == null -> Cover(null, size, shape = shape, placeholder = "playlist")
         p.kind == PlaylistKind.Liked -> SpecialCover("liked", size, shape = shape)
         p.kind == PlaylistKind.Library -> SpecialCover("library", size, shape = shape)
-        else -> Cover(session.coverUrl(p.trackIds.firstNotNullOfOrNull { session.lib.track(it)?.albumId }, size.px()), size, shape = shape, placeholder = "playlist")
+        else -> Cover(session.coverUrl(p.entries.firstNotNullOfOrNull { session.lib.track(it)?.albumId }, size.px()), size, shape = shape, placeholder = "playlist")
     }
 }

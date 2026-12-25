@@ -76,19 +76,25 @@ class Artist(val id: String, val name: String, val genre: String = "—") {
 
 enum class PlaylistKind { Liked, Library, User, ReadOnly }
 
-class Playlist(
+data class Playlist(
     val id: String,
-    var name: String,
+    val name: String,
     val kind: PlaylistKind,
     val owner: String = "",
     val comment: String? = null,
-    var changed: Long = System.currentTimeMillis(),
-    /** The playlist as stored: a song may appear more than once. */
-    var entries: List<String> = emptyList(),
+    val changed: Long = System.currentTimeMillis(),
+    /** The playlist as stored, and as it is shown: a song may be there more than once (rule D4). */
+    val entries: List<String> = emptyList(),
+    /** Its songs are picked by rules (docs/protocol/smart-playlists.md): they cannot be changed by hand. */
+    val smart: Boolean = false,
+    /** The user's own (whether its songs can be changed is another matter: [isEditable]). */
+    val mine: Boolean = kind != PlaylistKind.ReadOnly,
 ) {
-    /** Each song once, in order (what lists show). */
-    val trackIds: List<String> get() = entries.distinct()
+    /** Songs can be added, removed and moved. */
     val isEditable: Boolean get() = kind == PlaylistKind.User
+
+    /** It can be given another name, and deleted. */
+    val canRename: Boolean get() = isEditable || (smart && mine)
 }
 
 /** The whole library: songs, albums and artists, with lookups. */
@@ -110,7 +116,8 @@ class LibrarySnapshot(val tracks: List<Track>, val albums: List<Album>, val arti
     }
 }
 
-enum class PlaybackOrder { Default, RepeatPlaylist, RepeatTrack, Random, ShuffleTracks, ShuffleAlbums, ShuffleFolders }
+/** In the order the settings show them (rule T3). */
+enum class PlaybackOrder { Default, RepeatPlaylist, RepeatTrack, ShuffleTracks, ShuffleAlbums, ShuffleFolders, Random }
 
 enum class ReplayGainMode { Album, Track, Off }
 
@@ -123,12 +130,18 @@ data class LyricLine(val time: Double?, val text: String)
 /** The queue another device (or this one, last time) saved on the server. */
 data class RemoteQueue(val trackIds: List<String>, val current: String, val position: Double, val changed: Long, val changedBy: String)
 
+/** [name]: what the server is; [version]: as it says itself. */
 data class ServerInfo(val name: String, val version: String, val apiVersion: String, val openSubsonic: Boolean)
 
 data class ArtistInfo(val biography: String, val url: String?)
 
 data class SearchResult(val tracks: List<String>, val albums: List<String>, val artists: List<String>) {
     val count: Int get() = tracks.size + albums.size + artists.size
+
+    /** 最佳结果 (rule L3): the first artist, else album, else playlist (those are found by this app), else song. */
+    fun best(playlists: List<String>): CardRef? =
+        artists.firstOrNull()?.let { CardRef("artist", it) } ?: albums.firstOrNull()?.let { CardRef("album", it) }
+            ?: playlists.firstOrNull()?.let { CardRef("playlist", it) } ?: tracks.firstOrNull()?.let { CardRef("song", it) }
 
     companion object {
         val None = SearchResult(emptyList(), emptyList(), emptyList())

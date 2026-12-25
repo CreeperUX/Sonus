@@ -3,6 +3,7 @@ package com.creeperux.sonus.playback
 import com.creeperux.sonus.core.PlayContext
 import com.creeperux.sonus.core.PlaybackOrder
 import com.creeperux.sonus.core.QueueEntry
+import com.creeperux.sonus.core.QueueMove
 import kotlinx.coroutines.flow.StateFlow
 
 enum class PlayerStatus { Stopped, Loading, Playing, Paused, Error }
@@ -54,8 +55,12 @@ interface Playback {
     /** Whether skipping backward can move to a song (true in Random order while context is non-empty). */
     val canSkipPrevious: Boolean
 
-    /** Plays a context (an album, a playlist, a list of songs) from [startId], or its first song. */
-    fun play(context: PlayContext, ids: List<String>, startId: String? = null, shuffle: Boolean = false)
+    /** The place in [ids] of the song that plays, when that is known: they are what plays, in their own order. */
+    fun placeIn(ids: List<String>): Int?
+
+    /** Plays a context (an album, a playlist, a list of songs) from [startId], or its first song; [startIndex]: the place in
+     *  [ids] of the copy that was picked, when the list has the song more than once. */
+    fun play(context: PlayContext, ids: List<String>, startId: String? = null, shuffle: Boolean = false, startIndex: Int? = null)
 
     fun togglePlay()
     fun resume()
@@ -67,7 +72,9 @@ interface Playback {
     fun seek(seconds: Double)
     fun setOrder(order: PlaybackOrder)
     fun setStopAfterCurrent(on: Boolean)
+    /** Queues songs by hand, and says so once it is done. */
     fun queueAdd(ids: List<String>, next: Boolean = false)
+    fun queueMove(move: QueueMove)
     fun queueRemove(entryIds: List<String>)
     fun queueClear(manual: Boolean)
     fun queueJump(entryId: String)

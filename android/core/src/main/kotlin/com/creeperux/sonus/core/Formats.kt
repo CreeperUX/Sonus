@@ -71,13 +71,14 @@ object Formats {
         else -> "专辑"
     }
 
+    /** The playback orders, as every client calls them (rules T3 and D1). */
     fun order(o: PlaybackOrder) = when (o) {
+        PlaybackOrder.Default -> "按顺序"
         PlaybackOrder.RepeatPlaylist -> "列表循环"
         PlaybackOrder.RepeatTrack -> "单曲循环"
-        PlaybackOrder.Random -> "随机"
-        PlaybackOrder.ShuffleTracks -> "乱序（曲目）"
-        PlaybackOrder.ShuffleAlbums -> "乱序（专辑）"
-        PlaybackOrder.ShuffleFolders -> "乱序（文件夹）"
-        PlaybackOrder.Default -> "默认"
+        PlaybackOrder.ShuffleTracks -> "随机（按歌曲）"
+        PlaybackOrder.ShuffleAlbums -> "随机（按专辑）"
+        PlaybackOrder.ShuffleFolders -> "随机（按文件夹）"
+        PlaybackOrder.Random -> "每次随便抽一首"
     }
 }

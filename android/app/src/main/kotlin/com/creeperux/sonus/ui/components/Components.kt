@@ -56,7 +56,11 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -72,6 +76,8 @@ import com.creeperux.sonus.ui.rememberHaptics
 import com.creeperux.sonus.ui.icons.KitIcon
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
+import com.creeperux.sonus.ui.theme.SonusValues
+import com.creeperux.sonus.ui.theme.Tints
 
 /** On-screen pixels of a size in dp (what a cover is asked for at). */
 @Composable
@@ -127,12 +133,12 @@ fun Cover(
 @Composable
 fun SpecialCover(kind: String, size: Dp, modifier: Modifier = Modifier, shape: Shape = RoundedCornerShape(Shapes.smallCover)) {
     val brush = if (kind == "liked") {
-        Brush.linearGradient(0f to Color(0xFF8A6200), 0.55f to Color(0xFFF8B700), 1f to Color(0xFFFFE08A))
+        Brush.linearGradient(0f to Tints.Liked, 0.55f to SonusValues.Dark.accent, 1f to Color(0xFFFFE08A))
     } else {
         Brush.linearGradient(listOf(Color(0xFF2C3A42), Color(0xFF5F7B88)))
     }
     Box(modifier.size(size).clip(shape).background(brush), contentAlignment = Alignment.Center) {
-        KitIcon(if (kind == "liked") "heart-filled" else "library", size = size * 0.34f, tint = if (kind == "liked") Color(0xFF111416) else Color(0xFFF4F1EB))
+        KitIcon(if (kind == "liked") "heart-filled" else "library", size = size * 0.34f, tint = if (kind == "liked") SonusValues.Dark.onAccent else SonusValues.Dark.text)
     }
 }
 
@@ -170,36 +176,48 @@ fun PlayButton(playing: Boolean, size: Dp, onClick: () -> Unit, modifier: Modifi
     val c = Sonus.colors
     val haptics = rememberHaptics()
     Box(
-        modifier.size(size).clip(CircleShape).background(c.accent).pressable({ haptics.tap(); onClick() }, if (playing) "暂停" else "播放"),
+        modifier.size(size).clip(CircleShape).background(c.pagePlay).pressable({ haptics.tap(); onClick() }, if (playing) "暂停" else "播放"),
         contentAlignment = Alignment.Center,
     ) {
         PlayPauseIcon(playing, size * 0.36f, c.onAccent)
     }
 }
 
-/** A round icon button: on the raised colour, or bare. [on] marks a mode that is on (amber with a dot under it). */
+/** A round icon button: on the raised colour, or bare. [on] marks a mode that is on (amber with a dot under it). [checked]:
+ *  a button that is on or off (喜欢, 随机 …), [label] being what it is; it reads as a switch (rule A1), as [state] when on
+ *  and off do not say it all. */
 @Composable
 fun RoundButton(
     icon: String,
     label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    size: Dp = 44.dp,
+    size: Dp = SonusValues.Size.minTarget,
     iconSize: Dp = 18.dp,
     raised: Boolean = false,
     on: Boolean = false,
     tint: Color? = null,
     enabled: Boolean = true,
+    checked: Boolean? = null,
+    state: String? = null,
     badge: Boolean = false, // a dot at the top right: something new there (设置: an update)
 ) {
     val c = Sonus.colors
     Box(
-        modifier.size(size).clip(CircleShape).then(if (raised) Modifier.background(c.raised) else Modifier).pressable(onClick, label, enabled),
+        modifier.size(size).clip(CircleShape).then(if (raised) Modifier.background(c.raised) else Modifier)
+            .then(
+                if (checked == null) Modifier
+                else Modifier.semantics {
+                    toggleableState = ToggleableState(checked)
+                    stateDescription = state ?: if (checked) "开" else "关"
+                },
+            )
+            .pressable(onClick, label, enabled),
         contentAlignment = Alignment.Center,
     ) {
         KitIcon(icon, size = iconSize, tint = tint ?: if (on) c.accentText else if (enabled) c.text else c.textQuiet)
-        if (on) Box(Modifier.align(Alignment.BottomCenter).padding(bottom = size * 0.12f).size(4.dp).clip(CircleShape).background(c.accentText))
-        if (badge) Box(Modifier.align(Alignment.TopEnd).padding(top = size * 0.2f, end = size * 0.2f).size(8.dp).clip(CircleShape).background(c.accent))
+        if (on) Box(Modifier.align(Alignment.BottomCenter).padding(bottom = size * 0.12f).size(4.dp).clip(CircleShape).background(tint ?: c.accentText))
+        if (badge) Box(Modifier.align(Alignment.TopEnd).padding(top = size * 0.2f, end = size * 0.2f).size(8.dp).clip(CircleShape).background(c.accentMark))
     }
 }
 
@@ -253,7 +271,7 @@ fun PillButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier,
 
 /** The three bars that move beside the playing song (KitIcon.cs: 3 px bars, 0.82 / 1.06 / 0.74 s). */
 @Composable
-fun LevelBars(playing: Boolean, modifier: Modifier = Modifier, color: Color = Sonus.colors.accentText, height: Dp = 14.dp) {
+fun LevelBars(playing: Boolean, modifier: Modifier = Modifier, color: Color = Sonus.colors.accentMark, height: Dp = 14.dp) {
     val moving = playing && LocalMotion.current // with animations off, still bars
     val t = rememberInfiniteTransition(label = "bars")
     val periods = intArrayOf(820, 1060, 740)
@@ -280,7 +298,7 @@ fun LevelBars(playing: Boolean, modifier: Modifier = Modifier, color: Color = So
 fun SectionHeader(title: String, modifier: Modifier = Modifier, action: String? = null, onAction: (() -> Unit)? = null) {
     val c = Sonus.colors
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, style = Sonus.type.section, color = c.text, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(title, style = Sonus.type.section, color = c.text, modifier = Modifier.weight(1f).semantics { heading() }, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (action != null && onAction != null) {
             Text(action, style = Sonus.type.bodySmall, color = c.textMuted, modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onAction).padding(8.dp))
         }
