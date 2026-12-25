@@ -306,6 +306,10 @@ class LocalPlayback(
     var presses = 0
         private set
 
+    /** How often a place was asked for here. */
+    var seeks = 0
+        private set
+
     /** Pause was asked for here since there were so many [presses], and no play after it. */
     fun pausedSince(presses: Int): Boolean = this.presses != presses && !lastPlay
 
@@ -510,6 +514,11 @@ class LocalPlayback(
         if (this.presses == presses && wish?.play == false) wish = null
     }
 
+    /** The same for a place, after so many [seeks]: it was one in the song before, or in this one before it began again. */
+    fun placeGivesWay(seeks: Int) {
+        if (this.seeks == seeks) placed()
+    }
+
     /** The song that was asked for sounds here already, since the player went on to it by itself; the session was at it, and
      *  stopped: it is to hear where this is ([tell]). */
     fun goesOn() {
@@ -589,6 +598,7 @@ class LocalPlayback(
         // (nobody's: should the answer get lost, this is what it was)
         if (here && elsewhere && cur != null) ownWords.say(Follow.Said(cur.key, true, s.positionMs))
         val w = wished(true)?.also { it.told = true }
+        l?.withdraw("pause") // (one that waits behind a song that was asked for: this is the last word)
         val press = presses
         val key = engineKey
         if (w != null && l?.isConnected == true && s != null && key != null && cur?.key == key) when {
@@ -794,6 +804,7 @@ class LocalPlayback(
         val here = !elsewhere
         val key = engineKey
         val asked = now()
+        seeks++
         // (it may have waited, for the answer to a song before it say: the place the player has come to since)
         fun place(): Long {
             if (!here || now() - asked < 500 || engineKey != key || goneOnTo != null) return (at * 1000).toLong()

@@ -274,6 +274,7 @@ class SessionLink(
         val sounded = !playback.elsewhere // it is about what is heard here
         val command = Command(action, session, serverNow, playback.previousTrackId)
         val presses = playback.presses
+        val seeks = playback.seeks
         val entry = playback.entryHere ?: session.current?.key // what is on as it is given: a place is one in that
         val goneOnTo = playback.goneOnTo
         var until = SystemClock.elapsedRealtime() + CONNECT_WAIT_MS // then it waits for a connection no more
@@ -497,7 +498,10 @@ class SessionLink(
             g.unsure = false
             val became = g.command.became(s, { g.fields() ?: JsonObject(emptyMap()) }, id, g.heardHere && playback.soundsYet, playback.pausedSince(g.presses))
             if (became == Command.Became.Nothing) continue
-            if (g.isSong) playback.pauseGivesWay(g.presses)
+            if (g.isSong) {
+                playback.pauseGivesWay(g.presses)
+                playback.placeGivesWay(g.seeks)
+            }
             val i = maxOf(0, given.indexOf(g))
             given -= g
             when {

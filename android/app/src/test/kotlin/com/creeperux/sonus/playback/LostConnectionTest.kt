@@ -210,6 +210,47 @@ class LostConnectionTest {
     }
 
     @Test
+    fun aPlayTakesBackThePauseThatWaitsBehindTheNextSong() {
+        for (pause in listOf("pressed", "headphones")) for (between in listOf(0.0, 1.0)) desk { d ->
+            val b = d.album.trackIds[1]
+            playing(d)
+            d.cutConnect()
+            if (pause == "headphones") d.playback.pause() // (or it is the song before that they pause)
+            d.playback.next()
+            if (pause == "pressed") d.playback.pause() else d.unplug()
+            d.playback.resume()
+            d.run(between)
+            d.connectAgain()
+            val how = "$pause, $between s"
+            d.until("the next song, $how", within = 30) { d.song == b && d.sounds }
+            d.run(10)
+            agree(d, plays = true)
+            assertWithMessage(how).that(d.said()).isEmpty()
+        }
+    }
+
+    @Test
+    fun theSameSongOnceMoreIsNotTakenToThePlaceFromBeforeIt() {
+        for (what in listOf("the same album", "previous")) for (after in listOf(false, true)) desk { d ->
+            val how = "$what, a place after it: $after"
+            playing(d)
+            d.deadLine(heardThere = true) // (the server does it all, and nobody hears of it)
+            d.playback.seek(8.0)
+            d.run(0.3)
+            if (what == "previous") d.playback.previous() else d.playAlbum()
+            val asked = SystemClock.elapsedRealtime()
+            if (after) d.playback.seek(60.0)
+            d.until("the connection is given up, $how", within = 60) { !d.link!!.isConnected }
+            d.connected()
+            d.run(10)
+            val since = (SystemClock.elapsedRealtime() - asked) / 1000.0
+            val at = d.position - if (after) 60 else 0
+            assertWithMessage("$how, $since s after: ${d.describe()}").that(at).isWithin(2.5).of(since)
+            agree(d, plays = true)
+        }
+    }
+
+    @Test
     fun theSongAskedForIsHeardThoughTheSessionStoppedMeanwhile() = desk(graceSeconds = 1) { d ->
         val b = d.album.trackIds[1]
         for (away in listOf(2, 8)) {
