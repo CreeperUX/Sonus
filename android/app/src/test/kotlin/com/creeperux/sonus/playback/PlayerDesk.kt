@@ -228,6 +228,11 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         hook("far?ms=${(seconds * 1000 / SPEED).toInt()}")
     }
 
+    /** What this device says comes to the server one by one, so many seconds apart, though it was said at once. */
+    fun oneByOne(seconds: Double) {
+        hook("gap?ms=${(seconds * 1000 / SPEED).toInt()}")
+    }
+
     /** What the server says to this device comes in at so many bytes a second, no more. */
     fun thinLine(bytesPerSecond: Int) {
         hook("thin?bytes=${bytesPerSecond * SPEED}")

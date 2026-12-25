@@ -543,15 +543,17 @@ class LostConnectionTest {
 
     @Test
     fun whatStopsTheSoundHereDoesNotStopTheDeviceItWasGivenTo() {
-        for (how in listOf("headphones", "another app")) for (far in listOf(0.05, 0.3, 1.0)) for (there in listOf(true, false)) desk { d ->
+        for (how in listOf("headphones", "another app")) for (far in listOf(0.05, 0.3, 1.0)) for (to in listOf("there", "gone", "back here")) desk { d ->
             d.other()
             playing(d)
             d.farAway(far)
-            d.link!!.transfer(if (there) "test-desk-0001" else "test-gone-0001")
+            d.link!!.transfer(if (to == "gone") "test-gone-0001" else "test-desk-0001")
+            if (to == "back here") d.link!!.transfer("test-player-01")
             assertWithMessage(d.describe()).that(d.sounds).isTrue()
             pause(d, how)
             d.run(10)
-            val says = "$how, $far s away, the other one is there: $there: ${d.describe()}"
+            val there = to == "there"
+            val says = "$how, $far s away, $to: ${d.describe()}"
             assertWithMessage(says).that(d.sounds).isFalse()
             assertWithMessage(says).that(d.session.playing).isEqualTo(there)
             if (there) assertWithMessage(says).that(d.session.activeDevice).isEqualTo("test-desk-0001")
@@ -1126,6 +1128,45 @@ class LostConnectionTest {
             agree(d, plays = false)
             d.farAway(0.0)
             assertWithMessage("$far").that(d.said()).isEmpty()
+        }
+    }
+
+    @Test
+    fun theAlbumDoesNotSoundUntilThePauseBehindItIsThere() {
+        // (the pause is told of the song before first, and comes to the server a while after the album)
+        for (apart in listOf(2.0, 3.0, 4.0)) for (far in listOf(0.0, 0.3)) for (before in listOf("nothing", "a seek without a connection", "nobody's")) desk { d ->
+            val other = another(d)
+            playing(d)
+            if (before == "nobody's") {
+                d.playback.pause()
+                d.background(true)
+                d.run(70)
+                d.background(false)
+                d.until("connected") { d.link!!.isConnected }
+                d.run(3)
+                assertThat(d.link!!.session.activeDevice).isNull()
+            }
+            if (before != "nothing") d.cutConnect()
+            if (before == "a seek without a connection") d.playback.seek(60.0)
+            d.farAway(far)
+            d.oneByOne(apart)
+            d.playAlbum(other)
+            d.playback.pause()
+            val sound = d.sound()
+            if (before != "nothing") d.connectAgain()
+            val says = "$apart s apart, $far s away, before it: $before"
+            d.until("the album, $says") { d.song == other.trackIds[0] }
+            d.oneByOne(0.0)
+            d.run(30) // (until all that was said is there)
+            assertWithMessage("$says: ${d.describe()}").that(sound).doesNotContain(true)
+            agree(d, plays = false)
+            assertWithMessage(says).that(d.said()).isEmpty()
+            d.farAway(0.0)
+            // the pause held that album, and not what is asked for now
+            d.playAlbum(d.album, at = 1)
+            d.until("the next one, $says", within = 30) { d.song == d.album.trackIds[1] && d.sounds }
+            d.run(5)
+            agree(d, plays = true)
         }
     }
 

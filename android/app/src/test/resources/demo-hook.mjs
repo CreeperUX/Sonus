@@ -10,6 +10,7 @@
 // the player's connection to the session carries goes nowhere from now on, either way, and nobody is told; /__test/mute: only
 // what the server says on it; /__test/mute?next=1: that of the connection it makes next, but for the welcome. /__test/bad?on=1|0: no song's file is there. /__test/slow?m=stream&ms=100: that method answers so
 // many (real) ms later. /__test/far?ms=100: what the player says to the session, and what it hears, takes so long each way.
+// /__test/gap?ms=100: what the player says comes in so far apart.
 // /__test/thin?bytes=5000: what it hears comes in at so many bytes a (real) second.
 // /__test/refuse?m=star&on=1|0: that method is refused. /__test/said: what the devices said to the session.
 import { Server } from 'node:http';
@@ -31,7 +32,29 @@ ConnectSession.prototype.message = function (id, msg) {
   return out;
 };
 
-let broken = false, hanging = false, bad = false, muteNext = false, far = 0, thin = 0;
+// What takes a while comes in its order all the same, also when it takes less from now on.
+const ways = new WeakMap();
+function later(line, way, act) { // answers whether it is put off
+  const l = ways.get(line) ?? ways.set(line, {}).get(line), { waits, at } = l[way] ??= { waits: [], at: 0 }, apart = way === 'hears' ? gap : 0;
+  if (!waits.length && !far && !apart) return false;
+  l[way].at = Math.max(real() + far, at + apart);
+  if (waits.push({ at: l[way].at, act }) === 1) next(waits);
+  return true;
+}
+const next = waits => setTimeout(() => {
+  while (waits.length && waits[0].at <= real()) { waits[0].act(); waits.shift(); }
+  if (waits.length) next(waits);
+}, Math.max(0, waits[0].at - real()));
+// The messages in what came at once (whole ones, and masked: a client's).
+function* messages(data) {
+  for (let i = 0; i < data.length;) {
+    const n = data[i + 1] & 127, from = i;
+    i += n < 126 ? 6 + n : n === 126 ? 8 + data.readUInt16BE(i + 2) : 14 + Number(data.readBigUInt64BE(i + 2));
+    yield data.subarray(from, i);
+  }
+}
+
+let broken = false, hanging = false, bad = false, muteNext = false, far = 0, gap = 0, thin = 0;
 const slow = {}, refused = {}, lines = [];
 const emit = Server.prototype.emit;
 const answer = (res, body) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body)); return true; };
@@ -42,15 +65,14 @@ Server.prototype.emit = function (type, req, res) {
     muteNext = false;
     res.emit = function (event, ...rest) {
       if (event !== 'data') return hear.call(this, event, ...rest);
-      if (!line.dead) if (far) setTimeout(() => hear.call(this, event, ...rest), far); else return hear.call(this, event, ...rest);
+      if (!line.dead) for (const part of gap ? messages(rest[0]) : [rest[0]]) if (!later(this, 'hears', () => hear.call(this, event, part))) hear.call(this, event, part);
       return true;
     };
     res.write = function (...rest) {
       if (line.dead || line.mute) return true;
       if (line.welcomes && String(rest[0]).includes('"type":"welcome"')) line.mute = true;
       if (thin) line.last = line.last.then(() => new Promise(done => setTimeout(done, rest[0].length * 1000 / thin))).then(() => write.apply(this, rest));
-      else if (far) setTimeout(() => write.apply(this, rest), far);
-      else return write.apply(this, rest);
+      else if (!later(this, 'says', () => write.apply(this, rest))) return write.apply(this, rest);
       return true;
     };
   }
@@ -63,6 +85,7 @@ Server.prototype.emit = function (type, req, res) {
     case '/__test/mute': if (q.get('next')) muteNext = true; else for (const l of lines) l.mute = true; return answer(res, {});
     case '/__test/bad': bad = on; return answer(res, {});
     case '/__test/far': far = Number(q.get('ms')); return answer(res, {});
+    case '/__test/gap': gap = Number(q.get('ms')); return answer(res, {});
     case '/__test/thin': thin = Number(q.get('bytes')); return answer(res, {});
     case '/__test/slow': slow[q.get('m')] = Number(q.get('ms')); return answer(res, {});
     case '/__test/refuse': refused[q.get('m')] = on; return answer(res, {});
