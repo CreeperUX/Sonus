@@ -211,7 +211,7 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 .cm-release p { margin: 0 0 2px; }
 
 /* ---------------------------------------------------------------- home */
-.cm-home-top { position: sticky; top: 0; z-index: 4; padding: 16px 24px 8px; }
+.cm-home-top { position: sticky; top: 0; z-index: 4; padding: 16px var(--sonus-space-page-edge) 8px; }
 .cm-greeting { margin: 8px 0 20px; font: 700 var(--sonus-font-size-page-title)/1.2 var(--cx-font-display); }
 .cm-quick { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap: 8px; margin-bottom: 12px; }
 .cm-quick-item { position: relative; display: flex; align-items: center; min-width: 0; border-radius: var(--sonus-corner-row); background: var(--sonus-tile); overflow: hidden; transition: background var(--cx-motion-control); }
@@ -376,10 +376,8 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
 
 /* ---------------------------------------------------------------- narrow */
 @container (max-width: 640px) {
-  .cm-hero { flex-direction: column; align-items: flex-start; padding: 56px 16px 20px; }
+  .cm-hero { flex-direction: column; align-items: flex-start; padding: 56px var(--sonus-space-page-edge) 20px; }
   .cm-hero-art { width: min(80%, var(--sonus-size-page-cover)); align-self: center; }
-  .cm-body, .cm-pad { padding-inline: 16px; }
-  .cm-home-top { padding-inline: 16px; }
   .cm-actions-end { width: 100%; margin: 0; }
 }
 @media (max-width: 859px) {
@@ -729,7 +727,8 @@ button.cm-bar-where { width: 100%; box-sizing: border-box; }
 @media (max-width: 599.98px) { .cm { --cm-card-pad: 6px; } }
 /* touch: two rows of 44 make the bar's 88 */
 [data-density="touch"] .cm-bar.ui-pb { padding-block: 0; }
-@media (pointer: coarse) { .cm:not([data-density="compact"]) .cm-bar.ui-pb { padding-block: 0; } }
+[data-density="touch"] .cm-bar .ui-pb-center { gap: 0; }
+@media (pointer: coarse) { .cm:not([data-density="compact"]) .cm-bar.ui-pb { padding-block: 0; } .cm:not([data-density="compact"]) .cm-bar .ui-pb-center { gap: 0; } }
 /* the play button keeps the contrast colours when the system sets them */
 @media (forced-colors: active) { .cm-bar .ui-button.ui-pb-play { background: ButtonText; border-color: ButtonText; color: Canvas; } }
 /* Now playing on a phone: dark in both themes */

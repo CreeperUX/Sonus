@@ -9,6 +9,11 @@ on:
       - 'docs/experience/behaviour-vectors.json'
       - 'tools/server/r2-preflight*'
       - '.github/workflows/web.yml'
+      # the sample of the standard: the specification it reads, and the demo server it stands on
+      - 'docs/experience/README.md'
+      - 'docs/experience/sample/**'
+      - 'tools/experience/**'
+      - 'tools/demo-server/**'
       # the values every client shares: the file, its generator, and what it writes (the web's are in web/)
       - 'docs/experience/values.json'
       - 'tools/values/**'
@@ -38,3 +43,5 @@ jobs:
         run: |
           node tools/values/generate.mjs --check
           node --test tools/values/*.test.mjs
+      - name: 检查母版样板引用的规则、数值和文件都在
+        run: node --test tools/experience/*.test.mjs tools/demo-server/*.test.mjs

@@ -12,6 +12,8 @@
     "test": "dotnet test tests/Sonus.Core.Tests",
     "check": "node tools/e2e/acceptance.mjs",
     "check:web": "node tools/check-web.mjs",
+    "sample": "node tools/experience/sample.mjs",
+    "check:sample": "node tools/experience/check-sample.mjs",
     "package": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/package.ps1",
     "icon": "node tools/icon.mjs",
     "covers": "node tools/render-covers.mjs",
