@@ -491,7 +491,7 @@ class SessionPlaybackTest {
         assertWithMessage(d.describe()).that(sound).containsExactly(true) // it began, and went on
         assertThat(jumps).isEmpty()
         assertThat(d.position).isIn(Range.closed(at + 20, at + 41))
-        // the session is told, and plays where the music is (it is tried again after a second of real time: 32 here)
+        // the session is told, and plays where the music is (it is tried again after a second of real time: 16 here)
         d.until("the session is told", within = 60) { d.session.activeDevice == "test-player-01" }
         assertWithMessage(d.describe()).that(sound).containsExactly(true)
         assertThat(jumps).isEmpty()
@@ -528,7 +528,7 @@ class SessionPlaybackTest {
     @Test
     fun whatPlaysAloneCanBePausedAgainBeforeTheSessionKnows() = desk { d ->
         val at = asleep(d)
-        playAlone(d, 20) // (it is tried again after 1 and 3 s of real time, 32 and 96 here; a minute after the pause it sleeps)
+        playAlone(d, 20) // (it is tried again after 1 and 3 s of real time, 16 and 48 here; a minute after the pause it sleeps)
         d.playback.sessionPlayer.pause()
         val there = d.position
         assertThat(there).isGreaterThan(at + 5)

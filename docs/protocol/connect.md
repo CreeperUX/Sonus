@@ -337,7 +337,10 @@ and what it is now is on its way.
   position it said itself: while `positionMs` and `at` (both) are still what the server made of a `position`, `playing` or
   `paused` of its own, of its own `seek`, or of its `resume`, the session's clock is only ahead by the way to the server and by what
   it waited for data. (On a slow connection each answer would pull it back otherwise, it would report the seek, and so on.) While a song
-  is loading the session's clock goes ahead of it: only a place that a command went to meanwhile is gone to.
+  is loading the session's clock goes ahead of it: only a place that a command went to meanwhile is gone to. A device that has
+  gone to a place by itself looks at where its player is once the session has heard of that place, not only at what changed in the
+  session: the song asked for from its start right after it brings the session back to where it was before both, and both
+  answers can come together.
   Several reports may be under way at once, so it keeps the last few positions it said, not only the last one: a session
   that carries one of them answers it and those said before it. Both values are compared, since a seek made elsewhere may
   come to the server in the same millisecond. What was said and not answered is forgotten when a connection is welcomed

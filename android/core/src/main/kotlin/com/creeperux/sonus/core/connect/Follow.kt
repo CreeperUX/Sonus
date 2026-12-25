@@ -88,7 +88,7 @@ sealed interface Follow {
                 PlayerNow.State.Loading, PlayerNow.State.Ready -> Keep(
                     // (while the player loads, or waits for a call to end, the session's position runs ahead of it: that alone is
                     // no reason to jump. Nor is its own word, ahead by the way to the server and by what it waited for data)
-                    seekMs = want.takeIf { !own && ((now.state == PlayerNow.State.Ready && !now.suppressed) || jumped) && abs(now.positionMs - want) > FAR_MS },
+                    seekMs = want.takeIf { !own && ((now.state == PlayerNow.State.Ready && !now.suppressed) || jumped) && isFar(now.positionMs, want) },
                     play = session.playing.takeIf { it != now.playing },
                 )
             }
@@ -97,7 +97,10 @@ sealed interface Follow {
         /** The session is not where the one [before] went on to by [serverNow]: a command moved it in the song, or began that again. */
         fun jumped(before: PlaybackSession?, session: PlaybackSession, serverNow: Long): Boolean =
             before != null && before.current?.key == session.current?.key &&
-                abs(before.positionAt(serverNow) - session.positionAt(serverNow)) > FAR_MS
+                isFar(before.positionAt(serverNow), session.positionAt(serverNow))
+
+        /** Two places in a song, in ms, that are not the same one a little later. */
+        fun isFar(one: Long, other: Long): Boolean = abs(one - other) > FAR_MS
 
         private const val FAR_MS = 1_500L
 

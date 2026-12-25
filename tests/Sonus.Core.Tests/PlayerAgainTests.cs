@@ -489,6 +489,27 @@ public class PlayerAgainTests(ReferenceServer server) : WorldTests(server)
             }
     }
 
+    /// <summary>A place, and the song from its start right behind it, also when no data comes meanwhile and when the song began a moment ago, so
+    /// that the session looks the same before and after both: it is played from its start.</summary>
+    [Theory, InlineData(2), InlineData(100), InlineData(600), InlineData(1900)]
+    public void ThePlaceEndsWhenTheSongBeginsAgain(int lag)
+    {
+        foreach (bool noData in new[] { false, true })
+            foreach (string first in new[] { "previous", "the same", "" })
+                foreach (string last in new[] { "previous", "the same" })
+                    foreach (double part in new[] { 0, 0.5, 1, 2, 3 })
+                    {
+                        string where = $"{noData}, {first}, {last}, {part}: ";
+                        var w = New(); var pc = w.Start();
+                        pc.Play(List); w.Run(5000); w.Lag = lag; w.Run(4 * lag); w.NoData = noData;
+                        if (first.Length > 0) pc.Do(m => Press(m, first), (2 * lag) + 300);
+                        pc.Do(m => m.Seek(80), part * lag); pc.Do(m => Press(m, last), 0);
+                        w.Run((4 * lag) + 500); w.NoData = false; w.Run(8000);
+                        Assert.True(pc.Engine.Position < 10 + (lag / 250.0), $"{where}{pc.Engine.Position:0.0} here, {w.Position:0.0} there");
+                        Is(w, pc, "one", PlayerState.Playing); Near(w.Position, pc.Engine.Position, 1.5 + (lag / 1000.0)); Assert.Empty(pc.Toasts);
+                    }
+    }
+
     /// <summary>The phone takes the music over, and plays, while a place waits: that was about the music here.</summary>
     [Theory, InlineData(300), InlineData(1000)]
     public void AnotherDevicePlaysWhileAPlaceWaits(int lag)

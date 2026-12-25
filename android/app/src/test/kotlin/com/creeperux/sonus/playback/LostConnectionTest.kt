@@ -1032,6 +1032,26 @@ class LostConnectionTest {
     }
 
     @Test
+    fun aSongBeginsAgainThoughTheAppSawNothingOfThePlaceBeforeThat() {
+        for (first in listOf("previous", "the same album")) for (last in listOf("previous", "the same album")) desk { d ->
+            val how = "$first, a place, $last"
+            fun ask(what: String) = if (what == "previous") d.playback.previous() else d.playAlbum()
+            playing(d)
+            d.slow("stream", 400 / PlayerDesk.SPEED.toInt())
+            ask(first)
+            d.run(0.5)
+            d.playback.seek(80.0)
+            ask(last)
+            d.run(0.01) // (they go out)
+            Thread.sleep(30) // the app is busy for a moment: both answers are there when it looks, and the session is at 0 as before
+            d.run(10)
+            assertWithMessage("$how: ${d.describe()}").that(d.position).isLessThan(13.0)
+            agree(d, plays = true)
+            assertWithMessage(how).that(d.said()).isEmpty()
+        }
+    }
+
+    @Test
     fun aSongAskedForAfterAPlaceBeginsAtItsStart() {
         for (first in listOf("previous", "the same album", "")) for (last in listOf("next", "album", "the same album")) for (far in listOf(0.05, 0.4, 1.9)) desk { d ->
             val how = "$first, a place, $last, $far s away"
