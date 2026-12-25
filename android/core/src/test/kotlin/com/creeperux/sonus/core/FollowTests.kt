@@ -109,6 +109,21 @@ class FollowTests {
     }
 
     @Test
+    fun aWordIsWaitedForUntilASessionShowsItOrOneAfterIt() {
+        val words = OwnWords()
+        val start = Follow.Said("c0:a", true, 0)
+        val place = Follow.Said("c0:a", null, 80_000)
+        words.say(start)
+        words.say(place)
+        words.hear(session("a").copy(positionMs = 0, at = 1_000))
+        assertThat(words.awaits(start)).isFalse()
+        assertThat(words.awaits(place)).isTrue() // (a session after the place that is at the start again: somebody began the song anew)
+        words.say(Follow.Said("c0:a", true, 80_050))
+        words.hear(session("a").copy(positionMs = 80_050, at = 2_000))
+        assertThat(words.awaits(place)).isFalse()
+    }
+
+    @Test
     fun itsOwnWordIsNoReasonToJump() {
         assertThat(Follow.of(session("a"), sounding, 90_000, own = true)).isEqualTo(Follow.Keep(null, null))
         assertThat(Follow.of(session("a"), sounding, 90_000, jumped = true, own = true)).isEqualTo(Follow.Keep(null, null))

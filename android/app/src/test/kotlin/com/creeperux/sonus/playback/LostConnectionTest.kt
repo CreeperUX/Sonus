@@ -1033,11 +1033,12 @@ class LostConnectionTest {
 
     @Test
     fun aSongBeginsAgainThoughTheAppSawNothingOfThePlaceBeforeThat() {
-        for (first in listOf("previous", "the same album")) for (last in listOf("previous", "the same album")) desk { d ->
-            val how = "$first, a place, $last"
+        // (it sounds just before the place is asked for, or still loads)
+        for (loads in listOf(400, 1_600)) for (first in listOf("previous", "the same album")) for (last in listOf("previous", "the same album")) desk { d ->
+            val how = "$first, a place, $last, loads for $loads ms"
             fun ask(what: String) = if (what == "previous") d.playback.previous() else d.playAlbum()
             playing(d)
-            d.slow("stream", 400 / PlayerDesk.SPEED.toInt())
+            d.slow("stream", loads / PlayerDesk.SPEED.toInt())
             ask(first)
             d.run(0.5)
             d.playback.seek(80.0)
@@ -1047,6 +1048,26 @@ class LostConnectionTest {
             d.run(10)
             assertWithMessage("$how: ${d.describe()}").that(d.position).isLessThan(13.0)
             agree(d, plays = true)
+            assertWithMessage(how).that(d.said()).isEmpty()
+        }
+    }
+
+    @Test
+    fun aPlaceThatIsKnownIsNotGoneToAgain() {
+        for (far in listOf(0.4, 1.0, 2.0)) for (later in listOf(1.0, 60.0)) desk { d ->
+            val how = "$far s away, paused $later s after the place"
+            playing(d)
+            d.farAway(far)
+            d.run(5)
+            d.playback.seek(80.0)
+            val jumps = d.jumps()
+            d.run(later)
+            d.playback.pause()
+            d.run(1)
+            d.playback.resume()
+            d.run(20)
+            assertWithMessage("$how: ${d.describe()}").that(jumps).isEmpty()
+            agree(d, plays = true, far)
             assertWithMessage(how).that(d.said()).isEmpty()
         }
     }

@@ -131,7 +131,7 @@ class LocalPlayback(
     private var stallAskedAt = 0L // when the server was last asked whether it is there, the player waiting for data
     private val noPreload = mutableSetOf<String>() // songs whose early load failed: loaded only when they come up
     private var ahead = false // the session is being told where the player is (a seek, playing on after a wait): until it has it, where it thinks the player is is of before
-    private var strayed: Long? = null // the player went to a place asked for here, which no session has shown yet: those from this rev on know of it
+    private var strayed: Strayed? = null // the player went to a place asked for here, and no session that knows of it has been followed yet
     private var positionHeldUntil = 0L // a seek sent for another device: the session's position is not shown until it says so
 
     /** Play or pause, asked for on this device: by the user, or by the system (headphones pulled out). It stands until the session
@@ -141,6 +141,12 @@ class LocalPlayback(
         var told = false // the server is being told
         var rev = Long.MAX_VALUE // the session that has it
         var held = false // a session asked for the opposite meanwhile
+    }
+
+    /** The player went by itself to the place that was asked for here, [said] to the session. */
+    private class Strayed(val said: Follow.Said) {
+        var from = Long.MAX_VALUE // the sessions from this rev on know of it, or of what came instead of it
+        var refused = false // it never came to the session, or was not taken: its place is wrong until the player is where a session is
     }
 
     /** What was done here without the session is being made the session's, which was [first] then ([tell]). */
@@ -516,9 +522,10 @@ class LocalPlayback(
      *  a session is not seen here when the next one comes at once. */
     private fun placed(rev: Long?, seek: Int) {
         placed()
-        if (seek != seeks || strayed == null) return // (a newer one is on its way)
+        val stray = strayed.takeIf { seek == seeks } ?: return // (else a newer one is on its way)
         val s = remote ?: return
-        strayed = rev ?: (s.rev + 1)
+        stray.refused = rev == null
+        stray.from = rev ?: (s.rev + 1)
         if (rev == null || s.rev < rev || elsewhere || telling != null || alone || s.current?.key != engineKey) return
         followHere(s, s, ownWords.isOwn(s))
     }
@@ -833,7 +840,7 @@ class LocalPlayback(
             if (elsewhere) {
                 positionHeldUntil = now() + 2_000 // until the session says where it is now
             } else if (state.value.status != PlayerStatus.Error && currentPlayerId() == songHere) { // (after an error: where the next try starts)
-                strayed = Long.MAX_VALUE
+                strayed = engineKey?.let { Strayed(Follow.Said(it, null, (at * 1000).toLong())) }
                 if (isLiveTranscodeUnseekable(songHere)) {
                     seekLiveTranscode(songHere!!, at, exo.playWhenReady)
                 } else {
@@ -1203,10 +1210,12 @@ class LocalPlayback(
     private fun followHere(s: PlaybackSession, before: PlaybackSession?, own: Boolean, moved: Boolean = false) {
         val want = sessionPosition(s)
         val player = playerNow()
-        val knows = strayed?.let { s.rev >= it } == true // (of the place that was asked for here)
-        if (knows && (!own || !Follow.isFar(player.positionMs, want))) strayed = null
-        val jumped = moved || knows || Follow.jumped(before, s, linkFlow.value?.serverNow ?: s.at)
-        when (val step = Follow.of(s, player, want, jumped, own)) {
+        val known = strayed?.takeIf { s.rev >= it.from } // (the place that was asked for here)
+        // (a word from before that place, the song's start say, is not what brought the session there after it)
+        val ours = own && (known == null || s.positionMs == known.said.positionMs || !ownWords.awaits(known.said))
+        if (known != null && (!known.refused || !ours || !Follow.isFar(player.positionMs, want))) strayed = null
+        val jumped = moved || known != null || Follow.jumped(before, s, linkFlow.value?.serverNow ?: s.at)
+        when (val step = Follow.of(s, player, want, jumped, ours)) {
             Follow.Stop -> {
                 ticket++
                 if (engineKey != null) exo.stop()

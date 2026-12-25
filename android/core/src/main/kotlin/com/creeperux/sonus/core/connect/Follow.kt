@@ -196,6 +196,9 @@ class OwnWords {
         return o.playing && session.playing && o.current?.key == session.current?.key && session.positionMs - o.positionMs == session.at - o.at
     }
 
+    /** No session has shown that [word] yet, nor one that was said after it. */
+    fun awaits(word: Follow.Said): Boolean = word in said
+
     /** What no session has shown never will be: the connection was lost (its answer is the next one's welcome, or it was not
      *  heard at all), or the player went where somebody else wants it, or to another entry. Answers what it was. */
     fun drop(): List<Follow.Said> = said.toList().also { said.clear() }
