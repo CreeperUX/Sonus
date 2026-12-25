@@ -1,28 +1,15 @@
 // "Your Library" on the start side: playlists (liked songs and the media library pinned), albums and artists, with
-// filter chips, a find field and sorting. Narrowed below 140 px it becomes a rail of covers.
+// filter chips, a find field and sorting. Narrowed below 140 px it becomes a rail of covers. A phone has the same list on its
+// Library page (views/library.js), made of the same parts.
 import { h, ic } from '../dom.js';
-import { mediaCard, chips } from '../views/common.js';
+import { scope, mediaCard, chips } from '../views/common.js';
 
 const RAIL = 140;
 
-export function mountLibrary(slot, ctx) {
-  const { UI, t } = ctx;
-  const nav = h('nav', { class: 'cm-lib', 'aria-label': t.library });
-  slot.append(nav);
-
-  // The title row and the chips stay at the top together, in one sticky block: two separately sticky rows (the chips at
-  // a fixed offset) left a gap whenever the title row was not exactly that tall, and the list showed through it.
-  const top = h('div', { class: 'cm-lib-top' });
-  nav.append(top);
-  const onScroll = () => top.toggleAttribute('data-scrolled', slot.scrollTop > 0); // a shadow once the list runs under it
-  slot.addEventListener('scroll', onScroll, { passive: true });
-
-  // header: the title collapses / expands the library; + creates a playlist
-  const head = h('div', { class: 'cm-lib-head' });
-  const title = h('button', { type: 'button', class: 'cm-lib-title', 'aria-expanded': 'true' }, ic('library'), h('span', {}, t.library));
-  head.append(title);
-  top.append(head);
-  const create = UI.createMenuButton(head, { label: t.createPlaylist, icon: 'plus', iconOnly: true, variant: 'ghost', placement: 'bottom-end',
+/** The + button: a new playlist, or a smart one. */
+export function createMenu(slot, ctx) {
+  const t = ctx.t;
+  const create = ctx.UI.createMenuButton(slot, { label: t.createPlaylist, icon: 'plus', iconOnly: true, variant: 'ghost', placement: 'bottom-end',
     items: () => [{ id: 'new', label: t.newPlaylist, icon: 'playlist' }, ctx.adapter.canEditSmart?.() ? { id: 'auto', label: t.newAutoplaylist, icon: 'filter' } : { id: 'auto', label: t.newAutoplaylist, icon: 'filter', description: t.autoNote, disabled: true }],
     onSelect: async e => {
       if (e.item.id === 'auto') { ctx.go('/smart/new'); return; }
@@ -30,38 +17,31 @@ export function mountLibrary(slot, ctx) {
       if (p) ctx.go(`/playlist/${p.id}`);
     } }, ctx.S);
   create.element.classList.add('cm-round');
-  // the whole library as a page (#/library): albums, artists and songs as grids and a list
-  head.append(h('a', { class: 'cm-icon-link cm-lib-open', href: '#/library', 'aria-label': t.openLibrary, title: t.openLibrary }, ic('expand')));
-  title.addEventListener('click', () => {
-    const rail = ctx.ws.layout.start.width < RAIL;
-    ctx.ws.setWidth('start', rail ? (ctx.prefs.startWide || 300) : 72);
-  });
+  return create;
+}
 
-  // chips, then find and sort
-  const filters = h('div', { class: 'cm-lib-filters' });
-  top.append(filters);
-  chips(filters, { label: t.library, value: ctx.prefs.libFilter, clearLabel: t.clearFilter,
-    options: [{ value: 'playlist', label: t.playlists }, { value: 'album', label: t.albums }, { value: 'artist', label: t.artists }],
-    onChange: v => { ctx.prefs.libFilter = v; ctx.savePrefs(); render(); } });
-  const tools = h('div', { class: 'cm-lib-tools' });
-  nav.append(tools);
+/**
+ * The find field and the sorting (in `tools`), and the list under them (in `slot`, scrolling with `scroller`): the kind chosen
+ * with the chips (prefs.libFilter), what is pinned first. The list renders only the rows in view (a virtual grid of one column):
+ * with hundreds of albums and artists, laying out every card made resizing the sidebar drop to a few frames a second.
+ */
+export function libraryList(ctx, bag, { tools, slot, scroller }) {
+  const { UI, t } = ctx;
   let find = '';
   const findBox = h('div', { class: 'cm-lib-find' });
   tools.append(findBox);
-  UI.createSearchField(findBox, { label: t.searchLibrary, hideLabel: true, placeholder: t.searchLibrary, onInput: e => { find = e.value.trim().toLowerCase(); render(); } }, ctx.S);
+  bag.add(UI.createSearchField(findBox, { label: t.searchLibrary, hideLabel: true, placeholder: t.searchLibrary, onInput: e => { find = e.value.trim().toLowerCase(); render(); } }, ctx.S));
   const sortNames = { recent: t.sortRecent, added: t.sortAdded, alpha: t.sortAlpha, creator: t.sortCreator };
-  const sort = UI.createMenuButton(tools, { label: sortNames[ctx.prefs.libSort], icon: 'sort', variant: 'ghost', placement: 'bottom-end',
+  const sort = bag.add(UI.createMenuButton(tools, { label: sortNames[ctx.prefs.libSort], icon: 'sort', variant: 'ghost', placement: 'bottom-end',
     items: () => [{ heading: t.sort }, ...Object.entries(sortNames).map(([id, label]) => ({ id, label, type: 'radio', group: 'sort', checked: ctx.prefs.libSort === id }))],
-    onSelect: e => { ctx.prefs.libSort = e.item.id; ctx.savePrefs(); sort.update({ label: sortNames[e.item.id] }); render(); } }, ctx.S);
+    onSelect: e => { ctx.prefs.libSort = e.item.id; ctx.savePrefs(); sort.update({ label: sortNames[e.item.id] }); render(); } }, ctx.S));
   sort.element.classList.add('cm-sort');
 
-  // the list renders only the rows in view (a virtual grid of one column scrolling with the sidebar): with hundreds
-  // of albums and artists, laying out every card made resizing the sidebar drop to a few frames a second
   const list = h('div', { class: 'cm-lib-list' });
-  nav.append(list);
+  slot.append(list);
   const keyOf = e => `${e.type}:${e.id}`;
   const cards = new Map(); // key → the card handle, for the rows rendered so far (the grid destroys them)
-  const grid = ctx.P.createVirtualGrid(list, { items: [], itemKey: keyOf, label: t.library, minItemWidth: 1e6, gap: 0, estimate: parseFloat(getComputedStyle(ctx.root).getPropertyValue('--sonus-size-library-row')) || 64, height: null, scroller: slot,
+  const grid = bag.add(ctx.P.createVirtualGrid(list, { items: [], itemKey: keyOf, label: t.library, minItemWidth: 1e6, gap: 0, estimate: parseFloat(getComputedStyle(ctx.root).getPropertyValue('--sonus-size-library-row')) || 64, height: null, scroller,
     render: e => {
       const card = mediaCard(document.createElement('div'), ctx, e, 'row');
       if (!card) return h('div');
@@ -69,7 +49,7 @@ export function mountLibrary(slot, ctx) {
       if (e.pinned) card.root.querySelector('.ui-mcard-sub')?.prepend(h('span', { class: 'cm-pin', title: t.pinned }, ic('pin')));
       cards.set(keyOf(e), card);
       return card;
-    } }, ctx.S);
+    } }, ctx.S));
   function entries() {
     const lastAlbum = new Map(), lastArtist = new Map(), addedAlbum = new Map();
     for (const tr of ctx.lib.trackList) {
@@ -95,8 +75,47 @@ export function mountLibrary(slot, ctx) {
     grid.update({ items: all });
   }
   render();
-  ctx.on('route', () => { for (const c of cards.values()) c.update({ current: isCurrent(c.ref) }); });
-  ctx.on('playlists', render); ctx.on('library', render);
+  bag.add(ctx.on('route', () => { for (const c of cards.values()) c.update({ current: isCurrent(c.ref) }); }));
+  for (const type of ['library-filter', 'playlists', 'library']) bag.add(ctx.on(type, render));
+  return { render, root: list };
+}
+/** The chips' kinds (what prefs.libFilter holds). */
+export const KINDS = t => [{ value: 'playlist', label: t.playlists }, { value: 'album', label: t.albums }, { value: 'artist', label: t.artists }];
+
+export function mountLibrary(slot, ctx) {
+  const { t } = ctx, bag = scope();
+  const nav = h('nav', { class: 'cm-lib', 'aria-label': t.library });
+  slot.append(nav);
+
+  // The title row and the chips stay at the top together, in one sticky block: two separately sticky rows (the chips at
+  // a fixed offset) left a gap whenever the title row was not exactly that tall, and the list showed through it.
+  const top = h('div', { class: 'cm-lib-top' });
+  nav.append(top);
+  const onScroll = () => top.toggleAttribute('data-scrolled', slot.scrollTop > 0); // a shadow once the list runs under it
+  slot.addEventListener('scroll', onScroll, { passive: true });
+
+  // header: the title collapses / expands the library; + creates a playlist
+  const head = h('div', { class: 'cm-lib-head' });
+  const title = h('button', { type: 'button', class: 'cm-lib-title', 'aria-expanded': 'true' }, ic('library'), h('span', {}, t.library));
+  head.append(title);
+  top.append(head);
+  createMenu(head, ctx);
+  // the whole library as a page (#/library): albums, artists and songs as grids and a list
+  head.append(h('a', { class: 'cm-icon-link cm-lib-open', href: '#/library', 'aria-label': t.openLibrary, title: t.openLibrary }, ic('expand')));
+  title.addEventListener('click', () => {
+    const rail = ctx.ws.layout.start.width < RAIL;
+    ctx.ws.setWidth('start', rail ? (ctx.prefs.startWide || 300) : 72);
+  });
+
+  // chips, then find and sort
+  const filters = h('div', { class: 'cm-lib-filters' });
+  top.append(filters);
+  const kinds = chips(filters, { label: t.library, value: ctx.prefs.libFilter, clearLabel: t.clearFilter,
+    options: KINDS(t), onChange: v => { ctx.prefs.libFilter = v; ctx.savePrefs(); ctx.emit('library-filter'); } });
+  ctx.on('library-filter', () => kinds.set(ctx.prefs.libFilter)); // (a phone's page chooses it too)
+  const tools = h('div', { class: 'cm-lib-tools' });
+  nav.append(tools);
+  libraryList(ctx, bag, { tools, slot: nav, scroller: slot });
 
   // the rail: covers only, below 140 px (the names stay as the links' accessible names)
   const syncRail = () => {

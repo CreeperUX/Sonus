@@ -655,7 +655,7 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
   .cm-chip { position: relative; min-height: 34px; padding-inline: 16px; font-size: var(--sonus-font-size-secondary); }
   .cm-chip::after { content: ""; position: absolute; inset: -5px 0; } /* (44 to press) */
   .cm .cm-chip { min-height: 34px; }
-  .cm .cm-chip[data-clear] { width: 34px; padding: 0; }
+  .cm .cm-chip[data-clear] { display: none; } /* (pressed again, a chip lets go) */
   .cm-quick { grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; }
   .cm-quick[hidden] { display: none; }
   .cm-quick-item .cm-play:not(:focus-visible) { opacity: 0; pointer-events: none; }
@@ -670,6 +670,25 @@ a.cm-meta-strong:focus-visible { outline: 2px solid var(--cx-focus); outline-off
   .cm-view .ui-mcard[data-layout="tile"] .ui-mcard-title { font-weight: 700; }
   .cm-view .ui-mcard[data-layout="tile"] :is(.ui-mcard-text, .ui-mcard-sub) { -webkit-line-clamp: 1; }
   .cm-view .ui-mcard[data-layout="tile"] .ui-mcard-art .ui-image { box-shadow: none; }
+  /* the library: the column's own parts, as a page */
+  .cm-lib-phone { display: block; }
+  .cm-lib-phone .cm-lib-head { gap: 10px; padding: 16px var(--sonus-space-page-edge) 0; }
+  .cm-lib-mark { display: grid; color: var(--cx-muted); }
+  .cm-lib-mark .ui-icon { width: 22.5px; height: 22.5px; }
+  .cm-lib-phone .cm-greeting { flex: 1; min-width: 0; }
+  .cm-lib-phone .cm-lib-head .ui-button.cm-round { width: 44px; height: 44px; border-color: transparent; color: var(--cx-text); }
+  .cm-lib-phone .cm-lib-head .ui-button.cm-round .ui-icon { width: 20px; height: 20px; }
+  .cm-lib-phone .cm-lib-filters { padding: 12px var(--sonus-space-page-edge) 0; }
+  .cm-lib-phone .cm-lib-tools { gap: 8px; padding: 10px 8px 0 var(--sonus-space-page-edge); }
+  .cm-lib-phone .cm-lib-tools[hidden], .cm-lib-list[hidden] { display: none; }
+  .cm-lib-phone .cm-lib-find .ui-input { min-height: 44px; padding-inline: 14px 4px; border: 0; border-radius: 22px; background: var(--cm-raise); font-size: max(1rem, var(--sonus-font-size-secondary)); }
+  .cm-lib-phone .cm-lib-find .ui-input > .ui-icon { width: 17.5px; height: 17.5px; }
+  .cm-lib-phone .cm-sort { flex-direction: row-reverse; min-height: 44px; font-weight: 400; font-size: var(--sonus-font-size-secondary); }
+  .cm-lib-phone .cm-lib-list { padding: 6px 8px 24px; }
+  .cm-lib-phone .cm-pin { display: none; }
+  .cm-lib-songs { padding: 10px 8px 24px; }
+  .cm .cm-lib .ui-mcard[data-layout="row"] .ui-mcard-title { font-size: var(--sonus-font-size-song-title); }
+  .cm .cm-lib .ui-mcard[data-layout="row"] .ui-mcard-body { gap: 0; }
   .cm-view[data-view="shelf"]::before { display: none; }
   .cm-view[data-view="shelf"] .cm-greeting { margin: 0 0 24px; }
   .cm-back + .cm-pad { padding-top: 4px; }
