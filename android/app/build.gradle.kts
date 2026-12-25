@@ -13,8 +13,8 @@ android {
         applicationId = "com.creeperux.sonus"
         minSdk = 33 // Android 13
         targetSdk = 37
-        versionCode = 11
-        versionName = "0.6.1"
+        versionCode = 12
+        versionName = "0.7.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // the demo server the device tests sign in to: the PC's port 4633, which tools/test-device.ps1 forwards with adb reverse
         // (the preview ARM64 emulator's apps cannot reach 10.0.2.2); -Psonus.testServer=… for another
