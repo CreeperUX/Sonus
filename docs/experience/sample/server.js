@@ -26,14 +26,15 @@ export function install() {
   }
 
   // ---------------------------------------------------------------- the API
-  const real = globalThis.fetch.bind(globalThis);
+  // Nothing leaves the page, whatever address is typed into the sign-in page: only the sample's own files are really fetched.
+  const real = globalThis.fetch.bind(globalThis), OWN = new URL('../../../', import.meta.url).href;
   const json = (body, status = 200) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
   globalThis.fetch = async (input, init = {}) => {
     const url = new URL(input instanceof Request ? input.url : input, location.href);
-    if (url.origin !== SERVER) return real(input, init);
+    if (url.href.startsWith(OWN)) return real(input, init);
     await new Promise(r => soon(r, LATENCY));
     init.signal?.throwIfAborted();
-    if (world.offline) throw new TypeError('Failed to fetch');
+    if (world.offline || url.origin !== SERVER) throw new TypeError('Failed to fetch');
     if (url.pathname.startsWith('/auth/device/')) {
       const { status, body } = demo.deviceLogin(url.pathname.slice('/auth/device/'.length), JSON.parse(init.body ?? 'null'));
       return json(body, status);
@@ -47,17 +48,19 @@ export function install() {
     return json({ 'subsonic-response': demo.api(method, q) });
   };
 
+  Object.defineProperty(navigator, 'sendBeacon', { value: () => true, configurable: true });
+
   // ---------------------------------------------------------------- Sonus Connect
   globalThis.WebSocket = class SampleSocket {
     static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
     readyState = 0; onopen = null; onmessage = null; onclose = null; onerror = null;
     #server = null;
     constructor(address) {
-      const q = new URL(address).searchParams;
+      const { searchParams: q, host } = new URL(address);
       soon(() => {
         const user = demo.signIn(q).user;
         if (this.readyState !== 0) return;
-        if (world.offline || !user) { this.#gone(1006); return; }
+        if (world.offline || !user || host !== new URL(SERVER).host) { this.#gone(1006); return; }
         this.readyState = 1; sockets.add(this);
         this.#server = {
           send: msg => { const data = JSON.stringify(msg); soon(() => { if (this.readyState === 1) this.onmessage?.({ data }); }, LATENCY / 3); },
@@ -101,7 +104,7 @@ export function install() {
 
   // ---------------------------------------------------------------- <audio>: the time of a song, without its sound
   globalThis.Audio = class SampleAudio extends EventTarget {
-    #src = null; #at = 0; #since = 0; #timer = 0; #waiting = []; #load = 0;
+    #src = null; #at = 0; #since = 0; #ends = 0; #stalls = 0; #waiting = []; #load = 0;
     paused = true; ended = false; error = null; readyState = 0; networkState = 0; duration = NaN;
     volume = 1; muted = false; playbackRate = 1; preload = 'auto'; crossOrigin = null; sinkId = '';
     constructor() { super(); players.add(this); }
@@ -123,7 +126,7 @@ export function install() {
     get played() { return this.seekable; }
 
     #reset() {
-      clearTimeout(this.#timer); this.#load++; this.#since = 0; this.#at = 0;
+      this.#still(); this.#load++; this.#since = 0; this.#at = 0;
       Object.assign(this, { paused: true, ended: false, error: null, readyState: 0, duration: NaN });
       this.#answer(new DOMException('a new load', 'AbortError'));
     }
@@ -149,18 +152,19 @@ export function install() {
     }
     pause() {
       if (this.paused) return;
-      this.#at = this.currentTime; this.#since = 0; clearTimeout(this.#timer);
+      this.#at = this.currentTime; this.#still();
       this.paused = true; this.#answer(new DOMException('paused', 'AbortError'));
       soon(() => this.#say('pause'));
     }
     /** The network went away: what is loaded plays on for a while, then it waits. */
-    stall() { if (this.#since) this.#timer = soon(() => { this.#at = this.currentTime; this.#since = 0; this.#say('waiting'); }, 8000); }
-    resume() { if (!this.paused && this.readyState) this.#go(); }
+    stall() { if (this.#since) this.#stalls = soon(() => { this.#at = this.currentTime; this.#still(); this.#say('waiting'); }, 8000); }
+    resume() { clearTimeout(this.#stalls); if (!this.paused && this.readyState) this.#go(); }
+    #still() { clearTimeout(this.#ends); clearTimeout(this.#stalls); this.#since = 0; }
 
     #go() { if (!this.#since) { this.#run(); soon(() => this.#say('playing')); } this.#answer(); }
     #run() {
-      clearTimeout(this.#timer); this.#since = performance.now();
-      this.#timer = soon(() => { this.#at = this.duration; this.#since = 0; this.paused = this.ended = true; this.#say('pause'); this.#say('ended'); }, (this.duration - this.#at) * 1000);
+      clearTimeout(this.#ends); this.#since = performance.now();
+      this.#ends = soon(() => { this.#at = this.duration; this.#still(); this.paused = this.ended = true; this.#say('pause'); this.#say('ended'); }, (this.duration - this.#at) * 1000);
     }
     #fail(code) { this.error = { code, message: '' }; this.#answer(new DOMException('cannot play', 'NotSupportedError')); this.#say('error'); }
     #answer(error) { for (const { yes, no } of this.#waiting.splice(0)) if (error) no(error); else yes(); }
@@ -170,7 +174,7 @@ export function install() {
   // ---------------------------------------------------------------- covers: the catalogue's own drawings, in place of their addresses
   const cover = value => {
     if (!String(value).startsWith(`${SERVER}/rest/getCoverArt`)) return value;
-    return world.offline ? value : demo.artOf(new URL(value).searchParams.get('id')) ?? value;
+    return (!world.offline && demo.artOf(new URL(value).searchParams.get('id'))) || 'data:,'; // (none: it fails here, and asks nobody)
   };
   const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src'), setAttribute = Element.prototype.setAttribute;
   Object.defineProperty(HTMLImageElement.prototype, 'src', { ...src, set(value) { src.set.call(this, cover(value)); } });

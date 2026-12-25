@@ -16,6 +16,11 @@ import { smartView } from './smart.js';
 export const VIEWS = { home: homeView, album: albumView, artist: artistView, playlist: playlistView, search: searchView, lyrics: lyricsView, shelf: shelfView, genre: genreView, settings: settingsView,
   library: libraryView, now: nowView, account: accountView, device: deviceView, admin: adminView, smart: smartView };
 
+/** The phone's three tabs (rule N8) and where each begins. */
+export const TABS = { home: '/', search: '/search/', library: '/library' };
+/** The tab a page belongs to when nothing says from which one it was opened (a link from outside). */
+export const tabOf = ({ name }) => (name === 'search' || name === 'genre' ? 'search' : ['library', 'album', 'artist', 'playlist', 'smart'].includes(name) ? 'library' : 'home');
+
 /** '#/album/al3' → { name: 'album', id: 'al3' }; '#/search/雨' → { name: 'search', id: '雨' }; '#/device?code=AB-CD' → { name: 'device', id: '', query }. */
 export function parseRoute(hash) {
   const [path, search = ''] = String(hash || '').replace(/^#\/?/, '').split('?');

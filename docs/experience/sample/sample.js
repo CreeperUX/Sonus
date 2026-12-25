@@ -25,9 +25,10 @@ const chosen = { form: small.matches ? 'phone' : 'desktop', width: 'wide', platf
 try { const old = JSON.parse(localStorage.getItem(KEY)); if (FORMS[old?.form] && WIDTHS[old.width]) Object.assign(chosen, old, { platform: { ...chosen.platform, ...old.platform } }); } catch { /* nothing kept */ }
 const keep = () => { try { localStorage.setItem(KEY, JSON.stringify(chosen)); } catch { /* it is only a convenience */ } };
 const platform = () => (PLATFORMS[chosen.form][chosen.platform[chosen.form]] ? chosen.platform[chosen.form] : Object.keys(PLATFORMS[chosen.form])[0]);
-/** The values being tried, as what the client's stylesheets read. */
-const tried = () => Object.fromEntries(Object.values(vars).flatMap(v => v.names.map(n => [n, v.css])));
-let scene = SCENES.get(location.hash.slice(1)) ?? SCENES.get('home'), vars = {}, sizes = {}, frame = null, live = false;
+/** The values being tried, by the property the client's stylesheets read: each form has its own. */
+const vars = () => (tries[chosen.form] ??= {});
+const tried = () => Object.fromEntries(Object.values(vars()).flatMap(v => v.names.map(n => [n, v.css])));
+let scene = SCENES.get(location.hash.slice(1)) ?? SCENES.get('home'), tries = {}, sizes = {}, frame = null, live = false;
 
 // ---------------------------------------------------------------- the frame
 function open() {
@@ -55,7 +56,7 @@ addEventListener('resize', fit);
 new ResizeObserver(fit).observe($('stage'));
 addEventListener('message', ({ source, data }) => {
   if (source !== frame?.contentWindow || data?.from !== 'sonus-sample') return;
-  if (data.type === 'ready') { live = true; delete $('stage').dataset.loading; }
+  if (data.type === 'ready') { live = true; delete $('stage').dataset.loading; sendValues(); if (data.scene !== scene.id) { choose(SCENES.get(data.scene) ?? SCENES.get('home')); notes(); hint(); } }
   else if (data.type === 'shown') hint();
   else if (data.type === 'night') document.body.toggleAttribute('data-night', data.on);
   else if (data.type === 'sizes') { sizes = data.sizes; if (chosen.tab === 'sizes') notes(); }
@@ -64,13 +65,16 @@ addEventListener('message', ({ source, data }) => {
 const hint = () => { $('hint').textContent = scene.boot === 'signed-out' ? '这里的登录是假的：填什么都只留在这个页面里，不会发出去。' : chosen.form === 'desktop' ? '可以直接操作：双击播放，右键打开菜单，空格暂停。曲库是虚构的，没有声音。' : '可以直接操作：单击播放，长按打开菜单，左右划封面切歌。曲库是虚构的，没有声音。'; };
 
 // ---------------------------------------------------------------- choosing
+function choose(next) {
+  scene = next;
+  if (location.hash.slice(1) !== next.id) history.replaceState(null, '', `#${next.id}`);
+  for (const b of $('scenes').querySelectorAll('button')) if (b.value === next.id) b.setAttribute('aria-current', 'true'); else b.removeAttribute('aria-current');
+  $('pick').value = next.id;
+}
 function show(id, { fresh = false } = {}) {
   const next = SCENES.get(id); if (!next) return;
   const again = fresh || !live || next.boot || scene.boot;
-  scene = next;
-  if (location.hash.slice(1) !== id) history.replaceState(null, '', `#${id}`);
-  for (const b of $('scenes').querySelectorAll('button')) b.toggleAttribute('aria-current', b.value === id);
-  $('pick').value = id;
+  choose(next);
   if (again) open(); else ask({ type: 'scene', id });
   notes();
 }
@@ -87,7 +91,7 @@ function controls() {
   choices('width', Object.fromEntries(Object.entries(WIDTHS).map(([k, [name, px]]) => [k, `${name} ${px}`])), chosen.width, v => { chosen.width = v; keep(); fit(); setTimeout(() => ask({ type: 'measure', ids: scene.sizes }), 400); });
   $('width').hidden = chosen.form !== 'desktop';
   choices('platform', PLATFORMS[chosen.form], platform(), v => { chosen.platform[chosen.form] = v; keep(); show(scene.id, { fresh: true }); });
-  choices('theme', { dark: '深色', light: '浅色' }, chosen.theme, v => { chosen.theme = v; keep(); stageTheme(); clearValues(); ask({ type: 'theme', theme: v }); show(scene.id, { fresh: !live }); });
+  choices('theme', { dark: '深色', light: '浅色' }, chosen.theme, v => { chosen.theme = v; keep(); stageTheme(); clearValues('color'); ask({ type: 'theme', theme: v }); show(scene.id, { fresh: !live }); });
   stageTheme();
 }
 $('scenes').append(...GROUPS.flatMap(g => [el('h2', {}, g.title), ...g.scenes.map(s => el('button', { type: 'button', value: s.id, onclick: () => show(s.id) }, s.title))]));
@@ -146,11 +150,11 @@ const NOTES = {
         if (typeof is === 'object') return el('div', { class: 'line' }, el('span', {}, ...label), el('em', {}, `${is.color} · ${Math.round(is.opacity * 100)}%`), el('i', { class: 'swatch', style: `background: color-mix(in srgb, ${is.color} ${is.opacity * 100}%, transparent)` }));
         // what the client's stylesheets read: the kit's own property, where the value is the kit's
         const key = `--sonus-${prefix}${kebab(name)}`, names = [key, ...(colour && typeof v.token === 'string' ? [`--cx-${v.token.split('.')[1]}`] : [])];
-        const write = x => (colour ? x : unit === 'rem' ? `${x / 16}rem` : `${x}px`), now = vars[key]?.is ?? is;
-        const row = el('label', { class: 'line', 'data-changed': key in vars }, el('span', {}, ...label), el('em', {}, colour ? String(now).toUpperCase() : ''),
+        const write = x => (colour ? x : unit === 'rem' ? `${x / 16}rem` : `${x}px`), now = vars()[key]?.is ?? is;
+        const row = el('label', { class: 'line', 'data-changed': key in vars() }, el('span', {}, ...label), el('em', {}, colour ? String(now).toUpperCase() : ''),
           el('input', { type: colour ? 'color' : 'number', value: colour ? now.toLowerCase() : now, min: 0, 'aria-label': `${title} ${name}`, oninput: e => {
             const x = colour ? e.target.value : Number(e.target.value); if (!colour && !(e.target.value && x >= 0)) return;
-            vars = { ...vars, [key]: { is: x, names, css: write(x) } };
+            vars()[key] = { group, is: x, names, css: write(x) };
             row.toggleAttribute('data-changed', true); if (colour) row.querySelector('em').textContent = x.toUpperCase();
             sendValues();
           } }));
@@ -169,7 +173,8 @@ const NOTES = {
         like && cells[other] !== cells[at] ? el('dd', {}, `${COLUMN[like]}：`, ...words(cells[other])) : null)))];
   },
 };
-function clearValues() { const gone = Object.fromEntries(Object.keys(tried()).map(n => [n, null])); vars = {}; ask({ type: 'values', vars: gone }); }
+/** (a colour is tried in one theme) */
+function clearValues(group) { for (const form of group ? Object.keys(tries) : [chosen.form]) for (const [key, v] of Object.entries(tries[form] ?? {})) if (!group || v.group === group) delete tries[form][key]; sendValues(); }
 const sendValues = () => ask({ type: 'values', vars: tried() });
 function notes() {
   for (const name of Object.keys(NOTES)) { const t = $(`tab-${name}`), on = name === chosen.tab; t.setAttribute('aria-selected', String(on)); t.tabIndex = on ? 0 : -1; }
@@ -188,6 +193,6 @@ const follow = () => { const t = document.documentElement.dataset.theme; if (t) 
 new MutationObserver(follow).observe(document.documentElement, { attributeFilter: ['data-theme'] }); follow();
 controls();
 // published, a new version loads the page again: the values that are being tried stay
-const start = was => { vars = was?.vars ?? {}; show(scene.id, { fresh: true }); };
-window.claude?.hot?.snapshot(() => ({ vars }));
+const start = was => { tries = was?.tries ?? {}; show(scene.id, { fresh: true }); };
+window.claude?.hot?.snapshot(() => ({ tries }));
 if (window.claude?.hot?.ready) window.claude.hot.ready(start); else start(window.claude?.hot?.data);
