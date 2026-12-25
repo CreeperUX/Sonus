@@ -284,14 +284,23 @@ extension SoundTests.DemoPlaybackTests {
     @Test func whatTheComputerStopsIsNotSaidToPlay() async throws {
         let (server, api) = try await demo(connect: true); defer { server.terminate() }
         let sound = AVQueuePlayer(), a = try await player("system_mac", api, sound: sound); defer { a.close() }
-        a.playerIsPaused = { sound.timeControlStatus == .paused }
+        let output = try #require(a.output as? AudioOutput)
+        a.isStoppedBySystem = { output.isStopped }
         try await until("连上") { a.connected }
         a.play(Array(a.songs.prefix(2)), from: .library, at: 0)
-        try await until("出声") { a.output.isAudible && a.soundedSource == a.output.source }
-        try await Task.sleep(for: .seconds(1))
-        sound.pause()
+        try await until("出声") { a.output.isAudible }
+        try await Task.sleep(for: .milliseconds(30)) // (the player's own word for that has arrived)
+        // At once: before anybody has looked, and with the answers to this device's reports still on their way.
+        sound.pause(); #expect(output.isStopped)
         try await until("说成暂停") { !a.playing && a.state?.playing == false && !a.output.wantsPlayback }
+        try await Task.sleep(for: .seconds(1)); #expect(!a.output.isAudible && !a.playing && a.state?.playing == false)
         a.toggle(); try await until("接着放") { a.output.isAudible && a.playing && a.state?.playing == true }
+        try await Task.sleep(for: .seconds(1))
+        // Somebody queues a song in that moment.
+        sound.pause(); a.enqueue(a.songs[5])
+        try await until("加了一首，还是暂停") { a.queueEntries.first?.manual == true && !a.playing && a.state?.playing == false }
+        try await Task.sleep(for: .seconds(1)); #expect(!a.output.isAudible && !a.playing && a.state?.playing == false)
+        a.toggle(); try await until("又接着放") { a.output.isAudible && a.playing && a.state?.playing == true }
 
         a.systemWillSleep(); #expect(!a.playing && !a.output.wantsPlayback)
         try await until("会话也暂停") { a.state?.playing == false }
@@ -304,6 +313,90 @@ extension SoundTests.DemoPlaybackTests {
         #expect(a.notices.shown.contains { $0.action == "重试" && $0.text.contains("耳机") })
         try await until("会话停下") { a.state?.playing == false && a.trouble?.told == true }
         a.toggle(); try await until("再试一次") { a.output.isAudible && a.trouble == nil && a.playing }
+    }
+
+    /// Looks all the time whether the player is taken for one that the system has stopped: nobody stops it in these tests. (In the last
+    /// second a song that stands still may just be over; the app waits then, too.)
+    @MainActor final class Watch {
+        private(set) var looks = 0, stops: [String] = []
+        var step = ""
+        private var looking: Task<Void, Never>?
+        init(_ output: AudioOutput) {
+            looking = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    self?.look(at: output)
+                    try? await Task.sleep(for: .milliseconds(3))
+                }
+            }
+        }
+        private func look(at output: AudioOutput) {
+            looks += 1
+            if output.isStopped, output.position < (output.duration ?? .infinity) - 1 { stops.append("\(step), at \(output.position)") }
+        }
+        func end() { looking?.cancel() }
+    }
+    /// The system's stop is seen here as in the app.
+    private func watched(_ id: String, _ api: SubsonicAPI) async throws -> (MusicStore, AudioOutput, Watch) {
+        let a = try await player(id, api), output = try #require(a.output as? AudioOutput)
+        a.isStoppedBySystem = { output.isStopped }
+        return (a, output, Watch(output))
+    }
+    private func step(_ name: String, _ watch: Watch, of a: MusicStore, _ condition: () -> Bool) async throws {
+        watch.step = name
+        try await until(name, of: a, condition)
+        try await Task.sleep(for: .milliseconds(700)) // (what this device says of itself is answered)
+    }
+
+    /// The start of a song, a seek, another song, the end and a pause of one's own are none of the system's: looked at all the time.
+    @Test func ordinaryPlaybackIsNotTakenForAStop() async throws {
+        let (server, api) = try await demo(connect: true); defer { server.terminate() }
+        let (a, output, watch) = try await watched("ordinary_mac", api); defer { watch.end(); a.close() }
+        try await until("连上") { a.connected }
+        let songs = Array(a.songs.filter { $0.duration > 100 }.prefix(4))
+        a.play(songs, from: .library, at: 0); try await step("出声", watch, of: a) { output.isAudible }
+        for place in [60.0, 20, 80] {
+            a.seek(place); try await step("跳到 \(place) 秒", watch, of: a) { output.isAudible && output.position > place && output.position < place + 10 }
+        }
+        a.enqueue(a.songs[5]); a.next(); try await step("下一首", watch, of: a) { output.isAudible && a.current?.id == a.songs[5].id }
+        a.next(); try await step("再下一首", watch, of: a) { output.isAudible && a.current?.id == songs[1].id && a.streams.following?.id == songs[2].id }
+        a.seek(songs[1].duration - 2); try await step("自己接着放下一首", watch, of: a) { output.isAudible && a.current?.id == songs[2].id }
+        a.toggle(); try await step("暂停", watch, of: a) { !output.isAudible && a.state?.playing == false }
+        a.toggle(); try await step("继续", watch, of: a) { output.isAudible && a.state?.playing == true }
+        a.pause(); a.resume(); try await step("暂停又继续", watch, of: a) { output.isAudible && a.state?.playing == true }
+        #expect(watch.looks > 100 && watch.stops.isEmpty && a.presses.stops == 0 && a.playing, "\(watch.looks) looks, \(watch.stops)")
+    }
+
+    /// Nothing follows: the songs are over, or the same one begins again and is loaded anew for that.
+    @Test func theEndWithNothingBehindItIsNotTakenForAStop() async throws {
+        let (server, api) = try await demo(connect: true); defer { server.terminate() }
+        let (a, output, watch) = try await watched("last_mac", api); defer { watch.end(); a.close() }
+        try await until("连上") { a.connected }
+        let song = try #require(a.songs.first { $0.duration > 100 })
+        a.play([song], from: .library, at: 0); try await step("出声", watch, of: a) { output.isAudible }
+        a.seek(song.duration - 2); try await step("放完了", watch, of: a) { a.state?.playing == false && !a.playing && !output.isAudible }
+        a.toggle(); try await step("从头再放", watch, of: a) { output.isAudible && a.state?.playing == true && output.position < 20 }
+        a.setPlaybackOrder(.repeatOne); try await step("单曲循环", watch, of: a) { a.playbackOrder == .repeatOne }
+        for time in 1...2 {
+            let play = try #require(a.state?.play)
+            a.seek(song.duration - 2)
+            try await step("第 \(time) 次又从头放", watch, of: a) { (a.state?.play ?? 0) > play && output.isAudible && output.position < 20 }
+        }
+        #expect(watch.looks > 100 && watch.stops.isEmpty && a.presses.stops == 0 && a.playing, "\(watch.looks) looks, \(watch.stops)")
+    }
+
+    /// The same song at the same place, asked for once more while it plays, as after a network that was away for a moment.
+    @Test func aStreamLoadedAnewIsNotTakenForAStop() async throws {
+        let (server, api) = try await demo(connect: true); defer { server.terminate() }
+        let (a, output, watch) = try await watched("reload_mac", api); defer { watch.end(); a.close() }
+        try await until("连上") { a.connected }
+        a.play(Array(a.songs.filter { $0.duration > 100 }.prefix(2)), from: .library, at: 0); try await step("出声", watch, of: a) { output.isAudible }
+        a.seek(30); try await step("跳到 30 秒", watch, of: a) { output.isAudible && output.position > 30 }
+        for time in 1...3 {
+            let source = try #require(output.source)
+            a.streams.reopen(play: true)
+            try await step("第 \(time) 次重新载入", watch, of: a) { output.source != source && output.isAudible && output.position > 30 }
+        }
+        #expect(watch.looks > 100 && watch.stops.isEmpty && a.presses.stops == 0 && a.playing, "\(watch.looks) looks, \(watch.stops)")
     }
 
     @Test func aPauseGivenElsewhereWhileItWentOnByItselfHolds() async throws {

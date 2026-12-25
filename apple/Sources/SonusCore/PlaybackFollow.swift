@@ -102,6 +102,10 @@ extension MusicStore {
         if isHere, s.playing, ended?.waits == true, !isAtTheEnd, isPausedHere { settleHeard(); return }
         if presses.wish != nil, streams.key != nil {
             if isHere, s.key == streams.key, let id = s.trackID, serverCounts { heard.begin(id, number: s.play) }
+            // (After a seek alone it plays, or is paused, as the session says, also before the server has heard of the place.)
+            if presses.wish == .place, isHere, s.key == streams.key, trouble == nil, ended == nil, saidStates == 0, s.playing != streams.wantsPlayback {
+                playing = s.playing; streams.setPlaying(s.playing)
+            }
             settleHeard(); updatePreload(); return
         }
         guard isHere, let key = s.key, let id = s.trackID else {
@@ -133,6 +137,9 @@ extension MusicStore {
             settleHeard(); updatePreload()
             return
         }
+        // (What the system has stopped is not started again by this, nor is the next song begun. Nor by the session after a paused one:
+        // a play that was pressed before the stop may be on its way.)
+        if noticeStop() { settleHeard(); return }
         if s.playing, trouble?.told != false || streams.key != key { presses.begin() }
         let jumped = before.map(s.jumped) ?? false
         switch SessionFollow.step(s, deviceID: deviceID, player: player, want: s.position, jumped: jumped, own: own) {
@@ -149,7 +156,8 @@ extension MusicStore {
             if let seek { move(to: seek) }
             // (What this device has just said of itself stands until that has its answer.)
             isUnsettled = saidStates > 0 && play != streams.wantsPlayback
-            if isUnsettled { playing = streams.wantsPlayback } else { streams.setPlaying(play) }
+            if isUnsettled { playing = streams.wantsPlayback }
+            else if !play || !standsStill { streams.setPlaying(play) } // (one that stands still at its end is over, or tick sees that it is not)
         }
         settleHeard(); updatePreload()
     }
@@ -503,7 +511,7 @@ extension MusicStore {
         if audible {
             // The session's clock went on while this waited: put right, or the wait would be taken for a jump.
             let waited = waitingSince != nil && lastAudible == true
-            failures = 0; waitingSince = nil; stillLooks = 0; soundedSource = output.source
+            failures = 0; waitingSince = nil; stillLooks = 0
             if waited { report("position") }
         } else if !wanted { waitingSince = nil; stillLooks = 0 }
         else if isHeldBySystem() { stopHere(); return }
@@ -526,14 +534,28 @@ extension MusicStore {
     private func show(at seconds: Double) { if position != seconds { position = seconds } }
     /// It sounded, nobody here stopped it, and the system's player stands still all the same: the output went, say. It waits
     /// for nothing then, and is not to be said to play.
+    var standsStill: Bool { streams.wantsPlayback && output.key != nil && !isSeeking && isStoppedBySystem() }
+    /// In its last second: the song that stands still may just be over, and that is said in a moment.
+    private var isAboutToEnd: Bool {
+        let length = output.duration ?? duration
+        return length > 0 && streams.position > length - 1
+    }
+    /// Before anything that may start the player: when the system has stopped it, and tick has not counted that yet, it counts now. What
+    /// is pressed comes after it then, and a session does not undo it.
+    @discardableResult func noticeStop() -> Bool {
+        guard standsStill, !isAboutToEnd else { return false }
+        stopHere()
+        return true
+    }
+    /// Seen three times: not when it has only just ended or failed.
     private func isHeldBySystem() -> Bool {
-        guard output.key != nil, output.source == soundedSource, !isSeeking, playerIsPaused() else { stillLooks = 0; return false }
+        guard standsStill else { stillLooks = 0; return false }
         stillLooks += 1
         return stillLooks > 2
     }
 
     /// Paused by the computer and not by the user: the session is told.
-    private func stopHere() {
+    func stopHere() {
         listen()
         playing = false; streams.setPlaying(false); waitingSince = nil; stillLooks = 0
         if link != nil { lastAudible = false; pausedOutside() } else { save() }
@@ -554,7 +576,11 @@ extension MusicStore {
     /// The output that was chosen here is gone (rule T9): the song stays where it is, and does not come out of another one
     /// unasked.
     public func outputLost(_ name: String) {
-        guard trouble == nil, streams.wantsPlayback else { return }
+        guard trouble == nil, streams.wantsPlayback else {
+            // Nothing sounds, and a play or a song that was asked for here has no answer yet: that ends with it, as before a sleep.
+            if state?.activeDevice == nil || state?.activeDevice == deviceID, link?.hasOpen(Presses.sounding) == true || !line.isEmpty { stoppedByItself() }
+            return
+        }
         hold("“\(name)”断开了，“\(title)”停在这里。", gone: true)
     }
 

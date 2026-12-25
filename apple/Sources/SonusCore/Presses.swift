@@ -10,6 +10,8 @@ struct Presses {
 
     /// The commands for another song.
     static let songs: Set<String> = ["next", "previous", "jump", "playContext"]
+    /// Those that something sounds after.
+    static let sounding = songs.union(["play"])
     /// The ones about the music that sounds here. When another device plays by the time they can be sent, they are over.
     static let aboutThisSound: Set<String> = ["play", "pause", "seek", "next", "previous"]
 
@@ -49,15 +51,15 @@ struct Presses {
 
     // MARK: Pressed
 
-    /// A press, to be known again by.
-    struct Press { let what: Wish; fileprivate let number, picked: Int }
+    /// A press, to be known again by. `waits`: a seek, for the answer to a song that was asked for before it.
+    struct Press { let what: Wish; fileprivate let number, picked: Int, waits: Bool }
     mutating func press(_ what: Wish) -> Press {
         if what == .place { places += 1 } else { plays += 1; last = what; isStopped = false }
-        return Press(what: what, number: what == .place ? places : plays, picked: picked)
+        return Press(what: what, number: what == .place ? places : plays, picked: picked, waits: what == .place && underWay > 0)
     }
-    /// Not pressed again since. (Nor was a song asked for, which a pause before it is not about.)
+    /// Not pressed again since. (Nor was a song asked for, which a pause before it is not about, nor a seek that waits for the one before.)
     func isLast(_ press: Press) -> Bool {
-        press.number == (press.what == .place ? places : plays) && (press.what != .pause || press.picked == picked)
+        press.number == (press.what == .place ? places : plays) && ((press.what != .pause && !press.waits) || press.picked == picked)
     }
     /// It is done here now, and stands.
     mutating func stand(_ press: Press) {
@@ -127,12 +129,15 @@ struct Presses {
     /// The session when a command was pressed, and the songs that were queued by hand.
     struct Moment {
         fileprivate let revision: Int, play: Int?, key: String?, now: Double
-        fileprivate let plays: Int, manual: Set<String>
+        fileprivate let plays, stops: Int, manual: Set<String>
     }
     func moment(_ session: ConnectState, queue: ConnectQueue = .empty) -> Moment {
-        Moment(revision: session.revision, play: session.play, key: session.key, now: session.serverNow, plays: plays, manual: Set(queue.manual.map(\.key)))
+        Moment(revision: session.revision, play: session.play, key: session.key, now: session.serverNow, plays: plays, stops: stops,
+               manual: Set(queue.manual.map(\.key)))
     }
     func isLast(since moment: Moment) -> Bool { plays == moment.plays }
+    /// It has stopped here by itself since: a song that was asked for then has ended with it.
+    func hasStopped(since moment: Moment) -> Bool { stops != moment.stops }
 
     enum Again: Equatable {
         /// Once more. `thenPause`: a pause was pressed since, so the new song waits.

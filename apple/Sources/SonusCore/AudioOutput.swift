@@ -28,6 +28,8 @@ enum AudioFailure: Equatable {
         let serial: Int, url: URL, id: String, etag: String?, offset: Double, item: AVPlayerItem, gain: AudioGainControl
         var key: String?, target: Double?, seekID = 0
         var prepared = false, inserted = false, readyNotified = false
+        /// It has sounded since it was last to play.
+        var hasSounded = false
         var terminal: Bool?, reason = AudioFailure.song
         var setup: Task<Void, Never>?, observation: NSKeyValueObservation?, stallObserver: NSObjectProtocol?
         var endObservers = [NSObjectProtocol](), seekEpoch = 0
@@ -53,15 +55,27 @@ enum AudioFailure: Equatable {
     }
 
     private var player: AVQueuePlayer
-    private var currentObservation: NSKeyValueObservation?
+    private var currentObservation: NSKeyValueObservation?, statusObservation: NSKeyValueObservation?
     init(player: AVQueuePlayer? = nil) { self.player = player ?? AVQueuePlayer(); watchCurrentItem() }
     private var active: Slot?, next: Slot?
     private var serial = 0
     private func watchCurrentItem() {
         // Item readiness and native queue advancement are independent notifications. Either may arrive first.
         currentObservation = player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor in if let self, let a = self.active { self.checkReady(a) } }
+            Task { @MainActor in
+                guard let self else { return }
+                self.noteSound()
+                if let a = self.active { self.checkReady(a) }
+            }
         }
+        statusObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.noteSound() }
+        }
+    }
+    /// What is at the player sounds now, though perhaps not for long (isStopped).
+    private func noteSound() {
+        guard wantsPlayback, isAudible, let s = [active, next].compactMap({ $0 }).first(where: { $0.item === player.currentItem }) else { return }
+        s.hasSounded = true
     }
     var assetFactory: (URL, String?) -> AVURLAsset = { url, _ in
         AVURLAsset(url: url, options: [AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue])
@@ -80,6 +94,14 @@ enum AudioFailure: Equatable {
     /// A next song that can go on by itself is there, or sounds already.
     var hasNext: Bool { next.map { $0.prepared && $0.terminal != false } ?? false }
     var isAudible: Bool { player.timeControlStatus == .playing }
+    /// Somebody else has stopped the player, the system when its output goes, say: this song was to play and sounded, nobody here has
+    /// paused it since, and it stands still. One that waits for data does not stand still for the system, one that is over is not at
+    /// the player any more, and one that loads or is being moved has not been started yet.
+    var isStopped: Bool {
+        guard wantsPlayback, let a = active, a.hasSounded, a.target == nil, a.terminal == nil, a.item === player.currentItem,
+              a.item.status == .readyToPlay else { return false }
+        return player.timeControlStatus == .paused
+    }
     /// What is, or was last, at the player, told apart from any other load of the same song (HeardPlays).
     var source: Int? { (active ?? next)?.serial }
     /// The length of what plays, by the file; nil: not known.
@@ -148,6 +170,7 @@ enum AudioFailure: Equatable {
 
     func setGain(_ gain: Double) { active?.gain.set(gain) }
     func setPlaying(_ play: Bool) {
+        if !play { active?.hasSounded = false; next?.hasSounded = false }
         guard let a = active else {
             // The last song is over, and the next one sounds already, or would: paused and gone on with like any other.
             wantsPlayback = play && next.map { $0.terminal == nil } ?? false
@@ -156,7 +179,7 @@ enum AudioFailure: Equatable {
         }
         wantsPlayback = play
         if !play { player.pause() }
-        else if a.target == nil, a.item === player.currentItem, a.item.status == .readyToPlay { player.play() }
+        else if a.target == nil, a.item === player.currentItem, a.item.status == .readyToPlay { player.play(); noteSound() }
     }
     func seek(_ seconds: Double) {
         // (One that was at the player and is not any more is over, and will say so. One that is not there yet is moved when it is.)
