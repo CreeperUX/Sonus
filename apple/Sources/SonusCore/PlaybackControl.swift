@@ -271,6 +271,7 @@ extension MusicStore {
         guard seconds.isFinite, current != nil else { return }
         let p = max(0, duration > 0 ? min(duration, seconds) : seconds)
         let here: () -> Void = { [self] in
+            if standsStill { stopHere() } // (a seek does not start what the system has stopped)
             if link != nil, ended != nil, streams.following == nil { beginAgain(at: p, play: playing) } else { move(to: p) }
             save()
         }

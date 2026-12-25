@@ -41,7 +41,8 @@ extension MusicStore {
                 if answer.isUnanswered, isSong, hasSound, sounds, presses.isLast(since: pressed), presses.wish != .pause {
                     presses.goesOn = true
                 }
-                done(answer.failure)
+                // (It stopped here by itself meanwhile: at the most the song waits there now, paused, and nobody would know why.)
+                done(answer.failure ?? (isSong && presses.hasStopped(since: pressed) ? .unknown : nil))
             }
         }
     }
@@ -59,19 +60,32 @@ extension MusicStore {
             guard action == "seek" else { return false }
             return songs != presses.sent || (link.isAvailable && state != nil && state?.key != (load == loads ? streams.key : about))
         }
+        let wasHere = hasSound
+        // Right behind a song that was asked for: only its answer says which song is there. What is pressed after the seek does not wait for
+        // that, so the seek is not in the line. (Another song meanwhile ends it: isOver.)
+        if action == "seek", pressed == nil, presses.underWay > 0 {
+            untilAnswered.append { [self] in
+                guard self.link === link, !link.isReplaced else { answer(.unanswered(.offline)); return }
+                let isElsewhere = wasHere && state?.playing == true && state?.activeDevice != deviceID
+                if isOver() || isElsewhere { answer(.done) } else { ask(action, fields, answer: answer) }
+            }
+            return
+        }
         if link.isAvailable, pressed == nil, action == "volume" || (!presses.isTelling && line.isEmpty) {
             if isOver() { answer(.done) } else { send(action, fields(), answer) }
             return
         }
-        let until = timing.now() + Self.patience, wasHere = hasSound, stops = presses.stops, takesBack = link.isReplaced
+        let until = timing.now() + Self.patience, stops = presses.stops, takesBack = link.isReplaced
         inLine { [self] next in
             // (Pressed before another connection became this device: that does not take it back.)
             guard self.link === link, takesBack || !link.isReplaced else { next(); answer(.unanswered(.offline)); return }
             link.whenReady(within: until - timing.now()) { [self] isThere in
                 guard isThere, self.link === link else { next(); answer(.unanswered(.away)); return }
                 whenTold { [self] in
-                    // (The music stopped here by itself since: a play or a song that waited has ended with it.)
-                    if isOver() || (stops != presses.stops && (action == "play" || Presses.songs.contains(action))) { answer(.done) }
+                    // The music stopped here by itself since: a play or a song that waited has ended with it. (Of the song the person is told.)
+                    let hasStopped = stops != presses.stops
+                    if isOver() || (hasStopped && action == "play") { answer(.done) }
+                    else if hasStopped, Presses.songs.contains(action) { answer(ConnectAnswer(failure: .unknown)) }
                     else { takeTurn(action, fields(), pressed: pressed, wasHere: wasHere, answer) }
                     next() // (it is sent)
                 }
@@ -98,7 +112,15 @@ extension MusicStore {
         guard let link else { answer(.unanswered(.offline)); return }
         let isSong = Presses.songs.contains(action)
         presses.send(song: isSong)
-        link.request(action, fields) { [self] in presses.answered(song: isSong); answer($0) }
+        link.request(action, fields) { [self] in
+            presses.answered(song: isSong); answer($0)
+            if isSong, presses.underWay == 0 { goOnWithSeeks() }
+        }
+    }
+    private func goOnWithSeeks() {
+        let work = untilAnswered
+        untilAnswered = []
+        work.forEach { $0() }
     }
 
     /// The commands that wait, one after the other. Each says when it is the next one's turn.

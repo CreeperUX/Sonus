@@ -138,6 +138,8 @@ import Testing
     private func hear() {
         for notice in store?.notices.shown ?? [] where notice.id > notices.last?.id ?? 0 { notices.append(notice); tell("NOTICE \(notice.text)") }
     }
+    /// The system stops the player, because its output went, say; nobody tells this app.
+    func stopThePlayer() { tell("the system stops the player"); sound.stopBySystem() }
     /// Whether the music here has just stopped by itself, or is over.
     func look() {
         let held = store?.trouble != nil, out = store != nil && store.ended != nil && !store.playing
@@ -284,6 +286,7 @@ import Testing
             self.latest = socket
             return socket
         }
+        store.isStoppedBySystem = { [unowned self] in self.sound.isStopped }
         store.askServer = { [unowned self] _, then in self.at(self.now + 0.05, here: true) { then(self.isReachable) } }
         let songs = Self.songs.map { #"{"id":"\#($0)","title":"\#($0)","albumId":"al-\#($0)","suffix":"mp3","duration":\#(Self.length)}"# }.joined(separator: ",")
         let api = SubsonicAPI(login: try Login(server: "https://music.invalid", user: "u", salt: "salt", token: "token")) { request in
@@ -410,8 +413,15 @@ import Testing
     }
     /// Until a song that was asked for can sound.
     var loading = 0.3
-    /// How often something that sounded was silenced, and how it was moved (seconds, from and to).
-    private(set) var stops = 0, moves: [(from: Double, to: Double)] = []
+    /// How often something began to sound, and was silenced, and how it was moved (seconds, from and to).
+    private(set) var starts = 0, stops = 0, moves: [(from: Double, to: Double)] = []
+    private var isHalted = false
+    /// By somebody else than this app, and it is to play.
+    var isStopped: Bool { isHalted && wantsPlayback && active != nil }
+    func stopBySystem() {
+        guard let s = active ?? next, s.since != nil else { return }
+        silence(s); isHalted = true
+    }
 
     private let timing: Timing
     private var active: Slot?, next: Slot?, serial = 0, isStarved = false
@@ -457,7 +467,7 @@ import Testing
         guard isStarved != on else { return }
         isStarved = on
         if on { for s in [active, next] { if let s, s.since != nil { s.at = place(s); s.since = nil; s.end?.callOff(); onStall() } } }
-        else if wantsPlayback, let s = active ?? next { begin(s) }
+        else if wantsPlayback, !isHalted, let s = active ?? next { begin(s) }
     }
     func preload(_ song: String?) {
         if let next { silence(next); self.next = nil; if active == nil { wantsPlayback = false } }
@@ -491,16 +501,22 @@ import Testing
         if sounds { moves.append((from: place(s), to: seconds)) }
         s.end?.callOff(); s.since = nil; s.at = min(World.length, max(0, seconds))
         if sounds { begin(s) }
-        if s.isLoaded { timing.after(0.02) { [weak self, weak s] in if let self, let s, self.active === s { self.onSeek() } } }
+        guard s.isLoaded else { return }
+        timing.after(0.02) { [weak self, weak s] in
+            guard let self, let s, self.active === s else { return }
+            if self.wantsPlayback { self.begin(s) } // (a player that is moved is told to play once more)
+            self.onSeek()
+        }
     }
     func clear() {
         for s in [active, next] { if let s { silence(s) } }
-        active = nil; next = nil; wantsPlayback = false; finishedKey = nil
+        active = nil; next = nil; wantsPlayback = false; finishedKey = nil; isHalted = false
     }
 
     private func begin(_ s: Slot) {
+        isHalted = false
         guard s.isLoaded, s.since == nil, !s.isOver, !isStarved else { return }
-        s.since = timing.now()
+        s.since = timing.now(); starts += 1
         s.end = timing.after(World.length - s.at) { [weak self, weak s] in if let self, let s { self.finish(s) } }
     }
     private func silence(_ s: Slot) {

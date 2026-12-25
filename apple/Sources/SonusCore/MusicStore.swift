@@ -86,6 +86,8 @@ import Foundation
     /// The commands that wait for the connection, or for the server to be told, in their order.
     var line: [(@escaping () -> Void) -> Void] = []
     var untilTold: [() -> Void] = []
+    /// The seeks that wait for the answer to a song that was asked for before them.
+    var untilAnswered: [() -> Void] = []
     /// The latest places that were sought here (ms): a session that is there was moved from here.
     var sought: [Int] = []
     /// The music stopped here by itself, and the session plays on what was asked for before: until all of that has its answer, that
@@ -130,9 +132,10 @@ import Foundation
     var waitingSince: TimeInterval?, askedAt = -TimeInterval.infinity
     /// A seek is under way in the player.
     var isSeeking = false
-    /// What sounded last, and for how many looks the system's player has stood still on it by itself.
-    var soundedSource: Int?, stillLooks = 0
-    var playerIsPaused: () -> Bool = { false }
+    /// Whether the system has stopped the player (AudioOutput.isStopped), and for how many looks. (In the tests a player that is
+    /// paused from outside stands for one without data, unless they say otherwise.)
+    var isStoppedBySystem: () -> Bool = { false }
+    var stillLooks = 0
     /// Asks whether the server is there. (The tests answer in their own time.)
     var askServer: @MainActor (SubsonicAPI?, @escaping @MainActor (Bool) -> Void) -> Void = { api, then in
         Task { @MainActor in then(await api?.answers() == true) }
@@ -160,9 +163,9 @@ import Foundation
         let defaults = UserDefaults.standard, key = "SonusConnectDeviceID"
         let id = defaults.string(forKey: key) ?? UUID().uuidString
         defaults.set(id, forKey: key)
-        let player = AVQueuePlayer()
-        self.init(deviceID: id, name: DeviceName.here(), output: AudioOutput(player: player), defaults: defaults)
-        playerIsPaused = { [weak player] in player?.timeControlStatus == .paused }
+        let output = AudioOutput()
+        self.init(deviceID: id, name: DeviceName.here(), output: output, defaults: defaults)
+        isStoppedBySystem = { [weak output] in output?.isStopped == true }
         network = PlaybackNetwork { [weak self] value in
             Task { @MainActor in
                 guard let self else { return }
