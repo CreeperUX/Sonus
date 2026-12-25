@@ -4,6 +4,7 @@
 // this browser's audio outputs, as before. Used by the playback bar and the Now playing page (a phone has no bar).
 // `whereText` is the "正在「手机」上播放" line the bar, the mini player and Now playing show.
 import { h, ic } from '../dom.js';
+import { focusByFinger } from '../gestures.js';
 
 const ICON = { desktop: 'computer', web: 'computer', speaker: 'speaker', phone: 'speaker', tablet: 'speaker', other: 'speaker' };
 
@@ -38,14 +39,28 @@ export function mountDevicePicker(slot, ctx, { placement = 'top-end', phone = fa
 // a phone's sheet with the list: one, for the player's button and the mini player's strip
 let onPhone = false, sheet = null;
 /** Whether the list opens as that sheet, or from its button: the window got narrower, or wider. */
-export function devicesOnPhone(on) { onPhone = on; if (!on) sheet?.close(); }
+export function devicesOnPhone(on) { onPhone = on; if (!on && sheet?.isOpen) sheet.close(); else inHistory(); }
+/** Another page came: the sheet goes. */
+export const closeDevices = () => sheet?.close();
 function openSheet(ctx) {
   if (!sheet) {
-    sheet = ctx.UI.createSheet({ title: ctx.t.dev.label, content: deviceList(ctx, () => sheet?.element, { heading: true }).content, side: 'bottom' }, ctx.S);
+    sheet = ctx.UI.createSheet({ title: ctx.t.dev.label, content: deviceList(ctx, () => sheet?.element, { heading: true }).content, side: 'bottom', onClose() {
+      inHistory();
+      // (what opened it is gone when this device plays now)
+      if (document.activeElement === document.body) focusByFinger(ctx.root.querySelector(ctx.sheet.isOpen ? '.cm-now-devices button' : '.cm-mini-open'));
+    } }, ctx.S);
     sheet.element.classList.add('cm-sheet');
   }
+  if (sheet.isOpen) return;
   sheet.open();
+  history.pushState({ ...history.state, sheet: true }, '');
 }
+/** The sheet has an entry of its own in the history, at the same address: back closes it, and nothing else. Closed another
+ *  way it takes its entry back; one that is come to when the sheet is closed is passed over. */
+function inHistory() {
+  if (!history.state?.sheet) sheet?.close(); else if (!sheet?.isOpen) history.back();
+}
+window.addEventListener('popstate', inHistory);
 
 /**
  * "Connect to a device" (rule C1): the device that plays on top, with its volume; the others under it, each with its own;

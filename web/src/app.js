@@ -12,7 +12,7 @@ import { configuredServer } from './api/config.js';
 import { retryCover } from './api/mirror.js';
 import { mountDevice } from './views/device.js';
 import { mountPhone } from './shell/phone.js';
-import { devicesOnPhone } from './shell/devices.js';
+import { devicesOnPhone, closeDevices } from './shell/devices.js';
 import { mountLogin } from './views/login.js';
 import { assertAdapter } from './api/contract.js';
 import { h, ic, sampleUrl } from './dom.js';
@@ -97,7 +97,7 @@ const ctx = {
       replace = true;
     }
     if (!replace) { location.hash = hash; return; }
-    history.replaceState({ ...history.state, under: undefined }, '', hash); // the same place in the history (this fires no hashchange)
+    history.replaceState({ ...history.state, under: undefined, sheet: undefined }, '', hash); // the same place in the history (this fires no hashchange)
     queueMicrotask(onRoute);
   },
   route: parseRoute(location.hash),
@@ -248,7 +248,8 @@ function loadLibrary(lib) {
 
 // ---------------------------------------------------------------- routing (hash routes; the browser keeps the history)
 // Each entry's state: { cm: its place among the app's own, tab: the phone's tab it belongs to, under: at #/now, the page
-// it was opened from }. On a phone Now playing is a sheet over that page, which stays as it is.
+// it was opened from; sheet: the entry of the open device list (shell/devices.js) }. On a phone Now playing is a sheet
+// over that page, which stays as it is.
 let histIdx = 0, histMax = 0, view = null, viewEl = null, leaving = null, swiped = false;
 const scrolls = new Map();
 /** Where the page under a phone's player was scrolled to: its own entry is the one before the player's. */
@@ -258,7 +259,7 @@ const pageUnder = () => { const r = parseRoute(history.state?.under); return r.n
 window.addEventListener('popstate', e => { swiped = !!e.hasUAVisualTransition; }); // the browser has shown the page going already
 function onRoute() {
   const r = parseRoute(location.hash), was = ctx.route, from = histIdx, wasTab = ctx.tab, still = swiped;
-  swiped = false;
+  swiped = false; closeDevices();
   if (!isSheet(was)) scrolls.set(histIdx, ctx.ws.main.scrollTop);
   const st = history.state;
   if (st?.cm == null) {
