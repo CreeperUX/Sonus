@@ -101,13 +101,13 @@ function topResult(container, ctx, bag, ref) {
   bag.add(ctx.on('player', () => btn.set({ playing: playing(), label: playing() ? t.pauseX(name) : t.playX(name) })));
 }
 
-/** Genre → the album of its first song, the genres with the most songs first: a phone's order, two to a row. */
-function bySongs(ctx) {
+/** Genre → the album of its first song: the ones with the most songs first; with as many, in the library's order. */
+export function bySongs({ trackList, albums }) {
   const n = new Map(), album = new Map();
-  for (const tr of ctx.lib.trackList) {
+  for (const tr of trackList) {
     if (tr.genre === '—') continue;
     n.set(tr.genre, (n.get(tr.genre) ?? 0) + 1);
-    if (!album.has(tr.genre) && ctx.lib.albums.has(tr.albumId)) album.set(tr.genre, ctx.lib.albums.get(tr.albumId));
+    if (!album.has(tr.genre) && albums.has(tr.albumId)) album.set(tr.genre, albums.get(tr.albumId));
   }
   return new Map([...album].sort((a, b) => n.get(b[0]) - n.get(a[0])));
 }
@@ -116,8 +116,7 @@ function bySongs(ctx) {
 function browse(body, ctx, bag) {
   const t = ctx.t;
   body.append(ctx.phone ? h('h2', { class: 'cm-h2' }, t.browse) : h('h1', { class: 'cm-greeting' }, t.browse), ctx.phone ? '' : h('p', { class: 'cm-hint' }, ic('info'), t.searchHint));
-  const genres = ctx.phone ? bySongs(ctx) : new Map(), dark = ctx.phone ? -0.15 : -0.35;
-  if (!ctx.phone) for (const al of ctx.lib.albumList) if (!genres.has(al.genre)) genres.set(al.genre, al);
+  const genres = bySongs(ctx.lib), dark = ctx.phone ? -0.15 : -0.35;
   const grid = h('div', { class: 'cm-genres', role: 'list' });
   for (const [g, al] of genres) {
     const art = h('span', { class: 'cm-genre-art', 'aria-hidden': 'true' });
