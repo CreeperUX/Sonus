@@ -334,9 +334,9 @@ and what it is now is on its way.
   device's name when none plays.
 - **The active device** makes its audio match: load `current` if it is a different entry, seek when the position is
   more than 1.5 s from where it is, play or pause as `playing` says, preload `next`; then report. It does not seek for a
-  position it reported itself: while `positionMs` and `at` (both) are still what the server made of its own last `position`,
-  `playing` or `paused`, or of its `resume`, the session's clock is only ahead by the way to the server and by what it waited
-  for data. (On a slow connection each answer would pull it back otherwise, it would report the seek, and so on.) While a song
+  position it said itself: while `positionMs` and `at` (both) are still what the server made of a `position`, `playing` or
+  `paused` of its own, of its own `seek`, or of its `resume`, the session's clock is only ahead by the way to the server and by what
+  it waited for data. (On a slow connection each answer would pull it back otherwise, it would report the seek, and so on.) While a song
   is loading the session's clock goes ahead of it: only a place that a command went to meanwhile is gone to.
   Several reports may be under way at once, so it keeps the last few positions it said, not only the last one: a session
   that carries one of them answers it and those said before it. Both values are compared, since a seek made elsewhere may

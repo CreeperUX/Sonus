@@ -24,7 +24,7 @@
 | 网页 | `web/src/values.css`、`web/src/values.js` | `--sonus-*` 变量，跟随主题、系统和触控；界面库的值写成对 `--cx-*` 的引用，高对比度、打印和减少动画照常有效。`values.js` 只有 CSS 给不了的 |
 | macOS、iOS | `apple/Sources/SonusCore/SonusValues.swift` | `SonusValues`，纯数字，由 `Brand` 做成颜色。鼠标、手机、平板的尺寸都有 |
 
-网页、Windows、安卓和 macOS 都在用（2026-12-25），代码里不再手抄这些值。
+网页、Windows、安卓和 macOS 都在用（2026-12-25），代码里不再手抄这些值；只有安卓启动画面的底色（`colors.xml`）还是手写的，由 `compare.mjs` 核对。
 
 ## 还差多少
 
