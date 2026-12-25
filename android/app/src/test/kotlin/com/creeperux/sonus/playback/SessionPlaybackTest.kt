@@ -528,7 +528,7 @@ class SessionPlaybackTest {
     @Test
     fun whatPlaysAloneCanBePausedAgainBeforeTheSessionKnows() = desk { d ->
         val at = asleep(d)
-        playAlone(d, 40)
+        playAlone(d, 20) // (it is tried again after 1 and 3 s of real time, 32 and 96 here; a minute after the pause it sleeps)
         d.playback.sessionPlayer.pause()
         val there = d.position
         assertThat(there).isGreaterThan(at + 5)
@@ -539,6 +539,23 @@ class SessionPlaybackTest {
         assertThat(d.position).isWithin(1.0).of(there)
         assertThat(d.session.playing).isFalse()
         assertThat(d.session.positionMs / 1000.0).isWithin(1.0).of(there) // any device goes on from there
+    }
+
+    @Test
+    fun whatPlaysAloneAndWasPausedIsToldWhenTheAppIsOpenedAgain() = desk { d ->
+        val at = asleep(d)
+        playAlone(d, 200)
+        d.playback.sessionPlayer.pause()
+        val there = d.position
+        assertThat(there).isGreaterThan(at + 5)
+        d.run(300) // longer without a connection than it is tried
+        assertThat(d.link!!.isAwake).isFalse()
+        d.background(false)
+        d.until("connected") { d.link!!.isConnected }
+        d.run(10)
+        assertWithMessage(d.describe()).that(d.sounds).isFalse()
+        assertWithMessage(d.describe()).that(d.position).isWithin(1.0).of(there)
+        assertWithMessage(d.describe()).that(d.session.positionMs / 1000.0).isWithin(1.0).of(there)
     }
 
     /** The other device has the session, and paused it. */
