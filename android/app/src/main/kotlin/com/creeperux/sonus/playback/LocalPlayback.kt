@@ -1238,6 +1238,7 @@ class LocalPlayback(
             }
             is Follow.Load -> {
                 strayed = null
+                seekOut = false // (that was a place in the song before)
                 val samePlay = step.key == engineKey && (player.state == PlayerNow.State.Lost || player.state == PlayerNow.State.Failed)
                 engineKey = step.key
                 goneOnTo = null
