@@ -77,6 +77,7 @@ class SessionLink(
     private var sentMuted = false
     private var foreground = true
     private var sleeping: Job? = null
+    private var owes = false // the music stopped here, and the session could not be told
     private val jobs = mutableListOf<Job>()
     private var closed = false
 
@@ -139,7 +140,7 @@ class SessionLink(
         client.onProblem = { Log.w(TAG, "Connect: $it") }
         jobs += scope.launch { client.connected.collect { onConnection(it) } }
         jobs += scope.launch { client.view.collect { apply(); keepOrSleep() } }
-        jobs += scope.launch { playback.state.map { playback.playsAlone }.distinctUntilChanged().collect { keepOrSleep() } }
+        jobs += scope.launch { playback.state.map { playback.playsAlone to it.isActive }.distinctUntilChanged().collect { keepOrSleep() } }
         jobs += scope.launch {
             client.devices.collect {
                 changed.value++
@@ -174,21 +175,26 @@ class SessionLink(
     // ---------------------------------------------------------------- staying connected in the background
 
     /** Connected in the foreground; in the background while the session plays somewhere, or this device by itself, else for a
-     *  minute more. */
+     *  minute more. Without a connection the session only seems to play here when the music has stopped: that is tried to be
+     *  told for ten minutes, not for ever. */
     private fun keepOrSleep() {
         if (closed) return
         val s = session
-        val needed = foreground || (s.playing && s.activeDevice != null) || playback.playsAlone
-        if (needed) {
+        val owed = !isConnected && isActiveHere && s.playing && !playback.state.value.isActive
+        val needed = foreground || (s.playing && s.activeDevice != null && !owed) || playback.playsAlone
+        if (needed || owed != owes) {
             sleeping?.cancel()
             sleeping = null
+            owes = owed
+        }
+        if (needed) {
             if (!client.isStarted) {
                 Log.i(TAG, "connect again")
                 client.start()
             }
         } else if (sleeping == null && client.isStarted) {
             sleeping = scope.launch {
-                delay(60_000)
+                delay(if (owed) 600_000 else 60_000)
                 Log.i(TAG, "in the background with nothing playing: disconnect")
                 sleeping = null // (it may be woken, and go to sleep again, while the goodbye is said)
                 client.stop()
@@ -236,6 +242,7 @@ class SessionLink(
             keepOrSleep()
         } else {
             playback.connectionLost()
+            keepOrSleep()
         }
         Log.i(TAG, if (on) "connected as $id" else "connection lost")
         changed.value++

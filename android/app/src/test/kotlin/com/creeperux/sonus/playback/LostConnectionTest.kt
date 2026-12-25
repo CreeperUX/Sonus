@@ -741,6 +741,30 @@ class LostConnectionTest {
         }
     }
 
+    @Test
+    fun afterItStoppedInTheBackgroundTheServerIsNotTriedForEver() = desk(graceSeconds = 10) { d ->
+        playing(d)
+        d.background(true)
+        d.cutConnect()
+        d.run(80)
+        assertThat(d.link!!.isAwake).isTrue() // (it plays)
+        d.stopsByItself()
+        d.run(500)
+        assertThat(d.link!!.isAwake).isTrue() // the server is to hear where
+        d.run(120)
+        assertThat(d.link!!.isAwake).isFalse()
+        val at = d.position
+        d.letIn()
+        d.run(5)
+        assertThat(d.link!!.isConnected).isFalse()
+        // looked at again, it tells
+        d.background(false)
+        d.until("connected") { d.link!!.isConnected }
+        staysSilent(d, "opened")
+        assertThat(d.session.positionMs / 1000.0).isWithin(3.0).of(at)
+        playsWhenAsked(d, "opened")
+    }
+
     // ---------------------------------------------------------------- the line
 
     @Test
