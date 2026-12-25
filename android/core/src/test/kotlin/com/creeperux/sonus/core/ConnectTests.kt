@@ -347,7 +347,7 @@ class ConnectDemoTest {
             leaving.join()
             assertThat(s.isStarted).isTrue()
             withTimeout(10_000) { s.view.first { it.welcome == 3 } }
-            assertThat(s.connected.value).isTrue()
+            withTimeout(10_000) { s.connected.first { it } } // (said right after the session is there)
         } finally {
             s.stop()
         }
