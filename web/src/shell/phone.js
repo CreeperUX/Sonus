@@ -54,11 +54,11 @@ export function mountPhone(slot, ctx) {
   // ------------------------------------------------ the player it opens, and the finger on it
   const player = mountPlayer(ctx, mini), image = art.root.querySelector('img');
   const swipe = trackSwipe(ctx, strip, { ready: () => image.decode().catch(() => {}),
-    beside(c) {
+    beside(c, dir) {
       const box = h('span', { class: 'cm-mini-art' });
       const image = c && P.createImage(box, { alt: '', lazy: false, placeholder: 'music', shape: 'rounded', src: ctx.art(c.albumId) }, S);
       if (!c) box.append(anySong('cm-mini-any'));
-      return { image, el: h('span', { class: 'cm-mini-strip' }, box, h('span', { class: 'cm-mini-text' }, h('span', { class: 'cm-mini-title' }, c?.title ?? t.randomSong), h('span', { class: 'cm-mini-artist' }, c?.artist ?? t.randomPick))) };
+      return { image, el: h('span', { class: 'cm-mini-strip' }, box, h('span', { class: 'cm-mini-text' }, h('span', { class: 'cm-mini-title' }, c?.title ?? (dir > 0 ? t.randomNext : t.randomPrevious)), h('span', { class: 'cm-mini-artist' }, c?.artist ?? t.randomPick))) };
     } });
   follow(mini, { x: swipe, y: player.finger });
 
