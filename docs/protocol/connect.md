@@ -334,16 +334,21 @@ and what it is now is on its way.
   device's name when none plays.
 - **The active device** makes its audio match: load `current` if it is a different entry, seek when the position is
   more than 1.5 s from where it is, play or pause as `playing` says, preload `next`; then report. It does not seek for a
-  position it reported itself: while `positionMs` and `at` (both) are still what the server made of its own last `position`,
-  `playing` or `paused`, or of its `resume`, the session's clock is only ahead by the way to the server and by what it waited
-  for data. (On a slow connection each answer would pull it back otherwise, it would report the seek, and so on.) While a song
+  position it said itself: while `positionMs` and `at` (both) are still what the server made of a `position`, `playing` or
+  `paused` of its own, of its own `seek`, or of its `resume`, the session's clock is only ahead by the way to the server and by what
+  it waited for data. (On a slow connection each answer would pull it back otherwise, it would report the seek, and so on.) While a song
   is loading the session's clock goes ahead of it: only a place that a command went to meanwhile is gone to.
+  Several reports may be under way at once, so it keeps the last few positions it said, not only the last one: a session
+  that carries one of them answers it and those said before it. Both values are compared, since a seek made elsewhere may
+  come to the server in the same millisecond. What was said and not answered is forgotten when a connection is welcomed
+  (it was lost with the old one, or the welcome holds it) and when another entry is loaded.
 - **What is pressed on the active device works there, whatever the connection does.** Play, pause and a seek are done at once,
   or at the latest when no answer came within 3 s. What was pressed last then stands, whatever an older session says: while the
   connection is away, while the server is told at its return (next point), and while one of the device's own commands is
   unanswered. When none of these is so, the session is right and is followed. When the music stops here by itself, because the
   server cannot be reached or the sound output failed (rule T9), a `play` or a song that was asked for before has ended with it:
   nothing begins to sound later, when nobody presses anything.
+  A pause of the system's (headphones pulled out, the sound taken for good by another program) counts like one that is pressed.
 - **What the person hears goes on, where it is.** A play, pause or seek was pressed on a device while the server could not be
   told, and the `welcome` has a session that is not as it was pressed. When another device plays, this one is silent. Otherwise
   it tells the server: `seek` to its place when the session is at the same entry, whichever device was the last, then `pause`,
