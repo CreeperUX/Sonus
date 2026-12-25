@@ -66,8 +66,9 @@ class SessionLink(
     kind: String,
     clientLabel: String,
     private val scope: CoroutineScope,
+    clock: () -> Long = SystemClock::elapsedRealtime,
 ) {
-    val client = SessionClient(music.client, deviceId, name, kind, canPlay = true, clientLabel = clientLabel, clock = SystemClock::elapsedRealtime)
+    val client = SessionClient(music.client, deviceId, name, kind, canPlay = true, clientLabel = clientLabel, clock = clock)
     private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val changed = MutableStateFlow(0)
     private var appliedWelcome = 0
@@ -272,7 +273,7 @@ class SessionLink(
         val isSong = action in Command.SONGS
         val isToPlay = isSong || action == "play"
         val sounded = !playback.elsewhere // it is about what is heard here
-        val command = Command(action, session, serverNow, playback.previousTrackId)
+        val command = Command(action, session, client.now, serverNow, playback.previousTrackId)
         val presses = playback.presses
         val seeks = playback.seeks
         val entry = playback.entryHere ?: session.current?.key // what is on as it is given: a place is one in that
@@ -496,7 +497,7 @@ class SessionLink(
         val late = missed.also { missed = null }
         for (g in listOfNotNull(late) + given.filter { it.unsure }) {
             g.unsure = false
-            val became = g.command.became(s, { g.fields() ?: JsonObject(emptyMap()) }, id, g.heardHere && playback.soundsYet, playback.pausedSince(g.presses))
+            val became = g.command.became(s, client.serverTimeOf(g.command.pressed), { g.fields() ?: JsonObject(emptyMap()) }, id, g.heardHere && playback.soundsYet, playback.pausedSince(g.presses))
             if (became == Command.Became.Nothing) continue
             if (g.isSong) {
                 playback.pauseGivesWay(g.presses)

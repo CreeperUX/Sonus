@@ -153,7 +153,13 @@ class SessionClient(
     val isActive: Boolean get() = session.value.activeDevice == deviceId
 
     /** The server's clock now (ms since the Unix epoch), for [PlaybackSession.positionAt]. */
-    val serverNow: Long get() = clock() + offset.get()
+    val serverNow: Long get() = serverTimeOf(now)
+
+    /** This device's clock now (ms), for [serverTimeOf]. */
+    val now: Long get() = clock()
+
+    /** The server's clock at that time of this device's, as far as is known by now. */
+    fun serverTimeOf(here: Long): Long = here + offset.get()
 
     fun start() {
         if (loop != null) return

@@ -23,8 +23,8 @@ class CommandTests {
     private val atB = was.copy(rev = 12, current = SessionCurrent("c1:b", "b", false), next = "c", positionMs = 0, at = 6_000, play = 6)
     private val nothing = JsonObject(emptyMap())
 
-    private fun became(action: String, now: PlaybackSession, fields: JsonObject = nothing, heardHere: Boolean = true, paused: Boolean = false) =
-        Command(action, was, at = 5_000, before = "z").became(now, { fields }, "me", heardHere, paused)
+    private fun became(action: String, now: PlaybackSession, fields: JsonObject = nothing, heardHere: Boolean = true, paused: Boolean = false, at: Long = 5_000, again: Long = at) =
+        Command(action, was, pressed = 0, at, before = "z").became(now, again, { fields }, "me", heardHere, paused)
 
     @Test
     fun itIsSentAgainWhenNothingHappened() {
@@ -37,6 +37,13 @@ class CommandTests {
         assertThat(became("add", queued)).isEqualTo(Became.Unknown)
         // and somebody's later press is not undone
         assertThat(became("next", was.copy(rev = 11, positionMs = 60_000, at = 5_500))).isEqualTo(Became.Unknown)
+    }
+
+    @Test
+    fun theTimeOfThePressIsTheEarlierOfTheTwo() {
+        assertThat(became("next", atB, at = 6_050)).isEqualTo(Became.Nothing) // somebody else went there before
+        assertThat(became("next", atB, at = 6_050, again = 5_950)).isEqualTo(Became.Done)
+        assertThat(became("next", atB, at = 5_950, again = 6_050)).isEqualTo(Became.Done)
     }
 
     @Test

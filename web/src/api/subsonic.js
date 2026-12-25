@@ -1382,7 +1382,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       if (song && stopsThen !== stops) return [{ ok: false, code: 'stopped', message: '服务器没有回应。' }];
       if (as && sess?.connected) {
         const was = welcomed, paused = pausedSince(as);
-        if (was.rev !== as.rev && !((song || ['play', 'pause', 'seek'].includes(action)) && was.at <= as.now)) {
+        if (was.rev !== as.rev && !((song || ['play', 'pause', 'seek'].includes(action)) && was.at <= Math.min(as.now, sess.state.serverNow(as.here)))) { // (also by this connection's word of the server's clock: what was known of it at the press may have been old)
           const f = made(), s = sess.state.session, done = {
             play: was.playing, pause: !was.playing, seek: was.positionMs === f?.positionMs, jump: was.current?.key === f?.entry, mode: was.mode === f?.mode,
             playContext: was.playing && was.context?.id === f?.context?.id && was.context?.kind === f?.context?.kind && (!f?.startId || was.current?.trackId === f.startId),
@@ -1410,7 +1410,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   async function cmd(action, fields) {
     if (!sess) return false;
     if (SONGS.includes(action)) picked++;
-    const s = sess.state.session, as = { rev: s.rev, play: s.play, key: s.current?.key, now: sess.state.serverNow(), presses: presses.play, stops };
+    const s = sess.state.session, as = { rev: s.rev, play: s.play, key: s.current?.key, now: sess.state.serverNow(), here: Date.now(), presses: presses.play, stops };
     let r = await ask(action, fields);
     const unanswered = () => ['timeout', 'offline', 'away'].includes(r.code);
     if (unanswered() && r.code !== 'away' && sess && !sess.replaced && action !== 'volume') {

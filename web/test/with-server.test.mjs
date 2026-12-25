@@ -54,6 +54,15 @@ scene('back after a loss it goes on where it is, not where it last said it was',
   near(c.element.currentTime, at + 20); near(w.server.positionAt() / 1000, at + 20);
 });
 
+for (const off of [-5000, -1000, 5000]) scene(`done, and only the answer was lost: not twice, though the server's clock is ${off} ms from where it was`, { songs: LIST }, async w => {
+  const c = await w.client(); w.step = 50;
+  await c.play(LIST); await w.run(5000);
+  w.clock = off; w.lag = 100; w.net.deaf = true; c.do('next').catch(() => {}); await w.run(400);
+  assert.equal(w.server.current.trackId, 'two');
+  w.drop(); w.net.deaf = false; w.net.sockets = true; await w.run(10_000);
+  assert.equal(w.server.current.trackId, 'two'); assert.equal(c.api.player().state, 'playing');
+});
+
 scene('paused here during a loss it stays paused; paused on the phone during a loss it is paused here', { songs: LIST }, async w => {
   const c = await w.client(), phone = w.phone();
   await c.play(LIST); await w.run(10_000);

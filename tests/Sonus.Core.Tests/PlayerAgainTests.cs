@@ -77,6 +77,17 @@ public class PlayerAgainTests(ReferenceServer server) : WorldTests(server)
         Assert.Equal(what == "next" ? 1 : 0, pc.Toasts.Count);
     }
 
+    /// <summary>The same when the two clocks have drifted apart since the server last said its own.</summary>
+    [Theory, InlineData(-5000), InlineData(-1000), InlineData(5000)]
+    public void OnlyTheAnswerWasLostAndTheClocksDrifted(int off)
+    {
+        var w = New(["one", "two", "three", "four"]); var pc = w.Start();
+        pc.Play("one", "two", "three", "four"); w.Run(3000); w.Lag = 300;
+        w.ServerClock = off;
+        pc.Do(m => m.Next(), 400); w.Drop(); w.Run(300); w.Back(); w.Run(8000);
+        Is(w, pc, "two", PlayerState.Playing); Assert.True(w.PlaysHere);
+    }
+
     /// <summary>It was done, and the session stopped because this device was away: the song is heard here.</summary>
     [Theory, InlineData("next", 200), InlineData("album", 200), InlineData("next", 20_000), InlineData("album", 20_000)]
     public void DoneAndThenThisDeviceWasAway(string what, int away)

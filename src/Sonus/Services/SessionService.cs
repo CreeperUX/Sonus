@@ -246,7 +246,7 @@ public sealed class SessionService : IDisposable
         Func<PlaybackSession, bool>? isDone = null, Func<bool>? isOver = null)
     {
         if (_disposed) return Offline;
-        var one = new InLine(++_asked, action, fields, isDone, Session, ServerNow, PlaysHere, _music.LastPress.Number, _music.Stops, Connection, _music.Time.GetTimestamp()) { IsOver = isOver };
+        var one = new InLine(++_asked, action, fields, isDone, Session, ServerNow, _music.Time.GetUtcNow(), PlaysHere, _music.LastPress.Number, _music.Stops, Connection, _music.Time.GetTimestamp()) { IsOver = isOver };
         if (one.AnotherSong) SeekIsOver(one);
         var sent = !IsConnected || !(first || (_ready && _telling == 0 && _line.Count == 0)) ? WaitInLineAsync(one)
             : action == "seek" && _songsOut > 0 ? WaitForSongAsync(one)
@@ -329,9 +329,9 @@ public sealed class SessionService : IDisposable
     private PlaybackSession _welcomed = new(); // the session as the connection began with it, before this device told anything
     private bool _sounded;            // this device sounded then
 
-    /// <summary>A command as it was asked for: the session and the server's time then, whether this device had the music, how
+    /// <summary>A command as it was asked for: the session, the server's time and this device's then, whether this device had the music, how
     /// often play or pause had been pressed and the music had stopped by itself, and the connection.</summary>
-    private sealed record InLine(long Number, string Action, Func<object?>? Fields, Func<PlaybackSession, bool>? IsDone, PlaybackSession Session, long Now, bool Here, int Presses, int Stops, int Connection, long Since)
+    private sealed record InLine(long Number, string Action, Func<object?>? Fields, Func<PlaybackSession, bool>? IsDone, PlaybackSession Session, long Now, DateTimeOffset At, bool Here, int Presses, int Stops, int Connection, long Since)
     {
         public Func<bool>? IsOver { get; init; }
         /// <summary>This device sounded when it was found that no answer comes.</summary>
@@ -403,9 +403,10 @@ public sealed class SessionService : IDisposable
 
     /// <summary>The session, as this connection began with it, is as it was when that was asked for, or nobody has played, paused,
     /// sought or gone to a song since: nothing is done twice, and nobody's later press undone. (Not the session of now: this
-    /// device has told what plays here, and others in the line went before.)</summary>
+    /// device has told what plays here, and others in the line went before. The time of the press is the earlier of what it was
+    /// taken for then and what it is by this connection's word of the server's clock: what was known then may have been old.)</summary>
     private bool StillSo(InLine one) => _welcomed.Rev == one.Session.Rev
-        || (one.Action is "play" or "pause" or "seek" or "next" or "previous" or "jump" or "playContext" && _welcomed.At <= one.Now);
+        || (one.Action is "play" or "pause" or "seek" or "next" or "previous" or "jump" or "playContext" && _welcomed.At <= Math.Min(one.Now, ServerTimeOf(one.At)));
 
     /// <summary>The connection is there, and the server knows what was pressed here. What was pressed about the music here is not
     /// for another device that has begun to play meanwhile; a song or an album picked is. A seek waits for the answer to the song

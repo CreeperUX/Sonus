@@ -58,7 +58,11 @@ public struct ConnectState: Sendable {
     private let clock: @Sendable () -> TimeInterval
 
     /// The server's clock now (ms).
-    var serverNow: Double { serverTime + (clock() - received) * 1000 }
+    var serverNow: Double { serverTime(at: hereNow) }
+    /// This device's clock now, for `serverTime(at:)`.
+    var hereNow: TimeInterval { clock() }
+    /// The server's clock (ms) at that time of this device's, by what this session said of it.
+    func serverTime(at here: TimeInterval) -> Double { serverTime + (here - received) * 1000 }
     /// Seconds on the server's timeline. A retained snapshot advances while playing.
     public var position: Double { position(at: serverNow) }
     func position(at time: Double) -> Double {

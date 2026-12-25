@@ -92,6 +92,9 @@ public sealed class World : HttpMessageHandler
     /// <summary>How much later the app hears of the answer to a command than of the sessions the server sends (ms): that goes over the thread
     /// pool, the sessions straight to the window.</summary>
     public int AckLag { get; set; }
+    /// <summary>How far the server's clock is from this one (ms).</summary>
+    public int ServerClock { get; set; }
+    private long ServerNow => Clock.GetUtcNow().ToUnixTimeMilliseconds() + ServerClock;
     private bool _reachable = true;
 
     /// <summary>The connection is dead: what is sent over it, either way, is lost, and nobody has noticed until it breaks.</summary>
@@ -174,9 +177,9 @@ public sealed class World : HttpMessageHandler
 
     private JsonArray Ask(string op, string? id = null, JsonNode? msg = null)
     {
-        _state = _server.Ask(new JsonObject { ["op"] = op, ["now"] = Clock.GetUtcNow().ToUnixTimeMilliseconds(), ["id"] = id, ["msg"] = msg?.DeepClone() });
+        _state = _server.Ask(new JsonObject { ["op"] = op, ["now"] = ServerNow, ["id"] = id, ["msg"] = msg?.DeepClone() });
         // the server looks at its clock when it wants to (the end of a grace period)
-        if (_state["timer"]?.GetValue<long>() is { } at && at != _timer) Clock.In(at - Clock.GetUtcNow().ToUnixTimeMilliseconds(), () => { _timer = null; Deliver(Ask("tick")); });
+        if (_state["timer"]?.GetValue<long>() is { } at && at != _timer) Clock.In(at - ServerNow, () => { _timer = null; Deliver(Ask("tick")); });
         _timer = _state["timer"]?.GetValue<long>();
         return _state["out"]!.AsArray();
     }

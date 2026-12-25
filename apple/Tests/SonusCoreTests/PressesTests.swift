@@ -296,6 +296,13 @@ extension SoundTests {
         w.isDeaf = true; mac.next(); await w.run(5); await w.comeBack(20)
         expect(w, w.server.track == "two", "next, twice: \(w.server.track ?? "none")")
 
+        // The two clocks have drifted apart since the server last said its own.
+        for off in [-5.0, -1, 5] {
+            (w, mac) = try await elsewhere(plays: true)
+            w.serverClock = off; w.isDeaf = true; mac.next(); await w.run(5); await w.comeBack(20)
+            expect(w, w.server.track == "two", "next, twice, the clock off by \(off): \(w.server.track ?? "none")")
+        }
+
         (w, mac) = try await elsewhere(plays: true)
         let play = w.server.play
         w.isDeaf = true; w.album(["three"]); await w.run(5); await w.comeBack(20)
