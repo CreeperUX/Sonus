@@ -3,7 +3,6 @@ package com.creeperux.sonus.ui
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -21,31 +20,35 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import com.creeperux.sonus.ui.theme.SonusValues
 import kotlinx.coroutines.delay
 import kotlin.math.min
 
 /**
- * The app's motion, as the Windows app's Motion.cs has it: the same durations and foobar2k's ease-out curve. Pages and
+ * The app's motion: the durations and curves every Sonus client shares (SonusValues). Pages and
  * their first rows come in (a fade, a short rise), pressed things give a little, a like pops, the player follows the
  * finger. With the system's animations off (Settings › Accessibility › Remove animations, or an animator duration scale
  * of 0) Compose's own animations finish at once, and what is drawn here only for show (the entrances, the level bars)
  * is left out: things just appear, as with Windows' animation effects off.
  */
 object Motion {
-    /** foobar2k's ease-out (--cx-ease-out: cubic-bezier(.2, .8, .2, 1)): quick, then settling. */
-    val EaseOut = CubicBezierEasing(0.2f, 0.8f, 0.2f, 1f)
-    const val PRESS = 60 // --cx-motion-press
-    const val RELEASE = 120 // --cx-motion-release
-    const val ENTER = 140 // --cx-motion-enter
-    const val EXIT = 90 // --cx-motion-exit
-    const val CONTROL = 200 // --cx-motion-control
-    const val PUSH = 220 // --cx-motion-push
-    const val SHEET = 320 // --cx-motion-sheet: bigger moves
-    const val CLOSE = 200 // a sheet leaving: quicker than it came, speeding up
-    const val TINT = 600 // the page colour's change
+    /** Coming in: quick, then settling. */
+    val EaseOut = SonusValues.Motion.EnterCurve
+
+    /** Going out: speeding up. */
+    val EaseIn = SonusValues.Motion.ExitCurve
+    const val PRESS = SonusValues.Motion.PRESS
+    const val RELEASE = SonusValues.Motion.RELEASE
+    const val ENTER = SonusValues.Motion.ENTER
+    const val EXIT = SonusValues.Motion.EXIT
+    const val CONTROL = SonusValues.Motion.CONTROL
+    const val VIEW = SonusValues.Motion.VIEW // one page or panel for another, in place
+    const val PUSH = SonusValues.Motion.PUSH
+    const val SHEET = SonusValues.Motion.SHEET
+    const val CLOSE = SonusValues.Motion.CONTROL // a sheet leaving: quicker than it came, speeding up
+    const val TINT = SonusValues.Motion.TINT
 }
 
 /** Whether things move (the system's animator duration scale is not 0); read again when the app comes back. */
@@ -64,25 +67,25 @@ fun rememberMotionEnabled(): Boolean {
 val LocalPageShown = compositionLocalOf<Long?> { null }
 
 /**
- * One of a page's first rows or cards coming in, as the Windows app's Stagger: it fades in while it rises 16 dp into
- * place, a little after the one before (24 ms; the first eight, the rest with the eighth). Only while the page itself
- * is appearing: a row scrolled into view later is simply there.
+ * One of a page's first rows or cards coming in, as the Windows app's Stagger: it fades in while it rises a little into
+ * place, just after the one before (the first eight, the rest with the eighth). Only while the page itself
+ * is appearing: a row scrolled into view later is simply there. Not on a phone, whose pages move as a whole (rule V4).
  */
 @Composable
 fun Modifier.entrance(index: Int): Modifier {
     val shown = LocalPageShown.current ?: return this
-    if (!LocalMotion.current) return this
+    if (!LocalMotion.current || LocalLayout.current == Layout.Phone) return this
     val fresh = remember { SystemClock.uptimeMillis() - shown < 350 }
     if (!fresh || index > 24) return this
     val progress = remember { Animatable(0f) }
     LaunchedEffect(Unit) {
-        delay(min(index, 8) * 24L)
+        delay(min(index, SonusValues.Motion.ROW_COUNT) * SonusValues.Motion.ROW_DELAY.toLong())
         progress.animateTo(1f, tween(300, easing = Motion.EaseOut))
     }
     return graphicsLayer {
         val p = progress.value
         alpha = min(1f, p * 1.6f) // the fade is quicker than the rise (180 of 300 ms)
-        translationY = (1f - p) * 16.dp.toPx()
+        translationY = (1f - p) * SonusValues.Motion.rowRise.toPx()
     }
 }
 

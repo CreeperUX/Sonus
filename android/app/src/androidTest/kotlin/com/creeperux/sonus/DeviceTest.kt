@@ -196,9 +196,11 @@ class DeviceTest {
         assertThat(eventually { (first to false) in scrobbles() }).isTrue() // "now playing"
         if (TestServer.isDemo) assertThat(streams()).contains(first)
 
-        // past half the song the play counts (Scrobbling.counts), as on Windows
+        // jumping past half the song is no play (rule T10); what counts is tested on the computer, where time runs faster
+        // (SessionPlaybackTest, OwnPlaybackTest)
         instrumentation.runOnMainSync { graph.playback.seek(state().duration / 2 + 1) }
-        assertThat(eventually { (first to true) in scrobbles() }).isTrue()
+        Thread.sleep(3_000)
+        assertThat(scrobbles()).doesNotContain(first to true)
 
         // in the background the music goes on, and the system's media session says so
         device.pressHome()

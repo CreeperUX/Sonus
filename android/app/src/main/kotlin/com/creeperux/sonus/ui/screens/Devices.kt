@@ -51,6 +51,8 @@ import com.creeperux.sonus.ui.icons.KitIcon
 import com.creeperux.sonus.ui.rememberHaptics
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
+import com.creeperux.sonus.ui.theme.OnTint
+import com.creeperux.sonus.ui.theme.SonusValues
 
 /** Sonus Connect version 2, as last heard (recomposed when the session, its queue, the devices or the connection change). */
 @Composable
@@ -71,7 +73,7 @@ fun WhereLine(modifier: Modifier = Modifier, light: Boolean = false, besideStrip
     val link = rememberLink() ?: return
     if (besideStrip && link.playingElsewhere() != null) return
     val where = link.where ?: return
-    val color = if (light) Sonus.colors.accent else Sonus.colors.accentText
+    val color = if (light) OnTint.accentText else Sonus.colors.accentText
     Row(modifier.testTag("where"), verticalAlignment = Alignment.CenterVertically) {
         KitIcon("computer", size = 11.dp, tint = color)
         Spacer(Modifier.width(5.dp))
@@ -113,13 +115,13 @@ fun ElsewhereStrip(modifier: Modifier = Modifier) {
 
 /** The devices button (where to play); amber while another device plays. Absent without Sonus Connect version 2. */
 @Composable
-fun DevicesButton(light: Boolean = false, size: androidx.compose.ui.unit.Dp = 44.dp) {
+fun DevicesButton(light: Boolean = false, size: androidx.compose.ui.unit.Dp = SonusValues.Size.minTarget) {
     val link = rememberLink() ?: return
     var open by remember { mutableStateOf(false) }
     val elsewhere = link.session.activeDevice?.let { it != link.id } == true
     RoundButton(
-        "computer", "选择播放设备", { open = true }, Modifier.testTag("devices"), size = size,
-        on = elsewhere, tint = if (elsewhere) Sonus.colors.accent else if (light) Color.White else null,
+        "computer", "连接到设备", { open = true }, Modifier.testTag("devices"), size = size,
+        on = elsewhere, tint = if (elsewhere) (if (light) OnTint.accentText else Sonus.colors.accentText) else if (light) Color.White else null,
     )
     if (open) DevicesSheet(link) { open = false }
 }
@@ -232,7 +234,7 @@ private fun OtherDevice(link: SessionLink, d: SessionDevice, done: () -> Unit) {
             }
             RoundButton(
                 if (d.muted || d.volume <= 0) "volume-mute" else "volume-low", "「${d.name}」的音量", { volumeOpen = !volumeOpen },
-                Modifier.testTag("device-volume-${d.id}"), size = 40.dp, iconSize = 16.dp, on = volumeOpen,
+                Modifier.testTag("device-volume-${d.id}"), iconSize = 16.dp, on = volumeOpen,
             )
         }
         if (volumeOpen) Box(Modifier.padding(start = 42.dp)) { VolumeSlider(link, d) }
@@ -248,7 +250,7 @@ private fun VolumeSlider(link: SessionLink, d: SessionDevice) {
     SideEffect {
         if (!slider.isDragging) slider.value = if (d.muted) 0f else d.volume.toFloat().coerceIn(0f, 1f)
     }
-    val colors = SliderDefaults.colors(thumbColor = c.text, activeTrackColor = if (slider.isDragging) c.accent else c.text, inactiveTrackColor = c.text.copy(alpha = 0.2f))
+    val colors = SliderDefaults.colors(thumbColor = c.text, activeTrackColor = if (slider.isDragging) c.progressActive else c.progress, inactiveTrackColor = c.text.copy(alpha = 0.2f))
     Row(verticalAlignment = Alignment.CenterVertically) {
         KitIcon(if (slider.value <= 0f) "volume-mute" else "volume-low", size = 14.dp, tint = c.textMuted)
         Spacer(Modifier.width(10.dp))

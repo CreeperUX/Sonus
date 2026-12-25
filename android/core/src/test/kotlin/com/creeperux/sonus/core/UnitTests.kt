@@ -1,7 +1,9 @@
 package com.creeperux.sonus.core
 
+import com.creeperux.sonus.core.PlaylistEdits.Copy
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -150,7 +152,25 @@ class ClientTests {
         server.enqueue(MockResponse.Builder().code(200).body("<html>hello</html>").build())
         val e = runCatching { SubsonicClient.signIn(base(), "demo", "x", "Sonus", http) }.exceptionOrNull()
         assertThat(e).isInstanceOf(ServerUnreachableException::class.java)
-        assertThat(e!!.message).contains("不像是 Navidrome")
+        assertThat(e!!.message).contains("不像是音乐服务器")
+    }
+
+    @Test
+    fun theServerIsCalledByWhatItIs() = runTest {
+        suspend fun name(about: String, vararg extensions: String): String {
+            server.enqueue(ok(about))
+            server.enqueue(ok(",\"openSubsonicExtensions\":[${extensions.joinToString { "{\"name\":\"$it\",\"versions\":[1]}" }}]"))
+            return SubsonicClient(Login(base(), "demo", "s", "t"), "Sonus", http).connect().let { "${it.name} / ${it.version}" }
+        }
+        // what only a Sonus server has tells it from the one it stands in front of
+        assertThat(name(",\"type\":\"navidrome\",\"serverVersion\":\"1.2\"", "formPost", "sonusConnect")).isEqualTo("Sonus / Sonus 1.2")
+        assertThat(name(",\"type\":\"navidrome\",\"serverVersion\":\"0.5\"", "formPost")).isEqualTo("Navidrome / Navidrome 0.5")
+        assertThat(name(",\"type\":\"gonic\"")).isEqualTo("Gonic / Gonic")
+        assertThat(name("")).isEqualTo("Subsonic / Subsonic")
+        // one that knows nothing of extensions
+        server.enqueue(ok(",\"type\":\"ampache\""))
+        server.enqueue(MockResponse.Builder().code(404).build())
+        assertThat(SubsonicClient(Login(base(), "demo", "s", "t"), "Sonus", http).connect().name).isEqualTo("Ampache")
     }
 
     @Test
@@ -165,6 +185,74 @@ class ClientTests {
         val r = server.takeRequest()
         assertThat(r.method).isEqualTo("POST")
         assertThat(r.body!!.utf8()).contains("id=t1")
+    }
+
+    @Test
+    fun theServerIsThereWhenItGivesASubsonicAnswerARefusalToo(): Unit = runBlocking { // (real time: answers() waits by the clock)
+        val c = SubsonicClient(Login(base(), "demo", "s", "t"), "Sonus", http)
+        server.enqueue(ok(""))
+        assertThat(c.answers()).isTrue()
+        server.enqueue(MockResponse.Builder().code(200).body("{\"subsonic-response\":{\"status\":\"failed\",\"error\":{\"code\":40}}}").build())
+        assertThat(c.answers()).isTrue()
+        server.enqueue(MockResponse.Builder().code(502).body("<html>Bad Gateway</html>").build()) // a proxy whose server is gone
+        assertThat(c.answers()).isFalse()
+        server.enqueue(MockResponse.Builder().code(200).body("<html>sign in to the hotel's network</html>").build())
+        assertThat(c.answers()).isFalse()
+        server.close()
+        assertThat(c.answers()).isFalse()
+    }
+
+    @Test
+    fun aServerThatIsNotThereIsNoSongWithoutLyrics() = runTest {
+        val c = SubsonicClient(Login(base(), "demo", "s", "t"), "Sonus", http)
+        val t = Track(id = "a", title = "T", artist = "A", artistId = "ar", album = "X", albumId = "al", albumArtist = "A")
+        server.enqueue(MockResponse.Builder().code(200).body("{\"subsonic-response\":{\"status\":\"failed\",\"error\":{\"code\":70}}}").build())
+        assertThat(c.lyrics(t)).isNull()
+        server.enqueue(MockResponse.Builder().code(502).build())
+        assertThat(runCatching { c.lyrics(t) }.exceptionOrNull()).isInstanceOf(SubsonicException::class.java)
+        server.close()
+        assertThat(runCatching { c.lyrics(t) }.exceptionOrNull()).isInstanceOf(ServerUnreachableException::class.java)
+    }
+
+    @Test
+    fun playlistsSayWhoseTheyAreAndWhichFollowRules() = runTest {
+        server.dispatcher = object : mockwebserver3.Dispatcher() {
+            override fun dispatch(request: mockwebserver3.RecordedRequest): MockResponse = when (request.url.encodedPath) {
+                "/rest/getPlaylists.view" -> ok(""","playlists":{"playlist":[{"id":"mine","name":"M","owner":"demo"},{"id":"smart","name":"S","owner":"demo","readonly":true},{"id":"other","name":"O","owner":"friend"}]}""")
+                else -> request.url.queryParameter("id").let { ok(""","playlist":{"id":"$it",${if (it == "smart") "\"validUntil\":\"2026-12-24T00:00:00Z\"," else ""}"entry":[{"id":"a"},{"id":"b"},{"id":"a"}]}""") }
+            }
+        }
+        val c = SubsonicClient(Login(base(), "demo", "s", "t"), "Sonus", http)
+        val (mine, smart, other) = c.getPlaylists { J.str(it, "id")!! }
+        assertThat(mine.entries).containsExactly("a", "b", "a").inOrder() // as it is
+        assertThat(listOf(mine, smart, other).map { it.isEditable }).containsExactly(true, false, false).inOrder()
+        assertThat(listOf(mine, smart, other).map { it.canRename }).containsExactly(true, true, false).inOrder()
+        assertThat(listOf(mine, smart, other).map { it.smart }).containsExactly(false, true, false).inOrder()
+    }
+
+    @Test
+    fun marksAreReadAsTheyAreNow() = runTest {
+        val c = SubsonicClient(Login(base(), "demo", "s", "t"), "Sonus", http)
+        server.enqueue(ok(""","sonusMarks":{"next":"1798047917755.2291","song":[{"id":"a","starred":"2026-12-23T18:45:17.75+01:00","playCount":7,"played":"2026-12-23T17:00:00Z"},{"id":"b"}],"album":[{"id":"al"}]}"""))
+        val m = c.marks("1798000000000")
+        assertThat(server.takeRequest().url.queryParameter("since")).isEqualTo("1798000000000")
+        assertThat(m.next).isEqualTo("1798047917755.2291") // as it came: it is no number to work with
+        assertThat(m.songs[0]).isEqualTo(SongMarks("a", true, java.time.Instant.parse("2026-12-23T17:45:17.750Z").toEpochMilli(), 7, java.time.Instant.parse("2026-12-23T17:00:00Z").toEpochMilli()))
+        assertThat(m.songs[1]).isEqualTo(SongMarks("b", false, null, 0, null))
+        server.enqueue(ok(""","sonusMarks":{"next":"1"}"""))
+        c.marks(null)
+        assertThat(server.takeRequest().url.queryParameter("since")).isNull()
+    }
+
+    @Test
+    fun aSongTheServerDoesNotHaveIsNull() = runTest {
+        val c = SubsonicClient(Login(base(), "demo", "s", "t"), "Sonus", http)
+        server.enqueue(ok(""","song":{"id":"new","title":"T"}"""))
+        assertThat(J.str(c.song("new"), "title")).isEqualTo("T")
+        server.enqueue(MockResponse.Builder().code(200).body("{\"subsonic-response\":{\"status\":\"failed\",\"error\":{\"code\":70}}}").build())
+        assertThat(c.song("gone")).isNull()
+        server.enqueue(MockResponse.Builder().code(503).build())
+        assertThat(runCatching { c.song("new") }.exceptionOrNull()).isInstanceOf(SubsonicException::class.java)
     }
 
     @Test
@@ -267,6 +355,14 @@ class LyricsTests {
         val lines = LyricsParser.parse("[ar:Someone]\n[00:12.50]Hello\n[00:05.00][00:20]Twice\n\n[01:02.123]End")!!
         assertThat(lines.map { it.time }).containsExactly(5.0, 12.5, 20.0, 62.123).inOrder()
         assertThat(lines.map { it.text }).containsExactly("Twice", "Hello", "Twice", "End").inOrder()
+    }
+
+    @Test
+    fun anOffsetInTheTextShowsThemSooner() {
+        assertThat(LyricsParser.parse("[offset:+250]\n[00:05]a\n[00:10.5]b")!!.map { it.time }).containsExactly(4.75, 10.25).inOrder()
+        assertThat(LyricsParser.parse("[offset:-500]\n[00:05]a")!!.single().time).isEqualTo(5.5)
+        assertThat(LyricsParser.parse("[offset:2000]\n[00:01]a\n[00:05]b")!!.map { it.time }).containsExactly(0.0, 3.0).inOrder()
+        assertThat(LyricsParser.parse("[offset:2000]\none\n\n")!!.map { it.text }).containsExactly("one")
     }
 
     @Test
@@ -546,6 +642,42 @@ class PlayQueueTests {
     }
 
     @Test
+    fun aSongThatIsThereTwiceIsTwoSongs() {
+        val q = queue(3)
+        val list = listOf("t0", "t1", "t0", "t2")
+        assertThat(q.start(ctx, list, "t0", startIndex = 2)).isEqualTo("t0")
+        assertThat(q.pointer).isEqualTo(2)
+        assertThat(q.currentKey).isEqualTo("c2:t0")
+        assertThat(q.peek()).isEqualTo("t2")
+        q.changeOrder(PlaybackOrder.ShuffleTracks)
+        assertThat(q.contextIds.sorted()).isEqualTo(list.sorted()) // both copies are still there
+        assertThat(q.currentKey).isEqualTo("c2:t0") // rearranging does not make it another entry
+        q.changeOrder(PlaybackOrder.Default)
+        assertThat(q.contextIds).isEqualTo(list)
+        assertThat(q.pointer).isEqualTo(2)
+        // the same song queued by hand: going back is to the list's copy, not past it
+        q.add(listOf("t0"))
+        assertThat(q.next()).isEqualTo("t0")
+        assertThat(q.currentKey).isEqualTo("q1")
+        assertThat(q.peekPrevious()).isEqualTo("t0")
+        assertThat(q.previous()).isEqualTo("t0")
+        assertThat(q.pointer).isEqualTo(2)
+        assertThat(q.previous()).isEqualTo("t1")
+    }
+
+    @Test
+    fun fromShuffledSongsToAlbumsTheSongsOfAnAlbumAreInItsOrder() {
+        val q = queue(9)
+        q.start(ctx, all, "t5")
+        q.changeOrder(PlaybackOrder.ShuffleTracks)
+        q.changeOrder(PlaybackOrder.ShuffleAlbums)
+        val runs = q.contextIds.groupBy { tracks.getValue(it).albumId }.values
+        assertThat(runs.all { it == it.sorted() }).isTrue()
+        assertThat(q.contextIds.take(4)).containsExactly("t4", "t5", "t6", "t7").inOrder()
+        assertThat(q.pointer).isEqualTo(1) // what stands before it in its album counts as played
+    }
+
+    @Test
     fun unknownSongsAreLeftOut() {
         val q = queue()
         assertThat(q.start(ctx, listOf("nope"), null)).isNull()
@@ -559,6 +691,185 @@ class PlayQueueTests {
         q.onChanged = { changes++ }
         q.start(ctx, all, "t0"); q.add(listOf("t3")); q.next(); q.changeOrder(PlaybackOrder.RepeatPlaylist)
         assertThat(changes).isEqualTo(4)
+    }
+}
+
+class AutoQualityTests {
+    @Test
+    fun aSongLowersItByOneStepHoweverOftenItWaits() {
+        val q = AutoQuality()
+        assertThat(q.waited(most = 3)).isTrue()
+        assertThat(q.waited(most = 3)).isFalse()
+        assertThat(q.lowered).isEqualTo(1)
+        q.ended()
+        repeat(4) { q.waited(most = 3); q.ended() }
+        assertThat(q.lowered).isEqualTo(3) // and no further
+        q.reset()
+        assertThat(q.waited(most = 0)).isFalse() // a quality that was chosen stays
+        assertThat(q.lowered).isEqualTo(0)
+    }
+
+    @Test
+    fun twoSongsInARowWithoutAWaitRaiseIt() {
+        val q = AutoQuality()
+        q.waited(most = 1)
+        assertThat(q.ended()).isFalse() // the one that waited is none
+        assertThat(q.ended()).isFalse()
+        assertThat(q.waited(most = 1)).isFalse() // at the lowest step already: not smooth all the same
+        assertThat(q.ended()).isFalse()
+        assertThat(q.ended()).isFalse()
+        assertThat(q.ended()).isTrue()
+        assertThat(q.lowered).isEqualTo(0)
+        q.waited(most = 1)
+        repeat(3) { q.left() } // skipped by hand
+        assertThat(q.lowered).isEqualTo(1)
+    }
+}
+
+class SearchTests {
+    @Test
+    fun theBestResultIsAnArtistElseAnAlbumElseAPlaylistElseASong() {
+        val all = SearchResult(listOf("t"), listOf("al"), listOf("ar"))
+        assertThat(all.best(listOf("p"))).isEqualTo(CardRef("artist", "ar"))
+        assertThat(all.copy(artists = emptyList()).best(listOf("p"))).isEqualTo(CardRef("album", "al"))
+        assertThat(all.copy(artists = emptyList(), albums = emptyList()).best(listOf("p"))).isEqualTo(CardRef("playlist", "p"))
+        assertThat(all.copy(artists = emptyList(), albums = emptyList()).best(emptyList())).isEqualTo(CardRef("song", "t"))
+        assertThat(SearchResult.None.best(emptyList())).isNull()
+    }
+}
+
+class PlaylistEditTests {
+    private val held = listOf("a", "b", "a", "c")
+
+    @Test
+    fun songsThePlaylistHoldsAreNotAddedAgainUnasked() {
+        assertThat(PlaylistEdits.adding(held, listOf("d", "a", "e", "d"))).isEqualTo(PlaylistEdits.Adding(listOf("d", "e"), listOf("a")))
+        assertThat(PlaylistEdits.said("X", 0, 1)).isEqualTo("已经在“X”里了")
+        assertThat(PlaylistEdits.said("X", 8, 0)).isEqualTo("已将 8 首加入“X”")
+        assertThat(PlaylistEdits.said("X", 8, 4)).isEqualTo("已将 8 首加入“X”，另外 4 首已经在里面了")
+    }
+
+    @Test
+    fun theCopyThatWasPickedIsFoundInAPlaylistThatChanged() {
+        assertThat(PlaylistEdits.placeOf(held, Copy("a", 2))).isEqualTo(2)
+        assertThat(PlaylistEdits.placeOf(held, Copy("c", 1))).isEqualTo(3) // moved meanwhile
+        assertThat(PlaylistEdits.placeOf(listOf("x", "a", "b", "a"), Copy("a", 2))).isEqualTo(1) // of two as near the first
+        assertThat(PlaylistEdits.placeOf(held, Copy("x", 1))).isEqualTo(-1)
+    }
+
+    @Test
+    fun aSongIsPutBackBeforeTheOneItStoodBefore() {
+        assertThat(PlaylistEdits.with(listOf("a", "b", "c"), "x", Copy("c", 2))).containsExactly("a", "b", "x", "c").inOrder()
+        assertThat(PlaylistEdits.with(listOf("n", "a", "b", "c"), "x", Copy("c", 2))).containsExactly("n", "a", "b", "x", "c").inOrder()
+        assertThat(PlaylistEdits.with(listOf("a", "b"), "x", null)).containsExactly("a", "b", "x").inOrder()
+        assertThat(PlaylistEdits.with(listOf("a", "b"), "x", Copy("gone", 1))).containsExactly("a", "x", "b").inOrder() // where it stood
+        assertThat(PlaylistEdits.with(listOf("a"), "x", Copy("gone", 5))).containsExactly("a", "x").inOrder()
+    }
+
+    @Test
+    fun aSongIsMovedBeforeItsNewNeighbour() {
+        val list = listOf("a", "b", "c", "d")
+        assertThat(PlaylistEdits.moved(list, Copy("a", 0), Copy("d", 3))).containsExactly("b", "c", "a", "d").inOrder()
+        assertThat(PlaylistEdits.moved(list, Copy("d", 3), Copy("a", 0))).containsExactly("d", "a", "b", "c").inOrder()
+        assertThat(PlaylistEdits.moved(list, Copy("b", 1), null)).containsExactly("a", "c", "d", "b").inOrder()
+        assertThat(PlaylistEdits.moved(list, Copy("a", 0), Copy("b", 1))).isEqualTo(list) // where it is
+        assertThat(PlaylistEdits.moved(list, Copy("x", 1), null)).isNull()
+        // copies of one song, and before one another
+        assertThat(PlaylistEdits.moved(held, Copy("a", 2), Copy("a", 0))).containsExactly("a", "a", "b", "c").inOrder()
+        assertThat(PlaylistEdits.moved(held, Copy("a", 0), Copy("c", 3))).containsExactly("b", "a", "a", "c").inOrder()
+        assertThat(PlaylistEdits.moved(held, Copy("a", 0), Copy("a", 2))).containsExactly("b", "a", "a", "c").inOrder()
+        // the playlist is another by now: both are found
+        assertThat(PlaylistEdits.moved(listOf("n", "a", "b", "c", "d", "m"), Copy("a", 0), Copy("d", 3))).containsExactly("n", "b", "c", "a", "d", "m").inOrder()
+    }
+}
+
+class MenuTests {
+    private fun words(groups: List<List<MenuItem>>) = groups.joinToString(" — ") { g -> g.joinToString(" · ") { it.text } }
+    private fun playlist(kind: PlaylistKind, smart: Boolean = false, mine: Boolean = true) = Playlist("p", "P", kind, smart = smart, mine = mine)
+
+    // the words and the order are the specification's (rules M1 and M2)
+    @Test
+    fun aSong() {
+        assertThat(words(Menus.song(liked = false))).isEqualTo("加入播放队列 · 下一首播放 · 加入歌单 · 开始电台 · 喜欢 — 查看艺人 · 查看专辑 — 属性")
+        assertThat(words(Menus.song(liked = true, playlist = playlist(PlaylistKind.User)))).isEqualTo("加入播放队列 · 下一首播放 · 加入歌单 · 从歌单中移除 · 开始电台 · 取消喜欢 — 查看艺人 · 查看专辑 — 属性")
+        assertThat(words(Menus.song(liked = true, playlist = playlist(PlaylistKind.Liked)))).contains("加入歌单 · 从我喜欢的音乐中移除 · 开始电台")
+        for (kind in listOf(PlaylistKind.ReadOnly, PlaylistKind.Library)) assertThat(words(Menus.song(false, playlist(kind)))).doesNotContain("移除")
+    }
+
+    @Test
+    fun aSongInTheQueue() {
+        assertThat(words(Menus.queued(liked = false, up = true, down = false))).isEqualTo("立即播放 · 从队列中移除 · 上移 — 下一首播放 · 加入歌单 · 开始电台 · 喜欢 — 查看艺人 · 查看专辑 — 属性")
+    }
+
+    @Test
+    fun albumsArtistsAndPlaylists() {
+        assertThat(words(Menus.album)).isEqualTo("加入播放队列 · 下一首播放 · 加入歌单 · 查看艺人")
+        assertThat(words(Menus.artist)).isEqualTo("加入播放队列 · 下一首播放")
+        assertThat(words(Menus.playlist(playlist(PlaylistKind.User), rules = true))).isEqualTo("加入播放队列 · 下一首播放 — 重命名 · 删除歌单")
+        assertThat(words(Menus.playlist(playlist(PlaylistKind.ReadOnly, mine = false), rules = true))).isEqualTo("加入播放队列 · 下一首播放")
+        assertThat(words(Menus.playlist(playlist(PlaylistKind.ReadOnly, smart = true), rules = true))).isEqualTo("加入播放队列 · 下一首播放 — 修改规则 — 重命名 · 删除歌单")
+        assertThat(words(Menus.playlist(playlist(PlaylistKind.ReadOnly, smart = true), rules = false))).doesNotContain("修改规则")
+        assertThat(words(Menus.playlist(playlist(PlaylistKind.ReadOnly, smart = true, mine = false), rules = true))).isEqualTo("加入播放队列 · 下一首播放")
+        assertThat(words(Menus.card(Menus.artist))).isEqualTo("播放 · 随机播放 — 加入播放队列 · 下一首播放")
+    }
+}
+
+class HomeShelfTests {
+    @Test
+    fun whatWasNotHeardForThirtyDaysAndWhatIsHiRes() {
+        val now = 1_800_000_000_000
+        val day = 86_400_000L
+        fun t(id: String, album: String, played: Long?, bits: Int = 16, rate: Int = 44_100, n: Int = 1) =
+            Track(id = id, title = id, artist = "A", artistId = "ar", album = album, albumId = album, albumArtist = "A", number = n, lastPlayed = played, bitDepth = bits, sampleRate = rate)
+        val lib = LibraryBuilder.group(
+            listOf(
+                t("1", "new", now - 2 * day), t("2", "old", now - 31 * day), t("3", "older", now - 400 * day), t("4", "never", null), t("5", "edge", now - 30 * day),
+                t("6", "one", now, n = 1), t("7", "one", now, bits = 24, rate = 96_000, n = 2), t("8", "cd", now, rate = 48_000),
+            ),
+            linkedMapOf(),
+        )
+        val home = HomeShelves.from(lib, emptyList(), now)
+        assertThat(home.forgotten.map { it.id }).containsExactly("older", "old").inOrder()
+        assertThat(home.hiRes.map { it.id }).containsExactly("one") // any song of the album makes it one
+    }
+}
+
+class QueueMoveTests {
+    private fun e(id: String, manual: Boolean) = QueueEntry(id, "t-$id", manual)
+    private val entries = listOf(e("q1", true), e("q2", true), e("c1", false), e("c2", false), e("c3", false))
+
+    @Test
+    fun aRowBeforeTheLineIsAmongTheSongsQueuedByHand() {
+        // without c2 the panel shows q1 q2 | c1 c3: rows 0 1 2 3 4
+        assertThat(QueueMove.of(entries, "c2", 0)).isEqualTo(QueueMove(listOf("c2", "q1", "q2", "c1", "c3"), listOf("c2"), true))
+        assertThat(QueueMove.of(entries, "c2", 2)).isEqualTo(QueueMove(listOf("q1", "q2", "c2", "c1", "c3"), listOf("c2"), true))
+        assertThat(QueueMove.of(entries, "c2", 3)).isEqualTo(QueueMove(listOf("q1", "q2", "c2", "c1", "c3"), listOf("c2"), false))
+        assertThat(QueueMove.of(entries, "c2", 4)).isNull() // where it is
+        assertThat(QueueMove.of(entries, "c2", 99)).isEqualTo(QueueMove(listOf("q1", "q2", "c1", "c3", "c2"), listOf("c2"), false))
+        // the last one queued by hand, just over the line: the same order, the other section
+        assertThat(QueueMove.of(entries, "q2", 2)).isEqualTo(QueueMove(listOf("q1", "q2", "c1", "c2", "c3"), listOf("q2"), false))
+        assertThat(QueueMove.of(entries, "gone", 0)).isNull()
+    }
+
+    @Test
+    fun upAndDownGoOverTheLine() {
+        assertThat(QueueMove.by(entries, "q1", -1)).isNull()
+        assertThat(QueueMove.by(entries, "q1", 1)!!.order).containsExactly("q2", "q1", "c1", "c2", "c3").inOrder()
+        assertThat(QueueMove.by(entries, "q2", 1)).isEqualTo(QueueMove(listOf("q1", "q2", "c1", "c2", "c3"), listOf("q2"), false))
+        assertThat(QueueMove.by(entries, "c1", -1)).isEqualTo(QueueMove(listOf("q1", "q2", "c1", "c2", "c3"), listOf("c1"), true))
+        assertThat(QueueMove.by(entries, "c2", -1)!!.order).containsExactly("q1", "q2", "c2", "c1", "c3").inOrder()
+        assertThat(QueueMove.by(entries, "c3", 1)).isNull()
+    }
+
+    @Test
+    fun theQueueDoesWhatTheMoveSays() {
+        val tracks = (0 until 6).associate { i -> "t$i" to Track(id = "t$i", title = "$i", artist = "A", artistId = "ar", album = "X", albumId = "al", albumArtist = "A") }
+        val q = PlayQueue({ tracks[it] })
+        q.start(PlayContext("album", "x", "X"), tracks.keys.toList(), "t0")
+        q.add(listOf("t5"))
+        QueueMove.by(q.entries, "c1:t1", -1)!!.let { q.move(it.order, it.keys, it.toManual) }
+        assertThat(q.entries.filter { it.manual }.map { it.trackId }).containsExactly("t5", "t1").inOrder()
+        assertThat(q.entries.filter { !it.manual }.map { it.trackId }).containsExactly("t2", "t3", "t4", "t5").inOrder()
     }
 }
 
@@ -599,6 +910,16 @@ class FormatTests {
         assertThat(Formats.duration(Double.NaN)).isEqualTo("0:00")
         assertThat(Formats.longDuration(4800.0)).isEqualTo("约 1 小时 20 分钟")
         assertThat(Formats.longDuration(10.0)).isEqualTo("约 1 分钟")
+        assertThat(Formats.longDuration(0.0)).isEqualTo("约 1 分钟")
+        assertThat(Formats.longDuration(149.0)).isEqualTo("约 2 分钟")
+        assertThat(Formats.longDuration(150.0)).isEqualTo("约 3 分钟") // half a minute is one more
+        assertThat(Formats.longDuration(3570.0)).isEqualTo("约 1 小时 0 分钟")
+    }
+
+    @Test
+    fun thePlaybackOrdersHaveTheirNamesInOrder() {
+        assertThat(PlaybackOrder.entries.map(Formats::order))
+            .containsExactly("按顺序", "列表循环", "单曲循环", "随机（按歌曲）", "随机（按专辑）", "随机（按文件夹）", "每次随便抽一首").inOrder()
     }
 
     @Test
@@ -618,14 +939,5 @@ class FormatTests {
         assertThat(Formats.relative(now - 5 * 60_000, now)).isEqualTo("5 分钟前")
         assertThat(Formats.relative(now - 3 * 86_400_000L, now)).isEqualTo("3 天前")
         assertThat(Formats.khz(44100)).isEqualTo("44.1")
-    }
-
-    @Test
-    fun scrobblingCountsPastHalfOrFourMinutes() {
-        assertThat(Scrobbling.countsAt(200.0)).isEqualTo(100.0)
-        assertThat(Scrobbling.countsAt(600.0)).isEqualTo(240.0)
-        assertThat(Scrobbling.counts(99.0, 200.0)).isFalse()
-        assertThat(Scrobbling.counts(100.0, 200.0)).isTrue()
-        assertThat(Scrobbling.counts(10.0, 0.0)).isFalse()
     }
 }

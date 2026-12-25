@@ -63,6 +63,8 @@ android {
             it.systemProperty("robolectric.graphicsMode", "LEGACY")
             it.systemProperty("robolectric.sqliteMode", "LEGACY")
             it.systemProperty("robolectric.conscryptMode", "OFF")
+            // how many times as fast the player tests' clocks run (PlayerDesk.SPEED): another speed is another run
+            it.inputs.property("sonusTestSpeed", providers.environmentVariable("SONUS_TEST_SPEED").orElse(""))
         }
         animationsDisabled = true
     }

@@ -78,7 +78,7 @@ object DeviceLogin {
                     }
                     val body = J.obj(Json.parseToJsonElement(res.body.string()), "subsonic-response")
                     if (body == null) {
-                        last = ServerUnreachableException("$candidate 不像是 Navidrome。")
+                        last = ServerUnreachableException("$candidate 不像是音乐服务器。")
                         return@use
                     }
                     val server = Redirects.movedBase(request.url, res.request.url, "/rest/getOpenSubsonicExtensions.view") ?: candidate
@@ -183,10 +183,4 @@ object AppName {
         for (app in listOf(NAME, FORMER)) if (client.startsWith("$app (") && client.endsWith(")")) return client.substring(app.length + 2, client.length - 1)
         return client
     }
-}
-
-/** When a play counts (the Windows app's MusicService.OnTick): past half the song or four minutes, whichever is sooner. */
-object Scrobbling {
-    fun countsAt(durationSeconds: Double): Double = minOf(240.0, durationSeconds / 2)
-    fun counts(positionSeconds: Double, durationSeconds: Double) = durationSeconds > 0 && positionSeconds >= countsAt(durationSeconds)
 }

@@ -3,6 +3,7 @@ package com.creeperux.sonus.core
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -31,7 +32,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
- * A client for Navidrome or any server speaking the Subsonic API with the OpenSubsonic extensions
+ * A client for a Sonus server, Navidrome or any other speaking the Subsonic API with the OpenSubsonic extensions
  * (subsonic.org/pages/api.jsp, opensubsonic.netlify.app), as the Windows app's SubsonicClient: token or API key
  * authentication; JSON answers; writes are POSTed as forms when the server reads them. Answers are parsed off the main
  * thread (OkHttp's threads); every function is safe to call from any coroutine.
@@ -116,7 +117,7 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
                 Redirects.movedBase(url.toHttpUrl(), res.request.url, "/rest/$method.view")?.let { moved -> login = login.copy(server = moved) }
             }
         } catch (e: RedirectRefusedException) {
-            throw SubsonicException(0, e.message.orEmpty())
+            throw SubsonicException(0, e.message.orEmpty(), isAnswer = false)
         } catch (e: IOException) {
             online.value = false
             throw ServerUnreachableException("无法连接到音乐服务器。检查网络，然后重新连接。", e)
@@ -136,6 +137,19 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
         r
     }
 
+    /** The server is there: it gives a Subsonic answer, be it a refusal. No answer in time, a broken one or a proxy's error
+     *  is none. */
+    suspend fun answers(withinMs: Long = 5_000): Boolean = withTimeoutOrNull(withinMs) {
+        try {
+            call("ping")
+            true
+        } catch (e: SubsonicException) {
+            e.isAnswer
+        } catch (_: ServerUnreachableException) {
+            false
+        }
+    } ?: false
+
     // ---------------------------------------------------------------- the server and the library
 
     suspend fun connect(): ServerInfo {
@@ -149,8 +163,8 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
         } catch (_: SubsonicException) {
             // plain Subsonic
         }
-        val type = J.str(r, "type").orEmpty()
-        val name = if (type == "navidrome") "Navidrome" else if (type.isNotEmpty()) type.replaceFirstChar { it.uppercase() } else "Subsonic"
+        // (a Sonus server calls itself what older clients know: what only it has tells it apart)
+        val name = if (extensions.any { it.startsWith("sonus") }) "Sonus" else J.str(r, "type").orEmpty().ifEmpty { "Subsonic" }.replaceFirstChar { it.uppercase() }
         return ServerInfo(name, "$name ${J.str(r, "serverVersion").orEmpty()}".trim(), J.str(r, "version") ?: API_VERSION, J.bool(r, "openSubsonic"))
     }
 
@@ -215,20 +229,23 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
     suspend fun getPlaylists(remember: (JsonElement) -> String): List<Playlist> = coroutineScope {
         val list = J.array(J.obj(call("getPlaylists"), "playlists"), "playlist")
         val gate = Semaphore(4)
-        list.map { p ->
-            async {
-                gate.withPermit {
-                    val d = J.obj(call("getPlaylist", listOf("id" to J.str(p, "id"))), "playlist")
-                    val owner = J.str(p, "owner") ?: login.user
-                    Playlist(
-                        id = J.str(p, "id")!!, name = J.str(p, "name").orEmpty(), owner = owner, comment = J.str(p, "comment"),
-                        kind = if (J.bool(p, "readonly") || !owner.equals(login.user, ignoreCase = true)) PlaylistKind.ReadOnly else PlaylistKind.User,
-                        changed = J.date(p, "changed") ?: System.currentTimeMillis(),
-                        entries = J.array(d, "entry").map(remember),
-                    )
-                }
-            }
-        }.awaitAll()
+        list.map { p -> async { gate.withPermit { playlistOf(J.obj(call("getPlaylist", listOf("id" to J.str(p, "id"))), "playlist"), p, remember) } } }.awaitAll()
+    }
+
+    /** One playlist as the server has it now. */
+    suspend fun getPlaylist(id: String, remember: (JsonElement) -> String): Playlist = J.obj(call("getPlaylist", listOf("id" to id)), "playlist").let { playlistOf(it, it, remember) }
+
+    /** [d]: the answer with its songs; [p]: as the list of playlists has it. */
+    private fun playlistOf(d: JsonObject?, p: JsonElement?, remember: (JsonElement) -> String): Playlist {
+        val owner = J.str(p, "owner") ?: login.user
+        val mine = owner.equals(login.user, ignoreCase = true)
+        return Playlist(
+            id = J.str(p, "id").orEmpty(), name = J.str(p, "name").orEmpty(), owner = owner, comment = J.str(p, "comment"),
+            kind = if (J.bool(p, "readonly") || !mine) PlaylistKind.ReadOnly else PlaylistKind.User,
+            mine = mine, smart = J.str(d, "validUntil") != null || J.str(p, "validUntil") != null, // only a smart playlist's songs are good for a while
+            changed = J.date(p, "changed") ?: System.currentTimeMillis(),
+            entries = J.array(d, "entry").map(remember),
+        )
     }
 
     /** A new playlist; its id (an older server answers without the playlist: null). */
@@ -259,6 +276,26 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
         call("scrobble", listOf("id" to songId, "submission" to submission, "time" to startedAt), post = true)
     }
 
+    /** What the user liked and played, as it is now, of the songs where that may have changed [since] the answer whose `next`
+     *  this is (or a time, in ms on the server's clock; null: all that have something). For servers whose Connect says
+     *  `marks`. */
+    suspend fun marks(since: String?): SonusMarks {
+        val r = J.obj(call("getSonusMarks", listOf("since" to since)), "sonusMarks")
+        return SonusMarks(
+            J.str(r, "next"),
+            J.array(r, "song").mapNotNull { m ->
+                J.str(m, "id")?.let { SongMarks(it, J.str(m, "starred") != null, J.date(m, "starred"), J.int(m, "playCount"), J.date(m, "played")) }
+            },
+        )
+    }
+
+    /** One song, as the lists have it; null when the server has none by that id (or not for this user). */
+    suspend fun song(id: String): JsonElement? = try {
+        J.obj(call("getSong", listOf("id" to id)), "song")
+    } catch (e: SubsonicException) {
+        if (e.isAnswer) null else throw e
+    }
+
     suspend fun search(query: String): SearchResult {
         val r = J.obj(call("search3", listOf("query" to query, "songCount" to 200, "albumCount" to 60, "artistCount" to 30)), "searchResult3")
         fun ids(k: String) = J.array(r, k).mapNotNull { J.str(it, "id") }
@@ -267,7 +304,8 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
 
     // ---------------------------------------------------------------- lyrics, radio, artist information
 
-    /** The song's lyrics: OpenSubsonic structured lyrics (synced first), else getLyrics; null when there are none. */
+    /** The song's lyrics: OpenSubsonic structured lyrics (synced first), else getLyrics; null when there are none. Throws
+     *  when the server could not be asked: that is not "no lyrics" (rule L4). */
     suspend fun lyrics(t: Track): List<LyricLine>? {
         if ("songLyrics" in extensions) {
             try {
@@ -275,15 +313,16 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
                 val pick = list.firstOrNull { J.bool(it, "synced") && J.array(it, "line").isNotEmpty() }
                     ?: list.firstOrNull { J.array(it, "line").isNotEmpty() }
                 if (pick != null) return LyricsParser.fromStructured(pick)
-            } catch (_: SubsonicException) {
+            } catch (e: SubsonicException) {
+                if (!e.isAnswer) throw e
                 // fall back to getLyrics
             }
         }
         return try {
             val r = J.obj(call("getLyrics", listOf("artist" to t.artist, "title" to t.title)), "lyrics")
             LyricsParser.parse(J.str(r, "value"))
-        } catch (_: SubsonicException) {
-            null
+        } catch (e: SubsonicException) {
+            if (e.isAnswer) null else throw e // a server that has none, or does not know the question; not one that is not there
         }
     }
 
@@ -393,7 +432,11 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
     }
 
     /** The server answered something that is not a Subsonic answer (a web page, a proxy's error). */
-    class NotSubsonicException(cause: Throwable?) : Exception("not a Subsonic answer", cause)
+    class NotSubsonicException(cause: Throwable?) : SubsonicException(0, "服务器的回答不像音乐服务器的。", isAnswer = false) {
+        init {
+            initCause(cause)
+        }
+    }
 
     companion object {
         const val API_VERSION = "1.16.1"
@@ -471,7 +514,7 @@ class SubsonicClient(login: Login, val clientName: String, private val http: OkH
             } catch (e: ServerUnreachableException) {
                 throw ServerUnreachableException("连不上 $baseUrl。检查地址和网络；服务器在外网时需要 HTTPS。", e.cause ?: e)
             } catch (_: NotSubsonicException) {
-                throw ServerUnreachableException("$baseUrl 不像是 Navidrome（没有 Subsonic API 的回应）。")
+                throw ServerUnreachableException("$baseUrl 不像是音乐服务器（没有 Subsonic API 的回应）。")
             }
             return client.login // at the address the server answered at, when it redirected
         }

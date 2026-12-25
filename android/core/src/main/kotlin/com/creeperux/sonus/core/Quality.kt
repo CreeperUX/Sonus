@@ -83,6 +83,54 @@ data class QualityBadgeInfo(val text: String, val isLossless: Boolean, val isHiR
 data class StreamRequest(val sonusQuality: String?, val transcodeTo: String?)
 
 /**
+ * How many steps the automatic quality is lowered (rule S2 of docs/experience/README.md): a song that waited 4.5 s for data
+ * takes the next one a step down, once however often it waits; two songs in a row that did not take it a step up again.
+ */
+class AutoQuality {
+    /** Steps down from where the automatic quality begins. */
+    var lowered = 0
+        private set
+    private var smooth = 0
+    private var waited = false // the song that is on did
+
+    /** The song waited long. [most]: how many steps down there are (none when the quality was chosen). True: a step lower now. */
+    fun waited(most: Int): Boolean {
+        val first = !waited
+        waited = true
+        smooth = 0
+        if (!first || lowered >= most) return false
+        lowered++
+        return true
+    }
+
+    /** The song came to its end by itself. True: a step higher again. */
+    fun ended(): Boolean {
+        val good = !waited
+        waited = false
+        if (!good || lowered == 0 || ++smooth < 2) return false
+        lowered--
+        smooth = 0
+        return true
+    }
+
+    /** Another song is begun before this one's end: it was neither. */
+    fun left() {
+        waited = false
+    }
+
+    /** Another network, or another setting. */
+    fun reset() {
+        lowered = 0
+        smooth = 0
+        waited = false
+    }
+
+    companion object {
+        const val LONG_WAIT_MS = 4_500L
+    }
+}
+
+/**
  * Pure streaming-quality, auto-downgrade, EBU R128 loudness-gain, and playback-bar badge policy matching
  * the Windows and Web clients.
  */

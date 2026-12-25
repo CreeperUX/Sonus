@@ -7,8 +7,9 @@
     something answers there already.
   - Against another server (-Server with -Credentials): a Sonus server on this machine, as tools/server-library.mjs
     starts it, with the throwaway users of its credentials file (never printed).
-  - Uses the connected devices (adb devices); with none, starts the -Avd emulators without a window and without
-    sound, and stops them again at the end.
+  - Uses the connected phones and tablets and the running emulators of this project (sonus-*; another project's
+    emulator is never touched); with none, starts the -Avd emulators without a window and without sound, and stops
+    them again at the end.
   - Forwards each device's 127.0.0.1:<port> to this PC's (adb reverse): the preview ARM64 emulator's apps cannot reach
     the PC at 10.0.2.2, and a phone reaches it the same way over USB or wireless debugging.
   - Runs gradlew :app:connectedDebugAndroidTest and copies the screenshots the tests took to android/screenshots.
@@ -70,7 +71,17 @@ if ($Server) {
 }
 
 function Test-Server { try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 "http://127.0.0.1:$Port/rest/ping.view?f=json" | Out-Null; $true } catch { $false } }
-function Get-Devices { & $adb devices | Select-String "^(\S+)\s+device$" | ForEach-Object { $_.Matches[0].Groups[1].Value } }
+function Get-Devices {
+    foreach ($m in (& $adb devices | Select-String "^(\S+)\s+device$")) {
+        $serial = $m.Matches[0].Groups[1].Value
+        # an emulator is this project's only when its name says so: another project's may be running beside it
+        if ($serial -like "emulator-*") {
+            $name = "$(& $adb -s $serial shell getprop ro.boot.qemu.avd_name 2>$null)".Trim()
+            if ($name -notlike "sonus-*") { continue }
+        }
+        $serial
+    }
+}
 
 $demo = $null
 if ($Only) {
@@ -105,7 +116,11 @@ if (-not (Get-Devices)) {
 }
 
 try {
-    foreach ($d in Get-Devices) {
+    $devices = @(Get-Devices)
+    if (-not $devices) { throw "No device to test on." }
+    # Gradle would install on every connected device otherwise
+    $env:ANDROID_SERIAL = $devices -join ","
+    foreach ($d in $devices) {
         & $adb -s $d reverse "tcp:$Port" "tcp:$Port" | Out-Null
         Write-Host "Device $d -> server at 127.0.0.1:$Port"
     }

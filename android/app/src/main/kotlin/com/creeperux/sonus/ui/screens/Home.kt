@@ -47,6 +47,7 @@ import com.creeperux.sonus.ui.OnlineDot
 import com.creeperux.sonus.ui.Route
 import com.creeperux.sonus.ui.components.CardFor
 import com.creeperux.sonus.ui.components.Chip
+import com.creeperux.sonus.ui.components.CollectionMenu
 import com.creeperux.sonus.ui.components.Cover
 import com.creeperux.sonus.ui.components.LevelBars
 import com.creeperux.sonus.ui.components.PlaylistCover
@@ -60,6 +61,7 @@ import com.creeperux.sonus.ui.entrance
 import com.creeperux.sonus.ui.pageTop
 import com.creeperux.sonus.ui.theme.Shapes
 import com.creeperux.sonus.ui.theme.Sonus
+import com.creeperux.sonus.ui.theme.SonusValues
 import com.creeperux.sonus.ui.theme.Tints
 import kotlinx.coroutines.launch
 import java.time.LocalTime
@@ -67,7 +69,7 @@ import java.time.LocalTime
 /** The shelves of the home page (HomeShelves.cs) and where "显示全部" leads (shelf:x). */
 val ShelfTitles = linkedMapOf(
     "recent" to "最近播放", "playlists" to "你的歌单", "artists" to "你常听的艺人",
-    "hires" to "高解析度收藏", "added" to "最近添加到媒体库", "forgotten" to "很久没听了",
+    "hires" to "高解析度收藏", "added" to "最近添加", "forgotten" to "很久没听了",
 )
 
 fun HomeShelves.byKey(key: String): List<CardRef> = when (key) {
@@ -79,9 +81,17 @@ fun HomeShelves.byKey(key: String): List<CardRef> = when (key) {
     else -> forgotten
 }
 
-/** The card width of shelves and grids: 168 dp as the Windows app on a tablet, smaller on a phone. */
+/** The card width of shelves and grids. */
 @Composable
-fun cardWidth(): Dp = if (LocalLayout.current == Layout.Phone) 140.dp else 168.dp
+fun cardWidth(): Dp = if (LocalLayout.current == Layout.Phone) SonusValues.Size.cardPhone else SonusValues.Size.cardTablet
+
+/** Between two cards' covers. */
+@Composable
+fun cardGap(): Dp = if (LocalLayout.current == Layout.Phone) SonusValues.Space.cardGapPhone else SonusValues.Space.cardGapTablet
+
+/** From a page's edge to what is on it. */
+@Composable
+fun pageEdge(): Dp = if (LocalLayout.current == Layout.Phone) SonusValues.Space.pageEdgePhone else SonusValues.Space.pageEdgeTablet
 
 /**
  * Home (LibraryPages.cs:12-105): the greeting, the chips that filter the shelves, up to eight quick tiles (liked songs,
@@ -121,7 +131,7 @@ fun HomeScreen() {
     Box(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize().testTag("home"), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
             item {
-                Column(Modifier.fillMaxWidth().pageTint(Tints.Neutral, 360.dp).pageTop().padding(horizontal = 16.dp).padding(top = 16.dp)) {
+                Column(Modifier.fillMaxWidth().pageTint(Tints.Neutral).pageTop().padding(horizontal = pageEdge()).padding(top = 16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(Formats.greeting(LocalTime.now().hour), style = Sonus.type.pageTitle, color = c.text, modifier = Modifier.weight(1f))
                         if (phone) {
@@ -151,9 +161,9 @@ fun HomeScreen() {
                 if (cards.isEmpty()) continue
                 item(key) {
                     Column(Modifier.entrance(6 + shelf).padding(top = 24.dp)) {
-                        SectionHeader(ShelfTitles.getValue(key), Modifier.padding(horizontal = 16.dp), "显示全部") { nav.go(Route.Shelf(key)) }
+                        SectionHeader(ShelfTitles.getValue(key), Modifier.padding(horizontal = pageEdge()), "显示全部") { nav.go(Route.Shelf(key)) }
                         Spacer(Modifier.height(8.dp))
-                        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LazyRow(contentPadding = PaddingValues(horizontal = pageEdge()), horizontalArrangement = Arrangement.spacedBy(cardGap())) {
                             items(cards.take(12), key = { "${it.type}:${it.id}" }) { CardFor(it.type, it.id, cardWidth()) }
                         }
                     }
@@ -193,12 +203,14 @@ private fun QuickTile(ref: CardRef, modifier: Modifier) {
         else -> session.lib.artist(ref.id)?.name
     } ?: return
     val playing = state.context?.let { it.kind == ref.type && it.id == ref.id } == true
+    var menu by remember { mutableStateOf(false) }
     Row(
         modifier.height(56.dp).clip(RoundedCornerShape(Shapes.row)).background(c.tile).pressable({
             nav.go(if (ref.type == "album") Route.Album(ref.id) else if (ref.type == "playlist") Route.Playlist(ref.id) else Route.Artist(ref.id))
-        }),
+        }, onLongClick = { menu = true }),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        CollectionMenu(ref.type, ref.id, menu, { menu = false }, card = true)
         if (ref.type == "playlist") PlaylistCover(ref.id, 56.dp, RoundedCornerShape(topStart = Shapes.row, bottomStart = Shapes.row))
         else Cover(session.coverUrl(ref.id, 56.dp.px()), 56.dp, shape = RoundedCornerShape(topStart = Shapes.row, bottomStart = Shapes.row))
         Spacer(Modifier.width(10.dp))
@@ -213,7 +225,8 @@ fun ShelfPage(key: String) {
     val session = LocalSession.current
     val lib by session.libraryState.collectAsState()
     val playlists by session.playlistsState.collectAsState()
-    val cards = remember(lib, playlists) { HomeShelves.from(lib, playlists).byKey(key) }
+    val revision by session.revisionState.collectAsState() // plays and likes change in place
+    val cards = remember(lib, playlists, revision) { HomeShelves.from(lib, playlists).byKey(key) }
     CardGrid(ShelfTitles[key].orEmpty(), cards)
 }
 
@@ -223,17 +236,19 @@ fun CardGrid(title: String, cards: List<CardRef>) {
     val c = Sonus.colors
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val w = cardWidth()
-        val columns = maxOf(2, ((maxWidth - 32.dp + 12.dp) / (w + 12.dp)).toInt())
-        val cell = (maxWidth - 32.dp - 12.dp * (columns - 1)) / columns
+        val gap = cardGap()
+        val room = maxWidth - pageEdge() * 2
+        val columns = maxOf(2, ((room + gap) / (w + gap)).toInt())
+        val cell = (room - gap * (columns - 1)) / columns
         LazyColumn(Modifier.fillMaxSize().pageTop(), contentPadding = PaddingValues(bottom = 24.dp)) {
             item {
-                Column(Modifier.padding(16.dp)) {
+                Column(Modifier.padding(horizontal = pageEdge(), vertical = 16.dp)) {
                     BackRow()
                     Text(title, style = Sonus.type.pageTitle, color = c.text)
                 }
             }
             items(cards.chunked(columns)) { row ->
-                Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(Modifier.padding(horizontal = pageEdge(), vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(gap)) {
                     row.forEach { CardFor(it.type, it.id, cell) }
                 }
             }
@@ -246,6 +261,6 @@ fun CardGrid(title: String, cards: List<CardRef>) {
 fun BackRow() {
     val nav = LocalNav.current
     if (nav.stack.size > 1) {
-        RoundButton("arrow-left", "返回", { nav.back() }, Modifier.padding(bottom = 4.dp).testTag("back"), size = 40.dp)
+        RoundButton("arrow-left", "返回", { nav.back() }, Modifier.padding(bottom = 4.dp).testTag("back"))
     }
 }
