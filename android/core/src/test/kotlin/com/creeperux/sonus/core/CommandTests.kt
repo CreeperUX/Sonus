@@ -24,7 +24,7 @@ class CommandTests {
     private val nothing = JsonObject(emptyMap())
 
     private fun became(action: String, now: PlaybackSession, fields: JsonObject = nothing, heardHere: Boolean = true, paused: Boolean = false) =
-        Command(action, was, at = 5_000).became(now, { fields }, "me", heardHere, paused)
+        Command(action, was, at = 5_000, before = "z").became(now, { fields }, "me", heardHere, paused)
 
     @Test
     fun itIsSentAgainWhenNothingHappened() {
@@ -54,6 +54,18 @@ class CommandTests {
         assertThat(became("playContext", atB, album)).isEqualTo(Became.Unknown)
         assertThat(became("playContext", there.copy(playing = false), album)).isEqualTo(Became.Unknown)
         assertThat(became("playContext", there.copy(playing = false), album, paused = true)).isEqualTo(Became.Done)
+    }
+
+    @Test
+    fun previousGoesToTheSongBeforeOrToTheStart() {
+        val again = was.copy(rev = 11, positionMs = 0, at = 5_200)
+        assertThat(became("previous", again)).isEqualTo(Became.Done)
+        assertThat(became("previous", again.copy(positionMs = 3_000, at = 8_300))).isEqualTo(Became.Done) // it plays since
+        assertThat(became("previous", again.copy(positionMs = 60_000))).isEqualTo(Became.Unknown) // somebody went there
+        assertThat(became("previous", was.copy(rev = 11, positionMs = 8_300, at = 5_300, playing = false))).isEqualTo(Became.Unknown) // it was only paused
+        val before = again.copy(current = SessionCurrent("c0:z", "z", false), play = 6)
+        assertThat(became("previous", before)).isEqualTo(Became.Done)
+        assertThat(became("previous", atB)).isEqualTo(Became.Unknown)
     }
 
     @Test

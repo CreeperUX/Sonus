@@ -9,8 +9,9 @@ import kotlinx.serialization.json.JsonObject
  *
  * @param was the session as it was known when the command was given.
  * @param at the server's time then.
+ * @param before the song that `previous` would have gone to then, if it was not to begin the same one again.
  */
-class Command(val action: String, val was: PlaybackSession, val at: Long) {
+class Command(val action: String, val was: PlaybackSession, val at: Long, val before: String? = null) {
     enum class Became {
         /** The session is as it was, so it was not done: it is sent once more. Nothing is done twice then, and nobody's later
          *  press undone. */
@@ -44,6 +45,9 @@ class Command(val action: String, val was: PlaybackSession, val at: Long) {
         "pause" -> !session.playing
         "seek" -> session.positionMs == J.numOrNull(fields, "positionMs")?.toLong()
         "next" -> another(session) && session.current != null && session.current.trackId == was.next
+        // (or the same song from its start: as if it had begun since)
+        "previous" -> session.current != null &&
+            if (session.current.key != was.current?.key) session.current.trackId == before else session.at - session.positionMs >= at
         "jump" -> session.current != null && session.current.key == J.str(fields, "entry")
         "playContext" -> J.obj(fields, "context").let { session.context?.kind == J.str(it, "kind") && session.context?.id == J.str(it, "id") } && (session.playing || paused)
         "mode" -> session.mode == J.str(fields, "mode")

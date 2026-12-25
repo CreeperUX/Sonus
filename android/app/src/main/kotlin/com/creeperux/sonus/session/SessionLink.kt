@@ -265,7 +265,7 @@ class SessionLink(
         val isSong = action in Command.SONGS
         val isToPlay = isSong || action == "play"
         val sounded = !playback.elsewhere // it is about what is heard here
-        val command = Command(action, session, serverNow)
+        val command = Command(action, session, serverNow, playback.previousTrackId)
         val presses = playback.presses
         val entry = playback.entryHere ?: session.current?.key // what is on as it is given: a place is one in that
         val goneOnTo = playback.goneOnTo

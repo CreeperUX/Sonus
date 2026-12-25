@@ -992,6 +992,29 @@ class LostConnectionTest {
     }
 
     @Test
+    fun previousThatWasDoneIsNotSaidToHaveNoAnswer() = desk { d ->
+        val (a, b, c) = d.album.trackIds
+        for (times in 1..2) {
+            d.playAlbum(d.album, at = 2)
+            d.untilPlaying(c)
+            d.run(8) // (the first time it begins again)
+            d.toasts.clear()
+            d.deadLine(heardThere = true)
+            repeat(times) { d.playback.previous() }
+            d.until("done there") { d.askedFor("previous") == times * (times + 1) / 2 }
+            d.anotherLine()
+            d.run(10)
+            assertThat(d.song).isEqualTo(if (times == 1) c else b)
+            assertThat(d.position).isLessThan(30.0)
+            agree(d, plays = true)
+            assertWithMessage("$times").that(d.said()).isEmpty()
+        }
+        d.playback.previous()
+        d.playback.previous()
+        d.until("as before") { d.song == a }
+    }
+
+    @Test
     fun aSongThatIsOnByItselfIsNotBegunAgain() = desk(graceSeconds = 10) { d ->
         val (a, b) = d.album.trackIds
         playing(d)
