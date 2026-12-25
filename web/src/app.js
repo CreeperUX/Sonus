@@ -251,6 +251,8 @@ function loadLibrary(lib) {
 // it was opened from }. On a phone Now playing is a sheet over that page, which stays as it is.
 let histIdx = 0, histMax = 0, view = null, viewEl = null, leaving = null, swiped = false;
 const scrolls = new Map();
+/** Where the page under a phone's player was scrolled to: its own entry is the one before the player's. */
+const topUnder = () => scrolls.get(histIdx - 1) ?? 0;
 const isSheet = r => ctx.phone && r.name === 'now';
 const pageUnder = () => { const r = parseRoute(history.state?.under); return r.name === 'now' ? parseRoute('') : r; };
 window.addEventListener('popstate', e => { swiped = !!e.hasUAVisualTransition; }); // the browser has shown the page going already
@@ -265,7 +267,7 @@ function onRoute() {
   } else { histIdx = st.cm; ctx.tab = TABS[r.name] ? r.name : st.tab ?? tabOf(r); }
   ctx.route = r;
   if (isSheet(r)) {
-    if (pageUnder().hash !== ctx.page.hash) mountView(pageUnder()); // (come to through the history)
+    if (pageUnder().hash !== ctx.page.hash) mountView(pageUnder(), topUnder()); // (come to through the history)
     ctx.sheet.open({ quiet: still }); named(); ctx.emit('route', routed()); return;
   }
   const under = ctx.sheet?.isOpen || isSheet(was); // from the player: the page is changed under it as it goes
@@ -347,7 +349,7 @@ function trackScroll() {
   ctx.ws.main.addEventListener('scroll', () => {
     root.toggleAttribute('data-scrolled', ctx.ws.main.scrollTop > 24); // (a phone: the page has run under the status bar)
     if (pending) return;
-    pending = setTimeout(() => { pending = 0; store.set(SCROLL_KEY, { hash: location.hash, top: ctx.ws.main.scrollTop }); }, 150);
+    pending = setTimeout(() => { pending = 0; store.set(SCROLL_KEY, { hash: ctx.page.hash, top: ctx.ws.main.scrollTop }); }, 150);
   }, { passive: true });
 }
 
@@ -417,7 +419,7 @@ async function start() {
   /** Now playing is a page of its own, or on a phone the sheet over one. */
   function atNow() {
     if (!ctx.phone) ctx.sheet.close({ quiet: true });
-    mountView(ctx.phone ? pageUnder() : ctx.route);
+    if (ctx.phone) mountView(pageUnder(), topUnder()); else mountView(ctx.route);
     if (ctx.phone) ctx.sheet.open({ quiet: true });
     named();
   }
@@ -471,9 +473,9 @@ async function start() {
   ctx.tab = TABS[ctx.route.name] ? ctx.route.name : history.state?.tab ?? tabOf(ctx.route);
   history.replaceState({ ...history.state, cm: histIdx, tab: ctx.tab }, '');
   window.addEventListener('hashchange', onRoute);
-  const kept = store.get(SCROLL_KEY);
-  mountView(isSheet(ctx.route) ? pageUnder() : ctx.route, reloaded && kept?.hash === location.hash ? kept.top : 0, { enter: true });
-  if (isSheet(ctx.route)) { ctx.sheet.open({ quiet: true }); named(); }
+  const kept = store.get(SCROLL_KEY), page = isSheet(ctx.route) ? pageUnder() : ctx.route, top = reloaded && kept?.hash === page.hash ? kept.top : 0;
+  mountView(page, top, { enter: true });
+  if (isSheet(ctx.route)) { scrolls.set(histIdx - 1, top); ctx.sheet.open({ quiet: true }); named(); }
   trackScroll();
   ctx.emit('route', routed());
   ctx.ready = true;
