@@ -28,20 +28,21 @@ export function longPress(selector) {
   document.addEventListener('click', e => { if (opened && e.target.closest?.(selector)) { e.preventDefault(); e.stopPropagation(); } opened = 0; }, true);
 }
 
-/** A finger that presses beside an open menu closes it, and does nothing else: what is under it is not pressed. */
+/** A finger that comes down beside an open menu closes it, and does nothing else: what is under it is neither pressed, nor
+ *  moved, nor held. Also over what the menu belongs to, which the kit leaves open: its button would open it again. */
 export function closingTaps(overlays) {
   const menus = () => overlays.stack.map(l => l.element).filter(el => el.matches('.ui-menu, .ui-popover')); // (not the list of a field)
   let were = []; // the ones the finger came down beside
   window.addEventListener('pointerdown', e => {
     were = e.pointerType === 'touch' ? menus() : [];
-    if (were.some(el => el.contains(e.target))) were = [];
+    if (!were.includes(overlays.top) || were.some(el => el.contains(e.target))) were = [];
   }, true);
+  document.addEventListener('pointerdown', e => { if (were.length) e.stopImmediatePropagation(); }, true); // after the kit's own, which closes them
   window.addEventListener('click', e => {
-    const beside = e.detail ? were : [], left = menus().some(el => beside.includes(el)); were = [];
-    // the kit has closed them when the finger came down, except over what they belong to: a button closes its own
-    if (!beside.length || left && e.target.closest('[aria-haspopup]')) return;
+    const beside = e.detail ? were : []; were = [];
+    if (!beside.length) return;
     e.preventDefault(); e.stopPropagation();
-    if (left) overlays.handleBack();
+    for (const _ of beside) if (beside.includes(overlays.top)) overlays.handleBack(); // (a submenu, then its menu)
   }, true);
 }
 

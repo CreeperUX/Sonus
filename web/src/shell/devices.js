@@ -47,7 +47,8 @@ function openSheet(ctx) {
     sheet = ctx.UI.createSheet({ title: ctx.t.dev.label, content: deviceList(ctx, () => sheet?.element, { heading: true }).content, side: 'bottom', onClose() {
       inHistory();
       // (what opened it is gone when this device plays now)
-      if (document.activeElement === document.body) focusByFinger(ctx.root.querySelector(ctx.sheet.isOpen ? '.cm-now-devices button' : '.cm-mini-open'));
+      const on = document.activeElement;
+      if (on === document.body || sheet.element.contains(on)) focusByFinger(ctx.root.querySelector(ctx.sheet.isOpen ? '.cm-now-devices button' : '.cm-mini-open'));
     } }, ctx.S);
     sheet.element.classList.add('cm-sheet');
   }
