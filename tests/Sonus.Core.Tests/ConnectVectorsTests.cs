@@ -7,8 +7,8 @@ namespace Sonus.Core.Tests;
 /// The test vectors of Sonus Connect version 2 (docs/protocol/connect-vectors.json, made by the reference session logic in
 /// tools/demo-server/connect-session.mjs) replayed on this app's own <see cref="PlayQueue"/>: every step that moves the
 /// queue is done here too, with the same random numbers, and the queue must then be what the vector says. So the server's
-/// queue is PlayQueue's, as the protocol promises. (Shuffling by album or folder is arranged by the sending device and
-/// is left out here.)
+/// queue is PlayQueue's, as the protocol promises, the copies of a song and the arranging of albums and folders included.
+/// (Only a context that its sender arranged is not for this queue: a case is left at the first one.)
 /// </summary>
 public class ConnectVectorsTests
 {
@@ -37,14 +37,12 @@ public class ConnectVectorsTests
         var library = file.GetProperty("library").EnumerateObject().ToDictionary(p => p.Name, p => new Track
         {
             Id = p.Name, Title = S(p.Value, "title")!, Artist = S(p.Value, "artist")!, ArtistId = "ar", Album = S(p.Value, "album")!, AlbumId = S(p.Value, "albumId")!, AlbumArtist = "A",
-            Duration = p.Value.GetProperty("durationMs").GetDouble() / 1000,
+            Duration = p.Value.GetProperty("durationMs").GetDouble() / 1000, Path = $"{S(p.Value, "folder")}/{p.Name}.flac",
         });
         int checkedSteps = 0, cases = 0;
         foreach (var c in file.GetProperty("cases").EnumerateArray())
         {
             string name = S(c, "name")!;
-            if (B(c, "server")) continue; // what only the server does (connect-vectors.json, about)
-            if (c.GetRawText().Contains("shuffleAlbums") || c.GetRawText().Contains("shuffleFolders")) continue; // the sender arranges those
             cases++;
             var q = new PlayQueue(id => library.GetValueOrDefault(id), new SequenceRandom(c.GetProperty("random").EnumerateArray().Select(x => x.GetInt32()).ToArray()));
             JsonElement? before = null;
@@ -52,6 +50,7 @@ public class ConnectVectorsTests
             foreach (var step in c.GetProperty("steps").EnumerateArray())
             {
                 n++;
+                if (step.TryGetProperty("send", out var sent) && S(sent, "action") is "playContext" or "mode" && sent.TryGetProperty("order", out _)) break;
                 var expect = step.GetProperty("expect");
                 if (step.TryGetProperty("send", out var msg)) Apply(q, msg, step.GetProperty("at").GetInt64(), before, expect);
                 string where = $"{name}, step {n}";
@@ -63,6 +62,8 @@ public class ConnectVectorsTests
                 Assert.True(manual.SequenceEqual(q.Entries.Where(e => e.Manual).Select(e => $"{e.Id}:{e.TrackId}")), $"{where}: manual");
                 string? current = session.GetProperty("current") is { ValueKind: JsonValueKind.Object } cur ? S(cur, "trackId") : null;
                 Assert.True(current == q.Current, $"{where}: current {q.Current}, expected {current}");
+                string? key = current is null ? null : S(session.GetProperty("current"), "key");
+                Assert.True(key == q.CurrentKey, $"{where}: key {q.CurrentKey}, expected {key}");
                 Assert.True(S(session, "mode") == SessionModes.Of(q.Order), $"{where}: mode {q.Order}");
                 Assert.True(B(session, "stopAfterCurrent") == q.StopAfterCurrent, $"{where}: stop after current");
                 Assert.True(S(session, "next") == q.Peek(), $"{where}: next {q.Peek()}");
@@ -70,7 +71,7 @@ public class ConnectVectorsTests
                 checkedSteps++;
             }
         }
-        Assert.True(cases >= 10 && checkedSteps >= 100, $"{cases} cases, {checkedSteps} steps");
+        Assert.True(cases >= 20 && checkedSteps >= 220, $"{cases} cases, {checkedSteps} steps");
     }
 
     /// <summary>What a step does to the queue, as the session logic decides it.</summary>
@@ -92,7 +93,7 @@ public class ConnectVectorsTests
         {
             case "playContext":
                 var context = msg.TryGetProperty("context", out var ctx) && ctx.ValueKind == JsonValueKind.Object ? new PlayContext(S(ctx, "kind") ?? "", S(ctx, "id") ?? "", S(ctx, "label") ?? "") : new PlayContext("", "", "");
-                q.Start(context, Ids(msg, "ids"), S(msg, "startId"), B(msg, "shuffle"));
+                q.Start(context, Ids(msg, "ids"), S(msg, "startId"), B(msg, "shuffle"), msg.TryGetProperty("startIndex", out var index) ? index.GetInt32() : null);
                 break;
             case "next": q.Next(); break;
             case "play" when before?.GetProperty("current").ValueKind == JsonValueKind.Null: q.Next(); break; // songs queued by hand, nothing current yet

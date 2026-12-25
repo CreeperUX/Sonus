@@ -30,7 +30,7 @@ extension SoundTests.DemoPlaybackTests {
     }
     @Test func losslessToMeteredTierPreload() async throws {
         let f = try await fixture("normal"); defer { f.close() }
-        let s = f.store, a = try #require(s.songs.first)
+        let s = f.store, a = try #require(s.songs.first), watch = Watch(f.output); defer { watch.end() }
         s.play(a,in:s.songs)
         try await until("FLAC 带强 ETag 开始解码播放") { f.output.isAudible && s.qualityBadge.contains("无损") }
         s.setQuality(.init(wifi:.high,loudnessLevel:.normal,loudnessMode:.track)); #expect(s.current?.id == a.id)
@@ -43,6 +43,7 @@ extension SoundTests.DemoPlaybackTests {
         else { #expect(s.qualityBadge.contains("Opus")) }
         print("实际播放：第一首 FLAC；下一首 \(s.qualityBadge)。")
         #expect(f.output.volume == 0)
+        #expect(watch.stops.isEmpty, "换音质不是系统停的：\(watch.stops)")
     }
     @Test func newRepresentationRestartsBeforeDecodingOldBytes() async throws {
         let f = try await fixture("changed"); defer { f.close() }
@@ -55,6 +56,7 @@ extension SoundTests.DemoPlaybackTests {
     }
     @Test(arguments: ["live", "live-chunked"]) func liveTranscodeReopensAtAbsoluteSeek(_ mode: String) async throws {
         let f = try await fixture(mode); defer { f.close() }
+        let watch = Watch(f.output); defer { watch.end() }
         let song = try #require(f.store.songs.first); f.store.play(song,in:[song])
         try await until("实时转码开始") { f.output.isAudible }
         f.store.seek(9)
@@ -62,6 +64,7 @@ extension SoundTests.DemoPlaybackTests {
         let log = try await f.events()
         let trace = log.filter { $0.op == "stream" }.map { ($0.method ?? "") + ":" + ($0.tier ?? "") + "@" + String($0.offset ?? -1) }
         #expect(log.contains { $0.method == "GET" && $0.offset == 9 }, "\(trace)")
+        #expect(watch.stops.isEmpty, "重新载入不是系统停的：\(watch.stops)")
         #expect(f.store.qualityBadge.contains("MP3"))
     }
     @Test func connectAdvancesNaturalEndOnce() async throws {

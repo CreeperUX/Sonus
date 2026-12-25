@@ -123,7 +123,7 @@ public sealed class ConnectService : IDisposable
                     if (source is not null) m.RaiseToast(new($"已从「{source}」转到这台电脑播放"));
                     Changed?.Invoke();
                 }
-                else m.RaiseToast(new("无法接过播放：这首歌不在这台电脑的媒体库里。", true));
+                else m.RaiseToast(new("无法接过播放：这首歌不在这台电脑的音乐库里。", true));
                 break;
         }
         Log.Write($"[connect] {command.Action} from {from}");

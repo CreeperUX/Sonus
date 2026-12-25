@@ -68,7 +68,7 @@ public class ServerTests(TestServer server, ITestOutputHelper output) : IClassFi
         var lib = await c.LoadLibraryAsync();
         if (server.IsDemo)
         {
-            Assert.Equal("Navidrome", info.Name);
+            Assert.Equal("Sonus", info.Name); // it offers Sonus's extensions, though its type is "navidrome"
             Assert.Equal(293, lib.Tracks.Count);
             Assert.Equal(34, lib.Albums.Count);
             Assert.Equal(17, lib.Artists.Count);
@@ -105,6 +105,24 @@ public class ServerTests(TestServer server, ITestOutputHelper output) : IClassFi
         Assert.Equal(293 * 3, lib.Tracks.Count);
         Assert.Equal(34 * 3, lib.Albums.Count);
         Assert.Equal(lib.Tracks.Count, lib.Tracks.Select(t => t.Id).Distinct().Count());
+    }
+
+    [Fact]
+    public async Task ASmartPlaylistIsToldFromOneThatCanOnlyBePlayed() // rule L9
+    {
+        if (!server.IsDemo) return;
+        var c = await SignedIn();
+        await Raw(c, "saveSonusSmartPlaylist", ("name", "Smart tests"), ("rules", """{"all":[{"gt":{"year":1900}}],"limit":5}"""));
+        var lists = await c.GetPlaylistsAsync(Id);
+        var smart = lists.Single(p => p.Name == "Smart tests");
+        try
+        {
+            Assert.Equal((PlaylistKind.ReadOnly, true, true, false, true), (smart.Kind, smart.IsSmart, smart.IsMine, smart.IsEditable, smart.CanBeRenamed));
+            Assert.Equal(5, smart.Entries.Count);
+            var other = lists.First(p => p.Owner == "friend");
+            Assert.Equal((false, false, false), (other.IsSmart, other.IsMine, other.CanBeRenamed));
+        }
+        finally { await c.DeletePlaylistAsync(smart.Id); }
     }
 
     [Fact]

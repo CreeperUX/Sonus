@@ -34,20 +34,22 @@ class Media extends EventTarget {
 /**
  * `songs`: the library; `later`: songs added after the clients read it; `can`: what the server says it can (default: all).
  * → { server, net: { down, sockets, dead }, broken(id) → an error code or 0, hold: no song's data comes, wait: what getSong waits
- *   for, lag: how long a message takes each way, sent, plays, calls, client(), run(ms), drop(), phone() }
+ *   for, lag: how long a message takes each way, sent, plays, calls, client(), run(ms), drop(),
+ *   restart(), phone() }
  */
 export function world({ songs, later = [], connect = true, can } = {}) {
   let now = 1_800_000_000_000;
-  const all = [...songs, ...later], w = { net: { down: false, sockets: true }, broken: () => 0, sent: [], plays: [], calls: [], clients: [] };
+  const all = [...songs, ...later], w = { step: 250, net: { down: false, sockets: true }, broken: () => 0, sent: [], nobody: 0, plays: [], calls: [], clients: [] };
   const about = id => (all.includes(id) ? { title: id, artist: 'a', album: 'al', albumId: `al-${id}`, durationMs: SECONDS * 1000, folder: '' } : null);
-  const server = w.server = new ConnectSession({ now: () => now, has: id => !!about(id), lookup: about });
+  const start = saved => { server = w.server = new ConnectSession({ now: () => now, has: id => !!about(id), lookup: about, saved }); };
+  let server; start(null);
   const sockets = new Map(), store = new Map();
   let timers = [], ticks = [], audio = [];
   const soon = fn => { if (w.lag) timers.push({ fn, at: now + w.lag }); else setImmediate(fn); };
   const deliver = out => {
     for (const o of out) {
       if (o.play) { w.plays.push(o.play.trackId); continue; }
-      const s = sockets.get(o.to); if (!s || !o.msg) continue;
+      const s = sockets.get(o.to); if (!s || !o.msg || (s.deaf ||= (w.net.dead || w.net.deaf) && !!s.send)) continue;
       const msg = o.msg.type === 'welcome' && can ? { ...o.msg, can } : o.msg;
       soon(() => { if (s.readyState === 1) s.onmessage?.({ data: JSON.stringify(msg) }); });
     }
@@ -64,8 +66,8 @@ export function world({ songs, later = [], connect = true, can } = {}) {
       constructor() { setImmediate(() => { if (!w.net.sockets) return this.gone(1006); this.readyState = 1; this.onopen?.(); }); }
       gone(code) { this.readyState = 3; this.onclose?.({ code }); }
       send(text) {
-        const m = JSON.parse(text); w.sent.push(m);
-        if (w.net.dead) return; // nobody has noticed yet that the connection is gone
+        const m = JSON.parse(text); w.sent.push(m); if (m.action === 'next' && !server.activeDevice) w.nobody++;
+        if (this.lost ||= w.net.dead) return; // nobody has noticed yet that the connection is gone (and it does not come back)
         soon(() => {
           if (this.readyState !== 1) return;
           if (m.type !== 'hello') { deliver(server.message(this.id, m)); return; }
@@ -117,15 +119,15 @@ export function world({ songs, later = [], connect = true, can } = {}) {
       w.clients.push(c);
       return c;
     },
-    /** Time goes by, a quarter of a second at once; what plays moves on (unless `stuck`: no data comes). */
+    /** Time goes by, `step` ms at once; what plays moves on (unless `stuck`: no data comes). */
     async run(ms, { stuck = false } = {}) {
-      for (let i = 0; i < ms; i += 250) {
-        now += 250;
+      for (let i = 0; i < ms; i += w.step) {
+        now += w.step;
         for (const t of timers.filter(t => t.at <= now)) { timers = timers.filter(x => x !== t); t.fn(); }
         for (const c of w.clients) {
           for (const a of c.audio) {
             if (a.paused || !a.readyState || a.ended || stuck) continue;
-            a.currentTime = Math.min(SECONDS, a.currentTime + 0.25);
+            a.currentTime = Math.min(SECONDS, a.currentTime + w.step / 1000);
             if (a.currentTime === SECONDS) { a.ended = a.paused = true; a.dispatchEvent(new Event('ended')); }
           }
           c.tick();
@@ -134,8 +136,12 @@ export function world({ songs, later = [], connect = true, can } = {}) {
         await settle(4);
       }
     },
+    /** A connection is dead, and nobody has noticed yet. */
+    stuck: () => [...sockets.values()].some(s => s.lost || s.deaf),
     /** The WebSockets break (and none can be made while net.sockets is false). */
     drop() { w.net.sockets = false; for (const [id, s] of [...sockets]) { sockets.delete(id); deliver(server.drop(id)); s.gone(1006); } },
+    /** The server stops, what it stores is kept, and another one starts (it can be reached when net.sockets is true again). */
+    restart() { const saved = JSON.parse(JSON.stringify(server.save())); w.net.sockets = false; for (const [id, s] of [...sockets]) { sockets.delete(id); s.gone(1001); } start(saved); },
     /** Another device of the user: → send(command). */
     phone() {
       const id = 'a-phone-of-the-user';

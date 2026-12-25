@@ -43,15 +43,12 @@ public sealed partial class MainWindow : Window, IShell
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TopBar);
         AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
-        // the window buttons on the app's colours: no plate of their own, the raised colour under the pointer
-        var buttons = AppWindow.TitleBar;
-        buttons.ButtonBackgroundColor = buttons.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
-        buttons.ButtonForegroundColor = Ui.ColorOf("TextColor");
-        buttons.ButtonInactiveForegroundColor = Ui.ColorOf("QuietColor");
-        buttons.ButtonHoverBackgroundColor = Ui.ColorOf("RaisedColor");
-        buttons.ButtonHoverForegroundColor = Ui.ColorOf("TextColor");
-        buttons.ButtonPressedBackgroundColor = Ui.ColorOf("RaisedHiColor");
-        buttons.ButtonPressedForegroundColor = Ui.ColorOf("TextColor");
+        _contrast = Microsoft.UI.System.ThemeSettings.CreateForWindowId(AppWindow.Id);
+        _contrast.Changed += (_, _) => UiThread.Post(DispatcherQueue, "the high contrast setting", ApplyTheme);
+        RootGrid.ActualThemeChanged += (_, _) => ShowTheme(); // Windows' theme changed, and the app follows it
+        Brushes.Changed += OnThemeShown;
+        ApplyTheme();
+        OnThemeShown(); // (also when it is the one the brushes began with)
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
         if (AppPaths.IsObserveInstance)
         {
@@ -85,11 +82,7 @@ public sealed partial class MainWindow : Window, IShell
             _closing = true;
             if (_music is null) return;
             e.Cancel = true;
-            await _music.SaveQueueNowAsync(); // the position, for another device
-            _connect?.Dispose();
-            _session?.Dispose();
-            _music.Dispose();
-            Close();
+            await LeaveAndCloseAsync(_music);
         };
         RootGrid.SizeChanged += (_, _) => Fit();
         foreach (var part in new FrameworkElement[] { TopBar, TopCenter, TopEnd, Brand }) part.SizeChanged += (_, _) => FitTopBar();
@@ -104,6 +97,7 @@ public sealed partial class MainWindow : Window, IShell
             UiThread.Post(DispatcherQueue, "fitting the top bar", FitTopBar, Microsoft.UI.Dispatching.DispatcherQueuePriority.Low);
         };
         RootGrid.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnPointerPressed), true);
+        RootGrid.PreviewKeyDown += OnSpace;
         RootGrid.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(OnKeyDown), true);
         Updates = new UpdateService(_settings);
         Updates.AvailableChanged += SyncUpdatePill;
@@ -123,8 +117,29 @@ public sealed partial class MainWindow : Window, IShell
         if (_closing) return;
         _closing = true;
         Log.Write("[window] closing for the update");
-        if (_music is { } m) { await m.SaveQueueNowAsync(); _connect?.Dispose(); _session?.Dispose(); m.Dispose(); }
-        Close();
+        if (_music is { } m) await LeaveAndCloseAsync(m); else Close();
+    }
+
+    /// <summary>Whatever becomes of the last words, the window closes.</summary>
+    private async Task LeaveAndCloseAsync(MusicService music)
+    {
+        try { await LeaveAsync(music); }
+        catch (Exception ex) { Log.Write($"[window] leaving: {ex}"); }
+        finally { Close(); }
+    }
+
+    /// <summary>The last of what the server is told before the app ends: the queue's position (for another device), or what was
+    /// heard and a goodbye to the session. The window is gone and the music is silent meanwhile; a server that does not answer
+    /// is not waited for longer than a second or two.</summary>
+    private async Task LeaveAsync(MusicService music)
+    {
+        AppWindow.Hide();
+        music.Engine.Muted = true; // (not music.SetMuted, which is kept for the next start)
+        await music.SaveQueueNowAsync();
+        _connect?.Dispose();
+        var goodbye = _session?.LeaveAsync();
+        music.Dispose();
+        if (goodbye is not null) await goodbye;
     }
 
     private ConnectService? _connect;
@@ -190,7 +205,7 @@ public sealed partial class MainWindow : Window, IShell
     {
         LoginHost.Visibility = Visibility.Collapsed;
         Panels.Visibility = Visibility.Visible;
-        MainHost.Child = Loading("正在载入媒体库…");
+        MainHost.Child = Loading("正在载入音乐库…");
         var music = new MusicService(new SubsonicClient(login, ClientName), _settings, DispatcherQueue);
         try { await music.StartAsync(); }
         catch (SubsonicException ex) when (ex.IsAuthentication)
@@ -203,7 +218,7 @@ public sealed partial class MainWindow : Window, IShell
         catch (Exception ex) when (ex is ServerUnreachableException or SubsonicException or System.Text.Json.JsonException or HttpRequestException)
         {
             music.Dispose(); // 重试 starts a new one
-            MainHost.Child = Offline(ex.Message, () => _ = Connect(login));
+            MainHost.Child = Offline(ex.Message, () => _ = Connect(login), () => _ = AskSignOut());
             return;
         }
         _music = music;
@@ -226,22 +241,30 @@ public sealed partial class MainWindow : Window, IShell
         return p;
     }
 
-    private static FrameworkElement Offline(string message, Action retry)
+    private static FrameworkElement Offline(string message, Action retry, Action signOut)
     {
-        var b = new Button { Content = "重试", Style = Ui.Style("PillButtonStyle") };
+        var b = Ui.PillButton("重试");
         b.Click += (_, _) => retry();
-        var p = Ui.Column(12, Ui.Text("无法连接到音乐服务器", "SectionTitleStyle"), Ui.Text(message, "MutedTextStyle"), b);
+        var leave = Ui.PillButton("退出登录");
+        leave.Click += (_, _) => signOut();
+        var p = Ui.Column(12, Ui.Text("无法连接到音乐服务器", "SectionTitleStyle"), Ui.Text(message, "MutedTextStyle"), Ui.Row(8, b, leave));
         p.HorizontalAlignment = HorizontalAlignment.Center; p.VerticalAlignment = VerticalAlignment.Center;
         return p;
     }
 
+    /// <summary>Signs out, once the person has said so (rule W6).</summary>
+    private async Task AskSignOut()
+    {
+        if (await Confirm("退出登录？", "这台电脑上保存的登录信息会删除。歌单、喜欢和播放次数都在服务器上，不受影响。", "退出登录")) await SignOut();
+    }
+
     private async Task SignOut()
     {
+        _connect?.Dispose(); _connect = null;
+        _session?.Dispose(); _session = null; // (it says the last of what was heard)
         // a key from the browser sign-in is given back: it stops working on the server at once (best effort; the user
         // can also revoke it on the server's web page)
         if (_music?.Client.Login is { IsApiKey: true } keyed) _ = DeviceLogin.RevokeAsync(keyed);
-        _connect?.Dispose(); _connect = null;
-        _session?.Dispose(); _session = null;
         _music?.Dispose();
         _music = null; Ready = false;
         _view?.Leave(); _view = null;
@@ -307,7 +330,7 @@ public sealed partial class MainWindow : Window, IShell
         browse.Resources["ButtonForegroundPointerOver"] = Ui.Brush("TextPrimaryBrush");
         browse.VerticalAlignment = VerticalAlignment.Center;
         Motion.Press(browse);
-        var glass = Ui.Icon(Glyphs.Search, 18);
+        var glass = Ui.Icon(Glyphs.Search, 18, Ui.Brush("MutedOnWindowBrush"));
         glass.VerticalAlignment = VerticalAlignment.Center; glass.Margin = new Thickness(12, 0, 0, 0); glass.IsHitTestVisible = false;
         var separator = new Microsoft.UI.Xaml.Shapes.Rectangle { Width = 1, Height = 24, Fill = Ui.Brush("LineBrush"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 2, 0) };
         var pillRow = new Grid { ColumnSpacing = 0 };
@@ -341,7 +364,7 @@ public sealed partial class MainWindow : Window, IShell
 
         var dot = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 8, Height = 8, Fill = Ui.Brush("GoodBrush"), VerticalAlignment = VerticalAlignment.Center };
         // the connection: a quiet pill (muted text, the hover colour under the pointer), as foobar2k's
-        var label = Ui.Text(music.Server.Name, size: 12, foreground: Ui.Brush("TextSecondaryBrush"));
+        var label = Ui.Text(music.Server.Name, size: 12, foreground: Ui.Brush("MutedOnWindowBrush"));
         _connection = new Button { Content = Ui.Row(8, dot, label), Style = Ui.Style("PillButtonStyle"), Tag = (dot, label), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), Height = 36, CornerRadius = new CornerRadius(18), Padding = new Thickness(14, 0, 14, 0), VerticalAlignment = VerticalAlignment.Center };
         _connectionHover = Ui.OwnBrush(_connection, "HoverBrush", "ButtonBackgroundPointerOver", "ButtonBackgroundPressed");
         _connection.PointerEntered += (_, _) => { _connectionOver = true; SyncConnection(); };
@@ -398,8 +421,8 @@ public sealed partial class MainWindow : Window, IShell
         }
         if (_updatePill is null)
         {
-            var icon = Ui.Icon(Glyphs.Download, 14, Ui.Brush("AccentTextBrush"));
-            var text = Ui.Text("", size: 12, foreground: Ui.Brush("AccentTextBrush"));
+            var icon = Ui.Icon(Glyphs.Download, 14, Ui.Brush("AccentTextOnWindowBrush"));
+            var text = Ui.Text("", size: 12, foreground: Ui.Brush("AccentTextOnWindowBrush"));
             _updatePill = new Button
             {
                 Content = Ui.Row(8, icon, text), Tag = text, Style = Ui.Style("PillButtonStyle"), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
@@ -435,7 +458,7 @@ public sealed partial class MainWindow : Window, IShell
         dot.Fill = online ? Ui.Brush("GoodBrush") : Ui.Brush("BadBrush");
         label.Text = online ? m.Server.Name : "未连接到服务器";
         // offline stands out with a soft red tint and primary text (foobar2k's .f2k-conn[data-state="offline"])
-        label.Foreground = !online || _connectionOver ? Ui.Brush("TextPrimaryBrush") : Ui.Brush("TextSecondaryBrush");
+        label.Foreground = !online || _connectionOver ? Ui.Brush("TextPrimaryBrush") : Ui.Brush("MutedOnWindowBrush");
         _connection.Background = online ? new SolidColorBrush(Microsoft.UI.Colors.Transparent) : Ui.Brush("OfflineBrush");
         if (_connectionHover is not null) Ui.Recolor(_connectionHover, online ? "HoverBrush" : "OfflineHoverBrush");
         string name = online ? $"已连接 · {m.Server.Version}" : "未连接到服务器，点击重新连接";
@@ -509,7 +532,7 @@ public sealed partial class MainWindow : Window, IShell
             box.Resources[key] = clear;
         box.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
         foreach (var key in new[] { "TextControlPlaceholderForeground", "TextControlPlaceholderForegroundPointerOver", "TextControlPlaceholderForegroundFocused" })
-            box.Resources[key] = Ui.Brush("TextSecondaryBrush");
+            box.Resources[key] = Ui.Brush("MutedOnWindowBrush");
     }
 
     /// <summary>
@@ -573,6 +596,49 @@ public sealed partial class MainWindow : Window, IShell
                $"end {Rect((int)Math.Floor(r.X * scale), (int)Math.Floor(r.Y * scale), (int)Math.Ceiling(r.Right * scale) - (int)Math.Floor(r.X * scale), (int)Math.Ceiling(r.Height * scale))}";
     }
 
+    // ---------------------------------------------------------------- the theme
+    private readonly Microsoft.UI.System.ThemeSettings _contrast; // whether Windows has a high contrast theme on
+
+    public ThemeChoice Theme => _settings.Theme;
+
+    /// <summary>设置 › 外观 › 主题: shown at once, everywhere, and saved.</summary>
+    public void SetTheme(ThemeChoice theme)
+    {
+        _settings.Theme = theme;
+        _settings.Save();
+        ApplyTheme();
+    }
+
+    /// <summary>Gives the window's content the chosen theme (which everything written in XAML and WinUI's own controls take),
+    /// or Windows', and the brushes the colours that go with it. In high contrast both are dark (<see cref="Themes.IsLight"/>).</summary>
+    private void ApplyTheme()
+    {
+        RootGrid.RequestedTheme = _contrast.HighContrast ? ElementTheme.Dark
+            : _settings.Theme switch { ThemeChoice.Dark => ElementTheme.Dark, ThemeChoice.Light => ElementTheme.Light, _ => ElementTheme.Default };
+        ShowTheme();
+    }
+
+    private void ShowTheme() => Brushes.Show(Themes.IsLight(_settings.Theme, systemIsLight: RootGrid.ActualTheme == ElementTheme.Light, _contrast.HighContrast));
+
+    /// <summary>What does not follow the theme by itself: the window buttons (not XAML's: no plate of their own, the raised
+    /// colour under the pointer) and the colours that follow a state.</summary>
+    private void OnThemeShown()
+    {
+        if (_closing) return;
+        var p = Brushes.Palette;
+        var bar = AppWindow.TitleBar;
+        bar.PreferredTheme = Brushes.IsLight ? TitleBarTheme.Light : TitleBarTheme.Dark; // the window's edge and its menu
+        bar.ButtonBackgroundColor = bar.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
+        bar.ButtonForegroundColor = bar.ButtonHoverForegroundColor = bar.ButtonPressedForegroundColor = p.Text;
+        bar.ButtonInactiveForegroundColor = p.QuietOnWindow;
+        bar.ButtonHoverBackgroundColor = p.Raised;
+        bar.ButtonPressedBackgroundColor = p.RaisedHi;
+        SyncConnection();
+        SyncActiveNav();
+        _library?.Mark();
+    }
+
+    // ---------------------------------------------------------------- the zoom
     public double Zoom => Math.Clamp(_settings.Zoom, 0.5, 2);
 
     /// <summary>Zooms the whole window (1 = 100 %), as a browser does: the layout is made for the window's size divided by
@@ -676,17 +742,17 @@ public sealed partial class MainWindow : Window, IShell
             "genre" => new CollectionPage(music, this, "genre", arg),
             "shelf" => new CollectionPage(music, this, "shelf", arg),
             "lyrics" => new LyricsPage(music, this),
-            "settings" => new SettingsPage(music, this, SignOut),
+            "settings" => new SettingsPage(music, this, AskSignOut),
             _ => new HomePage(music, this),
         };
         _view = view;
         MainHost.Child = view;
         // live search updates replace the view in place: fade quietly instead of jumping vertically on every keystroke
         if (replace && kind == "search") Motion.Swap(view);
-        else Motion.Enter(view, rise: 6, move: Motion.Push); // the page fades in; its rows and cards rise in after it (6 px: the owner's pick over 16)
+        else Motion.Enter(view, rise: SonusValues.Motion.PageRise, move: Motion.View); // the page fades in; its rows and cards rise in after it (rule V4)
         Title = (view.Title.Length > 0 ? $"{view.Title} · Sonus" : "Sonus") + (AppPaths.IsObserveInstance ? " [测试版]" : "");
         if (_search is not null && kind != "search" && _search.FocusState == FocusState.Unfocused) _search.Text = "";
-        SyncActiveNav(kind);
+        SyncActiveNav();
         SyncBarPanel(lyrics: kind == "lyrics");
         Navigated?.Invoke(route);
         if (clock.ElapsedMilliseconds >= 150) Log.Write($"[page] {route} built in {clock.ElapsedMilliseconds} ms");
@@ -694,18 +760,19 @@ public sealed partial class MainWindow : Window, IShell
 
     /// <summary>Marks where the user is: Home brightens on home, Settings turns amber on settings, and the library highlights
     /// the viewed playlist / album / artist separately from what is playing.</summary>
-    private void SyncActiveNav(string kind)
+    private void SyncActiveNav()
     {
+        string kind = _route.Split(':')[0];
         if (_home is not null)
         {
             bool onHome = kind is not ("album" or "playlist" or "artist" or "search" or "genre" or "shelf" or "lyrics" or "settings");
-            _home.Foreground = onHome ? Ui.Brush("TextPrimaryBrush") : Ui.Brush("TextSecondaryBrush");
+            _home.Foreground = onHome ? Ui.Brush("TextPrimaryBrush") : Ui.Brush("MutedOnWindowBrush");
         }
         if (_settingsButton is not null)
         {
             bool onSettings = kind == "settings";
-            _settingsButton.Foreground = onSettings ? Ui.Brush("AccentTextBrush") : Ui.Brush("TextSecondaryBrush");
-            if (_settingsHover is not null) Ui.Recolor(_settingsHover, onSettings ? "AccentHiBrush" : "TextPrimaryBrush");
+            _settingsButton.Foreground = onSettings ? Ui.Brush("AccentTextOnWindowBrush") : Ui.Brush("MutedOnWindowBrush");
+            if (_settingsHover is not null) Ui.Recolor(_settingsHover, onSettings ? "AccentTextOnWindowBrush" : "TextPrimaryBrush");
         }
         _library?.SetCurrentRoute(_route);
     }
@@ -719,16 +786,30 @@ public sealed partial class MainWindow : Window, IShell
         else if (props.IsXButton2Pressed) { GoForward(); e.Handled = true; }
     }
 
-    /// <summary>Space plays or pauses (not while typing); Ctrl + ← → change songs, Ctrl + ↑ ↓ the volume, Ctrl + K or / search,
-    /// Alt + ← → navigate, Alt + Shift + B likes the playing song.</summary>
+    private static bool IsTyping(object? focused) => focused is TextBox or PasswordBox or AutoSuggestBox;
+    private static bool IsDown(VirtualKey key) => Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+
+    /// <summary>Space plays or pauses, but not while typing, and a button the focus was moved to with the keyboard has it to
+    /// itself; one that was only clicked does not (rule I1). Before the focused control sees the key, so that never both happen.</summary>
+    private void OnSpace(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.Space || _music is not { } m || IsDown(VirtualKey.Control) || IsDown(VirtualKey.Menu)) return;
+        var focused = FocusManager.GetFocusedElement(Content.XamlRoot);
+        if (IsTyping(focused)) return;
+        if (focused is Control { FocusState: FocusState.Keyboard } and (Microsoft.UI.Xaml.Controls.Primitives.ButtonBase or ToggleSwitch or ComboBox or ComboBoxItem)) return;
+        e.Handled = true;
+        if (e.KeyStatus.WasKeyDown) return; // held down
+        if (_connect?.Target is not null) _ = _connect.SendAsync(new Core.Connect.ConnectCommand(Core.Connect.ConnectCommand.Toggle));
+        else m.TogglePlay();
+    }
+
+    /// <summary>Ctrl + ← → change songs, Ctrl + ↑ ↓ the volume (not while typing: there they move the caret), Ctrl + K or /
+    /// search, Alt + ← → navigate, Alt + Shift + B likes the playing song.</summary>
     private void OnKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (_music is not { } m) return;
         var focused = FocusManager.GetFocusedElement(Content.XamlRoot);
-        bool typing = focused is TextBox or PasswordBox or AutoSuggestBox;
-        var mods = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-        var alt = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-        var shift = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        bool typing = IsTyping(focused), mods = IsDown(VirtualKey.Control), alt = IsDown(VirtualKey.Menu), shift = IsDown(VirtualKey.Shift);
         // while the bar controls another device (Sonus Connect), the transport keys do too
         var remote = _connect?.Target;
         bool Remote(string action, double? level = null)
@@ -748,11 +829,10 @@ public sealed partial class MainWindow : Window, IShell
         }
         switch (e.Key)
         {
-            case VirtualKey.Space when !typing && !mods && !alt: if (!Remote(Core.Connect.ConnectCommand.Toggle)) m.TogglePlay(); e.Handled = true; break;
-            case VirtualKey.Right when mods: if (!Remote(Core.Connect.ConnectCommand.Next)) m.Next(); e.Handled = true; break;
-            case VirtualKey.Left when mods: if (!Remote(Core.Connect.ConnectCommand.Previous)) m.Previous(); e.Handled = true; break;
-            case VirtualKey.Up when mods: if (!Remote(Core.Connect.ConnectCommand.Volume, Math.Min(1, remoteVolume + 0.05)) && !Volume(0.05)) m.SetVolume(m.Volume + 0.05); e.Handled = true; break;
-            case VirtualKey.Down when mods: if (!Remote(Core.Connect.ConnectCommand.Volume, Math.Max(0, remoteVolume - 0.05)) && !Volume(-0.05)) m.SetVolume(m.Volume - 0.05); e.Handled = true; break;
+            case VirtualKey.Right when mods && !typing: if (!Remote(Core.Connect.ConnectCommand.Next)) m.Next(); e.Handled = true; break;
+            case VirtualKey.Left when mods && !typing: if (!Remote(Core.Connect.ConnectCommand.Previous)) m.Previous(); e.Handled = true; break;
+            case VirtualKey.Up when mods && !typing: if (!Remote(Core.Connect.ConnectCommand.Volume, Math.Min(1, remoteVolume + 0.05)) && !Volume(0.05)) m.SetVolume(m.Volume + 0.05); e.Handled = true; break;
+            case VirtualKey.Down when mods && !typing: if (!Remote(Core.Connect.ConnectCommand.Volume, Math.Max(0, remoteVolume - 0.05)) && !Volume(-0.05)) m.SetVolume(m.Volume - 0.05); e.Handled = true; break;
             case VirtualKey.K when mods: case (VirtualKey)191 when !typing:
                 if (IsActive) _search?.Focus(FocusState.Keyboard);
                 e.Handled = true; break;
@@ -805,10 +885,10 @@ public sealed partial class MainWindow : Window, IShell
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.Children.Add(icon);
         Grid.SetColumn(text, 1); row.Children.Add(text);
-        var edge = new Border { Width = 3, Background = Ui.Brush("BadBrush"), CornerRadius = new CornerRadius(6, 0, 0, 6), HorizontalAlignment = HorizontalAlignment.Left, Visibility = message.IsError ? Visibility.Visible : Visibility.Collapsed };
+        var edge = new Border { Width = 3, Background = Ui.Brush("BadBrush"), CornerRadius = new CornerRadius(SonusValues.Corner.Panel - 1, 0, 0, SonusValues.Corner.Panel - 1), HorizontalAlignment = HorizontalAlignment.Left, Visibility = message.IsError ? Visibility.Visible : Visibility.Collapsed };
         var toast = new Border
         {
-            Background = Ui.Brush("ToastBrush"), BorderBrush = Ui.Brush("LineBrush"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(7), Width = 360,
+            Background = Ui.Brush("ToastBrush"), BorderBrush = Ui.Brush("LineBrush"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(SonusValues.Corner.Panel), Width = 360,
             Child = new Grid { Children = { edge, new Border { Padding = new Thickness(12, 6, 4, 6), Child = row } } },
             Translation = new System.Numerics.Vector3(0, 0, 32), Shadow = new ThemeShadow(),
         };
@@ -818,16 +898,16 @@ public sealed partial class MainWindow : Window, IShell
         void Dismiss() { if (gone) return; gone = true; Motion.Exit(toast, () => ToastHost.Children.Remove(toast)); }
         if (message.ActionLabel is { } label && message.Action is { } action)
         {
-            var b = new Button { Content = label, Padding = new Thickness(10, 4, 10, 4), MinHeight = 28, CornerRadius = new CornerRadius(5), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), Foreground = Ui.Brush("AccentTextBrush"), BorderThickness = new Thickness(0), FontWeight = Microsoft.UI.Text.FontWeights.Bold, FontSize = 13, VerticalAlignment = VerticalAlignment.Top };
+            var b = new Button { Content = label, Padding = new Thickness(10, 4, 10, 4), MinHeight = SonusValues.Size.MinTarget, CornerRadius = new CornerRadius(5), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), Foreground = Ui.Brush("AccentTextBrush"), BorderThickness = new Thickness(0), FontWeight = Microsoft.UI.Text.FontWeights.Bold, FontSize = 13, VerticalAlignment = VerticalAlignment.Top };
             b.Resources["ButtonBackgroundPointerOver"] = Ui.Brush("HoverBrush");
-            b.Resources["ButtonForegroundPointerOver"] = Ui.Brush("AccentHiBrush");
+            b.Resources["ButtonForegroundPointerOver"] = Ui.Brush("AccentTextBrush");
             b.Resources["ButtonBackgroundPressed"] = Ui.Brush("HoverBrush");
             b.Resources["ButtonForegroundPressed"] = Ui.Brush("AccentTextBrush");
             AutomationProperties.SetName(b, label);
             b.Click += (_, _) => { Dismiss(); action(); };
             Grid.SetColumn(b, 2); row.Children.Add(b);
         }
-        var close = Ui.IconButton(Glyphs.Close, "关闭提示", (_, _) => Dismiss(), 28, 10);
+        var close = Ui.IconButton(Glyphs.Close, "关闭提示", (_, _) => Dismiss(), SonusValues.Size.MinTarget, 10);
         close.VerticalAlignment = VerticalAlignment.Top;
         Grid.SetColumn(close, 3); row.Children.Add(close);
         while (ToastHost.Children.Count >= 3) ToastHost.Children.RemoveAt(0);
@@ -847,6 +927,14 @@ public sealed partial class MainWindow : Window, IShell
             Log.Write($"[action] {ex.GetType().Name}: {ex.Message}");
             ShowToast(new(ex is System.Runtime.InteropServices.COMException ? $"Windows 拒绝了这个操作：{ex.Message}" : ex.Message, true));
         }
+    }
+
+    public void OpenWeb(string page)
+    {
+        if (_music is not { } m) return;
+        var url = new Uri($"{m.Client.Login.Server}/#/{page}");
+        Log.Write($"[web] {url}");
+        if (!AppPaths.IsTestInstance) _ = Launcher.LaunchUriAsync(url);
     }
 
     public async Task<string?> AskText(string title, string label, string value)
@@ -874,10 +962,10 @@ public sealed partial class MainWindow : Window, IShell
             Grid.SetColumn(tb, 1); g.Children.Add(tb);
             facts.Children.Add(g);
         }
-        Fact("标题", t.Title); Fact("艺人", t.Artist); Fact("专辑", t.Album); Fact("音轨", $"{t.Disc}-{t.Number}"); Fact("年份", t.Year.ToString()); Fact("流派", t.Genre);
+        Fact("标题", t.Title); Fact("艺人", t.Artist); Fact("专辑", t.Album); Fact("碟片和序号", $"{t.Disc}-{t.Number}"); Fact("年份", t.Year.ToString()); Fact("流派", t.Genre);
         Fact("时长", Formats.Duration(t.Duration)); Fact("格式", Formats.Quality(t)); Fact("声道", t.Channels == 2 ? "立体声" : $"{t.Channels} 声道");
         Fact("文件大小", Formats.Size(t.Size)); Fact("位置", t.Path); Fact("播放次数", $"{t.PlayCount} 次"); Fact("上次播放", Formats.Relative(t.LastPlayed));
-        Fact("回放增益", t.TrackGain is null && t.AlbumGain is null ? "无" : $"音轨 {t.TrackGain:+0.00;-0.00} dB · 专辑 {t.AlbumGain:+0.00;-0.00} dB");
+        Fact("回放增益", t.TrackGain is null && t.AlbumGain is null ? "无" : $"歌曲 {t.TrackGain:+0.00;-0.00} dB · 专辑 {t.AlbumGain:+0.00;-0.00} dB");
         _ = Ui.ThemeDialog(new ContentDialog { Title = "属性", Content = new ScrollViewer { Content = facts, MaxHeight = 520 }, CloseButtonText = "关闭", XamlRoot = Content.XamlRoot }).ShowAsync();
     }
 }

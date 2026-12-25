@@ -17,8 +17,9 @@ import SonusCore
         self.store = store
         let remote = MPRemoteCommandCenter.shared()
         listen(remote.togglePlayPauseCommand) { $0.toggle() }
-        listen(remote.playCommand) { if !$0.playing { $0.toggle() } }
-        listen(remote.pauseCommand) { if $0.playing { $0.toggle() } }
+        // (Whatever is shown: a press before this one may not have its answer yet, and the last one counts.)
+        listen(remote.playCommand) { $0.resume() }
+        listen(remote.pauseCommand) { $0.pause() }
         listen(remote.nextTrackCommand) { $0.next() }; listen(remote.previousTrackCommand) { $0.previous() }
         let seek = remote.changePlaybackPositionCommand
         targets.append((seek, seek.addTarget { [weak self] event in

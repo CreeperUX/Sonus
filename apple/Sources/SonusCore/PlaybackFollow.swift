@@ -25,10 +25,8 @@ struct Unsaid {
 /// cannot play; and what was heard of it.
 extension MusicStore {
     var serverCounts: Bool { link?.can("counts") == true }
-    private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    var uptime: TimeInterval { timing.uptime() }
     private var title: String { current?.title ?? "这首歌" }
-    /// Without the connection the active device does what its audio can do by itself; the reports tell the server later.
-    var isOnItsOwn: Bool { link != nil && !connected && state?.activeDevice == deviceID && streams.key != nil }
 
     // MARK: Following the session
 
@@ -43,38 +41,81 @@ extension MusicStore {
         return .init(key: key, phase: phase, position: streams.position, play: ended?.play)
     }
 
-    /// The session changed, or is there again: it is shown, and this device's audio follows it while it is the active one.
+    /// The session changed, or is there again: it is shown, and this device's audio follows it while it is the active one. What was
+    /// pressed here and the server has not heard of yet stands before it (Presses).
     func follow(_ s: ConnectState) {
-        let before = state, back = isRejoining
+        match(s)
+        settle() // (what stood until a song that ended here had its answer)
+        goOnWithLine()
+    }
+    private func match(_ s: ConnectState) {
+        let before = state, back = isRejoining, isHere = s.activeDevice == deviceID
         isRejoining = false
         listen()
         state = s; updateDeviceLabel()
-        if back { ownPosition.forget() }
+        if back {
+            // (A song this device went on to by itself is no entry of the session's.)
+            presses.welcome(s, queue: sessionQueue, deviceID: deviceID, known: aloneKey == nil ? streams.key : before?.key,
+                            ends: isHere && unsaid.first.map { $0.trackID == s.trackID } ?? false, sounds: sounds)
+        }
+        if s.key == nil || (s.playing && !isHere) { presses.drop() } // another device sounds, or none has anything to play
         let own = ownPosition.holds(for: s, now: uptime)
-        guard s.activeDevice == deviceID, let key = s.key, let id = s.trackID else {
+        if back { ownPosition.forget() } // (what the `resume` said was taken now, or never)
+        if isHere, !unsaid.isEmpty, back || isSayingEnds || presses.wish == nil {
+            if sayWhatEnded(s, after: before, again: back || !isSayingEnds) { isSayingEnds = true; presses.isTelling = true; return }
+        }
+        let said = isSayingEnds
+        if said { isSayingEnds = false; presses.isTelling = false }
+        if isHere, let key = s.key, let id = s.trackID, aloneKey != nil, streams.key == aloneKey, streams.song?.id == id, ended == nil, !presses.isTelling {
+            // The session is where this device went on to by itself: the same sound, under the session's name for it. Where it is by
+            // now, and that it is paused, the server is told; not when another song was asked for since.
+            aloneKey = nil
+            streams.rename(key)
+            if serverCounts { heard.begin(id, number: s.play) }
+            lastAudible = nil; position = streams.position
+            if presses.underWay == 0 {
+                show(s); playing = streams.wantsPlayback
+                reportLoaded(); settleHeard(); updatePreload()
+                tell(streams.wantsPlayback ? presses.wish ?? .place : .pause)
+                return
+            }
+        }
+        if said {
+            // Paused here since the song ended, or stopped by itself: so is the next one.
+            if isHere, s.playing, presses.wish == .pause || (trouble.map(\.gone) ?? !streams.wantsPlayback) { tell(.pause); return }
+            presses.drop() // (what else was pressed was about a song that is over)
+        }
+        if isHere, s.playing, presses.isStopped {
+            // It stopped here by itself, and nothing was pressed since. What the session plays all the same was asked for before, or
+            // it has gone on there: that waits. (Not what another device begins on this one later.)
+            if isStoppedOpen || isWaitingForStopped { isWaitingForStopped = true; trouble?.told = false; settleHeard(); return }
+            if back, presses.mayPlay || s.key != streams.key || s.play != presses.stoppedPlay {
+                // (Where it stopped, when a place was sought here: that stands.)
+                trouble?.told = false; settleHeard(); holdTheNext(s, withPlace: presses.moved && s.key == streams.key); return
+            }
+        }
+        // Nothing of what was asked for before that can play here any more: whatever does later was pressed by somebody.
+        if presses.isStopped, !isHere || !s.playing, !isStoppedOpen, !isWaitingForStopped, !presses.isTelling, presses.owed == 0 { presses.begin() }
+        if back, let wish = presses.wish { settleHeard(); tell(wish); return }
+        // Paused just before the server heard that the song was over, and it goes on to the next one all the same: so is that one,
+        // when the answer to the end is here (endAnswered).
+        if isHere, s.playing, ended?.waits == true, !isAtTheEnd, isPausedHere { settleHeard(); return }
+        if presses.wish != nil, streams.key != nil {
+            if isHere, s.key == streams.key, let id = s.trackID, serverCounts { heard.begin(id, number: s.play) }
+            // (After a seek alone it plays, or is paused, as the session says, also before the server has heard of the place.)
+            if presses.wish == .place, isHere, s.key == streams.key, trouble == nil, ended == nil, saidStates == 0, s.playing != streams.wantsPlayback {
+                playing = s.playing; streams.setPlaying(s.playing)
+            }
+            settleHeard(); updatePreload(); return
+        }
+        guard isHere, let key = s.key, let id = s.trackID else {
             // Another device plays, or none: the one that is left stops at once (rule 4 of the protocol).
-            unsaid = []; pausedMeanwhile = false; ownPosition = OwnPosition()
+            unsaid = []; ownPosition = OwnPosition()
             if streams.key != nil { releaseAudio() }
             show(s); position = s.position
             settleHeard(); return
         }
-        if sayWhatEnded(s, after: before, again: back) { return }
         show(s)
-        if aloneKey != nil, streams.key == aloneKey, streams.song?.id == id, ended == nil {
-            // The session is where this device went on to by itself: the same sound, under the session's name for it.
-            aloneKey = nil
-            streams.rename(key)
-            if serverCounts { heard.begin(id, number: s.play) }
-            lastAudible = nil; position = streams.position; pausedMeanwhile = false
-            if s.playing {
-                playing = streams.wantsPlayback
-                // How it plays first: a session that is answered in between is not to change that.
-                report(streams.wantsPlayback ? "playing" : "paused"); reportLoaded()
-                settleHeard(); updatePreload()
-                return
-            }
-            reportLoaded() // paused there since, which this device follows like any other pause
-        }
         aloneKey = nil
         if serverCounts { heard.begin(id, number: s.play) }
         // Nobody played, paused or sought in the session while the connection was down: what this device does is what is true,
@@ -84,8 +125,10 @@ extension MusicStore {
             // Paused there, too: play means trying again from now on. So it does when the same song begins once more, one song on
             // repeat: a higher number says so, or, from a server without numbers, any answer to that it failed.
             let again = s.play.map { $0 > trouble.play ?? $0 } ?? (!trouble.gone && s.revision > trouble.revision)
-            if !s.playing || again { self.trouble?.told = true }
-            else if trouble.gone, !trouble.told, s.revision != trouble.revision || same { // (not of the session as it was then)
+            if !s.playing || again {
+                self.trouble?.told = true
+                if same, trouble.gone { report("paused") }
+            } else if trouble.gone, !trouble.told, presses.last != .play, s.revision != trouble.revision || same { // (not of the session as it was then)
                 self.trouble?.revision = s.revision; report("paused")
             } else if !trouble.told, same { report("failed") }
         } else if same { report(streams.wantsPlayback ? "playing" : "paused") }
@@ -94,21 +137,48 @@ extension MusicStore {
             settleHeard(); updatePreload()
             return
         }
-        let jumped = before.map { $0.key == key && abs($0.position - s.position) > 1.5 } ?? false
+        // (What the system has stopped is not started again by this, nor is the next song begun. Nor by the session after a paused one:
+        // a play that was pressed before the stop may be on its way.)
+        if noticeStop() { settleHeard(); return }
+        if s.playing, trouble?.told != false || streams.key != key { presses.begin() }
+        let jumped = before.map(s.jumped) ?? false
         switch SessionFollow.step(s, deviceID: deviceID, player: player, want: s.position, jumped: jumped, own: own) {
         case .stop: releaseAudio()
         case .idle:
-            if trouble != nil, !s.playing { streams.seek(s.position) } // somebody may have moved it: tried again from there
-            pausedMeanwhile = false
+            if !s.playing {
+                if trouble != nil { streams.seek(s.position) } // somebody may have moved it: tried again from there
+                else { streams.setPlaying(false) } // the songs are over, or it was paused at its end
+            } else if trouble == nil { streams.setPlaying(true) } // (the next one, that is loaded already)
             if !s.playing || trouble == nil { position = s.position }
         case .load(let key, let id, let at, let play):
-            load(id, key: key, at: at, play: play && !pausedMeanwhile)
-            if pausedMeanwhile { pausedMeanwhile = false; report("paused") }
+            load(id, key: key, at: at, play: play)
         case .adjust(let seek, let play):
             if let seek { move(to: seek) }
-            streams.setPlaying(play)
+            // (What this device has just said of itself stands until that has its answer.)
+            isUnsettled = saidStates > 0 && play != streams.wantsPlayback
+            if isUnsettled { playing = streams.wantsPlayback }
+            else if !play || !standsStill { streams.setPlaying(play) } // (one that stands still at its end is over, or tick sees that it is not)
         }
         settleHeard(); updatePreload()
+    }
+
+    /// It is not to play here: paused, on whichever device, or stopped by itself.
+    private var isPausedHere: Bool {
+        presses.isStopped || presses.wish == .pause || (presses.wish == nil && (trouble.map(\.gone) ?? !streams.wantsPlayback))
+    }
+    /// The answer to a song that ended here is there, and the session was before it: at the next song, say, though a pause was
+    /// pressed just before the end. That one waits, unless somebody has done something since, or play was pressed here (the server
+    /// may have heard it together with the end, and it changed nothing): then the session is right.
+    private func endAnswered(_ answer: ConnectAnswer) {
+        ended?.waits = false
+        guard let state, link?.isAvailable == true else { return }
+        guard state.activeDevice == deviceID, state.playing, !isAtTheEnd, isPausedHere, !presses.isTelling, presses.owed == 0 else { settle(); return }
+        if presses.last != .play || presses.plays == ended?.plays {
+            if presses.isStopped, isStoppedOpen { isWaitingForStopped = true; return }
+            if presses.isStopped || (answer.failure == nil && answer.revision == state.revision && presses.underWay == 0) { holdTheNext(state); return }
+        }
+        presses.drop() // (what was pressed was about a song that is over, or another one was asked for since)
+        follow(state)
     }
 
     /// The session's song, for the bar. (The position of what plays here is the player's.)
@@ -120,17 +190,17 @@ extension MusicStore {
     }
 
     /// What ended here while the connection was down is said first, one song after the other: the session moves on with each,
-    /// until it is at the song that plays. True: one was said, and the session that answers is waited for. `again`: over a new
-    /// connection, so what was said over the last one may not have been heard.
+    /// until it is at the song that plays. True: one was said, and the session that answers is waited for. `again`: from the
+    /// beginning, over a new connection, say; what was said over the last one may not have been heard.
     private func sayWhatEnded(_ s: ConnectState, after before: ConnectState?, again: Bool) -> Bool {
         while let was = unsaid.first?.play, let now = s.play, now > was { unsaid.removeFirst() } // the session has gone on from it
         guard let first = unsaid.first else { return false }
         guard first.trackID == s.trackID, let key = s.key else { unsaid = []; return false }
-        // Somebody paused it meanwhile: that is what they want of what plays here by now, too. (A song that cannot play is not
-        // said to have failed in a session that is paused.)
-        if again, !s.playing, before.map(s.playsAs) != true {
+        // Somebody paused it meanwhile: that is what they want of what plays here by now, too, unless play was pressed here. (A song
+        // that cannot play is not said to have failed in a session that is paused.)
+        if again, !s.playing, before.map(s.playsAs) != true, presses.wish != .play {
             if first.event == .failed { unsaid = []; return false }
-            pausedMeanwhile = true; playing = false; streams.setPlaying(false)
+            playing = false; streams.setPlaying(false)
         }
         guard let play = s.play else { // a server from before the numbers: said once
             if link?.report(first.event.rawValue, key: key, position: first.position) == true { unsaid.removeFirst() }
@@ -143,10 +213,15 @@ extension MusicStore {
     }
 
     /// What `hello` says of a device that lost its connection and plays on. One that went on to the next song by itself is,
-    /// for the session, at the end of the one the session still has.
+    /// for the session, at the end of the one the session still has. Nil: it is at another song than the session.
     var whatGoesOn: (playing: Bool, position: Double)? {
-        guard streams.key != nil else { return nil }
-        if let first = unsaid.first { return (true, first.position) }
+        guard let key = streams.key, let state else { return nil }
+        if let first = unsaid.first {
+            guard first.trackID == state.trackID else { return nil }
+            return (first.event == .failed || streams.wantsPlayback, first.position)
+        }
+        guard key == state.key else { return nil }
+        if ended != nil { return (state.playing, place) }
         return (streams.wantsPlayback && trouble == nil, streams.position)
     }
 
@@ -192,14 +267,15 @@ extension MusicStore {
             countOwn()
         }
         loads += 1; beganAhead = nil; ended = nil; trouble = nil; retriedAfter = nil; ownPosition.forget()
-        waitingSince = nil; isSeeking = false; stillLooks = 0; lastAudible = nil; announced = false
+        waitingSince = nil; isSeeking = false; stillLooks = 0; lastAudible = nil; announced = false; isUnsettled = false
         auto.begin(); configureStreams()
-        lastReport = Date()
+        lastReport = uptime
     }
 
     func releaseAudio() {
         listen(); heard.leave()
         loads += 1; beganAhead = nil; ended = nil; trouble = nil; aloneKey = nil; waitingSince = nil; isSeeking = false; stillLooks = 0
+        isUnsettled = false
         streams.stop()
     }
     /// To another place of the song. What it waited for before that is over.
@@ -210,7 +286,8 @@ extension MusicStore {
     }
 
     func updatePreload() {
-        guard streams.key != nil, ended == nil, trouble == nil else { return }
+        // (What the session has next follows the session's song, and not another one that sounds here for now.)
+        guard streams.key != nil, ended == nil, trouble == nil, link == nil || streams.key == state?.key else { return }
         streams.preload(stopAfterCurrent ? nil : (supportsConnect ? state?.nextID : queue.following).flatMap { byID[$0] })
     }
 
@@ -259,18 +336,36 @@ extension MusicStore {
             if queue.next(ended: true) != nil { localLoad() } else { localStop() }
             return
         }
-        guard let s = state, s.activeDevice == deviceID, let song = streams.song else { releaseAudio(); return }
+        guard let s = state, hasSound, let song = streams.song else { releaseAudio(); return }
         tellHeard()
         if let next { beganAhead = next.id; heard.begin(next.id) }
-        ended = (key: key, position: end, play: s.play, kept: false)
-        if key != s.key || link?.report("ended", key: key, position: end) != true { goOnAlone(after: song) }
+        endCount += 1
+        let number = endCount
+        ended = (key: key, position: end, play: s.play, kept: false, waits: false, number: number, plays: presses.plays)
+        let isSaid = key == s.key && link?.report("ended", key: key, position: end) { [weak self] in
+            if let self, self.ended?.number == number, self.ended?.waits == true { self.endAnswered($0) }
+        } == true
+        if isSaid { ended?.waits = true } else { goOnAlone(after: song) }
     }
 
     /// The connection is down, and a song ended here that the session does not know of (or was told of when nobody listened
-    /// any more): this device goes on with what it has, and says so when it is back.
+    /// any more): this device goes on with what it has, and says so when it is back. Not when the songs are over, and the session
+    /// knows: its play has another number then.
     func goOnAlone() {
-        guard ended != nil, state?.activeDevice == deviceID, state?.playing == true, let song = streams.song else { return }
+        guard let end = ended, hasSound, let s = state, let song = streams.song else { return }
+        guard s.playing || presses.wish == .play || (end.play != nil && end.play == s.play) else { return }
         goOnAlone(after: song)
+    }
+    /// The song that is over here once more, from there: it was pressed, and nothing follows it here. That it had ended nobody
+    /// needs to hear any more.
+    func beginAgain(at seconds: Double, play: Bool) {
+        guard let song = streams.song, let key = streams.key, let api else { return }
+        if ended?.kept == true, unsaid.last?.trackID == song.id { unsaid.removeLast() }
+        if !play, trouble?.gone == true { presses.holdTheNew() } // (it had stopped here, and a seek does not start it)
+        startSong(song.id)
+        playing = play; position = seconds; waitingSince = play ? uptime : nil
+        if let own = ConnectMessage.milliseconds(seconds) { ownPosition.say(own, now: uptime) }
+        streams.start(song, key: key, api: api, at: seconds, play: play, allowAdopt: false)
     }
     private func goOnAlone(after song: Song) {
         guard let end = ended, !end.kept else { return }
@@ -282,7 +377,7 @@ extension MusicStore {
         let alone = "alone\(aloneCount)", at = output.position
         startSong(next.id)
         aloneKey = alone; current = next; duration = next.duration; position = at
-        streams.start(next, key: alone, api: api, at: at, play: true, allowAdopt: true)
+        streams.start(next, key: alone, api: api, at: at, play: streams.wantsPlayback, allowAdopt: true) // (paused since it ended: so is this one)
     }
 
     private func songFailed(at place: Double, _ reason: AudioFailure) {
@@ -290,8 +385,7 @@ extension MusicStore {
         streams.seek(place)
         if reason == .output { hold("声音输出出错，“\(title)”停在这里。", gone: true); return }
         let load = loads, asked = uptime
-        Task {
-            let answers = await api?.answers() == true
+        askServer(api) { [self] answers in
             guard load == loads, trouble == nil, streams.key != nil else { return }
             guard answers else { serverGone(); return }
             // The network was away a moment ago and is back: once more from the same place, and again when it sounded since.
@@ -322,6 +416,7 @@ extension MusicStore {
     /// would move on, for ever with repeat.
     private func hold(_ message: String, gone: Bool) {
         listen()
+        if gone { stoppedByItself() }
         let told = link != nil && state?.playing == false
         streams.halt()
         trouble = PlaybackTrouble(message: message, gone: gone, told: told, revision: state?.revision ?? 0, play: state?.play)
@@ -349,14 +444,23 @@ extension MusicStore {
 
     func report(_ event: String) {
         guard connected, state?.activeDevice == deviceID, let key = streams.key else { return }
+        let isState = event == "playing" || event == "paused"
+        if isUnsettled, isState || event == "position" { return }
         listen()
         let play: HeardPlays.Play? = event == "loaded" || !serverCounts ? nil : heard.current
         let saying = play.flatMap(heard.saying)
-        let length = event == "loaded" ? output.duration : nil, at = streams.position
-        if link?.report(event, key: key, position: at, duration: length, heard: saying) == true {
-            if ["position", "playing", "paused"].contains(event), let ms = ConnectMessage.milliseconds(at) { ownPosition.say(ms, now: uptime) }
+        let length = event == "loaded" ? output.duration : nil, at = place
+        let isAnswered: (ConnectAnswer) -> Void = { [weak self] answer in
+            guard let self, isState else { return }
+            self.saidStates = max(0, self.saidStates - 1)
+            if self.saidStates == 0 { self.followAsItIs() }
+            if answer.failure?.code == "stale" { self.sayPlace() } // (somebody did something meanwhile, and the place is not known there)
+        }
+        if link?.report(event, key: key, position: at, duration: length, heard: saying, answer: isAnswered) == true {
+            if isState { saidStates += 1 }
+            if isState || event == "position", let ms = ConnectMessage.milliseconds(at) { ownPosition.say(ms, now: uptime) }
             if let play, saying != nil { heard.told(play) }
-            if event == "playing" || event == "position" { lastReport = Date() }
+            if event == "playing" || event == "position" { lastReport = uptime }
         }
     }
     func reportLoaded() { if aloneKey == nil { report("loaded") } }
@@ -407,7 +511,7 @@ extension MusicStore {
         if audible {
             // The session's clock went on while this waited: put right, or the wait would be taken for a jump.
             let waited = waitingSince != nil && lastAudible == true
-            failures = 0; waitingSince = nil; stillLooks = 0; soundedSource = output.source
+            failures = 0; waitingSince = nil; stillLooks = 0
             if waited { report("position") }
         } else if !wanted { waitingSince = nil; stillLooks = 0 }
         else if isHeldBySystem() { stopHere(); return }
@@ -420,48 +524,70 @@ extension MusicStore {
             // A player may wait for ever, and say nothing, when its server is gone (rule T9).
             if let since = waitingSince, now - max(since, askedAt) >= 10 { askWhetherServerIsThere(now) }
         }
-        if output.key != nil, lastAudible != audible, audible || !output.wantsPlayback {
+        if !isUnsettled, output.key != nil, lastAudible != audible, audible || !output.wantsPlayback {
             lastAudible = audible; report(audible ? "playing" : "paused")
         }
         guard audible, let api, let current else { return }
         if !announced { announced = true; Task { try? await api.scrobble(id: current.id, submission: false) } }
-        if Date().timeIntervalSince(lastReport) >= 30 { lastReport = Date(); if link != nil { report("position") } else { save() } }
+        if now - lastReport >= 30 { lastReport = now; if link != nil { report("position") } else { save() } }
     }
     private func show(at seconds: Double) { if position != seconds { position = seconds } }
     /// It sounded, nobody here stopped it, and the system's player stands still all the same: the output went, say. It waits
     /// for nothing then, and is not to be said to play.
+    var standsStill: Bool { streams.wantsPlayback && output.key != nil && !isSeeking && isStoppedBySystem() }
+    /// In its last second: the song that stands still may just be over, and that is said in a moment.
+    private var isAboutToEnd: Bool {
+        let length = output.duration ?? duration
+        return length > 0 && streams.position > length - 1
+    }
+    /// Before anything that may start the player: when the system has stopped it, and tick has not counted that yet, it counts now. What
+    /// is pressed comes after it then, and a session does not undo it.
+    @discardableResult func noticeStop() -> Bool {
+        guard standsStill, !isAboutToEnd else { return false }
+        stopHere()
+        return true
+    }
+    /// Seen three times: not when it has only just ended or failed.
     private func isHeldBySystem() -> Bool {
-        guard output.key != nil, output.source == soundedSource, !isSeeking, playerIsPaused() else { stillLooks = 0; return false }
+        guard standsStill else { stillLooks = 0; return false }
         stillLooks += 1
         return stillLooks > 2
     }
 
     /// Paused by the computer and not by the user: the session is told.
-    private func stopHere() {
+    func stopHere() {
         listen()
         playing = false; streams.setPlaying(false); waitingSince = nil; stillLooks = 0
-        if link != nil { lastAudible = false; report("paused") } else { save() }
+        if link != nil { lastAudible = false; pausedOutside() } else { save() }
     }
 
     // MARK: The computer
 
-    /// Sleep ends the sound, and nothing sounds again by itself afterwards: another device may have taken playback meanwhile.
-    public func systemWillSleep() { if trouble == nil, streams.wantsPlayback { stopHere() } }
-    /// The connection may be dead without a word: a new one, before anything else.
-    public func systemDidWake() { link?.renew() }
+    /// Sleep ends the sound, and nothing sounds again by itself afterwards: another device may have taken playback meanwhile. Nor
+    /// does what was asked for just before, and does not sound yet.
+    public func systemWillSleep() { if trouble == nil, streams.wantsPlayback { stopHere() } else { stoppedByItself() } }
+    /// (What the server still said while the computer fell asleep may have started it.) The connection may be dead without a word: a
+    /// new one, before anything else.
+    public func systemDidWake() {
+        if trouble == nil, streams.wantsPlayback { stopHere() }
+        link?.renew()
+    }
 
     /// The output that was chosen here is gone (rule T9): the song stays where it is, and does not come out of another one
     /// unasked.
     public func outputLost(_ name: String) {
-        guard trouble == nil, streams.wantsPlayback else { return }
+        guard trouble == nil, streams.wantsPlayback else {
+            // Nothing sounds, and a play or a song that was asked for here has no answer yet: that ends with it, as before a sleep.
+            if state?.activeDevice == nil || state?.activeDevice == deviceID, link?.hasOpen(Presses.sounding) == true || !line.isEmpty { stoppedByItself() }
+            return
+        }
         hold("“\(name)”断开了，“\(title)”停在这里。", gone: true)
     }
 
     private func askWhetherServerIsThere(_ now: TimeInterval) {
         askedAt = now
         let load = loads
-        Task {
-            let answers = await api?.answers() == true
+        askServer(api) { [self] answers in
             if !answers, load == loads, waitingSince != nil, trouble == nil { serverGone() }
         }
     }

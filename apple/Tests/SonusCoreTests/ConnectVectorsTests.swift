@@ -56,7 +56,10 @@ struct ConnectVectorsTests {
                     // (This client can always play; the vectors have a device that only controls the others.)
                     #expect(same(ours.filter { message[$0.key] != nil && !["resume", "canPlay"].contains($0.key) }, message.filter { !["resume", "canPlay"].contains($0.key) }), place)
                     if let resume, let sent = ours["resume"] as? Fields {
-                        #expect(same(sent.filter { $0.key != "key" }, resume.filter { $0.key != "key" }), place)
+                        #expect(same(sent.filter { !["key", "rev"].contains($0.key) }, resume.filter { !["key", "rev"].contains($0.key) }), place)
+                        // (The clients here hear everything; the vectors have a device that was gone before the last messages reached it.)
+                        let known = client.model.state?.revision ?? -1
+                        #expect(sent["rev"] as? Int == known && resume["rev"] as? Int ?? .max <= known, place)
                         #expect(text(sent["key"]) == client.model.state?.key, place)
                     }
                 }
@@ -99,10 +102,10 @@ struct ConnectVectorsTests {
                 guard let to = text(reply["to"]), let answer = reply["msg"] as? Fields else { continue }
                 let change = try clients[to]?.receive(answer), ref = text(answer["ref"])
                 switch text(answer["type"]) {
-                case "ack": #expect(change == .answer(ref: ref ?? "", nil), place)
+                case "ack": #expect(change == .answer(ref: ref ?? "", ConnectAnswer(revision: answer["rev"] as? Int)), place)
                 case "error":
                     let failure = ConnectFailure(code: text(answer["code"]) ?? "", message: text(answer["message"]) ?? "")
-                    let wanted: ConnectModel.Change = ref.map { ConnectModel.Change.answer(ref: $0, failure) } ?? .failure(failure)
+                    let wanted: ConnectModel.Change = ref.map { ConnectModel.Change.answer(ref: $0, ConnectAnswer(failure: failure)) } ?? .failure(failure)
                     #expect(change == wanted, place)
                     #expect(failure.isQuiet == ["stale", "notActive"].contains(failure.code), place)
                 case "deviceCommand": #expect(change == .volume(answer["volume"] as? Double, muted: answer["muted"] as? Bool), place)

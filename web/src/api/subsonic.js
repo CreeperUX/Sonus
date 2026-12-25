@@ -789,6 +789,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   async function playCurrent(manual = false) {
     const a = el(), my = ticket, src = a.getAttribute('src');
     const stale = () => my !== ticket || a !== el() || src !== a.getAttribute('src') || player.state === 'error';
+    overSaid = null;
     try { await a.play(); }
     catch (err) {
       if (stale() || err?.name === 'AbortError') return;
@@ -811,7 +812,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
 
   function streamFailed(a) {
     const src = a.getAttribute('src');
-    if (!src || (sess && !here())) return;
+    if (!src || (sess && !soundsHere())) return;
     const direct = directMediaUrl(src);
     if (a !== el()) {
       // Don't touch playback or report a failure on behalf of the *current* Connect key. Retain the
@@ -853,12 +854,18 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   const titleHere = () => T.get(player.trackId)?.title ?? '这首歌';
   const serverGone = () => hold(`连不上服务器，“${titleHere()}”停在这里。`, { gone: true });
   /** The song stays where it is, silent, to be tried again. The session hears "paused" when nothing is wrong with the song,
-   *  "failed" when there is; nothing when it is paused already (told that a song it is not playing cannot play, it would move on). */
+   *  "failed" when there is; nothing when it is paused already (told that a song it is not playing cannot play, it would move on),
+   *  and is not just being told to play. */
   function hold(message, { gone = false } = {}) {
-    trouble = { gone, told: !!sess && !sess.state.session.playing, rev: sess?.state.session.rev ?? 0, play: sess?.state.session.play };
+    trouble = { gone, told: !!sess && !sess.state.session.playing && wish !== 'play', rev: sess?.state.session.rev ?? 0, play: sess?.state.session.play };
     Object.assign(player, { state: 'error', error: message });
     el().pause();
     pushPlayer();
+    if (gone) { // (what was pressed to play ends here: nothing sounds by itself when the server is back)
+      stops++; goesOn = false;
+      if (playOut) { wish = 'pause'; wishedAt = picked; owe(ask('pause')); } // (the server has it, or gets it yet, of another song perhaps)
+      else if (wish === 'play') wish = moved ? 'place' : null;
+    }
     if (!trouble.told) say(gone ? 'paused' : 'failed');
   }
   /** This song cannot play here: with a session the server skips it and says so; without one this does (rule T8). */
@@ -955,7 +962,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       waitingSince = 0; waited = false;
       resumeAudioContextIfNeeded();
       listen();
-      if (sess) { say('ended'); return; } // the session says what follows
+      if (sess) { overSaid = say('ended'); return; } // the session says what follows
       const next = mine.next(true);
       if (next != null && mine.order === 'repeatOne') { // the same again, without loading it anew
         heard.begin(next); announced = false;
@@ -972,19 +979,19 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     a.addEventListener('durationchange', () => { if (a === el() && Number.isFinite(a.duration) && a.duration > 0 && !player.duration) { player.duration = a.duration; pushPlayer(); } });
     // paused or resumed from outside (the system's media controls, a headset button)
     a.addEventListener('pause', () => { if (a === el()) waitingSince = 0; });
-    a.addEventListener('pause', () => { if (a === el() && a.paused && !a.error && !a.ended && player.state === 'playing') { player.state = 'paused'; pushPlayer(); say('paused'); } });
-    a.addEventListener('play', () => { if (a === el() && !a.paused && !a.error && player.state === 'paused') { resumeAudioContextIfNeeded(); player.state = 'playing'; pushPlayer(); say('playing'); } });
+    a.addEventListener('pause', () => { if (a === el() && a.paused && !a.error && !a.ended && player.state === 'playing') { player.state = 'paused'; pushPlayer(); pressedOutside('pause'); } });
+    a.addEventListener('play', () => { if (a === el() && !a.paused && !a.error && player.state === 'paused') { resumeAudioContextIfNeeded(); player.state = 'playing'; pushPlayer(); pressedOutside('play'); } });
   }
   setInterval(() => {
     listen();
-    if (sess && !here()) {
+    if (sess && !soundsHere()) {
       // another device plays the session (or none does): its position, moving on while it plays there
       if (player.state !== 'playing') return;
       player.position = sessPosition();
       emit({ type: 'position', position: player.position });
       return;
     }
-    if (sess && sayPositionAt && Date.now() >= sayPositionAt) { sayPositionAt = 0; say('position'); } // a seek done
+    if (sess && sayPositionAt && Date.now() >= sayPositionAt && wish === null) { sayPositionAt = 0; if (!el().ended) say('position'); } // a seek done
     if (waitingSince && ['playing', 'loading'].includes(player.state) && Date.now() - Math.max(waitingSince, stallSeenAt) >= STALL) { stallSeenAt = Date.now(); giveUp(el(), '', true); }
     // a song that waits this long is not smooth, and the next one is asked for a step lower: one step for a song (rule S2)
     if (waitingSince && !waited && Date.now() - waitingSince >= 4500) { waited = true; smoothTracksSinceDowngrade = 0; stepDown(); }
@@ -1084,8 +1091,29 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   let engKey = null;            // the session entry this browser's <audio> has loaded
   let loadedSaid = false, saidAt = 0, sayPositionAt = 0;
   let pending = [];             // what ended here while the connection was down (this device plays on): said when it is back
+  // Play, pause and a seek pressed here are done here when the server cannot be told, or does not answer soon. What was pressed
+  // last ('play', 'pause', or 'place' after a seek alone) then stands, whatever an older session says, while the connection is
+  // away, while the server is told at its return, and while one of our own commands is unanswered. When none of these is so, the
+  // session is right.
+  let wish = null, telling = null, owed = 0;
+  let moved = false;            // sought here, too, while the connection was away
+  let line = Promise.resolve(), inLine = 0; // commands that wait for the connection, or for the telling, in their order
+  let welcomed = null;          // the session as the last `welcome` brought it, before this device said anything
+  let soundedThen = false;      // something sounded here then
+  let stops = 0;                // how often the music stopped here by itself (rule T9): what was asked for before has ended with it
+  let unheard = null;           // the last command for a song without an answer, as it was pressed: the server may have done it
+  let playOut = false;          // the server is being told that it plays here: sent, and not answered yet
+  let songOut = null;           // the last command for a song that was sent, until its answer
+  let goesOn = false;           // a song was asked for here on a dead connection, and nobody knows whether the server heard it
+  let picked = 0, songsSent = 0; // the commands for another song: pressed, and sent
+  let wishedAt = 0;             // `picked` when play or pause was pressed last
+  let overSaid = null;          // the song that ended here last: whether the server was told (or will be, at the welcome)
+  const presses = { play: 0, seek: 0 };
+  let lastPress = null;         // 'play' or 'pause'
+  const SONGS = ['next', 'previous', 'jump', 'playContext']; // the commands that go to a song
   let sentVolume = null;
   const here = () => !!sess?.state.isActive && !sess.replaced; // another tab of this browser may be this device now
+  const sounds = () => ['playing', 'loading'].includes(player.state) && !el().ended;
   const sessPosition = () => sess.state.positionAt(sess.state.serverNow()) / 1000;
   /** A goodbye: the session stops at once if it played here. */
   function leaveSession() { listen(); tellHeard(); sess.close(); sess = null; }
@@ -1097,11 +1125,17 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       url: () => wsUrl, deviceId: connectDeviceId(), name: browserName(), kind: deviceKind(), client: `Sonus ${VERSION} (web)`,
       volume: () => ({ volume: player.volume, muted: player.muted }),
       // this device was the active one and still plays (a short network loss)
-      resume: st => (st.isActive && engKey && player.trackId ? { rev: st.session.rev, key: engKey, playing: player.state === 'playing' || player.state === 'loading', positionMs: Math.round((currentPos() || player.position || 0) * 1000) } : null),
+      resume: st => {
+        saidMs = [];
+        if (!st.isActive || !engKey || !player.trackId) return null;
+        const positionMs = Math.round((currentPos() || player.position || 0) * 1000);
+        saidMs = [positionMs]; // (this device's own word, too: no reason to go there when the welcome says it)
+        return { rev: st.session.rev, key: engKey, playing: player.state === 'playing' || player.state === 'loading', positionMs };
+      },
       onConnection: status => {
         if (status === 'online') { sentVolume = null; sayVolume(); } // (the session: onChange, `welcome`)
         if (status === 'replaced') { // another tab of this browser is this device now: this one is silent
-          silence();
+          wish = null; silence();
           Object.assign(player, { state: player.trackId ? 'paused' : 'stopped' }); pushPlayer();
           emit({ type: 'notice', kind: 'info', message: '这个浏览器的另一个标签页接管了播放。在这里按播放就回到这个标签页。' });
         }
@@ -1113,8 +1147,8 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
           if (what.volume.volume !== undefined) setVolumeHere(what.volume.volume);
         }
         // errors that answer a command come back to the caller; the others (a song this device could not play) are said here
-        if (what.error && what.error.ref == null && !QUIET_ERRORS.has(what.error.code)) emit({ type: 'notice', kind: what.error.code === 'unplayable' ? 'warn' : 'error', message: what.error.message || '服务器拒绝了这个操作。' });
-        if (what.welcome) { saidMs = []; rejoin(); } else if (what.session || what.queue) applySession();
+        if (what.error && (what.error.ref == null || what.error.code === 'unplayable') && !QUIET_ERRORS.has(what.error.code)) emit({ type: 'notice', kind: what.error.code === 'unplayable' ? 'warn' : 'error', message: what.error.message || '服务器拒绝了这个操作。' });
+        if (what.welcome) { welcomed = st.session; soundedThen = sounds(); rejoin(); } else if (what.session || what.queue) applySession();
         if (what.welcome && st.can('marks')) marks.from(st.serverNow(readAt));
         if (what.marks || what.welcome) lookForMarks();
         if (what.devices || what.session) { emit({ type: 'devices', devices: devices() }); if (!here()) pushPlayer(); }
@@ -1130,9 +1164,13 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
     const st = sess.state, s = st.session, q = st.queue;
     if (!st.queueReady) return; // the queue message comes first: wait for it when the session names a newer one
     if (!force && s.rev === appliedRev && q.queueRev === appliedQueueRev) return;
+    const before = followed;
     appliedRev = s.rev; appliedQueueRev = q.queueRev; followed = s;
     listen();
-    if (here() && s.current && serverCounts()) heard.begin(s.current.trackId, s.play);
+    if (s.playing && !here() || !s.current) { wish = null; moved = false; } // another device sounds
+    // begun again by a command, and paused here: it plays, and the answer to the seek brings its place
+    if (wish === 'place' && el().paused && s.playing && s.current.key === engKey && before && s.play !== before.play) { wish = null; moved = false; saidMs = []; }
+    if (here() && s.current && serverCounts() && (wish === null || s.current.key === engKey)) heard.begin(s.current.trackId, s.play);
     contextIds = q.order; pointer = q.pointer; queue = q.manual.map(m => ({ id: m.key, trackId: m.trackId }));
     Object.assign(player, { order: orderOf(s.mode), stopAfterCurrent: s.stopAfterCurrent, context: s.context ? { kind: s.context.kind, id: s.context.id, label: s.context.label } : null });
     emit({ type: 'queue', queue: queueEntries() });
@@ -1141,24 +1179,71 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       ensureRenditions(...soon);
       for (const id of soon) if (!T.has(id)) meet(id).then(known => { if (known) { emit({ type: 'queue', queue: queueEntries() }); pushPlayer(); } }, () => {}); // (added since the library was read)
     }
-    if (!here()) showElsewhere(s); else if (following) followHere(s); else pushPlayer();
+    if (wish !== null && engKey !== null) pushPlayer(); // (as it is, until the session has heard of it)
+    else if (!here()) showElsewhere(s); else if (following) followHere(s, before); else pushPlayer();
     tellHeard();
   }
   /** The connection is there, or there again. What ended here meanwhile is said first. When nobody played, paused or sought in
    *  the session since this device last followed it, what this device does now is what is true, and is said; otherwise it follows. */
   function rejoin() {
-    const s = sess.state.session, same = here() && engKey !== null && s.current?.key === engKey;
+    const s = sess.state.session;
+    const same = here() && engKey !== null && s.current?.key === engKey;
     const over = same ? pending.filter(r => r.key === engKey) : [];
+    if (pending.length && !over.length) overSaid = false; // (it is not told: this is not the active device now)
     pending = [];
+    // paused here, then a song was picked, and the server had heard both: it plays
+    if (wish === 'pause' && wishedAt !== picked && here() && s.playing && s.current?.key !== engKey) wish = null;
+    // the server had heard it, and the session stopped at the new song because this device was away
+    if (goesOn && sounds() && wish !== 'pause' && engKey !== null && s.current && s.current.key !== engKey && stoppedWithoutUs(s)) wish = 'play';
+    goesOn = false;
+    // it plays a song that was asked for before the music stopped here
+    if (unheard && unheard.stops !== stops && wish !== 'play' && here() && s.playing && engKey !== null && s.current?.key !== engKey) { wish = 'pause'; wishedAt = picked; }
+    unheard = null;
+    if (over.length ? wish !== 'pause' : same && !moved && s.playing === (wish === 'play')) wish = null; // (as it was pressed here: the `resume` said so)
+    moved = false;
+    if (wish !== null && !over.length) { applySession(true); if (wish !== null) telling = tell(wish).finally(() => { telling = null; if (sess?.connected) wish ??= 'place'; settle(); }); return; } // (followed once more after it, also when the wish ended meanwhile)
     const left = same && ['playing', 'positionMs', 'at', 'play'].every(k => s[k] === followed?.[k]);
     if (same && (over.length || left)) {
       applySession(true, { follow: false });
-      for (const r of over) sess.send(report(r.event, r.key, r.positionMs, s.rev));
-      if (over.length) return;
+      for (const r of over) sess.send(report(r.event, r.key, r.positionMs, s.rev), true);
+      if (over.length) { if (wish !== null) owe(ask('pause')); return; } // (the next song waits, then)
       if (player.state === 'error') { if (trouble?.gone) say('paused'); else if (trouble && !trouble.told) say('failed'); }
-      else if (el().ended && s.playing) say('ended'); // (it was said to a connection that was dead already)
+      else if (el().ended) { if (s.playing) say('ended'); } // (it was said to a connection that was dead already; the songs are over: the place is the start)
       else if (player.state !== 'loading') say(player.state === 'playing' ? 'playing' : 'paused');
     } else applySession(true);
+  }
+  /** Nobody plays, and this device was the last that did. */
+  const stoppedWithoutUs = s => !s.playing && !s.activeDevice && s.lastDevice?.id === sess.state.deviceId;
+  /** The server is told what was pressed here meanwhile: what the person hears goes on, where it is, also when another device has
+   *  the session paused, and a pause stays one. Each command with the rev it was decided on, and decided again when that is no
+   *  longer the session's; at last without one (a device that keeps sending). Not when another device plays by now. */
+  async function tell(what) {
+    for (let tries = 0; tries < 8 && sess?.connected; tries++) {
+      const s = sess.state.session, me = sess.state.deviceId, other = !!s.activeDevice && s.activeDevice !== me;
+      if (!s.current || (other && (s.playing || what !== 'play'))) return;
+      let rev = tries < 5 ? s.rev : undefined, r = { ok: true };
+      if (s.current.key === engKey) {
+        const positionMs = Math.max(0, Math.round(currentPos() * 1000));
+        ownWord(positionMs); r = await sess.request(command('seek', { positionMs, rev })); if (rev !== undefined) rev = r.rev;
+      }
+      if (overSaid && el().ended) return; // it ended meanwhile, and the session goes on from there
+      if (what === 'play' && !['play', 'pause'].includes(wish)) return; // it stopped here meanwhile
+      if (r.ok && sess && (what === 'play' || (what === 'pause' && s.activeDevice))) {
+        playOut = what === 'play';
+        r = await sess.request(other ? command('transfer', { to: me, play: true, rev }) : command(what, { rev }));
+        playOut = false;
+      }
+      if (r.ok && what === 'play' && overSaid === false && el().ended) say('ended'); // (it was not this device's to say when it ended)
+      if (r.code !== 'stale') return;
+    }
+  }
+  const ownWord = positionMs => { saidMs = [...saidMs.slice(-4), positionMs]; };
+  /** One of our own commands for something that is done here already: until it is answered, that stands. */
+  function owe(asked) { owed++; asked.finally(() => { owed--; settle(); }); }
+  function settle() {
+    if (wish === null || telling || owed || !sess?.connected) return;
+    wish = null; moved = false; applySession(true);
+    if (here()) sayPositionAt = Date.now() + 500;
   }
   function silence() {
     listen(); heard.leave(); trouble = null;
@@ -1181,12 +1266,15 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   }
   /** The active device's audio made to match the session: the current entry loaded, the position (when more than 1.5 s
    *  off), playing or paused, the next song preloaded. */
-  function followHere(s) {
+  function followHere(s, before = null) {
     if (trouble && (!s.playing || s.play > trouble.play)) trouble.told = true; // (a higher number: the same song begins once more)
     else if (trouble?.gone && !trouble.told && s.rev !== trouble.rev) { trouble.rev = s.rev; say('paused'); } // it was said of a session that had changed meanwhile
     const answered = saidMs.indexOf(s.positionMs);
     if (answered >= 0) { ownPlace = { at: s.at, positionMs: s.positionMs }; saidMs.splice(0, answered + 1); }
     const plan = follow(s, sess.state.deviceId, engineNow(), sess.state.positionAt(sess.state.serverNow()));
+    // While it is loading, the session's clock goes ahead of it: only a place that somebody went to is gone to.
+    if (player.state === 'loading' && !plan.load && !plan.stop && before?.playing && s.playing && before.play === s.play && before.current?.key === s.current.key
+      && Math.abs(s.positionMs - before.positionMs - (s.at - before.at)) > 1500) plan.seek = sessPosition() * 1000;
     if (ownPlace?.at === s.at && ownPlace.positionMs === s.positionMs) delete plan.seek; // (both: a seek may come in the same millisecond)
     if (plan.stop) { silence(); Object.assign(player, { trackId: null, state: 'stopped', position: 0, error: null }); pushPlayer(); return; }
     if (plan.load) {
@@ -1225,17 +1313,17 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   function whenLoaded(fn) { const a = el(), key = engKey; if (a.readyState >= 1) fn(); else a.addEventListener('loadedmetadata', () => { if (a === el() && engKey === key) fn(); }, { once: true }); }
   /** What this browser's audio really did, for the session (the active device only), with `loaded` for a new entry. */
   function say(event) {
-    if (!sess || !here() || !engKey) return;
+    if (!sess || !here() || !engKey) return false;
     listen();
     behind = 0;
     const key = engKey, a = el(), at = (player.state === 'error' ? player.position : currentPos(a)) * 1000;
     if (!sess.connected) { // an ending is kept for when the connection is back; how things are is said then, as they are then
       if (event === 'ended' || event === 'failed') pending.push({ event, key, positionMs: at });
-      return;
+      return true;
     }
     const send = (ev, extra) => {
       const p = serverCounts() && ev !== 'loaded' && heard.current?.play != null && heard.current.ms > 0 ? heard.current : null, what = p && heard.saying(p);
-      if (sess.send(report(ev, key, at, sess.state.session.rev, { ...extra, heard: what ?? undefined })) && p) heard.told(p, what);
+      if (sess.send(report(ev, key, at, sess.state.session.rev, { ...extra, heard: what ?? undefined }), ev === 'ended' || ev === 'failed') && p) heard.told(p, what);
     };
     send(event);
     if (['position', 'playing', 'paused'].includes(event)) saidMs = [...saidMs.slice(-4), Math.max(0, Math.round(at))];
@@ -1246,6 +1334,7 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       send('loaded', { durationMs: d ? d * 1000 : undefined, now: t ? { title: t.title, artist: t.artist, album: t.album, albumId: t.albumId, coverArt: A.get(t.albumId)?.coverArt ?? t.coverArt } : undefined });
     }
     saidAt = Date.now();
+    return true;
   }
   /** This device's own volume, for the others' pickers (on every change). */
   function sayVolume() {
@@ -1258,24 +1347,115 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
   function setMutedHere(m) { player.muted = m; applyVolume(); pushPlayer(); sayVolume(); }
 
   // a volume slider dragged while another device plays: the latest value, at most every 100 ms
-  let volumeWanted = null, volumeTimer = 0;
+  let volumeWanted = null, volumeTimer = 0, volumeFailed = 0;
   function remoteVolume(device, v) {
     volumeWanted = { device: device.id, volume: Math.max(0, Math.min(1, v)), muted: v > 0 && device.muted ? false : undefined };
     if (volumeTimer) return;
-    const send = () => { const w = volumeWanted; volumeWanted = null; if (!w) { volumeTimer = 0; return; } cmd('volume', w).catch(err => emit({ type: 'notice', kind: 'error', message: err.message })); volumeTimer = setTimeout(send, 100); };
+    const send = () => { const w = volumeWanted; volumeWanted = null; if (!w) { volumeTimer = 0; return; } cmd('volume', w).catch(err => { if (Date.now() - volumeFailed > 10_000) emit({ type: 'notice', kind: 'error', message: err.message }); volumeFailed = Date.now(); }); volumeTimer = setTimeout(send, 100); };
     send();
   }
-  /** A command for the session (connect.md, Commands); true when sent that way. A refusal is thrown (stale and
-   *  notActive are not: the session moved on, and what it is now is on its way). Waits a moment for the connection. */
+  const pausedSince = as => as.presses !== presses.play && lastPress === 'pause';
+  /** A command goes out. */
+  function sent(action, fields) {
+    const answer = sess.request(command(action, fields));
+    if (SONGS.includes(action)) { songOut = answer; answer.finally(() => { if (songOut === answer) songOut = null; }); }
+    return answer;
+  }
+  /** A command for the session (connect.md, Commands), and its answer. It waits a moment for the connection, and until the server
+   *  has been told that it plays here (the next song is to be heard here, too), in one line with the others that wait. What is
+   *  about the music heard here is dropped when another device plays by then. `as`: only when the session the new connection
+   *  began with is still as it was then, by its rev, or because nobody has played, paused, sought or gone to a song since. (Not
+   *  the session of now: this device has told what plays here, and others in the line went before.) */
+  async function ask(action, fields, { as } = {}) {
+    const made = () => (typeof fields === 'function' ? fields() : fields);
+    const until = Date.now() + 3000, alone = soundsHere(), songs = songsSent, song = SONGS.includes(action), stopsThen = as?.stops ?? stops;
+    const entry = () => sess?.state.session.current?.key, about = alone && engKey !== null ? engKey : entry();
+    const first = action === 'seek' ? songOut : null, pressed = picked;
+    const before = () => action === 'seek' && (songs !== songsSent || (first && picked !== pressed) || (sess?.connected && entry() !== about)); // (it is about the song before)
+    if (first) await first; // (its answer says whether this is still about the song it was pressed for; what is pressed next does not wait for that)
+    if (sess?.connected && !as && !first && (action === 'volume' || (!telling && !inLine))) return before() ? { ok: true } : sent(action, made());
+    const turn = line.then(async () => {
+      if (!sess?.connected && !(await sess?.ready(Math.max(0, until - Date.now())))) return [{ ok: false, code: 'away', message: '正在重新连接服务器，稍后再试。' }];
+      if (telling) await telling;
+      if (alone && sess?.connected && sess.state.session.playing && !here() && ['play', 'pause', 'seek', 'next', 'previous'].includes(action)) return [{ ok: true }];
+      if (before() || (action === 'play' && stopsThen !== stops)) return [{ ok: true }];
+      if (song && stopsThen !== stops) return [{ ok: false, code: 'stopped', message: '服务器没有回应。' }];
+      if (as && sess?.connected) {
+        const was = welcomed, paused = pausedSince(as);
+        if (was.rev !== as.rev && !((song || ['play', 'pause', 'seek'].includes(action)) && was.at <= as.now)) {
+          const f = made(), s = sess.state.session, done = {
+            play: was.playing, pause: !was.playing, seek: was.positionMs === f?.positionMs, jump: was.current?.key === f?.entry, mode: was.mode === f?.mode,
+            playContext: was.playing && was.context?.id === f?.context?.id && was.context?.kind === f?.context?.kind && (!f?.startId || was.current?.trackId === f.startId),
+          }[action];
+          // (it was done, and the session stopped because this device was away: the new song is to be heard here when the old one
+          // still was, unless paused since)
+          if (song && as.sounded && soundedThen && stoppedWithoutUs(s) && (was.play !== as.play || was.current?.key !== as.key)) return [paused ? { ok: true } : sess.request(command('play', { rev: s.rev }))];
+          return [{ ok: !!done, code: 'changed', message: '服务器没有回应。' }];
+        }
+        if (song && paused && soundsHere()) { // (paused since: the new song waits)
+          songsSent++; wish = 'pause'; wishedAt = picked; const asked = sent(action, made()); owe(sess.request(command('pause'))); return [asked];
+        }
+      }
+      if (song) songsSent++;
+      return [sess ? sent(action, made()) : { ok: false, code: 'offline', message: '未连接到服务器。' }]; // (sent: the next one's turn)
+    });
+    inLine++; line = turn.then(() => { inLine--; }, () => { inLine--; });
+    return (await turn)[0];
+  }
+  /** A refusal is thrown (stale and notActive are not: the session moved on, and what it is now is on its way). */
+  const refused = r => { if (!r.ok && !QUIET_ERRORS.has(r.code)) throw new Error(r.message || '服务器拒绝了这个操作。'); };
+  /** A command, when there is a session: true then. Unanswered, the connection is gone and there is a new one: it is sent once
+   *  more when the session is still as it was, so nothing is done twice, and nobody's later press undone. Else, unless the
+   *  session is what was asked for, the person is told. */
   async function cmd(action, fields) {
     if (!sess) return false;
-    if (!sess.connected && !(await sess.ready(3000))) throw new Error('正在重新连接服务器，稍后再试。');
-    const r = await sess.request(command(action, fields));
-    if (!r.ok && !QUIET_ERRORS.has(r.code)) throw new Error(r.message || '服务器拒绝了这个操作。');
+    if (SONGS.includes(action)) picked++;
+    const s = sess.state.session, as = { rev: s.rev, play: s.play, key: s.current?.key, now: sess.state.serverNow(), presses: presses.play, stops };
+    let r = await ask(action, fields);
+    const unanswered = () => ['timeout', 'offline', 'away'].includes(r.code);
+    if (unanswered() && r.code !== 'away' && sess && !sess.replaced && action !== 'volume') {
+      if (SONGS.includes(action) && soundsHere()) unheard = as;
+      as.sounded = sounds();
+      r = await ask(action, fields, { as });
+      // away for longer, or again, and it may have been done: seen at the `welcome`
+      if (unanswered() && SONGS.includes(action) && soundsHere()) unheard = as;
+      if (unanswered() && soundsHere() && sounds() && SONGS.includes(action) && !pausedSince(as) && wish !== 'pause') goesOn = true;
+    }
+    refused(r);
     return true;
   }
-  /** Without the connection, the active device does what its audio can do by itself; the reports tell the server later. */
-  const offlineHere = () => sess && !sess.connected && !sess.replaced && here();
+  /** This device has the sound: the session says so, or it plays by itself. */
+  const soundsHere = () => here() || (wish !== null && !sess.replaced);
+  /** Play, pause or a seek pressed here, with a session. The session does it; on the device that has the sound `byItself` does,
+   *  at once when the server cannot be told now, or after 3 s without an answer, unless the same was pressed again since. */
+  async function press(action, fields, byItself) {
+    const kind = action === 'seek' ? 'seek' : 'play', n = ++presses[kind], songs = picked, alone = soundsHere();
+    if (kind === 'play') lastPress = action;
+    const doIt = () => {
+      if (kind === 'play') { wish = action; wishedAt = songs; } else wish ??= 'place';
+      ownWord(fields?.positionMs ?? Math.max(0, Math.round(currentPos() * 1000)));
+      if (kind === 'seek') moved = true;
+      if (action === 'play' && !sess.connected) sess.reconnect(); // (now, not when the time between two tries is over)
+      return byItself();
+    };
+    if (alone && (!sess.connected || wish !== null || telling)) {
+      const done = doIt();
+      if (sess.connected || inLine) owe(ask(action, fields)); // (in its place behind the others; else it is told at the welcome)
+      return done;
+    }
+    if (!alone) { await cmd(action, fields); return; }
+    const asked = ask(action, fields);
+    const r = await Promise.race([asked, new Promise(answer => { setTimeout(answer, 3000, null); })]);
+    if (r && !['offline', 'timeout', 'away'].includes(r.code)) { refused(r); return; }
+    if (!r) owe(asked);
+    if (sess && n === presses[kind] && (action !== 'pause' || songs === picked) && soundsHere()) await doIt(); // (a pause: not when a song was picked since)
+  }
+  /** Paused or played not by this page (the system, a headset): done already. */
+  function pressedOutside(action) {
+    if (sess && soundsHere() && (wish !== null || !sess.connected)) { press(action, undefined, () => {}); return; }
+    say(action === 'play' ? 'playing' : 'paused');
+    if (sess && here()) { presses.play++; lastPress = action; wish = action; wishedAt = picked; owe(ask(action)); } // (a report is refused when the session has just changed)
+  }
   /** What a server that does not arrange albums and folders itself is sent (connect.md, Albums and folders); undefined: nothing. */
   function arranged(mode, ids, startId, startIndex) {
     if (sess.state.can('arrange') || !grouped(mode)) return undefined;
@@ -1380,9 +1560,10 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
         const { ids, startIndex } = startOf(list, trackId, at);
         if (!shuffle && !ORDERS_SHUFFLE(player.order)) ensureRenditions(...ids.slice(startIndex ?? 0, (startIndex ?? 0) + 20));
         else if (trackId) ensureRenditions(trackId); // the rest as the server shuffles it (applySession)
-        if (!sess.connected) await sess.ready(3000); // (what the server can do is known then)
-        const order = arranged(shuffle && !ORDERS_SHUFFLE(player.order) ? 'shuffleTracks' : modeOf(player.order), ids, trackId, startIndex);
-        await cmd('playContext', { context: what, ids, startId: trackId, startIndex: sess?.state.can('startIndex') ? startIndex : undefined, shuffle: shuffle ? true : undefined, order });
+        await cmd('playContext', () => ({ // (made when it is sent: what the server can do is known then)
+          context: what, ids, startId: trackId, startIndex: sess.state.can('startIndex') ? startIndex : undefined, shuffle: shuffle ? true : undefined,
+          order: arranged(shuffle && !ORDERS_SHUFFLE(player.order) ? 'shuffleTracks' : modeOf(player.order), ids, trackId, startIndex),
+        }));
         return;
       }
       failures = 0;
@@ -1392,43 +1573,45 @@ export function createSubsonicClient({ login = savedLogin(), scrobble = true } =
       ensureRenditions(...mine.context.slice(mine.pointer, mine.pointer + 20));
       goOn(song);
     },
-    async pause() { if (sess && !offlineHere()) { await cmd('pause'); return; } if (player.state === 'playing' || player.state === 'loading') { el().pause(); player.state = 'paused'; player.position = currentPos() || player.position; pushPlayer(); saveQueue({ soon: true }); } },
+    async pause() {
+      const byItself = () => { if (player.state === 'playing' || player.state === 'loading') { el().pause(); player.state = 'paused'; player.position = currentPos() || player.position; pushPlayer(); saveQueue({ soon: true }); } };
+      if (sess) await press('pause', undefined, byItself); else byItself();
+    },
     async resume() {
       unlockAudioContext();
-      if (sess) {
-        const taken = sess.replaced;
-        if (taken) sess.reconnect(); // this tab takes the device back
-        if (taken || !offlineHere()) {
-          await cmd('play');
-          // The session that answers has a song that failed here tried again (followHere), with `playing` true there before the
-          // sound starts; one that was playing all the while has nothing new to say.
-          if (here() && player.state === 'error' && sess.state.session.playing) load(player.trackId, { at: player.position, again: true });
-          return;
-        }
-      }
-      failures = 0;
-      if (!player.trackId) { if (mine.manual.length) goOn(mine.next()); return; } // nothing but songs queued by hand (rule P6)
-      if (player.state === 'error') { load(player.trackId, { at: player.position, again: true }); return; }
-      if (player.state === 'stopped' || !el().getAttribute('src')) { load(player.trackId); return; }
-      player.state = 'playing'; pushPlayer();
-      await playCurrent(true);
+      const byItself = async () => {
+        failures = 0;
+        if (!player.trackId) { if (mine.manual.length) goOn(mine.next()); return; } // nothing but songs queued by hand (rule P6)
+        if (player.state === 'error') { load(player.trackId, { at: player.position, again: true }); return; }
+        if (player.state === 'stopped' || !el().getAttribute('src')) { load(player.trackId); return; }
+        player.state = 'playing'; pushPlayer();
+        await playCurrent(true);
+      };
+      if (!sess) { await byItself(); return; }
+      if (sess.replaced) { sess.reconnect(); await cmd('play'); } // this tab takes the device back
+      else await press('play', undefined, byItself);
+      // The session that answers has a song that failed here tried again (followHere), with `playing` true there before the
+      // sound starts; one that was playing all the while has nothing new to say.
+      if (sess && here() && player.state === 'error' && sess.state.session.playing) load(player.trackId, { at: player.position, again: true });
     },
     async next() { unlockAudioContext(); if (await cmd('next')) return; failures = 0; goOn(mine.next()); },
     async previous() { unlockAudioContext(); if (await cmd('previous')) return; failures = 0; const song = player.position > 3 ? null : mine.previous(); if (song == null) await api.seek(0); else goOn(song); },
     async seek(s) {
       unlockAudioContext();
-      if (sess && !offlineHere()) { await cmd('seek', { positionMs: Math.max(0, Math.round(s * 1000)) }); return; }
-      const to = Math.max(0, Math.min(player.duration ?? Infinity, s));
-      const curTrack = T.get(player.trackId);
-      if (curTrack && isNonSeekableElement(el(), curTrack, to)) {
-        seekLiveTranscode(curTrack, to);
-        saveQueue();
-        if (to < (player.duration ?? 0) - 20 && preloadId) { unload(audio[1 - cur]); preloadId = null; }
-        return;
-      }
-      seekWhenReady(to);
-      player.position = to; emit({ type: 'position', position: to }); saveQueue(); mediaPosition();
-      if (to < (player.duration ?? 0) - 20 && preloadId) { unload(audio[1 - cur]); preloadId = null; } // seeking back: load the next one again later
+      const byItself = () => {
+        const to = Math.max(0, Math.min(player.duration ?? Infinity, s));
+        const curTrack = T.get(player.trackId);
+        if (curTrack && isNonSeekableElement(el(), curTrack, to)) {
+          seekLiveTranscode(curTrack, to);
+          saveQueue();
+          if (to < (player.duration ?? 0) - 20 && preloadId) { unload(audio[1 - cur]); preloadId = null; }
+          return;
+        }
+        seekWhenReady(to);
+        player.position = to; emit({ type: 'position', position: to }); saveQueue(); mediaPosition();
+        if (to < (player.duration ?? 0) - 20 && preloadId) { unload(audio[1 - cur]); preloadId = null; } // seeking back: load the next one again later
+      };
+      if (sess) await press('seek', { positionMs: Math.max(0, Math.round(s * 1000)) }, byItself); else byItself();
     },
     async setVolume(v) {
       const away = sess?.state.activeElsewhere;

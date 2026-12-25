@@ -3,7 +3,8 @@ using System.Text.RegularExpressions;
 
 namespace Sonus.Core;
 
-/// <summary>Lyrics text: "[01:02.50]line" (any number of stamps per line, LRC) becomes timed lines, plain text untimed lines.</summary>
+/// <summary>Lyrics text: "[01:02.50]line" (any number of stamps per line, LRC) becomes timed lines, plain text untimed lines.
+/// An [offset:] header (ms) moves the lines: a positive one shows them sooner.</summary>
 public static partial class LyricsParser
 {
     [GeneratedRegex(@"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")]
@@ -12,12 +13,17 @@ public static partial class LyricsParser
     [GeneratedRegex(@"^\[[a-z]+:.*\]$", RegexOptions.IgnoreCase)]
     private static partial Regex Header();
 
+    [GeneratedRegex(@"^\s*\[offset:\s*([+-]?\d+)\s*\]\s*$", RegexOptions.IgnoreCase | RegexOptions.Multiline)]
+    private static partial Regex Offset();
+
     public static IReadOnlyList<LyricLine>? Parse(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return null;
         var timed = new List<LyricLine>();
         var plain = new List<LyricLine>();
-        foreach (string raw in text.Replace("\r", "").Split('\n'))
+        text = text.Replace("\r", "");
+        double sooner = Offset().Match(text) is { Success: true } o && double.TryParse(o.Groups[1].Value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out double ms) ? ms / 1000 : 0;
+        foreach (string raw in text.Split('\n'))
         {
             var stamps = Stamp().Matches(raw);
             string line = Header().Replace(Stamp().Replace(raw, "").Trim(), "").Trim(); // drops [ar:…] [ti:…] headers
@@ -27,7 +33,7 @@ public static partial class LyricsParser
                 {
                     double time = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) * 60 + int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture)
                         + (m.Groups[3].Success ? double.Parse("0." + m.Groups[3].Value, CultureInfo.InvariantCulture) : 0);
-                    timed.Add(new LyricLine(time, line));
+                    timed.Add(new LyricLine(Math.Max(0, time - sooner), line));
                 }
             }
             else if (line.Length > 0 || plain.Count > 0) plain.Add(new LyricLine(null, line));

@@ -46,7 +46,7 @@ public partial class SetupWindow : Window
         else if (installed is null)
         {
             WelcomeTitle.Text = $"安装 Sonus {_version}";
-            WelcomeNote.Text = "为你自己的 Navidrome 打造的 Windows 音乐播放器。";
+            WelcomeNote.Text = "为你自己的音乐服务器打造的 Windows 音乐播放器。";
         }
         else if (installed == _version)
         {

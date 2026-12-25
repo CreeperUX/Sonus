@@ -43,6 +43,14 @@ public sealed class Track
     public bool Liked { get; set; }
     public DateTimeOffset? StarredAt { get; set; }
 
+    /// <summary>Takes over the like and the plays as the server has them now; true when that was news.</summary>
+    public bool Take(Connect.SongMarks now)
+    {
+        if (Liked == (now.StarredAt is not null) && StarredAt == now.StarredAt && PlayCount == now.PlayCount && LastPlayed == now.LastPlayed) return false;
+        (Liked, StarredAt, PlayCount, LastPlayed) = (now.StarredAt is not null, now.StarredAt, now.PlayCount, now.LastPlayed);
+        return true;
+    }
+
     public bool IsLossless => BitDepth > 0;
     public bool IsHiRes => BitDepth > 16 || SampleRate > 48000;
 }
@@ -82,11 +90,25 @@ public sealed class Playlist
     public string Owner { get; init; } = "";
     public string? Comment { get; init; }
     public DateTimeOffset Changed { get; set; } = DateTimeOffset.Now;
-    /// <summary>The playlist as stored: a song may appear more than once.</summary>
+    /// <summary>The playlist as stored, and as it is shown: a song may appear more than once (rule D4).</summary>
     public List<string> Entries { get; set; } = [];
-    /// <summary>Each song once, in order (what lists show).</summary>
-    public IReadOnlyList<string> TrackIds => Entries.Distinct().ToList();
+
+    /// <summary>Of songs to be added: those it does not hold, and those it holds already (which are asked about).</summary>
+    public (List<string> New, List<string> There) Split(IEnumerable<string> ids)
+    {
+        var held = Entries.ToHashSet();
+        var parts = ids.ToLookup(held.Contains);
+        return (parts[false].ToList(), parts[true].ToList());
+    }
+
+    /// <summary>The user's own, not somebody else's.</summary>
+    public bool IsMine { get; init; } = true;
+    /// <summary>Its songs are picked by rules (docs/protocol/smart-playlists.md): the server fills it.</summary>
+    public bool IsSmart { get; init; }
+    /// <summary>Its songs can be changed here.</summary>
     public bool IsEditable => Kind == PlaylistKind.User;
+    /// <summary>It can be renamed and deleted: the user's own, the smart ones too.</summary>
+    public bool CanBeRenamed => IsEditable || (Kind == PlaylistKind.ReadOnly && IsSmart && IsMine);
 }
 
 /// <summary>The whole library: songs, albums and artists, with lookups.</summary>
@@ -138,4 +160,8 @@ public sealed record SearchResult(IReadOnlyList<string> Tracks, IReadOnlyList<st
 {
     public static readonly SearchResult None = new([], [], []);
     public int Count => Tracks.Count + Albums.Count + Artists.Count;
+
+    /// <summary>The best result (rule L3): the first artist, else album, else playlist, else song.</summary>
+    public CardRef? Best(IReadOnlyList<string> playlists) =>
+        Artists.Count > 0 ? new("artist", Artists[0]) : Albums.Count > 0 ? new("album", Albums[0]) : playlists.Count > 0 ? new("playlist", playlists[0]) : Tracks.Count > 0 ? new("track", Tracks[0]) : null;
 }
