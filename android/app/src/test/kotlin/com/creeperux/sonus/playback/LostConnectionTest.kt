@@ -1,5 +1,6 @@
 package com.creeperux.sonus.playback
 
+import android.os.SystemClock
 import androidx.media3.common.Player
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.creeperux.sonus.core.Album
@@ -1190,30 +1191,51 @@ class LostConnectionTest {
             d.playback.setOrder(PlaybackOrder.RepeatPlaylist)
             d.playback.seek(5.0)
             d.run(1)
-            val far = one(0.0, 0.01, 0.02, 0.2, 0.7, 1.9)
+            val far = one(0.0, 0.05, 0.3, 0.7, 1.2, 1.9)
             d.farAway(far)
             val did = mutableListOf("$far s away")
             var ends = setOf(true) // whether it may play at the end
-            for (i in 1..7) {
-                val what = one("pause", "play", "seek", "pause", "play", "drop", "back", "dead", "mute", "add", "next", "album")
+            var silent = false // it was paused, and nothing to play was asked for since
+            val sounded = mutableListOf<String>() // all the same
+            var begun: Long? = null // when a song was asked for, and no place after it
+            d.playback.exo.addListener(object : Player.Listener {
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    if (isPlaying && silent) sounded += "after ${did.size}"
+                }
+            })
+            for (i in 1..10) {
+                // (what comes right behind something to play is what goes wrong most easily)
+                val behind = did.getOrNull(did.size - 2) in listOf("play", "next", "album", "again")
+                val what = if (behind && r.nextBoolean()) one("pause", "unplug", "seek", "far seek", "again")
+                else one("pause", "play", "seek", "unplug", "unplug", "play", "drop", "back", "back", "dead", "mute", "add", "next", "album", "again", "far seek", "sleep")
                 did += what
+                if (what in listOf("play", "next", "album", "again")) silent = false
+                if ("seek" in what) begun = null else if (what in listOf("next", "album", "again")) begun = SystemClock.elapsedRealtime()
                 when (what) {
                     "pause" -> { d.playback.pause(); ends = setOf(false) }
                     "play" -> { d.playback.resume(); ends = setOf(true) }
                     // (without an answer it may have been done or not; and in a session that is nobody's `next` plays nothing)
                     "next" -> { d.playback.next(); ends = ends + true }
                     "album" -> { d.playAlbum(other); ends = ends + true }
+                    "again" -> { d.playAlbum(); ends = ends + true }
+                    // (when nothing plays, or is to, it is nothing)
+                    "unplug" -> { ends = if (d.playback.exo.playWhenReady || d.link!!.asksToPlay) setOf(false) else ends + false; d.unplug() }
+                    "far seek" -> d.playback.seek(60.0 + r.nextInt(10))
                     "seek" -> d.playback.seek(5.0 + r.nextInt(10))
                     "drop" -> d.refuseConnect(10_000)
-                    "back" -> d.letIn()
+                    "back" -> { d.letIn(); d.link!!.client.reconnectNow() }
+                    // (it says goodbye when nothing has played here for a minute)
+                    "sleep" -> { d.background(true); d.run(if (silent) 75 else 5) }
                     "dead" -> d.deadLine()
                     "mute" -> d.deadLine(heardThere = true)
                     "add" -> d.ask("stopAfterCurrent", buildJsonObject { put("on", false) })
                 }
-                val wait = one(0.0, 0.05, 0.2, 0.6, 2.0, 4.0, 9.0)
+                if (ends == setOf(false)) silent = true
+                val wait = one(0.0, 0.05, 0.1, 0.3, 0.6, 1.2, 2.5, 5.0, 9.0)
                 did += "$wait"
                 d.run(wait)
             }
+            d.background(false)
             d.letIn()
             d.connected()
             d.until("everything is answered") { !d.link!!.isAsking && !d.playback.tells }
@@ -1226,6 +1248,9 @@ class LostConnectionTest {
                 assertThat(ends).contains(d.session.playing)
                 agree(d, plays = d.session.playing, far)
                 assertThat(d.askedFor("next")).isAtMost(did.count { it == "next" })
+                assertThat(sounded).isEmpty()
+                // (when the user was told that it was not done, or may not be, the song before may be on)
+                begun?.takeIf { d.toasts.isEmpty() }?.let { assertThat(d.position).isLessThan((SystemClock.elapsedRealtime() - it) / 1000.0 + 2) }
             }.onFailure { wrong += "$at: ${it.message?.lines()?.joinToString(" ")}" }
         }
         assertWithMessage(wrong.joinToString("\n")).that(wrong).isEmpty()
