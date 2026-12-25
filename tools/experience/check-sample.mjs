@@ -40,7 +40,7 @@ async function walk(form, theme) {
     if (!scene.forms.includes(form) || (only && !only.includes(scene.id))) continue;
     const first = !id; id = scene.id;
     const up = new Promise((yes, no) => { const late = setTimeout(() => no(new Error('it did not come up')), 20_000); said = m => { if (m.type === 'error') no(new Error(m.message)); if (m.type === 'sizes' && said.up) { clearTimeout(late); yes(m.sizes ?? {}); } if (m.type === 'shown' && m.id === id) { if (m.wrong) no(new Error(m.wrong)); said.up = true; } }; });
-    if (first) await page.goto(`${url}#${id}`); else await page.evaluate(h => { location.hash = h; }, id);
+    if (first) await page.goto(`${url}#${id}`); else await page.evaluate(id => document.querySelector(`#scenes button[value="${id}"]`).click(), id); // (as a person does: another address would be an entry in the history the frame shares)
     try {
       const sizes = await up; shown++;
       for (const [k, is] of Object.entries(sizes)) {

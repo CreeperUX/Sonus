@@ -136,7 +136,8 @@ async function clean() {
   if (!k.ctx?.ready) return;
   for (let i = 0; i < 4 && k.ctx.S.overlays.stack.some(l => l.kind !== 'toast'); i++) { (document.activeElement ?? document).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await sleep(120); }
   for (const e of k.all('.ui-toast [aria-label="关闭"], .ui-toast [data-icon-only]')) e.click();
-  if (form !== 'phone' && k.ctx.panel.mode !== 'now') k.ctx.panel.show('now');
+  if (form !== 'phone') { if (k.ctx.panel.mode !== 'now') k.ctx.panel.show('now'); }
+  else if (k.ctx.sheet?.isOpen || k.ctx.tab !== 'home') { k.ctx.go('/'); await sleep(350); } // (what is opened belongs to the tab it was opened from)
 }
 const ready = () => (signedOut ? k.all('.cm-login input').length >= 3 : scene?.prepare && !scene.run ? k.seen(scene.see) : window.__ready);
 

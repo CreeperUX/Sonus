@@ -133,7 +133,7 @@ const NOTES = {
     const kind = chosen.form === 'desktop' ? ['mouse', 'value'] : [chosen.form, 'touch', 'value'];
     const lines = scene.sizes.map(id => {
       const s = SIZES[id], [group, name] = s.value.split('.'), v = values.sonus[group]?.[name] ?? values.kit[group]?.[name], want = kind.map(x => v[x]).find(x => x != null), got = sizes[id];
-      if (want == null || (s.forms && !s.forms.includes(chosen.form))) return null;
+      if (want == null || (s.forms && !s.forms.includes(chosen.form)) || s.not === platform()) return null;
       return el('button', { type: 'button', class: 'line', onclick: () => ask({ type: 'outline', id }) }, el('span', {}, NAMES[group][name]), el('em', {}, `母版 ${want}`), el('span', { 'data-ok': got == null ? null : String(Math.abs(got - want) < 0.6) }, got == null ? '没量到' : `实测 ${got}`));
     }).filter(Boolean);
     return [el('h2', {}, '尺寸'), el('p', {}, lines.length ? '在样板里实际量出来的，单位是逻辑像素。点一行，会在样板里圈出量的地方。' : '这个画面没有要量的尺寸。可以看「首页」「专辑」「播放队列」。'), ...lines];

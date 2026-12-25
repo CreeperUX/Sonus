@@ -20,6 +20,7 @@ export const SIZES = {
   pageEdge: { value: 'space.pageEdge', find: '.cm-view .cm-pad, .cm-view .cm-body', side: 'paddingLeft' },
   panelCorner: { value: 'corner.panel', find: '.ui-ws-main', side: 'borderTopLeftRadius', forms: ['desktop', 'tablet'] },
   pageCover: { value: 'size.pageCover', find: '.cm-hero .cm-hero-art, .cm-hero-art', side: 'width' },
+  artistCover: { value: 'size.artistCover', find: '.cm-view .cm-hero-art', side: 'width', not: 'web' }, // (the browser has the artist's picture across the page)
   songRow: { value: 'size.songRow', find: LIST, side: 'height' },
   songCover: { value: 'size.songCover', find: `${LIST} .ui-track-art`, side: 'width' },
   queueRow: { value: 'size.queueRow', find: '.ui-queue .ui-tr:not(.ui-tr-head, .ui-tr-group)', side: 'height' },
@@ -58,7 +59,7 @@ export const GROUPS = [
     { id: 'album-playing', title: '打开正在播放的专辑', see: ['.cm-view .ui-tr[aria-current]', '纸飞机'], rules: ['N5'], sizes: ['songRow'], run: async k => { await k.playing(); await k.home(); await k.go(`/album/${ALBUM}`); } },
     { id: 'playlist', title: '歌单', see: ['.cm-view', '深夜写代码'], rules: ['P3', 'L5', 'P4'], sizes: ['pageCover', 'songRow', 'songCover'], run: async k => { await k.playing(); await k.go('/playlist/pl1'); } },
     { id: 'liked', title: '我喜欢的音乐', see: ['.cm-view', '我喜欢的音乐'], rules: ['L6', 'P6'], sizes: ['songRow'], run: async k => { await k.playing(); await k.go('/playlist/liked'); } },
-    { id: 'artist', title: '艺人', see: ['.cm-view', '夏夜电台'], rules: ['P4', 'P5'], sizes: ['songRow'], run: async k => { await k.playing(); await k.go('/artist/ar1'); } },
+    { id: 'artist', title: '艺人', see: ['.cm-view', '夏夜电台'], rules: ['P4', 'P5'], sizes: ['artistCover', 'songRow'], run: async k => { await k.playing(); await k.go('/artist/ar1'); } },
     { id: 'library', title: '音乐库', see: ['.cm-lib, .cm-libpage', '全部歌曲'], rules: ['L2', 'W1'], sizes: ['libraryRow'], run: async k => { await k.playing(); if (k.form === 'phone') await k.go('/library'); else { await k.home(); k.outline('.ui-ws-start'); } } },
     { id: 'genres', title: '搜索 · 流派', see: ['.cm-view', 'City Pop'], rules: ['L3'], run: async k => { await k.playing(); await k.go('/search/'); } },
     { id: 'results', title: '搜索结果', see: ['.cm-view', '最佳结果'], rules: ['L3', 'P2'], run: async k => { await k.playing(); await k.go(`/search/${encodeURIComponent('夜')}`); } },
