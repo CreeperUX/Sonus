@@ -44,7 +44,6 @@ import java.net.ServerSocket
 import java.net.URI
 import java.nio.ByteBuffer
 import java.time.Duration
-import java.time.Instant
 import java.util.UUID
 
 /**
@@ -70,7 +69,8 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
     var link: SessionLink? = null
         private set
     private var other: SessionClient? = null
-    private var clock = Instant.now()
+    @Volatile
+    private var ticked = SystemClock.elapsedRealtime() to System.nanoTime() // the app's clock after the last tick, and when that was
     private var refused = false // the server does not let this device in
 
     init {
@@ -92,7 +92,7 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
             scope.launch { music.toast.collect { toasts += it } }
             playback.attach(music)
             if (connect) {
-                link = SessionLink(context, music, playback, "test-player-01", "手机", "phone", "Sonus test", scope).also {
+                link = SessionLink(context, music, playback, "test-player-01", "手机", "phone", "Sonus test", scope, ::exactly).also {
                     playback.attachLink(it)
                     it.start()
                 }
@@ -107,15 +107,18 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
 
     private suspend fun client(name: String) = SubsonicClient(SubsonicClient.signIn(base, "demo", "demo", name), name).also { it.connect() }
 
+    /** The app's clock, also between two ticks: what the server says of its own clock comes at any time, and is reckoned with then. */
+    private fun exactly(): Long = ticked.let { (at, since) -> at + minOf((System.nanoTime() - since) * SPEED / 1_000_000, 15 * SPEED) }
+
     /** Time goes on, for the app and (as fast) for the server. */
     private fun tick() {
         Thread.sleep(2)
-        val now = Instant.now()
-        val passed = Duration.between(clock, now).toMillis()
+        val now = System.nanoTime()
+        val passed = (now - ticked.second) / 1_000_000
         if (passed < 1) return
-        clock = now
         // (the test was busy itself: the player is not hurried past what it waits for, the network's answers)
         var left = minOf(passed, 15) * SPEED
+        ticked = SystemClock.elapsedRealtime() + left to if (passed > 15) now else ticked.second + passed * 1_000_000 // (what is left of it counts next time)
         while (left > 0) { // in small steps, as the player looks at its clock
             val step = minOf(left, 50)
             ShadowSystemClock.advanceBy(Duration.ofMillis(step))
@@ -231,6 +234,11 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
     /** What this device says comes to the server one by one, so many seconds apart, though it was said at once. */
     fun oneByOne(seconds: Double) {
         hook("gap?ms=${(seconds * 1000 / SPEED).toInt()}")
+    }
+
+    /** The server's clock is so many seconds from where it would be, and nobody is told. */
+    fun serverClockIsOff(seconds: Double) {
+        hook("drift?ms=${(seconds * 1000).toInt()}")
     }
 
     /** What the server says to this device comes in at so many bytes a second, no more. */
@@ -378,7 +386,7 @@ class PlayerDesk(connect: Boolean = true, old: Boolean = false, graceMs: Int = 6
         private var goneSong: String? = null
 
         /** How many times as fast the clocks run (SONUS_TEST_SPEED): less on a slow machine. */
-        val SPEED: Long = System.getenv("SONUS_TEST_SPEED")?.toLongOrNull()?.coerceIn(1, 100) ?: 40
+        val SPEED: Long = System.getenv("SONUS_TEST_SPEED")?.toLongOrNull()?.coerceIn(1, 100) ?: 32
     }
 }
 

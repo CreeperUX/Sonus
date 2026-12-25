@@ -182,7 +182,7 @@ node tools\demo-server\demo-server.mjs 4633
   - 封面尺寸档位；
   - 登录页的明文 HTTP 提醒；
   - 拖动换位置、菜单、提示条、退出登录先问；
-  - `SessionPlaybackTest`、`OwnPlaybackTest`、`LostConnectionTest`：真的 ExoPlayer 连着演示服务器放歌，声音按节奏送给一个不出声的输出（`PlayerDesk`），两边的时钟都快 40 倍（环境变量 `SONUS_TEST_SPEED` 改倍数，CI 用 20）。测算不算播放一次、掉线前后、连接断了却没人知道、等数据和来电、拔耳机、后台久停、按下播放或暂停时路上还有别的会话、服务器没了再试、放不了的歌、没读到的新歌、旧服务器；还有一项随机按键的（环境变量 `SONUS_TEST_SEEDS`、`SONUS_TEST_SEED`：跑几个、从第几个开始）。没有 node 时跳过；
+  - `SessionPlaybackTest`、`OwnPlaybackTest`、`LostConnectionTest`：真的 ExoPlayer 连着演示服务器放歌，声音按节奏送给一个不出声的输出（`PlayerDesk`），两边的时钟都快 32 倍（环境变量 `SONUS_TEST_SPEED` 改倍数，CI 用 16）。测算不算播放一次、掉线前后、连接断了却没人知道、等数据和来电、拔耳机、后台久停、按下播放或暂停时路上还有别的会话、服务器没了再试、放不了的歌、没读到的新歌、旧服务器；还有一项随机按键的（环境变量 `SONUS_TEST_SEEDS`、`SONUS_TEST_SEED`：跑几个、从第几个开始）。没有 node 时跳过；
   - `MusicSessionTest`：另一台设备同时在改歌单时的增、删、移动和撤销，被服务器拒绝的喜欢。
 
 **设备上**：端到端测试 `app/src/androidTest/.../DeviceTest.kt`。

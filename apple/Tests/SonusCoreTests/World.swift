@@ -23,6 +23,8 @@ import Testing
     /// Seconds a message takes, each way. (Never none: the server tells what was before a press from what came after it by its
     /// clock, in milliseconds.)
     var lag = 0.001
+    /// Seconds the server's clock is from this one.
+    var serverClock = 0.0
     /// Whether connections can be made.
     var hasNetwork = true
     /// The connection is dead, and nobody has noticed: nothing arrives, and what was sent on it by then never will.
@@ -165,12 +167,12 @@ import Testing
         return try! JSONDecoder().decode(Server.self, from: data)
     }
     private func call(_ what: String, _ arguments: String...) -> Any? {
-        var all: [Any] = [(clock.now * 1000).rounded(.down), what]
+        var all: [Any] = [((clock.now + serverClock) * 1000).rounded(.down), what]
         for argument in arguments { all.append(argument) }
         guard let text = js.objectForKeyedSubscript("world")?.invokeMethod("call", withArguments: all)?.toString(),
               let answer = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? Fields else { return nil }
         // The grace period of a device that is gone.
-        if let due = answer["timer"] as? Double, what != "look" { _ = at(max(clock.now, due / 1000 + 0.001)) { [weak self] in self?.serve("tick") } }
+        if let due = answer["timer"] as? Double, what != "look" { _ = at(max(clock.now, due / 1000 - serverClock + 0.001)) { [weak self] in self?.serve("tick") } }
         return answer["result"]
     }
     private func serve(_ what: String, _ arguments: String...) {

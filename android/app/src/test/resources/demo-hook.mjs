@@ -12,11 +12,14 @@
 // many (real) ms later. /__test/far?ms=100: what the player says to the session, and what it hears, takes so long each way.
 // /__test/gap?ms=100: what the player says comes in so far apart.
 // /__test/thin?bytes=5000: what it hears comes in at so many bytes a (real) second.
+// /__test/drift?ms=-500: the server's clock is so far from where it was (all in its own time), and nobody is told.
 // /__test/refuse?m=star&on=1|0: that method is refused. /__test/said: what the devices said to the session.
 import { Server } from 'node:http';
 
-const real = Date.now, start = real(), speed = Number(process.env.SONUS_TEST_SPEED) || 1;
-Date.now = () => Math.round(start + (real() - start) * speed);
+// (not Date.now for the real time: its whole milliseconds are many of the fast ones)
+const real = () => performance.timeOrigin + performance.now(), start = real(), speed = Number(process.env.SONUS_TEST_SPEED) || 1;
+let drift = 0;
+Date.now = () => Math.round(start + (real() - start) * speed + drift);
 
 const { CAN, ConnectSession } = await import(new URL('../../../../../tools/demo-server/connect-session.mjs', import.meta.url));
 const said = [], message = ConnectSession.prototype.message, view = ConnectSession.prototype.session;
@@ -86,6 +89,7 @@ Server.prototype.emit = function (type, req, res) {
     case '/__test/bad': bad = on; return answer(res, {});
     case '/__test/far': far = Number(q.get('ms')); return answer(res, {});
     case '/__test/gap': gap = Number(q.get('ms')); return answer(res, {});
+    case '/__test/drift': drift = Number(q.get('ms')); return answer(res, {});
     case '/__test/thin': thin = Number(q.get('bytes')); return answer(res, {});
     case '/__test/slow': slow[q.get('m')] = Number(q.get('ms')); return answer(res, {});
     case '/__test/refuse': refused[q.get('m')] = on; return answer(res, {});

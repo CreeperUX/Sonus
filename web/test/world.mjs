@@ -34,14 +34,14 @@ class Media extends EventTarget {
 /**
  * `songs`: the library; `later`: songs added after the clients read it; `can`: what the server says it can (default: all).
  * → { server, net: { down, sockets, dead }, broken(id) → an error code or 0, hold: no song's data comes, wait: what getSong waits
- *   for, lag: how long a message takes each way, sent, plays, calls, client(), run(ms), drop(),
+ *   for, lag: how long a message takes each way, clock: how far the server's clock is from the clients' (ms), sent, plays, calls, client(), run(ms), drop(),
  *   restart(), phone() }
  */
 export function world({ songs, later = [], connect = true, can } = {}) {
   let now = 1_800_000_000_000;
-  const all = [...songs, ...later], w = { step: 250, net: { down: false, sockets: true }, broken: () => 0, sent: [], nobody: 0, plays: [], calls: [], clients: [] };
+  const all = [...songs, ...later], w = { step: 250, clock: 0, net: { down: false, sockets: true }, broken: () => 0, sent: [], nobody: 0, plays: [], calls: [], clients: [] };
   const about = id => (all.includes(id) ? { title: id, artist: 'a', album: 'al', albumId: `al-${id}`, durationMs: SECONDS * 1000, folder: '' } : null);
-  const start = saved => { server = w.server = new ConnectSession({ now: () => now, has: id => !!about(id), lookup: about, saved }); };
+  const start = saved => { server = w.server = new ConnectSession({ now: () => now + w.clock, has: id => !!about(id), lookup: about, saved }); };
   let server; start(null);
   const sockets = new Map(), store = new Map();
   let timers = [], ticks = [], audio = [];

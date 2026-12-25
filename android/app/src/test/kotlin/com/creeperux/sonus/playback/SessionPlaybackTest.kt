@@ -491,7 +491,10 @@ class SessionPlaybackTest {
         assertWithMessage(d.describe()).that(sound).containsExactly(true) // it began, and went on
         assertThat(jumps).isEmpty()
         assertThat(d.position).isIn(Range.closed(at + 20, at + 41))
-        // the session is told, and plays where the music is
+        // the session is told, and plays where the music is (it is tried again after a second of real time: 32 here)
+        d.until("the session is told", within = 60) { d.session.activeDevice == "test-player-01" }
+        assertWithMessage(d.describe()).that(sound).containsExactly(true)
+        assertThat(jumps).isEmpty()
         assertThat(d.session.activeDevice).isEqualTo("test-player-01")
         assertThat(d.session.playing).isTrue()
         assertThat(d.link!!.session.positionAt(d.link!!.serverNow) / 1000.0).isWithin(3.0).of(d.position)

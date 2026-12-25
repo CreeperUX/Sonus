@@ -128,11 +128,11 @@ struct Presses {
 
     /// The session when a command was pressed, and the songs that were queued by hand.
     struct Moment {
-        fileprivate let revision: Int, play: Int?, key: String?, now: Double
+        fileprivate let revision: Int, play: Int?, key: String?, now: Double, here: TimeInterval // (the server's clock, and this device's)
         fileprivate let plays, stops: Int, manual: Set<String>
     }
     func moment(_ session: ConnectState, queue: ConnectQueue = .empty) -> Moment {
-        Moment(revision: session.revision, play: session.play, key: session.key, now: session.serverNow, plays: plays, stops: stops,
+        Moment(revision: session.revision, play: session.play, key: session.key, now: session.serverNow, here: session.hereNow, plays: plays, stops: stops,
                manual: Set(queue.manual.map(\.key)))
     }
     func isLast(since moment: Moment) -> Bool { plays == moment.plays }
@@ -151,12 +151,13 @@ struct Presses {
     }
     /// What becomes of a command without an answer when there is a new connection. Sent once more only when the session is still as
     /// it was at the press: the same revision, or, for a command about what plays, nobody has played, paused, sought or gone to
-    /// a song since, by the server's clock. The session of the `welcome` counts; `now`: what has become of it.
+    /// a song since, by the server's clock (also by the `welcome`'s word of it: what was known of it at the press may have been old). The
+    /// session of the `welcome` counts; `now`: what has become of it.
     func again(_ action: String, _ fields: [String: Any], pressed: Moment, now: ConnectState, deviceID: String, hasSound: Bool) -> Again {
         guard let was = welcomed else { return .unknown }
         let isSong = Self.songs.contains(action), isPaused = plays != pressed.plays && last == .pause
         if action == "play", isPaused { return .done } // (a pause was pressed since, or it stopped by itself)
-        let isStill = was.revision == pressed.revision || ((isSong || ["play", "pause", "seek"].contains(action)) && was.at <= pressed.now)
+        let isStill = was.revision == pressed.revision || ((isSong || ["play", "pause", "seek"].contains(action)) && was.at <= min(pressed.now, was.serverTime(at: pressed.here)))
         if isStill { return isSong && isPaused && hasSound ? .sendThenPause : .send }
         // (When the old song was not heard any more, nothing begins by itself.)
         if isSong, now.stopped(without: deviceID), was.play != pressed.play || was.key != pressed.key, isPaused || sounded { return isPaused ? .done : .play }

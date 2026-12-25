@@ -365,8 +365,11 @@ and what it is now is on its way.
   that is there within 3 s of the loss (not `volume`). After longer the person is told, and it is not done later.
   - It is sent only when the session is still as it was at the press, so that nothing is done twice and nobody's later press is
     undone: its `rev` is the same, or, for a command about what plays (`play`, `pause`, `seek`, `next`, `previous`, `jump`,
-    `playContext`), its `at` is not after the press, by the server's clock as the device knows it. What counts, for all of
-    them, is the session as the `welcome` brought it: what the device reports and tells after it changes `rev` and `at`, too.
+    `playContext`), its `at` is not after the press, by the server's clock. The time of the press is reckoned twice, at once with
+    the `serverTime` that was heard last, and later with that of the new connection, and the earlier one counts: the last one
+    heard may be old, and clocks drift apart (a command that was done would seem to be older than the press, and be done
+    twice). What counts, for all of them, is the session as the `welcome` brought it: what the device reports and tells after
+    it changes `rev` and `at`, too.
   - Otherwise the person is told that the server did not answer, unless that session shows what was asked for.
   - When a pause was pressed after a command for another song, that song waits (`pause` follows it). A pause that was pressed
     before it, and had no answer either, is not done any more; nor is a seek that waits behind such a command, or that finds the

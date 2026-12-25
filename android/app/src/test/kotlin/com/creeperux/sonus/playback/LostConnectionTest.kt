@@ -169,6 +169,29 @@ class LostConnectionTest {
         assertThat(d.said()).isEmpty()
     }
 
+    /** The two clocks have drifted apart since the server last said its own. */
+    @Test
+    fun whatWasDoneIsNotDoneTwiceByAnotherClock() {
+        for (off in listOf(-10.0, -5.0, 5.0)) desk { d ->
+            val b = d.album.trackIds[1]
+            playing(d)
+            d.farAway(2.0) // (when the test itself is held up, the app's clock stands still: the server is that much later, too)
+            d.run(5)
+            d.serverClockIsOff(off)
+            d.deadLine(heardThere = true)
+            d.playback.next()
+            d.until("done there") { d.askedFor("next") == 1 }
+            d.farAway(0.0)
+            d.anotherLine()
+            d.until("the next song, $off", within = 30) { d.song == b && d.sounds }
+            d.run(10)
+            agree(d, plays = true)
+            assertWithMessage("$off").that(d.song).isEqualTo(b)
+            assertWithMessage("$off").that(d.askedFor("next")).isEqualTo(1)
+            assertWithMessage("$off").that(d.said()).isEmpty()
+        }
+    }
+
     @Test
     fun nobodysLaterPressIsUndone() = desk { d ->
         val c = d.album.trackIds[2]
