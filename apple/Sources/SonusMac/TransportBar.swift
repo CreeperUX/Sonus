@@ -43,7 +43,7 @@ struct TransportBar: View {
         HStack(spacing: 6) {
             Button { show(.now) } label: {
                 if let song = store.current { TrackLabel(store: store, song: song, qualityBadge: store.qualityBadge, side: side) }
-                else { HStack(spacing: 10) { CoverArt(store: store, song: nil).frame(width: side, height: side); Text("还没有播放任何歌曲").font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted) } }
+                else { HStack(spacing: 10) { CoverArt(store: store, song: nil).frame(width: side, height: side); Text("还没有播放任何歌曲").lineLimit(1).minimumScaleFactor(0.8).font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted) } }
             }.buttonStyle(.plain).help("打开“正在播放”").contextMenu { if let song = store.current { DesktopSongMenu(song: song) } }
             if let song = store.current { LikeControl(song: song) }
         }

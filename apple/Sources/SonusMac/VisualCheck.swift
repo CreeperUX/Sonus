@@ -218,7 +218,20 @@ extension VisualCheck {
     /// From the search field to a row: Return plays it, and Space pauses instead of typing.
     private static func search(_ store: MusicStore) async throws {
         try await press(40, "k", .command)
-        write("        search items \(window?.toolbar?.items.filter { $0 is NSSearchToolbarItem }.count ?? -1), menu \(NSApp.mainMenu?.item(withTitle: "前往")?.submenu?.items.map { "\($0.title) \($0.isEnabled) \($0.keyEquivalent)" } ?? []), key \(window?.isKeyWindow == true), page \(places.allObjects.map(\.name))")
+        // TEMPORARY
+        func items(_ menu: String) -> String { NSApp.mainMenu?.item(withTitle: menu)?.submenu?.items.map { "\($0.title)\($0.isEnabled ? "+" : "-")" }.joined(separator: " ") ?? "none" }
+        func say(_ when: String) {
+            write("        \(when): active \(NSApp.isActive), main \(NSApp.mainWindow?.title ?? "nil"), key \(NSApp.keyWindow?.title ?? "nil"), pages \(MenuState.last?.pages != nil), signed in \(MenuState.last?.shown.signedIn == true), responder \(window?.firstResponder.map { "\(type(of: $0))" } ?? "none"), route \(MenuState.last?.pages.map { "\($0.shell.route) \($0.shell.searching)" } ?? "")")
+            write("          前往 \(items("前往")); 播放控制 \(items("播放控制")); 文件 \(items("文件"))")
+        }
+        say("after ⌘K")
+        NSApp.mainMenu?.item(withTitle: "前往")?.submenu?.update(); say("after update()")
+        if let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window?.windowNumber ?? 0, context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40) {
+            write("          the menu bar takes it: \(NSApp.mainMenu?.performKeyEquivalent(with: event) == true)")
+        }
+        try? await Task.sleep(for: .milliseconds(500)); say("after the menu's own")
+        MenuState.last?.pages?.shell.focusSearch(); say("after focusSearch()")
+        try? await Task.sleep(for: .milliseconds(500)); say("and a moment later")
         guard await expect("⌘K goes into the search field", { DesktopKeys.typing }) else { return }
         func field() -> NSTextView? { window?.firstResponder as? NSTextView }
         func put(_ text: String) { field()?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)) }
@@ -264,7 +277,11 @@ extension VisualCheck {
         await expect("a queue", { order([1, 2, 3, 4, 5]) })
         try? await Task.sleep(for: .milliseconds(300))
         try await click("queue-0")
-        try await down(alt); await expect("⌥↓ moves a song of the queue", { order([2, 1, 3, 4, 5]) })
+        // TEMPORARY
+        func say() { write("          \(places.allObjects.filter { $0.focused || $0.name.hasPrefix("state") }.map(\.name)) \(window?.firstResponder.map { "\(type(of: $0))".prefix(40) } ?? "none") \(store.queueEntries.map { $0.id.suffix(5) })") }
+        say()
+        try await down(alt); for _ in 0..<12 { say(); try? await Task.sleep(for: .milliseconds(120)) }
+        await expect("⌥↓ moves a song of the queue", { order([2, 1, 3, 4, 5]) })
         await expect("and the focus with it", { focus("queue-1") })
         try await down(alt); await expect("⌥↓ again moves it on", { order([2, 3, 1, 4, 5]) })
         try? await Task.sleep(for: .milliseconds(300))

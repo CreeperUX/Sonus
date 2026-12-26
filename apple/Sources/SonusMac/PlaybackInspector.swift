@@ -168,6 +168,7 @@ private struct PlaybackQueue: View {
         } else {
             let split = entries.firstIndex(where: { !$0.manual }) ?? entries.endIndex
             section("接下来播放", entries[..<split], manual: true, snapshot: entries)
+                .probe("state \(focused?.suffix(5) ?? "nil") going \(going?.key.suffix(5) ?? "nil")", focused: false) // TEMPORARY
             section("接下来：\(store.contextLabel ?? "音乐库")", entries[split...], manual: false, snapshot: entries)
         }
     }

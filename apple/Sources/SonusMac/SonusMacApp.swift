@@ -53,7 +53,7 @@ struct SonusMacApp: App {
         .windowResizability(.contentMinSize)
         .commands { SonusCommands(store: store, state: menus) }
         Settings { DesktopSettings(store: store).preferredColorScheme(scheme).environmentObject(outputs) }
-            .windowResizability(.contentSize)
+            .defaultSize(width: 560, height: 640).windowResizability(.contentSize)
     }
 }
 
@@ -124,17 +124,18 @@ private struct SessionView: View {
     var body: some View {
         Group {
             if restoring {
-                ProgressView("正在载入音乐库…")
+                ProgressView("正在载入音乐库…").foregroundStyle(Brand.text)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if store.signedIn {
+                // (It has the system's own colour of text, for the search field: in there Brand.text is the light one's in a
+                // dark window, when the system itself is light.)
                 DesktopPlayer(store: store, menus: menus)
             } else if let reason = store.unreachable {
-                UnreachableView(store: store, reason: reason)
+                UnreachableView(store: store, reason: reason).foregroundStyle(Brand.text)
             } else {
-                LoginView(store: store)
+                LoginView(store: store).foregroundStyle(Brand.text)
             }
         }
-        .foregroundStyle(Brand.text)
         .background(Brand.window)
         .tint(Brand.accentText)
         .onAppear { [openWindow] in

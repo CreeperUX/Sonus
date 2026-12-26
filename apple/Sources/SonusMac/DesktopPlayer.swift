@@ -111,6 +111,7 @@ struct DesktopPlayer: View {
             else { DesktopContent(store: store, index: catalog.index, route: shell.route) { shell.navigate($0) } }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .modifier(SoftEdge())
         .overlay(alignment: .bottom) { NoticesView(notices: store.notices) }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             TransportBar(store: store, lyricsShown: shell.route == .lyrics, toggleLyrics: { shell.toggleLyrics() }) { shell.show($0) }
@@ -140,6 +141,13 @@ struct DesktopPlayer: View {
             Button { shell.showPanel(!shell.sides.panel) } label: { Label("右侧面板", systemImage: "sidebar.trailing") }
                 .accessibilityLabel("显示或隐藏正在播放").accessibilityValue(shell.sides.panel ? "开" : "关").help("显示或隐藏正在播放")
         }
+    }
+}
+
+/// What is scrolled fades away under the toolbar.
+private struct SoftEdge: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) { content.scrollEdgeEffectStyle(.soft, for: .top) } else { content }
     }
 }
 
