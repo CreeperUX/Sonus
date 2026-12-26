@@ -86,7 +86,17 @@ struct ShellSides: Equatable {
 
     /// The page without a word on it: the genres.
     func openSearch() { if route.searchTerm == nil { history.visit(.search("")) } }
-    func focusSearch() { openSearch(); SearchField.enter() }
+    func focusSearch() {
+        openSearch(); SearchField.enter()
+        // (The toolbar may be laid out anew just then, by the page or by the window's width, and the field misses it.)
+        Task {
+            for _ in 0..<5 {
+                try? await Task.sleep(for: .milliseconds(100))
+                if SearchField.hasKeys || route.searchTerm == nil { return }
+                SearchField.enter()
+            }
+        }
+    }
     func type(_ words: String) {
         guard words != query else { return }
         query = words
@@ -120,6 +130,7 @@ struct ShellSides: Equatable {
     private static var item: NSSearchToolbarItem? {
         SonusDelegate.player?.toolbar?.items.lazy.compactMap { $0 as? NSSearchToolbarItem }.first
     }
+    static var hasKeys: Bool { item?.searchField.currentEditor() != nil }
     static func enter() { item?.beginSearchInteraction() }
     static func leave() { item?.endSearchInteraction() }
 }

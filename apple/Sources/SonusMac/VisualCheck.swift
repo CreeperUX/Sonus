@@ -218,7 +218,10 @@ extension VisualCheck {
     /// From the search field to a row: Return plays it, and Space pauses instead of typing.
     private static func search(_ store: MusicStore) async throws {
         try await press(40, "k", .command)
-        guard await expect("⌘K goes into the search field", { DesktopKeys.typing }) else { return }
+        guard await expect("⌘K opens the page of the search", { shown("search") != nil }) else {
+            write("        the menu's own is \(NSApp.mainMenu?.item(withTitle: "前往")?.submenu?.item(withTitle: "搜索")?.isEnabled == true ? "there" : "grey"), main window \(NSApp.mainWindow?.title ?? "none")"); return
+        }
+        guard await expect("and goes into the field", { DesktopKeys.typing }) else { return }
         func field() -> NSTextView? { window?.firstResponder as? NSTextView }
         func put(_ text: String) { field()?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)) }
         put("月"); await expect("what is typed is there", { field()?.string == "月" })

@@ -117,7 +117,7 @@ struct DesktopPlayer: View {
             TransportBar(store: store, lyricsShown: shell.route == .lyrics, toggleLyrics: { shell.toggleLyrics() }) { shell.show($0) }
         }
         .foregroundStyle(Brand.text).background(Brand.panel)
-        .probe("page", focused: false)
+        .probe("page", focused: false).probe(shell.route.searchTerm == nil ? "no search" : "search", focused: false)
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {

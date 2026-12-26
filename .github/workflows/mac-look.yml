@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [window, pages]
+        what: [window, window2, window3, pages]
     runs-on: macos-26
     timeout-minutes: 15
     steps:
@@ -25,7 +25,7 @@ jobs:
       - run: sh apple/build-app.sh debug
       - if: ${{ matrix.what == 'pages' }}
         run: sh apple/tools/capture-pages.sh "$RUNNER_TEMP/pages"
-      - if: ${{ matrix.what == 'window' }}
+      - if: ${{ matrix.what != 'pages' }}
         run: sh apple/tools/check-window.sh "$RUNNER_TEMP/pages"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
