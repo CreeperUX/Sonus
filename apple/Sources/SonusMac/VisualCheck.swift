@@ -53,6 +53,7 @@ import SonusCore
         try await Task.sleep(for: .seconds(2))
         // 设置是另一个窗口。
         let settings = argument("--sonus-page") == "settings" ? NSApp.windows.first { $0.isVisible && $0.canBecomeKey && $0 !== window && $0.contentView != nil } : nil
+        if argument("--sonus-page") == "settings" && settings == nil { throw Failure.noWindow }
         if let number = env["SONUS_CAPTURE_WINDOW"] {
             NSApp.activate(ignoringOtherApps: true); (settings ?? window).makeKeyAndOrderFront(nil)
             try await Task.sleep(for: .seconds(1))
@@ -175,7 +176,7 @@ extension VisualCheck {
                 try await navigation(store)
             } else {
                 await sides(store); try await part { try await search(store) }; try await part { try await playlist(store) }; try await part { try await queue(store) }
-                await closing(store); await dock(store)
+                await closing(store); await dock(store); await settings(store)
             }
         } catch {}
         mark(".done")
@@ -188,7 +189,7 @@ extension VisualCheck {
         store.play(all, from: .library, at: 0); await expect("a song plays", { store.playing && store.queueEntries.count == 5 })
         for row in ["track-1", "queue-0"] {
             try await part {
-                try await click(row)
+                try await click(row); await expect("the click gives it the focus", { focus(row) })
                 try await press(48, "\t"); await expect("⇥ goes away from \(row)", { !focus(row) })
                 write("        to \(places.allObjects.filter(\.focused).map(\.name)), \(window?.firstResponder.map { "\(type(of: $0))" } ?? "none")")
                 try await press(48, "\u{19}", .shift)
@@ -211,8 +212,15 @@ extension VisualCheck {
         await expect("in 1000 the panel gives way", { page() > 600 && page() < 760 })
         window?.setContentSize(NSSize(width: 700, height: 900))
         await expect("in 700 the library too", { page() > 640 })
+        NotificationCenter.default.post(name: visit, object: "panel")
+        await expect("the panel can be opened there", { page() > 330 && page() < 460 })
         window?.setContentSize(NSSize(width: 1440, height: 900))
         await expect("and both come back", { page() > 700 && page() < 900 })
+        // (At once: here the split view closes a side by itself.)
+        window?.setContentSize(NSSize(width: 700, height: 900))
+        await expect("from 1440 to 700 both give way", { page() > 640 })
+        window?.setContentSize(NSSize(width: 1440, height: 900))
+        await expect("and are not forgotten", { page() > 700 && page() < 900 })
     }
 
     /// From the search field to a row: Return plays it, and Space pauses instead of typing.
@@ -294,6 +302,15 @@ extension VisualCheck {
         try? await Task.sleep(for: .seconds(1))
         mark(".away")
         await expect("opening the app again brings it back from there", { !window.isMiniaturized && window.isVisible && store.playing })
+    }
+    /// They are a window of their own, and do not stand for the player.
+    private static func settings(_ store: MusicStore) async {
+        NotificationCenter.default.post(name: visit, object: "updates")
+        guard await expect("the settings open where the updates are", { places.allObjects.contains { $0.name == "updates" && $0.window?.isVisible == true && !$0.visibleRect.isEmpty } }) else { return }
+        window?.performClose(nil)
+        await expect("the player closes, the settings stay", { self.window == nil && NSApp.windows.contains { $0.isVisible && $0.canBecomeKey } })
+        mark(".away")
+        await expect("opening the app again brings the player back, the settings or not", { self.window != nil })
     }
 }
 

@@ -58,8 +58,10 @@ struct SonusMacApp: App {
 final class SonusDelegate: NSObject, NSApplicationDelegate {
     static let window = "player", title = "Sonus"
     /// The window with the pages, not the one of the settings.
-    static var player: NSWindow? { NSApp.windows.first(where: isPlayer) }
+    static var player: NSWindow? { NSApp?.windows.first(where: isPlayer) }
     static func isPlayer(_ window: NSWindow) -> Bool { window.title == title && window.canBecomeMain }
+    /// It, or a popover of it.
+    static func belongsToPlayer(_ window: NSWindow) -> Bool { isPlayer(window) || window.parent.map(isPlayer) == true }
     /// Light, dark, or as the system. For the whole app: SwiftUI's own preference leaves the search field of a dark window with
     /// the dark text of a light one.
     static let themeKey = "SonusTheme"
@@ -98,9 +100,11 @@ final class SonusDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     /// The Dock's icon, or the app opened once more, brings the window back.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if let window = sender.windows.first(where: { $0.isMiniaturized }) { window.deminiaturize(nil); return false }
-        if !hasVisibleWindows { open() }
-        return hasVisibleWindows
+        // (The settings may be open without it, and count as a window.)
+        let player = Self.player
+        if let player, player.isMiniaturized { player.deminiaturize(nil); return false }
+        if player?.isVisible == true { return true }
+        open(); return false
     }
 
     private var waitingForQueue = false

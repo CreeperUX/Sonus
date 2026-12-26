@@ -17,7 +17,8 @@ import SonusCore
     /// when the menus have to look again.)
     struct Pages { let shell: DesktopShell, actions: DesktopActions, extras: LibraryExtras }
     private(set) var pages: Pages?
-    private var opened: Pages?
+    /// The same, in front or not.
+    private(set) var opened: Pages?
     private var changes: AnyCancellable?, windows: AnyCancellable?, page: AnyCancellable?, menus: AnyCancellable?
 
     init(_ store: MusicStore) {
@@ -30,10 +31,15 @@ import SonusCore
             .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.look() }
         menus = objectWillChange.debounce(for: .milliseconds(50), scheduler: DispatchQueue.main).sink { [weak self] _ in self?.refresh() }
     }
-    /// SwiftUI reads a menu anew when it is opened, and not for its keys: what was grey at the start stayed so, and ⌘K did nothing.
+    /// SwiftUI reads a menu anew when it is opened, and not for its keys: what was grey at the start stayed so, and ⌘→ did nothing
+    /// in the settings' window.
     private func refresh() {
-        guard RunLoop.main.currentMode != .eventTracking else { return } // (one is open)
-        for menu in NSApp.mainMenu?.items.compactMap(\.submenu) ?? [] { menu.delegate?.menuNeedsUpdate?(menu) }
+        // (In this mode: not while a menu is open or something is dragged, but after that.)
+        RunLoop.main.perform(inModes: [.default]) {
+            MainActor.assumeIsolated {
+                for menu in NSApp.mainMenu?.items.compactMap(\.submenu) ?? [] { menu.delegate?.menuNeedsUpdate?(menu) }
+            }
+        }
     }
     func open(_ pages: Pages) { opened = pages; look() }
     func close(_ shell: DesktopShell) {
@@ -57,7 +63,8 @@ import SonusCore
 }
 
 /// The menu bar. What plays can be ruled without a window; what opens a page needs the one with the pages in front.
-/// (The keys of 播放控制 and of 喜欢 are heard by DesktopKeys first: here they are for the eye, and for the settings' window.)
+/// (The keys of 播放控制 and of 喜欢, and those of the pages, are heard by DesktopKeys first: here they are for the eye, and those
+/// of 播放控制 for the settings' window.)
 struct SonusCommands: Commands {
     let store: MusicStore
     @ObservedObject var state: MenuState
@@ -69,7 +76,7 @@ struct SonusCommands: Commands {
         CommandGroup(after: .appInfo) { CheckForUpdates() }
         CommandGroup(replacing: .newItem) {
             Button("新建歌单") { actions?.createPlaylist() }.keyboardShortcut("n").disabled(actions == nil)
-            if let page = actions?.rulesPage(nil) { Link("在网页中新建智能歌单", destination: page) }
+            if let page = state.opened?.actions.rulesPage(nil) { Link("在网页中新建智能歌单", destination: page).disabled(actions == nil) }
         }
         CommandGroup(after: .textEditing) {
             Button("查找") { shell?.focusSearch() }.keyboardShortcut("f").disabled(shell == nil)
@@ -116,9 +123,11 @@ struct SonusCommands: Commands {
 
     /// The menu the song has everywhere (rule M1).
     @ViewBuilder private var song: some View {
-        if let song = state.shown.song, let actions, let extras {
-            DesktopSongMenu(song: song, likeKey: KeyboardShortcut("b", modifiers: [.option, .shift]))
-                .environmentObject(actions).environmentObject(extras)
+        if let song = state.shown.song {
+            if let pages = state.opened {
+                DesktopSongMenu(song: song, likeKey: KeyboardShortcut("b", modifiers: [.option, .shift]))
+                    .environmentObject(pages.actions).environmentObject(pages.extras).disabled(shell == nil)
+            } else { Button(song.title) {}.disabled(true) }
         } else { Button("还没有播放任何歌曲") {}.disabled(true) }
     }
 
@@ -143,7 +152,7 @@ struct SonusCommands: Commands {
 private struct CheckForUpdates: View {
     @Environment(\.openSettings) private var openSettings
     var body: some View {
-        Button("检查更新…") { openSettings(); Task { await MacUpdater.shared.checkManually() } }
+        Button("检查更新…") { MacUpdater.shared.wanted = true; openSettings(); Task { await MacUpdater.shared.checkManually() } }
     }
 }
 #endif

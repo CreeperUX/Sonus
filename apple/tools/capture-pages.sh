@@ -52,6 +52,7 @@ lyrics-dark lyrics dark 1440 --play al3
 settings-light settings light 1100
 settings-dark settings dark 1100
 narrow-dark home dark 700 --play al0
+narrow-panel-light home light 700 --play al0 --then panel
 medium-light album:al0 light 1000 --play al0
 library-dark albums dark 1000 --play al0
 queue-dark album:al0 dark 1440 --play al0 --panel queue

@@ -10,6 +10,8 @@ import SonusCore
     @Published private(set) var release: MacUpdateRelease?
     @Published private(set) var message = ""
     @Published private(set) var installRestriction: String?
+    /// The settings are opened for the updates, and go to them.
+    @Published var wanted = false
     var busy: Bool { [.checking, .downloading, .opening].contains(phase) }
 
     private let transport: MacUpdateTransport

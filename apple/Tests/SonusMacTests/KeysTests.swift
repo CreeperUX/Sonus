@@ -14,6 +14,8 @@ import Testing
     #expect(key(11, [.option, .shift], "B") == .like && key(11, [], "b") == nil && key(123, [.numericPad, .function]) == nil && key(49, .command) == nil)
     #expect(key(49, typing: true) == nil && key(123, arrow, typing: true) == nil && key(11, [.option, .shift], "B", typing: true) == nil)
     #expect(key(49, onControl: true) == nil && key(124, arrow, onControl: true) == .next)
+    #expect(DesktopKey.page(characters: "K", modifiers: [.command, .capsLock]) == .search && DesktopKey.page(characters: "[", modifiers: .command) == .back)
+    #expect(DesktopKey.page(characters: "n", modifiers: [.command, .shift]) == nil && DesktopKey.page(characters: "k", modifiers: []) == nil)
     #expect(Set(DesktopKey.list.map(\.name)).count == DesktopKey.list.count)
 }
 #endif

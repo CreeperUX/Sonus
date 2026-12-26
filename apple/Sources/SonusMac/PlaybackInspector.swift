@@ -229,7 +229,7 @@ private struct PlaybackQueue: View {
                 .accessibilityLabel(Text("\(song.title) 的更多选项")).help("更多选项")
         }.frame(height: Size.queueRow).background(focused == entry.id ? Brand.raised : hovered == entry.id ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: Corner.row))
             .onHover { inside in if inside { hovered = entry.id } else if hovered == entry.id { hovered = nil } }
-            // (The click itself gives the song the focus. Given once more here, as in DesktopTracks, it is lost in the inspector.)
+            // (The click itself gives the song the focus. Given a second time here it is lost.)
             .simultaneousGesture(TapGesture().onEnded { going = nil })
             .contextMenu { menu }
             .probe("queue-\(snapshot.firstIndex(of: entry) ?? -1)", focused: focused == entry.id)

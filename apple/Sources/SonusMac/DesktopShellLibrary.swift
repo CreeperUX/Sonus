@@ -171,6 +171,12 @@ struct DesktopShellLibrary: View {
             }
             .pickerStyle(.segmented).labelsHidden().tint(Brand.accent)
             TextField("在音乐库中搜索", text: $query, prompt: Text("在音乐库中搜索")).textFieldStyle(.roundedBorder).labelsHidden()
+                .overlay(alignment: .trailing) {
+                    if !query.isEmpty {
+                        Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: Size.minTarget, height: Size.minTarget).contentShape(Rectangle()) }
+                            .buttonStyle(.plain).accessibilityLabel("清除曲库筛选词").help("清除")
+                    }
+                }
         }
         .padding(.horizontal, 14).padding(.top, 4).padding(.bottom, 8)
     }

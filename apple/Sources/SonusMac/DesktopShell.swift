@@ -61,7 +61,8 @@ struct ShellSides: Equatable {
     private let kept: UserDefaults
     init(kept: UserDefaults = .standard) {
         self.kept = kept
-        sides = ShellSides(libraryOpen: !kept.bool(forKey: Self.library), panelOpen: kept.object(forKey: Self.inspector) as? Bool ?? true)
+        sides = ShellSides(room: Self.width.map(ShellSides.Room.init) ?? .wide,
+                           libraryOpen: !kept.bool(forKey: Self.library), panelOpen: kept.object(forKey: Self.inspector) as? Bool ?? true)
         query = history.route.searchTerm ?? ""
     }
 
@@ -79,7 +80,8 @@ struct ShellSides: Equatable {
     private func arrived() {
         if searching { SearchField.leave() }
         if query != route.searchTerm ?? "" { query = route.searchTerm ?? "" }
-        change { $0.leaveLibrary() }
+        // (The arrow keys go from one to the next in the library: it stays for them.)
+        if NSApp?.currentEvent?.type != .keyDown { change { $0.leaveLibrary() } }
     }
 
     // MARK: The search
@@ -110,7 +112,12 @@ struct ShellSides: Equatable {
 
     // MARK: Beside the page
 
+    private static var width: CGFloat? { SonusDelegate.player?.contentView?.bounds.width }
     func resize(to width: CGFloat) { change { $0.resize(to: width) } }
+    /// What the split view says of itself. It closes a side when the window has become too narrow for it, perhaps before that is
+    /// told here, and that is no choice of the user's.
+    func said(library on: Bool) { if let width = Self.width { resize(to: width) }; showLibrary(on) }
+    func said(panel on: Bool) { if let width = Self.width { resize(to: width) }; showPanel(on) }
     func showLibrary(_ on: Bool) { change { $0.showLibrary(on) } }
     func showPanel(_ on: Bool) { change { $0.showPanel(on) } }
     func show(_ page: InspectorPage) { panel = page; showPanel(true) }

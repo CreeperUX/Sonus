@@ -54,7 +54,7 @@ struct DesktopPlayer: View {
     @ViewState private var lastActive = Date()
 
     var body: some View {
-        NavigationSplitView(columnVisibility: Binding(get: { shell.sides.library ? .all : .detailOnly }, set: { shell.showLibrary($0 != .detailOnly) })) {
+        NavigationSplitView(columnVisibility: Binding(get: { shell.sides.library ? .all : .detailOnly }, set: { shell.said(library: $0 != .detailOnly) })) {
             DesktopShellLibrary(store: store, catalog: catalog, route: shell.route)
                 .navigationSplitViewColumnWidth(min: 250, ideal: 300, max: 400)
         } detail: {
@@ -65,7 +65,7 @@ struct DesktopPlayer: View {
                 .searchable(text: Binding(get: { shell.query }, set: { shell.type($0) }),
                             isPresented: Binding(get: { shell.searching }, set: { shell.searching = $0; if $0 { shell.openSearch() } }),
                             placement: .toolbar, prompt: "想听什么？")
-                .inspector(isPresented: Binding(get: { shell.sides.panel }, set: { shell.showPanel($0) })) {
+                .inspector(isPresented: Binding(get: { shell.sides.panel }, set: { shell.said(panel: $0) })) {
                     PlaybackInspector(store: store, page: $shell.panel, index: catalog.index)
                         .inspectorColumnWidth(min: 290, ideal: 340, max: 460)
                 }
@@ -77,7 +77,7 @@ struct DesktopPlayer: View {
         .onAppear {
             now.watch(store)
             actions.attach(store, extras) { [shell] in shell.navigate($0) }
-            keys.start(store, actions)
+            keys.start(store, actions, shell, extras)
             menus.open(MenuState.Pages(shell: shell, actions: actions, extras: extras))
         }
         .onDisappear { keys.stop(); menus.close(shell) }
@@ -91,7 +91,12 @@ struct DesktopPlayer: View {
         .onReceive(store.$songs) { songs = $0 }
         #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: VisualCheck.visit)) { note in
-            if let page = note.object as? String, let route = DesktopRoute(named: page) { shell.navigate(route) }
+            switch note.object as? String {
+            case "panel": shell.showPanel(true)
+            case "updates": updater.wanted = true; openSettings()
+            case let page?: if let route = DesktopRoute(named: page) { shell.navigate(route) }
+            case nil: break
+            }
         }
         .task { if VisualCheck.argument("--sonus-page") == "settings" { openSettings() } }
         #endif
@@ -132,11 +137,13 @@ struct DesktopPlayer: View {
         }
         if updater.release != nil {
             ToolbarItem(placement: .primaryAction) {
-                Button { openSettings() } label: { Label("新版本", systemImage: "arrow.down.circle.fill") }
+                Button { updater.wanted = true; openSettings() } label: { Label("新版本", systemImage: "arrow.down.circle.fill") }
                     .tint(Brand.accentText).accessibilityLabel("查看新版本").help("查看版本说明")
             }
         }
-        ToolbarItem(placement: .primaryAction) { DesktopShellConnection(store: store) }
+        if #available(macOS 26, *) {
+            ToolbarItem(placement: .primaryAction) { DesktopShellConnection(store: store) }.sharedBackgroundVisibility(.hidden)
+        } else { ToolbarItem(placement: .primaryAction) { DesktopShellConnection(store: store) } }
         ToolbarItem(placement: .primaryAction) {
             Button { shell.showPanel(!shell.sides.panel) } label: { Label("右侧面板", systemImage: "sidebar.trailing") }
                 .accessibilityLabel("显示或隐藏正在播放").accessibilityValue(shell.sides.panel ? "开" : "关").help("显示或隐藏正在播放")
@@ -164,13 +171,14 @@ private struct DesktopShellConnection: View {
     @ObservedObject var store: MusicStore
     var body: some View {
         let lost = store.supportsConnect && !store.connected, status = lost ? "未连接到服务器" : "已连接"
-        Button { store.reconnect() } label: {
-            HStack(spacing: 6) {
-                Circle().fill(lost ? Brand.bad : Brand.good).frame(width: 8, height: 8)
-                if lost { Text(verbatim: status) }
-            }.padding(.horizontal, 6)
+        if lost {
+            Button { store.reconnect() } label: {
+                HStack(spacing: 6) { Circle().fill(Brand.bad).frame(width: 8, height: 8); Text(verbatim: status) }.padding(.horizontal, 6)
+            }.buttonStyle(.bordered).accessibilityLabel(status).help("未连接到服务器。点一下重新连接")
+        } else {
+            Circle().fill(Brand.good).frame(width: 8, height: 8).padding(.horizontal, 8)
+                .accessibilityElement().accessibilityLabel(status).help(status)
         }
-        .allowsHitTesting(lost).accessibilityLabel(status).help(lost ? "未连接到服务器。点一下重新连接" : status)
     }
 }
 #endif

@@ -4,7 +4,8 @@ import SwiftUI
 import SonusCore
 
 /// The playback bar: the song on the left, the transport and the position in the middle, the rest on the right. It stands on
-/// glass over the page, which goes on under it (section 11). In a narrow page it has two lines.
+/// glass over the page, which goes on under it (section 11). In a narrow page it has two lines, beside an open panel in a narrow
+/// window three.
 struct TransportBar: View {
     @ObservedObject var store: MusicStore
     let lyricsShown: Bool
@@ -22,7 +23,7 @@ struct TransportBar: View {
         VStack(spacing: 8) {
             if narrow {
                 HStack(spacing: 8) { song(side: 40).frame(maxWidth: .infinity, alignment: .leading); more(slider: false) }
-                HStack(spacing: 10) { transport; progress }
+                if width < 420 { transport; progress } else { HStack(spacing: 10) { transport; progress } }
             } else {
                 HStack(spacing: 16) {
                     song(side: 52).frame(maxWidth: .infinity, alignment: .leading)
