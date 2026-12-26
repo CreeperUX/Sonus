@@ -25,6 +25,15 @@ jobs:
       - name: 打包 Mac 应用
         if: ${{ !cancelled() && steps.app.outcome == 'success' }}
         run: ditto -c -k --keepParent apple/.build/release-app/Sonus.app "$RUNNER_TEMP/Sonus-mac.zip"
+      # 别处试的都是 debug 版：打包好的这一个也要能解开、打开，不会自己退出。
+      - name: 打开一次打包好的 Mac 应用
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/pages" "$RUNNER_TEMP/packed" && ditto -x -k "$RUNNER_TEMP/Sonus-mac.zip" "$RUNNER_TEMP/packed"
+          codesign --verify --deep --strict "$RUNNER_TEMP/packed/Sonus.app"
+          open -n "$RUNNER_TEMP/packed/Sonus.app" && sleep 10
+          screencapture -x "$RUNNER_TEMP/pages/packed-screen.png" || true
+          pgrep -f packed/Sonus.app/Contents/MacOS/SonusMac && pkill -f packed/Sonus.app/Contents/MacOS/SonusMac
       - name: 存下 Mac 应用
         if: ${{ !cancelled() && steps.app.outcome == 'success' }}
         continue-on-error: true
