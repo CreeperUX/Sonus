@@ -170,6 +170,7 @@ private struct PlaybackQueue: View {
             section("接下来播放", entries[..<split], manual: true, snapshot: entries)
                 .probe("state \(focused?.suffix(5) ?? "nil") going \(going?.key.suffix(5) ?? "nil")", focused: false) // TEMPORARY
             section("接下来：\(store.contextLabel ?? "音乐库")", entries[split...], manual: false, snapshot: entries)
+                .onChange(of: focused) { old, new in VisualCheck.trail("queue focus \(old ?? "nil") -> \(new ?? "nil")") } // TEMPORARY
         }
     }
 

@@ -174,7 +174,9 @@ extension VisualCheck {
                 guard NSApp.isFullKeyboardAccessEnabled else { write("BLOCKED switch the keyboard navigation on for this (System Settings, Keyboard)"); throw Stopped() }
                 try await navigation(store)
             } else {
-                await sides(store); try await part { try await search(store) }; try await part { try await playlist(store) }; try await part { try await queue(store) }
+                await trace("at the start", store); await sides(store); await trace("after the sides", store)
+                try await part { try await search(store) }; await trace("after the search", store); try await part { try await playlist(store) }
+                await trace("after the playlist", store); try await part { try await queue(store) }
                 await closing(store); await dock(store)
             }
         } catch {}
@@ -218,20 +220,7 @@ extension VisualCheck {
     /// From the search field to a row: Return plays it, and Space pauses instead of typing.
     private static func search(_ store: MusicStore) async throws {
         try await press(40, "k", .command)
-        // TEMPORARY
-        func items(_ menu: String) -> String { NSApp.mainMenu?.item(withTitle: menu)?.submenu?.items.map { "\($0.title)\($0.isEnabled ? "+" : "-")" }.joined(separator: " ") ?? "none" }
-        func say(_ when: String) {
-            write("        \(when): active \(NSApp.isActive), main \(NSApp.mainWindow?.title ?? "nil"), key \(NSApp.keyWindow?.title ?? "nil"), pages \(MenuState.last?.pages != nil), signed in \(MenuState.last?.shown.signedIn == true), responder \(window?.firstResponder.map { "\(type(of: $0))" } ?? "none"), route \(MenuState.last?.pages.map { "\($0.shell.route) \($0.shell.searching)" } ?? "")")
-            write("          前往 \(items("前往")); 播放控制 \(items("播放控制")); 文件 \(items("文件"))")
-        }
-        say("after ⌘K")
-        NSApp.mainMenu?.item(withTitle: "前往")?.submenu?.update(); say("after update()")
-        if let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window?.windowNumber ?? 0, context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40) {
-            write("          the menu bar takes it: \(NSApp.mainMenu?.performKeyEquivalent(with: event) == true)")
-        }
-        try? await Task.sleep(for: .milliseconds(500)); say("after the menu's own")
-        MenuState.last?.pages?.shell.focusSearch(); say("after focusSearch()")
-        try? await Task.sleep(for: .milliseconds(500)); say("and a moment later")
+        await expect("⌘K opens the page of the search", { MenuState.last?.pages?.shell.route.searchTerm != nil }) // TEMPORARY
         guard await expect("⌘K goes into the search field", { DesktopKeys.typing }) else { return }
         func field() -> NSTextView? { window?.firstResponder as? NSTextView }
         func put(_ text: String) { field()?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)) }
@@ -270,6 +259,17 @@ extension VisualCheck {
         await expect("↓ and Return play the next row", { store.playing && store.current?.id == ids[3] })
     }
 
+    static func trail(_ line: String) { if argument("--check") != nil { write("          \(String(format: "%.2f", ProcessInfo.processInfo.systemUptime)) \(line)") } } // TEMPORARY
+    private static func trace(_ when: String, _ store: MusicStore) async { // TEMPORARY
+        store.play(Array(store.songs.prefix(6)), from: .library, at: 0)
+        try? await Task.sleep(for: .milliseconds(600))
+        trail(when)
+        for row in ["queue-2", "queue-1"] {
+            try? await click(row); trail("\(row): lit \(places.allObjects.filter(\.focused).map(\.name)) \(window?.firstResponder.map { "\(type(of: $0))".prefix(50) } ?? "none")")
+        }
+        store.toggle(); try? await Task.sleep(for: .milliseconds(300))
+        try? await click("queue-3"); trail("paused, queue-3: lit \(places.allObjects.filter(\.focused).map(\.name))")
+    }
     private static func queue(_ store: MusicStore) async throws {
         let all = Array(store.songs.prefix(6))
         store.play(all, from: .library, at: 0)

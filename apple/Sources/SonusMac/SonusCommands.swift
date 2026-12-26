@@ -5,7 +5,6 @@ import SonusCore
 
 /// What the menus say. The store changes twice a second with the position, and a menu that is open must not be made anew each
 /// time.
-/// (Of the window it is told here: what SwiftUI has for this, a focused scene object, is not there before the first click.)
 @MainActor final class MenuState: ObservableObject {
     struct Shown: Equatable {
         var signedIn = false, playing = false, waiting = false, canPlay = false, canGoOn = false
@@ -14,11 +13,12 @@ import SonusCore
         var stopAfterCurrent = false, muted = false
     }
     @Published private(set) var shown = Shown()
-    /// The window's own, while it is in front and asks nothing.
+    /// The window's own, while it is in front and asks nothing. (Not SwiftUI's focused object: with that nobody here would know
+    /// when the menus have to look again.)
     struct Pages { let shell: DesktopShell, actions: DesktopActions, extras: LibraryExtras }
     private(set) var pages: Pages?
     private var opened: Pages?
-    private var changes: AnyCancellable?, windows: AnyCancellable?, page: AnyCancellable?
+    private var changes: AnyCancellable?, windows: AnyCancellable?, page: AnyCancellable?, menus: AnyCancellable?
 
     static weak var last: MenuState? // TEMPORARY
     init(_ store: MusicStore) {
@@ -30,6 +30,12 @@ import SonusCore
         windows = Publishers.MergeMany([NSWindow.didBecomeMainNotification, NSWindow.didResignMainNotification,
                                         NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification].map { NotificationCenter.default.publisher(for: $0) })
             .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.look() }
+        menus = objectWillChange.debounce(for: .milliseconds(50), scheduler: DispatchQueue.main).sink { [weak self] _ in self?.refresh() }
+    }
+    /// SwiftUI reads a menu anew when it is opened, and not for its keys: what was grey at the start stayed so, and ⌘K did nothing.
+    private func refresh() {
+        guard RunLoop.main.currentMode != .eventTracking else { return } // (one is open)
+        for menu in NSApp.mainMenu?.items.compactMap(\.submenu) ?? [] { menu.delegate?.menuNeedsUpdate?(menu) }
     }
     func open(_ pages: Pages) { opened = pages; look() }
     func close(_ shell: DesktopShell) {

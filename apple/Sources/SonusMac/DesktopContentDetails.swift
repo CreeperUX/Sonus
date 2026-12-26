@@ -285,6 +285,7 @@ private struct DesktopTracks: View {
             reveal(position.rowID, true)
         }
         .accessibilityLabel("歌曲列表")
+        .onChange(of: focused) { old, new in VisualCheck.trail("tracks focus \(old ?? -1) -> \(new ?? -1)") } // TEMPORARY
     }
     @ViewBuilder private func row(_ song: Song, _ position: Int) -> some View {
         if case .playlist(_, let move) = edit {

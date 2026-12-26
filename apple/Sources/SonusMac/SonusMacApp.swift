@@ -10,7 +10,6 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 struct SonusMacApp: App {
     @StateObject private var store: MusicStore
     @ViewState private var menus: MenuState // (what it says is for the menus alone)
-    @AppStorage("SonusTheme") private var theme = "system"
     @StateObject private var outputs = MacOutputDevices()
 
     @NSApplicationDelegateAdaptor(SonusDelegate.self) private var delegate
@@ -26,13 +25,11 @@ struct SonusMacApp: App {
         _store = StateObject(wrappedValue: store)
         _menus = ViewState(wrappedValue: MenuState(store))
     }
-    private var scheme: ColorScheme? { theme == "system" ? nil : theme == "light" ? .light : .dark }
 
     var body: some Scene {
         Window(SonusDelegate.title, id: SonusDelegate.window) {
             SessionView(store: store, menus: menus, restoring: $restoring, delegate: delegate)
                 .frame(minWidth: 640, minHeight: 500)
-                .preferredColorScheme(scheme)
                 .environmentObject(outputs)
                 .onAppear {
                     delegate.attach(store)
@@ -52,7 +49,7 @@ struct SonusMacApp: App {
         .defaultSize(width: 1160, height: 760)
         .windowResizability(.contentMinSize)
         .commands { SonusCommands(store: store, state: menus) }
-        Settings { DesktopSettings(store: store).preferredColorScheme(scheme).environmentObject(outputs) }
+        Settings { DesktopSettings(store: store).environmentObject(outputs) }
             .defaultSize(width: 560, height: 640).windowResizability(.contentSize)
     }
 }
@@ -63,6 +60,14 @@ final class SonusDelegate: NSObject, NSApplicationDelegate {
     /// The window with the pages, not the one of the settings.
     static var player: NSWindow? { NSApp.windows.first(where: isPlayer) }
     static func isPlayer(_ window: NSWindow) -> Bool { window.title == title && window.canBecomeMain }
+    /// Light, dark, or as the system. For the whole app: SwiftUI's own preference leaves the search field of a dark window with
+    /// the dark text of a light one.
+    static let themeKey = "SonusTheme"
+    static func dress(_ theme: String) {
+        NSApp.appearance = theme == "system" ? nil : NSAppearance(named: theme == "light" ? .aqua : .darkAqua)
+    }
+    func applicationWillFinishLaunching(_ notification: Notification) { Self.dress(UserDefaults.standard.string(forKey: Self.themeKey) ?? "system") }
+
     /// Opens the window again, or brings it to the front.
     var open: () -> Void = {}
     private var started: Task<Void, Never>?
@@ -127,9 +132,7 @@ private struct SessionView: View {
                 ProgressView("正在载入音乐库…").foregroundStyle(Brand.text)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if store.signedIn {
-                // (It has the system's own colour of text, for the search field: in there Brand.text is the light one's in a
-                // dark window, when the system itself is light.)
-                DesktopPlayer(store: store, menus: menus)
+                DesktopPlayer(store: store, menus: menus) // (the search field keeps the system's colour of text)
             } else if let reason = store.unreachable {
                 UnreachableView(store: store, reason: reason).foregroundStyle(Brand.text)
             } else {

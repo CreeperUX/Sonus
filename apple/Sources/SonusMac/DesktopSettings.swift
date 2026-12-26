@@ -5,7 +5,7 @@ import SonusCore
 /// The settings, in the order and the words of the standard (rule E1), in the system's window for them.
 struct DesktopSettings: View {
     @ObservedObject var store: MusicStore
-    @AppStorage("SonusTheme") private var theme = "system"
+    @AppStorage(SonusDelegate.themeKey) private var theme = "system"
     @EnvironmentObject private var outputs: MacOutputDevices
     @ViewState private var confirmLogout = false
 
@@ -20,6 +20,7 @@ struct DesktopSettings: View {
             section("音质与音量") { PlaybackQualitySettings(store: store) }
             section("外观") {
                 Picker("主题", selection: $theme) { Text("跟随系统").tag("system"); Text("深色").tag("dark"); Text("浅色").tag("light") }.pickerStyle(.segmented).tint(Brand.accent)
+                    .onChange(of: theme) { _, theme in SonusDelegate.dress(theme) }
             }
             section("输出设备") {
                 Picker("这台 Mac 的输出设备", selection: Binding(get: { outputs.selection }, set: outputs.choose)) {
