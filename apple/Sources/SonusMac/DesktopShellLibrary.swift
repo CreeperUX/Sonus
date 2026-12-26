@@ -174,7 +174,7 @@ struct DesktopShellLibrary: View {
                 .overlay(alignment: .trailing) {
                     if !query.isEmpty {
                         Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: Size.minTarget, height: Size.minTarget).contentShape(Rectangle()) }
-                            .buttonStyle(.plain).accessibilityLabel("清除曲库筛选词").help("清除")
+                            .buttonStyle(.plain).accessibilityLabel("清除音乐库筛选词").help("清除")
                     }
                 }
         }

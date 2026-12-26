@@ -18,7 +18,9 @@ import SonusCore
     struct Pages { let shell: DesktopShell, actions: DesktopActions, extras: LibraryExtras }
     private(set) var pages: Pages?
     /// The same, in front or not.
-    private(set) var opened: Pages?
+    private var opened: Pages?
+    /// The last ones: what a menu shows in grey while there are none in front.
+    private(set) var drawn: Pages?
     private var changes: AnyCancellable?, windows: AnyCancellable?, page: AnyCancellable?, menus: AnyCancellable?
 
     init(_ store: MusicStore) {
@@ -41,7 +43,7 @@ import SonusCore
             }
         }
     }
-    func open(_ pages: Pages) { opened = pages; look() }
+    func open(_ pages: Pages) { opened = pages; drawn = pages; look() }
     func close(_ shell: DesktopShell) {
         if opened?.shell === shell { opened = nil; look() }
     }
@@ -58,6 +60,7 @@ import SonusCore
                          canPlay: store.current != nil || !store.queueEntries.isEmpty || !store.songs.isEmpty,
                          canGoOn: store.current != nil || !store.queueEntries.isEmpty,
                          song: store.current, order: store.playbackOrder, stopAfterCurrent: store.stopAfterCurrent, muted: store.outputDevice.muted)
+        if !next.signedIn { drawn = nil }
         if next != shown { shown = next }
     }
 }
@@ -76,7 +79,7 @@ struct SonusCommands: Commands {
         CommandGroup(after: .appInfo) { CheckForUpdates() }
         CommandGroup(replacing: .newItem) {
             Button("新建歌单") { actions?.createPlaylist() }.keyboardShortcut("n").disabled(actions == nil)
-            if let page = state.opened?.actions.rulesPage(nil) { Link("在网页中新建智能歌单", destination: page).disabled(actions == nil) }
+            if let page = state.drawn?.actions.rulesPage(nil) { Link("在网页中新建智能歌单", destination: page).disabled(actions == nil) }
         }
         CommandGroup(after: .textEditing) {
             Button("查找") { shell?.focusSearch() }.keyboardShortcut("f").disabled(shell == nil)
@@ -124,7 +127,7 @@ struct SonusCommands: Commands {
     /// The menu the song has everywhere (rule M1).
     @ViewBuilder private var song: some View {
         if let song = state.shown.song {
-            if let pages = state.opened {
+            if let pages = state.drawn {
                 DesktopSongMenu(song: song, likeKey: KeyboardShortcut("b", modifiers: [.option, .shift]))
                     .environmentObject(pages.actions).environmentObject(pages.extras).disabled(shell == nil)
             } else { Button(song.title) {}.disabled(true) }

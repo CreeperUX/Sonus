@@ -116,14 +116,15 @@ struct ShellSides: Equatable {
     func measure() { if let width = Self.width { resize(to: width) } }
     func resize(to width: CGFloat) { change { $0.resize(to: width) } }
     /// What the split view says of itself: the user's choice, except when the window has just become wider or narrower. Then it
-    /// says of a side that gave way that it is closed, and may say so when there is room for it again.
+    /// says of a side that gave way that it is closed, and may say so when there is room for it again. (That one was opened is
+    /// always the user's word.)
     func said(library on: Bool) { hear(on, sides.library) { showLibrary(on) } }
     func said(panel on: Bool) { hear(on, sides.panel) { showPanel(on) } }
     private var moved: ContinuousClock.Instant?
-    private func hear(_ on: Bool, _ was: Bool, _ choose: () -> Void) {
+    private func hear(_ on: Bool, _ open: @autoclosure () -> Bool, _ choose: () -> Void) {
         measure()
-        guard let moved, ContinuousClock.now - moved < .seconds(1) else { return choose() }
-        if on != was { Task { objectWillChange.send() } } // (it is told once more how it should be)
+        guard !on, let moved, ContinuousClock.now - moved < .seconds(1) else { return choose() }
+        if open() { Task { objectWillChange.send() } } // (it is told once more how it should be)
     }
     func showLibrary(_ on: Bool) { change { $0.showLibrary(on) } }
     func showPanel(_ on: Bool) { change { $0.showPanel(on) } }

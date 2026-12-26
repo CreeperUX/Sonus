@@ -21,7 +21,8 @@ enum DesktopKey: Equatable {
         }
     }
 
-    /// Nil: none of the pages'. They mean the same while text is typed.
+    /// Nil: none of the pages'. They mean the same while text is typed. (The characters are those with ⌘ held, as for the menu
+    /// bar: a keyboard may have other letters then.)
     static func page(characters: String, modifiers: NSEvent.ModifierFlags) -> Page? {
         guard modifiers.intersection([.command, .option, .control, .shift]) == .command else { return nil }
         switch characters.lowercased() {
@@ -71,15 +72,15 @@ enum DesktopKey: Equatable {
     private func asks(_ window: NSWindow) -> Bool { window.sheetParent != nil || window.attachedSheet != nil || NSApp.modalWindow != nil }
     /// True: it is dealt with.
     private func open(_ event: NSEvent, _ store: MusicStore, _ actions: DesktopActions, _ shell: DesktopShell, _ extras: LibraryExtras) -> Bool {
-        guard event.type == .keyDown, let page = DesktopKey.page(characters: event.charactersIgnoringModifiers ?? "", modifiers: event.modifierFlags),
+        guard event.type == .keyDown, let page = DesktopKey.page(characters: event.characters ?? "", modifiers: event.modifierFlags),
               let window = event.window else { return false }
         if asks(window) { return true }
         guard SonusDelegate.belongsToPlayer(window) else { return false }
         guard !event.isARepeat else { return true }
         switch page {
         case .search: shell.focusSearch()
-        case .back: shell.back()
-        case .forward: shell.forward()
+        case .back: if shell.history.canGoBack { shell.back() }
+        case .forward: if shell.history.canGoForward { shell.forward() }
         case .home: shell.navigate(.home)
         case .newPlaylist: actions.createPlaylist()
         case .reload: Task { await store.refreshLibrary(); await extras.refresh(store: store) }

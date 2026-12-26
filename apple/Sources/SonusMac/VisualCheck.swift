@@ -135,12 +135,12 @@ extension VisualCheck {
     }
     private static func shown(_ name: String) -> NSView? { places.allObjects.first { $0.name == name && $0.window != nil && $0.window === window } }
     private static func focus(_ name: String) -> Bool { places.allObjects.contains { $0.name == name && $0.focused && $0.window != nil } }
-    private static func click(_ name: String) async throws {
+    private static func click(_ name: String, at part: CGFloat = 0.3) async throws {
         guard await expect("\(name) is there", { shown(name) != nil }) else { throw Missing() }
         try? await Task.sleep(for: .milliseconds(400)) // (the page has come in)
         try await takeKeys()
         guard let view = shown(name), let window = view.window else { return }
-        let at = view.convert(NSPoint(x: view.bounds.width * 0.3, y: view.bounds.midY), to: nil)
+        let at = view.convert(NSPoint(x: view.bounds.width * part, y: view.bounds.midY), to: nil)
         for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             if let event = NSEvent.mouseEvent(with: kind, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                                               context: nil, eventNumber: 0, clickCount: 1, pressure: kind == .leftMouseDown ? 1 : 0) { NSApp.postEvent(event, atStart: false) }
@@ -246,6 +246,10 @@ extension VisualCheck {
         await expect("a click on a row takes the focus from the search field", { !DesktopKeys.typing })
         try await enter(); await expect("Return plays the row", { store.playing })
         try await space(); await expect("Space pauses", { !store.playing })
+        try await press(40, "k", .command); guard await expect("back in the field", { DesktopKeys.typing }) else { return }
+        try await click("track-0", at: 0.06) // (its cover)
+        await expect("a click on the cover plays the row, which has the focus then", { store.playing && focus("track-0") && !DesktopKeys.typing })
+        try await space(); await expect("and Space pauses", { !store.playing && field() == nil })
     }
 
     /// ⌥ with the arrow keys, more than once.
