@@ -58,7 +58,7 @@ struct DesktopPlayer: View {
                 .navigationSplitViewColumnWidth(min: 250, ideal: 300, max: 400)
         } detail: {
             page
-                .navigationSplitViewColumnWidth(min: 340, ideal: 800)
+                .frame(minWidth: 340)
                 .navigationTitle(SonusDelegate.title)
                 .toolbar { toolbar }
                 .searchable(text: Binding(get: { shell.query }, set: { shell.type($0) }),

@@ -9,6 +9,7 @@ if [ -n "${CI:-}" ]; then
     defaults write com.creeperux.sonus.mac desktop.inspectorOpen -bool false
     defaults write com.creeperux.sonus.mac desktop.libraryCollapsed -bool true
     defaults write com.creeperux.sonus.mac desktop.libraryKind 艺人
+    swift "$root/tools/screen.swift" || true
 fi
 
 # 起一个演示服务（端口），等它答应了再回来；编号在 $server 里。

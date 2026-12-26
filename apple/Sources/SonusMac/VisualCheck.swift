@@ -190,6 +190,7 @@ extension VisualCheck {
             try await part {
                 try await click(row)
                 try await press(48, "\t"); await expect("⇥ goes away from \(row)", { !focus(row) })
+                write("        to \(places.allObjects.filter(\.focused).map(\.name)), \(window?.firstResponder.map { "\(type(of: $0))" } ?? "none")")
                 try await press(48, "\u{19}", .shift)
                 guard await expect("⇧⇥ comes back to \(row)", { focus(row) }) else { throw Missing() }
                 guard await expect("the song still plays", { store.playing }) else { throw Missing() }
@@ -217,6 +218,7 @@ extension VisualCheck {
     /// From the search field to a row: Return plays it, and Space pauses instead of typing.
     private static func search(_ store: MusicStore) async throws {
         try await press(40, "k", .command)
+        write("        the toolbar has \(window?.toolbar?.items.map { "\(type(of: $0)) \($0.itemIdentifier.rawValue)" } ?? [])")
         guard await expect("⌘K goes into the search field", { DesktopKeys.typing }) else { return }
         func field() -> NSTextView? { window?.firstResponder as? NSTextView }
         func write(_ text: String) { field()?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)) }

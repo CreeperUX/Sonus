@@ -53,7 +53,7 @@ struct DesktopSettings: View {
             }
         }
         .formStyle(.grouped).tint(Brand.accentText)
-        .frame(minWidth: 480, idealWidth: 560, maxWidth: 760, minHeight: 360, idealHeight: 640, maxHeight: .infinity)
+        .frame(width: 560).frame(minHeight: 360, idealHeight: 640, maxHeight: .infinity)
         .alert("退出登录？", isPresented: $confirmLogout) {
             Button("取消", role: .cancel) {}; Button("退出登录", role: .destructive) { store.signOut() }
         } message: { Text("这台 Mac 会停止播放，保存在钥匙串里的登录信息会删除。歌单、喜欢和播放记录都在服务器上，不受影响。") }
