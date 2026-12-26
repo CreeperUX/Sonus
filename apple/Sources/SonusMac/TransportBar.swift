@@ -34,7 +34,8 @@ struct TransportBar: View {
             RemotePlaybackBanner(store: store) { show(.devices) }
         }
         .padding(.horizontal, narrow ? 12 : 16).padding(.vertical, 9)
-        .frame(maxWidth: 1080).onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        // (As narrow as it is told to be: with a least width of its own it kept the page, and so the window's sides, from giving way.)
+        .frame(minWidth: 0, maxWidth: 1080).onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .modifier(BarGlass())
         .padding(.horizontal, 16).padding(.bottom, 14).padding(.top, 6)
         .onChange(of: store.current?.id) { _, _ in draft = nil }

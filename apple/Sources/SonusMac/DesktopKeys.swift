@@ -48,6 +48,8 @@ enum DesktopKey: Equatable {
 /// while SwiftUI has not told it yet that there is a page to search on.
 @MainActor final class DesktopKeys: ObservableObject {
     private var monitor: Any?
+    /// How many keys were pressed: what waits a moment to move the focus leaves it where a key has put it meanwhile.
+    private(set) static var pressed = 0
     /// The focus was moved with Tab, not with a click.
     private var byKeyboard = false
     /// The keys go into a text now.
@@ -57,6 +59,7 @@ enum DesktopKey: Equatable {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { [weak self, weak store, weak actions, weak shell, weak extras] event in
             let taken = MainActor.assumeIsolated { () -> Bool in
+                if event.type == .keyDown { Self.pressed += 1 }
                 guard let self, let store, let actions, let shell, let extras else { return false }
                 return self.open(event, store, actions, shell, extras) || self.take(event, store, actions)
             }

@@ -203,33 +203,28 @@ extension VisualCheck {
         }
     }
 
-    private static func frames(_ when: String) { // TEMPORARY
-        func splits(_ view: NSView) -> [NSSplitView] { (view as? NSSplitView).map { [$0] } ?? view.subviews.flatMap(splits) }
-        let all = (window?.contentView?.superview).map(splits) ?? []
-        write("        \(when): pages \(places.allObjects.filter { $0.name == "page" && $0.window != nil }.map { "\(Int($0.convert($0.bounds, to: nil).minX))+\(Int($0.bounds.width))" }), "
-            + all.map { "split \(Int($0.bounds.width)): " + $0.arrangedSubviews.map { "\(Int($0.frame.minX))+\(Int($0.frame.width))\($0.isHidden ? "h" : "")" }.joined(separator: " ") }.joined(separator: "; ")
-            + ", window \(Int(window?.frame.width ?? 0))")
-    }
     /// The menu bar has Sonus's own menus, and the page has the room the two sides leave it.
     private static func sides(_ store: MusicStore) async {
         let titles = NSApp.mainMenu?.items.map(\.title) ?? []
         await expect("the menus \(titles.joined(separator: " "))", { ["播放控制", "歌曲", "前往"].allSatisfy(titles.contains) })
-        func page() -> CGFloat { shown("page")?.bounds.width ?? 0 }
-        await expect("the library and the panel stand beside the page", { page() > 700 && page() < 900 })
-        window?.setContentSize(NSSize(width: 1000, height: 900))
-        await expect("in 1000 the panel gives way", { page() > 600 && page() < 760 })
-        window?.setContentSize(NSSize(width: 700, height: 900))
-        frames("at once"); await expect("in 700 the library too", { page() > 640 })
-        try? await Task.sleep(for: .seconds(1)); frames("a second later")
-        NotificationCenter.default.post(name: visit, object: "panel")
-        frames("panel at 700"); await expect("the panel can be opened there", { page() > 330 && page() < 460 }); frames("later")
-        window?.setContentSize(NSSize(width: 1440, height: 900))
-        await expect("and both come back", { page() > 700 && page() < 900 })
-        // (At once: here the split view closes a side by itself.)
-        window?.setContentSize(NSSize(width: 700, height: 900))
-        await expect("from 1440 to 700 both give way", { page() > 640 })
-        window?.setContentSize(NSSize(width: 1440, height: 900))
-        await expect("and are not forgotten", { page() > 700 && page() < 900 })
+        /// The library is beside the page, and the panel, and all of it fits into the window.
+        func beside(_ library: Bool, _ panel: Bool) -> Bool {
+            guard let view = shown("page"), let width = window?.contentView?.bounds.width else { return false }
+            let page = view.convert(view.bounds, to: nil), left = page.minX, right = width - page.maxX
+            return (library ? 240...410 : -2...2).contains(left) && (panel ? 280...470 : -2...2).contains(right) && page.width > 330
+        }
+        func size(_ width: CGFloat) { window?.setContentSize(NSSize(width: width, height: 900)) }
+        await expect("the library and the panel stand beside the page", { beside(true, true) })
+        size(1000); await expect("in 1000 the panel gives way", { beside(true, false) })
+        size(700); await expect("in 700 the library too", { beside(false, false) })
+        NotificationCenter.default.post(name: visit, object: "panel"); await expect("the panel can be opened there", { beside(false, true) })
+        size(1440); await expect("and both come back", { beside(true, true) })
+        size(700); await expect("from 1440 to 700 both give way", { beside(false, false) })
+        size(1440); await expect("and are not forgotten", { beside(true, true) })
+        // (As with the mouse: a little at a time.)
+        for width in stride(from: 1420, through: 700, by: -20) { size(CGFloat(width)); try? await Task.sleep(for: .milliseconds(15)) }
+        await expect("and drawn narrower slowly", { beside(false, false) })
+        size(1440); await expect("and wide again", { beside(true, true) })
     }
 
     /// From the search field to a row: Return plays it, and Space pauses instead of typing.

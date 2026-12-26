@@ -364,10 +364,11 @@ private struct DesktopTracks: View {
             .onHover { inside in if inside { hovered = position } else if hovered == position { hovered = nil } }
             .simultaneousGesture(TapGesture().onEnded { // (anywhere in the row)
                 going = position
+                let pressed = DesktopKeys.pressed
                 Task {
                     // A click on the name gives the row the focus by itself, and given a second time meanwhile it can be lost.
                     try? await Task.sleep(for: .milliseconds(50))
-                    if going == position, focused != position, !DesktopKeys.typing { focused = position }
+                    if going == position, focused != position, pressed == DesktopKeys.pressed, !DesktopKeys.typing { focused = position }
                 }
             })
             .contextMenu { menu(song, position) }

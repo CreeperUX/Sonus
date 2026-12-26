@@ -113,11 +113,12 @@ struct ShellSides: Equatable {
     // MARK: Beside the page
 
     private static var width: CGFloat? { SonusDelegate.player?.contentView?.bounds.width }
+    func measure() { if let width = Self.width { resize(to: width) } }
     func resize(to width: CGFloat) { change { $0.resize(to: width) } }
     /// What the split view says of itself. It closes a side when the window has become too narrow for it, perhaps before that is
     /// told here, and that is no choice of the user's.
-    func said(library on: Bool) { if let width = Self.width { resize(to: width) }; showLibrary(on) }
-    func said(panel on: Bool) { if let width = Self.width { resize(to: width) }; showPanel(on) }
+    func said(library on: Bool) { measure(); showLibrary(on) }
+    func said(panel on: Bool) { measure(); showPanel(on) }
     func showLibrary(_ on: Bool) { change { $0.showLibrary(on) } }
     func showPanel(_ on: Bool) { change { $0.showPanel(on) } }
     func show(_ page: InspectorPage) { panel = page; showPanel(true) }

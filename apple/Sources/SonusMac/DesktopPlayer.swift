@@ -70,7 +70,11 @@ struct DesktopPlayer: View {
                         .inspectorColumnWidth(min: 290, ideal: 340, max: 460)
                 }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shell.resize(to: $0) }
+        // (The window's width, not the content's own, which can stand over its edges while a side still has to give way.)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _ in shell.measure() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { note in
+            if let window = note.object as? NSWindow, SonusDelegate.isPlayer(window) { shell.measure() }
+        }
         .tint(Brand.accentText)
         .modifier(DesktopDialogs(actions: actions, route: shell.route))
         .environmentObject(covers).environmentObject(extras).environmentObject(now).environmentObject(actions)
