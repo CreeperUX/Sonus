@@ -174,9 +174,7 @@ extension VisualCheck {
                 guard NSApp.isFullKeyboardAccessEnabled else { write("BLOCKED switch the keyboard navigation on for this (System Settings, Keyboard)"); throw Stopped() }
                 try await navigation(store)
             } else {
-                await trace("at the start", store); await sides(store); await trace("after the sides", store)
-                try await part { try await search(store) }; await trace("after the search", store); try await part { try await playlist(store) }
-                await trace("after the playlist", store); try await part { try await queue(store) }
+                await sides(store); try await part { try await search(store) }; try await part { try await playlist(store) }; try await part { try await queue(store) }
                 await closing(store); await dock(store)
             }
         } catch {}
@@ -220,7 +218,6 @@ extension VisualCheck {
     /// From the search field to a row: Return plays it, and Space pauses instead of typing.
     private static func search(_ store: MusicStore) async throws {
         try await press(40, "k", .command)
-        await expect("⌘K opens the page of the search", { MenuState.last?.pages?.shell.route.searchTerm != nil }) // TEMPORARY
         guard await expect("⌘K goes into the search field", { DesktopKeys.typing }) else { return }
         func field() -> NSTextView? { window?.firstResponder as? NSTextView }
         func put(_ text: String) { field()?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)) }
@@ -259,17 +256,6 @@ extension VisualCheck {
         await expect("↓ and Return play the next row", { store.playing && store.current?.id == ids[3] })
     }
 
-    static func trail(_ line: String) { if argument("--check") != nil { write("          \(String(format: "%.2f", ProcessInfo.processInfo.systemUptime)) \(line)") } } // TEMPORARY
-    private static func trace(_ when: String, _ store: MusicStore) async { // TEMPORARY
-        store.play(Array(store.songs.prefix(6)), from: .library, at: 0)
-        try? await Task.sleep(for: .milliseconds(600))
-        trail(when)
-        for row in ["queue-2", "queue-1"] {
-            try? await click(row); trail("\(row): lit \(places.allObjects.filter(\.focused).map(\.name)) \(window?.firstResponder.map { "\(type(of: $0))".prefix(50) } ?? "none")")
-        }
-        store.toggle(); try? await Task.sleep(for: .milliseconds(300))
-        try? await click("queue-3"); trail("paused, queue-3: lit \(places.allObjects.filter(\.focused).map(\.name))")
-    }
     private static func queue(_ store: MusicStore) async throws {
         let all = Array(store.songs.prefix(6))
         store.play(all, from: .library, at: 0)
@@ -277,14 +263,11 @@ extension VisualCheck {
         await expect("a queue", { order([1, 2, 3, 4, 5]) })
         try? await Task.sleep(for: .milliseconds(300))
         try await click("queue-0")
-        // TEMPORARY
-        func say() { write("          \(places.allObjects.filter { $0.focused || $0.name.hasPrefix("state") }.map(\.name)) \(window?.firstResponder.map { "\(type(of: $0))".prefix(40) } ?? "none") \(store.queueEntries.map { $0.id.suffix(5) })") }
-        say()
-        try await down(alt); for _ in 0..<12 { say(); try? await Task.sleep(for: .milliseconds(120)) }
-        await expect("⌥↓ moves a song of the queue", { order([2, 1, 3, 4, 5]) })
+        await expect("the click gives it the focus", { focus("queue-0") })
+        try await down(alt); await expect("⌥↓ moves a song of the queue", { order([2, 1, 3, 4, 5]) })
         await expect("and the focus with it", { focus("queue-1") })
         try await down(alt); await expect("⌥↓ again moves it on", { order([2, 3, 1, 4, 5]) })
-        try? await Task.sleep(for: .milliseconds(300))
+        await expect("and the focus once more", { focus("queue-2") })
         try await enter(); await expect("Return plays it", { store.current?.id == all[1].id && store.playing })
     }
 

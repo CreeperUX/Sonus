@@ -20,9 +20,7 @@ import SonusCore
     private var opened: Pages?
     private var changes: AnyCancellable?, windows: AnyCancellable?, page: AnyCancellable?, menus: AnyCancellable?
 
-    static weak var last: MenuState? // TEMPORARY
     init(_ store: MusicStore) {
-        defer { Self.last = self }
         changes = store.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self, weak store] in
             if let self, let store { self.read(store) }
         }

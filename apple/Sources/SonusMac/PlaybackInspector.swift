@@ -168,9 +168,7 @@ private struct PlaybackQueue: View {
         } else {
             let split = entries.firstIndex(where: { !$0.manual }) ?? entries.endIndex
             section("接下来播放", entries[..<split], manual: true, snapshot: entries)
-                .probe("state \(focused?.suffix(5) ?? "nil") going \(going?.key.suffix(5) ?? "nil")", focused: false) // TEMPORARY
             section("接下来：\(store.contextLabel ?? "音乐库")", entries[split...], manual: false, snapshot: entries)
-                .onChange(of: focused) { old, new in VisualCheck.trail("queue focus \(old ?? "nil") -> \(new ?? "nil")") } // TEMPORARY
         }
     }
 
@@ -231,7 +229,8 @@ private struct PlaybackQueue: View {
                 .accessibilityLabel(Text("\(song.title) 的更多选项")).help("更多选项")
         }.frame(height: Size.queueRow).background(focused == entry.id ? Brand.raised : hovered == entry.id ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: Corner.row))
             .onHover { inside in if inside { hovered = entry.id } else if hovered == entry.id { hovered = nil } }
-            .simultaneousGesture(TapGesture().onEnded { going = nil; focused = entry.id })
+            // (The click itself gives the song the focus. Given once more here, as in DesktopTracks, it is lost in the inspector.)
+            .simultaneousGesture(TapGesture().onEnded { going = nil })
             .contextMenu { menu }
             .probe("queue-\(snapshot.firstIndex(of: entry) ?? -1)", focused: focused == entry.id)
             .modifier(QueueDropTarget { accept($0, before: entry.id, manual: manual) })
