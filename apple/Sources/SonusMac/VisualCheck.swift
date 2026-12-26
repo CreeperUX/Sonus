@@ -211,6 +211,7 @@ extension VisualCheck {
         await expect("in 1000 the panel gives way", { page() > 600 && page() < 760 })
         window?.setContentSize(NSSize(width: 700, height: 900))
         await expect("in 700 the library too", { page() > 680 })
+        write("        the page has \(page()) of \(window?.contentView?.bounds.width ?? 0)")
         window?.setContentSize(NSSize(width: 1440, height: 900))
         await expect("and both come back", { page() > 700 && page() < 900 })
     }
@@ -221,10 +222,10 @@ extension VisualCheck {
         write("        the toolbar has \(window?.toolbar?.items.map { "\(type(of: $0)) \($0.itemIdentifier.rawValue)" } ?? [])")
         guard await expect("⌘K goes into the search field", { DesktopKeys.typing }) else { return }
         func field() -> NSTextView? { window?.firstResponder as? NSTextView }
-        func write(_ text: String) { field()?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)) }
-        write("月"); await expect("what is typed is there", { field()?.string == "月" })
+        func put(_ text: String) { field()?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)) }
+        put("月"); await expect("what is typed is there", { field()?.string == "月" })
         // The menu bar has ⌘← too.
-        try await press(123, "\u{F702}", [.command, .numericPad, .function]); write("夜")
+        try await press(123, "\u{F702}", [.command, .numericPad, .function]); put("夜")
         await expect("⌘← goes to the beginning of what is typed", { field()?.string == "夜月" })
         try await press(124, "\u{F703}", [.command, .numericPad, .function])
         try await press(51, "\u{7F}"); await expect("and ⌘→ to its end", { field()?.string == "夜" })

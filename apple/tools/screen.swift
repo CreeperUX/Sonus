@@ -3,5 +3,11 @@ import CoreGraphics
 
 let screen = CGMainDisplayID()
 let modes = (CGDisplayCopyAllDisplayModes(screen, nil) as? [CGDisplayMode] ?? []).filter { $0.width <= 1920 && $0.isUsableForDesktopGUI() }
-if let best = modes.max(by: { ($0.width * $0.height, $0.pixelWidth) < ($1.width * $1.height, $1.pixelWidth) }) { CGDisplaySetDisplayMode(screen, best, nil) }
-print("屏幕 \(CGDisplayPixelsWide(screen)) × \(CGDisplayPixelsHigh(screen))，可选：\(Set(modes.map { "\($0.width)×\($0.height)@\($0.pixelWidth / $0.width)" }).sorted())")
+if let best = modes.max(by: { $0.width * $0.height < $1.width * $1.height }) {
+    // （只为这个程序换的话，它一退出就换回去了。）
+    var change: CGDisplayConfigRef?
+    CGBeginDisplayConfiguration(&change)
+    CGConfigureDisplayWithDisplayMode(change, screen, best, nil)
+    CGCompleteDisplayConfiguration(change, .permanently)
+}
+print("屏幕 \(CGDisplayPixelsWide(screen)) × \(CGDisplayPixelsHigh(screen))")

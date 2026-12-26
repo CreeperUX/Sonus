@@ -60,7 +60,7 @@ struct DesktopPlayer: View {
             page
                 .frame(minWidth: 340)
                 .navigationTitle(SonusDelegate.title)
-                .toolbar { toolbar }
+                .toolbar { toolbar }.modifier(TitleGivesWay(narrow: shell.sides.room == .narrow))
                 .searchable(text: Binding(get: { shell.query }, set: { shell.type($0) }),
                             isPresented: Binding(get: { shell.searching }, set: { shell.searching = $0; if $0 { shell.openSearch() } }),
                             placement: .toolbar, prompt: "想听什么？")
@@ -139,6 +139,14 @@ struct DesktopPlayer: View {
             Button { shell.showPanel(!shell.sides.panel) } label: { Label("右侧面板", systemImage: "sidebar.trailing") }
                 .accessibilityLabel("显示或隐藏正在播放").accessibilityValue(shell.sides.panel ? "开" : "关").help("显示或隐藏正在播放")
         }
+    }
+}
+
+/// Without the word Sonus a narrow toolbar has room for its buttons.
+private struct TitleGivesWay: ViewModifier {
+    let narrow: Bool
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) { content.toolbar(removing: narrow ? .title : nil) } else { content }
     }
 }
 
