@@ -239,10 +239,12 @@ private struct PlaybackQueue: View {
     private func go(to key: String) {
         going = key; focused = key; reveal(key)
         Task {
-            // (The row may be new, or out of sight until now.)
-            try? await Task.sleep(for: .milliseconds(50))
-            guard going == key, focused == nil, !DesktopKeys.typing else { return }
-            reveal(key); focused = key
+            // (The row may be new, or out of sight until now, and a busy computer takes its time to draw it.)
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard going == key, focused == nil, !DesktopKeys.typing else { return }
+                reveal(key); focused = key
+            }
         }
     }
     private func accept(_ ticket: QueueDragTicket, before anchor: String?, manual: Bool) -> Bool {

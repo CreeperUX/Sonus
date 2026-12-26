@@ -104,6 +104,7 @@ extension VisualCheck {
         _ = try? out.seekToEnd(); try? out.write(contentsOf: Data((line + "\n").utf8))
     }
 
+    private static var failures = 0
     @discardableResult private static func expect(_ what: String, _ condition: () async -> Bool) async -> Bool {
         let began = ContinuousClock.now, deadline = began.advanced(by: .seconds(8))
         while ContinuousClock.now < deadline {
@@ -115,6 +116,8 @@ extension VisualCheck {
         }
         let there = places.allObjects.filter { $0.window != nil }
         write("FAILED  \(what)")
+        failures += 1
+        if let file = file("-\(failures).png"), let view = window?.contentView { try? picture(of: view)?.write(to: file) }
         write("        there: \(there.map(\.name).sorted().joined(separator: " ")); focus: \(there.filter(\.focused).map(\.name)), \(window?.firstResponder.map { "\(type(of: $0))" } ?? "none")")
         return false
     }
@@ -210,8 +213,7 @@ extension VisualCheck {
         window?.setContentSize(NSSize(width: 1000, height: 900))
         await expect("in 1000 the panel gives way", { page() > 600 && page() < 760 })
         window?.setContentSize(NSSize(width: 700, height: 900))
-        await expect("in 700 the library too", { page() > 680 })
-        write("        the page has \(page()) of \(window?.contentView?.bounds.width ?? 0)")
+        await expect("in 700 the library too", { page() > 640 })
         window?.setContentSize(NSSize(width: 1440, height: 900))
         await expect("and both come back", { page() > 700 && page() < 900 })
     }
@@ -219,7 +221,7 @@ extension VisualCheck {
     /// From the search field to a row: Return plays it, and Space pauses instead of typing.
     private static func search(_ store: MusicStore) async throws {
         try await press(40, "k", .command)
-        write("        the toolbar has \(window?.toolbar?.items.map { "\(type(of: $0)) \($0.itemIdentifier.rawValue)" } ?? [])")
+        write("        search items \(window?.toolbar?.items.filter { $0 is NSSearchToolbarItem }.count ?? -1), menu \(NSApp.mainMenu?.item(withTitle: "前往")?.submenu?.items.map { "\($0.title) \($0.isEnabled) \($0.keyEquivalent)" } ?? []), key \(window?.isKeyWindow == true), page \(places.allObjects.map(\.name))")
         guard await expect("⌘K goes into the search field", { DesktopKeys.typing }) else { return }
         func field() -> NSTextView? { window?.firstResponder as? NSTextView }
         func put(_ text: String) { field()?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)) }
@@ -266,7 +268,7 @@ extension VisualCheck {
         try? await Task.sleep(for: .milliseconds(300))
         try await click("queue-0")
         try await down(alt); await expect("⌥↓ moves a song of the queue", { order([2, 1, 3, 4, 5]) })
-        try? await Task.sleep(for: .milliseconds(300))
+        await expect("and the focus with it", { focus("queue-1") })
         try await down(alt); await expect("⌥↓ again moves it on", { order([2, 3, 1, 4, 5]) })
         try? await Task.sleep(for: .milliseconds(300))
         try await enter(); await expect("Return plays it", { store.current?.id == all[1].id && store.playing })

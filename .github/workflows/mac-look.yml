@@ -7,6 +7,10 @@ permissions:
   contents: read
 jobs:
   look:
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [window, pages]
     runs-on: macos-26
     timeout-minutes: 15
     steps:
@@ -16,14 +20,13 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: apple/.build
-          key: mac-look-${{ github.sha }}
+          key: mac-look-${{ github.sha }}-${{ matrix.what }}
           restore-keys: mac-look-
       - run: sh apple/build-app.sh debug
-      - run: system_profiler SPDisplaysDataType | grep -iE "resolution|looks" || true
-      - if: ${{ !cancelled() }}
+      - if: ${{ matrix.what == 'pages' }}
         run: sh apple/tools/capture-pages.sh "$RUNNER_TEMP/pages"
-      - if: ${{ !cancelled() }}
+      - if: ${{ matrix.what == 'window' }}
         run: sh apple/tools/check-window.sh "$RUNNER_TEMP/pages"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
-        with: { name: mac-look, path: '${{ runner.temp }}/pages', retention-days: 3 }
+        with: { name: 'mac-look-${{ matrix.what }}', path: '${{ runner.temp }}/pages', retention-days: 3 }

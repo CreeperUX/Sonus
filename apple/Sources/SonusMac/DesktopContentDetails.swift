@@ -379,8 +379,11 @@ private struct DesktopTracks: View {
         going = position; focused = position; reveal(position.rowID, false)
         Task {
             // A row that was out of sight is there, and can take the focus, only after the page has scrolled.
-            try? await Task.sleep(for: .milliseconds(50))
-            if going == position, focused == nil, !DesktopKeys.typing { focused = position }
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard going == position, focused == nil, !DesktopKeys.typing else { return }
+                focused = position
+            }
         }
     }
     private func drop(_ ticket: TrackDragTicket, before target: Int, _ move: @escaping @MainActor (Int, Int) async -> Bool) -> Bool {
