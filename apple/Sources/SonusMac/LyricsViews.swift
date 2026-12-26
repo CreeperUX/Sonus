@@ -118,6 +118,7 @@ struct LyricsPage: View {
             Spacer(minLength: 0)
         }.padding(.horizontal, Space.pageEdge).padding(.top, 24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .modifier(PageEntrance()).foregroundStyle(Brand.text).background(Brand.panel)
+            .toolbarBackground(.hidden, for: .windowToolbar)
     }
 }
 #endif

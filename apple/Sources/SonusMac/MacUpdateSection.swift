@@ -2,13 +2,14 @@
 import SwiftUI
 
 @MainActor struct MacUpdateSection: View {
+    static let place = "updates"
     @ObservedObject private var updater = MacUpdater.shared
     @ViewState private var confirmInstall = false
     @AppStorage(MacUpdater.automaticKey) private var automatic = true
 
     var body: some View {
+        Toggle("启动时自动检查更新", isOn: $automatic).toggleStyle(.switch).id(Self.place).probe("updates", focused: false)
         VStack(alignment: .leading, spacing: 12) {
-            Toggle("启动时自动检查更新", isOn: $automatic).toggleStyle(.switch)
             if let release = updater.release {
                 Text("Sonus for Mac \(release.version.description)").font(.headline)
                 Text(verbatim: release.notes.isEmpty ? "此版本未提供更新说明。" : release.notes)

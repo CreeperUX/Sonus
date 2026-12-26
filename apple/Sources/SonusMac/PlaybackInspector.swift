@@ -47,14 +47,8 @@ struct PlaybackInspector: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(verbatim: page.rawValue).font(Brand.title(16)).lineLimit(1).accessibilityAddTraits(.isHeader)
-                Spacer()
-                ForEach(InspectorPage.allCases, id: \.self) { other in
-                    IconControl(other.rawValue, Self.symbol(other), selected: page == other) { page = other }
-                        .accessibilityAddTraits(page == other ? .isSelected : [])
-                }
-            }
+            Picker("右侧面板", selection: $page) { ForEach(InspectorPage.allCases, id: \.self) { Text(verbatim: $0.rawValue).tag($0) } }
+                .pickerStyle(.segmented).labelsHidden().tint(Brand.accent)
             ScrollViewReader { reader in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -68,10 +62,7 @@ struct PlaybackInspector: View {
             }
         }
         .padding(16).frame(maxHeight: .infinity, alignment: .top)
-        .background(Brand.panel).foregroundStyle(Brand.text)
-    }
-    private static func symbol(_ page: InspectorPage) -> String {
-        switch page { case .now: return "play.square"; case .queue: return "list.bullet"; case .devices: return "hifispeaker.2" }
+        .foregroundStyle(Brand.text)
     }
 
     /// The cover, the song, then four cards: 歌词, 音频信息, 关于艺人, 接下来播放.
@@ -155,8 +146,9 @@ private struct PlaybackQueue: View {
     @ViewState private var drag: (ticket: UUID, snapshot: [PlaybackQueueEntry], key: String)?
     @ViewState private var hovered: String?
     @ViewState private var moving = false
-    /// Where the focus goes by the keys.
-    @ViewState private var going: String?
+    /// Where the focus goes by the keys. The row takes it when it is there: it may be new, or out of sight until now.
+    private struct Goal: Equatable { let id = UUID(); let key: String }
+    @ViewState private var going: Goal?
     @FocusState private var focused: String?
 
     var body: some View {
@@ -212,6 +204,14 @@ private struct PlaybackQueue: View {
             // (No button: see DesktopTracks.)
             TrackLabel(store: store, song: song, side: 36).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 .focusable(interactions: .edit).focused($focused, equals: entry.id).focusEffectDisabled()
+                .onChange(of: going, initial: true) { _, goal in
+                    guard goal?.key == entry.id else { return }
+                    Task {
+                        guard going == goal else { return }
+                        going = nil; reveal(entry.id)
+                        if !DesktopKeys.typing { focused = entry.id }
+                    }
+                }
                 .simultaneousGesture(TapGesture(count: 2).onEnded { play() })
                 .onKeyPress(.return) { play(); return .handled }
                 .onKeyPress(.space, phases: [.down, .repeat]) { press in if press.phase == .down { store.toggle() }; return .handled }
@@ -229,7 +229,8 @@ private struct PlaybackQueue: View {
                 .accessibilityLabel(Text("\(song.title) 的更多选项")).help("更多选项")
         }.frame(height: Size.queueRow).background(focused == entry.id ? Brand.raised : hovered == entry.id ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: Corner.row))
             .onHover { inside in if inside { hovered = entry.id } else if hovered == entry.id { hovered = nil } }
-            .simultaneousGesture(TapGesture().onEnded { going = nil; focused = entry.id })
+            // (The click itself gives the song the focus. Given a second time here it is lost.)
+            .simultaneousGesture(TapGesture().onEnded { going = nil })
             .contextMenu { menu }
             .probe("queue-\(snapshot.firstIndex(of: entry) ?? -1)", focused: focused == entry.id)
             .modifier(QueueDropTarget { accept($0, before: entry.id, manual: manual) })
@@ -246,12 +247,15 @@ private struct PlaybackQueue: View {
         }
     }
     private func go(to key: String) {
-        going = key; focused = key; reveal(key)
+        let goal = Goal(key: key)
+        going = goal; reveal(key)
         Task {
-            // (The row may be new, or out of sight until now.)
-            try? await Task.sleep(for: .milliseconds(50))
-            guard going == key, focused == nil, !DesktopKeys.typing else { return }
-            reveal(key); focused = key
+            for _ in 0..<20 {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard going == goal else { return }
+                reveal(key)
+            }
+            going = nil // (it is not in the queue any more)
         }
     }
     private func accept(_ ticket: QueueDragTicket, before anchor: String?, manual: Bool) -> Bool {

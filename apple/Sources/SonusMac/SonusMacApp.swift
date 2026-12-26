@@ -9,24 +9,27 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 @MainActor
 struct SonusMacApp: App {
     @StateObject private var store: MusicStore
-    @AppStorage("SonusTheme") private var theme = "system"
+    @ViewState private var menus: MenuState // (what it says is for the menus alone)
     @StateObject private var outputs = MacOutputDevices()
 
     @NSApplicationDelegateAdaptor(SonusDelegate.self) private var delegate
     @ViewState private var restoring = true
 
     init() {
+        let store: MusicStore
         #if DEBUG
-        if VisualCheck.enabled { _store = StateObject(wrappedValue: MusicStore.visualDemo()); return }
+        store = VisualCheck.enabled ? .visualDemo() : MusicStore()
+        #else
+        store = MusicStore()
         #endif
-        _store = StateObject(wrappedValue: MusicStore())
+        _store = StateObject(wrappedValue: store)
+        _menus = ViewState(wrappedValue: MenuState(store))
     }
 
     var body: some Scene {
-        Window("Sonus", id: SonusDelegate.window) {
-            SessionView(store: store, restoring: $restoring, delegate: delegate)
+        Window(SonusDelegate.title, id: SonusDelegate.window) {
+            SessionView(store: store, menus: menus, restoring: $restoring, delegate: delegate)
                 .frame(minWidth: 640, minHeight: 500)
-                .preferredColorScheme(theme == "system" ? nil : theme == "light" ? .light : .dark)
                 .environmentObject(outputs)
                 .onAppear {
                     delegate.attach(store)
@@ -45,12 +48,28 @@ struct SonusMacApp: App {
         }
         .defaultSize(width: 1160, height: 760)
         .windowResizability(.contentMinSize)
+        .commands { SonusCommands(store: store, state: menus) }
+        Settings { DesktopSettings(store: store).environmentObject(outputs) }
+            .defaultSize(width: 560, height: 640).windowResizability(.contentSize)
     }
 }
 
 @MainActor
 final class SonusDelegate: NSObject, NSApplicationDelegate {
-    static let window = "player"
+    static let window = "player", title = "Sonus"
+    /// The window with the pages, not the one of the settings.
+    static var player: NSWindow? { NSApp?.windows.first(where: isPlayer) }
+    static func isPlayer(_ window: NSWindow) -> Bool { window.title == title && window.canBecomeMain }
+    /// It, or a popover of it.
+    static func belongsToPlayer(_ window: NSWindow) -> Bool { isPlayer(window) || window.parent.map(isPlayer) == true }
+    /// Light, dark, or as the system. For the whole app: SwiftUI's own preference leaves the search field of a dark window with
+    /// the dark text of a light one.
+    static let themeKey = "SonusTheme"
+    static func dress(_ theme: String) {
+        NSApp.appearance = theme == "system" ? nil : NSAppearance(named: theme == "light" ? .aqua : .darkAqua)
+    }
+    func applicationWillFinishLaunching(_ notification: Notification) { Self.dress(UserDefaults.standard.string(forKey: Self.themeKey) ?? "system") }
+
     /// Opens the window again, or brings it to the front.
     var open: () -> Void = {}
     private var started: Task<Void, Never>?
@@ -81,9 +100,11 @@ final class SonusDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     /// The Dock's icon, or the app opened once more, brings the window back.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if let window = sender.windows.first(where: { $0.isMiniaturized }) { window.deminiaturize(nil); return false }
-        if !hasVisibleWindows { open() }
-        return hasVisibleWindows
+        // (The settings may be open without it, and count as a window.)
+        let player = Self.player
+        if let player, player.isMiniaturized { player.deminiaturize(nil); return false }
+        if player?.isVisible == true { return true }
+        open(); return false
     }
 
     private var waitingForQueue = false
@@ -104,6 +125,7 @@ final class SonusDelegate: NSObject, NSApplicationDelegate {
 
 private struct SessionView: View {
     @ObservedObject var store: MusicStore
+    let menus: MenuState
     @Binding var restoring: Bool
     let delegate: SonusDelegate
     @Environment(\.openWindow) private var openWindow
@@ -111,17 +133,16 @@ private struct SessionView: View {
     var body: some View {
         Group {
             if restoring {
-                ProgressView("正在载入音乐库…")
+                ProgressView("正在载入音乐库…").foregroundStyle(Brand.text)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if store.signedIn {
-                DesktopPlayer(store: store)
+                DesktopPlayer(store: store, menus: menus) // (the search field keeps the system's colour of text)
             } else if let reason = store.unreachable {
-                UnreachableView(store: store, reason: reason)
+                UnreachableView(store: store, reason: reason).foregroundStyle(Brand.text)
             } else {
-                LoginView(store: store)
+                LoginView(store: store).foregroundStyle(Brand.text)
             }
         }
-        .foregroundStyle(Brand.text)
         .background(Brand.window)
         .tint(Brand.accentText)
         .onAppear { [openWindow] in

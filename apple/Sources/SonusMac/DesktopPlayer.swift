@@ -4,7 +4,7 @@ import SonusCore
 
 enum DesktopRoute: Hashable {
     case home, search(String), songs, albums, artists, playlists, liked
-    case album(AlbumGroup.ID), artist(String), playlist(String), genre(String), lyrics, settings
+    case album(AlbumGroup.ID), artist(String), playlist(String), genre(String), lyrics
 
     var searchTerm: String? {
         if case let .search(term) = self { return term }
@@ -21,7 +21,6 @@ extension DesktopRoute {
         case ("albums", nil): self = .albums
         case ("songs", nil): self = .songs
         case ("liked", nil): self = .liked
-        case ("settings", nil): self = .settings
         case ("lyrics", nil): self = .lyrics
         case ("search", let words?): self = .search(words)
         case ("album", let id?): self = .album(.server(id))
@@ -34,79 +33,58 @@ extension DesktopRoute {
 }
 #endif
 
+/// The window: the library at the side, the page with the playback bar over it, and the panel. The frame is the system's own
+/// (section 11), Liquid Glass where there is such a thing; what is in it is Sonus's.
 struct DesktopPlayer: View {
     let store: MusicStore
+    let menus: MenuState
+    @StateObject private var shell = DesktopShell()
     @StateObject private var covers = CoverCache()
     @StateObject private var extras = LibraryExtras()
     @StateObject private var now = DesktopNowPlaying()
     @StateObject private var actions = DesktopActions()
     @StateObject private var keys = DesktopKeys()
+    @ObservedObject private var updater = MacUpdater.shared
     // Subscribe only to shell inputs. Playback position changes twice a second and
     // must not invalidate the content tree, especially while showing search results.
     @ViewState private var songs: [Song] = []
     @ViewState private var catalog = DesktopShellCatalog.empty
-    @ViewState private var history = DesktopShellHistory()
-    @ViewState private var query = ""
-    @FocusState private var searching: Bool
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openSettings) private var openSettings
     @ViewState private var lastActive = Date()
-    @AppStorage("desktop.libraryCollapsed") private var libraryCollapsed = false
-    @AppStorage("desktop.inspectorOpen") private var inspectorOpen = true
-    @ViewState private var narrowLibraryOpen = false
-    @ViewState private var inspectorPopover = false
-    @ViewState private var page = InspectorPage.first
 
     var body: some View {
-        GeometryReader { geometry in
-            let narrow = geometry.size.width < 860
-            let docked = geometry.size.width >= 1100
-            let rail = narrow ? !narrowLibraryOpen : libraryCollapsed
-            VStack(spacing: 0) {
-                DesktopShellTopBar(store: store, route: history.route, query: searchBinding,
-                                   searching: $searching, compact: narrow, width: geometry.size.width,
-                                   panelOpen: docked ? inspectorOpen : inspectorPopover, presentingPanel: $inspectorPopover,
-                                   navigate: navigate, focusSearch: focusSearch) {
-                    if docked { inspectorOpen.toggle() } else { inspectorPopover.toggle() }
-                } panel: {
-                    PlaybackInspector(store: store, page: $page, index: catalog.index)
-                        .frame(width: 340, height: min(560, max(260, geometry.size.height - 96)))
+        NavigationSplitView(columnVisibility: Binding(get: { shell.sides.library ? .all : .detailOnly }, set: { shell.said(library: $0 != .detailOnly) })) {
+            DesktopShellLibrary(store: store, catalog: catalog, route: shell.route)
+                .navigationSplitViewColumnWidth(min: 250, ideal: 300, max: 400)
+        } detail: {
+            page
+                .frame(minWidth: 340)
+                .navigationTitle(SonusDelegate.title)
+                .toolbar { toolbar }.modifier(TitleGivesWay(narrow: shell.sides.room == .narrow))
+                .searchable(text: Binding(get: { shell.query }, set: { shell.type($0) }),
+                            isPresented: Binding(get: { shell.searching }, set: { shell.searching = $0; if $0 { shell.openSearch() } }),
+                            placement: .toolbar, prompt: "想听什么？")
+                .inspector(isPresented: Binding(get: { shell.sides.panel }, set: { shell.said(panel: $0) })) {
+                    PlaybackInspector(store: store, page: $shell.panel, index: catalog.index)
+                        .inspectorColumnWidth(min: 290, ideal: 340, max: 460)
                 }
-                HStack(spacing: Space.panelGap) {
-                    DesktopShellLibrary(store: store, catalog: catalog, route: history.route, rail: rail) {
-                        if narrow { narrowLibraryOpen.toggle() } else { libraryCollapsed.toggle() }
-                    }
-                    .frame(width: rail ? 80 : 300).shellPanel()
-                    Group {
-                        switch history.route {
-                        case .settings: DesktopSettings(store: store)
-                        case .lyrics: LyricsPage(store: store)
-                        default: DesktopContent(store: store, index: catalog.index, route: history.route, navigate: navigate)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).shellPanel()
-                    if docked && inspectorOpen {
-                        PlaybackInspector(store: store, page: $page, index: catalog.index).frame(width: 340).shellPanel()
-                    }
-                }
-                .padding(.horizontal, Space.panelGap)
-                .overlay(alignment: .bottom) { NoticesView(notices: store.notices) }
-                RemotePlaybackBanner(store: store) { show(.devices, docked: docked) }
-                TransportBar(store: store, lyricsShown: history.route == .lyrics, toggleLyrics: toggleLyrics) { show($0, docked: docked) }
-            }
-            .onChange(of: docked) { _, _ in inspectorPopover = false }
-            .onChange(of: narrow) { _, _ in narrowLibraryOpen = false }
         }
-        .frame(minWidth: 640)
-        .background(Brand.window).foregroundStyle(Brand.text).tint(Brand.accentText)
-        .modifier(DesktopDialogs(actions: actions, route: history.route))
+        // (The window's width, not the content's own, which can stand over its edges while a side still has to give way.)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _ in shell.measure() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { note in
+            if let window = note.object as? NSWindow, SonusDelegate.isPlayer(window) { shell.measure() }
+        }
+        .tint(Brand.accentText)
+        .modifier(DesktopDialogs(actions: actions, route: shell.route))
         .environmentObject(covers).environmentObject(extras).environmentObject(now).environmentObject(actions)
-        .background { shortcuts }
         .onAppear {
-            query = history.route.searchTerm ?? ""; now.watch(store)
-            actions.attach(store, extras) { navigate($0) }
-            keys.start(store, actions)
+            now.watch(store)
+            actions.attach(store, extras) { [shell] in shell.navigate($0) }
+            keys.start(store, actions, shell, extras)
+            menus.open(MenuState.Pages(shell: shell, actions: actions, extras: extras))
         }
-        .onDisappear { keys.stop() }
+        .onDisappear { keys.stop(); menus.close(shell) }
         .onChange(of: scenePhase) { old, new in
             if old == .active { lastActive = Date() }
             // Back in front after a minute (rule L1): what changed elsewhere, without reading the whole library for it.
@@ -117,105 +95,94 @@ struct DesktopPlayer: View {
         .onReceive(store.$songs) { songs = $0 }
         #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: VisualCheck.visit)) { note in
-            if let page = note.object as? String, let route = DesktopRoute(named: page) { navigate(route) }
+            switch note.object as? String {
+            case "panel": shell.showPanel(true)
+            case "updates": updater.wanted = true; openSettings()
+            case let page?: if let route = DesktopRoute(named: page) { shell.navigate(route) }
+            case nil: break
+            }
         }
+        .task { if VisualCheck.argument("--sonus-page") == "settings" { openSettings() } }
         #endif
         .task(id: songs) { [songs] in
             let next = await DesktopShellWorker.shared.catalog(songs: songs)
             if !Task.isCancelled { catalog = next }
         }
-        .task(id: query) { [query] in
-            let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard history.route.searchTerm != nil, history.route.searchTerm != term else { return }
+        .task(id: shell.query) { [query = shell.query] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-            guard history.route.searchTerm != nil else { return }
-            history.visit(.search(term))
+            shell.settle(query.trimmingCharacters(in: .whitespacesAndNewlines))
         }
     }
 
-    private var searchBinding: Binding<String> {
-        Binding(get: { query }, set: { value in
-            if history.route.searchTerm == nil { history.visit(.search("")) }
-            query = value
-        })
-    }
-
-    private func focusSearch() {
-        if history.route.searchTerm == nil { history.visit(.search("")) }
-        searching = true
-    }
-
-    private func navigate(_ destination: DesktopRoute) {
-        inspectorPopover = false
-        history.visit(destination)
-        syncNavigation()
-    }
-
-    /// The bar's button opens the page and goes back from it.
-    private func toggleLyrics() {
-        if history.route == .lyrics && history.canGoBack { history.back(); syncNavigation() } else { navigate(.lyrics) }
-    }
-
-    private func syncNavigation() {
-        searching = false
-        query = history.route.searchTerm ?? ""
-        narrowLibraryOpen = false
-    }
-
-    private func show(_ requested: InspectorPage, docked: Bool) {
-        page = requested
-        if docked { inspectorOpen = true } else { inspectorPopover = true }
-    }
-
-    /// ⌘R: the whole library is read again.
-    private func refresh() {
-        Task { await store.refreshLibrary(); await extras.refresh(store: store) }
-    }
-    private var shortcuts: some View {
-        ZStack {
-            Button("刷新音乐库", action: refresh).keyboardShortcut("r", modifiers: .command)
-            Button("后退") { history.back(); syncNavigation() }
-                .keyboardShortcut("[", modifiers: .command).disabled(!history.canGoBack)
-            Button("前进") { history.forward(); syncNavigation() }
-                .keyboardShortcut("]", modifiers: .command).disabled(!history.canGoForward)
-            Button("搜索音乐库") { focusSearch() }.keyboardShortcut("k", modifiers: .command)
+    private var page: some View {
+        Group {
+            if shell.route == .lyrics { LyricsPage(store: store) }
+            else { DesktopContent(store: store, index: catalog.index, route: shell.route) { shell.navigate($0) } }
         }
-        .buttonStyle(.plain).focusable(false).opacity(0).allowsHitTesting(false).accessibilityHidden(true)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .modifier(SoftEdge())
+        .overlay(alignment: .bottom) { NoticesView(notices: store.notices) }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            TransportBar(store: store, lyricsShown: shell.route == .lyrics, toggleLyrics: { shell.toggleLyrics() }) { shell.show($0) }
+        }
+        .foregroundStyle(Brand.text).background(Brand.panel)
+        .probe("page", focused: false).probe(shell.route.searchTerm == nil ? "no search" : "search", focused: false)
+    }
+
+    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigation) {
+            Button { shell.back() } label: { Label("后退", systemImage: "chevron.backward") }.help("后退（⌘[）").disabled(!shell.history.canGoBack)
+            Button { shell.forward() } label: { Label("前进", systemImage: "chevron.forward") }.help("前进（⌘]）").disabled(!shell.history.canGoForward)
+        }
+        if #available(macOS 26, *) { ToolbarSpacer(.fixed, placement: .navigation) }
+        ToolbarItemGroup(placement: .navigation) {
+            Button { shell.navigate(.home) } label: { Label("首页", systemImage: shell.route == .home ? "house.fill" : "house") }.help("首页（⌘1）")
+            Button { shell.navigate(.search("")) } label: { Label("浏览全部", systemImage: "square.grid.2x2") }.help("浏览全部")
+        }
+        if updater.release != nil {
+            ToolbarItem(placement: .primaryAction) {
+                Button { updater.wanted = true; openSettings() } label: { Label("新版本", systemImage: "arrow.down.circle.fill") }
+                    .tint(Brand.accentText).accessibilityLabel("查看新版本").help("查看版本说明")
+            }
+        }
+        if #available(macOS 26, *) {
+            ToolbarItem(placement: .primaryAction) { DesktopShellConnection(store: store) }.sharedBackgroundVisibility(.hidden)
+        } else { ToolbarItem(placement: .primaryAction) { DesktopShellConnection(store: store) } }
+        ToolbarItem(placement: .primaryAction) {
+            Button { shell.showPanel(!shell.sides.panel) } label: { Label("右侧面板", systemImage: "sidebar.trailing") }
+                .accessibilityLabel("显示或隐藏正在播放").accessibilityValue(shell.sides.panel ? "开" : "关").help("显示或隐藏正在播放")
+        }
     }
 }
 
-private extension View {
-    func shellPanel() -> some View {
-        frame(maxHeight: .infinity).background(Brand.panel)
-            .clipShape(RoundedRectangle(cornerRadius: Corner.panel, style: .continuous))
+/// What is scrolled fades away under the toolbar.
+private struct SoftEdge: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) { content.scrollEdgeEffectStyle(.soft, for: .top) } else { content }
     }
 }
 
-struct DesktopShellHistory {
-    private var pages: [DesktopRoute] = [.home]
-    private var position = 0
-    var route: DesktopRoute { pages[position] }
-    var canGoBack: Bool { position > 0 }
-    var canGoForward: Bool { position + 1 < pages.count }
-
-    init() {
-        #if DEBUG
-        if let page = VisualCheck.argument("--sonus-page"), let route = DesktopRoute(named: page) { visit(route) }
-        #endif
+/// Without the word Sonus a narrow toolbar has room for its buttons.
+private struct TitleGivesWay: ViewModifier {
+    let narrow: Bool
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) { content.toolbar(removing: narrow ? .title : nil) } else { content }
     }
+}
 
-    mutating func visit(_ next: DesktopRoute) {
-        guard next != route else { return }
-        pages.removeSubrange((position + 1)..<pages.endIndex)
-        if next.searchTerm != nil && route.searchTerm != nil {
-            pages[position] = next
+/// Whether the server is there. Lost, it says so and is a button that tries again now (rule W2).
+private struct DesktopShellConnection: View {
+    @ObservedObject var store: MusicStore
+    var body: some View {
+        let lost = store.supportsConnect && !store.connected, status = lost ? "未连接到服务器" : "已连接"
+        if lost {
+            Button { store.reconnect() } label: {
+                HStack(spacing: 6) { Circle().fill(Brand.bad).frame(width: 8, height: 8); Text(verbatim: status) }.padding(.horizontal, 6)
+            }.buttonStyle(.bordered).accessibilityLabel(status).help("未连接到服务器。点一下重新连接")
         } else {
-            pages.append(next)
-            position += 1
+            Circle().fill(Brand.good).frame(width: 8, height: 8).padding(.horizontal, 8)
+                .accessibilityElement().accessibilityLabel(status).help(status)
         }
     }
-
-    mutating func back() { if canGoBack { position -= 1 } }
-    mutating func forward() { if canGoForward { position += 1 } }
 }
 #endif

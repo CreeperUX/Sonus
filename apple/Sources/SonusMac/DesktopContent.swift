@@ -62,7 +62,7 @@ struct DesktopPage: View {
         .modifier(PageEntrance())
         .background(alignment: .top) {
             DesktopBackdrop(cover: backdropCover, liked: route == .liked)
-                .frame(height: SonusValues.Tint.height).allowsHitTesting(false).accessibilityHidden(true)
+                .frame(height: SonusValues.Tint.height).ignoresSafeArea(edges: .top).allowsHitTesting(false).accessibilityHidden(true)
         }
     }
 
@@ -82,7 +82,7 @@ struct DesktopPage: View {
             if let list = extras.playlists.first(where: { $0.id == id }) {
                 DesktopPlaylistDetail(page: self, playlist: list)
             } else { missing("找不到这个歌单", route: .playlists) }
-        case .settings, .lyrics: EmptyView() // The shell owns these.
+        case .lyrics: EmptyView() // (LyricsPage)
         }
     }
 

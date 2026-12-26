@@ -2,17 +2,17 @@
 import SwiftUI
 import SonusCore
 
-/// The settings, in the order and the words of the standard (rule E1).
+/// The settings, in the order and the words of the standard (rule E1), in the system's window for them.
 struct DesktopSettings: View {
     @ObservedObject var store: MusicStore
-    @AppStorage("SonusTheme") private var theme = "system"
+    @AppStorage(SonusDelegate.themeKey) private var theme = "system"
     @EnvironmentObject private var outputs: MacOutputDevices
+    @ObservedObject private var updater = MacUpdater.shared
     @ViewState private var confirmLogout = false
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                Text("设置").font(Brand.title(FontSize.pageTitle)).accessibilityAddTraits(.isHeader)
+        ScrollViewReader { reader in
+            Form {
                 section("播放") {
                     Picker("播放顺序", selection: Binding(get: { store.playbackOrder }, set: store.setPlaybackOrder)) {
                         ForEach(PlaybackOrder.allCases, id: \.self) { Text(verbatim: $0.name).tag($0) }
@@ -21,7 +21,8 @@ struct DesktopSettings: View {
                 }
                 section("音质与音量") { PlaybackQualitySettings(store: store) }
                 section("外观") {
-                    Picker("主题", selection: $theme) { Text("跟随系统").tag("system"); Text("深色").tag("dark"); Text("浅色").tag("light") }.pickerStyle(.segmented)
+                    Picker("主题", selection: $theme) { Text("跟随系统").tag("system"); Text("深色").tag("dark"); Text("浅色").tag("light") }.pickerStyle(.segmented).tint(Brand.accent)
+                        .onChange(of: theme) { _, theme in SonusDelegate.dress(theme) }
                 }
                 section("输出设备") {
                     Picker("这台 Mac 的输出设备", selection: Binding(get: { outputs.selection }, set: outputs.choose)) {
@@ -53,17 +54,27 @@ struct DesktopSettings: View {
                     LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版")
                     LabeledContent("许可", value: "标题字体 Chakra Petch：SIL Open Font License 1.1")
                 }
-            }.padding(Space.pageEdge).frame(maxWidth: 680, alignment: .leading).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .onChange(of: updater.wanted, initial: true) { _, wanted in
+                guard wanted else { return }
+                updater.wanted = false
+                Task {
+                    // (The window may just be opening.)
+                    for wait in [50, 300] {
+                        try? await Task.sleep(for: .milliseconds(wait))
+                        reader.scrollTo(MacUpdateSection.place, anchor: UnitPoint(x: 0.5, y: 0.2))
+                    }
+                }
+            }
         }
-        .modifier(PageEntrance())
+        .formStyle(.grouped).tint(Brand.accentText)
+        .frame(width: 560).frame(minHeight: 360, idealHeight: 640, maxHeight: .infinity)
         .alert("退出登录？", isPresented: $confirmLogout) {
             Button("取消", role: .cancel) {}; Button("退出登录", role: .destructive) { store.signOut() }
         } message: { Text("这台 Mac 会停止播放，保存在钥匙串里的登录信息会删除。歌单、喜欢和播放记录都在服务器上，不受影响。") }
     }
     private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(verbatim: title).font(Brand.title(FontSize.section)).accessibilityAddTraits(.isHeader); content()
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(16).background(Brand.raised, in: RoundedRectangle(cornerRadius: Corner.panel))
+        Section { content() } header: { Text(verbatim: title) }
     }
 }
 #endif
