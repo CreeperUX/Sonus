@@ -47,14 +47,8 @@ struct PlaybackInspector: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(verbatim: page.rawValue).font(Brand.title(16)).lineLimit(1).accessibilityAddTraits(.isHeader)
-                Spacer()
-                ForEach(InspectorPage.allCases, id: \.self) { other in
-                    IconControl(other.rawValue, Self.symbol(other), selected: page == other) { page = other }
-                        .accessibilityAddTraits(page == other ? .isSelected : [])
-                }
-            }
+            Picker("右侧面板", selection: $page) { ForEach(InspectorPage.allCases, id: \.self) { Text(verbatim: $0.rawValue).tag($0) } }
+                .pickerStyle(.segmented).labelsHidden()
             ScrollViewReader { reader in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -68,10 +62,7 @@ struct PlaybackInspector: View {
             }
         }
         .padding(16).frame(maxHeight: .infinity, alignment: .top)
-        .background(Brand.panel).foregroundStyle(Brand.text)
-    }
-    private static func symbol(_ page: InspectorPage) -> String {
-        switch page { case .now: return "play.square"; case .queue: return "list.bullet"; case .devices: return "hifispeaker.2" }
+        .foregroundStyle(Brand.text)
     }
 
     /// The cover, the song, then four cards: 歌词, 音频信息, 关于艺人, 接下来播放.

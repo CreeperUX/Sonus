@@ -142,6 +142,8 @@ struct DesktopSongMenu: View {
     }
     let song: Song
     var place = Place.list
+    /// Written beside 喜欢, in the menu bar.
+    var likeKey: KeyboardShortcut?
     @EnvironmentObject private var actions: DesktopActions
     @EnvironmentObject private var extras: LibraryExtras
 
@@ -163,7 +165,7 @@ struct DesktopSongMenu: View {
         if case .playlist(let remove) = place { Button("从歌单中移除", action: remove) }
         if case .liked = place { Button("从我喜欢的音乐中移除") { actions.toggleLike(song) } }
         Button("开始电台") { actions.startRadio(song) }
-        Button(extras.liked.contains(song.id) ? "取消喜欢" : "喜欢") { actions.toggleLike(song) }
+        Button(extras.liked.contains(song.id) ? "取消喜欢" : "喜欢") { actions.toggleLike(song) }.keyboardShortcut(likeKey)
         Divider()
         Button("查看艺人") { actions.navigate(.artist(song.artistKey)) }
         Button("查看专辑") { actions.navigate(.album(song.albumKey)) }

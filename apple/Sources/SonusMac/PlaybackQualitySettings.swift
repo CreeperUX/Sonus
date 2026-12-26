@@ -18,7 +18,6 @@ struct PlaybackQualitySettings: View {
         tier("移动网络下的音质", \.metered)
         Text("自动：Wi-Fi 下从无损开始，移动网络（或按流量计费的网络）下从“高”开始；网络跟不上时，下一首自动降一档，顺畅后再升回来。改动从下一首起生效。")
             .font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
-        Divider()
         Picker("音量均衡", selection: binding(\.loudnessLevel)) {
             Text("关").tag(LoudnessLevel.off); Text("安静（−18 LUFS）").tag(LoudnessLevel.quiet)
             Text("正常（−14 LUFS）").tag(LoudnessLevel.normal); Text("大声（−11 LUFS）").tag(LoudnessLevel.loud)

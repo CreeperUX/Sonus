@@ -23,13 +23,13 @@ enum DesktopKey: Equatable {
 
     /// For the list on the settings page.
     static let list: [(name: String, value: String)] = [
-        ("播放或暂停", "空格"), ("上一首、下一首", "⌘←、⌘→"), ("音量", "⌘↑、⌘↓"), ("喜欢当前歌曲", "⌥⇧B"), ("搜索", "⌘K"),
-        ("后退、前进", "⌘[、⌘]"), ("首页", "⌘1"), ("重新读取音乐库", "⌘R"), ("设置", "⌘,"),
+        ("播放或暂停", "空格"), ("上一首、下一首", "⌘←、⌘→"), ("音量", "⌘↑、⌘↓"), ("喜欢当前歌曲", "⌥⇧B"), ("搜索", "⌘K、⌘F"), ("新建歌单", "⌘N"),
+        ("后退、前进", "⌘[、⌘]"), ("首页", "⌘1"), ("重新读取音乐库", "⌘R"), ("显示或隐藏音乐库", "⌃⌘S"), ("显示或隐藏右侧面板", "⌃⌘I"), ("设置", "⌘,"),
         ("播放选中的歌曲", "回车"), ("在歌单和播放队列里移动歌曲", "⌥↑、⌥↓"), ("进度条上前后 5 秒", "←、→")
     ]
 }
 
-/// Hears the keys before the views do: a shortcut of a menu or a button would take ⌘← from the text that is typed.
+/// Hears the keys before the views and the menu bar do, which would take ⌘← from the text that is typed.
 @MainActor final class DesktopKeys: ObservableObject {
     private var monitor: Any?
     /// The focus was moved with Tab, not with a click.
@@ -49,13 +49,22 @@ enum DesktopKey: Equatable {
     }
     func stop() { if let monitor { NSEvent.removeMonitor(monitor) }; monitor = nil }
 
-    /// True: it was the player's.
+    /// True: it is dealt with.
     private func take(_ event: NSEvent, _ store: MusicStore, _ actions: DesktopActions) -> Bool {
         guard event.type == .keyDown else { byKeyboard = false; return false }
         if event.keyCode == 48 { byKeyboard = true; return false }
-        guard let window = event.window, window.sheetParent == nil, window.attachedSheet == nil, NSApp.modalWindow == nil,
-              let key = DesktopKey.action(code: event.keyCode, characters: event.charactersIgnoringModifiers ?? "", modifiers: event.modifierFlags,
-                                          typing: window.firstResponder is NSText, onControl: byKeyboard && NSApp.isFullKeyboardAccessEnabled) else { return false }
+        guard let window = event.window else { return false }
+        func meant(typing: Bool, onControl: Bool) -> DesktopKey? {
+            DesktopKey.action(code: event.keyCode, characters: event.charactersIgnoringModifiers ?? "", modifiers: event.modifierFlags, typing: typing, onControl: onControl)
+        }
+        let typing = window.firstResponder is NSText
+        let asked = window.sheetParent != nil || window.attachedSheet != nil || NSApp.modalWindow != nil
+        guard !asked, SonusDelegate.isPlayer(window), let key = meant(typing: typing, onControl: byKeyboard && NSApp.isFullKeyboardAccessEnabled) else {
+            // The menu bar has the same keys, except Space, and would take them from what is typed, or while something is asked.
+            guard typing || asked, let menus = meant(typing: false, onControl: false), menus != .toggle else { return false }
+            if typing { window.firstResponder?.keyDown(with: event) }
+            return true
+        }
         switch key {
         case .louder: store.changeVolume(by: 1)
         case .quieter: store.changeVolume(by: -1)

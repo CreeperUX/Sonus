@@ -5,7 +5,8 @@ import SwiftUI
 import AppKit
 import SonusCore
 
-/// 仅导出本进程的原生视图，不截屏、不需要屏幕录制权限。构建正式包时整个入口均不编译。
+/// 导出本进程的原生视图，不截屏、不需要屏幕录制权限。工具栏和玻璃是系统在窗口上画的，视图里没有：能截屏的地方（CI）由脚本照窗口的编号拍
+/// （`SONUS_CAPTURE_WINDOW`）。构建正式包时整个入口均不编译。
 @MainActor enum VisualCheck {
     static let enabled = CommandLine.arguments.contains("--visual-check")
     static var port: UInt16 { UInt16(ProcessInfo.processInfo.environment["SONUS_DEMO_PORT"] ?? "") ?? 4533 }
@@ -32,7 +33,7 @@ import SonusCore
     static func capture(store: MusicStore) async throws {
         let env = ProcessInfo.processInfo.environment
         guard let path = env["SONUS_CAPTURE_PNG"], path.hasSuffix(".png") else { throw Failure.invalidOutput }
-        guard let window = NSApplication.shared.windows.first(where: { $0.title == "Sonus" }), let view = window.contentView else { throw Failure.noWindow }
+        guard let window = SonusDelegate.player, let view = window.contentView else { throw Failure.noWindow }
         let w = min(2200, max(640, Int(env["SONUS_CAPTURE_WIDTH"] ?? "") ?? 1440))
         let h = min(1400, max(500, Int(env["SONUS_CAPTURE_HEIGHT"] ?? "") ?? 860))
         window.setContentSize(NSSize(width: w, height: h)); window.orderFront(nil)
@@ -50,8 +51,19 @@ import SonusCore
         if handoff { try await wait { store.connected && store.playing && store.activeDeviceName != nil } }
         // 留出网络封面载入和 SwiftUI 两轮布局的时间。
         try await Task.sleep(for: .seconds(2))
-        guard let png = picture(of: view) else { throw Failure.noBitmap }
-        try png.write(to: URL(fileURLWithPath: path), options: .withoutOverwriting)
+        // 设置是另一个窗口。
+        let settings = argument("--sonus-page") == "settings" ? NSApp.windows.first { $0.isVisible && $0.canBecomeKey && $0 !== window && $0.contentView != nil } : nil
+        if let number = env["SONUS_CAPTURE_WINDOW"] {
+            NSApp.activate(ignoringOtherApps: true); (settings ?? window).makeKeyAndOrderFront(nil)
+            try await Task.sleep(for: .seconds(1))
+            try "\((settings ?? window).windowNumber)".write(toFile: number, atomically: true, encoding: .utf8)
+            // 脚本拍好就拿走这个文件。
+            for _ in 0..<100 where FileManager.default.fileExists(atPath: number) { try await Task.sleep(for: .milliseconds(100)) }
+        }
+        if !FileManager.default.fileExists(atPath: path) {
+            guard let png = picture(of: settings?.contentView ?? view) else { throw Failure.noBitmap }
+            try png.write(to: URL(fileURLWithPath: path), options: .withoutOverwriting)
+        }
         if handoff {
             let track = store.current?.id
             store.seek(16); try await wait { store.position >= 15 && store.position < 22 }
@@ -78,7 +90,7 @@ extension VisualCheck {
     private static func part(_ steps: () async throws -> Void) async throws {
         do { try await steps() } catch is Missing { write("        (what comes after it is left out)") }
     }
-    private static var window: NSWindow? { NSApp.windows.first { $0.title == "Sonus" && $0.isVisible } }
+    private static var window: NSWindow? { SonusDelegate.player.flatMap { $0.isVisible ? $0 : nil } }
 
     private static func file(_ ending: String = "") -> URL? {
         ProcessInfo.processInfo.environment["SONUS_CHECK_RESULT"].map { URL(fileURLWithPath: $0 + ending) }
@@ -154,7 +166,7 @@ extension VisualCheck {
             guard await expect("a window", { self.window != nil }) else { throw Stopped() }
             window?.setContentSize(NSSize(width: 1440, height: 900))
             // (The library is read; its page is drawn after that, and only then it hears anything.)
-            guard await expect("its page", { shown("search") != nil }) else { throw Stopped() }
+            guard await expect("its page", { shown("page") != nil }) else { throw Stopped() }
             try await takeKeys()
             // It is a setting of the whole computer, and an argument does not change it.
             write("        the system's keyboard navigation is \(NSApp.isFullKeyboardAccessEnabled ? "on" : "off")")
@@ -162,7 +174,7 @@ extension VisualCheck {
                 guard NSApp.isFullKeyboardAccessEnabled else { write("BLOCKED switch the keyboard navigation on for this (System Settings, Keyboard)"); throw Stopped() }
                 try await navigation(store)
             } else {
-                try await part { try await search(store) }; try await part { try await playlist(store) }; try await part { try await queue(store) }
+                await sides(store); try await part { try await search(store) }; try await part { try await playlist(store) }; try await part { try await queue(store) }
                 await closing(store); await dock(store)
             }
         } catch {}
@@ -188,11 +200,32 @@ extension VisualCheck {
         }
     }
 
+    /// The menu bar has Sonus's own menus, and the page has the room the two sides leave it.
+    private static func sides(_ store: MusicStore) async {
+        let titles = NSApp.mainMenu?.items.map(\.title) ?? []
+        await expect("the menus \(titles.joined(separator: " "))", { ["播放控制", "歌曲", "前往"].allSatisfy(titles.contains) })
+        func page() -> CGFloat { shown("page")?.bounds.width ?? 0 }
+        await expect("the library and the panel stand beside the page", { page() > 700 && page() < 900 })
+        window?.setContentSize(NSSize(width: 1000, height: 900))
+        await expect("in 1000 the panel gives way", { page() > 600 && page() < 760 })
+        window?.setContentSize(NSSize(width: 700, height: 900))
+        await expect("in 700 the library too", { page() > 680 })
+        window?.setContentSize(NSSize(width: 1440, height: 900))
+        await expect("and both come back", { page() > 700 && page() < 900 })
+    }
+
     /// From the search field to a row: Return plays it, and Space pauses instead of typing.
     private static func search(_ store: MusicStore) async throws {
         try await press(40, "k", .command)
         guard await expect("⌘K goes into the search field", { DesktopKeys.typing }) else { return }
-        (window?.firstResponder as? NSTextView)?.insertText("月", replacementRange: NSRange(location: NSNotFound, length: 0))
+        func field() -> NSTextView? { window?.firstResponder as? NSTextView }
+        func write(_ text: String) { field()?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)) }
+        write("月"); await expect("what is typed is there", { field()?.string == "月" })
+        // The menu bar has ⌘← too.
+        try await press(123, "\u{F702}", [.command, .numericPad, .function]); write("夜")
+        await expect("⌘← goes to the beginning of what is typed", { field()?.string == "夜月" })
+        try await press(124, "\u{F703}", [.command, .numericPad, .function])
+        try await press(51, "\u{7F}"); await expect("and ⌘→ to its end", { field()?.string == "夜" })
         try await click("track-0")
         await expect("a click on a row takes the focus from the search field", { !DesktopKeys.typing })
         try await enter(); await expect("Return plays the row", { store.playing })

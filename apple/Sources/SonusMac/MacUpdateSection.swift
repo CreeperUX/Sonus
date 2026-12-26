@@ -7,8 +7,8 @@ import SwiftUI
     @AppStorage(MacUpdater.automaticKey) private var automatic = true
 
     var body: some View {
+        Toggle("启动时自动检查更新", isOn: $automatic).toggleStyle(.switch)
         VStack(alignment: .leading, spacing: 12) {
-            Toggle("启动时自动检查更新", isOn: $automatic).toggleStyle(.switch)
             if let release = updater.release {
                 Text("Sonus for Mac \(release.version.description)").font(.headline)
                 Text(verbatim: release.notes.isEmpty ? "此版本未提供更新说明。" : release.notes)

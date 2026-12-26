@@ -1,0 +1,29 @@
+# Only on this branch, while its look is being worked on: the pictures without the tests, in a third of the time.
+name: Mac look
+on:
+  push:
+    branches: [claude/mac-apple-look]
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - uses: actions/cache@v4
+        with:
+          path: apple/.build
+          key: mac-look-${{ github.sha }}
+          restore-keys: mac-look-
+      - run: sh apple/build-app.sh debug
+      - run: system_profiler SPDisplaysDataType | grep -iE "resolution|looks" || true
+      - if: ${{ !cancelled() }}
+        run: sh apple/tools/capture-pages.sh "$RUNNER_TEMP/pages"
+      - if: ${{ !cancelled() }}
+        run: sh apple/tools/check-window.sh "$RUNNER_TEMP/pages"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with: { name: mac-look, path: '${{ runner.temp }}/pages', retention-days: 3 }

@@ -94,12 +94,12 @@ actor DesktopShellWorker {
     }
 }
 
+/// The library at the side, as the system draws such a list: what is chosen is the page that is open, the arrow keys go from
+/// one to the next.
 struct DesktopShellLibrary: View {
     let store: MusicStore
     let catalog: DesktopShellCatalog
     let route: DesktopRoute
-    let rail: Bool
-    let toggleRail: () -> Void
     @EnvironmentObject private var extras: LibraryExtras
     @EnvironmentObject private var actions: DesktopActions
     @Environment(\.openURL) private var openURL
@@ -117,15 +117,15 @@ struct DesktopShellLibrary: View {
                                       sort: sort, likedCount: extras.liked.count)
         let filter = ShellLibraryFilter(revision: revision, kind: kind, query: query)
         VStack(alignment: .leading, spacing: 0) {
-            header
-            if !rail { tools }
-            ScrollView {
-                LazyVStack(spacing: 2) {
-                    ForEach(visible) { item in row(item) }
-                    if ready && visible.isEmpty && !rail { Text("没有匹配的项目").foregroundStyle(Brand.muted).padding() }
-                }
-                .padding(.horizontal, 8).padding(.bottom, 8)
-            }.accessibilityLabel("音乐库项目")
+            tools
+            List(selection: Binding<DesktopRoute?>(get: { route }, set: { if let next = $0 { actions.navigate(next) } })) {
+                ForEach(visible) { entry in ShellLibraryRow(store: store, entry: entry).tag(entry.id) }
+                if ready && visible.isEmpty { Text("没有匹配的项目").foregroundStyle(.secondary).selectionDisabled() }
+            }
+            .listStyle(.sidebar).accessibilityLabel("音乐库项目")
+            .contextMenu(forSelectionType: DesktopRoute.self) { chosen in
+                if let entry = visible.first(where: { chosen.contains($0.id) }) { DesktopItemMenu(item: entry.item) }
+            }
         }
         .task(id: order) {
             let items = await DesktopShellWorker.shared.ordered(catalog, by: order)
@@ -141,106 +141,66 @@ struct DesktopShellLibrary: View {
         }
     }
 
-    private var header: some View {
-        HStack {
-            Button(action: toggleRail) {
-                HStack(spacing: 10) {
-                    Image(systemName: "books.vertical").font(.system(size: 19, weight: .medium))
-                    if !rail { Text("音乐库").font(.system(size: 15, weight: .semibold)) }
-                }
-                .frame(minHeight: 34)
-            }
-            .accessibilityLabel(rail ? "展开音乐库" : "折叠音乐库").help(rail ? "展开音乐库" : "折叠音乐库")
-            if !rail {
-                Spacer()
+    private var tools: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 2) {
+                Text("音乐库").font(.headline).accessibilityAddTraits(.isHeader).frame(maxWidth: .infinity, alignment: .leading)
                 Menu {
                     Button("新建歌单") { actions.createPlaylist() }
                     if let page = actions.rulesPage(nil) { Button("在网页中新建智能歌单") { openURL(page) } }
                 } label: { Image(systemName: "plus").frame(width: Size.minTarget, height: Size.minTarget) } primaryAction: { actions.createPlaylist() }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Brand.muted).accessibilityLabel("新建歌单").help("新建歌单")
+                .fixedSize().accessibilityLabel("新建歌单").help("新建歌单（⌘N）")
+                Menu {
+                    Picker("排序", selection: $sort) {
+                        ForEach(ShellLibrarySort.allCases, id: \.self) { Text(verbatim: $0.rawValue).tag($0) }
+                    }.pickerStyle(.inline)
+                } label: { Image(systemName: "arrow.up.arrow.down").frame(width: Size.minTarget, height: Size.minTarget) }
+                .fixedSize().accessibilityLabel("排序，\(sort.rawValue)").help("排序：\(sort.rawValue)")
                 Menu {
                     Button("全部歌曲") { actions.navigate(.songs) }
                     Button("全部专辑") { actions.navigate(.albums) }
                     Button("全部艺人") { actions.navigate(.artists) }
                     Button("全部歌单") { actions.navigate(.playlists) }
-                } label: { Image(systemName: "ellipsis.circle").font(.system(size: 17)).frame(width: Size.minTarget, height: Size.minTarget) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Brand.muted)
-                .accessibilityLabel("浏览音乐库").help("浏览音乐库")
+                } label: { Image(systemName: "ellipsis").frame(width: Size.minTarget, height: Size.minTarget) }
+                .fixedSize().accessibilityLabel("浏览音乐库").help("浏览音乐库")
             }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize(horizontal: false, vertical: true).tint(.secondary)
+            Picker("筛选", selection: $chosen) {
+                Text("全部").tag("")
+                ForEach(ShellLibraryKind.allCases, id: \.self) { Text(verbatim: $0.rawValue).tag($0.rawValue) }
+            }
+            .pickerStyle(.segmented).labelsHidden()
+            TextField("在音乐库中搜索", text: $query, prompt: Text("在音乐库中搜索")).textFieldStyle(.roundedBorder).labelsHidden()
         }
-        .buttonStyle(.plain).foregroundStyle(Brand.muted)
-        .frame(maxWidth: .infinity, alignment: rail ? .center : .leading)
-        .padding(.horizontal, rail ? 8 : 16).padding(.top, 10).padding(.bottom, 6)
+        .padding(.horizontal, 14).padding(.top, 4).padding(.bottom, 8)
     }
-
-    private var tools: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                ForEach(ShellLibraryKind.allCases, id: \.self) { item in
-                    Button { chosen = kind == item ? "" : item.rawValue } label: {
-                        Text(verbatim: item.rawValue).font(.system(size: FontSize.figures, weight: .medium))
-                            .padding(.horizontal, 12).frame(height: Size.minTarget)
-                            .foregroundStyle(kind == item ? Brand.onPlayButton : Brand.text)
-                            .background(kind == item ? Brand.playButton : Brand.raised, in: Capsule())
-                    }
-                    .accessibilityAddTraits(kind == item ? .isSelected : [])
-                    .help(kind == item ? "清除筛选" : "只显示\(item.rawValue)")
-                }
-            }
-            HStack(spacing: 7) {
-                Image(systemName: "magnifyingglass")
-                TextField("在音乐库中搜索", text: $query).textFieldStyle(.plain).accessibilityLabel("在音乐库中搜索")
-                if !query.isEmpty {
-                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill").frame(width: Size.minTarget, height: Size.minTarget).contentShape(Rectangle()) }.accessibilityLabel("清除曲库筛选词")
-                }
-                Menu {
-                    Picker("排序", selection: $sort) {
-                        ForEach(ShellLibrarySort.allCases, id: \.self) { Text(verbatim: $0.rawValue).tag($0) }
-                    }
-                } label: { Label(sort.rawValue, systemImage: "arrow.up.arrow.down") }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Brand.muted).accessibilityLabel("排序，\(sort.rawValue)")
-            }
-            .font(.system(size: FontSize.figures)).foregroundStyle(Brand.muted).frame(height: 30)
-        }
-        .buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 6)
-    }
-
-    private func row(_ entry: ShellLibraryItem) -> some View { ShellLibraryRow(store: store, entry: entry, rail: rail, current: route == entry.id) }
 }
 
 private struct ShellLibraryRow: View {
     let store: MusicStore
     let entry: ShellLibraryItem
-    let rail, current: Bool
-    @EnvironmentObject private var actions: DesktopActions
     @EnvironmentObject private var now: DesktopNowPlaying
-    @ViewState private var hovered = false
+    /// The row is the chosen one, in the system's strong colour.
+    @Environment(\.backgroundProminence) private var prominence
 
     var body: some View {
-        let item = entry.item, sounds = item.context.isSame(as: now.context)
-        Button { actions.navigate(item.route) } label: {
-            HStack(spacing: 12) {
-                DesktopArtwork(store: store, item: item).frame(width: 48, height: 48)
-                if !rail {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(verbatim: item.title).font(.system(size: FontSize.songTitle, weight: .medium)).foregroundStyle(sounds ? Brand.accentText : Brand.text)
-                        HStack(spacing: 4) {
-                            if entry.pinned { Image(systemName: "pin.fill").foregroundStyle(Brand.accentText) }
-                            Text(verbatim: entry.subtitle)
-                        }
-                        .font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted)
-                    }.lineLimit(1)
-                    Spacer(minLength: 0)
-                    if sounds { PlayingMark(playing: now.playing) }
+        let item = entry.item, sounds = item.context.isSame(as: now.context), marked = prominence != .increased
+        HStack(spacing: 12) {
+            DesktopArtwork(store: store, item: item).frame(width: 48, height: 48)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: item.title).font(.system(size: FontSize.songTitle, weight: .medium))
+                    .foregroundStyle(sounds && marked ? AnyShapeStyle(Brand.accentText) : AnyShapeStyle(.primary))
+                HStack(spacing: 4) {
+                    if entry.pinned { Image(systemName: "pin.fill").foregroundStyle(marked ? AnyShapeStyle(Brand.accentText) : AnyShapeStyle(.secondary)) }
+                    Text(verbatim: entry.subtitle)
                 }
-            }
-            .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: Size.libraryRow)
-            .background(current ? Brand.raised : hovered ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: Corner.row))
-            .contentShape(Rectangle())
+                .font(.system(size: FontSize.secondary)).foregroundStyle(.secondary)
+            }.lineLimit(1)
+            Spacer(minLength: 0)
+            if sounds { PlayingMark(playing: now.playing) }
         }
-        .buttonStyle(.plain).onHover { hovered = $0 }.accessibilityLabel(Text(verbatim: "\(item.title)，\(entry.subtitle)"))
-        .accessibilityAddTraits(current ? .isSelected : []).help(item.title)
-        .contextMenu { DesktopItemMenu(item: item) }
+        .frame(height: Size.libraryRow - 8)
+        .accessibilityElement(children: .ignore).accessibilityLabel(Text(verbatim: "\(item.title)，\(entry.subtitle)")).help(item.title)
     }
 }
 #endif

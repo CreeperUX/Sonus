@@ -9,6 +9,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 @MainActor
 struct SonusMacApp: App {
     @StateObject private var store: MusicStore
+    @StateObject private var menus: MenuState
     @AppStorage("SonusTheme") private var theme = "system"
     @StateObject private var outputs = MacOutputDevices()
 
@@ -16,17 +17,22 @@ struct SonusMacApp: App {
     @ViewState private var restoring = true
 
     init() {
+        let store: MusicStore
         #if DEBUG
-        if VisualCheck.enabled { _store = StateObject(wrappedValue: MusicStore.visualDemo()); return }
+        store = VisualCheck.enabled ? .visualDemo() : MusicStore()
+        #else
+        store = MusicStore()
         #endif
-        _store = StateObject(wrappedValue: MusicStore())
+        _store = StateObject(wrappedValue: store)
+        _menus = StateObject(wrappedValue: MenuState(store))
     }
+    private var scheme: ColorScheme? { theme == "system" ? nil : theme == "light" ? .light : .dark }
 
     var body: some Scene {
-        Window("Sonus", id: SonusDelegate.window) {
+        Window(SonusDelegate.title, id: SonusDelegate.window) {
             SessionView(store: store, restoring: $restoring, delegate: delegate)
                 .frame(minWidth: 640, minHeight: 500)
-                .preferredColorScheme(theme == "system" ? nil : theme == "light" ? .light : .dark)
+                .preferredColorScheme(scheme)
                 .environmentObject(outputs)
                 .onAppear {
                     delegate.attach(store)
@@ -45,12 +51,18 @@ struct SonusMacApp: App {
         }
         .defaultSize(width: 1160, height: 760)
         .windowResizability(.contentMinSize)
+        .commands { SonusCommands(store: store, state: menus) }
+        Settings { DesktopSettings(store: store).preferredColorScheme(scheme).environmentObject(outputs) }
+            .windowResizability(.contentSize)
     }
 }
 
 @MainActor
 final class SonusDelegate: NSObject, NSApplicationDelegate {
-    static let window = "player"
+    static let window = "player", title = "Sonus"
+    /// The window with the pages, not the one of the settings.
+    static var player: NSWindow? { NSApp.windows.first(where: isPlayer) }
+    static func isPlayer(_ window: NSWindow) -> Bool { window.title == title && window.canBecomeMain }
     /// Opens the window again, or brings it to the front.
     var open: () -> Void = {}
     private var started: Task<Void, Never>?

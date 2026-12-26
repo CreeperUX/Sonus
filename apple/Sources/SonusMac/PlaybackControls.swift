@@ -6,20 +6,23 @@ import SonusCore
 struct IconControl: View {
     let label: String
     let symbol: String
+    var size: CGFloat = 15
+    /// In the colour of the text also when it is off.
+    var strong = false
     var selected = false
     /// For a switch: whether it is on is read out (rule A1).
     var value: String?
     let action: () -> Void
     @ViewState private var hovered = false
     @Environment(\.isEnabled) private var enabled
-    init(_ label: String, _ symbol: String, selected: Bool = false, value: String? = nil, action: @escaping () -> Void) {
-        self.label = label; self.symbol = symbol; self.selected = selected; self.value = value; self.action = action
+    init(_ label: String, _ symbol: String, size: CGFloat = 15, strong: Bool = false, selected: Bool = false, value: String? = nil, action: @escaping () -> Void) {
+        self.label = label; self.symbol = symbol; self.size = size; self.strong = strong; self.selected = selected; self.value = value; self.action = action
     }
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 15, weight: .medium)).frame(width: Size.minTarget, height: Size.minTarget)
-                .foregroundStyle(selected ? Brand.accentText : hovered && enabled ? Brand.text : Brand.muted).contentShape(Rectangle())
-        }.buttonStyle(.plain).onHover { hovered = $0 }.opacity(enabled ? 1 : 0.4)
+            Image(systemName: symbol).font(.system(size: size, weight: .medium)).frame(width: Size.minTarget, height: Size.minTarget)
+                .foregroundStyle(selected ? Brand.accentText : strong || hovered && enabled ? Brand.text : Brand.muted).contentShape(Rectangle())
+        }.buttonStyle(.borderless).onHover { hovered = $0 }.opacity(enabled ? 1 : 0.4)
             .accessibilityLabel(label).accessibilityValue(value ?? "").help(label)
     }
 }
