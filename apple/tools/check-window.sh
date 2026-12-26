@@ -26,6 +26,8 @@ try() {
     while [ "$left" -gt 0 ] && [ ! -e "$result.done" ]; do
         # 窗口关上了，或者在程序坞里：像点程序坞的图标那样再打开一次。
         if [ -e "$result.away" ]; then rm -f "$result.away"; sleep 1; open "$app"; fi
+        # 有一项不对：在 CI 里留下当时的屏幕。
+        if [ -e "$result.picture" ]; then rm -f "$result.picture"; [ -z "${CI:-}" ] || screencapture -x "$out/$1-$left.png" || true; fi
         # 已经开始写结果，应用却不在了。
         if [ -s "$result" ] && ! pgrep -f -- "--visual-check --check $1" > /dev/null; then sleep 1; break; fi
         sleep 0.5; left=$((left - 1))
@@ -41,7 +43,7 @@ try() {
     fi
     pkill -f -- "--visual-check --check" 2>/dev/null || true
     stop_demo
-    rm -f "$result.away" "$result.done"
+    rm -f "$result.away" "$result.done" "$result.picture"
     [ -s "$result.err" ] || rm -f "$result.err"
     port=$((port + 1))
 }

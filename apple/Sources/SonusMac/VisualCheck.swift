@@ -116,6 +116,7 @@ extension VisualCheck {
         }
         let there = places.allObjects.filter { $0.window != nil }
         write("FAILED  \(what)")
+        mark(".picture"); try? await Task.sleep(for: .seconds(1)) // (the script takes one, where it may)
         write("        there: \(there.map(\.name).sorted().joined(separator: " ")); focus: \(there.filter(\.focused).map(\.name)), \(window?.firstResponder.map { "\(type(of: $0))" } ?? "none")")
         return false
     }
@@ -202,6 +203,13 @@ extension VisualCheck {
         }
     }
 
+    private static func frames(_ when: String) { // TEMPORARY
+        func splits(_ view: NSView) -> [NSSplitView] { (view as? NSSplitView).map { [$0] } ?? view.subviews.flatMap(splits) }
+        let all = (window?.contentView?.superview).map(splits) ?? []
+        write("        \(when): pages \(places.allObjects.filter { $0.name == "page" && $0.window != nil }.map { "\(Int($0.convert($0.bounds, to: nil).minX))+\(Int($0.bounds.width))" }), "
+            + all.map { "split \(Int($0.bounds.width)): " + $0.arrangedSubviews.map { "\(Int($0.frame.minX))+\(Int($0.frame.width))\($0.isHidden ? "h" : "")" }.joined(separator: " ") }.joined(separator: "; ")
+            + ", window \(Int(window?.frame.width ?? 0))")
+    }
     /// The menu bar has Sonus's own menus, and the page has the room the two sides leave it.
     private static func sides(_ store: MusicStore) async {
         let titles = NSApp.mainMenu?.items.map(\.title) ?? []
@@ -211,9 +219,10 @@ extension VisualCheck {
         window?.setContentSize(NSSize(width: 1000, height: 900))
         await expect("in 1000 the panel gives way", { page() > 600 && page() < 760 })
         window?.setContentSize(NSSize(width: 700, height: 900))
-        await expect("in 700 the library too", { page() > 640 })
+        frames("at once"); await expect("in 700 the library too", { page() > 640 })
+        try? await Task.sleep(for: .seconds(1)); frames("a second later")
         NotificationCenter.default.post(name: visit, object: "panel")
-        if await !expect("the panel can be opened there", { page() > 330 && page() < 460 }) { write("        the page is \(page()) wide, the window \(window?.contentView?.bounds.width ?? 0)") }
+        frames("panel at 700"); await expect("the panel can be opened there", { page() > 330 && page() < 460 }); frames("later")
         window?.setContentSize(NSSize(width: 1440, height: 900))
         await expect("and both come back", { page() > 700 && page() < 900 })
         // (At once: here the split view closes a side by itself.)
