@@ -5,6 +5,7 @@ import SonusCore
 
 /// What the menus say. The store changes twice a second with the position, and a menu that is open must not be made anew each
 /// time.
+/// (Of the window it is told here: what SwiftUI has for this, a focused scene object, is not there before the first click.)
 @MainActor final class MenuState: ObservableObject {
     struct Shown: Equatable {
         var signedIn = false, playing = false, waiting = false, canPlay = false, canGoOn = false
@@ -13,13 +14,32 @@ import SonusCore
         var stopAfterCurrent = false, muted = false
     }
     @Published private(set) var shown = Shown()
-    private var changes: AnyCancellable?
+    /// The window's own, while it is in front and asks nothing.
+    struct Pages { let shell: DesktopShell, actions: DesktopActions, extras: LibraryExtras }
+    private(set) var pages: Pages?
+    private var opened: Pages?
+    private var changes: AnyCancellable?, windows: AnyCancellable?, page: AnyCancellable?
 
     init(_ store: MusicStore) {
         changes = store.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self, weak store] in
             if let self, let store { self.read(store) }
         }
         read(store)
+        windows = Publishers.MergeMany([NSWindow.didBecomeMainNotification, NSWindow.didResignMainNotification,
+                                        NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification].map { NotificationCenter.default.publisher(for: $0) })
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.look() }
+    }
+    func open(_ pages: Pages) { opened = pages; look() }
+    func close(_ shell: DesktopShell) {
+        if opened?.shell === shell { opened = nil; look() }
+    }
+    private func look() {
+        let front = NSApp.mainWindow.map { SonusDelegate.isPlayer($0) && $0.attachedSheet == nil } == true ? opened : nil
+        guard front?.shell !== pages?.shell else { return }
+        pages = front
+        page = front.map { Publishers.Merge3($0.shell.objectWillChange, $0.actions.objectWillChange, $0.extras.objectWillChange) }?
+            .receive(on: DispatchQueue.main).sink { [weak self] in self?.objectWillChange.send() }
+        objectWillChange.send()
     }
     private func read(_ store: MusicStore) {
         let next = Shown(signedIn: store.signedIn, playing: store.playing, waiting: store.trouble != nil,
@@ -35,9 +55,9 @@ import SonusCore
 struct SonusCommands: Commands {
     let store: MusicStore
     @ObservedObject var state: MenuState
-    @FocusedObject private var shell: DesktopShell?
-    @FocusedObject private var actions: DesktopActions?
-    @FocusedObject private var extras: LibraryExtras?
+    private var shell: DesktopShell? { state.pages?.shell }
+    private var actions: DesktopActions? { state.pages?.actions }
+    private var extras: LibraryExtras? { state.pages?.extras }
 
     var body: some Commands {
         CommandGroup(after: .appInfo) { CheckForUpdates() }

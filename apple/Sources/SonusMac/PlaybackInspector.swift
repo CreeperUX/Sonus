@@ -48,7 +48,7 @@ struct PlaybackInspector: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Picker("右侧面板", selection: $page) { ForEach(InspectorPage.allCases, id: \.self) { Text(verbatim: $0.rawValue).tag($0) } }
-                .pickerStyle(.segmented).labelsHidden()
+                .pickerStyle(.segmented).labelsHidden().tint(Brand.accent)
             ScrollViewReader { reader in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -146,8 +146,9 @@ private struct PlaybackQueue: View {
     @ViewState private var drag: (ticket: UUID, snapshot: [PlaybackQueueEntry], key: String)?
     @ViewState private var hovered: String?
     @ViewState private var moving = false
-    /// Where the focus goes by the keys.
-    @ViewState private var going: String?
+    /// Where the focus goes by the keys. The row takes it when it is there: it may be new, or out of sight until now.
+    private struct Goal: Equatable { let id = UUID(); let key: String }
+    @ViewState private var going: Goal?
     @FocusState private var focused: String?
 
     var body: some View {
@@ -203,6 +204,14 @@ private struct PlaybackQueue: View {
             // (No button: see DesktopTracks.)
             TrackLabel(store: store, song: song, side: 36).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 .focusable(interactions: .edit).focused($focused, equals: entry.id).focusEffectDisabled()
+                .onChange(of: going, initial: true) { _, goal in
+                    guard goal?.key == entry.id else { return }
+                    Task {
+                        guard going == goal else { return }
+                        going = nil; reveal(entry.id)
+                        if !DesktopKeys.typing { focused = entry.id }
+                    }
+                }
                 .simultaneousGesture(TapGesture(count: 2).onEnded { play() })
                 .onKeyPress(.return) { play(); return .handled }
                 .onKeyPress(.space, phases: [.down, .repeat]) { press in if press.phase == .down { store.toggle() }; return .handled }
@@ -237,14 +246,15 @@ private struct PlaybackQueue: View {
         }
     }
     private func go(to key: String) {
-        going = key; focused = key; reveal(key)
+        let goal = Goal(key: key)
+        going = goal; reveal(key)
         Task {
-            // (The row may be new, or out of sight until now, and a busy computer takes its time to draw it.)
-            for _ in 0..<10 {
+            for _ in 0..<20 {
                 try? await Task.sleep(for: .milliseconds(50))
-                guard going == key, focused == nil, !DesktopKeys.typing else { return }
-                reveal(key); focused = key
+                guard going == goal else { return }
+                reveal(key)
             }
+            going = nil // (it is not in the queue any more)
         }
     }
     private func accept(_ ticket: QueueDragTicket, before anchor: String?, manual: Bool) -> Bool {

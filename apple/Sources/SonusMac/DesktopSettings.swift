@@ -19,7 +19,7 @@ struct DesktopSettings: View {
             }
             section("音质与音量") { PlaybackQualitySettings(store: store) }
             section("外观") {
-                Picker("主题", selection: $theme) { Text("跟随系统").tag("system"); Text("深色").tag("dark"); Text("浅色").tag("light") }.pickerStyle(.segmented)
+                Picker("主题", selection: $theme) { Text("跟随系统").tag("system"); Text("深色").tag("dark"); Text("浅色").tag("light") }.pickerStyle(.segmented).tint(Brand.accent)
             }
             section("输出设备") {
                 Picker("这台 Mac 的输出设备", selection: Binding(get: { outputs.selection }, set: outputs.choose)) {

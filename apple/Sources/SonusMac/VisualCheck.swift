@@ -104,7 +104,6 @@ extension VisualCheck {
         _ = try? out.seekToEnd(); try? out.write(contentsOf: Data((line + "\n").utf8))
     }
 
-    private static var failures = 0
     @discardableResult private static func expect(_ what: String, _ condition: () async -> Bool) async -> Bool {
         let began = ContinuousClock.now, deadline = began.advanced(by: .seconds(8))
         while ContinuousClock.now < deadline {
@@ -116,8 +115,6 @@ extension VisualCheck {
         }
         let there = places.allObjects.filter { $0.window != nil }
         write("FAILED  \(what)")
-        failures += 1
-        if let file = file("-\(failures).png"), let view = window?.contentView { try? picture(of: view)?.write(to: file) }
         write("        there: \(there.map(\.name).sorted().joined(separator: " ")); focus: \(there.filter(\.focused).map(\.name)), \(window?.firstResponder.map { "\(type(of: $0))" } ?? "none")")
         return false
     }

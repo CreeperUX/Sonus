@@ -37,6 +37,7 @@ extension DesktopRoute {
 /// (section 11), Liquid Glass where there is such a thing; what is in it is Sonus's.
 struct DesktopPlayer: View {
     let store: MusicStore
+    let menus: MenuState
     @StateObject private var shell = DesktopShell()
     @StateObject private var covers = CoverCache()
     @StateObject private var extras = LibraryExtras()
@@ -73,13 +74,13 @@ struct DesktopPlayer: View {
         .tint(Brand.accentText)
         .modifier(DesktopDialogs(actions: actions, route: shell.route))
         .environmentObject(covers).environmentObject(extras).environmentObject(now).environmentObject(actions)
-        .focusedSceneObject(shell).focusedSceneObject(actions).focusedSceneObject(extras)
         .onAppear {
             now.watch(store)
             actions.attach(store, extras) { [shell] in shell.navigate($0) }
             keys.start(store, actions)
+            menus.open(MenuState.Pages(shell: shell, actions: actions, extras: extras))
         }
-        .onDisappear { keys.stop() }
+        .onDisappear { keys.stop(); menus.close(shell) }
         .onChange(of: scenePhase) { old, new in
             if old == .active { lastActive = Date() }
             // Back in front after a minute (rule L1): what changed elsewhere, without reading the whole library for it.

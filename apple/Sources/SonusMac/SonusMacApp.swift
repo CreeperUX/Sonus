@@ -9,7 +9,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 @MainActor
 struct SonusMacApp: App {
     @StateObject private var store: MusicStore
-    @StateObject private var menus: MenuState
+    @ViewState private var menus: MenuState // (what it says is for the menus alone)
     @AppStorage("SonusTheme") private var theme = "system"
     @StateObject private var outputs = MacOutputDevices()
 
@@ -24,13 +24,13 @@ struct SonusMacApp: App {
         store = MusicStore()
         #endif
         _store = StateObject(wrappedValue: store)
-        _menus = StateObject(wrappedValue: MenuState(store))
+        _menus = ViewState(wrappedValue: MenuState(store))
     }
     private var scheme: ColorScheme? { theme == "system" ? nil : theme == "light" ? .light : .dark }
 
     var body: some Scene {
         Window(SonusDelegate.title, id: SonusDelegate.window) {
-            SessionView(store: store, restoring: $restoring, delegate: delegate)
+            SessionView(store: store, menus: menus, restoring: $restoring, delegate: delegate)
                 .frame(minWidth: 640, minHeight: 500)
                 .preferredColorScheme(scheme)
                 .environmentObject(outputs)
@@ -116,6 +116,7 @@ final class SonusDelegate: NSObject, NSApplicationDelegate {
 
 private struct SessionView: View {
     @ObservedObject var store: MusicStore
+    let menus: MenuState
     @Binding var restoring: Bool
     let delegate: SonusDelegate
     @Environment(\.openWindow) private var openWindow
@@ -126,7 +127,7 @@ private struct SessionView: View {
                 ProgressView("正在载入音乐库…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if store.signedIn {
-                DesktopPlayer(store: store)
+                DesktopPlayer(store: store, menus: menus)
             } else if let reason = store.unreachable {
                 UnreachableView(store: store, reason: reason)
             } else {

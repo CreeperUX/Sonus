@@ -169,7 +169,7 @@ struct DesktopShellLibrary: View {
                 Text("全部").tag("")
                 ForEach(ShellLibraryKind.allCases, id: \.self) { Text(verbatim: $0.rawValue).tag($0.rawValue) }
             }
-            .pickerStyle(.segmented).labelsHidden()
+            .pickerStyle(.segmented).labelsHidden().tint(Brand.accent)
             TextField("在音乐库中搜索", text: $query, prompt: Text("在音乐库中搜索")).textFieldStyle(.roundedBorder).labelsHidden()
         }
         .padding(.horizontal, 14).padding(.top, 4).padding(.bottom, 8)
