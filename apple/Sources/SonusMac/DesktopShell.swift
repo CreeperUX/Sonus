@@ -115,10 +115,16 @@ struct ShellSides: Equatable {
     private static var width: CGFloat? { SonusDelegate.player?.contentView?.bounds.width }
     func measure() { if let width = Self.width { resize(to: width) } }
     func resize(to width: CGFloat) { change { $0.resize(to: width) } }
-    /// What the split view says of itself. It closes a side when the window has become too narrow for it, perhaps before that is
-    /// told here, and that is no choice of the user's.
-    func said(library on: Bool) { measure(); showLibrary(on) }
-    func said(panel on: Bool) { measure(); showPanel(on) }
+    /// What the split view says of itself: the user's choice, except when the window has just become wider or narrower. Then it
+    /// says of a side that gave way that it is closed, and may say so when there is room for it again.
+    func said(library on: Bool) { hear(on, sides.library) { showLibrary(on) } }
+    func said(panel on: Bool) { hear(on, sides.panel) { showPanel(on) } }
+    private var moved: ContinuousClock.Instant?
+    private func hear(_ on: Bool, _ was: Bool, _ choose: () -> Void) {
+        measure()
+        guard let moved, ContinuousClock.now - moved < .seconds(1) else { return choose() }
+        if on != was { Task { objectWillChange.send() } } // (it is told once more how it should be)
+    }
     func showLibrary(_ on: Bool) { change { $0.showLibrary(on) } }
     func showPanel(_ on: Bool) { change { $0.showPanel(on) } }
     func show(_ page: InspectorPage) { panel = page; showPanel(true) }
@@ -127,6 +133,7 @@ struct ShellSides: Equatable {
         var next = sides
         change(&next)
         guard next != sides else { return }
+        if next.room != sides.room { moved = .now }
         if next.libraryOpen != sides.libraryOpen { kept.set(!next.libraryOpen, forKey: Self.library) }
         if next.panelOpen != sides.panelOpen { kept.set(next.panelOpen, forKey: Self.inspector) }
         sides = next
