@@ -213,7 +213,7 @@ extension VisualCheck {
         window?.setContentSize(NSSize(width: 700, height: 900))
         await expect("in 700 the library too", { page() > 640 })
         NotificationCenter.default.post(name: visit, object: "panel")
-        await expect("the panel can be opened there", { page() > 330 && page() < 460 })
+        if await !expect("the panel can be opened there", { page() > 330 && page() < 460 }) { write("        the page is \(page()) wide, the window \(window?.contentView?.bounds.width ?? 0)") }
         window?.setContentSize(NSSize(width: 1440, height: 900))
         await expect("and both come back", { page() > 700 && page() < 900 })
         // (At once: here the split view closes a side by itself.)
