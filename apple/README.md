@@ -14,7 +14,7 @@ sh apple/build-app.sh release
 open apple/.build/release-app/Sonus.app
 ```
 
-产物针对当前机器的架构，使用本机临时签名，未公证，不是正式分发包。用 Xcode 开发时可以直接打开 `apple/Package.swift`，选择 `SonusMac`，目的地选「我的 Mac」。
+产物针对当前机器的架构，使用本机临时签名，未公证，不是正式分发包。手边没有 Xcode 时，「Apple 客户端」每次运行都把它存在 `mac-app` 里（苹果芯片用，留 14 天）：解压后拖进「应用程序」，第一次打开时到“系统设置 › 隐私与安全性”点“仍要打开”。用 Xcode 开发时可以直接打开 `apple/Package.swift`，选择 `SonusMac`，目的地选「我的 Mac」。
 
 支持用户名/密码（含应用专用密码），也可在支持设备授权的服务器上选择「在浏览器中登录」并核对短码。建议使用 HTTPS；本地演示填完整地址 `http://127.0.0.1:4533`。钥匙串保存 token 与 salt 或服务器签发的设备密钥，不保存密码。安装了 Node 后，可在仓库根目录独立启动演示服务，账号和密码均为 `demo`：
 

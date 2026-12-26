@@ -18,8 +18,30 @@ jobs:
       - name: 运行协议与播放测试
         run: sh apple/test.sh
       - name: 构建 Mac 应用
+        id: app
         if: ${{ !cancelled() }}
         run: sh apple/build-app.sh release
+      # 临时签名，没有公证：给自己的 Mac 试用，不是发布版（apple/README.md）。
+      - name: 打包 Mac 应用
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        run: ditto -c -k --keepParent apple/.build/release-app/Sonus.app "$RUNNER_TEMP/Sonus-mac.zip"
+      # 别处试的都是 debug 版：打包好的这一个也要能解开、打开，不会自己退出。
+      - name: 打开一次打包好的 Mac 应用
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/pages" "$RUNNER_TEMP/packed" && ditto -x -k "$RUNNER_TEMP/Sonus-mac.zip" "$RUNNER_TEMP/packed"
+          codesign --verify --deep --strict "$RUNNER_TEMP/packed/Sonus.app"
+          open -n "$RUNNER_TEMP/packed/Sonus.app" && sleep 10
+          screencapture -x "$RUNNER_TEMP/pages/packed-screen.png" || true
+          pgrep -f packed/Sonus.app/Contents/MacOS/SonusMac && pkill -f packed/Sonus.app/Contents/MacOS/SonusMac
+      - name: 存下 Mac 应用
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-app
+          path: ${{ runner.temp }}/Sonus-mac.zip
+          retention-days: 14
       - name: 用演示数据给几个页面各拍一张
         if: ${{ !cancelled() }}
         continue-on-error: true
