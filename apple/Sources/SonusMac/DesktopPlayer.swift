@@ -45,13 +45,15 @@ struct DesktopPlayer: View {
     @StateObject private var actions = DesktopActions()
     @StateObject private var keys = DesktopKeys()
     @ObservedObject private var updater = MacUpdater.shared
-    // Subscribe only to shell inputs. Playback position changes twice a second and
-    // must not invalidate the content tree, especially while showing search results.
+    // Subscribe only to shell inputs. What plays, the queue and the devices must not
+    // invalidate the content tree, especially while showing search results.
     @ViewState private var songs: [Song] = []
     @ViewState private var catalog = DesktopShellCatalog.empty
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openSettings) private var openSettings
-    @ViewState private var lastActive = Date()
+    /// Nil until the window is there. (A `Date()` here is another one each time the view around makes this one anew: SwiftUI takes
+    /// that for a change, and lays the whole window out again.)
+    @ViewState private var lastActive: Date?
 
     var body: some View {
         NavigationSplitView(columnVisibility: Binding(get: { shell.sides.library ? .all : .detailOnly }, set: { shell.said(library: $0 != .detailOnly) })) {
@@ -75,10 +77,11 @@ struct DesktopPlayer: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { note in
             if let window = note.object as? NSWindow, SonusDelegate.isPlayer(window) { shell.measure() }
         }
-        .tint(Brand.accentText)
+        .tint(Brand.accentText).modifier(EveryControl())
         .modifier(DesktopDialogs(actions: actions, route: shell.route))
         .environmentObject(covers).environmentObject(extras).environmentObject(now).environmentObject(actions)
         .onAppear {
+            lastActive = lastActive ?? Date()
             now.watch(store)
             actions.attach(store, extras) { [shell] in shell.navigate($0) }
             keys.start(store, actions, shell, extras)
@@ -88,7 +91,7 @@ struct DesktopPlayer: View {
         .onChange(of: scenePhase) { old, new in
             if old == .active { lastActive = Date() }
             // Back in front after a minute (rule L1): what changed elsewhere, without reading the whole library for it.
-            guard new == .active && Date().timeIntervalSince(lastActive) >= 60 else { return }
+            guard new == .active, let lastActive, Date().timeIntervalSince(lastActive) >= 60 else { return }
             Task { await store.refreshIfChanged(); await extras.refresh(store: store, quietly: true) }
         }
         .task { await extras.refresh(store: store) }

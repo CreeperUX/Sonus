@@ -23,7 +23,9 @@ import Foundation
 
     @Published public internal(set) var current: Song?
     @Published public internal(set) var playing = false
-    @Published public internal(set) var position = 0.0
+    /// The position alone: `position` is what it says, and a change of it is not one of the store.
+    public let clock = PlaybackClock()
+    public internal(set) var position: Double { get { clock.position } set { clock.position = newValue } }
     @Published public internal(set) var duration = 0.0
     @Published public internal(set) var upcoming: [Song] = []
     @Published public internal(set) var queueEntries: [PlaybackQueueEntry] = []

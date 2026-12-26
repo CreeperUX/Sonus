@@ -4,8 +4,8 @@ import Combine
 import SwiftUI
 import SonusCore
 
-/// What the pages mark: the song that plays, whether it does, and what it comes from. The store itself changes twice a
-/// second with the position; a page that watched it would be laid out anew each time.
+/// What the pages mark: the song that plays, whether it does, and what it comes from. The store itself changes with the queue,
+/// the devices and the volume too; a page that watched it would be laid out anew each time.
 @MainActor final class DesktopNowPlaying: ObservableObject {
     @Published private(set) var songID: String?
     @Published private(set) var playing = false

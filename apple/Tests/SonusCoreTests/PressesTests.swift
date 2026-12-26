@@ -77,6 +77,21 @@ extension SoundTests {
         check(w, "one", plays: false); #expect(abs(w.server.position - 50) < 0.5 && w.complaints.isEmpty)
     }
 
+    /// Who watches the store for the song, the queue or the devices hears nothing while it only plays on: the window was made anew
+    /// twice a second when the position was one of the store's own changes.
+    @Test func whileASongPlaysOnOnlyTheClockChanges() async throws {
+        let w = try World(), mac = try await w.playing()
+        await w.run(1)
+        var changes = 0, ticks = 0
+        let store = mac.objectWillChange.sink { changes += 1 }, clock = mac.clock.objectWillChange.sink { ticks += 1 }
+        defer { store.cancel(); clock.cancel() }
+        let from = mac.position
+        await w.run(10)
+        expect(w, changes == 0 && (18...22).contains(ticks), "\(changes) changes of the store, \(ticks) of the clock")
+        #expect(abs(mac.position - from - 10) < 0.6 && mac.clock.position == mac.position)
+        mac.pause(); await w.run(1); #expect(changes > 0)
+    }
+
     // MARK: 2. What is heard here goes on
 
     /// The phone paused a session this device had lost, and play was pressed here since: back while the server waits, and later.

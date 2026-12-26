@@ -241,11 +241,11 @@ private struct DesktopTracks: View {
     @EnvironmentObject private var now: DesktopNowPlaying
     @EnvironmentObject private var actions: DesktopActions
     @Environment(\.revealRow) private var reveal
+    @Environment(\.everyControl) private var every
     @FocusState private var focused: Int?
-    @ViewState private var hovered: Int?
     @ViewState private var target: Int?
     @ViewState private var list = UUID()
-    @ViewState private var entered = false
+    @ViewState private var entrance = RowsEntrance() // (what it says is for the rows alone)
     @ViewState private var moving = false
     /// Where the focus goes by the keys.
     @ViewState private var going: Int?
@@ -271,13 +271,13 @@ private struct DesktopTracks: View {
                 if albumOrder, position == 0 ? (songs.last?.discNumber ?? 1) != (song.discNumber ?? 1) : (songs[position-1].discNumber ?? 1) != (song.discNumber ?? 1) {
                     Label("碟片 \(song.discNumber ?? 1)", systemImage: "opticaldisc").font(.headline).padding(.vertical, 10)
                 }
-                row(song, position).modifier(RowEntrance(place: position, shown: entered))
+                row(song, position).modifier(RowEntrance(place: position, rows: entrance))
             }
             if case .playlist(_, let move) = edit, count > 1 {
                 Color.clear.frame(height: 16).modifier(TrackDrop(target: count, over: $target) { drop($0, before: count, move) })
             }
         }
-        .onAppear { entered = true }
+        .onAppear { entrance.over = true }
         .task {
             // Opened from what plays: that song in the middle, once (rule N5).
             guard !compact, context.isSame(as: now.context), let id = now.songID, let position = songs.prefix(count).firstIndex(where: { $0.id == id }) else { return }
@@ -292,7 +292,14 @@ private struct DesktopTracks: View {
         } else { content(song, position) }
     }
     private func content(_ song: Song, _ position: Int) -> some View {
-        let current = song.id == now.songID, playing = now.playing, active = hovered == position || focused == position
+        // (Read here, by the list: what a row reads by itself while it is drawn is not looked at again when it changes.)
+        let look = TrackLook(current: song.id == now.songID, playing: now.playing, chosen: focused == position, liked: extras.liked.contains(song.id), every: every)
+        return PointerRow(chosen: look.chosen) { cells(song, position, look, $0) }
+    }
+    private struct TrackLook { let current, playing, chosen, liked, every: Bool }
+    private func cells(_ song: Song, _ position: Int, _ look: TrackLook, _ pointer: RowPointer) -> some View {
+        let current = look.current, playing = look.playing, liked = look.liked
+        let active = pointer.rests || look.chosen, ready = pointer.ready || look.chosen || look.every
         let ticket = TrackDragTicket(list: list, position: position, song: song.id)
         return HStack(spacing: 10) {
             if movable {
@@ -302,22 +309,21 @@ private struct DesktopTracks: View {
                         let provider = NSItemProvider(); provider.register(ticket); return provider
                     }.accessibilityHidden(true) // (Alt with the arrow keys does the same)
             }
-            Button { play(position) } label: {
-                ZStack {
-                    if albumOrder {
-                        if !active {
-                            if current { PlayingMark(playing: playing) }
-                            else { Text(verbatim: String(song.track ?? position + 1)).monospacedDigit().foregroundStyle(Brand.muted) }
-                        }
-                    } else { CoverArt(store: store, song: song).frame(width: Size.songCover, height: Size.songCover) }
-                    if active {
-                        Image(systemName: "play.fill").font(.caption.bold()).foregroundStyle(albumOrder ? Brand.text : Color.white)
-                            .frame(width: albumOrder ? 28 : Size.songCover, height: Size.songCover).background(albumOrder ? Color.clear : Color.black.opacity(0.5), in: CoverShape())
-                    } else if current && !albumOrder {
-                        PlayingMark(playing: playing, onCover: true).frame(width: Size.songCover, height: Size.songCover).background(Color.black.opacity(0.5), in: CoverShape())
+            ZStack {
+                if albumOrder {
+                    if !active {
+                        if current { PlayingMark(playing: playing) }
+                        else { Text(verbatim: String(song.track ?? position + 1)).monospacedDigit().foregroundStyle(Brand.muted) }
                     }
-                }.frame(width: albumOrder ? 29 : Size.songCover, height: Size.songCover).contentShape(Rectangle())
-            }.buttonStyle(.plain).focusable(false).accessibilityHidden(true)
+                } else { CoverArt(store: store, song: song, size: .row).frame(width: Size.songCover, height: Size.songCover) }
+                if active {
+                    Image(systemName: "play.fill").font(.caption.bold()).foregroundStyle(albumOrder ? Brand.text : Color.white)
+                        .frame(width: albumOrder ? 28 : Size.songCover, height: Size.songCover).background(albumOrder ? Color.clear : Color.black.opacity(0.5), in: CoverShape())
+                } else if current && !albumOrder {
+                    PlayingMark(playing: playing, onCover: true).frame(width: Size.songCover, height: Size.songCover).background(Color.black.opacity(0.5), in: CoverShape())
+                }
+            }.frame(width: albumOrder ? 29 : Size.songCover, height: Size.songCover).contentShape(Rectangle())
+                .onTapGesture { play(position) }.accessibilityHidden(true)
             // One click chooses the row, two or Return play it (rule P1). No button: one takes the focus from a click only when
             // the system's keyboard navigation is on.
             VStack(alignment: .leading, spacing: 3) {
@@ -346,22 +352,23 @@ private struct DesktopTracks: View {
                 .accessibilityAction { play(position) }
                 .accessibilityValue(Text(current ? (playing ? "正在播放" : "已暂停") : ""))
             if showAlbum {
-                Button(song.album.isEmpty ? "未知专辑" : song.album) { navigate(.album(song.albumKey)) }.lineLimit(1).buttonStyle(.plain)
+                RowLink(text: song.album.isEmpty ? "未知专辑" : song.album, button: look.every) { navigate(.album(song.albumKey)) }.lineLimit(1)
                     .font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted).frame(maxWidth: 200, alignment: .leading)
             }
-            if showLike {
-                let liked = extras.liked.contains(song.id)
+            if showLike && !liked && !ready { Color.clear.frame(width: Size.minTarget, height: Size.minTarget) }
+            else if showLike {
                 Button { actions.toggleLike(song) } label: {
                     Image(systemName: liked ? "heart.fill" : "heart").foregroundStyle(liked ? Brand.accentText : Brand.muted).frame(width: Size.minTarget, height: Size.minTarget).contentShape(Rectangle())
                 }.buttonStyle(.plain).opacity(liked || active ? 1 : 0).accessibilityLabel("喜欢").accessibilityValue(liked ? "开" : "关").help(liked ? "取消喜欢" : "喜欢")
             }
             Text(verbatim: song.duration > 0 ? playbackTime(song.duration) : "–:––").font(.system(size: FontSize.figures)).monospacedDigit().foregroundStyle(Brand.muted).frame(minWidth: 44, alignment: .trailing)
-            Menu { menu(song, position) } label: { Image(systemName: "ellipsis").frame(width: Size.minTarget, height: Size.minTarget) }
-                .fixedSize().menuStyle(.borderlessButton).menuIndicator(.hidden).tint(Brand.muted).opacity(active ? 1 : 0.01)
-                .accessibilityLabel(Text("\(song.title) 的更多选项")).help("更多选项")
+            if ready {
+                Menu { menu(song, position) } label: { Image(systemName: "ellipsis").frame(width: Size.minTarget, height: Size.minTarget) }
+                    .fixedSize().menuStyle(.borderlessButton).menuIndicator(.hidden).tint(Brand.muted).opacity(active ? 1 : 0.01)
+                    .frame(width: Size.minTarget, height: Size.minTarget) // (as wide as the place kept for it, or the columns would jump)
+                    .accessibilityLabel(Text("\(song.title) 的更多选项")).help("更多选项")
+            } else { Color.clear.frame(width: Size.minTarget, height: Size.minTarget) }
         }.padding(.horizontal, 8).frame(height: Size.songRow)
-            .background(focused == position ? Brand.raised : hovered == position ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: Corner.row))
-            .onHover { inside in if inside { hovered = position } else if hovered == position { hovered = nil } }
             .simultaneousGesture(TapGesture().onEnded { // (anywhere in the row)
                 going = position
                 let pressed = DesktopKeys.pressed, typed = DesktopKeys.typing
@@ -372,7 +379,7 @@ private struct DesktopTracks: View {
                 }
             })
             .contextMenu { menu(song, position) }
-            .probe("track-\(position)", focused: focused == position)
+            .probe("track-\(position)", focused: look.chosen)
     }
     /// ⌥↑ and ⌥↓: one place on, and the focus goes with it. A key that is held down waits for the server.
     private func shift(_ position: Int, by step: Int, _ move: @escaping @MainActor (Int, Int) async -> Bool) {
@@ -411,6 +418,17 @@ private struct DesktopTracks: View {
     }
 }
 
+/// Words in a row that lead somewhere: a click is enough, and a button only for who comes to it with the keyboard.
+private struct RowLink: View {
+    let text: String
+    let button: Bool
+    let open: () -> Void
+    var body: some View {
+        if button { Button(text, action: open).buttonStyle(.plain) }
+        else { Text(verbatim: text).onTapGesture(perform: open).accessibilityAddTraits(.isButton).accessibilityAction(.default, open) }
+    }
+}
+
 /// A line shows where the row would go.
 private struct TrackDrop: ViewModifier {
     let target: Int
@@ -424,19 +442,6 @@ private struct TrackDrop: ViewModifier {
                 guard let ticket = tickets.first, tickets.count == 1 else { return false }
                 return accept(ticket)
             } isTargeted: { inside in if inside { over = target } else if over == target { over = nil } }
-    }
-}
-
-/// Three bars that move while the song plays. They stand still when the system asks for less motion (rule V5).
-struct PlayingMark: View {
-    let playing: Bool
-    /// On a darkened cover, which is dark in both themes.
-    var onCover = false
-    @Environment(\.accessibilityReduceMotion) private var still
-    var body: some View {
-        Image(systemName: playing ? "waveform" : "pause.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(onCover ? Brand.accent : Brand.accentMark)
-            .symbolEffect(.variableColor.iterative, options: .repeating, isActive: playing && !still)
-            .accessibilityHidden(true)
     }
 }
 #endif

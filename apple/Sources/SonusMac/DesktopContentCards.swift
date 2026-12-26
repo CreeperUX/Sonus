@@ -58,6 +58,7 @@ struct DesktopItem: Identifiable {
 struct DesktopArtwork: View {
     let store: MusicStore
     let item: DesktopItem
+    var size = CoverSize.card
     var body: some View {
         if item.route == .liked {
             GeometryReader { geo in
@@ -67,8 +68,8 @@ struct DesktopArtwork: View {
                 }
             }.aspectRatio(1, contentMode: .fit).clipShape(CoverShape()).accessibilityHidden(true)
         } else if item.artist {
-            CoverArt(store: store, coverID: item.coverID, symbol: item.symbol).clipShape(Circle())
-        } else { CoverArt(store: store, coverID: item.coverID, symbol: item.symbol) }
+            CoverArt(store: store, coverID: item.coverID, symbol: item.symbol, size: size).clipShape(Circle())
+        } else { CoverArt(store: store, coverID: item.coverID, symbol: item.symbol, size: size) }
     }
 }
 
@@ -90,24 +91,27 @@ struct DesktopPlayDisc: View {
     }
 }
 
+/// (It opens its page by itself: with a closure for that, no card is like the one before, and all of them were made anew for each
+/// step while the window's size is changed.)
 struct DesktopSleeveCard: View {
     let store: MusicStore
     let item: DesktopItem
-    let open: () -> Void
     @EnvironmentObject private var actions: DesktopActions
+    @Environment(\.everyControl) private var every
     @ViewState private var hovered = false
     @FocusState private var focused: Bool
     @FocusState private var playFocused: Bool
+    private func open() { actions.navigate(item.route) }
     var body: some View {
+        let active = hovered || focused || playFocused
         VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .bottomTrailing) {
                 Button(action: open) { DesktopArtwork(store: store, item: item).contentShape(Rectangle()) }
                     .buttonStyle(.plain).focused($focused)
                     .accessibilityLabel(Text("打开\(item.kind)：\(item.title)"))
-                if item.count > 0 {
+                if item.count > 0 && (active || every) {
                     DesktopPlayDisc(name: item.title, side: 40, context: item.context) { actions.toggle(item) }.focused($playFocused).padding(6)
-                        .opacity(hovered || focused || playFocused ? 1 : 0)
-                        .allowsHitTesting(hovered || focused || playFocused)
+                        .opacity(active ? 1 : 0).allowsHitTesting(active)
                 }
             }
             VStack(alignment: .leading, spacing: 3) {
@@ -124,16 +128,16 @@ struct DesktopSleeveCard: View {
 private struct DesktopQuickTile: View {
     let store: MusicStore
     let item: DesktopItem
-    let open: () -> Void
     @EnvironmentObject private var actions: DesktopActions
     @ViewState private var hovered = false
     @FocusState private var focus: Target?
     private enum Target { case open, play }
+    private func open() { actions.navigate(item.route) }
     var body: some View {
         HStack(spacing: 0) {
             Button(action: open) {
                 HStack(spacing: 11) {
-                    DesktopArtwork(store: store, item: item).frame(width: 56, height: 56)
+                    DesktopArtwork(store: store, item: item, size: .row).frame(width: 56, height: 56)
                     Text(verbatim: item.title).font(.system(size: FontSize.songTitle, weight: .semibold)).lineLimit(2).multilineTextAlignment(.leading)
                     Spacer(minLength: 0)
                 }.contentShape(Rectangle())
@@ -158,7 +162,7 @@ extension DesktopPage {
         let quick = [liked] + Array(recent.prefix(3)) + playlists.prefix(2) + recent.dropFirst(3)
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: width >= 1000 ? 4 : width >= 425 ? 2 : 1), spacing: 8) {
             ForEach(quick.prefix(8)) { item in
-                DesktopQuickTile(store: store, item: item) { navigate(item.route) }
+                DesktopQuickTile(store: store, item: item)
             }
         }.accessibilityLabel("快捷入口")
         if filter == nil || filter == "专辑" { shelf("最近播放", index.recent, item: DesktopItem.init) }

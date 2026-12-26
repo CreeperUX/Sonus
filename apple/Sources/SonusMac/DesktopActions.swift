@@ -3,7 +3,7 @@ import SwiftUI
 import SonusCore
 
 /// What the menus do, the same from a page, a card, the sidebar, a song's row and the queue; and the questions they ask.
-/// (The menus have this and not the store, which changes twice a second while something plays.)
+/// (The menus have this and not the store, which changes with much that they do not show.)
 @MainActor final class DesktopActions: ObservableObject {
     @Published var renaming: LibraryPlaylist?
     @Published var deleting: LibraryPlaylist?

@@ -14,24 +14,43 @@ enum Motion {
 
 /// A page comes in from a little below (rule V4).
 struct PageEntrance: ViewModifier {
-    @Environment(\.accessibilityReduceMotion) private var still
     @ViewState private var shown = false
     func body(content: Content) -> some View {
-        content.opacity(shown ? 1 : 0).offset(y: shown || still ? 0 : Motion.Shared.pageRise)
-            .onAppear { withAnimation(Motion.page) { shown = true } }
+        content.modifier(Arrival(shown: shown, rise: Motion.Shared.pageRise, motion: Motion.page)).onAppear { shown = true }
     }
 }
 
-/// Its first rows from further below, one after the other.
+/// Its first rows from further below, one after the other. The rows watch this by themselves: the list has nothing to do anew
+/// for it.
+@MainActor final class RowsEntrance: ObservableObject {
+    @Published var over = false
+}
 struct RowEntrance: ViewModifier {
     let place: Int
+    let rows: RowsEntrance
+    func body(content: Content) -> some View {
+        if place < Motion.Shared.rowCount { content.modifier(One(place: place, rows: rows)) } else { content }
+    }
+    private struct One: ViewModifier {
+        let place: Int
+        @ObservedObject var rows: RowsEntrance
+        @Environment(\.accessibilityReduceMotion) private var still
+        func body(content: Content) -> some View {
+            content.modifier(Arrival(shown: rows.over, rise: Motion.Shared.rowRise,
+                                     motion: Motion.enter(Motion.Shared.control).delay(still ? 0 : Double(place) * Motion.Shared.rowDelay)))
+        }
+    }
+}
+
+/// Fades in and rises, and only that moves: with the animation on all that is inside, each word and picture of it was looked
+/// through for every frame.
+private struct Arrival: ViewModifier {
     let shown: Bool
+    let rise: CGFloat
+    let motion: Animation
     @Environment(\.accessibilityReduceMotion) private var still
     func body(content: Content) -> some View {
-        if place < Motion.Shared.rowCount {
-            content.opacity(shown ? 1 : 0).offset(y: shown || still ? 0 : Motion.Shared.rowRise)
-                .animation(Motion.enter(Motion.Shared.control).delay(still ? 0 : Double(place) * Motion.Shared.rowDelay), value: shown)
-        } else { content }
+        content.geometryGroup().animation(motion) { $0.opacity(shown ? 1 : 0).offset(y: shown || still ? 0 : rise) }
     }
 }
 #endif

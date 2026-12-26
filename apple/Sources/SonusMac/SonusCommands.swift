@@ -3,7 +3,7 @@ import Combine
 import SwiftUI
 import SonusCore
 
-/// What the menus say. The store changes twice a second with the position, and a menu that is open must not be made anew each
+/// What the menus say. The store changes with much that they do not show, and a menu that is open must not be made anew each
 /// time.
 @MainActor final class MenuState: ObservableObject {
     struct Shown: Equatable {

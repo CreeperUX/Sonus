@@ -27,7 +27,7 @@ import SonusCore
             Task { @MainActor in self?.store.seek(seconds) }; return .success
         }))
         // @Published 在更新值之前发送，下一轮主线程再读完整的状态。
-        store.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in self?.sync() }.store(in: &subscriptions)
+        store.objectWillChange.merge(with: store.clock.objectWillChange).receive(on: DispatchQueue.main).sink { [weak self] in self?.sync() }.store(in: &subscriptions)
         sync(force: true)
     }
     private func listen(_ command: MPRemoteCommand, _ action: @escaping @MainActor (MusicStore)->Void) {
