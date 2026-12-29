@@ -1,4 +1,4 @@
-# Sonus · macOS 开发版
+# Sonus · macOS 版
 
 SwiftUI 原生 Mac 客户端，最低 macOS 14。构建要用 macOS 26 或更新的 SDK（Xcode 26）。`SonusMac` 负责窗口和桌面交互，`SonusCore` 是同时声明 macOS 14 / iOS 17 的库；目前没有 iOS App。将来 iOS target 只需依赖库产品，不引入 Mac 界面，再接入移动端导航、音频会话和后台策略。
 

@@ -6,6 +6,15 @@
 
 * 使用 `CreeperUX/Sonus` 的公开 GitHub Releases，不使用登录凭据、音乐服务器、`latest` 或 release 正文中的下载链接。仅识别已发布、非预发布、标签精确为 `macos-vX.Y.Z` 的版本。按三个整数比较，跳过 Windows/Android、当前或更旧版本。说明以纯文本显示。
 * 同一 release 可同时附 `Sonus-macOS-X.Y.Z-arm64.pkg` 和 `Sonus-macOS-X.Y.Z-x86_64.pkg`。每种架构只能有一个同名资产。Apple Silicon（包括 Rosetta）选择 arm64，Intel 选择 x86_64。不把 DMG、ZIP、通用二进制、不同架构或测试包作为后备。
+* **测试版**（还没有 Developer ID 证书时）：标签 `macos-vX.Y.Z-test.N`，标为预发布，附 `build-app.sh release` 的产物打成的 `Sonus-macOS-X.Y.Z-arm64-test.zip`。它是临时签名、未公证的，要手动安装；任何版本的应用内更新都不会提示或下载它。发布时加 `--prerelease`，不要让它成为 GitHub 的 Latest（那是 Windows 版）：
+
+  ```sh
+  sh apple/build-app.sh release
+  ditto -c -k --norsrc --keepParent apple/.build/release-app/Sonus.app Sonus-macOS-X.Y.Z-arm64-test.zip
+  gh release create macos-vX.Y.Z-test.N Sonus-macOS-X.Y.Z-arm64-test.zip --prerelease --latest=false --notes-file docs/release-notes/macos-vX.Y.Z.md
+  ```
+
+  正式版的版本号和构建号都要比测试版高；装着测试版的人要自己下载安装。
 * 只用 GitHub 资产 API 的整数 ID、大小和 `digest: sha256:<64 位小写十六进制>`。从官方 API 构造下载 URL，只允许 HTTPS 跳转到 GitHub 的已知资产主机。缺少 digest 即拒绝，不从说明或无签名旁文件补充；包大小上限 512 MiB。
 
 ## 客户端的信任边界

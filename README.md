@@ -4,7 +4,7 @@
 曲库、歌单、喜欢、播放次数和“接着听”的队列都保存在服务器上，所有设备共用；手机可以用任何 Subsonic 客户端连同一个服务器。
 0.3 及更早的版本叫 CreeperUX Music，从 0.4 起改名为 Sonus。
 
-原生客户端还有 [Android 版](android/README.md) 和开发中的 [macOS 版](apple/README.md)。Mac 版使用 SwiftUI；协议、队列及播放状态放在可供 iOS 复用的 Swift Package 中。无需安装也可以使用 [Web 客户端](web/README.md)。
+原生客户端还有 [Android 版](android/README.md) 和测试中的 [macOS 版](apple/README.md)（发布页上标签以 `macos-v` 开头的版本）。Mac 版使用 SwiftUI；协议、队列及播放状态放在可供 iOS 复用的 Swift Package 中。无需安装也可以使用 [Web 客户端](web/README.md)。
 
 ## 安装与更新
 
