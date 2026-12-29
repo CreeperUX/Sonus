@@ -12,11 +12,8 @@ struct TransportBar: View {
     let toggleLyrics: () -> Void
     let show: (InspectorPage) -> Void
     @EnvironmentObject private var actions: DesktopActions
-    @ViewState private var draft: Double?
     @ViewState private var volumePopover = false
     @ViewState private var width: CGFloat = 800
-    private var length: Double { store.duration.isFinite ? max(0, store.duration) : 0 }
-    private var position: Double { min(length, max(0, store.position.isFinite ? store.position : 0)) }
 
     var body: some View {
         let narrow = width < 640, slider = width >= 740
@@ -38,14 +35,13 @@ struct TransportBar: View {
         .frame(minWidth: 0, maxWidth: 1080).onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .modifier(BarGlass())
         .padding(.horizontal, 16).padding(.bottom, 14).padding(.top, 6)
-        .onChange(of: store.current?.id) { _, _ in draft = nil }
     }
 
     @ViewBuilder private func song(side: CGFloat) -> some View {
         HStack(spacing: 6) {
             Button { show(.now) } label: {
                 if let song = store.current { TrackLabel(store: store, song: song, qualityBadge: store.qualityBadge, side: side) }
-                else { HStack(spacing: 10) { CoverArt(store: store, song: nil).frame(width: side, height: side); Text("还没有播放任何歌曲").lineLimit(1).minimumScaleFactor(0.8).font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted) } }
+                else { HStack(spacing: 10) { CoverArt(store: store, song: nil, size: .row).frame(width: side, height: side); Text("还没有播放任何歌曲").lineLimit(1).minimumScaleFactor(0.8).font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted) } }
             }.buttonStyle(.plain).help("打开“正在播放”").contextMenu { if let song = store.current { DesktopSongMenu(song: song) } }
             if let song = store.current { LikeControl(song: song) }
         }
@@ -67,14 +63,7 @@ struct TransportBar: View {
     }
     private var playLabel: String { store.trouble != nil ? "重试" : store.playing ? "暂停" : "播放" }
 
-    private var progress: some View {
-        HStack(spacing: 8) {
-            Text(verbatim: playbackTime(draft ?? position)).frame(minWidth: 40, alignment: .trailing)
-            CommitSlider(label: "播放进度", value: position, maximum: max(1, length), step: 5, format: playbackTime,
-                         commit: { store.seek(min(length, $0)) }, draft: $draft).disabled(length <= 0 || store.current == nil)
-            Text(verbatim: playbackTime(length)).frame(minWidth: 40, alignment: .leading)
-        }.font(.system(size: FontSize.figures)).monospacedDigit().foregroundStyle(Brand.muted)
-    }
+    private var progress: some View { PlaybackProgress(store: store, clock: store.clock, songID: store.current?.id, duration: store.duration) }
 
     private func more(slider: Bool) -> some View {
         let device = store.outputDevice, name = device.id == store.deviceID ? "这台 Mac" : device.name
@@ -89,6 +78,27 @@ struct TransportBar: View {
                 }
             }
         }
+    }
+}
+
+/// The position and the length of the song. Of the bar, only this changes twice a second.
+private struct PlaybackProgress: View {
+    let store: MusicStore
+    @ObservedObject var clock: PlaybackClock
+    let songID: String?
+    let duration: Double
+    @ViewState private var draft: Double?
+    private var length: Double { duration.isFinite ? max(0, duration) : 0 }
+    private var position: Double { min(length, max(0, clock.position.isFinite ? clock.position : 0)) }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(verbatim: playbackTime(draft ?? position)).frame(minWidth: 40, alignment: .trailing)
+            CommitSlider(label: "播放进度", value: position, maximum: max(1, length), step: 5, format: playbackTime,
+                         commit: { store.seek(min(length, $0)) }, draft: $draft).disabled(length <= 0 || songID == nil)
+            Text(verbatim: playbackTime(length)).frame(minWidth: 40, alignment: .leading)
+        }.font(.system(size: FontSize.figures)).monospacedDigit().foregroundStyle(Brand.muted)
+            .onChange(of: songID) { _, _ in draft = nil }
     }
 }
 

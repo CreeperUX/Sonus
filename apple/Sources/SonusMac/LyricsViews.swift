@@ -4,7 +4,7 @@ import SonusCore
 
 /// The song's lyrics: a few lines on the panel's card, or all of them on a page of their own.
 struct LyricLines: View {
-    @ObservedObject var store: MusicStore
+    let store: MusicStore
     let song: Song
     let full: Bool
     @EnvironmentObject private var extras: LibraryExtras
@@ -13,6 +13,9 @@ struct LyricLines: View {
     @ViewState private var phase = Phase.loading
     @ViewState private var attempt = 0
     @ViewState private var follow = LyricFollow()
+    /// The line that is sung. The position changes twice a second, this only from line to line.
+    @ViewState private var active: Int?
+    private func lineNow(_ lines: [LibraryLyric], at position: Double) -> Int? { LibraryLyric.current(in: lines, at: position) }
 
     var body: some View {
         Group {
@@ -29,17 +32,22 @@ struct LyricLines: View {
                 else if full { page(lines) } else { excerpt(lines) }
             }
         }
+        .onReceive(store.clock.$position) { position in
+            guard case .loaded(let lines) = phase else { return }
+            let line = lineNow(lines, at: position)
+            if line != active { active = line }
+        }
         .task(id: attempt) {
             phase = .loading
             do {
                 let lines = try await extras.lyrics(for: song, store: store)
-                if !Task.isCancelled { phase = .loaded(lines) }
+                if !Task.isCancelled { active = lineNow(lines, at: store.position); phase = .loaded(lines) }
             } catch { if !Task.isCancelled, !error.isCancellation { phase = .failed(Notices.words(error)) } }
         }
     }
 
     private func page(_ lines: [LibraryLyric]) -> some View {
-        let active = LibraryLyric.current(in: lines, at: store.position), timed = lines.contains { $0.seconds != nil }
+        let timed = lines.contains { $0.seconds != nil }
         return ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
@@ -57,7 +65,7 @@ struct LyricLines: View {
         }
     }
     private func excerpt(_ lines: [LibraryLyric]) -> some View {
-        let active = LibraryLyric.current(in: lines, at: store.position), timed = lines.contains { $0.seconds != nil }
+        let timed = lines.contains { $0.seconds != nil }
         let start = min(max(0, (active ?? 0) - 1), max(0, lines.count - 4))
         return VStack(alignment: .leading, spacing: 8) {
             ForEach(start..<min(start + 4, lines.count), id: \.self) { i in line(lines[i], active: active == i, timed: timed) }

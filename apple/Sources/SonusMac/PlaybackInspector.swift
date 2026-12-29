@@ -126,7 +126,7 @@ private struct AboutArtistCard: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("关于艺人").font(.system(size: FontSize.songTitle, weight: .semibold))
                 HStack(spacing: 12) {
-                    CoverArt(store: store, coverID: artist.cover?.coverArt, symbol: "person.fill").clipShape(Circle()).frame(width: 56, height: 56)
+                    CoverArt(store: store, coverID: artist.cover?.coverArt, symbol: "person.fill", size: .row).clipShape(Circle()).frame(width: 56, height: 56)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(verbatim: artist.name).font(.system(size: FontSize.songTitle, weight: .semibold)).lineLimit(2)
                         Text(verbatim: "\(artist.albums.count) 张专辑，\(Words.songs(artist.tracks.count))").font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted)
@@ -144,12 +144,12 @@ private struct PlaybackQueue: View {
     /// Scrolls just far enough to see this entry.
     let reveal: (String) -> Void
     @ViewState private var drag: (ticket: UUID, snapshot: [PlaybackQueueEntry], key: String)?
-    @ViewState private var hovered: String?
     @ViewState private var moving = false
     /// Where the focus goes by the keys. The row takes it when it is there: it may be new, or out of sight until now.
     private struct Goal: Equatable { let id = UUID(); let key: String }
     @ViewState private var going: Goal?
     @FocusState private var focused: String?
+    @Environment(\.everyControl) private var every
 
     var body: some View {
         if let current = store.current {
@@ -188,52 +188,58 @@ private struct PlaybackQueue: View {
     }
 
     private func row(_ entry: PlaybackQueueEntry, _ entries: ArraySlice<PlaybackQueueEntry>, manual: Bool, snapshot: [PlaybackQueueEntry]) -> some View {
-        let song = store.song(for: entry), active = hovered == entry.id || focused == entry.id
+        // (Read here, by the queue: what a row reads by itself while it is drawn is not looked at again when it changes.)
+        let song = store.song(for: entry), chosen = focused == entry.id, aim = going, every = every
         let up: (() -> Void)? = entry == entries.first ? nil : { shift(entry, by: -1) }
         let down: (() -> Void)? = entry == entries.last ? nil : { shift(entry, by: 1) }
         let play: () -> Void = { if snapshot == store.queueEntries { store.jump(to: entry) } }
         let menu = DesktopSongMenu(song: song, place: .queue(play: play, remove: { store.remove(entry) }, up: up, down: down))
-        return HStack(spacing: 8) {
-            Image(systemName: "line.3.horizontal").font(.caption).foregroundStyle(Brand.muted).opacity(active ? 1 : 0.35)
-                .frame(width: 14, height: 40).contentShape(Rectangle()).help("拖动以调整次序")
-                .onDrag {
-                    let ticket = QueueDragTicket(id: UUID())
-                    drag = (ticket.id, snapshot, entry.id)
-                    let provider = NSItemProvider(); provider.register(ticket); return provider
-                }.accessibilityHidden(true) // (the menu and Alt with the arrow keys do the same)
-            // (No button: see DesktopTracks.)
-            TrackLabel(store: store, song: song, side: 36).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                .focusable(interactions: .edit).focused($focused, equals: entry.id).focusEffectDisabled()
-                .onChange(of: going, initial: true) { _, goal in
-                    guard goal?.key == entry.id else { return }
-                    Task {
-                        guard going == goal else { return }
-                        going = nil; reveal(entry.id)
-                        if !DesktopKeys.typing { focused = entry.id }
+        return PointerRow(chosen: chosen) { pointer in
+            let active = pointer.rests || chosen
+            HStack(spacing: 8) {
+                Image(systemName: "line.3.horizontal").font(.caption).foregroundStyle(Brand.muted).opacity(active ? 1 : 0.35)
+                    .frame(width: 14, height: 40).contentShape(Rectangle()).help("拖动以调整次序")
+                    .onDrag {
+                        let ticket = QueueDragTicket(id: UUID())
+                        drag = (ticket.id, snapshot, entry.id)
+                        let provider = NSItemProvider(); provider.register(ticket); return provider
+                    }.accessibilityHidden(true) // (the menu and Alt with the arrow keys do the same)
+                // (No button: see DesktopTracks.)
+                TrackLabel(store: store, song: song, side: 36).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    .focusable(interactions: .edit).focused($focused, equals: entry.id).focusEffectDisabled()
+                    .onChange(of: aim, initial: true) { _, goal in
+                        guard goal?.key == entry.id else { return }
+                        Task {
+                            guard going == goal else { return }
+                            going = nil; reveal(entry.id)
+                            if !DesktopKeys.typing { focused = entry.id }
+                        }
                     }
-                }
-                .simultaneousGesture(TapGesture(count: 2).onEnded { play() })
-                .onKeyPress(.return) { play(); return .handled }
-                .onKeyPress(.space, phases: [.down, .repeat]) { press in if press.phase == .down { store.toggle() }; return .handled }
-                .onKeyPress(.delete) { store.remove(entry); return .handled }
-                .onKeyPress(keys: [.upArrow, .downArrow]) { press in
-                    let isDown = press.key == .downArrow
-                    if press.modifiers.contains(.option) { (isDown ? down : up)?(); return .handled }
-                    guard let i = snapshot.firstIndex(of: entry), snapshot.indices.contains(i + (isDown ? 1 : -1)) else { return .ignored }
-                    go(to: snapshot[i + (isDown ? 1 : -1)].id); return .handled
-                }
-                .accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton)
-                .accessibilityLabel(Text(verbatim: "\(song.title)，\(song.artist)")).accessibilityHint("双击或按回车播放").accessibilityAction(.default, play)
-            Menu { menu } label: { Image(systemName: "ellipsis").frame(width: Size.minTarget, height: Size.minTarget) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Brand.muted).opacity(active ? 1 : 0.01)
-                .accessibilityLabel(Text("\(song.title) 的更多选项")).help("更多选项")
-        }.frame(height: Size.queueRow).background(focused == entry.id ? Brand.raised : hovered == entry.id ? Brand.hover : Color.clear, in: RoundedRectangle(cornerRadius: Corner.row))
-            .onHover { inside in if inside { hovered = entry.id } else if hovered == entry.id { hovered = nil } }
-            // (The click itself gives the song the focus. Given a second time here it is lost.)
-            .simultaneousGesture(TapGesture().onEnded { going = nil })
-            .contextMenu { menu }
-            .probe("queue-\(snapshot.firstIndex(of: entry) ?? -1)", focused: focused == entry.id)
-            .modifier(QueueDropTarget { accept($0, before: entry.id, manual: manual) })
+                    .simultaneousGesture(TapGesture(count: 2).onEnded { play() })
+                    .onKeyPress(.return) { play(); return .handled }
+                    .onKeyPress(.space, phases: [.down, .repeat]) { press in if press.phase == .down { store.toggle() }; return .handled }
+                    .onKeyPress(.delete) { store.remove(entry); return .handled }
+                    .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+                        let isDown = press.key == .downArrow
+                        if press.modifiers.contains(.option) { (isDown ? down : up)?(); return .handled }
+                        guard let i = snapshot.firstIndex(of: entry), snapshot.indices.contains(i + (isDown ? 1 : -1)) else { return .ignored }
+                        go(to: snapshot[i + (isDown ? 1 : -1)].id); return .handled
+                    }
+                    .accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton)
+                    .accessibilityLabel(Text(verbatim: "\(song.title)，\(song.artist)")).accessibilityHint("双击或按回车播放").accessibilityAction(.default, play)
+                if pointer.ready || chosen || every {
+                    Menu { menu } label: { Image(systemName: "ellipsis").frame(width: Size.minTarget, height: Size.minTarget) }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(Brand.muted).opacity(active ? 1 : 0.01)
+                        .frame(width: Size.minTarget, height: Size.minTarget) // (as wide as the place kept for it)
+                        .accessibilityLabel(Text("\(song.title) 的更多选项")).help("更多选项")
+                } else { Color.clear.frame(width: Size.minTarget, height: Size.minTarget) }
+            }.frame(height: Size.queueRow)
+                // (The click itself gives the song the focus. Given a second time here it is lost.)
+                .simultaneousGesture(TapGesture().onEnded { going = nil })
+                .contextMenu { menu }
+                .probe("queue-\(snapshot.firstIndex(of: entry) ?? -1)", focused: chosen)
+                .modifier(QueueDropTarget { accept($0, before: entry.id, manual: manual) })
+        }
     }
 
     /// One place up or down in its own part, and the focus goes with it: the song may have another key there, and so another

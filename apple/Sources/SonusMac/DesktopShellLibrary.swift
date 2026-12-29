@@ -103,8 +103,11 @@ struct DesktopShellLibrary: View {
     @EnvironmentObject private var extras: LibraryExtras
     @EnvironmentObject private var actions: DesktopActions
     @Environment(\.openURL) private var openURL
-    @AppStorage("desktop.librarySort") private var sort = ShellLibrarySort.recent
-    @AppStorage("desktop.libraryKind") private var chosen = ""
+    // (Not @AppStorage: a key with a dot in it is looked up again, and the whole list with it, whenever anything is written to the
+    // settings. The system writes the window's place there with every step while its size is changed.)
+    private static let sortKey = "desktop.librarySort", kindKey = "desktop.libraryKind"
+    @ViewState private var sort = UserDefaults.standard.string(forKey: sortKey).flatMap(ShellLibrarySort.init(rawValue:)) ?? .recent
+    @ViewState private var chosen = UserDefaults.standard.string(forKey: kindKey) ?? ""
     private var kind: ShellLibraryKind? { ShellLibraryKind(rawValue: chosen) }
     @ViewState private var query = ""
     @ViewState private var ordered: [ShellLibraryItem] = []
@@ -127,6 +130,8 @@ struct DesktopShellLibrary: View {
                 if let entry = visible.first(where: { chosen.contains($0.id) }) { DesktopItemMenu(item: entry.item) }
             }
         }
+        .onChange(of: sort) { _, sort in UserDefaults.standard.set(sort.rawValue, forKey: Self.sortKey) }
+        .onChange(of: chosen) { _, kind in UserDefaults.standard.set(kind, forKey: Self.kindKey) }
         .task(id: order) {
             let items = await DesktopShellWorker.shared.ordered(catalog, by: order)
             guard !Task.isCancelled else { return }
@@ -192,7 +197,7 @@ private struct ShellLibraryRow: View {
     var body: some View {
         let item = entry.item, sounds = item.context.isSame(as: now.context), marked = prominence != .increased
         HStack(spacing: 12) {
-            DesktopArtwork(store: store, item: item).frame(width: 48, height: 48)
+            DesktopArtwork(store: store, item: item, size: .row).frame(width: 48, height: 48)
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: item.title).font(.system(size: FontSize.songTitle, weight: .medium))
                     .foregroundStyle(sounds && marked ? AnyShapeStyle(Brand.accentText) : AnyShapeStyle(.primary))

@@ -131,7 +131,7 @@ struct DesktopPage: View {
         }
     }
     func card(_ item: DesktopItem) -> some View {
-        DesktopSleeveCard(store: store, item: item) { navigate(item.route) }
+        DesktopSleeveCard(store: store, item: item)
     }
     func shelf(_ title: String, _ items: [DesktopItem]) -> some View { shelf(title, items, item: { $0 }) }
     @ViewBuilder func shelf<Model>(_ title: String, _ rows: [Model], item: (Model) -> DesktopItem) -> some View {

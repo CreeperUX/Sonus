@@ -56,7 +56,7 @@ extension DesktopPage {
                     Button { navigate(.genre(genre.name)) } label: {
                         ZStack(alignment: .bottomTrailing) {
                             Brand.raised
-                            CoverArt(store: store, song: genre.cover).frame(width: 65, height: 65)
+                            CoverArt(store: store, song: genre.cover, size: .row).frame(width: 65, height: 65)
                                 .rotationEffect(.degrees(19)).offset(x: 13, y: 13)
                             Text(verbatim: genre.name).font(.headline).lineLimit(2).multilineTextAlignment(.leading)
                                 .padding(.trailing, 33).padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -100,7 +100,7 @@ extension DesktopPage {
         ZStack(alignment: .bottomTrailing) {
             Button { navigate(item.route) } label: {
                 VStack(alignment: .leading, spacing: 9) {
-                    DesktopArtwork(store: store, item: item).frame(width: 86, height: 86).padding(.bottom, 3)
+                    DesktopArtwork(store: store, item: item, size: .row).frame(width: 86, height: 86).padding(.bottom, 3)
                     Text(verbatim: item.title).font(Brand.title(FontSize.section)).lineLimit(2)
                     Text(verbatim: item.kind == "专辑" ? "专辑 · " + item.subtitle : item.subtitle).font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted).lineLimit(1)
                 }.padding(16).padding(.trailing, 34).frame(maxWidth: .infinity, minHeight: 180, alignment: .leading)

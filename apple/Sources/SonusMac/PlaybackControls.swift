@@ -44,7 +44,7 @@ struct TrackLabel: View {
     var side = Size.songCover
     var body: some View {
         HStack(spacing: 10) {
-            CoverArt(store: store, song: song).frame(width: side, height: side)
+            CoverArt(store: store, song: song, size: .row).frame(width: side, height: side)
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: song.title).font(.system(size: FontSize.songTitle, weight: .semibold)).lineLimit(1)
                 Text(verbatim: song.artist).font(.system(size: FontSize.secondary)).foregroundStyle(Brand.muted).lineLimit(1)
