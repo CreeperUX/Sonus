@@ -247,6 +247,8 @@
 
 设计、步骤和主人的决定见 `docs/navidrome-retirement.md`（2026-12-22）。智能歌单也在这一阶段做；热门歌曲没有客户端用，不做。核对代码后发现，**找封面、存封面的后台工作也还在 Go 里**，下面原来没有列。
 
+**正式服务器从 2026-12-30 起不再运行 Navidrome**（`SONUS_NAVIDROME=off`，8d）。镜像里还带着它，随时能退回；观察一到两周后，经主人同意再去掉（8e），最后统一格式（8f）。
+
 - **剩下的接口**：
   - 艺人简介和图片（`getArtistInfo2`）：移植，数据来自 Deezer（不需要密钥）。
     - 到时一并处理歌手图的链接：现在的 `artistImageUrl`（`server/src/library/links.rs` 和 Go 的 `core/publicurl`）指向 Navidrome 的 `/share/img/`，打开 `SONUS_RETIRE_LEGACY_UI` 后这个地址整个关掉了（2026-12-02 主人定），第三方客户端拿不到歌手图（`docs/sonus-admin.md` 8.4）。
