@@ -234,6 +234,7 @@ public sealed class MediaMirrorTests
         using var home = new HttpClient(origin);
         using var objects = new HttpClient(bucket);
         var mirror = new MediaMirror(objects);
+        int links;
         using (var stream = await HttpAudioStream.OpenAsync(home, Song, initialProbeOnly: true, mirror: mirror))
         using (var decoder = new WavDecoder(stream))
         {
@@ -242,20 +243,169 @@ public sealed class MediaMirrorTests
             if (mode == "promotion") Assert.Throws<StreamRepresentationChangedException>(stream.PromoteToStreaming);
             else Assert.Throws<StreamRepresentationChangedException>(() => decoder.ReadFloats(new float[1]));
             Assert.True(mirror.OriginOnly);
-            Assert.Single(origin.Calls); // no origin bytes ever enter the old stream
-            Assert.Equal(2, bucket.Calls.Count);
+            // Another object at once; a refusal only after a few fresh links. No origin bytes ever enter the old stream.
+            links = mode is "changed206" or "ignored" ? 1 : 4;
+            Assert.Equal(links, origin.Calls.Count);
+            Assert.All(origin.Calls, r => { Assert.Equal(Song, r.RequestUri); Assert.Null(r.Headers.IfRange); });
+            Assert.Equal(links == 1 ? 2 : 1 + links, bucket.Calls.Count);
         }
+        int tried = bucket.Calls.Count;
         using var fresh = await HttpAudioStream.OpenAsync(home, Song, initialProbeOnly: true, mirror: mirror);
         using var reopened = new WavDecoder(fresh);
         reopened.SeekSample(8 * reopened.SampleRate);
         var sample = new float[1];
         Assert.Equal(1, reopened.ReadFloats(sample));
         Assert.Equal(0.5f, sample[0]);
-        Assert.Equal(3, origin.Calls.Count);
-        Assert.All(origin.Calls.Skip(1), r => Assert.Equal(MediaMirror.OriginUrl(Song.OriginalString), r.RequestUri!.OriginalString));
-        Assert.Null(origin.Calls[1].Headers.IfRange);
-        Assert.Equal("\"local\"", origin.Calls[2].Headers.IfRange!.ToString());
-        Assert.Equal(2, bucket.Calls.Count);
+        Assert.Equal(links + 2, origin.Calls.Count);
+        Assert.All(origin.Calls.Skip(links), r => Assert.Equal(MediaMirror.OriginUrl(Song.OriginalString), r.RequestUri!.OriginalString));
+        Assert.Null(origin.Calls[links].Headers.IfRange);
+        Assert.Equal("\"local\"", origin.Calls[links + 1].Headers.IfRange!.ToString());
+        Assert.Equal(tried, bucket.Calls.Count);
+    }
+
+    /// <summary>A body whose connection ends after some bytes: closed (short), or with the transport's error.</summary>
+    private sealed class Broken(byte[] data, int after, Exception? error) : MemoryStream(data)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            int left = after - (int)Position;
+            if (left <= 0) return error is null ? ValueTask.FromResult(0) : ValueTask.FromException<int>(error);
+            return base.ReadAsync(buffer[..Math.Min(left, buffer.Length)], ct);
+        }
+    }
+
+    private static HttpResponseMessage Breaks(HttpRequestMessage req, byte[] data, string etag, int after, Exception? error)
+    {
+        var whole = Audio(req, data, etag);
+        var content = new StreamContent(new Broken(whole.Content.ReadAsByteArrayAsync().Result, after, error));
+        foreach (var header in whole.Content.Headers) content.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        whole.Content = content;
+        return whole;
+    }
+
+    private static byte[] Noise(int size)
+    {
+        var bytes = new byte[size];
+        new Random(7).NextBytes(bytes);
+        return bytes;
+    }
+
+    private static string Link(int n) => Signed.Replace(Signature, new string("0123456789abcdef"[n], 64));
+
+    [Theory]
+    [InlineData("reset")]
+    [InlineData("closed")]
+    [InlineData("expired")]
+    [InlineData("unreachable")]
+    public async Task ALostMirrorConnectionGoesOnOnTheMirrorWithAFreshLink(string mode)
+    {
+        // R2 closes a connection that stood still (paused, the read-ahead full): the song stays on R2.
+        var song = Noise(900_000);
+        int links = 0;
+        var origin = new Fake(_ => Redirect(Link(++links)));
+        int gets = 0;
+        var bucket = new Fake(r => ++gets switch
+        {
+            1 => Breaks(r, song, "object", 300_000, mode == "closed" ? null : new IOException(Signed, new System.Net.Sockets.SocketException(10054))),
+            2 when mode == "expired" => new HttpResponseMessage(HttpStatusCode.Forbidden),
+            2 when mode == "unreachable" => throw new HttpRequestException(Signed),
+            _ => Audio(r, song, "object"),
+        });
+        using var home = new HttpClient(origin);
+        using var objects = new HttpClient(bucket);
+        var mirror = new MediaMirror(objects);
+        var log = new List<string>();
+        using var stream = await HttpAudioStream.OpenAsync(home, Song, mirror: mirror);
+        stream.OnDiagnostic = log.Add;
+        var heard = new byte[song.Length];
+        await Task.Run(() => stream.ReadExactly(heard));
+        Assert.Equal(song, heard);
+        Assert.Equal(0, stream.Read(new byte[1]));
+        Assert.True(stream.IsMirror);
+        Assert.False(mirror.OriginOnly);
+        int lost = mode is "expired" or "unreachable" ? 2 : 1;
+        Assert.Equal(lost, stream.ReconnectCount);
+        Assert.Equal(1 + lost, bucket.Calls.Count);
+        for (int i = 0; i < bucket.Calls.Count; i++) Assert.Equal(Link(i + 1), bucket.Calls[i].RequestUri!.OriginalString);
+        Assert.All(bucket.Calls.Skip(1), r =>
+        {
+            Assert.Equal("bytes=300000-", r.Headers.Range!.ToString());
+            Assert.Equal("\"object\"", r.Headers.IfRange!.ToString());
+        });
+        // the server is only asked for links: never with the bucket's validator, never for the song itself
+        Assert.All(origin.Calls, r => { Assert.Equal(Song, r.RequestUri); Assert.Null(r.Headers.IfRange); });
+        Assert.Equal(lost, log.Count);
+        Assert.All(log, line => { Assert.DoesNotContain("X-Amz-", line); Assert.DoesNotContain("cloudflarestorage", line); });
+        if (mode == "reset") Assert.Contains("SocketException ConnectionReset", log[0]);
+        if (mode == "expired") Assert.Contains("HTTP 403", log[1]);
+    }
+
+    [Fact]
+    public async Task ASongIsLeftToTheServerOnceItServesItItself()
+    {
+        // The bucket is down, or the computer came home: the server no longer sends us away.
+        var song = Noise(400_000);
+        int asked = 0;
+        var origin = new Fake(r => ++asked == 1 ? Redirect() : Audio(r, song, "server"));
+        var bucket = new Fake(r => Breaks(r, song, "object", 200_000, null));
+        using var home = new HttpClient(origin);
+        using var objects = new HttpClient(bucket);
+        var mirror = new MediaMirror(objects);
+        using var stream = await HttpAudioStream.OpenAsync(home, Song, mirror: mirror);
+        var heard = new byte[song.Length];
+        await Task.Run(() => Assert.Throws<StreamRepresentationChangedException>(() => stream.ReadExactly(heard)));
+        Assert.True(mirror.OriginOnly);
+        Assert.Equal(song[..200_000], heard[..200_000]);
+        Assert.Equal(2, origin.Calls.Count);
+        Assert.Single(bucket.Calls);
+    }
+
+    [Fact]
+    public async Task WithoutAnyConnectionTheMirrorIsNotGivenUp()
+    {
+        var song = Noise(400_000);
+        bool down = false;
+        var origin = new Fake(_ => down ? throw new HttpRequestException("no route") : Redirect());
+        var bucket = new Fake(r =>
+        {
+            if (down) throw new HttpRequestException(Signed);
+            down = true;
+            return Breaks(r, song, "object", 200_000, null);
+        });
+        using var home = new HttpClient(origin);
+        using var objects = new HttpClient(bucket);
+        var mirror = new MediaMirror(objects);
+        using var stream = await HttpAudioStream.OpenAsync(home, Song, mirror: mirror);
+        await Task.Run(() =>
+        {
+            var error = Assert.ThrowsAny<IOException>(() => stream.ReadExactly(new byte[song.Length]));
+            Assert.IsNotType<StreamRepresentationChangedException>(error);
+            Assert.True(HttpAudioStream.IsNetworkTransportError(error)); // the player waits for the network
+            Assert.DoesNotContain("X-Amz-", error.ToString());
+        });
+        Assert.False(mirror.OriginOnly);
+        Assert.Single(bucket.Calls);
+    }
+
+    [Fact]
+    public async Task TheServerSaysWhatTheMirrorPlays()
+    {
+        var origin = new Fake(_ =>
+        {
+            var response = Redirect();
+            foreach (var (name, value) in new[] { ("Quality", "lossless"), ("Format", "flac"), ("Sample-Rate", "96000"), ("Bit-Depth", "24"), ("Bit-Rate", "2900") })
+                response.Headers.Add("X-Sonus-" + name, value);
+            return response;
+        });
+        // (what the bucket itself says does not count)
+        var bucket = new Fake(r => { var a = Audio(r, new byte[200_000], "object"); a.Headers.Add("X-Sonus-Quality", "bucket"); return a; });
+        using var home = new HttpClient(origin);
+        using var objects = new HttpClient(bucket);
+        using var stream = await HttpAudioStream.OpenAsync(home, Song, mirror: new MediaMirror(objects));
+        var said = stream.Metadata;
+        Assert.Equal(("lossless", "flac", 96000, 24, 2900), (said.Quality, said.Format, said.SampleRate, said.BitDepth, said.BitRate));
+        var track = new Track { Id = "1", Title = "", Artist = "", ArtistId = "", Album = "", AlbumId = "", AlbumArtist = "", Suffix = "dsf", SampleRate = 2822400 };
+        Assert.Equal("无损 · 96 kHz/24 位", QualityPolicy.FormatBadge(said, null, track, "lossless").Text);
     }
 
     private static byte[] Wave(int rate)

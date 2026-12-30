@@ -26,7 +26,7 @@ use crate::subsonic::respond::GENERIC;
 use super::browse::{int_or, string};
 use super::query::{self, Cond, ListOptions, QueryError, Song, Viewer};
 use super::writes::{self, Item};
-use super::{NOT_FOUND, Reply, Scope};
+use super::{NOT_FOUND, Reply, Scope, filecache::Cache};
 
 /// A cover art id as Navidrome's `model.ParseArtworkID` reads it.
 #[derive(Debug, PartialEq)]
@@ -77,6 +77,46 @@ fn quality_tag(options: &LibraryOptions) -> String {
 /// `representationTag`: what versions a resized picture, and the key it is cached under.
 fn representation_tag(hash: &str, size: i64, square: bool, options: &LibraryOptions) -> String {
     format!("{hash}.{size}.{square}.{}", quality_tag(options))
+}
+
+/// Makes covers in the clients' sizes for the R2 mirror ahead of anybody asking (`mirror/sync.rs`): the very pictures
+/// `getCoverArt` gives, under the same tags.
+pub struct CoverSizes {
+    options: std::sync::Arc<LibraryOptions>,
+    images: Option<std::sync::Arc<Cache>>,
+}
+
+impl CoverSizes {
+    pub fn new(options: std::sync::Arc<LibraryOptions>, images: Option<std::sync::Arc<Cache>>) -> CoverSizes {
+        CoverSizes { options, images }
+    }
+
+    pub fn tag(&self, hash: &str, size: i64) -> String {
+        representation_tag(hash, size, false, &self.options)
+    }
+
+    /// The cover (`file`: its original) at this size: made before, or now. None: it cannot be made here. It is not kept
+    /// in the cache of resized covers, whose size is the owner's for what is looked at. Blocking.
+    pub fn make(&self, hash: &str, file: &Path, size: i64) -> Option<(Vec<u8>, &'static str)> {
+        let etag = self.tag(hash, size);
+        let kept = resized(&self.options, &etag).or_else(|| self.images.as_ref()?.get(&format!("h-{etag}")).and_then(|path| read_picture(&path)));
+        let bytes = match kept {
+            Some(bytes) => bytes,
+            None => {
+                if encodes_webp(&self.options) {
+                    return None;
+                }
+                let original = read_picture(file).filter(|bytes| bytes.len() as u64 <= max_image_bytes(&self.options))?;
+                let quality = u8::try_from(self.options.cover_art_quality.clamp(1, 100)).unwrap_or(75);
+                match super::resize::resize(&original, u32::try_from(size).ok()?, false, quality) {
+                    super::resize::Resized::Bytes(bytes) => bytes,
+                    super::resize::Resized::Original => original,
+                }
+            }
+        };
+        let content_type = sniff(&bytes)?;
+        Some((bytes, content_type))
+    }
 }
 
 /// Where Navidrome's cache of resized pictures keeps an entry (`spreadFS.KeyMapper`): by the SHA-1 of its key.
@@ -447,7 +487,7 @@ fn source(
     if let (Some(hash), Some(mirror), true) = (cover, scope.mirror, scope.redirect && !not_modified()) {
         let key = if as_is { format!("a/{hash}") } else { crate::mirror::resized_key(etag) };
         if let Some(link) = mirror.link(&key, None, scope.http_method) {
-            return Served::Reply(Reply::Redirect(link));
+            return Served::Reply(Reply::Redirect { link, headers: Vec::new() });
         }
     }
     let bytes = if as_is {

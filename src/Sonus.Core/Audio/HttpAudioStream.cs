@@ -16,6 +16,8 @@ namespace Sonus.Core.Audio;
 ///   1 MB compressed read-ahead ring buffer so brief Wi-Fi drops are absorbed far beyond the 2 s PCM ring.
 /// - Uses bounded Range blocks (64 KB lossy / 128 KB lossless) cached in an LRU during <see cref="ProbeMode"/>
 ///   and tail granule peeks.
+/// - Reading from the mirror, reconnects there the same way with a fresh link (<see cref="RetryMirror"/>), and leaves
+///   it for the home server only when that does not help.
 /// - Enforces per-read I/O timeouts and reconnects across 6 attempts (~10.2 s total backoff) on mid-stream drops,
 ///   while <see cref="AbortActiveStream"/> cancels an in-flight read immediately (0 ms delay, 0 old-offset retries)
 ///   for snappy seeking.
@@ -42,6 +44,9 @@ public sealed class HttpAudioStream : Stream
     private const int MaxDiscardSkipBytes = 256 * 1024;
     private const int MaxOpenAttempts = 4; // 3 retries: 500 + 1500 + 3000 ms = 5.0 s total backoff
     private const int MaxRetryAttempts = 6; // 5 retries: 200 + 500 + 1500 + 3000 + 5000 ms = 10.2 s total backoff
+    private const int MaxMirrorAttempts = 4; // 3 retries (at once, then 200 + 500 ms) before the home server takes over
+    private static readonly TimeSpan MirrorPatience = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan MirrorAnswer = TimeSpan.FromSeconds(8);
 
     /// <summary>Default per-request / per-read I/O timeout (prevents infinite hangs on silent half-open TCP drops).</summary>
     public static readonly TimeSpan DefaultReadTimeout = TimeSpan.FromSeconds(15);
@@ -94,6 +99,7 @@ public sealed class HttpAudioStream : Stream
     private long _totalHttpRequests;
     private long _totalBytesFetched;
     private int _reconnectCount;
+    private long _mirrorLostAt;
     private volatile bool _seekAbortRequested;
     private bool _disposed;
 
@@ -294,12 +300,15 @@ public sealed class HttpAudioStream : Stream
                 ContentType: contentType,
                 TotalBytes: totalLength,
                 AcceptsRanges: acceptsRanges,
-                Quality: request.IsMirror ? "original" : Header(resp, "X-Sonus-Quality"),
-                Format: Header(resp, "X-Sonus-Format"),
-                SampleRate: IntHeader(resp, "X-Sonus-Sample-Rate"),
-                BitDepth: IntHeader(resp, "X-Sonus-Bit-Depth"),
-                BitRate: IntHeader(resp, "X-Sonus-Bit-Rate"),
+                // (a server that does not say what it sends us to only sends us to originals)
+                Quality: Say("X-Sonus-Quality") ?? (request.IsMirror ? "original" : null),
+                Format: Say("X-Sonus-Format"),
+                SampleRate: Number(Say("X-Sonus-Sample-Rate")),
+                BitDepth: Number(Say("X-Sonus-Bit-Depth")),
+                BitRate: Number(Say("X-Sonus-Bit-Rate")),
                 ETag: rawEtag?.ToString());
+
+            string? Say(string name) => request.IsMirror ? request.Said(name) : Header(resp, name);
 
             byte[] headerBuf = new byte[HeaderCacheCapacity];
             int headerLen = 0;
@@ -391,8 +400,8 @@ public sealed class HttpAudioStream : Stream
     private static string? Header(HttpResponseMessage resp, string name) =>
         resp.Headers.TryGetValues(name, out var vals) ? vals.FirstOrDefault() : null;
 
-    private static int? IntHeader(HttpResponseMessage resp, string name) =>
-        int.TryParse(Header(resp, name), System.Globalization.CultureInfo.InvariantCulture, out int v) ? v : null;
+    private static int? Number(string? text) =>
+        int.TryParse(text, System.Globalization.CultureInfo.InvariantCulture, out int v) ? v : null;
 
     private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "...";
 
@@ -470,9 +479,16 @@ public sealed class HttpAudioStream : Stream
         try
         {
             _position = _headerPrefixLen;
-            EnsureActiveSessionAtPosition();
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    EnsureActiveSessionAtPosition();
+                    break;
+                }
+                catch (Exception ex) when (MirrorFailure(ex)) { RetryMirror(ex, attempt); }
+            }
         }
-        catch (Exception ex) when (MirrorFailure(ex)) { throw _request.MirrorFailed(); }
         finally
         {
             _position = savedPos;
@@ -648,7 +664,7 @@ public sealed class HttpAudioStream : Stream
                 }
             }
             catch (OperationCanceledException) when (_cts.IsCancellationRequested) { throw; }
-            catch (Exception ex) when (MirrorFailure(ex)) { throw _request.MirrorFailed(); }
+            catch (Exception ex) when (MirrorFailure(ex)) { RetryMirror(ex, attempt); }
             catch (StreamRepresentationChangedException) { throw; }
             catch (HttpRangeNotHonoredException) { throw; }
             catch (NotSupportedException) { throw; }
@@ -706,7 +722,7 @@ public sealed class HttpAudioStream : Stream
                 WaitRetryDelay(attempt);
             }
             catch (OperationCanceledException) when (_cts.IsCancellationRequested) { throw; }
-            catch (Exception ex) when (MirrorFailure(ex)) { throw _request.MirrorFailed(); }
+            catch (Exception ex) when (MirrorFailure(ex)) { RetryMirror(ex, attempt); }
             catch (StreamRepresentationChangedException) { throw; }
             catch (HttpRangeNotHonoredException) { throw; }
             catch (NotSupportedException) { throw; }
@@ -884,10 +900,59 @@ public sealed class HttpAudioStream : Stream
     private bool MirrorFailure(Exception ex) => _request.IsMirror && !_seekAbortRequested &&
         !_cts.IsCancellationRequested && ex is not OutOfMemoryException;
 
+    /// <summary>
+    /// A connection to the mirror was lost. The bucket, and whatever is on the way to it, closes one that stands still
+    /// (paused, or the read-ahead full), so it is opened again where it stopped, on a fresh link: every reconnect checks
+    /// the object's strong ETag, its length and the exact range before a byte is used. Throws when that is not the way
+    /// on: <see cref="StreamRepresentationChangedException"/> for the home server to take over, or, when the server does
+    /// not answer either, the network's own failure (the mirror stays allowed for when it is back).
+    /// </summary>
+    private void RetryMirror(Exception ex, int attempt)
+    {
+        if (attempt == 0) _mirrorLostAt = Environment.TickCount64;
+        bool lost = ex is HttpRequestException or OperationCanceledException ||
+                    (ex is IOException and not (StreamRepresentationChangedException or HttpRangeNotHonoredException));
+        if (lost && _request.OriginLost)
+        {
+            if (attempt >= MaxRetryAttempts - 1) throw new IOException($"HTTP audio stream lost at {_position}: no connection.");
+        }
+        else if (!lost || attempt >= MaxMirrorAttempts - 1 ||
+                 Environment.TickCount64 - _mirrorLostAt > MirrorPatience.TotalMilliseconds)
+        {
+            OnDiagnostic?.Invoke($"mirror given up at {_position}/{_length} ({Describe(ex)}, attempt {attempt + 1}), the home server takes over");
+            throw _request.MirrorFailed();
+        }
+        lock (_stateLock) CloseActiveStreamLocked();
+        Interlocked.Increment(ref _reconnectCount);
+        OnDiagnostic?.Invoke($"mirror connection lost at {_position}/{_length} ({Describe(ex)}), reconnecting (attempt {attempt + 1})");
+        _request.Renew();
+        if (attempt > 0) WaitRetryDelay(attempt - 1);
+    }
+
+    /// <summary>What went wrong, for the log: kinds and codes only. A message can name the bucket's host or its link.</summary>
+    private static string Describe(Exception ex)
+    {
+        var parts = new List<string>();
+        for (Exception? e = ex; e is not null && parts.Count < 4; e = e.InnerException)
+        {
+            parts.Add(e switch
+            {
+                HttpRequestException { StatusCode: { } status } => $"HTTP {(int)status}",
+                HttpRequestException h => $"{nameof(HttpRequestException)} {h.HttpRequestError}",
+                HttpIOException h => $"{nameof(HttpIOException)} {h.HttpRequestError}",
+                System.Net.Sockets.SocketException s => $"{nameof(System.Net.Sockets.SocketException)} {s.SocketErrorCode}",
+                _ => e.GetType().Name,
+            });
+        }
+        return string.Join(" < ", parts);
+    }
+
     private async Task<HttpResponseMessage> SendRangeAsync(long start, long? end, CancellationToken ct)
     {
-        if (_request.IsMirror && _etag is null) throw new IOException("Missing strong mirror ETag.");
-        var resp = await _request.SendAsync(new RangeHeaderValue(start, end), _etag, ct).ConfigureAwait(false);
+        if (_request.IsMirror && _etag is null) throw new InvalidDataException("Missing strong mirror ETag.");
+        using var answer = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (_request.IsMirror) answer.CancelAfter(MirrorAnswer);
+        var resp = await _request.SendAsync(new RangeHeaderValue(start, end), _etag, answer.Token).ConfigureAwait(false);
         try
         {
             if (resp.IsSuccessStatusCode)
@@ -909,7 +974,7 @@ public sealed class HttpAudioStream : Stream
         if (response.StatusCode != HttpStatusCode.PartialContent || range is null || range.Unit != "bytes" ||
             range.From != start || range.To != last || range.Length != length ||
             (response.Content.Headers.ContentLength is long n && n != last - start + 1))
-            throw new IOException("Invalid mirror range.");
+            throw new InvalidDataException("Invalid mirror range.");
     }
 
     private void WaitRetryDelay(int attempt)

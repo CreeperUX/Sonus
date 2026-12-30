@@ -11,6 +11,8 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::renditions::Tier;
+
 pub const FILE_NAME: &str = "sonus-mirror.db";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,19 +23,22 @@ pub enum Kind {
     /// A cover resized for a client (`r/<…>`), uploaded when a client first asks for that size; its item is the
     /// original's hash.
     Resized,
-    /// The high Opus playback copy (`high/<song id>/<source version>/<rendition version>`), never a backup.
-    High,
+    /// A playback copy (`<tier>/<song id>/<source version>/<rendition version>`, `high/…` for one), never a backup.
+    Copy(Tier),
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Song, Kind::Cover, Kind::Resized, Kind::High];
+    pub const ALL: [Kind; 7] =
+        [Kind::Song, Kind::Cover, Kind::Resized, Kind::Copy(Tier::High), Kind::Copy(Tier::Lossless), Kind::Copy(Tier::VeryHigh), Kind::Copy(Tier::Normal)];
+    /// The playback copies, in the order they go up: what a phone plays by default first.
+    pub const COPIES: [Kind; 4] = [Kind::Copy(Tier::High), Kind::Copy(Tier::Lossless), Kind::Copy(Tier::VeryHigh), Kind::Copy(Tier::Normal)];
 
     fn name(self) -> &'static str {
         match self {
             Kind::Song => "song",
             Kind::Cover => "cover",
             Kind::Resized => "resized",
-            Kind::High => "high",
+            Kind::Copy(tier) => tier.as_str(),
         }
     }
 
@@ -42,9 +47,13 @@ impl Kind {
             "song" => Some(Kind::Song),
             "cover" => Some(Kind::Cover),
             "resized" => Some(Kind::Resized),
-            "high" => Some(Kind::High),
-            _ => None,
+            tier => Tier::parse(tier).map(Kind::Copy),
         }
+    }
+
+    /// Whether this is a playback copy.
+    pub fn is_copy(self) -> bool {
+        matches!(self, Kind::Copy(_))
     }
 
     /// The kind an object's key names.
@@ -54,14 +63,14 @@ impl Kind {
             "m" => Some(Kind::Song),
             "a" => Some(Kind::Cover),
             "r" => Some(Kind::Resized),
-            // The bucket listing is also used for deletions. Never claim an arbitrary object under high/.
-            "high" => {
+            // The bucket listing is also used for deletions. Never claim an arbitrary object under a tier's name.
+            tier => {
+                let tier = Tier::parse(tier)?;
                 let (id, versions) = rest.split_once('/')?;
                 let (source, file) = versions.split_once('/')?;
                 let version = |s: &str| s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-                (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && version(source) && version(file)).then_some(Kind::High)
+                (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && version(source) && version(file)).then_some(Kind::Copy(tier))
             }
-            _ => None,
         }
     }
 }

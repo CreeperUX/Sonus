@@ -922,7 +922,7 @@ in step with the library.
 
   MinIO no longer publishes Windows builds. Not yet tried against real R2 (`docs/r2-mirror.md`, section 10).
 
-**上线顺序：** [方案 A 运行手册](../docs/r2-rollout.md)。首次启用先显式设 `SONUS_R2_REDIRECT=never`，核对镜像与账单后才改为 `away`。播放库就绪的 Opus 160 副本使用独立 `high/` 前缀，不进入原曲恢复清单；仅显式的高档请求可使用这类副本。
+**上线顺序：** [方案 A 运行手册](../docs/r2-rollout.md)。首次启用先显式设 `SONUS_R2_REDIRECT=never`，核对镜像与账单后才改为 `away`。播放库就绪的四档副本各用自己的前缀（`lossless/`、`veryHigh/`、`high/`、`normal/`），不进入原曲恢复清单。
 
 **R2-b: clients are sent to the bucket; the manifest and the restore** (`src/mirror/links.rs`, `manifest.rs`,
 `cli.rs`; `library/stream.rs`, `library/media.rs`). Still off until the bucket's settings are given.
@@ -931,6 +931,7 @@ in step with the library.
 |---|---|
 | `SONUS_R2_REDIRECT` | `away` (default): only clients outside the home networks; `always`; `never` (the mirror only uploads) |
 | `SONUS_R2_HOME_NETWORKS` | Default the LAN's private ranges and this machine: `10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, ::1/128, fc00::/7, fe80::/10`. The client's address is the one the gateway decides (`trust.rs`): behind a trusted proxy, its `X-Forwarded-For` |
+| `SONUS_R2_HOME_NAME` | The server's own name on the internet (`music.example.com`; no `https://`, no port). Devices at home often come from a public address (over IPv6 each has its own; a router may turn IPv4 around): the name is looked up every five minutes, and a client in the /64 of its IPv6 address, or at its IPv4 address, is at home too. Default: not set. While the name has no answer, the last one counts |
 | `SONUS_R2_LINK_LIFETIME` | Default `1h`; `30m`, `2h`, or seconds (1 minute to 6 days) |
 | `SONUS_R2_DELETE_BRAKE` | Default `10%`; `off`. More of the songs and covers than this gone at once (and more than 20): nothing is deleted until the owner says so |
 
@@ -940,19 +941,27 @@ in step with the library.
     client that fails to follow falls back with `sonusMirror=0`);
   - the policy allows it from the client's address (away from home by default);
   - the bucket answered the last health check;
-  - for a song: the file as it is (no transcode; DSF and APE, which are always transcoded, never go), and the ledger
-    has its current version (the file's size and time now) uploaded;
+  - for a song: the file as it is, or the ready playback copy of the tier asked for (`sonusQuality`), and the ledger
+    has its current version (the file's size and time now) uploaded. Nothing is redirected that is transcoded while it
+    plays. A FLAC asked for losslessly is its original, not its rendition: the two hold the same samples, and the
+    original is there already. It is then also what a client away from home gets from here while it is not up, so that
+    one reading on under the same address never meets other bytes;
   - for a cover: a settled picture (not a disc's, looked for at the time), as it is (`a/<hash>`) or at the size asked
     (`r/<sha256 of its representation tag>`), uploaded; a client whose `If-None-Match` matches still gets the 304
     from here.
 
-  The answer carries the player's cookie as a stream does, `Cache-Control: no-store` and `Referrer-Policy:
+  For a song asked for with `sonusQuality`, the answer says what the object is (`X-Sonus-Quality`, `X-Sonus-Format` and
+  the others), which the bucket cannot. It carries the player's cookie as a stream does, `Cache-Control: no-store` and `Referrer-Policy:
   no-referrer`. Links are signed on the hour, so one object has one link for the hour (picture caches hit), and hold
   at least their lifetime (at most an hour more). Sign-in and the user's right to the song or picture are checked
   first, as for any request: a user who may not see it learns nothing of the mirror.
-- **Resized covers** go up when a client first gets that size (made here, or found in a cache): offered to a queue of
-  64, uploaded one at a time within the upload hours (one offered outside them is offered again when asked for again),
-  and recorded in the ledger as `resized`. They go with their original: when the picture is no longer the library's,
+- **Playback copies** (`<tier>/<song id>/<source version>/<file version>`) go up after the songs: `high` first, then
+  the others. A FLAC's own `lossless` one does not. Each is a kind of its own in the ledger; a server from before
+  2026-12-31 knows only `high` and leaves the others alone, so going back is safe.
+- **Resized covers** go up in the sizes the clients use (`COVER_SIZES`, `mirror/mod.rs`) before anybody asks: in the
+  upload hours, within the day's cap, before the songs. Any other size goes up when a client first gets it (made here,
+  or found in a cache): offered to a queue of 256 and uploaded one at a time, at any hour. All are recorded in the
+  ledger as `resized`. They go with their original: when the picture is no longer the library's,
   they are deleted after the grace time. The daily check forgets one the bucket lost (it is uploaded again when asked
   for).
 - **A lost ledger costs nothing but a listing.** On a new ledger the first round checks the bucket before it uploads:

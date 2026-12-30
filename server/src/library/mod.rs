@@ -252,8 +252,9 @@ pub enum Reply {
     Transcode(Box<stream::Pending>),
     /// A cover to resize (media.rs, resize.rs).
     Resize(Box<media::PendingResize>),
-    /// `302 Found` to the R2 mirror: a presigned link, never logged.
-    Redirect(String),
+    /// `302 Found` to the R2 mirror: a presigned link, never logged, and what the bucket cannot say of the object
+    /// (`X-Sonus-Quality` and the like).
+    Redirect { link: String, headers: Vec<(HeaderName, HeaderValue)> },
     /// A cover whose picture has to be read: asked for again with a turn (`Scope::has_turn`).
     Turn,
     /// Navidrome's to answer, or what `Left` has instead (`Reply::left`).
@@ -330,6 +331,8 @@ pub struct Scope<'a> {
     pub renditions: Option<&'a crate::renditions::Renditions>,
     /// Whether this request may be sent to the mirror: it asked (`sonusMirror=1`), from where the owner allows.
     pub redirect: bool,
+    /// The same, whether the bucket answers now or not: what such a client is given must not change its bytes with that.
+    pub away: bool,
     /// The items whose picture is to be looked for once the answer is there.
     pub wanted: &'a std::cell::RefCell<Vec<queue::Wanted>>,
     /// Whether the request may read pictures (else it is answered `Reply::Turn` where it would).
@@ -570,6 +573,11 @@ impl Library {
         self.now_playing.clone()
     }
 
+    /// Makes covers in the clients' sizes, for the R2 mirror.
+    pub fn cover_sizes(&self) -> Arc<media::CoverSizes> {
+        Arc::new(media::CoverSizes::new(self.options.clone(), self.images.clone()))
+    }
+
     /// Shared transcoder handle (used by the playback library worker to find ffmpeg and yield to live transcodes).
     pub fn transcoder(&self) -> Arc<transcoder::Transcoder> {
         self.transcoder.clone()
@@ -724,7 +732,8 @@ impl Library {
             let mirror = self.mirror.get().filter(|mirror| mirror.health.ok()).cloned();
             let renditions = self.renditions.get().cloned();
             let marked = self.marked.get().filter(|_| MARKING.contains(&method)).cloned();
-            let redirect = params.get(MIRROR_PARAM) == b"1" && mirror.as_ref().is_some_and(|mirror| mirror.sends(address));
+            let away = params.get(MIRROR_PARAM) == b"1" && self.mirror.get().is_some_and(|mirror| mirror.away(address));
+            let redirect = away && mirror.is_some();
             let has_turn = turn.is_some();
             let reply = tokio::task::spawn_blocking(move || {
                 let (wanted, covers_gone) = <(std::cell::RefCell<_>, std::cell::RefCell<Vec<String>>)>::default();
@@ -752,6 +761,7 @@ impl Library {
                         mirror: mirror.as_deref(),
                         renditions: renditions.as_deref(),
                         redirect,
+                        away,
                         wanted: &wanted,
                         has_turn,
                         covers_gone: &covers_gone,
@@ -833,7 +843,7 @@ impl Library {
                 answer => answer,
             },
             Reply::Resize(pending) => Ok(self.resize(*pending, headers, cover_by, &format).await),
-            Reply::Redirect(link) => self.redirect(&link, headers, player.as_ref()),
+            Reply::Redirect { link, headers: extra } => self.redirect(&link, extra, headers, player.as_ref()),
             Reply::Error { code, message } => {
                 if !json {
                     self.leave("an error answer in a format other than JSON")?;
@@ -1083,7 +1093,7 @@ impl Library {
 
     /// `302 Found` to the mirror: the presigned link as `Location`, never stored by anyone between (it opens the
     /// object), with Navidrome's usual headers and the player's cookie.
-    fn redirect(&self, link: &str, request: &HeaderMap, player: Option<&Player>) -> Result<Response<Body>, Left> {
+    fn redirect(&self, link: &str, extra: Vec<(HeaderName, HeaderValue)>, request: &HeaderMap, player: Option<&Player>) -> Result<Response<Body>, Left> {
         // a link is ASCII by its making; were it not, the request is Navidrome's
         let location = HeaderValue::from_str(link)
             .map_err(|_| Left::error("a mirror link that is no header value", respond::GENERIC, "the backup copy has no address"))?;
@@ -1094,6 +1104,7 @@ impl Library {
         h.insert(header::LOCATION, location);
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+        h.extend(extra);
         if let Some(player) = player {
             h.insert(header::SET_COOKIE, player.cookie.clone());
         }

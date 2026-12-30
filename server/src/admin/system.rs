@@ -191,6 +191,7 @@ fn shown(name: &str) -> Option<Shown> {
         "SONUS_R2_UPLOAD_HOURS" => s("mirror", "SONUS_R2_UPLOAD_HOURS", Some(crate::mirror::DEFAULT_UPLOAD_HOURS)),
         "SONUS_R2_DAILY_UPLOAD" => s("mirror", "SONUS_R2_DAILY_UPLOAD", Some("20GB")),
         "SONUS_R2_REDIRECT" => s("mirror", "SONUS_R2_REDIRECT", Some("away")),
+        "SONUS_R2_HOME_NAME" => s("mirror", "SONUS_R2_HOME_NAME", None),
         "SONUS_R2_DELETE_BRAKE" => s("mirror", "SONUS_R2_DELETE_BRAKE", Some("10%")),
         _ => None,
     }

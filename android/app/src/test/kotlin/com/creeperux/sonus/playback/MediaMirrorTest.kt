@@ -3,6 +3,7 @@ package com.creeperux.sonus.playback
 import com.creeperux.sonus.core.Login
 import com.creeperux.sonus.core.RedirectRefusedException
 import com.creeperux.sonus.core.Redirects
+import com.creeperux.sonus.core.StreamHeaderInfo
 import com.creeperux.sonus.core.SubsonicClient
 import com.google.common.truth.Truth.assertThat
 import okhttp3.OkHttpClient
@@ -170,8 +171,56 @@ class MediaMirrorTest {
             }
         }
         assertThat(client.read(cover)).isEqualTo("image")
+        // twice the player may open it again where it stopped; then the song restarts from the origin
+        repeat(2) {
+            val lost = assertThrows(IOException::class.java) { client.read(stream) }
+            assertThat(isRepresentationChangedError(lost)).isFalse()
+        }
         val error = assertThrows(StreamRepresentationChangedIOException::class.java) { client.read(stream) }
         assertThat(error.direct).isTrue()
         assertThat(error.urlKey).isEqualTo(stream.url.toString())
+    }
+
+    @Test fun aLostMirrorConnectionGoesOnOnTheMirrorAsLongAsBytesComeThrough() {
+        val big = 1024 * 1024 + 1
+        val client = client { req ->
+            if (req.url.host == "home") req.redirect() else {
+                val broken = object : ForwardingSource(Buffer().write(ByteArray(big))) {
+                    override fun read(sink: Buffer, byteCount: Long): Long = super.read(sink, byteCount).also {
+                        if (it == -1L) throw IOException(signed)
+                    }
+                }
+                val from = req.header("Range")?.removePrefix("bytes=")?.removeSuffix("-")
+                req.answer(if (from == null) 200 else 206).newBuilder().body(broken.buffer().asResponseBody()).apply {
+                    if (from != null) header("Content-Range", "bytes $from-99999999/100000000")
+                }.build()
+            }
+        }
+        repeat(6) { n ->
+            val req = if (n == 0) stream else stream.newBuilder().header("Range", "bytes=${n * big}-").build()
+            val lost = assertThrows(IOException::class.java) { client.read(req) }
+            assertThat(isRepresentationChangedError(lost)).isFalse()
+            assertThat(lost.toString()).doesNotContain("X-Amz-")
+        }
+        val later = calls.filter { it.url.host == host }.drop(1)
+        assertThat(later).hasSize(5)
+        assertThat(later.all { it.header("If-Range") == "\"r2\"" }).isTrue()
+    }
+
+    @Test fun theServerSaysWhatTheMirrorPlays() {
+        val heard = mutableListOf<StreamHeaderInfo>()
+        var says = mapOf("X-Sonus-Quality" to "lossless", "X-Sonus-Format" to "flac", "X-Sonus-Sample-Rate" to "96000", "X-Sonus-Bit-Depth" to "24", "X-Sonus-Bit-Rate" to "2900")
+        val client = SubsonicClient.Shared
+            .mediaClient(StreamIfRangeInterceptor(store, { true }) { _, info -> heard += info }).newBuilder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                if (req.url.host == "home") req.redirect().newBuilder().apply { says.forEach { (k, v) -> header(k, v) } }.build()
+                // what the bucket itself says does not count
+                else req.answer(200, "song").newBuilder().header("X-Sonus-Quality", "bucket").build()
+            }.build()
+        assertThat(client.read(stream)).isEqualTo("song")
+        says = emptyMap() // an older server
+        assertThat(client.read(stream)).isEqualTo("song")
+        assertThat(heard).containsExactly(StreamHeaderInfo("lossless", "flac", 96000, 24, 2900), StreamHeaderInfo(quality = "original")).inOrder()
     }
 }

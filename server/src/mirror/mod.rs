@@ -25,8 +25,9 @@ use hyper::Uri;
 use tracing::{info, warn};
 
 use crate::db::Db;
+use crate::library::media::CoverSizes;
 use crate::library::transcoder::parse_bytes;
-use crate::renditions::{self, Renditions, Tier};
+use crate::renditions::{self, Renditions};
 use ledger::Ledger;
 use s3::{Endpoint, S3};
 use sigv4::Signer;
@@ -264,7 +265,12 @@ pub struct Resized {
 }
 
 /// How many resized covers wait for their upload; more are dropped (offered again when asked for again).
-const RESIZED_QUEUE: usize = 64;
+/// (A page of covers is a few hundred, some 50 KB each.)
+const RESIZED_QUEUE: usize = 256;
+
+/// The sizes Sonus's clients ask for covers in: made for every cover ahead of time (`sync::Worker::cover_sizes`), so that
+/// the first look at one away from home finds it in the bucket. Another size goes up when somebody asks for it.
+pub const COVER_SIZES: [i64; 8] = [64, 96, 128, 256, 300, 512, 600, 1024];
 
 /// The mirror while it runs.
 pub struct Mirror {
@@ -272,6 +278,8 @@ pub struct Mirror {
     pub ledger: Arc<Ledger>,
     pub s3: Arc<S3>,
     pub redirects: links::Redirects,
+    /// Where home is now, by its name (`SONUS_R2_HOME_NAME`).
+    pub home: Arc<links::Home>,
     /// Where resized covers go to be uploaded; none: they are not.
     pub resized: Option<tokio::sync::mpsc::Sender<Resized>>,
 }
@@ -279,7 +287,12 @@ pub struct Mirror {
 impl Mirror {
     /// Whether a client at this address that asks for it (`sonusMirror=1`) may be sent to the bucket now.
     pub fn sends(&self, client: std::net::IpAddr) -> bool {
-        self.health.ok() && self.redirects.applies(client)
+        self.health.ok() && self.away(client)
+    }
+
+    /// Whether a client at this address is one of those sent to the bucket, whether that answers now or not.
+    pub fn away(&self, client: std::net::IpAddr) -> bool {
+        self.redirects.applies(client, &self.home)
     }
 
     /// A presigned link (`GET` or `HEAD`) to the object, when the ledger has it in the bucket (at `size`, when
@@ -289,8 +302,10 @@ impl Mirror {
         if row.state != ledger::State::Uploaded || size.is_some_and(|size| size != row.size) || ledger::Kind::of_key(key) != Some(row.kind) {
             return None;
         }
-        if row.kind == ledger::Kind::High && !key.starts_with(&format!("high/{}/{}/", row.item, row.version)) {
-            return None;
+        if let ledger::Kind::Copy(tier) = row.kind {
+            if !key.starts_with(&format!("{}/{}/{}/", tier.as_str(), row.item, row.version)) {
+                return None;
+            }
         }
         let method = if method == "HEAD" { "HEAD" } else { "GET" };
         let (signed, expires) = self.redirects.signing(chrono::Utc::now());
@@ -308,6 +323,13 @@ impl Mirror {
     }
 }
 
+/// Whether an original of this kind is what a client asking for lossless is given from the bucket: a FLAC is, sample for
+/// sample, what the playback library would make of it, and every client plays it. Everything else (WAV, DSD, APE) goes
+/// up as its lossless playback copy.
+pub fn plays_as_lossless(suffix: &str) -> bool {
+    suffix.eq_ignore_ascii_case("flac")
+}
+
 /// A resized cover's object: `r/` and the SHA-256 of its representation tag (the key of the local cache).
 pub fn resized_key(etag: &str) -> String {
     format!("r/{}", sigv4::sha256_hex(etag.as_bytes()))
@@ -315,7 +337,7 @@ pub fn resized_key(etag: &str) -> String {
 
 /// Recheck the source just before uploading or signing. Both ledgers can lag a rescan, a missing flag, or a file
 /// replacement, and the old playback file itself can still be present for days.
-pub(crate) fn current_high(conn: &rusqlite::Connection, row: &renditions::ledger::Row, path: &Path) -> Option<(String, s3::Stamp)> {
+pub(crate) fn current_copy(conn: &rusqlite::Connection, row: &renditions::ledger::Row, path: &Path) -> Option<(String, s3::Stamp)> {
     let (root, relative): (String, String) = conn
         .query_row("SELECT l.path, m.path FROM media_file m JOIN library l ON l.id = m.library_id WHERE m.id = ?1 AND m.missing = 0", [&row.song_id], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -324,26 +346,32 @@ pub(crate) fn current_high(conn: &rusqlite::Connection, row: &renditions::ledger
     if !crate::library::stream::inside_library(&relative) || s3::Stamp::of(&Path::new(&root).join(relative)).ok()?.version() != row.version {
         return None;
     }
-    high_object(row, path)
+    copy_object(row, path)
 }
 
-/// The same identity for uploads and redirects. Regenerating an Opus file (even at the same length) can change
+/// The same identity for uploads and redirects. Regenerating a file (even at the same length) can change
 /// the bytes without changing the source version. Never follow a symlink in place of the shard or ready file.
-fn high_object(row: &renditions::ledger::Row, path: &Path) -> Option<(String, s3::Stamp)> {
-    if row.tier != Tier::High || row.state != renditions::ledger::State::Ready || row.format != Tier::High.format() || row.file_size == 0 {
+fn copy_object(row: &renditions::ledger::Row, path: &Path) -> Option<(String, s3::Stamp)> {
+    if row.state != renditions::ledger::State::Ready || row.format != row.tier.format() || row.file_size == 0 {
         return None;
     }
     if !path.parent()?.symlink_metadata().ok()?.is_dir() {
         return None;
     }
     let stamp = s3::Stamp::from_metadata(&path.symlink_metadata().ok()?).ok()?;
-    let key = format!("high/{}/{}/{}", row.song_id, row.version, stamp.version());
-    (stamp.size == row.file_size && ledger::Kind::of_key(&key) == Some(ledger::Kind::High)).then_some((key, stamp))
+    let key = format!("{}/{}/{}/{}", row.tier.as_str(), row.song_id, row.version, stamp.version());
+    (stamp.size == row.file_size && ledger::Kind::of_key(&key) == Some(ledger::Kind::Copy(row.tier))).then_some((key, stamp))
 }
 
 /// Starts the mirror's tasks (the health check, the reconciliation and uploads, the resized covers' uploads) on
 /// Navidrome's database; the ledger is made in `data_folder`.
-pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, renditions: Option<Arc<Renditions>>) -> Result<Arc<Mirror>, String> {
+pub fn start(
+    settings: Settings,
+    db: Arc<Db>,
+    data_folder: PathBuf,
+    renditions: Option<Arc<Renditions>>,
+    covers: Option<Arc<CoverSizes>>,
+) -> Result<Arc<Mirror>, String> {
     let ledger = Arc::new(Ledger::open(&data_folder)?);
     let signer = Signer::new(&settings.access_key_id, &settings.secret_access_key, &settings.region);
     let s3 = Arc::new(S3::new(settings.endpoint.clone(), &settings.bucket, signer));
@@ -355,6 +383,7 @@ pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, renditions: 
         db,
         data_folder,
         renditions,
+        covers,
         rate: Arc::new(Rate::new(settings.upload_rate)),
         hours: settings.upload_hours,
         daily_upload: settings.daily_upload,
@@ -363,6 +392,7 @@ pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, renditions: 
         clock: clock.clone(),
         known: Default::default(),
         said: Default::default(),
+        unmade: Default::default(),
     });
     let policy = match settings.redirects.policy {
         links::Policy::Away => "away from the home networks",
@@ -375,15 +405,20 @@ pub fn start(settings: Settings, db: Arc<Db>, data_folder: PathBuf, renditions: 
         upload_hours = %settings.upload_hours.map(|h| format!("{}-{}", h.start.format("%H:%M"), h.end.format("%H:%M"))).unwrap_or_else(|| "all".into()),
         daily_upload = settings.daily_upload,
         redirects = policy,
+        home_name = settings.redirects.home_name.as_deref().unwrap_or("(none)"),
         link_lifetime = settings.redirects.lifetime,
         delete_brake = %settings.delete_brake.map(|share| format!("{}%", share * 100.0)).unwrap_or_else(|| "off".into()),
         "R2 mirror on: clients that ask (sonusMirror=1) are sent to it"
     );
     let (queue, offered) = tokio::sync::mpsc::channel(RESIZED_QUEUE);
     tokio::spawn(sync::health_loop(s3.clone(), health.clone()));
-    tokio::spawn(sync::resized_uploads(offered, s3.clone(), ledger.clone(), health.clone(), settings.upload_hours, clock));
+    tokio::spawn(sync::resized_uploads(offered, s3.clone(), ledger.clone(), health.clone(), clock));
     tokio::spawn(worker.run());
-    Ok(Arc::new(Mirror { health, ledger, s3, redirects: settings.redirects, resized: Some(queue) }))
+    let home = Arc::new(links::Home::default());
+    if let Some(name) = settings.redirects.home_name.clone().filter(|_| settings.redirects.policy == links::Policy::Away) {
+        tokio::spawn(home.clone().follow(name));
+    }
+    Ok(Arc::new(Mirror { health, ledger, s3, redirects: settings.redirects, home, resized: Some(queue) }))
 }
 
 #[cfg(test)]

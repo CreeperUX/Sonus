@@ -99,13 +99,29 @@ public sealed class MediaMirror
 }
 
 /// <summary>Media-only redirect policy. The origin client must have automatic redirects disabled.
-/// Keep a successful GET's object URL for that stream's Ranges. HEAD never supplies a GET target.</summary>
+/// Keep a successful GET's object URL for that stream's Ranges, until it is renewed. HEAD never supplies a GET target.</summary>
 internal sealed class MediaRequest(HttpClient http, Uri origin, HttpMethod method, MediaMirror mirror)
 {
     private readonly string? _fallback = MediaMirror.OriginUrl(origin.OriginalString);
     private Uri? _object;
     private bool _direct;
+    private HttpResponseHeaders? _said;
     public bool IsMirror { get; private set; }
+
+    /// <summary>While the server is asked for a fresh link: it did not answer either, so the connection is down rather
+    /// than the bucket.</summary>
+    public bool OriginLost { get; private set; }
+
+    /// <summary>What the server said of the object when it sent us there (X-Sonus-Quality and the like: the bucket knows
+    /// nothing of them).</summary>
+    public string? Said(string name) => _said is not null && _said.TryGetValues(name, out var values) ? values.FirstOrDefault() : null;
+
+    /// <summary>The next request asks the server for a link again: the old one may have expired, and the server knows
+    /// whether its bucket answers.</summary>
+    public void Renew()
+    {
+        if (IsMirror) _object = null;
+    }
 
     public StreamRepresentationChangedException MirrorFailed()
     {
@@ -118,14 +134,39 @@ internal sealed class MediaRequest(HttpClient http, Uri origin, HttpMethod metho
     {
         if (_object is null)
         {
+            bool renewing = IsMirror;
             Uri uri = mirror.OriginOnly && _fallback is not null ? new Uri(_fallback) : origin;
             bool eligible = _fallback is not null && !mirror.OriginOnly;
             for (int hop = 0; ; hop++)
             {
-                using var request = MakeRequest(uri);
-                var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                // (the bucket's validator means nothing to the server)
+                using var request = MakeRequest(uri, renewing ? null : etag);
+                HttpResponseMessage response;
+                try
+                {
+                    response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (renewing && ex is HttpRequestException or IOException or OperationCanceledException)
+                {
+                    OriginLost = true;
+                    throw;
+                }
+                if (renewing)
+                {
+                    OriginLost = (int)response.StatusCode is 408 or 429 or >= 500;
+                    if (OriginLost)
+                    {
+                        using (response) throw new HttpRequestException("No fresh link now.", null, response.StatusCode);
+                    }
+                }
                 if ((int)response.StatusCode is not (301 or 302 or 303 or 307 or 308))
                 {
+                    if (renewing)
+                    {
+                        // The server serves it itself now (its bucket is down, or we came home): other bytes, perhaps.
+                        response.Dispose();
+                        throw MirrorFailed();
+                    }
                     _direct = response.IsSuccessStatusCode;
                     return response;
                 }
@@ -142,6 +183,7 @@ internal sealed class MediaRequest(HttpClient http, Uri origin, HttpMethod metho
                         IsMirror = true;
                         if (_direct) throw MirrorFailed(); // never pass a local If-Range or cached prefix to R2
                         _object = target;
+                        _said = response.Headers;
                         break;
                     }
                     if (target.IdnHost != uri.IdnHost || target.Query.Contains("X-Amz-", StringComparison.OrdinalIgnoreCase) ||
@@ -154,17 +196,18 @@ internal sealed class MediaRequest(HttpClient http, Uri origin, HttpMethod metho
         }
 
         if (mirror.OriginOnly) throw MirrorFailed();
-        using var signed = MakeRequest(_object);
+        using var signed = MakeRequest(_object, etag);
         var result = await mirror.ObjectClient.SendAsync(signed, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (result.StatusCode == HttpStatusCode.OK || (range is not null && result.StatusCode == HttpStatusCode.PartialContent)) return result;
+        var status = result.StatusCode;
         result.Dispose();
-        throw new HttpRequestException("Mirror request failed.");
+        throw new HttpRequestException("Mirror request failed.", null, status);
 
-        HttpRequestMessage MakeRequest(Uri uri)
+        HttpRequestMessage MakeRequest(Uri uri, EntityTagHeaderValue? validator)
         {
             var request = new HttpRequestMessage(method, uri);
             request.Headers.Range = range;
-            if (etag is not null) request.Headers.IfRange = new RangeConditionHeaderValue(etag);
+            if (validator is not null) request.Headers.IfRange = new RangeConditionHeaderValue(validator);
             return request;
         }
     }
