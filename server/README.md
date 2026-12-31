@@ -961,6 +961,8 @@ in step with the library.
 - **Playback copies** (`<tier>/<song id>/<source version>/<file version>`) go up after the songs: `high` first, then
   the others. A FLAC's own `lossless` one does not. Each is a kind of its own in the ledger; a server from before
   2026-12-31 knows only `high` and leaves the others alone, so going back is safe.
+- **Covers' originals** (`a/<hash>`) come from the server's store, or, for a picture that is a file of its own (an album
+  folder's `cover.jpg`, an uploaded one), from that file while it has the time it was hashed at.
 - **Resized covers** go up in the sizes the clients use (`COVER_SIZES`, `mirror/mod.rs`) before anybody asks: in the
   upload hours, at the upload rate and within the day's cap, before the songs. Any other size goes up when a client
   first gets it (made here, or found in a cache): offered to a queue of 256 and uploaded one at a time, at any hour.

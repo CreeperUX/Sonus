@@ -16,10 +16,12 @@ use super::Health;
 use super::ledger::{Change, Kind, Ledger, Row, State};
 use super::s3::{self, S3, Stamp};
 use super::throttle::{Hours, Rate};
+use crate::artwork::find;
 use crate::db::Db;
 use crate::library::media::{CoverSizes, artwork_file};
 use crate::library::stream::inside_library;
 use crate::renditions::{Renditions, Tier, rendition_path};
+use crate::scanner::walk::is_image_file;
 
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(15 * 60);
 pub const HEALTH_EVERY: Duration = Duration::from_secs(60);
@@ -617,7 +619,7 @@ pub async fn resized_uploads(
     clock: Arc<dyn Fn() -> DateTime<FixedOffset> + Send + Sync>,
 ) {
     while let Some(resized) = offered.recv().await {
-        if !health.ok() || !ledger.wants(&resized.key) {
+        if !health.ok() || !ledger.wants(&resized.key, &resized.cover) {
             continue;
         }
         match put_resized(&s3, &ledger, &resized.key, &resized.cover, resized.bytes, resized.content_type, clock()).await {
@@ -677,6 +679,24 @@ pub fn wanted(db: &Db, data_folder: &Path) -> Result<HashMap<String, Wanted>, St
             Ok((libraries, pictures))
         })
         .map_err(|e| format!("cannot read the covers' files: {e}"))?;
+    // The pictures that are files of their own, in an album's folder or uploaded: the server keeps no copy of these. Only
+    // while the file is the one the hash was taken of, as when the cover is shown (`media::original`).
+    let own_files: Vec<(String, String, i64)> = db
+        .read_blocking(|conn| {
+            conn.prepare(
+                "SELECT DISTINCT hash, source_path, ref_mtime FROM item_artwork WHERE source IN ('folder', 'upload') AND hash != '' AND source_path != ''",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect()
+        })
+        .map_err(|e| format!("cannot read the covers' own files: {e}"))?;
+    let mut own: HashMap<String, PathBuf> = HashMap::new();
+    for (hash, path, mtime) in own_files {
+        let file = PathBuf::from(&path);
+        if !own.contains_key(&hash) && is_image_file(&path) && std::fs::metadata(&file).is_ok_and(|meta| mtime == 0 || find::mtime(&meta) == mtime) {
+            own.insert(hash, file);
+        }
+    }
     let mut picture_paths: HashMap<String, Vec<(i64, String)>> = HashMap::new();
     for (hash, source) in pictures {
         if let Some(place) = libraries.iter().find_map(|(id, root)| Some((*id, relative(Path::new(&source), Path::new(root))?))) {
@@ -700,8 +720,11 @@ pub fn wanted(db: &Db, data_folder: &Path) -> Result<HashMap<String, Wanted>, St
         if hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let file = artwork_file(data_folder, &hash, &mime);
-        let Ok(stamp) = Stamp::of(&file) else { continue };
+        let kept = artwork_file(data_folder, &hash, &mime);
+        let Some((file, stamp)) = [Some(kept), own.remove(&hash)].into_iter().flatten().find_map(|file| Stamp::of(&file).ok().map(|stamp| (file, stamp)))
+        else {
+            continue;
+        };
         let content_type = if mime.starts_with("image/") && mime.bytes().all(|b| b.is_ascii_graphic()) { mime } else { "application/octet-stream".into() };
         let restore = picture_paths.remove(&hash).unwrap_or_default();
         // the hash names the picture's content: its version

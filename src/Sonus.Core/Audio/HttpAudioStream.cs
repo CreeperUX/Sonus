@@ -115,7 +115,10 @@ public sealed class HttpAudioStream : Stream
     /// <summary>Per-request / per-read I/O timeout (defaults to <see cref="DefaultReadTimeout"/>).</summary>
     public TimeSpan IoTimeout { get; set; } = DefaultReadTimeout;
 
-    /// <summary>How long a song may stand still for the mirror before the home server takes over, tries that hang included.</summary>
+    /// <summary>
+    /// How long to try the mirror again, once its connection is known to be lost, before the home server takes over: tries
+    /// that hang included. (One that is open but silent is known to be lost after <see cref="IoTimeout"/>.)
+    /// </summary>
     internal TimeSpan MirrorPatience { get; set; } = TimeSpan.FromSeconds(6);
 
     /// <summary>
@@ -459,6 +462,7 @@ public sealed class HttpAudioStream : Stream
         lock (_stateLock)
         {
             _seekAbortRequested = false;
+            _mirrorLost = false; // what was waited for is not wanted any more
             if (_abortCts.IsCancellationRequested && !_disposed)
             {
                 _abortCts.Dispose();

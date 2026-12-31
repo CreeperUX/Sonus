@@ -316,7 +316,7 @@ impl Mirror {
     pub fn offer_resized(&self, etag: &str, cover: &str, bytes: &[u8], content_type: &'static str) {
         let Some(queue) = &self.resized else { return };
         let key = resized_key(etag);
-        if !self.health.ok() || !self.ledger.wants(&key) {
+        if !self.health.ok() || !self.ledger.wants(&key, cover) {
             return;
         }
         let _ = queue.try_send(Resized { key, cover: cover.to_string(), bytes: bytes.to_vec(), content_type });

@@ -248,9 +248,11 @@ impl Ledger {
         })
     }
 
-    /// Whether a resized cover is to be sent: not in the bucket, or there but about to be deleted.
-    pub fn wants(&self, key: &str) -> bool {
-        self.get(key).is_ok_and(|row| row.is_none_or(|row| row.state == State::Deleting))
+    /// Whether a resized cover is to be sent: not in the bucket, or there but about to be deleted though its cover is here
+    /// (else the next reconciliation would mark it again, and the next client send it again, without end).
+    pub fn wants(&self, key: &str, cover: &str) -> bool {
+        let here = || self.get(&format!("a/{cover}")).is_ok_and(|row| row.is_some_and(|row| row.state != State::Deleting));
+        self.get(key).is_ok_and(|row| row.is_none_or(|row| row.state == State::Deleting && here()))
     }
 
     /// An object uploaded outside the reconciliation (a resized cover): `uploaded` from the start. One about to be deleted

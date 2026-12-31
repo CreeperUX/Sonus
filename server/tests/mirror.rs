@@ -385,6 +385,45 @@ async fn covers_go_up_in_the_clients_sizes_before_anybody_asks() {
 }
 
 #[tokio::test]
+async fn a_cover_that_is_a_file_of_the_albums_folder_goes_up_from_there() {
+    use sonus_server::library::media::CoverSizes;
+    use sonus_server::mirror::{COVER_SIZES, resized_key};
+    let mut w = World::new(None, 0).await;
+    Arc::get_mut(&mut w.worker).unwrap().covers = Some(Arc::new(CoverSizes::new(Default::default(), None)));
+    let picture = common::pictures::png(700, 700);
+    let file = w.music.join("Cover.png");
+    write(&file, &picture, 1_700_000_000);
+    // (the server keeps no copy of such a picture)
+    w.conn.execute("INSERT INTO artwork (hash, mime) VALUES (?1, 'image/png')", [COVER]).unwrap();
+    w.conn
+        .execute(
+            "INSERT INTO item_artwork (item_kind, item_id, hash, source, source_path, ref_mtime) VALUES ('album', 'al', ?1, 'folder', ?2, ?3)",
+            (COVER, file.to_str().unwrap(), 1_700_000_000_000_000_000i64),
+        )
+        .unwrap();
+    sync::check_health(&w.worker.s3, &w.worker.health).await;
+    assert_eq!(w.worker.reconcile().await.unwrap().added, 1);
+    let until = || tokio::time::Instant::now() + Duration::from_secs(60);
+    assert_eq!(w.worker.cover_sizes(until()).await, Round::Done);
+    assert_eq!(w.upload().await, Round::Done);
+    let stored = w.fake.object(&format!("a/{COVER}")).unwrap();
+    assert_eq!((&stored.body[..], stored.content_type.as_str()), (&picture[..], "image/png"));
+    w.worker.reconcile().await.unwrap();
+    for size in COVER_SIZES {
+        assert_eq!(w.state(&resized_key(&format!("{COVER}.{size}.false.q75"))), Some(State::Uploaded), "{size}");
+    }
+    // another picture under the name: not the one the hash is of, until a scan has looked at it
+    write(&file, b"another", 1_700_000_500);
+    w.worker.reconcile().await.unwrap();
+    assert_eq!(w.state(&format!("a/{COVER}")), Some(State::Deleting));
+    let any = resized_key(&format!("{COVER}.300.false.q75"));
+    assert!(!w.ledger.wants(&any, COVER), "a client that still shows it does not send it again and again");
+    write(&file, &picture, 1_700_000_000);
+    w.worker.reconcile().await.unwrap();
+    assert!(w.ledger.wants(&any, COVER) && w.ledger.wants("r/never-sent", COVER));
+}
+
+#[tokio::test]
 async fn a_cover_that_cannot_be_made_holds_nothing_up() {
     use sonus_server::library::media::CoverSizes;
     let mut w = World::new(None, 0).await;

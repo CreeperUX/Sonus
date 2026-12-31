@@ -364,7 +364,7 @@ fn stream_with_quality(song: &Song, quality: Quality, format: &str, max_bit_rate
                 && lossless_src
                 && gives_the_original(scope, song, &orig_etag)
             {
-                if let Some(link) = original_link(scope, song).filter(|_| !has_validators(scope)) {
+                if let Some(link) = original_link(scope, song) {
                     return Ok(Reply::Redirect { link, headers: source_headers() });
                 }
                 return Ok(serve_raw(song, scope, source_headers(), Some(&orig_etag), true));
@@ -578,9 +578,9 @@ pub fn inside_library(path: &str) -> bool {
 }
 
 /// A presigned link to the song's file in the mirror, for a client that may be sent there: only when the mirror has the
-/// file's current version (its size and time now) uploaded.
+/// file's current version (its size and time now) uploaded. Not with a validator of this server's (`has_validators`).
 fn original_link(scope: &Scope, song: &Song) -> Option<String> {
-    let mirror = scope.mirror.filter(|_| scope.redirect)?;
+    let mirror = scope.mirror.filter(|_| scope.redirect && !has_validators(scope))?;
     if !inside_library(&song.path) || song.id.is_empty() || !song.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return None;
     }
