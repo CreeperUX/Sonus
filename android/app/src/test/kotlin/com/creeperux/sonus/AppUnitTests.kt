@@ -414,6 +414,68 @@ class TrackSwipeUiTest {
         assertThat(controller.offset.value).isWithin(0.5f).of(0f)
     }
 
+    /** With Connect the new song is known a round trip later: the first swipe's may arrive while the second one slides. */
+    @Test
+    fun aSongThatArrivesWhileTheNextSwipeSlidesDoesNotBringTheCoverBack() {
+        var nexts = 0
+        var at by mutableStateOf(5)
+        var shown by mutableStateOf(true)
+        lateinit var controller: TrackSwipeController
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            val scope = rememberCoroutineScope()
+            controller = androidx.compose.runtime.remember {
+                TrackSwipeController(
+                    scope = scope,
+                    flickPxPerSec = 700f,
+                    haptics = Haptics {},
+                    motionEnabled = { true },
+                    canSkipNext = { true },
+                    canSkipPrevious = { true },
+                    currentTrackId = { "t$at" },
+                    nextTrackId = { "t${at + 1}" },
+                    onSkipNext = { nexts++ },
+                    onSkipPrevious = {},
+                ).apply { stridePx = 200f }
+            }
+            androidx.compose.runtime.LaunchedEffect(at) { controller.onTrackChanged("t$at") }
+            if (shown) {
+                DisposableEffect(controller) { onDispose(controller::onGone) }
+                Box(Modifier.size(200.dp).directionalDrag(horizontal = controller).testTag("swipe"))
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        fun swipeNext() = compose.onNodeWithTag("swipe").performTouchInput {
+            down(Offset(160f, 100f))
+            repeat(3) { moveBy(Offset(-40f, 0f), delayMillis = 16) }
+            advanceEventTime(16)
+            up()
+        }
+        swipeNext()
+        compose.mainClock.advanceTimeBy(32)
+        swipeNext()
+        assertThat(nexts).isEqualTo(1)
+        // (the clock is the test's: a change has to be told)
+        fun change(what: () -> Unit) = compose.runOnUiThread { what(); androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications() }
+        change { at = 6 } // the answer to the first, in the middle of the second's slide
+        compose.mainClock.advanceTimeBy(400)
+        assertThat(nexts).isEqualTo(2)
+        assertThat(controller.visualOffset("t6")).isWithin(1f).of(-200f) // the third song's cover stays where it slid to
+        assertThat(controller.visualOffset("t7")).isWithin(0.1f).of(0f)
+        change { at = 7 }
+        compose.mainClock.advanceTimeBy(100)
+        assertThat(controller.offset.value).isWithin(0.1f).of(0f)
+        assertThat(controller.isSwipedInto("t7")).isTrue()
+
+        // the cover leaves the screen while it slides: the skip goes out all the same, once
+        swipeNext()
+        compose.mainClock.advanceTimeBy(32)
+        assertThat(nexts).isEqualTo(2)
+        change { shown = false }
+        compose.mainClock.advanceTimeBy(400)
+        assertThat(nexts).isEqualTo(3)
+    }
+
     @Test
     fun rubberBandIsBoundedAndMonotonic() {
         val small = TrackSwipeController.rubberBand(20f, 50f)

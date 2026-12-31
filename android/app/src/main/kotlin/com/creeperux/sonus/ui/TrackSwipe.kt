@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
@@ -268,6 +269,12 @@ class TrackSwipeController(
         }
     }
 
+    /** The covers leave the screen (another view of the player, say): what a finished swipe owes is not lost with them. */
+    fun onGone() {
+        settleJob?.cancel()
+        owed?.invoke()
+    }
+
     override fun onStart() {
         settleJob?.cancel()
         owed?.let { skip ->
@@ -330,12 +337,15 @@ class TrackSwipeController(
             if (dir > 0) onSkipNext() else onSkipPrevious()
             return
         }
-        val fromTrack = currentTrackId()
-        val expectedTrack = if (dir > 0) nextTrackId() else previousTrackId()
+        // read when the skip goes out: an answer to the swipe before may come while this one slides (Connect)
+        var fromTrack: String? = null
+        var expectedTrack: String? = null
         val skip = {
             owed = null
             haptics.dragEnd()
             handoffCached = if (dir > 0) nextCached else prevCached
+            fromTrack = currentTrackId()
+            expectedTrack = if (dir > 0) nextTrackId() else previousTrackId()
             pendingFrom = fromTrack
             if (dir > 0) onSkipNext() else onSkipPrevious()
         }
@@ -406,6 +416,7 @@ fun rememberTrackSwipe(): TrackSwipeController {
     LaunchedEffect(state.trackId) {
         controller.onTrackChanged(state.trackId)
     }
+    DisposableEffect(controller) { onDispose(controller::onGone) }
     return controller
 }
 
