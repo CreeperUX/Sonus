@@ -2119,6 +2119,15 @@ async fn lossless_comes_from_the_mirror_too_a_flac_as_its_original() {
     let etag = headers[header::ETAG].to_str().unwrap().to_string();
     let (status, _, body) = w.stream("GET", &query("lossless"), &[("Range", "bytes=4-"), ("If-Range", &etag)]).await;
     assert_eq!((status, &body[..]), (StatusCode::PARTIAL_CONTENT, &b"original"[..]));
+    // begun with the original from here, and gone on with as Android does, not asking for the bucket any more: the same file
+    let (status, headers, body) = w.stream("GET", "id=s-1&sonusQuality=lossless&sonusMirror=0", &[("Range", "bytes=4-"), ("If-Range", &etag)]).await;
+    assert_eq!((status, &body[..], headers[header::ETAG].to_str().unwrap()), (StatusCode::PARTIAL_CONTENT, &b"original"[..], etag.as_str()));
+    // begun in the bucket by a browser that says so with the bucket's own validator: back to the bucket, which compares it
+    for tag in ["\"d41d8cd98f00b204e9800998ecf8427e\"", "\"d41d8cd98f00b204e9800998ecf8427e-12\""] {
+        let (status, headers, _) = w.stream("GET", &query("lossless"), &[("Range", "bytes=4-"), ("If-Range", tag)]).await;
+        assert_eq!(status, StatusCode::FOUND, "{tag}");
+        assert!(headers[header::LOCATION].to_str().unwrap().contains(&backup));
+    }
     // a client that does not ask, or gave up on the bucket, has the playback copy as before
     let mut copy = String::new();
     for q in ["id=s-1&sonusQuality=lossless", "id=s-1&sonusQuality=lossless&sonusMirror=0"] {

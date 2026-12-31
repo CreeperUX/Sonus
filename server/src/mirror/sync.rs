@@ -173,7 +173,7 @@ impl Worker {
         let (wanted, copies) = tokio::task::spawn_blocking(move || {
             let mut objects = wanted(&db, &folder)?;
             // A playback ledger failure is neither a reason to stop backups nor evidence of a removal.
-            let copies = renditions.is_some_and(|r| match add_copies(&r, &mut objects) {
+            let copies = renditions.is_some_and(|r| match too_deep(&db).and_then(|deep| add_copies(&r, &deep, &mut objects)) {
                 Ok(()) => true,
                 Err(e) => {
                     warn!("R2 mirror: skipping the playback copies: {e}");
@@ -287,6 +287,11 @@ impl Worker {
             }
         };
         let mut songs = std::collections::HashSet::new();
+        // the songs whose original is their lossless copy: there is no new one of that tier to wait for
+        let own_lossless: std::collections::HashSet<String> = {
+            let known = self.known.lock().expect("the known objects' lock");
+            known.values().filter(|want| want.kind == Kind::Song && is_flac(&want.path)).map(|want| want.item.clone()).collect()
+        };
         for kind in Kind::ALL.into_iter().filter(|&k| self.manages(k)) {
             let Ok(rows) = self.ledger.rows(kind) else { return };
             let waiting: std::collections::HashSet<&str> = rows.iter().filter(|r| r.state == State::Pending).map(|r| r.item.as_str()).collect();
@@ -299,7 +304,8 @@ impl Worker {
                     continue;
                 }
                 // Between a source change and regeneration there may not even be a pending row of the copy yet.
-                if kind.is_copy() && songs.contains(&row.item) && !live.contains(row.item.as_str()) {
+                let none_comes = kind == Kind::Copy(Tier::Lossless) && own_lossless.contains(&row.item);
+                if kind.is_copy() && songs.contains(&row.item) && !live.contains(row.item.as_str()) && !none_comes {
                     continue;
                 }
                 // the brake holds what is really gone (not a replaced version, not a resized cover) since the owner's
@@ -333,8 +339,12 @@ impl Worker {
     /// day's cap: small, seen on every page, and a client is only sent to one that is there already.
     pub async fn cover_sizes(&self, until: tokio::time::Instant) -> Round {
         let Some(covers) = self.covers.clone() else { return Round::Done };
+        if self.hours.is_some_and(|hours| !hours.contains((self.clock)().time())) {
+            return Round::Hours;
+        }
+        // (one about to be deleted, though its cover is here, is sent again: that keeps it)
         let mut have: std::collections::HashSet<String> = match self.ledger.rows(Kind::Resized) {
-            Ok(rows) => rows.into_iter().map(|row| row.key).collect(),
+            Ok(rows) => rows.into_iter().filter(|row| row.state != State::Deleting).map(|row| row.key).collect(),
             Err(e) => {
                 warn!("R2 mirror: {e}");
                 return Round::Done;
@@ -376,6 +386,7 @@ impl Worker {
                     self.unmade.lock().expect("the unmade covers' lock").insert(key);
                     continue;
                 };
+                self.rate.take(bytes.len()).await;
                 match put_resized(&self.s3, &self.ledger, &key, &hash, bytes, content_type, now).await {
                     Ok(()) => made += 1,
                     Err(e) if e.is_refusal() => {
@@ -606,7 +617,7 @@ pub async fn resized_uploads(
     clock: Arc<dyn Fn() -> DateTime<FixedOffset> + Send + Sync>,
 ) {
     while let Some(resized) = offered.recv().await {
-        if !health.ok() || !matches!(ledger.get(&resized.key), Ok(None)) {
+        if !health.ok() || !ledger.wants(&resized.key) {
             continue;
         }
         match put_resized(&s3, &ledger, &resized.key, &resized.cover, resized.bytes, resized.content_type, clock()).await {
@@ -699,13 +710,29 @@ pub fn wanted(db: &Db, data_folder: &Path) -> Result<HashMap<String, Wanted>, St
     Ok(wanted)
 }
 
+fn is_flac(file: &Path) -> bool {
+    super::plays_as_lossless(file.extension().and_then(|suffix| suffix.to_str()).unwrap_or_default(), None)
+}
+
+/// The FLACs of more than 24 bits: they are played from their lossless copy, never as they are.
+fn too_deep(db: &Db) -> Result<std::collections::HashSet<String>, String> {
+    db.read_blocking(|conn| {
+        conn.prepare("SELECT id, suffix FROM media_file WHERE bit_depth > 24")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, super::plays_as_lossless(&r.get::<_, String>(1)?, None))))?
+            .filter_map(|row| row.map(|(id, flac)| flac.then_some(id)).transpose())
+            .collect()
+    })
+    .map_err(|e| format!("cannot read the songs' bit depths: {e}"))
+}
+
 /// Join ready playback rows to the very same on-disk source versions selected for backup. Old rows may still be
 /// ready until the playback worker's next reconciliation. Playback copies never have a restore destination.
-fn add_copies(renditions: &Renditions, wanted: &mut HashMap<String, Wanted>) -> Result<(), String> {
+/// `deep`: the songs of `too_deep`.
+fn add_copies(renditions: &Renditions, deep: &std::collections::HashSet<String>, wanted: &mut HashMap<String, Wanted>) -> Result<(), String> {
     for row in renditions.ledger.all_renditions()? {
         let Some(source) = wanted.get(&format!("m/{}/{}", row.song_id, row.version)) else { continue };
         // clients are sent to the original itself (`library/stream.rs`): a second copy of it would only cost
-        if row.tier == Tier::Lossless && super::plays_as_lossless(source.path.extension().and_then(|suffix| suffix.to_str()).unwrap_or_default()) {
+        if row.tier == Tier::Lossless && is_flac(&source.path) && !deep.contains(&row.song_id) {
             continue;
         }
         let Some(path) = rendition_path(&renditions.dir, &row.song_id, &row.version, row.tier) else { continue };

@@ -305,6 +305,31 @@ async fn every_tier_goes_up_but_a_flacs_lossless_one() {
 }
 
 #[tokio::test]
+async fn a_flac_of_32_bits_has_its_copy_there_and_a_wav_made_a_flac_leaves_none_behind() {
+    let mut w = World::new(None, 0).await;
+    w.enable_playback();
+    w.song("s1", "deep.flac", b"32 bits", 100);
+    w.song("s2", "two.wav", b"wav original", 100);
+    w.conn.execute("UPDATE media_file SET bit_depth = 32 WHERE id = 's1'", []).unwrap();
+    w.ready("s1", "deep.flac", Tier::Lossless, b"24 bits", 200);
+    w.ready("s2", "two.wav", Tier::Lossless, b"its copy", 200);
+    sync::check_health(&w.worker.s3, &w.worker.health).await;
+    w.worker.reconcile().await.unwrap();
+    assert_eq!(w.upload().await, Round::Done);
+    let copies = |w: &World| w.fake.keys().iter().filter(|key| key.starts_with("lossless/")).map(|key| key[9..11].to_string()).collect::<Vec<_>>();
+    assert_eq!(copies(&w), ["s1", "s2"]);
+    // the same song, now a FLAC: its original is what clients are sent to, so there is no new copy to wait for
+    w.conn.execute("UPDATE media_file SET path = 'two.flac', suffix = 'flac' WHERE id = 's2'", []).unwrap();
+    write(&w.music.join("two.flac"), b"flac original", 300);
+    w.worker.reconcile().await.unwrap();
+    assert_eq!(w.upload().await, Round::Done);
+    assert_eq!(copies(&w), ["s1", "s2"], "not before the grace time");
+    w.later(8 * DAY);
+    w.worker.delete_due().await;
+    assert_eq!(copies(&w), ["s1"]);
+}
+
+#[tokio::test]
 async fn covers_go_up_in_the_clients_sizes_before_anybody_asks() {
     use sonus_server::library::media::CoverSizes;
     use sonus_server::mirror::{COVER_SIZES, resized_key};
@@ -338,6 +363,25 @@ async fn covers_go_up_in_the_clients_sizes_before_anybody_asks() {
     assert!(w.ledger.rows(Kind::Resized).unwrap().iter().all(|row| row.state == State::Deleting));
     assert_eq!(w.worker.cover_sizes(until()).await, Round::Done);
     assert_eq!(w.puts(), puts);
+    // the picture back within the grace time: so are they, and nothing deletes them
+    w.conn.execute("INSERT INTO item_artwork (item_kind, item_id, hash) VALUES ('album', 'al', ?1)", [COVER]).unwrap();
+    w.worker.reconcile().await.unwrap();
+    assert_eq!(w.worker.cover_sizes(until()).await, Round::Done);
+    assert_eq!(w.puts(), puts + COVER_SIZES.len());
+    let all_up = || w.ledger.rows(Kind::Resized).unwrap().iter().filter(|row| row.state == State::Uploaded).count() == COVER_SIZES.len();
+    assert!(all_up());
+    // the same when a ledger is lost, and the bucket's check does not know whose they are
+    for row in w.ledger.rows(Kind::Resized).unwrap() {
+        w.ledger.apply(&[ledger::Change::Forget { key: row.key }]).unwrap();
+    }
+    w.worker.check_bucket().await.unwrap();
+    assert!(w.ledger.rows(Kind::Resized).unwrap().iter().all(|row| row.state == State::Deleting));
+    assert_eq!(w.worker.cover_sizes(until()).await, Round::Done);
+    w.worker.reconcile().await.unwrap();
+    assert!(all_up(), "with their picture's name again");
+    w.later(8 * DAY);
+    w.worker.delete_due().await;
+    assert!(all_up());
 }
 
 #[tokio::test]

@@ -108,27 +108,37 @@ pub fn stream(scope: &Scope) -> Result<Reply, QueryError> {
     Ok(transcoded(song, &request, offset, scope, &find, Vec::new(), None, false, None))
 }
 
-/// Whether the request carries a validator. R2 has its own ETags and Last-Modified dates: a request with Sonus's stays
-/// here (in particular, never let a resumed Range splice a previous representation onto a regenerated file).
+/// Whether the request carries a validator of this server's. R2 has its own ETags and Last-Modified dates: a request with
+/// Sonus's stays here (in particular, never let a resumed Range splice a previous representation onto a regenerated
+/// file). An `If-Range` with one of R2's is a browser going on with what it was sent to: R2 is the one to compare it.
 fn has_validators(scope: &Scope) -> bool {
-    [header::IF_RANGE, header::IF_MATCH, header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE, header::IF_UNMODIFIED_SINCE]
-        .iter()
-        .any(|name| scope.headers.contains_key(name))
+    scope.headers.get(header::IF_RANGE).is_some_and(|tag| !tag.to_str().is_ok_and(is_the_buckets))
+        || [header::IF_MATCH, header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE, header::IF_UNMODIFIED_SINCE].iter().any(|name| scope.headers.contains_key(name))
+}
+
+/// An ETag as R2 makes them: an MD5, with the number of parts after it for an object sent in parts. Sonus's never look so.
+fn is_the_buckets(tag: &str) -> bool {
+    let Some(tag) = tag.strip_prefix('"').and_then(|tag| tag.strip_suffix('"')) else { return false };
+    let (sum, parts) = tag.split_once('-').unwrap_or((tag, "1"));
+    sum.len() == 32 && sum.bytes().all(|b| b.is_ascii_hexdigit()) && !parts.is_empty() && parts.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Whether a FLAC asked for losslessly is its original rather than its rendition. The two hold the same samples in other
 /// bytes. Away from home it is the original, which is in the bucket already; also when it comes from here (not up yet,
 /// the bucket down), for a client that goes on reading under the same address must find the same file. One that began the
-/// song at home, with the rendition, goes on with that.
-fn gives_the_original(scope: &Scope, song: &Song) -> bool {
-    let began_the_rendition = || {
-        let begun = scope.headers.get(header::IF_RANGE)?.to_str().ok()?;
+/// song with either goes on with that, wherever it is by now and whether it still asks for the mirror: Android stops
+/// asking once it plays bytes of this server's, and given the other file it would load the song anew, over and over.
+fn gives_the_original(scope: &Scope, song: &Song, original: &str) -> bool {
+    if !crate::mirror::plays_as_lossless(&song.suffix, song.bit_depth) {
+        return false;
+    }
+    let Some(begun) = scope.headers.get(header::IF_RANGE).and_then(|tag| tag.to_str().ok()) else { return scope.away };
+    let is_the_renditions = || {
         let version = crate::mirror::s3::Stamp::of(&file_of(song)).ok()?.version();
         let (row, path) = scope.renditions?.ready_file(&song.id, &version, Tier::Lossless)?;
-        (rendition_etag(&version, row.tier, &path, row.file_size) == begun).then_some(())
+        Some(rendition_etag(&version, row.tier, &path, row.file_size) == begun)
     };
-    // (a FLAC of 32 bits plays nowhere but as its 24-bit rendition)
-    scope.away && song.bit_depth.is_none_or(|bits| bits <= 24) && began_the_rendition().is_none()
+    begun == original || (scope.away && is_the_renditions() != Some(true))
 }
 
 /// A presigned link to a ready playback copy, for a client that may be sent to the mirror.
@@ -351,9 +361,8 @@ fn stream_with_quality(song: &Song, quality: Quality, format: &str, max_bit_rate
             } else if tier == Tier::Lossless
                 && offset <= 0
                 && (!explicit_format || format.eq_ignore_ascii_case(&song.suffix))
-                && crate::mirror::plays_as_lossless(&song.suffix)
                 && lossless_src
-                && gives_the_original(scope, song)
+                && gives_the_original(scope, song, &orig_etag)
             {
                 if let Some(link) = original_link(scope, song).filter(|_| !has_validators(scope)) {
                     return Ok(Reply::Redirect { link, headers: source_headers() });
@@ -1451,6 +1460,7 @@ mod tests {
         };
         let tag = "\"0123456789abcdef-lossless\"";
         let old = "\"0123456789abcdef-original\"";
+        assert!(!is_the_buckets(old));
         assert_eq!(check_etag("GET", &[(header::IF_MATCH, tag)], tag), Precondition::Go(String::new()));
         assert_eq!(check_etag("GET", &[(header::IF_MATCH, old)], tag), Precondition::Failed);
         assert_eq!(check_etag("GET", &[(header::IF_MATCH, "W/\"0123456789abcdef-lossless\"")], tag), Precondition::Failed, "If-Match uses strong comparison");

@@ -340,6 +340,36 @@ public sealed class MediaMirrorTests
         if (mode == "expired") Assert.Contains("HTTP 403", log[1]);
     }
 
+    private sealed class Hangs(Func<HttpRequestMessage, HttpResponseMessage?> reply) : HttpMessageHandler
+    {
+        public int Calls;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+        {
+            Calls++;
+            if (reply(req) is { } answer) return answer;
+            await Task.Delay(Timeout.Infinite, ct);
+            throw new InvalidOperationException();
+        }
+    }
+
+    [Fact]
+    public async Task ABucketThatHangsKeepsTheSongWaitingNoLongerThanThePatience()
+    {
+        var song = Noise(400_000);
+        var origin = new Fake(_ => Redirect());
+        var bucket = new Hangs(null!);
+        bucket = new Hangs(r => bucket.Calls == 1 ? Breaks(r, song, "object", 200_000, null) : null);
+        using var home = new HttpClient(origin);
+        using var objects = new HttpClient(bucket);
+        var mirror = new MediaMirror(objects);
+        using var stream = await HttpAudioStream.OpenAsync(home, Song, mirror: mirror);
+        stream.MirrorPatience = TimeSpan.FromSeconds(1);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        await Task.Run(() => Assert.Throws<StreamRepresentationChangedException>(() => stream.ReadExactly(new byte[song.Length])));
+        Assert.InRange(clock.Elapsed.TotalSeconds, 0.8, 3); // one whole wait for an answer alone would be 4
+        Assert.True(mirror.OriginOnly);
+    }
+
     [Fact]
     public async Task ASongIsLeftToTheServerOnceItServesItItself()
     {

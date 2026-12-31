@@ -91,6 +91,15 @@ test('buildStreamParams sends fallback format=opus on unplayable files and falls
   assert.deepEqual(origFlac.params, { id: 'f1', sonusQuality: 'original' });
   assert.equal(origFlac.requestedTier, 'original');
 
+  // Lossless names a FLAC's file itself: a server with a mirror gives other bytes at home than outside, and a browser
+  // reads on without saying which it began with. One of more than 24 bits, or a live transcode at an offset, does not.
+  const lossless = (track, more = {}) => buildStreamParams({ track, setting: 'lossless', serverHasRenditions: true, canPlayTrack: true, audioEl, ...more });
+  assert.deepEqual(lossless(flac), { params: { id: 'f1', sonusQuality: 'original' }, requestedTier: 'lossless' });
+  assert.deepEqual(lossless({ ...flac, suffix: 'FLAC', bitDepth: 24 }).params, { id: 'f1', sonusQuality: 'original' });
+  assert.deepEqual(lossless({ ...flac, bitDepth: 32 }).params, { id: 'f1', sonusQuality: 'lossless' });
+  assert.deepEqual(lossless({ id: 'w1', suffix: 'wav' }).params, { id: 'w1', sonusQuality: 'lossless' });
+  assert.deepEqual(lossless(flac, { timeOffset: 45 }).params, { id: 'f1', sonusQuality: 'lossless', timeOffset: 45 });
+
   const plainWv = buildStreamParams({ track: wv, setting: 'auto', metered: false, alwaysOriginal: false, serverHasRenditions: false, canPlayTrack: false, audioEl });
   assert.deepEqual(plainWv.params, { id: 'wv1', format: 'opus', maxBitRate: 320 });
   assert.equal(plainWv.requestedTier, null);

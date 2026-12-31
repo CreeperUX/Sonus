@@ -248,12 +248,18 @@ impl Ledger {
         })
     }
 
-    /// An object uploaded outside the reconciliation (a resized cover): `uploaded` from the start.
+    /// Whether a resized cover is to be sent: not in the bucket, or there but about to be deleted.
+    pub fn wants(&self, key: &str) -> bool {
+        self.get(key).is_ok_and(|row| row.is_none_or(|row| row.state == State::Deleting))
+    }
+
+    /// An object uploaded outside the reconciliation (a resized cover): `uploaded` from the start. One about to be deleted
+    /// stays (its cover is back, or a ledger was lost and this one did not know whose it was).
     pub fn record_uploaded(&self, key: &str, kind: Kind, item: &str, size: u64, at: i64) -> Result<(), String> {
         self.with(|conn| {
             conn.execute(
                 "INSERT INTO sonus_r2_object (key, kind, item, version, size, state, uploaded_at) VALUES (?1, ?2, ?3, '', ?4, 'uploaded', ?5)
-                 ON CONFLICT(key) DO UPDATE SET state = 'uploaded', size = excluded.size, uploaded_at = excluded.uploaded_at, gone_since = NULL",
+                 ON CONFLICT(key) DO UPDATE SET state = 'uploaded', item = excluded.item, size = excluded.size, uploaded_at = excluded.uploaded_at, gone_since = NULL",
                 params![key, kind.name(), item, size as i64, at],
             )
             .map(|_| ())

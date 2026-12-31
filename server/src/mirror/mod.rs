@@ -316,7 +316,7 @@ impl Mirror {
     pub fn offer_resized(&self, etag: &str, cover: &str, bytes: &[u8], content_type: &'static str) {
         let Some(queue) = &self.resized else { return };
         let key = resized_key(etag);
-        if !self.health.ok() || !matches!(self.ledger.get(&key), Ok(None)) {
+        if !self.health.ok() || !self.ledger.wants(&key) {
             return;
         }
         let _ = queue.try_send(Resized { key, cover: cover.to_string(), bytes: bytes.to_vec(), content_type });
@@ -325,9 +325,9 @@ impl Mirror {
 
 /// Whether an original of this kind is what a client asking for lossless is given from the bucket: a FLAC is, sample for
 /// sample, what the playback library would make of it, and every client plays it. Everything else (WAV, DSD, APE) goes
-/// up as its lossless playback copy.
-pub fn plays_as_lossless(suffix: &str) -> bool {
-    suffix.eq_ignore_ascii_case("flac")
+/// up as its lossless playback copy, and so does a FLAC of 32 bits, which plays nowhere but as that.
+pub fn plays_as_lossless(suffix: &str, bit_depth: Option<i64>) -> bool {
+    suffix.eq_ignore_ascii_case("flac") && bit_depth.is_none_or(|bits| bits <= 24)
 }
 
 /// A resized cover's object: `r/` and the SHA-256 of its representation tag (the key of the local cache).

@@ -908,7 +908,7 @@ async fn rendition_etag_head_preconditions_range_and_cors() {
     let rend_stamp = Stamp::of(&rend_path).unwrap();
     let url = format!("/rest/stream?{ALICE}&id=s-et&sonusQuality=lossless");
     let expected_etag = format!("\"{}-lossless-{}\"", stamp.version(), rend_stamp.version());
-    let stale_orig_etag = format!("\"{}-original\"", stamp.version());
+    let orig_etag = format!("\"{}-original\"", stamp.version());
 
     // 1. HEAD returns metadata + strong ETag (including rendition file stamp) and empty body
     let (status, headers, body) = w.head(&url, &[]).await;
@@ -932,8 +932,13 @@ async fn rendition_etag_head_preconditions_range_and_cors() {
     assert_eq!(body.as_slice(), &rendition[5..15]);
     assert_eq!(headers[header::ETAG], expected_etag.as_str());
 
-    // 4. If-Range carrying stale original ETag -> 200 OK full rendition (never splices original + rendition!)
-    let (status, headers, body) = w.get(&url, &[("Range", "bytes=5-14"), ("If-Range", &stale_orig_etag)]).await;
+    // 4. If-Range carrying the original's ETag (a FLAC begun before its rendition was ready, or outside the home) -> the
+    //    original goes on, under its own ETag (never splices original + rendition!)
+    let (status, headers, body) = w.get(&url, &[("Range", "bytes=5-14"), ("If-Range", &orig_etag)]).await;
+    assert_eq!((status, body.as_slice()), (StatusCode::PARTIAL_CONTENT, &orig[5..15]));
+    assert_eq!((headers[header::ETAG].to_str().unwrap(), headers["x-sonus-quality"].to_str().unwrap()), (orig_etag.as_str(), "original"));
+    //    ... but one of another version of the file -> 200 OK full rendition
+    let (status, headers, body) = w.get(&url, &[("Range", "bytes=5-14"), ("If-Range", "\"0123456789abcdef-original\"")]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body.as_slice(), rendition.as_slice());
     assert_eq!(headers[header::ETAG], expected_etag.as_str());
@@ -957,7 +962,7 @@ async fn rendition_etag_head_preconditions_range_and_cors() {
     let expected_etag = format!("\"{}-lossless-{}\"", stamp.version(), rend_stamp.version());
 
     // 5. If-Match mismatch -> 412; match -> 200
-    let (status, _, _) = w.get(&url, &[("If-Match", &stale_orig_etag)]).await;
+    let (status, _, _) = w.get(&url, &[("If-Match", &orig_etag)]).await;
     assert_eq!(status, StatusCode::PRECONDITION_FAILED);
     let (status, _, body) = w.get(&url, &[("If-Match", &expected_etag)]).await;
     assert_eq!((status, body.as_slice()), (StatusCode::OK, rendition.as_slice()));

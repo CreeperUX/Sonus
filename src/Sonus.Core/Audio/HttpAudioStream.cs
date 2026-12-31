@@ -45,8 +45,8 @@ public sealed class HttpAudioStream : Stream
     private const int MaxOpenAttempts = 4; // 3 retries: 500 + 1500 + 3000 ms = 5.0 s total backoff
     private const int MaxRetryAttempts = 6; // 5 retries: 200 + 500 + 1500 + 3000 + 5000 ms = 10.2 s total backoff
     private const int MaxMirrorAttempts = 4; // 3 retries (at once, then 200 + 500 ms) before the home server takes over
-    private static readonly TimeSpan MirrorPatience = TimeSpan.FromSeconds(6);
     private static readonly TimeSpan MirrorAnswer = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan MirrorReconnect = TimeSpan.FromSeconds(4); // and never past MirrorPatience
 
     /// <summary>Default per-request / per-read I/O timeout (prevents infinite hangs on silent half-open TCP drops).</summary>
     public static readonly TimeSpan DefaultReadTimeout = TimeSpan.FromSeconds(15);
@@ -100,6 +100,7 @@ public sealed class HttpAudioStream : Stream
     private long _totalBytesFetched;
     private int _reconnectCount;
     private long _mirrorLostAt;
+    private bool _mirrorLost;
     private volatile bool _seekAbortRequested;
     private bool _disposed;
 
@@ -113,6 +114,9 @@ public sealed class HttpAudioStream : Stream
 
     /// <summary>Per-request / per-read I/O timeout (defaults to <see cref="DefaultReadTimeout"/>).</summary>
     public TimeSpan IoTimeout { get; set; } = DefaultReadTimeout;
+
+    /// <summary>How long a song may stand still for the mirror before the home server takes over, tries that hang included.</summary>
+    internal TimeSpan MirrorPatience { get; set; } = TimeSpan.FromSeconds(6);
 
     /// <summary>
     /// When true, reads outside the header cache fetch bounded blocks (<see cref="ProbeBlockSize"/>) into an LRU
@@ -910,6 +914,7 @@ public sealed class HttpAudioStream : Stream
     private void RetryMirror(Exception ex, int attempt)
     {
         if (attempt == 0) _mirrorLostAt = Environment.TickCount64;
+        _mirrorLost = true;
         bool lost = ex is HttpRequestException or OperationCanceledException ||
                     (ex is IOException and not (StreamRepresentationChangedException or HttpRangeNotHonoredException));
         if (lost && _request.OriginLost)
@@ -917,7 +922,7 @@ public sealed class HttpAudioStream : Stream
             if (attempt >= MaxRetryAttempts - 1) throw new IOException($"HTTP audio stream lost at {_position}: no connection.");
         }
         else if (!lost || attempt >= MaxMirrorAttempts - 1 ||
-                 Environment.TickCount64 - _mirrorLostAt > MirrorPatience.TotalMilliseconds)
+                 Environment.TickCount64 - _mirrorLostAt >= MirrorPatience.TotalMilliseconds)
         {
             OnDiagnostic?.Invoke($"mirror given up at {_position}/{_length} ({Describe(ex)}, attempt {attempt + 1}), the home server takes over");
             throw _request.MirrorFailed();
@@ -951,7 +956,7 @@ public sealed class HttpAudioStream : Stream
     {
         if (_request.IsMirror && _etag is null) throw new InvalidDataException("Missing strong mirror ETag.");
         using var answer = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        if (_request.IsMirror) answer.CancelAfter(MirrorAnswer);
+        if (_request.IsMirror) answer.CancelAfter(MirrorAnswerLimit());
         var resp = await _request.SendAsync(new RangeHeaderValue(start, end), _etag, answer.Token).ConfigureAwait(false);
         try
         {
@@ -960,11 +965,27 @@ public sealed class HttpAudioStream : Stream
                 // Some object stores ignore If-Range. Check even 206 responses before accepting a single byte.
                 if (_etag is not null && !_etag.Equals(resp.Headers.ETag))
                     throw new StreamRepresentationChangedException("Stream ETag changed.");
-                if (_request.IsMirror) ValidateRange(resp, start, end, _length);
+                if (_request.IsMirror)
+                {
+                    ValidateRange(resp, start, end, _length);
+                    _mirrorLost = false;
+                }
             }
             return resp;
         }
         catch { resp.Dispose(); throw; }
+    }
+
+    /// <summary>
+    /// While the song stands still, a bucket that hangs gets what is left of the patience, not a full wait for each try.
+    /// When the home server does not answer either, nobody waits to take over.
+    /// </summary>
+    private TimeSpan MirrorAnswerLimit()
+    {
+        if (!_mirrorLost) return MirrorAnswer;
+        if (_request.OriginLost) return MirrorReconnect;
+        double left = MirrorPatience.TotalMilliseconds - (Environment.TickCount64 - _mirrorLostAt);
+        return TimeSpan.FromMilliseconds(Math.Clamp(left, 100, MirrorReconnect.TotalMilliseconds));
     }
 
     private static void ValidateRange(HttpResponseMessage response, long start, long? end, long length)

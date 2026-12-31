@@ -41,6 +41,15 @@ export function browserCanPlayTier(tier, audioEl) {
 }
 
 /**
+ * Whether lossless is asked for as the file itself. A Sonus server with a mirror (docs/r2-mirror.md) gives a FLAC of at
+ * most 24 bits as it is away from home and as its rendition at home: the same samples in other bytes. A browser reads
+ * on under one address without saying which it began with, so a page carried out of the house must name the file.
+ */
+function losslessAsItIs(track) {
+  return String(track.suffix ?? '').toLowerCase() === 'flac' && !(track.bitDepth > 24);
+}
+
+/**
  * Builds the `stream` query parameters and tracked `requestedTier` for a track:
  * - Playable tier on a rendition server: includes `sonusQuality`, plus `format=opus&maxBitRate=320` when the
  *   source container itself is not directly playable by the browser (so pending fallback transcodes cleanly).
@@ -59,8 +68,9 @@ export function buildStreamParams({
 }) {
   const tier = resolveTier({ setting, metered, alwaysOriginal, autoDowngradeSteps, serverHasRenditions });
   if (tier && tier !== 'original' && browserCanPlayTier(tier, audioEl)) {
+    const asItIs = tier === 'lossless' && losslessAsItIs(track) && !(timeOffset >= 1);
     const params = canPlayTrack
-      ? { id: track.id, sonusQuality: tier }
+      ? { id: track.id, sonusQuality: asItIs ? 'original' : tier }
       : { id: track.id, sonusQuality: tier, format: 'opus', maxBitRate: 320 };
     if (serverHasRenditions && timeOffset >= 1) {
       params.timeOffset = Math.floor(timeOffset);

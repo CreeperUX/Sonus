@@ -38,9 +38,11 @@ internal fun isRepresentationChangedError(error: Throwable?): Boolean = findRepr
  * in it; clearing it whole (as when it filled up) would drop their guard and let a Range request splice a new
  * representation onto the old one (review 4 §1.1).
  */
-internal fun newStreamEtagStore(max: Int = 256): MutableMap<String, String> =
-    java.util.Collections.synchronizedMap(object : LinkedHashMap<String, String>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > max
+internal fun newStreamEtagStore(max: Int = 256): MutableMap<String, String> = lastUsed(max)
+
+private fun <V> lastUsed(max: Int): MutableMap<String, V> =
+    java.util.Collections.synchronizedMap(object : LinkedHashMap<String, V>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, V>?): Boolean = size > max
     })
 
 /** Guard the logical stream across all hops. R2 and the origin have independent validators, even for the same song. */
@@ -59,7 +61,7 @@ internal class StreamIfRangeInterceptor(
     private val shouldGuard: () -> Boolean,
     private val onStreamHeaders: (songId: String, info: StreamHeaderInfo) -> Unit = { _, _ -> },
 ) : Interceptor {
-    private val lost = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val lost = lastUsed<Int>(64)
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()

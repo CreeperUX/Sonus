@@ -115,8 +115,9 @@ impl Home {
         self.0.read().is_ok_and(|nets| nets.iter().any(|net| net.contains(&client)))
     }
 
-    /// Takes the name's addresses: an IPv6 one stands for its /64 (one home network), an IPv4 one for itself. Returns
-    /// whether that changed anything.
+    /// Takes the name's addresses: an IPv6 one stands for its /64 (one home network), an IPv4 one for itself. An answer
+    /// without any of one kind leaves the last ones of that kind: half an answer must not put half the home outside.
+    /// Returns whether that changed anything.
     pub fn set(&self, addresses: impl IntoIterator<Item = IpAddr>) -> bool {
         let mut nets: Vec<IpNet> = addresses
             .into_iter()
@@ -125,9 +126,12 @@ impl Home {
                 v4 => IpNet::from(v4),
             })
             .collect();
+        let Ok(mut now) = self.0.write() else { return false };
+        let is_v4 = |net: &IpNet| matches!(net, IpNet::V4(_));
+        let (four, six) = (nets.iter().any(is_v4), nets.iter().any(|net| !is_v4(net)));
+        nets.extend(now.iter().filter(|net| if is_v4(net) { !four } else { !six }));
         nets.sort();
         nets.dedup();
-        let Ok(mut now) = self.0.write() else { return false };
         let changed = *now != nets;
         *now = nets;
         changed
@@ -235,6 +239,10 @@ mod tests {
         // the provider gives other addresses
         assert!(home.set([ip("2001:db8:7:7::1")]));
         assert!(r.applies(ip("2001:db8:1:2::9"), &home) && !r.applies(ip("2001:db8:7:7::9"), &home));
+        assert!(!r.applies(ip("203.0.113.7"), &home), "an answer without an IPv4 address says nothing of the last one");
+        assert!(home.set([ip("198.51.100.9")]));
+        assert!(r.applies(ip("203.0.113.7"), &home) && !r.applies(ip("198.51.100.9"), &home) && !r.applies(ip("2001:db8:7:7::9"), &home));
+        assert!(!home.set([]));
         // the owner's word goes before the name
         let always = redirects(&[("SONUS_R2_REDIRECT", "always")]).unwrap();
         assert!(always.applies(ip("2001:db8:7:7::9"), &home));
