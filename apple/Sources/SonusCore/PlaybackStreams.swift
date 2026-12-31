@@ -137,10 +137,7 @@ import Foundation
         } else if id == nextAsset, let next = prepared?.song { prepared = (next, actual); nextBadge = actual.badge.text }
     }
     private static func headers(for url: URL) async -> HTTPURLResponse? {
-        guard !Task.isCancelled else { return nil }
-        var r = URLRequest(url: url); r.httpMethod = "HEAD"; r.timeoutInterval = 5
-        let result = try? await MirrorMedia.session.data(for: r)
-        guard let http = result?.1 as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }; return http
+        Task.isCancelled ? nil : await MirrorMedia.head(url)
     }
     private static func probe(_ plan: StreamPlan, requireHeaders: Bool) async -> StreamPlan {
         guard MirrorMedia.optedIn(plan.url) else {

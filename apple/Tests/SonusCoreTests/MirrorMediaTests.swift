@@ -42,6 +42,36 @@ struct MirrorMediaTests {
         #expect(local.responseInfo == nil && local.url.host == "music.example" && !MirrorMedia.optedIn(local.url))
         #expect(local.url.absoluteString.contains("a%2Bb") && local.url.absoluteString.contains("sonusMirror=0"))
     }
+    /// Every tier may come from R2, which knows nothing of them: the server says it when it sends the client there.
+    @Test func theServerSaysWhatTheMirrorPlays() async throws {
+        let api = try api(), track = Song(id:"1",title:"song",suffix:"dsf",samplingRate:2_822_400)
+        let session = URLSession(configuration: MirrorStub.configuration); defer { session.invalidateAndCancel() }
+        for (type, says, badge) in [("audio/flac", ["Quality":"lossless","Format":"flac","Sample-Rate":"96000","Bit-Depth":"24"], "无损 · 96 kHz/24 位"),
+                                    ("audio/flac", ["Quality":"original","Format":"flac","Sample-Rate":"44100","Bit-Depth":"16"], "无损 · 44.1 kHz/16 位"),
+                                    ("audio/ogg", ["Quality":"veryHigh","Format":"opus","Bit-Rate":"256"], "Opus 256"),
+                                    ("audio/ogg", ["Quality":"normal","Format":"opus"], "Opus 96")] {
+            let song = MirrorStub.Song(Data(count: 1_000), type: type)
+            song.server = { _ in .link(Dictionary(uniqueKeysWithValues: says.map { ("X-Sonus-" + $0.key, $0.value) })) }
+            let head = try #require(await MirrorMedia.head(song.url, in: session))
+            #expect(head.url.map(MirrorMedia.isSignedObject) == true && head.value(forHTTPHeaderField: "ETag") == "\"object\"")
+            // (What the bucket itself says does not count: the stub's says "bucket".)
+            #expect(head.value(forHTTPHeaderField: "x-sonus-quality") == says["Quality"])
+            let plan = api.fallbackStream(for: track).resolving(head)
+            #expect(plan.badge.text == badge && plan.responseInfo?.strongETag == "\"object\"" && plan.acceptsRanges)
+        }
+    }
+    /// A server from before 2026-12-31 sends the client away without a word: the object's name says the tier.
+    @Test func anOlderServersObjectsAreKnownByTheirNames() throws {
+        let plan = try api().fallbackStream(for: Song(id:"1",title:"song",suffix:"flac",bitDepth:24,samplingRate:96000))
+        for (path, type, badge) in [("m/1/abc","audio/flac","无损 · 96 kHz/24 位"),("high/1/a/b","audio/ogg","Opus 160"),("veryHigh/1/a/b","audio/ogg","Opus 256"),
+                                    ("normal/1/a/b","audio/ogg","Opus 96"),("lossless/1/a/b","audio/flac","无损")] {
+            let response = try #require(HTTPURLResponse(url:signed(path),statusCode:206,httpVersion:nil,headerFields:["Content-Type":type,"ETag":"\"mirror\""]))
+            #expect(plan.resolving(MirrorMedia.described(response, by: nil)).badge.text == badge, "\(path)")
+        }
+        // The server's own answers are left as they are.
+        let own = try #require(HTTPURLResponse(url:plan.url,statusCode:206,httpVersion:nil,headerFields:["X-Sonus-Quality":"high"]))
+        #expect(MirrorMedia.described(own, by: nil) === own)
+    }
     @Test func failingCoverRetriesOnceAtOrigin() async throws {
         let url = try api().coverURL(id: "cover")
         let bytes = try Data(contentsOf: URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("assets/icon-32.png"))

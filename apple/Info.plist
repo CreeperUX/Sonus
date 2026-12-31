@@ -15,8 +15,8 @@
         <key>UTTypeIdentifier</key><string>com.creeperux.sonus.track-row</string>
         <key>UTTypeConformsTo</key><array><string>public.data</string></array>
     </dict></array>
-    <key>CFBundleShortVersionString</key><string>0.3.0</string>
-    <key>CFBundleVersion</key><string>5</string>
+    <key>CFBundleShortVersionString</key><string>0.3.1</string>
+    <key>CFBundleVersion</key><string>6</string>
     <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
