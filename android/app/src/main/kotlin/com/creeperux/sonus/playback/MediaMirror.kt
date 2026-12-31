@@ -26,6 +26,8 @@ internal fun HttpUrl.direct(): HttpUrl = newBuilder().setQueryParameter("sonusMi
 /** The previous bytes came from R2. Its validator is meaningful only there. */
 internal class MirrorRange(val etag: String)
 
+private const val SAYS = "X-Sonus-"
+
 internal object MediaMirror : Interceptor {
     private val host = Regex("[0-9a-f]{32}\\.r2\\.cloudflarestorage\\.com")
     private val date = Regex("[0-9]{8}T[0-9]{6}Z")
@@ -61,7 +63,7 @@ internal object MediaMirror : Interceptor {
                 if (!allowMirror || res.code != 302 || !signed(to)) throw RedirectRefusedException(req.url, to)
                 val range = original.tag(MirrorRange::class.java)
                 try {
-                    fetch(chain, original, to, range)?.let { return it }
+                    fetch(chain, original, to, range, res)?.let { return it }
                 } catch (e: IOException) {
                     if (chain.call().isCanceled()) throw IOException("Canceled")
                 }
@@ -74,7 +76,8 @@ internal object MediaMirror : Interceptor {
         throw IOException("too many media redirects")
     }
 
-    private fun fetch(chain: Interceptor.Chain, original: Request, url: HttpUrl, range: MirrorRange?): Response? {
+    /** [sent]: the server's redirect. It says what the object is (X-Sonus-Quality...); the bucket does not know. */
+    private fun fetch(chain: Interceptor.Chain, original: Request, url: HttpUrl, range: MirrorRange?, sent: Response): Response? {
         // A new request, even for HEAD. Never copy auth, cookies, referrer or the original query onto the signed URL.
         val req = Request.Builder().url(url).method(original.method, null).header("Accept-Encoding", "identity").apply {
             original.header("Range")?.let { header("Range", it) }
@@ -99,7 +102,11 @@ internal object MediaMirror : Interceptor {
             }
             val logical = original.newBuilder().tag(MediaMirror::class.java, this).build()
             accepted = true
-            return res.newBuilder().request(logical).networkResponse(null).priorResponse(null).build()
+            val headers = res.headers.newBuilder().apply {
+                res.headers.names().filter { it.startsWith(SAYS, ignoreCase = true) }.forEach { removeAll(it) }
+                sent.headers.filter { it.first.startsWith(SAYS, ignoreCase = true) }.forEach { add(it.first, it.second) }
+            }.build()
+            return res.newBuilder().request(logical).headers(headers).networkResponse(null).priorResponse(null).build()
         } finally {
             if (!accepted) res.close()
         }

@@ -38,19 +38,31 @@ internal fun isRepresentationChangedError(error: Throwable?): Boolean = findRepr
  * in it; clearing it whole (as when it filled up) would drop their guard and let a Range request splice a new
  * representation onto the old one (review 4 §1.1).
  */
-internal fun newStreamEtagStore(max: Int = 256): MutableMap<String, String> =
-    java.util.Collections.synchronizedMap(object : LinkedHashMap<String, String>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > max
+internal fun newStreamEtagStore(max: Int = 256): MutableMap<String, String> = lastUsed(max)
+
+private fun <V> lastUsed(max: Int): MutableMap<String, V> =
+    java.util.Collections.synchronizedMap(object : LinkedHashMap<String, V>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, V>?): Boolean = size > max
     })
 
 /** Guard the logical stream across all hops. R2 and the origin have independent validators, even for the same song. */
 private const val MIRROR = "r2:"
+
+/**
+ * How often a song's connection to R2 may be lost before the origin takes over, counted anew once [ENOUGH] bytes came
+ * through. R2 closes a connection that stands still (paused, the buffer full): ExoPlayer opens it again where it
+ * stopped, with a fresh link and R2's own validator, and the song stays there.
+ */
+private const val LOST_CONNECTIONS = 2
+private const val ENOUGH = 1024L * 1024
 
 internal class StreamIfRangeInterceptor(
     private val streamEtags: MutableMap<String, String>,
     private val shouldGuard: () -> Boolean,
     private val onStreamHeaders: (songId: String, info: StreamHeaderInfo) -> Unit = { _, _ -> },
 ) : Interceptor {
+    private val lost = lastUsed<Int>(64)
+
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()
         val url = original.url
@@ -92,14 +104,25 @@ internal class StreamIfRangeInterceptor(
         }
         if (mirror) {
             streamEtags[key] = MIRROR + etag.orEmpty()
-            if (songId != null) onStreamHeaders(songId, StreamHeaderInfo(quality = "original"))
-            // Mid-body I/O errors happen after the interceptor returned. Never append origin bytes to this response.
+            // (a server that does not say what it sends us to only sends us to originals)
+            if (songId != null) onStreamHeaders(songId, res.says().let { if (it.quality.isNullOrEmpty()) it.copy(quality = "original") else it })
+            // Mid-body I/O errors happen after the interceptor returned. Never append origin bytes to this response: the
+            // player's next request either goes on with this very object (above), or restarts at the timestamp.
             val body = res.body
             val source = object : ForwardingSource(body.source()) {
+                private var came = 0L
+
                 override fun read(sink: Buffer, byteCount: Long): Long = try {
-                    super.read(sink, byteCount)
+                    super.read(sink, byteCount).also {
+                        if (it > 0 && came < ENOUGH) {
+                            came += it
+                            if (came >= ENOUGH) lost.remove(key)
+                        }
+                    }
                 } catch (e: IOException) {
                     if (chain.call().isCanceled()) throw e
+                    if (etag != null && lost.merge(key, 1, Int::plus)!! <= LOST_CONNECTIONS) throw IOException("mirror connection lost")
+                    lost.remove(key)
                     throw original.mirrorChanged()
                 }
             }
@@ -108,22 +131,18 @@ internal class StreamIfRangeInterceptor(
         // An origin 206 honoring If-Range can omit the validator. Keep using the one it matched.
         val originTag = etag ?: validator
         if (optedIn || (guard && originTag != null)) streamEtags[key] = if (guard) originTag.orEmpty() else ""
-        val q = res.header("X-Sonus-Quality")
-        val fmt = res.header("X-Sonus-Format")
-        if (!songId.isNullOrEmpty() && (!q.isNullOrEmpty() || !fmt.isNullOrEmpty())) {
-            onStreamHeaders(
-                songId,
-                StreamHeaderInfo(
-                    quality = q,
-                    format = fmt,
-                    sampleRate = res.header("X-Sonus-Sample-Rate")?.toIntOrNull(),
-                    bitDepth = res.header("X-Sonus-Bit-Depth")?.toIntOrNull(),
-                    bitRate = res.header("X-Sonus-Bit-Rate")?.toIntOrNull(),
-                ),
-            )
-        }
+        val says = res.says()
+        if (!songId.isNullOrEmpty() && (!says.quality.isNullOrEmpty() || !says.format.isNullOrEmpty())) onStreamHeaders(songId, says)
         return res
     }
+
+    private fun Response.says() = StreamHeaderInfo(
+        quality = header("X-Sonus-Quality"),
+        format = header("X-Sonus-Format"),
+        sampleRate = header("X-Sonus-Sample-Rate")?.toIntOrNull(),
+        bitDepth = header("X-Sonus-Bit-Depth")?.toIntOrNull(),
+        bitRate = header("X-Sonus-Bit-Rate")?.toIntOrNull(),
+    )
 }
 
 /**

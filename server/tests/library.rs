@@ -1886,7 +1886,7 @@ fn test_mirror(fake: &common::fake_s3::FakeS3, home: &str) -> (Arc<Mirror>, toki
     let home = home.to_string();
     let redirects = Redirects::from_env(&|name| (name == "SONUS_R2_HOME_NETWORKS").then(|| home.clone())).unwrap();
     let (queue, offered) = tokio::sync::mpsc::channel(8);
-    (Arc::new(Mirror { health, ledger: Arc::new(Ledger::in_memory()), s3, redirects, resized: Some(queue) }), offered)
+    (Arc::new(Mirror { health, ledger: Arc::new(Ledger::in_memory()), s3, redirects, home: Default::default(), resized: Some(queue) }), offered)
 }
 
 /// A request to a presigned link, as a client following the redirect makes it.
@@ -2011,7 +2011,7 @@ async fn only_an_explicit_ready_current_high_request_goes_to_the_playback_copy()
         ledger.mark_ready("s-1", &version, Tier::High, 48000, 0, 2, 480000, size, 1).unwrap();
         assert_eq!(w.stream("GET", query, &[]).await.2, high);
         mirror.s3.put_bytes(&key, high.as_slice().into(), "audio/ogg").await.unwrap();
-        let add = |size| Change::Add { key: key.clone(), kind: Kind::High, item: "s-1".into(), version: version.clone(), size };
+        let add = |size| Change::Add { key: key.clone(), kind: Kind::Copy(Tier::High), item: "s-1".into(), version: version.clone(), size };
         mirror.ledger.apply(&[add(size + 1)]).unwrap();
         mirror.ledger.mark_uploaded(&key, 1).unwrap();
         assert_eq!(w.stream("GET", query, &[]).await.2, high, "wrong size");
@@ -2029,6 +2029,7 @@ async fn only_an_explicit_ready_current_high_request_goes_to_the_playback_copy()
         let (status, headers, _) = w.stream("GET", query, &[("Range", "bytes=1-4")]).await;
         assert_eq!(status, StatusCode::FOUND);
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!((headers["x-sonus-quality"].to_str().unwrap(), headers["x-sonus-format"].to_str().unwrap()), ("high", "opus"));
         let link = headers[header::LOCATION].to_str().unwrap();
         assert!(link.contains(&key));
         let (status, headers, part) = follow(link, "GET", Some("bytes=1-4")).await;
@@ -2059,7 +2060,9 @@ async fn only_an_explicit_ready_current_high_request_goes_to_the_playback_copy()
         w.db().execute("UPDATE media_file SET missing = 1 WHERE id = 's-1'", []).unwrap();
         assert!(!w.stream("GET", query, &[]).await.1.contains_key(header::LOCATION));
         w.db().execute("UPDATE media_file SET missing = 0, suffix = 'wma', codec = 'wmav2' WHERE id = 's-1'", []).unwrap();
-        assert_eq!(w.stream("GET", "id=s-1&sonusQuality=veryHigh&sonusMirror=1", &[]).await.2, high, "an implicit high fallback stays local");
+        let (status, headers, _) = w.stream("GET", "id=s-1&sonusQuality=veryHigh&sonusMirror=1", &[]).await;
+        assert_eq!((status, headers["x-sonus-quality"].to_str().unwrap()), (StatusCode::FOUND, "high"), "what stands in for a WMA's very high");
+        assert!(headers[header::LOCATION].to_str().unwrap().contains(&key));
         w.db().execute("UPDATE media_file SET suffix = 'flac', codec = 'flac' WHERE id = 's-1'", []).unwrap();
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified + Duration::from_secs(10)).unwrap();
@@ -2070,6 +2073,119 @@ async fn only_an_explicit_ready_current_high_request_goes_to_the_playback_copy()
         ledger.mark_ready("s-1", &version, Tier::High, 48000, 0, 2, 480000, size, 2).unwrap();
         std::fs::write(&source, b"changed").unwrap();
         assert_eq!(w.stream("GET", query, &[]).await.2, b"changed");
+    }
+}
+
+#[tokio::test]
+async fn lossless_comes_from_the_mirror_too_a_flac_as_its_original() {
+    use sonus_server::mirror::{ledger::Kind, s3::Stamp};
+    use sonus_server::renditions::{Tier, ledger, rendition_path};
+    let fake = common::fake_s3::FakeS3::start().await;
+    let (mirror, _) = test_mirror(&fake, "192.168.0.0/16");
+    let playback = Arc::new(ledger::Ledger::in_memory());
+    let options = LibraryOptions { ffmpeg_path: "nonexistent-sonus-test-ffmpeg".into(), ..LibraryOptions::default() };
+    let w = world_with_playback(options, true, Some(mirror.clone()), Some(playback.clone())).await;
+    let music = w.dir.join("music");
+    let source = music.join("a/One.flac");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"the original").unwrap();
+    w.db().execute("UPDATE library SET path = ?1", [music.to_string_lossy()]).unwrap();
+    let version = Stamp::of(&source).unwrap().version();
+    let mut keys = std::collections::HashMap::new();
+    for tier in Tier::ALL {
+        let path = rendition_path(&w.dir.join("playback"), "s-1", &version, tier).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("copy {}", tier.as_str())).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        playback.apply(&[ledger::Change::Add { song_id: "s-1".into(), version: version.clone(), tier, album_id: "al".into() }]).unwrap();
+        playback.mark_ready("s-1", &version, tier, 96000, 24, 2, 960000, size, 1).unwrap();
+        keys.insert(tier, (format!("{}/s-1/{version}/{}", tier.as_str(), Stamp::of(&path).unwrap().version()), size));
+    }
+    let backup = format!("m/s-1/{version}");
+    let query = |quality: &str| format!("id=s-1&sonusQuality={quality}&sonusMirror=1");
+
+    // not up yet: from here, but already the file the bucket will give (a client may go on reading there later)
+    let (status, headers, body) = w.stream("GET", &query("lossless"), &[]).await;
+    assert_eq!((status, &body[..], headers["x-sonus-quality"].to_str().unwrap()), (StatusCode::OK, &b"the original"[..], "original"));
+    mirror.ledger.record_uploaded(&backup, Kind::Song, "s-1", 12, 1).unwrap();
+    let (status, headers, _) = w.stream("GET", &query("lossless"), &[]).await;
+    assert_eq!((status, headers["x-sonus-quality"].to_str().unwrap(), headers["x-sonus-format"].to_str().unwrap()), (StatusCode::FOUND, "original", "flac"));
+    assert!(headers[header::LOCATION].to_str().unwrap().contains(&backup));
+    // the bucket not answering, or a validator of this server's: the same file from here
+    mirror.health.down(&transport_failure());
+    assert_eq!(w.stream("GET", &query("lossless"), &[("Range", "bytes=4-")]).await.2, b"original");
+    mirror.health.up();
+    let (_, headers, _) = w.stream("GET", "id=s-1&sonusQuality=original&sonusMirror=0", &[]).await;
+    let etag = headers[header::ETAG].to_str().unwrap().to_string();
+    let (status, _, body) = w.stream("GET", &query("lossless"), &[("Range", "bytes=4-"), ("If-Range", &etag)]).await;
+    assert_eq!((status, &body[..]), (StatusCode::PARTIAL_CONTENT, &b"original"[..]));
+    // begun with the original from here, and gone on with as Android does, not asking for the bucket any more: the same file
+    let (status, headers, body) = w.stream("GET", "id=s-1&sonusQuality=lossless&sonusMirror=0", &[("Range", "bytes=4-"), ("If-Range", &etag)]).await;
+    assert_eq!((status, &body[..], headers[header::ETAG].to_str().unwrap()), (StatusCode::PARTIAL_CONTENT, &b"original"[..], etag.as_str()));
+    // begun in the bucket by a browser that says so with the bucket's own validator: back to the bucket, which compares it
+    for tag in ["\"d41d8cd98f00b204e9800998ecf8427e\"", "\"d41d8cd98f00b204e9800998ecf8427e-12\""] {
+        let (status, headers, _) = w.stream("GET", &query("lossless"), &[("Range", "bytes=4-"), ("If-Range", tag)]).await;
+        assert_eq!(status, StatusCode::FOUND, "{tag}");
+        assert!(headers[header::LOCATION].to_str().unwrap().contains(&backup));
+    }
+    // a client that does not ask, or gave up on the bucket, has the playback copy as before
+    let mut copy = String::new();
+    for q in ["id=s-1&sonusQuality=lossless", "id=s-1&sonusQuality=lossless&sonusMirror=0"] {
+        let (_, headers, body) = w.stream("GET", q, &[]).await;
+        assert_eq!((&body[..], headers["x-sonus-quality"].to_str().unwrap()), (&b"copy lossless"[..], "lossless"), "{q}");
+        copy = headers[header::ETAG].to_str().unwrap().to_string();
+    }
+    // a song begun at home and gone on with outside: the file it began with
+    let (status, _, body) = w.stream("GET", &query("lossless"), &[("Range", "bytes=5-"), ("If-Range", &copy)]).await;
+    assert_eq!((status, &body[..]), (StatusCode::PARTIAL_CONTENT, &b"lossless"[..]));
+
+    // the other tiers: their copies, once they are up
+    for tier in [Tier::VeryHigh, Tier::Normal] {
+        let name = tier.as_str();
+        assert_eq!(w.stream("GET", &query(name), &[]).await.2, format!("copy {name}").as_bytes());
+        let (key, size) = &keys[&tier];
+        mirror
+            .ledger
+            .apply(&[sonus_server::mirror::ledger::Change::Add {
+                key: key.clone(),
+                kind: Kind::Copy(tier),
+                item: "s-1".into(),
+                version: version.clone(),
+                size: *size,
+            }])
+            .unwrap();
+        mirror.ledger.mark_uploaded(key, 1).unwrap();
+        let (status, headers, _) = w.stream("GET", &query(name), &[]).await;
+        assert_eq!((status, headers["x-sonus-quality"].to_str().unwrap()), (StatusCode::FOUND, name));
+        assert!(headers[header::LOCATION].to_str().unwrap().contains(key.as_str()));
+    }
+
+    // a WAV's lossless is its FLAC copy, never the WAV itself (its original is a backup)
+    w.db().execute("UPDATE media_file SET suffix = 'wav', codec = 'pcm' WHERE id = 's-1'", []).unwrap();
+    assert_eq!(w.stream("GET", &query("lossless"), &[]).await.2, b"copy lossless", "not up yet");
+    let (key, size) = &keys[&Tier::Lossless];
+    mirror
+        .ledger
+        .apply(&[sonus_server::mirror::ledger::Change::Add {
+            key: key.clone(),
+            kind: Kind::Copy(Tier::Lossless),
+            item: "s-1".into(),
+            version: version.clone(),
+            size: *size,
+        }])
+        .unwrap();
+    mirror.ledger.mark_uploaded(key, 1).unwrap();
+    let (status, headers, _) = w.stream("GET", &query("lossless"), &[]).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert!(headers[header::LOCATION].to_str().unwrap().contains(key.as_str()));
+    for (name, value) in [("x-sonus-quality", "lossless"), ("x-sonus-format", "flac"), ("x-sonus-sample-rate", "96000"), ("x-sonus-bit-depth", "24")] {
+        assert_eq!(headers[name], value, "{name}");
+    }
+
+    // at home by the home's own name (the tests' client is 127.0.0.1): nothing of it from the bucket
+    assert!(mirror.home.set(["127.0.0.1".parse().unwrap()]));
+    for quality in ["lossless", "veryHigh", "normal"] {
+        assert_eq!(w.stream("GET", &query(quality), &[]).await.0, StatusCode::OK, "{quality}");
     }
 }
 

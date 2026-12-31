@@ -11,6 +11,8 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::renditions::Tier;
+
 pub const FILE_NAME: &str = "sonus-mirror.db";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,19 +23,22 @@ pub enum Kind {
     /// A cover resized for a client (`r/<…>`), uploaded when a client first asks for that size; its item is the
     /// original's hash.
     Resized,
-    /// The high Opus playback copy (`high/<song id>/<source version>/<rendition version>`), never a backup.
-    High,
+    /// A playback copy (`<tier>/<song id>/<source version>/<rendition version>`, `high/…` for one), never a backup.
+    Copy(Tier),
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Song, Kind::Cover, Kind::Resized, Kind::High];
+    pub const ALL: [Kind; 7] =
+        [Kind::Song, Kind::Cover, Kind::Resized, Kind::Copy(Tier::High), Kind::Copy(Tier::Lossless), Kind::Copy(Tier::VeryHigh), Kind::Copy(Tier::Normal)];
+    /// The playback copies, in the order they go up: what a phone plays by default first.
+    pub const COPIES: [Kind; 4] = [Kind::Copy(Tier::High), Kind::Copy(Tier::Lossless), Kind::Copy(Tier::VeryHigh), Kind::Copy(Tier::Normal)];
 
     fn name(self) -> &'static str {
         match self {
             Kind::Song => "song",
             Kind::Cover => "cover",
             Kind::Resized => "resized",
-            Kind::High => "high",
+            Kind::Copy(tier) => tier.as_str(),
         }
     }
 
@@ -42,9 +47,13 @@ impl Kind {
             "song" => Some(Kind::Song),
             "cover" => Some(Kind::Cover),
             "resized" => Some(Kind::Resized),
-            "high" => Some(Kind::High),
-            _ => None,
+            tier => Tier::parse(tier).map(Kind::Copy),
         }
+    }
+
+    /// Whether this is a playback copy.
+    pub fn is_copy(self) -> bool {
+        matches!(self, Kind::Copy(_))
     }
 
     /// The kind an object's key names.
@@ -54,14 +63,14 @@ impl Kind {
             "m" => Some(Kind::Song),
             "a" => Some(Kind::Cover),
             "r" => Some(Kind::Resized),
-            // The bucket listing is also used for deletions. Never claim an arbitrary object under high/.
-            "high" => {
+            // The bucket listing is also used for deletions. Never claim an arbitrary object under a tier's name.
+            tier => {
+                let tier = Tier::parse(tier)?;
                 let (id, versions) = rest.split_once('/')?;
                 let (source, file) = versions.split_once('/')?;
                 let version = |s: &str| s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-                (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && version(source) && version(file)).then_some(Kind::High)
+                (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && version(source) && version(file)).then_some(Kind::Copy(tier))
             }
-            _ => None,
         }
     }
 }
@@ -239,12 +248,20 @@ impl Ledger {
         })
     }
 
-    /// An object uploaded outside the reconciliation (a resized cover): `uploaded` from the start.
+    /// Whether a resized cover is to be sent: not in the bucket, or there but about to be deleted though its cover is here
+    /// (else the next reconciliation would mark it again, and the next client send it again, without end).
+    pub fn wants(&self, key: &str, cover: &str) -> bool {
+        let here = || self.get(&format!("a/{cover}")).is_ok_and(|row| row.is_some_and(|row| row.state != State::Deleting));
+        self.get(key).is_ok_and(|row| row.is_none_or(|row| row.state == State::Deleting && here()))
+    }
+
+    /// An object uploaded outside the reconciliation (a resized cover): `uploaded` from the start. One about to be deleted
+    /// stays (its cover is back, or a ledger was lost and this one did not know whose it was).
     pub fn record_uploaded(&self, key: &str, kind: Kind, item: &str, size: u64, at: i64) -> Result<(), String> {
         self.with(|conn| {
             conn.execute(
                 "INSERT INTO sonus_r2_object (key, kind, item, version, size, state, uploaded_at) VALUES (?1, ?2, ?3, '', ?4, 'uploaded', ?5)
-                 ON CONFLICT(key) DO UPDATE SET state = 'uploaded', size = excluded.size, uploaded_at = excluded.uploaded_at, gone_since = NULL",
+                 ON CONFLICT(key) DO UPDATE SET state = 'uploaded', item = excluded.item, size = excluded.size, uploaded_at = excluded.uploaded_at, gone_since = NULL",
                 params![key, kind.name(), item, size as i64, at],
             )
             .map(|_| ())

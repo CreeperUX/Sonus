@@ -244,7 +244,7 @@ pub fn start_renditions_and_mirror(
     }
     // off without the owner's bucket and keys (SONUS_R2_*): then nothing of it runs
     if let Some(settings) = mirror {
-        match crate::mirror::start(settings, db, data_folder, running) {
+        match crate::mirror::start(settings, db, data_folder, running, gateway.library().map(|library| library.cover_sizes())) {
             Ok(mirror) => {
                 if let Some(library) = gateway.library() {
                     library.set_mirror(mirror);

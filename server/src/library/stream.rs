@@ -100,25 +100,54 @@ pub fn stream(scope: &Scope) -> Result<Reply, QueryError> {
     if request.is_raw() {
         // the file as it is: from the R2 mirror, for a client that asked and may be sent there, when the mirror has
         // this very version of it
-        if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
-            return Ok(Reply::Redirect(link));
+        if let Some(link) = original_link(scope, song) {
+            return Ok(Reply::Redirect { link, headers: Vec::new() });
         }
         return Ok(serve_raw(song, scope, Vec::new(), None, false));
     }
     Ok(transcoded(song, &request, offset, scope, &find, Vec::new(), None, false, None))
 }
 
-/// R2 has its own ETags and Last-Modified dates. Keep requests with Sonus validators here (in particular, never
-/// let a resumed Range splice a previous representation onto a regenerated file).
-fn high_link(scope: &Scope, row: &renditions::ledger::Row, path: &Path) -> Option<String> {
+/// Whether the request carries a validator of this server's. R2 has its own ETags and Last-Modified dates: a request with
+/// Sonus's stays here (in particular, never let a resumed Range splice a previous representation onto a regenerated
+/// file). An `If-Range` with one of R2's is a browser going on with what it was sent to: R2 is the one to compare it.
+fn has_validators(scope: &Scope) -> bool {
+    scope.headers.get(header::IF_RANGE).is_some_and(|tag| !tag.to_str().is_ok_and(is_the_buckets))
+        || [header::IF_MATCH, header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE, header::IF_UNMODIFIED_SINCE].iter().any(|name| scope.headers.contains_key(name))
+}
+
+/// An ETag as R2 makes them: an MD5, with the number of parts after it for an object sent in parts. Sonus's never look so.
+fn is_the_buckets(tag: &str) -> bool {
+    let Some(tag) = tag.strip_prefix('"').and_then(|tag| tag.strip_suffix('"')) else { return false };
+    let (sum, parts) = tag.split_once('-').unwrap_or((tag, "1"));
+    sum.len() == 32 && sum.bytes().all(|b| b.is_ascii_hexdigit()) && !parts.is_empty() && parts.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether a FLAC asked for losslessly is its original rather than its rendition. The two hold the same samples in other
+/// bytes. Away from home it is the original, which is in the bucket already; also when it comes from here (not up yet,
+/// the bucket down), for a client that goes on reading under the same address must find the same file. One that began the
+/// song with either goes on with that, wherever it is by now and whether it still asks for the mirror: Android stops
+/// asking once it plays bytes of this server's, and given the other file it would load the song anew, over and over.
+fn gives_the_original(scope: &Scope, song: &Song, original: &str) -> bool {
+    if !crate::mirror::plays_as_lossless(&song.suffix, song.bit_depth) {
+        return false;
+    }
+    let Some(begun) = scope.headers.get(header::IF_RANGE).and_then(|tag| tag.to_str().ok()) else { return scope.away };
+    let is_the_renditions = || {
+        let version = crate::mirror::s3::Stamp::of(&file_of(song)).ok()?.version();
+        let (row, path) = scope.renditions?.ready_file(&song.id, &version, Tier::Lossless)?;
+        Some(rendition_etag(&version, row.tier, &path, row.file_size) == begun)
+    };
+    begun == original || (scope.away && is_the_renditions() != Some(true))
+}
+
+/// A presigned link to a ready playback copy, for a client that may be sent to the mirror.
+fn copy_link(scope: &Scope, row: &renditions::ledger::Row, path: &Path) -> Option<String> {
     let mirror = scope.mirror.filter(|_| scope.redirect && matches!(scope.http_method, "GET" | "HEAD"))?;
-    if [header::IF_RANGE, header::IF_MATCH, header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE, header::IF_UNMODIFIED_SINCE]
-        .iter()
-        .any(|name| scope.headers.contains_key(name))
-    {
+    if has_validators(scope) {
         return None;
     }
-    let (key, stamp) = crate::mirror::current_high(scope.conn, row, path)?;
+    let (key, stamp) = crate::mirror::current_copy(scope.conn, row, path)?;
     mirror.link(&key, Some(stamp.size), scope.http_method)
 }
 
@@ -309,8 +338,8 @@ fn stream_with_quality(song: &Song, quality: Quality, format: &str, max_bit_rate
                 // Honor timeOffset > 0 via live transcode instead of serving byte 0 (review3 1.2).
                 None
             } else {
-                if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
-                    return Ok(Reply::Redirect(link));
+                if let Some(link) = original_link(scope, song) {
+                    return Ok(Reply::Redirect { link, headers: source_headers() });
                 }
                 return Ok(serve_raw(song, scope, source_headers(), Some(&orig_etag), true));
             }
@@ -322,13 +351,23 @@ fn stream_with_quality(song: &Song, quality: Quality, format: &str, max_bit_rate
             // directly unless the client explicitly asked for a different transcode format or a non-zero timeOffset.
             if !lossless_src && !unplayable_lossy && matches!(tier, Tier::Lossless | Tier::VeryHigh) {
                 if !want_offset_transcode && !(explicit_format && !format.eq_ignore_ascii_case(&song.suffix)) {
-                    if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
-                        return Ok(Reply::Redirect(link));
+                    if let Some(link) = original_link(scope, song) {
+                        return Ok(Reply::Redirect { link, headers: source_headers() });
                     }
                     return Ok(serve_raw(song, scope, source_headers(), Some(&orig_etag), true));
                 }
                 // Client explicitly requested transcoding to another format or timeOffset > 0; fall through.
                 None
+            } else if tier == Tier::Lossless
+                && offset <= 0
+                && (!explicit_format || format.eq_ignore_ascii_case(&song.suffix))
+                && lossless_src
+                && gives_the_original(scope, song, &orig_etag)
+            {
+                if let Some(link) = original_link(scope, song) {
+                    return Ok(Reply::Redirect { link, headers: source_headers() });
+                }
+                return Ok(serve_raw(song, scope, source_headers(), Some(&orig_etag), true));
             } else {
                 // Unplayable lossy originals (WMA/MPC) have no lossless/veryHigh rendition; serve `high` Opus instead.
                 let target_tier = if unplayable_lossy && matches!(tier, Tier::Lossless | Tier::VeryHigh) { Tier::High } else { tier };
@@ -338,10 +377,19 @@ fn stream_with_quality(song: &Song, quality: Quality, format: &str, max_bit_rate
                             let ver = stamp.version();
                             if let Some((row, path)) = renditions.ready_file(&song.id, &ver, target_tier) {
                                 if !want_offset_transcode {
-                                    // Only an explicit high request, never another tier's WMA/MPC fallback or a seek.
-                                    if tier == Tier::High && offset == 0 {
-                                        if let Some(link) = high_link(scope, &row, &path) {
-                                            return Ok(Reply::Redirect(link));
+                                    let br = renditions::api::rendition_bitrate_kbps(row.tier, row.file_size, row.total_samples, row.sample_rate);
+                                    let extra = quality_headers(
+                                        row.tier.as_str(),
+                                        &row.format,
+                                        (row.sample_rate > 0).then_some(row.sample_rate),
+                                        (row.bit_depth > 0).then_some(row.bit_depth),
+                                        (br > 0).then_some(br),
+                                        has_origin,
+                                    );
+                                    // (never a seek's)
+                                    if offset == 0 {
+                                        if let Some(link) = copy_link(scope, &row, &path) {
+                                            return Ok(Reply::Redirect { link, headers: extra });
                                         }
                                     }
                                     if let Ok(file) = std::fs::File::open(&path) {
@@ -353,15 +401,6 @@ fn stream_with_quality(song: &Song, quality: Quality, format: &str, max_bit_rate
                                         } else {
                                             0.0
                                         };
-                                        let br = renditions::api::rendition_bitrate_kbps(row.tier, row.file_size, row.total_samples, row.sample_rate);
-                                        let extra = quality_headers(
-                                            row.tier.as_str(),
-                                            &row.format,
-                                            (row.sample_rate > 0).then_some(row.sample_rate),
-                                            (row.bit_depth > 0).then_some(row.bit_depth),
-                                            (br > 0).then_some(br),
-                                            has_origin,
-                                        );
                                         let etag = rendition_etag(&ver, row.tier, &path, row.file_size);
                                         return Ok(serve_file(file, target_tier.content_type(), duration, stored, scope, extra, Some(&etag), true));
                                     }
@@ -440,10 +479,11 @@ fn stream_with_quality(song: &Song, quality: Quality, format: &str, max_bit_rate
         request = offset_transcode_request(song, explicit_format, format, max_bit_rate, lookup_tier, lossless_src, ready_source.as_ref().map(|(r, _)| r));
     }
     if request.is_raw() {
-        // A pending high request must not be redirected to the backup instead of the requested playback copy.
-        if quality != Quality::Tier(Tier::High) {
-            if let Some(link) = scope.mirror.filter(|_| scope.redirect).and_then(|mirror| mirror_link(mirror, song, scope.http_method)) {
-                return Ok(Reply::Redirect(link));
+        // A smaller copy that is not ready must not turn into the original from the bucket: it is asked for to save data,
+        // and the next request finds it ready.
+        if matches!(quality, Quality::Original | Quality::Tier(Tier::Lossless)) {
+            if let Some(link) = original_link(scope, song) {
+                return Ok(Reply::Redirect { link, headers: source_headers() });
             }
         }
         return Ok(serve_raw(song, scope, source_headers(), Some(&orig_etag), true));
@@ -537,14 +577,15 @@ pub fn inside_library(path: &str) -> bool {
     !path.is_empty() && Path::new(path).components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
 }
 
-/// A presigned link to the song's file in the mirror: only when the mirror has the file's current version (its size
-/// and time now) uploaded.
-fn mirror_link(mirror: &crate::mirror::Mirror, song: &Song, method: &str) -> Option<String> {
+/// A presigned link to the song's file in the mirror, for a client that may be sent there: only when the mirror has the
+/// file's current version (its size and time now) uploaded. Not with a validator of this server's (`has_validators`).
+fn original_link(scope: &Scope, song: &Song) -> Option<String> {
+    let mirror = scope.mirror.filter(|_| scope.redirect && !has_validators(scope))?;
     if !inside_library(&song.path) || song.id.is_empty() || !song.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return None;
     }
     let stamp = crate::mirror::s3::Stamp::of(&file_of(song)).ok()?;
-    mirror.link(&format!("m/{}/{}", song.id, stamp.version()), Some(stamp.size), method)
+    mirror.link(&format!("m/{}/{}", song.id, stamp.version()), Some(stamp.size), scope.http_method)
 }
 
 /// `mf.AbsolutePath()`.
@@ -1419,6 +1460,7 @@ mod tests {
         };
         let tag = "\"0123456789abcdef-lossless\"";
         let old = "\"0123456789abcdef-original\"";
+        assert!(!is_the_buckets(old));
         assert_eq!(check_etag("GET", &[(header::IF_MATCH, tag)], tag), Precondition::Go(String::new()));
         assert_eq!(check_etag("GET", &[(header::IF_MATCH, old)], tag), Precondition::Failed);
         assert_eq!(check_etag("GET", &[(header::IF_MATCH, "W/\"0123456789abcdef-lossless\"")], tag), Precondition::Failed, "If-Match uses strong comparison");

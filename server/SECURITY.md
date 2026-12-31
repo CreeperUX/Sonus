@@ -709,7 +709,11 @@ of them are set but not all, the server refuses to start.
   request, only for a client that asks (`sonusMirror=1`), from where the owner allows (away from the home networks by
   default; the address is the one the gateway decides, so a client's own `X-Forwarded-For` counts only behind a
   trusted proxy), and only while the bucket answers.
-- Only the file as it is: a transcode is never sent there, and the ledger must have the file's current version.
+- Only the file as it is, or a ready playback copy of it: a transcode is never sent there, and the ledger must have the
+  file's current version.
+- `SONUS_R2_HOME_NAME` makes the home's public addresses known by looking up the server's own name. Whoever could forge
+  that answer could only change whether a client is sent to the bucket or served from here: sign-in and rights are
+  checked the same either way. The addresses are not logged.
 - The 302 says `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
 - **Nothing logs a link, a signature or a key.** The request log writes the path only (never the query), errors carry
   S3's status and `<Code>` only, and every type that holds a key prints "(set)" in its Debug output (`Settings`,

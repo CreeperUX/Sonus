@@ -16,10 +16,12 @@ use super::Health;
 use super::ledger::{Change, Kind, Ledger, Row, State};
 use super::s3::{self, S3, Stamp};
 use super::throttle::{Hours, Rate};
+use crate::artwork::find;
 use crate::db::Db;
-use crate::library::media::artwork_file;
+use crate::library::media::{CoverSizes, artwork_file};
 use crate::library::stream::inside_library;
 use crate::renditions::{Renditions, Tier, rendition_path};
+use crate::scanner::walk::is_image_file;
 
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(15 * 60);
 pub const HEALTH_EVERY: Duration = Duration::from_secs(60);
@@ -74,6 +76,8 @@ pub struct Worker {
     pub data_folder: PathBuf,
     /// Without a running playback library, leave even previously queued deletions of playback copies alone.
     pub renditions: Option<Arc<Renditions>>,
+    /// Makes the covers' sizes ahead of time; none: they only go up as clients ask.
+    pub covers: Option<Arc<CoverSizes>>,
     pub rate: Arc<Rate>,
     pub hours: Option<Hours>,
     pub daily_upload: u64,
@@ -85,6 +89,8 @@ pub struct Worker {
     /// The library's objects at the last reconciliation, by key.
     pub known: Mutex<HashMap<String, Wanted>>,
     pub said: Mutex<Said>,
+    /// The resized covers that could not be made or sent since the start: left to the clients' own asking.
+    pub unmade: Mutex<std::collections::HashSet<String>>,
 }
 
 /// What a reconciliation found, for the log.
@@ -146,7 +152,10 @@ impl Worker {
                 self.delete_due().await;
             }
             while tokio::time::Instant::now() < next {
-                let round = self.upload(next).await;
+                let round = match self.cover_sizes(next).await {
+                    Round::Done => self.upload(next).await,
+                    other => other,
+                };
                 if round == Round::Time {
                     break;
                 }
@@ -157,37 +166,37 @@ impl Worker {
     }
 
     fn manages(&self, kind: Kind) -> bool {
-        kind != Kind::High || self.renditions.is_some()
+        !kind.is_copy() || self.renditions.is_some()
     }
 
     /// Compares the library with the ledger and records what changed.
     pub async fn reconcile(&self) -> Result<Counts, String> {
         let (db, folder, renditions) = (self.db.clone(), self.data_folder.clone(), self.renditions.clone());
-        let (wanted, high) = tokio::task::spawn_blocking(move || {
+        let (wanted, copies) = tokio::task::spawn_blocking(move || {
             let mut objects = wanted(&db, &folder)?;
             // A playback ledger failure is neither a reason to stop backups nor evidence of a removal.
-            let high = renditions.is_some_and(|r| match add_high(&r, &mut objects) {
+            let copies = renditions.is_some_and(|r| match too_deep(&db).and_then(|deep| add_copies(&r, &deep, &mut objects)) {
                 Ok(()) => true,
                 Err(e) => {
-                    warn!("R2 mirror: skipping high renditions: {e}");
+                    warn!("R2 mirror: skipping the playback copies: {e}");
                     false
                 }
             });
-            Ok::<_, String>((objects, high))
+            Ok::<_, String>((objects, copies))
         })
         .await
         .map_err(|_| "the library's read did not finish".to_string())??;
         let now = (self.clock)().timestamp();
         let mut changes = Vec::new();
         let mut counts = Counts::default();
-        for kind in [Kind::Song, Kind::Cover, Kind::High] {
-            if kind == Kind::High && !high {
+        for kind in Kind::ALL.into_iter().filter(|&kind| kind != Kind::Resized) {
+            if kind.is_copy() && !copies {
                 continue;
             }
             let rows: HashMap<String, Row> = self.ledger.rows(kind)?.into_iter().map(|row| (row.key.clone(), row)).collect();
             for (key, want) in wanted.iter().filter(|(_, w)| w.kind == kind) {
                 // A stray seen before its song returned lacks the item/version needed for replacement protection.
-                match rows.get(key).filter(|row| kind != Kind::High || (row.item == want.item && row.version == want.version && row.size == want.stamp.size)) {
+                match rows.get(key).filter(|row| !kind.is_copy() || (row.item == want.item && row.version == want.version && row.size == want.stamp.size)) {
                     None => {
                         changes.push(Change::Add { key: key.clone(), kind, item: want.item.clone(), version: want.version.clone(), size: want.stamp.size });
                         counts.added += 1;
@@ -280,6 +289,11 @@ impl Worker {
             }
         };
         let mut songs = std::collections::HashSet::new();
+        // the songs whose original is their lossless copy: there is no new one of that tier to wait for
+        let own_lossless: std::collections::HashSet<String> = {
+            let known = self.known.lock().expect("the known objects' lock");
+            known.values().filter(|want| want.kind == Kind::Song && is_flac(&want.path)).map(|want| want.item.clone()).collect()
+        };
         for kind in Kind::ALL.into_iter().filter(|&k| self.manages(k)) {
             let Ok(rows) = self.ledger.rows(kind) else { return };
             let waiting: std::collections::HashSet<&str> = rows.iter().filter(|r| r.state == State::Pending).map(|r| r.item.as_str()).collect();
@@ -291,8 +305,9 @@ impl Worker {
                 if row.gone_since.is_none_or(|since| now - since < GRACE) || waiting.contains(row.item.as_str()) {
                     continue;
                 }
-                // Between a source change and regeneration there may not even be a pending high row yet.
-                if kind == Kind::High && songs.contains(&row.item) && !live.contains(row.item.as_str()) {
+                // Between a source change and regeneration there may not even be a pending row of the copy yet.
+                let none_comes = kind == Kind::Copy(Tier::Lossless) && own_lossless.contains(&row.item);
+                if kind.is_copy() && songs.contains(&row.item) && !live.contains(row.item.as_str()) && !none_comes {
                     continue;
                 }
                 // the brake holds what is really gone (not a replaced version, not a resized cover) since the owner's
@@ -322,6 +337,87 @@ impl Worker {
         }
     }
 
+    /// Puts every cover up in the sizes the clients use (`COVER_SIZES`), one at a time, in the upload hours and within the
+    /// day's cap: small, seen on every page, and a client is only sent to one that is there already.
+    pub async fn cover_sizes(&self, until: tokio::time::Instant) -> Round {
+        let Some(covers) = self.covers.clone() else { return Round::Done };
+        if self.hours.is_some_and(|hours| !hours.contains((self.clock)().time())) {
+            return Round::Hours;
+        }
+        // (one about to be deleted, though its cover is here, is sent again: that keeps it)
+        let mut have: std::collections::HashSet<String> = match self.ledger.rows(Kind::Resized) {
+            Ok(rows) => rows.into_iter().filter(|row| row.state != State::Deleting).map(|row| row.key).collect(),
+            Err(e) => {
+                warn!("R2 mirror: {e}");
+                return Round::Done;
+            }
+        };
+        have.extend(self.unmade.lock().expect("the unmade covers' lock").iter().cloned());
+        let mut originals: Vec<(String, PathBuf, Stamp)> = {
+            let known = self.known.lock().expect("the known objects' lock");
+            known.values().filter(|w| w.kind == Kind::Cover).map(|w| (w.item.clone(), w.path.clone(), w.stamp)).collect()
+        };
+        originals.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut made = 0usize;
+        let mut end = Round::Done;
+        'covers: for (hash, path, stamp) in originals {
+            for size in super::COVER_SIZES {
+                let key = super::resized_key(&covers.tag(&hash, size));
+                if have.contains(&key) {
+                    continue;
+                }
+                let now = (self.clock)();
+                let day = now.date_naive().to_string();
+                end = if !self.health.ok() {
+                    Round::Unhealthy
+                } else if self.hours.is_some_and(|hours| !hours.contains(now.time())) {
+                    Round::Hours
+                } else if tokio::time::Instant::now() >= until {
+                    Round::Time
+                } else if self.daily_upload > 0 && self.ledger.day_bytes(&day).unwrap_or(0) >= self.daily_upload {
+                    Round::Capped
+                } else {
+                    Round::Done
+                };
+                if end != Round::Done {
+                    break 'covers;
+                }
+                let (maker, picture, file) = (covers.clone(), hash.clone(), path.clone());
+                let made_of = tokio::task::spawn_blocking(move || {
+                    let resized = maker.make(&picture, &file, size);
+                    // (a cover.jpg replaced since the reconciliation is not the picture the hash names: the next one sees)
+                    Stamp::of(&file).is_ok_and(|now| now == stamp).then_some(resized)
+                });
+                let Some(resized) = made_of.await.ok().flatten() else { continue 'covers };
+                let Some((bytes, content_type)) = resized else {
+                    self.unmade.lock().expect("the unmade covers' lock").insert(key);
+                    continue;
+                };
+                self.rate.take(bytes.len()).await;
+                match put_resized(&self.s3, &self.ledger, &key, &hash, bytes, content_type, now).await {
+                    Ok(()) => made += 1,
+                    Err(e) if e.is_refusal() => {
+                        self.health.down(&e);
+                        end = Round::Unhealthy;
+                        break 'covers;
+                    }
+                    Err(e) => {
+                        debug!("R2 mirror: a resized cover's upload failed ({e})");
+                        if matches!(e, s3::Error::Transport(_)) {
+                            // likely the connection, not the picture: from here again in a minute
+                            break 'covers;
+                        }
+                        self.unmade.lock().expect("the unmade covers' lock").insert(key);
+                    }
+                }
+            }
+        }
+        if made > 0 {
+            info!(made, "R2 mirror: covers put up in the clients' sizes");
+        }
+        end
+    }
+
     /// Uploads what is pending, one file at a time, until `until`, the hours' end, the day's cap, or a failure of
     /// the bucket.
     pub async fn upload(&self, until: tokio::time::Instant) -> Round {
@@ -349,7 +445,7 @@ impl Worker {
                 return Round::Capped;
             }
             let headers = [("content-type".to_string(), want.content_type.clone()), ("cache-control".to_string(), CACHE_CONTROL.to_string())];
-            let result = if row.kind == Kind::High && !self.high_is_current(&row, &want).await {
+            let result = if row.kind.is_copy() && !self.copy_is_current(&row, &want).await {
                 Err(s3::Error::Changed)
             } else {
                 self.s3.put_file(&row.key, &want.path, want.stamp, &headers, &self.rate).await
@@ -390,14 +486,15 @@ impl Worker {
 
     /// A queued copy may have waited hours. Check both inputs again; `put_file` also checks the file's stamp
     /// before and after sending. A later source change can only leave a copy under the old source's key.
-    async fn high_is_current(&self, row: &Row, want: &Wanted) -> bool {
+    async fn copy_is_current(&self, row: &Row, want: &Wanted) -> bool {
+        let Kind::Copy(tier) = row.kind else { return false };
         let Some(renditions) = self.renditions.clone() else { return false };
         let (item, version, path) = (want.item.clone(), want.version.clone(), want.path.clone());
         let current = self
             .db
             .read(move |conn| {
-                let Ok(Some(high)) = renditions.ledger.get(&item, &version, Tier::High) else { return Ok(None) };
-                Ok(super::current_high(conn, &high, &path))
+                let Ok(Some(copy)) = renditions.ledger.get(&item, &version, tier) else { return Ok(None) };
+                Ok(super::current_copy(conn, &copy, &path))
             })
             .await;
         matches!(current, Ok(Some((key, stamp))) if key == row.key && stamp == want.stamp)
@@ -406,7 +503,7 @@ impl Worker {
     /// Covers first (small, and seen while browsing), then original songs, then playback copies, by key.
     fn next_pending(&self, now: i64) -> Option<(Row, Wanted)> {
         let known = self.known.lock().expect("the known objects' lock");
-        for kind in [Kind::Cover, Kind::Song, Kind::High].into_iter().filter(|&k| self.manages(k)) {
+        for kind in [Kind::Cover, Kind::Song].into_iter().chain(Kind::COPIES).filter(|&k| self.manages(k)) {
             let mut rows = self.ledger.rows(kind).ok()?;
             rows.retain(|r| r.state == State::Pending && r.failures < MAX_FAILURES && r.next_try <= now);
             rows.sort_by(|a, b| a.key.cmp(&b.key));
@@ -497,31 +594,41 @@ fn live_items(rows: &[Row]) -> std::collections::HashSet<&str> {
     rows.iter().filter(|r| r.state != State::Deleting && !r.item.is_empty()).map(|r| r.item.as_str()).collect()
 }
 
-/// Uploads the resized covers clients were sent (`Mirror::offer_resized`), one at a time, within the upload hours
-/// (one offered outside them is dropped: it is offered again when asked for again).
+/// Puts a resized cover up and notes it.
+async fn put_resized(
+    s3: &S3,
+    ledger: &Ledger,
+    key: &str,
+    cover: &str,
+    bytes: Vec<u8>,
+    content_type: &str,
+    now: DateTime<FixedOffset>,
+) -> Result<(), s3::Error> {
+    let size = bytes.len() as u64;
+    let headers = [("content-type".to_string(), content_type.to_string()), ("cache-control".to_string(), CACHE_CONTROL.to_string())];
+    s3.put_bytes_with(key, bytes.into(), &headers).await?;
+    let day = now.date_naive().to_string();
+    if let Err(e) = ledger.record_uploaded(key, Kind::Resized, cover, size, now.timestamp()).and_then(|()| ledger.add_day_bytes(&day, size)) {
+        warn!("R2 mirror: {e}");
+    }
+    Ok(())
+}
+
+/// Uploads the resized covers clients were sent (`Mirror::offer_resized`), one at a time and at any hour: a few dozen
+/// kilobytes each, and somebody is looking at them now. (Kept to the upload hours, which are at night, none ever went up.)
 pub async fn resized_uploads(
     mut offered: tokio::sync::mpsc::Receiver<super::Resized>,
     s3: Arc<S3>,
     ledger: Arc<Ledger>,
     health: Arc<Health>,
-    hours: Option<Hours>,
     clock: Arc<dyn Fn() -> DateTime<FixedOffset> + Send + Sync>,
 ) {
     while let Some(resized) = offered.recv().await {
-        let now = clock();
-        if !health.ok() || hours.is_some_and(|hours| !hours.contains(now.time())) || !matches!(ledger.get(&resized.key), Ok(None)) {
+        if !health.ok() || !ledger.wants(&resized.key, &resized.cover) {
             continue;
         }
-        let size = resized.bytes.len() as u64;
-        let headers = [("content-type".to_string(), resized.content_type.to_string()), ("cache-control".to_string(), CACHE_CONTROL.to_string())];
-        match s3.put_bytes_with(&resized.key, resized.bytes.into(), &headers).await {
-            Ok(()) => {
-                let day = now.date_naive().to_string();
-                let recorded = ledger.record_uploaded(&resized.key, Kind::Resized, &resized.cover, size, clock().timestamp());
-                if let Err(e) = recorded.and_then(|()| ledger.add_day_bytes(&day, size)) {
-                    warn!("R2 mirror: {e}");
-                }
-            }
+        match put_resized(&s3, &ledger, &resized.key, &resized.cover, resized.bytes, resized.content_type, clock()).await {
+            Ok(()) => {}
             Err(e) if e.is_refusal() => health.down(&e),
             Err(e) => debug!("R2 mirror: a resized cover's upload failed ({e}): offered again when asked for"),
         }
@@ -577,6 +684,24 @@ pub fn wanted(db: &Db, data_folder: &Path) -> Result<HashMap<String, Wanted>, St
             Ok((libraries, pictures))
         })
         .map_err(|e| format!("cannot read the covers' files: {e}"))?;
+    // The pictures that are files of their own, in an album's folder or uploaded: the server keeps no copy of these. Only
+    // while the file is the one the hash was taken of, as when the cover is shown (`media::original`).
+    let own_files: Vec<(String, String, i64)> = db
+        .read_blocking(|conn| {
+            conn.prepare(
+                "SELECT DISTINCT hash, source_path, ref_mtime FROM item_artwork WHERE source IN ('folder', 'upload') AND hash != '' AND source_path != ''",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect()
+        })
+        .map_err(|e| format!("cannot read the covers' own files: {e}"))?;
+    let mut own: HashMap<String, PathBuf> = HashMap::new();
+    for (hash, path, mtime) in own_files {
+        let file = PathBuf::from(&path);
+        if !own.contains_key(&hash) && is_image_file(&path) && std::fs::metadata(&file).is_ok_and(|meta| mtime == 0 || find::mtime(&meta) == mtime) {
+            own.insert(hash, file);
+        }
+    }
     let mut picture_paths: HashMap<String, Vec<(i64, String)>> = HashMap::new();
     for (hash, source) in pictures {
         if let Some(place) = libraries.iter().find_map(|(id, root)| Some((*id, relative(Path::new(&source), Path::new(root))?))) {
@@ -600,8 +725,11 @@ pub fn wanted(db: &Db, data_folder: &Path) -> Result<HashMap<String, Wanted>, St
         if hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let file = artwork_file(data_folder, &hash, &mime);
-        let Ok(stamp) = Stamp::of(&file) else { continue };
+        let kept = artwork_file(data_folder, &hash, &mime);
+        let Some((file, stamp)) = [Some(kept), own.remove(&hash)].into_iter().flatten().find_map(|file| Stamp::of(&file).ok().map(|stamp| (file, stamp)))
+        else {
+            continue;
+        };
         let content_type = if mime.starts_with("image/") && mime.bytes().all(|b| b.is_ascii_graphic()) { mime } else { "application/octet-stream".into() };
         let restore = picture_paths.remove(&hash).unwrap_or_default();
         // the hash names the picture's content: its version
@@ -610,24 +738,42 @@ pub fn wanted(db: &Db, data_folder: &Path) -> Result<HashMap<String, Wanted>, St
     Ok(wanted)
 }
 
+fn is_flac(file: &Path) -> bool {
+    super::plays_as_lossless(file.extension().and_then(|suffix| suffix.to_str()).unwrap_or_default(), None)
+}
+
+/// The FLACs of more than 24 bits: they are played from their lossless copy, never as they are.
+fn too_deep(db: &Db) -> Result<std::collections::HashSet<String>, String> {
+    db.read_blocking(|conn| {
+        conn.prepare("SELECT id, suffix FROM media_file WHERE bit_depth > 24")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, super::plays_as_lossless(&r.get::<_, String>(1)?, None))))?
+            .filter_map(|row| row.map(|(id, flac)| flac.then_some(id)).transpose())
+            .collect()
+    })
+    .map_err(|e| format!("cannot read the songs' bit depths: {e}"))
+}
+
 /// Join ready playback rows to the very same on-disk source versions selected for backup. Old rows may still be
 /// ready until the playback worker's next reconciliation. Playback copies never have a restore destination.
-fn add_high(renditions: &Renditions, wanted: &mut HashMap<String, Wanted>) -> Result<(), String> {
+/// `deep`: the songs of `too_deep`.
+fn add_copies(renditions: &Renditions, deep: &std::collections::HashSet<String>, wanted: &mut HashMap<String, Wanted>) -> Result<(), String> {
     for row in renditions.ledger.all_renditions()? {
-        if row.tier != Tier::High || !wanted.contains_key(&format!("m/{}/{}", row.song_id, row.version)) {
+        let Some(source) = wanted.get(&format!("m/{}/{}", row.song_id, row.version)) else { continue };
+        // clients are sent to the original itself (`library/stream.rs`): a second copy of it would only cost
+        if row.tier == Tier::Lossless && is_flac(&source.path) && !deep.contains(&row.song_id) {
             continue;
         }
-        let Some(path) = rendition_path(&renditions.dir, &row.song_id, &row.version, Tier::High) else { continue };
-        let Some((key, stamp)) = super::high_object(&row, &path) else { continue };
+        let Some(path) = rendition_path(&renditions.dir, &row.song_id, &row.version, row.tier) else { continue };
+        let Some((key, stamp)) = super::copy_object(&row, &path) else { continue };
         wanted.insert(
             key,
             Wanted {
-                kind: Kind::High,
+                kind: Kind::Copy(row.tier),
                 item: row.song_id,
                 stamp,
                 version: row.version,
                 path,
-                content_type: Tier::High.content_type().to_string(),
+                content_type: row.tier.content_type().to_string(),
                 restore: Vec::new(),
             },
         );
