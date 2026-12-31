@@ -413,7 +413,11 @@ async fn a_cover_that_is_a_file_of_the_albums_folder_goes_up_from_there() {
         assert_eq!(w.state(&resized_key(&format!("{COVER}.{size}.false.q75"))), Some(State::Uploaded), "{size}");
     }
     // another picture under the name: not the one the hash is of, until a scan has looked at it
-    write(&file, b"another", 1_700_000_500);
+    let lost = resized_key(&format!("{COVER}.64.false.q75"));
+    w.ledger.apply(&[ledger::Change::Forget { key: lost.clone() }]).unwrap();
+    write(&file, &common::pictures::png(300, 300), 1_700_000_500);
+    assert_eq!(w.worker.cover_sizes(until()).await, Round::Done);
+    assert_eq!(w.state(&lost), None, "no size of it under the old one's name, before the next reconciliation either");
     w.worker.reconcile().await.unwrap();
     assert_eq!(w.state(&format!("a/{COVER}")), Some(State::Deleting));
     let any = resized_key(&format!("{COVER}.300.false.q75"));

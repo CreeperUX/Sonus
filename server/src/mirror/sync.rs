@@ -353,14 +353,14 @@ impl Worker {
             }
         };
         have.extend(self.unmade.lock().expect("the unmade covers' lock").iter().cloned());
-        let mut originals: Vec<(String, PathBuf)> = {
+        let mut originals: Vec<(String, PathBuf, Stamp)> = {
             let known = self.known.lock().expect("the known objects' lock");
-            known.values().filter(|w| w.kind == Kind::Cover).map(|w| (w.item.clone(), w.path.clone())).collect()
+            known.values().filter(|w| w.kind == Kind::Cover).map(|w| (w.item.clone(), w.path.clone(), w.stamp)).collect()
         };
-        originals.sort();
+        originals.sort_by(|a, b| a.0.cmp(&b.0));
         let mut made = 0usize;
         let mut end = Round::Done;
-        'covers: for (hash, path) in originals {
+        'covers: for (hash, path, stamp) in originals {
             for size in super::COVER_SIZES {
                 let key = super::resized_key(&covers.tag(&hash, size));
                 if have.contains(&key) {
@@ -383,7 +383,12 @@ impl Worker {
                     break 'covers;
                 }
                 let (maker, picture, file) = (covers.clone(), hash.clone(), path.clone());
-                let resized = tokio::task::spawn_blocking(move || maker.make(&picture, &file, size)).await.ok().flatten();
+                let made_of = tokio::task::spawn_blocking(move || {
+                    let resized = maker.make(&picture, &file, size);
+                    // (a cover.jpg replaced since the reconciliation is not the picture the hash names: the next one sees)
+                    Stamp::of(&file).is_ok_and(|now| now == stamp).then_some(resized)
+                });
+                let Some(resized) = made_of.await.ok().flatten() else { continue 'covers };
                 let Some((bytes, content_type)) = resized else {
                     self.unmade.lock().expect("the unmade covers' lock").insert(key);
                     continue;

@@ -58,3 +58,5 @@ bash tools/server/r2-preflight.sh Sonus upload "${EXPECTED_BUCKET:?请先设置�
 ## 4. 回退
 
 只停跳转：恢复 `SONUS_R2_REDIRECT=never`，重建后核对根页、曲库、播放及 Connect。完全停用：移除桶、账户或 endpoint、访问密钥 ID 和 secret/secret 文件变量，恢复原模板和镜像；保留私有桶与本地账本并核对服务。不要清桶、删账本或覆盖线上数据库。完整停用不会立即撤销已签发的链接；如有泄露，在 Cloudflare 撤销对应专用凭据。
+
+退回 2026-12-31 以前的镜像时（那时文件夹里的 `cover.jpg` 不上传）：旧版本会把这些封面一次全算成“不见了”，可能触发删除刹车，日志每天提醒一次。**不用理会，也不要运行 `r2-allow-deletions`**：歌曲和封面原图不会被删；这些封面的缩放图七天后会删掉，升回新版本后自动重做。
