@@ -96,13 +96,14 @@ public struct StreamPlan: Sendable {
         result.responseInfo = actual; result.appliedOffset = 0; result.badge = .empty
         guard let actual else { return result }
         let object = response.url.flatMap { MirrorMedia.isSignedObject($0) ? $0.path.split(separator: "/").dropFirst().first : nil }
-        let mirroredHigh = object == "high" && actual.format == "ogg"
-        let q = actual.quality?.lowercased() ?? (object == "m" ? "original" : mirroredHigh ? "high" : nil)
+        // 2026-12-31 以前的服务器跳转时不说是哪一档，只能看对象的名字。
+        let tier = object.map(String.init).flatMap { ["lossless", "veryHigh", "high", "normal"].contains($0) ? $0 : nil }
+        let q = (actual.quality ?? (object == "m" ? "original" : tier))?.lowercased()
         if requestedOffset > 0, q == "transcode" || (q == nil && !actual.acceptsRanges) { result.appliedOffset = requestedOffset }
         // Only a confirmed original can inherit source rates. Even the same legacy MIME could be a transcode.
         let source = (metadata?.sourceFormat ?? song.suffix)?.lowercased()
         let original = q == "original"
-        let fmt = mirroredHigh ? "opus" : actual.format ?? (original ? source : nil)
+        let fmt = tier != nil && actual.format == "ogg" ? "opus" : actual.format ?? (original ? source : nil)
         let compatibleSource = original && (actual.format == nil || actual.format == source || source == nil)
         result.badge = Self.badge(format: fmt, quality: q, sourceLossless: compatibleSource ? metadata?.sourceLossless : nil,
                                  sampleRate: actual.sampleRate ?? (compatibleSource ? metadata?.sourceSampleRate ?? song.samplingRate : nil),

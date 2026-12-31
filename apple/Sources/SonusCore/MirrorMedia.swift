@@ -43,16 +43,41 @@ enum MirrorMedia {
         return clean
     }
 
-    static let session: URLSession = {
+    static func configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil; config.urlCredentialStorage = nil; config.httpShouldSetCookies = false
-        return URLSession(configuration: config, delegate: MirrorMediaRedirects(), delegateQueue: nil)
-    }()
+        return config
+    }
+    static let session = URLSession(configuration: configuration(), delegate: MirrorMediaRedirects(), delegateQueue: nil)
+
+    /// R2 不知道自己给的是哪一档。服务器让客户端过去时说了（302 上的 X-Sonus-*）；R2 自己说的不算。
+    static func described(_ object: HTTPURLResponse, by redirect: HTTPURLResponse?) -> HTTPURLResponse {
+        guard let url = object.url, isSignedObject(url) else { return object }
+        var fields = [String: String]()
+        for (source, notes) in [(object, false), (redirect, true)] {
+            for case let (name as String, value as String) in source?.allHeaderFields ?? [:] where name.lowercased().hasPrefix("x-sonus-") == notes {
+                fields[name] = value
+            }
+        }
+        return HTTPURLResponse(url: url, statusCode: object.statusCode, httpVersion: "HTTP/1.1", headerFields: fields) ?? object
+    }
+
+    static func head(_ url: URL, in session: URLSession = session) async -> HTTPURLResponse? {
+        var r = URLRequest(url: url); r.httpMethod = "HEAD"; r.timeoutInterval = 5
+        let redirects = MirrorMediaRedirects()
+        guard let http = (try? await session.data(for: r, delegate: redirects))?.1 as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
+        return described(http, by: redirects.sent)
+    }
 }
 
-private final class MirrorMediaRedirects: NSObject, URLSessionTaskDelegate {
+private final class MirrorMediaRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var last: HTTPURLResponse?
+    /// 服务器让去 R2 的那个回答。（整个 session 共用的那一个不看它。）
+    var sent: HTTPURLResponse? { lock.withLock { last } }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        lock.withLock { last = response }
         completionHandler(task.originalRequest.flatMap { MirrorMedia.redirect($0, response: response, to: request) })
     }
 }
