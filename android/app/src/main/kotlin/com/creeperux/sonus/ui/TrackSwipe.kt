@@ -222,6 +222,9 @@ class TrackSwipeController(
     private var pendingFrom by mutableStateOf<String?>(null)
     private var settleJob: Job? = null
 
+    /** The skip a finished swipe owes while its cover still slides: the next swipe takes it at once, so none is lost (I3). */
+    private var owed: (() -> Unit)? = null
+
     /** Set to the track id handed off by a swipe so its Cover skips the crossfade (it is already on screen). */
     var swipedIntoTrackId by mutableStateOf<String?>(null)
         private set
@@ -267,6 +270,12 @@ class TrackSwipeController(
 
     override fun onStart() {
         settleJob?.cancel()
+        owed?.let { skip ->
+            val before = currentTrackId()
+            skip()
+            // (the new song's cover is on screen already: no crossfade)
+            currentTrackId().takeIf { it != before }?.let { swipedIntoTrackId = it }
+        }
         pendingFrom = null
         dragging = true
     }
@@ -323,13 +332,18 @@ class TrackSwipeController(
         }
         val fromTrack = currentTrackId()
         val expectedTrack = if (dir > 0) nextTrackId() else previousTrackId()
-        settleJob = scope.launch {
-            val remaining = abs(target - offset.value)
-            offset.animateTo(target, releaseSpec(remaining, speedTowards))
+        val skip = {
+            owed = null
             haptics.dragEnd()
             handoffCached = if (dir > 0) nextCached else prevCached
             pendingFrom = fromTrack
             if (dir > 0) onSkipNext() else onSkipPrevious()
+        }
+        owed = skip
+        settleJob = scope.launch {
+            val remaining = abs(target - offset.value)
+            offset.animateTo(target, releaseSpec(remaining, speedTowards))
+            skip()
             // local mode updates trackId immediately (and a 1-song repeating list stays on the same trackId);
             // Connect v2 remote mode waits briefly for the server's session so the old cover does not flash back
             val now = currentTrackId()
